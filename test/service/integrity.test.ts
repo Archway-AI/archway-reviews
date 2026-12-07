@@ -25,11 +25,11 @@ describe("integrity check over stored decisions", () => {
     await w.core.eraseReview(t, erased);
 
     w.clock.advance(2 * HOUR);
-    await w.core.decide(t, highA, { action: "publish" }, lead, "i-1");
+    await w.decide(t, highA, { action: "publish" }, lead, "i-1");
     w.clock.advance(2 * HOUR);
-    await w.core.decide(t, highB, { action: "publish" }, lead, "i-2");
+    await w.decide(t, highB, { action: "publish" }, lead, "i-2");
     w.clock.advance(6 * HOUR); // 10 h after submission
-    await w.core.decide(
+    await w.decide(
       t,
       lowReject,
       { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "low reject" } },
@@ -37,7 +37,7 @@ describe("integrity check over stored decisions", () => {
       "i-3",
     );
     w.clock.advance(10 * HOUR); // 20 h
-    await w.core.decide(t, lowPublish, { action: "publish" }, lead, "i-4");
+    await w.decide(t, lowPublish, { action: "publish" }, lead, "i-4");
     w.clock.advance(14 * DAY - 20 * HOUR); // day 14
     expect(await w.core.sweepDeadlines(t)).toHaveLength(1);
 
@@ -81,5 +81,60 @@ describe("integrity check over stored decisions", () => {
       to: new Date("2027-01-01T00:00:00Z"),
     });
     expect(now.high.total).toBe(1);
+  });
+
+  // Review finding S3: decisions on edits count, grouped by the rating of the revision they
+  // decided. Without this, rejecting every edit that lowers a rating never showed in the check.
+  it("counts decisions on edits, by the rating of the edit", async () => {
+    const t = (await w.tenant()).id;
+    const submitPublished = async (body: string, rating: number) => {
+      const id = (await w.core.submitReview(t, reviewInput({ content: { body, rating } })))
+        .reviewId;
+      await w.decide(t, id, { action: "publish" }, lead, `s3-pub-${body}`);
+      return id;
+    };
+    const from = new Date("2026-12-01T00:00:00Z");
+    const to = new Date("2027-12-01T00:00:00Z");
+
+    const a = await submitPublished("first mug", 5);
+    const b = await submitPublished("second mug", 5);
+    // The two reviews started as 5 stars. Their edits lower the rating to 1 and 2.
+    w.clock.advance(HOUR);
+    await w.core.submitRevision(t, a, { body: "first mug, angrier", rating: 1 });
+    await w.core.submitRevision(t, b, { body: "second mug, angry", rating: 2 });
+    w.clock.advance(HOUR);
+    await w.decide(
+      t,
+      a,
+      { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "mug" } },
+      lead,
+      "s3-rej-a",
+    );
+    w.clock.advance(HOUR);
+    await w.decide(t, b, { action: "publish" }, lead, "s3-pub-b2");
+
+    const report = await w.core.integrityReport(t, { from, to }, { minSample: 1 });
+    // High group: the two original publishes, both decided.
+    expect(report.high).toMatchObject({ total: 2, decided: 2, publishedShare: 1 });
+    // Low group: the two edits. One rejected after 1 h, one published after 2 h.
+    expect(report.low).toMatchObject({ total: 2, decided: 2, publishedShare: 1 / 2 });
+    expect(report.low.medianDecisionMs).toBe(1.5 * HOUR);
+  });
+
+  it("leaves an edit that nobody decided out until it is the current revision, and counts it once", async () => {
+    const t = (await w.tenant()).id;
+    const id = (
+      await w.core.submitReview(t, reviewInput({ content: { body: "v1 mug", rating: 5 } }))
+    ).reviewId;
+    await w.core.submitRevision(t, id, { body: "v2 mug", rating: 1 });
+    await w.core.submitRevision(t, id, { body: "v3 mug", rating: 2 });
+    const report = await w.core.integrityReport(
+      t,
+      { from: new Date("2026-12-01T00:00:00Z"), to: new Date("2027-12-01T00:00:00Z") },
+      { minSample: 1 },
+    );
+    // Revision 1 and 2 were replaced before any decision. Only the waiting revision 3 counts.
+    expect(report.high.total).toBe(0);
+    expect(report.low).toMatchObject({ total: 1, decided: 0 });
   });
 });

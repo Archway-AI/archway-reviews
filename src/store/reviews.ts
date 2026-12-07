@@ -218,6 +218,33 @@ export interface FlagRow {
   readonly status: FlagStatus;
 }
 
+/** The review a flag belongs to, without a lock, so the caller can lock the review first. */
+export async function flagOwner(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  flagId: string,
+): Promise<string | undefined> {
+  const { rows } = await db.query<{ reviewId: string }>(
+    `select review_id as "reviewId" from screening_flag where tenant_id = $1 and id = $2`,
+    [tenantId, flagId],
+  );
+  return rows[0]?.reviewId;
+}
+
+/** True when a decision of this review cites the flag as its evidence. */
+export async function flagIsCited(
+  db: Pick<Db, "query">,
+  reviewId: string,
+  flagId: string,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `select 1 from decision where review_id = $1 and evidence->>'kind' = 'flag'
+       and evidence->>'flagId' = $2`,
+    [reviewId, flagId],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
 export async function lockFlag(
   db: Db,
   tenantId: string,

@@ -19,8 +19,7 @@ export interface QueueRow {
   readonly pubN: number | null;
   readonly pubTitle: string | null;
   readonly pubBody: string | null;
-  /** The rating of the revision the public already sees, which a decision has covered. */
-  readonly pubRating: number | null;
+  // No published rating: the decision screen for an edit shows the old text for context only (J5).
 }
 
 const QUEUE_SELECT = `
@@ -28,7 +27,7 @@ const QUEUE_SELECT = `
     r.author_display_name as "authorDisplayName", r.state, r.submitted_at as "submittedAt",
     cur.n as "revisionN", cur.title, cur.body, cur.submitted_at as "revisionSubmittedAt",
     coalesce(sr.state, 'not_run') as screening,
-    pub.n as "pubN", pub.title as "pubTitle", pub.body as "pubBody", pub.rating as "pubRating"
+    pub.n as "pubN", pub.title as "pubTitle", pub.body as "pubBody"
   from review r
   join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
   left join screening_result sr on sr.review_id = r.id and sr.revision_n = r.current_revision
@@ -60,7 +59,11 @@ export async function queueRow(
   return rows[0];
 }
 
-/** Reviews a deadline sweep must look at: overdue pending reviews and overdue unrejected edits. */
+/**
+ * Reviews a deadline sweep must look at: pending reviews and unrejected edits whose waiting
+ * revision was submitted at or before the cutoff. The same clock as `deadlineSince` in
+ * src/domain/deadline.ts (DEADLINE_CLOCK).
+ */
 export async function overdueCandidates(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -70,7 +73,7 @@ export async function overdueCandidates(
     `select r.id from review r
      join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
      where r.tenant_id = $1 and ${AWAITING}
-       and case when r.state = 'pending' then r.submitted_at else cur.submitted_at end <= $2
+       and cur.submitted_at <= $2
      order by r.id`,
     [tenantId, cutoff],
   );
@@ -149,9 +152,11 @@ export async function erasedAt(
 }
 
 /**
- * Rating, first moderation decision and timing for the integrity check. Imports are not
- * moderation, so a review whose first decision is an import's has none. The rating is the one
- * the reviewer submitted first.
+ * Rating, first moderation decision and timing for the integrity check, one row per revision that
+ * has a decision or is still waiting (review finding S3). A revision replaced before anyone decided
+ * it is not a unit: it never had a moderation outcome. The rating is that revision's own, so a
+ * merchant who rejects edits that lower a rating shows up in the low group. Imports are not
+ * moderation, so a revision whose first decision is an import's has none.
  */
 export async function integrityRows(
   db: Pick<Db, "query">,
@@ -167,17 +172,18 @@ export async function integrityRows(
     by: "person" | "rule" | null;
     at: Date | null;
   }>(
-    `select r.id as "reviewId", v.rating, r.submitted_at as "submittedAt", (r.state = 'erased') as erased,
+    `select r.id as "reviewId", v.rating, v.submitted_at as "submittedAt", (r.state = 'erased') as erased,
        d.action, d.actor_kind as by, d.at
      from review r
-     join review_revision v on v.review_id = r.id and v.n = 1
+     join review_revision v on v.review_id = r.id
      left join lateral (
        select action, actor_kind, at from decision
-       where review_id = r.id and scope = 'review' and action in ('publish', 'reject')
+       where review_id = r.id and revision_n = v.n and action in ('publish', 'reject')
          and actor_kind in ('person', 'rule')
        order by seq limit 1
      ) d on true
-     where r.tenant_id = $1 and r.submitted_at >= $2 and r.submitted_at < $3 and r.state <> 'received'`,
+     where r.tenant_id = $1 and v.submitted_at >= $2 and v.submitted_at < $3 and r.state <> 'received'
+       and (d.at is not null or v.n = r.current_revision)`,
     [tenantId, window.from, window.to],
   );
   return rows.map((row) => ({

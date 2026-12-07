@@ -84,7 +84,7 @@ describe("screening", () => {
     const flagId = await spamFlagId(reviewId);
     await w.core.resolveFlag(tenantId, flagId, "clear", lead);
     await expect(
-      w.core.decide(
+      w.decide(
         tenantId,
         reviewId,
         { action: "reject", reason: "spam_or_advertising", evidence: { kind: "flag", flagId } },
@@ -100,7 +100,7 @@ describe("screening", () => {
       reviewInput({ content: { body: "see https://unique-b.example", rating: 3 } }),
     );
     const flagId = await spamFlagId(reviewId);
-    const decision = await w.core.decide(
+    const decision = await w.decide(
       tenantId,
       reviewId,
       { action: "reject", reason: "spam_or_advertising", evidence: { kind: "flag", flagId } },

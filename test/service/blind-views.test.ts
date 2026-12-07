@@ -54,7 +54,7 @@ describe("rating-blind moderation", () => {
         reviewInput({ content: { body: "Tea was fine", rating: 4 } }),
       )
     ).reviewId;
-    await w.core.decide(tenantId, pub, { action: "publish" }, lead, "b-1");
+    await w.decide(tenantId, pub, { action: "publish" }, lead, "b-1");
     expect(await w.core.decidedReview(tenantId, pub)).toMatchObject({
       state: "published",
       revision: { rating: 4, n: 1 },
@@ -66,7 +66,7 @@ describe("rating-blind moderation", () => {
         reviewInput({ content: { body: "Tea was awful", rating: 1 } }),
       )
     ).reviewId;
-    await w.core.decide(
+    await w.decide(
       tenantId,
       rej,
       { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "Tea" } },
@@ -79,18 +79,24 @@ describe("rating-blind moderation", () => {
     });
   });
 
-  it("shows no rating for a pending edit even though the published revision has one", async () => {
+  // Review finding S2: the decision screen for an edit shows the published text for context, and
+  // no rating at all. The old rating is public, but beside an angry edit it invites rejecting the
+  // edit to keep the stars (J5).
+  it("shows no rating for a pending edit, and none for the published revision beside it", async () => {
     const id = (
       await w.core.submitReview(
         tenantId,
         reviewInput({ content: { body: "Tea was fine", rating: 5 } }),
       )
     ).reviewId;
-    await w.core.decide(tenantId, id, { action: "publish" }, lead, "b-3");
+    await w.decide(tenantId, id, { action: "publish" }, lead, "b-3");
     await w.core.submitRevision(tenantId, id, { body: "Tea was fine, but", rating: 2 });
     const item = await w.core.moderationItem(tenantId, id);
-    expect(item.published?.rating).toBe(5);
-    expect(keysDeep(item.review).has("rating")).toBe(false);
+    expect(item.published).toMatchObject({ n: 1, body: "Tea was fine" });
+    for (const forbidden of ["rating", "stars", "sentiment", "score"]) {
+      expect(keysDeep(item).has(forbidden)).toBe(false);
+    }
+    expect(JSON.stringify(await w.core.moderationQueue(tenantId))).not.toMatch(/"rating"/);
   });
 
   it("keeps the rating out of the audit timeline and the decision log", async () => {
@@ -100,7 +106,7 @@ describe("rating-blind moderation", () => {
         reviewInput({ content: { body: "Tea was fine", rating: 3 } }),
       )
     ).reviewId;
-    await w.core.decide(tenantId, id, { action: "publish" }, lead, "b-4");
+    await w.decide(tenantId, id, { action: "publish" }, lead, "b-4");
     expect(keysDeep(await w.core.auditTimeline(tenantId, id)).has("rating")).toBe(false);
   });
 

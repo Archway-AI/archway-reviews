@@ -25,7 +25,7 @@ describe("revisions", () => {
       tenantId,
       reviewInput({ subject: { kind: "product", productId }, content: { body, rating } }),
     );
-    await w.core.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${reviewId}`);
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${reviewId}`);
     return reviewId;
   };
 
@@ -62,14 +62,14 @@ describe("revisions", () => {
       body: "Edited text, now angry.",
       screening: "clean",
     });
-    expect(item.published).toMatchObject({ n: 1, rating: 5 });
+    expect(item.published).toMatchObject({ n: 1, body: "Original text about the mug." });
     expect(JSON.stringify(item.review)).not.toMatch(/rating/i);
   });
 
   it("moves the public text, rating and average when a person publishes the revision", async () => {
     const id = await publishedReview("p-pub");
     await w.core.submitRevision(tenantId, id, { body: "Edited text, now angry.", rating: 1 });
-    const decision = await w.core.decide(tenantId, id, { action: "publish" }, lead, "rev-pub");
+    const decision = await w.decide(tenantId, id, { action: "publish" }, lead, "rev-pub");
     expect(decision).toMatchObject({
       scope: "revision",
       revisionN: 2,
@@ -93,7 +93,7 @@ describe("revisions", () => {
       body: "Buy cheap watches at https://example.com",
       rating: 5,
     });
-    const decision = await w.core.decide(
+    const decision = await w.decide(
       tenantId,
       id,
       {
@@ -116,7 +116,7 @@ describe("revisions", () => {
       (await w.core.moderationQueue(tenantId)).find((item) => item.review.id === id),
     ).toBeUndefined();
     await expect(
-      w.core.decide(tenantId, id, { action: "publish" }, lead, "rev-again"),
+      w.decide(tenantId, id, { action: "publish" }, lead, "rev-again"),
     ).rejects.toMatchObject({ code: "no_pending_revision" });
   });
 
@@ -140,7 +140,7 @@ describe("revisions", () => {
       }),
     );
     await w.core.submitRevision(tenantId, reviewId, { body: "Second draft text", rating: 4 });
-    await w.core.decide(tenantId, reviewId, { action: "publish" }, lead, "early-pub");
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, "early-pub");
     expect(await reads.review(tenantId, reviewId)).toMatchObject({
       body: "Second draft text",
       rating: 4,
@@ -155,7 +155,7 @@ describe("revisions", () => {
         reviewInput({ content: { body: "A mug review", rating: 2 } }),
       )
     ).reviewId;
-    await w.core.decide(
+    await w.decide(
       tenantId,
       rejected,
       { action: "reject", reason: "unrelated", evidence: quote },
@@ -167,7 +167,7 @@ describe("revisions", () => {
     ).rejects.toMatchObject({ code: "illegal_transition" });
 
     const unpublished = await publishedReview("p-unp", 4, "A mug review again");
-    await w.core.decide(
+    await w.decide(
       tenantId,
       unpublished,
       { action: "unpublish", reason: "unrelated", evidence: quote },

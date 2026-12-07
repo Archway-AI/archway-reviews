@@ -23,7 +23,7 @@ describe("transitions through the service", () => {
 
   it("refuses to publish a rejected review and leaves the row exactly as it was", async () => {
     const { reviewId } = await w.core.submitReview(tenantId, reviewInput());
-    await w.core.decide(
+    await w.decide(
       tenantId,
       reviewId,
       { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "tea" } },
@@ -33,7 +33,7 @@ describe("transitions through the service", () => {
     const before = await row(reviewId);
     w.clock.advance(60_000);
     await expect(
-      w.core.decide(tenantId, reviewId, { action: "publish" }, lead, "t-2"),
+      w.decide(tenantId, reviewId, { action: "publish" }, lead, "t-2"),
     ).rejects.toMatchObject({ code: "illegal_transition" });
     expect(await row(reviewId)).toEqual(before);
   });
@@ -41,7 +41,7 @@ describe("transitions through the service", () => {
   it("refuses to unpublish a pending review, and to reject a published one with nothing pending", async () => {
     const pending = (await w.core.submitReview(tenantId, reviewInput())).reviewId;
     await expect(
-      w.core.decide(
+      w.decide(
         tenantId,
         pending,
         { action: "unpublish", reason: "unrelated", evidence: { kind: "span", quote: "tea" } },
@@ -51,9 +51,9 @@ describe("transitions through the service", () => {
     ).rejects.toMatchObject({ code: "illegal_transition" });
 
     const published = (await w.core.submitReview(tenantId, reviewInput())).reviewId;
-    await w.core.decide(tenantId, published, { action: "publish" }, lead, "t-4");
+    await w.decide(tenantId, published, { action: "publish" }, lead, "t-4");
     await expect(
-      w.core.decide(
+      w.decide(
         tenantId,
         published,
         { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "tea" } },
@@ -62,7 +62,7 @@ describe("transitions through the service", () => {
       ),
     ).rejects.toMatchObject({ code: "no_pending_revision" });
     await expect(
-      w.core.decide(tenantId, published, { action: "publish" }, lead, "t-6"),
+      w.decide(tenantId, published, { action: "publish" }, lead, "t-6"),
     ).rejects.toMatchObject({ code: "no_pending_revision" });
   });
 
@@ -70,7 +70,7 @@ describe("transitions through the service", () => {
     const { reviewId } = await w.core.submitReview(tenantId, reviewInput());
     await w.core.eraseReview(tenantId, reviewId);
     await expect(
-      w.core.decide(tenantId, reviewId, { action: "publish" }, lead, "t-7"),
+      w.decide(tenantId, reviewId, { action: "publish" }, lead, "t-7"),
     ).rejects.toMatchObject({ code: "illegal_transition" });
   });
 

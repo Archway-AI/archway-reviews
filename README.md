@@ -34,3 +34,19 @@ The database tests need a Postgres server. They never touch a cloud database.
   job-scoped service container.
 
 Migrations are plain SQL files in `migrations/`, applied in order by `src/store/migrate.ts`.
+
+## Gates for later units
+
+- **R10 (importers) is gated on the erasure tombstone.** `finalizeErasure` frees a review's import
+  key and vendor references, and keeps them in `erasure_tombstone` (migration 0002). The importer
+  must call `core.tombstoneHits` before it creates a review, on both match paths and with the
+  one-day window, and list each hit in the import report. The database refuses a tombstoned key or
+  reference as a backstop (SQLSTATE 23P01). A tombstoned key cannot be recomputed after a secret
+  rotation, so old key ids stay readable for lookups. The table holds a keyed hash of vendor data,
+  which is still pseudonymous personal data: it belongs on the counsel list for the tombstone.
+- **R7a (agent tools and person approvals) should own the deadline alerts.** Design D8 and §5.4
+  call for an alert at the decision SLA and lead alerts at day 3 and day 10 for flagged reviews.
+  No unit in §10 owns them yet. R1 stores `decision_sla_hours` and builds no alerts.
+- **R0 or the host owns the public API rate limit** (§5.6). The read handler has none.
+- **R7b (rule runner) may write rule decisions.** `core.decide` refuses a rule actor. Only
+  `sweepDeadlines` writes the deadline rule today.

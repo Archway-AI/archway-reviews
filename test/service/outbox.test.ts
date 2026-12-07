@@ -35,8 +35,8 @@ describe("outbox and feed state", () => {
   it("writes the four jobs with the decision when a review is unpublished", async () => {
     const t = await w.tenant();
     const { reviewId } = await w.core.submitReview(t.id, input("p-77"));
-    await w.core.decide(t.id, reviewId, { action: "publish" }, lead, "o-1");
-    const unpublish = await w.core.decide(
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "o-1");
+    const unpublish = await w.decide(
       t.id,
       reviewId,
       { action: "unpublish", reason: "unrelated", evidence: quote },
@@ -65,7 +65,7 @@ describe("outbox and feed state", () => {
   it("writes jobs for a publish and for the undo that publishes again, but none for a reject of a pending review", async () => {
     const t = await w.tenant();
     const rejected = (await w.core.submitReview(t.id, input())).reviewId;
-    await w.core.decide(
+    await w.decide(
       t.id,
       rejected,
       { action: "reject", reason: "unrelated", evidence: quote },
@@ -75,15 +75,15 @@ describe("outbox and feed state", () => {
     expect(await w.core.outbox(t.id)).toEqual([]);
 
     const pub = (await w.core.submitReview(t.id, input())).reviewId;
-    await w.core.decide(t.id, pub, { action: "publish" }, lead, "o-4");
-    const un = await w.core.decide(
+    await w.decide(t.id, pub, { action: "publish" }, lead, "o-4");
+    const un = await w.decide(
       t.id,
       pub,
       { action: "unpublish", reason: "unrelated", evidence: quote },
       lead,
       "o-5",
     );
-    await w.core.decide(t.id, pub, { action: "revert", decisionId: un.id }, lead, "o-6");
+    await w.decide(t.id, pub, { action: "revert", decisionId: un.id }, lead, "o-6");
     expect(
       (await w.core.outbox(t.id)).filter((j) => j.kind === "sync_rating").map((j) => j.cause),
     ).toEqual(["publish", "unpublish", "revert"]);
@@ -95,20 +95,20 @@ describe("outbox and feed state", () => {
       t.id,
       reviewInput({ subject: { kind: "store" } }),
     );
-    await w.core.decide(t.id, reviewId, { action: "publish" }, lead, "o-7");
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "o-7");
     expect((await w.core.outbox(t.id)).map((j) => j.kind)).toEqual(["purge_cdn"]);
   });
 
   it("leaves no decision, no state change, no feed change and no job when the commit never happens", async () => {
     const t = await w.tenant();
     const { reviewId } = await w.core.submitReview(t.id, input());
-    await w.core.decide(t.id, reviewId, { action: "publish" }, lead, "o-8");
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "o-8");
     await w.pool.query("update feed_entry set state = 'sent' where review_id = $1", [reviewId]);
     const jobsBefore = (await w.core.outbox(t.id)).length;
 
     failNext = true;
     await expect(
-      w.core.decide(
+      w.decide(
         t.id,
         reviewId,
         { action: "unpublish", reason: "unrelated", evidence: quote },
@@ -130,7 +130,7 @@ describe("outbox and feed state", () => {
     expect(await w.core.outbox(t.id)).toHaveLength(jobsBefore);
 
     // The same command id then succeeds, once.
-    await w.core.decide(
+    await w.decide(
       t.id,
       reviewId,
       { action: "unpublish", reason: "unrelated", evidence: quote },
@@ -146,12 +146,12 @@ describe("outbox and feed state", () => {
     const t = await w.tenant();
     const make = async (cid: string) => {
       const { reviewId } = await w.core.submitReview(t.id, input());
-      await w.core.decide(t.id, reviewId, { action: "publish" }, lead, `${cid}-p`);
+      await w.decide(t.id, reviewId, { action: "publish" }, lead, `${cid}-p`);
       await w.pool.query("update feed_entry set state = 'sent' where review_id = $1", [reviewId]);
       return reviewId;
     };
     const spam = await make("f1");
-    const spamDecision = await w.core.decide(
+    const spamDecision = await w.decide(
       t.id,
       spam,
       { action: "unpublish", reason: "unrelated", evidence: quote },
@@ -161,7 +161,7 @@ describe("outbox and feed state", () => {
     expect(await feed(spam)).toBe("sent_as_spam");
 
     const withdrawn = await make("f2");
-    await w.core.decide(
+    await w.decide(
       t.id,
       withdrawn,
       { action: "unpublish", reason: "confidential", evidence: quote },
@@ -170,21 +170,15 @@ describe("outbox and feed state", () => {
     );
     expect(await feed(withdrawn)).toBe("withdrawn");
 
-    await w.core.decide(
-      t.id,
-      spam,
-      { action: "revert", decisionId: spamDecision.id },
-      lead,
-      "f1-r",
-    );
+    await w.decide(t.id, spam, { action: "revert", decisionId: spamDecision.id }, lead, "f1-r");
     expect(await feed(spam)).toBe("sent");
   });
 
   it("keeps a review that never reached a feed at not_sent, and has no feed row for a store review", async () => {
     const t = await w.tenant();
     const { reviewId } = await w.core.submitReview(t.id, input());
-    await w.core.decide(t.id, reviewId, { action: "publish" }, lead, "n-1");
-    await w.core.decide(
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "n-1");
+    await w.decide(
       t.id,
       reviewId,
       { action: "unpublish", reason: "confidential", evidence: quote },
@@ -200,7 +194,7 @@ describe("outbox and feed state", () => {
   it("lets the consumer mark jobs done", async () => {
     const t = await w.tenant();
     const { reviewId } = await w.core.submitReview(t.id, input());
-    await w.core.decide(t.id, reviewId, { action: "publish" }, lead, "d-1");
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "d-1");
     const open = await w.core.outbox(t.id, { open: true });
     expect(open).toHaveLength(4);
     await w.core.markOutboxDone(

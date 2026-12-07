@@ -5,6 +5,11 @@ import { parseDecisionCommand } from "../../src/domain/decision.ts";
 
 const span = { kind: "span", quote: "a quote" };
 
+const codes = (input: unknown) => {
+  const result = parseDecisionCommand(input);
+  return result.ok ? "ok" : result.error.code;
+};
+
 describe("parseDecisionCommand", () => {
   it("refuses a reject or unpublish with no reason", () => {
     for (const action of ["reject", "unpublish"]) {
@@ -38,17 +43,21 @@ describe("parseDecisionCommand", () => {
     }
   });
 
-  it("parses the four commands", () => {
-    expect(parseDecisionCommand({ action: "publish" })).toEqual({
+  it("parses the five commands", () => {
+    expect(parseDecisionCommand({ action: "publish", revision: 2 })).toEqual({
       ok: true,
-      value: { action: "publish" },
+      value: { action: "publish", revision: 2 },
     });
-    expect(parseDecisionCommand({ action: "reject", reason: "unrelated", evidence: span })).toEqual(
-      { ok: true, value: { action: "reject", reason: "unrelated", evidence: span } },
-    );
+    expect(
+      parseDecisionCommand({ action: "reject", revision: 1, reason: "unrelated", evidence: span }),
+    ).toEqual({
+      ok: true,
+      value: { action: "reject", revision: 1, reason: "unrelated", evidence: span },
+    });
     expect(
       parseDecisionCommand({
         action: "unpublish",
+        revision: 1,
         reason: "personal_info",
         evidence: { kind: "flag", flagId: "f1" },
       }).ok,
@@ -57,6 +66,52 @@ describe("parseDecisionCommand", () => {
       ok: true,
       value: { action: "revert", decisionId: "d1" },
     });
+    expect(
+      parseDecisionCommand({
+        action: "change_reason",
+        decisionId: "d1",
+        reason: "personal_info",
+        evidence: span,
+      }),
+    ).toEqual({
+      ok: true,
+      value: { action: "change_reason", decisionId: "d1", reason: "personal_info", evidence: span },
+    });
+  });
+
+  it("requires the revision on publish, reject and unpublish, as a positive whole number", () => {
+    for (const revision of [undefined, 0, -3, 1.5, "1", null, Number.NaN]) {
+      for (const base of [
+        { action: "publish" },
+        { action: "reject", reason: "unrelated", evidence: span },
+        { action: "unpublish", reason: "unrelated", evidence: span },
+      ]) {
+        const result = parseDecisionCommand({ ...base, revision });
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.error.code).toBe("revision_required");
+      }
+    }
+  });
+
+  it("refuses a change of reason with no decision, no reason or no evidence, and any extra field", () => {
+    expect(codes({ action: "change_reason", reason: "unrelated", evidence: span })).toBe(
+      "decision_id_required",
+    );
+    expect(codes({ action: "change_reason", decisionId: "d1", evidence: span })).toBe(
+      "reason_required",
+    );
+    expect(codes({ action: "change_reason", decisionId: "d1", reason: "unrelated" })).toBe(
+      "evidence_required",
+    );
+    expect(
+      codes({
+        action: "change_reason",
+        decisionId: "d1",
+        reason: "unrelated",
+        evidence: span,
+        rating: 1,
+      }),
+    ).toBe("unknown_field");
   });
 
   it("refuses non-objects and unknown actions", () => {

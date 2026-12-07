@@ -19,7 +19,7 @@ describe("erasure", () => {
       tenantId,
       reviewInput({ subject: { kind: "product", productId: "p-erase" }, ...extra }),
     );
-    await w.core.decide(tenantId, reviewId, { action: "publish" }, lead, `e-${reviewId}`);
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, `e-${reviewId}`);
     return reviewId;
   };
 
@@ -167,7 +167,7 @@ describe("erasure", () => {
       t.id,
       reviewInput({ content: { body: "Private detail here", rating: 2 } }),
     );
-    await w.core.decide(
+    await w.decide(
       t.id,
       reviewId,
       {

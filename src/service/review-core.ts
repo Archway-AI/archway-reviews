@@ -1,7 +1,7 @@
 import type pg from "pg";
 import type { Actor } from "../domain/actor.ts";
-import { bodyHash, parseReviewContent, type ReviewContent } from "../domain/content.ts";
-import { isOverdue, type Clock } from "../domain/deadline.ts";
+import { bodyHash, isSafeKey, parseReviewContent, type ReviewContent } from "../domain/content.ts";
+import { deadlineSince, isOverdue, type Clock } from "../domain/deadline.ts";
 import {
   type DecisionRecord,
   parseDecisionCommand,
@@ -29,7 +29,12 @@ import {
   screeningTransition,
   type FlagEvent,
 } from "../domain/screening.ts";
-import type { BlindRevisionView, DecidedRevisionView, ModerationItem } from "../domain/views.ts";
+import type {
+  BlindRevisionView,
+  DecidedRevisionView,
+  ModerationItem,
+  PublishedContextView,
+} from "../domain/views.ts";
 import { isPgError, withTransaction, type Db } from "../store/db.ts";
 import {
   decisionByCommandId,
@@ -66,6 +71,8 @@ import {
   insertReview,
   insertRevision,
   insertScreening,
+  flagIsCited,
+  flagOwner,
   lockFlag,
   lockReview,
   revisionText,
@@ -74,6 +81,12 @@ import {
   setReviewState,
   type ReviewRow,
 } from "../store/reviews.ts";
+import {
+  tombstoneHits,
+  writeTombstones,
+  type TombstoneHits,
+  type TombstoneProbe,
+} from "../store/tombstones.ts";
 import {
   activePolicy,
   insertPolicy,
@@ -137,6 +150,12 @@ export interface DecidedReviewView {
   readonly decision: DecisionRecord;
 }
 
+/** Who may call `decide`. A rule is not on the list: callers cannot forge the deadline rule. */
+export type DecideActor = Exclude<Actor, { readonly kind: "rule" }>;
+
+/** The commands `applyDecision` runs. A change of reason is built from two of them. */
+type StepCommand = Exclude<DecisionCommand, { readonly action: "change_reason" }>;
+
 export interface ReviewCore {
   createTenant(input: { host: "shopify" | "commerce"; shopKey: string }): Promise<TenantRow>;
   activePolicy(tenantId: string): Promise<{ version: number; config: PublishPolicyConfig }>;
@@ -150,11 +169,15 @@ export interface ReviewCore {
     content: SubmitReviewInput["content"],
   ): Promise<{ revision: number }>;
 
+  /**
+   * A person's moderation decision. A rule actor is refused: rule decisions come only from
+   * `sweepDeadlines` here, and from R7b's runner later (§5.3).
+   */
   decide(
     tenantId: string,
     reviewId: string,
     command: unknown,
-    actor: Actor,
+    actor: DecideActor,
     commandId: string,
   ): Promise<DecisionRecord>;
   resolveFlag(tenantId: string, flagId: string, event: FlagEvent, actor: Actor): Promise<void>;
@@ -166,6 +189,11 @@ export interface ReviewCore {
   finalizeErasure(tenantId: string, reviewId: string): Promise<void>;
   eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
   eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
+  /**
+   * For the importer (R10): which of an import key and vendor references belong to an erased
+   * review. R10 must call this before it creates a review, and report each hit (README gates).
+   */
+  tombstoneHits(tenantId: string, probe: TombstoneProbe): Promise<TombstoneHits>;
 
   moderationQueue(tenantId: string): Promise<ModerationItem[]>;
   moderationItem(tenantId: string, reviewId: string): Promise<ModerationItem>;
@@ -256,7 +284,7 @@ async function screenRevision(
 async function applyDecision(
   db: Db,
   review: ReviewRow,
-  command: DecisionCommand,
+  command: StepCommand,
   actor: Actor,
   commandId: string,
   now: Date,
@@ -266,6 +294,7 @@ async function applyDecision(
     const same =
       replay.reviewId === review.id &&
       replay.action === command.action &&
+      (command.action === "revert" ? true : replay.revisionN === command.revision) &&
       (command.action === "reject" || command.action === "unpublish"
         ? replay.reason === command.reason
         : true) &&
@@ -302,6 +331,18 @@ async function applyDecision(
     if (!pending) throw new ReviewError("no_pending_revision");
   }
 
+  // The decision covers the revision the person read, or it does not happen (finding B1).
+  if (command.action !== "revert") {
+    const covered =
+      command.action === "unpublish" ? review.publishedRevision : review.currentRevision;
+    if (command.revision !== covered) {
+      throw new ReviewError("stale_revision", {
+        sent: command.revision,
+        current: covered,
+      });
+    }
+  }
+
   let revisionN = review.currentRevision;
   let revertsDecisionId: string | null = null;
   if (command.action === "revert") {
@@ -322,10 +363,7 @@ async function applyDecision(
   if (command.action === "reject" || command.action === "unpublish") {
     reason = command.reason;
     evidence = command.evidence;
-    revisionN =
-      command.action === "unpublish"
-        ? (review.publishedRevision ?? review.currentRevision)
-        : review.currentRevision;
+    revisionN = command.revision;
     const text = await revisionText(db, review.id, revisionN);
     const flags = await flagsFor(db, review.id, revisionN);
     const verdict = checkEvidence(command.reason, command.evidence, {
@@ -410,6 +448,67 @@ async function applyDecision(
   return record;
 }
 
+/**
+ * A revert and a new reject or unpublish in one transaction, so the review is never visible in the
+ * state before the first decision (finding S6). The log keeps three rows: the first decision, the
+ * revert, and the new decision, which is the one this returns. The revert logs under
+ * `<commandId>:revert`; the new decision under `<commandId>`, so a replay finds it.
+ */
+async function applyChangeReason(
+  db: Db,
+  review: ReviewRow,
+  command: Extract<DecisionCommand, { readonly action: "change_reason" }>,
+  actor: Actor,
+  commandId: string,
+  now: Date,
+): Promise<DecisionRecord> {
+  const replay = await decisionByCommandId(db, review.tenantId, commandId);
+  if (replay) {
+    const same =
+      replay.reviewId === review.id &&
+      replay.reason === command.reason &&
+      (replay.action === "reject" || replay.action === "unpublish") &&
+      replay.revertsDecisionId === null;
+    if (!same) throw new ReviewError("command_conflict");
+    return replay;
+  }
+  const target = isUuid(command.decisionId)
+    ? await decisionById(db, review.tenantId, review.id, command.decisionId)
+    : undefined;
+  if (!target) throw new ReviewError("decision_not_found");
+  const effective = await effectiveReviewDecisionId(db, review.id);
+  if (
+    target.scope !== "review" ||
+    effective !== target.id ||
+    (target.action !== "reject" && target.action !== "unpublish")
+  ) {
+    throw new ReviewError("decision_not_revertable");
+  }
+  await applyDecision(
+    db,
+    review,
+    { action: "revert", decisionId: target.id },
+    actor,
+    `${commandId}:revert`,
+    now,
+  );
+  const reverted = await lockReview(db, review.tenantId, review.id);
+  if (!reverted) throw new ReviewError("not_found");
+  return applyDecision(
+    db,
+    reverted,
+    {
+      action: target.action,
+      revision: target.revisionN,
+      reason: command.reason,
+      evidence: command.evidence,
+    },
+    actor,
+    commandId,
+    now,
+  );
+}
+
 async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
   const step = publicationTransition(review.state, "erase", "system");
   if (!step.ok) throw new ReviewError(step.error);
@@ -453,9 +552,9 @@ function toBlindRevision(row: QueueRow, flags: BlindRevisionView["flags"]): Blin
 
 async function itemFor(db: Db, row: QueueRow): Promise<ModerationItem> {
   const flags = await flagsFor(db, row.id, row.revisionN);
-  const published: DecidedRevisionView | null =
-    row.pubN !== null && row.pubBody !== null && row.pubRating !== null
-      ? { n: row.pubN, title: row.pubTitle, body: row.pubBody, rating: row.pubRating }
+  const published: PublishedContextView | null =
+    row.pubN !== null && row.pubBody !== null
+      ? { n: row.pubN, title: row.pubTitle, body: row.pubBody }
       : null;
   return {
     review: {
@@ -514,6 +613,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async submitReview(tenantId, input) {
       const content = parseContent(input.content);
+      if (input.subject.kind === "product") {
+        // These ids reach a public header (finding S7), so they are checked when they are written.
+        if (!isSafeKey(input.subject.productId))
+          throw new ReviewError("invalid_subject", { field: "productId" });
+        if (input.subject.variantId !== undefined && !isSafeKey(input.subject.variantId))
+          throw new ReviewError("invalid_subject", { field: "variantId" });
+      }
       return tx(async (db) => {
         if (!isUuid(tenantId) || !(await tenantExists(db, tenantId)))
           throw new ReviewError("not_found");
@@ -608,12 +714,17 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     async decide(tenantId, reviewId, rawCommand, actor, commandId) {
       const parsed = parseDecisionCommand(rawCommand);
       if (!parsed.ok) throw new ReviewError(parsed.error.code, parsed.error);
+      // The type already refuses a rule. This is for callers that cast, or are not TypeScript.
+      if ((actor as Actor).kind === "rule") throw new ReviewError("actor_not_allowed");
       if (commandId.trim() === "" || commandId.length > 200)
         throw new ReviewError("invalid_command_id");
       try {
         return await tx(async (db) => {
           const review = await lockOrThrow(db, tenantId, reviewId);
-          return applyDecision(db, review, parsed.value, actor, commandId, clock.now());
+          const command = parsed.value;
+          return command.action === "change_reason"
+            ? applyChangeReason(db, review, command, actor, commandId, clock.now())
+            : applyDecision(db, review, command, actor, commandId, clock.now());
         });
       } catch (error) {
         if (isPgError(error, "23505")) throw new ReviewError("command_conflict");
@@ -624,9 +735,16 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async resolveFlag(tenantId, flagId, event, actor) {
       await tx(async (db) => {
-        const flag =
-          isUuid(tenantId) && isUuid(flagId) ? await lockFlag(db, tenantId, flagId) : undefined;
+        // Lock the review before the flag, as `decide` does. A reject that cites this flag then
+        // either finished before this runs, or waits for it (finding S9).
+        const owner =
+          isUuid(tenantId) && isUuid(flagId) ? await flagOwner(db, tenantId, flagId) : undefined;
+        if (!owner) throw new ReviewError("not_found");
+        await lockOrThrow(db, tenantId, owner);
+        const flag = await lockFlag(db, tenantId, flagId);
         if (!flag) throw new ReviewError("not_found");
+        if (event === "clear" && (await flagIsCited(db, flag.reviewId, flagId)))
+          throw new ReviewError("flag_cited");
         const step = flagTransition(flag.status, event, actor.kind);
         if (!step.ok) throw new ReviewError(step.error);
         await setFlagStatus(db, {
@@ -655,12 +773,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           // Read again under the lock: a person may have decided since the candidate list.
           const row = await queueRow(db, tenantId, id);
           if (!row) return undefined;
-          const since = row.state === "pending" ? row.submittedAt : row.revisionSubmittedAt;
-          if (!isOverdue(since, now, days)) return undefined;
+          if (!isOverdue(deadlineSince(row), now, days)) return undefined;
           return applyDecision(
             db,
             review,
-            { action: "publish" },
+            { action: "publish", revision: review.currentRevision },
             { kind: "rule", name: "deadline", policyVersion: policy.version },
             `deadline:${review.id}:${review.currentRevision}`,
             now,
@@ -696,6 +813,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         await db.query("delete from reply where review_id = $1", [reviewId]);
         await db.query("delete from review_media where review_id = $1", [reviewId]);
+        // Keep the import key and vendor references before they are freed, so a re-import of the
+        // same vendor export cannot bring the review back (finding S4).
+        await writeTombstones(db, reviewId, now);
         await db.query("delete from review_external_ref where review_id = $1", [reviewId]);
         await db.query(
           `update review set author_customer_id = null, author_display_name = null,
@@ -737,6 +857,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       }
       return found;
     },
+
+    tombstoneHits: (tenantId, probe) =>
+      isUuid(tenantId)
+        ? tombstoneHits(pool, tenantId, probe)
+        : Promise.resolve({ importKey: false, refs: [] }),
 
     async moderationQueue(tenantId) {
       const db = await pool.connect();

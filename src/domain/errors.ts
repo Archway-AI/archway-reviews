@@ -13,6 +13,9 @@ export type ReviewErrorCode =
   | "review_undecided"
   | "erasure_jobs_pending"
   | "not_erased"
+  | "stale_revision"
+  | "invalid_subject"
+  | "flag_cited"
   // Decision parse errors (see parseDecisionCommand).
   | "invalid_command"
   | "unknown_action"
@@ -22,6 +25,7 @@ export type ReviewErrorCode =
   | "evidence_required"
   | "evidence_invalid"
   | "decision_id_required"
+  | "revision_required"
   // Evidence errors (see checkEvidence).
   | "evidence_kind_not_allowed"
   | "flag_not_found"

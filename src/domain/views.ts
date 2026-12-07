@@ -40,8 +40,19 @@ export interface DecidedRevisionView {
   readonly rating: number;
 }
 
-/** One queue item: the pending revision, blind, beside the published one when there is one. */
+/**
+ * The published revision shown beside a pending edit, for context. It has no rating either: the
+ * old rating is public, but beside an angry edit it invites rejecting the edit to keep the stars
+ * (J5). The rating of a revision appears only once that revision has a decision.
+ */
+export interface PublishedContextView {
+  readonly n: number;
+  readonly title: string | null;
+  readonly body: string;
+}
+
+/** One queue item: the pending revision, blind, beside the published text when there is one. */
 export interface ModerationItem {
   readonly review: BlindReviewView;
-  readonly published: DecidedRevisionView | null;
+  readonly published: PublishedContextView | null;
 }

@@ -17,10 +17,10 @@ describe("tenancy", () => {
     const quote = { kind: "span" as const, quote: "tea" };
 
     await expect(
-      w.core.decide(b.id, reviewId, { action: "publish" }, lead, "x-1"),
+      w.decide(b.id, reviewId, { action: "publish" }, lead, "x-1"),
     ).rejects.toMatchObject({ code: "not_found" });
     await expect(
-      w.core.decide(
+      w.decide(
         b.id,
         reviewId,
         { action: "reject", reason: "unrelated", evidence: quote },
@@ -48,8 +48,8 @@ describe("tenancy", () => {
     const b = await w.tenant();
     const ra = (await w.core.submitReview(a.id, reviewInput())).reviewId;
     const rb = (await w.core.submitReview(b.id, reviewInput())).reviewId;
-    await w.core.decide(a.id, ra, { action: "publish" }, lead, "same-id");
-    await w.core.decide(b.id, rb, { action: "publish" }, lead, "same-id");
+    await w.decide(a.id, ra, { action: "publish" }, lead, "same-id");
+    await w.decide(b.id, rb, { action: "publish" }, lead, "same-id");
     expect(
       (await w.pool.query("select count(*) n from decision where command_id = 'same-id'")).rows[0]
         .n,
@@ -60,10 +60,10 @@ describe("tenancy", () => {
     const a = await w.tenant();
     const r1 = (await w.core.submitReview(a.id, reviewInput())).reviewId;
     const r2 = (await w.core.submitReview(a.id, reviewInput())).reviewId;
-    await w.core.decide(a.id, r1, { action: "publish" }, lead, "dup-id");
-    await expect(
-      w.core.decide(a.id, r2, { action: "publish" }, lead, "dup-id"),
-    ).rejects.toMatchObject({ code: "command_conflict" });
+    await w.decide(a.id, r1, { action: "publish" }, lead, "dup-id");
+    await expect(w.decide(a.id, r2, { action: "publish" }, lead, "dup-id")).rejects.toMatchObject({
+      code: "command_conflict",
+    });
   });
 
   it("refuses at the schema a row whose tenant does not own the review", async () => {

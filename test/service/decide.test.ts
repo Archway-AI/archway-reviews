@@ -29,7 +29,7 @@ describe("decide", () => {
   it("refuses a reject with no reason, and changes nothing", async () => {
     const id = await submit();
     await expect(
-      w.core.decide(
+      w.decide(
         tenantId,
         id,
         { action: "reject", evidence: { kind: "span", quote: "tea" } },
@@ -44,7 +44,7 @@ describe("decide", () => {
   it("refuses a reason outside the closed set, including one about the rating", async () => {
     const id = await submit();
     await expect(
-      w.core.decide(
+      w.decide(
         tenantId,
         id,
         { action: "reject", reason: "low_rating", evidence: { kind: "span", quote: "tea" } },
@@ -75,11 +75,11 @@ describe("decide", () => {
       reason: "unrelated",
       evidence: { kind: "span", quote: "tea" },
     };
-    await expect(w.core.decide(tenantId, id, command, agent, "c-agent")).rejects.toMatchObject({
+    await expect(w.decide(tenantId, id, command, agent, "c-agent")).rejects.toMatchObject({
       code: "actor_not_allowed",
     });
     const rule = { kind: "rule", name: "deadline", policyVersion: 1 } as const;
-    await expect(w.core.decide(tenantId, id, command, rule, "c-rule")).rejects.toMatchObject({
+    await expect(w.decide(tenantId, id, command, rule, "c-rule")).rejects.toMatchObject({
       code: "actor_not_allowed",
     });
     expect(await stateOf(id)).toBe("pending");
@@ -88,7 +88,7 @@ describe("decide", () => {
   it("checks the evidence on the server: the quote must be in the review", async () => {
     const id = await submit();
     await expect(
-      w.core.decide(
+      w.decide(
         tenantId,
         id,
         { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "not in it" } },
@@ -101,7 +101,7 @@ describe("decide", () => {
 
   it("rejects with a closed reason, retains the review and logs the decision", async () => {
     const id = await submit();
-    const decision = await w.core.decide(
+    const decision = await w.decide(
       tenantId,
       id,
       {
@@ -126,12 +126,12 @@ describe("decide", () => {
 
   it("is idempotent on the command id, and refuses the same id with a different command", async () => {
     const id = await submit();
-    const first = await w.core.decide(tenantId, id, { action: "publish" }, lead, "c-idem");
-    const again = await w.core.decide(tenantId, id, { action: "publish" }, lead, "c-idem");
+    const first = await w.decide(tenantId, id, { action: "publish" }, lead, "c-idem");
+    const again = await w.decide(tenantId, id, { action: "publish" }, lead, "c-idem");
     expect(again).toEqual(first);
     expect(await decisionCount(id)).toBe(1);
     await expect(
-      w.core.decide(
+      w.decide(
         tenantId,
         id,
         { action: "unpublish", reason: "unrelated", evidence: { kind: "span", quote: "tea" } },
@@ -143,14 +143,14 @@ describe("decide", () => {
 
   it("undoes a reject back to pending, and keeps the reverted decision in the log", async () => {
     const id = await submit();
-    const reject = await w.core.decide(
+    const reject = await w.decide(
       tenantId,
       id,
       { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "tea" } },
       lead,
       "c-r1",
     );
-    const revert = await w.core.decide(
+    const revert = await w.decide(
       tenantId,
       id,
       { action: "revert", decisionId: reject.id },
@@ -167,14 +167,14 @@ describe("decide", () => {
     expect(await decisionCount(id)).toBe(2);
     // A decision that was already reverted cannot be reverted again.
     await expect(
-      w.core.decide(tenantId, id, { action: "revert", decisionId: reject.id }, lead, "c-r3"),
+      w.decide(tenantId, id, { action: "revert", decisionId: reject.id }, lead, "c-r3"),
     ).rejects.toMatchObject({ code: "illegal_transition" });
   });
 
   it("undoes an unpublish back to published", async () => {
     const id = await submit();
-    await w.core.decide(tenantId, id, { action: "publish" }, lead, "c-u1");
-    const unpublish = await w.core.decide(
+    await w.decide(tenantId, id, { action: "publish" }, lead, "c-u1");
+    const unpublish = await w.decide(
       tenantId,
       id,
       { action: "unpublish", reason: "personal_info", evidence: { kind: "span", quote: "tea" } },
@@ -182,18 +182,18 @@ describe("decide", () => {
       "c-u2",
     );
     expect(await stateOf(id)).toBe("unpublished");
-    await w.core.decide(tenantId, id, { action: "revert", decisionId: unpublish.id }, lead, "c-u3");
+    await w.decide(tenantId, id, { action: "revert", decisionId: unpublish.id }, lead, "c-u3");
     expect(await stateOf(id)).toBe("published");
   });
 
   it("cannot revert a publish, and cannot revert a decision that is not the latest", async () => {
     const id = await submit();
-    const publish = await w.core.decide(tenantId, id, { action: "publish" }, lead, "c-v1");
+    const publish = await w.decide(tenantId, id, { action: "publish" }, lead, "c-v1");
     await expect(
-      w.core.decide(tenantId, id, { action: "revert", decisionId: publish.id }, lead, "c-v2"),
+      w.decide(tenantId, id, { action: "revert", decisionId: publish.id }, lead, "c-v2"),
     ).rejects.toMatchObject({ code: "illegal_transition" });
     await expect(
-      w.core.decide(
+      w.decide(
         tenantId,
         id,
         { action: "revert", decisionId: "11111111-1111-4111-8111-111111111111" },
@@ -205,7 +205,7 @@ describe("decide", () => {
 
   it("keeps the decision log append-only", async () => {
     const id = await submit();
-    const d = await w.core.decide(tenantId, id, { action: "publish" }, lead, "c-append");
+    const d = await w.decide(tenantId, id, { action: "publish" }, lead, "c-append");
     await expect(
       w.pool.query("update decision set at = now() where id = $1", [d.id]),
     ).rejects.toThrow(/append-only/);

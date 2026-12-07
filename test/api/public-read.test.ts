@@ -31,10 +31,9 @@ describe("public read API", () => {
     for (const step of steps) {
       n += 1;
       const cid = `${name}-${n}`;
-      if (step === "publish")
-        await w.core.decide(tenantId, reviewId, { action: "publish" }, lead, cid);
+      if (step === "publish") await w.decide(tenantId, reviewId, { action: "publish" }, lead, cid);
       if (step === "reject")
-        await w.core.decide(
+        await w.decide(
           tenantId,
           reviewId,
           { action: "reject", reason: "unrelated", evidence: quote },
@@ -42,7 +41,7 @@ describe("public read API", () => {
           cid,
         );
       if (step === "unpublish")
-        await w.core.decide(
+        await w.decide(
           tenantId,
           reviewId,
           { action: "unpublish", reason: "unrelated", evidence: quote },
@@ -181,7 +180,7 @@ describe("public read API", () => {
           content: { body: `Tea review ${rating}`, rating },
         }),
       );
-      await w.core.decide(t.id, reviewId, { action: "publish" }, lead, `l-${rating}`);
+      await w.decide(t.id, reviewId, { action: "publish" }, lead, `l-${rating}`);
       published.push(reviewId);
     }
     w.clock.advance(60_000);
@@ -200,7 +199,7 @@ describe("public read API", () => {
         content: { body: "Rejected tea", rating: 1 },
       }),
     );
-    await w.core.decide(
+    await w.decide(
       t.id,
       rejected.reviewId,
       { action: "reject", reason: "unrelated", evidence: quote },
@@ -211,7 +210,7 @@ describe("public read API", () => {
       t.id,
       reviewInput({ subject: { kind: "store" }, content: { body: "Great shop tea", rating: 5 } }),
     );
-    await w.core.decide(t.id, store.reviewId, { action: "publish" }, lead, "l-store");
+    await w.decide(t.id, store.reviewId, { action: "publish" }, lead, "l-store");
 
     const res = await get(`/v1/${t.publicKey}/products/p-list/reviews?limit=2`);
     const page = (await res.json()) as {
@@ -249,7 +248,7 @@ describe("public read API", () => {
       t.id,
       reviewInput({ affiliation: "employee", incentive: { kind: "coupon", disclosed: true } }),
     );
-    await w.core.decide(t.id, reviewId, { action: "publish" }, lead, "x-1");
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "x-1");
     await w.pool.query(
       `insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at) values
          ($1, $2, true, false, 'Public thanks', 'p', now()), ($1, $2, false, true, 'Private note', 'p', now()),

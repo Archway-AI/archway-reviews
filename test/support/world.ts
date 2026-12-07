@@ -29,9 +29,17 @@ export class TestClock implements Clock {
   }
 }
 
-export const lead: Actor = { kind: "person", id: "person-lead", role: "lead" };
-export const moderator: Actor = { kind: "person", id: "person-mod", role: "moderator" };
-export const agent: Actor = { kind: "agent", id: "agent-1" };
+export const lead: Extract<Actor, { kind: "person" }> = {
+  kind: "person",
+  id: "person-lead",
+  role: "lead",
+};
+export const moderator: Extract<Actor, { kind: "person" }> = {
+  kind: "person",
+  id: "person-mod",
+  role: "moderator",
+};
+export const agent: Extract<Actor, { kind: "agent" }> = { kind: "agent", id: "agent-1" };
 
 export interface World {
   readonly db: TestDb;
@@ -40,6 +48,17 @@ export interface World {
   readonly core: ReviewCore;
   /** A fresh tenant, so tests in one file never see each other's reviews. */
   tenant(shopKey?: string): Promise<{ id: string; publicKey: string }>;
+  /**
+   * `core.decide` for a test that means "decide what is there now": it fills in the revision a
+   * moderator who had just read the item would send. Race tests call `core.decide` directly.
+   */
+  decide(
+    tenantId: string,
+    reviewId: string,
+    command: Record<string, unknown>,
+    actor: Actor,
+    commandId: string,
+  ): ReturnType<ReviewCore["decide"]>;
   close(): Promise<void>;
 }
 
@@ -57,11 +76,33 @@ export async function createWorld(
     keyring,
     ...(options.beforeCommit ? { beforeCommit: options.beforeCommit } : {}),
   });
+  const decide: World["decide"] = async (tenantId, reviewId, command, actor, commandId) => {
+    const { rows } = await db.pool.query<{ current: number; published: number | null }>(
+      "select current_revision as current, published_revision as published from review where id = $1",
+      [reviewId],
+    );
+    const row = rows[0];
+    const needsRevision =
+      command.action === "publish" || command.action === "reject" || command.action === "unpublish";
+    const revision =
+      command.action === "unpublish" ? (row?.published ?? row?.current) : row?.current;
+    return core.decide(
+      tenantId,
+      reviewId,
+      needsRevision && command.revision === undefined && revision !== undefined
+        ? { ...command, revision }
+        : command,
+      // Tests of the refusal pass a rule here; the type on `core.decide` is for real callers.
+      actor as never,
+      commandId,
+    );
+  };
   return {
     db,
     pool: db.pool,
     clock,
     core,
+    decide,
     async tenant(shopKey = `shop-${(counter += 1)}.myshopify.com`) {
       const tenant = await core.createTenant({ host: "shopify", shopKey });
       return { id: tenant.id, publicKey: tenant.publicKey };

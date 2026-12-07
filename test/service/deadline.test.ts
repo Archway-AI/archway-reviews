@@ -1,6 +1,7 @@
 // Done-when: "a pending review at day 14 on a test clock publishes by the deadline rule and the
 // app's decision log names the rule" (D8, §5.4). Time comes from the injected clock only.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { DEADLINE_CLOCK } from "../../src/domain/deadline.ts";
 import { createPublicReads, type PublicReads } from "../../src/service/public-reads.ts";
 import { createWorld, DAY, lead, MINUTE, reviewInput, type World } from "../support/world.ts";
 
@@ -94,7 +95,7 @@ describe("decision deadline", () => {
     const rejected = (
       await w.core.submitReview(t.id, reviewInput({ content: { body: "off topic", rating: 2 } }))
     ).reviewId;
-    await w.core.decide(
+    await w.decide(
       t.id,
       rejected,
       { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "off topic" } },
@@ -118,7 +119,7 @@ describe("decision deadline", () => {
         content: { body: "First text", rating: 5 },
       }),
     );
-    await w.core.decide(t.id, reviewId, { action: "publish" }, lead, "dl-pub");
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "dl-pub");
     w.clock.advance(10 * DAY);
     await w.core.submitRevision(t.id, reviewId, { body: "Edited text", rating: 2 });
     const reads2 = createPublicReads(w.pool);
@@ -138,7 +139,29 @@ describe("decision deadline", () => {
     expect(await reads2.review(t.id, reviewId)).toMatchObject({ body: "Edited text", rating: 2 });
   });
 
-  it("does not let edits keep a never-published review pending: the clock starts at submission", async () => {
+  // Review finding B2 (decision pending Mike's confirmation, see DEADLINE_CLOCK in
+  // src/domain/deadline.ts): an edit to a pending review restarts the 14 days, so a person always
+  // has the full window with the text that goes live.
+  it("P1: an edit to spam at 13d23h59m is not published a minute later", async () => {
+    const t = await w.tenant();
+    const { reviewId } = await w.core.submitReview(
+      t.id,
+      reviewInput({ content: { body: "Nice mug, works well", rating: 5 } }),
+    );
+    w.clock.advance(14 * DAY - MINUTE);
+    await w.core.submitRevision(t.id, reviewId, {
+      body: "Buy watches at https://spam.example call +1 415 555 0100",
+      rating: 5,
+    });
+    expect((await w.core.moderationItem(t.id, reviewId)).review.pending.screening).toBe("flagged");
+
+    w.clock.advance(MINUTE);
+    expect(await w.core.sweepDeadlines(t.id)).toEqual([]);
+    expect(await reads.review(t.id, reviewId)).toBeNull();
+    expect(await stateOf(reviewId)).toBe("pending");
+  });
+
+  it("publishes the edit by rule only once the edit itself has waited 14 days", async () => {
     const t = await w.tenant();
     const { reviewId } = await w.core.submitReview(
       t.id,
@@ -146,10 +169,16 @@ describe("decision deadline", () => {
     );
     w.clock.advance(13 * DAY);
     await w.core.submitRevision(t.id, reviewId, { body: "v2", rating: 3 });
-    w.clock.advance(1 * DAY);
+    w.clock.advance(14 * DAY - MINUTE);
+    expect(await w.core.sweepDeadlines(t.id)).toEqual([]);
+    w.clock.advance(MINUTE);
     const decided = await w.core.sweepDeadlines(t.id);
-    expect(decided.map((d) => d.reviewId)).toEqual([reviewId]);
-    expect(decided[0]?.revisionN).toBe(2);
+    expect(decided.map((d) => [d.reviewId, d.revisionN])).toEqual([[reviewId, 2]]);
+    expect(decided[0]?.actor).toMatchObject({ rule: "deadline", policyVersion: 1 });
+  });
+
+  it("names the clock it used, so the rule can be switched without reading code", () => {
+    expect(DEADLINE_CLOCK).toBe("current_revision_submission");
   });
 
   it("follows the tenant's current policy: a shorter deadline, recorded with its version", async () => {
@@ -171,7 +200,7 @@ describe("decision deadline", () => {
       t.id,
       reviewInput({ content: { body: "mug text", rating: 2 } }),
     );
-    const reject = await w.core.decide(
+    const reject = await w.decide(
       t.id,
       reviewId,
       { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "mug" } },
@@ -179,13 +208,7 @@ describe("decision deadline", () => {
       "undo-1",
     );
     w.clock.advance(20 * DAY);
-    await w.core.decide(
-      t.id,
-      reviewId,
-      { action: "revert", decisionId: reject.id },
-      lead,
-      "undo-2",
-    );
+    await w.decide(t.id, reviewId, { action: "revert", decisionId: reject.id }, lead, "undo-2");
     expect(await stateOf(reviewId)).toBe("pending");
     expect((await w.core.sweepDeadlines(t.id)).map((d) => d.reviewId)).toEqual([reviewId]);
   });
@@ -207,7 +230,7 @@ describe("decision deadline", () => {
     await Promise.all([
       w.core.sweepDeadlines(t.id),
       ...ids.map((id) =>
-        w.core
+        w
           .decide(
             t.id,
             id,
