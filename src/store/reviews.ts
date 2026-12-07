@@ -1,0 +1,272 @@
+import type { ReviewContent } from "../domain/content.ts";
+import type { FeedState } from "../domain/feed.ts";
+import type { PublicationState } from "../domain/publication.ts";
+import type { FlagCheck, FlagStatus, ScreeningState } from "../domain/screening.ts";
+import type { FlagView } from "../domain/views.ts";
+import type { Db } from "./db.ts";
+
+export interface ReviewRow {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly subjectKind: "product" | "store";
+  readonly productId: string | null;
+  readonly state: PublicationState;
+  readonly currentRevision: number;
+  readonly publishedRevision: number | null;
+  readonly submittedAt: Date;
+}
+
+const REVIEW_COLUMNS = `id, tenant_id as "tenantId", subject_kind as "subjectKind",
+  product_id as "productId", state, current_revision as "currentRevision",
+  published_revision as "publishedRevision", submitted_at as "submittedAt"`;
+
+export interface NewReview {
+  readonly tenantId: string;
+  readonly subjectKind: "product" | "store";
+  readonly productId: string | null;
+  readonly variantId: string | null;
+  readonly authorCustomerId: string | null;
+  readonly authorDisplayName: string | null;
+  readonly authorEmailHmac: string | null;
+  readonly authorEmailKeyId: string | null;
+  readonly orderId: string | null;
+  readonly lineItemId: string | null;
+  readonly language: string | null;
+  readonly source: string;
+  readonly collectionMethod: string;
+  readonly verificationStatus: string;
+  readonly verificationMethod: string;
+  readonly verifiedAt: Date | null;
+  readonly incentive: unknown;
+  readonly affiliation: string;
+  readonly state: PublicationState;
+  readonly now: Date;
+}
+
+export async function insertReview(db: Db, r: NewReview): Promise<string> {
+  const { rows } = await db.query<{ id: string }>(
+    `insert into review (
+       tenant_id, subject_kind, product_id, variant_id, author_customer_id, author_display_name,
+       author_email_hmac, author_email_key_id, order_id, line_item_id, language, source,
+       collection_method, app_verification_status, verification_method, verified_at, incentive,
+       affiliation, state, current_revision, submitted_at, created_at, updated_at)
+     values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,1,$20,$20,$20)
+     returning id`,
+    [
+      r.tenantId,
+      r.subjectKind,
+      r.productId,
+      r.variantId,
+      r.authorCustomerId,
+      r.authorDisplayName,
+      r.authorEmailHmac,
+      r.authorEmailKeyId,
+      r.orderId,
+      r.lineItemId,
+      r.language,
+      r.source,
+      r.collectionMethod,
+      r.verificationStatus,
+      r.verificationMethod,
+      r.verifiedAt,
+      JSON.stringify(r.incentive),
+      r.affiliation,
+      r.state,
+      r.now,
+    ],
+  );
+  return (rows[0] as { id: string }).id;
+}
+
+/** Row lock, scoped to the tenant: another tenant's review id finds nothing. */
+export async function lockReview(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+): Promise<ReviewRow | undefined> {
+  const { rows } = await db.query<ReviewRow>(
+    `select ${REVIEW_COLUMNS} from review where tenant_id = $1 and id = $2 for update`,
+    [tenantId, reviewId],
+  );
+  return rows[0];
+}
+
+export async function setReviewState(
+  db: Db,
+  input: {
+    review: ReviewRow;
+    state: PublicationState;
+    publishedRevision: number | null;
+    publishedAt: boolean;
+    now: Date;
+  },
+): Promise<void> {
+  // Conditional on the state and revision the caller read under the lock: a stale caller changes nothing.
+  const { rowCount } = await db.query(
+    `update review set state = $3::publication_state, published_revision = $4::int,
+       updated_at = $5::timestamptz,
+       published_at = case when $6::boolean then coalesce(published_at, $5::timestamptz) else published_at end,
+       erased_at = case when $3::publication_state = 'erased' then $5::timestamptz else erased_at end
+     where id = $1 and state = $2::publication_state and current_revision = $7::int`,
+    [
+      input.review.id,
+      input.review.state,
+      input.state,
+      input.publishedRevision,
+      input.now,
+      input.publishedAt,
+      input.review.currentRevision,
+    ],
+  );
+  if (rowCount !== 1) throw new Error(`review ${input.review.id} changed under its lock`);
+}
+
+export async function insertRevision(
+  db: Db,
+  input: {
+    tenantId: string;
+    reviewId: string;
+    n: number;
+    content: ReviewContent;
+    hash: string;
+    now: Date;
+  },
+): Promise<void> {
+  await db.query(
+    `insert into review_revision (tenant_id, review_id, n, title, body, rating, body_hash, submitted_at)
+     values ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [
+      input.tenantId,
+      input.reviewId,
+      input.n,
+      input.content.title,
+      input.content.body,
+      input.content.rating,
+      input.hash,
+      input.now,
+    ],
+  );
+  await db.query(
+    `update review set current_revision = $2, edited_at = case when $2 > 1 then $3 else edited_at end,
+       updated_at = $3 where id = $1`,
+    [input.reviewId, input.n, input.now],
+  );
+}
+
+/** The text of a revision. It does not select the rating, so a caller that only needs text cannot leak it. */
+export async function revisionText(
+  db: Db,
+  reviewId: string,
+  n: number,
+): Promise<{ title: string | null; body: string } | undefined> {
+  const { rows } = await db.query<{ title: string | null; body: string }>(
+    "select title, body from review_revision where review_id = $1 and n = $2",
+    [reviewId, n],
+  );
+  return rows[0];
+}
+
+export async function insertScreening(
+  db: Db,
+  input: {
+    tenantId: string;
+    reviewId: string;
+    n: number;
+    state: Exclude<ScreeningState, "not_run">;
+    findings: readonly { check: FlagCheck; span: string | null }[];
+    now: Date;
+  },
+): Promise<void> {
+  await db.query(
+    `insert into screening_result (tenant_id, review_id, revision_n, state, at) values ($1,$2,$3,$4,$5)`,
+    [input.tenantId, input.reviewId, input.n, input.state, input.now],
+  );
+  for (const finding of input.findings) {
+    await db.query(
+      `insert into screening_flag (tenant_id, review_id, revision_n, check_kind, span, created_at)
+       values ($1,$2,$3,$4,$5,$6)`,
+      [input.tenantId, input.reviewId, input.n, finding.check, finding.span, input.now],
+    );
+  }
+}
+
+export async function flagsFor(db: Db, reviewId: string, n: number): Promise<FlagView[]> {
+  const { rows } = await db.query<FlagView>(
+    `select id, check_kind as "check", span, status from screening_flag
+     where review_id = $1 and revision_n = $2 order by created_at, id`,
+    [reviewId, n],
+  );
+  return rows;
+}
+
+export async function duplicateExists(
+  db: Db,
+  input: { tenantId: string; productId: string | null; hash: string; excludeReviewId?: string },
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `select 1 from review_revision v join review r on r.id = v.review_id
+     where r.tenant_id = $1 and v.body_hash = $2 and r.state <> 'erased'
+       and r.product_id is not distinct from $3 and ($4::uuid is null or r.id <> $4::uuid) limit 1`,
+    [input.tenantId, input.hash, input.productId, input.excludeReviewId ?? null],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+export interface FlagRow {
+  readonly id: string;
+  readonly reviewId: string;
+  readonly status: FlagStatus;
+}
+
+export async function lockFlag(
+  db: Db,
+  tenantId: string,
+  flagId: string,
+): Promise<FlagRow | undefined> {
+  const { rows } = await db.query<FlagRow>(
+    `select id, review_id as "reviewId", status from screening_flag
+     where tenant_id = $1 and id = $2 for update`,
+    [tenantId, flagId],
+  );
+  return rows[0];
+}
+
+export async function setFlagStatus(
+  db: Db,
+  input: { flagId: string; status: FlagStatus; actorId: string; now: Date },
+): Promise<void> {
+  await db.query(
+    "update screening_flag set status = $2, resolved_by = $3, resolved_at = $4 where id = $1",
+    [input.flagId, input.status, input.actorId, input.now],
+  );
+}
+
+export async function insertFeedEntry(
+  db: Db,
+  input: { tenantId: string; reviewId: string; now: Date },
+): Promise<void> {
+  await db.query("insert into feed_entry (review_id, tenant_id, updated_at) values ($1, $2, $3)", [
+    input.reviewId,
+    input.tenantId,
+    input.now,
+  ]);
+}
+
+export async function feedState(db: Db, reviewId: string): Promise<FeedState | undefined> {
+  const { rows } = await db.query<{ state: FeedState }>(
+    "select state from feed_entry where review_id = $1",
+    [reviewId],
+  );
+  return rows[0]?.state;
+}
+
+export async function setFeedState(
+  db: Db,
+  input: { reviewId: string; state: FeedState; now: Date },
+): Promise<void> {
+  await db.query("update feed_entry set state = $2, updated_at = $3 where review_id = $1", [
+    input.reviewId,
+    input.state,
+    input.now,
+  ]);
+}
