@@ -6,6 +6,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPublicReadHandler } from "../../src/api/public-read.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
+const review = (key: string, id: string): string => `/v1/${key}/reviews/${id}`;
+
 describe("public read API", () => {
   let w: World;
   let handle: (request: Request) => Promise<Response>;
@@ -15,7 +17,6 @@ describe("public read API", () => {
 
   const get = (path: string, headers: Record<string, string> = {}): Promise<Response> =>
     handle(new Request(`https://reviews.example${path}`, { headers }));
-  const review = (key: string, id: string): string => `/v1/${key}/reviews/${id}`;
 
   async function make(
     tenantId: string,

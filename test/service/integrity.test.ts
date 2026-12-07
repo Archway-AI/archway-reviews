@@ -1,0 +1,85 @@
+// Done-when: "the integrity check computes on fixtures" (§5.4). The arithmetic is checked on pure
+// rows in test/domain/integrity.test.ts. This runs it over real decisions made through the core.
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createWorld, DAY, lead, reviewInput, type World } from "../support/world.ts";
+
+const HOUR = 3_600_000;
+
+describe("integrity check over stored decisions", () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await createWorld();
+  });
+  afterAll(() => w.close());
+
+  it("compares 1 to 3 stars with 4 to 5 stars from the decision log", async () => {
+    const t = (await w.tenant()).id;
+    const submit = async (rating: number, body: string) =>
+      (await w.core.submitReview(t, reviewInput({ content: { body, rating } }))).reviewId;
+    const lowReject = await submit(1, "low reject");
+    const lowPublish = await submit(2, "low publish");
+    await submit(3, "low rule");
+    const highA = await submit(5, "high a");
+    const highB = await submit(4, "high b");
+    const erased = await submit(1, "erased one");
+    await w.core.eraseReview(t, erased);
+
+    w.clock.advance(2 * HOUR);
+    await w.core.decide(t, highA, { action: "publish" }, lead, "i-1");
+    w.clock.advance(2 * HOUR);
+    await w.core.decide(t, highB, { action: "publish" }, lead, "i-2");
+    w.clock.advance(6 * HOUR); // 10 h after submission
+    await w.core.decide(
+      t,
+      lowReject,
+      { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "low reject" } },
+      lead,
+      "i-3",
+    );
+    w.clock.advance(10 * HOUR); // 20 h
+    await w.core.decide(t, lowPublish, { action: "publish" }, lead, "i-4");
+    w.clock.advance(14 * DAY - 20 * HOUR); // day 14
+    expect(await w.core.sweepDeadlines(t)).toHaveLength(1);
+
+    const report = await w.core.integrityReport(
+      t,
+      { from: new Date("2026-12-01T00:00:00Z"), to: new Date("2026-12-02T00:00:00Z") },
+      { minSample: 2 },
+    );
+    // Low: 3 reviews decided; 2 published, 1 of them by the rule. Times 10 h, 20 h and 14 d.
+    expect(report.low).toEqual({
+      total: 3,
+      decided: 3,
+      publishedShare: 2 / 3,
+      autoPublishShare: 1 / 2,
+      medianDecisionMs: 20 * HOUR,
+    });
+    // High: 2 reviews, both published by a person, after 2 h and 4 h.
+    expect(report.high).toEqual({
+      total: 2,
+      decided: 2,
+      publishedShare: 1,
+      autoPublishShare: 0,
+      medianDecisionMs: 3 * HOUR,
+    });
+    expect(report.gaps.publishedShare).toBeCloseTo(1 / 3);
+    expect(report.sampleRecommended).toBe(true);
+  });
+
+  it("leaves another tenant's reviews and reviews outside the window out", async () => {
+    const t = (await w.tenant()).id;
+    const other = (await w.tenant()).id;
+    await w.core.submitReview(t, reviewInput({ content: { body: "in", rating: 5 } }));
+    await w.core.submitReview(other, reviewInput({ content: { body: "other", rating: 5 } }));
+    const report = await w.core.integrityReport(t, {
+      from: new Date("2026-01-01T00:00:00Z"),
+      to: new Date("2026-02-01T00:00:00Z"),
+    });
+    expect(report.low.total + report.high.total).toBe(0);
+    const now = await w.core.integrityReport(t, {
+      from: new Date("2026-12-01T00:00:00Z"),
+      to: new Date("2027-01-01T00:00:00Z"),
+    });
+    expect(now.high.total).toBe(1);
+  });
+});
