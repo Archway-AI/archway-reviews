@@ -1,0 +1,30 @@
+{
+  "name": "@archway-ai/reviews",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Archway Reviews: review store and moderation core (unit R1)",
+  "type": "module",
+  "packageManager": "pnpm@10.34.7",
+  "engines": {
+    "node": ">=24.11.0",
+    "pnpm": ">=10.0.0 <12.0.0"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "oxlint && prettier --check .",
+    "format": "prettier --write .",
+    "boundaries:check": "node scripts/check-boundaries.ts"
+  },
+  "dependencies": {
+    "pg": "8.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@types/pg": "8.15.5",
+    "oxlint": "1.88.0",
+    "prettier": "3.9.10",
+    "typescript": "5.9.3",
+    "vitest": "5.0.5"
+  }
+}
