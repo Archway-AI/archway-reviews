@@ -1,0 +1,57 @@
+import type { Db } from "./db.ts";
+
+/**
+ * Keeps what an importer needs to refuse an erased review: its derived import key and each vendor
+ * reference. Nothing else is kept (migration 0002). Call before the key and references are
+ * removed from the review. A second call finds nothing new and writes nothing.
+ */
+export async function writeTombstones(db: Db, reviewId: string, now: Date): Promise<void> {
+  await db.query(
+    `insert into erasure_tombstone (tenant_id, review_id, import_key, created_at)
+     select tenant_id, id, import_key, $2 from review where id = $1 and import_key is not null
+     on conflict do nothing`,
+    [reviewId, now],
+  );
+  await db.query(
+    `insert into erasure_tombstone (tenant_id, review_id, source, source_id, created_at)
+     select tenant_id, review_id, source, source_id, $2 from review_external_ref where review_id = $1
+     on conflict do nothing`,
+    [reviewId, now],
+  );
+}
+
+export interface TombstoneProbe {
+  readonly importKey?: string;
+  readonly refs?: readonly { readonly source: string; readonly sourceId: string }[];
+}
+
+export interface TombstoneHits {
+  readonly importKey: boolean;
+  readonly refs: { readonly source: string; readonly sourceId: string }[];
+}
+
+/** Which of a probe's key and references belong to an erased review in this tenant. */
+export async function tombstoneHits(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  probe: TombstoneProbe,
+): Promise<TombstoneHits> {
+  const keyHit =
+    probe.importKey === undefined
+      ? false
+      : ((
+          await db.query(
+            "select 1 from erasure_tombstone where tenant_id = $1 and import_key = $2",
+            [tenantId, probe.importKey],
+          )
+        ).rowCount ?? 0) > 0;
+  const refs: { source: string; sourceId: string }[] = [];
+  for (const ref of probe.refs ?? []) {
+    const { rowCount } = await db.query(
+      "select 1 from erasure_tombstone where tenant_id = $1 and source = $2 and source_id = $3",
+      [tenantId, ref.source, ref.sourceId],
+    );
+    if ((rowCount ?? 0) > 0) refs.push({ source: ref.source, sourceId: ref.sourceId });
+  }
+  return { importKey: keyHit, refs };
+}
