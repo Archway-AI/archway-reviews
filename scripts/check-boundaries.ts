@@ -16,6 +16,7 @@ const ALLOWED_LAYERS: Record<string, readonly string[]> = {
   domain: ["domain"],
   store: ["domain", "store"],
   service: ["domain", "store", "service"],
+  api: ["domain", "store", "service", "api"],
 };
 
 function* sourceFiles(dir: string): Generator<string> {
