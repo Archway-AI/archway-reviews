@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { isSafeKey } from "../domain/content.ts";
 import { BadCursor, createPublicReads } from "../service/public-reads.ts";
 
 // A web-standard handler, `(Request) => Promise<Response>`, so R0's two hosts can mount it as
@@ -21,8 +22,6 @@ function decode(part: string | undefined): string | undefined {
  * A product id goes into the `surrogate-key` header, where a space splits the key and a newline
  * makes the response throw. Shopify ids and handles fit this set.
  */
-const SAFE_PRODUCT_ID = /^[A-Za-z0-9_:./-]{1,128}$/;
-
 const NOT_FOUND = JSON.stringify({ error: "not_found" });
 
 /** One response for every kind of "no": missing, hidden, another tenant's, malformed, wrong method. */
@@ -68,15 +67,16 @@ export function createPublicReadHandler(deps: {
       const reviewId = decode(parts[3]);
       const review = reviewId === undefined ? null : await reads.review(tenantId, reviewId);
       if (!review) return notFound();
+      // A stored id that cannot go in a header is left out. The review still answers 200.
       return json({ review }, [
         `review:${review.id}`,
-        ...(review.productId ? [`product:${review.productId}`] : []),
+        ...(review.productId && isSafeKey(review.productId) ? [`product:${review.productId}`] : []),
       ]);
     }
 
     if (parts.length === 5 && parts[2] === "products" && parts[4] === "reviews") {
       const productId = decode(parts[3]);
-      if (productId === undefined || !SAFE_PRODUCT_ID.test(productId)) return notFound();
+      if (productId === undefined || !isSafeKey(productId)) return notFound();
       const limit = url.searchParams.get("limit");
       const cursor = url.searchParams.get("cursor");
       try {
