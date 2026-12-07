@@ -81,6 +81,28 @@ describe("rejection and flag clearing at the same moment", () => {
     expect(await flagStatus(other.flagId)).toBe("cleared");
   });
 
+  // Re-review nit N1: a decision that was undone no longer cites the flag.
+  it("lets a person clear a flag again after the reject that cited it was undone", async () => {
+    const { reviewId, flagId } = await flaggedReview("n1");
+    const rejected = await reject(reviewId, flagId, "flag-race-n1");
+    await expect(w.core.resolveFlag(tenantId, flagId, "clear", moderator)).rejects.toMatchObject({
+      code: "flag_cited",
+    });
+    await w.decide(
+      tenantId,
+      reviewId,
+      { action: "revert", decisionId: rejected.id },
+      lead,
+      "flag-race-n1-undo",
+    );
+    await w.core.resolveFlag(tenantId, flagId, "clear", moderator);
+    expect(await flagStatus(flagId)).toBe("cleared");
+    // And the cleared flag is no longer evidence for a new reject.
+    await expect(reject(reviewId, flagId, "flag-race-n1-again")).rejects.toMatchObject({
+      code: "flag_cleared",
+    });
+  });
+
   it("still refuses a reject that arrives after the clear", async () => {
     const { reviewId, flagId } = await flaggedReview("d");
     await w.core.resolveFlag(tenantId, flagId, "clear", moderator);

@@ -231,15 +231,16 @@ export async function flagOwner(
   return rows[0]?.reviewId;
 }
 
-/** True when a decision of this review cites the flag as its evidence. */
+/** True when a decision of this review that was not undone cites the flag as its evidence. */
 export async function flagIsCited(
   db: Pick<Db, "query">,
   reviewId: string,
   flagId: string,
 ): Promise<boolean> {
   const { rowCount } = await db.query(
-    `select 1 from decision where review_id = $1 and evidence->>'kind' = 'flag'
-       and evidence->>'flagId' = $2`,
+    `select 1 from decision d where d.review_id = $1 and d.evidence->>'kind' = 'flag'
+       and d.evidence->>'flagId' = $2
+       and not exists (select 1 from decision r where r.reverts_decision_id = d.id)`,
     [reviewId, flagId],
   );
   return (rowCount ?? 0) > 0;
