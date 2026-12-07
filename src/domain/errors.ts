@@ -1,0 +1,51 @@
+export type ReviewErrorCode =
+  | "not_found"
+  | "illegal_transition"
+  | "actor_not_allowed"
+  | "no_pending_revision"
+  | "command_conflict"
+  | "invalid_command_id"
+  | "invalid_content"
+  | "invalid_policy"
+  | "invalid_reference"
+  | "decision_not_found"
+  | "decision_not_revertable"
+  | "review_undecided"
+  | "erasure_jobs_pending"
+  | "not_erased"
+  | "stale_revision"
+  | "invalid_subject"
+  | "flag_cited"
+  // Decision parse errors (see parseDecisionCommand).
+  | "invalid_command"
+  | "unknown_action"
+  | "unknown_field"
+  | "reason_required"
+  | "reason_unknown"
+  | "evidence_required"
+  | "evidence_invalid"
+  | "decision_id_required"
+  | "revision_required"
+  // Evidence errors (see checkEvidence).
+  | "evidence_kind_not_allowed"
+  | "flag_not_found"
+  | "flag_check_mismatch"
+  | "flag_cleared"
+  | "quote_not_in_review"
+  | "note_too_short"
+  // Policy errors (see parsePublishPolicy).
+  | "policy_names_forbidden_signal"
+  | "policy_invalid";
+
+/** Every refusal the core makes. Callers branch on `code`, never on the message. */
+export class ReviewError extends Error {
+  readonly code: ReviewErrorCode;
+  readonly detail: unknown;
+
+  constructor(code: ReviewErrorCode, detail?: unknown) {
+    super(`${code}${detail === undefined ? "" : `: ${JSON.stringify(detail)}`}`);
+    this.name = "ReviewError";
+    this.code = code;
+    this.detail = detail;
+  }
+}
