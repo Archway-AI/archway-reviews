@@ -19,7 +19,7 @@ export function emailHmac(
   keyring: Keyring,
   tenantId: string,
   email: string,
-  keyId: string = keyring.currentKeyId(),
+  keyId: string = keyring.currentKeyId(tenantId),
 ): EmailHmac {
   const key = keyring.tenantKey(tenantId, keyId, "email");
   const hmac = createHmac("sha256", key).update(normalizeEmail(email), "utf8").digest("hex");
