@@ -1,0 +1,118 @@
+import { err, ok, type Result } from "./result.ts";
+import { FLAG_CHECKS, type FlagCheck } from "./screening.ts";
+
+/** The most days a pending review may wait (D8). A longer wait is suppression in effect (§5.4). */
+export const MAX_DEADLINE_DAYS = 14;
+
+export interface PublishPolicyConfig {
+  readonly checks: Readonly<Record<FlagCheck, boolean>>;
+  /** Recorded now; nothing in R1 reads it. R7b turns the auto-publish rule on. */
+  readonly auto_publish_clean: boolean;
+  readonly decision_sla_hours: number;
+  readonly deadline_days: number;
+}
+
+export type PolicyError =
+  | { readonly code: "policy_names_forbidden_signal"; readonly paths: readonly string[] }
+  | { readonly code: "policy_invalid"; readonly issues: readonly string[] };
+
+/** Words a moderation policy may never name (RV2 §0.3, 465.7(b)): rating and what stands in for it. */
+const FORBIDDEN = new Set([
+  "rating",
+  "ratings",
+  "rated",
+  "star",
+  "stars",
+  "sentiment",
+  "refund",
+  "refunds",
+  "refunded",
+  "return",
+  "returns",
+  "returned",
+  "ticket",
+  "tickets",
+  "satisfaction",
+]);
+
+function names(text: string): boolean {
+  return text
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z]+/)
+    .some((token) => FORBIDDEN.has(token));
+}
+
+/** Paths of every key or string value that names a forbidden signal, at any depth. */
+export function findForbiddenSignals(input: unknown, path = ""): string[] {
+  if (typeof input === "string") return path !== "" && names(input) ? [path] : [];
+  if (Array.isArray(input)) {
+    return input.flatMap((item, index) => findForbiddenSignals(item, `${path}[${index}]`));
+  }
+  if (typeof input === "object" && input !== null) {
+    return Object.entries(input).flatMap(([key, value]) => {
+      const here = path === "" ? key : `${path}.${key}`;
+      const inner = findForbiddenSignals(value, here);
+      return names(key) && !inner.includes(here) ? [here, ...inner] : inner;
+    });
+  }
+  return [];
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+function positiveInt(value: unknown, max: number): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= max;
+}
+
+/** The boundary for a policy version. The lint on forbidden signals runs first. */
+export function parsePublishPolicy(input: unknown): Result<PublishPolicyConfig, PolicyError> {
+  const paths = findForbiddenSignals(input);
+  if (paths.length > 0) return err({ code: "policy_names_forbidden_signal", paths });
+
+  const issues: string[] = [];
+  if (!isRecord(input))
+    return err({ code: "policy_invalid", issues: ["policy must be an object"] });
+  const known = ["checks", "auto_publish_clean", "decision_sla_hours", "deadline_days"];
+  for (const key of Object.keys(input))
+    if (!known.includes(key)) issues.push(`unknown key: ${key}`);
+
+  const checks = input.checks;
+  const parsedChecks: Partial<Record<FlagCheck, boolean>> = {};
+  if (!isRecord(checks)) issues.push("checks must be an object");
+  else {
+    for (const check of FLAG_CHECKS) {
+      const value = checks[check];
+      if (typeof value === "boolean") parsedChecks[check] = value;
+      else issues.push(`checks.${check} must be true or false`);
+    }
+    for (const key of Object.keys(checks)) {
+      if (!(FLAG_CHECKS as readonly string[]).includes(key)) issues.push(`unknown check: ${key}`);
+    }
+  }
+  if (typeof input.auto_publish_clean !== "boolean") {
+    issues.push("auto_publish_clean must be true or false");
+  }
+  if (!positiveInt(input.decision_sla_hours, MAX_DEADLINE_DAYS * 24)) {
+    issues.push(`decision_sla_hours must be a whole number from 1 to ${MAX_DEADLINE_DAYS * 24}`);
+  }
+  if (!positiveInt(input.deadline_days, MAX_DEADLINE_DAYS)) {
+    issues.push(`deadline_days must be a whole number from 1 to ${MAX_DEADLINE_DAYS}`);
+  }
+  if (issues.length > 0) return err({ code: "policy_invalid", issues });
+
+  return ok({
+    checks: parsedChecks as Record<FlagCheck, boolean>,
+    auto_publish_clean: input.auto_publish_clean as boolean,
+    decision_sla_hours: input.decision_sla_hours as number,
+    deadline_days: input.deadline_days as number,
+  });
+}
+
+export const DEFAULT_PUBLISH_POLICY: PublishPolicyConfig = {
+  checks: { profanity: true, personal_info: true, spam_links: true, duplicate: true },
+  auto_publish_clean: false,
+  decision_sla_hours: 48,
+  deadline_days: MAX_DEADLINE_DAYS,
+};
