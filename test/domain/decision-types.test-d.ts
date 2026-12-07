@@ -3,7 +3,7 @@
 // rating key, is in test/service/blind-views.test.ts, because a type check cannot see a
 // `select *` cast to a narrower type.
 import { expectTypeOf, test } from "vitest";
-import type { DecisionCommand } from "../../src/domain/decision.ts";
+import type { DecisionCommand, DecisionRecord } from "../../src/domain/decision.ts";
 import type { ScreeningInput } from "../../src/domain/screening.ts";
 import type { BlindReviewView, BlindRevisionView } from "../../src/domain/views.ts";
 
@@ -23,4 +23,8 @@ test("the screening input has no rating or sentiment field", () => {
 test("the views of an undecided review have no rating field", () => {
   expectTypeOf<Extract<AllKeys<BlindReviewView>, Forbidden>>().toEqualTypeOf<never>();
   expectTypeOf<Extract<AllKeys<BlindRevisionView>, Forbidden>>().toEqualTypeOf<never>();
+});
+
+test("the decision record the log stores has no rating or sentiment field", () => {
+  expectTypeOf<Extract<AllKeys<DecisionRecord>, Forbidden>>().toEqualTypeOf<never>();
 });
