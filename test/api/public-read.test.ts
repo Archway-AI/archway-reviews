@@ -234,6 +234,11 @@ describe("public read API", () => {
     expect(rest.reviews.map((r) => r.id)).toEqual([published[0]]);
     expect(rest.nextCursor).toBeNull();
 
+    // A product id that could not be a surrogate key (a newline, a space) is a 404, never a 500.
+    for (const bad of ["%0Ax", "a%20b", "%00", "x".repeat(300)]) {
+      const res404 = await get(`/v1/${t.publicKey}/products/${bad}/reviews`);
+      expect(res404.status, bad).toBe(404);
+    }
     const bad = await get(`/v1/${t.publicKey}/products/p-list/reviews?cursor=garbage`);
     expect(bad.status).toBe(400);
   });

@@ -17,6 +17,12 @@ function decode(part: string | undefined): string | undefined {
   }
 }
 
+/**
+ * A product id goes into the `surrogate-key` header, where a space splits the key and a newline
+ * makes the response throw. Shopify ids and handles fit this set.
+ */
+const SAFE_PRODUCT_ID = /^[A-Za-z0-9_:./-]{1,128}$/;
+
 const NOT_FOUND = JSON.stringify({ error: "not_found" });
 
 /** One response for every kind of "no": missing, hidden, another tenant's, malformed, wrong method. */
@@ -70,7 +76,7 @@ export function createPublicReadHandler(deps: {
 
     if (parts.length === 5 && parts[2] === "products" && parts[4] === "reviews") {
       const productId = decode(parts[3]);
-      if (productId === undefined) return notFound();
+      if (productId === undefined || !SAFE_PRODUCT_ID.test(productId)) return notFound();
       const limit = url.searchParams.get("limit");
       const cursor = url.searchParams.get("cursor");
       try {
