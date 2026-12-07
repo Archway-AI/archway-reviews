@@ -1,3 +1,5 @@
+import type { RuleName } from "./actor.ts";
+import type { PublicationState } from "./publication.ts";
 import { type Evidence, REJECTION_REASONS, type RejectionReason } from "./reasons.ts";
 import { err, ok, type Result } from "./result.ts";
 
@@ -82,4 +84,28 @@ export function parseDecisionCommand(input: unknown): Result<DecisionCommand, De
     return ok({ action, reason, evidence });
   }
   return err({ code: "unknown_action", field: "action" });
+}
+
+/** One row of the append-only decision log, as the core returns it. It carries no rating. */
+export interface DecisionRecord {
+  readonly id: string;
+  readonly reviewId: string;
+  readonly revisionN: number;
+  /** `revision` when the decision is about a pending edit of a published review. */
+  readonly scope: "review" | "revision";
+  readonly action: DecisionCommand["action"];
+  readonly reason: RejectionReason | null;
+  readonly evidence: unknown;
+  readonly actor: {
+    readonly kind: "person" | "rule" | "import";
+    readonly id: string | null;
+    readonly role: string | null;
+    readonly rule: RuleName | null;
+    readonly policyVersion: number | null;
+  };
+  readonly stateBefore: PublicationState;
+  readonly stateAfter: PublicationState;
+  readonly revertsDecisionId: string | null;
+  readonly commandId: string;
+  readonly at: Date;
 }

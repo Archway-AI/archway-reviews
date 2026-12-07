@@ -1,0 +1,815 @@
+import type pg from "pg";
+import type { Actor } from "../domain/actor.ts";
+import { bodyHash, parseReviewContent, type ReviewContent } from "../domain/content.ts";
+import { isOverdue, type Clock } from "../domain/deadline.ts";
+import {
+  type DecisionRecord,
+  parseDecisionCommand,
+  type DecisionCommand,
+} from "../domain/decision.ts";
+import { emailHmac } from "../domain/email.ts";
+import { ReviewError } from "../domain/errors.ts";
+import { feedTransition, type FeedEvent } from "../domain/feed.ts";
+import {
+  computeIntegrity,
+  type IntegrityOptions,
+  type IntegrityReport,
+} from "../domain/integrity.ts";
+import type { Keyring } from "../domain/keyring.ts";
+import { parsePublishPolicy, type PublishPolicyConfig } from "../domain/policy.ts";
+import {
+  publicationTransition,
+  type PublicationEvent,
+  type PublicationState,
+} from "../domain/publication.ts";
+import { checkEvidence, feedEventForRemoval } from "../domain/reasons.ts";
+import {
+  flagTransition,
+  runScreening,
+  screeningTransition,
+  type FlagEvent,
+} from "../domain/screening.ts";
+import type { BlindRevisionView, DecidedRevisionView, ModerationItem } from "../domain/views.ts";
+import { isPgError, withTransaction, type Db } from "../store/db.ts";
+import {
+  decisionByCommandId,
+  decisionById,
+  decisionsForReview,
+  effectiveReviewDecisionId,
+  insertDecision,
+  revisionWasRejected,
+} from "../store/decisions.ts";
+import {
+  enqueue,
+  listOutbox,
+  markDone,
+  openJobsForReview,
+  type OutboxCause,
+  type OutboxJob,
+} from "../store/outbox.ts";
+import {
+  queueRow,
+  queueRows,
+  erasedAt,
+  integrityRows,
+  overdueCandidates,
+  reviewForDecidedView,
+  revisionWithRating,
+  timelineRevisions,
+  type QueueRow,
+} from "../store/reads.ts";
+import {
+  duplicateExists,
+  feedState,
+  flagsFor,
+  insertFeedEntry,
+  insertReview,
+  insertRevision,
+  insertScreening,
+  lockFlag,
+  lockReview,
+  revisionText,
+  setFeedState,
+  setFlagStatus,
+  setReviewState,
+  type ReviewRow,
+} from "../store/reviews.ts";
+import {
+  activePolicy,
+  insertPolicy,
+  insertTenant,
+  lockTenant,
+  tenantExists,
+  type TenantRow,
+} from "../store/tenants.ts";
+import { DEFAULT_PUBLISH_POLICY } from "../domain/policy.ts";
+
+export interface ReviewCoreDeps {
+  readonly pool: pg.Pool;
+  /** Every rule reads time here, never from the database. */
+  readonly clock: Clock;
+  readonly keyring: Keyring;
+  /** Test seam: a throw is a crash just before commit. */
+  readonly beforeCommit?: () => void | Promise<void>;
+}
+
+export interface SubmitReviewInput {
+  readonly subject:
+    | { readonly kind: "product"; readonly productId: string; readonly variantId?: string }
+    | { readonly kind: "store" };
+  readonly content: {
+    readonly title?: string | null;
+    readonly body: string;
+    readonly rating: number;
+  };
+  readonly author?: {
+    readonly customerId?: string;
+    readonly displayName?: string;
+    /** Hashed under the tenant's key and then dropped; the address is never stored. */
+    readonly email?: string;
+  };
+  readonly order?: { readonly orderId?: string; readonly lineItemId?: string };
+  readonly language?: string;
+  readonly source?: "request_email" | "onsite" | "api";
+  readonly collectionMethod?: "post_fulfillment" | "unsolicited";
+  readonly verification?: {
+    readonly status: "verified_buyer" | "verified_reviewer" | "unverified";
+    readonly method: "order_match" | "signed_link" | "email_confirm" | "none";
+    readonly verifiedAt?: Date;
+  };
+  readonly affiliation?: "none" | "employee" | "affiliated";
+  readonly incentive?: {
+    readonly kind: "none" | "coupon" | "points" | "product";
+    readonly disclosed: boolean;
+  };
+}
+
+export type AuditEntry =
+  | { readonly kind: "revision"; readonly at: Date; readonly n: number; readonly screening: string }
+  | { readonly kind: "decision"; readonly at: Date; readonly decision: DecisionRecord }
+  | { readonly kind: "erased"; readonly at: Date };
+
+export interface DecidedReviewView {
+  readonly id: string;
+  readonly state: PublicationState;
+  /** The revision the decision covered. It has a rating because it has been decided. */
+  readonly revision: DecidedRevisionView;
+  readonly decision: DecisionRecord;
+}
+
+export interface ReviewCore {
+  createTenant(input: { host: "shopify" | "commerce"; shopKey: string }): Promise<TenantRow>;
+  activePolicy(tenantId: string): Promise<{ version: number; config: PublishPolicyConfig }>;
+  /** A new policy version. Only a person approves one (§5.3). */
+  publishPolicy(tenantId: string, raw: unknown, actor: Actor): Promise<{ version: number }>;
+
+  submitReview(tenantId: string, input: SubmitReviewInput): Promise<{ reviewId: string }>;
+  submitRevision(
+    tenantId: string,
+    reviewId: string,
+    content: SubmitReviewInput["content"],
+  ): Promise<{ revision: number }>;
+
+  decide(
+    tenantId: string,
+    reviewId: string,
+    command: unknown,
+    actor: Actor,
+    commandId: string,
+  ): Promise<DecisionRecord>;
+  resolveFlag(tenantId: string, flagId: string, event: FlagEvent, actor: Actor): Promise<void>;
+  /** D8: publishes every pending review and revision that has waited out the deadline. */
+  sweepDeadlines(tenantId: string): Promise<DecisionRecord[]>;
+
+  eraseReview(tenantId: string, reviewId: string): Promise<void>;
+  /** Deletes the text, media and identity once the removal jobs are done (§2.5). */
+  finalizeErasure(tenantId: string, reviewId: string): Promise<void>;
+  eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
+  eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
+
+  moderationQueue(tenantId: string): Promise<ModerationItem[]>;
+  moderationItem(tenantId: string, reviewId: string): Promise<ModerationItem>;
+  decidedReview(tenantId: string, reviewId: string): Promise<DecidedReviewView>;
+  auditTimeline(tenantId: string, reviewId: string): Promise<AuditEntry[]>;
+  integrityReport(
+    tenantId: string,
+    window: { from: Date; to: Date },
+    options?: IntegrityOptions,
+  ): Promise<IntegrityReport>;
+
+  outbox(tenantId: string, options?: { open?: boolean }): Promise<OutboxJob[]>;
+  markOutboxDone(tenantId: string, ids: readonly string[]): Promise<void>;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export const isUuid = (value: string): boolean => UUID.test(value);
+
+function parseContent(input: SubmitReviewInput["content"]): ReviewContent {
+  const parsed = parseReviewContent(input);
+  if (!parsed.ok) throw new ReviewError("invalid_content", parsed.error);
+  return parsed.value;
+}
+
+function decisionActor(actor: Actor): DecisionRecord["actor"] {
+  switch (actor.kind) {
+    case "person":
+      return { kind: "person", id: actor.id, role: actor.role, rule: null, policyVersion: null };
+    case "rule":
+      return {
+        kind: "rule",
+        id: null,
+        role: null,
+        rule: actor.name,
+        policyVersion: actor.policyVersion,
+      };
+    default:
+      return { kind: "import", id: null, role: null, rule: null, policyVersion: null };
+  }
+}
+
+async function lockOrThrow(db: Db, tenantId: string, reviewId: string): Promise<ReviewRow> {
+  const review =
+    isUuid(tenantId) && isUuid(reviewId) ? await lockReview(db, tenantId, reviewId) : undefined;
+  if (!review) throw new ReviewError("not_found");
+  return review;
+}
+
+async function screenRevision(
+  db: Db,
+  review: ReviewRow,
+  n: number,
+  content: ReviewContent,
+  now: Date,
+  authorName: string | null,
+): Promise<void> {
+  const policy = await activePolicy(db, review.tenantId);
+  const duplicate = await duplicateExists(db, {
+    tenantId: review.tenantId,
+    productId: review.productId,
+    hash: bodyHash(content.body),
+    excludeReviewId: review.id,
+  });
+  // The checks read text only: the rating is never passed in (§5.3).
+  const findings = runScreening(
+    { title: content.title, body: content.body, authorName },
+    policy.config.checks,
+    { duplicate },
+  );
+  const created = screeningTransition("none", "create");
+  const finished = screeningTransition(
+    created.ok ? created.to : "none",
+    findings.length > 0 ? "finish_flagged" : "finish_clean",
+  );
+  if (!finished.ok || finished.to === "not_run" || finished.to === "not_applicable") {
+    throw new Error("screening machine refused a run that must be legal");
+  }
+  await insertScreening(db, {
+    tenantId: review.tenantId,
+    reviewId: review.id,
+    n,
+    state: finished.to,
+    findings,
+    now,
+  });
+}
+
+async function applyDecision(
+  db: Db,
+  review: ReviewRow,
+  command: DecisionCommand,
+  actor: Actor,
+  commandId: string,
+  now: Date,
+): Promise<DecisionRecord> {
+  const replay = await decisionByCommandId(db, review.tenantId, commandId);
+  if (replay) {
+    const same =
+      replay.reviewId === review.id &&
+      replay.action === command.action &&
+      (command.action === "reject" || command.action === "unpublish"
+        ? replay.reason === command.reason
+        : true) &&
+      (command.action === "revert" ? replay.revertsDecisionId === command.decisionId : true);
+    if (!same) throw new ReviewError("command_conflict");
+    return replay;
+  }
+
+  const awaitingRevision = review.state === "published";
+  let event: PublicationEvent;
+  switch (command.action) {
+    case "publish":
+      event = awaitingRevision ? "publish_revision" : "publish";
+      break;
+    case "reject":
+      event = awaitingRevision ? "reject_revision" : "reject";
+      break;
+    case "unpublish":
+      event = "unpublish";
+      break;
+    case "revert":
+      event = "revert";
+      break;
+  }
+  const step = publicationTransition(review.state, event, actor.kind);
+  if (!step.ok) throw new ReviewError(step.error);
+
+  const revisionEvent = event === "publish_revision" || event === "reject_revision";
+  if (revisionEvent) {
+    const pending =
+      review.publishedRevision !== null &&
+      review.currentRevision > review.publishedRevision &&
+      !(await revisionWasRejected(db, review.id, review.currentRevision));
+    if (!pending) throw new ReviewError("no_pending_revision");
+  }
+
+  let revisionN = review.currentRevision;
+  let revertsDecisionId: string | null = null;
+  if (command.action === "revert") {
+    const target = isUuid(command.decisionId)
+      ? await decisionById(db, review.tenantId, review.id, command.decisionId)
+      : undefined;
+    if (!target) throw new ReviewError("decision_not_found");
+    const effective = await effectiveReviewDecisionId(db, review.id);
+    if (target.scope !== "review" || effective !== target.id) {
+      throw new ReviewError("decision_not_revertable");
+    }
+    revisionN = target.revisionN;
+    revertsDecisionId = target.id;
+  }
+
+  let reason: DecisionRecord["reason"] = null;
+  let evidence: unknown = null;
+  if (command.action === "reject" || command.action === "unpublish") {
+    reason = command.reason;
+    evidence = command.evidence;
+    revisionN =
+      command.action === "unpublish"
+        ? (review.publishedRevision ?? review.currentRevision)
+        : review.currentRevision;
+    const text = await revisionText(db, review.id, revisionN);
+    const flags = await flagsFor(db, review.id, revisionN);
+    const verdict = checkEvidence(command.reason, command.evidence, {
+      text: `${text?.title ?? ""}\n${text?.body ?? ""}`,
+      flags: flags.map((flag) => ({ id: flag.id, check: flag.check, status: flag.status })),
+    });
+    if (!verdict.ok) throw new ReviewError(verdict.error);
+  }
+
+  // Write the review row.
+  switch (event) {
+    case "publish":
+    case "publish_revision":
+      await setReviewState(db, {
+        review,
+        state: step.to,
+        publishedRevision: review.currentRevision,
+        publishedAt: event === "publish",
+        now,
+      });
+      break;
+    case "reject_revision":
+      break;
+    default:
+      await setReviewState(db, {
+        review,
+        state: step.to,
+        publishedRevision: review.publishedRevision,
+        publishedAt: false,
+        now,
+      });
+  }
+
+  const record = await insertDecision(db, review.tenantId, {
+    reviewId: review.id,
+    revisionN,
+    scope: revisionEvent ? "revision" : "review",
+    action: command.action,
+    reason,
+    evidence,
+    actor: decisionActor(actor),
+    stateBefore: review.state,
+    stateAfter: step.to,
+    revertsDecisionId,
+    commandId,
+    at: now,
+  });
+
+  // Feed inclusion moves in the same transaction as the decision (machine 3).
+  if (review.subjectKind === "product") {
+    let feedEvent: FeedEvent | undefined;
+    if (reason !== null && event !== "reject_revision") feedEvent = feedEventForRemoval(reason);
+    else if (event === "revert" && step.to === "published") feedEvent = "republish";
+    if (feedEvent) {
+      const current = await feedState(db, review.id);
+      if (current) {
+        const next = feedTransition(current, feedEvent);
+        if (!next.ok) throw new Error(`feed machine refused ${current} --${feedEvent}-->`);
+        if (next.to !== current)
+          await setFeedState(db, { reviewId: review.id, state: next.to, now });
+      }
+    }
+  }
+
+  // A change to what the public sees is written to the outbox with it (§2.5).
+  const cause: OutboxCause | undefined =
+    event === "publish" || event === "publish_revision" || event === "unpublish"
+      ? event
+      : event === "revert" && step.to === "published"
+        ? "revert"
+        : undefined;
+  if (cause) {
+    await enqueue(db, {
+      tenantId: review.tenantId,
+      reviewId: review.id,
+      productId: review.productId,
+      cause,
+      decisionId: record.id,
+      now,
+    });
+  }
+  return record;
+}
+
+async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
+  const step = publicationTransition(review.state, "erase", "system");
+  if (!step.ok) throw new ReviewError(step.error);
+  await setReviewState(db, {
+    review,
+    state: step.to,
+    publishedRevision: review.publishedRevision,
+    publishedAt: false,
+    now,
+  });
+  if (review.subjectKind === "product") {
+    const current = await feedState(db, review.id);
+    if (current) {
+      const next = feedTransition(current, "erase");
+      if (next.ok && next.to !== current)
+        await setFeedState(db, { reviewId: review.id, state: next.to, now });
+    }
+  }
+  if (review.state === "published") {
+    await enqueue(db, {
+      tenantId: review.tenantId,
+      reviewId: review.id,
+      productId: review.productId,
+      cause: "erase",
+      decisionId: null,
+      now,
+    });
+  }
+}
+
+function toBlindRevision(row: QueueRow, flags: BlindRevisionView["flags"]): BlindRevisionView {
+  return {
+    n: row.revisionN,
+    title: row.title,
+    body: row.body,
+    submittedAt: row.revisionSubmittedAt,
+    screening: row.screening,
+    flags,
+  };
+}
+
+async function itemFor(db: Db, row: QueueRow): Promise<ModerationItem> {
+  const flags = await flagsFor(db, row.id, row.revisionN);
+  const published: DecidedRevisionView | null =
+    row.pubN !== null && row.pubBody !== null && row.pubRating !== null
+      ? { n: row.pubN, title: row.pubTitle, body: row.pubBody, rating: row.pubRating }
+      : null;
+  return {
+    review: {
+      id: row.id,
+      subjectKind: row.subjectKind,
+      productId: row.productId,
+      authorDisplayName: row.authorDisplayName,
+      state: row.state,
+      submittedAt: row.submittedAt,
+      pending: toBlindRevision(row, flags),
+    },
+    published,
+  };
+}
+
+export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
+  const { pool, clock, keyring } = deps;
+  const tx = <T>(fn: (db: Db) => Promise<T>): Promise<T> =>
+    withTransaction(pool, fn, deps.beforeCommit);
+
+  const core: ReviewCore = {
+    async createTenant(input) {
+      return tx(async (db) => {
+        const now = clock.now();
+        const tenant = await insertTenant(db, { ...input, now });
+        await insertPolicy(db, {
+          tenantId: tenant.id,
+          config: DEFAULT_PUBLISH_POLICY,
+          approvedById: "system",
+          approvedByRole: "default",
+          now,
+        });
+        return tenant;
+      });
+    },
+
+    activePolicy: (tenantId) => activePolicy(pool, tenantId),
+
+    async publishPolicy(tenantId, raw, actor) {
+      if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+      const parsed = parsePublishPolicy(raw);
+      if (!parsed.ok) throw new ReviewError(parsed.error.code, parsed.error);
+      return tx(async (db) => {
+        if (!isUuid(tenantId) || !(await lockTenant(db, tenantId)))
+          throw new ReviewError("not_found");
+        const version = await insertPolicy(db, {
+          tenantId,
+          config: parsed.value,
+          approvedById: actor.id,
+          approvedByRole: actor.role,
+          now: clock.now(),
+        });
+        return { version };
+      });
+    },
+
+    async submitReview(tenantId, input) {
+      const content = parseContent(input.content);
+      return tx(async (db) => {
+        if (!isUuid(tenantId) || !(await tenantExists(db, tenantId)))
+          throw new ReviewError("not_found");
+        const now = clock.now();
+        const email = input.author?.email
+          ? emailHmac(keyring, tenantId, input.author.email)
+          : undefined;
+        const received = publicationTransition("none", "submit", "reviewer");
+        if (!received.ok) throw new Error("the submit row must be legal");
+        const reviewId = await insertReview(db, {
+          tenantId,
+          subjectKind: input.subject.kind,
+          productId: input.subject.kind === "product" ? input.subject.productId : null,
+          variantId: input.subject.kind === "product" ? (input.subject.variantId ?? null) : null,
+          authorCustomerId: input.author?.customerId ?? null,
+          authorDisplayName: input.author?.displayName ?? null,
+          authorEmailHmac: email?.hmac ?? null,
+          authorEmailKeyId: email?.keyId ?? null,
+          orderId: input.order?.orderId ?? null,
+          lineItemId: input.order?.lineItemId ?? null,
+          language: input.language ?? null,
+          source: input.source ?? "onsite",
+          collectionMethod: input.collectionMethod ?? "unsolicited",
+          verificationStatus: input.verification?.status ?? "unverified",
+          verificationMethod: input.verification?.method ?? "none",
+          verifiedAt: input.verification?.verifiedAt ?? null,
+          incentive: input.incentive ?? { kind: "none", disclosed: false },
+          affiliation: input.affiliation ?? "none",
+          state: received.to,
+          now,
+        });
+        await insertRevision(db, {
+          tenantId,
+          reviewId,
+          n: 1,
+          content,
+          hash: bodyHash(content.body),
+          now,
+        });
+        if (input.subject.kind === "product")
+          await insertFeedEntry(db, { tenantId, reviewId, now });
+
+        // Screening runs first, so the queue shows flags. A review is never observable as `received`.
+        const review = (await lockReview(db, tenantId, reviewId)) as ReviewRow;
+        await screenRevision(db, review, 1, content, now, input.author?.displayName ?? null);
+        const screened = publicationTransition(review.state, "finish_screening", "system");
+        if (!screened.ok) throw new Error("the finish_screening row must be legal");
+        await setReviewState(db, {
+          review,
+          state: screened.to,
+          publishedRevision: null,
+          publishedAt: false,
+          now,
+        });
+        return { reviewId };
+      });
+    },
+
+    async submitRevision(tenantId, reviewId, rawContent) {
+      const content = parseContent(rawContent);
+      return tx(async (db) => {
+        const review = await lockOrThrow(db, tenantId, reviewId);
+        const step = publicationTransition(review.state, "submit_revision", "reviewer");
+        if (!step.ok) throw new ReviewError(step.error);
+        const now = clock.now();
+        const n = review.currentRevision + 1;
+        await insertRevision(db, {
+          tenantId,
+          reviewId,
+          n,
+          content,
+          hash: bodyHash(content.body),
+          now,
+        });
+        const names = await db.query<{ name: string | null }>(
+          "select author_display_name as name from review where id = $1",
+          [reviewId],
+        );
+        // A new revision starts at not_run and is screened before it can wait for a decision.
+        await screenRevision(
+          db,
+          { ...review, currentRevision: n },
+          n,
+          content,
+          now,
+          names.rows[0]?.name ?? null,
+        );
+        return { revision: n };
+      });
+    },
+
+    async decide(tenantId, reviewId, rawCommand, actor, commandId) {
+      const parsed = parseDecisionCommand(rawCommand);
+      if (!parsed.ok) throw new ReviewError(parsed.error.code, parsed.error);
+      if (commandId.trim() === "" || commandId.length > 200)
+        throw new ReviewError("invalid_command_id");
+      try {
+        return await tx(async (db) => {
+          const review = await lockOrThrow(db, tenantId, reviewId);
+          return applyDecision(db, review, parsed.value, actor, commandId, clock.now());
+        });
+      } catch (error) {
+        if (isPgError(error, "23505")) throw new ReviewError("command_conflict");
+        if (isPgError(error, "23503")) throw new ReviewError("invalid_reference");
+        throw error;
+      }
+    },
+
+    async resolveFlag(tenantId, flagId, event, actor) {
+      await tx(async (db) => {
+        const flag =
+          isUuid(tenantId) && isUuid(flagId) ? await lockFlag(db, tenantId, flagId) : undefined;
+        if (!flag) throw new ReviewError("not_found");
+        const step = flagTransition(flag.status, event, actor.kind);
+        if (!step.ok) throw new ReviewError(step.error);
+        await setFlagStatus(db, {
+          flagId,
+          status: step.to,
+          actorId: actor.kind === "person" ? actor.id : "",
+          now: clock.now(),
+        });
+      });
+    },
+
+    async sweepDeadlines(tenantId) {
+      const now = clock.now();
+      const policy = await activePolicy(pool, tenantId);
+      const days = policy.config.deadline_days;
+      const candidates = await overdueCandidates(
+        pool,
+        tenantId,
+        new Date(now.getTime() - days * 86_400_000),
+      );
+      const decided: DecisionRecord[] = [];
+      for (const { id } of candidates) {
+        const record = await tx(async (db) => {
+          const review = await lockReview(db, tenantId, id);
+          if (!review) return undefined;
+          // Read again under the lock: a person may have decided since the candidate list.
+          const row = await queueRow(db, tenantId, id);
+          if (!row) return undefined;
+          const since = row.state === "pending" ? row.submittedAt : row.revisionSubmittedAt;
+          if (!isOverdue(since, now, days)) return undefined;
+          return applyDecision(
+            db,
+            review,
+            { action: "publish" },
+            { kind: "rule", name: "deadline", policyVersion: policy.version },
+            `deadline:${review.id}:${review.currentRevision}`,
+            now,
+          );
+        });
+        if (record) decided.push(record);
+      }
+      return decided;
+    },
+
+    async eraseReview(tenantId, reviewId) {
+      await tx(async (db) => erase(db, await lockOrThrow(db, tenantId, reviewId), clock.now()));
+    },
+
+    async finalizeErasure(tenantId, reviewId) {
+      await tx(async (db) => {
+        const review = await lockOrThrow(db, tenantId, reviewId);
+        if (review.state !== "erased") throw new ReviewError("not_erased");
+        if ((await openJobsForReview(db, reviewId)) > 0)
+          throw new ReviewError("erasure_jobs_pending");
+        const now = clock.now();
+        await db.query("select set_config('reviews.erasing', 'on', true)");
+        await db.query(
+          `update review_revision set title = null, body = null, rating = null, body_hash = null,
+             erased_at = $2 where review_id = $1`,
+          [reviewId, now],
+        );
+        await db.query("update screening_flag set span = null where review_id = $1", [reviewId]);
+        await db.query(
+          `update decision set evidence = case when evidence is null then null
+             else '{"kind": "erased"}'::jsonb end where review_id = $1`,
+          [reviewId],
+        );
+        await db.query("delete from reply where review_id = $1", [reviewId]);
+        await db.query("delete from review_media where review_id = $1", [reviewId]);
+        await db.query("delete from review_external_ref where review_id = $1", [reviewId]);
+        await db.query(
+          `update review set author_customer_id = null, author_display_name = null,
+             author_email_hmac = null, author_email_key_id = null, order_id = null,
+             line_item_id = null, variant_id = null, import_key = null, scrubbed_at = $2,
+             updated_at = $2 where id = $1`,
+          [reviewId, now],
+        );
+      });
+    },
+
+    async eraseReviewsForCustomer(tenantId, customerId) {
+      const { rows } = await pool.query<{ id: string }>(
+        "select id from review where tenant_id = $1 and author_customer_id = $2 and state <> 'erased'",
+        [tenantId, customerId],
+      );
+      for (const { id } of rows) await core.eraseReview(tenantId, id);
+      return rows.map((row) => row.id);
+    },
+
+    async eraseReviewsForEmail(tenantId, email) {
+      const { rows: keys } = await pool.query<{ keyId: string }>(
+        `select distinct author_email_key_id as "keyId" from review
+         where tenant_id = $1 and author_email_key_id is not null`,
+        [tenantId],
+      );
+      const found: string[] = [];
+      for (const { keyId } of keys) {
+        const { hmac } = emailHmac(keyring, tenantId, email, keyId);
+        const { rows } = await pool.query<{ id: string }>(
+          `select id from review where tenant_id = $1 and author_email_hmac = $2
+             and author_email_key_id = $3 and state <> 'erased'`,
+          [tenantId, hmac, keyId],
+        );
+        for (const { id } of rows) {
+          await core.eraseReview(tenantId, id);
+          found.push(id);
+        }
+      }
+      return found;
+    },
+
+    async moderationQueue(tenantId) {
+      const db = await pool.connect();
+      try {
+        const rows = await queueRows(db, tenantId);
+        return Promise.all(rows.map((row) => itemFor(db, row)));
+      } finally {
+        db.release();
+      }
+    },
+
+    async moderationItem(tenantId, reviewId) {
+      if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
+      const db = await pool.connect();
+      try {
+        const row = await queueRow(db, tenantId, reviewId);
+        if (!row) throw new ReviewError("not_found");
+        return await itemFor(db, row);
+      } finally {
+        db.release();
+      }
+    },
+
+    async decidedReview(tenantId, reviewId) {
+      if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
+      const review = await reviewForDecidedView(pool, tenantId, reviewId);
+      if (!review || review.state === "erased") throw new ReviewError("not_found");
+      const decisions = await decisionsForReview(pool, tenantId, reviewId);
+      const effectiveId = await effectiveReviewDecisionId(pool, reviewId);
+      const effective = decisions.find((decision) => decision.id === effectiveId);
+      if (!effective || !["published", "rejected", "unpublished"].includes(review.state)) {
+        throw new ReviewError("review_undecided");
+      }
+      const n =
+        review.state === "rejected"
+          ? effective.revisionN
+          : (review.publishedRevision ?? effective.revisionN);
+      const revision = await revisionWithRating(pool, reviewId, n);
+      if (!revision) throw new ReviewError("not_found");
+      return { id: review.id, state: review.state, revision, decision: effective };
+    },
+
+    async auditTimeline(tenantId, reviewId) {
+      if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
+      const [revisions, decisions, erased] = await Promise.all([
+        timelineRevisions(pool, tenantId, reviewId),
+        decisionsForReview(pool, tenantId, reviewId),
+        erasedAt(pool, tenantId, reviewId),
+      ]);
+      if (revisions.length === 0) throw new ReviewError("not_found");
+      const entries: AuditEntry[] = [
+        ...revisions.map((r): AuditEntry => ({
+          kind: "revision",
+          at: r.submittedAt,
+          n: r.n,
+          screening: r.screening,
+        })),
+        ...decisions.map((decision): AuditEntry => ({
+          kind: "decision",
+          at: decision.at,
+          decision,
+        })),
+        ...(erased ? [{ kind: "erased", at: erased } as AuditEntry] : []),
+      ];
+      return entries.toSorted((a, b) => a.at.getTime() - b.at.getTime());
+    },
+
+    async integrityReport(tenantId, window, options) {
+      return computeIntegrity(await integrityRows(pool, tenantId, window), options);
+    },
+
+    outbox: (tenantId, options) => listOutbox(pool, tenantId, options),
+    markOutboxDone: (tenantId, ids) => markDone(pool, tenantId, ids, clock.now()),
+  };
+  return core;
+}
