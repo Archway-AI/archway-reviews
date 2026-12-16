@@ -584,7 +584,19 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     expect(xml).toContain('<syndication_feed version="1.0">');
     expect(xml).toContain('<rating min="1" max="5">1</rating>');
 
+    // Wrong-channel path must return 404 WITHOUT rendering or writing an export log entry.
+    const countExportLogs = async () =>
+      Number(
+        (
+          await w.pool.query<{ n: string }>(
+            "select count(*) as n from syndication_export_log where tenant_id = $1",
+            [tenant],
+          )
+        ).rows[0]!.n,
+      );
+    const logsBeforeWrongChannel = await countExportLogs();
     expect((await call(`/v1/feeds/meta_commerce/${token}`)).status).toBe(404);
+    expect(await countExportLogs()).toBe(logsBeforeWrongChannel);
     expect((await call(`/v1/feeds/retail_syndication/sfeed_unknown`)).status).toBe(404);
     expect((await call(`/v1/feeds/not_a_channel/${token}`)).status).toBe(404);
 

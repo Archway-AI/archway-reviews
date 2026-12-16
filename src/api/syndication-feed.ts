@@ -60,8 +60,8 @@ export function createSyndicationFeedHandler(
     const token = decodePathSegment(parts[3] ?? "");
     if (!channel || !token || !isSyndicationChannel(channel)) return feedNotFound();
 
-    const feed = await deps.syndicationFeed.generateFeedForToken(token);
-    if (!feed || feed.channel !== channel) return feedNotFound();
+    const feed = await deps.syndicationFeed.generateFeedForToken(token, channel);
+    if (!feed) return feedNotFound();
     return new Response(feed.body, {
       status: 200,
       headers: {

@@ -10,6 +10,9 @@
     "pnpm": ">=10.0.0 <12.0.0"
   },
   "scripts": {
+    "start": "node src/runtime/server.ts",
+    "migrate": "node scripts/migrate.ts",
+    "pilot:smoke": "node scripts/pilot-smoke.ts",
     "test": "vitest run",
     "test:admin": "pnpm --filter @archway-ai/reviews-admin test",
     "typecheck": "tsc --noEmit -p tsconfig.json && pnpm --filter @archway-ai/reviews-admin typecheck",

@@ -54,8 +54,8 @@ describe("Magic Story pilot cutover smoke harness (PG18)", () => {
     for (const stars of [1, 2, 3, 4, 5] as const)
       expect(rollup.histogram[stars]).toBeGreaterThan(0);
 
-    expect(report.checkout.carts).toBe(40);
-    expect(Object.values(report.checkout.variants).reduce((a, b) => a + b, 0)).toBe(40);
+    expect(report.checkout.carts).toBe(80);
+    expect(Object.values(report.checkout.variants).reduce((a, b) => a + b, 0)).toBe(80);
     expect(report.checkout.sticky).toBe(true);
     expect(report.checkout.maxWarmRenderMs).toBeLessThan(50);
     expect(report.checkout.treatmentBlockTypes).toEqual(
@@ -66,7 +66,7 @@ describe("Magic Story pilot cutover smoke harness (PG18)", () => {
     expect(report.checkout.controlHoldoutOnly).toBe(true);
 
     expect(report.lift.controlVariantKey).toBe("control");
-    expect(report.lift.variants.reduce((a, v) => a + v.sessions, 0)).toBe(40);
+    expect(report.lift.variants.reduce((a, v) => a + v.sessions, 0)).toBe(80);
     const treated = report.lift.variants.filter((v) => v.variantKey !== "control");
     expect(treated.length).toBeGreaterThan(0);
     for (const v of treated) {

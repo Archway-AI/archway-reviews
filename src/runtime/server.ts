@@ -15,9 +15,11 @@ import { createCollectionService } from "../service/collection.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
 import { createImportService } from "../service/importers.ts";
 import { createInMemoryMediaStorage, createS3MediaStorage } from "../service/media-storage.ts";
+import { createProductGroupService } from "../service/product-groups.ts";
 import { createReplyService } from "../service/replies.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
 import { createReviewCore } from "../service/review-core.ts";
+import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
 import { findTenantByPublicKey } from "../store/tenants.ts";
 import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
@@ -49,7 +51,7 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
     // Allow a short drain for clients still writing, without waiting on an
     // unbounded request or allowing the connection to be reused.
     if (!req.readableEnded) {
-      const ended = once(req, "end", { signal: AbortSignal.timeout(250) });
+      const ended = once(req, "end", { signal: AbortSignal.timeout(1000) });
       req.resume();
       await ended.catch(() => undefined);
     }
@@ -162,7 +164,17 @@ export function composeReviewsApp(
     ...services,
     resolveProductId: ({ productId }) => productId,
   });
-  const mcp = createReviewsMcpServer({ core, cro, requests, replies, importer });
+  const productGroups = createProductGroupService({ pool, clock });
+  const syndicationFeed = createSyndicationFeedService({ pool, clock });
+  const mcp = createReviewsMcpServer({
+    core,
+    cro,
+    requests,
+    replies,
+    importer,
+    productGroups,
+    syndicationFeed,
+  });
   return {
     pool,
     clock,
@@ -171,6 +183,10 @@ export function composeReviewsApp(
     requests,
     collection,
     feed,
+    replies,
+    importer,
+    productGroups,
+    syndicationFeed,
     mcp,
     host: config.host,
     port: config.port,

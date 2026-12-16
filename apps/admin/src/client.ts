@@ -156,11 +156,10 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
 
   return {
     async getModerationQueue() {
-      const res = await call<{ readonly items: readonly ModerationItem[] }>(
-        "GET",
-        "/v1/admin/moderation/queue",
-      );
-      return res.items;
+      const res = await call<
+        readonly ModerationItem[] | { readonly items: readonly ModerationItem[] }
+      >("GET", "/v1/admin/moderation/queue");
+      return "items" in res ? res.items : res;
     },
     decideReview: (reviewId, input) =>
       call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/decide`, input),

@@ -42,7 +42,7 @@ const SOFTCOVER = "pilot-book-softcover";
 const GROUP_KEY = "pilot-book-family";
 const OKENDO_ROWS = 120;
 const POWERREVIEWS_ROWS = 30;
-const CART_COUNT = 40;
+const CART_COUNT = 80;
 const RENDER_BUDGET_MS = 50;
 /** 1 through 5 stars, every one of them published and counted (16 CFR 465). */
 const RATING_CYCLE = [5, 5, 4, 5, 3, 5, 4, 2, 5, 1] as const;
