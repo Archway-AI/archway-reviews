@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { NormalizedImportRow } from "../../src/domain/import-key.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createGoogleFeedService } from "../../src/service/google-feed.ts";
 import { createImportService } from "../../src/service/importers.ts";
 import { createSyndicationFeedService } from "../../src/service/syndication-feed.ts";
 import { createWorld, DAY, lead, reviewInput, type World } from "../support/world.ts";
@@ -356,5 +357,22 @@ describe("R6 service: PowerReviews/Yotpo importers, streaming seam, and syndicat
     } finally {
       client.release();
     }
+
+    // Legacy Google feed service scopes rotation & lookup strictly to channel = 'google_v2_4'.
+    const googleService = createGoogleFeedService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+    });
+    expect(await googleService.generateFeedForToken(metaToken)).toBeNull();
+    expect(await googleService.generateFeedForToken(retailToken2)).toBeNull();
+    const { token: gLegacyToken } = await googleService.rotateToken(tenantId);
+    expect(await googleService.generateFeedForToken(gLegacyToken)).toContain(
+      "<version>2.4</version>",
+    );
+    w.clock.advance(8 * DAY);
+    // Rotating via GoogleFeedService must NOT expire Meta or Retail tokens.
+    expect(await feeds.generateFeedForToken(metaToken)).not.toBeNull();
+    expect(await feeds.generateFeedForToken(retailToken2)).not.toBeNull();
   });
 });
