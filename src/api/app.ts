@@ -3,8 +3,13 @@ import type { Clock } from "../domain/deadline.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
+import type { ImportService } from "../service/importers.ts";
+import type { ProductGroupService } from "../service/product-groups.ts";
+import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
+import type { SyndicationFeedService } from "../service/syndication-feed.ts";
+import { createAdminModerationHandler, jsonResponse } from "./admin-moderation.ts";
 import { createAdminProfileHandler, type AdminAuthContext } from "./admin-profile.ts";
 import {
   createAdminExperimentsHandler,
@@ -14,7 +19,9 @@ import {
 import { createCollectionHandler } from "./collection.ts";
 import { createGoogleFeedHandler } from "./google-feed.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
+import { createProductGroupsHandler } from "./product-groups.ts";
 import { createPublicReadHandler } from "./public-read.ts";
+import { createSyndicationFeedHandler } from "./syndication-feed.ts";
 import { createWebhooksHandler, type WebhooksHandlerDeps } from "./webhooks.ts";
 
 export interface ReviewsAppRouterDeps {
@@ -29,12 +36,26 @@ export interface ReviewsAppRouterDeps {
   readonly authenticateAdmin: (request: Request) => Promise<AdminAuthContext | null>;
   readonly resolveCheckoutTenant: (request: Request) => Promise<CheckoutBlockTenantBinding | null>;
   readonly webhooks?: Omit<WebhooksHandlerDeps, "requests" | "clock">;
+  /** Enables `POST /v1/admin/reviews/:reviewId/replies`. */
+  readonly replies?: ReplyService;
+  /** Enables `POST /v1/admin/imports`. */
+  readonly importer?: ImportService;
+  /** Enables `/v1/admin/product-groups*` and the public group rollup/reviews reads. */
+  readonly productGroups?: ProductGroupService;
+  /** Enables `/v1/admin/feeds/:channel/rotate` and `/v1/feeds/:channel/:token`. */
+  readonly syndicationFeed?: SyndicationFeedService;
+  /** Readiness probe; defaults to `select 1` on `pool`. */
+  readonly checkReady?: () => Promise<boolean>;
+  /** RFC 9728 metadata served at `/.well-known/oauth-protected-resource` when set. */
+  readonly protectedResourceMetadata?: () => unknown;
 }
 
 /**
  * Unified web-standard HTTP entrypoint for `archway-reviews`.
- * Routes public reads, signed Checkout CRO blocks, 1-tap collection forms, dual-host webhooks,
- * rotating Google v2.4 XML feeds, Admin Config-as-Code / Experiments, and governed MCP calls.
+ * Routes health/readiness, public reads, signed Checkout CRO blocks, 1-tap collection forms,
+ * dual-host webhooks, rotating Google v2.4 and multi-channel syndication feeds, Admin
+ * Config-as-Code / Experiments / Moderation / Replies / Imports / Product Groups, and governed MCP
+ * calls. R6 routes mount only when their optional service is supplied.
  */
 export function createReviewsAppHandler(
   deps: ReviewsAppRouterDeps,
@@ -59,6 +80,32 @@ export function createReviewsAppHandler(
   });
   const googleFeed = createGoogleFeedHandler({ feed: deps.feed });
   const mcp = createMcpHttpHandler({ mcp: deps.mcp, authenticate: deps.authenticateAdmin });
+  const adminModeration = createAdminModerationHandler({
+    core: deps.core,
+    requests: deps.requests,
+    authenticate: deps.authenticateAdmin,
+    ...(deps.replies ? { replies: deps.replies } : {}),
+    ...(deps.importer ? { importer: deps.importer } : {}),
+  });
+  const productGroups = deps.productGroups
+    ? createProductGroupsHandler({
+        pool: deps.pool,
+        productGroups: deps.productGroups,
+        authenticate: deps.authenticateAdmin,
+      })
+    : null;
+  const syndicationFeed = deps.syndicationFeed
+    ? createSyndicationFeedHandler({
+        syndicationFeed: deps.syndicationFeed,
+        authenticate: deps.authenticateAdmin,
+      })
+    : null;
+  const checkReady =
+    deps.checkReady ??
+    (async () => {
+      await deps.pool.query("select 1");
+      return true;
+    });
   const webhooks = createWebhooksHandler({
     ...deps.webhooks,
     requests: deps.requests,
@@ -75,11 +122,43 @@ export function createReviewsAppHandler(
         headers: { "content-type": "application/json; charset=utf-8" },
       });
     }
+    if (request.method === "GET" && (path === "/readyz" || path === "/api/ready")) {
+      const ready = await checkReady().catch(() => false);
+      return ready
+        ? jsonResponse(200, { ok: true, db: "ok" })
+        : jsonResponse(503, { ok: false, db: "unavailable" });
+    }
+    if (
+      request.method === "GET" &&
+      path === "/.well-known/oauth-protected-resource" &&
+      deps.protectedResourceMetadata
+    ) {
+      return jsonResponse(200, deps.protectedResourceMetadata());
+    }
     if (path === "/v1/checkout-blocks/render") return checkoutBlocks(request);
     if (path.startsWith("/v1/admin/profile")) return adminProfile(request);
     if (path.startsWith("/v1/admin/experiments")) return adminExperiments(request);
     if (path === "/v1/mcp" || path === "/v1/mcp/tools") return mcp(request);
+    if (
+      path.startsWith("/v1/admin/moderation/") ||
+      path.startsWith("/v1/admin/reviews/") ||
+      path === "/v1/admin/requests/health" ||
+      path === "/v1/admin/imports"
+    ) {
+      return adminModeration(request);
+    }
+    if (
+      productGroups &&
+      (path === "/v1/admin/product-groups" ||
+        path.startsWith("/v1/admin/product-groups/") ||
+        /^\/v1\/public\/[^/]+\/products\/[^/]+\/group-(?:rollup|reviews)$/.test(path))
+    ) {
+      return productGroups(request);
+    }
     if (path.startsWith("/v1/feeds/google/")) return googleFeed(request);
+    if (syndicationFeed && (path.startsWith("/v1/feeds/") || path.startsWith("/v1/admin/feeds/"))) {
+      return syndicationFeed(request);
+    }
     if (path.startsWith("/v1/webhooks/")) return webhooks(request);
     if (
       path.startsWith("/v1/collect/") ||

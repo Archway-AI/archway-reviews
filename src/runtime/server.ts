@@ -1,0 +1,267 @@
+import { createHmac } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { pathToFileURL } from "node:url";
+import pg from "pg";
+import { createReviewsAppHandler, type ReviewsAppRouterDeps } from "../api/app.ts";
+import { createAdminAuthenticator, createProtectedResourceHandler } from "../api/auth.ts";
+import { createReviewsMcpServer } from "../api/mcp.ts";
+import { systemClock, type Clock } from "../domain/deadline.ts";
+import type { ProtectedResourceConfig } from "../domain/s2s-auth.ts";
+import { createCheckoutCroService } from "../service/checkout-cro.ts";
+import { createCollectionService } from "../service/collection.ts";
+import { createGoogleFeedService } from "../service/google-feed.ts";
+import { createImportService } from "../service/importers.ts";
+import { createInMemoryMediaStorage, createS3MediaStorage } from "../service/media-storage.ts";
+import { createProductGroupService } from "../service/product-groups.ts";
+import { createReplyService } from "../service/replies.ts";
+import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
+import { createReviewCore } from "../service/review-core.ts";
+import { createSyndicationFeedService } from "../service/syndication-feed.ts";
+import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
+import { findTenantByPublicKey } from "../store/tenants.ts";
+import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
+
+const MAX_BODY = 12 * 1024 * 1024;
+
+interface ServerDeps extends ReviewsAppRouterDeps {
+  host: string;
+  port: number;
+  protectedResource: ProtectedResourceConfig;
+}
+
+async function toRequest(req: IncomingMessage, origin: string): Promise<Request | Response> {
+  const path = req.url ?? "/";
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.includes("#"))
+    return new Response(null, { status: 400 });
+  const headers = new Headers();
+  for (const [name, values] of Object.entries(req.headersDistinct)) {
+    if (!values) continue;
+    if (values.length > 1 && (name === "authorization" || name.startsWith("x-archway-")))
+      return new Response(null, { status: 400 });
+    for (const value of values) headers.append(name, value);
+  }
+  headers.delete("cf-connecting-ip");
+  headers.set("x-forwarded-for", req.socket.remoteAddress ?? "unknown");
+  // Discard remaining bytes without buffering. Let the client read the 413
+  // before the socket closes, including on a chunked upload.
+  async function tooLarge() {
+    // Allow a short drain for clients still writing, without waiting on an
+    // unbounded request or allowing the connection to be reused.
+    if (!req.readableEnded) {
+      const ended = once(req, "end", { signal: AbortSignal.timeout(1000) });
+      req.resume();
+      await ended.catch(() => undefined);
+    }
+    return new Response(null, { status: 413, headers: { connection: "close" } });
+  }
+  if (Number(headers.get("content-length")) > MAX_BODY) return tooLarge();
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > MAX_BODY) return tooLarge();
+    chunks.push(chunk);
+  }
+  const method = req.method ?? "GET";
+  if (size && (method === "GET" || method === "HEAD")) return new Response(null, { status: 400 });
+  return new Request(origin + path, {
+    method,
+    headers,
+    ...(size ? { body: Buffer.concat(chunks, size) } : {}),
+  });
+}
+
+export function createNodeReviewsServer(deps: ServerDeps) {
+  const app = createReviewsAppHandler(deps);
+  const metadata = createProtectedResourceHandler(deps.protectedResource);
+  const origin = new URL(deps.protectedResource.resourceUrl).origin;
+  async function route(request: Request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/.well-known/oauth-protected-resource") return metadata(request);
+    if (request.method === "GET" && (path === "/readyz" || path === "/api/ready")) {
+      try {
+        await deps.pool.query("SELECT 1");
+        return Response.json({ ok: true }, { headers: { "cache-control": "no-store" } });
+      } catch {
+        return Response.json(
+          { ok: false },
+          { status: 503, headers: { "cache-control": "no-store" } },
+        );
+      }
+    }
+    return app(request);
+  }
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    const input = await toRequest(req, origin);
+    const response = input instanceof Response ? input : await route(input);
+    res.statusCode = response.status;
+    response.headers.forEach((value, name) => res.setHeader(name, value));
+    const cookies = response.headers.getSetCookie();
+    if (cookies.length) res.setHeader("set-cookie", cookies);
+    if (response.body) await pipeline(Readable.fromWeb(response.body), res);
+    else res.end();
+  }
+  const server = createServer((req, res) => {
+    handle(req, res).catch(() => {
+      if (res.headersSent) res.destroy();
+      else res.writeHead(500, { connection: "close" }).end();
+    });
+  });
+  return {
+    server,
+    async start() {
+      server.listen(deps.port, deps.host);
+      await once(server, "listening");
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing TCP listener");
+      return address;
+    },
+    async close() {
+      if (server.listening)
+        await new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve())),
+        );
+    },
+  };
+}
+
+interface Adapters {
+  mailProvider?: NonNullable<RequestServiceDeps["mailProvider"]>;
+  ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
+}
+
+export function composeReviewsApp(
+  pool: pg.Pool,
+  config: RuntimeConfig,
+  clock: Clock = systemClock,
+  adapters: Adapters = {},
+) {
+  const { keyring, appBaseUrl, senderHmacSecret, media, oauth } = config;
+  const common = { pool, clock, keyring };
+  const core = createReviewCore(common);
+  const services = { ...common, core };
+  // Checkout signatures cover only the body. Bind each key to its tenant.
+  const tenantSecret = (id: string) =>
+    createHmac("sha256", config.checkoutSigningSecret).update(id).digest("hex");
+  const cro = createCheckoutCroService({ ...services, tenantSecret });
+  const requests = createRequestService({
+    ...services,
+    senderHmacSecret,
+    appBaseUrl,
+    ...(adapters.mailProvider ? { mailProvider: adapters.mailProvider } : {}),
+  });
+  const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
+  const collection = createCollectionService({ ...services, putMediaBlob: storage.putMediaBlob });
+  const feed = createGoogleFeedService(services);
+  const replies = createReplyService({
+    ...services,
+    ...(adapters.mailProvider ? { sender: requests.sender } : {}),
+  });
+  const importer = createImportService({
+    ...services,
+    resolveProductId: ({ productId }) => productId,
+  });
+  const productGroups = createProductGroupService({ pool, clock });
+  const syndicationFeed = createSyndicationFeedService({ pool, clock });
+  const mcp = createReviewsMcpServer({
+    core,
+    cro,
+    requests,
+    replies,
+    importer,
+    productGroups,
+    syndicationFeed,
+  });
+  return {
+    pool,
+    clock,
+    core,
+    cro,
+    requests,
+    collection,
+    feed,
+    replies,
+    importer,
+    productGroups,
+    syndicationFeed,
+    mcp,
+    host: config.host,
+    port: config.port,
+    authenticateAdmin: createAdminAuthenticator({
+      clock,
+      ...(config.adminHmacSecret ? { adminHmacSecret: config.adminHmacSecret } : {}),
+      ...(oauth ? { oauth } : {}),
+    }),
+    protectedResource: {
+      resourceUrl: appBaseUrl,
+      authorizationServers: oauth ? [oauth.issuer] : [],
+      scopesSupported: [],
+    },
+    async resolveCheckoutTenant(request: Request) {
+      const key = request.headers.get("x-archway-public-key");
+      const tenant = key && (await findTenantByPublicKey(pool, key));
+      return tenant ? { tenantId: tenant.id, signingSecret: tenantSecret(tenant.id) } : null;
+    },
+  } satisfies ServerDeps;
+}
+
+export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = {}) {
+  const config = parseRuntimeConfig(env);
+  const pool = new pg.Pool({ connectionString: config.databaseUrl, connectionTimeoutMillis: 5000 });
+  pool.on("error", () => console.error("Idle database connection failed"));
+  try {
+    const deps = composeReviewsApp(pool, config, systemClock, adapters);
+    const http = createNodeReviewsServer(deps);
+    // Never acknowledge a production send via the service's capture-only fallback.
+    const worker = createReviewsWorkerRunner({
+      pool,
+      clock: deps.clock,
+      core: deps.core,
+      cro: deps.cro,
+      requests: adapters.mailProvider ? deps.requests : null,
+      ...(adapters.ratingSync ? { ratingSync: adapters.ratingSync } : {}),
+      onError: ({ stage }) => console.error("Maintenance failed", stage),
+    });
+    const address = await http.start();
+    if (!adapters.mailProvider)
+      console.warn("Mail delivery unconfigured. Request jobs remain queued.");
+    if (!config.media) console.warn("Media storage is in memory and will reset on restart.");
+    worker.start(config.workerIntervalMs);
+    let closing: Promise<void> | undefined;
+    function close() {
+      closing ??= finish();
+      return closing;
+    }
+    async function finish() {
+      try {
+        await Promise.all([http.close(), worker.stop()]);
+      } finally {
+        process.off("SIGINT", shutdown);
+        process.off("SIGTERM", shutdown);
+        await pool.end();
+      }
+    }
+    function shutdown() {
+      void close().catch(() => {
+        console.error("Shutdown failed");
+        process.exitCode = 1;
+      });
+    }
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    return { address, server: http.server, close };
+  } catch (error) {
+    await pool.end();
+    throw error;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startFromEnv(process.env).catch(() => {
+    console.error("Reviews startup failed. Check runtime configuration.");
+    process.exitCode = 1;
+  });
+}

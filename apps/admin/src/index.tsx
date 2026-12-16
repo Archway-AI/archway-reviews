@@ -9,16 +9,29 @@ import {
   CardFooter,
   CardHeader,
   CardTitle,
+  Checkbox,
+  Label,
   Separator,
   type ArchwayShellNavItem,
 } from "@archwayai/ui";
+import { useId, useState } from "react";
 import type { ExperimentLiftReport } from "../../../src/domain/cro-stats.ts";
+import type { ProductGroupScope } from "../../../src/domain/product-groups.ts";
 import { REJECTION_REASONS } from "../../../src/domain/reasons.ts";
+import { lintMerchantReply, type ReplyLintRule } from "../../../src/domain/reply-lint.ts";
 import type { ProfileChange } from "../../../src/domain/reviews-profile.ts";
+import {
+  SYNDICATION_CHANNELS,
+  type SyndicationChannel,
+} from "../../../src/domain/syndication-feed.ts";
 import type { ModerationItem } from "../../../src/domain/views.ts";
 import type { ImportReport } from "../../../src/service/importers.ts";
+import type { AdminImportFormat } from "./client.ts";
 
-export type AdminSectionId = "moderation" | "requests" | "cro" | "importers" | "profile";
+export * from "./client.ts";
+
+export type AdminSectionId =
+  "moderation" | "replies" | "requests" | "cro" | "importers" | "groups" | "feeds" | "profile";
 
 /**
  * FTC 16 CFR 465 Rating-Blind Moderation Queue.
@@ -225,8 +238,55 @@ export function CheckoutCroLiftDashboard(props: {
   );
 }
 
-/** Importer Report Panel for Judge.me, Okendo & Trustpilot CSV/API batches (Unit R4). */
-export function ImporterReportPanel(props: { readonly report: ImportReport }) {
+/** Operator-facing labels for every supported vendor import format (R4 + R6). */
+export const IMPORT_FORMAT_OPTIONS: readonly {
+  readonly format: AdminImportFormat;
+  readonly vendor: string;
+  readonly label: string;
+}[] = [
+  { format: "judgeme", vendor: "Judge.me", label: "Judge.me CSV" },
+  { format: "okendo", vendor: "Okendo", label: "Okendo CSV" },
+  { format: "trustpilot", vendor: "Trustpilot", label: "Trustpilot CSV" },
+  { format: "powerreviews_csv", vendor: "PowerReviews", label: "PowerReviews CSV" },
+  { format: "powerreviews_xml", vendor: "PowerReviews", label: "PowerReviews XML" },
+  { format: "yotpo", vendor: "Yotpo", label: "Yotpo CSV" },
+];
+
+/** Picker across all 5 supported vendors (Judge.me, Okendo, Trustpilot, PowerReviews, Yotpo). */
+export function ImportFormatPicker(props: {
+  readonly selected?: AdminImportFormat;
+  readonly onSelect?: (format: AdminImportFormat) => void;
+}) {
+  return (
+    <div className="space-y-2" role="group" aria-label="Import format">
+      <h4 className="text-xs font-semibold uppercase opacity-75">Supported formats</h4>
+      <p className="text-xs opacity-75">
+        Judge.me CSV · Okendo CSV · Trustpilot CSV · PowerReviews CSV / XML · Yotpo CSV
+      </p>
+      <div className="flex flex-wrap gap-2">
+        {IMPORT_FORMAT_OPTIONS.map((opt) => (
+          <Button
+            key={opt.format}
+            size="sm"
+            variant={props.selected === opt.format ? "primary" : "secondary"}
+            aria-pressed={props.selected === opt.format}
+            data-format={opt.format}
+            onClick={() => props.onSelect?.(opt.format)}
+          >
+            {opt.label}
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Importer Report Panel for Judge.me, Okendo, Trustpilot, PowerReviews & Yotpo batches (R4/R6). */
+export function ImporterReportPanel(props: {
+  readonly report: ImportReport;
+  readonly selectedFormat?: AdminImportFormat;
+  readonly onSelectFormat?: (format: AdminImportFormat) => void;
+}) {
   const { counts } = props.report;
   return (
     <Card>
@@ -251,6 +311,12 @@ export function ImporterReportPanel(props: { readonly report: ImportReport }) {
         <div>Unmapped: {counts.unmapped}</div>
         <div>Rejected SSRF URLs: {props.report.rejectedMediaUrls.length}</div>
       </CardContent>
+      <CardFooter>
+        <ImportFormatPicker
+          {...(props.selectedFormat ? { selected: props.selectedFormat } : {})}
+          {...(props.onSelectFormat ? { onSelect: props.onSelectFormat } : {})}
+        />
+      </CardFooter>
     </Card>
   );
 }
@@ -303,6 +369,267 @@ export function ProfileConfigDiffPanel(props: {
   );
 }
 
+const REPLY_LINT_LABELS: Readonly<Record<ReplyLintRule, string>> = {
+  legal_threat: "Legal threat",
+  public_accusation: "Public accusation",
+  conditional_incentive: "Coercion / refund-for-removal",
+};
+
+export interface ReplyDraft {
+  readonly body: string;
+  readonly shownOnSite: boolean;
+  readonly emailed: boolean;
+}
+
+/**
+ * Merchant reply composer with a live FTC 16 CFR 465.7(a) lint (`lintMerchantReply`).
+ * Two independent flags: `shownOnSite` (public reply) and `emailed` (private buyer email,
+ * immutable once sent). Submission stays disabled while the lint blocks the draft.
+ */
+export function ReplyComposerPanel(props: {
+  readonly reviewId: string;
+  readonly reviewExcerpt?: string;
+  readonly initialBody?: string;
+  readonly initialShownOnSite?: boolean;
+  readonly initialEmailed?: boolean;
+  readonly submitting?: boolean;
+  readonly onSubmit?: (reviewId: string, draft: ReplyDraft) => void;
+}) {
+  const [body, setBody] = useState(props.initialBody ?? "");
+  const [shownOnSite, setShownOnSite] = useState(props.initialShownOnSite ?? true);
+  const [emailed, setEmailed] = useState(props.initialEmailed ?? false);
+  const ids = useId();
+  const lint = lintMerchantReply(body);
+  const empty = body.trim().length === 0;
+  const noChannel = !shownOnSite && !emailed;
+  const blocked = !lint.clean || empty || noChannel || props.submitting === true;
+
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <CardTitle>Reply Composer</CardTitle>
+            <CardDescription>
+              FTC 16 CFR 465.7(a) lint runs on every draft — no coercion, refund-for-removal offers,
+              or legal threats.
+            </CardDescription>
+          </div>
+          <Badge tone={lint.clean ? "ok" : "err"}>
+            {lint.clean ? "Lint clean" : `${lint.hits.length} FTC finding(s)`}
+          </Badge>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {props.reviewExcerpt ? (
+          <blockquote className="rounded-md border p-2 text-sm opacity-80">
+            {props.reviewExcerpt}
+          </blockquote>
+        ) : null}
+        <Label htmlFor={`${ids}-body`}>Reply</Label>
+        <textarea
+          id={`${ids}-body`}
+          className="w-full rounded-md border p-2 text-sm"
+          rows={4}
+          value={body}
+          onChange={(e) => setBody(e.target.value)}
+        />
+        {lint.hits.length > 0 ? (
+          <div className="flex flex-wrap gap-1" role="alert" aria-label="FTC reply lint findings">
+            {lint.hits.map((hit) => (
+              <Badge key={hit.rule} tone="warn" data-lint-rule={hit.rule}>
+                FTC 465.7(a) · {REPLY_LINT_LABELS[hit.rule]}: “{hit.match}”
+              </Badge>
+            ))}
+          </div>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id={`${ids}-shown`}
+              checked={shownOnSite}
+              onCheckedChange={(v) => setShownOnSite(v === true)}
+            />
+            <Label htmlFor={`${ids}-shown`}>Show publicly on site</Label>
+          </div>
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id={`${ids}-emailed`}
+              checked={emailed}
+              onCheckedChange={(v) => setEmailed(v === true)}
+            />
+            <Label htmlFor={`${ids}-emailed`}>Email privately to buyer</Label>
+          </div>
+        </div>
+        {emailed ? (
+          <p className="text-xs font-medium" role="note">
+            <Badge tone="warn">Immutable once emailed</Badge> The buyer email cannot be edited or
+            recalled after sending.
+          </p>
+        ) : null}
+        {noChannel ? (
+          <p className="text-xs opacity-75">Choose public, emailed, or both before sending.</p>
+        ) : null}
+      </CardContent>
+      <CardFooter>
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={blocked}
+          onClick={() => props.onSubmit?.(props.reviewId, { body, shownOnSite, emailed })}
+        >
+          Send Reply
+        </Button>
+      </CardFooter>
+    </Card>
+  );
+}
+
+const GROUP_SCOPE_LABELS: Readonly<Record<ProductGroupScope, string>> = {
+  sku_family: "SKU family",
+  bundle: "Bundle",
+  regional_store: "Regional store",
+  sister_storefront: "Sister storefront",
+};
+
+export interface ProductGroupSummary {
+  readonly groupKey: string;
+  readonly scope: ProductGroupScope;
+  readonly title: string;
+  readonly productIds: readonly string[];
+  /** Number of cross-store share grants that flow this group into other storefronts. */
+  readonly shareCount?: number;
+}
+
+/** SKU-family, bundle, regional-store & sister-storefront review sharing groups (R6). */
+export function ProductGroupsPanel(props: {
+  readonly groups: readonly ProductGroupSummary[];
+  readonly onCreateGroup?: () => void;
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <CardTitle>Product Review Groups</CardTitle>
+            <CardDescription>
+              Share published reviews across SKU families, bundles, and sister storefronts. Every
+              rating from 1 to 5 flows into the rollup.
+            </CardDescription>
+          </div>
+          {props.onCreateGroup ? (
+            <Button size="sm" variant="secondary" onClick={props.onCreateGroup}>
+              New Group
+            </Button>
+          ) : null}
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {props.groups.length === 0 ? (
+          <p className="text-sm opacity-75">No product groups yet.</p>
+        ) : (
+          props.groups.map((g) => (
+            <div
+              key={g.groupKey}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3"
+            >
+              <div>
+                <div className="font-medium">{g.title}</div>
+                <div className="text-xs font-mono opacity-75">{g.groupKey}</div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone="accent" data-scope={g.scope}>
+                  {GROUP_SCOPE_LABELS[g.scope]}
+                </Badge>
+                <Badge tone="neutral">{g.productIds.length} products</Badge>
+                <Badge tone={(g.shareCount ?? 0) > 0 ? "ok" : "neutral"}>
+                  {g.shareCount ?? 0} cross-store shares
+                </Badge>
+              </div>
+            </div>
+          ))
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+const SYNDICATION_CHANNEL_LABELS: Readonly<Record<SyndicationChannel, string>> = {
+  google_v2_4: "Google Product Reviews v2.4",
+  meta_commerce: "Meta Commerce",
+  tiktok_shop: "TikTok Shop",
+  retail_syndication: "Retail Syndication",
+};
+
+export interface SyndicationFeedStatus {
+  readonly lastExportCount?: number;
+  readonly lastExportedAt?: string;
+}
+
+/**
+ * Multi-channel syndication feeds (R6). Shows export status and token rotation only; stored
+ * token hashes are never accepted as props, so they can never render.
+ */
+export function SyndicationFeedsPanel(props: {
+  readonly status?: Readonly<Partial<Record<SyndicationChannel, SyndicationFeedStatus>>>;
+  readonly onRotateToken?: (channel: SyndicationChannel) => void;
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Syndication Feeds</CardTitle>
+        <CardDescription>
+          Low-star reviews are never dropped from any channel (16 CFR 465). Rotating a token
+          invalidates the previous feed URL.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {SYNDICATION_CHANNELS.map((channel) => {
+          const s = props.status?.[channel];
+          return (
+            <div
+              key={channel}
+              data-channel={channel}
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3"
+            >
+              <div>
+                <div className="font-medium">{SYNDICATION_CHANNEL_LABELS[channel]}</div>
+                <div className="text-xs font-mono opacity-75">{channel}</div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {s?.lastExportCount !== undefined ? (
+                  <Badge tone="neutral">
+                    {s.lastExportCount.toLocaleString("en-US")} reviews exported
+                  </Badge>
+                ) : (
+                  <Badge tone="neutral">No export yet</Badge>
+                )}
+                {s?.lastExportedAt ? (
+                  <time className="text-xs opacity-75" dateTime={s.lastExportedAt}>
+                    {s.lastExportedAt}
+                  </time>
+                ) : null}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => props.onRotateToken?.(channel)}
+                >
+                  Rotate Feed Token
+                </Button>
+              </div>
+            </div>
+          );
+        })}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Spreads an optional prop only when defined (`exactOptionalPropertyTypes`). */
+function pick<K extends string, V>(key: K, value: V | undefined): Partial<Record<K, V>> {
+  return (value === undefined ? {} : { [key]: value }) as Partial<Record<K, V>>;
+}
+
 /** Complete Archway Reviews Admin Shell built on `@archwayai/ui` v3 primitives. */
 export function ReviewsAdminApp(props: {
   readonly activeSection: AdminSectionId;
@@ -318,6 +645,18 @@ export function ReviewsAdminApp(props: {
     readonly planHash: string;
     readonly changes: readonly ProfileChange[];
   };
+  readonly replyTarget?: { readonly reviewId: string; readonly reviewExcerpt?: string };
+  readonly productGroups?: readonly ProductGroupSummary[];
+  readonly feedStatus?: Readonly<Partial<Record<SyndicationChannel, SyndicationFeedStatus>>>;
+  readonly selectedImportFormat?: AdminImportFormat;
+  readonly onPublish?: (reviewId: string, revisionN: number) => void;
+  readonly onReject?: (reviewId: string, revisionN: number, reason: string) => void;
+  readonly onSubmitReply?: (reviewId: string, draft: ReplyDraft) => void;
+  readonly onRefreshRollups?: () => void;
+  readonly onSelectImportFormat?: (format: AdminImportFormat) => void;
+  readonly onCreateGroup?: () => void;
+  readonly onRotateFeedToken?: (channel: SyndicationChannel) => void;
+  readonly onApplyProfile?: () => void;
 }) {
   const nav: readonly ArchwayShellNavItem[] = [
     {
@@ -326,9 +665,12 @@ export function ReviewsAdminApp(props: {
       href: "#moderation",
       count: props.queueItems.length,
     },
+    { id: "replies", label: "Replies", href: "#replies" },
     { id: "requests", label: "Request Health", href: "#requests" },
     { id: "cro", label: "Checkout CRO", href: "#cro" },
     { id: "importers", label: "Importers", href: "#importers" },
+    { id: "groups", label: "Product Groups", href: "#groups" },
+    { id: "feeds", label: "Syndication Feeds", href: "#feeds" },
     { id: "profile", label: "reviews-profile.json", href: "#profile" },
   ];
 
@@ -340,21 +682,85 @@ export function ReviewsAdminApp(props: {
       activeId={props.activeSection}
     >
       <div className="space-y-6 p-6">
-        <BlindModerationQueuePanel items={props.queueItems} />
-        {props.requestHealth ? (
-          <RequestHealthCard
-            byState={props.requestHealth.byState}
-            byExitReason={props.requestHealth.byExitReason}
+        <section id="moderation">
+          <BlindModerationQueuePanel
+            items={props.queueItems}
+            {...pick("onPublish", props.onPublish)}
+            {...pick("onReject", props.onReject)}
           />
+        </section>
+        {props.replyTarget ? (
+          <section id="replies">
+            <ReplyComposerPanel
+              reviewId={props.replyTarget.reviewId}
+              {...pick("reviewExcerpt", props.replyTarget.reviewExcerpt)}
+              {...pick("onSubmit", props.onSubmitReply)}
+            />
+          </section>
         ) : null}
-        {props.croReport ? <CheckoutCroLiftDashboard report={props.croReport} /> : null}
-        {props.importReport ? <ImporterReportPanel report={props.importReport} /> : null}
-        {props.profilePlan ? (
-          <ProfileConfigDiffPanel
-            baseVersion={props.profilePlan.baseVersion}
-            planHash={props.profilePlan.planHash}
-            changes={props.profilePlan.changes}
+        {props.requestHealth ? (
+          <section id="requests">
+            <RequestHealthCard
+              byState={props.requestHealth.byState}
+              byExitReason={props.requestHealth.byExitReason}
+            />
+          </section>
+        ) : null}
+        {props.croReport ? (
+          <section id="cro">
+            <CheckoutCroLiftDashboard
+              report={props.croReport}
+              {...pick("onRefreshRollups", props.onRefreshRollups)}
+            />
+          </section>
+        ) : null}
+        <section id="importers">
+          {props.importReport ? (
+            <ImporterReportPanel
+              report={props.importReport}
+              {...pick("selectedFormat", props.selectedImportFormat)}
+              {...pick("onSelectFormat", props.onSelectImportFormat)}
+            />
+          ) : (
+            <Card>
+              <CardHeader>
+                <CardTitle>Importers</CardTitle>
+                <CardDescription>
+                  Idempotent vendor imports with erasure tombstones &amp; SSRF media guards.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <ImportFormatPicker
+                  {...pick("selected", props.selectedImportFormat)}
+                  {...pick("onSelect", props.onSelectImportFormat)}
+                />
+              </CardContent>
+            </Card>
+          )}
+        </section>
+        {props.productGroups ? (
+          <section id="groups">
+            <ProductGroupsPanel
+              groups={props.productGroups}
+              {...pick("onCreateGroup", props.onCreateGroup)}
+            />
+          </section>
+        ) : null}
+        <section id="feeds">
+          <SyndicationFeedsPanel
+            {...pick("status", props.feedStatus)}
+            {...pick("onRotateToken", props.onRotateFeedToken)}
           />
+        </section>
+        {props.profilePlan ? (
+          <section id="profile">
+            <ProfileConfigDiffPanel
+              baseVersion={props.profilePlan.baseVersion}
+              planHash={props.profilePlan.planHash}
+              changes={props.profilePlan.changes}
+              {...pick("onApply", props.onApplyProfile)}
+            />
+          </section>
         ) : null}
       </div>
     </ArchwayAppShell>

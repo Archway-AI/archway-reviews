@@ -2,10 +2,14 @@ import type { Actor } from "../domain/actor.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
+import { isSyndicationChannel } from "../domain/syndication-feed.ts";
 import type { ImportService } from "../service/importers.ts";
+import type { ProductGroupService } from "../service/product-groups.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
+import type { SyndicationFeedService } from "../service/syndication-feed.ts";
+import { IMPORT_FORMATS, isImportFormat, runImport } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 
 export interface McpToolDefinition {
@@ -81,11 +85,50 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "reviews_import_csv",
-    description: "Run an idempotent Judge.me, Okendo, or Trustpilot CSV import.",
+    description:
+      "Run an idempotent import: { format, payload } for judgeme, okendo, trustpilot, powerreviews_csv, powerreviews_xml, yotpo (legacy { source, csv } still accepted).",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
+    name: "reviews_import_batch",
+    description: "Alias of reviews_import_csv for non-CSV formats such as powerreviews_xml.",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
+    name: "reviews_product_groups_list",
+    description: "List SKU-family, bundle, regional and sister-store product review groups.",
+    readOnly: true,
+    personOnly: false,
+  },
+  {
+    name: "reviews_product_group_upsert",
+    description: "Create or update a product review group { groupKey, scope, title, members? }.",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
+    name: "reviews_product_group_rollup",
+    description:
+      "Deduplicated rating rollup for a product across its groups and cross-store shares (all 1-5 stars count).",
+    readOnly: true,
+    personOnly: false,
+  },
+  {
+    name: "reviews_syndication_token_rotate",
+    description:
+      "Rotate the feed path token for google_v2_4, meta_commerce, tiktok_shop or retail_syndication.",
     readOnly: false,
     personOnly: true,
   },
 ] as const;
+
+const PRODUCT_GROUP_TOOLS: ReadonlySet<string> = new Set([
+  "reviews_product_groups_list",
+  "reviews_product_group_upsert",
+  "reviews_product_group_rollup",
+]);
 
 export interface ReviewsMcpServerDeps {
   readonly core: ReviewCore;
@@ -93,6 +136,8 @@ export interface ReviewsMcpServerDeps {
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies: ReplyService;
   readonly importer: ImportService;
+  readonly productGroups?: ProductGroupService;
+  readonly syndicationFeed?: SyndicationFeedService;
 }
 
 export interface ReviewsMcpServer {
@@ -111,8 +156,18 @@ export interface ReviewsMcpServer {
  * approvals on mutations.
  */
 export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpServer {
+  const productGroups = (): ProductGroupService => {
+    if (!deps.productGroups) throw new ReviewError("not_found", { tool: "product_groups" });
+    return deps.productGroups;
+  };
+
   return {
-    listTools: () => REVIEWS_MCP_TOOLS,
+    listTools: () =>
+      REVIEWS_MCP_TOOLS.filter(
+        (tool) =>
+          (deps.productGroups || !PRODUCT_GROUP_TOOLS.has(tool.name)) &&
+          (deps.syndicationFeed || tool.name !== "reviews_syndication_token_rotate"),
+      ),
 
     async callTool(auth, toolName, args) {
       switch (toolName) {
@@ -205,19 +260,47 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
         case "reviews_requests_health":
           return deps.requests.healthCard(auth.tenantId);
 
-        case "reviews_import_csv": {
+        case "reviews_import_csv":
+        case "reviews_import_batch": {
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          if (typeof args.csv !== "string") {
-            throw new ReviewError("invalid_command", { field: "csv" });
+          const format = args.format ?? args.source;
+          const payload = args.payload ?? args.csv;
+          if (!isImportFormat(format)) {
+            throw new ReviewError("invalid_command", { field: "format", formats: IMPORT_FORMATS });
           }
-          if (args.source === "judgeme")
-            return deps.importer.importJudgemeCsv(auth.tenantId, args.csv);
-          if (args.source === "okendo")
-            return deps.importer.importOkendoCsv(auth.tenantId, args.csv);
-          if (args.source === "trustpilot") {
-            return deps.importer.importTrustpilotCsv(auth.tenantId, args.csv);
+          if (typeof payload !== "string") {
+            throw new ReviewError("invalid_command", { field: "payload" });
           }
-          throw new ReviewError("invalid_command", { field: "source" });
+          return runImport(deps.importer, auth.tenantId, format, payload);
+        }
+
+        case "reviews_product_groups_list":
+          return productGroups().listGroups(auth.tenantId);
+
+        case "reviews_product_group_upsert": {
+          const groups = productGroups();
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          const { members, ...group } = args;
+          const saved = await groups.upsertGroup(auth.tenantId, group);
+          return members === undefined
+            ? saved
+            : groups.addMembers(auth.tenantId, saved.groupKey, members);
+        }
+
+        case "reviews_product_group_rollup": {
+          if (typeof args.productId !== "string") {
+            throw new ReviewError("invalid_command", { field: "productId" });
+          }
+          return productGroups().rollup(auth.tenantId, args.productId);
+        }
+
+        case "reviews_syndication_token_rotate": {
+          if (!deps.syndicationFeed) throw new ReviewError("not_found", { tool: toolName });
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          if (typeof args.channel !== "string" || !isSyndicationChannel(args.channel)) {
+            throw new ReviewError("invalid_command", { field: "channel" });
+          }
+          return deps.syndicationFeed.rotateChannelToken(auth.tenantId, args.channel);
         }
 
         default:

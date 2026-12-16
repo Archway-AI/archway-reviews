@@ -1,0 +1,226 @@
+import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
+import { isRecord } from "../domain/policy.ts";
+import type { ImportReport, ImportService } from "../service/importers.ts";
+import type { ReplyService } from "../service/replies.ts";
+import type { RequestService } from "../service/requests.ts";
+import type { ReviewCore } from "../service/review-core.ts";
+import type { AdminAuthContext } from "./admin-profile.ts";
+
+const JSON_HEADERS = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
+
+export function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
+}
+
+export async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed: unknown = await request.json();
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A malformed escape is a path nobody has: null, so callers answer 404 rather than 500. */
+export function decodePathSegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+}
+
+const STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
+  actor_not_allowed: 403,
+  not_found: 404,
+  decision_not_found: 404,
+  stale_revision: 409,
+  command_conflict: 409,
+  illegal_transition: 409,
+  no_pending_revision: 409,
+  review_undecided: 409,
+  decision_not_revertable: 409,
+  erasure_jobs_pending: 409,
+  invalid_content: 422,
+  reason_required: 422,
+  reason_unknown: 422,
+  evidence_required: 422,
+  evidence_invalid: 422,
+  evidence_kind_not_allowed: 422,
+  flag_not_found: 422,
+  flag_check_mismatch: 422,
+  flag_cleared: 422,
+  flag_cited: 422,
+  quote_not_in_review: 422,
+  note_too_short: 422,
+};
+
+/** `ReviewError` → `{ error: code, detail? }` with 400/403/404/409/422; anything else is a 500. */
+export function reviewErrorResponse(error: unknown): Response {
+  if (!(error instanceof ReviewError)) return jsonResponse(500, { error: "internal_error" });
+  const status = STATUS_BY_CODE[error.code] ?? 400;
+  return jsonResponse(
+    status,
+    error.detail === undefined
+      ? { error: error.code }
+      : { error: error.code, detail: error.detail },
+  );
+}
+
+export const IMPORT_FORMATS = [
+  "judgeme",
+  "okendo",
+  "trustpilot",
+  "powerreviews_csv",
+  "powerreviews_xml",
+  "yotpo",
+] as const;
+export type ImportFormat = (typeof IMPORT_FORMATS)[number];
+
+export function isImportFormat(value: unknown): value is ImportFormat {
+  return typeof value === "string" && (IMPORT_FORMATS as readonly string[]).includes(value);
+}
+
+/** One table from format to importer, shared by the HTTP route and the MCP tools. */
+export function runImport(
+  importer: ImportService,
+  tenantId: string,
+  format: ImportFormat,
+  payload: string,
+): Promise<ImportReport> {
+  switch (format) {
+    case "judgeme":
+      return importer.importJudgemeCsv(tenantId, payload);
+    case "okendo":
+      return importer.importOkendoCsv(tenantId, payload);
+    case "trustpilot":
+      return importer.importTrustpilotCsv(tenantId, payload);
+    case "powerreviews_csv":
+      return importer.importPowerReviewsCsv(tenantId, payload);
+    case "powerreviews_xml":
+      return importer.importPowerReviewsXml(tenantId, payload);
+    case "yotpo":
+      return importer.importYotpoCsv(tenantId, payload);
+  }
+}
+
+export interface AdminModerationHandlerDeps {
+  readonly core: Pick<ReviewCore, "moderationQueue" | "moderationItem" | "decide">;
+  readonly requests: Pick<RequestService, "healthCard">;
+  readonly replies?: Pick<ReplyService, "postReply">;
+  readonly importer?: ImportService;
+  readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
+}
+
+/**
+ * Admin moderation, replies, request health and imports:
+ *   GET  /v1/admin/moderation/queue
+ *   GET  /v1/admin/moderation/items/:reviewId
+ *   POST /v1/admin/moderation/items/:reviewId/decide   { decision, commandId }
+ *   POST /v1/admin/reviews/:reviewId/replies           { body, shownOnSite, emailed }
+ *   GET  /v1/admin/requests/health
+ *   POST /v1/admin/imports                             { format, payload }
+ *
+ * Queue and item reads are the core's rating-blind views (16 CFR 465). Every mutation is
+ * person-only, and the decision body goes to `core.decide` unread, so its closed reasons and
+ * unknown-field refusal (a `rating` included) stay the only gate.
+ */
+export function createAdminModerationHandler(
+  deps: AdminModerationHandlerDeps,
+): (request: Request) => Promise<Response> {
+  return async (request) => {
+    const auth = await deps.authenticate(request);
+    if (!auth) return jsonResponse(401, { error: "unauthorized" });
+
+    const rest = new URL(request.url).pathname.replace(/\/+$/, "").replace(/^\/v1\/admin\//, "");
+    const withId = /^(moderation\/items|reviews)\/([^/]+)(\/.*)?$/.exec(rest);
+    const route = `${request.method} ${withId ? `${withId[1]}/:id${withId[3] ?? ""}` : rest}`;
+    const id = decodePathSegment(withId?.[2] ?? "");
+    if (id === null) return jsonResponse(404, { error: "not_found" });
+
+    try {
+      switch (route) {
+        case "GET moderation/queue":
+          return jsonResponse(200, await deps.core.moderationQueue(auth.tenantId));
+
+        case "GET moderation/items/:id":
+          return jsonResponse(200, await deps.core.moderationItem(auth.tenantId, id));
+
+        case "POST moderation/items/:id/decide": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          const body = await readJsonBody(request);
+          if (!body || typeof body.commandId !== "string" || !("decision" in body)) {
+            throw new ReviewError("invalid_command", { expected: "{ decision, commandId }" });
+          }
+          const record = await deps.core.decide(
+            auth.tenantId,
+            id,
+            body.decision,
+            auth.actor,
+            body.commandId,
+          );
+          return jsonResponse(200, record);
+        }
+
+        case "POST reviews/:id/replies": {
+          if (!deps.replies) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          const body = await readJsonBody(request);
+          if (
+            !body ||
+            typeof body.body !== "string" ||
+            typeof body.shownOnSite !== "boolean" ||
+            typeof body.emailed !== "boolean"
+          ) {
+            throw new ReviewError("invalid_command", {
+              expected: "{ body, shownOnSite, emailed }",
+            });
+          }
+          const reply = await deps.replies.postReply(
+            auth.tenantId,
+            id,
+            {
+              body: body.body,
+              shownOnSite: body.shownOnSite,
+              emailed: body.emailed,
+              ...(typeof body.recipientEmail === "string"
+                ? { recipientEmail: body.recipientEmail }
+                : {}),
+              ...(typeof body.leadOverride === "boolean"
+                ? { leadOverride: body.leadOverride }
+                : {}),
+            },
+            auth.actor,
+          );
+          return jsonResponse(201, reply);
+        }
+
+        case "GET requests/health":
+          return jsonResponse(200, await deps.requests.healthCard(auth.tenantId));
+
+        case "POST imports": {
+          if (!deps.importer) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          const body = await readJsonBody(request);
+          if (!body || !isImportFormat(body.format) || typeof body.payload !== "string") {
+            throw new ReviewError("invalid_command", {
+              expected: "{ format, payload }",
+              formats: IMPORT_FORMATS,
+            });
+          }
+          return jsonResponse(
+            200,
+            await runImport(deps.importer, auth.tenantId, body.format, body.payload),
+          );
+        }
+      }
+      return jsonResponse(404, { error: "not_found" });
+    } catch (error) {
+      return reviewErrorResponse(error);
+    }
+  };
+}

@@ -29,7 +29,10 @@ export interface SyndicationFeedService {
     tenantId: string,
     channel: SyndicationChannel,
   ): Promise<{ readonly token: string }>;
-  generateFeedForToken(token: string): Promise<{
+  generateFeedForToken(
+    token: string,
+    expectedChannel?: SyndicationChannel,
+  ): Promise<{
     readonly channel: SyndicationChannel;
     readonly contentType: string;
     readonly body: string;
@@ -214,13 +217,16 @@ export function createSyndicationFeedService(
       return { token };
     },
 
-    async generateFeedForToken(token) {
+    async generateFeedForToken(token, expectedChannel) {
+      if (expectedChannel !== undefined && !isSyndicationChannel(expectedChannel)) return null;
       const now = clock.now();
       const tokenRow = await pool.query<{ tenant_id: string; channel: string }>(
         `select tenant_id, channel from feed_token
-         where token_hash = $1 and (expires_at is null or expires_at > $2)
+         where token_hash = $1
+           and ($3::text is null or channel = $3)
+           and (expires_at is null or expires_at > $2)
          limit 1`,
-        [hashFeedToken(token), now],
+        [hashFeedToken(token), now, expectedChannel ?? null],
       );
       const found = tokenRow.rows[0];
       if (!found || !isSyndicationChannel(found.channel)) return null;

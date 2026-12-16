@@ -246,7 +246,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           throw new ReviewError("invalid_content", { reason: "max_images_exceeded" });
         }
 
-        return insertSanitizedMedia(db, {
+        const inserted = await insertSanitizedMedia(db, {
           tenantId: claims.tenantId,
           reviewId,
           storageKey,
@@ -257,13 +257,15 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           height: checked.height,
           now,
         });
-      });
 
-      await putMediaBlob?.({
-        tenantId: claims.tenantId,
-        storageKey: saved.storageKey,
-        mimeType: checked.mimeType,
-        bytes: checked.sanitizedBytes,
+        await putMediaBlob?.({
+          tenantId: claims.tenantId,
+          storageKey: inserted.storageKey,
+          mimeType: checked.mimeType,
+          bytes: checked.sanitizedBytes,
+        });
+
+        return inserted;
       });
 
       return {
