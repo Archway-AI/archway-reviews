@@ -55,6 +55,7 @@ import type {
   ModerationItem,
   PublishedContextView,
 } from "../domain/views.ts";
+import { refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { isPgError, withTenantTransaction, withTransaction, type Db } from "../store/db.ts";
 import {
   decisionByCommandId,
@@ -485,6 +486,8 @@ async function applyDecision(
       decisionId: record.id,
       now,
     });
+    await db.query("select set_config('app.tenant_id', $1, true)", [review.tenantId]);
+    await refreshStoreRatingSummary(db, review.tenantId, now);
   }
   return record;
 }
@@ -577,6 +580,8 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
       decisionId: null,
       now,
     });
+    await db.query("select set_config('app.tenant_id', $1, true)", [review.tenantId]);
+    await refreshStoreRatingSummary(db, review.tenantId, now);
   }
 }
 

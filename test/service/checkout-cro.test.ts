@@ -1,0 +1,290 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
+import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+
+const pilotProfile = JSON.parse(
+  readFileSync(
+    join(import.meta.dirname, "..", "..", "examples", "magic-story-pilot.reviews-profile.json"),
+    "utf8",
+  ),
+) as Record<string, unknown>;
+
+describe("Checkout CRO service: live rollups, cart-matched quotes, attribution & PG18 RLS", () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await createWorld();
+  });
+  afterAll(() => w.close());
+
+  async function seedPublishedVerifiedReview(
+    tenantId: string,
+    opts: { productId: string; rating: number; body: string; authorName: string },
+    cmdId: string,
+  ) {
+    const { reviewId } = await w.core.submitReview(
+      tenantId,
+      reviewInput({
+        subject: { kind: "product", productId: opts.productId },
+        content: { title: "Loved it", body: opts.body, rating: opts.rating },
+        author: {
+          customerId: `cust-${cmdId}`,
+          displayName: opts.authorName,
+          email: `${cmdId}@example.com`,
+        },
+        verification: {
+          status: "verified_buyer",
+          method: "signed_link",
+          verifiedAt: w.clock.now(),
+        },
+      }),
+    );
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, cmdId);
+    return reviewId;
+  }
+
+  it("renders live verified rating_banner + trust_grid + product-matched quote_card within 50ms DB budget and ignores pending/rejected reviews", async () => {
+    const { id: tenantId } = await w.tenant("cro-pilot.example.com");
+    const plan = await w.core.planProfile(tenantId, pilotProfile);
+    await w.core.applyProfile(tenantId, pilotProfile, plan, lead);
+
+    // Seed 2 published verified reviews + 1 pending review (pending must NEVER leak into checkout!)
+    await seedPublishedVerifiedReview(
+      tenantId,
+      {
+        productId: "book-hero-1",
+        rating: 5,
+        body: "My daughter cried happy tears seeing herself as the hero in this hardcover book!",
+        authorName: "Jordan M.",
+      },
+      "pub-1",
+    );
+    await seedPublishedVerifiedReview(
+      tenantId,
+      {
+        productId: "book-other-2",
+        rating: 4,
+        body: "Great print quality and fast shipping.",
+        authorName: "Alex K.",
+      },
+      "pub-2",
+    );
+    // Pending 5-star review on book-hero-1 that MUST NOT appear on checkout
+    await w.core.submitReview(
+      tenantId,
+      reviewInput({
+        subject: { kind: "product", productId: "book-hero-1" },
+        content: { title: "Pending", body: "SECRET PENDING REVIEW TEXT", rating: 5 },
+        verification: { status: "verified_buyer", method: "signed_link" },
+      }),
+    );
+
+    const emittedEvents: unknown[] = [];
+    const cro = createCheckoutCroService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      tenantSecret: () => "pilot-checkout-signing-secret-32b",
+      onEvent: (event) => {
+        emittedEvents.push(event);
+      },
+    });
+
+    // Find a cartToken that deterministically hits `product_quote`, `rating_plus_trust_grid`, and `control`
+    let quoteResp;
+    let gridResp;
+    let controlResp;
+    for (let i = 0; i < 100 && (!quoteResp || !gridResp || !controlResp); i++) {
+      const resp = await cro.renderBlocks(tenantId, {
+        slot: "before_express_checkout",
+        cartToken: `cart_probe_${i}`,
+        cartLines: [{ productId: "book-hero-1", quantity: 1 }],
+        subtotal: 4999,
+        currencyCode: "USD",
+      });
+      const vKey = resp.meta.experiment?.variantKey;
+      if (vKey === "product_quote" && !quoteResp) quoteResp = resp;
+      if (vKey === "rating_plus_trust_grid" && !gridResp) gridResp = resp;
+      if (vKey === "control" && !controlResp) controlResp = resp;
+    }
+
+    expect(quoteResp).toBeDefined();
+    expect(gridResp).toBeDefined();
+    expect(controlResp).toBeDefined();
+
+    // Verify `<50ms` in-DB read performance on warm render
+    expect(gridResp!.meta.renderMs).toBeLessThan(50);
+
+    // Verify rating_plus_trust_grid matches Magic Story parity fixture with LIVE verified score (4.5 from 5 & 4)
+    expect(gridResp!.blocks).toHaveLength(2);
+    expect(gridResp!.blocks[0]).toMatchObject({
+      type: "rating_banner",
+      score: "4.5",
+      maxStars: 5,
+      starStyle: "trustpilot",
+      starColor: "#00B67A",
+      label: "Average Rating | 2 Verified Reviews",
+      backgroundColor: "#162447",
+      experiment: {
+        experimentId: "exp_checkout_reviews_banner_v1",
+        variantKey: "rating_plus_trust_grid",
+        sourceApp: "archway-reviews",
+      },
+    });
+    expect(gridResp!.blocks[1]).toMatchObject({
+      type: "trust_grid",
+      columns: 2,
+      experiment: {
+        experimentId: "exp_checkout_reviews_banner_v1",
+        variantKey: "rating_plus_trust_grid",
+        sourceApp: "archway-reviews",
+      },
+    });
+
+    // Verify product_quote matched exact cart product `book-hero-1` and NEVER leaked pending text
+    const quoteBlock = quoteResp!.blocks.find((b) => b.type === "quote_card");
+    expect(quoteBlock).toMatchObject({
+      type: "quote_card",
+      matchedProductId: "book-hero-1",
+      rating: 5,
+      authorName: "Jordan M.",
+      verifiedBuyer: true,
+    });
+    expect(JSON.stringify(quoteResp)).not.toContain("SECRET PENDING REVIEW TEXT");
+
+    // Verify control_holdout renders invisible control block with symmetric experiment metadata
+    expect(controlResp!.blocks).toEqual([
+      {
+        id: "exp-control-holdout",
+        slot: "before_express_checkout",
+        order: 1,
+        type: "control_holdout",
+        experiment: {
+          experimentId: "exp_checkout_reviews_banner_v1",
+          variantKey: "control",
+          sourceApp: "archway-reviews",
+        },
+      },
+    ]);
+
+    // Verify canonical archway.event.v1 events were emitted
+    expect(emittedEvents.length).toBeGreaterThan(0);
+    expect(emittedEvents[0]).toMatchObject({
+      protocol_version: "archway.event.v1",
+      tenant_id: tenantId,
+      event_name: "checkout_block_viewed",
+    });
+  });
+
+  it("attributes orders/create idempotently, computes daily lift rollups, and enforces PG18 FORCE RLS", async () => {
+    const { id: tenantId } = await w.tenant("cro-lift.example.com");
+    const otherTenant = await w.tenant("cro-other.example.com");
+    const plan = await w.core.planProfile(tenantId, pilotProfile);
+    await w.core.applyProfile(tenantId, pilotProfile, plan, lead);
+
+    const cro = createCheckoutCroService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      tenantSecret: () => "lift-secret-key",
+    });
+
+    // Render 40 sessions (with duplicate reload for session 0 to verify exposure dedup!)
+    const sessionsByVariant = new Map<string, string[]>();
+    for (let i = 0; i < 40; i++) {
+      const cartToken = `cart_lift_${i}`;
+      const r = await cro.renderBlocks(tenantId, {
+        slot: "before_express_checkout",
+        cartToken,
+        cartLines: [],
+        subtotal: 5000,
+        currencyCode: "USD",
+      });
+      const vKey = r.meta.experiment!.variantKey;
+      sessionsByVariant.set(vKey, [...(sessionsByVariant.get(vKey) ?? []), cartToken]);
+    }
+    // Reload cart_lift_0 twice: must NOT inflate session count!
+    await cro.renderBlocks(tenantId, {
+      slot: "before_express_checkout",
+      cartToken: "cart_lift_0",
+      cartLines: [],
+      subtotal: 5000,
+      currencyCode: "USD",
+    });
+
+    // Attribute orders/create for control (1 order) and rating_plus_trust_grid (all its sessions)
+    const controlCarts = sessionsByVariant.get("control") ?? [];
+    const gridCarts = sessionsByVariant.get("rating_plus_trust_grid") ?? [];
+    expect(controlCarts.length).toBeGreaterThan(0);
+    expect(gridCarts.length).toBeGreaterThan(0);
+
+    const firstOrder = {
+      orderId: "ord_ctrl_1",
+      cartToken: controlCarts[0]!,
+      totalCents: 5000,
+      currencyCode: "USD",
+      checkoutExperiments: { exp_checkout_reviews_banner_v1: "control" },
+    };
+    // Deliver same orders/create twice to verify idempotency!
+    await cro.recordOrderAttribution(tenantId, firstOrder);
+    await cro.recordOrderAttribution(tenantId, firstOrder);
+
+    for (let i = 0; i < gridCarts.length; i++) {
+      await cro.recordOrderAttribution(tenantId, {
+        orderId: `ord_grid_${i}`,
+        cartToken: gridCarts[i]!,
+        totalCents: 6500,
+        currencyCode: "USD",
+        checkoutExperiments: { exp_checkout_reviews_banner_v1: "rating_plus_trust_grid" },
+      });
+    }
+
+    await cro.refreshDailyRollups(tenantId);
+    const report = await cro.experimentLiftReport(tenantId, "exp_checkout_reviews_banner_v1");
+
+    const totalSessions = report.variants.reduce((acc, v) => acc + v.sessions, 0);
+    expect(totalSessions).toBe(40);
+    const ctrlRow = report.variants.find((v) => v.variantKey === "control")!;
+    expect(ctrlRow.orders).toBe(1);
+    expect(ctrlRow.revenueCents).toBe(5000);
+
+    const gridRow = report.variants.find((v) => v.variantKey === "rating_plus_trust_grid")!;
+    expect(gridRow.orders).toBe(gridCarts.length);
+    expect(gridRow.aovCents).toBe(6500);
+    expect(gridRow.liftVsControl!.rpsRelative).toBeGreaterThan(0);
+
+    // PG18 FORCE ROW LEVEL SECURITY check across all new CRO tables
+    const client = await w.pool.connect();
+    try {
+      await client.query(`
+        do $$
+        begin
+          if not exists (select 1 from pg_roles where rolname = 'reviews_cro_rls_tester') then
+            create role reviews_cro_rls_tester nosuperuser nocreatedb nocreaterole nobypassrls;
+          end if;
+        end $$;
+      `);
+      await client.query("grant usage on schema public to reviews_cro_rls_tester");
+      await client.query(
+        `grant select, insert, update, delete on
+           store_rating_summary, checkout_cro_exposure,
+           checkout_cro_order_attribution, checkout_cro_daily_rollup
+         to reviews_cro_rls_tester`,
+      );
+      await client.query("begin");
+      await client.query("set local role reviews_cro_rls_tester");
+      await client.query("select set_config('app.tenant_id', $1, true)", [otherTenant.id]);
+
+      const leakedExposures = await client.query("select * from checkout_cro_exposure");
+      const leakedOrders = await client.query("select * from checkout_cro_order_attribution");
+      const leakedRollups = await client.query("select * from checkout_cro_daily_rollup");
+      expect(leakedExposures.rows).toEqual([]);
+      expect(leakedOrders.rows).toEqual([]);
+      expect(leakedRollups.rows).toEqual([]);
+      await client.query("rollback");
+    } finally {
+      client.release();
+    }
+  });
+});

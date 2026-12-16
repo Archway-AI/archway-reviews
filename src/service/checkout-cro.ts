@@ -1,0 +1,296 @@
+import type pg from "pg";
+import {
+  assignExperimentVariant,
+  buildCheckoutBlockViewedEvent,
+  buildCheckoutExperimentConvertedEvent,
+  parseCheckoutBlockRenderRequest,
+  renderCheckoutBlockSpec,
+  type CanonicalCroEvent,
+  type CheckoutBlockExperimentMeta,
+  type CheckoutBlockRenderRequest,
+  type RenderedCheckoutBlock,
+} from "../domain/checkout-cro.ts";
+import { computeExperimentLift, type ExperimentLiftReport } from "../domain/cro-stats.ts";
+import type { Clock } from "../domain/deadline.ts";
+import { ReviewError } from "../domain/errors.ts";
+import type {
+  CheckoutCroExperimentConfig,
+  CheckoutCroBlockSpec,
+} from "../domain/reviews-profile.ts";
+import { isUuid } from "../domain/uuid.ts";
+import {
+  findTopPublishedQuote,
+  readExperimentAggregates,
+  readStoreRatingSummary,
+  recordCheckoutExposure,
+  recordCheckoutOrderAttribution,
+  refreshDailyRollupsSql,
+  refreshStoreRatingSummary,
+} from "../store/checkout-cro.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import { activeProfileRevision } from "../store/profiles.ts";
+import type { ReviewCore } from "./review-core.ts";
+
+export interface OrderAttributionInput {
+  readonly orderId: string;
+  readonly cartToken?: string | null;
+  readonly totalCents: number;
+  readonly currencyCode: string;
+  readonly checkoutExperiments: Readonly<Record<string, string>>;
+}
+
+export interface RenderBlocksResponse {
+  readonly blocks: readonly RenderedCheckoutBlock[];
+  readonly meta: {
+    readonly slot: CheckoutBlockRenderRequest["slot"];
+    readonly renderMs: number;
+    readonly experiment?: CheckoutBlockExperimentMeta;
+  };
+}
+
+export interface CheckoutCroServiceDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+  readonly core: Pick<ReviewCore, "exportProfile">;
+  /** Resolves the per-tenant secret used for sticky HMAC bucketing. */
+  readonly tenantSecret: (tenantId: string) => string;
+  /** Optional sink forwarding canonical `archway.event.v1` events to `archway-pixel` / `archway-attribution`. */
+  readonly onEvent?: (event: CanonicalCroEvent) => void | Promise<void>;
+}
+
+export interface CheckoutCroService {
+  renderBlocks(tenantId: string, rawRequest: unknown): Promise<RenderBlocksResponse>;
+  recordOrderAttribution(
+    tenantId: string,
+    input: OrderAttributionInput,
+  ): Promise<{ recorded: number }>;
+  refreshDailyRollups(tenantId: string): Promise<{ upsertedRows: number }>;
+  experimentLiftReport(tenantId: string, experimentId: string): Promise<ExperimentLiftReport>;
+  listExperiments(tenantId: string): Promise<readonly CheckoutCroExperimentConfig[]>;
+  refreshStoreSummary(tenantId: string): Promise<void>;
+}
+
+export function createCheckoutCroService(deps: CheckoutCroServiceDeps): CheckoutCroService {
+  const { pool, clock, tenantSecret, onEvent } = deps;
+
+  return {
+    async renderBlocks(tenantId, rawRequest) {
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
+      const req = parseCheckoutBlockRenderRequest(rawRequest);
+      const started = performance.now();
+      const now = clock.now();
+
+      const outcome = await withTenantTransaction(pool, tenantId, async (db) => {
+        const rev = await activeProfileRevision(db, tenantId);
+        if (!rev) throw new ReviewError("not_found");
+        const { checkoutCro } = rev.profile;
+
+        // Running experiment for this slot wins; concluded experiment serves winner; else static blocks.
+        const runningExp = checkoutCro.experiments.find(
+          (e) => e.slot === req.slot && e.status === "running",
+        );
+        const concludedExp = !runningExp
+          ? checkoutCro.experiments.find(
+              (e) => e.slot === req.slot && e.status === "concluded" && e.winnerVariantKey !== null,
+            )
+          : undefined;
+
+        let activeExperimentMeta: CheckoutBlockExperimentMeta | undefined;
+        let selectedSpecs: Array<{
+          readonly id: string;
+          readonly order: number;
+          readonly block: CheckoutCroBlockSpec;
+        }> = [];
+
+        if (runningExp) {
+          const variantKey = assignExperimentVariant(
+            tenantSecret(tenantId),
+            tenantId,
+            runningExp.experimentId,
+            req.cartToken,
+            runningExp.variants,
+          );
+          const variant = runningExp.variants.find((v) => v.variantKey === variantKey);
+          if (variant) {
+            activeExperimentMeta = {
+              experimentId: runningExp.experimentId,
+              variantKey: variant.variantKey,
+              sourceApp: "archway-reviews",
+            };
+            selectedSpecs = [...variant.blocks];
+          }
+        } else if (concludedExp) {
+          const winner = concludedExp.variants.find(
+            (v) => v.variantKey === concludedExp.winnerVariantKey,
+          );
+          if (winner) selectedSpecs = [...winner.blocks];
+        } else {
+          selectedSpecs = checkoutCro.blocks
+            .filter((b) => b.slot === req.slot && b.enabled)
+            .map((b) => ({ id: b.id, order: b.order, block: b.block }));
+        }
+
+        const needsSummary = selectedSpecs.some((s) => s.block.type === "rating_banner");
+        const quoteSpecs = selectedSpecs.filter((s) => s.block.type === "quote_card");
+        const summary = needsSummary
+          ? await readStoreRatingSummary(db, tenantId, now)
+          : {
+              publishedCount: 0,
+              verifiedCount: 0,
+              averageRating: null,
+              verifiedAverageRating: null,
+            };
+
+        const cartProductIds = [...new Set(req.cartLines.map((l) => l.productId))];
+        const quotesByBlockId = new Map<
+          string,
+          Awaited<ReturnType<typeof findTopPublishedQuote>>
+        >();
+        for (const entry of quoteSpecs) {
+          if (entry.block.type !== "quote_card") continue;
+          const q = await findTopPublishedQuote(db, {
+            tenantId,
+            cartProductIds,
+            matchMode: entry.block.matchMode,
+            verifiedOnly: entry.block.verifiedOnly,
+            minRating: entry.block.minRating,
+          });
+          quotesByBlockId.set(entry.id, q);
+        }
+
+        const blocks: RenderedCheckoutBlock[] = [];
+        for (const entry of selectedSpecs) {
+          const rendered = renderCheckoutBlockSpec({
+            id: entry.id,
+            slot: req.slot,
+            order: entry.order,
+            spec: entry.block,
+            summary,
+            quote: quotesByBlockId.get(entry.id) ?? null,
+            ...(activeExperimentMeta ? { experiment: activeExperimentMeta } : {}),
+          });
+          if (rendered) blocks.push(rendered);
+        }
+
+        let newExposure = false;
+        if (activeExperimentMeta) {
+          newExposure = await recordCheckoutExposure(db, {
+            tenantId,
+            experimentId: activeExperimentMeta.experimentId,
+            cartToken: req.cartToken,
+            variantKey: activeExperimentMeta.variantKey,
+            slot: req.slot,
+            currencyCode: req.currencyCode,
+            subtotalCents: req.subtotal,
+            exposedAt: now,
+          });
+        }
+
+        return { blocks, activeExperimentMeta, newExposure };
+      });
+
+      const renderMs = Math.round((performance.now() - started) * 100) / 100;
+      if (
+        onEvent &&
+        outcome.blocks.length > 0 &&
+        (!outcome.activeExperimentMeta || outcome.newExposure)
+      ) {
+        await onEvent(
+          buildCheckoutBlockViewedEvent({
+            tenantId,
+            slot: req.slot,
+            cartToken: req.cartToken,
+            blockIds: outcome.blocks.map((b) => b.id),
+            currencyCode: req.currencyCode,
+            subtotalCents: Math.round(req.subtotal),
+            ...(outcome.activeExperimentMeta ? { experiment: outcome.activeExperimentMeta } : {}),
+            occurredAt: now,
+          }),
+        );
+      }
+
+      return {
+        blocks: outcome.blocks,
+        meta: {
+          slot: req.slot,
+          renderMs,
+          ...(outcome.activeExperimentMeta ? { experiment: outcome.activeExperimentMeta } : {}),
+        },
+      };
+    },
+
+    async recordOrderAttribution(tenantId, input) {
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
+      const now = clock.now();
+      const entries = Object.entries(input.checkoutExperiments).filter(
+        ([expId, vKey]) => expId.trim().length > 0 && vKey.trim().length > 0,
+      );
+      if (entries.length === 0) return { recorded: 0 };
+
+      const newlyRecorded = await withTenantTransaction(pool, tenantId, async (db) => {
+        const added: Array<[string, string]> = [];
+        for (const [experimentId, variantKey] of entries) {
+          const inserted = await recordCheckoutOrderAttribution(db, {
+            tenantId,
+            experimentId,
+            orderId: input.orderId,
+            variantKey,
+            cartToken: input.cartToken ?? null,
+            currencyCode: input.currencyCode,
+            orderTotalCents: input.totalCents,
+            attributedAt: now,
+          });
+          if (inserted) added.push([experimentId, variantKey]);
+        }
+        return added;
+      });
+
+      if (onEvent) {
+        for (const [experimentId, variantKey] of newlyRecorded) {
+          await onEvent(
+            buildCheckoutExperimentConvertedEvent({
+              tenantId,
+              experimentId,
+              variantKey,
+              orderId: input.orderId,
+              cartToken: input.cartToken ?? null,
+              currencyCode: input.currencyCode,
+              orderTotalCents: Math.round(input.totalCents),
+              occurredAt: now,
+            }),
+          );
+        }
+      }
+
+      return { recorded: newlyRecorded.length };
+    },
+
+    async refreshDailyRollups(tenantId) {
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
+      const upsertedRows = await withTenantTransaction(pool, tenantId, (db) =>
+        refreshDailyRollupsSql(db, tenantId, clock.now()),
+      );
+      return { upsertedRows };
+    },
+
+    async experimentLiftReport(tenantId, experimentId) {
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
+      const aggregates = await withTenantTransaction(pool, tenantId, (db) =>
+        readExperimentAggregates(db, tenantId, experimentId),
+      );
+      return computeExperimentLift(experimentId, aggregates);
+    },
+
+    async listExperiments(tenantId) {
+      const exported = await deps.core.exportProfile(tenantId);
+      return exported.profile.checkoutCro.experiments;
+    },
+
+    async refreshStoreSummary(tenantId) {
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await refreshStoreRatingSummary(db, tenantId, clock.now());
+      });
+    },
+  };
+}

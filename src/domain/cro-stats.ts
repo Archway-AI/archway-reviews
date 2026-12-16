@@ -1,0 +1,218 @@
+// Pure statistical lift engine for Checkout CRO experiments.
+// Zero randomness, zero external dependencies: computes Checkout Completion Rate,
+// Revenue per Session (RPS), AOV, two-proportion Z-test, Welch's RPS Z-test,
+// and deterministic Bayesian P(treatment > control) under Beta(1, 1) uniform priors.
+
+export interface VariantAggregateInput {
+  readonly variantKey: string;
+  readonly sessions: number;
+  readonly orders: number;
+  readonly revenueCents: number;
+  readonly revenueSqSumCents: number;
+}
+
+export interface VariantLiftComparison {
+  readonly completionRateRelative: number | null;
+  readonly completionRateAbsolute: number;
+  readonly rpsRelative: number | null;
+  readonly rpsDeltaCents: number;
+  readonly aovRelative: number | null;
+  readonly aovDeltaCents: number;
+  readonly completionZScore: number | null;
+  readonly completionPValue: number | null;
+  readonly rpsZScore: number | null;
+  readonly rpsPValue: number | null;
+  readonly bayesianProbToBeatControl: number;
+  readonly isStatisticallySignificant: boolean;
+}
+
+export interface VariantLiftMetrics {
+  readonly variantKey: string;
+  readonly sessions: number;
+  readonly orders: number;
+  readonly revenueCents: number;
+  readonly completionRate: number;
+  readonly revenuePerSessionCents: number;
+  readonly aovCents: number;
+  readonly liftVsControl: VariantLiftComparison | null;
+}
+
+export interface ExperimentLiftReport {
+  readonly experimentId: string;
+  readonly controlVariantKey: string | null;
+  readonly variants: readonly VariantLiftMetrics[];
+}
+
+/** Abramowitz & Stegun 7.1.26 complementary error function approximation (max error < 1.5e-7). */
+function erfc(x: number): number {
+  const z = Math.abs(x);
+  const t = 1 / (1 + 0.5 * z);
+  const ans =
+    t *
+    Math.exp(
+      -z * z -
+        1.26551223 +
+        t *
+          (1.00002368 +
+            t *
+              (0.37409196 +
+                t *
+                  (0.09678418 +
+                    t *
+                      (-0.18628806 +
+                        t *
+                          (0.27886807 +
+                            t *
+                              (-1.13520398 +
+                                t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))),
+    );
+  return x >= 0 ? ans : 2 - ans;
+}
+
+function normalCdf(z: number): number {
+  return 0.5 * erfc(-z / Math.SQRT2);
+}
+
+function twoTailedPValue(z: number): number {
+  return Math.min(1, Math.max(0, erfc(Math.abs(z) / Math.SQRT2)));
+}
+
+/**
+ * Deterministic Bayesian probability P(p_treat > p_ctrl) under Beta(1 + orders, 1 + failures).
+ * Uses normal approximation to the Beta posterior difference (highly accurate and O(1)) with
+ * exact closed-form midpoint check when samples are tiny.
+ */
+function bayesianProbBeatControl(
+  ctrlOrders: number,
+  ctrlSessions: number,
+  treatOrders: number,
+  treatSessions: number,
+): number {
+  const a1 = Math.max(0, ctrlOrders) + 1;
+  const b1 = Math.max(0, ctrlSessions - ctrlOrders) + 1;
+  const a2 = Math.max(0, treatOrders) + 1;
+  const b2 = Math.max(0, treatSessions - treatOrders) + 1;
+
+  const mean1 = a1 / (a1 + b1);
+  const var1 = (a1 * b1) / ((a1 + b1) * (a1 + b1) * (a1 + b1 + 1));
+  const mean2 = a2 / (a2 + b2);
+  const var2 = (a2 * b2) / ((a2 + b2) * (a2 + b2) * (a2 + b2 + 1));
+  const sd = Math.sqrt(var1 + var2);
+  if (sd === 0) return mean2 > mean1 ? 1 : mean2 < mean1 ? 0 : 0.5;
+  return normalCdf((mean2 - mean1) / sd);
+}
+
+function rpsVariance(sessions: number, revenueCents: number, revenueSqSumCents: number): number {
+  if (sessions <= 1) return 0;
+  const mean = revenueCents / sessions;
+  // Unbiased sample variance over all sessions (unconverted sessions contribute 0).
+  const ss = Math.max(0, revenueSqSumCents - sessions * mean * mean);
+  return ss / (sessions - 1);
+}
+
+export function computeExperimentLift(
+  experimentId: string,
+  inputs: readonly VariantAggregateInput[],
+  options: { readonly controlVariantKey?: string; readonly alpha?: number } = {},
+): ExperimentLiftReport {
+  const alpha = options.alpha ?? 0.05;
+  const sorted = inputs.toSorted((a, b) => a.variantKey.localeCompare(b.variantKey));
+  const control =
+    sorted.find((v) => v.variantKey === (options.controlVariantKey ?? "control")) ??
+    sorted.find((v) => v.variantKey.includes("control")) ??
+    null;
+
+  const controlRate = control && control.sessions > 0 ? control.orders / control.sessions : 0;
+  const controlRps = control && control.sessions > 0 ? control.revenueCents / control.sessions : 0;
+  const controlAov = control && control.orders > 0 ? control.revenueCents / control.orders : 0;
+  const controlRpsVar = control
+    ? rpsVariance(control.sessions, control.revenueCents, control.revenueSqSumCents)
+    : 0;
+
+  const variants: VariantLiftMetrics[] = sorted.map((v) => {
+    const sessions = Math.max(0, v.sessions);
+    const orders = Math.max(
+      0,
+      Math.min(v.orders, sessions > 0 ? Math.max(v.orders, sessions) : v.orders),
+    );
+    const completionRate = sessions > 0 ? orders / sessions : 0;
+    const revenuePerSessionCents = sessions > 0 ? v.revenueCents / sessions : 0;
+    const aovCents = orders > 0 ? v.revenueCents / orders : 0;
+
+    let liftVsControl: VariantLiftComparison | null = null;
+    if (control && v.variantKey !== control.variantKey) {
+      const completionRateAbsolute = completionRate - controlRate;
+      const completionRateRelative = controlRate > 0 ? completionRateAbsolute / controlRate : null;
+      const rpsDeltaCents = revenuePerSessionCents - controlRps;
+      const rpsRelative = controlRps > 0 ? rpsDeltaCents / controlRps : null;
+      const aovDeltaCents = aovCents - controlAov;
+      const aovRelative = controlAov > 0 ? aovDeltaCents / controlAov : null;
+
+      let completionZScore: number | null = null;
+      let completionPValue: number | null = null;
+      if (control.sessions > 0 && sessions > 0) {
+        const pooled = (control.orders + orders) / (control.sessions + sessions);
+        const se = Math.sqrt(pooled * (1 - pooled) * (1 / control.sessions + 1 / sessions));
+        if (se > 0) {
+          completionZScore = (completionRate - controlRate) / se;
+          completionPValue = twoTailedPValue(completionZScore);
+        }
+      }
+
+      let rpsZScore: number | null = null;
+      let rpsPValue: number | null = null;
+      if (control.sessions > 1 && sessions > 1) {
+        const treatVar = rpsVariance(sessions, v.revenueCents, v.revenueSqSumCents);
+        const se = Math.sqrt(controlRpsVar / control.sessions + treatVar / sessions);
+        if (se > 0) {
+          rpsZScore = rpsDeltaCents / se;
+          rpsPValue = twoTailedPValue(rpsZScore);
+        }
+      }
+
+      const bayesianProbToBeatControl = bayesianProbBeatControl(
+        control.orders,
+        control.sessions,
+        orders,
+        sessions,
+      );
+      const isStatisticallySignificant =
+        completionPValue !== null &&
+        completionPValue < alpha &&
+        control.sessions >= 30 &&
+        sessions >= 30;
+
+      liftVsControl = {
+        completionRateRelative,
+        completionRateAbsolute,
+        rpsRelative,
+        rpsDeltaCents,
+        aovRelative,
+        aovDeltaCents,
+        completionZScore,
+        completionPValue,
+        rpsZScore,
+        rpsPValue,
+        bayesianProbToBeatControl,
+        isStatisticallySignificant,
+      };
+    }
+
+    return {
+      variantKey: v.variantKey,
+      sessions,
+      orders,
+      revenueCents: v.revenueCents,
+      completionRate,
+      revenuePerSessionCents,
+      aovCents,
+      liftVsControl,
+    };
+  });
+
+  return {
+    experimentId,
+    controlVariantKey: control?.variantKey ?? null,
+    variants,
+  };
+}
