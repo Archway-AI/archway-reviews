@@ -10,7 +10,7 @@ import {
   type AllowedImageMime,
 } from "../domain/media-upload.ts";
 import { requestTransition } from "../domain/request.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { isPgError, withTenantTransaction, type Db } from "../store/db.ts";
 import {
   countMediaForReview,
   findRequestById,
@@ -20,6 +20,7 @@ import {
   readRequestOrder,
   updateRequestState,
   type OrderLineItemMeta,
+  type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import { findTenantByPublicKey } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
@@ -59,6 +60,11 @@ export interface CollectionServiceDeps {
 }
 
 export interface CollectionService {
+  /**
+   * Verifies a signed collection link (signature, expiry, and post-erasure revocation) without
+   * touching any request body, so upload routes can refuse bad links before buffering bytes.
+   */
+  assertLinkActive(token: string): Promise<void>;
   loadFormByToken(token: string): Promise<CollectionFormView>;
   submitByToken(
     token: string,
@@ -86,6 +92,29 @@ function utcDay(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
+/**
+ * Reads the order behind a signed link and refuses it once `customers/redact` has revoked the
+ * order's links, so an unexpired token cannot be replayed after erasure.
+ */
+async function readLiveOrder(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+): Promise<ReviewRequestOrderRow> {
+  const order = await readRequestOrder(db, tenantId, orderId);
+  if (!order || order.revokedAt !== null) throw new ReviewError("not_found");
+  return order;
+}
+
+const SIGNED_LINK_UNIQUE_INDEX = "review_signed_link_order_product_uniq";
+
+function isSignedLinkDuplicate(error: unknown): boolean {
+  return (
+    isPgError(error, "23505") &&
+    (error as { constraint?: unknown }).constraint === SIGNED_LINK_UNIQUE_INDEX
+  );
+}
+
 export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
   const { pool, clock, keyring, core, putMediaBlob } = deps;
 
@@ -101,11 +130,17 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
   }
 
   return {
+    async assertLinkActive(token) {
+      const claims = verifyToken(token);
+      await withTenantTransaction(pool, claims.tenantId, (db) =>
+        readLiveOrder(db, claims.tenantId, claims.orderId),
+      );
+    },
+
     async loadFormByToken(token) {
       const claims = verifyToken(token);
       return withTenantTransaction(pool, claims.tenantId, async (db) => {
-        const order = await readRequestOrder(db, claims.tenantId, claims.orderId);
-        if (!order) throw new ReviewError("not_found");
+        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
         // Strictly returns product titles & images only: never address, price, or email (§5.6).
         return {
           orderId: order.orderId,
@@ -124,8 +159,13 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const now = clock.now();
 
       const context = await withTenantTransaction(pool, claims.tenantId, async (db) => {
-        const order = await readRequestOrder(db, claims.tenantId, claims.orderId);
-        if (!order) throw new ReviewError("not_found");
+        // Serialize submissions per (tenant, order, product) so concurrent first submits observe
+        // each other's rate-counter increments and existing-review lookups.
+        await db.query(
+          "select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2 || ':' || $3, 0))",
+          [claims.tenantId, claims.orderId, input.productId],
+        );
+        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
         const matchedItem = order.items.find((i) => i.productId === input.productId);
         if (!matchedItem) throw new ReviewError("invalid_subject", { field: "productId" });
 
@@ -164,44 +204,63 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       let revision: number;
       let created: boolean;
 
-      if (context.existing) {
-        const rev = await core.submitRevision(claims.tenantId, context.existing.id, {
-          ...(input.title !== undefined ? { title: input.title } : {}),
-          body: input.body,
-          rating: input.rating,
-        });
-        reviewId = context.existing.id;
+      const content = {
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        body: input.body,
+        rating: input.rating,
+      };
+      const reviseExisting = async (existingId: string) => {
+        const rev = await core.submitRevision(claims.tenantId, existingId, content);
+        reviewId = existingId;
         revision = rev.revision;
         created = false;
+      };
+
+      if (context.existing) {
+        await reviseExisting(context.existing.id);
       } else {
         const displayName = input.authorDisplayName ?? context.order.authorDisplayName ?? undefined;
-        const sub = await core.submitReview(claims.tenantId, {
-          subject: { kind: "product", productId: input.productId },
-          content: {
-            ...(input.title !== undefined ? { title: input.title } : {}),
-            body: input.body,
-            rating: input.rating,
-          },
-          author: {
-            ...(context.order.customerId ? { customerId: context.order.customerId } : {}),
-            ...(displayName !== undefined ? { displayName } : {}),
-            ...(context.email ? { email: context.email } : {}),
-          },
-          order: {
-            orderId: context.order.orderId,
-            lineItemId: context.matchedItem.lineItemId,
-          },
-          source: "request_email",
-          collectionMethod: "post_fulfillment",
-          verification: {
-            status: "verified_buyer",
-            method: "signed_link",
-            verifiedAt: now,
-          },
-        });
-        reviewId = sub.reviewId;
-        revision = 1;
-        created = true;
+        const sub = await core
+          .submitReview(claims.tenantId, {
+            subject: { kind: "product", productId: input.productId },
+            content: {
+              ...(input.title !== undefined ? { title: input.title } : {}),
+              body: input.body,
+              rating: input.rating,
+            },
+            author: {
+              ...(context.order.customerId ? { customerId: context.order.customerId } : {}),
+              ...(displayName !== undefined ? { displayName } : {}),
+              ...(context.email ? { email: context.email } : {}),
+            },
+            order: {
+              orderId: context.order.orderId,
+              lineItemId: context.matchedItem.lineItemId,
+            },
+            source: "request_email",
+            collectionMethod: "post_fulfillment",
+            verification: {
+              status: "verified_buyer",
+              method: "signed_link",
+              verifiedAt: now,
+            },
+          })
+          .catch(async (error: unknown) => {
+            // A concurrent first submit won the unique (order, product) index: become a revision.
+            if (!isSignedLinkDuplicate(error)) throw error;
+            const winner = await withTenantTransaction(pool, claims.tenantId, (db) =>
+              findReviewByOrderAndProduct(db, claims.tenantId, claims.orderId, input.productId),
+            );
+            if (!winner) throw error;
+            return { duplicateOf: winner.id };
+          });
+        if ("duplicateOf" in sub) {
+          await reviseExisting(sub.duplicateOf);
+        } else {
+          reviewId = sub.reviewId;
+          revision = 1;
+          created = true;
+        }
       }
 
       // Transition the request row from `sent` -> `submitted` (idempotent if already submitted).
@@ -221,7 +280,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         }
       });
 
-      return { reviewId, revision, created };
+      return { reviewId: reviewId!, revision: revision!, created: created! };
     },
 
     async uploadMediaByToken(token, reviewId, bytes) {
@@ -234,6 +293,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const storageKey = `media/${claims.tenantId}/${randomUUID()}.${checked.extension}`;
 
       const saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
+        await readLiveOrder(db, claims.tenantId, claims.orderId);
         // Ensure the review belongs to this tenant & signed link's order!
         const owner = await db.query<{ id: string }>(
           `select id from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased'`,

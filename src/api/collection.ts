@@ -1,4 +1,5 @@
 import { ReviewError } from "../domain/errors.ts";
+import { MAX_IMAGE_BYTES } from "../domain/media-upload.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { RequestService } from "../service/requests.ts";
@@ -43,6 +44,39 @@ function mapError(error: unknown): Response {
   return respond(500, { error: "internal_error" });
 }
 
+/**
+ * Reads at most `limit` bytes from the request body stream, cancelling the stream as soon as the
+ * running total exceeds it. Returns `null` when the body is over the limit.
+ */
+async function readBodyCapped(request: Request, limit: number): Promise<Uint8Array | null> {
+  const declared = Number(request.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > limit) {
+    await request.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 async function readJson(request: Request): Promise<Record<string, unknown> | null> {
   try {
     const parsed: unknown = await request.json();
@@ -56,7 +90,8 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
  * Web-standard HTTP handler for:
  *   GET  /v1/collect/:token          (signed 1-tap collection form context, Referrer-Policy: no-referrer)
  *   POST /v1/collect/:token/submit   (verified-buyer submit / revision, max 3/day per product)
- *   POST /v1/collect/:token/media    (EXIF-stripped JPEG/PNG/WebP photo upload)
+ *   POST /v1/collect/:token/reviews/:reviewId/media  (EXIF-stripped JPEG/PNG/WebP photo upload)
+ *   POST /v1/collect/:token/media?reviewId=...       (legacy form of the same upload)
  *   POST /v1/:publicKey/reviews      (public on-site review form with IP+shop rate limit & honeypot)
  *   POST /v1/unsubscribe/:token      (RFC 8058 one-click unsubscribe)
  */
@@ -126,18 +161,24 @@ export function createCollectionHandler(
         return respond(res.created ? 201 : 200, res);
       }
 
-      // POST /v1/collect/:token/media?reviewId=...
+      // POST /v1/collect/:token/reviews/:reviewId/media or /v1/collect/:token/media?reviewId=...
+      const isNestedMedia = parts.length === 6 && parts[3] === "reviews" && parts[5] === "media";
+      const isLegacyMedia = parts.length === 4 && parts[3] === "media";
       if (
         request.method === "POST" &&
-        parts.length === 4 &&
+        (isNestedMedia || isLegacyMedia) &&
         parts[0] === "v1" &&
-        parts[1] === "collect" &&
-        parts[3] === "media"
+        parts[1] === "collect"
       ) {
         const token = decodeURIComponent(parts[2] ?? "");
-        const reviewId = url.searchParams.get("reviewId") ?? "";
+        const reviewId = isNestedMedia
+          ? decodeURIComponent(parts[4] ?? "")
+          : (url.searchParams.get("reviewId") ?? "");
         if (!reviewId) return respond(400, { error: "invalid_content" });
-        const bytes = new Uint8Array(await request.arrayBuffer());
+        // Refuse forged, expired, or revoked links before buffering any upload bytes.
+        await deps.collection.assertLinkActive(token);
+        const bytes = await readBodyCapped(request, MAX_IMAGE_BYTES);
+        if (!bytes) return respond(413, { error: "file_too_large" });
         const saved = await deps.collection.uploadMediaByToken(token, reviewId, bytes);
         return respond(201, saved);
       }

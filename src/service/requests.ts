@@ -25,6 +25,9 @@ import { withTenantTransaction } from "../store/db.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   cancelOpenRequestsForEmailOrCustomer,
+  cancelOpenRequestsForTenant,
+  claimRequestSend,
+  clearHostConsentSuppressions,
   findRequestById,
   findRequestByOrderStep,
   hasExistingReviewForProducts,
@@ -32,10 +35,14 @@ import {
   insertLegacySuppression,
   insertRequestRow,
   isSuppressedInDb,
+  isTenantUninstalled,
   markOrderTimestamp,
   markRequestEngagement,
+  markTenantUninstalled,
   readRequestHealth,
   readRequestOrder,
+  releaseRequestSendClaim,
+  revokeRequestOrdersForRedaction,
   scrubRequestOrdersForCustomer,
   updateCustomerConsentOnOrders,
   updateRequestState,
@@ -145,7 +152,24 @@ export interface RequestService {
     customerId: string,
     subscribed: boolean,
   ): Promise<void>;
-  handleCustomerRedact(tenantId: string, customerId: string, email?: string | null): Promise<void>;
+  /**
+   * Revokes every collection link for a redacted customer's orders (and any listed order) and
+   * recovers the recipient emails before `handleCustomerRedact` scrubs them, so email-only reviews
+   * can be erased and the addresses tombstoned.
+   */
+  recoverRedactionTargets(
+    tenantId: string,
+    customerId: string,
+    orderIds?: readonly string[],
+  ): Promise<{ readonly emails: readonly string[]; readonly emailHmacs: readonly string[] }>;
+  handleCustomerRedact(
+    tenantId: string,
+    customerId: string,
+    email?: string | readonly string[] | null,
+    orderIds?: readonly string[],
+  ): Promise<void>;
+  /** Persists `app/uninstalled` and cancels every pending or scheduled request for the tenant. */
+  handleAppUninstalled(tenantId: string): Promise<void>;
   recordEngagement(
     tenantId: string,
     orderId: string,
@@ -188,7 +212,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     leaseRenewalIntervalMs: 0,
   });
 
-  // Tracks first-step request ids per (tenantId, orderId) for synchronous magic-link generation in helpers/tests.
+  // Process-local cache of first-step request ids for the synchronous `mintLinkForOrder` helper only;
+  // mail dispatch always resolves the first request id from Postgres.
   const orderFirstRequestId = new Map<string, string>();
 
   async function loadPolicy(
@@ -246,7 +271,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       }
       orderFirstRequestId.set(`${tenantId}:${orderId}`, req.id);
 
-      // Idempotent on repeat trigger webhooks once already scheduled or terminal.
+      // Already scheduled: re-enqueue idempotently with the stored send time, healing a crash
+      // between this row's commit and the workflow enqueue on the host's webhook retry.
+      if (req.state === "scheduled" && req.scheduledAt !== null) {
+        return { requestId: req.id, sendAt: req.scheduledAt };
+      }
+      // Idempotent on repeat trigger webhooks once terminal.
       if (req.state !== "waiting_for_trigger") return null;
 
       const step = requestTransition(req.state, "trigger_seen");
@@ -310,6 +340,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         };
 
         // Strictly rating/refund/ticket-blind eligibility checks (§4.2, §4.4).
+        if (await isTenantUninstalled(db, tenantId)) return failWith("paused");
         if (order.isTestOrder) return failWith("test_order");
         if (!policy.enabled) return failWith("paused");
         if (order.cancelledAt !== null) return failWith("order_cancelled");
@@ -327,15 +358,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return failWith("no_consent");
         }
 
-        // Check both local suppression table and @archwayai/sender-port suppression store.
-        const suppressedLocal = await isSuppressedInDb(
-          db,
-          tenantId,
-          order.emailHmac,
-          order.customerId,
-        );
-        if (suppressedLocal) return failWith("suppressed");
-
+        // Check the legacy table and the @archwayai/sender-port suppression rows on THIS
+        // transaction's client: a second pool connection here deadlocks a `max: 1` pool.
         const plainEmail = decryptTenantText(
           keyring,
           tenantId,
@@ -344,9 +368,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           order.recipientEmailEnc,
         );
         const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, plainEmail);
-        if (await suppressions.get(tenantId, senderHash)) {
-          return failWith("suppressed");
-        }
+        const suppressed = await isSuppressedInDb(
+          db,
+          tenantId,
+          order.emailHmac,
+          order.customerId,
+          senderHash,
+        );
+        if (suppressed) return failWith("suppressed");
 
         // Already reviewed any eligible product on this order?
         const alreadyReviewed = await hasExistingReviewForProducts(
@@ -359,6 +388,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (alreadyReviewed) return failWith("already_reviewed");
 
         if (step === "first") {
+          // Serialize per buyer so two workers for different orders of the same buyer cannot
+          // both pass the dedup window; the winner claims it before releasing the lock.
+          await db.query(
+            "select pg_advisory_xact_lock(hashtextextended($1::text || ':buyer:' || $2, 0))",
+            [tenantId, order.emailHmac],
+          );
           const dedupSince = new Date(now.getTime() - policy.dedupWindowDays * DAY_MS);
           const recent = await hasRecentSentRequest(
             db,
@@ -368,6 +403,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             orderId,
           );
           if (recent) return failWith("recent_request");
+          await claimRequestSend(db, tenantId, requestId, now);
         } else {
           // Reminder step checks the first request: stop if submitted, bounced, complained, or no engagement!
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
@@ -391,10 +427,26 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendOutcome = await ctx.step(
       "dispatch_mail",
       async () => {
-        const order = await withTenantTransaction(pool, tenantId, (db) =>
-          readRequestOrder(db, tenantId, orderId),
-        );
-        if (!order || !order.recipientEmailEnc || !order.recipientEmailEncKeyId) {
+        const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
+          if (await isTenantUninstalled(db, tenantId)) return "uninstalled" as const;
+          const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
+          return {
+            order: await readRequestOrder(db, tenantId, orderId),
+            // Resolved from Postgres so reminders survive restarts and share the first request's
+            // signed link, daily submission counter, and request row.
+            firstRequestId: firstReq?.id ?? requestId,
+          };
+        });
+        if (loaded === "uninstalled") {
+          return { ok: false as const, reason: "paused" as RequestExitReason };
+        }
+        const { order, firstRequestId } = loaded;
+        if (
+          !order ||
+          order.revokedAt !== null ||
+          !order.recipientEmailEnc ||
+          !order.recipientEmailEncKeyId
+        ) {
           return { ok: false as const, reason: "no_email" as RequestExitReason };
         }
         const toEmail = decryptTenantText(
@@ -411,7 +463,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           ...(policy.postalAddress ? { physicalPostalAddress: policy.postalAddress } : {}),
         });
 
-        const firstRequestId = orderFirstRequestId.get(`${tenantId}:${orderId}`) ?? requestId;
         const nowSec = Math.floor(now.getTime() / 1000);
         const linkToken = mintCollectionLinkToken(
           keyring,
@@ -474,6 +525,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     const reminderToSchedule = await ctx.step("record_send_result", async () => {
       return withTenantTransaction(pool, tenantId, async (db) => {
+        // A refused first send must not keep holding the buyer's dedup window.
+        if (!sendOutcome.ok && step === "first") {
+          await releaseRequestSendClaim(db, tenantId, requestId);
+        }
         const req = await findRequestById(db, tenantId, requestId);
         if (!req || req.state !== "scheduled") return null;
 
@@ -604,7 +659,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const now = clock.now();
       await withTenantTransaction(pool, tenantId, async (db) => {
         await updateCustomerConsentOnOrders(db, tenantId, customerId, subscribed, now);
-        if (!subscribed) {
+        if (subscribed) {
+          // Opt-back-in lifts only the host-consent opt-out; explicit unsubscribes, bounces,
+          // complaints, and erasure suppressions stay in force.
+          await clearHostConsentSuppressions(db, tenantId, customerId);
+        } else {
           await insertLegacySuppression(db, {
             tenantId,
             emailHmac: null,
@@ -617,37 +676,86 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       });
     },
 
-    async handleCustomerRedact(tenantId, customerId, email) {
+    async recoverRedactionTargets(tenantId, customerId, orderIds = []) {
       const now = clock.now();
+      const rows = await withTenantTransaction(pool, tenantId, (db) =>
+        revokeRequestOrdersForRedaction(db, tenantId, customerId, orderIds, now),
+      );
+      const emails = new Set<string>();
+      const emailHmacs = new Set<string>();
+      for (const row of rows) {
+        if (row.emailHmac) emailHmacs.add(row.emailHmac);
+        if (row.recipientEmailEnc && row.recipientEmailEncKeyId) {
+          emails.add(
+            decryptTenantText(
+              keyring,
+              tenantId,
+              "order_pii",
+              row.recipientEmailEncKeyId,
+              row.recipientEmailEnc,
+            )
+              .trim()
+              .toLowerCase(),
+          );
+        }
+      }
+      return { emails: [...emails], emailHmacs: [...emailHmacs] };
+    },
+
+    async handleCustomerRedact(tenantId, customerId, email, orderIds = []) {
+      const now = clock.now();
+      const raw: readonly (string | null | undefined)[] =
+        typeof email === "string" || email === null || email === undefined ? [email] : email;
+      const emails = [
+        ...new Set(raw.filter((e): e is string => !!e).map((e) => e.trim().toLowerCase())),
+      ];
+      const hashes = emails.map((e) => emailHmac(keyring, tenantId, e));
       await withTenantTransaction(pool, tenantId, async (db) => {
-        await scrubRequestOrdersForCustomer(db, tenantId, customerId, now);
-        const hashed = email ? emailHmac(keyring, tenantId, email) : null;
-        await cancelOpenRequestsForEmailOrCustomer(
-          db,
-          tenantId,
-          hashed?.hmac ?? null,
-          customerId,
-          "suppressed",
-        );
-        await insertLegacySuppression(db, {
-          tenantId,
-          emailHmac: hashed?.hmac ?? null,
-          emailKeyId: hashed?.keyId ?? null,
-          customerId,
-          reason: "host_consent",
-          at: now,
+        await scrubRequestOrdersForCustomer(db, tenantId, customerId, now, {
+          orderIds,
+          emailHmacs: hashes.map((h) => h.hmac),
         });
+        await cancelOpenRequestsForEmailOrCustomer(db, tenantId, null, customerId, "suppressed");
+        if (hashes.length === 0) {
+          await insertLegacySuppression(db, {
+            tenantId,
+            emailHmac: null,
+            emailKeyId: null,
+            customerId,
+            reason: "host_consent",
+            at: now,
+          });
+        }
+        for (const hashed of hashes) {
+          await cancelOpenRequestsForEmailOrCustomer(db, tenantId, hashed.hmac, null, "suppressed");
+          await insertLegacySuppression(db, {
+            tenantId,
+            emailHmac: hashed.hmac,
+            emailKeyId: hashed.keyId,
+            customerId,
+            reason: "host_consent",
+            at: now,
+          });
+        }
       });
-      if (email) {
+      for (const address of emails) {
         await sender.recordSuppression({
           workspaceId: tenantId,
-          email,
+          email: address,
           reason: "erased_tombstone",
           source: "customers/redact",
           profileId: customerId,
           occurredAt: now.toISOString(),
         });
       }
+    },
+
+    async handleAppUninstalled(tenantId) {
+      const now = clock.now();
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await markTenantUninstalled(db, tenantId, now);
+        await cancelOpenRequestsForTenant(db, tenantId, "paused");
+      });
     },
 
     async recordEngagement(tenantId, orderId, kind) {

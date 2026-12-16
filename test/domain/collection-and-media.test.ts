@@ -130,4 +130,60 @@ describe("Collection signed link & image upload sanitization", () => {
       expect(Buffer.from(pngRes.sanitizedBytes).toString("utf8")).not.toContain("SecretName");
     }
   });
+
+  it("[5.4] scans past every SOS to the real EOI, strips APP1/COM between progressive scans, and drops trailing bytes", () => {
+    const sof2 = [0xff, 0xc2, 0x00, 0x0b, 0x08, 0x00, 0x0c, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00];
+    const sosHeader = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00];
+    // Entropy data with a byte-stuffed FF00 and an in-scan RST0 marker that must be preserved.
+    const scan1 = [0x12, 0xff, 0x00, 0x34, 0xff, 0xd0, 0x56];
+    const exifPayload = Buffer.from("Exif\0\0GPSLatitude=51.5007,-0.1246", "utf8");
+    const app1Len = exifPayload.length + 2;
+    const app1 = [0xff, 0xe1, (app1Len >> 8) & 0xff, app1Len & 0xff, ...exifPayload];
+    const comment = Buffer.from("SecretCommentBetweenScans", "utf8");
+    const com = [0xff, 0xfe, 0x00, comment.length + 2, ...comment];
+    const scan2 = [0x78, 0x9a];
+    const trailer = Buffer.from("TRAILING_POLYGLOT_<script>", "utf8");
+    const jpeg = new Uint8Array([
+      0xff,
+      0xd8,
+      ...sof2,
+      ...sosHeader,
+      ...scan1,
+      ...app1,
+      ...com,
+      ...sosHeader,
+      ...scan2,
+      0xff,
+      0xd9,
+      ...trailer,
+    ]);
+
+    const res = inspectAndSanitizeImage(jpeg);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const text = Buffer.from(res.sanitizedBytes).toString("latin1");
+    expect(text).not.toContain("GPSLatitude");
+    expect(text).not.toContain("Exif");
+    expect(text).not.toContain("SecretCommentBetweenScans");
+    expect(text).not.toContain("TRAILING_POLYGLOT");
+    expect(res.strippedMetadata).toBe(true);
+    expect(res.width).toBe(16);
+    expect(res.height).toBe(12);
+    expect(Array.from(res.sanitizedBytes)).toEqual([
+      0xff,
+      0xd8,
+      ...sof2,
+      ...sosHeader,
+      ...scan1,
+      ...sosHeader,
+      ...scan2,
+      0xff,
+      0xd9,
+    ]);
+
+    // A scan that never reaches EOI is refused rather than copied verbatim.
+    expect(
+      inspectAndSanitizeImage(jpeg.subarray(0, 2 + sof2.length + sosHeader.length + 3)),
+    ).toEqual({ ok: false, error: "corrupt_image" });
+  });
 });

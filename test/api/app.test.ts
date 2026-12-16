@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { AdminAuthContext } from "../../src/api/admin-profile.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { createReviewsMcpServer, type ReviewsMcpServer } from "../../src/api/mcp.ts";
+import { signSesFeedback } from "../../src/api/webhooks.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { createCollectionService } from "../../src/service/collection.ts";
@@ -702,5 +703,73 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
       body: { tool: "reviews_syndication_token_rotate", arguments: { channel: "google_v2_4" } },
     });
     expect(viaHttp.status).toBe(403);
+  });
+
+  it("[5.3] authenticates SES feedback by HMAC signature or verifier hook and fails closed otherwise", async () => {
+    const { id: tenantId } = await w.tenant("ses-auth.example.com");
+    const secret = "ses-relay-secret-32bytes-for-test";
+    const payload = JSON.stringify({
+      eventType: "Delivery",
+      mail: { messageId: "ses-msg-1", destination: ["buyer@example.com"] },
+      delivery: { recipients: ["buyer@example.com"], timestamp: "2026-12-01T00:00:00.000Z" },
+    });
+    const appWith = (
+      webhooks: NonNullable<Parameters<typeof createReviewsAppHandler>[0]["webhooks"]>,
+    ) =>
+      createReviewsAppHandler({
+        pool: w.pool,
+        clock: w.clock,
+        core: w.core,
+        cro: services.cro,
+        requests: services.requests,
+        collection: services.collection,
+        feed: services.feed,
+        mcp,
+        authenticateAdmin: testAuth,
+        resolveCheckoutTenant: async () => null,
+        webhooks,
+      });
+    const post = (
+      handler: (r: Request) => Promise<Response>,
+      headers: Record<string, string> = {},
+    ) =>
+      handler(
+        new Request("https://reviews.example.com/v1/webhooks/mail/ses", {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: payload,
+        }),
+      );
+    const resolveMailWorkspaceId = async () => tenantId;
+
+    // Neither secret nor verifier configured: fail closed.
+    const open = await post(appWith({ resolveMailWorkspaceId }));
+    expect(open.status).toBe(401);
+
+    const signed = appWith({ resolveMailWorkspaceId, sesWebhookSecret: secret });
+    expect((await post(signed)).status).toBe(401);
+    expect(
+      (await post(signed, { "x-archway-ses-signature": signSesFeedback("wrong-secret", payload) }))
+        .status,
+    ).toBe(401);
+    const good = await post(signed, {
+      "x-archway-ses-signature": signSesFeedback(secret, payload),
+    });
+    expect(good.status).toBe(200);
+    expect(await good.json()).toEqual({ ok: true, kind: "delivery" });
+
+    // A caller-provided verifier (for example SNS signature checks) receives the raw body.
+    const seen: string[] = [];
+    const hooked = appWith({
+      resolveMailWorkspaceId,
+      verifySesFeedback: async (_req, raw) => {
+        seen.push(raw);
+        return raw.includes("ses-msg-1");
+      },
+    });
+    expect((await post(hooked)).status).toBe(200);
+    expect(seen).toEqual([payload]);
+    const rejecting = appWith({ resolveMailWorkspaceId, verifySesFeedback: async () => false });
+    expect((await post(rejecting)).status).toBe(401);
   });
 });

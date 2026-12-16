@@ -7,7 +7,9 @@ import {
 } from "@archwayai/host-kit";
 import { signedWebhook } from "@archwayai/host-kit/testing";
 import { CaptureMailProvider } from "@archwayai/sender-port";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import pg from "pg";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { verifyCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
@@ -16,6 +18,41 @@ import { createRequestService } from "../../src/service/requests.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
 const SHOPIFY_SECRET = "shpss_test_webhook_secret_32bytes";
+
+/** Capture provider that also keeps each message's HTML body. */
+class HtmlCaptureMailProvider extends CaptureMailProvider {
+  readonly htmls: string[] = [];
+  override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+    this.htmls.push(payload.html);
+    return super.sendRaw(payload);
+  }
+}
+
+async function seedDelivered(
+  requests: ReturnType<typeof createRequestService>,
+  tenantId: string,
+  orderId: string,
+  email: string,
+  customerId: string | null = null,
+) {
+  await requests.recordOrderCreated(tenantId, {
+    orderId,
+    customerId,
+    email,
+    displayName: "Buyer",
+    hasMarketingConsent: true,
+    isTestOrder: false,
+    items: [
+      {
+        lineItemId: `li-${orderId}`,
+        productId: `prod-${orderId}`,
+        title: "Book",
+        imageUrl: null,
+      },
+    ],
+  });
+  await requests.handleFulfillmentDelivered(tenantId, orderId);
+}
 
 describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup & RFC 8058 unsubscribe", () => {
   let w: World;
@@ -374,5 +411,318 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     expect(cmDelivResp.status).toBe(200);
     const cmHealth = await requests.healthCard(commerceTenant.id);
     expect(cmHealth.byState.scheduled).toBe(1);
+  });
+});
+
+describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-connection pools, buyer lock, reminders, consent", () => {
+  // Every test gets its own database: workers claim due runs across all tenants and the clock is shared.
+  let w: World;
+  beforeEach(async () => {
+    w = await createWorld();
+  });
+  afterEach(() => w.close());
+
+  async function enableRequests(tenantId: string) {
+    const proposal = {
+      schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+      requestPolicy: {
+        enabled: true,
+        delayBasis: "delivered",
+        delayDays: 7,
+        fallbackDays: 14,
+        reminders: 1,
+        reminderDelayDays: 7,
+        dedupWindowDays: 7,
+        consentMode: "subscribed_only",
+        senderName: "Test Store",
+        senderDomain: "mail.test-store.example.com",
+        postalAddress: "100 Main St, Austin, TX 78701",
+        senderAdapter: "capture",
+      },
+    };
+    const plan = await w.core.planProfile(tenantId, proposal);
+    await w.core.applyProfile(tenantId, proposal, plan, lead);
+  }
+
+  const hardeningKeyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+
+  function hardeningRequests(capture: CaptureMailProvider, pool: pg.Pool = w.pool) {
+    return createRequestService({
+      pool,
+      clock: w.clock,
+      keyring: hardeningKeyring,
+      core: w.core,
+      mailProvider: capture,
+      senderHmacSecret: "sender-hmac-secret-32bytes-test!",
+      appBaseUrl: "https://reviews.example.com",
+    });
+  }
+
+  function bridgeFor(shop: string, requests: ReturnType<typeof createRequestService>) {
+    const host = shopifyHost({
+      clientId: "client-id-1",
+      clientSecret: new Secret(SHOPIFY_SECRET),
+      scopes: ["read_orders", "read_customers", "read_fulfillments"],
+      appOrigin: "https://reviews.example.com",
+      router: createFetchRouter(),
+    });
+    const cro = createCheckoutCroService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      tenantSecret: () => "cro-secret-hardening",
+    });
+    return createHostWebhookBridge({
+      host,
+      pool: w.pool,
+      core: w.core,
+      requests,
+      cro,
+      custody: createMemoryTokenCustody(),
+      clock: w.clock,
+    });
+  }
+
+  it("[5.8] customers/redact recovers order emails before scrubbing: erases email-only reviews, tombstones, and revokes links", async () => {
+    const shop = "redact-recover.myshopify.com";
+    const { id: tenantId } = await w.tenant(shop);
+    await enableRequests(tenantId);
+    const requests = hardeningRequests(new CaptureMailProvider());
+    const bridge = bridgeFor(shop, requests);
+
+    await seedDelivered(requests, tenantId, "ord-redact-1", "Robin@Example.com", "601");
+    // An on-site review left with ONLY the order email (no customer id) must also be erased.
+    const { reviewId: emailOnly } = await w.core.submitReview(tenantId, {
+      subject: { kind: "product", productId: "prod-onsite" },
+      content: { title: "Nice", body: "Lovely little book for bedtime.", rating: 4 },
+      author: { displayName: "Robin", email: "robin@example.com" },
+    });
+
+    const redact = signedWebhook({
+      secret: SHOPIFY_SECRET,
+      topic: "customers/redact",
+      shopDomain: shop,
+      webhookId: "wh-redact-recover",
+      body: {
+        shop_id: 1,
+        shop_domain: shop,
+        customer: { id: 601, email: "robin@example.com" },
+        orders_to_redact: ["ord-redact-1"],
+      },
+    });
+    const res = await bridge.receive({ rawBody: redact.body, headers: redact.headers });
+    expect(res.status).toBe(200);
+
+    const review = await w.pool.query<{ state: string }>("select state from review where id = $1", [
+      emailOnly,
+    ]);
+    expect(review.rows[0]?.state).toBe("erased");
+
+    const order = await w.pool.query<{ revoked: boolean; enc: string | null }>(
+      `select revoked_at is not null as revoked, recipient_email_enc as enc
+       from review_request_order where tenant_id = $1 and order_id = $2`,
+      [tenantId, "ord-redact-1"],
+    );
+    expect(order.rows[0]).toEqual({ revoked: true, enc: null });
+
+    const tomb = await w.pool.query<{ reason: string }>(
+      "select reason from mail_suppression_v2 where tenant_id = $1",
+      [tenantId],
+    );
+    expect(tomb.rows.map((r) => r.reason)).toContain("erased_tombstone");
+
+    const open = await w.pool.query<{ state: string; exit_reason: string | null }>(
+      "select state, exit_reason from request where tenant_id = $1 and order_id = $2",
+      [tenantId, "ord-redact-1"],
+    );
+    expect(open.rows).toEqual([{ state: "not_requested", exit_reason: "suppressed" }]);
+  });
+
+  it("[5.9] app/uninstalled persists tenant.uninstalled_at, cancels queued requests, and never dispatches after", async () => {
+    const shop = "uninstall-persist.myshopify.com";
+    const { id: tenantId } = await w.tenant(shop);
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    const bridge = bridgeFor(shop, requests);
+    await seedDelivered(requests, tenantId, "ord-uninst-1", "uninst@example.com");
+
+    const uninstall = signedWebhook({
+      secret: SHOPIFY_SECRET,
+      topic: "app/uninstalled",
+      shopDomain: shop,
+      webhookId: "wh-uninstall-1",
+      body: { id: 42, domain: shop, myshopify_domain: shop },
+    });
+    const res = await bridge.receive({ rawBody: uninstall.body, headers: uninstall.headers });
+    expect(res.status).toBe(200);
+
+    const tenantRow = await w.pool.query<{ uninstalled: boolean }>(
+      "select uninstalled_at is not null as uninstalled from tenant where id = $1",
+      [tenantId],
+    );
+    expect(tenantRow.rows[0]?.uninstalled).toBe(true);
+    const req = await w.pool.query<{ state: string; exit_reason: string }>(
+      "select state, exit_reason from request where tenant_id = $1",
+      [tenantId],
+    );
+    expect(req.rows).toEqual([{ state: "not_requested", exit_reason: "paused" }]);
+
+    // A request that slipped into `scheduled` after the uninstall is still refused at dispatch.
+    await seedDelivered(requests, tenantId, "ord-uninst-2", "uninst2@example.com");
+    w.clock.advance(8 * DAY);
+    await requests.processDueJobs("worker-uninstall");
+    expect(capture.sent).toHaveLength(0);
+    const late = await w.pool.query<{ exit_reason: string }>(
+      "select exit_reason from request where tenant_id = $1 and order_id = 'ord-uninst-2'",
+      [tenantId],
+    );
+    expect(late.rows[0]?.exit_reason).toBe("paused");
+  });
+
+  it("[5.10] a delivered-webhook retry re-enqueues a scheduled request whose workflow enqueue was lost", async () => {
+    const { id: tenantId } = await w.tenant("reenqueue.myshopify.com");
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    await seedDelivered(requests, tenantId, "ord-reenq-1", "reenq@example.com");
+
+    // Simulate a crash between the request-row commit and `runner.start`.
+    await w.pool.query("delete from workflow_runs where workspace_id = $1", [tenantId]);
+    await requests.handleFulfillmentDelivered(tenantId, "ord-reenq-1");
+
+    const runs = await w.pool.query<{ wake_at: Date }>(
+      "select wake_at from workflow_runs where workspace_id = $1",
+      [tenantId],
+    );
+    const scheduled = await w.pool.query<{ scheduled_at: Date }>(
+      "select scheduled_at from request where tenant_id = $1 and step = 'first'",
+      [tenantId],
+    );
+    expect(runs.rows).toHaveLength(1);
+    expect(runs.rows[0]!.wake_at.getTime()).toBe(scheduled.rows[0]!.scheduled_at.getTime());
+
+    // A second retry stays idempotent (one run), and the healed run actually sends.
+    await requests.handleFulfillmentDelivered(tenantId, "ord-reenq-1");
+    expect(
+      (await w.pool.query("select 1 from workflow_runs where workspace_id = $1", [tenantId]))
+        .rowCount,
+    ).toBe(1);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("worker-reenqueue");
+    expect(capture.sent.map((m) => m.toEmail)).toEqual(["reenq@example.com"]);
+  });
+
+  it("[5.11] evaluates suppressions on the active transaction client so a max:1 pool never deadlocks", async () => {
+    const { id: tenantId } = await w.tenant("single-conn.myshopify.com");
+    await enableRequests(tenantId);
+    const single = new pg.Pool({
+      connectionString: (w.pool as unknown as { options: { connectionString: string } }).options
+        .connectionString,
+      max: 1,
+      connectionTimeoutMillis: 3_000,
+    });
+    try {
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture, single);
+      await seedDelivered(requests, tenantId, "ord-single-1", "single@example.com");
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("worker-single");
+      expect(capture.sent.map((m) => m.toEmail)).toEqual(["single@example.com"]);
+    } finally {
+      await single.end();
+    }
+  });
+
+  it("[5.12] two concurrent workers for different orders of the same buyer dispatch exactly one mail", async () => {
+    const { id: tenantId } = await w.tenant("buyer-lock.myshopify.com");
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    await seedDelivered(requests, tenantId, "ord-lock-a", "same-buyer@example.com");
+    await seedDelivered(requests, tenantId, "ord-lock-b", "same-buyer@example.com");
+    w.clock.advance(7 * DAY);
+
+    await Promise.all([
+      requests.processDueJobs("worker-lock-1", 1),
+      requests.processDueJobs("worker-lock-2", 1),
+    ]);
+    expect(capture.sent.filter((m) => m.toEmail === "same-buyer@example.com")).toHaveLength(1);
+    const health = await requests.healthCard(tenantId);
+    expect(health.byState.sent).toBe(1);
+    expect(health.byExitReason.recent_request).toBe(1);
+  });
+
+  it("[5.19] reminders resolve the first request id from Postgres, surviving a process restart", async () => {
+    const { id: tenantId } = await w.tenant("reminder-restart.myshopify.com");
+    await enableRequests(tenantId);
+    const capture = new HtmlCaptureMailProvider();
+    const before = hardeningRequests(capture);
+    await seedDelivered(before, tenantId, "ord-rem-1", "reminded@example.com");
+    w.clock.advance(7 * DAY);
+    await before.processDueJobs("worker-before");
+    await before.recordEngagement(tenantId, "ord-rem-1", "opened");
+
+    // A fresh service instance has an empty process-local cache, as after a restart.
+    const after = hardeningRequests(capture);
+    w.clock.advance(7 * DAY);
+    await after.processDueJobs("worker-after");
+    expect(capture.sent).toHaveLength(2);
+
+    const first = await w.pool.query<{ id: string }>(
+      "select id from request where tenant_id = $1 and order_id = $2 and step = 'first'",
+      [tenantId, "ord-rem-1"],
+    );
+    const reminderHtml = capture.htmls[1]!;
+    const token = /\/v1\/collect\/([^"]+)"/.exec(reminderHtml)?.[1];
+    expect(token).toBeTruthy();
+    const claims = verifyCollectionLinkToken(
+      hardeningKeyring,
+      token!,
+      Math.floor(w.clock.now().getTime() / 1000),
+    );
+    expect(claims).toMatchObject({ ok: true, requestId: first.rows[0]!.id });
+  });
+
+  it("[5.20] marketing opt-back-in clears host_consent suppressions but keeps unsubscribe/bounce/complaint/erasure", async () => {
+    const { id: tenantId } = await w.tenant("consent-optin.myshopify.com");
+    const requests = hardeningRequests(new CaptureMailProvider());
+    const reasons = async (customerId: string) =>
+      (
+        await w.pool.query<{ reason: string }>(
+          "select reason::text as reason from suppression where tenant_id = $1 and customer_id = $2 order by reason::text",
+          [tenantId, customerId],
+        )
+      ).rows.map((r) => r.reason);
+
+    await requests.handleCustomerConsentUpdate(tenantId, "c-optin", false);
+    for (const reason of ["unsubscribe", "bounce", "complaint"]) {
+      await w.pool.query(
+        "insert into suppression (tenant_id, customer_id, reason, at) values ($1, $2, $3, $4)",
+        [tenantId, "c-optin", reason, w.clock.now()],
+      );
+    }
+    expect(await reasons("c-optin")).toEqual([
+      "bounce",
+      "complaint",
+      "host_consent",
+      "unsubscribe",
+    ]);
+    await requests.handleCustomerConsentUpdate(tenantId, "c-optin", true);
+    expect(await reasons("c-optin")).toEqual(["bounce", "complaint", "unsubscribe"]);
+
+    // An erased (redacted) customer opting back in keeps the erasure suppression.
+    await requests.recordOrderCreated(tenantId, {
+      orderId: "ord-erased-optin",
+      customerId: "c-erased",
+      email: "erased@example.com",
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [],
+    });
+    await requests.recoverRedactionTargets(tenantId, "c-erased");
+    await requests.handleCustomerRedact(tenantId, "c-erased", null);
+    await requests.handleCustomerConsentUpdate(tenantId, "c-erased", true);
+    expect(await reasons("c-erased")).toEqual(["host_consent"]);
   });
 });

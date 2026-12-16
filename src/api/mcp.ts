@@ -320,6 +320,124 @@ function respond(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: HEADERS });
 }
 
+export const MCP_PROTOCOL_VERSION = "2025-03-26";
+const MCP_SERVER_INFO = { name: "archway-reviews", version: "0.1.0" } as const;
+
+type JsonRpcId = string | number | null;
+
+const JSONRPC_INVALID_REQUEST = -32600;
+const JSONRPC_METHOD_NOT_FOUND = -32601;
+const JSONRPC_INVALID_PARAMS = -32602;
+const JSONRPC_INTERNAL_ERROR = -32603;
+const JSONRPC_SERVER_ERROR = -32000;
+const JSONRPC_FORBIDDEN = -32001;
+
+function jsonRpcResult(id: JsonRpcId, result: unknown): Response {
+  return respond(200, { jsonrpc: "2.0", id, result });
+}
+
+function jsonRpcError(id: JsonRpcId, code: number, message: string, data?: unknown): Response {
+  return respond(200, {
+    jsonrpc: "2.0",
+    id,
+    error: { code, message, ...(data !== undefined ? { data } : {}) },
+  });
+}
+
+function reviewErrorCode(error: ReviewError): number {
+  if (error.code === "actor_not_allowed") return JSONRPC_FORBIDDEN;
+  if (
+    error.code === "invalid_command" ||
+    error.code === "invalid_content" ||
+    error.code === "profile_invalid"
+  ) {
+    return JSONRPC_INVALID_PARAMS;
+  }
+  return JSONRPC_SERVER_ERROR;
+}
+
+function isJsonRpcRequest(
+  body: Record<string, unknown>,
+): body is Record<string, unknown> & { jsonrpc: "2.0"; method: string } {
+  return body.jsonrpc === "2.0" && typeof body.method === "string";
+}
+
+/** Standard MCP (JSON-RPC 2.0 over Streamable HTTP, single-message POST) dispatch. */
+async function handleJsonRpc(
+  mcp: ReviewsMcpServer,
+  auth: AdminAuthContext,
+  body: Record<string, unknown> & { jsonrpc: "2.0"; method: string },
+): Promise<Response> {
+  const hasId = "id" in body;
+  const rawId = body.id;
+  if (
+    hasId &&
+    rawId !== null &&
+    typeof rawId !== "string" &&
+    !(typeof rawId === "number" && Number.isFinite(rawId))
+  ) {
+    return jsonRpcError(null, JSONRPC_INVALID_REQUEST, "Invalid Request");
+  }
+  const id: JsonRpcId = hasId ? (rawId as JsonRpcId) : null;
+  const params = isRecord(body.params) ? body.params : {};
+
+  // Notifications carry no id and get no JSON-RPC response body.
+  if (!hasId || body.method.startsWith("notifications/")) {
+    return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
+  }
+
+  switch (body.method) {
+    case "initialize":
+      return jsonRpcResult(id, {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: MCP_SERVER_INFO,
+      });
+
+    case "ping":
+      return jsonRpcResult(id, {});
+
+    case "tools/list":
+      return jsonRpcResult(id, {
+        tools: mcp.listTools().map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: { type: "object", additionalProperties: true },
+          annotations: { readOnlyHint: tool.readOnly, destructiveHint: !tool.readOnly },
+        })),
+      });
+
+    case "tools/call": {
+      if (typeof params.name !== "string") {
+        return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "params.name is required");
+      }
+      const tool = mcp.listTools().find((t) => t.name === params.name);
+      if (!tool) return jsonRpcError(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${params.name}`);
+      // Person-only approvals: agents and rules may read and draft, never approve or mutate.
+      if (tool.personOnly && auth.actor.kind !== "person") {
+        return jsonRpcError(id, JSONRPC_FORBIDDEN, "actor_not_allowed");
+      }
+      const args = isRecord(params.arguments) ? params.arguments : {};
+      try {
+        // Same callTool path as the legacy endpoint, so moderation reads stay rating-blind.
+        const result = await mcp.callTool(auth, tool.name, args);
+        return jsonRpcResult(id, {
+          content: [{ type: "text", text: JSON.stringify(result ?? null) }],
+          structuredContent: result,
+        });
+      } catch (error) {
+        if (error instanceof ReviewError) {
+          return jsonRpcError(id, reviewErrorCode(error), error.code, { detail: error.detail });
+        }
+        return jsonRpcError(id, JSONRPC_INTERNAL_ERROR, "internal_error");
+      }
+    }
+
+    default:
+      return jsonRpcError(id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${body.method}`);
+  }
+}
+
 export function createMcpHttpHandler(deps: {
   readonly mcp: ReviewsMcpServer;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
@@ -343,6 +461,12 @@ export function createMcpHttpHandler(deps: {
       body = await request.json();
     } catch {
       return respond(400, { error: "invalid_json" });
+    }
+    if (isRecord(body) && isJsonRpcRequest(body)) {
+      return handleJsonRpc(deps.mcp, auth, body);
+    }
+    if (isRecord(body) && body.jsonrpc === "2.0") {
+      return jsonRpcError(null, JSONRPC_INVALID_REQUEST, "Invalid Request");
     }
     if (!isRecord(body) || typeof body.tool !== "string") {
       return respond(400, { error: "invalid_command" });

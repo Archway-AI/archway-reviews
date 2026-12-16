@@ -5,7 +5,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
 import { isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
 import { enqueue } from "../store/outbox.ts";
 
 export interface ReplyRecord {
@@ -67,6 +67,38 @@ function checkReplyBody(body: string, actor: Actor, leadOverride?: boolean): str
   return trimmed;
 }
 
+const HTML_ESCAPES: Readonly<Record<string, string>> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+/** Escapes reply text for the email HTML part so markup can neither inject nor dodge the lint. */
+export function escapeReplyHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch);
+}
+
+/**
+ * Locks the parent review row for the rest of the transaction so a reply can never land on (or be
+ * edited onto) a review that a concurrent erasure is removing.
+ */
+async function lockLiveReview(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+): Promise<{ readonly productId: string | null }> {
+  const { rows } = await db.query<{ state: string; productId: string | null }>(
+    `select state, product_id as "productId" from review
+     where tenant_id = $1 and id = $2 for update`,
+    [tenantId, reviewId],
+  );
+  const review = rows[0];
+  if (!review || review.state === "erased") throw new ReviewError("not_found");
+  return { productId: review.productId };
+}
+
 export function createReplyService(deps: ReplyServiceDeps): ReplyService {
   const { pool, clock, sender } = deps;
 
@@ -78,14 +110,14 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       if (input.emailed && !input.recipientEmail) {
         throw new ReviewError("invalid_content", { field: "recipientEmail" });
       }
+      // An emailed reply is immutable once stored, so never store one that cannot be delivered.
+      if (input.emailed && !sender) {
+        throw new ReviewError("invalid_command", { reason: "sender_unconfigured" });
+      }
       const now = clock.now();
 
-      const saved = await withTenantTransaction(pool, tenantId, async (db) => {
-        const rev = await db.query<{ productId: string | null }>(
-          "select product_id as \"productId\" from review where tenant_id = $1 and id = $2 and state <> 'erased'",
-          [tenantId, reviewId],
-        );
-        if (!rev.rows[0]) throw new ReviewError("not_found");
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const review = await lockLiveReview(db, tenantId, reviewId);
 
         const { rows } = await db.query<ReplyRecord>(
           `insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at)
@@ -101,32 +133,39 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           await enqueue(db, {
             tenantId,
             reviewId,
-            productId: rev.rows[0].productId,
+            productId: review.productId,
             cause: "publish_revision",
             decisionId: null,
             now,
           });
         }
+
+        // Deliver inside the transaction: a throw, refusal, or suppression rolls the reply back
+        // instead of committing a permanently immutable reply that was never sent.
+        if (input.emailed && input.recipientEmail && sender) {
+          const result = await sender.send({
+            idempotencyKey: `reply:${reply.id}`,
+            workspaceId: tenantId,
+            tenantKey: tenantId,
+            stream: "support",
+            toEmail: input.recipientEmail,
+            fromName: "Store Support",
+            fromEmail: "support@reviews.archwayai.com",
+            subject: "A reply to your review",
+            html: `<p>${escapeReplyHtml(body)}</p>`,
+            text: body,
+            metadata: { sourceApp: "reviews" },
+          });
+          if (!result.ok || (result.status !== "sent" && result.status !== "queued")) {
+            throw new ReviewError("invalid_command", {
+              reason: "reply_not_delivered",
+              status: result.status,
+              ...(result.suppressReason ? { suppressReason: result.suppressReason } : {}),
+            });
+          }
+        }
         return reply;
       });
-
-      if (input.emailed && input.recipientEmail && sender) {
-        await sender.send({
-          idempotencyKey: `reply:${saved.id}`,
-          workspaceId: tenantId,
-          tenantKey: tenantId,
-          stream: "support",
-          toEmail: input.recipientEmail,
-          fromName: "Store Support",
-          fromEmail: "support@reviews.archwayai.com",
-          subject: "A reply to your review",
-          html: `<p>${body}</p>`,
-          text: body,
-          metadata: { sourceApp: "reviews" },
-        });
-      }
-
-      return saved;
     },
 
     async editReply(tenantId, replyId, rawBody, actor, options) {
@@ -136,6 +175,13 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       const now = clock.now();
 
       return withTenantTransaction(pool, tenantId, async (db) => {
+        // Lock the parent review before the reply row (same order as erasure) to avoid deadlocks.
+        const parent = await db.query<{ reviewId: string }>(
+          `select review_id as "reviewId" from reply where tenant_id = $1 and id = $2`,
+          [tenantId, replyId],
+        );
+        if (!parent.rows[0]) throw new ReviewError("not_found");
+        const review = await lockLiveReview(db, tenantId, parent.rows[0].reviewId);
         const existing = await db.query<{
           emailed: boolean;
           reviewId: string;
@@ -159,6 +205,17 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
              author_id as "authorId", posted_at as "postedAt", edited_at as "editedAt"`,
           [tenantId, replyId, body, now],
         );
+        // An edited public reply changes the public view: refresh CDN, widgets, and storefront.
+        if (row.shownOnSite) {
+          await enqueue(db, {
+            tenantId,
+            reviewId: row.reviewId,
+            productId: review.productId,
+            cause: "publish_revision",
+            decisionId: null,
+            now,
+          });
+        }
         return rows[0]!;
       });
     },

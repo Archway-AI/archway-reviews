@@ -146,9 +146,11 @@ function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
  * - `fulfillments/update` (acts ONLY on `shipment_status === 'delivered'`, idempotent)
  * - `fulfillment_events/create` (Shopify delivered trigger)
  * - `customers_email_marketing_consent/update` (updates marketing consent)
- * - `customers/redact` (erases customer reviews, scrubs order PII, writes tombstone suppression)
+ * - `customers/redact` (revokes links, erases customer + order-email reviews, scrubs order PII,
+ *   writes tombstone suppressions)
  * - `customers/data_request` (compiles reviews export)
- * - `app/uninstalled` & `shop/redact` (delegates to host lifecycle handler)
+ * - `app/uninstalled` (persists the uninstall and cancels queued requests) & `shop/redact`
+ *   (both then delegate to the host lifecycle handler)
  */
 export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookReceiver {
   const hostKind = deps.host.id === "commerce" ? "commerce" : "shopify";
@@ -177,8 +179,23 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     erase: async (req) => {
       const tenantId = resolveReviewsTenantId(req.tenant);
       if (req.kind === "customer_redact") {
+        // Recover the order emails (and revoke their collection links) BEFORE the order rows are
+        // scrubbed: the host payload carries no email, and email-only on-site reviews must go too.
+        const targets = await deps.requests.recoverRedactionTargets(
+          tenantId,
+          req.customerId,
+          req.ordersToRedact,
+        );
         await deps.core.eraseReviewsForCustomer(tenantId, req.customerId);
-        await deps.requests.handleCustomerRedact(tenantId, req.customerId);
+        for (const email of targets.emails) {
+          await deps.core.eraseReviewsForEmail(tenantId, email);
+        }
+        await deps.requests.handleCustomerRedact(
+          tenantId,
+          req.customerId,
+          targets.emails,
+          req.ordersToRedact,
+        );
       } else {
         const { rows } = await deps.pool.query(
           `select id, product_id as "productId", state, submitted_at as "submittedAt"
@@ -195,6 +212,10 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       }
     },
     onShopLifecycle: async (event) => {
+      if (event.topic === "app/uninstalled") {
+        // Persist the uninstall and stop every queued request before any further dispatch.
+        await deps.requests.handleAppUninstalled(resolveReviewsTenantId(event.tenant));
+      }
       await deps.onShopLifecycle?.(event);
     },
     onLifecycleRefused: async (refused) => {
