@@ -1,0 +1,158 @@
+import { createHash, randomBytes } from "node:crypto";
+import type pg from "pg";
+import type { Clock } from "../domain/deadline.ts";
+import { feedTransition } from "../domain/feed.ts";
+import {
+  renderGoogleProductReviewsFeedV24,
+  type GoogleFeedReviewItem,
+} from "../domain/google-feed.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import { activeProfileRevision } from "../store/profiles.ts";
+import { setFeedState } from "../store/reviews.ts";
+import type { ReviewCore } from "./review-core.ts";
+
+const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
+
+export interface GoogleFeedServiceDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+  readonly core: Pick<ReviewCore, "exportProfile">;
+}
+
+export interface GoogleFeedService {
+  rotateToken(tenantId: string): Promise<{ readonly token: string }>;
+  generateFeedForToken(token: string): Promise<string | null>;
+}
+
+function hashFeedToken(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("hex");
+}
+
+export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeedService {
+  const { pool, clock } = deps;
+
+  return {
+    async rotateToken(tenantId) {
+      const now = clock.now();
+      const token = `gfeed_${randomBytes(24).toString("base64url")}`;
+      const tokenHash = hashFeedToken(token);
+      const graceExpiry = new Date(now.getTime() + OLD_TOKEN_GRACE_MS);
+
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        // Expire previously active tokens in 7 days (DESIGN-reviews.md §5.6).
+        await db.query(
+          `update feed_token
+           set expires_at = coalesce(expires_at, $2)
+           where tenant_id = $1 and expires_at is null`,
+          [tenantId, graceExpiry],
+        );
+        await db.query(
+          `insert into feed_token (tenant_id, token_hash, created_at, expires_at)
+           values ($1, $2, $3, null)`,
+          [tenantId, tokenHash, now],
+        );
+      });
+
+      return { token };
+    },
+
+    async generateFeedForToken(token) {
+      const now = clock.now();
+      const tokenHash = hashFeedToken(token);
+      const tokenRow = await pool.query<{ tenant_id: string }>(
+        `select tenant_id from feed_token
+         where token_hash = $1 and (expires_at is null or expires_at > $2)
+         limit 1`,
+        [tokenHash, now],
+      );
+      const tenantId = tokenRow.rows[0]?.tenant_id;
+      if (!tenantId) return null;
+
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const prof = await activeProfileRevision(db, tenantId);
+        const storefrontBase =
+          prof?.profile.host.storefrontBaseUrl?.replace(/\/+$/, "") ||
+          (prof?.profile.host.shopDomain
+            ? `https://${prof.profile.host.shopDomain}`
+            : "https://store.example.com");
+        const publisherName =
+          prof?.profile.requestPolicy.senderName ?? prof?.profile.host.shopDomain ?? "Merchant";
+
+        // Include every published product review AND every Machine 3 `sent_as_spam` review (§8).
+        const { rows } = await db.query<{
+          reviewId: string;
+          productId: string;
+          rating: number;
+          title: string | null;
+          body: string;
+          authorName: string | null;
+          verified: boolean;
+          collectionMethod: "post_fulfillment" | "unsolicited";
+          orderId: string | null;
+          incentive: { disclosed?: boolean };
+          submittedAt: Date;
+          feedState: "not_sent" | "sent" | "sent_as_spam" | "withdrawn";
+        }>(
+          `select
+             r.id as "reviewId",
+             r.product_id as "productId",
+             v.rating,
+             v.title,
+             v.body,
+             r.author_display_name as "authorName",
+             (r.app_verification_status = 'verified_buyer') as verified,
+             r.collection_method as "collectionMethod",
+             r.order_id as "orderId",
+             r.incentive,
+             r.submitted_at as "submittedAt",
+             f.state as "feedState"
+           from review r
+           join feed_entry f on f.review_id = r.id and f.tenant_id = r.tenant_id
+           join review_revision v
+             on v.review_id = r.id and v.n = coalesce(r.published_revision, r.current_revision)
+           where r.tenant_id = $1
+             and r.subject_kind = 'product'
+             and r.product_id is not null
+             and (
+               (r.state = 'published' and f.state in ('not_sent', 'sent'))
+               or f.state = 'sent_as_spam'
+             )
+           order by r.submitted_at asc, r.id asc`,
+          [tenantId],
+        );
+
+        const items: GoogleFeedReviewItem[] = [];
+        for (const r of rows) {
+          if (r.feedState === "not_sent") {
+            const next = feedTransition("not_sent", "enter_feed");
+            if (next.ok) {
+              await setFeedState(db, { reviewId: r.reviewId, state: next.to, now });
+            }
+          }
+          items.push({
+            reviewId: r.reviewId,
+            reviewerName: r.authorName,
+            timestampIso: r.submittedAt.toISOString(),
+            title: r.title,
+            content: r.body,
+            productUrl: `${storefrontBase}/products/${encodeURIComponent(r.productId)}`,
+            productName: r.productId,
+            rating: r.rating,
+            sku: r.productId,
+            brand: publisherName,
+            isVerifiedPurchase: r.verified,
+            collectionMethod: r.collectionMethod,
+            transactionId: r.orderId,
+            isIncentivized: r.incentive?.disclosed === true,
+            isSpam: r.feedState === "sent_as_spam",
+          });
+        }
+
+        return renderGoogleProductReviewsFeedV24({
+          publisherName,
+          reviews: items,
+        });
+      });
+    },
+  };
+}
