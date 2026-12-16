@@ -15,12 +15,72 @@ function parseIpv4(ip: string): [number, number, number, number] | null {
   return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
 }
 
-export function isPrivateOrReservedIp(ip: string): boolean {
-  const trimmed = ip.trim().toLowerCase();
-  if (trimmed.startsWith("::ffff:")) {
-    const mapped = trimmed.slice(7);
-    if (parseIpv4(mapped)) return isPrivateOrReservedIp(mapped);
+function parseHextets(part: string): number[] | null {
+  if (part === "") return [];
+  const out: number[] = [];
+  for (const group of part.split(":")) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    out.push(Number.parseInt(group, 16));
   }
+  return out;
+}
+
+/**
+ * Expands an IPv6 literal (with optional embedded dotted IPv4 tail and `%zone`) into eight
+ * 16-bit hextets, or `null` when it is not a well-formed IPv6 address.
+ */
+function parseIpv6(ip: string): number[] | null {
+  let text = ip;
+  const zone = text.indexOf("%");
+  if (zone !== -1) text = text.slice(0, zone);
+  if (!text.includes(":")) return null;
+
+  const lastColon = text.lastIndexOf(":");
+  const maybeV4 = text.slice(lastColon + 1);
+  if (maybeV4.includes(".")) {
+    const v4 = parseIpv4(maybeV4);
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    text = `${text.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const head = parseHextets(halves[0]!);
+  const rest = halves.length === 2 ? parseHextets(halves[1]!) : [];
+  if (!head || !rest) return null;
+  const explicit = head.length + rest.length;
+  if (halves.length === 1) return explicit === 8 ? head : null;
+  if (explicit > 7) return null;
+  return [...head, ...Array.from({ length: 8 - explicit }, () => 0), ...rest];
+}
+
+function isPrivateOrReservedIpv6(hextets: readonly number[]): boolean {
+  const [h0, h1, h2, h3, h4, h5] = hextets as [number, number, number, number, number, number];
+  const firstFiveZero = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0;
+  // ::ffff:0:0/96 IPv4-mapped — always refused, whatever IPv4 it embeds.
+  if (firstFiveZero && h5 === 0xffff) return true;
+  // ::/96 covers `::`, `::1` and deprecated IPv4-compatible addresses.
+  if (firstFiveZero && h5 === 0) return true;
+  if (h0 === 0x64 && h1 === 0xff9b) return true; // 64:ff9b::/96 NAT64 can reach IPv4 internals
+  if ((h0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((h0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((h0 & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
+  if ((h0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  return false;
+}
+
+/**
+ * True for private/reserved IPv4 and IPv6 literals. IPv6 rules apply ONLY when the input is an
+ * IPv6 literal (contains `:`), so DNS names such as `fcdn.example.com` are never misclassified.
+ * Unparseable IPv6-looking input is treated as reserved (fail closed).
+ */
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const trimmed = ip
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
   const v4 = parseIpv4(trimmed);
   if (v4) {
     const [a, b] = v4;
@@ -34,13 +94,9 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     if (a >= 224) return true; // multicast & reserved
     return false;
   }
-
-  // IPv6 checks
-  if (trimmed === "::" || trimmed === "::1") return true;
-  if (trimmed.startsWith("fc") || trimmed.startsWith("fd")) return true; // fc00::/7 ULA
-  if (/^fe[89ab]/.test(trimmed)) return true; // fe80::/10 link-local
-  if (trimmed.startsWith("ff")) return true; // multicast
-  return false;
+  if (!trimmed.includes(":")) return false; // DNS hostname, not an IP literal
+  const v6 = parseIpv6(trimmed);
+  return v6 === null ? true : isPrivateOrReservedIpv6(v6);
 }
 
 export function validateHttpsMediaUrl(

@@ -130,7 +130,12 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["experimentId", "name", "slot", "status", "winnerVariantKey", "variants"],
+            "required": ["experimentId", "name", "slot", "status", "variants"],
+            "if": { "properties": { "status": { "const": "concluded" } } },
+            "then": {
+              "required": ["winnerVariantKey"],
+              "properties": { "winnerVariantKey": { "type": "string" } }
+            },
             "properties": {
               "experimentId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
               "name": { "type": "string", "minLength": 1, "maxLength": 120 },
@@ -159,6 +164,7 @@
                       "type": "string",
                       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
                     },
+                    "isHoldout": { "type": "boolean" },
                     "weight": { "type": "integer", "minimum": 1, "maximum": 100 },
                     "blocks": {
                       "type": "array",
@@ -207,6 +213,7 @@
           ],
           "properties": {
             "type": { "const": "rating_banner" },
+            "verifiedOnly": { "type": "boolean" },
             "scoreMode": { "type": "string", "enum": ["live", "fixed"] },
             "fallbackScore": { "type": "string", "minLength": 1, "maxLength": 10 },
             "minReviewsToShow": { "type": "integer", "minimum": 0 },

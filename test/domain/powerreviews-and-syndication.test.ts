@@ -128,6 +128,21 @@ describe("PowerReviews & Yotpo parsers", () => {
     });
   });
 
+  it("does not split tags on `>` inside quoted attribute values", () => {
+    const rows = parsePowerReviewsXml(
+      `<reviews><review id="pr>42" note='a>b'><product_id>P-1</product_id><rating>4</rating><body>Fine</body></review></reviews>`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ sourceId: "pr>42", productId: "P-1", body: "Fine" });
+  });
+
+  it("keeps text nested inside child elements (mixed content)", () => {
+    const rows = parsePowerReviewsXml(
+      `<reviews><review><review_id>m-1</review_id><product_id>P-1</product_id><rating>3</rating><comments>Arrived <b>late</b> yesterday</comments><headline><i>So</i> so</headline></review></reviews>`,
+    );
+    expect(rows[0]).toMatchObject({ body: "Arrived late yesterday", title: "So so" });
+  });
+
   it.each([
     [
       "DOCTYPE with external entity",
@@ -142,6 +157,18 @@ describe("PowerReviews & Yotpo parsers", () => {
     ["mismatched tags", `<reviews><review></reviews>`],
     ["unclosed root", `<reviews><review></review>`],
     ["invalid char ref", `<reviews><review><comments>&#0;</comments></review></reviews>`],
+    [
+      "prototype entity toString",
+      `<reviews><review><comments>&toString;</comments><rating>5</rating></review></reviews>`,
+    ],
+    [
+      "prototype entity constructor",
+      `<reviews><review><comments>&constructor;</comments><rating>5</rating></review></reviews>`,
+    ],
+    [
+      "prototype entity __proto__",
+      `<reviews><review><comments>&__proto__;</comments><rating>5</rating></review></reviews>`,
+    ],
   ])("rejects unsafe or malformed XML: %s", (_label, xml) => {
     let caught: unknown;
     try {
@@ -302,7 +329,7 @@ describe("syndication feed exporters", () => {
         record({
           reviewId: `id"><x`,
           title: evil,
-          content: `${evil}\u0001`,
+          content: `${evil}\u0001\u007f\ufffe\uffff`,
           reviewerName: "<b>Jo</b>",
           insiderLabel: "Employee <of> brand",
           merchantReply: { body: `Reply ${evil}`, atIso: `2026"><x` },
@@ -324,6 +351,9 @@ describe("syndication feed exporters", () => {
     expect(xml).not.toContain("<injected");
     expect(xml).not.toContain("<![CDATA[");
     expect(xml).not.toContain("\u0001");
+    expect(xml).not.toContain("\u007f");
+    expect(xml).not.toContain("\ufffe");
+    expect(xml).not.toContain("\uffff");
     expect(xml).not.toContain("rev-spam");
     // The injected payload must not add elements: only the expected structural tags appear.
     expect(xml.match(/<review /g)).toHaveLength(1);

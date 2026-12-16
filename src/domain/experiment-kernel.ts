@@ -6,6 +6,8 @@ import {
 import {
   computeExperimentLift,
   isCompletionSignificant,
+  liftDeltas,
+  variantRates,
   resolveExperimentVariants,
   type ExperimentLiftReport,
   type VariantAggregateInput,
@@ -94,22 +96,24 @@ function validTest(z: unknown, p: unknown): p is number | null {
 
 function validComparison(
   value: unknown,
-  controlSessions: number,
-  sessions: number,
+  control: VariantAggregateInput,
+  variant: VariantAggregateInput,
 ): value is VariantLiftComparison {
   return (
     record(value) &&
-    Number.isFinite(value.completionRateAbsolute) &&
-    Number.isFinite(value.rpsDeltaCents) &&
-    Number.isFinite(value.aovDeltaCents) &&
-    [value.completionRateRelative, value.rpsRelative, value.aovRelative].every(
-      (n) => n === null || Number.isFinite(n),
+    Object.entries(liftDeltas(variantRates(variant), variantRates(control))).every(
+      ([key, expected]) => {
+        const actual = value[key];
+        return expected === null
+          ? actual === null
+          : typeof actual === "number" && Math.abs(actual - expected) <= 1e-9;
+      },
     ) &&
     validTest(value.completionZScore, value.completionPValue) &&
     validTest(value.rpsZScore, value.rpsPValue) &&
     probability(value.bayesianProbToBeatControl) &&
     value.isStatisticallySignificant ===
-      isCompletionSignificant(value.completionPValue, controlSessions, sessions)
+      isCompletionSignificant(value.completionPValue, control.sessions, variant.sessions)
   );
 }
 
@@ -131,6 +135,7 @@ function validReport(
 
   return value.variants.every((row: unknown, index) => {
     const input = sorted[index]!;
+    const rates = variantRates(input);
     return (
       record(row) &&
       row.variantKey === input.variantKey &&
@@ -143,11 +148,11 @@ function validReport(
       row.revenueCents === input.revenueCents &&
       Number.isFinite(row.revenueCents) &&
       probability(row.completionRate) &&
-      row.completionRate === (row.sessions ? row.orders / row.sessions : 0) &&
-      row.revenuePerSessionCents === (row.sessions ? row.revenueCents / row.sessions : 0) &&
-      row.aovCents === (row.orders ? row.revenueCents / row.orders : 0) &&
+      row.completionRate === rates.completionRate &&
+      row.revenuePerSessionCents === rates.revenuePerSessionCents &&
+      row.aovCents === rates.aovCents &&
       (control && row.variantKey !== control.variantKey
-        ? validComparison(row.liftVsControl, control.sessions, row.sessions)
+        ? validComparison(row.liftVsControl, control, input)
         : row.liftVsControl === null)
     );
   });

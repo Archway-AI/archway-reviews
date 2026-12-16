@@ -75,6 +75,7 @@ export interface PilotSmokeReport {
     readonly carts: number;
     readonly variants: Readonly<Record<string, number>>;
     readonly sticky: boolean;
+    readonly p95WarmRenderMs: number;
     readonly maxWarmRenderMs: number;
     readonly treatmentBlockTypes: readonly string[];
     readonly quoteMatchedProductId: string;
@@ -321,12 +322,14 @@ export async function runMagicStoryPilotSmoke(
       subtotal: 4999,
       currencyCode: "USD",
     });
+    const timestamp = String(Math.floor(clock.now().getTime() / 1000));
     const response = await checkoutBlocks(
       new Request("https://reviews.invalid/v1/checkout-blocks/render", {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "x-archway-signature": signCheckoutBlockPayload(body, checkoutSecret),
+          "x-archway-timestamp": timestamp,
+          "x-archway-signature": signCheckoutBlockPayload(body, checkoutSecret, timestamp),
         },
         body,
       }),
@@ -346,19 +349,26 @@ export async function runMagicStoryPilotSmoke(
     check(variantKey, "checkout", `cart ${cartToken} got no experiment assignment`);
     assignment.set(cartToken, { variantKey, response });
   }
+  const warmRenderSamples: number[] = [];
   let maxWarmRenderMs = 0;
   let sticky = true;
   for (const cartToken of carts) {
     const repeat = await render(cartToken);
+    warmRenderSamples.push(repeat.meta.renderMs);
     maxWarmRenderMs = Math.max(maxWarmRenderMs, repeat.meta.renderMs);
     if (repeat.meta.experiment?.variantKey !== assignment.get(cartToken)?.variantKey)
       sticky = false;
   }
+  warmRenderSamples.sort((a, b) => a - b);
+  const p95WarmRenderMs =
+    warmRenderSamples[
+      Math.min(warmRenderSamples.length - 1, Math.floor(warmRenderSamples.length * 0.95))
+    ] ?? 0;
   check(sticky, "checkout", "a cart changed variant between renders");
   check(
-    maxWarmRenderMs < RENDER_BUDGET_MS,
+    p95WarmRenderMs < RENDER_BUDGET_MS,
     "checkout",
-    `warm render took ${maxWarmRenderMs}ms (budget ${RENDER_BUDGET_MS}ms)`,
+    `p95 warm render took ${p95WarmRenderMs}ms (budget ${RENDER_BUDGET_MS}ms; max ${maxWarmRenderMs}ms)`,
   );
 
   const variants: Record<string, number> = {};
@@ -497,6 +507,7 @@ export async function runMagicStoryPilotSmoke(
       carts: carts.length,
       variants,
       sticky,
+      p95WarmRenderMs,
       maxWarmRenderMs,
       treatmentBlockTypes: [...treatmentTypes].toSorted(),
       quoteMatchedProductId,

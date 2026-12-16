@@ -13,7 +13,7 @@ import type { ProtectedResourceConfig } from "../domain/s2s-auth.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
-import { createImportService } from "../service/importers.ts";
+import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
 import { createInMemoryMediaStorage, createS3MediaStorage } from "../service/media-storage.ts";
 import { createProductGroupService } from "../service/product-groups.ts";
 import { createReplyService } from "../service/replies.ts";
@@ -78,8 +78,22 @@ export function createNodeReviewsServer(deps: ServerDeps) {
   const app = createReviewsAppHandler(deps);
   const metadata = createProtectedResourceHandler(deps.protectedResource);
   const origin = new URL(deps.protectedResource.resourceUrl).origin;
+  function isPublicStorefrontRead(path: string): boolean {
+    return path.startsWith("/v1/public/") || /^\/v1\/[^/]+\/(?:reviews|summary)(?:\/|$)/.test(path);
+  }
   async function route(request: Request) {
     const path = new URL(request.url).pathname;
+    if (request.method === "OPTIONS" && isPublicStorefrontRead(path)) {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "access-control-allow-origin": "*",
+          "access-control-allow-methods": "GET, OPTIONS",
+          "access-control-allow-headers": "content-type",
+          "access-control-max-age": "86400",
+        },
+      });
+    }
     if (path === "/.well-known/oauth-protected-resource") return metadata(request);
     if (request.method === "GET" && (path === "/readyz" || path === "/api/ready")) {
       try {
@@ -92,7 +106,15 @@ export function createNodeReviewsServer(deps: ServerDeps) {
         );
       }
     }
-    return app(request);
+    const response = await app(request);
+    if (request.method === "GET" && isPublicStorefrontRead(path)) {
+      const headers = new Headers(response.headers);
+      if (!headers.has("access-control-allow-origin")) {
+        headers.set("access-control-allow-origin", "*");
+      }
+      return new Response(response.body, { status: response.status, headers });
+    }
+    return response;
   }
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const input = await toRequest(req, origin);
@@ -131,6 +153,8 @@ export function createNodeReviewsServer(deps: ServerDeps) {
 interface Adapters {
   mailProvider?: NonNullable<RequestServiceDeps["mailProvider"]>;
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
+  webhooks?: NonNullable<ReviewsAppRouterDeps["webhooks"]>;
+  resolveProductId?: ImportServiceDeps["resolveProductId"];
 }
 
 export function composeReviewsApp(
@@ -162,7 +186,8 @@ export function composeReviewsApp(
   });
   const importer = createImportService({
     ...services,
-    resolveProductId: ({ productId }) => productId,
+    resolveProductId:
+      adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
   });
   const productGroups = createProductGroupService({ pool, clock });
   const syndicationFeed = createSyndicationFeedService({ pool, clock });
@@ -188,6 +213,7 @@ export function composeReviewsApp(
     productGroups,
     syndicationFeed,
     mcp,
+    ...(adapters.webhooks ? { webhooks: adapters.webhooks } : {}),
     host: config.host,
     port: config.port,
     authenticateAdmin: createAdminAuthenticator({

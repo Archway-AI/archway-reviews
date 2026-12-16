@@ -442,8 +442,9 @@ function decodeXmlEntities(raw: string): string {
       if (!allowed) throw xmlInvalid("xml_bad_char_ref");
       return String.fromCodePoint(code);
     }
-    const named = NAMED_ENTITIES[ref];
-    if (named === undefined) throw xmlInvalid(`xml_unknown_entity:${whole}`);
+    // Own-property lookup only: `&toString;` / `&constructor;` must not resolve to prototype members.
+    const named = Object.hasOwn(NAMED_ENTITIES, ref) ? NAMED_ENTITIES[ref] : undefined;
+    if (typeof named !== "string") throw xmlInvalid(`xml_unknown_entity:${whole}`);
     return named;
   });
 }
@@ -456,7 +457,26 @@ function parseXmlAttrs(raw: string): Record<string, string> {
   return attrs;
 }
 
-/** Parses a document into an element tree. Names are lowercased; text includes CDATA. */
+/** Index of the `>` closing the tag opened at `lt`, ignoring `>` inside quoted attribute values. */
+function findTagEnd(xmlText: string, lt: number): number {
+  let quote: string | null = null;
+  for (let j = lt + 1; j < xmlText.length; j++) {
+    const ch = xmlText[j];
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return j;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Parses a document into an element tree. Names are lowercased; an element's text includes CDATA
+ * and the text of its descendants in document order.
+ */
 function parseXmlDocument(xmlText: string): XmlElement {
   if (/<!DOCTYPE/i.test(xmlText) || /<!ENTITY/i.test(xmlText)) {
     throw xmlInvalid("xml_dtd_forbidden");
@@ -489,13 +509,15 @@ function parseXmlDocument(xmlText: string): XmlElement {
     } else if (xmlText.startsWith("<!", lt)) {
       throw xmlInvalid("xml_declaration_forbidden");
     } else {
-      const gt = xmlText.indexOf(">", lt + 1);
+      const gt = findTagEnd(xmlText, lt);
       if (gt === -1) throw xmlInvalid("xml_unterminated_tag");
       const inner = xmlText.slice(lt + 1, gt);
       if (inner.startsWith("/")) {
         const name = inner.slice(1).trim().toLowerCase();
         if (stack.length < 2 || top.name !== name) throw xmlInvalid("xml_mismatched_tag");
         stack.pop();
+        // Mixed content: `<comments>Arrived <b>late</b> yesterday</comments>` keeps "late".
+        stack[stack.length - 1]!.text += top.text;
       } else {
         const selfClosing = inner.endsWith("/");
         const body = selfClosing ? inner.slice(0, -1) : inner;

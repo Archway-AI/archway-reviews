@@ -1,4 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
+import { REJECTION_REASONS } from "../../../src/domain/reasons.ts";
 import { describe, expect, it } from "vitest";
 import {
   BlindModerationQueuePanel,
@@ -33,6 +34,12 @@ const queueItem = {
   },
   published: null,
 };
+
+const buttons = (html: string): { label: string; disabled: boolean }[] =>
+  [...html.matchAll(/<button([^>]*)>([\s\S]*?)<\/button>/g)].map((m) => ({
+    label: m[2]!.replaceAll("<!-- -->", ""),
+    disabled: /\sdisabled(=|\s|$)/.test(m[1]!),
+  }));
 
 interface RecordedCall {
   readonly url: string;
@@ -233,6 +240,69 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
     expect(html).toContain('id="replies"');
   });
 
+  it("offers every closed 16 CFR 465.7(b) rejection reason and disables actions without handlers", () => {
+    const readOnly = buttons(
+      renderToStaticMarkup(<BlindModerationQueuePanel items={[queueItem]} />),
+    );
+    expect(REJECTION_REASONS).toHaveLength(7);
+    expect(readOnly.map((b) => b.label)).toEqual([
+      "Publish",
+      ...REJECTION_REASONS.map((r) => `Reject: ${r}`),
+    ]);
+    expect(readOnly.every((b) => b.disabled)).toBe(true);
+
+    const wired = buttons(
+      renderToStaticMarkup(
+        <BlindModerationQueuePanel items={[queueItem]} onPublish={() => {}} onReject={() => {}} />,
+      ),
+    );
+    expect(wired).toHaveLength(8);
+    expect(wired.some((b) => b.disabled)).toBe(false);
+
+    const plan = {
+      baseVersion: 3,
+      planHash: "abcdef0123456789",
+      changes: [{ op: "change" as const, path: "/x", before: 1, after: 2 }],
+    };
+    const applyButton = (html: string) =>
+      buttons(html).find((b) => b.label.includes("Apply Profile"))!;
+    expect(applyButton(renderToStaticMarkup(<ProfileConfigDiffPanel {...plan} />)).disabled).toBe(
+      true,
+    );
+    expect(
+      applyButton(renderToStaticMarkup(<ProfileConfigDiffPanel {...plan} onApply={() => {}} />))
+        .disabled,
+    ).toBe(false);
+
+    // ReviewsAdminApp forwards onPublish / onReject / onApplyProfile to the panels.
+    const appButtons = (extra: Record<string, unknown>) =>
+      buttons(
+        renderToStaticMarkup(
+          <ReviewsAdminApp
+            activeSection="moderation"
+            queueItems={[queueItem]}
+            profilePlan={plan}
+            {...extra}
+          />,
+        ),
+      ).filter(
+        (b) =>
+          b.label === "Publish" ||
+          b.label.startsWith("Reject:") ||
+          b.label.includes("Apply Profile"),
+      );
+    const unwired = appButtons({});
+    expect(unwired).toHaveLength(9);
+    expect(unwired.every((b) => b.disabled)).toBe(true);
+    const appWired = appButtons({
+      onPublish: () => {},
+      onReject: () => {},
+      onApplyProfile: () => {},
+    });
+    expect(appWired).toHaveLength(9);
+    expect(appWired.some((b) => b.disabled)).toBe(false);
+  });
+
   it("never renders ratings, stars or sentiment in the blind moderation queue", () => {
     // Smuggle rating & sentiment past the type: the panel must still never surface them.
     const smuggled = {
@@ -316,7 +386,7 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
   it("createReviewsAdminClient sends typed requests with injected auth headers", async () => {
     const { calls, fetchImpl } = mockFetch([
       { status: 200, body: { items: [queueItem] } },
-      { status: 200, body: { replyId: "rep-1", shownOnSite: true, emailed: false } },
+      { status: 200, body: { id: "rep-1", reviewId: "rev/1", shownOnSite: true, emailed: false } },
       { status: 200, body: { experiments: [] } },
       { status: 200, body: { upsertedRows: 3 } },
       { status: 200, body: { batchId: "b" } },

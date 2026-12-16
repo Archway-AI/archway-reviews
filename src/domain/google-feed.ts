@@ -22,8 +22,32 @@ export interface GoogleFeedReviewItem {
   readonly isSpam: boolean;
 }
 
-function escapeXml(value: string): string {
-  return value
+/**
+ * Drops characters XML 1.0 forbids even when escaped: C0 controls other than TAB/LF/CR, DEL,
+ * U+FFFE/U+FFFF and unpaired surrogates. A charCode loop keeps this free of control-char regexes.
+ */
+export function stripXmlInvalidChars(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) continue;
+    if (code === 0x7f || code === 0xfffe || code === 0xffff) continue;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value[i]! + value[i + 1]!;
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    out += value[i]!;
+  }
+  return out;
+}
+
+export function escapeXml(value: string): string {
+  return stripXmlInvalidChars(value)
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -55,7 +79,7 @@ export function renderGoogleProductReviewsFeedV24(input: {
         `      ${tag("review_timestamp", r.timestampIso)}`,
         ...(r.title ? [`      ${tag("title", r.title)}`] : []),
         `      ${tag("content", r.content)}`,
-        `      <review_url type="singleton">${escapeXml(reviewUrl)}</review_url>`,
+        `      <review_url type="group">${escapeXml(reviewUrl)}</review_url>`,
         `      <ratings><overall min="1" max="5">${r.rating}</overall></ratings>`,
         "      <products>",
         "        <product>",

@@ -24,6 +24,7 @@ import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { insertDecision } from "../store/decisions.ts";
+import { enqueue } from "../store/outbox.ts";
 import {
   duplicateExists,
   insertFeedEntry,
@@ -228,11 +229,17 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               : false;
 
           await withTenantTransaction(pool, tenantId, async (db) => {
+            // Serialize the match-then-insert below per tenant: two concurrent imports of the same
+            // review on neighbouring UTC days derive different keys, so no unique index catches them.
+            await db.query(
+              `select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`,
+              [tenantId],
+            );
             // Match existing review first by (source, sourceId), then by +/- 1 UTC day import_key window.
-            let matchedReview: { id: string; state: string } | undefined;
+            let matchedReview: { id: string; state: string; productId: string | null } | undefined;
             if (row.sourceId) {
-              const byRef = await db.query<{ id: string; state: string }>(
-                `select r.id, r.state::text
+              const byRef = await db.query<{ id: string; state: string; productId: string | null }>(
+                `select r.id, r.state::text, r.product_id as "productId"
                from review_external_ref ref
                join review r on r.tenant_id = ref.tenant_id and r.id = ref.review_id
                where ref.tenant_id = $1 and ref.source = $2 and ref.source_id = $3
@@ -242,8 +249,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               matchedReview = byRef.rows[0];
             }
             if (!matchedReview) {
-              const byKey = await db.query<{ id: string; state: string }>(
-                `select id, state::text from review
+              const byKey = await db.query<{ id: string; state: string; productId: string | null }>(
+                `select id, state::text, product_id as "productId" from review
                where tenant_id = $1 and import_key = any($2::text[])
                limit 1`,
                 [tenantId, keyCandidates],
@@ -278,6 +285,17 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                       row.replyDate ?? now,
                     ],
                   );
+                  // A public reply on a live review changes what shoppers see (§2.5).
+                  if (row.replyIsPublic && matchedReview.state === "published") {
+                    await enqueue(db, {
+                      tenantId,
+                      reviewId: matchedReview.id,
+                      productId: matchedReview.productId,
+                      cause: "publish_revision",
+                      decisionId: null,
+                      now,
+                    });
+                  }
                 }
               }
               // Source status drift -> open a remoderation_item without changing the in-app decision (§7.2).
@@ -386,7 +404,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                 publishedAt: true,
                 now,
               });
-              await insertDecision(db, tenantId, {
+              const decision = await insertDecision(db, tenantId, {
                 reviewId,
                 revisionN: 1,
                 scope: "review",
@@ -399,6 +417,15 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                 revertsDecisionId: null,
                 commandId: `import:${batchId}:${reviewId}`,
                 at: now,
+              });
+              // Same public-change jobs as an in-app publish: metafields, rating, CDN, storefront.
+              await enqueue(db, {
+                tenantId,
+                reviewId,
+                productId: resolvedProductId,
+                cause: "publish",
+                decisionId: decision.id,
+                now,
               });
               publishedOnImport++;
             } else {

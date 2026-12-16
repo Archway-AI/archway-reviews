@@ -88,15 +88,17 @@ export function BlindModerationQueuePanel(props: {
                 <Button
                   size="sm"
                   variant="primary"
+                  disabled={!props.onPublish}
                   onClick={() => props.onPublish?.(item.review.id, item.review.pending.n)}
                 >
                   Publish
                 </Button>
-                {REJECTION_REASONS.slice(0, 3).map((reason) => (
+                {REJECTION_REASONS.map((reason) => (
                   <Button
                     key={reason}
                     size="sm"
                     variant="secondary"
+                    disabled={!props.onReject}
                     onClick={() => props.onReject?.(item.review.id, item.review.pending.n, reason)}
                   >
                     Reject: {reason}
@@ -359,7 +361,7 @@ export function ProfileConfigDiffPanel(props: {
         <Button
           variant="primary"
           size="sm"
-          disabled={props.changes.length === 0}
+          disabled={props.changes.length === 0 || !props.onApply}
           onClick={props.onApply}
         >
           Approve &amp; Apply Profile
@@ -692,6 +694,7 @@ export function ReviewsAdminApp(props: {
         {props.replyTarget ? (
           <section id="replies">
             <ReplyComposerPanel
+              key={props.replyTarget.reviewId}
               reviewId={props.replyTarget.reviewId}
               {...pick("reviewExcerpt", props.replyTarget.reviewExcerpt)}
               {...pick("onSubmit", props.onSubmitReply)}

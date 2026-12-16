@@ -1,10 +1,38 @@
+import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createGoogleFeedHandler } from "../../src/api/google-feed.ts";
+import type { NormalizedImportRow } from "../../src/domain/import-key.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createGoogleFeedService } from "../../src/service/google-feed.ts";
 import { createImportService } from "../../src/service/importers.ts";
 import { createRatingSyncService } from "../../src/service/rating-sync.ts";
+import { createSyndicationFeedService } from "../../src/service/syndication-feed.ts";
 import { createWorld, DAY, lead, reviewInput, type World } from "../support/world.ts";
+
+const raceRow = (
+  submittedAt: string,
+  extra: Partial<NormalizedImportRow> = {},
+): NormalizedImportRow => ({
+  source: "import_okendo" as const,
+  sourceId: null,
+  subjectKind: "product" as const,
+  productId: "p",
+  productHandle: null,
+  sku: null,
+  title: "Race",
+  body: "Same review exported twice",
+  rating: 4,
+  submittedAt: new Date(submittedAt),
+  authorName: "Rae",
+  authorEmail: "rae@example.com",
+  sourceStatus: "published" as const,
+  replyBody: null,
+  replyDate: null,
+  replyIsPublic: true,
+  imageUrls: [],
+  vendorVerifiedClaim: false,
+  ...extra,
+});
 
 describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync outbox & rotating Google feed", () => {
   let w: World;
@@ -136,6 +164,64 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(reimportAfterErase.counts.tombstoneSkipped).toBe(1);
   });
 
+  it("serializes concurrent neighbouring-day imports and enqueues public-change outbox jobs for published imports and replies", async () => {
+    const { id: tenantId } = await w.tenant("importer-race.example.com");
+    const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+    const importer = createImportService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      resolveProductId: () => "prod-race",
+    });
+    const runs = await Promise.all([
+      importer.importNormalizedRows(tenantId, {
+        source: "import_okendo",
+        fileHash: "race-a",
+        rows: [raceRow("2026-12-01T23:55:00.000Z")],
+      }),
+      importer.importNormalizedRows(tenantId, {
+        source: "import_okendo",
+        fileHash: "race-b",
+        rows: [raceRow("2026-12-02T00:05:00.000Z")],
+      }),
+    ]);
+    expect(runs.map((r) => r.counts.created).toSorted()).toEqual([0, 1]);
+    expect(runs.map((r) => r.counts.merged).toSorted()).toEqual([0, 1]);
+    const reviews = await w.pool.query<{ id: string }>(
+      "select id from review where tenant_id = $1",
+      [tenantId],
+    );
+    expect(reviews.rows).toHaveLength(1);
+    const reviewId = reviews.rows[0]!.id;
+
+    // Published-on-import writes the same jobs as an in-app publish, in the same transaction.
+    const jobs = await w.core.outbox(tenantId, { open: true });
+    expect(
+      jobs
+        .filter((j) => j.cause === "publish")
+        .map((j) => j.kind)
+        .toSorted(),
+    ).toEqual(["purge_cdn", "revalidate_storefront", "rewrite_widget_metafield", "sync_rating"]);
+    expect(jobs.every((j) => j.reviewId === reviewId && j.productId === "prod-race")).toBe(true);
+    await w.core.markOutboxDone(
+      tenantId,
+      jobs.map((j) => j.id),
+    );
+
+    // A later import that adds a public reply to the live review refreshes storefronts too.
+    await importer.importNormalizedRows(tenantId, {
+      source: "import_okendo",
+      fileHash: "race-reply",
+      rows: [raceRow("2026-12-01T23:55:00.000Z", { replyBody: "Thanks Rae!" })],
+    });
+    const replyJobs = await w.core.outbox(tenantId, { open: true });
+    expect(replyJobs.length).toBeGreaterThan(0);
+    expect(replyJobs.every((j) => j.cause === "publish_revision" && j.reviewId === reviewId)).toBe(
+      true,
+    );
+  });
+
   it("drains outbox to sync Shopify-format reviews.rating metafields and chunks storefront revalidation in batches of 20", async () => {
     const { id: tenantId } = await w.tenant("sync-shop.myshopify.com");
     const { reviewId } = await w.core.submitReview(
@@ -158,6 +244,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       writeHostMetafields: async (payload) => {
         writtenMetafields.push(payload);
       },
+      writeWidgetMetafield: async () => {},
       purgeCdn: async (keys) => {
         purgedKeys.push([...keys]);
       },
@@ -180,6 +267,177 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     revalidatedChunks.length = 0;
     await sync.revalidateTagsInChunks(Array.from({ length: 25 }, (_, i) => `product:p-${i}`));
     expect(revalidatedChunks.map((c) => c.length)).toEqual([20, 5]);
+  });
+
+  it("records no sync receipt and leaves the job pending when the host metafield write rejects", async () => {
+    const { id: tenantId } = await w.tenant("sync-fail.myshopify.com");
+    const { reviewId } = await w.core.submitReview(
+      tenantId,
+      reviewInput({ subject: { kind: "product", productId: "prod-fail" } }),
+    );
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, "pub-sync-fail");
+
+    const sync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      writeHostMetafields: () => Promise.reject(new Error("shopify 502")),
+      writeWidgetMetafield: async () => {},
+      purgeCdn: async () => {},
+      revalidateStorefront: async () => {},
+    });
+    await expect(sync.drainOutbox(tenantId)).rejects.toThrow("shopify 502");
+
+    const open = await w.core.outbox(tenantId, { open: true });
+    expect(open.map((j) => j.kind)).toEqual(["sync_rating"]);
+    const receipts = await w.pool.query("select 1 from rating_sync_log where tenant_id = $1", [
+      tenantId,
+    ]);
+    expect(receipts.rowCount).toBe(0);
+    const summary = await w.pool.query<{ synced_value: string | null }>(
+      "select synced_value from product_rating_summary where tenant_id = $1",
+      [tenantId],
+    );
+    expect(summary.rows.every((r) => r.synced_value === null)).toBe(true);
+  });
+
+  it("leaves jobs pending when their required external callback is not configured", async () => {
+    const { id: tenantId } = await w.tenant("sync-partial.myshopify.com");
+    const { reviewId } = await w.core.submitReview(
+      tenantId,
+      reviewInput({ subject: { kind: "product", productId: "prod-partial" } }),
+    );
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, "pub-sync-partial");
+
+    const purged: string[][] = [];
+    const partial = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      purgeCdn: async (keys) => {
+        purged.push([...keys]);
+      },
+    });
+    expect(await partial.drainOutbox(tenantId)).toBe(1);
+    expect(purged).toEqual([[`review:${reviewId}`, "product:prod-partial"]]);
+    const open = await w.core.outbox(tenantId, { open: true });
+    expect(open.map((j) => j.kind).toSorted()).toEqual([
+      "revalidate_storefront",
+      "rewrite_widget_metafield",
+      "sync_rating",
+    ]);
+    const receipts = await w.pool.query("select 1 from rating_sync_log where tenant_id = $1", [
+      tenantId,
+    ]);
+    expect(receipts.rowCount).toBe(0);
+  });
+
+  it("clears the rating metafield (null, count 0) when a product has no published reviews", async () => {
+    const { id: tenantId } = await w.tenant("sync-empty.myshopify.com");
+    const written: unknown[] = [];
+    const sync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      writeHostMetafields: async (payload) => {
+        written.push(payload);
+      },
+    });
+    const payload = await sync.syncProductRating(tenantId, "prod-never-reviewed");
+    expect(payload).toEqual({
+      tenantId,
+      productId: "prod-never-reviewed",
+      ratingJson: null,
+      ratingCount: 0,
+    });
+    expect(written).toEqual([payload]);
+    expect(JSON.stringify(written)).not.toContain("0.0");
+  });
+
+  it("keeps the `store` surrogate key when purging store-review jobs", async () => {
+    const { id: tenantId } = await w.tenant("sync-store.myshopify.com");
+    const { reviewId } = await w.core.submitReview(
+      tenantId,
+      reviewInput({ subject: { kind: "store" } }),
+    );
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, "pub-sync-store");
+    const purged: string[][] = [];
+    const sync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      purgeCdn: async (keys) => {
+        purged.push([...keys]);
+      },
+    });
+    await sync.drainOutbox(tenantId);
+    expect(purged).toEqual([[`review:${reviewId}`, "store"]]);
+    expect(await w.core.outbox(tenantId, { open: true })).toEqual([]);
+  });
+
+  it("serializes concurrent syncs of one product so a stale summary never lands last", async () => {
+    const { id: tenantId } = await w.tenant("sync-order.myshopify.com");
+    const productId = "prod-order";
+    const first = await w.core.submitReview(
+      tenantId,
+      reviewInput({
+        subject: { kind: "product", productId },
+        content: { body: "First review body.", rating: 5 },
+      }),
+    );
+    await w.decide(tenantId, first.reviewId, { action: "publish" }, lead, "pub-order-1");
+
+    const written: number[] = [];
+    let releaseFirst!: () => void;
+    const firstWriteGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstWriteStarted!: () => void;
+    const firstWriteSeen = new Promise<void>((resolve) => {
+      firstWriteStarted = resolve;
+    });
+    const sync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      writeHostMetafields: async (payload) => {
+        if (written.length === 0 && payload.ratingCount === 1) {
+          firstWriteStarted();
+          await firstWriteGate;
+        }
+        written.push(payload.ratingCount);
+      },
+    });
+
+    const syncA = sync.syncProductRating(tenantId, productId);
+    await firstWriteSeen;
+    const second = await w.core.submitReview(
+      tenantId,
+      reviewInput({
+        subject: { kind: "product", productId },
+        content: { body: "Second review body.", rating: 3 },
+        author: { customerId: "cust-2", displayName: "Lee", email: "lee@example.com" },
+        order: { orderId: "order-2", lineItemId: "li-2" },
+      }),
+    );
+    await w.decide(tenantId, second.reviewId, { action: "publish" }, lead, "pub-order-2");
+    const syncB = sync.syncProductRating(tenantId, productId);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(written).toEqual([]);
+    releaseFirst();
+    await Promise.all([syncA, syncB]);
+    expect(written).toEqual([1, 2]);
+
+    const log = await w.pool.query<{ rating_count: number }>(
+      "select rating_count from rating_sync_log where tenant_id = $1 order by synced_at, id",
+      [tenantId],
+    );
+    expect(log.rows.map((r) => r.rating_count).toSorted()).toEqual([1, 2]);
+    const summary = await w.pool.query<{ count: number }>(
+      "select count from product_rating_summary where tenant_id = $1 and product_id = $2",
+      [tenantId, productId],
+    );
+    expect(summary.rows[0]!.count).toBe(2);
   });
 
   it("serves rotating path-token Google v2.4 XML feed with 7-day grace period and Machine 3 feed state transitions", async () => {
@@ -241,5 +499,107 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(
       (await handler(new Request(`https://reviews.example.com/v1/feeds/google/${token2}`))).status,
     ).toBe(200);
+  });
+  it("returns 404 (not a thrown URIError) for malformed percent-encoded feed paths", async () => {
+    const handler = createGoogleFeedHandler({
+      feed: {
+        rotateToken: () => Promise.reject(new Error("unused")),
+        generateFeedForToken: () => Promise.reject(new Error("must not be reached")),
+      },
+    });
+    for (const path of [
+      "/v1/feeds/google/%",
+      "/v1/feeds/google/%E0%A4%A",
+      "/v1/feeds/google/%zz",
+    ]) {
+      const res = await handler(new Request(`https://reviews.example.com${path}`));
+      expect(res.status, path).toBe(404);
+    }
+  });
+
+  it("serializes concurrent Google token rotations so exactly one token stays active", async () => {
+    const { id: tenantId } = await w.tenant("feed-rotate-race.example.com");
+    const feedService = createGoogleFeedService({ pool: w.pool, clock: w.clock, core: w.core });
+    const rotated = await Promise.all(
+      Array.from({ length: 6 }, () => feedService.rotateToken(tenantId)),
+    );
+    expect(new Set(rotated.map((r) => r.token)).size).toBe(6);
+    const active = await w.pool.query<{ n: number }>(
+      `select count(*)::int as n from feed_token
+       where tenant_id = $1 and channel = 'google_v2_4' and expires_at is null`,
+      [tenantId],
+    );
+    expect(active.rows[0]!.n).toBe(1);
+  });
+
+  it("resolves rotating feed tokens for a NOBYPASSRLS role via resolve_feed_token while feed_token stays hidden", async () => {
+    const { id: tenantId } = await w.tenant("feed-nobypassrls.example.com");
+    const { reviewId } = await w.core.submitReview(
+      tenantId,
+      reviewInput({
+        subject: { kind: "product", productId: "prod-rls-feed" },
+        content: { title: "Ok", body: "Restricted role feed", rating: 2 },
+      }),
+    );
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, "pub-rls-feed");
+    const { token } = await createGoogleFeedService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+    }).rotateToken(tenantId);
+    const { token: metaToken } = await createSyndicationFeedService({
+      pool: w.pool,
+      clock: w.clock,
+    }).rotateChannelToken(tenantId, "meta_commerce");
+
+    const role = "reviews_feed_token_rls_tester";
+    const admin = await w.pool.connect();
+    try {
+      await admin.query(`
+        do $$
+        begin
+          if not exists (select 1 from pg_roles where rolname = '${role}') then
+            create role ${role} nosuperuser nocreatedb nocreaterole nobypassrls;
+          end if;
+        exception when duplicate_object then null;
+        end $$;
+      `);
+      await admin.query(`grant usage on schema public to ${role}`);
+      await admin.query(
+        `grant select, insert, update, delete on all tables in schema public to ${role}`,
+      );
+      await admin.query(`grant usage, select on all sequences in schema public to ${role}`);
+    } finally {
+      admin.release();
+    }
+
+    const restricted = new pg.Pool({
+      connectionString: w.pool.options.connectionString,
+      options: `-c role=${role}`,
+      max: 2,
+    });
+    try {
+      const who = await restricted.query<{ rolbypassrls: boolean; current_user: string }>(
+        "select current_user, rolbypassrls from pg_roles where rolname = current_user",
+      );
+      expect(who.rows[0]).toEqual({ current_user: role, rolbypassrls: false });
+      // Without tenant context FORCE RLS hides every token row from a direct read...
+      expect((await restricted.query("select * from feed_token")).rows).toEqual([]);
+
+      // ...yet the feed service resolves the token through the SECURITY DEFINER function.
+      const feed = createGoogleFeedService({ pool: restricted, clock: w.clock, core: w.core });
+      const xml = await feed.generateFeedForToken(token);
+      expect(xml).toContain(`#review-${reviewId}`);
+      expect(await feed.generateFeedForToken("gfeed_not_a_real_token")).toBeNull();
+      expect(await feed.generateFeedForToken(metaToken)).toBeNull();
+
+      const syndication = createSyndicationFeedService({ pool: restricted, clock: w.clock });
+      const meta = await syndication.generateFeedForToken(metaToken, "meta_commerce");
+      expect(meta?.channel).toBe("meta_commerce");
+      expect(meta?.body).toContain(reviewId);
+      expect(await syndication.generateFeedForToken(metaToken, "tiktok_shop")).toBeNull();
+    } finally {
+      await restricted.end();
+    }
   });
 });

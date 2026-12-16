@@ -54,12 +54,40 @@ function isWebp(bytes: Uint8Array): boolean {
   );
 }
 
+/**
+ * Returns the offset of the first marker that terminates the entropy-coded segment starting at
+ * `start`, skipping byte-stuffed `FF 00` and in-scan restart markers `FF D0..D7`, or -1 when the
+ * data runs out before any terminating marker.
+ */
+function endOfEntropyData(bytes: Uint8Array, start: number): number {
+  let pos = start;
+  while (pos + 1 < bytes.length) {
+    if (bytes[pos] !== 0xff) {
+      pos++;
+      continue;
+    }
+    const next = bytes[pos + 1]!;
+    if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
+      pos += 2;
+      continue;
+    }
+    // A run of 0xFF fill bytes precedes the marker byte; the marker loop skips them.
+    if (next === 0xff) {
+      pos++;
+      continue;
+    }
+    return pos;
+  }
+  return -1;
+}
+
 function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
   const out: Uint8Array[] = [bytes.subarray(0, 2)]; // SOI
   let pos = 2;
   let width: number | null = null;
   let height: number | null = null;
   let strippedMetadata = false;
+  let sawEoi = false;
 
   while (pos < bytes.length) {
     if (bytes[pos] !== 0xff) return { ok: false, error: "corrupt_image" };
@@ -67,9 +95,11 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
     if (pos >= bytes.length) break;
     const marker = bytes[pos++]!;
 
-    // EOI
+    // EOI: stop here and discard anything appended after it (polyglot payloads, trailing data).
     if (marker === 0xd9) {
       out.push(new Uint8Array([0xff, 0xd9]));
+      sawEoi = true;
+      if (pos < bytes.length) strippedMetadata = true;
       break;
     }
     // Standalone restart / TEM markers have no length field
@@ -81,10 +111,15 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
     const segLen = (bytes[pos]! << 8) | bytes[pos + 1]!;
     if (segLen < 2 || pos + segLen > bytes.length) return { ok: false, error: "corrupt_image" };
 
-    // SOS: copy header + remaining entropy-coded data through EOI verbatim
+    // SOS: copy the scan header and its entropy-coded data, then resume marker parsing so
+    // metadata segments between progressive scans are still stripped.
     if (marker === 0xda) {
-      out.push(new Uint8Array([0xff, marker]), bytes.subarray(pos));
-      break;
+      const dataStart = pos + segLen;
+      const dataEnd = endOfEntropyData(bytes, dataStart);
+      if (dataEnd < 0) return { ok: false, error: "corrupt_image" };
+      out.push(new Uint8Array([0xff, marker]), bytes.subarray(pos, dataEnd));
+      pos = dataEnd;
+      continue;
     }
 
     // SOF0 / SOF1 / SOF2 frame dimensions
@@ -102,6 +137,8 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
     }
     pos += segLen;
   }
+
+  if (!sawEoi) return { ok: false, error: "corrupt_image" };
 
   const total = out.reduce((acc, chunk) => acc + chunk.byteLength, 0);
   const sanitized = new Uint8Array(total);

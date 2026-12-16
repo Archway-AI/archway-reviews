@@ -1,5 +1,6 @@
 import type pg from "pg";
 import { ReviewError } from "../domain/errors.ts";
+import { parseProductGroupMemberInput } from "../domain/product-groups.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
 import { withTenantTransaction } from "../store/db.ts";
@@ -132,9 +133,12 @@ export function createProductGroupsHandler(
         const body = await readJsonBody(request);
         if (!body) throw new ReviewError("invalid_command", { field: "group" });
         const { members, ...group } = body;
+        // Validate optional members BEFORE upserting so invalid `members: []` never partially mutates.
+        const parsedMembers =
+          members !== undefined ? parseProductGroupMemberInput(members) : undefined;
         let saved = await productGroups.upsertGroup(tenantId, group);
-        if (members !== undefined) {
-          saved = await productGroups.addMembers(tenantId, saved.groupKey, members);
+        if (parsedMembers !== undefined) {
+          saved = await productGroups.addMembers(tenantId, saved.groupKey, parsedMembers);
         }
         return jsonResponse(200, saved);
       }

@@ -1,7 +1,11 @@
 // Pluggable retail syndication feed exporters. Google v2.4 stays the reference renderer; other
 // channels are registered beside it. Every exporter keeps low-star reviews: a feed may drop a
 // review only for moderation (spam), never for its rating (16 CFR 465).
-import { renderGoogleProductReviewsFeedV24, type GoogleFeedReviewItem } from "./google-feed.ts";
+import {
+  escapeXml,
+  renderGoogleProductReviewsFeedV24,
+  type GoogleFeedReviewItem,
+} from "./google-feed.ts";
 
 export const SYNDICATION_CHANNELS = [
   "google_v2_4",
@@ -37,20 +41,6 @@ export interface SyndicationFeedExporter {
 
 const XML_CONTENT_TYPE = "application/xml; charset=utf-8";
 const JSON_CONTENT_TYPE = "application/json; charset=utf-8";
-
-// XML 1.0 forbids most C0 controls even when escaped, so they are dropped.
-// oxlint-disable-next-line no-control-regex
-const XML_INVALID_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
-
-function escapeXml(value: string): string {
-  return value
-    .replace(XML_INVALID_CHARS, "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&apos;");
-}
 
 function xmlTag(name: string, content: string): string {
   return `<${name}>${escapeXml(content)}</${name}>`;

@@ -22,6 +22,8 @@ export interface ReviewRequestOrderRow {
   readonly cancelledAt: Date | null;
   readonly fulfilledAt: Date | null;
   readonly deliveredAt: Date | null;
+  /** Set when `customers/redact` revokes every collection link for this order (migration 0009). */
+  readonly revokedAt: Date | null;
   readonly items: readonly OrderLineItemMeta[];
 }
 
@@ -117,6 +119,7 @@ export async function readRequestOrder(
        cancelled_at as "cancelledAt",
        fulfilled_at as "fulfilledAt",
        delivered_at as "deliveredAt",
+       revoked_at as "revokedAt",
        items
      from review_request_order
      where tenant_id = $1 and order_id = $2`,
@@ -153,11 +156,47 @@ export async function updateCustomerConsentOnOrders(
   );
 }
 
+export interface RedactionTargetRow {
+  readonly orderId: string;
+  readonly emailHmac: string | null;
+  readonly emailKeyId: string | null;
+  readonly recipientEmailEnc: string | null;
+  readonly recipientEmailEncKeyId: string | null;
+}
+
+/**
+ * Marks every order row for a redacted customer (and any explicitly listed order) as revoked, and
+ * returns the still-encrypted recipient emails so the caller can erase email-only reviews and
+ * tombstone the addresses BEFORE the rows are scrubbed.
+ */
+export async function revokeRequestOrdersForRedaction(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  customerId: string,
+  orderIds: readonly string[],
+  now: Date,
+): Promise<RedactionTargetRow[]> {
+  const { rows } = await db.query<RedactionTargetRow>(
+    `update review_request_order
+     set revoked_at = coalesce(revoked_at, $4), updated_at = $4
+     where tenant_id = $1 and (customer_id = $2 or order_id = any($3::text[]))
+     returning
+       order_id as "orderId",
+       email_hmac as "emailHmac",
+       email_key_id as "emailKeyId",
+       recipient_email_enc as "recipientEmailEnc",
+       recipient_email_enc_key_id as "recipientEmailEncKeyId"`,
+    [tenantId, customerId, [...orderIds], now],
+  );
+  return rows;
+}
+
 export async function scrubRequestOrdersForCustomer(
   db: Pick<Db, "query">,
   tenantId: string,
   customerId: string,
   now: Date,
+  extra: { readonly orderIds?: readonly string[]; readonly emailHmacs?: readonly string[] } = {},
 ): Promise<string[]> {
   const { rows } = await db.query<{ orderId: string; emailHmac: string | null }>(
     `update review_request_order
@@ -165,12 +204,113 @@ export async function scrubRequestOrdersForCustomer(
          recipient_email_enc_key_id = null,
          author_display_name = null,
          has_marketing_consent = false,
+         revoked_at = coalesce(revoked_at, $3),
          updated_at = $3
-     where tenant_id = $1 and customer_id = $2
+     where tenant_id = $1
+       and (
+         customer_id = $2
+         or order_id = any($4::text[])
+         or email_hmac = any($5::text[])
+       )
      returning order_id as "orderId", email_hmac as "emailHmac"`,
-    [tenantId, customerId, now],
+    [tenantId, customerId, now, [...(extra.orderIds ?? [])], [...(extra.emailHmacs ?? [])]],
   );
   return rows.map((r) => r.orderId);
+}
+
+/**
+ * Clears only the `host_consent` opt-out rows a consent webhook wrote for this customer (customer-keyed,
+ * no email hash), so a buyer can opt back in. Never touches `unsubscribe`, `bounce`, or `complaint`
+ * rows, the `mail_suppression_v2` store, or the redact-written rows of an erased customer.
+ */
+export async function clearHostConsentSuppressions(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  customerId: string,
+): Promise<number> {
+  const { rowCount } = await db.query(
+    `delete from suppression s
+     where s.tenant_id = $1
+       and s.customer_id = $2
+       and s.reason = 'host_consent'
+       and s.email_hmac is null
+       and not exists (
+         select 1 from review_request_order o
+         where o.tenant_id = s.tenant_id and o.customer_id = s.customer_id and o.revoked_at is not null
+       )`,
+    [tenantId, customerId],
+  );
+  return rowCount ?? 0;
+}
+
+/** Persists `app/uninstalled` on the tenant row and on the host install, if any. */
+export async function markTenantUninstalled(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  now: Date,
+): Promise<void> {
+  await db.query("update tenant set uninstalled_at = coalesce(uninstalled_at, $2) where id = $1", [
+    tenantId,
+    now,
+  ]);
+  await db.query(
+    `update host_install
+     set install_state = 'uninstalled', uninstalled_at = coalesce(uninstalled_at, $2), updated_at = $2
+     where tenant_id = $1`,
+    [tenantId, now],
+  );
+}
+
+export async function isTenantUninstalled(
+  db: Pick<Db, "query">,
+  tenantId: string,
+): Promise<boolean> {
+  const { rows } = await db.query<{ uninstalled: boolean }>(
+    "select uninstalled_at is not null as uninstalled from tenant where id = $1",
+    [tenantId],
+  );
+  return rows[0]?.uninstalled ?? false;
+}
+
+export async function cancelOpenRequestsForTenant(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  exitReason: RequestExitReason,
+): Promise<number> {
+  const { rowCount } = await db.query(
+    `update request set state = 'not_requested', exit_reason = $2
+     where tenant_id = $1 and state in ('waiting_for_trigger', 'scheduled')`,
+    [tenantId, exitReason],
+  );
+  return rowCount ?? 0;
+}
+
+/**
+ * Claims the per-buyer dedup window for a first request by stamping `sent_at` while the caller
+ * holds the buyer advisory lock; a concurrent worker for another order then sees it.
+ */
+export async function claimRequestSend(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  requestId: string,
+  at: Date,
+): Promise<void> {
+  await db.query(
+    "update request set sent_at = coalesce(sent_at, $3) where tenant_id = $1 and id = $2",
+    [tenantId, requestId, at],
+  );
+}
+
+/** Releases a dedup claim when the sender refused the message, so it never counts as sent. */
+export async function releaseRequestSendClaim(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  requestId: string,
+): Promise<void> {
+  await db.query("update request set sent_at = null where tenant_id = $1 and id = $2", [
+    tenantId,
+    requestId,
+  ]);
 }
 
 export async function findRequestByOrderStep(
@@ -375,13 +515,19 @@ export async function insertLegacySuppression(
   );
 }
 
+/**
+ * Checks both suppression stores on the caller's own connection (never a second pool client):
+ * the legacy `suppression` table by keyring email HMAC or customer, and `mail_suppression_v2` by
+ * the keyring HMAC or, when given, the sender-port workspace HMAC it is keyed by.
+ */
 export async function isSuppressedInDb(
   db: Pick<Db, "query">,
   tenantId: string,
   emailHmac: string | null,
   customerId: string | null,
+  senderEmailHmac?: string | null,
 ): Promise<boolean> {
-  if (!emailHmac && !customerId) return false;
+  if (!emailHmac && !customerId && !senderEmailHmac) return false;
   const legacy = await db.query(
     `select 1 from suppression
      where tenant_id = $1
@@ -393,10 +539,11 @@ export async function isSuppressedInDb(
     [tenantId, emailHmac, customerId],
   );
   if ((legacy.rowCount ?? 0) > 0) return true;
-  if (!emailHmac) return false;
+  const hashes = [emailHmac, senderEmailHmac ?? null].filter((h): h is string => !!h);
+  if (hashes.length === 0) return false;
   const v2 = await db.query(
-    `select 1 from mail_suppression_v2 where tenant_id = $1 and email_hmac = $2 limit 1`,
-    [tenantId, emailHmac],
+    `select 1 from mail_suppression_v2 where tenant_id = $1 and email_hmac = any($2::text[]) limit 1`,
+    [tenantId, hashes],
   );
   return (v2.rowCount ?? 0) > 0;
 }

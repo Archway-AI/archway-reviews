@@ -202,6 +202,11 @@ export function createSyndicationFeedService(
       const graceExpiry = new Date(now.getTime() + OLD_TOKEN_GRACE_MS);
 
       await withTenantTransaction(pool, tenantId, async (db) => {
+        // Serialize rotations per (tenant, channel); GoogleFeedService uses the same key.
+        await db.query(
+          `select pg_advisory_xact_lock(hashtextextended($1::text || ':feed_token:' || $2, 0))`,
+          [tenantId, channel],
+        );
         // Prior tokens of this channel only get the 7-day grace (§5.6); other channels keep theirs.
         await db.query(
           `update feed_token set expires_at = $3
@@ -220,13 +225,11 @@ export function createSyndicationFeedService(
     async generateFeedForToken(token, expectedChannel) {
       if (expectedChannel !== undefined && !isSyndicationChannel(expectedChannel)) return null;
       const now = clock.now();
+      // `feed_token` is under FORCE RLS and no tenant is known yet, so resolve through the narrow
+      // SECURITY DEFINER lookup (migration 0009) that NOBYPASSRLS application roles may call.
       const tokenRow = await pool.query<{ tenant_id: string; channel: string }>(
-        `select tenant_id, channel from feed_token
-         where token_hash = $1
-           and ($3::text is null or channel = $3)
-           and (expires_at is null or expires_at > $2)
-         limit 1`,
-        [hashFeedToken(token), now, expectedChannel ?? null],
+        "select tenant_id, channel from resolve_feed_token($1, $2, $3)",
+        [hashFeedToken(token), expectedChannel ?? null, now],
       );
       const found = tokenRow.rows[0];
       if (!found || !isSyndicationChannel(found.channel)) return null;

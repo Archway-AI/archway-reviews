@@ -83,6 +83,13 @@ export interface SharedProductReviewItem {
   readonly body: string;
   readonly authorDisplayName: string | null;
   readonly verifiedBuyer: boolean;
+  /**
+   * FTC 16 CFR 465 material-connection disclosure, worded as on direct product reads:
+   * "Employee of this brand", "Affiliated with this brand", or null.
+   */
+  readonly insiderLabel: string | null;
+  /** True when the reviewer received a disclosed incentive; shown with the review. */
+  readonly incentiveDisclosed: boolean;
   readonly publishedAt: Date | null;
 }
 

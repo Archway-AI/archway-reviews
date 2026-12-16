@@ -14,6 +14,33 @@ function makeMinimalJpeg(): Uint8Array {
   ]);
 }
 
+async function seedOrderLink(
+  requests: ReturnType<typeof createRequestService>,
+  tenantId: string,
+  orderId: string,
+  customerId: string,
+): Promise<string> {
+  await requests.recordOrderCreated(tenantId, {
+    orderId,
+    customerId,
+    email: `${customerId}@example.com`,
+    displayName: "Pat",
+    hasMarketingConsent: true,
+    isTestOrder: false,
+    items: [{ lineItemId: "li-h", productId: "prod-h", title: "Book", imageUrl: null }],
+  });
+  await requests.handleFulfillmentDelivered(tenantId, orderId);
+  return requests.mintLinkForOrder(tenantId, orderId)!;
+}
+
+function submit(token: string, body: string) {
+  return new Request(`https://reviews.example.com/v1/collect/${token}/submit`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ productId: "prod-h", rating: 5, body }),
+  });
+}
+
 describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/reviews)", () => {
   let w: World;
   beforeAll(async () => {
@@ -237,5 +264,134 @@ describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/re
       }),
     );
     expect(onsiteRateLimited.status).toBe(429);
+  });
+
+  async function hardeningSetup(shop: string) {
+    const { id: tenantId } = await w.tenant(shop);
+    const plan = await w.core.planProfile(tenantId, {
+      schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+      requestPolicy: { enabled: true, senderName: "Shop", postalAddress: "1 Main St" },
+    });
+    await w.core.applyProfile(tenantId, plan.desired, plan, lead);
+    const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+    const requests = createRequestService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      mailProvider: new CaptureMailProvider(),
+      senderHmacSecret: "sender-secret-collect-32bytes!!!",
+      appBaseUrl: "https://reviews.example.com",
+    });
+    const collection = createCollectionService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+    });
+    const handler = createCollectionHandler({ collection, requests });
+    return { tenantId, requests, collection, handler };
+  }
+
+  it("[5.2] verifies the link before reading an upload and cancels a streamed body past 10 MiB with 413", async () => {
+    const { tenantId, requests, handler } = await hardeningSetup("media-stream.example.com");
+    const token = await seedOrderLink(requests, tenantId, "ord-media-h", "cust-media-h");
+    const created = await handler(submit(token, "A sturdy, beautiful book."));
+    const { reviewId } = (await created.json()) as { reviewId: string };
+
+    // A forged link is refused without consuming a single byte of the upload body.
+    const forged = new Request(
+      `https://reviews.example.com/v1/collect/${token}x/reviews/${reviewId}/media`,
+      { method: "POST", body: makeMinimalJpeg() },
+    );
+    expect((await handler(forged)).status).toBe(401);
+    expect(forged.bodyUsed).toBe(false);
+
+    // An unbounded stream is cut off just past the cap: 413, and the producer sees a cancel.
+    let pulled = 0;
+    let cancelled = false;
+    const chunk = new Uint8Array(1024 * 1024).fill(0xab);
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const huge = new Request(
+      `https://reviews.example.com/v1/collect/${token}/reviews/${reviewId}/media`,
+      { method: "POST", body: endless, duplex: "half" } as RequestInit,
+    );
+    const tooBig = await handler(huge);
+    expect(tooBig.status).toBe(413);
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThanOrEqual(13 * 1024 * 1024);
+
+    // A declared Content-Length over the cap is refused up front.
+    const declared = new Request(
+      `https://reviews.example.com/v1/collect/${token}/reviews/${reviewId}/media`,
+      {
+        method: "POST",
+        headers: { "content-length": String(11 * 1024 * 1024) },
+        body: makeMinimalJpeg(),
+      },
+    );
+    expect((await handler(declared)).status).toBe(413);
+
+    // The nested route accepts a valid image.
+    const ok = await handler(
+      new Request(`https://reviews.example.com/v1/collect/${token}/reviews/${reviewId}/media`, {
+        method: "POST",
+        body: makeMinimalJpeg(),
+      }),
+    );
+    expect(ok.status).toBe(201);
+  });
+
+  it("[5.5] a still-unexpired link is dead after customers/redact revokes its order", async () => {
+    const { tenantId, requests, handler } = await hardeningSetup("revoked-link.example.com");
+    const token = await seedOrderLink(requests, tenantId, "ord-revoke-h", "cust-revoke-h");
+    const created = await handler(submit(token, "Loved the illustrations."));
+    expect(created.status).toBe(201);
+    const { reviewId } = (await created.json()) as { reviewId: string };
+
+    await requests.recoverRedactionTargets(tenantId, "cust-revoke-h");
+    await requests.handleCustomerRedact(tenantId, "cust-revoke-h", null);
+
+    const form = await handler(new Request(`https://reviews.example.com/v1/collect/${token}`));
+    expect(form.status).toBe(404);
+    expect((await handler(submit(token, "Trying again after erasure."))).status).toBe(404);
+    const media = await handler(
+      new Request(`https://reviews.example.com/v1/collect/${token}/reviews/${reviewId}/media`, {
+        method: "POST",
+        body: makeMinimalJpeg(),
+      }),
+    );
+    expect(media.status).toBe(404);
+  });
+
+  it("[5.6] two simultaneous first submits for one order/product create one review and one revision", async () => {
+    const { tenantId, requests, handler } = await hardeningSetup("first-submit-race.example.com");
+    const token = await seedOrderLink(requests, tenantId, "ord-race-h", "cust-race-h");
+
+    const [a, b] = await Promise.all([
+      handler(submit(token, "First concurrent submission text.")),
+      handler(submit(token, "Second concurrent submission text.")),
+    ]);
+    expect([a.status, b.status].toSorted()).toEqual([200, 201]);
+    const bodies = [
+      (await a.json()) as { reviewId: string },
+      (await b.json()) as { reviewId: string },
+    ];
+    expect(bodies[0]!.reviewId).toBe(bodies[1]!.reviewId);
+
+    const reviews = await w.pool.query<{ id: string; current_revision: number }>(
+      "select id, current_revision from review where tenant_id = $1 and order_id = $2",
+      [tenantId, "ord-race-h"],
+    );
+    expect(reviews.rows).toHaveLength(1);
+    expect(reviews.rows[0]!.current_revision).toBe(2);
   });
 });

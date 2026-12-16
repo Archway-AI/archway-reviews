@@ -31,7 +31,13 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     tenantId: string,
     productId: string,
     rating: number,
-    opts: { verified?: boolean; outcome?: Outcome; body?: string } = {},
+    opts: {
+      verified?: boolean;
+      outcome?: Outcome;
+      body?: string;
+      affiliation?: "none" | "employee" | "affiliated";
+      incentive?: { kind: "none" | "coupon" | "points" | "product"; disclosed: boolean };
+    } = {},
   ): Promise<string> {
     seq += 1;
     w.clock.advance(MINUTE);
@@ -51,6 +57,8 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
           opts.verified === false
             ? { status: "unverified", method: "none" }
             : { status: "verified_buyer", method: "signed_link", verifiedAt: w.clock.now() },
+        ...(opts.affiliation ? { affiliation: opts.affiliation } : {}),
+        ...(opts.incentive ? { incentive: opts.incentive } : {}),
       }),
     );
     const outcome = opts.outcome ?? "publish";
@@ -161,11 +169,16 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
       rating: 2,
     });
     expect(items[1]).toMatchObject({ isSharedFromSibling: false, verifiedBuyer: false });
+    expect(items.every((i) => i.insiderLabel === null && i.incentiveDisclosed === false)).toBe(
+      true,
+    );
     expect(Object.keys(items[0]!).toSorted()).toEqual(
       [
         "authorDisplayName",
         "body",
         "id",
+        "incentiveDisclosed",
+        "insiderLabel",
         "isCrossStoreShare",
         "isSharedFromSibling",
         "publishedAt",
@@ -334,6 +347,43 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     const items = await groups.sharedReviews(t, "mug-white");
     expect(items.map((i) => i.rating).toSorted()).toEqual([1, 5]);
     expect(JSON.stringify(items)).not.toMatch(/SECRET/);
+  });
+
+  it("carries FTC insider and incentive disclosures onto shared sibling and cross-store reviews", async () => {
+    const { id: owner } = await w.tenant("disclose-owner.myshopify.com");
+    const { id: target } = await w.tenant("disclose-target.myshopify.com");
+    const employeeId = await seedReview(owner, "lamp-brass", 5, { affiliation: "employee" });
+    const affiliatedId = await seedReview(owner, "lamp-brass", 4, {
+      affiliation: "affiliated",
+      incentive: { kind: "coupon", disclosed: true },
+    });
+    const plainId = await seedReview(owner, "lamp-steel", 1);
+    await groups.upsertGroup(owner, { groupKey: "lamp", scope: "sku_family", title: "Lamp" });
+    await groups.addMembers(owner, "lamp", [
+      { productId: "lamp-brass" },
+      { productId: "lamp-steel" },
+    ]);
+    await groups.grantShare(owner, {
+      groupKey: "lamp",
+      targetTenantId: target,
+      targetProductId: "lamp-eu",
+    });
+
+    for (const [tenantId, productId] of [
+      [owner, "lamp-steel"],
+      [target, "lamp-eu"],
+    ] as const) {
+      const byId = new Map((await groups.sharedReviews(tenantId, productId)).map((i) => [i.id, i]));
+      expect(byId.get(employeeId)).toMatchObject({
+        insiderLabel: "Employee of this brand",
+        incentiveDisclosed: false,
+      });
+      expect(byId.get(affiliatedId)).toMatchObject({
+        insiderLabel: "Affiliated with this brand",
+        incentiveDisclosed: true,
+      });
+      expect(byId.get(plainId)).toMatchObject({ insiderLabel: null, incentiveDisclosed: false });
+    }
   });
 
   it("enforces FORCE ROW LEVEL SECURITY for a NOBYPASSRLS role: only the share target reads, nobody else writes", async () => {

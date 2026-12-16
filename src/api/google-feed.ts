@@ -17,7 +17,14 @@ export function createGoogleFeedHandler(deps: {
     if (parts.length !== 4 || parts[0] !== "v1" || parts[1] !== "feeds" || parts[2] !== "google") {
       return new Response("Not Found", { status: 404 });
     }
-    const token = decodeURIComponent(parts[3] ?? "");
+    let token: string;
+    try {
+      token = decodeURIComponent(parts[3] ?? "");
+    } catch (error) {
+      // Malformed percent-encoding such as `/v1/feeds/google/%` is an unknown token, not a crash.
+      if (error instanceof URIError) return new Response("Not Found", { status: 404 });
+      throw error;
+    }
     if (!token) return new Response("Not Found", { status: 404 });
 
     const xml = await deps.feed.generateFeedForToken(token);

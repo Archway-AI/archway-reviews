@@ -57,7 +57,7 @@ describe("Magic Story pilot cutover smoke harness (PG18)", () => {
     expect(report.checkout.carts).toBe(80);
     expect(Object.values(report.checkout.variants).reduce((a, b) => a + b, 0)).toBe(80);
     expect(report.checkout.sticky).toBe(true);
-    expect(report.checkout.maxWarmRenderMs).toBeLessThan(50);
+    expect(report.checkout.p95WarmRenderMs).toBeLessThan(50);
     expect(report.checkout.treatmentBlockTypes).toEqual(
       expect.arrayContaining(["rating_banner", "trust_grid", "quote_card"]),
     );

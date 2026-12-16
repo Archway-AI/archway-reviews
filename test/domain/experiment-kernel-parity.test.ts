@@ -159,6 +159,42 @@ describe("Checkout experiment kernel parity", () => {
     expect(() => wasm.computeExposureHash("fixture", "t", "e", "s")).toThrow(/exposure hash/);
     expect(() => wasm.computeBucket("fixture", "t", "e", "s\0")).toThrow();
   });
+  it("accepts lift based on distinct carts even for repeat orders", () => {
+    const inputs = aggregates.map((v) => ({
+      ...v,
+      convertedSessions: v.orders,
+      orders: v.orders * 2,
+    }));
+    const expected = reference.computeLift("exp", "base", inputs);
+    const wasm = mockKernel({ compute_lift_v1: () => JSON.stringify(expected) });
+    expect(wasm.computeLift("exp", "base", inputs).variants[1]?.completionRate).toBe(0.5);
+  });
+
+  it.each([
+    "completionRateAbsolute",
+    "completionRateRelative",
+    "rpsDeltaCents",
+    "rpsRelative",
+    "aovDeltaCents",
+    "aovRelative",
+  ] as const)("checks %s against control within tolerance", (field) => {
+    function compute(delta: number | null) {
+      const liftVsControl = { ...comparison, [field]: delta };
+      const response = {
+        ...report,
+        variants: [report.variants[0], { ...report.variants[1], liftVsControl }],
+      };
+      return mockKernel({ compute_lift_v1: () => JSON.stringify(response) }).computeLift(
+        "exp",
+        "base",
+        aggregates,
+      );
+    }
+    expect(() => compute(comparison[field] + 1e-10)).not.toThrow();
+    expect(() => compute(comparison[field] + 1e-8)).toThrow(/Invalid WASM lift report/);
+    expect(() => compute(null)).toThrow(/Invalid WASM lift report/);
+  });
+
   it("rejects malformed, mismatched and incomplete reports", () => {
     for (const response of [
       "{",
