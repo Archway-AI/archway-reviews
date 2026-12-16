@@ -1,6 +1,7 @@
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
+import type { OutboxJob } from "../store/outbox.ts";
 import { productSummary } from "../store/public.ts";
 import type { ReviewCore } from "./review-core.ts";
 
@@ -9,8 +10,12 @@ export const REVALIDATE_TAG_CHUNK_SIZE = 20;
 export interface HostMetafieldWritePayload {
   readonly tenantId: string;
   readonly productId: string;
-  /** Shopify standard `rating` JSON shape with string values (DESIGN-reviews.md §2.4). */
-  readonly ratingJson: string;
+  /**
+   * Shopify standard `rating` JSON shape with string values (DESIGN-reviews.md §2.4), or `null`
+   * when the product has no published reviews: the host must clear `reviews.rating`, because a
+   * `"0.0"` value is outside the 1.0–5.0 scale and invalid.
+   */
+  readonly ratingJson: string | null;
   readonly ratingCount: number;
 }
 
@@ -28,66 +33,159 @@ export interface RatingSyncServiceDeps {
 }
 
 export interface RatingSyncService {
+  /**
+   * Reads the published summary, writes it to the host, and only then records the receipt
+   * (`synced_value`, `synced_at`, `rating_sync_log`). Serialized per (tenant, product) so a stale
+   * summary can never overwrite a newer one at the host. Without `writeHostMetafields` nothing
+   * is recorded as synced.
+   */
   syncProductRating(tenantId: string, productId: string): Promise<HostMetafieldWritePayload>;
+  /**
+   * Runs open outbox jobs and acknowledges only those whose external callback actually ran and
+   * resolved. Jobs whose callback is not configured, or whose callback failed, stay pending.
+   * Returns the number of jobs acknowledged; rethrows the first callback failure after acking the
+   * jobs that did succeed.
+   */
   drainOutbox(tenantId: string): Promise<number>;
   revalidateTagsInChunks(tags: readonly string[]): Promise<number>;
 }
 
+function shopifyRatingJson(average: number | null): string | null {
+  if (average === null) return null;
+  return JSON.stringify({ value: average.toFixed(1), scale_min: "1.0", scale_max: "5.0" });
+}
+
+function stringArray(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const out = value.filter((v): v is string => typeof v === "string" && v.length > 0);
+  return out.length > 0 ? out : null;
+}
+
+/** Surrogate keys from the job (`store` for store reviews), falling back to derived keys. */
+function purgeKeysFor(job: OutboxJob): string[] {
+  return (
+    stringArray(job.payload.surrogateKeys) ?? [
+      `review:${job.reviewId}`,
+      job.productId === null ? "store" : `product:${job.productId}`,
+    ]
+  );
+}
+
+function revalidateTagsFor(job: OutboxJob): string[] {
+  return [`review:${job.reviewId}`, job.productId === null ? "store" : `product:${job.productId}`];
+}
+
+async function persistSummary(
+  db: Db,
+  input: {
+    readonly tenantId: string;
+    readonly productId: string;
+    readonly average: number | null;
+    readonly count: number;
+    readonly histogram: readonly number[];
+    readonly now: Date;
+  },
+): Promise<void> {
+  await db.query(
+    `insert into product_rating_summary
+       (tenant_id, product_id, variant_id, average, count, histogram, computed_at)
+     values ($1, $2, null, $3, $4, $5, $6)
+     on conflict (tenant_id, product_id) where variant_id is null do update set
+       average = excluded.average,
+       count = excluded.count,
+       histogram = excluded.histogram,
+       computed_at = excluded.computed_at`,
+    [input.tenantId, input.productId, input.average ?? 0, input.count, input.histogram, input.now],
+  );
+}
+
+async function recordSyncReceipt(
+  db: Db,
+  payload: HostMetafieldWritePayload,
+  now: Date,
+): Promise<void> {
+  await db.query(
+    `update product_rating_summary set synced_value = $3, synced_at = $4
+     where tenant_id = $1 and product_id = $2 and variant_id is null`,
+    [payload.tenantId, payload.productId, payload.ratingJson, now],
+  );
+  const hostRow = await db.query<{ host: "shopify" | "commerce" }>(
+    "select host from tenant where id = $1",
+    [payload.tenantId],
+  );
+  await db.query(
+    `insert into rating_sync_log (tenant_id, product_id, host, rating_json, rating_count, synced_at)
+     values ($1, $2, $3, $4, $5, $6)`,
+    [
+      payload.tenantId,
+      payload.productId,
+      hostRow.rows[0]?.host ?? "shopify",
+      // The log column is NOT NULL; an empty string records "metafield cleared".
+      payload.ratingJson ?? "",
+      payload.ratingCount,
+      now,
+    ],
+  );
+}
+
 export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSyncService {
   const { pool, clock, core } = deps;
+  /** In-process tail per (tenant, product); the DB advisory lock covers other processes. */
+  const productQueues = new Map<string, Promise<unknown>>();
 
-  async function syncProductRating(
+  function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = productQueues.get(key) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.catch(() => {});
+    productQueues.set(key, tail);
+    void tail.then(() => {
+      if (productQueues.get(key) === tail) productQueues.delete(key);
+    });
+    return run;
+  }
+
+  function syncProductRating(
     tenantId: string,
     productId: string,
   ): Promise<HostMetafieldWritePayload> {
-    const now = clock.now();
-    const payload = await withTenantTransaction(pool, tenantId, async (db) => {
-      const summary = await productSummary(db, tenantId, productId);
-      const avg = summary.average ?? 0;
-      const ratingJson = JSON.stringify({
-        value: avg.toFixed(1),
-        scale_min: "1.0",
-        scale_max: "5.0",
-      });
-      const histogram = [
-        summary.histogram["1"],
-        summary.histogram["2"],
-        summary.histogram["3"],
-        summary.histogram["4"],
-        summary.histogram["5"],
-      ];
-      await db.query(
-        `insert into product_rating_summary
-           (tenant_id, product_id, variant_id, average, count, histogram, computed_at, synced_value, synced_at)
-         values ($1, $2, null, $3, $4, $5, $6, $7, $6)
-         on conflict (tenant_id, product_id) where variant_id is null do update set
-           average = excluded.average,
-           count = excluded.count,
-           histogram = excluded.histogram,
-           computed_at = excluded.computed_at,
-           synced_value = excluded.synced_value,
-           synced_at = excluded.synced_at`,
-        [tenantId, productId, avg, summary.count, histogram, now, ratingJson],
-      );
-      const hostRow = await db.query<{ host: "shopify" | "commerce" }>(
-        "select host from tenant where id = $1",
-        [tenantId],
-      );
-      await db.query(
-        `insert into rating_sync_log (tenant_id, product_id, host, rating_json, rating_count, synced_at)
-         values ($1, $2, $3, $4, $5, $6)`,
-        [tenantId, productId, hostRow.rows[0]?.host ?? "shopify", ratingJson, summary.count, now],
-      );
-      return {
-        tenantId,
-        productId,
-        ratingJson,
-        ratingCount: summary.count,
-      };
-    });
-
-    await deps.writeHostMetafields?.(payload);
-    return payload;
+    return serialized(`${tenantId}\0${productId}`, () =>
+      // The transaction (and its advisory lock) spans the summary read, the host write and the
+      // receipt, so a concurrent sync of the same product cannot interleave. A rejected host
+      // write rolls everything back: no receipt, no `synced_value`.
+      withTenantTransaction(pool, tenantId, async (db) => {
+        await db.query(
+          `select pg_advisory_xact_lock(hashtextextended($1::text || ':rating_sync:' || $2, 0))`,
+          [tenantId, productId],
+        );
+        const now = clock.now();
+        const summary = await productSummary(db, tenantId, productId);
+        const payload: HostMetafieldWritePayload = {
+          tenantId,
+          productId,
+          ratingJson: shopifyRatingJson(summary.average),
+          ratingCount: summary.count,
+        };
+        await persistSummary(db, {
+          tenantId,
+          productId,
+          average: summary.average,
+          count: summary.count,
+          histogram: [
+            summary.histogram["1"],
+            summary.histogram["2"],
+            summary.histogram["3"],
+            summary.histogram["4"],
+            summary.histogram["5"],
+          ],
+          now,
+        });
+        if (deps.writeHostMetafields) {
+          await deps.writeHostMetafields(payload);
+          await recordSyncReceipt(db, payload, now);
+        }
+        return payload;
+      }),
+    );
   }
 
   async function revalidateTagsInChunks(tags: readonly string[]): Promise<number> {
@@ -109,40 +207,57 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
       const jobs = await core.outbox(tenantId, { open: true });
       if (jobs.length === 0) return 0;
 
-      const syncedProducts = new Set<string>();
-      const widgetProducts = new Set<string>();
-      const cdnKeys: string[] = [];
-      const revalidateTags: string[] = [];
       const doneIds: string[] = [];
+      const failures: unknown[] = [];
 
-      for (const job of jobs) {
-        if (job.kind === "sync_rating" && job.productId) {
-          if (!syncedProducts.has(job.productId)) {
-            await syncProductRating(tenantId, job.productId);
-            syncedProducts.add(job.productId);
-          }
-        } else if (job.kind === "rewrite_widget_metafield" && job.productId) {
-          if (!widgetProducts.has(job.productId)) {
-            await deps.writeWidgetMetafield?.({ tenantId, productId: job.productId });
-            widgetProducts.add(job.productId);
-          }
-        } else if (job.kind === "purge_cdn") {
-          cdnKeys.push(`review:${job.reviewId}`);
-          if (job.productId) cdnKeys.push(`product:${job.productId}`);
-        } else if (job.kind === "revalidate_storefront") {
-          revalidateTags.push(`review:${job.reviewId}`);
-          if (job.productId) revalidateTags.push(`product:${job.productId}`);
+      /** Runs `fn` once for a group of jobs; acks the group only if it resolves. */
+      async function runGroup(group: readonly OutboxJob[], fn: () => Promise<unknown>) {
+        if (group.length === 0) return;
+        try {
+          await fn();
+          for (const job of group) doneIds.push(job.id);
+        } catch (error) {
+          failures.push(error);
         }
-        doneIds.push(job.id);
+      }
+      function byProduct(kind: OutboxJob["kind"]): Map<string, OutboxJob[]> {
+        const map = new Map<string, OutboxJob[]>();
+        for (const job of jobs) {
+          if (job.kind !== kind || job.productId === null) continue;
+          map.set(job.productId, [...(map.get(job.productId) ?? []), job]);
+        }
+        return map;
+      }
+      const ofKind = (kind: OutboxJob["kind"]) => jobs.filter((j) => j.kind === kind);
+
+      // Product-less rating/widget jobs have no external effect to wait for.
+      for (const job of jobs) {
+        const productScoped = job.kind === "sync_rating" || job.kind === "rewrite_widget_metafield";
+        if (productScoped && job.productId === null) doneIds.push(job.id);
       }
 
-      if (cdnKeys.length > 0) {
-        await deps.purgeCdn?.([...new Set(cdnKeys)]);
+      const { writeHostMetafields, writeWidgetMetafield, purgeCdn, revalidateStorefront } = deps;
+      if (writeHostMetafields) {
+        for (const [productId, group] of byProduct("sync_rating")) {
+          await runGroup(group, () => syncProductRating(tenantId, productId));
+        }
       }
-      if (revalidateTags.length > 0) {
-        await revalidateTagsInChunks(revalidateTags);
+      if (writeWidgetMetafield) {
+        for (const [productId, group] of byProduct("rewrite_widget_metafield")) {
+          await runGroup(group, () => writeWidgetMetafield({ tenantId, productId }));
+        }
       }
-      await core.markOutboxDone(tenantId, doneIds);
+      if (purgeCdn) {
+        const group = ofKind("purge_cdn");
+        await runGroup(group, () => purgeCdn([...new Set(group.flatMap(purgeKeysFor))]));
+      }
+      if (revalidateStorefront) {
+        const group = ofKind("revalidate_storefront");
+        await runGroup(group, () => revalidateTagsInChunks(group.flatMap(revalidateTagsFor)));
+      }
+
+      if (doneIds.length > 0) await core.markOutboxDone(tenantId, doneIds);
+      if (failures.length > 0) throw failures[0];
       return doneIds.length;
     },
   };

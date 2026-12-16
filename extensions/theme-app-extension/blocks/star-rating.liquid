@@ -1,13 +1,20 @@
 {% comment %}
   Archway Reviews — Star Rating App Block (Shopify Theme App Extension)
   Reads standard product.metafields.reviews.rating & rating_count with zero runtime app call.
+  The `rating` metafield value is Shopify's Liquid rating object: `.rating`, `.scale_min`, `.scale_max`.
 {% endcomment %}
 {% assign rating_obj = product.metafields.reviews.rating.value %}
 {% assign rating_count = product.metafields.reviews.rating_count.value | default: 0 %}
 {% if rating_count > 0 and rating_obj %}
-  <div class="archway-star-rating" data-rating="{{ rating_obj.value | escape }}" data-count="{{ rating_count | escape }}">
-    <span class="archway-stars" aria-label="{{ rating_obj.value | escape }} out of {{ rating_obj.scale_max | escape }} stars">★★★★★</span>
-    <span class="archway-rating-value">{{ rating_obj.value | escape }}</span>
+  {% assign scale_max = rating_obj.scale_max | default: 5 | round %}
+  {% assign filled_stars = rating_obj.rating | round %}
+  <div class="archway-star-rating" data-rating="{{ rating_obj.rating | escape }}" data-count="{{ rating_count | escape }}">
+    <span class="archway-stars" aria-label="{{ rating_obj.rating | escape }} out of {{ rating_obj.scale_max | escape }} stars">
+      {%- for star in (1..scale_max) -%}
+        {%- if star <= filled_stars -%}★{%- else -%}☆{%- endif -%}
+      {%- endfor -%}
+    </span>
+    <span class="archway-rating-value">{{ rating_obj.rating | escape }}</span>
     <span class="archway-rating-count">({{ rating_count | escape }} reviews)</span>
   </div>
 {% endif %}

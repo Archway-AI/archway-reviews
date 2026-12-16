@@ -39,6 +39,12 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
       const graceExpiry = new Date(now.getTime() + OLD_TOKEN_GRACE_MS);
 
       await withTenantTransaction(pool, tenantId, async (db) => {
+        // Serialize rotations per (tenant, channel) with the same key SyndicationFeedService uses,
+        // so two concurrent rotations can never both leave a token active.
+        await db.query(
+          `select pg_advisory_xact_lock(hashtextextended($1::text || ':feed_token:' || $2, 0))`,
+          [tenantId, "google_v2_4"],
+        );
         // Expire previously active Google tokens in 7 days (DESIGN-reviews.md §5.6) without
         // disturbing other syndication channels (Meta, TikTok, retail syndication).
         await db.query(
@@ -60,11 +66,11 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
     async generateFeedForToken(token) {
       const now = clock.now();
       const tokenHash = hashFeedToken(token);
-      const tokenRow = await pool.query<{ tenant_id: string }>(
-        `select tenant_id from feed_token
-         where token_hash = $1 and channel = 'google_v2_4' and (expires_at is null or expires_at > $2)
-         limit 1`,
-        [tokenHash, now],
+      // `feed_token` is under FORCE RLS and no tenant is known yet, so resolve through the narrow
+      // SECURITY DEFINER lookup (migration 0009) that NOBYPASSRLS application roles may call.
+      const tokenRow = await pool.query<{ tenant_id: string; channel: string }>(
+        "select tenant_id, channel from resolve_feed_token($1, $2, $3)",
+        [tokenHash, "google_v2_4", now],
       );
       const tenantId = tokenRow.rows[0]?.tenant_id;
       if (!tenantId) return null;

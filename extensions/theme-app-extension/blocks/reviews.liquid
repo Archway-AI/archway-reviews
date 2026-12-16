@@ -13,6 +13,7 @@
           <strong>{{ rev.authorName | default: 'Anonymous' | escape }}</strong>
           {% if rev.verifiedBuyer %}<span class="archway-verified">Verified Buyer</span>{% endif %}
           {% if rev.insiderLabel %}<span class="archway-insider">{{ rev.insiderLabel | escape }}</span>{% endif %}
+          {% if rev.incentiveDisclosed %}<span class="archway-incentive">Incentivized review</span>{% endif %}
         </header>
         {% if rev.title %}<h3>{{ rev.title | escape }}</h3>{% endif %}
         <p>{{ rev.body | escape }}</p>

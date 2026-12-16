@@ -43,7 +43,9 @@ const SOURCES_CTE = `
   shared_reviews as (
     select distinct
       r.id, r.tenant_id, r.product_id, r.published_at, v.rating, v.title, v.body,
-      r.author_display_name, (r.app_verification_status = 'verified_buyer') as verified
+      r.author_display_name, (r.app_verification_status = 'verified_buyer') as verified,
+      r.affiliation::text as affiliation,
+      coalesce((r.incentive ->> 'disclosed')::boolean, false) as incentive_disclosed
     from sources s
     join review r
       on r.tenant_id = s.tenant_id and r.product_id = s.product_id
@@ -282,6 +284,11 @@ export async function querySharedProductReviews(
        rating, title, body,
        author_display_name as "authorDisplayName",
        verified as "verifiedBuyer",
+       case affiliation
+         when 'employee' then 'Employee of this brand'
+         when 'affiliated' then 'Affiliated with this brand'
+       end as "insiderLabel",
+       incentive_disclosed as "incentiveDisclosed",
        published_at as "publishedAt"
      from shared_reviews
      order by published_at desc nulls last, id desc

@@ -1,7 +1,10 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { renderGoogleProductReviewsFeedV24 } from "../../src/domain/google-feed.ts";
+import {
+  renderGoogleProductReviewsFeedV24,
+  stripXmlInvalidChars,
+} from "../../src/domain/google-feed.ts";
 import {
   deriveImportKey,
   importKeyWindow,
@@ -17,6 +20,9 @@ import {
   serializeSafeJsonLd,
 } from "../../src/domain/rich-snippets.ts";
 import { isPrivateOrReservedIp, validateHttpsMediaUrl } from "../../src/domain/ssrf.ts";
+import * as widgets from "../../packages/reviews-widgets/src/index.ts";
+
+const ctl = (code: number): string => String.fromCharCode(code);
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(42) }, "k1");
 const TENANT_ID = "33333333-3333-4333-8333-333333333333";
@@ -105,6 +111,59 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     expect(renderStarBadgeHtml({ average: 4.9, count: 9412 })).toContain("4.9");
   });
 
+  it("keeps @archwayai/reviews-widgets self-contained with output identical to the core renderers", () => {
+    const source = readFileSync(
+      join(import.meta.dirname, "..", "..", "packages", "reviews-widgets", "src", "index.ts"),
+      "utf8",
+    );
+    expect(source).not.toMatch(/from\s+["']\.\.\//);
+    expect(source).not.toMatch(/import\(["']\.\.\//);
+    expect(source).not.toContain("src/domain");
+
+    const review = {
+      id: 'rev-"1"',
+      subjectKind: "product" as const,
+      productId: "prod-1",
+      rating: 3,
+      title: "<i>Ok</i>",
+      body: "Fine </script><script>alert(1)</script> \u2028",
+      authorName: "Jo & Co",
+      verifiedBuyer: true,
+      insiderLabel: "Affiliated with this brand",
+      incentiveDisclosed: true,
+      language: "en",
+      submittedAt: "2026-12-03T10:00:00.000Z",
+      replies: [{ body: "<b>Thanks</b>", postedAt: "2026-12-04T00:00:00.000Z" }],
+      media: [],
+    };
+    const params = {
+      productName: "Mug",
+      productUrl: "https://shop.example.com/products/mug",
+      productId: "prod-1",
+      sku: "MUG-1",
+      summary: { count: 1, average: 3, histogram: { "1": 0, "2": 0, "3": 1, "4": 0, "5": 0 } },
+      reviews: [
+        review,
+        { ...review, id: "store-1", subjectKind: "store" as const, productId: null },
+      ],
+    };
+    expect(widgets.buildProductReviewsJsonLd(params)).toEqual(buildProductReviewsJsonLd(params));
+    expect(widgets.serializeSafeJsonLd(widgets.buildProductReviewsJsonLd(params))).toBe(
+      serializeSafeJsonLd(buildProductReviewsJsonLd(params)),
+    );
+    expect(widgets.renderReviewListHtml([review])).toBe(renderReviewListHtml([review]));
+    expect(widgets.renderReviewListHtml([])).toBe(renderReviewListHtml([]));
+    for (const summary of [
+      { average: 4.26, count: 1234 },
+      { average: null, count: 0 },
+    ]) {
+      expect(widgets.renderStarBadgeHtml(summary)).toBe(renderStarBadgeHtml(summary));
+    }
+    expect(widgets.escapeHtml(`<a href="x">'&'</a>`)).toBe(
+      `&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;`,
+    );
+  });
+
   it("derives vendor-agnostic import keys with +/- 1 UTC day window and parses Judge.me, Okendo, and Trustpilot CSVs", () => {
     const kDay1 = deriveImportKey(keyring, TENANT_ID, {
       emailOrName: "  Alice@Example.com ",
@@ -176,6 +235,77 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     expect(isPrivateOrReservedIp("93.184.216.34")).toBe(false);
   });
 
+  it("rejects every IPv4-mapped IPv6 literal form (dotted and WHATWG-normalized hex)", () => {
+    for (const url of [
+      "https://[::ffff:127.0.0.1]/photo.jpg",
+      "https://[::ffff:169.254.169.254]/latest/meta-data/",
+      "https://[::ffff:7f00:1]/photo.jpg",
+      "https://[0:0:0:0:0:ffff:7f00:1]/photo.jpg",
+      "https://[::ffff:5db8:d822]/public-ip-still-mapped.jpg",
+      "https://[::1]/x.jpg",
+      "https://[fe80::1]/x.jpg",
+      "https://[fd12:3456::1]/x.jpg",
+      "https://[ff02::1]/x.jpg",
+    ]) {
+      expect(validateHttpsMediaUrl(url), url).toEqual({ ok: false, reason: "private_ip" });
+    }
+    expect(isPrivateOrReservedIp("::ffff:7f00:1")).toBe(true);
+    expect(isPrivateOrReservedIp("0:0:0:0:0:ffff:127.0.0.1")).toBe(true);
+    expect(isPrivateOrReservedIp("::ffff:93.184.216.34")).toBe(true);
+    expect(isPrivateOrReservedIp("2606:2800:220:1:248:1893:25c8:1946")).toBe(false);
+    expect(validateHttpsMediaUrl("https://[2606:2800:220:1:248:1893:25c8:1946]/a.jpg").ok).toBe(
+      true,
+    );
+  });
+
+  it("never applies IPv6 prefix rules to ordinary DNS hostnames", () => {
+    for (const url of [
+      "https://fcdn.example.com/photo.jpg",
+      "https://ff.example.com/img.png",
+      "https://fd.example.net/a.jpg",
+      "https://fe80.example.org/b.jpg",
+    ]) {
+      expect(validateHttpsMediaUrl(url).ok, url).toBe(true);
+    }
+    expect(isPrivateOrReservedIp("fcdn.example.com")).toBe(false);
+    expect(isPrivateOrReservedIp("ff.example.com")).toBe(false);
+  });
+
+  it("strips XML 1.0 illegal control characters from Google v2.4 feed text", () => {
+    expect(
+      stripXmlInvalidChars(`a${ctl(0)}b${ctl(0x1f)}c${ctl(0x7f)}d${ctl(0xfffe)}e${ctl(0xffff)}f`),
+    ).toBe("abcdef");
+    expect(stripXmlInvalidChars("tab\tlf\ncr\r ok \u00e9 \u{1F600}")).toBe(
+      "tab\tlf\ncr\r ok \u00e9 \u{1F600}",
+    );
+    const xml = renderGoogleProductReviewsFeedV24({
+      publisherName: `Pub${ctl(1)}`,
+      reviews: [
+        {
+          reviewId: "rev-ctl",
+          reviewerName: `Ann${ctl(8)}`,
+          timestampIso: "2026-12-01T10:00:00.000Z",
+          title: `Bad${ctl(0x0b)}title`,
+          content: `Body${ctl(0x0c)}${ctl(0x7f)}text`,
+          productUrl: "https://shop.example.com/products/p",
+          productName: "P",
+          rating: 3,
+          isVerifiedPurchase: false,
+          collectionMethod: "unsolicited",
+          isIncentivized: false,
+          isSpam: false,
+        },
+      ],
+    });
+    for (let code = 0; code < 0x20; code++) {
+      if (code === 0x09 || code === 0x0a || code === 0x0d) continue;
+      expect(xml.includes(ctl(code)), `U+${code.toString(16)}`).toBe(false);
+    }
+    expect(xml.includes(ctl(0x7f))).toBe(false);
+    expect(xml).toContain("<content>Bodytext</content>");
+    expect(xml).toContain("<name>Ann</name>");
+  });
+
   it("generates valid Google Product Reviews v2.4 XML including low-star and is_spam rows with zero aggregator tag", () => {
     const xml = renderGoogleProductReviewsFeedV24({
       publisherName: "Pilot Books",
@@ -222,6 +352,8 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     expect(xml).toContain("https://shop.example.com/products/hero-book#review-rev-low-1");
     expect(xml).toContain("Sam &lt;B&gt;");
     expect(xml).toContain("Too small &amp; thin");
+    expect(xml).toContain('<review_url type="group">');
+    expect(xml).not.toContain('type="singleton"');
 
     // Verify Shopify Theme App Extension Liquid templates escape user content!
     const liquid = readFileSync(
@@ -238,5 +370,32 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     );
     expect(liquid).toContain("| escape");
     expect(liquid).toContain("| json");
+  });
+
+  it("ships a Shopify-compliant theme app extension: toml, head block, disclosures and dynamic stars", () => {
+    const ext = join(import.meta.dirname, "..", "..", "extensions", "theme-app-extension");
+    const read = (...parts: string[]) => readFileSync(join(ext, ...parts), "utf8");
+
+    const toml = read("shopify.extension.toml");
+    expect(toml).toMatch(/^api_version = "2026-10"$/m);
+    expect(toml).toMatch(/^name = "Archway Reviews Theme Extension"$/m);
+    expect(toml).toMatch(/^type = "theme"$/m);
+
+    // Theme app extensions only allow blocks/, so the head embed lives there with target "head".
+    expect(existsSync(join(ext, "embeds"))).toBe(false);
+    expect(read("blocks", "reviews-core.liquid")).toMatch(/"target":\s*"head"/);
+
+    const reviews = read("blocks", "reviews.liquid");
+    expect(reviews).toMatch(
+      /\{% if rev\.incentiveDisclosed %\}<span class="archway-incentive">Incentivized review<\/span>\{% endif %\}/,
+    );
+    expect(reviews).toContain("rev.verifiedBuyer");
+    expect(reviews).toContain("rev.insiderLabel");
+
+    const stars = read("blocks", "star-rating.liquid");
+    expect(stars).not.toContain("rating_obj.value");
+    expect(stars).toContain("rating_obj.rating | round");
+    expect(stars).not.toContain("★★★★★");
+    expect(stars).toMatch(/for star in \(1\.\.scale_max\)/);
   });
 });
