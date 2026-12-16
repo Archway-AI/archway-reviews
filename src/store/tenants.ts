@@ -49,6 +49,18 @@ export interface PolicyRow {
   readonly config: PublishPolicyConfig;
 }
 
+export async function readPolicyVersion(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  version: number,
+): Promise<PolicyRow | undefined> {
+  const { rows } = await db.query<PolicyRow>(
+    "select version, config from publish_policy where tenant_id = $1 and version = $2",
+    [tenantId, version],
+  );
+  return rows[0];
+}
+
 export async function activePolicy(db: Pick<Db, "query">, tenantId: string): Promise<PolicyRow> {
   const { rows } = await db.query<PolicyRow>(
     `select version, config from publish_policy where tenant_id = $1 order by version desc limit 1`,

@@ -26,6 +26,26 @@ export async function withTransaction<T>(
   }
 }
 
+/**
+ * Runs `fn` in a transaction with `app.tenant_id` set transaction-locally so PostgreSQL
+ * `FORCE ROW LEVEL SECURITY` policies scope every statement to `tenantId`.
+ */
+export async function withTenantTransaction<T>(
+  pool: pg.Pool,
+  tenantId: string,
+  fn: (db: Db) => Promise<T>,
+  beforeCommit?: () => void | Promise<void>,
+): Promise<T> {
+  return withTransaction(
+    pool,
+    async (db) => {
+      await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+      return fn(db);
+    },
+    beforeCommit,
+  );
+}
+
 export function isPgError(error: unknown, code: string): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === code;
 }

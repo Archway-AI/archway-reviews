@@ -16,7 +16,27 @@ import {
   type IntegrityReport,
 } from "../domain/integrity.ts";
 import type { Keyring } from "../domain/keyring.ts";
-import { parsePublishPolicy, type PublishPolicyConfig } from "../domain/policy.ts";
+import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
+import {
+  checkedPolicy,
+  diffConfig,
+  exportConfig,
+  type ConfigApproval,
+  type ConfigExport,
+  type ConfigPlan,
+} from "../domain/review-config.ts";
+import {
+  DEFAULT_REQUEST_POLICY,
+  DEFAULT_REVIEWS_PROFILE,
+  canonicalJson,
+  diffProfile,
+  exportProfile as buildProfileExport,
+  type ProfileApproval,
+  type ProfileExport,
+  type ProfilePlan,
+  type ReviewsProfileV1,
+} from "../domain/reviews-profile.ts";
+import { isUuid } from "../domain/uuid.ts";
 import {
   publicationTransition,
   type PublicationEvent,
@@ -35,7 +55,7 @@ import type {
   ModerationItem,
   PublishedContextView,
 } from "../domain/views.ts";
-import { isPgError, withTransaction, type Db } from "../store/db.ts";
+import { isPgError, withTenantTransaction, withTransaction, type Db } from "../store/db.ts";
 import {
   decisionByCommandId,
   decisionById,
@@ -88,14 +108,20 @@ import {
   type TombstoneProbe,
 } from "../store/tombstones.ts";
 import {
+  activeProfileRevision,
+  insertProfileRevision,
+  insertRequestPolicy,
+  readProfileRevision,
+} from "../store/profiles.ts";
+import {
   activePolicy,
   insertPolicy,
   insertTenant,
   lockTenant,
+  readPolicyVersion,
   tenantExists,
   type TenantRow,
 } from "../store/tenants.ts";
-import { DEFAULT_PUBLISH_POLICY } from "../domain/policy.ts";
 
 export interface ReviewCoreDeps {
   readonly pool: pg.Pool;
@@ -159,6 +185,22 @@ type StepCommand = Exclude<DecisionCommand, { readonly action: "change_reason" }
 export interface ReviewCore {
   createTenant(input: { host: "shopify" | "commerce"; shopKey: string }): Promise<TenantRow>;
   activePolicy(tenantId: string): Promise<{ version: number; config: PublishPolicyConfig }>;
+  exportConfig(tenantId: string): Promise<ConfigExport>;
+  planConfig(tenantId: string, raw: unknown): Promise<ConfigPlan>;
+  applyConfig(
+    tenantId: string,
+    raw: unknown,
+    expected: ConfigApproval,
+    actor: Actor,
+  ): Promise<{ version: number; changed: boolean }>;
+  exportProfile(tenantId: string): Promise<ProfileExport>;
+  planProfile(tenantId: string, raw: unknown): Promise<ProfilePlan>;
+  applyProfile(
+    tenantId: string,
+    raw: unknown,
+    expected: ProfileApproval,
+    actor: Actor,
+  ): Promise<{ version: number; changed: boolean }>;
   /** A new policy version. Only a person approves one (§5.3). */
   publishPolicy(tenantId: string, raw: unknown, actor: Actor): Promise<{ version: number }>;
 
@@ -209,8 +251,7 @@ export interface ReviewCore {
   markOutboxDone(tenantId: string, ids: readonly string[]): Promise<void>;
 }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-export const isUuid = (value: string): boolean => UUID.test(value);
+export { isUuid };
 
 function parseContent(input: SubmitReviewInput["content"]): ReviewContent {
   const parsed = parseReviewContent(input);
@@ -575,14 +616,108 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
   const tx = <T>(fn: (db: Db) => Promise<T>): Promise<T> =>
     withTransaction(pool, fn, deps.beforeCommit);
 
+  async function savePolicy(
+    tenantId: string,
+    actor: Actor,
+    request: { policy: unknown } | { proposal: unknown; expected: ConfigApproval },
+  ) {
+    if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+    const { id: approvedById, role: approvedByRole } = actor;
+    const change = "policy" in request ? { config: checkedPolicy(request.policy) } : request;
+    return tx(async (db) => {
+      if (!isUuid(tenantId) || !(await lockTenant(db, tenantId)))
+        throw new ReviewError("not_found");
+      let config: PublishPolicyConfig;
+      if ("proposal" in change) {
+        const { proposal, expected } = change;
+        if (expected?.tenant_id !== tenantId) throw new ReviewError("command_conflict");
+        const row = await activePolicy(db, tenantId);
+        const current = exportConfig(tenantId, row.version, row.config);
+        const plan = diffConfig(current, proposal);
+        if (expected.base_revision !== row.version) {
+          // A retry succeeds only when the previous version and the approved result both match.
+          if (row.version < 2 || expected.base_revision !== row.version - 1 || plan.changes.length)
+            throw new ReviewError("stale_revision");
+          const prior = await readPolicyVersion(db, tenantId, expected.base_revision);
+          if (!prior) throw new ReviewError("stale_revision");
+          const original = diffConfig(
+            exportConfig(tenantId, prior.version, prior.config),
+            proposal,
+          );
+          if (
+            original.plan_hash !== expected.plan_hash ||
+            JSON.stringify(original.desired) !== JSON.stringify(current.config)
+          )
+            throw new ReviewError("stale_revision");
+          return { version: row.version, changed: false };
+        }
+        if (expected.plan_hash !== plan.plan_hash) throw new ReviewError("command_conflict");
+        if (!plan.changes.length) return { version: row.version, changed: false };
+        config = plan.desired.publish_policy;
+      } else config = change.config;
+      const version = await insertPolicy(db, {
+        tenantId,
+        config,
+        approvedById,
+        approvedByRole,
+        now: clock.now(),
+      });
+      // Keep canonical reviews-profile.json in sync with direct publishPolicy / applyConfig writes.
+      await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+      const existingProfile = await activeProfileRevision(db, tenantId);
+      if (existingProfile) {
+        const syncedProfile: ReviewsProfileV1 = {
+          ...existingProfile.profile,
+          publishPolicy: config,
+        };
+        if (canonicalJson(syncedProfile) !== canonicalJson(existingProfile.profile)) {
+          await insertProfileRevision(db, {
+            tenantId,
+            profile: syncedProfile,
+            approvedById,
+            approvedByRole,
+            now: clock.now(),
+          });
+        }
+      }
+      return { version, changed: true };
+    });
+  }
+
+  const DOMAIN_SHOP_KEY =
+    /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
   const core: ReviewCore = {
     async createTenant(input) {
       return tx(async (db) => {
         const now = clock.now();
         const tenant = await insertTenant(db, { ...input, now });
+        await db.query("select set_config('app.tenant_id', $1, true)", [tenant.id]);
         await insertPolicy(db, {
           tenantId: tenant.id,
           config: DEFAULT_PUBLISH_POLICY,
+          approvedById: "system",
+          approvedByRole: "default",
+          now,
+        });
+        await insertRequestPolicy(db, {
+          tenantId: tenant.id,
+          config: DEFAULT_REQUEST_POLICY,
+          approvedById: "system",
+          approvedByRole: "default",
+          now,
+        });
+        const initialProfile: ReviewsProfileV1 = {
+          ...DEFAULT_REVIEWS_PROFILE,
+          host: {
+            ...DEFAULT_REVIEWS_PROFILE.host,
+            kind: input.host,
+            shopDomain: DOMAIN_SHOP_KEY.test(input.shopKey) ? input.shopKey.toLowerCase() : null,
+          },
+        };
+        await insertProfileRevision(db, {
+          tenantId: tenant.id,
+          profile: initialProfile,
           approvedById: "system",
           approvedByRole: "default",
           now,
@@ -593,22 +728,120 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     activePolicy: (tenantId) => activePolicy(pool, tenantId),
 
-    async publishPolicy(tenantId, raw, actor) {
-      if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-      const parsed = parsePublishPolicy(raw);
-      if (!parsed.ok) throw new ReviewError(parsed.error.code, parsed.error);
-      return tx(async (db) => {
-        if (!isUuid(tenantId) || !(await lockTenant(db, tenantId)))
-          throw new ReviewError("not_found");
-        const version = await insertPolicy(db, {
-          tenantId,
-          config: parsed.value,
-          approvedById: actor.id,
-          approvedByRole: actor.role,
-          now: clock.now(),
-        });
-        return { version };
+    async exportConfig(tenantId) {
+      if (!isUuid(tenantId) || !(await tenantExists(pool, tenantId)))
+        throw new ReviewError("not_found");
+      const row = await activePolicy(pool, tenantId);
+      return exportConfig(tenantId, row.version, row.config);
+    },
+
+    async planConfig(tenantId, raw) {
+      return diffConfig(await core.exportConfig(tenantId), raw);
+    },
+
+    applyConfig: (tenantId, proposal, expected, actor) =>
+      savePolicy(tenantId, actor, { proposal, expected }),
+
+    async exportProfile(tenantId) {
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        if (!(await tenantExists(db, tenantId))) throw new ReviewError("not_found");
+        const row = await activeProfileRevision(db, tenantId);
+        if (!row) {
+          const policy = await activePolicy(db, tenantId);
+          return buildProfileExport(tenantId, 1, {
+            ...DEFAULT_REVIEWS_PROFILE,
+            publishPolicy: policy.config,
+          });
+        }
+        return buildProfileExport(tenantId, row.version, row.profile);
       });
+    },
+
+    async planProfile(tenantId, raw) {
+      return diffProfile(await core.exportProfile(tenantId), raw);
+    },
+
+    async applyProfile(tenantId, proposal, expected, actor) {
+      if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
+      return withTenantTransaction(
+        pool,
+        tenantId,
+        async (db) => {
+          if (!(await lockTenant(db, tenantId))) throw new ReviewError("not_found");
+          if (expected?.tenantId !== tenantId) throw new ReviewError("command_conflict");
+          const row = await activeProfileRevision(db, tenantId);
+          if (!row) throw new ReviewError("not_found");
+          const current = buildProfileExport(tenantId, row.version, row.profile);
+          const plan = diffProfile(current, proposal);
+          if (expected.baseVersion !== row.version) {
+            // Idempotent retry succeeds only when the previous version and approved result both match.
+            if (
+              row.version < 2 ||
+              expected.baseVersion !== row.version - 1 ||
+              plan.changes.length > 0
+            ) {
+              throw new ReviewError("stale_revision");
+            }
+            const prior = await readProfileRevision(db, tenantId, expected.baseVersion);
+            if (!prior) throw new ReviewError("stale_revision");
+            const original = diffProfile(
+              buildProfileExport(tenantId, prior.version, prior.profile),
+              proposal,
+            );
+            if (
+              original.planHash !== expected.planHash ||
+              canonicalJson(original.desired) !== canonicalJson(current.profile)
+            ) {
+              throw new ReviewError("stale_revision");
+            }
+            return { version: row.version, changed: false };
+          }
+          if (expected.planHash !== plan.planHash) throw new ReviewError("command_conflict");
+          if (plan.changes.length === 0) return { version: row.version, changed: false };
+
+          const now = clock.now();
+          if (
+            canonicalJson(current.profile.publishPolicy) !==
+            canonicalJson(plan.desired.publishPolicy)
+          ) {
+            await insertPolicy(db, {
+              tenantId,
+              config: plan.desired.publishPolicy,
+              approvedById: actor.id,
+              approvedByRole: actor.role,
+              now,
+            });
+          }
+          if (
+            canonicalJson(current.profile.requestPolicy) !==
+            canonicalJson(plan.desired.requestPolicy)
+          ) {
+            await insertRequestPolicy(db, {
+              tenantId,
+              config: plan.desired.requestPolicy,
+              approvedById: actor.id,
+              approvedByRole: actor.role,
+              now,
+            });
+          }
+          const version = await insertProfileRevision(db, {
+            tenantId,
+            profile: plan.desired,
+            approvedById: actor.id,
+            approvedByRole: actor.role,
+            now,
+          });
+          return { version, changed: true };
+        },
+        deps.beforeCommit,
+      );
+    },
+
+    async publishPolicy(tenantId, policy, actor) {
+      const { version } = await savePolicy(tenantId, actor, { policy });
+      return { version };
     },
 
     async submitReview(tenantId, input) {
