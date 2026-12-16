@@ -1,0 +1,10 @@
+{
+  "name": "@archwayai/reviews-widgets",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "Headless storefront review widgets, SSR renderers, Web Components, and XSS-safe Product JSON-LD for Archway Commerce and Shopify Hydrogen",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

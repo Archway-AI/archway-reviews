@@ -1,0 +1,51 @@
+{% comment %}
+  Archway Reviews — Product Reviews List + Rich Snippets JSON-LD App Block
+  Renders first page SSR from app-owned $app metafield JSON. Every user-written field passes
+  through `| escape` in HTML and `| json` in JSON-LD (DESIGN-reviews.md §3.1, §3.4).
+{% endcomment %}
+{% assign payload = product.metafields['$app:archway_reviews'].widget_data.value %}
+{% if payload %}
+  <section class="archway-reviews-section" data-product-id="{{ product.id | escape }}">
+    {% for rev in payload.reviews %}
+      <article id="review-{{ rev.id | escape }}" class="archway-review-card">
+        <header>
+          <span class="archway-review-rating" aria-label="{{ rev.rating | escape }} out of 5 stars">{{ rev.rating | escape }} / 5</span>
+          <strong>{{ rev.authorName | default: 'Anonymous' | escape }}</strong>
+          {% if rev.verifiedBuyer %}<span class="archway-verified">Verified Buyer</span>{% endif %}
+          {% if rev.insiderLabel %}<span class="archway-insider">{{ rev.insiderLabel | escape }}</span>{% endif %}
+        </header>
+        {% if rev.title %}<h3>{{ rev.title | escape }}</h3>{% endif %}
+        <p>{{ rev.body | escape }}</p>
+        {% for rep in rev.replies %}
+          <div class="archway-reply"><p>{{ rep.body | escape }}</p></div>
+        {% endfor %}
+      </article>
+    {% endfor %}
+  </section>
+
+  {% if payload.summary.count > 0 %}
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": {{ product.title | json }},
+        "url": {{ shop.url | append: product.url | json }},
+        "aggregateRating": {
+          "@type": "AggregateRating",
+          "ratingValue": {{ payload.summary.average | json }},
+          "ratingCount": {{ payload.summary.count | json }},
+          "bestRating": 5,
+          "worstRating": 1
+        }
+      }
+    </script>
+  {% endif %}
+{% endif %}
+
+{% schema %}
+{
+  "name": "Archway Product Reviews",
+  "target": "section",
+  "settings": []
+}
+{% endschema %}

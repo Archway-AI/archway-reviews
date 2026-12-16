@@ -1,0 +1,21 @@
+{% comment %}
+  Archway Reviews — Star Rating App Block (Shopify Theme App Extension)
+  Reads standard product.metafields.reviews.rating & rating_count with zero runtime app call.
+{% endcomment %}
+{% assign rating_obj = product.metafields.reviews.rating.value %}
+{% assign rating_count = product.metafields.reviews.rating_count.value | default: 0 %}
+{% if rating_count > 0 and rating_obj %}
+  <div class="archway-star-rating" data-rating="{{ rating_obj.value | escape }}" data-count="{{ rating_count | escape }}">
+    <span class="archway-stars" aria-label="{{ rating_obj.value | escape }} out of {{ rating_obj.scale_max | escape }} stars">★★★★★</span>
+    <span class="archway-rating-value">{{ rating_obj.value | escape }}</span>
+    <span class="archway-rating-count">({{ rating_count | escape }} reviews)</span>
+  </div>
+{% endif %}
+
+{% schema %}
+{
+  "name": "Archway Star Rating",
+  "target": "section",
+  "settings": []
+}
+{% endschema %}
