@@ -2,7 +2,7 @@
   "name": "@archway-ai/reviews",
   "version": "0.0.0",
   "private": true,
-  "description": "Archway Reviews: review store and moderation core (unit R1)",
+  "description": "Archway Reviews: verified-buyer reviews platform & Checkout CRO social-proof engine for Shopify Plus and Archway Commerce",
   "type": "module",
   "packageManager": "pnpm@10.34.7",
   "engines": {
@@ -11,7 +11,8 @@
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test:admin": "pnpm --filter @archway-ai/reviews-admin test",
+    "typecheck": "tsc --noEmit -p tsconfig.json && pnpm --filter @archway-ai/reviews-admin typecheck",
     "lint": "oxlint && prettier --check .",
     "format": "prettier --write .",
     "boundaries:check": "node scripts/check-boundaries.ts"

@@ -1,0 +1,23 @@
+{
+  "name": "@archway-ai/reviews-admin",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Archway Reviews Admin UI built on @archwayai/ui (blind moderation queue, replies, request health card, Checkout CRO lift dashboard, importer, and reviews-profile.json diff/apply)",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@archwayai/ui": "0.6.0",
+    "lucide-react": "0.577.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "typescript": "5.9.3"
+  }
+}
