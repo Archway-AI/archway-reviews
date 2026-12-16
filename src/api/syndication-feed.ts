@@ -1,0 +1,74 @@
+import { ReviewError } from "../domain/errors.ts";
+import { isSyndicationChannel } from "../domain/syndication-feed.ts";
+import type { SyndicationFeedService } from "../service/syndication-feed.ts";
+import { decodePathSegment, jsonResponse, reviewErrorResponse } from "./admin-moderation.ts";
+import type { AdminAuthContext } from "./admin-profile.ts";
+
+export interface SyndicationFeedHandlerDeps {
+  readonly syndicationFeed: SyndicationFeedService;
+  readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
+}
+
+function feedNotFound(): Response {
+  return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
+}
+
+/**
+ * Multi-channel syndication feeds at rotating, unguessable path tokens (never query strings, so
+ * tokens stay out of access logs):
+ *   POST /v1/admin/feeds/:channel/rotate   person-only; returns the new token once
+ *   GET  /v1/feeds/:channel/:token         the token must belong to `:channel`, else 404
+ *
+ * Channels: `google_v2_4`, `meta_commerce`, `tiktok_shop`, `retail_syndication`. The legacy
+ * `/v1/feeds/google/:token` route is served by `google-feed.ts` and is unaffected.
+ */
+export function createSyndicationFeedHandler(
+  deps: SyndicationFeedHandlerDeps,
+): (request: Request) => Promise<Response> {
+  return async (request) => {
+    const parts = new URL(request.url).pathname.split("/").filter(Boolean);
+
+    if (parts[1] === "admin") {
+      const auth = await deps.authenticate(request);
+      if (!auth) return jsonResponse(401, { error: "unauthorized" });
+      const channel = decodePathSegment(parts[3] ?? "");
+      if (
+        request.method !== "POST" ||
+        parts.length !== 5 ||
+        parts[2] !== "feeds" ||
+        parts[4] !== "rotate" ||
+        channel === null
+      ) {
+        return jsonResponse(404, { error: "not_found" });
+      }
+      try {
+        if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+        if (!isSyndicationChannel(channel)) {
+          throw new ReviewError("invalid_command", { field: "channel", problem: "unknown" });
+        }
+        const { token } = await deps.syndicationFeed.rotateChannelToken(auth.tenantId, channel);
+        return jsonResponse(200, { channel, token, path: `/v1/feeds/${channel}/${token}` });
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
+
+    if (request.method !== "GET" || parts.length !== 4 || parts[1] !== "feeds") {
+      return feedNotFound();
+    }
+    const channel = decodePathSegment(parts[2] ?? "");
+    const token = decodePathSegment(parts[3] ?? "");
+    if (!channel || !token || !isSyndicationChannel(channel)) return feedNotFound();
+
+    const feed = await deps.syndicationFeed.generateFeedForToken(token);
+    if (!feed || feed.channel !== channel) return feedNotFound();
+    return new Response(feed.body, {
+      status: 200,
+      headers: {
+        "content-type": feed.contentType,
+        "cache-control": "private, max-age=300",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  };
+}

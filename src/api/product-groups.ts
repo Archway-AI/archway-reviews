@@ -1,0 +1,190 @@
+import type pg from "pg";
+import { ReviewError } from "../domain/errors.ts";
+import { isUuid } from "../domain/uuid.ts";
+import type { ProductGroupService } from "../service/product-groups.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import { findTenantByPublicKey } from "../store/tenants.ts";
+import {
+  decodePathSegment,
+  jsonResponse,
+  readJsonBody,
+  reviewErrorResponse,
+} from "./admin-moderation.ts";
+import type { AdminAuthContext } from "./admin-profile.ts";
+
+export interface ProductGroupsHandlerDeps {
+  readonly pool: pg.Pool;
+  readonly productGroups: ProductGroupService;
+  readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
+}
+
+const NOT_FOUND = { error: "not_found" } as const;
+
+function publicJson(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "public, max-age=60, s-maxage=300",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+function parseIntParam(value: string | null): number | undefined {
+  if (value === null) return undefined;
+  return /^\d{1,6}$/.test(value) ? Number(value) : Number.NaN;
+}
+
+/** The share's target, read under the owner's RLS context, so a share id from another tenant is a 404. */
+async function findShareTarget(
+  pool: pg.Pool,
+  ownerTenantId: string,
+  groupKey: string,
+  shareId: string,
+): Promise<{ targetTenantId: string; targetProductId: string } | undefined> {
+  if (!isUuid(ownerTenantId) || !isUuid(shareId)) return undefined;
+  return withTenantTransaction(pool, ownerTenantId, async (db) => {
+    const { rows } = await db.query<{ targetTenantId: string; targetProductId: string }>(
+      `select s.target_tenant_id as "targetTenantId", s.target_product_id as "targetProductId"
+       from product_review_group_share s
+       join product_review_group g on g.tenant_id = s.owner_tenant_id and g.id = s.group_id
+       where s.owner_tenant_id = $1 and g.group_key = $2 and s.id = $3`,
+      [ownerTenantId, groupKey, shareId],
+    );
+    return rows[0];
+  });
+}
+
+/**
+ * Product review groups (SKU families, bundles, regional and sister stores).
+ *
+ * Admin, person-only for writes (`:groupId` is the tenant's stable `groupKey`):
+ *   GET    /v1/admin/product-groups
+ *   POST   /v1/admin/product-groups                              { groupKey, scope, title, members? }
+ *   POST   /v1/admin/product-groups/:groupId/members             { members }
+ *   DELETE /v1/admin/product-groups/:groupId/members/:productId
+ *   POST   /v1/admin/product-groups/:groupId/shares              { targetTenantId, targetProductId }
+ *   DELETE /v1/admin/product-groups/:groupId/shares/:shareId
+ *
+ * Public storefront reads, same 404-for-every-"no" convention as `public-read.ts`:
+ *   GET /v1/public/:publicKey/products/:productId/group-rollup
+ *   GET /v1/public/:publicKey/products/:productId/group-reviews?limit=&offset=
+ */
+export function createProductGroupsHandler(
+  deps: ProductGroupsHandlerDeps,
+): (request: Request) => Promise<Response> {
+  const { pool, productGroups } = deps;
+
+  async function publicRoute(request: Request, parts: readonly string[]): Promise<Response> {
+    const [, , rawKey, products, rawProduct, view] = parts;
+    if (
+      request.method !== "GET" ||
+      parts.length !== 6 ||
+      products !== "products" ||
+      (view !== "group-rollup" && view !== "group-reviews")
+    ) {
+      return jsonResponse(404, NOT_FOUND);
+    }
+    const publicKey = decodePathSegment(rawKey ?? "");
+    const productId = decodePathSegment(rawProduct ?? "");
+    if (!publicKey || !productId) return jsonResponse(404, NOT_FOUND);
+    const tenant = await findTenantByPublicKey(pool, publicKey);
+    if (!tenant) return jsonResponse(404, NOT_FOUND);
+
+    try {
+      if (view === "group-rollup") {
+        return publicJson(await productGroups.rollup(tenant.id, productId));
+      }
+      const url = new URL(request.url);
+      const limit = parseIntParam(url.searchParams.get("limit")) ?? 20;
+      const offset = parseIntParam(url.searchParams.get("offset")) ?? 0;
+      const reviews = await productGroups.sharedReviews(tenant.id, productId, { limit, offset });
+      // Another store's tenant id is an internal handle, not storefront data.
+      const shown = reviews.map(({ sourceTenantId: _hidden, ...review }) => review);
+      return publicJson({ productId, limit, offset, reviews: shown });
+    } catch (error) {
+      if (error instanceof ReviewError && error.code === "invalid_command") {
+        return reviewErrorResponse(error);
+      }
+      if (error instanceof ReviewError) return jsonResponse(404, NOT_FOUND);
+      throw error;
+    }
+  }
+
+  async function adminRoute(request: Request, parts: readonly string[]): Promise<Response> {
+    const auth = await deps.authenticate(request);
+    if (!auth) return jsonResponse(401, { error: "unauthorized" });
+
+    const [groupKey, sub, rawItem] = parts.slice(3).map((p) => decodePathSegment(p));
+    if ([groupKey, sub, rawItem].includes(null) || parts.length > 6) {
+      return jsonResponse(404, NOT_FOUND);
+    }
+    const { tenantId, actor } = auth;
+
+    try {
+      if (request.method === "GET" && parts.length === 3) {
+        return jsonResponse(200, { groups: await productGroups.listGroups(tenantId) });
+      }
+      if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+
+      if (request.method === "POST" && parts.length === 3) {
+        const body = await readJsonBody(request);
+        if (!body) throw new ReviewError("invalid_command", { field: "group" });
+        const { members, ...group } = body;
+        let saved = await productGroups.upsertGroup(tenantId, group);
+        if (members !== undefined) {
+          saved = await productGroups.addMembers(tenantId, saved.groupKey, members);
+        }
+        return jsonResponse(200, saved);
+      }
+      if (groupKey === undefined || groupKey === null) return jsonResponse(404, NOT_FOUND);
+
+      if (request.method === "POST" && sub === "members" && parts.length === 5) {
+        const body = await readJsonBody(request);
+        return jsonResponse(200, await productGroups.addMembers(tenantId, groupKey, body?.members));
+      }
+      if (request.method === "DELETE" && sub === "members" && rawItem) {
+        return jsonResponse(200, await productGroups.removeMember(tenantId, groupKey, rawItem));
+      }
+      if (request.method === "POST" && sub === "shares" && parts.length === 5) {
+        const body = await readJsonBody(request);
+        if (
+          !body ||
+          typeof body.targetTenantId !== "string" ||
+          typeof body.targetProductId !== "string"
+        ) {
+          throw new ReviewError("invalid_command", {
+            expected: "{ targetTenantId, targetProductId }",
+          });
+        }
+        const share = await productGroups.grantShare(tenantId, {
+          groupKey,
+          targetTenantId: body.targetTenantId,
+          targetProductId: body.targetProductId,
+        });
+        return jsonResponse(201, share);
+      }
+      if (request.method === "DELETE" && sub === "shares" && rawItem) {
+        const target = await findShareTarget(pool, tenantId, groupKey, rawItem);
+        if (!target) throw new ReviewError("not_found");
+        return jsonResponse(
+          200,
+          await productGroups.revokeShare(tenantId, { groupKey, ...target }),
+        );
+      }
+      return jsonResponse(404, NOT_FOUND);
+    } catch (error) {
+      return reviewErrorResponse(error);
+    }
+  }
+
+  return async (request) => {
+    const parts = new URL(request.url).pathname.split("/").filter(Boolean);
+    if (parts[0] === "v1" && parts[1] === "public") return publicRoute(request, parts);
+    if (parts[0] === "v1" && parts[1] === "admin" && parts[2] === "product-groups") {
+      return adminRoute(request, parts);
+    }
+    return jsonResponse(404, NOT_FOUND);
+  };
+}
