@@ -433,6 +433,8 @@ function renderWidgetBodyHtml(input: ReviewsWidgetSectionInput): string {
 export interface HydratableWidgetElement {
   getAttribute(name: string): string | null;
   innerHTML: string;
+  querySelector?(selector: string): { outerHTML: string } | null;
+  addEventListener?(type: string, listener: (event: { target?: unknown }) => void): void;
 }
 
 export interface HydrationRoot {
@@ -441,8 +443,9 @@ export interface HydrationRoot {
 
 /**
  * Zero-dependency browser hydrator. Finds `[data-archway-reviews-widget]` hosts, reads their public
- * config (`publicKey`, `productId`, optional `limit`), fetches the page and replaces the host's
- * content with escaped SSR markup. Returns the number of hydrated hosts.
+ * config (`publicKey`, `productId`, optional `limit`), fetches the page and replaces the list while
+ * preserving any SSR SKU-family group badge and `<script type="application/ld+json">` node.
+ * Also wires click pagination on `.archway-reviews-more` when the host supports `addEventListener`.
  */
 export async function hydrateReviewsWidgets(options: {
   readonly root: HydrationRoot;
@@ -459,19 +462,38 @@ export async function hydrateReviewsWidgets(options: {
     const productId = config?.productId;
     if (typeof publicKey !== "string" || typeof productId !== "string") continue;
     const limit = typeof config?.limit === "number" ? config.limit : undefined;
-    const page = await fetchProductReviews({
-      apiOrigin: options.apiOrigin,
-      publicKey,
-      productId,
-      ...(limit !== undefined ? { limit } : {}),
-      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-    });
-    // The host keeps its own attributes; only its children are replaced with escaped markup.
-    host.innerHTML = renderWidgetBodyHtml({
-      subjectKind: "product",
-      summary: page.summary,
-      reviews: page.reviews,
-      page: { pageSize: limit ?? page.reviews.length, nextCursor: page.nextCursor },
+    const preservedGroup =
+      host.querySelector?.(".archway-reviews-group-badge")?.outerHTML ??
+      /<div class="archway-reviews-group-badge"[^>]*>[\s\S]*?<\/div>/.exec(host.innerHTML)?.[0] ??
+      "";
+    const preservedJsonLd =
+      host.querySelector?.('script[type="application/ld+json"]')?.outerHTML ??
+      /<script type="application\/ld\+json">[\s\S]*?<\/script>/.exec(host.innerHTML)?.[0] ??
+      "";
+
+    const renderIntoHost = async (cursor?: string) => {
+      const page = await fetchProductReviews({
+        apiOrigin: options.apiOrigin,
+        publicKey,
+        productId,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(cursor ? { cursor } : {}),
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      });
+      const rendered = renderWidgetBodyHtml({
+        subjectKind: "product",
+        summary: page.summary,
+        reviews: page.reviews,
+        page: { pageSize: limit ?? page.reviews.length, nextCursor: page.nextCursor },
+      });
+      host.innerHTML = `${preservedGroup}${rendered}${preservedJsonLd}`;
+    };
+
+    await renderIntoHost();
+    host.addEventListener?.("click", (event) => {
+      const target = event.target as { getAttribute?: (name: string) => string | null } | null;
+      const nextCursor = target?.getAttribute?.("data-next-cursor");
+      if (nextCursor) void renderIntoHost(nextCursor);
     });
     hydrated += 1;
   }

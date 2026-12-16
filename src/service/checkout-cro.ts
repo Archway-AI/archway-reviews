@@ -111,14 +111,23 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
 
         let alreadyAssigned = false;
         if (runningExp) {
-          await lockCheckoutAssignment(db, tenantId, runningExp.experimentId, req.cartToken);
-          const existing = await readCheckoutAssignment(
+          let existing = await readCheckoutAssignment(
             db,
             tenantId,
             runningExp.experimentId,
             req.cartToken,
           );
           alreadyAssigned = runningExp.variants.some((v) => v.variantKey === existing);
+          if (!alreadyAssigned) {
+            await lockCheckoutAssignment(db, tenantId, runningExp.experimentId, req.cartToken);
+            existing = await readCheckoutAssignment(
+              db,
+              tenantId,
+              runningExp.experimentId,
+              req.cartToken,
+            );
+            alreadyAssigned = runningExp.variants.some((v) => v.variantKey === existing);
+          }
           const variantKey = alreadyAssigned
             ? existing
             : assignExperimentVariant(

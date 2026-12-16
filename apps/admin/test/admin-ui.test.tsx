@@ -386,7 +386,7 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
   it("createReviewsAdminClient sends typed requests with injected auth headers", async () => {
     const { calls, fetchImpl } = mockFetch([
       { status: 200, body: { items: [queueItem] } },
-      { status: 200, body: { replyId: "rep-1", shownOnSite: true, emailed: false } },
+      { status: 200, body: { id: "rep-1", reviewId: "rev/1", shownOnSite: true, emailed: false } },
       { status: 200, body: { experiments: [] } },
       { status: 200, body: { upsertedRows: 3 } },
       { status: 200, body: { batchId: "b" } },

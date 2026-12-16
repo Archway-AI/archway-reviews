@@ -694,6 +694,7 @@ export function ReviewsAdminApp(props: {
         {props.replyTarget ? (
           <section id="replies">
             <ReplyComposerPanel
+              key={props.replyTarget.reviewId}
               reviewId={props.replyTarget.reviewId}
               {...pick("reviewExcerpt", props.replyTarget.reviewExcerpt)}
               {...pick("onSubmit", props.onSubmitReply)}

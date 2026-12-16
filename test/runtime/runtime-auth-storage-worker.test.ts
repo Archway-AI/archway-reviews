@@ -238,7 +238,12 @@ it("runs one bounded poll, publishes overdue reviews and upserts daily sessions 
         "utf8",
       ),
     );
-    const ids = [(await w.tenant()).id, (await w.tenant()).id];
+    const ids = [
+      (await deps.core.createTenant({ host: "commerce", shopKey: "worker-commerce-1.example.com" }))
+        .id,
+      (await deps.core.createTenant({ host: "commerce", shopKey: "worker-commerce-2.example.com" }))
+        .id,
+    ];
     for (const id of ids) {
       const plan = await deps.core.planProfile(id, profile);
       await deps.core.applyProfile(id, profile, plan, lead);

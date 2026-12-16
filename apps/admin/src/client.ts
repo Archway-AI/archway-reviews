@@ -40,7 +40,8 @@ export interface RequestHealthSnapshot {
 }
 
 export interface ReplyResult {
-  readonly replyId: string;
+  readonly id: string;
+  readonly reviewId?: string;
   readonly shownOnSite: boolean;
   readonly emailed: boolean;
 }
@@ -82,7 +83,13 @@ export interface ReviewsAdminClient {
   ): Promise<unknown>;
   postReply(
     reviewId: string,
-    input: { readonly body: string; readonly shownOnSite: boolean; readonly emailed: boolean },
+    input: {
+      readonly body: string;
+      readonly shownOnSite: boolean;
+      readonly emailed: boolean;
+      readonly recipientEmail?: string;
+      readonly leadOverride?: boolean;
+    },
   ): Promise<ReplyResult>;
   getRequestHealth(): Promise<RequestHealthSnapshot>;
   listExperiments(): Promise<readonly CheckoutCroExperimentConfig[]>;

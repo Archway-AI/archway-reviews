@@ -282,6 +282,14 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       clock: w.clock,
     });
 
+    // Seed the checkout exposure for cart_wh_1 so server-truthful attribution reconciles against it.
+    await w.pool.query(
+      `insert into checkout_cro_exposure
+         (tenant_id, experiment_id, cart_token, variant_key, slot, currency_code, subtotal_cents, exposed_at)
+       values ($1, 'exp_checkout_reviews_banner_v1', 'cart_wh_1', 'rating_plus_trust_grid', 'before_express_checkout', 'USD', 5900, $2)`,
+      [tenantId, w.clock.now()],
+    );
+
     // 1. Signed Shopify orders/create with checkout_experiments note_attribute
     const orderWebhook = signedWebhook({
       secret: SHOPIFY_SECRET,
