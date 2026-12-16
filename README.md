@@ -4,12 +4,32 @@ Archway reviews app: Judge.me and Okendo-class product reviews, built to Shopify
 
 ## Status
 
-This repository holds the Archway Reviews platform: the FTC 16 CFR 465 rating-blind review store
-and moderation core (`R1`), canonical Config-as-Code profiles (`reviews-profile.json`,
-`archway.reviews.profile.v1`), and PG18 `FORCE ROW LEVEL SECURITY` tenant isolation. Layers are
-`src/domain` (pure rules and state-machine tables; imports only `node:crypto`), `src/store` (SQL),
-`src/service` (the core that joins them) and `src/api` (web-standard HTTP handlers).
-`pnpm boundaries:check` enforces the direction of imports.
+This repository implements Units **R1–R5** of Archway Reviews on Shopify Plus and Archway Commerce
+from one codebase via `@archwayai/host-kit`, `@archwayai/workflow-kit`, `@archwayai/sender-port`,
+and `@archwayai/ui`:
+
+- **Unit R1 & Config-as-Code (`reviews-profile.json`):** FTC 16 CFR 465 rating-blind moderation
+  core, closed 16 CFR 465.7(b) rejection reasons, 4 state machines, erasure tombstones, canonical
+  `archway.reviews.profile.v1` (`export`, `diff`, `apply` with `expectedVersion` + `planHash`),
+  and PG18 `FORCE ROW LEVEL SECURITY` on all new tenant tables.
+- **Unit R2 (Host Integration, Durable Review Requests & 1-Tap Collection):** Dual-host OAuth &
+  webhooks (`@archwayai/host-kit`), IDs-only PG18 `SKIP LOCKED` request scheduling (`@archwayai/workflow-kit`),
+  RFC 8058 one-click unsubscribe + suppressions (`@archwayai/sender-port`), signed 60-day collection
+  links, magic-byte sniffed EXIF/GPS-stripped photo uploads, and rate-limited on-site forms.
+- **Unit R3 (Checkout CRO Block Provider & Experiment Lift Engine):** Signed `POST /v1/checkout-blocks/render`
+  (`CHECKOUTBLOCKS1`: `rating_banner`, `trust_grid`, cart-matched `quote_card`, `control_holdout`),
+  sticky HMAC `cartToken` bucketing, `<50ms` in-DB verified summary reads, idempotent `orders/create`
+  attribution, daily lift rollups, z-test/Bayesian lift stats, and synthetic Magic Story parity fixture.
+- **Unit R4 (PDP Widgets, SEO, Sync, Importers & Google v2.4 Feed):** `@archwayai/reviews-widgets`
+  with XSS-safe `Product` JSON-LD, Shopify Theme App Extension Liquid blocks, `reviews.rating`
+  metafield sync + 20-tag storefront revalidation outbox, idempotent Judge.me/Okendo/Trustpilot
+  importers (derived ±1-day keys, tombstone guard, SSRF media guard), and rotating-token Google v2.4 XML feed.
+- **Unit R5 (Replies, Governed MCP Server & Admin UI):** Two-flag replies with FTC 16 CFR 465.7(a)
+  lint & immutable emailed replies, governed rating-blind MCP tools (`/v1/mcp`), unified app router,
+  and `@archwayai/ui` Admin UI (`apps/admin`).
+
+Layers are strictly enforced by `pnpm boundaries:check`: `src/domain` (pure, `node:crypto` only)
+`<- src/store <- src/service <- src/api`.
 
 ## Config-as-Code (`reviews-profile.json`)
 
@@ -40,16 +60,17 @@ pnpm typecheck
 pnpm lint
 pnpm boundaries:check
 pnpm test
+pnpm test:admin
 ```
 
 The database tests need a Postgres server. They never touch a cloud database.
 
-- **No setup.** If `postgres` is on your PATH (for example `brew install postgresql@17`), `pnpm test`
+- **No setup.** If `postgres` is on your PATH (for example `brew install postgresql@18`), `pnpm test`
   starts a throwaway server in a temporary directory, builds a migrated template database, clones it
   for each test file, and deletes everything at the end. Set `PG_BIN` to a Postgres `bin` directory
   if the binaries are elsewhere.
 - **Your own server.** Set `TEST_DATABASE_URL` to a server where the user may create databases, for
-  example `docker run --rm -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:17` and
+  example `docker run --rm -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:18` and
   `TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres pnpm test`. The tests
   create and drop databases named `reviews_template_*` and `t_*` and touch nothing else. CI does this with a
   job-scoped service container.

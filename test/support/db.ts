@@ -19,9 +19,16 @@ export async function createTestDb(): Promise<TestDb> {
   const url = new URL(adminUrl);
   url.pathname = `/${name}`;
   const pool = new pg.Pool({ connectionString: url.toString(), max: 4 });
+  let dropping = false;
+  pool.on("error", (err: Error & { code?: string }) => {
+    // `drop database ... with (force)` can terminate closing idle clients with 57P01.
+    if (dropping && err.code === "57P01") return;
+    throw err;
+  });
   return {
     pool,
     async drop() {
+      dropping = true;
       await pool.end();
       const cleanup = new pg.Client({ connectionString: adminUrl });
       await cleanup.connect();

@@ -20,7 +20,7 @@ jobs:
       # The database tests clone a template database per test file, so they need a server where they
       # may create databases. This one lives only for the job.
       postgres:
-        image: postgres:17
+        image: postgres:18
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -46,3 +46,4 @@ jobs:
       - run: pnpm lint
       - run: pnpm boundaries:check
       - run: pnpm test
+      - run: pnpm test:admin
