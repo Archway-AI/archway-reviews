@@ -1,0 +1,100 @@
+import { describe, expect, it } from "vitest";
+import {
+  assignExperimentVariant,
+  formatReviewCount,
+  signCheckoutBlockPayload,
+  verifyCheckoutBlockSignature,
+} from "../../src/domain/checkout-cro.ts";
+import { computeExperimentLift } from "../../src/domain/cro-stats.ts";
+
+describe("Checkout CRO domain: signing, sticky bucketing, formatting & lift stats", () => {
+  it("signs and verifies X-Archway-Signature (v1=<hex>) in constant time and refuses tampered payloads", () => {
+    const secret = "test-tenant-checkout-secret-32bytes!";
+    const rawBody = JSON.stringify({ slot: "before_express_checkout", cartToken: "cart_123" });
+    const sig = signCheckoutBlockPayload(rawBody, secret);
+
+    expect(sig).toMatch(/^v1=[0-9a-f]{64}$/);
+    expect(verifyCheckoutBlockSignature(rawBody, sig, secret)).toBe(true);
+    expect(verifyCheckoutBlockSignature(rawBody + " ", sig, secret)).toBe(false);
+    expect(verifyCheckoutBlockSignature(rawBody, sig, "wrong-secret")).toBe(false);
+    expect(verifyCheckoutBlockSignature(rawBody, "v2=" + sig.slice(3), secret)).toBe(false);
+    expect(verifyCheckoutBlockSignature(rawBody, null, secret)).toBe(false);
+  });
+
+  it("buckets cartTokens deterministically with zero flicker and uniform distribution across weights", () => {
+    const secret = "sticky-secret";
+    const tenantId = "11111111-1111-4111-8111-111111111111";
+    const experimentId = "exp_checkout_reviews_banner_v1";
+    const variants = [
+      { variantKey: "control", weight: 20 },
+      { variantKey: "product_quote", weight: 20 },
+      { variantKey: "rating_banner_only", weight: 20 },
+      { variantKey: "rating_plus_trust_grid", weight: 40 },
+    ] as const;
+
+    // Identical cartToken always gets the exact same variant across reloads
+    const first = assignExperimentVariant(secret, tenantId, experimentId, "cart_abc_999", variants);
+    for (let i = 0; i < 20; i++) {
+      expect(
+        assignExperimentVariant(secret, tenantId, experimentId, "cart_abc_999", variants),
+      ).toBe(first);
+    }
+
+    // Distribution across 2,000 cart tokens approximates 20 / 20 / 20 / 40
+    const counts = new Map<string, number>();
+    for (let i = 0; i < 2000; i++) {
+      const assigned = assignExperimentVariant(
+        secret,
+        tenantId,
+        experimentId,
+        `cart_${i}`,
+        variants,
+      );
+      counts.set(assigned, (counts.get(assigned) ?? 0) + 1);
+    }
+    expect(counts.get("control") ?? 0).toBeGreaterThan(320);
+    expect(counts.get("control") ?? 0).toBeLessThan(480);
+    expect(counts.get("rating_plus_trust_grid") ?? 0).toBeGreaterThan(700);
+    expect(counts.get("rating_plus_trust_grid") ?? 0).toBeLessThan(900);
+  });
+
+  it("formats review counts accurately in exact and rounded_floor_plus modes", () => {
+    expect(formatReviewCount(9420, "exact")).toBe("9,420");
+    expect(formatReviewCount(9420, "rounded_floor_plus", 1000)).toBe("9,000+");
+    expect(formatReviewCount(1000, "rounded_floor_plus", 1000)).toBe("1,000+");
+    expect(formatReviewCount(842, "rounded_floor_plus", 1000)).toBe("842");
+  });
+
+  it("computes completion rate, RPS, AOV, relative lift, two-proportion z-test, and Bayesian probability to beat control", () => {
+    const report = computeExperimentLift("exp_checkout_reviews_banner_v1", [
+      {
+        variantKey: "control",
+        sessions: 1000,
+        orders: 400,
+        revenueCents: 2_400_000, // $24,000 -> RPS $24, AOV $60
+        revenueSqSumCents: 400 * 6000 * 6000,
+      },
+      {
+        variantKey: "rating_plus_trust_grid",
+        sessions: 1000,
+        orders: 480,
+        revenueCents: 3_120_000, // $31,200 -> RPS $31.20, AOV $65
+        revenueSqSumCents: 480 * 6500 * 6500,
+      },
+    ]);
+
+    expect(report.controlVariantKey).toBe("control");
+    const treatment = report.variants.find((v) => v.variantKey === "rating_plus_trust_grid");
+    expect(treatment).toBeDefined();
+    expect(treatment!.completionRate).toBeCloseTo(0.48, 4);
+    expect(treatment!.revenuePerSessionCents).toBeCloseTo(3120, 1);
+    expect(treatment!.aovCents).toBeCloseTo(6500, 1);
+    expect(treatment!.liftVsControl!.completionRateRelative).toBeCloseTo(0.2, 3);
+    expect(treatment!.liftVsControl!.rpsRelative).toBeCloseTo(0.3, 3);
+    expect(treatment!.liftVsControl!.aovRelative).toBeCloseTo(500 / 6000, 3);
+    expect(treatment!.liftVsControl!.completionZScore).toBeGreaterThan(3.0);
+    expect(treatment!.liftVsControl!.completionPValue).toBeLessThan(0.005);
+    expect(treatment!.liftVsControl!.isStatisticallySignificant).toBe(true);
+    expect(treatment!.liftVsControl!.bayesianProbToBeatControl).toBeGreaterThan(0.99);
+  });
+});
