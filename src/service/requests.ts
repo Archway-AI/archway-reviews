@@ -1,0 +1,718 @@
+import {
+  CaptureMailProvider,
+  InMemoryTenantDeliverabilityStore,
+  UnifiedSenderService,
+  deriveWorkspaceEmailHmac,
+  deriveWorkspaceHmacKey,
+  mintUnsubscribeToken,
+  verifyUnsubscribeToken,
+  type CanonicalMessagingEvent,
+  type MailProviderDispatch,
+  type SuppressionReason,
+  type SuppressionRecord,
+  type SuppressionStore,
+} from "@archwayai/sender-port";
+import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
+import type pg from "pg";
+import { mintCollectionLinkToken } from "../domain/collection-link.ts";
+import type { Clock } from "../domain/deadline.ts";
+import { emailHmac } from "../domain/email.ts";
+import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
+import { requestTransition, type RequestExitReason } from "../domain/request.ts";
+import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
+import { isUuid } from "../domain/uuid.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
+import {
+  cancelOpenRequestsForEmailOrCustomer,
+  findRequestById,
+  findRequestByOrderStep,
+  hasExistingReviewForProducts,
+  hasRecentSentRequest,
+  insertLegacySuppression,
+  insertRequestRow,
+  isSuppressedInDb,
+  markOrderTimestamp,
+  markRequestEngagement,
+  readRequestHealth,
+  readRequestOrder,
+  scrubRequestOrdersForCustomer,
+  updateCustomerConsentOnOrders,
+  updateRequestState,
+  upsertRequestOrder,
+  type OrderLineItemMeta,
+} from "../store/requests.ts";
+import type { ReviewCore } from "./review-core.ts";
+
+const WORKFLOW_SEND_REVIEW_REQUEST = "reviews.send_request";
+const DAY_MS = 86_400_000;
+
+const SUPPRESSION_SEVERITY: Readonly<Record<SuppressionReason, number>> = {
+  erased_tombstone: 3,
+  hard_bounce: 2,
+  invalid_email: 2,
+  spam_complaint: 1,
+  unsubscribe: 1,
+  soft_bounce_threshold: 1,
+  manual_suppressed: 1,
+};
+
+function createPgSuppressionStore(pool: pg.Pool): SuppressionStore {
+  return {
+    async get(workspaceId, hash) {
+      if (!isUuid(workspaceId)) return null;
+      return withTenantTransaction(pool, workspaceId, async (db) => {
+        const { rows } = await db.query<{
+          reason: SuppressionReason;
+          source: string;
+          suppressed_at: Date;
+        }>(
+          `select reason, source, suppressed_at
+           from mail_suppression_v2
+           where tenant_id = $1 and email_hmac = $2`,
+          [workspaceId, hash],
+        );
+        const row = rows[0];
+        if (!row) return null;
+        return {
+          workspaceId,
+          emailHmac: hash,
+          reason: row.reason,
+          source: row.source,
+          suppressedAt: row.suppressed_at.toISOString(),
+        };
+      });
+    },
+    async putIfMoreSevere(record: SuppressionRecord) {
+      if (!isUuid(record.workspaceId)) return false;
+      const severity = SUPPRESSION_SEVERITY[record.reason] ?? 1;
+      return withTenantTransaction(pool, record.workspaceId, async (db) => {
+        const { rowCount } = await db.query(
+          `insert into mail_suppression_v2 (tenant_id, email_hmac, reason, severity, source, suppressed_at)
+           values ($1, $2, $3, $4, $5, $6)
+           on conflict (tenant_id, email_hmac) do update set
+             reason = excluded.reason,
+             severity = excluded.severity,
+             source = excluded.source,
+             suppressed_at = excluded.suppressed_at
+           where mail_suppression_v2.reason <> 'erased_tombstone'
+             and excluded.severity >= mail_suppression_v2.severity`,
+          [
+            record.workspaceId,
+            record.emailHmac,
+            record.reason,
+            severity,
+            record.source,
+            new Date(record.suppressedAt),
+          ],
+        );
+        return (rowCount ?? 0) > 0;
+      });
+    },
+  };
+}
+
+export interface OrderCreatedInput {
+  readonly orderId: string;
+  readonly customerId?: string | null;
+  readonly email?: string | null;
+  readonly displayName?: string | null;
+  readonly hasMarketingConsent: boolean;
+  readonly isTestOrder: boolean;
+  readonly items: readonly OrderLineItemMeta[];
+}
+
+export interface RequestServiceDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+  readonly keyring: Keyring;
+  readonly core: Pick<ReviewCore, "exportProfile">;
+  readonly mailProvider?: MailProviderDispatch;
+  readonly senderHmacSecret: string;
+  readonly appBaseUrl: string;
+  readonly onMessagingEvent?: (event: CanonicalMessagingEvent) => void | Promise<void>;
+}
+
+export interface RequestService {
+  readonly runner: PostgresWorkflowRunner;
+  readonly sender: UnifiedSenderService;
+  recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<void>;
+  handleFulfillmentDelivered(tenantId: string, orderId: string): Promise<void>;
+  handleOrderFulfilled(tenantId: string, orderId: string): Promise<void>;
+  handleOrderCancelled(tenantId: string, orderId: string): Promise<void>;
+  handleCustomerConsentUpdate(
+    tenantId: string,
+    customerId: string,
+    subscribed: boolean,
+  ): Promise<void>;
+  handleCustomerRedact(tenantId: string, customerId: string, email?: string | null): Promise<void>;
+  recordEngagement(
+    tenantId: string,
+    orderId: string,
+    kind: "delivered" | "opened" | "clicked",
+  ): Promise<void>;
+  handleOneClickUnsubscribe(
+    token: string,
+  ): Promise<
+    | { readonly ok: true; readonly tenantId: string }
+    | { readonly ok: false; readonly error: string }
+  >;
+  processDueJobs(workerId: string, maxRuns?: number): Promise<number>;
+  mintLinkForOrder(tenantId: string, orderId: string): string | null;
+  healthCard(tenantId: string): Promise<{
+    readonly byState: Record<string, number>;
+    readonly byExitReason: Record<string, number>;
+  }>;
+}
+
+export function createRequestService(deps: RequestServiceDeps): RequestService {
+  const { pool, clock, keyring, senderHmacSecret, appBaseUrl } = deps;
+  const mailProvider = deps.mailProvider ?? new CaptureMailProvider();
+  const suppressions = createPgSuppressionStore(pool);
+  const deliverability = new InMemoryTenantDeliverabilityStore({
+    now: () => clock.now().getTime(),
+  });
+  const sender = new UnifiedSenderService({
+    hmacSecret: senderHmacSecret,
+    suppressions,
+    deliverability,
+    marketingProvider: mailProvider,
+    defaultUnsubscribeBaseUrl: `${appBaseUrl.replace(/\/+$/, "")}/v1/unsubscribe`,
+    now: () => clock.now().getTime(),
+    ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
+  });
+
+  const runner = new PostgresWorkflowRunner({
+    sql: pool,
+    now: () => clock.now(),
+    leaseRenewalIntervalMs: 0,
+  });
+
+  // Tracks first-step request ids per (tenantId, orderId) for synchronous magic-link generation in helpers/tests.
+  const orderFirstRequestId = new Map<string, string>();
+
+  async function loadPolicy(
+    tenantId: string,
+  ): Promise<{ readonly version: number | null; readonly config: RequestPolicyConfig }> {
+    return withTenantTransaction(pool, tenantId, async (db) => {
+      const rp = await activeRequestPolicy(db, tenantId);
+      if (rp) return { version: rp.version, config: rp.config };
+      const prof = await activeProfileRevision(db, tenantId);
+      return {
+        version: null,
+        config: prof?.profile.requestPolicy ?? DEFAULT_REQUEST_POLICY,
+      };
+    });
+  }
+
+  async function scheduleOrderRequest(
+    tenantId: string,
+    orderId: string,
+    basis: "delivered" | "fulfilled",
+  ): Promise<void> {
+    const now = clock.now();
+    const { version, config } = await loadPolicy(tenantId);
+    const delayDays = basis === "delivered" ? config.delayDays : config.fallbackDays;
+    const sendAt = new Date(now.getTime() + delayDays * DAY_MS);
+
+    const scheduled = await withTenantTransaction(pool, tenantId, async (db) => {
+      const order = await readRequestOrder(db, tenantId, orderId);
+      if (!order) return null;
+
+      await markOrderTimestamp(
+        db,
+        tenantId,
+        orderId,
+        basis === "delivered" ? "delivered_at" : "fulfilled_at",
+        now,
+      );
+
+      let req = await findRequestByOrderStep(db, tenantId, orderId, "first");
+      if (!req) {
+        const created = requestTransition("none", "create_waiting");
+        if (!created.ok) throw new Error("request machine refused create_waiting");
+        req = await insertRequestRow(db, {
+          tenantId,
+          orderId,
+          lineItemIds: order.items.slice(0, config.maxProductsPerRequest).map((i) => i.lineItemId),
+          policyVersion: version,
+          step: "first",
+          state: created.to,
+          exitReason: null,
+          scheduledAt: null,
+          emailHmac: order.emailHmac,
+          emailKeyId: order.emailKeyId,
+        });
+      }
+      orderFirstRequestId.set(`${tenantId}:${orderId}`, req.id);
+
+      // Idempotent on repeat trigger webhooks once already scheduled or terminal.
+      if (req.state !== "waiting_for_trigger") return null;
+
+      const step = requestTransition(req.state, "trigger_seen");
+      if (!step.ok) return null;
+      await updateRequestState(db, {
+        tenantId,
+        requestId: req.id,
+        state: step.to,
+        exitReason: null,
+        scheduledAt: sendAt,
+      });
+      return { requestId: req.id, sendAt };
+    });
+
+    if (!scheduled) return;
+    // Start IDs-only durable workflow (zero PII in workflow_runs!).
+    await runner.start({
+      workspaceId: tenantId,
+      workflowName: WORKFLOW_SEND_REVIEW_REQUEST,
+      idempotencyKey: `req:${scheduled.requestId}:first`,
+      input: {
+        tenantId,
+        orderId,
+        requestId: scheduled.requestId,
+        step: "first",
+      },
+      runAt: scheduled.sendAt,
+    });
+  }
+
+  runner.register<{
+    tenantId: string;
+    orderId: string;
+    requestId: string;
+    step: "first" | "reminder";
+  }>(WORKFLOW_SEND_REVIEW_REQUEST, async (input, ctx) => {
+    const { tenantId, orderId, requestId, step } = input;
+    const now = clock.now();
+    const { config: policy } = await loadPolicy(tenantId);
+
+    const evaluation = await ctx.step("evaluate_eligibility", async () => {
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const req = await findRequestById(db, tenantId, requestId);
+        if (!req || (req.state !== "scheduled" && req.state !== "waiting_for_trigger")) {
+          return { action: "skip" as const };
+        }
+        const order = await readRequestOrder(db, tenantId, orderId);
+        if (!order) return { action: "skip" as const };
+
+        const failWith = async (reason: RequestExitReason) => {
+          const next = requestTransition(req.state, "eligibility_failed");
+          if (next.ok) {
+            await updateRequestState(db, {
+              tenantId,
+              requestId,
+              state: next.to,
+              exitReason: reason,
+            });
+          }
+          return { action: "exit" as const, reason };
+        };
+
+        // Strictly rating/refund/ticket-blind eligibility checks (§4.2, §4.4).
+        if (order.isTestOrder) return failWith("test_order");
+        if (!policy.enabled) return failWith("paused");
+        if (order.cancelledAt !== null) return failWith("order_cancelled");
+        if (!order.recipientEmailEnc || !order.recipientEmailEncKeyId || !order.emailHmac) {
+          return failWith("no_email");
+        }
+
+        const excludedSet = new Set(policy.excludedProductIds);
+        const eligibleItems = order.items
+          .filter((i) => !excludedSet.has(i.productId))
+          .slice(0, policy.maxProductsPerRequest);
+        if (eligibleItems.length === 0) return failWith("product_excluded");
+
+        if (policy.consentMode === "subscribed_only" && !order.hasMarketingConsent) {
+          return failWith("no_consent");
+        }
+
+        // Check both local suppression table and @archwayai/sender-port suppression store.
+        const suppressedLocal = await isSuppressedInDb(
+          db,
+          tenantId,
+          order.emailHmac,
+          order.customerId,
+        );
+        if (suppressedLocal) return failWith("suppressed");
+
+        const plainEmail = decryptTenantText(
+          keyring,
+          tenantId,
+          "order_pii",
+          order.recipientEmailEncKeyId,
+          order.recipientEmailEnc,
+        );
+        const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, plainEmail);
+        if (await suppressions.get(tenantId, senderHash)) {
+          return failWith("suppressed");
+        }
+
+        // Already reviewed any eligible product on this order?
+        const alreadyReviewed = await hasExistingReviewForProducts(
+          db,
+          tenantId,
+          order.emailHmac,
+          order.customerId,
+          eligibleItems.map((i) => i.productId),
+        );
+        if (alreadyReviewed) return failWith("already_reviewed");
+
+        if (step === "first") {
+          const dedupSince = new Date(now.getTime() - policy.dedupWindowDays * DAY_MS);
+          const recent = await hasRecentSentRequest(
+            db,
+            tenantId,
+            order.emailHmac,
+            dedupSince,
+            orderId,
+          );
+          if (recent) return failWith("recent_request");
+        } else {
+          // Reminder step checks the first request: stop if submitted, bounced, complained, or no engagement!
+          const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
+          if (!firstReq || firstReq.state === "submitted") {
+            return failWith("already_reviewed");
+          }
+          if (firstReq.state === "bounced" || firstReq.state === "complained") {
+            return failWith("suppressed");
+          }
+          if (firstReq.openedAt === null && firstReq.clickedAt === null) {
+            return failWith("no_engagement");
+          }
+        }
+
+        return { action: "send" as const, itemCount: eligibleItems.length };
+      });
+    });
+
+    if (evaluation.action !== "send") return evaluation;
+
+    const sendOutcome = await ctx.step(
+      "dispatch_mail",
+      async () => {
+        const order = await withTenantTransaction(pool, tenantId, (db) =>
+          readRequestOrder(db, tenantId, orderId),
+        );
+        if (!order || !order.recipientEmailEnc || !order.recipientEmailEncKeyId) {
+          return { ok: false as const, reason: "no_email" as RequestExitReason };
+        }
+        const toEmail = decryptTenantText(
+          keyring,
+          tenantId,
+          "order_pii",
+          order.recipientEmailEncKeyId,
+          order.recipientEmailEnc,
+        );
+
+        // Seed deliverability physical postal address from tenant's approved requestPolicy.
+        deliverability.seed(tenantId, {
+          status: "active",
+          ...(policy.postalAddress ? { physicalPostalAddress: policy.postalAddress } : {}),
+        });
+
+        const firstRequestId = orderFirstRequestId.get(`${tenantId}:${orderId}`) ?? requestId;
+        const nowSec = Math.floor(now.getTime() / 1000);
+        const linkToken = mintCollectionLinkToken(
+          keyring,
+          { tenantId, requestId: firstRequestId, orderId },
+          nowSec,
+        );
+        const collectUrl = `${appBaseUrl.replace(/\/+$/, "")}/v1/collect/${linkToken}`;
+
+        const workspaceKey = deriveWorkspaceHmacKey(senderHmacSecret, tenantId);
+        const senderEmailHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, toEmail);
+        const unsubscribeToken = mintUnsubscribeToken(
+          { workspaceId: tenantId, emailHmac: senderEmailHash, nowSec },
+          workspaceKey,
+        );
+
+        const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
+        const fromName = policy.senderName ?? "Store Reviews";
+        const result = await sender.send({
+          idempotencyKey: `reviews:${requestId}:${step}`,
+          workspaceId: tenantId,
+          tenantKey: tenantId,
+          stream: "reviews_request",
+          ...(order.customerId ? { recipientProfileId: order.customerId } : {}),
+          toEmail,
+          fromName,
+          fromEmail: `reviews@${fromDomain}`,
+          subject:
+            step === "first"
+              ? `How was your order from ${fromName}?`
+              : `Quick reminder: share your review with ${fromName}`,
+          html: `<p>Share your review in one tap: <a href="${collectUrl}">Review your order</a></p><p>${policy.postalAddress ?? ""}</p>`,
+          text: `Share your review in one tap: ${collectUrl}\n\n${policy.postalAddress ?? ""}`,
+          unsubscribeToken,
+          unsubscribeBaseUrl: `${appBaseUrl.replace(/\/+$/, "")}/v1/unsubscribe`,
+          hasMarketingConsent:
+            policy.consentMode === "existing_customer_optout" ? true : order.hasMarketingConsent,
+          consentScope: "marketing",
+          metadata: { sourceApp: "reviews" },
+        });
+
+        if (result.ok && (result.status === "sent" || result.status === "queued")) {
+          return {
+            ok: true as const,
+            providerMessageId: result.providerMessageId ?? result.deliveryId,
+          };
+        }
+        const mappedReason: RequestExitReason =
+          result.suppressReason === "missing_consent"
+            ? "no_consent"
+            : result.suppressReason === "unsubscribe" ||
+                result.suppressReason === "hard_bounce" ||
+                result.suppressReason === "spam_complaint" ||
+                result.suppressReason === "erased_tombstone"
+              ? "suppressed"
+              : "send_failed";
+        return { ok: false as const, reason: mappedReason };
+      },
+      { sideEffect: true },
+    );
+
+    const reminderToSchedule = await ctx.step("record_send_result", async () => {
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const req = await findRequestById(db, tenantId, requestId);
+        if (!req || req.state !== "scheduled") return null;
+
+        if (!sendOutcome.ok) {
+          const next = requestTransition(req.state, "sender_refused");
+          if (next.ok) {
+            await updateRequestState(db, {
+              tenantId,
+              requestId,
+              state: next.to,
+              exitReason: sendOutcome.reason,
+            });
+          }
+          return null;
+        }
+
+        const next = requestTransition(req.state, "sender_accepted");
+        if (next.ok) {
+          await updateRequestState(db, {
+            tenantId,
+            requestId,
+            state: next.to,
+            exitReason: null,
+            sentAt: now,
+            providerMessageId: sendOutcome.providerMessageId,
+          });
+        }
+
+        // Schedule reminder row when first step reaches `sent` and policy has reminders >= 1 (§4.4).
+        if (step === "first" && policy.reminders >= 1) {
+          const remStart = requestTransition("none", "create_reminder");
+          if (remStart.ok) {
+            const reminderAt = new Date(now.getTime() + policy.reminderDelayDays * DAY_MS);
+            const remRow = await insertRequestRow(db, {
+              tenantId,
+              orderId,
+              lineItemIds: req.lineItemIds,
+              policyVersion: req.policyVersion,
+              step: "reminder",
+              state: remStart.to,
+              exitReason: null,
+              scheduledAt: reminderAt,
+              emailHmac: req.emailHmac,
+              emailKeyId: req.emailKeyId,
+            });
+            return { reminderRequestId: remRow.id, reminderAtIso: reminderAt.toISOString() };
+          }
+        }
+        return null;
+      });
+    });
+
+    if (reminderToSchedule) {
+      await runner.start({
+        workspaceId: tenantId,
+        workflowName: WORKFLOW_SEND_REVIEW_REQUEST,
+        idempotencyKey: `req:${reminderToSchedule.reminderRequestId}:reminder`,
+        input: {
+          tenantId,
+          orderId,
+          requestId: reminderToSchedule.reminderRequestId,
+          step: "reminder",
+        },
+        runAt: new Date(reminderToSchedule.reminderAtIso),
+      });
+    }
+
+    return { action: "sent" as const };
+  });
+
+  return {
+    runner,
+    sender,
+
+    async recordOrderCreated(tenantId, input) {
+      const now = clock.now();
+      const hashed = input.email ? emailHmac(keyring, tenantId, input.email) : undefined;
+      const encrypted = input.email
+        ? encryptTenantText(keyring, tenantId, "order_pii", input.email.trim().toLowerCase())
+        : undefined;
+
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await upsertRequestOrder(db, {
+          tenantId,
+          orderId: input.orderId,
+          customerId: input.customerId ?? null,
+          emailHmac: hashed?.hmac ?? null,
+          emailKeyId: hashed?.keyId ?? null,
+          recipientEmailEnc: encrypted?.ciphertext ?? null,
+          recipientEmailEncKeyId: encrypted?.keyId ?? null,
+          authorDisplayName: input.displayName ?? null,
+          hasMarketingConsent: input.hasMarketingConsent,
+          isTestOrder: input.isTestOrder,
+          items: input.items,
+          now,
+        });
+      });
+    },
+
+    handleFulfillmentDelivered: (tenantId, orderId) =>
+      scheduleOrderRequest(tenantId, orderId, "delivered"),
+
+    handleOrderFulfilled: (tenantId, orderId) =>
+      scheduleOrderRequest(tenantId, orderId, "fulfilled"),
+
+    async handleOrderCancelled(tenantId, orderId) {
+      const now = clock.now();
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
+        for (const step of ["first", "reminder"] as const) {
+          const req = await findRequestByOrderStep(db, tenantId, orderId, step);
+          if (req && (req.state === "waiting_for_trigger" || req.state === "scheduled")) {
+            const next = requestTransition(req.state, "eligibility_failed");
+            if (next.ok) {
+              await updateRequestState(db, {
+                tenantId,
+                requestId: req.id,
+                state: next.to,
+                exitReason: "order_cancelled",
+              });
+            }
+          }
+        }
+      });
+    },
+
+    async handleCustomerConsentUpdate(tenantId, customerId, subscribed) {
+      const now = clock.now();
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await updateCustomerConsentOnOrders(db, tenantId, customerId, subscribed, now);
+        if (!subscribed) {
+          await insertLegacySuppression(db, {
+            tenantId,
+            emailHmac: null,
+            emailKeyId: null,
+            customerId,
+            reason: "host_consent",
+            at: now,
+          });
+        }
+      });
+    },
+
+    async handleCustomerRedact(tenantId, customerId, email) {
+      const now = clock.now();
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await scrubRequestOrdersForCustomer(db, tenantId, customerId, now);
+        const hashed = email ? emailHmac(keyring, tenantId, email) : null;
+        await cancelOpenRequestsForEmailOrCustomer(
+          db,
+          tenantId,
+          hashed?.hmac ?? null,
+          customerId,
+          "suppressed",
+        );
+        await insertLegacySuppression(db, {
+          tenantId,
+          emailHmac: hashed?.hmac ?? null,
+          emailKeyId: hashed?.keyId ?? null,
+          customerId,
+          reason: "host_consent",
+          at: now,
+        });
+      });
+      if (email) {
+        await sender.recordSuppression({
+          workspaceId: tenantId,
+          email,
+          reason: "erased_tombstone",
+          source: "customers/redact",
+          profileId: customerId,
+          occurredAt: now.toISOString(),
+        });
+      }
+    },
+
+    async recordEngagement(tenantId, orderId, kind) {
+      await withTenantTransaction(pool, tenantId, (db) =>
+        markRequestEngagement(db, tenantId, orderId, kind, clock.now()),
+      );
+    },
+
+    async handleOneClickUnsubscribe(token) {
+      // Decode workspace id from token claims before verifying under workspace-derived HMAC key.
+      const parts = token.split(".");
+      if (parts.length !== 2 || !parts[0]) return { ok: false, error: "malformed_token" };
+      let workspaceId: string;
+      try {
+        const claims = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")) as {
+          w?: unknown;
+        };
+        if (typeof claims.w !== "string" || !isUuid(claims.w)) {
+          return { ok: false, error: "invalid_claims" };
+        }
+        workspaceId = claims.w;
+      } catch {
+        return { ok: false, error: "malformed_token" };
+      }
+
+      const wsKey = deriveWorkspaceHmacKey(senderHmacSecret, workspaceId);
+      const verified = verifyUnsubscribeToken(
+        token,
+        wsKey,
+        Math.floor(clock.now().getTime() / 1000),
+      );
+      if (!verified.ok) return { ok: false, error: verified.error };
+
+      const now = clock.now();
+      await suppressions.putIfMoreSevere({
+        workspaceId,
+        emailHmac: verified.emailHmac,
+        reason: "unsubscribe",
+        source: "rfc8058_one_click",
+        suppressedAt: now.toISOString(),
+      });
+      return { ok: true, tenantId: workspaceId };
+    },
+
+    async processDueJobs(workerId, maxRuns = 50) {
+      let processed = 0;
+      while (processed < maxRuns) {
+        const run = await runner.claimAndProcessOne(workerId);
+        if (!run) break;
+        processed++;
+      }
+      return processed;
+    },
+
+    mintLinkForOrder(tenantId, orderId) {
+      const requestId = orderFirstRequestId.get(`${tenantId}:${orderId}`);
+      if (!requestId) return null;
+      return mintCollectionLinkToken(
+        keyring,
+        { tenantId, requestId, orderId },
+        Math.floor(clock.now().getTime() / 1000),
+      );
+    },
+
+    healthCard: (tenantId) =>
+      withTenantTransaction(pool, tenantId, (db) => readRequestHealth(db, tenantId)),
+  };
+}

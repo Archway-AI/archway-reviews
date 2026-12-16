@@ -1,0 +1,115 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import type { Keyring } from "./keyring.ts";
+
+/** Signed collection magic links remain reusable for 60 days after send (§5.6). */
+export const COLLECTION_LINK_TTL_SEC = 60 * 86_400;
+
+export interface MintCollectionLinkParams {
+  readonly tenantId: string;
+  readonly requestId: string;
+  readonly orderId: string;
+  readonly ttlSec?: number;
+}
+
+export type VerifyCollectionLinkResult =
+  | {
+      readonly ok: true;
+      readonly tenantId: string;
+      readonly requestId: string;
+      readonly orderId: string;
+      readonly keyId: string;
+    }
+  | {
+      readonly ok: false;
+      readonly error:
+        | "malformed_token"
+        | "unknown_key"
+        | "invalid_signature"
+        | "invalid_claims"
+        | "expired_token";
+    };
+
+export function mintCollectionLinkToken(
+  keyring: Keyring,
+  params: MintCollectionLinkParams,
+  nowSec: number = Math.floor(Date.now() / 1000),
+): string {
+  const keyId = keyring.currentKeyId(params.tenantId);
+  const key = keyring.tenantKey(params.tenantId, keyId, "collection_link");
+  const exp = nowSec + (params.ttlSec ?? COLLECTION_LINK_TTL_SEC);
+  const body = Buffer.from(
+    JSON.stringify({
+      t: params.tenantId,
+      r: params.requestId,
+      o: params.orderId,
+      k: keyId,
+      iat: nowSec,
+      exp,
+    }),
+    "utf8",
+  ).toString("base64url");
+  const sig = createHmac("sha256", key).update(body, "utf8").digest("base64url");
+  return `${body}.${sig}`;
+}
+
+export function verifyCollectionLinkToken(
+  keyring: Keyring,
+  token: string,
+  nowSec: number = Math.floor(Date.now() / 1000),
+): VerifyCollectionLinkResult {
+  const parts = token.split(".");
+  if (parts.length !== 2) return { ok: false, error: "malformed_token" };
+  const [body, sig] = parts;
+  if (!body || !sig) return { ok: false, error: "malformed_token" };
+
+  let parsed: {
+    t?: unknown;
+    r?: unknown;
+    o?: unknown;
+    k?: unknown;
+    exp?: unknown;
+  };
+  try {
+    parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as typeof parsed;
+  } catch {
+    return { ok: false, error: "malformed_token" };
+  }
+
+  if (
+    typeof parsed.t !== "string" ||
+    parsed.t.length === 0 ||
+    typeof parsed.r !== "string" ||
+    parsed.r.length === 0 ||
+    typeof parsed.o !== "string" ||
+    parsed.o.length === 0 ||
+    typeof parsed.k !== "string" ||
+    parsed.k.length === 0 ||
+    typeof parsed.exp !== "number" ||
+    !Number.isFinite(parsed.exp)
+  ) {
+    return { ok: false, error: "invalid_claims" };
+  }
+
+  let key: Uint8Array;
+  try {
+    key = keyring.tenantKey(parsed.t, parsed.k, "collection_link");
+  } catch {
+    return { ok: false, error: "unknown_key" };
+  }
+
+  const expected = createHmac("sha256", key).update(body, "utf8").digest("base64url");
+  const a = Buffer.from(sig, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { ok: false, error: "invalid_signature" };
+  }
+  if (parsed.exp <= nowSec) return { ok: false, error: "expired_token" };
+
+  return {
+    ok: true,
+    tenantId: parsed.t,
+    requestId: parsed.r,
+    orderId: parsed.o,
+    keyId: parsed.k,
+  };
+}
