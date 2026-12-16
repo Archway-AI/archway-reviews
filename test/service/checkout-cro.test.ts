@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { defaultTsExperimentKernel } from "../../src/domain/experiment-kernel.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
@@ -175,6 +176,44 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       tenant_id: tenantId,
       event_name: "checkout_block_viewed",
     });
+  });
+
+  it("uses the injected kernel for assignment and lift over the recorded exposure", async () => {
+    const { id: tenantId } = await w.tenant("cro-kernel.example.com");
+    const plan = await w.core.planProfile(tenantId, pilotProfile);
+    await w.core.applyProfile(tenantId, pilotProfile, plan, lead);
+
+    const experimentId = "exp_checkout_reviews_banner_v1";
+    const computeBucket = vi.fn(() => 0);
+    const computeLift = vi.fn(defaultTsExperimentKernel.computeLift);
+    const cro = createCheckoutCroService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      tenantSecret: () => "kernel-test-secret",
+      kernel: { ...defaultTsExperimentKernel, id: "test", computeBucket, computeLift },
+    });
+
+    const response = await cro.renderBlocks(tenantId, {
+      slot: "before_express_checkout",
+      cartToken: "cart_kernel",
+      cartLines: [],
+      subtotal: 5000,
+      currencyCode: "USD",
+    });
+    expect(computeBucket).toHaveBeenCalledWith(
+      "kernel-test-secret",
+      tenantId,
+      experimentId,
+      "cart_kernel",
+    );
+    expect(response.meta.experiment?.variantKey).toBe("control");
+
+    const report = await cro.experimentLiftReport(tenantId, experimentId);
+    expect(computeLift).toHaveBeenCalledWith(experimentId, null, [
+      { variantKey: "control", sessions: 1, orders: 0, revenueCents: 0, revenueSqSumCents: 0 },
+    ]);
+    expect(report).toBe(computeLift.mock.results[0]?.value);
   });
 
   it("attributes orders/create idempotently, computes daily lift rollups, and enforces PG18 FORCE RLS", async () => {

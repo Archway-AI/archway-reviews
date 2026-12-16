@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   assignExperimentVariant,
+  computeCheckoutBucket,
+  computeCheckoutExposureHash,
   formatReviewCount,
   signCheckoutBlockPayload,
   verifyCheckoutBlockSignature,
@@ -21,6 +23,16 @@ describe("Checkout CRO domain: signing, sticky bucketing, formatting & lift stat
     expect(verifyCheckoutBlockSignature(rawBody, null, secret)).toBe(false);
   });
 
+  it.each(["", "   ", "part\0part"])("rejects %j in every experiment input", (invalid) => {
+    const inputs: [string, string, string, string] = ["secret", "tenant", "experiment", "cart"];
+    for (const index of inputs.keys()) {
+      const args: typeof inputs = [...inputs];
+      args[index] = invalid;
+      expect(() => computeCheckoutBucket(...args)).toThrow();
+      expect(() => computeCheckoutExposureHash(...args)).toThrow();
+    }
+  });
+
   it("buckets cartTokens deterministically with zero flicker and uniform distribution across weights", () => {
     const secret = "sticky-secret";
     const tenantId = "11111111-1111-4111-8111-111111111111";
@@ -34,6 +46,7 @@ describe("Checkout CRO domain: signing, sticky bucketing, formatting & lift stat
 
     // Identical cartToken always gets the exact same variant across reloads
     const first = assignExperimentVariant(secret, tenantId, experimentId, "cart_abc_999", variants);
+    expect(first).toBe("rating_plus_trust_grid"); // Convert bucket 62
     for (let i = 0; i < 20; i++) {
       expect(
         assignExperimentVariant(secret, tenantId, experimentId, "cart_abc_999", variants),

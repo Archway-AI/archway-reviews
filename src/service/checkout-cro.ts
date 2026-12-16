@@ -10,9 +10,13 @@ import {
   type CheckoutBlockRenderRequest,
   type RenderedCheckoutBlock,
 } from "../domain/checkout-cro.ts";
-import { computeExperimentLift, type ExperimentLiftReport } from "../domain/cro-stats.ts";
+import type { ExperimentLiftReport } from "../domain/cro-stats.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import {
+  defaultTsExperimentKernel,
+  type CheckoutExperimentKernel,
+} from "../domain/experiment-kernel.ts";
 import type {
   CheckoutCroExperimentConfig,
   CheckoutCroBlockSpec,
@@ -49,6 +53,7 @@ export interface RenderBlocksResponse {
 }
 
 export interface CheckoutCroServiceDeps {
+  readonly kernel?: CheckoutExperimentKernel;
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly core: Pick<ReviewCore, "exportProfile">;
@@ -71,7 +76,7 @@ export interface CheckoutCroService {
 }
 
 export function createCheckoutCroService(deps: CheckoutCroServiceDeps): CheckoutCroService {
-  const { pool, clock, tenantSecret, onEvent } = deps;
+  const { pool, clock, tenantSecret, onEvent, kernel = defaultTsExperimentKernel } = deps;
 
   return {
     async renderBlocks(tenantId, rawRequest) {
@@ -109,6 +114,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
             runningExp.experimentId,
             req.cartToken,
             runningExp.variants,
+            kernel,
           );
           const variant = runningExp.variants.find((v) => v.variantKey === variantKey);
           if (variant) {
@@ -278,7 +284,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       const aggregates = await withTenantTransaction(pool, tenantId, (db) =>
         readExperimentAggregates(db, tenantId, experimentId),
       );
-      return computeExperimentLift(experimentId, aggregates);
+      return kernel.computeLift(experimentId, null, aggregates);
     },
 
     async listExperiments(tenantId) {

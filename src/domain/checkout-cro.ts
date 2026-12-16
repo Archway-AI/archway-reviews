@@ -168,10 +168,65 @@ export function verifyCheckoutBlockSignature(
   return timingSafeEqual(provided, expected);
 }
 
-/**
- * Deterministic sticky bucketing (`HMAC-SHA256(tenantSecret, tenantId + experimentId + cartToken) % 100`)
- * so shoppers never flicker across checkout reloads.
- */
+export function assertCheckoutExperimentInputs(
+  tenantSecret: string,
+  tenantId: string,
+  experimentId: string,
+  subjectToken: string,
+): void {
+  for (const value of [tenantSecret, tenantId, experimentId, subjectToken]) {
+    if (typeof value !== "string" || value.trim().length === 0 || value.includes("\0")) {
+      throw new ReviewError("invalid_command", {
+        reason: "empty or NUL-containing experiment input",
+      });
+    }
+  }
+}
+
+function checkoutExperimentDigest(
+  purpose: "bucket" | "exposure",
+  tenantSecret: string,
+  tenantId: string,
+  experimentId: string,
+  subjectToken: string,
+): Buffer {
+  assertCheckoutExperimentInputs(tenantSecret, tenantId, experimentId, subjectToken);
+  return createHmac("sha256", tenantSecret)
+    .update(`${purpose}\0${tenantId}\0${experimentId}\0${subjectToken}`, "utf8")
+    .digest();
+}
+
+export function computeCheckoutBucket(
+  tenantSecret: string,
+  tenantId: string,
+  experimentId: string,
+  subjectToken: string,
+): number {
+  const digest = checkoutExperimentDigest(
+    "bucket",
+    tenantSecret,
+    tenantId,
+    experimentId,
+    subjectToken,
+  );
+  return Number(digest.readBigUInt64BE(0) % 100n);
+}
+
+export function computeCheckoutExposureHash(
+  tenantSecret: string,
+  tenantId: string,
+  experimentId: string,
+  subjectToken: string,
+): string {
+  return checkoutExperimentDigest(
+    "exposure",
+    tenantSecret,
+    tenantId,
+    experimentId,
+    subjectToken,
+  ).toString("hex");
+}
+
 export function assignExperimentVariant<
   T extends { readonly variantKey: string; readonly weight: number },
 >(
@@ -180,14 +235,14 @@ export function assignExperimentVariant<
   experimentId: string,
   cartToken: string,
   variants: readonly T[],
+  kernel: { readonly computeBucket: typeof computeCheckoutBucket } = {
+    computeBucket: computeCheckoutBucket,
+  },
 ): string {
   if (variants.length === 0) {
     throw new ReviewError("profile_invalid", { issues: ["experiment has no variants"] });
   }
-  const digest = createHmac("sha256", tenantSecret)
-    .update(`${tenantId}${experimentId}${cartToken}`, "utf8")
-    .digest();
-  const bucket = digest.readUInt32BE(0) % 100;
+  const bucket = kernel.computeBucket(tenantSecret, tenantId, experimentId, cartToken);
   let cumulative = 0;
   for (const variant of variants) {
     cumulative += variant.weight;
