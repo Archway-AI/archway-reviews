@@ -1,0 +1,4 @@
+{
+  "schema": "archway.reviews.config.v1",
+  "publish_policy": { "checks": { "spam_links": false }, "deadline_days": 7 }
+}

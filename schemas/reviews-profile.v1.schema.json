@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://archwayai.com/schemas/reviews-profile.v1.schema.json",
+  "title": "Archway Reviews Declarative Profile (v1)",
+  "description": "Canonical Config-as-Code profile for Archway Reviews (archway.reviews.profile.v1). Contains zero plaintext secrets or customer PII.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion"],
+  "properties": {
+    "schemaVersion": {
+      "const": "archway.reviews.profile.v1"
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "enum": ["shopify", "commerce"] },
+        "shopDomain": { "type": ["string", "null"] },
+        "deployment": { "type": ["string", "null"] },
+        "storefrontBaseUrl": { "type": ["string", "null"], "format": "uri" },
+        "secretSlots": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "hostClientSecretSlot": {
+              "type": ["string", "null"],
+              "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+            },
+            "checkoutSigningSecretSlot": {
+              "type": ["string", "null"],
+              "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+            },
+            "revalidateSecretSlot": {
+              "type": ["string", "null"],
+              "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+            }
+          }
+        }
+      }
+    },
+    "publishPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "checks": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "profanity": { "type": "boolean" },
+            "personal_info": { "type": "boolean" },
+            "spam_links": { "type": "boolean" },
+            "duplicate": { "type": "boolean" }
+          }
+        },
+        "auto_publish_clean": { "type": "boolean" },
+        "decision_sla_hours": { "type": "integer", "minimum": 1, "maximum": 336 },
+        "deadline_days": { "type": "integer", "minimum": 1, "maximum": 14 }
+      }
+    },
+    "requestPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "delayBasis": { "type": "string", "enum": ["delivered", "fulfilled"] },
+        "delayDays": { "type": "integer", "minimum": 0, "maximum": 365 },
+        "fallbackDays": { "type": "integer", "minimum": 0, "maximum": 365 },
+        "reminders": { "type": "integer", "minimum": 0, "maximum": 2 },
+        "reminderDelayDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+        "dedupWindowDays": { "type": "integer", "minimum": 1, "maximum": 90 },
+        "maxProductsPerRequest": { "type": "integer", "minimum": 1, "maximum": 7 },
+        "consentMode": {
+          "type": "string",
+          "enum": ["subscribed_only", "existing_customer_optout"]
+        },
+        "excludedProductIds": { "type": "array", "items": { "type": "string" } },
+        "senderName": { "type": ["string", "null"], "minLength": 1, "maxLength": 100 },
+        "senderDomain": { "type": ["string", "null"] },
+        "postalAddress": { "type": ["string", "null"], "minLength": 5, "maxLength": 240 },
+        "senderAdapter": {
+          "type": "string",
+          "enum": ["capture", "ses_tenant", "resend", "klaviyo_event"]
+        }
+      }
+    },
+    "widgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defaultSort": { "const": "most_recent" },
+        "pageSize": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "showVerifiedBadge": { "type": "boolean" },
+        "showPhotos": { "type": "boolean" },
+        "richSnippetsProductJsonLd": { "type": "boolean" },
+        "richSnippetsStoreReviewsJsonLd": { "const": false },
+        "metafieldSyncEnabled": { "type": "boolean" }
+      }
+    },
+    "checkoutCro": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "blocks": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "slot", "order", "enabled", "block"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+              "slot": {
+                "type": "string",
+                "enum": [
+                  "before_express_checkout",
+                  "after_order_summary",
+                  "before_pay_button",
+                  "thank_you_after_details",
+                  "order_status_after_details"
+                ]
+              },
+              "order": { "type": "integer", "minimum": 1, "maximum": 100 },
+              "enabled": { "type": "boolean" },
+              "block": { "$ref": "#/$defs/checkoutBlockSpec" }
+            }
+          }
+        },
+        "experiments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["experimentId", "name", "slot", "status", "winnerVariantKey", "variants"],
+            "properties": {
+              "experimentId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+              "slot": {
+                "type": "string",
+                "enum": [
+                  "before_express_checkout",
+                  "after_order_summary",
+                  "before_pay_button",
+                  "thank_you_after_details",
+                  "order_status_after_details"
+                ]
+              },
+              "status": { "type": "string", "enum": ["draft", "running", "paused", "concluded"] },
+              "winnerVariantKey": { "type": ["string", "null"] },
+              "variants": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 6,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["variantKey", "weight", "blocks"],
+                  "properties": {
+                    "variantKey": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                    },
+                    "weight": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "blocks": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 4,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["id", "order", "block"],
+                        "properties": {
+                          "id": { "type": "string" },
+                          "order": { "type": "integer", "minimum": 1, "maximum": 100 },
+                          "block": { "$ref": "#/$defs/checkoutBlockSpec" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "hexColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+    "checkoutBlockSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": { "type": { "const": "control_holdout" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "maxStars",
+            "starStyle",
+            "starColor",
+            "labelTemplate",
+            "backgroundColor"
+          ],
+          "properties": {
+            "type": { "const": "rating_banner" },
+            "scoreMode": { "type": "string", "enum": ["live", "fixed"] },
+            "fallbackScore": { "type": "string", "minLength": 1, "maxLength": 10 },
+            "minReviewsToShow": { "type": "integer", "minimum": 0 },
+            "countFormat": { "type": "string", "enum": ["exact", "rounded_floor_plus"] },
+            "countFloorStep": { "type": "integer", "minimum": 10 },
+            "maxStars": { "const": 5 },
+            "starStyle": { "type": "string", "enum": ["trustpilot", "stars"] },
+            "starColor": { "$ref": "#/$defs/hexColor" },
+            "labelTemplate": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "backgroundColor": { "$ref": "#/$defs/hexColor" },
+            "backgroundEndColor": { "$ref": "#/$defs/hexColor" },
+            "borderColor": { "$ref": "#/$defs/hexColor" },
+            "textColor": { "$ref": "#/$defs/hexColor" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "columns", "items"],
+          "properties": {
+            "type": { "const": "trust_grid" },
+            "columns": { "type": "integer", "enum": [1, 2] },
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 6,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["icon", "title", "subtitle"],
+                "properties": {
+                  "icon": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "book",
+                          "shield-check",
+                          "truck",
+                          "sparkles",
+                          "star",
+                          "lock",
+                          "gift",
+                          "heart"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["url", "alt"],
+                        "properties": {
+                          "url": { "type": "string", "format": "uri" },
+                          "alt": { "type": "string", "minLength": 1, "maxLength": 60 }
+                        }
+                      }
+                    ]
+                  },
+                  "title": { "type": "string", "minLength": 1, "maxLength": 60 },
+                  "subtitle": { "type": "string", "minLength": 1, "maxLength": 120 }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "quote_card" },
+            "heading": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "matchMode": { "type": "string", "enum": ["cart_product_first", "store_top"] },
+            "verifiedOnly": { "type": "boolean" },
+            "minRating": { "type": "integer", "enum": [4, 5] },
+            "maxBodyChars": { "type": "integer", "minimum": 40, "maximum": 280 },
+            "backgroundColor": { "$ref": "#/$defs/hexColor" },
+            "borderColor": { "$ref": "#/$defs/hexColor" },
+            "textColor": { "$ref": "#/$defs/hexColor" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "tone", "title", "body"],
+          "properties": {
+            "type": { "const": "callout_banner" },
+            "tone": { "type": "string", "enum": ["info", "success", "warning", "neutral"] },
+            "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "body": { "type": "string", "minLength": 1, "maxLength": 240 }
+          }
+        }
+      ]
+    }
+  }
+}

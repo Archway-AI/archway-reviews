@@ -1,0 +1,255 @@
+{
+  "schemaVersion": "archway.reviews.profile.v1",
+  "host": {
+    "kind": "commerce",
+    "shopDomain": "pilot-books.example.com",
+    "deployment": "pilot-staging",
+    "storefrontBaseUrl": "https://pilot-books.example.com",
+    "secretSlots": {
+      "hostClientSecretSlot": "ARCHWAY_COMMERCE_CLIENT_SECRET",
+      "checkoutSigningSecretSlot": "ARCHWAY_CHECKOUT_BLOCKS_SECRET",
+      "revalidateSecretSlot": "STOREFRONT_REVALIDATE_SECRET"
+    }
+  },
+  "publishPolicy": {
+    "checks": {
+      "profanity": true,
+      "personal_info": true,
+      "spam_links": true,
+      "duplicate": true
+    },
+    "auto_publish_clean": false,
+    "decision_sla_hours": 48,
+    "deadline_days": 14
+  },
+  "requestPolicy": {
+    "enabled": true,
+    "delayBasis": "delivered",
+    "delayDays": 7,
+    "fallbackDays": 14,
+    "reminders": 1,
+    "reminderDelayDays": 7,
+    "dedupWindowDays": 7,
+    "maxProductsPerRequest": 7,
+    "consentMode": "subscribed_only",
+    "excludedProductIds": [],
+    "senderName": "Pilot Personalized Books",
+    "senderDomain": "mail.pilot-books.example.com",
+    "postalAddress": "100 Sample Way, Suite 200, Austin, TX 78701, USA",
+    "senderAdapter": "capture"
+  },
+  "widgets": {
+    "defaultSort": "most_recent",
+    "pageSize": 10,
+    "showVerifiedBadge": true,
+    "showPhotos": true,
+    "richSnippetsProductJsonLd": true,
+    "richSnippetsStoreReviewsJsonLd": false,
+    "metafieldSyncEnabled": true
+  },
+  "checkoutCro": {
+    "blocks": [
+      {
+        "id": "pilot-reviews-banner",
+        "slot": "before_express_checkout",
+        "order": 1,
+        "enabled": true,
+        "block": {
+          "type": "rating_banner",
+          "scoreMode": "live",
+          "fallbackScore": "4.9",
+          "minReviewsToShow": 1,
+          "countFormat": "rounded_floor_plus",
+          "countFloorStep": 1000,
+          "maxStars": 5,
+          "starStyle": "trustpilot",
+          "starColor": "#00B67A",
+          "labelTemplate": "Average Rating | {count} Verified Reviews",
+          "backgroundColor": "#162447",
+          "backgroundEndColor": "#0F1A36",
+          "borderColor": "#283B6B",
+          "textColor": "#FFFFFF"
+        }
+      },
+      {
+        "id": "pilot-trust-highlights",
+        "slot": "before_express_checkout",
+        "order": 2,
+        "enabled": true,
+        "block": {
+          "type": "trust_grid",
+          "columns": 2,
+          "items": [
+            {
+              "icon": "book",
+              "title": "Premium Quality",
+              "subtitle": "Hardcover books built to last"
+            },
+            {
+              "icon": "shield-check",
+              "title": "Happiness Guarantee",
+              "subtitle": "Love it or we'll make it right"
+            },
+            {
+              "icon": "truck",
+              "title": "Fast Shipping",
+              "subtitle": "Delivered right to your doorstep"
+            },
+            {
+              "icon": "sparkles",
+              "title": "Science-Backed",
+              "subtitle": "Designed around child development research"
+            }
+          ]
+        }
+      }
+    ],
+    "experiments": [
+      {
+        "experimentId": "exp_checkout_reviews_banner_v1",
+        "name": "Checkout Social Proof Holdout vs Banner + Trust Grid",
+        "slot": "before_express_checkout",
+        "status": "running",
+        "winnerVariantKey": null,
+        "variants": [
+          {
+            "variantKey": "control",
+            "weight": 20,
+            "blocks": [
+              {
+                "id": "exp-control-holdout",
+                "order": 1,
+                "block": {
+                  "type": "control_holdout"
+                }
+              }
+            ]
+          },
+          {
+            "variantKey": "product_quote",
+            "weight": 20,
+            "blocks": [
+              {
+                "id": "exp-banner-with-quote",
+                "order": 1,
+                "block": {
+                  "type": "rating_banner",
+                  "scoreMode": "live",
+                  "fallbackScore": "4.9",
+                  "minReviewsToShow": 1,
+                  "countFormat": "rounded_floor_plus",
+                  "countFloorStep": 1000,
+                  "maxStars": 5,
+                  "starStyle": "trustpilot",
+                  "starColor": "#00B67A",
+                  "labelTemplate": "Average Rating | {count} Verified Reviews",
+                  "backgroundColor": "#162447",
+                  "backgroundEndColor": "#0F1A36",
+                  "borderColor": "#283B6B",
+                  "textColor": "#FFFFFF"
+                }
+              },
+              {
+                "id": "exp-cart-quote",
+                "order": 2,
+                "block": {
+                  "type": "quote_card",
+                  "heading": "Verified Parent Review",
+                  "matchMode": "cart_product_first",
+                  "verifiedOnly": true,
+                  "minRating": 5,
+                  "maxBodyChars": 160,
+                  "backgroundColor": "#1C1C1C",
+                  "borderColor": "#383838",
+                  "textColor": "#FFFFFF"
+                }
+              }
+            ]
+          },
+          {
+            "variantKey": "rating_banner_only",
+            "weight": 20,
+            "blocks": [
+              {
+                "id": "exp-banner-only",
+                "order": 1,
+                "block": {
+                  "type": "rating_banner",
+                  "scoreMode": "live",
+                  "fallbackScore": "4.9",
+                  "minReviewsToShow": 1,
+                  "countFormat": "rounded_floor_plus",
+                  "countFloorStep": 1000,
+                  "maxStars": 5,
+                  "starStyle": "trustpilot",
+                  "starColor": "#00B67A",
+                  "labelTemplate": "Average Rating | {count} Verified Reviews",
+                  "backgroundColor": "#162447",
+                  "backgroundEndColor": "#0F1A36",
+                  "borderColor": "#283B6B",
+                  "textColor": "#FFFFFF"
+                }
+              }
+            ]
+          },
+          {
+            "variantKey": "rating_plus_trust_grid",
+            "weight": 40,
+            "blocks": [
+              {
+                "id": "exp-banner-grid-1",
+                "order": 1,
+                "block": {
+                  "type": "rating_banner",
+                  "scoreMode": "live",
+                  "fallbackScore": "4.9",
+                  "minReviewsToShow": 1,
+                  "countFormat": "rounded_floor_plus",
+                  "countFloorStep": 1000,
+                  "maxStars": 5,
+                  "starStyle": "trustpilot",
+                  "starColor": "#00B67A",
+                  "labelTemplate": "Average Rating | {count} Verified Reviews",
+                  "backgroundColor": "#162447",
+                  "backgroundEndColor": "#0F1A36",
+                  "borderColor": "#283B6B",
+                  "textColor": "#FFFFFF"
+                }
+              },
+              {
+                "id": "exp-banner-grid-2",
+                "order": 2,
+                "block": {
+                  "type": "trust_grid",
+                  "columns": 2,
+                  "items": [
+                    {
+                      "icon": "book",
+                      "title": "Premium Quality",
+                      "subtitle": "Hardcover books built to last"
+                    },
+                    {
+                      "icon": "shield-check",
+                      "title": "Happiness Guarantee",
+                      "subtitle": "Love it or we'll make it right"
+                    },
+                    {
+                      "icon": "truck",
+                      "title": "Fast Shipping",
+                      "subtitle": "Delivered right to your doorstep"
+                    },
+                    {
+                      "icon": "sparkles",
+                      "title": "Science-Backed",
+                      "subtitle": "Designed around child development research"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

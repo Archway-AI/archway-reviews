@@ -4,10 +4,31 @@ Archway reviews app: Judge.me and Okendo-class product reviews, built to Shopify
 
 ## Status
 
-This repository holds unit R1 of the design: the review store and moderation core. It has no
-OAuth, webhooks, host adapters, widgets or sending yet. The layers are `src/domain` (pure rules and
-state-machine tables), `src/store` (SQL), `src/service` (the core that joins them) and `src/api`
-(the public read handler). `pnpm boundaries:check` enforces the direction of imports.
+This repository holds the Archway Reviews platform: the FTC 16 CFR 465 rating-blind review store
+and moderation core (`R1`), canonical Config-as-Code profiles (`reviews-profile.json`,
+`archway.reviews.profile.v1`), and PG18 `FORCE ROW LEVEL SECURITY` tenant isolation. Layers are
+`src/domain` (pure rules and state-machine tables; imports only `node:crypto`), `src/store` (SQL),
+`src/service` (the core that joins them) and `src/api` (web-standard HTTP handlers).
+`pnpm boundaries:check` enforces the direction of imports.
+
+## Config-as-Code (`reviews-profile.json`)
+
+Use Node 24. Both `reviews-profile.json` (`archway.reviews.profile.v1`, schema at
+`schemas/reviews-profile.v1.schema.json`) and policy-only `archway.reviews.config.v1`
+(`examples/policy.json`) are supported through the same governed write path (`exportProfile`,
+`planProfile`, `applyProfile`, `/v1/admin/profile`, and `scripts/reviews-config.ts`).
+
+```sh
+node scripts/reviews-config.ts validate examples/magic-story-pilot.reviews-profile.json
+node scripts/reviews-config.ts diff before.json examples/magic-story-pilot.reviews-profile.json
+```
+
+Save the result of `await core.exportProfile(tenantId)` (or `GET /v1/admin/profile`) as
+`before.json`. Use `-` for stdin. `diff` prints structured adds/changes/removals, the full
+canonical profile, and a SHA-256 `planHash`. Exit codes are `0` for valid/no changes, `2` for
+planned changes, and `1` for errors. Plaintext secrets, tokens, and customer PII are rejected;
+FTC 16 CFR 465 forbidden signals (`rating`, `star`, `sentiment`, `refund`, `return`, `ticket`,
+`satisfaction`) are rejected in both `publishPolicy` and `requestPolicy`.
 
 ## Run the checks
 

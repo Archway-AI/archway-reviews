@@ -1,0 +1,1318 @@
+import { createHash } from "node:crypto";
+import { isSafeKey } from "./content.ts";
+import { ReviewError } from "./errors.ts";
+import {
+  DEFAULT_PUBLISH_POLICY,
+  findForbiddenSignals,
+  isRecord,
+  parsePublishPolicy,
+  type PublishPolicyConfig,
+} from "./policy.ts";
+import { isUuid } from "./uuid.ts";
+
+export const REVIEWS_PROFILE_SCHEMA_VERSION = "archway.reviews.profile.v1" as const;
+
+export const CHECKOUT_BLOCK_SLOTS = [
+  "before_express_checkout",
+  "after_order_summary",
+  "before_pay_button",
+  "thank_you_after_details",
+  "order_status_after_details",
+] as const;
+export type CheckoutBlockSlot = (typeof CHECKOUT_BLOCK_SLOTS)[number];
+
+export const BUILTIN_TRUST_ICONS = [
+  "book",
+  "shield-check",
+  "truck",
+  "sparkles",
+  "star",
+  "lock",
+  "gift",
+  "heart",
+] as const;
+export type BuiltinTrustIcon = (typeof BUILTIN_TRUST_ICONS)[number];
+
+export const MAX_STATIC_CHECKOUT_BLOCKS = 10;
+
+export type HexColor = `#${string}`;
+
+export interface HostSecretSlotsConfig {
+  readonly hostClientSecretSlot: string | null;
+  readonly checkoutSigningSecretSlot: string | null;
+  readonly revalidateSecretSlot: string | null;
+}
+
+export interface HostBindingConfig {
+  readonly kind: "shopify" | "commerce";
+  readonly shopDomain: string | null;
+  readonly deployment: string | null;
+  readonly storefrontBaseUrl: string | null;
+  readonly secretSlots: HostSecretSlotsConfig;
+}
+
+export interface RequestPolicyConfig {
+  readonly enabled: boolean;
+  readonly delayBasis: "delivered" | "fulfilled";
+  readonly delayDays: number;
+  readonly fallbackDays: number;
+  readonly reminders: number;
+  readonly reminderDelayDays: number;
+  readonly dedupWindowDays: number;
+  readonly maxProductsPerRequest: number;
+  readonly consentMode: "subscribed_only" | "existing_customer_optout";
+  readonly excludedProductIds: readonly string[];
+  readonly senderName: string | null;
+  readonly senderDomain: string | null;
+  readonly postalAddress: string | null;
+  readonly senderAdapter: "capture" | "ses_tenant" | "resend" | "klaviyo_event";
+}
+
+export interface WidgetsConfig {
+  readonly defaultSort: "most_recent";
+  readonly pageSize: number;
+  readonly showVerifiedBadge: boolean;
+  readonly showPhotos: boolean;
+  readonly richSnippetsProductJsonLd: boolean;
+  readonly richSnippetsStoreReviewsJsonLd: false;
+  readonly metafieldSyncEnabled: boolean;
+}
+
+export interface RatingBannerBlockSpec {
+  readonly type: "rating_banner";
+  readonly scoreMode: "live" | "fixed";
+  readonly fallbackScore?: string;
+  readonly minReviewsToShow: number;
+  readonly countFormat: "exact" | "rounded_floor_plus";
+  readonly countFloorStep?: number;
+  readonly maxStars: 5;
+  readonly starStyle: "trustpilot" | "stars";
+  readonly starColor: HexColor;
+  readonly labelTemplate: string;
+  readonly backgroundColor: HexColor;
+  readonly backgroundEndColor?: HexColor;
+  readonly borderColor?: HexColor;
+  readonly textColor?: HexColor;
+}
+
+export interface TrustGridItemSpec {
+  readonly icon: BuiltinTrustIcon | { readonly url: string; readonly alt: string };
+  readonly title: string;
+  readonly subtitle: string;
+}
+
+export interface TrustGridBlockSpec {
+  readonly type: "trust_grid";
+  readonly columns: 1 | 2;
+  readonly items: readonly TrustGridItemSpec[];
+}
+
+export interface QuoteCardBlockSpec {
+  readonly type: "quote_card";
+  readonly heading?: string;
+  readonly matchMode: "cart_product_first" | "store_top";
+  readonly verifiedOnly: boolean;
+  readonly minRating: 4 | 5;
+  readonly maxBodyChars: number;
+  readonly backgroundColor?: HexColor;
+  readonly borderColor?: HexColor;
+  readonly textColor?: HexColor;
+}
+
+export interface CalloutBannerBlockSpec {
+  readonly type: "callout_banner";
+  readonly tone: "info" | "success" | "warning" | "neutral";
+  readonly title: string;
+  readonly body: string;
+}
+
+export interface ControlHoldoutBlockSpec {
+  readonly type: "control_holdout";
+}
+
+export type CheckoutCroBlockSpec =
+  | RatingBannerBlockSpec
+  | TrustGridBlockSpec
+  | QuoteCardBlockSpec
+  | CalloutBannerBlockSpec
+  | ControlHoldoutBlockSpec;
+
+export interface StaticCheckoutBlockEntry {
+  readonly id: string;
+  readonly slot: CheckoutBlockSlot;
+  readonly order: number;
+  readonly enabled: boolean;
+  readonly block: CheckoutCroBlockSpec;
+}
+
+export interface ExperimentVariantBlockEntry {
+  readonly id: string;
+  readonly order: number;
+  readonly block: CheckoutCroBlockSpec;
+}
+
+export interface CheckoutCroVariantConfig {
+  readonly variantKey: string;
+  readonly weight: number;
+  readonly blocks: readonly ExperimentVariantBlockEntry[];
+}
+
+export interface CheckoutCroExperimentConfig {
+  readonly experimentId: string;
+  readonly name: string;
+  readonly slot: CheckoutBlockSlot;
+  readonly status: "draft" | "running" | "paused" | "concluded";
+  readonly winnerVariantKey: string | null;
+  readonly variants: readonly CheckoutCroVariantConfig[];
+}
+
+export interface CheckoutCroConfig {
+  readonly blocks: readonly StaticCheckoutBlockEntry[];
+  readonly experiments: readonly CheckoutCroExperimentConfig[];
+}
+
+export interface ReviewsProfileV1 {
+  readonly schemaVersion: typeof REVIEWS_PROFILE_SCHEMA_VERSION;
+  readonly host: HostBindingConfig;
+  readonly publishPolicy: PublishPolicyConfig;
+  readonly requestPolicy: RequestPolicyConfig;
+  readonly widgets: WidgetsConfig;
+  readonly checkoutCro: CheckoutCroConfig;
+}
+
+export interface ProfileExport {
+  readonly tenantId: string;
+  readonly version: number;
+  readonly profile: ReviewsProfileV1;
+}
+
+export interface ProfileApproval {
+  readonly tenantId: string;
+  readonly baseVersion: number;
+  readonly planHash: string;
+}
+
+export interface ProfileChange {
+  readonly path: string;
+  readonly op: "add" | "change" | "remove";
+  readonly before: unknown;
+  readonly after: unknown;
+}
+
+export interface ProfilePlan extends ProfileApproval {
+  readonly changes: readonly ProfileChange[];
+  readonly desired: ReviewsProfileV1;
+}
+
+export const DEFAULT_REQUEST_POLICY: RequestPolicyConfig = {
+  enabled: false,
+  delayBasis: "delivered",
+  delayDays: 7,
+  fallbackDays: 14,
+  reminders: 1,
+  reminderDelayDays: 7,
+  dedupWindowDays: 7,
+  maxProductsPerRequest: 7,
+  consentMode: "subscribed_only",
+  excludedProductIds: [],
+  senderName: null,
+  senderDomain: null,
+  postalAddress: null,
+  senderAdapter: "capture",
+};
+
+export const DEFAULT_WIDGETS_CONFIG: WidgetsConfig = {
+  defaultSort: "most_recent",
+  pageSize: 10,
+  showVerifiedBadge: true,
+  showPhotos: true,
+  richSnippetsProductJsonLd: true,
+  richSnippetsStoreReviewsJsonLd: false,
+  metafieldSyncEnabled: true,
+};
+
+export const DEFAULT_CHECKOUT_CRO_CONFIG: CheckoutCroConfig = {
+  blocks: [],
+  experiments: [],
+};
+
+export const DEFAULT_HOST_BINDING: HostBindingConfig = {
+  kind: "shopify",
+  shopDomain: null,
+  deployment: null,
+  storefrontBaseUrl: null,
+  secretSlots: {
+    hostClientSecretSlot: null,
+    checkoutSigningSecretSlot: null,
+    revalidateSecretSlot: null,
+  },
+};
+
+export const DEFAULT_REVIEWS_PROFILE: ReviewsProfileV1 = {
+  schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+  host: DEFAULT_HOST_BINDING,
+  publishPolicy: DEFAULT_PUBLISH_POLICY,
+  requestPolicy: DEFAULT_REQUEST_POLICY,
+  widgets: DEFAULT_WIDGETS_CONFIG,
+  checkoutCro: DEFAULT_CHECKOUT_CRO_CONFIG,
+};
+
+const HEX_COLOR = /^#[0-9A-Fa-f]{6}$/;
+const SECRET_SLOT = /^[A-Z][A-Z0-9_]{1,63}$/;
+const SLUG_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const DOMAIN_RE =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+const FORBIDDEN_SECRET_OR_PII_KEYS = new Set([
+  "apikey",
+  "api_key",
+  "apisecret",
+  "api_secret",
+  "accesstoken",
+  "access_token",
+  "refreshtoken",
+  "refresh_token",
+  "webhooksecret",
+  "webhook_secret",
+  "signingsecret",
+  "signing_secret",
+  "clientsecret",
+  "client_secret",
+  "privatekey",
+  "private_key",
+  "password",
+  "passwd",
+  "passphrase",
+  "bearer",
+  "customeremail",
+  "customer_email",
+  "buyeremail",
+  "buyer_email",
+  "revieweremail",
+  "reviewer_email",
+  "customerphone",
+  "customer_phone",
+]);
+
+const RAW_SECRET_PATTERNS: readonly { readonly label: string; readonly re: RegExp }[] = [
+  { label: "shpat_", re: /(?:^|[\s:=])shpat_[A-Za-z0-9_-]{8,}/ },
+  { label: "shpca_", re: /(?:^|[\s:=])shpca_[A-Za-z0-9_-]{8,}/ },
+  { label: "shpss_", re: /(?:^|[\s:=])shpss_[A-Za-z0-9_-]{8,}/ },
+  { label: "shppa_", re: /(?:^|[\s:=])shppa_[A-Za-z0-9_-]{8,}/ },
+  { label: "whsec_", re: /(?:^|[\s:=])whsec_[A-Za-z0-9+/=_-]{6,}/ },
+  { label: "sk_live_", re: /(?:^|[\s:=])sk_live_[A-Za-z0-9_-]{6,}/ },
+  { label: "sk_test_", re: /(?:^|[\s:=])sk_test_[A-Za-z0-9_-]{6,}/ },
+  { label: "pk_live_", re: /(?:^|[\s:=])pk_live_[A-Za-z0-9_-]{6,}/ },
+  { label: "re_", re: /(?:^|[\s:=])re_[A-Za-z0-9_-]{16,}/ },
+  { label: "Bearer", re: /(?:^|\s)Bearer\s+\S+/ },
+  { label: "PEM", re: /-----BEGIN [A-Z0-9 ]+-----/ },
+];
+
+function failInvalid(issues: readonly string[]): never {
+  throw new ReviewError("profile_invalid", { issues });
+}
+
+function scanSecretsAndPii(input: unknown, path = ""): string[] {
+  if (typeof input === "string") {
+    for (const pattern of RAW_SECRET_PATTERNS) {
+      if (pattern.re.test(input)) {
+        return [`${path || "value"} appears to contain a raw secret (${pattern.label})`];
+      }
+    }
+    return [];
+  }
+  if (Array.isArray(input)) {
+    return input.flatMap((item, i) => scanSecretsAndPii(item, `${path}[${i}]`));
+  }
+  if (isRecord(input)) {
+    const found: string[] = [];
+    for (const [key, value] of Object.entries(input)) {
+      const nextPath = path === "" ? key : `${path}.${key}`;
+      const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+      if (FORBIDDEN_SECRET_OR_PII_KEYS.has(normalized)) {
+        found.push(`${nextPath} is not allowed in declarative profile JSON`);
+      }
+      found.push(...scanSecretsAndPii(value, nextPath));
+    }
+    return found;
+  }
+  return [];
+}
+
+function rejectUnknownKeys(
+  obj: Record<string, unknown>,
+  allowed: readonly string[],
+  prefix: string,
+  issues: string[],
+): void {
+  const allowSet = new Set(allowed);
+  for (const key of Object.keys(obj)) {
+    if (!allowSet.has(key)) issues.push(`${prefix}unknown key: ${key}`);
+  }
+}
+
+function checkIntRange(
+  value: unknown,
+  min: number,
+  max: number,
+  label: string,
+  issues: string[],
+): number {
+  if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) {
+    return value;
+  }
+  issues.push(`${label} must be an integer between ${min} and ${max}`);
+  return min;
+}
+
+function checkHex(value: unknown, label: string, issues: string[]): HexColor {
+  if (typeof value === "string" && HEX_COLOR.test(value)) {
+    return value.toUpperCase() as HexColor;
+  }
+  issues.push(`${label} must be a #RRGGBB hex color`);
+  return "#000000";
+}
+
+function checkOptionalHex(value: unknown, label: string, issues: string[]): HexColor | undefined {
+  if (value === undefined) return undefined;
+  return checkHex(value, label, issues);
+}
+
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if ((code < 32 && code !== 9 && code !== 10 && code !== 13) || code === 127) return true;
+  }
+  return false;
+}
+
+function checkPlainText(
+  value: unknown,
+  minLen: number,
+  maxLen: number,
+  label: string,
+  issues: string[],
+): string {
+  if (typeof value !== "string") {
+    issues.push(`${label} must be a string`);
+    return "";
+  }
+  const trimmed = value.trim();
+  if (trimmed.length < minLen || trimmed.length > maxLen) {
+    issues.push(`${label} must be ${minLen}..${maxLen} characters`);
+  }
+  if (hasControlChars(trimmed)) {
+    issues.push(`${label} contains control characters`);
+  }
+  return trimmed;
+}
+
+function checkHttpsUrl(value: unknown, label: string, issues: string[]): string {
+  if (typeof value !== "string") {
+    issues.push(`${label} must be an https:// URL`);
+    return "";
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:") {
+      issues.push(`${label} must use https://`);
+      return "";
+    }
+    return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+  } catch {
+    issues.push(`${label} must be a valid https:// URL`);
+    return "";
+  }
+}
+
+function checkNullableSlot(value: unknown, label: string, issues: string[]): string | null {
+  if (value === null) return null;
+  if (typeof value === "string" && SECRET_SLOT.test(value)) return value;
+  issues.push(`${label} must be null or an uppercase secret slot name (e.g. MY_SECRET_SLOT)`);
+  return null;
+}
+
+function parseHostBinding(
+  raw: unknown,
+  base: HostBindingConfig,
+  issues: string[],
+): HostBindingConfig {
+  if (raw === undefined) return base;
+  if (!isRecord(raw)) {
+    issues.push("host must be an object");
+    return base;
+  }
+  rejectUnknownKeys(
+    raw,
+    ["kind", "shopDomain", "deployment", "storefrontBaseUrl", "secretSlots"],
+    "host.",
+    issues,
+  );
+  const kind = raw.kind === undefined ? base.kind : raw.kind;
+  if (kind !== "shopify" && kind !== "commerce") {
+    issues.push("host.kind must be 'shopify' or 'commerce'");
+  }
+  let shopDomain = base.shopDomain;
+  if (raw.shopDomain !== undefined) {
+    if (raw.shopDomain === null) shopDomain = null;
+    else if (typeof raw.shopDomain === "string" && DOMAIN_RE.test(raw.shopDomain.trim())) {
+      shopDomain = raw.shopDomain.trim().toLowerCase();
+    } else {
+      issues.push("host.shopDomain must be null or a valid domain");
+    }
+  }
+  let deployment = base.deployment;
+  if (raw.deployment !== undefined) {
+    if (raw.deployment === null) deployment = null;
+    else if (typeof raw.deployment === "string" && SLUG_ID.test(raw.deployment)) {
+      deployment = raw.deployment;
+    } else {
+      issues.push("host.deployment must be null or a safe slug");
+    }
+  }
+  let storefrontBaseUrl = base.storefrontBaseUrl;
+  if (raw.storefrontBaseUrl !== undefined) {
+    if (raw.storefrontBaseUrl === null) storefrontBaseUrl = null;
+    else storefrontBaseUrl = checkHttpsUrl(raw.storefrontBaseUrl, "host.storefrontBaseUrl", issues);
+  }
+  let secretSlots = base.secretSlots;
+  if (raw.secretSlots !== undefined) {
+    if (!isRecord(raw.secretSlots)) {
+      issues.push("host.secretSlots must be an object");
+    } else {
+      rejectUnknownKeys(
+        raw.secretSlots,
+        ["hostClientSecretSlot", "checkoutSigningSecretSlot", "revalidateSecretSlot"],
+        "host.secretSlots.",
+        issues,
+      );
+      secretSlots = {
+        hostClientSecretSlot:
+          raw.secretSlots.hostClientSecretSlot === undefined
+            ? base.secretSlots.hostClientSecretSlot
+            : checkNullableSlot(
+                raw.secretSlots.hostClientSecretSlot,
+                "host.secretSlots.hostClientSecretSlot",
+                issues,
+              ),
+        checkoutSigningSecretSlot:
+          raw.secretSlots.checkoutSigningSecretSlot === undefined
+            ? base.secretSlots.checkoutSigningSecretSlot
+            : checkNullableSlot(
+                raw.secretSlots.checkoutSigningSecretSlot,
+                "host.secretSlots.checkoutSigningSecretSlot",
+                issues,
+              ),
+        revalidateSecretSlot:
+          raw.secretSlots.revalidateSecretSlot === undefined
+            ? base.secretSlots.revalidateSecretSlot
+            : checkNullableSlot(
+                raw.secretSlots.revalidateSecretSlot,
+                "host.secretSlots.revalidateSecretSlot",
+                issues,
+              ),
+      };
+    }
+  }
+  return {
+    kind: kind === "commerce" ? "commerce" : "shopify",
+    shopDomain,
+    deployment,
+    storefrontBaseUrl,
+    secretSlots,
+  };
+}
+
+export function parseRequestPolicy(
+  raw: unknown,
+  base: RequestPolicyConfig = DEFAULT_REQUEST_POLICY,
+): RequestPolicyConfig {
+  const forbidden = findForbiddenSignals(raw, "requestPolicy");
+  if (forbidden.length > 0) {
+    throw new ReviewError("policy_names_forbidden_signal", { paths: forbidden });
+  }
+  if (raw === undefined) return base;
+  if (!isRecord(raw)) failInvalid(["requestPolicy must be an object"]);
+  const issues: string[] = [];
+  rejectUnknownKeys(
+    raw,
+    [
+      "enabled",
+      "delayBasis",
+      "delayDays",
+      "fallbackDays",
+      "reminders",
+      "reminderDelayDays",
+      "dedupWindowDays",
+      "maxProductsPerRequest",
+      "consentMode",
+      "excludedProductIds",
+      "senderName",
+      "senderDomain",
+      "postalAddress",
+      "senderAdapter",
+    ],
+    "requestPolicy.",
+    issues,
+  );
+
+  const enabled = raw.enabled === undefined ? base.enabled : raw.enabled;
+  if (typeof enabled !== "boolean") issues.push("requestPolicy.enabled must be boolean");
+
+  const delayBasis = raw.delayBasis === undefined ? base.delayBasis : raw.delayBasis;
+  if (delayBasis !== "delivered" && delayBasis !== "fulfilled") {
+    issues.push("requestPolicy.delayBasis must be 'delivered' or 'fulfilled'");
+  }
+
+  const delayDays =
+    raw.delayDays === undefined
+      ? base.delayDays
+      : checkIntRange(raw.delayDays, 0, 365, "requestPolicy.delayDays", issues);
+  const fallbackDays =
+    raw.fallbackDays === undefined
+      ? base.fallbackDays
+      : checkIntRange(raw.fallbackDays, 0, 365, "requestPolicy.fallbackDays", issues);
+  const reminders =
+    raw.reminders === undefined
+      ? base.reminders
+      : checkIntRange(raw.reminders, 0, 2, "requestPolicy.reminders", issues);
+  const reminderDelayDays =
+    raw.reminderDelayDays === undefined
+      ? base.reminderDelayDays
+      : checkIntRange(raw.reminderDelayDays, 1, 90, "requestPolicy.reminderDelayDays", issues);
+  const dedupWindowDays =
+    raw.dedupWindowDays === undefined
+      ? base.dedupWindowDays
+      : checkIntRange(raw.dedupWindowDays, 1, 90, "requestPolicy.dedupWindowDays", issues);
+  const maxProductsPerRequest =
+    raw.maxProductsPerRequest === undefined
+      ? base.maxProductsPerRequest
+      : checkIntRange(
+          raw.maxProductsPerRequest,
+          1,
+          7,
+          "requestPolicy.maxProductsPerRequest",
+          issues,
+        );
+
+  const consentMode = raw.consentMode === undefined ? base.consentMode : raw.consentMode;
+  if (consentMode !== "subscribed_only" && consentMode !== "existing_customer_optout") {
+    issues.push(
+      "requestPolicy.consentMode must be 'subscribed_only' or 'existing_customer_optout'",
+    );
+  }
+
+  let excludedProductIds = [...base.excludedProductIds];
+  if (raw.excludedProductIds !== undefined) {
+    if (!Array.isArray(raw.excludedProductIds)) {
+      issues.push("requestPolicy.excludedProductIds must be an array of safe product keys");
+    } else {
+      const dedup = new Set<string>();
+      for (const item of raw.excludedProductIds) {
+        if (typeof item !== "string" || !isSafeKey(item)) {
+          issues.push("requestPolicy.excludedProductIds contains an invalid product key");
+        } else {
+          dedup.add(item);
+        }
+      }
+      excludedProductIds = [...dedup].toSorted();
+    }
+  } else {
+    excludedProductIds = [...new Set(excludedProductIds)].toSorted();
+  }
+
+  let senderName = base.senderName;
+  if (raw.senderName !== undefined) {
+    senderName =
+      raw.senderName === null
+        ? null
+        : checkPlainText(raw.senderName, 1, 100, "requestPolicy.senderName", issues);
+  }
+
+  let senderDomain = base.senderDomain;
+  if (raw.senderDomain !== undefined) {
+    if (raw.senderDomain === null) senderDomain = null;
+    else if (typeof raw.senderDomain === "string" && DOMAIN_RE.test(raw.senderDomain.trim())) {
+      senderDomain = raw.senderDomain.trim().toLowerCase();
+    } else {
+      issues.push("requestPolicy.senderDomain must be null or a valid domain");
+    }
+  }
+
+  let postalAddress = base.postalAddress;
+  if (raw.postalAddress !== undefined) {
+    postalAddress =
+      raw.postalAddress === null
+        ? null
+        : checkPlainText(raw.postalAddress, 5, 240, "requestPolicy.postalAddress", issues);
+  }
+
+  const senderAdapter = raw.senderAdapter === undefined ? base.senderAdapter : raw.senderAdapter;
+  if (
+    senderAdapter !== "capture" &&
+    senderAdapter !== "ses_tenant" &&
+    senderAdapter !== "resend" &&
+    senderAdapter !== "klaviyo_event"
+  ) {
+    issues.push(
+      "requestPolicy.senderAdapter must be 'capture', 'ses_tenant', 'resend', or 'klaviyo_event'",
+    );
+  }
+
+  if (enabled === true) {
+    if (!postalAddress || postalAddress.trim().length < 5) {
+      issues.push("requestPolicy.postalAddress is required before enabling review requests");
+    }
+    if (!senderName || senderName.trim().length === 0) {
+      issues.push("requestPolicy.senderName is required before enabling review requests");
+    }
+  }
+
+  if (issues.length > 0) failInvalid(issues);
+
+  return {
+    enabled: enabled as boolean,
+    delayBasis: delayBasis as RequestPolicyConfig["delayBasis"],
+    delayDays,
+    fallbackDays,
+    reminders,
+    reminderDelayDays,
+    dedupWindowDays,
+    maxProductsPerRequest,
+    consentMode: consentMode as RequestPolicyConfig["consentMode"],
+    excludedProductIds,
+    senderName,
+    senderDomain,
+    postalAddress,
+    senderAdapter: senderAdapter as RequestPolicyConfig["senderAdapter"],
+  };
+}
+
+function parseWidgetsConfig(raw: unknown, base: WidgetsConfig, issues: string[]): WidgetsConfig {
+  if (raw === undefined) return base;
+  if (!isRecord(raw)) {
+    issues.push("widgets must be an object");
+    return base;
+  }
+  rejectUnknownKeys(
+    raw,
+    [
+      "defaultSort",
+      "pageSize",
+      "showVerifiedBadge",
+      "showPhotos",
+      "richSnippetsProductJsonLd",
+      "richSnippetsStoreReviewsJsonLd",
+      "metafieldSyncEnabled",
+    ],
+    "widgets.",
+    issues,
+  );
+  const defaultSort = raw.defaultSort === undefined ? base.defaultSort : raw.defaultSort;
+  if (defaultSort !== "most_recent") {
+    issues.push("widgets.defaultSort is locked to 'most_recent' (nothing ranks by rating)");
+  }
+  const pageSize =
+    raw.pageSize === undefined
+      ? base.pageSize
+      : checkIntRange(raw.pageSize, 1, 50, "widgets.pageSize", issues);
+  const showVerifiedBadge =
+    raw.showVerifiedBadge === undefined ? base.showVerifiedBadge : raw.showVerifiedBadge;
+  if (typeof showVerifiedBadge !== "boolean") {
+    issues.push("widgets.showVerifiedBadge must be boolean");
+  }
+  const showPhotos = raw.showPhotos === undefined ? base.showPhotos : raw.showPhotos;
+  if (typeof showPhotos !== "boolean") issues.push("widgets.showPhotos must be boolean");
+  const richSnippetsProductJsonLd =
+    raw.richSnippetsProductJsonLd === undefined
+      ? base.richSnippetsProductJsonLd
+      : raw.richSnippetsProductJsonLd;
+  if (typeof richSnippetsProductJsonLd !== "boolean") {
+    issues.push("widgets.richSnippetsProductJsonLd must be boolean");
+  }
+  const richSnippetsStoreReviewsJsonLd =
+    raw.richSnippetsStoreReviewsJsonLd === undefined
+      ? base.richSnippetsStoreReviewsJsonLd
+      : raw.richSnippetsStoreReviewsJsonLd;
+  if (richSnippetsStoreReviewsJsonLd !== false) {
+    issues.push(
+      "widgets.richSnippetsStoreReviewsJsonLd must be false (Google prohibits self-serving store star markup)",
+    );
+  }
+  const metafieldSyncEnabled =
+    raw.metafieldSyncEnabled === undefined ? base.metafieldSyncEnabled : raw.metafieldSyncEnabled;
+  if (typeof metafieldSyncEnabled !== "boolean") {
+    issues.push("widgets.metafieldSyncEnabled must be boolean");
+  }
+  return {
+    defaultSort: "most_recent",
+    pageSize,
+    showVerifiedBadge: Boolean(showVerifiedBadge),
+    showPhotos: Boolean(showPhotos),
+    richSnippetsProductJsonLd: Boolean(richSnippetsProductJsonLd),
+    richSnippetsStoreReviewsJsonLd: false,
+    metafieldSyncEnabled: Boolean(metafieldSyncEnabled),
+  };
+}
+
+function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): CheckoutCroBlockSpec {
+  if (!isRecord(raw) || typeof raw.type !== "string") {
+    issues.push(`${prefix} must be a typed block object`);
+    return { type: "control_holdout" };
+  }
+  switch (raw.type) {
+    case "control_holdout": {
+      rejectUnknownKeys(raw, ["type"], `${prefix}.`, issues);
+      return { type: "control_holdout" };
+    }
+    case "rating_banner": {
+      rejectUnknownKeys(
+        raw,
+        [
+          "type",
+          "scoreMode",
+          "fallbackScore",
+          "minReviewsToShow",
+          "countFormat",
+          "countFloorStep",
+          "maxStars",
+          "starStyle",
+          "starColor",
+          "labelTemplate",
+          "backgroundColor",
+          "backgroundEndColor",
+          "borderColor",
+          "textColor",
+        ],
+        `${prefix}.`,
+        issues,
+      );
+      const scoreMode = raw.scoreMode ?? "live";
+      if (scoreMode !== "live" && scoreMode !== "fixed") {
+        issues.push(`${prefix}.scoreMode must be 'live' or 'fixed'`);
+      }
+      const fallbackScore =
+        raw.fallbackScore === undefined
+          ? undefined
+          : checkPlainText(raw.fallbackScore, 1, 10, `${prefix}.fallbackScore`, issues);
+      const minReviewsToShow =
+        raw.minReviewsToShow === undefined
+          ? 1
+          : checkIntRange(raw.minReviewsToShow, 0, 100_000, `${prefix}.minReviewsToShow`, issues);
+      const countFormat = raw.countFormat ?? "exact";
+      if (countFormat !== "exact" && countFormat !== "rounded_floor_plus") {
+        issues.push(`${prefix}.countFormat must be 'exact' or 'rounded_floor_plus'`);
+      }
+      const countFloorStep =
+        raw.countFloorStep === undefined
+          ? undefined
+          : checkIntRange(raw.countFloorStep, 10, 100_000, `${prefix}.countFloorStep`, issues);
+      if (raw.maxStars !== 5) issues.push(`${prefix}.maxStars must be 5`);
+      if (raw.starStyle !== "trustpilot" && raw.starStyle !== "stars") {
+        issues.push(`${prefix}.starStyle must be 'trustpilot' or 'stars'`);
+      }
+      const starColor = checkHex(raw.starColor, `${prefix}.starColor`, issues);
+      const labelTemplate = checkPlainText(
+        raw.labelTemplate,
+        1,
+        120,
+        `${prefix}.labelTemplate`,
+        issues,
+      );
+      const backgroundColor = checkHex(raw.backgroundColor, `${prefix}.backgroundColor`, issues);
+      const backgroundEndColor = checkOptionalHex(
+        raw.backgroundEndColor,
+        `${prefix}.backgroundEndColor`,
+        issues,
+      );
+      const borderColor = checkOptionalHex(raw.borderColor, `${prefix}.borderColor`, issues);
+      const textColor = checkOptionalHex(raw.textColor, `${prefix}.textColor`, issues);
+      return {
+        type: "rating_banner",
+        scoreMode: scoreMode === "fixed" ? "fixed" : "live",
+        ...(fallbackScore !== undefined ? { fallbackScore } : {}),
+        minReviewsToShow,
+        countFormat: countFormat === "rounded_floor_plus" ? "rounded_floor_plus" : "exact",
+        ...(countFloorStep !== undefined ? { countFloorStep } : {}),
+        maxStars: 5,
+        starStyle: raw.starStyle === "trustpilot" ? "trustpilot" : "stars",
+        starColor,
+        labelTemplate,
+        backgroundColor,
+        ...(backgroundEndColor !== undefined ? { backgroundEndColor } : {}),
+        ...(borderColor !== undefined ? { borderColor } : {}),
+        ...(textColor !== undefined ? { textColor } : {}),
+      };
+    }
+    case "trust_grid": {
+      rejectUnknownKeys(raw, ["type", "columns", "items"], `${prefix}.`, issues);
+      if (raw.columns !== 1 && raw.columns !== 2) {
+        issues.push(`${prefix}.columns must be 1 or 2`);
+      }
+      if (!Array.isArray(raw.items) || raw.items.length < 2 || raw.items.length > 6) {
+        issues.push(`${prefix}.items must contain 2..6 items`);
+        return { type: "trust_grid", columns: 2, items: [] };
+      }
+      const items: TrustGridItemSpec[] = raw.items.map((item, idx) => {
+        const p = `${prefix}.items[${idx}]`;
+        if (!isRecord(item)) {
+          issues.push(`${p} must be an object`);
+          return { icon: "star", title: "", subtitle: "" };
+        }
+        rejectUnknownKeys(item, ["icon", "title", "subtitle"], `${p}.`, issues);
+        let icon: TrustGridItemSpec["icon"] = "star";
+        if (
+          typeof item.icon === "string" &&
+          (BUILTIN_TRUST_ICONS as readonly string[]).includes(item.icon)
+        ) {
+          icon = item.icon as BuiltinTrustIcon;
+        } else if (isRecord(item.icon)) {
+          rejectUnknownKeys(item.icon, ["url", "alt"], `${p}.icon.`, issues);
+          const url = checkHttpsUrl(item.icon.url, `${p}.icon.url`, issues);
+          const alt = checkPlainText(item.icon.alt, 1, 60, `${p}.icon.alt`, issues);
+          icon = { url, alt };
+        } else {
+          issues.push(`${p}.icon must be a builtin icon name or { url, alt }`);
+        }
+        return {
+          icon,
+          title: checkPlainText(item.title, 1, 60, `${p}.title`, issues),
+          subtitle: checkPlainText(item.subtitle, 1, 120, `${p}.subtitle`, issues),
+        };
+      });
+      return {
+        type: "trust_grid",
+        columns: raw.columns === 1 ? 1 : 2,
+        items,
+      };
+    }
+    case "quote_card": {
+      rejectUnknownKeys(
+        raw,
+        [
+          "type",
+          "heading",
+          "matchMode",
+          "verifiedOnly",
+          "minRating",
+          "maxBodyChars",
+          "backgroundColor",
+          "borderColor",
+          "textColor",
+        ],
+        `${prefix}.`,
+        issues,
+      );
+      const heading =
+        raw.heading === undefined
+          ? undefined
+          : checkPlainText(raw.heading, 1, 80, `${prefix}.heading`, issues);
+      const matchMode = raw.matchMode ?? "cart_product_first";
+      if (matchMode !== "cart_product_first" && matchMode !== "store_top") {
+        issues.push(`${prefix}.matchMode must be 'cart_product_first' or 'store_top'`);
+      }
+      const verifiedOnly = raw.verifiedOnly ?? true;
+      if (typeof verifiedOnly !== "boolean") {
+        issues.push(`${prefix}.verifiedOnly must be boolean`);
+      }
+      const minRating = raw.minRating ?? 5;
+      if (minRating !== 4 && minRating !== 5) {
+        issues.push(`${prefix}.minRating must be 4 or 5`);
+      }
+      const maxBodyChars =
+        raw.maxBodyChars === undefined
+          ? 180
+          : checkIntRange(raw.maxBodyChars, 40, 280, `${prefix}.maxBodyChars`, issues);
+      const backgroundColor = checkOptionalHex(
+        raw.backgroundColor,
+        `${prefix}.backgroundColor`,
+        issues,
+      );
+      const borderColor = checkOptionalHex(raw.borderColor, `${prefix}.borderColor`, issues);
+      const textColor = checkOptionalHex(raw.textColor, `${prefix}.textColor`, issues);
+      return {
+        type: "quote_card",
+        ...(heading !== undefined ? { heading } : {}),
+        matchMode: matchMode === "store_top" ? "store_top" : "cart_product_first",
+        verifiedOnly: Boolean(verifiedOnly),
+        minRating: minRating === 4 ? 4 : 5,
+        maxBodyChars,
+        ...(backgroundColor !== undefined ? { backgroundColor } : {}),
+        ...(borderColor !== undefined ? { borderColor } : {}),
+        ...(textColor !== undefined ? { textColor } : {}),
+      };
+    }
+    case "callout_banner": {
+      rejectUnknownKeys(raw, ["type", "tone", "title", "body"], `${prefix}.`, issues);
+      if (
+        raw.tone !== "info" &&
+        raw.tone !== "success" &&
+        raw.tone !== "warning" &&
+        raw.tone !== "neutral"
+      ) {
+        issues.push(`${prefix}.tone must be info, success, warning, or neutral`);
+      }
+      return {
+        type: "callout_banner",
+        tone:
+          raw.tone === "info" || raw.tone === "success" || raw.tone === "warning"
+            ? raw.tone
+            : "neutral",
+        title: checkPlainText(raw.title, 1, 80, `${prefix}.title`, issues),
+        body: checkPlainText(raw.body, 1, 240, `${prefix}.body`, issues),
+      };
+    }
+    default:
+      issues.push(`${prefix}.type '${raw.type}' is unsupported`);
+      return { type: "control_holdout" };
+  }
+}
+
+function parseSlot(raw: unknown, label: string, issues: string[]): CheckoutBlockSlot {
+  if (typeof raw === "string" && (CHECKOUT_BLOCK_SLOTS as readonly string[]).includes(raw)) {
+    return raw as CheckoutBlockSlot;
+  }
+  issues.push(`${label} must be one of ${CHECKOUT_BLOCK_SLOTS.join(", ")}`);
+  return "before_express_checkout";
+}
+
+function parseCheckoutCro(
+  raw: unknown,
+  base: CheckoutCroConfig,
+  issues: string[],
+): CheckoutCroConfig {
+  if (raw === undefined) return base;
+  if (!isRecord(raw)) {
+    issues.push("checkoutCro must be an object");
+    return base;
+  }
+  rejectUnknownKeys(raw, ["blocks", "experiments"], "checkoutCro.", issues);
+
+  let blocks: StaticCheckoutBlockEntry[] = [...base.blocks];
+  if (raw.blocks !== undefined) {
+    if (!Array.isArray(raw.blocks)) {
+      issues.push("checkoutCro.blocks must be an array");
+    } else {
+      if (raw.blocks.length > MAX_STATIC_CHECKOUT_BLOCKS) {
+        issues.push(`checkoutCro.blocks supports at most ${MAX_STATIC_CHECKOUT_BLOCKS} blocks`);
+      }
+      const seenIds = new Set<string>();
+      blocks = raw.blocks.map((entry, idx) => {
+        const p = `checkoutCro.blocks[${idx}]`;
+        if (!isRecord(entry)) {
+          issues.push(`${p} must be an object`);
+          return {
+            id: `invalid-${idx}`,
+            slot: "before_express_checkout" as const,
+            order: idx,
+            enabled: false,
+            block: { type: "control_holdout" as const },
+          };
+        }
+        rejectUnknownKeys(entry, ["id", "slot", "order", "enabled", "block"], `${p}.`, issues);
+        const id =
+          typeof entry.id === "string" && SLUG_ID.test(entry.id)
+            ? entry.id
+            : (issues.push(`${p}.id must be a safe slug`), `invalid-${idx}`);
+        if (seenIds.has(id)) issues.push(`${p}.id '${id}' is duplicated`);
+        seenIds.add(id);
+        const slot = parseSlot(entry.slot, `${p}.slot`, issues);
+        const order = checkIntRange(entry.order, 1, 100, `${p}.order`, issues);
+        if (typeof entry.enabled !== "boolean") issues.push(`${p}.enabled must be boolean`);
+        const block = parseBlockSpec(entry.block, `${p}.block`, issues);
+        return { id, slot, order, enabled: Boolean(entry.enabled), block };
+      });
+    }
+  }
+  blocks = blocks.toSorted(
+    (a, b) => a.slot.localeCompare(b.slot) || a.order - b.order || a.id.localeCompare(b.id),
+  );
+
+  let experiments: CheckoutCroExperimentConfig[] = [...base.experiments];
+  if (raw.experiments !== undefined) {
+    if (!Array.isArray(raw.experiments)) {
+      issues.push("checkoutCro.experiments must be an array");
+    } else {
+      const seenExp = new Set<string>();
+      const runningSlots = new Set<CheckoutBlockSlot>();
+      experiments = raw.experiments.map((entry, idx) => {
+        const p = `checkoutCro.experiments[${idx}]`;
+        if (!isRecord(entry)) {
+          issues.push(`${p} must be an object`);
+          return {
+            experimentId: `invalid-${idx}`,
+            name: "",
+            slot: "before_express_checkout" as const,
+            status: "draft" as const,
+            winnerVariantKey: null,
+            variants: [],
+          };
+        }
+        rejectUnknownKeys(
+          entry,
+          ["experimentId", "name", "slot", "status", "winnerVariantKey", "variants"],
+          `${p}.`,
+          issues,
+        );
+        const experimentId =
+          typeof entry.experimentId === "string" && SLUG_ID.test(entry.experimentId)
+            ? entry.experimentId
+            : (issues.push(`${p}.experimentId must be a safe slug`), `invalid-${idx}`);
+        if (seenExp.has(experimentId)) {
+          issues.push(`${p}.experimentId '${experimentId}' is duplicated`);
+        }
+        seenExp.add(experimentId);
+        const name = checkPlainText(entry.name, 1, 120, `${p}.name`, issues);
+        const slot = parseSlot(entry.slot, `${p}.slot`, issues);
+        const status = entry.status;
+        if (
+          status !== "draft" &&
+          status !== "running" &&
+          status !== "paused" &&
+          status !== "concluded"
+        ) {
+          issues.push(`${p}.status must be draft, running, paused, or concluded`);
+        }
+        if (status === "running") {
+          if (runningSlots.has(slot)) {
+            issues.push(
+              `checkoutCro.experiments may have at most one running experiment per slot (${slot})`,
+            );
+          }
+          runningSlots.add(slot);
+        }
+        let variants: CheckoutCroVariantConfig[] = [];
+        const variantKeys = new Set<string>();
+        if (
+          !Array.isArray(entry.variants) ||
+          entry.variants.length < 1 ||
+          entry.variants.length > 6
+        ) {
+          issues.push(`${p}.variants must contain 1..6 variants`);
+        } else {
+          let totalWeight = 0;
+          variants = entry.variants.map((v, vIdx) => {
+            const vp = `${p}.variants[${vIdx}]`;
+            if (!isRecord(v)) {
+              issues.push(`${vp} must be an object`);
+              return { variantKey: `invalid-${vIdx}`, weight: 0, blocks: [] };
+            }
+            rejectUnknownKeys(v, ["variantKey", "weight", "blocks"], `${vp}.`, issues);
+            const variantKey =
+              typeof v.variantKey === "string" && SLUG_ID.test(v.variantKey)
+                ? v.variantKey
+                : (issues.push(`${vp}.variantKey must be a safe slug`), `invalid-${vIdx}`);
+            if (variantKeys.has(variantKey)) {
+              issues.push(`${vp}.variantKey '${variantKey}' is duplicated`);
+            }
+            variantKeys.add(variantKey);
+            const weight = checkIntRange(v.weight, 1, 100, `${vp}.weight`, issues);
+            totalWeight += weight;
+            let vBlocks: ExperimentVariantBlockEntry[] = [];
+            if (!Array.isArray(v.blocks) || v.blocks.length < 1 || v.blocks.length > 4) {
+              issues.push(`${vp}.blocks must contain 1..4 blocks`);
+            } else {
+              const seenVBlockIds = new Set<string>();
+              vBlocks = v.blocks
+                .map((b, bIdx) => {
+                  const bp = `${vp}.blocks[${bIdx}]`;
+                  if (!isRecord(b)) {
+                    issues.push(`${bp} must be an object`);
+                    return {
+                      id: `invalid-${bIdx}`,
+                      order: bIdx + 1,
+                      block: { type: "control_holdout" as const },
+                    };
+                  }
+                  rejectUnknownKeys(b, ["id", "order", "block"], `${bp}.`, issues);
+                  const id =
+                    typeof b.id === "string" && SLUG_ID.test(b.id)
+                      ? b.id
+                      : (issues.push(`${bp}.id must be a safe slug`), `invalid-${bIdx}`);
+                  if (seenVBlockIds.has(id)) issues.push(`${bp}.id '${id}' is duplicated`);
+                  seenVBlockIds.add(id);
+                  const order = checkIntRange(b.order, 1, 100, `${bp}.order`, issues);
+                  const block = parseBlockSpec(b.block, `${bp}.block`, issues);
+                  return { id, order, block };
+                })
+                .toSorted((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+            }
+            return { variantKey, weight, blocks: vBlocks };
+          });
+          if (totalWeight !== 100) {
+            issues.push(`${p}.variants weights must sum to 100 (got ${totalWeight})`);
+          }
+          variants = variants.toSorted((a, b) => a.variantKey.localeCompare(b.variantKey));
+        }
+
+        let winnerVariantKey: string | null = null;
+        if (entry.winnerVariantKey !== undefined && entry.winnerVariantKey !== null) {
+          if (
+            typeof entry.winnerVariantKey !== "string" ||
+            !variantKeys.has(entry.winnerVariantKey)
+          ) {
+            issues.push(`${p}.winnerVariantKey must match one of the experiment's variantKeys`);
+          } else {
+            winnerVariantKey = entry.winnerVariantKey;
+          }
+        }
+        if (status === "concluded" && winnerVariantKey === null) {
+          issues.push(`${p}.winnerVariantKey is required when status is 'concluded'`);
+        }
+
+        return {
+          experimentId,
+          name,
+          slot,
+          status:
+            status === "running" || status === "paused" || status === "concluded"
+              ? status
+              : "draft",
+          winnerVariantKey,
+          variants,
+        };
+      });
+    }
+  }
+  experiments = experiments.toSorted((a, b) => a.experimentId.localeCompare(b.experimentId));
+
+  return { blocks, experiments };
+}
+
+export function parseProfile(
+  raw: unknown,
+  base: ReviewsProfileV1 = DEFAULT_REVIEWS_PROFILE,
+): ReviewsProfileV1 {
+  const secretFindings = scanSecretsAndPii(raw);
+  if (secretFindings.length > 0) {
+    throw new ReviewError("profile_contains_secret", { issues: secretFindings });
+  }
+  if (!isRecord(raw) || raw.schemaVersion !== REVIEWS_PROFILE_SCHEMA_VERSION) {
+    failInvalid([`Expected schemaVersion '${REVIEWS_PROFILE_SCHEMA_VERSION}'`]);
+  }
+  const issues: string[] = [];
+  rejectUnknownKeys(
+    raw,
+    ["schemaVersion", "host", "publishPolicy", "requestPolicy", "widgets", "checkoutCro"],
+    "",
+    issues,
+  );
+
+  // Validate publishPolicy (strictly FTC 16 CFR 465 rating/sentiment-blind).
+  let publishPolicy = base.publishPolicy;
+  if (raw.publishPolicy !== undefined) {
+    if (!isRecord(raw.publishPolicy)) {
+      issues.push("publishPolicy must be an object");
+    } else {
+      const merged = {
+        ...base.publishPolicy,
+        ...raw.publishPolicy,
+        ...(isRecord(raw.publishPolicy.checks)
+          ? { checks: { ...base.publishPolicy.checks, ...raw.publishPolicy.checks } }
+          : {}),
+      };
+      const parsed = parsePublishPolicy(merged);
+      if (!parsed.ok) throw new ReviewError(parsed.error.code, parsed.error);
+      publishPolicy = parsed.value;
+    }
+  }
+
+  // Validate requestPolicy (also strictly FTC rating/sentiment/refund/ticket-blind).
+  const requestPolicy = parseRequestPolicy(raw.requestPolicy, base.requestPolicy);
+  const host = parseHostBinding(raw.host, base.host, issues);
+  const widgets = parseWidgetsConfig(raw.widgets, base.widgets, issues);
+  const checkoutCro = parseCheckoutCro(raw.checkoutCro, base.checkoutCro, issues);
+
+  if (issues.length > 0) failInvalid(issues);
+
+  return {
+    schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+    host,
+    publishPolicy,
+    requestPolicy,
+    widgets,
+    checkoutCro,
+  };
+}
+
+export function validateProfile(raw: unknown): ReviewsProfileV1 {
+  return parseProfile(raw, DEFAULT_REVIEWS_PROFILE);
+}
+
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .toSorted(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+export function profileSha256(profile: ReviewsProfileV1): string {
+  return createHash("sha256").update(canonicalJson(profile)).digest("hex");
+}
+
+export function exportProfile(tenantId: string, version: number, profile: unknown): ProfileExport {
+  if (
+    typeof tenantId !== "string" ||
+    !isUuid(tenantId) ||
+    !Number.isSafeInteger(version) ||
+    version < 1
+  ) {
+    failInvalid(["Expected a tenant UUID and positive version"]);
+  }
+  return {
+    tenantId,
+    version,
+    profile: parseProfile(profile, DEFAULT_REVIEWS_PROFILE),
+  };
+}
+
+export function parseProfileExport(raw: unknown): ProfileExport {
+  if (
+    !isRecord(raw) ||
+    typeof raw.tenantId !== "string" ||
+    typeof raw.version !== "number" ||
+    Object.keys(raw).length !== 3
+  ) {
+    failInvalid(["Expected a profile export with tenantId, version, and profile"]);
+  }
+  return exportProfile(raw.tenantId, raw.version, raw.profile);
+}
+
+function collectDiffs(before: unknown, after: unknown, path: string, out: ProfileChange[]): void {
+  if (canonicalJson(before) === canonicalJson(after)) return;
+  if (isRecord(before) && isRecord(after)) {
+    const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].toSorted();
+    for (const key of keys) {
+      const childPath = path === "" ? key : `${path}.${key}`;
+      const hasBefore = Object.hasOwn(before, key) && before[key] !== undefined;
+      const hasAfter = Object.hasOwn(after, key) && after[key] !== undefined;
+      if (!hasBefore && hasAfter) {
+        out.push({ path: childPath, op: "add", before: undefined, after: after[key] });
+      } else if (hasBefore && !hasAfter) {
+        out.push({ path: childPath, op: "remove", before: before[key], after: undefined });
+      } else {
+        collectDiffs(before[key], after[key], childPath, out);
+      }
+    }
+    return;
+  }
+  out.push({ path, op: "change", before, after });
+}
+
+export function diffProfile(current: ProfileExport, proposal: unknown): ProfilePlan {
+  const desired = parseProfile(proposal, current.profile);
+  const changes: ProfileChange[] = [];
+  collectDiffs(current.profile, desired, "", changes);
+  const planHash = createHash("sha256")
+    .update(canonicalJson([current.tenantId, current.version, current.profile, desired]))
+    .digest("hex");
+  return {
+    tenantId: current.tenantId,
+    baseVersion: current.version,
+    planHash,
+    changes,
+    desired,
+  };
+}

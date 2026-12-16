@@ -33,9 +33,11 @@ export type ReviewErrorCode =
   | "flag_cleared"
   | "quote_not_in_review"
   | "note_too_short"
-  // Policy errors (see parsePublishPolicy).
+  // Policy & profile errors (see parsePublishPolicy / parseProfile).
   | "policy_names_forbidden_signal"
-  | "policy_invalid";
+  | "policy_invalid"
+  | "profile_invalid"
+  | "profile_contains_secret";
 
 /** Every refusal the core makes. Callers branch on `code`, never on the message. */
 export class ReviewError extends Error {
