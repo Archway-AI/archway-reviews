@@ -1,0 +1,554 @@
+import type { RequestExitReason, RequestState } from "../domain/request.ts";
+import type { Db } from "./db.ts";
+
+export interface OrderLineItemMeta {
+  readonly lineItemId: string;
+  readonly productId: string;
+  readonly title: string;
+  readonly imageUrl: string | null;
+}
+
+export interface ReviewRequestOrderRow {
+  readonly tenantId: string;
+  readonly orderId: string;
+  readonly customerId: string | null;
+  readonly emailHmac: string | null;
+  readonly emailKeyId: string | null;
+  readonly recipientEmailEnc: string | null;
+  readonly recipientEmailEncKeyId: string | null;
+  readonly authorDisplayName: string | null;
+  readonly hasMarketingConsent: boolean;
+  readonly isTestOrder: boolean;
+  readonly cancelledAt: Date | null;
+  readonly fulfilledAt: Date | null;
+  readonly deliveredAt: Date | null;
+  readonly items: readonly OrderLineItemMeta[];
+}
+
+export interface RequestRow {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly orderId: string;
+  readonly lineItemIds: readonly string[];
+  readonly policyVersion: number | null;
+  readonly step: "first" | "reminder";
+  readonly state: RequestState;
+  readonly exitReason: RequestExitReason | null;
+  readonly scheduledAt: Date | null;
+  readonly sentAt: Date | null;
+  readonly deliveredAt: Date | null;
+  readonly openedAt: Date | null;
+  readonly clickedAt: Date | null;
+  readonly submittedAt: Date | null;
+  readonly bouncedAt: Date | null;
+  readonly emailHmac: string | null;
+  readonly emailKeyId: string | null;
+  readonly providerMessageId: string | null;
+}
+
+export async function upsertRequestOrder(
+  db: Pick<Db, "query">,
+  input: {
+    readonly tenantId: string;
+    readonly orderId: string;
+    readonly customerId: string | null;
+    readonly emailHmac: string | null;
+    readonly emailKeyId: string | null;
+    readonly recipientEmailEnc: string | null;
+    readonly recipientEmailEncKeyId: string | null;
+    readonly authorDisplayName: string | null;
+    readonly hasMarketingConsent: boolean;
+    readonly isTestOrder: boolean;
+    readonly items: readonly OrderLineItemMeta[];
+    readonly now: Date;
+  },
+): Promise<void> {
+  await db.query(
+    `insert into review_request_order (
+       tenant_id, order_id, customer_id, email_hmac, email_key_id,
+       recipient_email_enc, recipient_email_enc_key_id, author_display_name,
+       has_marketing_consent, is_test_order, items, created_at, updated_at
+     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $12)
+     on conflict (tenant_id, order_id) do update set
+       customer_id = coalesce(excluded.customer_id, review_request_order.customer_id),
+       email_hmac = coalesce(excluded.email_hmac, review_request_order.email_hmac),
+       email_key_id = coalesce(excluded.email_key_id, review_request_order.email_key_id),
+       recipient_email_enc = coalesce(excluded.recipient_email_enc, review_request_order.recipient_email_enc),
+       recipient_email_enc_key_id = coalesce(excluded.recipient_email_enc_key_id, review_request_order.recipient_email_enc_key_id),
+       author_display_name = coalesce(excluded.author_display_name, review_request_order.author_display_name),
+       has_marketing_consent = excluded.has_marketing_consent,
+       is_test_order = excluded.is_test_order,
+       items = case when jsonb_array_length(excluded.items) > 0 then excluded.items else review_request_order.items end,
+       updated_at = excluded.updated_at`,
+    [
+      input.tenantId,
+      input.orderId,
+      input.customerId,
+      input.emailHmac,
+      input.emailKeyId,
+      input.recipientEmailEnc,
+      input.recipientEmailEncKeyId,
+      input.authorDisplayName,
+      input.hasMarketingConsent,
+      input.isTestOrder,
+      JSON.stringify(input.items),
+      input.now,
+    ],
+  );
+}
+
+export async function readRequestOrder(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+): Promise<ReviewRequestOrderRow | undefined> {
+  const { rows } = await db.query<ReviewRequestOrderRow>(
+    `select
+       tenant_id as "tenantId",
+       order_id as "orderId",
+       customer_id as "customerId",
+       email_hmac as "emailHmac",
+       email_key_id as "emailKeyId",
+       recipient_email_enc as "recipientEmailEnc",
+       recipient_email_enc_key_id as "recipientEmailEncKeyId",
+       author_display_name as "authorDisplayName",
+       has_marketing_consent as "hasMarketingConsent",
+       is_test_order as "isTestOrder",
+       cancelled_at as "cancelledAt",
+       fulfilled_at as "fulfilledAt",
+       delivered_at as "deliveredAt",
+       items
+     from review_request_order
+     where tenant_id = $1 and order_id = $2`,
+    [tenantId, orderId],
+  );
+  return rows[0];
+}
+
+export async function markOrderTimestamp(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+  column: "cancelled_at" | "fulfilled_at" | "delivered_at",
+  at: Date,
+): Promise<void> {
+  await db.query(
+    `update review_request_order set ${column} = coalesce(${column}, $3), updated_at = $3
+     where tenant_id = $1 and order_id = $2`,
+    [tenantId, orderId, at],
+  );
+}
+
+export async function updateCustomerConsentOnOrders(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  customerId: string,
+  subscribed: boolean,
+  now: Date,
+): Promise<void> {
+  await db.query(
+    `update review_request_order set has_marketing_consent = $3, updated_at = $4
+     where tenant_id = $1 and customer_id = $2`,
+    [tenantId, customerId, subscribed, now],
+  );
+}
+
+export async function scrubRequestOrdersForCustomer(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  customerId: string,
+  now: Date,
+): Promise<string[]> {
+  const { rows } = await db.query<{ orderId: string; emailHmac: string | null }>(
+    `update review_request_order
+     set recipient_email_enc = null,
+         recipient_email_enc_key_id = null,
+         author_display_name = null,
+         has_marketing_consent = false,
+         updated_at = $3
+     where tenant_id = $1 and customer_id = $2
+     returning order_id as "orderId", email_hmac as "emailHmac"`,
+    [tenantId, customerId, now],
+  );
+  return rows.map((r) => r.orderId);
+}
+
+export async function findRequestByOrderStep(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+  step: "first" | "reminder",
+): Promise<RequestRow | undefined> {
+  const { rows } = await db.query<RequestRow>(
+    `select
+       id, tenant_id as "tenantId", order_id as "orderId", line_item_ids as "lineItemIds",
+       policy_version as "policyVersion", step, state, exit_reason as "exitReason",
+       scheduled_at as "scheduledAt", sent_at as "sentAt", delivered_at as "deliveredAt",
+       opened_at as "openedAt", clicked_at as "clickedAt", submitted_at as "submittedAt",
+       bounced_at as "bouncedAt", email_hmac as "emailHmac", email_key_id as "emailKeyId",
+       provider_message_id as "providerMessageId"
+     from request
+     where tenant_id = $1 and order_id = $2 and step = $3`,
+    [tenantId, orderId, step],
+  );
+  return rows[0];
+}
+
+export async function findRequestById(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  requestId: string,
+): Promise<RequestRow | undefined> {
+  const { rows } = await db.query<RequestRow>(
+    `select
+       id, tenant_id as "tenantId", order_id as "orderId", line_item_ids as "lineItemIds",
+       policy_version as "policyVersion", step, state, exit_reason as "exitReason",
+       scheduled_at as "scheduledAt", sent_at as "sentAt", delivered_at as "deliveredAt",
+       opened_at as "openedAt", clicked_at as "clickedAt", submitted_at as "submittedAt",
+       bounced_at as "bouncedAt", email_hmac as "emailHmac", email_key_id as "emailKeyId",
+       provider_message_id as "providerMessageId"
+     from request
+     where tenant_id = $1 and id = $2`,
+    [tenantId, requestId],
+  );
+  return rows[0];
+}
+
+export async function insertRequestRow(
+  db: Pick<Db, "query">,
+  input: {
+    readonly tenantId: string;
+    readonly orderId: string;
+    readonly lineItemIds: readonly string[];
+    readonly policyVersion: number | null;
+    readonly step: "first" | "reminder";
+    readonly state: RequestState;
+    readonly exitReason: RequestExitReason | null;
+    readonly scheduledAt: Date | null;
+    readonly emailHmac: string | null;
+    readonly emailKeyId: string | null;
+  },
+): Promise<RequestRow> {
+  const { rows } = await db.query<RequestRow>(
+    `insert into request (
+       tenant_id, order_id, line_item_ids, policy_version, step, state, exit_reason,
+       scheduled_at, email_hmac, email_key_id
+     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     on conflict (tenant_id, order_id, step) do nothing
+     returning
+       id, tenant_id as "tenantId", order_id as "orderId", line_item_ids as "lineItemIds",
+       policy_version as "policyVersion", step, state, exit_reason as "exitReason",
+       scheduled_at as "scheduledAt", sent_at as "sentAt", delivered_at as "deliveredAt",
+       opened_at as "openedAt", clicked_at as "clickedAt", submitted_at as "submittedAt",
+       bounced_at as "bouncedAt", email_hmac as "emailHmac", email_key_id as "emailKeyId",
+       provider_message_id as "providerMessageId"`,
+    [
+      input.tenantId,
+      input.orderId,
+      input.lineItemIds,
+      input.policyVersion,
+      input.step,
+      input.state,
+      input.exitReason,
+      input.scheduledAt,
+      input.emailHmac,
+      input.emailKeyId,
+    ],
+  );
+  if (rows[0]) return rows[0];
+  return (await findRequestByOrderStep(db, input.tenantId, input.orderId, input.step))!;
+}
+
+export async function updateRequestState(
+  db: Pick<Db, "query">,
+  input: {
+    readonly tenantId: string;
+    readonly requestId: string;
+    readonly state: RequestState;
+    readonly exitReason: RequestExitReason | null;
+    readonly scheduledAt?: Date | null;
+    readonly sentAt?: Date | null;
+    readonly submittedAt?: Date | null;
+    readonly bouncedAt?: Date | null;
+    readonly providerMessageId?: string | null;
+  },
+): Promise<void> {
+  await db.query(
+    `update request
+     set state = $3,
+         exit_reason = $4,
+         scheduled_at = coalesce($5, scheduled_at),
+         sent_at = coalesce($6, sent_at),
+         submitted_at = coalesce($7, submitted_at),
+         bounced_at = coalesce($8, bounced_at),
+         provider_message_id = coalesce($9, provider_message_id)
+     where tenant_id = $1 and id = $2`,
+    [
+      input.tenantId,
+      input.requestId,
+      input.state,
+      input.exitReason,
+      input.scheduledAt ?? null,
+      input.sentAt ?? null,
+      input.submittedAt ?? null,
+      input.bouncedAt ?? null,
+      input.providerMessageId ?? null,
+    ],
+  );
+}
+
+export async function markRequestEngagement(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+  kind: "delivered" | "opened" | "clicked",
+  at: Date,
+): Promise<void> {
+  const col =
+    kind === "delivered" ? "delivered_at" : kind === "opened" ? "opened_at" : "clicked_at";
+  await db.query(
+    `update request set ${col} = coalesce(${col}, $3)
+     where tenant_id = $1 and order_id = $2 and step = 'first'`,
+    [tenantId, orderId, at],
+  );
+}
+
+export async function hasRecentSentRequest(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  emailHmac: string,
+  since: Date,
+  excludeOrderId: string,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `select 1 from request
+     where tenant_id = $1
+       and email_hmac = $2
+       and order_id <> $4
+       and sent_at is not null
+       and sent_at >= $3
+     limit 1`,
+    [tenantId, emailHmac, since, excludeOrderId],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+export async function hasExistingReviewForProducts(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  emailHmac: string | null,
+  customerId: string | null,
+  productIds: readonly string[],
+): Promise<boolean> {
+  if (productIds.length === 0 || (!emailHmac && !customerId)) return false;
+  const { rowCount } = await db.query(
+    `select 1 from review
+     where tenant_id = $1
+       and state <> 'erased'
+       and product_id = any($2::text[])
+       and (
+         ($3::text is not null and author_email_hmac = $3)
+         or ($4::text is not null and author_customer_id = $4)
+       )
+     limit 1`,
+    [tenantId, productIds, emailHmac, customerId],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+export async function insertLegacySuppression(
+  db: Pick<Db, "query">,
+  input: {
+    readonly tenantId: string;
+    readonly emailHmac: string | null;
+    readonly emailKeyId: string | null;
+    readonly customerId: string | null;
+    readonly reason: "unsubscribe" | "bounce" | "complaint" | "host_consent";
+    readonly at: Date;
+  },
+): Promise<void> {
+  if (!input.emailHmac && !input.customerId) return;
+  await db.query(
+    `insert into suppression (tenant_id, email_hmac, email_key_id, customer_id, reason, at)
+     values ($1, $2, $3, $4, $5, $6)`,
+    [input.tenantId, input.emailHmac, input.emailKeyId, input.customerId, input.reason, input.at],
+  );
+}
+
+export async function isSuppressedInDb(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  emailHmac: string | null,
+  customerId: string | null,
+): Promise<boolean> {
+  if (!emailHmac && !customerId) return false;
+  const legacy = await db.query(
+    `select 1 from suppression
+     where tenant_id = $1
+       and (
+         ($2::text is not null and email_hmac = $2)
+         or ($3::text is not null and customer_id = $3)
+       )
+     limit 1`,
+    [tenantId, emailHmac, customerId],
+  );
+  if ((legacy.rowCount ?? 0) > 0) return true;
+  if (!emailHmac) return false;
+  const v2 = await db.query(
+    `select 1 from mail_suppression_v2 where tenant_id = $1 and email_hmac = $2 limit 1`,
+    [tenantId, emailHmac],
+  );
+  return (v2.rowCount ?? 0) > 0;
+}
+
+export async function cancelOpenRequestsForEmailOrCustomer(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  emailHmac: string | null,
+  customerId: string | null,
+  exitReason: RequestExitReason,
+): Promise<number> {
+  const { rowCount } = await db.query(
+    `update request r
+     set state = 'not_requested', exit_reason = $4
+     where r.tenant_id = $1
+       and r.state in ('waiting_for_trigger', 'scheduled')
+       and (
+         ($2::text is not null and r.email_hmac = $2)
+         or ($3::text is not null and exists (
+           select 1 from review_request_order o
+           where o.tenant_id = r.tenant_id and o.order_id = r.order_id and o.customer_id = $3
+         ))
+       )`,
+    [tenantId, emailHmac, customerId, exitReason],
+  );
+  return rowCount ?? 0;
+}
+
+export async function incrementCollectionSubmitRate(
+  db: Pick<Db, "query">,
+  input: {
+    readonly tenantId: string;
+    readonly requestId: string;
+    readonly productId: string;
+    readonly dayUtc: string;
+    readonly maxPerDay: number;
+  },
+): Promise<{ readonly allowed: boolean; readonly count: number }> {
+  const { rows } = await db.query<{ submit_count: number }>(
+    `insert into collection_submit_rate (tenant_id, request_id, product_id, day_utc, submit_count)
+     values ($1, $2, $3, $4::date, 1)
+     on conflict (tenant_id, request_id, product_id, day_utc) do update
+       set submit_count = collection_submit_rate.submit_count + 1
+       where collection_submit_rate.submit_count < $5
+     returning submit_count`,
+    [input.tenantId, input.requestId, input.productId, input.dayUtc, input.maxPerDay],
+  );
+  if (!rows[0]) {
+    return { allowed: false, count: input.maxPerDay };
+  }
+  return { allowed: true, count: rows[0].submit_count };
+}
+
+export async function findReviewByOrderAndProduct(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+  productId: string,
+): Promise<{ readonly id: string; readonly state: string } | undefined> {
+  const { rows } = await db.query<{ id: string; state: string }>(
+    `select id, state from review
+     where tenant_id = $1 and order_id = $2 and product_id = $3 and state <> 'erased'
+     order by created_at asc
+     limit 1`,
+    [tenantId, orderId, productId],
+  );
+  return rows[0];
+}
+
+export async function countMediaForReview(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  reviewId: string,
+): Promise<number> {
+  const { rows } = await db.query<{ n: string }>(
+    "select count(*)::text as n from review_media where tenant_id = $1 and review_id = $2",
+    [tenantId, reviewId],
+  );
+  return Number(rows[0]?.n ?? 0);
+}
+
+export async function insertSanitizedMedia(
+  db: Pick<Db, "query">,
+  input: {
+    readonly tenantId: string;
+    readonly reviewId: string;
+    readonly storageKey: string;
+    readonly mimeType: string;
+    readonly byteLength: number;
+    readonly sha256: string;
+    readonly width: number | null;
+    readonly height: number | null;
+    readonly now: Date;
+  },
+): Promise<{ readonly mediaId: string; readonly storageKey: string }> {
+  const media = await db.query<{ id: string }>(
+    `insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height)
+     values ($1, $2, 'image', $3, 'pending', $4, $5)
+     returning id`,
+    [input.tenantId, input.reviewId, input.storageKey, input.width, input.height],
+  );
+  const mediaId = media.rows[0]!.id;
+  await db.query(
+    `insert into review_media_blob (tenant_id, media_id, storage_key, mime_type, byte_length, sha256, created_at)
+     values ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      input.tenantId,
+      mediaId,
+      input.storageKey,
+      input.mimeType,
+      input.byteLength,
+      input.sha256,
+      input.now,
+    ],
+  );
+  return { mediaId, storageKey: input.storageKey };
+}
+
+export async function readRequestHealth(
+  db: Pick<Db, "query">,
+  tenantId: string,
+): Promise<{
+  readonly byState: Record<string, number>;
+  readonly byExitReason: Record<string, number>;
+}> {
+  const stateRows = await db.query<{ state: string; n: string }>(
+    "select state::text, count(*)::text as n from request where tenant_id = $1 group by state",
+    [tenantId],
+  );
+  const exitRows = await db.query<{ reason: string; n: string }>(
+    `select exit_reason::text as reason, count(*)::text as n
+     from request
+     where tenant_id = $1 and exit_reason is not null
+     group by exit_reason`,
+    [tenantId],
+  );
+  const byState: Record<string, number> = {};
+  for (const r of stateRows.rows) byState[r.state] = Number(r.n);
+  const byExitReason: Record<string, number> = {};
+  for (const r of exitRows.rows) byExitReason[r.reason] = Number(r.n);
+  return { byState, byExitReason };
+}
+
+export async function findTenantIdByHostShop(
+  db: Pick<Db, "query">,
+  host: "shopify" | "commerce",
+  shopDomain: string,
+): Promise<string | undefined> {
+  const normalized = shopDomain.trim().toLowerCase();
+  const { rows } = await db.query<{ id: string }>(
+    `select id from tenant where host = $1 and lower(shop_key) = $2 limit 1`,
+    [host, normalized],
+  );
+  return rows[0]?.id;
+}

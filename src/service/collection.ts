@@ -1,0 +1,299 @@
+import { randomUUID } from "node:crypto";
+import type pg from "pg";
+import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
+import type { Clock } from "../domain/deadline.ts";
+import { ReviewError } from "../domain/errors.ts";
+import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
+import {
+  MAX_IMAGES_PER_REVIEW,
+  inspectAndSanitizeImage,
+  type AllowedImageMime,
+} from "../domain/media-upload.ts";
+import { requestTransition } from "../domain/request.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import {
+  countMediaForReview,
+  findRequestById,
+  findReviewByOrderAndProduct,
+  incrementCollectionSubmitRate,
+  insertSanitizedMedia,
+  readRequestOrder,
+  updateRequestState,
+  type OrderLineItemMeta,
+} from "../store/requests.ts";
+import { findTenantByPublicKey } from "../store/tenants.ts";
+import type { ReviewCore } from "./review-core.ts";
+
+const MAX_SUBMITS_PER_LINK_PRODUCT_DAY = 3;
+
+export interface CollectionFormView {
+  readonly orderId: string;
+  readonly items: readonly {
+    readonly lineItemId: string;
+    readonly productId: string;
+    readonly title: string;
+    readonly imageUrl: string | null;
+  }[];
+}
+
+export interface CollectionSubmitInput {
+  readonly productId: string;
+  readonly rating: number;
+  readonly title?: string | null;
+  readonly body: string;
+  readonly authorDisplayName?: string;
+}
+
+export interface CollectionServiceDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+  readonly keyring: Keyring;
+  readonly core: ReviewCore;
+  /** Optional external object storage hook receiving sanitized EXIF-stripped image bytes. */
+  readonly putMediaBlob?: (input: {
+    readonly tenantId: string;
+    readonly storageKey: string;
+    readonly mimeType: AllowedImageMime;
+    readonly bytes: Uint8Array;
+  }) => Promise<void>;
+}
+
+export interface CollectionService {
+  loadFormByToken(token: string): Promise<CollectionFormView>;
+  submitByToken(
+    token: string,
+    input: CollectionSubmitInput,
+  ): Promise<{ readonly reviewId: string; readonly revision: number; readonly created: boolean }>;
+  uploadMediaByToken(
+    token: string,
+    reviewId: string,
+    bytes: Uint8Array,
+  ): Promise<{
+    readonly mediaId: string;
+    readonly storageKey: string;
+    readonly mimeType: AllowedImageMime;
+    readonly width: number | null;
+    readonly height: number | null;
+    readonly strippedMetadata: boolean;
+  }>;
+  submitOnsite(
+    publicKey: string,
+    input: CollectionSubmitInput & { readonly email?: string },
+  ): Promise<{ readonly reviewId: string }>;
+}
+
+function utcDay(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
+  const { pool, clock, keyring, core, putMediaBlob } = deps;
+
+  function verifyToken(token: string) {
+    const res = verifyCollectionLinkToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
+    if (!res.ok) {
+      throw new ReviewError(
+        res.error === "expired_token" ? "stale_revision" : "actor_not_allowed",
+        { reason: res.error },
+      );
+    }
+    return res;
+  }
+
+  return {
+    async loadFormByToken(token) {
+      const claims = verifyToken(token);
+      return withTenantTransaction(pool, claims.tenantId, async (db) => {
+        const order = await readRequestOrder(db, claims.tenantId, claims.orderId);
+        if (!order) throw new ReviewError("not_found");
+        // Strictly returns product titles & images only: never address, price, or email (§5.6).
+        return {
+          orderId: order.orderId,
+          items: order.items.map((item: OrderLineItemMeta) => ({
+            lineItemId: item.lineItemId,
+            productId: item.productId,
+            title: item.title,
+            imageUrl: item.imageUrl,
+          })),
+        };
+      });
+    },
+
+    async submitByToken(token, input) {
+      const claims = verifyToken(token);
+      const now = clock.now();
+
+      const context = await withTenantTransaction(pool, claims.tenantId, async (db) => {
+        const order = await readRequestOrder(db, claims.tenantId, claims.orderId);
+        if (!order) throw new ReviewError("not_found");
+        const matchedItem = order.items.find((i) => i.productId === input.productId);
+        if (!matchedItem) throw new ReviewError("invalid_subject", { field: "productId" });
+
+        // Enforce 3 submits/day per (link, product) (§5.6).
+        const rate = await incrementCollectionSubmitRate(db, {
+          tenantId: claims.tenantId,
+          requestId: claims.requestId,
+          productId: input.productId,
+          dayUtc: utcDay(now),
+          maxPerDay: MAX_SUBMITS_PER_LINK_PRODUCT_DAY,
+        });
+        if (!rate.allowed) {
+          throw new ReviewError("command_conflict", { reason: "daily_product_submit_limit" });
+        }
+
+        const existing = await findReviewByOrderAndProduct(
+          db,
+          claims.tenantId,
+          claims.orderId,
+          input.productId,
+        );
+        const email =
+          order.recipientEmailEnc && order.recipientEmailEncKeyId
+            ? decryptTenantText(
+                keyring,
+                claims.tenantId,
+                "order_pii",
+                order.recipientEmailEncKeyId,
+                order.recipientEmailEnc,
+              )
+            : undefined;
+        return { order, matchedItem, existing, email };
+      });
+
+      let reviewId: string;
+      let revision: number;
+      let created: boolean;
+
+      if (context.existing) {
+        const rev = await core.submitRevision(claims.tenantId, context.existing.id, {
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          body: input.body,
+          rating: input.rating,
+        });
+        reviewId = context.existing.id;
+        revision = rev.revision;
+        created = false;
+      } else {
+        const displayName = input.authorDisplayName ?? context.order.authorDisplayName ?? undefined;
+        const sub = await core.submitReview(claims.tenantId, {
+          subject: { kind: "product", productId: input.productId },
+          content: {
+            ...(input.title !== undefined ? { title: input.title } : {}),
+            body: input.body,
+            rating: input.rating,
+          },
+          author: {
+            ...(context.order.customerId ? { customerId: context.order.customerId } : {}),
+            ...(displayName !== undefined ? { displayName } : {}),
+            ...(context.email ? { email: context.email } : {}),
+          },
+          order: {
+            orderId: context.order.orderId,
+            lineItemId: context.matchedItem.lineItemId,
+          },
+          source: "request_email",
+          collectionMethod: "post_fulfillment",
+          verification: {
+            status: "verified_buyer",
+            method: "signed_link",
+            verifiedAt: now,
+          },
+        });
+        reviewId = sub.reviewId;
+        revision = 1;
+        created = true;
+      }
+
+      // Transition the request row from `sent` -> `submitted` (idempotent if already submitted).
+      await withTenantTransaction(pool, claims.tenantId, async (db) => {
+        const req = await findRequestById(db, claims.tenantId, claims.requestId);
+        if (req && req.state === "sent") {
+          const next = requestTransition(req.state, "review_submitted");
+          if (next.ok) {
+            await updateRequestState(db, {
+              tenantId: claims.tenantId,
+              requestId: req.id,
+              state: next.to,
+              exitReason: null,
+              submittedAt: now,
+            });
+          }
+        }
+      });
+
+      return { reviewId, revision, created };
+    },
+
+    async uploadMediaByToken(token, reviewId, bytes) {
+      const claims = verifyToken(token);
+      const checked = inspectAndSanitizeImage(bytes);
+      if (!checked.ok) {
+        throw new ReviewError("invalid_content", { reason: checked.error });
+      }
+      const now = clock.now();
+      const storageKey = `media/${claims.tenantId}/${randomUUID()}.${checked.extension}`;
+
+      const saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
+        // Ensure the review belongs to this tenant & signed link's order!
+        const owner = await db.query<{ id: string }>(
+          `select id from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased'`,
+          [claims.tenantId, reviewId, claims.orderId],
+        );
+        if (!owner.rows[0]) throw new ReviewError("not_found");
+
+        const existingCount = await countMediaForReview(db, claims.tenantId, reviewId);
+        if (existingCount >= MAX_IMAGES_PER_REVIEW) {
+          throw new ReviewError("invalid_content", { reason: "max_images_exceeded" });
+        }
+
+        return insertSanitizedMedia(db, {
+          tenantId: claims.tenantId,
+          reviewId,
+          storageKey,
+          mimeType: checked.mimeType,
+          byteLength: checked.sanitizedBytes.byteLength,
+          sha256: checked.sha256,
+          width: checked.width,
+          height: checked.height,
+          now,
+        });
+      });
+
+      await putMediaBlob?.({
+        tenantId: claims.tenantId,
+        storageKey: saved.storageKey,
+        mimeType: checked.mimeType,
+        bytes: checked.sanitizedBytes,
+      });
+
+      return {
+        mediaId: saved.mediaId,
+        storageKey: saved.storageKey,
+        mimeType: checked.mimeType,
+        width: checked.width,
+        height: checked.height,
+        strippedMetadata: checked.strippedMetadata,
+      };
+    },
+
+    async submitOnsite(publicKey, input) {
+      const tenant = await findTenantByPublicKey(pool, publicKey);
+      if (!tenant) throw new ReviewError("not_found");
+      return core.submitReview(tenant.id, {
+        subject: { kind: "product", productId: input.productId },
+        content: {
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          body: input.body,
+          rating: input.rating,
+        },
+        author: {
+          ...(input.authorDisplayName ? { displayName: input.authorDisplayName } : {}),
+          ...(input.email ? { email: input.email } : {}),
+        },
+        source: "onsite",
+        collectionMethod: "unsolicited",
+        verification: { status: "unverified", method: "none" },
+      });
+    },
+  };
+}

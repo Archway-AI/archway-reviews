@@ -1,11 +1,11 @@
-import { hkdfSync } from "node:crypto";
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 
 /**
  * The secret-store port. A key is per tenant and per purpose, and carries a key id so keys can
  * rotate (§5.6). Rotating changes every value computed with the key, so a row stores the id of
  * the key that made it and the old key stays readable until a re-key job ends (§7.2).
  */
-export type KeyPurpose = "email";
+export type KeyPurpose = "email" | "collection_link" | "order_pii" | "import_key" | "feed_token";
 
 export interface Keyring {
   /** The key id new values are made with for this tenant. A tenant can rotate alone. */
@@ -58,4 +58,43 @@ export function derivedKeyring(
       );
     },
   };
+}
+
+/** Encrypts short per-tenant secrets/PII with AES-256-GCM using a purpose-bound HKDF key. */
+export function encryptTenantText(
+  keyring: Keyring,
+  tenantId: string,
+  purpose: KeyPurpose,
+  plaintext: string,
+): { readonly keyId: string; readonly ciphertext: string } {
+  const keyId = keyring.currentKeyId(tenantId);
+  const key = keyring.tenantKey(tenantId, keyId, purpose);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(`${tenantId}:${purpose}`, "utf8"));
+  const enc = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    keyId,
+    ciphertext: Buffer.concat([iv, tag, enc]).toString("base64url"),
+  };
+}
+
+export function decryptTenantText(
+  keyring: Keyring,
+  tenantId: string,
+  purpose: KeyPurpose,
+  keyId: string,
+  ciphertext: string,
+): string {
+  const key = keyring.tenantKey(tenantId, keyId, purpose);
+  const raw = Buffer.from(ciphertext, "base64url");
+  if (raw.byteLength < 28) throw new Error("malformed ciphertext");
+  const iv = raw.subarray(0, 12);
+  const tag = raw.subarray(12, 28);
+  const data = raw.subarray(28);
+  const decipher = createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAAD(Buffer.from(`${tenantId}:${purpose}`, "utf8"));
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
 }

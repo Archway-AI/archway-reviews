@@ -17,6 +17,9 @@
     "boundaries:check": "node scripts/check-boundaries.ts"
   },
   "dependencies": {
+    "@archwayai/host-kit": "0.1.0",
+    "@archwayai/sender-port": "0.1.1",
+    "@archwayai/workflow-kit": "0.1.0",
     "pg": "8.20.0"
   },
   "devDependencies": {

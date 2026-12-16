@@ -1,0 +1,265 @@
+import { createHash } from "node:crypto";
+
+/** Max 10 MB per image and 5 images per review (§5.6). */
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_IMAGES_PER_REVIEW = 5;
+
+export type AllowedImageMime = "image/jpeg" | "image/png" | "image/webp";
+
+export type SanitizeImageResult =
+  | {
+      readonly ok: true;
+      readonly mimeType: AllowedImageMime;
+      readonly extension: "jpg" | "png" | "webp";
+      readonly width: number | null;
+      readonly height: number | null;
+      readonly sanitizedBytes: Uint8Array;
+      readonly strippedMetadata: boolean;
+      readonly sha256: string;
+    }
+  | {
+      readonly ok: false;
+      readonly error: "empty_file" | "file_too_large" | "unsupported_media_type" | "corrupt_image";
+    };
+
+function isJpeg(bytes: Uint8Array): boolean {
+  return bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+}
+
+function isPng(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  );
+}
+
+function isWebp(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 16 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  );
+}
+
+function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
+  const out: Uint8Array[] = [bytes.subarray(0, 2)]; // SOI
+  let pos = 2;
+  let width: number | null = null;
+  let height: number | null = null;
+  let strippedMetadata = false;
+
+  while (pos < bytes.length) {
+    if (bytes[pos] !== 0xff) return { ok: false, error: "corrupt_image" };
+    while (pos < bytes.length && bytes[pos] === 0xff) pos++;
+    if (pos >= bytes.length) break;
+    const marker = bytes[pos++]!;
+
+    // EOI
+    if (marker === 0xd9) {
+      out.push(new Uint8Array([0xff, 0xd9]));
+      break;
+    }
+    // Standalone restart / TEM markers have no length field
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      out.push(new Uint8Array([0xff, marker]));
+      continue;
+    }
+    if (pos + 2 > bytes.length) return { ok: false, error: "corrupt_image" };
+    const segLen = (bytes[pos]! << 8) | bytes[pos + 1]!;
+    if (segLen < 2 || pos + segLen > bytes.length) return { ok: false, error: "corrupt_image" };
+
+    // SOS: copy header + remaining entropy-coded data through EOI verbatim
+    if (marker === 0xda) {
+      out.push(new Uint8Array([0xff, marker]), bytes.subarray(pos));
+      break;
+    }
+
+    // SOF0 / SOF1 / SOF2 frame dimensions
+    if ((marker === 0xc0 || marker === 0xc1 || marker === 0xc2) && segLen >= 7) {
+      height = (bytes[pos + 3]! << 8) | bytes[pos + 4]!;
+      width = (bytes[pos + 5]! << 8) | bytes[pos + 6]!;
+    }
+
+    // Strip EXIF/XMP/IPTC/ICC APP1..APP15 (0xE1..0xEF) and COM comments (0xFE)
+    const isMetadataSegment = (marker >= 0xe1 && marker <= 0xef) || marker === 0xfe;
+    if (isMetadataSegment) {
+      strippedMetadata = true;
+    } else {
+      out.push(new Uint8Array([0xff, marker]), bytes.subarray(pos, pos + segLen));
+    }
+    pos += segLen;
+  }
+
+  const total = out.reduce((acc, chunk) => acc + chunk.byteLength, 0);
+  const sanitized = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of out) {
+    sanitized.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return {
+    ok: true,
+    mimeType: "image/jpeg",
+    extension: "jpg",
+    width,
+    height,
+    sanitizedBytes: sanitized,
+    strippedMetadata,
+    sha256: createHash("sha256").update(sanitized).digest("hex"),
+  };
+}
+
+const PNG_KEEP_CHUNKS = new Set(["IHDR", "PLTE", "tRNS", "IDAT", "IEND", "gAMA", "sRGB", "cHRM"]);
+
+function sanitizePng(bytes: Uint8Array): SanitizeImageResult {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const out: Uint8Array[] = [bytes.subarray(0, 8)];
+  let pos = 8;
+  let width: number | null = null;
+  let height: number | null = null;
+  let strippedMetadata = false;
+  let sawIend = false;
+
+  while (pos + 12 <= bytes.length) {
+    const length = view.getUint32(pos, false);
+    const type = String.fromCharCode(
+      bytes[pos + 4]!,
+      bytes[pos + 5]!,
+      bytes[pos + 6]!,
+      bytes[pos + 7]!,
+    );
+    const chunkTotal = 12 + length;
+    if (pos + chunkTotal > bytes.length) return { ok: false, error: "corrupt_image" };
+
+    if (type === "IHDR" && length >= 8) {
+      width = view.getUint32(pos + 8, false);
+      height = view.getUint32(pos + 12, false);
+    }
+
+    if (PNG_KEEP_CHUNKS.has(type)) {
+      out.push(bytes.subarray(pos, pos + chunkTotal));
+    } else {
+      strippedMetadata = true;
+    }
+
+    pos += chunkTotal;
+    if (type === "IEND") {
+      sawIend = true;
+      break;
+    }
+  }
+
+  if (!sawIend || width === null || height === null) {
+    return { ok: false, error: "corrupt_image" };
+  }
+
+  const total = out.reduce((acc, chunk) => acc + chunk.byteLength, 0);
+  const sanitized = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of out) {
+    sanitized.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return {
+    ok: true,
+    mimeType: "image/png",
+    extension: "png",
+    width,
+    height,
+    sanitizedBytes: sanitized,
+    strippedMetadata,
+    sha256: createHash("sha256").update(sanitized).digest("hex"),
+  };
+}
+
+function sanitizeWebp(bytes: Uint8Array): SanitizeImageResult {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const chunks: Uint8Array[] = [];
+  let pos = 12;
+  let width: number | null = null;
+  let height: number | null = null;
+  let strippedMetadata = false;
+
+  while (pos + 8 <= bytes.length) {
+    const fourcc = String.fromCharCode(
+      bytes[pos]!,
+      bytes[pos + 1]!,
+      bytes[pos + 2]!,
+      bytes[pos + 3]!,
+    );
+    const chunkSize = view.getUint32(pos + 4, true);
+    const padded = chunkSize + (chunkSize % 2);
+    if (pos + 8 + chunkSize > bytes.length) return { ok: false, error: "corrupt_image" };
+
+    if (fourcc === "EXIF" || fourcc === "XMP ") {
+      strippedMetadata = true;
+    } else {
+      const sliceEnd = Math.min(bytes.length, pos + 8 + padded);
+      const copy = new Uint8Array(bytes.subarray(pos, sliceEnd));
+      if (fourcc === "VP8X" && chunkSize >= 10) {
+        // Clear EXIF (bit 3) and XMP (bit 2) flags in VP8X header byte
+        copy[8] = copy[8]! & ~0x0c;
+        width = 1 + (copy[12]! | (copy[13]! << 8) | (copy[14]! << 16));
+        height = 1 + (copy[15]! | (copy[16]! << 8) | (copy[17]! << 16));
+      } else if (fourcc === "VP8 " && chunkSize >= 10 && width === null) {
+        const w = view.getUint16(pos + 14, true) & 0x3fff;
+        const h = view.getUint16(pos + 16, true) & 0x3fff;
+        if (w > 0 && h > 0) {
+          width = w;
+          height = h;
+        }
+      }
+      chunks.push(copy);
+    }
+    pos += 8 + padded;
+  }
+
+  const bodyBytes = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+  const sanitized = new Uint8Array(12 + bodyBytes);
+  sanitized.set(bytes.subarray(0, 12), 0);
+  new DataView(sanitized.buffer).setUint32(4, 4 + bodyBytes, true);
+  let offset = 12;
+  for (const chunk of chunks) {
+    sanitized.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return {
+    ok: true,
+    mimeType: "image/webp",
+    extension: "webp",
+    width,
+    height,
+    sanitizedBytes: sanitized,
+    strippedMetadata,
+    sha256: createHash("sha256").update(sanitized).digest("hex"),
+  };
+}
+
+/**
+ * Validates image bytes strictly by magic-byte content sniffing (never file extension or header),
+ * enforces the 10 MB limit, extracts dimensions, and strips EXIF/GPS/XMP/comment metadata.
+ */
+export function inspectAndSanitizeImage(bytes: Uint8Array): SanitizeImageResult {
+  if (bytes.byteLength === 0) return { ok: false, error: "empty_file" };
+  if (bytes.byteLength > MAX_IMAGE_BYTES) return { ok: false, error: "file_too_large" };
+  if (isJpeg(bytes)) return sanitizeJpeg(bytes);
+  if (isPng(bytes)) return sanitizePng(bytes);
+  if (isWebp(bytes)) return sanitizeWebp(bytes);
+  return { ok: false, error: "unsupported_media_type" };
+}
