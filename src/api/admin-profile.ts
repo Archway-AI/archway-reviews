@@ -65,13 +65,13 @@ export function createAdminProfileHandler(
   deps: AdminProfileHandlerDeps,
 ): (request: Request) => Promise<Response> {
   return async (request) => {
-    const auth = await deps.authenticate(request);
-    if (!auth) return jsonResponse(401, { error: "unauthorized" });
-
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "");
-
     try {
+      const auth = await deps.authenticate(request);
+      if (!auth) return jsonResponse(401, { error: "unauthorized" });
+
+      const url = new URL(request.url);
+      const path = url.pathname.replace(/\/+$/, "");
+
       if (request.method === "GET" && path === "/v1/admin/profile") {
         const exported = await deps.core.exportProfile(auth.tenantId);
         return jsonResponse(200, exported);
@@ -95,7 +95,10 @@ export function createAdminProfileHandler(
           !body ||
           !("proposal" in body) ||
           typeof body.expectedVersion !== "number" ||
-          typeof body.planHash !== "string"
+          !Number.isSafeInteger(body.expectedVersion) ||
+          body.expectedVersion < 1 ||
+          typeof body.planHash !== "string" ||
+          !/^[0-9a-f]{64}$/i.test(body.planHash)
         ) {
           return jsonResponse(400, {
             error: "profile_invalid",

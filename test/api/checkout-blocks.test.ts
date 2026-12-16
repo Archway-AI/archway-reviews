@@ -20,8 +20,45 @@ describe("POST /v1/checkout-blocks/render (CHECKOUTBLOCKS1 signed contract)", ()
   });
   afterAll(() => w.close());
 
+  it("cancels an oversized stream as soon as it crosses 256 KiB", async () => {
+    let cancelled = false;
+    let chunks = 0;
+    const body = new ReadableStream(
+      {
+        pull(controller) {
+          if (++chunks > 3) controller.close();
+          else controller.enqueue(new Uint8Array(131072));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const handler = createCheckoutBlocksHandler({
+      cro: createCheckoutCroService({ ...w, tenantSecret: () => "secret" }),
+      resolveTenant: async () => ({ tenantId: "tenant", signingSecret: "secret" }),
+      clock: w.clock,
+    });
+    const init = {
+      method: "POST",
+      headers: { "x-archway-timestamp": String(w.clock.now().getTime() / 1000) },
+      body,
+      duplex: "half" as const,
+    };
+    const response = await handler(
+      new Request("https://reviews.invalid/v1/checkout-blocks/render", init),
+    );
+    expect(response.status).toBe(413);
+    expect(cancelled).toBe(true);
+    expect(chunks).toBe(3);
+  });
+
   it("verifies X-Archway-Signature, rejects bad signatures with 401, and serves typed blocks", async () => {
-    const { id: tenantId, publicKey } = await w.tenant("signed-cro.example.com");
+    const { id: tenantId, publicKey } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "signed-cro.example.com",
+    });
     const secret = "checkout-hmac-signing-secret-32b";
     const plan = await w.core.planProfile(tenantId, pilotProfile);
     await w.core.applyProfile(tenantId, pilotProfile, plan, lead);
@@ -64,11 +101,52 @@ describe("POST /v1/checkout-blocks/render (CHECKOUTBLOCKS1 signed contract)", ()
       currencyCode: "USD",
     });
 
+    const timestamp = String(Math.floor(w.clock.now().getTime() / 1000));
+    const request = (signature: string, ts?: string) =>
+      new Request("https://reviews.invalid/v1/checkout-blocks/render", {
+        method: "POST",
+        body: payload,
+        headers: {
+          "x-archway-public-key": publicKey,
+          "x-archway-signature": signature,
+          ...(ts === undefined ? {} : { "x-archway-timestamp": ts }),
+        },
+      });
+    const legacy = signCheckoutBlockPayload(payload, secret);
+    expect((await handler(request(legacy))).status).toBe(401);
+    expect((await handler(request(legacy, timestamp))).status).toBe(401);
+    const compatibilityHandler = createCheckoutBlocksHandler({
+      cro,
+      clock: w.clock,
+      allowLegacyUnsignedTimestamp: true,
+      resolveTenant: async () => ({ tenantId, signingSecret: secret }),
+    });
+    expect((await compatibilityHandler(request(legacy))).status).toBe(200);
+    expect((await compatibilityHandler(request(legacy, timestamp))).status).toBe(401);
+    for (const offset of [-300, 300]) {
+      const ts = String(Number(timestamp) + offset);
+      expect(
+        (await handler(request(signCheckoutBlockPayload(payload, secret, ts), ts))).status,
+      ).toBe(200);
+    }
+    for (const offset of [-301, 301]) {
+      const ts = String(Number(timestamp) + offset);
+      expect(
+        (await handler(request(signCheckoutBlockPayload(payload, secret, ts), ts))).status,
+      ).toBe(401);
+    }
+    const signed = signCheckoutBlockPayload(payload, secret, timestamp);
+    expect(signed).toBe(signCheckoutBlockPayload(timestamp + "." + payload, secret));
+    expect((await handler(request(signed, String(Number(timestamp) + 1)))).status).toBe(401);
     // Missing signature -> 401
     const noSig = await handler(
       new Request("https://reviews.invalid/v1/checkout-blocks/render", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-archway-public-key": publicKey },
+        headers: {
+          "content-type": "application/json",
+          "x-archway-timestamp": timestamp,
+          "x-archway-public-key": publicKey,
+        },
         body: payload,
       }),
     );
@@ -80,6 +158,7 @@ describe("POST /v1/checkout-blocks/render (CHECKOUTBLOCKS1 signed contract)", ()
         method: "POST",
         headers: {
           "content-type": "application/json",
+          "x-archway-timestamp": timestamp,
           "x-archway-public-key": publicKey,
           "x-archway-signature": "v1=" + "0".repeat(64),
         },
@@ -89,18 +168,7 @@ describe("POST /v1/checkout-blocks/render (CHECKOUTBLOCKS1 signed contract)", ()
     expect(badSig.status).toBe(401);
 
     // Valid signature -> 200 with strictly typed blocks
-    const sig = signCheckoutBlockPayload(payload, secret);
-    const okRes = await handler(
-      new Request("https://reviews.invalid/v1/checkout-blocks/render", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-archway-public-key": publicKey,
-          "x-archway-signature": sig,
-        },
-        body: payload,
-      }),
-    );
+    const okRes = await handler(request(signed, timestamp));
     expect(okRes.status).toBe(200);
     const json = (await okRes.json()) as { blocks: Array<{ type: string; experiment?: unknown }> };
     expect(json.blocks.length).toBeGreaterThanOrEqual(1);

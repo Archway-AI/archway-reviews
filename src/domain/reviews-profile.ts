@@ -80,6 +80,7 @@ export interface WidgetsConfig {
 
 export interface RatingBannerBlockSpec {
   readonly type: "rating_banner";
+  readonly verifiedOnly?: boolean;
   readonly scoreMode: "live" | "fixed";
   readonly fallbackScore?: string;
   readonly minReviewsToShow: number;
@@ -153,6 +154,7 @@ export interface ExperimentVariantBlockEntry {
 
 export interface CheckoutCroVariantConfig {
   readonly variantKey: string;
+  readonly isHoldout?: boolean;
   readonly weight: number;
   readonly blocks: readonly ExperimentVariantBlockEntry[];
 }
@@ -256,6 +258,10 @@ export const DEFAULT_REVIEWS_PROFILE: ReviewsProfileV1 = {
   widgets: DEFAULT_WIDGETS_CONFIG,
   checkoutCro: DEFAULT_CHECKOUT_CRO_CONFIG,
 };
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 const HEX_COLOR = /^#[0-9A-Fa-f]{6}$/;
 const SECRET_SLOT = /^[A-Z][A-Z0-9_]{1,63}$/;
@@ -404,10 +410,22 @@ function checkPlainText(
   if (hasControlChars(trimmed)) {
     issues.push(`${label} contains control characters`);
   }
+  if (
+    trimmed.length <= maxLen &&
+    label.startsWith("checkoutCro.") &&
+    /[\w.%+-]+@[\w.-]+\.[a-z]{2,}/i.test(trimmed)
+  ) {
+    issues.push(`${label} must not contain an email address`);
+  }
   return trimmed;
 }
 
-function checkHttpsUrl(value: unknown, label: string, issues: string[]): string {
+function checkHttpsUrl(
+  value: unknown,
+  label: string,
+  issues: string[],
+  kind: "storefront" | "asset",
+): string {
   if (typeof value !== "string") {
     issues.push(`${label} must be an https:// URL`);
     return "";
@@ -417,6 +435,17 @@ function checkHttpsUrl(value: unknown, label: string, issues: string[]): string 
     if (parsed.protocol !== "https:") {
       issues.push(`${label} must use https://`);
       return "";
+    }
+    if (parsed.username || parsed.password) {
+      issues.push(`${label} must not include userinfo`);
+      return "";
+    }
+    if (kind === "asset") {
+      if (value.includes("#") || /\p{Cc}/u.test(value)) {
+        issues.push(`${label} must not include a fragment or control characters`);
+        return "";
+      }
+      return parsed.origin + parsed.pathname + parsed.search;
     }
     return parsed.origin + parsed.pathname.replace(/\/+$/, "");
   } catch {
@@ -473,7 +502,13 @@ function parseHostBinding(
   let storefrontBaseUrl = base.storefrontBaseUrl;
   if (raw.storefrontBaseUrl !== undefined) {
     if (raw.storefrontBaseUrl === null) storefrontBaseUrl = null;
-    else storefrontBaseUrl = checkHttpsUrl(raw.storefrontBaseUrl, "host.storefrontBaseUrl", issues);
+    else
+      storefrontBaseUrl = checkHttpsUrl(
+        raw.storefrontBaseUrl,
+        "host.storefrontBaseUrl",
+        issues,
+        "storefront",
+      );
   }
   let secretSlots = base.secretSlots;
   if (raw.secretSlots !== undefined) {
@@ -527,12 +562,16 @@ export function parseRequestPolicy(
   raw: unknown,
   base: RequestPolicyConfig = DEFAULT_REQUEST_POLICY,
 ): RequestPolicyConfig {
-  const forbidden = findForbiddenSignals(raw, "requestPolicy");
+  if (raw === undefined) return base;
+  if (!isRecord(raw)) failInvalid(["requestPolicy must be an object"]);
+  // Merchant contact details and product identifiers are literals, never eligibility rules.
+  const forbidden = findForbiddenSignals(
+    { ...raw, senderName: null, senderDomain: null, postalAddress: null, excludedProductIds: null },
+    "requestPolicy",
+  );
   if (forbidden.length > 0) {
     throw new ReviewError("policy_names_forbidden_signal", { paths: forbidden });
   }
-  if (raw === undefined) return base;
-  if (!isRecord(raw)) failInvalid(["requestPolicy must be an object"]);
   const issues: string[] = [];
   rejectUnknownKeys(
     raw,
@@ -770,6 +809,7 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
         raw,
         [
           "type",
+          "verifiedOnly",
           "scoreMode",
           "fallbackScore",
           "minReviewsToShow",
@@ -787,6 +827,9 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
         `${prefix}.`,
         issues,
       );
+      if (raw.verifiedOnly !== undefined && typeof raw.verifiedOnly !== "boolean") {
+        issues.push(`${prefix}.verifiedOnly must be boolean`);
+      }
       const scoreMode = raw.scoreMode ?? "live";
       if (scoreMode !== "live" && scoreMode !== "fixed") {
         issues.push(`${prefix}.scoreMode must be 'live' or 'fixed'`);
@@ -829,6 +872,7 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
       const textColor = checkOptionalHex(raw.textColor, `${prefix}.textColor`, issues);
       return {
         type: "rating_banner",
+        ...(typeof raw.verifiedOnly === "boolean" ? { verifiedOnly: raw.verifiedOnly } : {}),
         scoreMode: scoreMode === "fixed" ? "fixed" : "live",
         ...(fallbackScore !== undefined ? { fallbackScore } : {}),
         minReviewsToShow,
@@ -868,7 +912,7 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
           icon = item.icon as BuiltinTrustIcon;
         } else if (isRecord(item.icon)) {
           rejectUnknownKeys(item.icon, ["url", "alt"], `${p}.icon.`, issues);
-          const url = checkHttpsUrl(item.icon.url, `${p}.icon.url`, issues);
+          const url = checkHttpsUrl(item.icon.url, `${p}.icon.url`, issues, "asset");
           const alt = checkPlainText(item.icon.alt, 1, 60, `${p}.icon.alt`, issues);
           icon = { url, alt };
         } else {
@@ -1025,7 +1069,7 @@ function parseCheckoutCro(
     }
   }
   blocks = blocks.toSorted(
-    (a, b) => a.slot.localeCompare(b.slot) || a.order - b.order || a.id.localeCompare(b.id),
+    (a, b) => compareCodeUnits(a.slot, b.slot) || a.order - b.order || compareCodeUnits(a.id, b.id),
   );
 
   let experiments: CheckoutCroExperimentConfig[] = [...base.experiments];
@@ -1097,7 +1141,10 @@ function parseCheckoutCro(
               issues.push(`${vp} must be an object`);
               return { variantKey: `invalid-${vIdx}`, weight: 0, blocks: [] };
             }
-            rejectUnknownKeys(v, ["variantKey", "weight", "blocks"], `${vp}.`, issues);
+            rejectUnknownKeys(v, ["variantKey", "weight", "blocks", "isHoldout"], `${vp}.`, issues);
+            if (v.isHoldout !== undefined && typeof v.isHoldout !== "boolean") {
+              issues.push(`${vp}.isHoldout must be boolean`);
+            }
             const variantKey =
               typeof v.variantKey === "string" && SLUG_ID.test(v.variantKey)
                 ? v.variantKey
@@ -1135,14 +1182,19 @@ function parseCheckoutCro(
                   const block = parseBlockSpec(b.block, `${bp}.block`, issues);
                   return { id, order, block };
                 })
-                .toSorted((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+                .toSorted((a, b) => a.order - b.order || compareCodeUnits(a.id, b.id));
             }
-            return { variantKey, weight, blocks: vBlocks };
+            return {
+              variantKey,
+              weight,
+              blocks: vBlocks,
+              ...(typeof v.isHoldout === "boolean" ? { isHoldout: v.isHoldout } : {}),
+            };
           });
           if (totalWeight !== 100) {
             issues.push(`${p}.variants weights must sum to 100 (got ${totalWeight})`);
           }
-          variants = variants.toSorted((a, b) => a.variantKey.localeCompare(b.variantKey));
+          variants = variants.toSorted((a, b) => compareCodeUnits(a.variantKey, b.variantKey));
         }
 
         let winnerVariantKey: string | null = null;
@@ -1174,7 +1226,7 @@ function parseCheckoutCro(
       });
     }
   }
-  experiments = experiments.toSorted((a, b) => a.experimentId.localeCompare(b.experimentId));
+  experiments = experiments.toSorted((a, b) => compareCodeUnits(a.experimentId, b.experimentId));
 
   return { blocks, experiments };
 }
@@ -1244,7 +1296,7 @@ export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
   const entries = Object.entries(value as Record<string, unknown>)
     .filter(([, v]) => v !== undefined)
-    .toSorted(([a], [b]) => a.localeCompare(b));
+    .toSorted(([a], [b]) => compareCodeUnits(a, b));
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
 }
 

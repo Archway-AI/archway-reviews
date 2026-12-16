@@ -7,6 +7,7 @@ export interface VariantAggregateInput {
   readonly variantKey: string;
   readonly sessions: number;
   readonly orders: number;
+  readonly convertedSessions?: number;
   readonly revenueCents: number;
   readonly revenueSqSumCents: number;
 }
@@ -78,20 +79,20 @@ function twoTailedPValue(z: number): number {
 }
 
 /**
- * Deterministic Bayesian probability P(p_treat > p_ctrl) under Beta(1 + orders, 1 + failures).
+ * Deterministic Bayesian probability P(p_treat > p_ctrl) under Beta(1 + conversions, 1 + failures).
  * Uses normal approximation to the Beta posterior difference (highly accurate and O(1)) with
  * exact closed-form midpoint check when samples are tiny.
  */
 function bayesianProbBeatControl(
-  ctrlOrders: number,
+  ctrlConversions: number,
   ctrlSessions: number,
-  treatOrders: number,
+  treatConversions: number,
   treatSessions: number,
 ): number {
-  const a1 = Math.max(0, ctrlOrders) + 1;
-  const b1 = Math.max(0, ctrlSessions - ctrlOrders) + 1;
-  const a2 = Math.max(0, treatOrders) + 1;
-  const b2 = Math.max(0, treatSessions - treatOrders) + 1;
+  const a1 = Math.max(0, ctrlConversions) + 1;
+  const b1 = Math.max(0, ctrlSessions - ctrlConversions) + 1;
+  const a2 = Math.max(0, treatConversions) + 1;
+  const b2 = Math.max(0, treatSessions - treatConversions) + 1;
 
   const mean1 = a1 / (a1 + b1);
   const var1 = (a1 * b1) / ((a1 + b1) * (a1 + b1) * (a1 + b1 + 1));
@@ -133,6 +134,36 @@ export function isCompletionSignificant(
   return pValue !== null && pValue < alpha && controlSessions >= 30 && sessions >= 30;
 }
 
+export function variantRates(input: VariantAggregateInput) {
+  const { sessions, orders, revenueCents } = input;
+  const convertedSessions = Math.max(0, Math.min(input.convertedSessions ?? orders, sessions));
+  return {
+    convertedSessions,
+    completionRate: sessions > 0 ? convertedSessions / sessions : 0,
+    revenuePerSessionCents: sessions > 0 ? revenueCents / sessions : 0,
+    aovCents: orders > 0 ? revenueCents / orders : 0,
+  };
+}
+
+export function liftDeltas(
+  variant: ReturnType<typeof variantRates>,
+  control: ReturnType<typeof variantRates>,
+) {
+  const completionRateAbsolute = variant.completionRate - control.completionRate;
+  const rpsDeltaCents = variant.revenuePerSessionCents - control.revenuePerSessionCents;
+  const aovDeltaCents = variant.aovCents - control.aovCents;
+  return {
+    completionRateAbsolute,
+    completionRateRelative:
+      control.completionRate > 0 ? completionRateAbsolute / control.completionRate : null,
+    rpsDeltaCents,
+    rpsRelative:
+      control.revenuePerSessionCents > 0 ? rpsDeltaCents / control.revenuePerSessionCents : null,
+    aovDeltaCents,
+    aovRelative: control.aovCents > 0 ? aovDeltaCents / control.aovCents : null,
+  };
+}
+
 export function computeExperimentLift(
   experimentId: string,
   inputs: readonly VariantAggregateInput[],
@@ -140,39 +171,29 @@ export function computeExperimentLift(
 ): ExperimentLiftReport {
   const { sorted, control } = resolveExperimentVariants(inputs, options.controlVariantKey ?? null);
 
-  const controlRate = control && control.sessions > 0 ? control.orders / control.sessions : 0;
-  const controlRps = control && control.sessions > 0 ? control.revenueCents / control.sessions : 0;
-  const controlAov = control && control.orders > 0 ? control.revenueCents / control.orders : 0;
+  const controlRates = control && variantRates(control);
   const controlRpsVar = control
     ? rpsVariance(control.sessions, control.revenueCents, control.revenueSqSumCents)
     : 0;
 
   const variants: VariantLiftMetrics[] = sorted.map((v) => {
     const sessions = Math.max(0, v.sessions);
-    const orders = Math.max(
-      0,
-      Math.min(v.orders, sessions > 0 ? Math.max(v.orders, sessions) : v.orders),
-    );
-    const completionRate = sessions > 0 ? orders / sessions : 0;
-    const revenuePerSessionCents = sessions > 0 ? v.revenueCents / sessions : 0;
-    const aovCents = orders > 0 ? v.revenueCents / orders : 0;
+    const orders = Math.max(0, v.orders);
+    const rates = variantRates(v);
+    const { convertedSessions, completionRate, revenuePerSessionCents, aovCents } = rates;
 
     let liftVsControl: VariantLiftComparison | null = null;
-    if (control && v.variantKey !== control.variantKey) {
-      const completionRateAbsolute = completionRate - controlRate;
-      const completionRateRelative = controlRate > 0 ? completionRateAbsolute / controlRate : null;
-      const rpsDeltaCents = revenuePerSessionCents - controlRps;
-      const rpsRelative = controlRps > 0 ? rpsDeltaCents / controlRps : null;
-      const aovDeltaCents = aovCents - controlAov;
-      const aovRelative = controlAov > 0 ? aovDeltaCents / controlAov : null;
+    if (control && controlRates && v.variantKey !== control.variantKey) {
+      const deltas = liftDeltas(rates, controlRates);
 
       let completionZScore: number | null = null;
       let completionPValue: number | null = null;
       if (control.sessions > 0 && sessions > 0) {
-        const pooled = (control.orders + orders) / (control.sessions + sessions);
+        const pooled =
+          (controlRates.convertedSessions + convertedSessions) / (control.sessions + sessions);
         const se = Math.sqrt(pooled * (1 - pooled) * (1 / control.sessions + 1 / sessions));
         if (se > 0) {
-          completionZScore = (completionRate - controlRate) / se;
+          completionZScore = deltas.completionRateAbsolute / se;
           completionPValue = twoTailedPValue(completionZScore);
         }
       }
@@ -183,15 +204,15 @@ export function computeExperimentLift(
         const treatVar = rpsVariance(sessions, v.revenueCents, v.revenueSqSumCents);
         const se = Math.sqrt(controlRpsVar / control.sessions + treatVar / sessions);
         if (se > 0) {
-          rpsZScore = rpsDeltaCents / se;
+          rpsZScore = deltas.rpsDeltaCents / se;
           rpsPValue = twoTailedPValue(rpsZScore);
         }
       }
 
       const bayesianProbToBeatControl = bayesianProbBeatControl(
-        control.orders,
+        controlRates.convertedSessions,
         control.sessions,
-        orders,
+        convertedSessions,
         sessions,
       );
       const isStatisticallySignificant = isCompletionSignificant(
@@ -202,12 +223,7 @@ export function computeExperimentLift(
       );
 
       liftVsControl = {
-        completionRateRelative,
-        completionRateAbsolute,
-        rpsRelative,
-        rpsDeltaCents,
-        aovRelative,
-        aovDeltaCents,
+        ...deltas,
         completionZScore,
         completionPValue,
         rpsZScore,

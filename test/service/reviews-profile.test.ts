@@ -28,7 +28,10 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
   afterAll(() => w.close());
 
   it("exports, plans, applies, syncs publish_policy & request_policy, and rolls back cleanly", async () => {
-    const { id } = await w.tenant("pilot-books.example.com");
+    const { id } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "pilot-books.example.com",
+    });
     const before = await w.core.exportProfile(id);
     expect(before.version).toBe(1);
     expect(before.profile.schemaVersion).toBe(REVIEWS_PROFILE_SCHEMA_VERSION);
@@ -50,6 +53,11 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
     const after = await w.core.exportProfile(id);
     expect(after.version).toBe(2);
     expect(after.profile).toEqual(plan.desired);
+    const live = await w.pool.query(
+      "select config from request_policy where tenant_id = $1 order by version desc limit 1",
+      [id],
+    );
+    expect(live.rows).toEqual([{ config: after.profile.requestPolicy }]);
 
     // Re-applying exported profile is a zero-diff idempotent no-op.
     const noopPlan = await w.core.planProfile(id, after.profile);
@@ -86,8 +94,47 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
     expect((await w.core.exportProfile(id)).profile).toEqual(before.profile);
   });
 
-  it("enforces person-only approval, optimistic concurrency, and tenant/plan binding", async () => {
+  it("backfills a pre-0003 profile from live policies and supports an approved retry", async () => {
+    const { id } = await w.core.createTenant({ host: "commerce", shopKey: "old.example.com" });
+    const legacy = {
+      schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+      publishPolicy: { deadline_days: 5 },
+      requestPolicy: { delayDays: 3 },
+    };
+    await w.core.applyProfile(id, legacy, await w.core.planProfile(id, legacy), lead);
+    await w.pool.query("delete from tenant_profile_revision where tenant_id = $1", [id]);
+    const before = await w.core.exportProfile(id);
+    expect(before.version).toBe(1);
+    const plan = await w.core.planProfile(id, pilotFixture);
+    expect(plan.baseVersion).toBe(1);
+    await expect(w.core.applyProfile(id, pilotFixture, plan, lead)).resolves.toEqual({
+      version: 2,
+      changed: true,
+    });
+    const baseline = await w.pool.query(
+      "select profile from tenant_profile_revision where tenant_id = $1 and version = 1",
+      [id],
+    );
+    expect(baseline.rows).toEqual([{ profile: before.profile }]);
+    expect(before.profile).toMatchObject({ ...legacy, host: { kind: "commerce" } });
+    await expect(w.core.applyProfile(id, pilotFixture, plan, lead)).resolves.toEqual({
+      version: 2,
+      changed: false,
+    });
+  });
+
+  it("rejects an approved profile that changes the tenant's registered host", async () => {
     const { id } = await w.tenant();
+    const before = await w.core.exportProfile(id);
+    const plan = await w.core.planProfile(id, pilotFixture);
+    await expect(w.core.applyProfile(id, pilotFixture, plan, lead)).rejects.toMatchObject({
+      code: "invalid_command",
+    });
+    expect(await w.core.exportProfile(id)).toEqual(before);
+  });
+
+  it("enforces person-only approval, optimistic concurrency, and tenant/plan binding", async () => {
+    const { id } = await w.core.createTenant({ host: "commerce", shopKey: "competing-profile" });
     const other = (await w.core.createTenant({ host: "commerce", shopKey: "other-profile" })).id;
     const plan = await w.core.planProfile(id, pilotFixture);
 
@@ -114,7 +161,7 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
     });
   });
 
-  it("enforces PG18 FORCE ROW LEVEL SECURITY on tenant_profile_revision for non-superuser roles", async () => {
+  it("enforces PG18 FORCE ROW LEVEL SECURITY on request policies and append-only profile revisions", async () => {
     const t1 = await w.tenant("rls-shop-1.myshopify.com");
     const t2 = await w.tenant("rls-shop-2.myshopify.com");
 
@@ -130,7 +177,7 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
       `);
       await client.query("grant usage on schema public to reviews_rls_tester");
       await client.query(
-        "grant select, insert, update, delete on tenant_profile_revision to reviews_rls_tester",
+        "grant select, insert, update, delete on tenant_profile_revision, request_policy to reviews_rls_tester",
       );
 
       await client.query("begin");
@@ -139,6 +186,7 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
       // Without app.tenant_id set, zero rows are visible and inserts fail closed.
       const noneVisible = await client.query("select tenant_id from tenant_profile_revision");
       expect(noneVisible.rows).toEqual([]);
+      expect((await client.query("select tenant_id from request_policy")).rows).toEqual([]);
 
       // With app.tenant_id = t1.id, only t1 rows are visible.
       await client.query("select set_config('app.tenant_id', $1, true)", [t1.id]);
@@ -148,6 +196,25 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
       expect(onlyT1.rows.length).toBeGreaterThanOrEqual(1);
       expect(onlyT1.rows.every((row) => row.tenant_id === t1.id)).toBe(true);
 
+      expect((await client.query("select tenant_id from request_policy")).rows).toEqual([
+        { tenant_id: t1.id },
+      ]);
+      expect(
+        (await client.query("update tenant_profile_revision set approved_by_id = 'changed'"))
+          .rowCount,
+      ).toBe(0);
+      expect((await client.query("delete from tenant_profile_revision")).rowCount).toBe(0);
+
+      await client.query("savepoint request_policy_insert");
+      await expect(
+        client.query(
+          `insert into request_policy (tenant_id, version, config, approved_by_id, approved_by_role, created_at)
+          values ($1, 99, '{}'::jsonb, 'u', 'lead', now())`,
+          [t2.id],
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
+      await client.query("rollback to savepoint request_policy_insert");
+
       // Attempting to insert a row for t2 while scoped to t1 fails with RLS violation (42501).
       await expect(
         client.query(
@@ -156,15 +223,17 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
           [t2.id],
         ),
       ).rejects.toMatchObject({ code: "42501" });
-
-      await client.query("rollback");
     } finally {
+      await client.query("rollback");
       client.release();
     }
   });
 
   it("supports reviews-profile.json in scripts/reviews-config.ts CLI offline validate and diff", async () => {
-    const { id } = await w.tenant("cli-profile.myshopify.com");
+    const { id } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "cli-profile.example.com",
+    });
     const current = await w.core.exportProfile(id);
 
     expect(runCli(pilotFixture, "validate", "-").status).toBe(0);

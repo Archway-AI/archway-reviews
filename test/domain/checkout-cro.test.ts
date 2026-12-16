@@ -4,6 +4,7 @@ import {
   computeCheckoutBucket,
   computeCheckoutExposureHash,
   formatReviewCount,
+  renderCheckoutBlockSpec,
   signCheckoutBlockPayload,
   verifyCheckoutBlockSignature,
 } from "../../src/domain/checkout-cro.ts";
@@ -78,6 +79,22 @@ describe("Checkout CRO domain: signing, sticky bucketing, formatting & lift stat
     expect(formatReviewCount(842, "rounded_floor_plus", 1000)).toBe("842");
   });
 
+  it("counts converted carts for inference and all orders for AOV", () => {
+    const common = { sessions: 100, revenueCents: 6000, revenueSqSumCents: 720000 };
+    const { variants } = computeExperimentLift("exp", [
+      { ...common, variantKey: "control", orders: 40, convertedSessions: 25 },
+      { ...common, variantKey: "test", orders: 60, convertedSessions: 50 },
+      { ...common, variantKey: "legacy", orders: 101 },
+    ]);
+    expect(variants[0]?.completionRate).toBe(0.25);
+    expect(variants[1]?.completionRate).toBe(1);
+    expect(variants[2]).toMatchObject({ completionRate: 0.5, orders: 60, aovCents: 100 });
+    const lift = variants[2]!.liftVsControl!;
+    expect(lift.completionZScore).toBeCloseTo(3.6514837167, 9);
+    expect(lift.completionPValue).toBeCloseTo(0.000260729656, 9);
+    expect(lift.bayesianProbToBeatControl).toBeCloseTo(0.99991169498, 9);
+  });
+
   it("computes completion rate, RPS, AOV, relative lift, two-proportion z-test, and Bayesian probability to beat control", () => {
     const report = computeExperimentLift("exp_checkout_reviews_banner_v1", [
       {
@@ -109,5 +126,65 @@ describe("Checkout CRO domain: signing, sticky bucketing, formatting & lift stat
     expect(treatment!.liftVsControl!.completionPValue).toBeLessThan(0.005);
     expect(treatment!.liftVsControl!.isStatisticallySignificant).toBe(true);
     expect(treatment!.liftVsControl!.bayesianProbToBeatControl).toBeGreaterThan(0.99);
+  });
+});
+
+describe("Checkout review claims", () => {
+  const base = {
+    id: "block",
+    slot: "before_express_checkout",
+    order: 1,
+    summary: { publishedCount: 5, verifiedCount: 0, averageRating: 4, verifiedAverageRating: null },
+    quote: null,
+  } as const;
+  it("uses neutral copy for unverified counts and respects verified thresholds", () => {
+    const banner = {
+      type: "rating_banner",
+      scoreMode: "live",
+      minReviewsToShow: 2,
+      countFormat: "exact",
+      maxStars: 5,
+      starStyle: "stars",
+      starColor: "#FFFFFF",
+      backgroundColor: "#000000",
+      labelTemplate: "{count} Verified Reviews",
+    } as const;
+    expect(
+      renderCheckoutBlockSpec({ ...base, spec: { ...banner, verifiedOnly: false } }),
+    ).toMatchObject({ label: "5 Customer Reviews" });
+    expect(
+      renderCheckoutBlockSpec({ ...base, spec: { ...banner, verifiedOnly: true } }),
+    ).toBeNull();
+    expect(
+      renderCheckoutBlockSpec({
+        ...base,
+        summary: { ...base.summary, verifiedCount: 1, verifiedAverageRating: 5 },
+        spec: { ...banner, verifiedOnly: true, scoreMode: "fixed" },
+      }),
+    ).toBeNull();
+  });
+  it("does not imply an anonymous unverified buyer is verified and preserves incentives", () => {
+    expect(
+      renderCheckoutBlockSpec({
+        ...base,
+        spec: {
+          type: "quote_card",
+          matchMode: "store_top",
+          minRating: 4,
+          verifiedOnly: false,
+          maxBodyChars: 100,
+        },
+        quote: {
+          reviewId: "id",
+          productId: null,
+          body: "Great",
+          rating: 4,
+          authorName: null,
+          verifiedBuyer: false,
+          incentiveDisclosed: true,
+          affiliation: "none",
+        },
+      }),
+    ).toMatchObject({ authorName: "Anonymous", incentiveDisclosed: true });
   });
 });

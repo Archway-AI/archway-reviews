@@ -11,6 +11,11 @@ export async function refreshStoreRatingSummary(
   tenantId: string,
   now: Date,
 ): Promise<StoreSummarySnapshot> {
+  // A separate statement gives the aggregate a fresh snapshot after waiting.
+  await db.query(
+    "select pg_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0))",
+    [tenantId],
+  );
   const { rows } = await db.query<{
     publishedCount: number;
     verifiedCount: number;
@@ -124,6 +129,7 @@ export async function findTopPublishedQuote(
        v.body,
        r.author_display_name as "authorName",
        (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
+       coalesce((r.incentive->>'disclosed')::boolean,false) as "incentiveDisclosed",
        r.affiliation
      from review r
      join review_revision v on v.review_id = r.id and v.n = r.published_revision
@@ -151,6 +157,32 @@ export async function findTopPublishedQuote(
   return rows[0] ?? null;
 }
 
+/** The exposure primary key is the durable cart assignment. */
+export async function readCheckoutAssignment(
+  db: Db,
+  tenantId: string,
+  experimentId: string,
+  cartToken: string,
+): Promise<string | null> {
+  const { rows } = await db.query<{ variant_key: string }>(
+    "select variant_key from checkout_cro_exposure where tenant_id=$1 and experiment_id=$2 and cart_token=$3",
+    [tenantId, experimentId, cartToken],
+  );
+  return rows[0]?.variant_key ?? null;
+}
+
+export async function lockCheckoutAssignment(
+  db: Db,
+  tenantId: string,
+  experimentId: string,
+  cartToken: string,
+) {
+  // Serialize first renders even when the exposure row does not yet exist.
+  await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+    JSON.stringify([tenantId, experimentId, cartToken]),
+  ]);
+}
+
 export async function recordCheckoutExposure(
   db: Pick<Db, "query">,
   input: {
@@ -168,7 +200,11 @@ export async function recordCheckoutExposure(
     `insert into checkout_cro_exposure
        (tenant_id, experiment_id, cart_token, variant_key, slot, currency_code, subtotal_cents, exposed_at)
      values ($1, $2, $3, $4, $5, $6, $7, $8)
-     on conflict (tenant_id, experiment_id, cart_token) do nothing`,
+     on conflict (tenant_id, experiment_id, cart_token) do update
+       set variant_key = excluded.variant_key, exposed_at = excluded.exposed_at,
+           slot = excluded.slot, currency_code = excluded.currency_code,
+           subtotal_cents = excluded.subtotal_cents
+       where checkout_cro_exposure.variant_key <> excluded.variant_key`,
     [
       input.tenantId,
       input.experimentId,
@@ -287,6 +323,7 @@ export async function readExperimentAggregates(
     variantKey: string;
     sessions: string;
     orders: string;
+    convertedSessions: string;
     revenueCents: string;
     revenueSqSumCents: string;
   }>(
@@ -300,6 +337,7 @@ export async function readExperimentAggregates(
        select
          variant_key,
          count(*)::bigint as orders,
+         count(distinct cart_token) as converted_sessions,
          coalesce(sum(order_total_cents), 0)::bigint as revenue_cents,
          coalesce(sum(order_total_cents::numeric * order_total_cents::numeric), 0) as revenue_sq_sum
        from checkout_cro_order_attribution
@@ -310,6 +348,7 @@ export async function readExperimentAggregates(
        coalesce(e.variant_key, o.variant_key) as "variantKey",
        coalesce(e.sessions, 0) as sessions,
        coalesce(o.orders, 0) as orders,
+       coalesce(o.converted_sessions,0) as "convertedSessions",
        coalesce(o.revenue_cents, 0) as "revenueCents",
        coalesce(o.revenue_sq_sum, 0) as "revenueSqSumCents"
      from exp_agg e
@@ -321,6 +360,7 @@ export async function readExperimentAggregates(
     variantKey: r.variantKey,
     sessions: Number(r.sessions),
     orders: Number(r.orders),
+    convertedSessions: Number(r.convertedSessions),
     revenueCents: Number(r.revenueCents),
     revenueSqSumCents: Number(r.revenueSqSumCents),
   }));

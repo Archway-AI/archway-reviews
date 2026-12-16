@@ -1,6 +1,8 @@
+import { refreshStoreRatingSummary } from "../../src/store/checkout-cro.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { parseProfile } from "../../src/domain/reviews-profile.ts";
 import { defaultTsExperimentKernel } from "../../src/domain/experiment-kernel.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
@@ -27,6 +29,7 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({
+        incentive: { kind: "coupon", disclosed: true },
         subject: { kind: "product", productId: opts.productId },
         content: { title: "Loved it", body: opts.body, rating: opts.rating },
         author: {
@@ -46,7 +49,10 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
   }
 
   it("renders live verified rating_banner + trust_grid + product-matched quote_card within 50ms DB budget and ignores pending/rejected reviews", async () => {
-    const { id: tenantId } = await w.tenant("cro-pilot.example.com");
+    const { id: tenantId } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "cro-pilot.example.com",
+    });
     const plan = await w.core.planProfile(tenantId, pilotProfile);
     await w.core.applyProfile(tenantId, pilotProfile, plan, lead);
 
@@ -76,6 +82,7 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       tenantId,
       reviewInput({
         subject: { kind: "product", productId: "book-hero-1" },
+        order: { orderId: "pending-order", lineItemId: "pending-line" },
         content: { title: "Pending", body: "SECRET PENDING REVIEW TEXT", rating: 5 },
         verification: { status: "verified_buyer", method: "signed_link" },
       }),
@@ -151,6 +158,7 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       rating: 5,
       authorName: "Jordan M.",
       verifiedBuyer: true,
+      incentiveDisclosed: true,
     });
     expect(JSON.stringify(quoteResp)).not.toContain("SECRET PENDING REVIEW TEXT");
 
@@ -178,8 +186,108 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
     });
   });
 
+  it("holds the summary lock until the publishing transaction ends", async () => {
+    const { id } = await w.tenant();
+    const db = await w.pool.connect();
+    try {
+      await db.query("begin");
+      await db.query("select set_config('app.tenant_id',$1,true)", [id]);
+      await refreshStoreRatingSummary(db, id, w.clock.now());
+      const lock = await w.pool.query(
+        "select pg_try_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0)) as acquired",
+        [id],
+      );
+      expect(lock.rows[0].acquired).toBe(false);
+    } finally {
+      await db.query("rollback");
+      db.release();
+    }
+  });
+
+  it("keeps the first assignment across kernel changes, reconciles orders and compares against a named holdout", async () => {
+    const { id } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "cro-baseline.example.com",
+    });
+    const base = parseProfile(pilotProfile);
+    const profile = {
+      ...base,
+      checkoutCro: {
+        ...base.checkoutCro,
+        experiments: base.checkoutCro.experiments.map((exp) => ({
+          ...exp,
+          variants: exp.variants.map((v) =>
+            v.variantKey === "control" ? { ...v, variantKey: "baseline" } : v,
+          ),
+        })),
+      },
+    };
+    await w.core.applyProfile(id, profile, await w.core.planProfile(id, profile), lead);
+    const experimentId = "exp_checkout_reviews_banner_v1";
+    const computeBucket = vi.fn(() => 0);
+    const cro = createCheckoutCroService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      tenantSecret: () => "secret",
+      kernel: { ...defaultTsExperimentKernel, computeBucket },
+    });
+    const req = {
+      slot: "before_express_checkout",
+      cartToken: "first",
+      cartLines: [],
+      subtotal: 5000,
+      currencyCode: "USD",
+    };
+    const [first, repeat] = await Promise.all([
+      cro.renderBlocks(id, req),
+      cro.renderBlocks(id, req),
+    ]);
+    expect(first.meta.experiment?.variantKey).toBe("baseline");
+    expect(repeat.meta.experiment).toEqual(first.meta.experiment);
+    await cro.renderBlocks(id, { ...req, cartToken: "second" });
+    computeBucket.mockReturnValue(99);
+    expect((await cro.renderBlocks(id, req)).meta.experiment).toEqual(first.meta.experiment);
+    expect(computeBucket).toHaveBeenCalledTimes(2);
+    await cro.renderBlocks(id, { ...req, cartToken: "third" });
+    const order = {
+      orderId: "one",
+      totalCents: 100,
+      currencyCode: "USD",
+      checkoutExperiments: { [experimentId]: "product_quote", unseen: "control" },
+    };
+    expect(await cro.recordOrderAttribution(id, order)).toEqual({ recorded: 0 });
+    expect(await cro.recordOrderAttribution(id, { ...order, cartToken: "unseen" })).toEqual({
+      recorded: 0,
+    });
+    expect(await cro.recordOrderAttribution(id, { ...order, cartToken: "first" })).toEqual({
+      recorded: 1,
+    });
+    await cro.recordOrderAttribution(id, {
+      ...order,
+      cartToken: "first",
+      orderId: "two",
+      totalCents: 300,
+    });
+    const report = await cro.experimentLiftReport(id, experimentId);
+    expect(report.controlVariantKey).toBe("baseline");
+    expect(report.variants.find((v) => v.variantKey === "baseline")).toMatchObject({
+      sessions: 2,
+      orders: 2,
+      completionRate: 0.5,
+      aovCents: 200,
+    });
+    expect(
+      report.variants.find((v) => v.variantKey !== "baseline")?.liftVsControl
+        ?.completionRateAbsolute,
+    ).toBe(-0.5);
+  });
+
   it("uses the injected kernel for assignment and lift over the recorded exposure", async () => {
-    const { id: tenantId } = await w.tenant("cro-kernel.example.com");
+    const { id: tenantId } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "cro-kernel.example.com",
+    });
     const plan = await w.core.planProfile(tenantId, pilotProfile);
     await w.core.applyProfile(tenantId, pilotProfile, plan, lead);
 
@@ -210,15 +318,44 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
     expect(response.meta.experiment?.variantKey).toBe("control");
 
     const report = await cro.experimentLiftReport(tenantId, experimentId);
-    expect(computeLift).toHaveBeenCalledWith(experimentId, null, [
-      { variantKey: "control", sessions: 1, orders: 0, revenueCents: 0, revenueSqSumCents: 0 },
+    expect(computeLift).toHaveBeenCalledWith(experimentId, "control", [
+      {
+        variantKey: "control",
+        sessions: 1,
+        convertedSessions: 0,
+        orders: 0,
+        revenueCents: 0,
+        revenueSqSumCents: 0,
+      },
     ]);
     expect(report).toBe(computeLift.mock.results[0]?.value);
+
+    // A retired key must be replaced once so later orders match the newly shown variant.
+    await w.pool.query(
+      "update checkout_cro_exposure set variant_key='retired' where tenant_id=$1",
+      [tenantId],
+    );
+    const reload = {
+      slot: "before_express_checkout",
+      cartToken: "cart_kernel",
+      cartLines: [],
+      subtotal: 5000,
+      currencyCode: "USD",
+    };
+    expect((await cro.renderBlocks(tenantId, reload)).meta.experiment?.variantKey).toBe("control");
+    computeBucket.mockReturnValue(99);
+    expect((await cro.renderBlocks(tenantId, reload)).meta.experiment?.variantKey).toBe("control");
   });
 
   it("attributes orders/create idempotently, computes daily lift rollups, and enforces PG18 FORCE RLS", async () => {
-    const { id: tenantId } = await w.tenant("cro-lift.example.com");
-    const otherTenant = await w.tenant("cro-other.example.com");
+    const { id: tenantId } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "cro-lift.example.com",
+    });
+    const otherTenant = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "cro-other.example.com",
+    });
     const plan = await w.core.planProfile(tenantId, pilotProfile);
     await w.core.applyProfile(tenantId, pilotProfile, plan, lead);
 

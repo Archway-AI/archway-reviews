@@ -58,6 +58,7 @@ export interface RenderedQuoteCardBlock {
   readonly rating: number;
   readonly authorName: string;
   readonly verifiedBuyer: boolean;
+  readonly incentiveDisclosed: boolean;
   readonly insiderLabel: string | null;
   readonly matchedProductId: string | null;
   readonly reviewId: string;
@@ -123,6 +124,7 @@ export interface QuoteCandidate {
   readonly body: string;
   readonly authorName: string | null;
   readonly verifiedBuyer: boolean;
+  readonly incentiveDisclosed: boolean;
   readonly affiliation: "none" | "employee" | "affiliated";
 }
 
@@ -147,9 +149,19 @@ const INSIDER_LABELS = {
   affiliated: "Affiliated with this brand",
 } as const;
 
+function checkoutDigest(rawBody: string | Uint8Array, secret: string, timestamp?: string | number) {
+  const mac = createHmac("sha256", secret);
+  if (timestamp !== undefined) mac.update(`${timestamp}.`);
+  return mac.update(rawBody).digest();
+}
+
 /** Signs raw request bytes using Commerce's `X-Archway-Signature` (`v1=<hex>`) format. */
-export function signCheckoutBlockPayload(rawBody: string | Uint8Array, secret: string): string {
-  const hex = createHmac("sha256", secret).update(rawBody).digest("hex");
+export function signCheckoutBlockPayload(
+  rawBody: string | Uint8Array,
+  secret: string,
+  timestamp?: string | number,
+): string {
+  const hex = checkoutDigest(rawBody, secret, timestamp).toString("hex");
   return `v1=${hex}`;
 }
 
@@ -158,11 +170,12 @@ export function verifyCheckoutBlockSignature(
   rawBody: string | Uint8Array,
   signatureHeader: string | null | undefined,
   secret: string,
+  timestamp?: string | number,
 ): boolean {
   if (!secret || !signatureHeader || !signatureHeader.startsWith("v1=")) return false;
   const providedHex = signatureHeader.slice(3);
   if (!/^[0-9a-f]{64}$/i.test(providedHex)) return false;
-  const expected = createHmac("sha256", secret).update(rawBody).digest();
+  const expected = checkoutDigest(rawBody, secret, timestamp);
   const provided = Buffer.from(providedHex, "hex");
   if (provided.length !== expected.length) return false;
   return timingSafeEqual(provided, expected);
@@ -310,13 +323,11 @@ export function renderCheckoutBlockSpec(params: {
         ...expPart,
       };
     case "rating_banner": {
-      const activeCount =
-        summary.verifiedCount > 0 ? summary.verifiedCount : summary.publishedCount;
-      const activeAvg =
-        summary.verifiedCount > 0 ? summary.verifiedAverageRating : summary.averageRating;
-      if (spec.scoreMode === "live" && activeCount < spec.minReviewsToShow) {
-        if (!spec.fallbackScore || spec.minReviewsToShow > 0) return null;
-      }
+      const useVerified = spec.verifiedOnly || summary.verifiedCount > 0;
+      const activeCount = useVerified ? summary.verifiedCount : summary.publishedCount;
+      const activeAvg = useVerified ? summary.verifiedAverageRating : summary.averageRating;
+      if ((spec.verifiedOnly || spec.scoreMode === "live") && activeCount < spec.minReviewsToShow)
+        return null;
       const score =
         spec.scoreMode === "fixed"
           ? (spec.fallbackScore ?? (activeAvg !== null ? activeAvg.toFixed(1) : "5.0"))
@@ -324,7 +335,11 @@ export function renderCheckoutBlockSpec(params: {
             ? activeAvg.toFixed(1)
             : (spec.fallbackScore ?? "5.0");
       const countLabel = formatReviewCount(activeCount, spec.countFormat, spec.countFloorStep);
-      const label = spec.labelTemplate
+      const template =
+        !useVerified && /verified/i.test(spec.labelTemplate)
+          ? "{count} Customer Reviews"
+          : spec.labelTemplate;
+      const label = template
         .replaceAll("{count}", countLabel)
         .replaceAll("{score}", score)
         .slice(0, 120);
@@ -355,7 +370,9 @@ export function renderCheckoutBlockSpec(params: {
         ...(spec.heading ? { heading: spec.heading } : {}),
         quote: truncateQuote(quote.body, spec.maxBodyChars),
         rating: quote.rating,
-        authorName: quote.authorName?.trim() || "Verified Customer",
+        authorName:
+          quote.authorName?.trim() || (quote.verifiedBuyer ? "Verified Customer" : "Anonymous"),
+        incentiveDisclosed: quote.incentiveDisclosed,
         verifiedBuyer: quote.verifiedBuyer,
         insiderLabel: quote.affiliation === "none" ? null : INSIDER_LABELS[quote.affiliation],
         matchedProductId: quote.productId,

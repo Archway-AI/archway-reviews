@@ -13,7 +13,9 @@ export interface CheckoutBlocksHandlerDeps {
   readonly cro: CheckoutCroService;
   readonly resolveTenant: (request: Request) => Promise<CheckoutBlockTenantBinding | null>;
   readonly clock?: Clock;
-  /** Optional replay window when `X-Archway-Timestamp` header is present (seconds). Default 300. */
+  /** Accept body-only signatures only when the timestamp header is absent. */
+  readonly allowLegacyUnsignedTimestamp?: boolean;
+  /** Maximum clock skew in seconds. Default 300. */
   readonly timestampToleranceSec?: number;
 }
 
@@ -32,8 +34,8 @@ function respond(status: number, body: unknown): Response {
  * Signed `CHECKOUTBLOCKS1` App Block Provider endpoint:
  *   POST /v1/checkout-blocks/render
  *
- * Verifies Commerce's `X-Archway-Signature` (`v1=<hex>`) over raw UTF-8 body bytes in constant
- * time, enforces optional `X-Archway-Timestamp` replay tolerance, and returns strictly typed
+ * Verifies Commerce's `X-Archway-Signature` (`v1=<hex>`) over timestamp, dot, and raw body bytes
+ * in constant time, enforces a freshness window, and returns strictly typed
  * declarative checkout blocks within Commerce's `<= 800ms` fail-open budget.
  */
 export function createCheckoutBlocksHandler(
@@ -51,17 +53,30 @@ export function createCheckoutBlocksHandler(
     const binding = await deps.resolveTenant(request);
     if (!binding) return respond(401, { error: "unauthorized" });
 
-    const rawBytes = new Uint8Array(await request.arrayBuffer());
-    if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_BODY_BYTES) {
+    const reader = request.body?.getReader();
+    if (!reader) return respond(400, { error: "invalid_body" });
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_BODY_BYTES) {
+          void reader.cancel().catch(() => {});
+          return respond(413, { error: "payload_too_large" });
+        }
+        if (value.byteLength) chunks.push(value);
+      }
+    } catch {
       return respond(400, { error: "invalid_body" });
+    } finally {
+      reader.releaseLock();
     }
-
-    const sig = request.headers.get("x-archway-signature");
-    if (!verifyCheckoutBlockSignature(rawBytes, sig, binding.signingSecret)) {
-      return respond(401, { error: "invalid_signature" });
-    }
-
+    if (!size) return respond(400, { error: "invalid_body" });
     const tsHeader = request.headers.get("x-archway-timestamp");
+    if (tsHeader === null && !deps.allowLegacyUnsignedTimestamp)
+      return respond(401, { error: "invalid_timestamp" });
     if (tsHeader !== null) {
       if (!/^\d{1,15}$/.test(tsHeader)) return respond(401, { error: "invalid_timestamp" });
       const nowSec = Math.floor((deps.clock?.now().getTime() ?? Date.now()) / 1000);
@@ -70,6 +85,13 @@ export function createCheckoutBlocksHandler(
       }
     }
 
+    const rawBytes = Buffer.concat(chunks, size);
+    const sig = request.headers.get("x-archway-signature");
+    if (
+      !verifyCheckoutBlockSignature(rawBytes, sig, binding.signingSecret, tsHeader ?? undefined)
+    ) {
+      return respond(401, { error: "invalid_signature" });
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBytes));

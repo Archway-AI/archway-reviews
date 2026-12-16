@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_REVIEWS_PROFILE,
   REVIEWS_PROFILE_SCHEMA_VERSION,
+  canonicalJson,
   diffProfile,
   exportProfile,
   parseProfile,
@@ -19,6 +20,30 @@ const pilotFixture = JSON.parse(
     "utf8",
   ),
 ) as unknown;
+
+function withIcon(url: string, alt = "Shipping") {
+  return parseProfile({
+    ...DEFAULT_REVIEWS_PROFILE,
+    checkoutCro: {
+      blocks: [
+        {
+          id: "trust",
+          slot: "before_express_checkout",
+          enabled: true,
+          order: 1,
+          block: {
+            type: "trust_grid",
+            columns: 2,
+            items: [
+              { icon: { url, alt }, title: "Shipping", subtitle: "Fast" },
+              { icon: "star", title: "Support", subtitle: "Friendly" },
+            ],
+          },
+        },
+      ],
+    },
+  });
+}
 
 describe("reviews-profile.json domain contract", () => {
   it("parses the default profile and pilot fixture cleanly with deterministic canonical ordering", () => {
@@ -67,6 +92,122 @@ describe("reviews-profile.json domain contract", () => {
 
     const current = exportProfile(TENANT_ID, 1, canonical);
     expect(diffProfile(current, shuffled).changes).toEqual([]);
+  });
+
+  it("orders JSON keys and checkout identifiers by code unit, including mixed case", () => {
+    expect(canonicalJson({ a: 1, Z: 2 })).toBe('{"Z":2,"a":1}');
+    const ids = ["a", "Z"];
+    const blocks = ids.map((id) => ({ id, order: 1, block: { type: "control_holdout" } }));
+    const slot = "before_express_checkout";
+    const profile = parseProfile({
+      schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+      checkoutCro: {
+        blocks: blocks.map((block) => ({ ...block, slot, enabled: true })),
+        experiments: ids.map((experimentId) => ({
+          experimentId,
+          name: experimentId,
+          slot,
+          status: "draft",
+          variants: ids.map((variantKey) => ({ variantKey, weight: 50, blocks })),
+        })),
+      },
+    });
+    const { blocks: sorted, experiments } = profile.checkoutCro;
+    expect(sorted.map((b) => b.id)).toEqual(["Z", "a"]);
+    expect(experiments.map((e) => e.experimentId)).toEqual(["Z", "a"]);
+    expect(experiments[0]?.variants.map((v) => v.variantKey)).toEqual(["Z", "a"]);
+    expect(experiments[0]?.variants[0]?.blocks.map((b) => b.id)).toEqual(["Z", "a"]);
+  });
+
+  it("allows literal merchant details and product IDs while checking nested request rules", () => {
+    const requestPolicy = {
+      senderName: "North Star Books",
+      senderDomain: "star.example",
+      postalAddress: "123 Star Ave",
+      excludedProductIds: ["star-book"],
+    };
+    expect(parseProfile({ ...DEFAULT_REVIEWS_PROFILE, requestPolicy }).requestPolicy).toMatchObject(
+      requestPolicy,
+    );
+    expect(() =>
+      parseProfile({
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: { ...requestPolicy, rules: [{ tag: "five-stars" }] },
+      }),
+    ).toThrow("policy_names_forbidden_signal");
+  });
+
+  it.each(["https://alice@example.com", "https://:pass@example.com"])(
+    "rejects storefront userinfo in %s",
+    (storefrontBaseUrl) => {
+      expect(() =>
+        parseProfile({ ...DEFAULT_REVIEWS_PROFILE, host: { storefrontBaseUrl } }),
+      ).toThrow("profile_invalid");
+    },
+  );
+
+  it("preserves icon paths and query strings", () => {
+    const url = "https://cdn.example/icons/?size=32&v=a%2Fb";
+    expect(withIcon(url).checkoutCro.blocks[0]?.block).toMatchObject({
+      items: [{ icon: { url } }, {}],
+    });
+  });
+
+  it.each([
+    "http://cdn.example/icon",
+    "https://user:pass@cdn.example/icon",
+    "https://cdn.example/icon#part",
+    "https://cdn.example/icon#",
+    "https://cdn.example/ic\non",
+  ])("rejects invalid icon URL %j", (url) => {
+    expect(() => withIcon(url)).toThrow("profile_invalid");
+  });
+
+  it("rejects email addresses embedded in checkout display text and templates", () => {
+    const copy = "Contact alice+shop@example.com for help";
+    expect(() => withIcon("https://cdn.example/icon", copy)).toThrow("profile_invalid");
+    const base = parseProfile(pilotFixture);
+    const blocks = base.checkoutCro.blocks.map((entry) =>
+      entry.block.type === "rating_banner"
+        ? { ...entry, block: { ...entry.block, labelTemplate: copy } }
+        : entry,
+    );
+    expect(() => parseProfile({ ...base, checkoutCro: { blocks } })).toThrow("profile_invalid");
+  });
+
+  it("requires a non-null winner only for concluded experiments in the published schema", () => {
+    const schema = JSON.parse(
+      readFileSync(
+        join(import.meta.dirname, "../../schemas/reviews-profile.v1.schema.json"),
+        "utf8",
+      ),
+    );
+    const experiment = schema.properties.checkoutCro.properties.experiments.items;
+    expect(experiment.required).not.toContain("winnerVariantKey");
+    expect(experiment.properties.winnerVariantKey.type).toContain("null");
+    expect(experiment.if.properties.status.const).toBe("concluded");
+    expect(experiment.then.required).toContain("winnerVariantKey");
+    expect(experiment.then.properties.winnerVariantKey.type).toBe("string");
+  });
+
+  it("round-trips optional verified-only banners and explicit holdout flags", () => {
+    const { blocks, experiments } = parseProfile(pilotFixture).checkoutCro;
+    const input = (verifiedOnly: unknown, isHoldout: unknown) => ({
+      ...DEFAULT_REVIEWS_PROFILE,
+      checkoutCro: {
+        blocks: [{ ...blocks[0], block: { ...blocks[0]?.block, verifiedOnly } }],
+        experiments: experiments.map((exp) => ({
+          ...exp,
+          variants: exp.variants.map((v) => ({
+            ...v,
+            isHoldout: v.variantKey === "control" ? isHoldout : false,
+          })),
+        })),
+      },
+    });
+    expect(parseProfile(input(false, true)).checkoutCro).toEqual(input(false, true).checkoutCro);
+    expect(() => parseProfile(input("false", true))).toThrow("profile_invalid");
+    expect(() => parseProfile(input(false, 1))).toThrow("profile_invalid");
   });
 
   it("refuses FTC 16 CFR 465 forbidden signals in both publishPolicy and requestPolicy", () => {

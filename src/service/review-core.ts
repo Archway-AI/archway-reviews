@@ -110,6 +110,7 @@ import {
 } from "../store/tombstones.ts";
 import {
   activeProfileRevision,
+  activeRequestPolicy,
   insertProfileRevision,
   insertRequestPolicy,
   readProfileRevision,
@@ -616,6 +617,30 @@ async function itemFor(db: Db, row: QueueRow): Promise<ModerationItem> {
   };
 }
 
+async function profileState(db: Db, tenantId: string, lock: boolean) {
+  const {
+    rows: [tenant],
+  } = await db.query<Pick<TenantRow, "host">>(
+    `select host from tenant where id = $1${lock ? " for update" : ""}`,
+    [tenantId],
+  );
+  if (!tenant) throw new ReviewError("not_found");
+  const revision = await activeProfileRevision(db, tenantId);
+  // Pre-0003 tenants have live policies but no profile history. Export and apply
+  // must use the same baseline so the approved plan hash survives the upgrade.
+  const profile = revision?.profile ?? {
+    ...DEFAULT_REVIEWS_PROFILE,
+    host: { ...DEFAULT_REVIEWS_PROFILE.host, kind: tenant.host },
+    publishPolicy: (await activePolicy(db, tenantId)).config,
+    requestPolicy: (await activeRequestPolicy(db, tenantId))?.config ?? DEFAULT_REQUEST_POLICY,
+  };
+  return {
+    host: tenant.host,
+    current: buildProfileExport(tenantId, revision?.version ?? 1, profile),
+    needsBackfill: !revision,
+  };
+}
+
 export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
   const { pool, clock, keyring } = deps;
   const tx = <T>(fn: (db: Db) => Promise<T>): Promise<T> =>
@@ -749,18 +774,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async exportProfile(tenantId) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
-      return withTenantTransaction(pool, tenantId, async (db) => {
-        if (!(await tenantExists(db, tenantId))) throw new ReviewError("not_found");
-        const row = await activeProfileRevision(db, tenantId);
-        if (!row) {
-          const policy = await activePolicy(db, tenantId);
-          return buildProfileExport(tenantId, 1, {
-            ...DEFAULT_REVIEWS_PROFILE,
-            publishPolicy: policy.config,
-          });
-        }
-        return buildProfileExport(tenantId, row.version, row.profile);
-      });
+      return withTenantTransaction(
+        pool,
+        tenantId,
+        async (db) => (await profileState(db, tenantId, false)).current,
+      );
     },
 
     async planProfile(tenantId, raw) {
@@ -774,17 +792,15 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         pool,
         tenantId,
         async (db) => {
-          if (!(await lockTenant(db, tenantId))) throw new ReviewError("not_found");
+          const { host, current, needsBackfill } = await profileState(db, tenantId, true);
           if (expected?.tenantId !== tenantId) throw new ReviewError("command_conflict");
-          const row = await activeProfileRevision(db, tenantId);
-          if (!row) throw new ReviewError("not_found");
-          const current = buildProfileExport(tenantId, row.version, row.profile);
           const plan = diffProfile(current, proposal);
-          if (expected.baseVersion !== row.version) {
+          if (plan.desired.host.kind !== host) throw new ReviewError("invalid_command");
+          if (expected.baseVersion !== current.version) {
             // Idempotent retry succeeds only when the previous version and approved result both match.
             if (
-              row.version < 2 ||
-              expected.baseVersion !== row.version - 1 ||
+              current.version < 2 ||
+              expected.baseVersion !== current.version - 1 ||
               plan.changes.length > 0
             ) {
               throw new ReviewError("stale_revision");
@@ -801,12 +817,21 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             ) {
               throw new ReviewError("stale_revision");
             }
-            return { version: row.version, changed: false };
+            return { version: current.version, changed: false };
           }
           if (expected.planHash !== plan.planHash) throw new ReviewError("command_conflict");
-          if (plan.changes.length === 0) return { version: row.version, changed: false };
-
           const now = clock.now();
+          if (needsBackfill) {
+            await insertProfileRevision(db, {
+              tenantId,
+              profile: current.profile,
+              approvedById: "system",
+              approvedByRole: "default",
+              now,
+            });
+          }
+          if (plan.changes.length === 0) return { version: current.version, changed: false };
+
           if (
             canonicalJson(current.profile.publishPolicy) !==
             canonicalJson(plan.desired.publishPolicy)

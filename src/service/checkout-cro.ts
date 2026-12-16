@@ -25,6 +25,8 @@ import { isUuid } from "../domain/uuid.ts";
 import {
   findTopPublishedQuote,
   readExperimentAggregates,
+  readCheckoutAssignment,
+  lockCheckoutAssignment,
   readStoreRatingSummary,
   recordCheckoutExposure,
   recordCheckoutOrderAttribution,
@@ -107,15 +109,26 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
           readonly block: CheckoutCroBlockSpec;
         }> = [];
 
+        let alreadyAssigned = false;
         if (runningExp) {
-          const variantKey = assignExperimentVariant(
-            tenantSecret(tenantId),
+          await lockCheckoutAssignment(db, tenantId, runningExp.experimentId, req.cartToken);
+          const existing = await readCheckoutAssignment(
+            db,
             tenantId,
             runningExp.experimentId,
             req.cartToken,
-            runningExp.variants,
-            kernel,
           );
+          alreadyAssigned = runningExp.variants.some((v) => v.variantKey === existing);
+          const variantKey = alreadyAssigned
+            ? existing
+            : assignExperimentVariant(
+                tenantSecret(tenantId),
+                tenantId,
+                runningExp.experimentId,
+                req.cartToken,
+                runningExp.variants,
+                kernel,
+              );
           const variant = runningExp.variants.find((v) => v.variantKey === variantKey);
           if (variant) {
             activeExperimentMeta = {
@@ -179,7 +192,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
         }
 
         let newExposure = false;
-        if (activeExperimentMeta) {
+        if (activeExperimentMeta && !alreadyAssigned) {
           newExposure = await recordCheckoutExposure(db, {
             tenantId,
             experimentId: activeExperimentMeta.experimentId,
@@ -228,20 +241,22 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     async recordOrderAttribution(tenantId, input) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       const now = clock.now();
-      const entries = Object.entries(input.checkoutExperiments).filter(
-        ([expId, vKey]) => expId.trim().length > 0 && vKey.trim().length > 0,
-      );
-      if (entries.length === 0) return { recorded: 0 };
+      const cartToken = input.cartToken?.trim();
+      if (!cartToken) return { recorded: 0 };
+      const experiments = Object.keys(input.checkoutExperiments).filter((id) => id.trim());
+      if (!experiments.length) return { recorded: 0 };
 
       const newlyRecorded = await withTenantTransaction(pool, tenantId, async (db) => {
         const added: Array<[string, string]> = [];
-        for (const [experimentId, variantKey] of entries) {
+        for (const experimentId of experiments) {
+          const variantKey = await readCheckoutAssignment(db, tenantId, experimentId, cartToken);
+          if (!variantKey) continue;
           const inserted = await recordCheckoutOrderAttribution(db, {
             tenantId,
             experimentId,
             orderId: input.orderId,
             variantKey,
-            cartToken: input.cartToken ?? null,
+            cartToken,
             currencyCode: input.currencyCode,
             orderTotalCents: input.totalCents,
             attributedAt: now,
@@ -259,7 +274,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
               experimentId,
               variantKey,
               orderId: input.orderId,
-              cartToken: input.cartToken ?? null,
+              cartToken,
               currencyCode: input.currencyCode,
               orderTotalCents: Math.round(input.totalCents),
               occurredAt: now,
@@ -281,10 +296,25 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
 
     async experimentLiftReport(tenantId, experimentId) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
-      const aggregates = await withTenantTransaction(pool, tenantId, (db) =>
-        readExperimentAggregates(db, tenantId, experimentId),
+      const { aggregates, controlVariantKey } = await withTenantTransaction(
+        pool,
+        tenantId,
+        async (db) => {
+          const rev = await activeProfileRevision(db, tenantId);
+          const variants =
+            rev?.profile.checkoutCro.experiments.find((e) => e.experimentId === experimentId)
+              ?.variants ?? [];
+          const control =
+            variants.find((v) => v.isHoldout) ??
+            variants.find((v) => v.blocks.some((b) => b.block.type === "control_holdout")) ??
+            variants.find((v) => v.variantKey.toLowerCase().includes("control"));
+          return {
+            aggregates: await readExperimentAggregates(db, tenantId, experimentId),
+            controlVariantKey: control?.variantKey ?? null,
+          };
+        },
       );
-      return kernel.computeLift(experimentId, null, aggregates);
+      return kernel.computeLift(experimentId, controlVariantKey, aggregates);
     },
 
     async listExperiments(tenantId) {

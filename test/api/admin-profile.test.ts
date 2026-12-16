@@ -19,8 +19,51 @@ describe("Admin Profile HTTP API (/v1/admin/profile)", () => {
   });
   afterAll(() => w.close());
 
+  it("maps auth backend failures to a generic JSON 500", async () => {
+    const handler = createAdminProfileHandler({
+      core: w.core,
+      authenticate: async () => {
+        throw new Error("auth backend unavailable");
+      },
+    });
+    const response = await handler(new Request("https://reviews.invalid/v1/admin/profile"));
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "internal_error" });
+  });
+
+  it.each([
+    [0, "a".repeat(64)],
+    [-1, "a".repeat(64)],
+    [1.25, "a".repeat(64)],
+    [Number.MAX_SAFE_INTEGER + 1, "a".repeat(64)],
+    [1, "a".repeat(63)],
+    [1, "a".repeat(65)],
+    [1, "g".repeat(64)],
+  ])("returns 400 for malformed apply approval %j / %s", async (expectedVersion, planHash) => {
+    const { id: tenantId } = await w.tenant();
+    const handler = createAdminProfileHandler({
+      core: w.core,
+      authenticate: async () => ({ tenantId, actor: lead }),
+    });
+    const response = await handler(
+      new Request("https://reviews.invalid/v1/admin/profile/apply", {
+        method: "POST",
+        body: JSON.stringify({
+          proposal: { schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION },
+          expectedVersion,
+          planHash,
+        }),
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: "profile_invalid" });
+  });
+
   it("exports, plans (dry-run), and applies profiles through the single governed write path", async () => {
-    const { id: tenantId } = await w.tenant("api-profile.example.com");
+    const { id: tenantId } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "api-profile.example.com",
+    });
     const handler = createAdminProfileHandler({
       core: w.core,
       authenticate: async (req) => {
