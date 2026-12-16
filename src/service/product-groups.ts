@@ -1,0 +1,173 @@
+import type pg from "pg";
+import type { Clock } from "../domain/deadline.ts";
+import { ReviewError } from "../domain/errors.ts";
+import {
+  parseGroupKey,
+  parseProductGroupInput,
+  parseProductGroupMemberInput,
+  parseProductId,
+  type ProductGroup,
+  type ProductGroupRatingRollup,
+  type ProductGroupShare,
+  type SharedProductReviewItem,
+} from "../domain/product-groups.ts";
+import { isUuid } from "../domain/uuid.ts";
+import { isPgError, withTenantTransaction } from "../store/db.ts";
+import {
+  addProductGroupMembers,
+  findProductGroup,
+  grantProductGroupShare,
+  listProductGroups,
+  queryProductGroupRollup,
+  querySharedProductReviews,
+  removeProductGroupMember,
+  revokeProductGroupShare,
+  upsertProductGroup,
+} from "../store/product-groups.ts";
+
+export const MAX_SHARED_REVIEWS_PAGE = 100;
+const MAX_SHARED_REVIEWS_OFFSET = 10_000;
+
+export interface ProductGroupServiceDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+}
+
+export interface ShareTarget {
+  readonly groupKey: string;
+  readonly targetTenantId: string;
+  readonly targetProductId: string;
+}
+
+export interface ProductGroupService {
+  upsertGroup(tenantId: string, raw: unknown): Promise<ProductGroup>;
+  addMembers(tenantId: string, groupKey: string, rawMembers: unknown): Promise<ProductGroup>;
+  removeMember(
+    tenantId: string,
+    groupKey: string,
+    productId: string,
+  ): Promise<{ removed: boolean }>;
+  listGroups(tenantId: string): Promise<readonly ProductGroup[]>;
+  /** Run as the owner tenant: the grant is always written under the owner's RLS context. */
+  grantShare(ownerTenantId: string, target: ShareTarget): Promise<ProductGroupShare>;
+  revokeShare(ownerTenantId: string, target: ShareTarget): Promise<{ revoked: boolean }>;
+  rollup(tenantId: string, productId: string): Promise<ProductGroupRatingRollup>;
+  sharedReviews(
+    tenantId: string,
+    productId: string,
+    options?: { readonly limit?: number; readonly offset?: number },
+  ): Promise<readonly SharedProductReviewItem[]>;
+}
+
+function requireTenant(tenantId: string): void {
+  if (!isUuid(tenantId)) throw new ReviewError("not_found");
+}
+
+function parsePage(options: { readonly limit?: number; readonly offset?: number }): {
+  limit: number;
+  offset: number;
+} {
+  const limit = options.limit ?? 20;
+  const offset = options.offset ?? 0;
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SHARED_REVIEWS_PAGE) {
+    throw new ReviewError("invalid_command", { field: "limit", problem: "out_of_range" });
+  }
+  if (!Number.isInteger(offset) || offset < 0 || offset > MAX_SHARED_REVIEWS_OFFSET) {
+    throw new ReviewError("invalid_command", { field: "offset", problem: "out_of_range" });
+  }
+  return { limit, offset };
+}
+
+function parseShareTarget(ownerTenantId: string, target: ShareTarget): ShareTarget {
+  requireTenant(ownerTenantId);
+  if (!isUuid(target.targetTenantId)) throw new ReviewError("invalid_reference");
+  if (target.targetTenantId.toLowerCase() === ownerTenantId.toLowerCase()) {
+    throw new ReviewError("invalid_reference", { problem: "share_to_self" });
+  }
+  return {
+    groupKey: parseGroupKey(target.groupKey),
+    targetTenantId: target.targetTenantId,
+    targetProductId: parseProductId(target.targetProductId),
+  };
+}
+
+export function createProductGroupService(deps: ProductGroupServiceDeps): ProductGroupService {
+  const { pool, clock } = deps;
+
+  return {
+    async upsertGroup(tenantId, raw) {
+      requireTenant(tenantId);
+      const input = parseProductGroupInput(raw);
+      return withTenantTransaction(pool, tenantId, (db) =>
+        upsertProductGroup(db, tenantId, input, clock.now()),
+      );
+    },
+
+    async addMembers(tenantId, groupKey, rawMembers) {
+      requireTenant(tenantId);
+      const key = parseGroupKey(groupKey);
+      const members = parseProductGroupMemberInput(rawMembers);
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        if (!(await addProductGroupMembers(db, tenantId, key, members, clock.now()))) {
+          throw new ReviewError("not_found");
+        }
+        return (await findProductGroup(db, tenantId, key)) as ProductGroup;
+      });
+    },
+
+    async removeMember(tenantId, groupKey, productId) {
+      requireTenant(tenantId);
+      const key = parseGroupKey(groupKey);
+      const product = parseProductId(productId);
+      const removed = await withTenantTransaction(pool, tenantId, (db) =>
+        removeProductGroupMember(db, tenantId, key, product),
+      );
+      return { removed };
+    },
+
+    async listGroups(tenantId) {
+      requireTenant(tenantId);
+      return withTenantTransaction(pool, tenantId, (db) => listProductGroups(db, tenantId));
+    },
+
+    async grantShare(ownerTenantId, rawTarget) {
+      const target = parseShareTarget(ownerTenantId, rawTarget);
+      try {
+        const share = await withTenantTransaction(pool, ownerTenantId, (db) =>
+          grantProductGroupShare(db, { ownerTenantId, ...target, now: clock.now() }),
+        );
+        if (!share) throw new ReviewError("not_found");
+        return share;
+      } catch (error) {
+        // The target tenant does not exist.
+        if (isPgError(error, "23503")) throw new ReviewError("invalid_reference");
+        throw error;
+      }
+    },
+
+    async revokeShare(ownerTenantId, rawTarget) {
+      const target = parseShareTarget(ownerTenantId, rawTarget);
+      const revoked = await withTenantTransaction(pool, ownerTenantId, (db) =>
+        revokeProductGroupShare(db, { ownerTenantId, ...target }),
+      );
+      return { revoked };
+    },
+
+    async rollup(tenantId, productId) {
+      requireTenant(tenantId);
+      const product = parseProductId(productId);
+      return withTenantTransaction(pool, tenantId, (db) =>
+        queryProductGroupRollup(db, tenantId, product),
+      );
+    },
+
+    async sharedReviews(tenantId, productId, options = {}) {
+      requireTenant(tenantId);
+      const product = parseProductId(productId);
+      const page = parsePage(options);
+      return withTenantTransaction(pool, tenantId, (db) =>
+        querySharedProductReviews(db, tenantId, product, page),
+      );
+    },
+  };
+}

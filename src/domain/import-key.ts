@@ -1,8 +1,17 @@
 import { createHmac } from "node:crypto";
 import { bodyHash } from "./content.ts";
+import { ReviewError } from "./errors.ts";
 import type { Keyring } from "./keyring.ts";
 
-export type ImportSource = "import_judgeme" | "import_okendo" | "import_trustpilot";
+/** Every `review_source` an importer may write. The database enum holds each one too. */
+export const IMPORT_SOURCES = [
+  "import_judgeme",
+  "import_okendo",
+  "import_trustpilot",
+  "import_powerreviews",
+  "import_yotpo",
+] as const;
+export type ImportSource = (typeof IMPORT_SOURCES)[number];
 
 export interface NormalizedImportRow {
   readonly source: ImportSource;
@@ -25,6 +34,13 @@ export interface NormalizedImportRow {
   /** Kept as import claim ONLY — never displayed until host order re-verification (§7.2). */
   readonly vendorVerifiedClaim: boolean;
 }
+
+/**
+ * Chunked row stream for `importNormalizedStream`. A streaming parser (or a later out-of-process
+ * worker) yields bounded chunks so a 1M-row export never has to sit in memory at once.
+ */
+export type ImportRowChunkStream =
+  Iterable<readonly NormalizedImportRow[]> | AsyncIterable<readonly NormalizedImportRow[]>;
 
 export interface ImportKeyInput {
   readonly emailOrName: string;
@@ -258,4 +274,303 @@ export function parseTrustpilotCsv(csvText: string): NormalizedImportRow[] {
       };
     })
     .filter((row): row is NormalizedImportRow => row !== null);
+}
+
+function isTruthy(raw: string | undefined): boolean {
+  const s = (raw ?? "").trim().toLowerCase();
+  return s === "true" || s === "yes" || s === "y" || s === "1" || s === "verified";
+}
+
+interface VendorFields {
+  readonly sourceId: string;
+  readonly productId: string;
+  readonly productHandle: string;
+  readonly sku: string;
+  readonly rating: string;
+  readonly title: string;
+  readonly body: string;
+  readonly authorName: string;
+  readonly authorEmail: string;
+  readonly submittedAt: string;
+  readonly verified: string;
+  readonly status: string;
+  readonly replyBody: string;
+  readonly replyDate: string;
+  readonly mediaUrls: readonly string[];
+}
+
+/** Shared shaping for vendor rows. Low-star rows are kept: only unparseable rows are dropped. */
+function toNormalizedRow(
+  source: ImportSource,
+  f: VendorFields,
+  isStoreReview: boolean,
+): NormalizedImportRow | null {
+  const rating = clampRating(f.rating);
+  if (!f.body || rating === 0) return null;
+  const isStore = isStoreReview || (!f.productId && !f.productHandle && !f.sku);
+  return {
+    source,
+    sourceId: f.sourceId || null,
+    subjectKind: isStore ? "store" : "product",
+    productId: isStore ? null : f.productId || null,
+    productHandle: isStore ? null : f.productHandle || null,
+    sku: isStore ? null : f.sku || null,
+    title: f.title || null,
+    body: f.body,
+    rating,
+    submittedAt: parseDateSafe(f.submittedAt),
+    authorName: f.authorName || null,
+    authorEmail: f.authorEmail || null,
+    sourceStatus: normalizeStatus(f.status),
+    replyBody: f.replyBody || null,
+    replyDate: f.replyDate ? parseDateSafe(f.replyDate) : null,
+    replyIsPublic: true,
+    imageUrls: f.mediaUrls,
+    vendorVerifiedClaim: isTruthy(f.verified),
+  };
+}
+
+function isRow(row: NormalizedImportRow | null): row is NormalizedImportRow {
+  return row !== null;
+}
+
+/** PowerReviews CSV export (`review_id`, `page_id`, `headline`, `comments`, `nickname`, ...). */
+export function parsePowerReviewsCsv(csvText: string): NormalizedImportRow[] {
+  return parseCsv(csvText)
+    .map((r) =>
+      toNormalizedRow(
+        "import_powerreviews",
+        {
+          sourceId: r.review_id || r.pr_review_id || "",
+          productId: r.page_id || r.merchant_product_id || r.product_id || "",
+          productHandle: r.product_handle || "",
+          sku: r.sku || r.upc || "",
+          rating: r.rating ?? "",
+          title: r.headline || r.title || "",
+          body: r.comments || r.body || "",
+          authorName: r.nickname || r.author_name || "",
+          authorEmail: r.email || "",
+          submittedAt: r.created_date || r.created_at || "",
+          verified: r.is_verified_buyer || r.verified_buyer || "",
+          status: r.status ?? "",
+          replyBody: r.merchant_response || "",
+          replyDate: r.merchant_response_date || "",
+          mediaUrls: parseUrls(r.media_urls),
+        },
+        false,
+      ),
+    )
+    .filter(isRow);
+}
+
+/** Yotpo marks site (store) reviews with this product ID in its exports. */
+const YOTPO_SITE_REVIEWS_PRODUCT_ID = "yotpo_site_reviews";
+
+/** Yotpo CSV export (`review_score`, `review_content`, `display_name`, `published`, ...). */
+export function parseYotpoCsv(csvText: string): NormalizedImportRow[] {
+  return parseCsv(csvText)
+    .map((r) => {
+      const productId = r.product_id || "";
+      const published = (r.published ?? "").trim().toLowerCase();
+      const status =
+        published === "true" ? "published" : published === "false" ? "hidden" : (r.status ?? "");
+      return toNormalizedRow(
+        "import_yotpo",
+        {
+          sourceId: r.review_id || "",
+          productId,
+          productHandle: r.product_handle || "",
+          sku: r.sku || "",
+          rating: r.review_score || r.rating || "",
+          title: r.review_title || r.title || "",
+          body: r.review_content || r.body || "",
+          authorName: r.display_name || r.author_name || "",
+          authorEmail: r.email || "",
+          submittedAt: r.date || r.created_at || "",
+          verified: r.verified_buyer || "",
+          status,
+          replyBody: r.comment_content || "",
+          replyDate: r.comment_created_at || "",
+          mediaUrls: parseUrls(r.published_image_url),
+        },
+        productId.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID,
+      );
+    })
+    .filter(isRow);
+}
+
+// --- Minimal safe XML reader ---------------------------------------------------------------------
+// Zero-dependency and non-validating. It refuses any DTD (`<!DOCTYPE`, `<!ENTITY`), so external and
+// recursive entity expansion (XXE, billion laughs) cannot happen; only the five predefined entities
+// and numeric character references are decoded.
+
+interface XmlElement {
+  readonly name: string;
+  readonly attrs: Readonly<Record<string, string>>;
+  readonly children: XmlElement[];
+  text: string;
+}
+
+const NAMED_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+};
+
+function xmlInvalid(reason: string): ReviewError {
+  return new ReviewError("invalid_content", { reason });
+}
+
+function decodeXmlEntities(raw: string): string {
+  return raw.replace(/&([^;&\s]{1,32});/g, (whole, ref: string) => {
+    if (ref.startsWith("#")) {
+      const hex = ref[1] === "x" || ref[1] === "X";
+      const digits = ref.slice(hex ? 2 : 1);
+      if (!(hex ? /^[0-9a-fA-F]+$/ : /^[0-9]+$/).test(digits)) {
+        throw xmlInvalid("xml_bad_char_ref");
+      }
+      const code = Number.parseInt(digits, hex ? 16 : 10);
+      const allowed =
+        code === 0x9 ||
+        code === 0xa ||
+        code === 0xd ||
+        (code >= 0x20 && code <= 0xd7ff) ||
+        (code >= 0xe000 && code <= 0xfffd) ||
+        (code >= 0x10000 && code <= 0x10ffff);
+      if (!allowed) throw xmlInvalid("xml_bad_char_ref");
+      return String.fromCodePoint(code);
+    }
+    const named = NAMED_ENTITIES[ref];
+    if (named === undefined) throw xmlInvalid(`xml_unknown_entity:${whole}`);
+    return named;
+  });
+}
+
+function parseXmlAttrs(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  for (const m of raw.matchAll(/([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    attrs[m[1]!.toLowerCase()] = decodeXmlEntities(m[2] ?? m[3] ?? "");
+  }
+  return attrs;
+}
+
+/** Parses a document into an element tree. Names are lowercased; text includes CDATA. */
+function parseXmlDocument(xmlText: string): XmlElement {
+  if (/<!DOCTYPE/i.test(xmlText) || /<!ENTITY/i.test(xmlText)) {
+    throw xmlInvalid("xml_dtd_forbidden");
+  }
+  const root: XmlElement = { name: "#document", attrs: {}, children: [], text: "" };
+  const stack: XmlElement[] = [root];
+  let i = 0;
+  while (i < xmlText.length) {
+    const lt = xmlText.indexOf("<", i);
+    const top = stack[stack.length - 1]!;
+    if (lt === -1) {
+      top.text += decodeXmlEntities(xmlText.slice(i));
+      break;
+    }
+    if (lt > i) top.text += decodeXmlEntities(xmlText.slice(i, lt));
+
+    if (xmlText.startsWith("<![CDATA[", lt)) {
+      const end = xmlText.indexOf("]]>", lt + 9);
+      if (end === -1) throw xmlInvalid("xml_unterminated_cdata");
+      top.text += xmlText.slice(lt + 9, end);
+      i = end + 3;
+    } else if (xmlText.startsWith("<!--", lt)) {
+      const end = xmlText.indexOf("-->", lt + 4);
+      if (end === -1) throw xmlInvalid("xml_unterminated_comment");
+      i = end + 3;
+    } else if (xmlText.startsWith("<?", lt)) {
+      const end = xmlText.indexOf("?>", lt + 2);
+      if (end === -1) throw xmlInvalid("xml_unterminated_pi");
+      i = end + 2;
+    } else if (xmlText.startsWith("<!", lt)) {
+      throw xmlInvalid("xml_declaration_forbidden");
+    } else {
+      const gt = xmlText.indexOf(">", lt + 1);
+      if (gt === -1) throw xmlInvalid("xml_unterminated_tag");
+      const inner = xmlText.slice(lt + 1, gt);
+      if (inner.startsWith("/")) {
+        const name = inner.slice(1).trim().toLowerCase();
+        if (stack.length < 2 || top.name !== name) throw xmlInvalid("xml_mismatched_tag");
+        stack.pop();
+      } else {
+        const selfClosing = inner.endsWith("/");
+        const body = selfClosing ? inner.slice(0, -1) : inner;
+        const nameMatch = /^([A-Za-z_][\w.:-]*)/.exec(body);
+        if (!nameMatch) throw xmlInvalid("xml_bad_tag");
+        const el: XmlElement = {
+          name: nameMatch[1]!.toLowerCase(),
+          attrs: parseXmlAttrs(body.slice(nameMatch[1]!.length)),
+          children: [],
+          text: "",
+        };
+        top.children.push(el);
+        if (!selfClosing) stack.push(el);
+      }
+      i = gt + 1;
+    }
+  }
+  if (stack.length !== 1) throw xmlInvalid("xml_unclosed_tag");
+  return root;
+}
+
+function* xmlDescendants(el: XmlElement, name: string): Generator<XmlElement> {
+  for (const child of el.children) {
+    if (child.name === name) yield child;
+    yield* xmlDescendants(child, name);
+  }
+}
+
+function xmlChildText(el: XmlElement, ...names: string[]): string {
+  for (const name of names) {
+    const child = el.children.find((c) => c.name === name);
+    const text = child?.text.trim();
+    if (text) return text;
+  }
+  return "";
+}
+
+/**
+ * PowerReviews XML export: `<reviews><review>...</review></reviews>`. Rejects any DTD (XXE),
+ * decodes predefined/numeric entities and CDATA, and reads `<media><url>` image URLs.
+ */
+export function parsePowerReviewsXml(xmlText: string): NormalizedImportRow[] {
+  const doc = parseXmlDocument(xmlText);
+  const rows: NormalizedImportRow[] = [];
+  for (const review of xmlDescendants(doc, "review")) {
+    const mediaUrls: string[] = [];
+    for (const media of review.children.filter((c) => c.name === "media")) {
+      for (const url of xmlDescendants(media, "url")) {
+        const u = url.text.trim();
+        if (u) mediaUrls.push(u);
+      }
+    }
+    const row = toNormalizedRow(
+      "import_powerreviews",
+      {
+        sourceId:
+          xmlChildText(review, "review_id", "pr_review_id", "id") || (review.attrs.id ?? ""),
+        productId: xmlChildText(review, "page_id", "merchant_product_id", "product_id"),
+        productHandle: xmlChildText(review, "product_handle"),
+        sku: xmlChildText(review, "sku", "upc"),
+        rating: xmlChildText(review, "rating", "overall_rating"),
+        title: xmlChildText(review, "headline", "title"),
+        body: xmlChildText(review, "comments", "body"),
+        authorName: xmlChildText(review, "nickname", "author_name"),
+        authorEmail: xmlChildText(review, "email"),
+        submittedAt: xmlChildText(review, "created_date", "created_at"),
+        verified: xmlChildText(review, "is_verified_buyer", "verified_buyer"),
+        status: xmlChildText(review, "status"),
+        replyBody: xmlChildText(review, "merchant_response"),
+        replyDate: xmlChildText(review, "merchant_response_date"),
+        mediaUrls,
+      },
+      false,
+    );
+    if (row) rows.push(row);
+  }
+  return rows;
 }

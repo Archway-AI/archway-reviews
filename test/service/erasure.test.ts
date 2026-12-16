@@ -158,7 +158,9 @@ describe("erasure", () => {
     expect((await w.pool.query("select 1 from decision where review_id = $1", [id])).rowCount).toBe(
       1,
     );
-    expect(JSON.stringify(await w.core.auditTimeline(t.id, id))).not.toContain("415");
+    const timelineJson = JSON.stringify(await w.core.auditTimeline(t.id, id));
+    expect(timelineJson).not.toContain("415 555 0100");
+    expect(timelineJson).not.toContain("Call Jo");
   });
 
   it("scrubs the quoted evidence of a decision on an erased review, though the log is append-only", async () => {

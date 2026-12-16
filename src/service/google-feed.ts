@@ -39,16 +39,17 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
       const graceExpiry = new Date(now.getTime() + OLD_TOKEN_GRACE_MS);
 
       await withTenantTransaction(pool, tenantId, async (db) => {
-        // Expire previously active tokens in 7 days (DESIGN-reviews.md §5.6).
+        // Expire previously active Google tokens in 7 days (DESIGN-reviews.md §5.6) without
+        // disturbing other syndication channels (Meta, TikTok, retail syndication).
         await db.query(
           `update feed_token
            set expires_at = coalesce(expires_at, $2)
-           where tenant_id = $1 and expires_at is null`,
+           where tenant_id = $1 and channel = 'google_v2_4' and expires_at is null`,
           [tenantId, graceExpiry],
         );
         await db.query(
-          `insert into feed_token (tenant_id, token_hash, created_at, expires_at)
-           values ($1, $2, $3, null)`,
+          `insert into feed_token (tenant_id, channel, token_hash, created_at, expires_at)
+           values ($1, 'google_v2_4', $2, $3, null)`,
           [tenantId, tokenHash, now],
         );
       });
@@ -61,7 +62,7 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
       const tokenHash = hashFeedToken(token);
       const tokenRow = await pool.query<{ tenant_id: string }>(
         `select tenant_id from feed_token
-         where token_hash = $1 and (expires_at is null or expires_at > $2)
+         where token_hash = $1 and channel = 'google_v2_4' and (expires_at is null or expires_at > $2)
          limit 1`,
         [tokenHash, now],
       );

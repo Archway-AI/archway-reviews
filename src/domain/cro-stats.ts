@@ -110,17 +110,35 @@ function rpsVariance(sessions: number, revenueCents: number, revenueSqSumCents: 
   return ss / (sessions - 1);
 }
 
+/** Keep control discovery and report ordering consistent across runtimes. */
+export function resolveExperimentVariants(
+  inputs: readonly VariantAggregateInput[],
+  controlVariantKey: string | null,
+) {
+  const sorted = inputs.toSorted((a, b) => a.variantKey.localeCompare(b.variantKey));
+  const control =
+    sorted.find((v) => v.variantKey === (controlVariantKey ?? "control")) ??
+    sorted.find((v) => v.variantKey.includes("control")) ??
+    null;
+
+  return { sorted, control };
+}
+
+export function isCompletionSignificant(
+  pValue: number | null,
+  controlSessions: number,
+  sessions: number,
+  alpha = 0.05,
+): boolean {
+  return pValue !== null && pValue < alpha && controlSessions >= 30 && sessions >= 30;
+}
+
 export function computeExperimentLift(
   experimentId: string,
   inputs: readonly VariantAggregateInput[],
   options: { readonly controlVariantKey?: string; readonly alpha?: number } = {},
 ): ExperimentLiftReport {
-  const alpha = options.alpha ?? 0.05;
-  const sorted = inputs.toSorted((a, b) => a.variantKey.localeCompare(b.variantKey));
-  const control =
-    sorted.find((v) => v.variantKey === (options.controlVariantKey ?? "control")) ??
-    sorted.find((v) => v.variantKey.includes("control")) ??
-    null;
+  const { sorted, control } = resolveExperimentVariants(inputs, options.controlVariantKey ?? null);
 
   const controlRate = control && control.sessions > 0 ? control.orders / control.sessions : 0;
   const controlRps = control && control.sessions > 0 ? control.revenueCents / control.sessions : 0;
@@ -176,11 +194,12 @@ export function computeExperimentLift(
         orders,
         sessions,
       );
-      const isStatisticallySignificant =
-        completionPValue !== null &&
-        completionPValue < alpha &&
-        control.sessions >= 30 &&
-        sessions >= 30;
+      const isStatisticallySignificant = isCompletionSignificant(
+        completionPValue,
+        control.sessions,
+        sessions,
+        options.alpha,
+      );
 
       liftVsControl = {
         completionRateRelative,
