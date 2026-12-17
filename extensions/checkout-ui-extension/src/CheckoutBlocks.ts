@@ -1,0 +1,258 @@
+import type {
+  CheckoutBlockRenderRequest,
+  RenderedCheckoutBlock,
+} from "../../../src/domain/checkout-cro.ts";
+
+type RenderOptions = CheckoutBlockRenderRequest & {
+  apiBaseUrl: string;
+  sessionToken: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+};
+
+interface RenderResponse {
+  ok: boolean;
+  blocks: readonly RenderedCheckoutBlock[];
+  cartAttributes: { checkout_experiments?: string };
+}
+
+export async function fetchShopifyCheckoutBlocks({
+  apiBaseUrl,
+  sessionToken,
+  slot,
+  cartToken,
+  cartLines,
+  subtotal,
+  currencyCode,
+  timeoutMs = 800,
+  fetchImpl = fetch,
+}: RenderOptions): Promise<RenderResponse> {
+  const empty: RenderResponse = { ok: false, blocks: [], cartAttributes: {} };
+  try {
+    const url = new URL(apiBaseUrl);
+    const local = url.protocol === "http:" && url.hostname === "localhost";
+    if (
+      (!local && url.protocol !== "https:") ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      !sessionToken ||
+      timeoutMs <= 0
+    )
+      return empty;
+    url.pathname = url.pathname.replace(/\/+$/, "") + "/v1/checkout-blocks/shopify-render";
+    const signal = AbortSignal.timeout(Math.min(timeoutMs, 800));
+    // Bound the entire response, including readers that ignore cancellation.
+    const expired = new Promise<RenderResponse>((resolve) => {
+      signal.addEventListener("abort", () => resolve(empty), { once: true });
+    });
+    const request = fetchImpl(url.href, {
+      method: "POST",
+      headers: { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ slot, cartToken, cartLines, subtotal, currencyCode }),
+      redirect: "error",
+      signal,
+    }).then(async (response) => {
+      if (!response.ok) return empty;
+      const data = (await response.json()) as RenderResponse;
+      if (!Array.isArray(data.blocks)) return empty;
+      const assignment = data.cartAttributes?.checkout_experiments;
+      return {
+        ok: true,
+        blocks: data.blocks,
+        cartAttributes: typeof assignment === "string" ? { checkout_experiments: assignment } : {},
+      };
+    });
+    return await Promise.race([request, expired]);
+  } catch {
+    return empty;
+  }
+}
+
+function plain(text: string): string {
+  return text
+    .replace(/<[^>]*>/g, "")
+    .replace(/\p{Cc}/gu, " ")
+    .trim();
+}
+
+function stars(score: number): string {
+  const filled = Math.min(5, Math.max(0, Math.round(score)));
+  return "★".repeat(filled) + "☆".repeat(5 - filled);
+}
+
+type ViewNode =
+  | { type: "rating_banner"; stars: string; score: string; label: string }
+  | { type: "trust_grid"; columns: 1 | 2; items: { title: string; subtitle: string }[] }
+  | {
+      type: "quote_card";
+      heading: string;
+      stars: string;
+      quote: string;
+      authorName: string;
+      verifiedBuyer: boolean;
+      incentiveDisclosed: boolean;
+      insiderLabel: string;
+    };
+
+// Only project visible content. Assignment metadata remains on the response for every arm.
+export function buildShopifyCheckoutViewModel(
+  response: Pick<RenderResponse, "blocks">,
+): ViewNode[] {
+  const nodes: ViewNode[] = [];
+  for (const block of response.blocks) {
+    const { type } = block;
+    switch (type) {
+      case "rating_banner":
+        nodes.push({
+          type,
+          stars: stars(Number(block.score)),
+          score: plain(block.score),
+          label: plain(block.label),
+        });
+        break;
+      case "trust_grid":
+        nodes.push({
+          type,
+          columns: block.columns,
+          items: block.items.map(({ title, subtitle }) => ({
+            title: plain(title),
+            subtitle: plain(subtitle),
+          })),
+        });
+        break;
+      case "quote_card":
+        nodes.push({
+          type,
+          heading: plain(block.heading ?? ""),
+          stars: stars(block.rating),
+          quote: plain(block.quote),
+          authorName: plain(block.authorName),
+          verifiedBuyer: block.verifiedBuyer === true,
+          incentiveDisclosed: block.incentiveDisclosed,
+          insiderLabel: plain(block.insiderLabel ?? ""),
+        });
+        break;
+      case "control_holdout":
+        return [];
+    }
+  }
+  return nodes;
+}
+
+// The extension host supplies these globals. Keep its runtime independent of the Node API.
+interface Signal<T> {
+  value: T;
+  subscribe(listener: () => void): () => void;
+}
+interface CheckoutElement {
+  append(...children: CheckoutElement[]): void;
+  setAttribute(key: string, value: string): void;
+  textContent: string;
+}
+declare const document: {
+  body: { replaceChildren(...children: CheckoutElement[]): void };
+  createElement(tag: string): CheckoutElement;
+};
+declare const shopify: {
+  settings: Signal<{ api_base_url?: string; slot?: CheckoutBlockRenderRequest["slot"] }>;
+  checkoutToken: Signal<string | undefined>;
+  sessionToken: { get(): Promise<string> };
+  lines: Signal<
+    readonly { quantity: number; merchandise: { id: string; product: { id: string } } }[]
+  >;
+  cost: { subtotalAmount: Signal<{ amount: number; currencyCode: string }> };
+  attributes: Signal<readonly { key: string; value: string }[]>;
+  instructions: Signal<{ attributes: { canUpdateAttributes: boolean } }>;
+  applyAttributeChange(change: {
+    type: "updateAttribute";
+    key: string;
+    value: string;
+  }): Promise<unknown>;
+};
+
+function element(tag: string, text: string): CheckoutElement {
+  const child = document.createElement(tag);
+  child.textContent = text;
+  return child;
+}
+
+function renderNode(node: ViewNode): CheckoutElement {
+  if (node.type === "rating_banner") {
+    return element("s-text", `${node.stars} ${node.score} ${node.label}`);
+  }
+  if (node.type === "trust_grid") {
+    const grid = document.createElement("s-grid");
+    grid.setAttribute("gridTemplateColumns", node.columns === 2 ? "1fr 1fr" : "1fr");
+    for (const item of node.items) {
+      const cell = document.createElement("s-stack");
+      cell.append(element("s-text", item.title), element("s-text", item.subtitle));
+      grid.append(cell);
+    }
+    return grid;
+  }
+  const card = document.createElement("s-stack");
+  if (node.heading) card.append(element("s-heading", node.heading));
+  card.append(
+    element("s-text", `${node.stars} “${node.quote}”`),
+    element("s-text", node.authorName),
+  );
+  if (node.verifiedBuyer) card.append(element("s-badge", "Verified buyer"));
+  if (node.incentiveDisclosed) card.append(element("s-text", "Incentivized review"));
+  if (node.insiderLabel) card.append(element("s-text", node.insiderLabel));
+  return card;
+}
+
+async function applyAssignment(assignment: string) {
+  if (!shopify.instructions.value.attributes.canUpdateAttributes) return;
+  const key = "checkout_experiments";
+  const previous = shopify.attributes.value.find((attr) => attr.key === key)?.value;
+  const value = JSON.stringify({ ...JSON.parse(previous || "{}"), ...JSON.parse(assignment) });
+  if (value !== previous)
+    await shopify.applyAttributeChange({ type: "updateAttribute", key, value });
+}
+
+export default function checkoutBlocks() {
+  let revision = 0;
+  async function refresh(current: number) {
+    const { api_base_url: apiBaseUrl, slot = "before_express_checkout" } = shopify.settings.value;
+    const cartToken = shopify.checkoutToken.value;
+    if (!apiBaseUrl || !cartToken) {
+      document.body.replaceChildren();
+      return;
+    }
+    const { amount, currencyCode } = shopify.cost.subtotalAmount.value;
+    const sessionToken = await shopify.sessionToken.get();
+    if (current !== revision) return;
+    const response = await fetchShopifyCheckoutBlocks({
+      apiBaseUrl,
+      slot,
+      cartToken,
+      currencyCode,
+      subtotal: Math.round(amount * 100),
+      cartLines: shopify.lines.value.map(({ merchandise, quantity }) => ({
+        // Match the numeric IDs used by Liquid and orders/create.
+        productId: merchandise.product.id.replace("gid://shopify/Product/", ""),
+        variantId: merchandise.id.replace("gid://shopify/ProductVariant/", ""),
+        quantity,
+      })),
+      sessionToken,
+    });
+    if (current !== revision) return;
+    document.body.replaceChildren(...buildShopifyCheckoutViewModel(response).map(renderNode));
+    const assignment = response.cartAttributes.checkout_experiments;
+    if (assignment) await applyAssignment(assignment).catch(() => {});
+  }
+
+  const update = () => {
+    const current = ++revision;
+    void refresh(current).catch(() => {
+      if (current === revision) document.body.replaceChildren();
+    });
+  };
+  shopify.settings.subscribe(update);
+  shopify.checkoutToken.subscribe(update);
+  shopify.lines.subscribe(update);
+  update();
+}

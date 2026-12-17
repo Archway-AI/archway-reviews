@@ -1,0 +1,30 @@
+api_version = "2026-10"
+
+[[extensions]]
+type = "ui_extension"
+name = "Archway Checkout Social Proof"
+handle = "archway-checkout-social-proof"
+
+[[extensions.targeting]]
+target = "purchase.checkout.block.render"
+module = "./src/CheckoutBlocks.ts"
+
+[extensions.capabilities]
+network_access = true
+block_progress = false
+
+[[extensions.settings.fields]]
+key = "slot"
+type = "single_line_text_field"
+name = "Checkout slot"
+description = "Choose the slot that matches this block’s placement."
+
+[[extensions.settings.fields.validations]]
+name = "choices"
+value = '["before_express_checkout", "after_order_summary", "before_pay_button"]'
+
+[[extensions.settings.fields]]
+key = "api_base_url"
+type = "single_line_text_field"
+name = "Archway Reviews API base URL"
+description = "Enter the trusted HTTPS endpoint for your Archway Reviews installation."
