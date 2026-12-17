@@ -25,13 +25,15 @@ type Stage =
   | "requests"
   | "cro"
   | "ratingSync"
+  | "erasure"
   | "outboundWebhooks"
   | "incentiveRevocations";
 
 export interface ReviewsWorkerDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
-  readonly core: Pick<ReviewCore, "sweepDeadlines">;
+  readonly core: Pick<ReviewCore, "sweepDeadlines"> &
+    Partial<Pick<ReviewCore, "finalizePendingErasures">>;
   readonly cro: Pick<CheckoutCroService, "refreshDailyRollups">;
   readonly requests: Pick<RequestService, "processDueJobs"> | null;
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
@@ -110,6 +112,9 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       summary.croRollupRows += rollup?.upsertedRows ?? 0;
       const { ratingSync, outboundWebhooks, incentives } = deps;
       if (ratingSync) await attempt("ratingSync", () => ratingSync.drainOutbox(id));
+      if (deps.core.finalizePendingErasures) {
+        await attempt("erasure", () => deps.core.finalizePendingErasures!(id));
+      }
       if (incentives) {
         await attempt("incentiveRevocations", () => incentives.retryPendingRevocations(id));
       }

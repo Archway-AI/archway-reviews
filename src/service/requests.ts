@@ -14,7 +14,7 @@ import {
   type SuppressionRecord,
   type SuppressionStore,
 } from "@archwayai/sender-port";
-import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
+import { PostgresWorkflowRunner, type SqlClient } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import type { TenantEntitlements } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
@@ -24,13 +24,14 @@ import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/ke
 import { requestTransition, type RequestExitReason } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, withTransaction } from "../store/db.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   cancelOpenRequestsForEmailOrCustomer,
   cancelOpenRequestsForTenant,
   claimRequestSend,
   clearHostConsentSuppressions,
+  distinctEmailKeyIdsForRequests,
   findRequestById,
   findRequestByOrderStep,
   hasExistingReviewForProducts,
@@ -47,6 +48,7 @@ import {
   releaseRequestSendClaim,
   revokeRequestOrdersForRedaction,
   scrubRequestOrdersForCustomer,
+  scrubRequestsForRedaction,
   updateCustomerConsentOnOrders,
   updateRequestState,
   upsertRequestOrder,
@@ -57,6 +59,19 @@ import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sen
 
 const WORKFLOW_SEND_REVIEW_REQUEST = "reviews.send_request";
 const DAY_MS = 86_400_000;
+const MAX_CACHED_ORDER_REQUESTS = 4096;
+
+const HTML_ESCAPES: Readonly<Record<string, string>> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch);
+}
 
 const SUPPRESSION_SEVERITY: Readonly<Record<SuppressionReason, number>> = {
   erased_tombstone: 3,
@@ -216,15 +231,38 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
   });
 
+  // Sets `app.workflow_worker = 'true'` per transaction so `PostgresWorkflowRunner` works under
+  // least-privilege `NOBYPASSRLS` application roles with `FORCE ROW LEVEL SECURITY`.
+  const workflowSql: SqlClient = {
+    async query<R extends Record<string, unknown> = Record<string, unknown>>(
+      sql: string,
+      params?: readonly unknown[],
+    ) {
+      return withTransaction(pool, async (db) => {
+        await db.query("select set_config('app.workflow_worker', 'true', true)");
+        const res = await db.query<R>(sql, params ? [...params] : undefined);
+        return { rows: res.rows, rowCount: res.rowCount };
+      });
+    },
+  };
+
   const runner = new PostgresWorkflowRunner({
-    sql: pool,
+    sql: workflowSql,
     now: () => clock.now(),
     leaseRenewalIntervalMs: 0,
   });
 
-  // Process-local cache of first-step request ids for the synchronous `mintLinkForOrder` helper only;
-  // mail dispatch always resolves the first request id from Postgres.
+  // Process-local bounded cache of first-step request ids for the synchronous `mintLinkForOrder`
+  // helper only; mail dispatch always resolves the first request id from Postgres.
   const orderFirstRequestId = new Map<string, string>();
+  function cacheOrderFirstRequestId(key: string, value: string): void {
+    if (orderFirstRequestId.has(key)) orderFirstRequestId.delete(key);
+    else if (orderFirstRequestId.size >= MAX_CACHED_ORDER_REQUESTS) {
+      const oldest = orderFirstRequestId.keys().next().value;
+      if (oldest !== undefined) orderFirstRequestId.delete(oldest);
+    }
+    orderFirstRequestId.set(key, value);
+  }
 
   async function loadPolicy(
     tenantId: string,
@@ -279,7 +317,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           emailKeyId: order.emailKeyId,
         });
       }
-      orderFirstRequestId.set(`${tenantId}:${orderId}`, req.id);
+      cacheOrderFirstRequestId(`${tenantId}:${orderId}`, req.id);
 
       // Already scheduled: re-enqueue idempotently with the stored send time, healing a crash
       // between this row's commit and the workflow enqueue on the host's webhook retry.
@@ -524,7 +562,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             step === "first"
               ? `How was your order from ${fromName}?`
               : `Quick reminder: share your review with ${fromName}`,
-          html: `<p>Share your review in one tap: <a href="${collectUrl}">Review your order</a></p><p>${policy.postalAddress ?? ""}</p>`,
+          html: `<p>Share your review in one tap: <a href="${escapeHtml(collectUrl)}">Review your order</a></p><p>${escapeHtml(policy.postalAddress ?? "")}</p>`,
           text: `Share your review in one tap: ${collectUrl}\n\n${policy.postalAddress ?? ""}`,
           unsubscribeToken,
           unsubscribeBaseUrl: `${appBaseUrl.replace(/\/+$/, "")}/v1/unsubscribe`,
@@ -740,13 +778,66 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const emails = [
         ...new Set(raw.filter((e): e is string => !!e).map((e) => e.trim().toLowerCase())),
       ];
-      const hashes = emails.map((e) => emailHmac(keyring, tenantId, e));
+      const senderEmailHashes = emails.map((e) =>
+        deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, e),
+      );
       await withTenantTransaction(pool, tenantId, async (db) => {
-        await scrubRequestOrdersForCustomer(db, tenantId, customerId, now, {
-          orderIds,
-          emailHmacs: hashes.map((h) => h.hmac),
-        });
+        const storedKeys = await distinctEmailKeyIdsForRequests(db, tenantId);
+        const keyIds = [...new Set([keyring.currentKeyId(tenantId), ...storedKeys])];
+        const hashes: { readonly hmac: string; readonly keyId: string }[] = [];
+        const seenHmacs = new Set<string>();
+        for (const address of emails) {
+          for (const keyId of keyIds) {
+            const h = emailHmac(keyring, tenantId, address, keyId);
+            if (!seenHmacs.has(h.hmac)) {
+              seenHmacs.add(h.hmac);
+              hashes.push(h);
+            }
+          }
+        }
+        const allHmacs = hashes.map((h) => h.hmac);
+
+        // Cancel open requests BEFORE scrubbing `customer_id`/`email_hmac` from orders & requests.
         await cancelOpenRequestsForEmailOrCustomer(db, tenantId, null, customerId, "suppressed");
+        for (const hashed of hashes) {
+          await cancelOpenRequestsForEmailOrCustomer(db, tenantId, hashed.hmac, null, "suppressed");
+        }
+        const scrubbedOrderIds = await scrubRequestOrdersForCustomer(
+          db,
+          tenantId,
+          customerId,
+          now,
+          {
+            orderIds,
+            emailHmacs: allHmacs,
+          },
+        );
+        const allOrderIds = [...new Set([...orderIds, ...scrubbedOrderIds])];
+        if (allOrderIds.length > 0) {
+          await db.query(
+            `update request set state = 'not_requested', exit_reason = 'suppressed'
+             where tenant_id = $1 and order_id = any($2::text[])
+               and state in ('waiting_for_trigger', 'scheduled')`,
+            [tenantId, allOrderIds],
+          );
+        }
+        await scrubRequestsForRedaction(db, tenantId, {
+          orderIds: allOrderIds,
+          emailHmacs: allHmacs,
+        });
+        if (senderEmailHashes.length > 0 || customerId) {
+          await db.query(
+            `delete from mail_send_idempotency
+             where tenant_id = $1
+               and (
+                 record->>'recipientEmailHmac' = any($2::text[])
+                 or record->'eventTemplate'->>'recipientEmailHmac' = any($2::text[])
+                 or ($3::text is not null and record->'eventTemplate'->>'recipientProfileId' = $3)
+               )`,
+            [tenantId, senderEmailHashes, customerId || null],
+          );
+        }
+
         if (hashes.length === 0) {
           await insertLegacySuppression(db, {
             tenantId,
@@ -755,10 +846,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             customerId,
             reason: "host_consent",
             at: now,
+            erasureLocked: true,
           });
         }
         for (const hashed of hashes) {
-          await cancelOpenRequestsForEmailOrCustomer(db, tenantId, hashed.hmac, null, "suppressed");
           await insertLegacySuppression(db, {
             tenantId,
             emailHmac: hashed.hmac,
@@ -766,6 +857,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             customerId,
             reason: "host_consent",
             at: now,
+            erasureLocked: true,
           });
         }
       });
@@ -832,6 +924,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     },
 
     async processDueJobs(workerId, maxRuns = 50) {
+      await runner.reclaimExpiredLeases();
       let processed = 0;
       while (processed < maxRuns) {
         const run = await runner.claimAndProcessOne(workerId);

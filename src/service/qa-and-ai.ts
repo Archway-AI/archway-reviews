@@ -6,6 +6,7 @@ import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import {
   hashSummaryInputs,
+  redactPiiForAi,
   safeText,
   validateAiDraftReply,
   validateAnswerBody,
@@ -242,8 +243,14 @@ export function createQaAndAiService({
         maxRatingSeen = Math.max(maxRatingSeen, rating);
         if (rating <= 3) criticalCount++;
       }
-      // Derive all governance metadata before handing any data to the provider.
-      const output = validateBalancedAiSummary(await provider(reviews), {
+      // Derive all governance metadata before handing any data to the provider, and scrub PII
+      // before crossing any external LLM trust boundary.
+      const scrubbedReviews: SummaryReview[] = reviews.map((review) => ({
+        ...review,
+        title: review.title === null ? null : redactPiiForAi(review.title),
+        body: review.body === null ? null : redactPiiForAi(review.body),
+      }));
+      const output = validateBalancedAiSummary(await provider(scrubbedReviews), {
         sourceReviewCount,
         criticalCount,
         positiveCount: sourceReviewCount - criticalCount,
@@ -275,8 +282,18 @@ export function createQaAndAiService({
     async draftReplyForReview(tenant: string, id: string, provider: DraftProvider, actor: Actor) {
       person(actor);
       checkId(id);
-      const review = await run(tenant, (db) => store.decidedReview(db, tenant, id));
-      return validateAiDraftReply(await provider(review));
+      const { effectiveReason, ...review } = await run(tenant, (db) =>
+        store.decidedReview(db, tenant, id),
+      );
+      if (effectiveReason === "personal_info") {
+        throw new ReviewError("invalid_content", { reason: "personal_info_redacted" });
+      }
+      const scrubbed: SummaryReview = {
+        ...review,
+        title: review.title === null ? null : redactPiiForAi(review.title),
+        body: review.body === null ? null : redactPiiForAi(review.body),
+      };
+      return validateAiDraftReply(await provider(scrubbed));
     },
   };
 }

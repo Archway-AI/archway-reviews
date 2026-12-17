@@ -132,8 +132,10 @@ export function createPinnedHttpsTransport(
           },
         },
         (res) => {
-          res.resume();
-          resolve({ status: res.statusCode ?? 0 });
+          const status = res.statusCode ?? 0;
+          if (typeof res.destroy === "function") res.destroy();
+          else res.resume();
+          resolve({ status });
         },
       );
       req.on("timeout", () => req.destroy(new Error("timeout")));
@@ -569,13 +571,23 @@ function view(row: store.BillingSubscriptionRow | null): {
   subscription: SubscriptionView;
   entitlements: TenantEntitlements;
 } {
-  const subscription: SubscriptionView = row ?? {
-    ...DEFAULT_SUBSCRIPTION,
-    externalSubscriptionId: null,
-    monthlyOrderLimit: PLAN_CATALOG[DEFAULT_SUBSCRIPTION.planTier].monthlyOrderLimit,
-    currentPeriodEnd: null,
-    updatedAt: null,
-  };
+  const subscription: SubscriptionView = row
+    ? {
+        planTier: row.planTier,
+        billingInterval: row.billingInterval,
+        status: row.status,
+        externalSubscriptionId: row.externalSubscriptionId,
+        monthlyOrderLimit: row.monthlyOrderLimit,
+        currentPeriodEnd: row.currentPeriodEnd,
+        updatedAt: row.updatedAt,
+      }
+    : {
+        ...DEFAULT_SUBSCRIPTION,
+        externalSubscriptionId: null,
+        monthlyOrderLimit: PLAN_CATALOG[DEFAULT_SUBSCRIPTION.planTier].monthlyOrderLimit,
+        currentPeriodEnd: null,
+        updatedAt: null,
+      };
   return { subscription, entitlements: resolveEntitlements(subscription) };
 }
 
@@ -694,10 +706,22 @@ export function createBillingService(deps: {
       });
 
       const row = await run(tenantId, async (db) => {
-        const current = await store.getSubscription(db, tenantId);
-        // An active/past-due paid plan keeps running until the host confirms the change.
-        if (current && (current.status === "active" || current.status === "past_due")) {
-          return current;
+        const current = await store.lockSubscription(db, tenantId);
+        // Never overwrite an active, past-due, or already-identified trial subscription ID:
+        // store the unapproved checkout ID in `pending_external_subscription_id` instead so an
+        // authentic cancellation of the live subscription is never masked.
+        if (
+          current &&
+          (current.status === "active" ||
+            current.status === "past_due" ||
+            (current.status === "trial" && current.externalSubscriptionId !== null))
+        ) {
+          return store.setPendingCheckoutSubscriptionId(
+            db,
+            tenantId,
+            result.externalSubscriptionId,
+            clock.now(),
+          );
         }
         // A cancelled/frozen tenant stays locked until approval; a new tenant is the default trial.
         const keep = current ?? { ...DEFAULT_SUBSCRIPTION, currentPeriodEnd: null };
@@ -708,7 +732,9 @@ export function createBillingService(deps: {
             planTier: keep.planTier,
             billingInterval: keep.billingInterval,
             status: keep.status,
-            externalSubscriptionId: result.externalSubscriptionId,
+            externalSubscriptionId:
+              current?.externalSubscriptionId ?? result.externalSubscriptionId,
+            pendingExternalSubscriptionId: result.externalSubscriptionId,
             monthlyOrderLimit: PLAN_CATALOG[keep.planTier].monthlyOrderLimit,
             currentPeriodEnd: keep.currentPeriodEnd,
           },

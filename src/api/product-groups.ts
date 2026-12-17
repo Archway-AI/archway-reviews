@@ -127,7 +127,28 @@ export function createProductGroupsHandler(
       if (request.method === "GET" && parts.length === 3) {
         return jsonResponse(200, { groups: await productGroups.listGroups(tenantId) });
       }
+      if (request.method === "GET" && groupKey === "incoming-shares" && parts.length === 4) {
+        return jsonResponse(200, { shares: await productGroups.listIncomingShares(tenantId) });
+      }
       if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+
+      if (
+        request.method === "POST" &&
+        groupKey === "incoming-shares" &&
+        sub &&
+        rawItem === "accept" &&
+        parts.length === 6
+      ) {
+        return jsonResponse(200, await productGroups.acceptShare(tenantId, sub));
+      }
+      if (
+        request.method === "DELETE" &&
+        groupKey === "incoming-shares" &&
+        sub &&
+        parts.length === 5
+      ) {
+        return jsonResponse(200, await productGroups.revokeIncomingShare(tenantId, sub));
+      }
 
       if (request.method === "POST" && parts.length === 3) {
         const body = await readJsonBody(request);

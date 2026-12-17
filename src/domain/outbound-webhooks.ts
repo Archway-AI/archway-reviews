@@ -154,7 +154,27 @@ export const RATING_REDACTED_TOPICS: ReadonlySet<OutboundWebhookTopic> = new Set
   "question.submitted",
 ]);
 
-const RATING_KEYS = /^(rating|ratingvalue|starrating|stars|score|sentiment)$/i;
+const RATING_KEY_TOKENS = new Set([
+  "rating",
+  "ratings",
+  "ratingvalue",
+  "star",
+  "stars",
+  "starrating",
+  "score",
+  "scores",
+  "sentiment",
+  "sentiments",
+]);
+
+function isRatingLikeKey(key: string): boolean {
+  const parts = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return parts.some((part) => RATING_KEY_TOKENS.has(part));
+}
 
 function stripRatings(value: unknown, depth: number): unknown {
   if (depth > 16) return null;
@@ -162,7 +182,7 @@ function stripRatings(value: unknown, depth: number): unknown {
   if (!isRecord(value)) return value;
   const out: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value)) {
-    if (RATING_KEYS.test(key)) continue;
+    if (isRatingLikeKey(key)) continue;
     out[key] = stripRatings(child, depth + 1);
   }
   return out;

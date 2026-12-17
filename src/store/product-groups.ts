@@ -26,7 +26,7 @@ const SOURCES_CTE = `
   shared_groups as (
     select s.owner_tenant_id as tenant_id, s.group_id
     from product_review_group_share s
-    where s.target_tenant_id = $1::uuid and s.target_product_id = $2::text
+    where s.target_tenant_id = $1::uuid and s.target_product_id = $2::text and s.status = 'accepted'
   ),
   feeding_groups as (
     select tenant_id, group_id from own_groups
@@ -66,6 +66,7 @@ const GROUP_COLUMNS = `
 const SHARE_COLUMNS = `
   id, owner_tenant_id as "ownerTenantId", group_id as "groupId",
   target_tenant_id as "targetTenantId", target_product_id as "targetProductId",
+  status, accepted_at as "acceptedAt", revoked_at as "revokedAt",
   created_at as "createdAt"`;
 
 export async function upsertProductGroup(
@@ -158,7 +159,7 @@ export async function listProductGroups(
   return rows;
 }
 
-/** Grants an owner's group to a target tenant's product. Idempotent; undefined if no such group. */
+/** Grants an owner's group to a target tenant's product (pending target acceptance). */
 export async function grantProductGroupShare(
   db: Query,
   params: {
@@ -171,8 +172,8 @@ export async function grantProductGroupShare(
 ): Promise<ProductGroupShare | undefined> {
   const { rows } = await db.query<ProductGroupShare>(
     `insert into product_review_group_share
-       (owner_tenant_id, group_id, target_tenant_id, target_product_id, created_at)
-     select g.tenant_id, g.id, $3, $4, $5
+       (owner_tenant_id, group_id, target_tenant_id, target_product_id, status, created_at)
+     select g.tenant_id, g.id, $3, $4, 'pending', $5
      from product_review_group g
      where g.tenant_id = $1 and g.group_key = $2
      on conflict (owner_tenant_id, group_id, target_tenant_id, target_product_id)
@@ -187,6 +188,51 @@ export async function grantProductGroupShare(
     ],
   );
   return rows[0];
+}
+
+export async function listIncomingProductGroupShares(
+  db: Query,
+  targetTenantId: string,
+): Promise<readonly ProductGroupShare[]> {
+  const { rows } = await db.query<ProductGroupShare>(
+    `select ${SHARE_COLUMNS}
+     from product_review_group_share
+     where target_tenant_id = $1
+     order by created_at desc, id desc`,
+    [targetTenantId],
+  );
+  return rows;
+}
+
+export async function acceptProductGroupShare(
+  db: Query,
+  targetTenantId: string,
+  shareId: string,
+  now: Date,
+): Promise<ProductGroupShare | undefined> {
+  const { rows } = await db.query<ProductGroupShare>(
+    `update product_review_group_share
+     set status = 'accepted', accepted_at = coalesce(accepted_at, $3), revoked_at = null
+     where target_tenant_id = $1 and id = $2 and status in ('pending', 'accepted')
+     returning ${SHARE_COLUMNS}`,
+    [targetTenantId, shareId, now],
+  );
+  return rows[0];
+}
+
+export async function revokeIncomingProductGroupShare(
+  db: Query,
+  targetTenantId: string,
+  shareId: string,
+  now: Date,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `update product_review_group_share
+     set status = 'revoked', revoked_at = $3
+     where target_tenant_id = $1 and id = $2 and status <> 'revoked'`,
+    [targetTenantId, shareId, now],
+  );
+  return (rowCount ?? 0) > 0;
 }
 
 export async function revokeProductGroupShare(

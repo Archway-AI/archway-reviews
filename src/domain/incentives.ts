@@ -46,19 +46,37 @@ export type IssuedCouponResult =
   | { readonly issued: true; readonly alreadyIssued: boolean; readonly issuance: IncentiveIssuance }
   | { readonly issued: false; readonly reason: "program_disabled" | "media_required" | "erased" };
 
-const forbiddenKeys = new Set([
-  "minRating",
-  "min_rating",
-  "positiveOnly",
-  "positive_only",
-  "ratingThreshold",
-  "rating_threshold",
-  "requirePositive",
-  "require_positive",
-  "sentiment",
-  "minStars",
-  "min_stars",
+const allowedProgramKeys = new Set([
+  "enabled",
+  "rewardType",
+  "rewardValue",
+  "currencyCode",
+  "minOrderCents",
+  "codePrefix",
+  "expiresInDays",
+  "requireMedia",
+  "disclosureText",
 ]);
+
+const ratingGateTokens = new Set([
+  "rating",
+  "ratings",
+  "star",
+  "stars",
+  "sentiment",
+  "positive",
+  "negative",
+  "threshold",
+]);
+
+function isRatingGateKey(key: string): boolean {
+  const tokens = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return tokens.some((token) => ratingGateTokens.has(token));
+}
 
 function rejectRatingGates(raw: unknown): void {
   const pending = [raw];
@@ -68,13 +86,16 @@ function rejectRatingGates(raw: unknown): void {
     if (typeof item !== "object" || item === null || seen.has(item)) continue;
     seen.add(item);
     for (const [key, value] of Object.entries(item)) {
-      if (forbiddenKeys.has(key)) {
+      if (isRatingGateKey(key)) {
         throw new ReviewError("invalid_command", { reason: "rating_gated_incentive_forbidden" });
       }
       pending.push(value);
     }
   }
 }
+
+const CONDITIONAL_DISCLOSURE =
+  /(?<!\d[-–—]\s*)\b(?:5[- ]?star|four[- ]?or[- ]?five|positive\s+reviews?|only\s+for\s+(?:[45]\b|positive))\b/i;
 
 function invalid(field: string): never {
   throw new ReviewError("invalid_command", { field });
@@ -90,6 +111,9 @@ const prefixPattern = /^[A-Z0-9]{2,12}$/;
 export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInput {
   rejectRatingGates(raw);
   if (!isRecord(raw)) invalid("program");
+  for (const key of Object.keys(raw)) {
+    if (!allowedProgramKeys.has(key)) invalid(key);
+  }
   const {
     enabled,
     rewardType,
@@ -129,6 +153,9 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
     /\p{Cc}|<\/?[a-z!]/iu.test(disclosureText)
   )
     invalid("disclosureText");
+  if (CONDITIONAL_DISCLOSURE.test(disclosureText.normalize("NFKC"))) {
+    throw new ReviewError("invalid_command", { reason: "rating_gated_incentive_forbidden" });
+  }
   return {
     enabled,
     rewardType,

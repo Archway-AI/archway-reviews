@@ -6,10 +6,19 @@ interface SessionTokenOptions {
   clientSecret: string;
   nowSec?: number;
   clockSkewSec?: number;
+  /** When true, rejects tokens whose `iss` URL path starts with `/admin` (prevents Admin token replay on buyer endpoints). */
+  rejectAdminIssuer?: boolean;
 }
 
 export type ShopifySessionTokenResult =
-  | { ok: true; shopDomain: string; dest: string; sub: string | null; exp: number }
+  | {
+      ok: true;
+      shopDomain: string;
+      dest: string;
+      iss: string | null;
+      sub: string | null;
+      exp: number;
+    }
   | { ok: false; reason: string };
 
 // Node's base64url decoder also accepts padding, whitespace and noncanonical final bits.
@@ -60,7 +69,8 @@ export function verifyShopifySessionToken(
     clientId,
     clientSecret,
     nowSec = Math.floor(Date.now() / 1000),
-    clockSkewSec = 60,
+    clockSkewSec = 10,
+    rejectAdminIssuer = false,
   }: SessionTokenOptions,
 ): ShopifySessionTokenResult {
   if (
@@ -112,8 +122,34 @@ export function verifyShopifySessionToken(
       Object.hasOwn(claims, "dest") && typeof claims.dest === "string" ? claims.dest : "";
     const shopDomain = shopHost(dest);
     if (!shopDomain) return { ok: false, reason: "invalid_destination" };
+    let iss: string | null = null;
+    if (Object.hasOwn(claims, "iss") && claims.iss !== undefined) {
+      if (typeof claims.iss !== "string") return { ok: false, reason: "invalid_issuer" };
+      let parsedIss: URL;
+      try {
+        parsedIss = new URL(claims.iss);
+      } catch {
+        return { ok: false, reason: "invalid_issuer" };
+      }
+      if (
+        parsedIss.protocol !== "https:" ||
+        parsedIss.username ||
+        parsedIss.password ||
+        parsedIss.port ||
+        parsedIss.hostname.toLowerCase() !== shopDomain
+      ) {
+        return { ok: false, reason: "invalid_issuer" };
+      }
+      if (
+        rejectAdminIssuer &&
+        (parsedIss.pathname === "/admin" || parsedIss.pathname.startsWith("/admin/"))
+      ) {
+        return { ok: false, reason: "invalid_issuer_context" };
+      }
+      iss = claims.iss;
+    }
     const sub = Object.hasOwn(claims, "sub") && typeof claims.sub === "string" ? claims.sub : null;
-    return { ok: true, shopDomain, dest, sub, exp };
+    return { ok: true, shopDomain, dest, iss, sub, exp };
   } catch {
     return { ok: false, reason: "malformed" };
   }

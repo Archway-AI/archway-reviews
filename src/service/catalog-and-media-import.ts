@@ -3,6 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { request as nodeHttpsRequest } from "node:https";
+import { isIP } from "node:net";
 import { Readable } from "node:stream";
 import { inspectAndSanitizeImage, MAX_IMAGE_BYTES } from "../domain/media-upload.ts";
 import type { AllowedImageMime } from "../domain/media-upload.ts";
@@ -338,15 +339,17 @@ function fetchPinnedHttps(
   signal: AbortSignal,
 ): Promise<Response> {
   const family = pinnedIp.includes(":") ? 6 : 4;
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
   return new Promise<Response>((resolve, reject) => {
     const req = requestImpl(
       {
         protocol: "https:",
-        hostname: url.hostname,
+        hostname,
         port: url.port ? Number(url.port) : 443,
         path: `${url.pathname}${url.search}`,
         method: "GET",
-        servername: url.hostname,
+        agent: false,
+        ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
         headers: {
           host: url.host,
           accept: "image/jpeg, image/png, image/webp",
@@ -371,7 +374,7 @@ function fetchPinnedHttps(
           }
         }
         if (status === 204 || status === 304 || REDIRECT_STATUSES.has(status)) {
-          res.resume();
+          res.destroy();
           resolve(new Response(null, { status, headers }));
           return;
         }

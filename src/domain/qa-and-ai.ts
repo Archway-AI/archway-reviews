@@ -5,8 +5,10 @@ import { isRecord } from "./policy.ts";
 import { lintMerchantReply } from "./reply-lint.ts";
 
 const EMAIL = /[^\s@]+@[^\s@]+\.[^\s@]+/u;
+const EMAIL_GLOBAL = /[^\s@]+@[^\s@]+\.[^\s@]+/gu;
 const HTML = /<\s*(?:\/?\s*[a-z]|!|\?)/i;
 const PHONE = /\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6}/u;
+const PHONE_GLOBAL = /\+?\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6,}/gu;
 
 function invalid(reason: string): never {
   throw new ReviewError("invalid_content", { reason });
@@ -17,8 +19,16 @@ export function safeText(raw: unknown, min: number, max: number, multiline = fal
     invalid("invalid_text");
   const text = raw.trim();
   if (text.length < min || text.length > max) invalid("text_length");
-  if (EMAIL.test(text)) invalid("email_not_allowed");
+  if (EMAIL.test(text.normalize("NFKC"))) invalid("email_not_allowed");
   return text;
+}
+
+/** Strips emails and phone-like digit sequences before sending review text to an external AI model. */
+export function redactPiiForAi(text: string): string {
+  return text
+    .normalize("NFKC")
+    .replace(EMAIL_GLOBAL, "[redacted]")
+    .replace(PHONE_GLOBAL, "[redacted]");
 }
 
 export function validateQuestionBody(raw: unknown): string {
@@ -104,8 +114,9 @@ export interface SummaryOutput {
 
 function aiText(raw: unknown, min: number, max: number, allowPhone = false): string {
   const text = safeText(raw, min, max);
-  if (HTML.test(text)) invalid("html_not_allowed");
-  if (!allowPhone && PHONE.test(text)) invalid("phone_not_allowed");
+  const normalized = text.normalize("NFKC");
+  if (HTML.test(normalized)) invalid("html_not_allowed");
+  if (!allowPhone && PHONE.test(normalized)) invalid("phone_not_allowed");
   return text;
 }
 
@@ -144,7 +155,8 @@ export function validateBalancedAiSummary(
 
 export function validateAiDraftReply(raw: unknown) {
   const draftBody = safeText(raw, 1, 5000, true);
-  if (HTML.test(draftBody)) invalid("html_not_allowed");
-  if (PHONE.test(draftBody)) invalid("phone_not_allowed");
+  const normalized = draftBody.normalize("NFKC");
+  if (HTML.test(normalized)) invalid("html_not_allowed");
+  if (PHONE.test(normalized)) invalid("phone_not_allowed");
   return { draftBody, lint: lintMerchantReply(draftBody), requiresHumanApproval: true as const };
 }

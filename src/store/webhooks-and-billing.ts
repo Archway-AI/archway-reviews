@@ -240,13 +240,16 @@ export interface BillingSubscriptionRow {
   readonly billingInterval: BillingInterval;
   readonly status: SubscriptionStatus;
   readonly externalSubscriptionId: string | null;
+  readonly pendingExternalSubscriptionId: string | null;
   readonly monthlyOrderLimit: number | null;
   readonly currentPeriodEnd: Date | null;
   readonly updatedAt: Date;
 }
 
 const subscriptionFields = `plan_tier as "planTier", billing_interval as "billingInterval", status,
- external_subscription_id as "externalSubscriptionId", monthly_order_limit as "monthlyOrderLimit",
+ external_subscription_id as "externalSubscriptionId",
+ pending_external_subscription_id as "pendingExternalSubscriptionId",
+ monthly_order_limit as "monthlyOrderLimit",
  current_period_end as "currentPeriodEnd", updated_at as "updatedAt"`;
 
 export async function lockSubscription(
@@ -280,6 +283,7 @@ export async function upsertSubscription(
     readonly billingInterval: BillingInterval;
     readonly status: SubscriptionStatus;
     readonly externalSubscriptionId: string | null;
+    readonly pendingExternalSubscriptionId?: string | null;
     readonly monthlyOrderLimit: number | null;
     readonly currentPeriodEnd: Date | null;
   },
@@ -288,11 +292,12 @@ export async function upsertSubscription(
   const { rows } = await db.query<BillingSubscriptionRow>(
     `insert into tenant_billing_subscription
      (tenant_id, host, plan_tier, billing_interval, status, external_subscription_id,
-      monthly_order_limit, current_period_end, updated_at)
-     select t.id, t.host, $2, $3, $4, $5, $6, $7, $8 from tenant t where t.id = $1
+      pending_external_subscription_id, monthly_order_limit, current_period_end, updated_at)
+     select t.id, t.host, $2, $3, $4, $5, $6, $7, $8, $9 from tenant t where t.id = $1
      on conflict (tenant_id) do update set
        plan_tier = excluded.plan_tier, billing_interval = excluded.billing_interval,
        status = excluded.status, external_subscription_id = excluded.external_subscription_id,
+       pending_external_subscription_id = excluded.pending_external_subscription_id,
        monthly_order_limit = excluded.monthly_order_limit,
        current_period_end = excluded.current_period_end, updated_at = excluded.updated_at
      returning ${subscriptionFields}`,
@@ -302,10 +307,27 @@ export async function upsertSubscription(
       input.billingInterval,
       input.status,
       input.externalSubscriptionId,
+      input.pendingExternalSubscriptionId ?? null,
       input.monthlyOrderLimit,
       input.currentPeriodEnd,
       now,
     ],
+  );
+  return rows[0] ?? null;
+}
+
+export async function setPendingCheckoutSubscriptionId(
+  db: Db,
+  tenantId: string,
+  pendingExternalSubscriptionId: string | null,
+  now: Date,
+): Promise<BillingSubscriptionRow | null> {
+  const { rows } = await db.query<BillingSubscriptionRow>(
+    `update tenant_billing_subscription
+     set pending_external_subscription_id = $2, updated_at = $3
+     where tenant_id = $1
+     returning ${subscriptionFields}`,
+    [tenantId, pendingExternalSubscriptionId, now],
   );
   return rows[0] ?? null;
 }

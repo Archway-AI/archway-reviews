@@ -31,6 +31,7 @@ function parseKeyring(json: string, primary: string) {
 }
 
 export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
+  const PLACEHOLDER_SECRET = /^(?:REPLACE_WITH_|CHANGE_ME)/i;
   function required(name: string) {
     const value = env[name];
     if (!value || value.trim() !== value || /[\r\n]/.test(value)) invalid(name);
@@ -38,7 +39,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   }
   function secret(name: string) {
     const value = required(name);
-    if (Buffer.byteLength(value) < 32) invalid(name);
+    if (Buffer.byteLength(value) < 32 || PLACEHOLDER_SECRET.test(value)) invalid(name);
     return value;
   }
   function number(name: string, fallback: number, max: number) {

@@ -1,5 +1,10 @@
 import type { Clock } from "../domain/deadline.ts";
-import { signS3GetRequest, signS3PutRequest, type S3StorageConfig } from "../domain/s3-sigv4.ts";
+import {
+  signS3DeleteRequest,
+  signS3GetRequest,
+  signS3PutRequest,
+  type S3StorageConfig,
+} from "../domain/s3-sigv4.ts";
 import type { CollectionServiceDeps } from "./collection.ts";
 
 type PutMediaBlob = NonNullable<CollectionServiceDeps["putMediaBlob"]>;
@@ -7,20 +12,49 @@ export type MediaStoragePutInput = Parameters<PutMediaBlob>[0];
 export type GetMediaBlob = (
   storageKey: string,
 ) => Promise<{ readonly mimeType: string; readonly bytes: Uint8Array } | null>;
+export type DeleteMediaBlob = (storageKey: string) => Promise<void>;
 
-export function createInMemoryMediaStorage() {
+const DEFAULT_IN_MEMORY_MAX_BYTES = 100 * 1024 * 1024;
+
+export function createInMemoryMediaStorage(options?: { readonly maxBytes?: number }) {
+  const maxBytes = options?.maxBytes ?? DEFAULT_IN_MEMORY_MAX_BYTES;
   const blobs = new Map<string, MediaStoragePutInput>();
+  let totalBytes = 0;
+
   const putMediaBlob: PutMediaBlob = async (input) => {
-    blobs.set(input.storageKey, structuredClone(input));
+    const copy = structuredClone(input);
+    const existing = blobs.get(input.storageKey);
+    if (existing) {
+      totalBytes -= existing.bytes.byteLength;
+      blobs.delete(input.storageKey);
+    }
+    const incomingSize = copy.bytes.byteLength;
+    while (totalBytes + incomingSize > maxBytes && blobs.size > 0) {
+      const oldestKey = blobs.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = blobs.get(oldestKey);
+      if (oldest) totalBytes -= oldest.bytes.byteLength;
+      blobs.delete(oldestKey);
+    }
+    blobs.set(input.storageKey, copy);
+    totalBytes += incomingSize;
   };
   const getMediaBlob: GetMediaBlob = async (storageKey) => {
     const found = blobs.get(storageKey);
     if (!found) return null;
     return { mimeType: found.mimeType, bytes: new Uint8Array(found.bytes) };
   };
+  const deleteMediaBlob: DeleteMediaBlob = async (storageKey) => {
+    const existing = blobs.get(storageKey);
+    if (existing) {
+      totalBytes -= existing.bytes.byteLength;
+      blobs.delete(storageKey);
+    }
+  };
   return {
     putMediaBlob,
     getMediaBlob,
+    deleteMediaBlob,
     get: (storageKey: string) => structuredClone(blobs.get(storageKey)),
     listKeys: () => [...blobs.keys()],
   };
@@ -76,5 +110,22 @@ export function createS3MediaStorage({ clock, fetchImpl = fetch, ...config }: S3
       response.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
     return { mimeType, bytes };
   };
-  return { putMediaBlob, getMediaBlob };
+  const deleteMediaBlob: DeleteMediaBlob = async (storageKey) => {
+    const { url, headers } = signS3DeleteRequest({
+      ...config,
+      key: storageKey,
+      now: clock.now(),
+    });
+    const response = await fetchImpl(url, {
+      method: "DELETE",
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+    await response.body?.cancel();
+    if (response.status !== 200 && response.status !== 204 && response.status !== 404) {
+      throw new Error(`S3 delete failed (HTTP ${response.status})`);
+    }
+  };
+  return { putMediaBlob, getMediaBlob, deleteMediaBlob };
 }

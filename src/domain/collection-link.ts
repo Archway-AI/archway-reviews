@@ -1,5 +1,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Keyring } from "./keyring.ts";
+import { isUuid } from "./uuid.ts";
+
+const MAX_COLLECTION_TOKEN_CHARS = 2048;
 
 /** Signed collection magic links remain reusable for 60 days after send (§5.6). */
 export const COLLECTION_LINK_TTL_SEC = 60 * 86_400;
@@ -57,6 +60,9 @@ export function verifyCollectionLinkToken(
   token: string,
   nowSec: number = Math.floor(Date.now() / 1000),
 ): VerifyCollectionLinkResult {
+  if (token.length === 0 || token.length > MAX_COLLECTION_TOKEN_CHARS) {
+    return { ok: false, error: "malformed_token" };
+  }
   const parts = token.split(".");
   if (parts.length !== 2) return { ok: false, error: "malformed_token" };
   const [body, sig] = parts;
@@ -75,15 +81,20 @@ export function verifyCollectionLinkToken(
     return { ok: false, error: "malformed_token" };
   }
 
+  // Validate tenant UUID & claim bounds BEFORE invoking HKDF keyring lookup to prevent
+  // unauthenticated CPU/LRU cache eviction abuse via forged arbitrary tenant strings.
   if (
     typeof parsed.t !== "string" ||
-    parsed.t.length === 0 ||
+    !isUuid(parsed.t) ||
     typeof parsed.r !== "string" ||
     parsed.r.length === 0 ||
+    parsed.r.length > 128 ||
     typeof parsed.o !== "string" ||
     parsed.o.length === 0 ||
+    parsed.o.length > 128 ||
     typeof parsed.k !== "string" ||
     parsed.k.length === 0 ||
+    parsed.k.length > 64 ||
     typeof parsed.exp !== "number" ||
     !Number.isFinite(parsed.exp)
   ) {

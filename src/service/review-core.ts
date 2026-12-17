@@ -156,6 +156,8 @@ export interface ReviewCoreDeps {
   readonly beforeCommit?: () => void | Promise<void>;
   /** Optional post-commit event hook for outbound webhooks and Shopify Flow triggers. */
   readonly onReviewEvent?: (event: ReviewLifecycleEvent) => void | Promise<void>;
+  /** Optional post-commit object-storage deletion hook called by `finalizeErasure`. */
+  readonly deleteMediaBlob?: (storageKey: string) => Promise<void>;
 }
 
 export interface SubmitReviewInput {
@@ -255,8 +257,11 @@ export interface ReviewCore {
   eraseReview(tenantId: string, reviewId: string): Promise<void>;
   /** Deletes the text, media and identity once the removal jobs are done (§2.5). */
   finalizeErasure(tenantId: string, reviewId: string): Promise<void>;
+  /** Finalizes erased reviews for `tenantId` that have zero remaining open outbox jobs. */
+  finalizePendingErasures(tenantId: string, limit?: number): Promise<string[]>;
   eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
   eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
+  eraseReviewsForOrders(tenantId: string, orderIds: readonly string[]): Promise<string[]>;
   /**
    * For the importer (R10): which of an import key and vendor references belong to an erased
    * review. R10 must call this before it creates a review, and report each hit (README gates).
@@ -732,6 +737,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
   const { pool, clock, keyring } = deps;
   const tx = <T>(fn: (db: Db) => Promise<T>): Promise<T> =>
     withTransaction(pool, fn, deps.beforeCommit);
+  const ttx = <T>(tenantId: string, fn: (db: Db) => Promise<T>): Promise<T> => {
+    if (!isUuid(tenantId)) throw new ReviewError("not_found");
+    return withTenantTransaction(pool, tenantId, fn, deps.beforeCommit);
+  };
 
   async function savePolicy(
     tenantId: string,
@@ -741,9 +750,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
     const { id: approvedById, role: approvedByRole } = actor;
     const change = "policy" in request ? { config: checkedPolicy(request.policy) } : request;
-    return tx(async (db) => {
-      if (!isUuid(tenantId) || !(await lockTenant(db, tenantId)))
-        throw new ReviewError("not_found");
+    return ttx(tenantId, async (db) => {
+      if (!(await lockTenant(db, tenantId))) throw new ReviewError("not_found");
       let config: PublishPolicyConfig;
       if ("proposal" in change) {
         const { proposal, expected } = change;
@@ -843,13 +851,14 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       });
     },
 
-    activePolicy: (tenantId) => activePolicy(pool, tenantId),
+    activePolicy: (tenantId) => ttx(tenantId, (db) => activePolicy(db, tenantId)),
 
     async exportConfig(tenantId) {
-      if (!isUuid(tenantId) || !(await tenantExists(pool, tenantId)))
-        throw new ReviewError("not_found");
-      const row = await activePolicy(pool, tenantId);
-      return exportConfig(tenantId, row.version, row.config);
+      return ttx(tenantId, async (db) => {
+        if (!(await tenantExists(db, tenantId))) throw new ReviewError("not_found");
+        const row = await activePolicy(db, tenantId);
+        return exportConfig(tenantId, row.version, row.config);
+      });
     },
 
     async planConfig(tenantId, raw) {
@@ -970,9 +979,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if (input.subject.variantId !== undefined && !isSafeKey(input.subject.variantId))
           throw new ReviewError("invalid_subject", { field: "variantId" });
       }
-      return tx(async (db) => {
-        if (!isUuid(tenantId) || !(await tenantExists(db, tenantId)))
-          throw new ReviewError("not_found");
+      return ttx(tenantId, async (db) => {
+        if (!(await tenantExists(db, tenantId))) throw new ReviewError("not_found");
         const now = clock.now();
         const email = input.author?.email
           ? emailHmac(keyring, tenantId, input.author.email)
@@ -1045,7 +1053,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async submitRevision(tenantId, reviewId, rawContent) {
       const content = parseContent(rawContent);
-      return tx(async (db) => {
+      return ttx(tenantId, async (db) => {
         const review = await lockOrThrow(db, tenantId, reviewId);
         const step = publicationTransition(review.state, "submit_revision", "reviewer");
         if (!step.ok) throw new ReviewError(step.error);
@@ -1084,7 +1092,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       if (commandId.trim() === "" || commandId.length > 200)
         throw new ReviewError("invalid_command_id");
       try {
-        const outcome = await tx(async (db) => {
+        const outcome = await ttx(tenantId, async (db) => {
           const review = await lockOrThrow(db, tenantId, reviewId);
           const command = parsed.value;
           const decision =
@@ -1147,11 +1155,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async resolveFlag(tenantId, flagId, event, actor) {
-      await tx(async (db) => {
+      if (!isUuid(tenantId) || !isUuid(flagId)) throw new ReviewError("not_found");
+      await ttx(tenantId, async (db) => {
         // Lock the review before the flag, as `decide` does. A reject that cites this flag then
         // either finished before this runs, or waits for it (finding S9).
-        const owner =
-          isUuid(tenantId) && isUuid(flagId) ? await flagOwner(db, tenantId, flagId) : undefined;
+        const owner = await flagOwner(db, tenantId, flagId);
         if (!owner) throw new ReviewError("not_found");
         await lockOrThrow(db, tenantId, owner);
         const flag = await lockFlag(db, tenantId, flagId);
@@ -1171,16 +1179,19 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async sweepDeadlines(tenantId) {
       const now = clock.now();
-      const policy = await activePolicy(pool, tenantId);
-      const days = policy.config.deadline_days;
-      const candidates = await overdueCandidates(
-        pool,
-        tenantId,
-        new Date(now.getTime() - days * 86_400_000),
-      );
+      const { policy, candidates, days } = await ttx(tenantId, async (db) => {
+        const currentPolicy = await activePolicy(db, tenantId);
+        const deadlineDays = currentPolicy.config.deadline_days;
+        const rows = await overdueCandidates(
+          db,
+          tenantId,
+          new Date(now.getTime() - deadlineDays * 86_400_000),
+        );
+        return { policy: currentPolicy, candidates: rows, days: deadlineDays };
+      });
       const decided: DecisionRecord[] = [];
       for (const { id } of candidates) {
-        const record = await tx(async (db) => {
+        const record = await ttx(tenantId, async (db) => {
           const review = await lockReview(db, tenantId, id);
           if (!review) return undefined;
           // Read again under the lock: a person may have decided since the candidate list.
@@ -1202,29 +1213,36 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async eraseReview(tenantId, reviewId) {
-      await tx(async (db) => erase(db, await lockOrThrow(db, tenantId, reviewId), clock.now()));
+      await ttx(tenantId, async (db) =>
+        erase(db, await lockOrThrow(db, tenantId, reviewId), clock.now()),
+      );
     },
 
     async finalizeErasure(tenantId, reviewId) {
-      await tx(async (db) => {
+      const mediaKeysToDelete = await ttx(tenantId, async (db) => {
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
         if ((await openJobsForReview(db, reviewId)) > 0)
           throw new ReviewError("erasure_jobs_pending");
         const now = clock.now();
-        await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+        const mediaRows = await db.query<{ storageKey: string }>(
+          `select storage_key as "storageKey" from review_media
+           where tenant_id = $1 and review_id = $2`,
+          [tenantId, reviewId],
+        );
         await db.query("select set_config('reviews.erasing', 'on', true)");
         await db.query(
           `update review_revision set title = null, body = null, rating = null, body_hash = null,
-             erased_at = $2 where review_id = $1`,
+             erased_at = $2 where review_id = $1 and erased_at is null`,
           [reviewId, now],
         );
-        await db.query("update screening_flag set span = null where review_id = $1", [reviewId]);
         await db.query(
-          `update decision set evidence = case when evidence is null then null
-             else '{"kind": "erased"}'::jsonb end where review_id = $1`,
+          `update decision set evidence = '{"kind": "erased"}'::jsonb
+           where review_id = $1 and evidence is not null and evidence <> '{"kind": "erased"}'::jsonb`,
           [reviewId],
         );
+        await db.query("select set_config('reviews.erasing', 'off', true)");
+        await db.query("update screening_flag set span = null where review_id = $1", [reviewId]);
         await db.query("delete from reply where review_id = $1", [reviewId]);
         await db.query("delete from review_media where review_id = $1", [reviewId]);
         await db.query("delete from review_attribute where tenant_id = $1 and review_id = $2", [
@@ -1233,9 +1251,25 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         ]);
         await db.query(
           `update incentive_issuance
-           set state = 'erased', coupon_code = null, erased_at = $3
+           set state = 'erased',
+               coupon_code = null,
+               erased_at = $3,
+               revocation_pending = (external_discount_id is not null and revoked_at is null)
            where tenant_id = $1 and review_id = $2 and state <> 'erased'`,
           [tenantId, reviewId, now],
+        );
+        if (review.productId !== null) {
+          await db.query(
+            "delete from product_ai_summary where tenant_id = $1 and product_id = $2",
+            [tenantId, review.productId],
+          );
+        }
+        await db.query(
+          `update outbound_webhook_delivery
+           set payload_json = '{}'::jsonb,
+               status = case when status in ('pending', 'failed') then 'dead_letter' else status end
+           where tenant_id = $1 and payload_json->>'reviewId' = $2`,
+          [tenantId, reviewId],
         );
         // Keep the import key and vendor references before they are freed, so a re-import of the
         // same vendor export cannot bring the review back (finding S4).
@@ -1248,83 +1282,145 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              updated_at = $2 where id = $1`,
           [reviewId, now],
         );
+        return mediaRows.rows.map((r) => r.storageKey);
       });
+      if (deps.deleteMediaBlob && mediaKeysToDelete.length > 0) {
+        for (const storageKey of mediaKeysToDelete) {
+          await deps.deleteMediaBlob(storageKey).catch(() => {});
+        }
+      }
+    },
+
+    async finalizePendingErasures(tenantId, limit = 100) {
+      if (!isUuid(tenantId)) return [];
+      const ids = await ttx(tenantId, async (db) => {
+        const { rows } = await db.query<{ id: string }>(
+          `select r.id
+           from review r
+           where r.tenant_id = $1
+             and r.state = 'erased'
+             and r.scrubbed_at is null
+             and not exists (
+               select 1 from outbox o
+               where o.tenant_id = r.tenant_id and o.review_id = r.id and o.done_at is null
+             )
+           order by r.updated_at asc
+           limit $2`,
+          [tenantId, limit],
+        );
+        return rows.map((row) => row.id);
+      });
+      const finalized: string[] = [];
+      for (const id of ids) {
+        try {
+          await core.finalizeErasure(tenantId, id);
+          finalized.push(id);
+        } catch (error) {
+          if (error instanceof ReviewError && error.code === "erasure_jobs_pending") continue;
+          throw error;
+        }
+      }
+      return finalized;
     },
 
     async eraseReviewsForCustomer(tenantId, customerId) {
-      const { rows } = await pool.query<{ id: string }>(
-        "select id from review where tenant_id = $1 and author_customer_id = $2 and state <> 'erased'",
-        [tenantId, customerId],
-      );
+      if (!isUuid(tenantId)) return [];
+      const rows = await ttx(tenantId, async (db) => {
+        const res = await db.query<{ id: string }>(
+          "select id from review where tenant_id = $1 and author_customer_id = $2 and state <> 'erased'",
+          [tenantId, customerId],
+        );
+        return res.rows;
+      });
       for (const { id } of rows) await core.eraseReview(tenantId, id);
       return rows.map((row) => row.id);
     },
 
     async eraseReviewsForEmail(tenantId, email) {
-      const { rows: keys } = await pool.query<{ keyId: string }>(
-        `select distinct author_email_key_id as "keyId" from review
-         where tenant_id = $1 and author_email_key_id is not null`,
-        [tenantId],
-      );
-      const found: string[] = [];
-      for (const { keyId } of keys) {
-        const { hmac } = emailHmac(keyring, tenantId, email, keyId);
-        const { rows } = await pool.query<{ id: string }>(
-          `select id from review where tenant_id = $1 and author_email_hmac = $2
-             and author_email_key_id = $3 and state <> 'erased'`,
-          [tenantId, hmac, keyId],
+      if (!isUuid(tenantId)) return [];
+      const matched = await ttx(tenantId, async (db) => {
+        const { rows: keys } = await db.query<{ keyId: string }>(
+          `select distinct author_email_key_id as "keyId" from review
+           where tenant_id = $1 and author_email_key_id is not null`,
+          [tenantId],
         );
-        for (const { id } of rows) {
-          await core.eraseReview(tenantId, id);
-          found.push(id);
+        const ids: string[] = [];
+        for (const { keyId } of keys) {
+          const { hmac } = emailHmac(keyring, tenantId, email, keyId);
+          const { rows } = await db.query<{ id: string }>(
+            `select id from review where tenant_id = $1 and author_email_hmac = $2
+               and author_email_key_id = $3 and state <> 'erased'`,
+            [tenantId, hmac, keyId],
+          );
+          for (const { id } of rows) ids.push(id);
         }
-      }
-      return found;
+        return ids;
+      });
+      for (const id of matched) await core.eraseReview(tenantId, id);
+      return matched;
+    },
+
+    async eraseReviewsForOrders(tenantId, orderIds) {
+      if (!isUuid(tenantId) || orderIds.length === 0) return [];
+      const rows = await ttx(tenantId, async (db) => {
+        const res = await db.query<{ id: string }>(
+          `select id from review
+           where tenant_id = $1 and order_id = any($2::text[]) and state <> 'erased'`,
+          [tenantId, [...orderIds]],
+        );
+        return res.rows;
+      });
+      for (const { id } of rows) await core.eraseReview(tenantId, id);
+      return rows.map((row) => row.id);
     },
 
     tombstoneHits: (tenantId, probe) =>
       isUuid(tenantId)
-        ? tombstoneHits(pool, tenantId, probe)
+        ? ttx(tenantId, (db) => tombstoneHits(db, tenantId, probe))
         : Promise.resolve({ importKey: false, refs: [] }),
 
     async moderationQueue(tenantId) {
-      const rows = await queueRows(pool, tenantId);
+      if (!isUuid(tenantId)) return [];
+      const rows = await ttx(tenantId, (db) => queueRows(db, tenantId));
       return rows.map(toModerationItem);
     },
 
     async moderationItem(tenantId, reviewId) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
-      const row = await queueRow(pool, tenantId, reviewId);
+      const row = await ttx(tenantId, (db) => queueRow(db, tenantId, reviewId));
       if (!row) throw new ReviewError("not_found");
       return toModerationItem(row);
     },
 
     async decidedReview(tenantId, reviewId) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
-      const review = await reviewForDecidedView(pool, tenantId, reviewId);
-      if (!review || review.state === "erased") throw new ReviewError("not_found");
-      const decisions = await decisionsForReview(pool, tenantId, reviewId);
-      const effectiveId = await effectiveReviewDecisionId(pool, reviewId);
-      const effective = decisions.find((decision) => decision.id === effectiveId);
-      if (!effective || !["published", "rejected", "unpublished"].includes(review.state)) {
-        throw new ReviewError("review_undecided");
-      }
-      const n =
-        review.state === "rejected"
-          ? effective.revisionN
-          : (review.publishedRevision ?? effective.revisionN);
-      const revision = await revisionWithRating(pool, reviewId, n);
-      if (!revision) throw new ReviewError("not_found");
-      return { id: review.id, state: review.state, revision, decision: effective };
+      return ttx(tenantId, async (db) => {
+        const review = await reviewForDecidedView(db, tenantId, reviewId);
+        if (!review || review.state === "erased") throw new ReviewError("not_found");
+        const decisions = await decisionsForReview(db, tenantId, reviewId);
+        const effectiveId = await effectiveReviewDecisionId(db, reviewId);
+        const effective = decisions.find((decision) => decision.id === effectiveId);
+        if (!effective || !["published", "rejected", "unpublished"].includes(review.state)) {
+          throw new ReviewError("review_undecided");
+        }
+        const n =
+          review.state === "rejected"
+            ? effective.revisionN
+            : (review.publishedRevision ?? effective.revisionN);
+        const revision = await revisionWithRating(db, reviewId, n);
+        if (!revision) throw new ReviewError("not_found");
+        return { id: review.id, state: review.state, revision, decision: effective };
+      });
     },
 
     async auditTimeline(tenantId, reviewId) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
-      const [revisions, decisions, erased] = await Promise.all([
-        timelineRevisions(pool, tenantId, reviewId),
-        decisionsForReview(pool, tenantId, reviewId),
-        erasedAt(pool, tenantId, reviewId),
-      ]);
+      const { revisions, decisions, erased } = await ttx(tenantId, async (db) => {
+        const revs = await timelineRevisions(db, tenantId, reviewId);
+        const decs = await decisionsForReview(db, tenantId, reviewId);
+        const er = await erasedAt(db, tenantId, reviewId);
+        return { revisions: revs, decisions: decs, erased: er };
+      });
       if (revisions.length === 0) throw new ReviewError("not_found");
       const entries: AuditEntry[] = [
         ...revisions.map((r): AuditEntry => ({
@@ -1344,11 +1440,14 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async integrityReport(tenantId, window, options) {
-      return computeIntegrity(await integrityRows(pool, tenantId, window), options);
+      return ttx(tenantId, async (db) =>
+        computeIntegrity(await integrityRows(db, tenantId, window), options),
+      );
     },
 
-    outbox: (tenantId, options) => listOutbox(pool, tenantId, options),
-    markOutboxDone: (tenantId, ids) => markDone(pool, tenantId, ids, clock.now()),
+    outbox: (tenantId, options) => ttx(tenantId, (db) => listOutbox(db, tenantId, options)),
+    markOutboxDone: (tenantId, ids) =>
+      ttx(tenantId, (db) => markDone(db, tenantId, ids, clock.now())),
   };
   return core;
 }

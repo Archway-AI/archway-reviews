@@ -517,7 +517,31 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
       body: { targetTenantId: sister.id, targetProductId: "sister-book" },
     });
     expect(share.status).toBe(201);
-    const { id: shareId } = (await share.json()) as { id: string };
+    const { id: shareId, status: shareStatus } = (await share.json()) as {
+      id: string;
+      status: string;
+    };
+    expect(shareStatus).toBe("pending");
+
+    // Pending shares must not leak into the target store until the target explicitly accepts.
+    expect(
+      await (await call(`/v1/public/${sister.publicKey}/products/sister-book/group-rollup`)).json(),
+    ).toMatchObject({ publishedCount: 0, includesCrossStoreShares: false });
+
+    const incoming = await call("/v1/admin/product-groups/incoming-shares", {
+      as: "lead",
+      tenant: sister.id,
+    });
+    expect(incoming.status).toBe(200);
+    expect(
+      ((await incoming.json()) as { shares: { id: string }[] }).shares.map((s) => s.id),
+    ).toEqual([shareId]);
+    const accepted = await call(`/v1/admin/product-groups/incoming-shares/${shareId}/accept`, {
+      method: "POST",
+      as: "lead",
+      tenant: sister.id,
+    });
+    expect(accepted.status).toBe(200);
 
     const sisterRollup = await call(
       `/v1/public/${sister.publicKey}/products/sister-book/group-rollup`,

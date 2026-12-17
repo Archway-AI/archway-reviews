@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ReviewError } from "../domain/errors.ts";
 import { MAX_IMAGE_BYTES, MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
 import { isRecord } from "../domain/policy.ts";
@@ -34,6 +35,52 @@ function escapeHtml(text: string): string {
     .replaceAll("'", "&#39;");
 }
 
+const FORM_STYLE = `
+    body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;color:#111827;background:#ffffff}
+    label{display:block;font-weight:600;margin-top:1rem;margin-bottom:.25rem}
+    input,select,textarea,button{width:100%;box-sizing:border-box;padding:.6rem .75rem;border:1px solid #d1d5db;border-radius:6px;font:inherit}
+    button{margin-top:1.25rem;background:#111827;color:#ffffff;border:none;cursor:pointer;font-weight:600}
+    .status{margin-top:1rem;font-size:.95rem}
+  `;
+
+const FORM_SCRIPT = `
+    document.getElementById("review-form").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      var form = e.currentTarget;
+      var status = document.getElementById("status");
+      status.textContent = "Submitting…";
+      var payload = {
+        productId: form.productId.value,
+        rating: Number(form.rating.value),
+        title: form.title.value.trim() || null,
+        body: form.body.value,
+        authorDisplayName: form.authorDisplayName.value.trim() || undefined
+      };
+      try {
+        var res = await fetch(form.dataset.submitUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        status.textContent = res.ok ? "Thank you! Your review has been submitted." : "Could not submit review. Please check your details and try again.";
+      } catch (_err) {
+        status.textContent = "Network error submitting review. Please try again.";
+      }
+    });
+  `;
+
+const COLLECTION_FORM_CSP = [
+  "default-src 'none'",
+  `style-src 'sha256-${createHash("sha256").update(FORM_STYLE, "utf8").digest("base64")}'`,
+  `script-src 'sha256-${createHash("sha256").update(FORM_SCRIPT, "utf8").digest("base64")}'`,
+  "connect-src 'self'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+const MAX_RATE_BUCKETS = 4096;
+
 function renderCollectionHtmlForm(
   token: string,
   view: {
@@ -60,13 +107,7 @@ function renderCollectionHtmlForm(
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="referrer" content="no-referrer" />
   <title>Write a Review</title>
-  <style>
-    body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;color:#111827;background:#ffffff}
-    label{display:block;font-weight:600;margin-top:1rem;margin-bottom:.25rem}
-    input,select,textarea,button{width:100%;box-sizing:border-box;padding:.6rem .75rem;border:1px solid #d1d5db;border-radius:6px;font:inherit}
-    button{margin-top:1.25rem;background:#111827;color:#ffffff;border:none;cursor:pointer;font-weight:600}
-    .status{margin-top:1rem;font-size:.95rem}
-  </style>
+  <style>${FORM_STYLE}</style>
 </head>
 <body>
   <h1>Write a Review</h1>
@@ -90,31 +131,7 @@ function renderCollectionHtmlForm(
     <button type="submit">Submit Review</button>
     <p id="status" class="status" role="status" aria-live="polite"></p>
   </form>
-  <script>
-    document.getElementById("review-form").addEventListener("submit", async function (e) {
-      e.preventDefault();
-      var form = e.currentTarget;
-      var status = document.getElementById("status");
-      status.textContent = "Submitting…";
-      var payload = {
-        productId: form.productId.value,
-        rating: Number(form.rating.value),
-        title: form.title.value.trim() || null,
-        body: form.body.value,
-        authorDisplayName: form.authorDisplayName.value.trim() || undefined
-      };
-      try {
-        var res = await fetch(form.dataset.submitUrl, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        status.textContent = res.ok ? "Thank you! Your review has been submitted." : "Could not submit review. Please check your details and try again.";
-      } catch (_err) {
-        status.textContent = "Network error submitting review. Please try again.";
-      }
-    });
-  </script>
+  <script>${FORM_SCRIPT}</script>
 </body>
 </html>`;
 }
@@ -207,11 +224,22 @@ export function createCollectionHandler(
     const now = Date.now();
     const cutoff = now - 60_000;
     const recent = (buckets.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (!buckets.has(key) && buckets.size >= MAX_RATE_BUCKETS) {
+      for (const [k, timestamps] of buckets) {
+        if (timestamps.every((ts) => ts <= cutoff)) buckets.delete(k);
+      }
+      if (buckets.size >= MAX_RATE_BUCKETS) {
+        const oldest = buckets.keys().next().value;
+        if (oldest !== undefined) buckets.delete(oldest);
+      }
+    }
     if (recent.length >= rateLimit) {
+      buckets.delete(key);
       buckets.set(key, recent);
       return false;
     }
     recent.push(now);
+    buckets.delete(key);
     buckets.set(key, recent);
     return true;
   }
@@ -240,8 +268,8 @@ export function createCollectionHandler(
               "cache-control": "no-store",
               "referrer-policy": "no-referrer",
               "x-content-type-options": "nosniff",
-              "content-security-policy":
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+              "x-frame-options": "DENY",
+              "content-security-policy": COLLECTION_FORM_CSP,
             },
           });
         }

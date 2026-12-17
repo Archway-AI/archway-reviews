@@ -300,6 +300,7 @@ export async function publishedMedia(
 
 export interface PublishedMediaBlobRef {
   readonly id: string;
+  readonly reviewId: string;
   readonly kind: "image" | "video";
   readonly storageKey: string;
   readonly mimeType: string | null;
@@ -315,7 +316,7 @@ export async function publishedMediaItem(
   mediaId: string,
 ): Promise<PublishedMediaBlobRef | undefined> {
   const { rows } = await db.query<PublishedMediaBlobRef>(
-    `select m.id, m.kind, m.storage_key as "storageKey", b.mime_type as "mimeType"
+    `select m.id, m.review_id as "reviewId", m.kind, m.storage_key as "storageKey", b.mime_type as "mimeType"
      from review_media m
      join review r on r.tenant_id = m.tenant_id and r.id = m.review_id
      left join review_media_blob b on b.tenant_id = m.tenant_id and b.media_id = m.id

@@ -135,11 +135,29 @@ export async function markOrderTimestamp(
   column: "cancelled_at" | "fulfilled_at" | "delivered_at",
   at: Date,
 ): Promise<void> {
-  await db.query(
-    `update review_request_order set ${column} = coalesce(${column}, $3), updated_at = $3
-     where tenant_id = $1 and order_id = $2`,
-    [tenantId, orderId, at],
-  );
+  switch (column) {
+    case "cancelled_at":
+      await db.query(
+        `update review_request_order set cancelled_at = coalesce(cancelled_at, $3), updated_at = $3
+         where tenant_id = $1 and order_id = $2`,
+        [tenantId, orderId, at],
+      );
+      return;
+    case "fulfilled_at":
+      await db.query(
+        `update review_request_order set fulfilled_at = coalesce(fulfilled_at, $3), updated_at = $3
+         where tenant_id = $1 and order_id = $2`,
+        [tenantId, orderId, at],
+      );
+      return;
+    case "delivered_at":
+      await db.query(
+        `update review_request_order set delivered_at = coalesce(delivered_at, $3), updated_at = $3
+         where tenant_id = $1 and order_id = $2`,
+        [tenantId, orderId, at],
+      );
+      return;
+  }
 }
 
 export async function updateCustomerConsentOnOrders(
@@ -191,6 +209,21 @@ export async function revokeRequestOrdersForRedaction(
   return rows;
 }
 
+export async function distinctEmailKeyIdsForRequests(
+  db: Pick<Db, "query">,
+  tenantId: string,
+): Promise<string[]> {
+  const { rows } = await db.query<{ keyId: string }>(
+    `select distinct email_key_id as "keyId" from review_request_order
+       where tenant_id = $1 and email_key_id is not null
+     union
+     select distinct email_key_id as "keyId" from request
+       where tenant_id = $1 and email_key_id is not null`,
+    [tenantId],
+  );
+  return rows.map((r) => r.keyId);
+}
+
 export async function scrubRequestOrdersForCustomer(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -200,7 +233,10 @@ export async function scrubRequestOrdersForCustomer(
 ): Promise<string[]> {
   const { rows } = await db.query<{ orderId: string; emailHmac: string | null }>(
     `update review_request_order
-     set recipient_email_enc = null,
+     set customer_id = null,
+         email_hmac = null,
+         email_key_id = null,
+         recipient_email_enc = null,
          recipient_email_enc_key_id = null,
          author_display_name = null,
          has_marketing_consent = false,
@@ -216,6 +252,26 @@ export async function scrubRequestOrdersForCustomer(
     [tenantId, customerId, now, [...(extra.orderIds ?? [])], [...(extra.emailHmacs ?? [])]],
   );
   return rows.map((r) => r.orderId);
+}
+
+export async function scrubRequestsForRedaction(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  input: { readonly orderIds: readonly string[]; readonly emailHmacs: readonly string[] },
+): Promise<void> {
+  if (input.orderIds.length === 0 && input.emailHmacs.length === 0) return;
+  await db.query(
+    `update request
+     set email_hmac = null,
+         email_key_id = null,
+         provider_message_id = null
+     where tenant_id = $1
+       and (
+         order_id = any($2::text[])
+         or email_hmac = any($3::text[])
+       )`,
+    [tenantId, [...input.orderIds], [...input.emailHmacs]],
+  );
 }
 
 /**
@@ -234,6 +290,7 @@ export async function clearHostConsentSuppressions(
        and s.customer_id = $2
        and s.reason = 'host_consent'
        and s.email_hmac is null
+       and not s.erasure_locked
        and not exists (
          select 1 from review_request_order o
          where o.tenant_id = s.tenant_id and o.customer_id = s.customer_id and o.revoked_at is not null
@@ -444,13 +501,29 @@ export async function markRequestEngagement(
   kind: "delivered" | "opened" | "clicked",
   at: Date,
 ): Promise<void> {
-  const col =
-    kind === "delivered" ? "delivered_at" : kind === "opened" ? "opened_at" : "clicked_at";
-  await db.query(
-    `update request set ${col} = coalesce(${col}, $3)
-     where tenant_id = $1 and order_id = $2 and step = 'first'`,
-    [tenantId, orderId, at],
-  );
+  switch (kind) {
+    case "delivered":
+      await db.query(
+        `update request set delivered_at = coalesce(delivered_at, $3)
+         where tenant_id = $1 and order_id = $2 and step = 'first'`,
+        [tenantId, orderId, at],
+      );
+      return;
+    case "opened":
+      await db.query(
+        `update request set opened_at = coalesce(opened_at, $3)
+         where tenant_id = $1 and order_id = $2 and step = 'first'`,
+        [tenantId, orderId, at],
+      );
+      return;
+    case "clicked":
+      await db.query(
+        `update request set clicked_at = coalesce(clicked_at, $3)
+         where tenant_id = $1 and order_id = $2 and step = 'first'`,
+        [tenantId, orderId, at],
+      );
+      return;
+  }
 }
 
 export async function hasRecentSentRequest(
@@ -505,13 +578,22 @@ export async function insertLegacySuppression(
     readonly customerId: string | null;
     readonly reason: "unsubscribe" | "bounce" | "complaint" | "host_consent";
     readonly at: Date;
+    readonly erasureLocked?: boolean;
   },
 ): Promise<void> {
   if (!input.emailHmac && !input.customerId) return;
   await db.query(
-    `insert into suppression (tenant_id, email_hmac, email_key_id, customer_id, reason, at)
-     values ($1, $2, $3, $4, $5, $6)`,
-    [input.tenantId, input.emailHmac, input.emailKeyId, input.customerId, input.reason, input.at],
+    `insert into suppression (tenant_id, email_hmac, email_key_id, customer_id, reason, at, erasure_locked)
+     values ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      input.tenantId,
+      input.emailHmac,
+      input.emailKeyId,
+      input.customerId,
+      input.reason,
+      input.at,
+      input.erasureLocked ?? false,
+    ],
   );
 }
 

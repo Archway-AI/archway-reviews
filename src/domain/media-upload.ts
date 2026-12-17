@@ -88,6 +88,7 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
   let height: number | null = null;
   let strippedMetadata = false;
   let sawEoi = false;
+  let sawSos = false;
 
   while (pos < bytes.length) {
     if (bytes[pos] !== 0xff) return { ok: false, error: "corrupt_image" };
@@ -117,6 +118,7 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
       const dataStart = pos + segLen;
       const dataEnd = endOfEntropyData(bytes, dataStart);
       if (dataEnd < 0) return { ok: false, error: "corrupt_image" };
+      sawSos = true;
       out.push(new Uint8Array([0xff, marker]), bytes.subarray(pos, dataEnd));
       pos = dataEnd;
       continue;
@@ -128,8 +130,19 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
       width = (bytes[pos + 5]! << 8) | bytes[pos + 6]!;
     }
 
-    // Strip EXIF/XMP/IPTC/ICC APP1..APP15 (0xE1..0xEF) and COM comments (0xFE)
-    const isMetadataSegment = (marker >= 0xe1 && marker <= 0xef) || marker === 0xfe;
+    // Strip APP0 (unless strictly minimal 16-byte JFIF\0 header with no thumbnail), APP1..APP15, and COM comments.
+    const isMinimalJfifApp0 =
+      marker === 0xe0 &&
+      segLen === 16 &&
+      bytes[pos + 2] === 0x4a && // J
+      bytes[pos + 3] === 0x46 && // F
+      bytes[pos + 4] === 0x49 && // I
+      bytes[pos + 5] === 0x46 && // F
+      bytes[pos + 6] === 0x00;
+    const isMetadataSegment =
+      (marker === 0xe0 && !isMinimalJfifApp0) ||
+      (marker >= 0xe1 && marker <= 0xef) ||
+      marker === 0xfe;
     if (isMetadataSegment) {
       strippedMetadata = true;
     } else {
@@ -138,7 +151,9 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
     pos += segLen;
   }
 
-  if (!sawEoi) return { ok: false, error: "corrupt_image" };
+  if (!sawEoi || !sawSos || width === null || height === null || width <= 0 || height <= 0) {
+    return { ok: false, error: "corrupt_image" };
+  }
 
   const total = out.reduce((acc, chunk) => acc + chunk.byteLength, 0);
   const sanitized = new Uint8Array(total);
@@ -224,6 +239,9 @@ function sanitizePng(bytes: Uint8Array): SanitizeImageResult {
   };
 }
 
+const WEBP_KEEP_CHUNKS = new Set(["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF"]);
+const WEBP_IMAGE_CHUNKS = new Set(["VP8 ", "VP8L", "ANMF"]);
+
 function sanitizeWebp(bytes: Uint8Array): SanitizeImageResult {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const chunks: Uint8Array[] = [];
@@ -231,6 +249,7 @@ function sanitizeWebp(bytes: Uint8Array): SanitizeImageResult {
   let width: number | null = null;
   let height: number | null = null;
   let strippedMetadata = false;
+  let sawImageChunk = false;
 
   while (pos + 8 <= bytes.length) {
     const fourcc = String.fromCharCode(
@@ -243,14 +262,15 @@ function sanitizeWebp(bytes: Uint8Array): SanitizeImageResult {
     const padded = chunkSize + (chunkSize % 2);
     if (pos + 8 + chunkSize > bytes.length) return { ok: false, error: "corrupt_image" };
 
-    if (fourcc === "EXIF" || fourcc === "XMP ") {
+    if (!WEBP_KEEP_CHUNKS.has(fourcc)) {
       strippedMetadata = true;
     } else {
+      if (WEBP_IMAGE_CHUNKS.has(fourcc)) sawImageChunk = true;
       const sliceEnd = Math.min(bytes.length, pos + 8 + padded);
       const copy = new Uint8Array(bytes.subarray(pos, sliceEnd));
       if (fourcc === "VP8X" && chunkSize >= 10) {
-        // Clear EXIF (bit 3) and XMP (bit 2) flags in VP8X header byte
-        copy[8] = copy[8]! & ~0x0c;
+        // Clear ICCP (bit 5), EXIF (bit 3) and XMP (bit 2) flags in VP8X header byte
+        copy[8] = copy[8]! & ~0x2c;
         width = 1 + (copy[12]! | (copy[13]! << 8) | (copy[14]! << 16));
         height = 1 + (copy[15]! | (copy[16]! << 8) | (copy[17]! << 16));
       } else if (fourcc === "VP8 " && chunkSize >= 10 && width === null) {
@@ -260,10 +280,25 @@ function sanitizeWebp(bytes: Uint8Array): SanitizeImageResult {
           width = w;
           height = h;
         }
+      } else if (fourcc === "VP8L" && chunkSize >= 5 && bytes[pos + 8] === 0x2f && width === null) {
+        const bits = view.getUint32(pos + 9, true);
+        width = 1 + (bits & 0x3fff);
+        height = 1 + ((bits >>> 14) & 0x3fff);
       }
       chunks.push(copy);
     }
     pos += 8 + padded;
+  }
+
+  if (
+    pos !== bytes.length ||
+    !sawImageChunk ||
+    width === null ||
+    height === null ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return { ok: false, error: "corrupt_image" };
   }
 
   const bodyBytes = chunks.reduce((acc, c) => acc + c.byteLength, 0);
@@ -341,7 +376,9 @@ function hasForeignSignature(bytes: Buffer): boolean {
   for (let start = 0; start < bytes.length; start += chunk) {
     const text = bytes.toString("latin1", start, start + chunk + 16);
     if (
-      /<(?:!doctype|html|head|body|script|svg|iframe|object|embed|img)\b/i.test(text) ||
+      /<(?:!doctype|html|head|body|script|style|svg|math|iframe|object|embed|img|link|\?xml)\b/i.test(
+        text,
+      ) ||
       ["PK\x03\x04", "PK\x05\x06", "PK\x07\x08", "\x7fELF", "%PDF-"].some((marker) =>
         text.includes(marker),
       )

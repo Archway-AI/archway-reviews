@@ -1,6 +1,6 @@
 FROM node:24-slim AS dependencies
 WORKDIR /app
-RUN npm install --global pnpm@10.34.7
+RUN npm install --global --ignore-scripts pnpm@10.34.7
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile --ignore-scripts --prod
 

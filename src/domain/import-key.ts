@@ -115,6 +115,9 @@ export function importKeyWindow(
   return out;
 }
 
+const MAX_CSV_COLUMNS = 256;
+const MAX_CSV_FIELD_CHARS = 128 * 1024;
+
 /**
  * Minimal RFC 4180 CSV reader handling quoted fields, embedded commas and newlines, escaped `""`
  * and a UTF-8 BOM. Yields one record per data row, keyed by trimmed, lower-cased header, so
@@ -133,6 +136,9 @@ export function* csvRecords(csvText: string): Generator<Record<string, string>> 
     field = "";
     if (!cells.some((cell) => cell.trim() !== "")) return;
     if (!headers) {
+      if (cells.length > MAX_CSV_COLUMNS) {
+        throw new ReviewError("invalid_content", { reason: "csv_too_many_columns" });
+      }
       headers = cells.map((h) =>
         h
           .replace(/^\uFEFF/, "")
@@ -161,9 +167,15 @@ export function* csvRecords(csvText: string): Generator<Record<string, string>> 
       } else {
         field += ch;
       }
+      if (field.length > MAX_CSV_FIELD_CHARS) {
+        throw new ReviewError("invalid_content", { reason: "csv_field_too_large" });
+      }
     } else if (ch === '"') {
       inQuotes = true;
     } else if (ch === ",") {
+      if (row.length >= MAX_CSV_COLUMNS) {
+        throw new ReviewError("invalid_content", { reason: "csv_too_many_columns" });
+      }
       row.push(field);
       field = "";
     } else if (ch === "\r" || ch === "\n") {
@@ -171,6 +183,9 @@ export function* csvRecords(csvText: string): Generator<Record<string, string>> 
       yield* flush();
     } else {
       field += ch;
+      if (field.length > MAX_CSV_FIELD_CHARS) {
+        throw new ReviewError("invalid_content", { reason: "csv_field_too_large" });
+      }
     }
   }
   yield* flush();
@@ -484,10 +499,62 @@ function decodeXmlEntities(raw: string): string {
   });
 }
 
+const MAX_XML_CHARS = 12 * 1024 * 1024;
+const MAX_XML_DEPTH = 32;
+const MAX_XML_ELEMENTS = 100_000;
+const MAX_XML_ATTRS_PER_TAG = 32;
+const MAX_XML_TEXT_CHARS = 64 * 1024;
+
+function isXmlNameStart(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 // _
+  );
+}
+
+function isXmlNameChar(code: number): boolean {
+  return (
+    isXmlNameStart(code) ||
+    (code >= 48 && code <= 57) || // 0-9
+    code === 45 || // -
+    code === 46 || // .
+    code === 58 // :
+  );
+}
+
+/** Linear O(N) XML attribute scanner (immune to polynomial regex backtracking). */
 function parseXmlAttrs(raw: string): Record<string, string> {
-  const attrs: Record<string, string> = {};
-  for (const m of raw.matchAll(/([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
-    attrs[m[1]!.toLowerCase()] = decodeXmlEntities(m[2] ?? m[3] ?? "");
+  const attrs: Record<string, string> = Object.create(null);
+  let i = 0;
+  let count = 0;
+  const len = raw.length;
+  while (i < len) {
+    while (i < len && raw.charCodeAt(i) <= 32) i++;
+    if (i >= len) break;
+    if (!isXmlNameStart(raw.charCodeAt(i))) {
+      // Skip non-attribute token linearly to prevent stalls on malformed input.
+      while (i < len && raw.charCodeAt(i) > 32) i++;
+      continue;
+    }
+    const nameStart = i;
+    i++;
+    while (i < len && isXmlNameChar(raw.charCodeAt(i))) i++;
+    const name = raw.slice(nameStart, i).toLowerCase();
+    while (i < len && raw.charCodeAt(i) <= 32) i++;
+    if (i >= len || raw[i] !== "=") continue;
+    i++;
+    while (i < len && raw.charCodeAt(i) <= 32) i++;
+    if (i >= len) break;
+    const quote = raw[i];
+    if (quote !== '"' && quote !== "'") continue;
+    i++;
+    const valStart = i;
+    const valEnd = raw.indexOf(quote, valStart);
+    if (valEnd === -1) throw xmlInvalid("xml_unterminated_attr");
+    if (++count > MAX_XML_ATTRS_PER_TAG) throw xmlInvalid("xml_too_many_attrs");
+    attrs[name] = decodeXmlEntities(raw.slice(valStart, valEnd));
+    i = valEnd + 1;
   }
   return attrs;
 }
@@ -508,30 +575,51 @@ function findTagEnd(xmlText: string, lt: number): number {
   return -1;
 }
 
+function appendBoundedText(el: XmlElement, chunk: string): void {
+  if (!chunk) return;
+  if (el.text.length + chunk.length > MAX_XML_TEXT_CHARS) {
+    throw xmlInvalid("xml_text_too_large");
+  }
+  el.text += chunk;
+}
+
 /**
- * Parses a document into an element tree. Names are lowercased; an element's text includes CDATA
- * and the text of its descendants in document order.
+ * Parses a document into an element tree with strict depth, node, and text bounds. Names are
+ * lowercased; leaf/mixed-content element text includes CDATA and inline child text while
+ * container elements (`#document`, `reviews`, `review`, `media`) avoid quadratic text bubbling.
  */
+const XML_CONTAINER_TAGS = new Set(["#document", "reviews", "review", "media"]);
+
 function parseXmlDocument(xmlText: string): XmlElement {
+  if (xmlText.length > MAX_XML_CHARS) {
+    throw xmlInvalid("xml_too_large");
+  }
   if (/<!DOCTYPE/i.test(xmlText) || /<!ENTITY/i.test(xmlText)) {
     throw xmlInvalid("xml_dtd_forbidden");
   }
   const root: XmlElement = { name: "#document", attrs: {}, children: [], text: "" };
   const stack: XmlElement[] = [root];
+  let elementCount = 0;
   let i = 0;
   while (i < xmlText.length) {
     const lt = xmlText.indexOf("<", i);
     const top = stack[stack.length - 1]!;
     if (lt === -1) {
-      top.text += decodeXmlEntities(xmlText.slice(i));
+      if (!XML_CONTAINER_TAGS.has(top.name)) {
+        appendBoundedText(top, decodeXmlEntities(xmlText.slice(i)));
+      }
       break;
     }
-    if (lt > i) top.text += decodeXmlEntities(xmlText.slice(i, lt));
+    if (lt > i && !XML_CONTAINER_TAGS.has(top.name)) {
+      appendBoundedText(top, decodeXmlEntities(xmlText.slice(i, lt)));
+    }
 
     if (xmlText.startsWith("<![CDATA[", lt)) {
       const end = xmlText.indexOf("]]>", lt + 9);
       if (end === -1) throw xmlInvalid("xml_unterminated_cdata");
-      top.text += xmlText.slice(lt + 9, end);
+      if (!XML_CONTAINER_TAGS.has(top.name)) {
+        appendBoundedText(top, xmlText.slice(lt + 9, end));
+      }
       i = end + 3;
     } else if (xmlText.startsWith("<!--", lt)) {
       const end = xmlText.indexOf("-->", lt + 4);
@@ -552,12 +640,16 @@ function parseXmlDocument(xmlText: string): XmlElement {
         if (stack.length < 2 || top.name !== name) throw xmlInvalid("xml_mismatched_tag");
         stack.pop();
         // Mixed content: `<comments>Arrived <b>late</b> yesterday</comments>` keeps "late".
-        stack[stack.length - 1]!.text += top.text;
+        const parent = stack[stack.length - 1]!;
+        if (!XML_CONTAINER_TAGS.has(parent.name)) {
+          appendBoundedText(parent, top.text);
+        }
       } else {
         const selfClosing = inner.endsWith("/");
         const body = selfClosing ? inner.slice(0, -1) : inner;
         const nameMatch = /^([A-Za-z_][\w.:-]*)/.exec(body);
         if (!nameMatch) throw xmlInvalid("xml_bad_tag");
+        if (++elementCount > MAX_XML_ELEMENTS) throw xmlInvalid("xml_too_many_elements");
         const el: XmlElement = {
           name: nameMatch[1]!.toLowerCase(),
           attrs: parseXmlAttrs(body.slice(nameMatch[1]!.length)),
@@ -565,7 +657,10 @@ function parseXmlDocument(xmlText: string): XmlElement {
           text: "",
         };
         top.children.push(el);
-        if (!selfClosing) stack.push(el);
+        if (!selfClosing) {
+          if (stack.length > MAX_XML_DEPTH) throw xmlInvalid("xml_depth_exceeded");
+          stack.push(el);
+        }
       }
       i = gt + 1;
     }
@@ -574,10 +669,18 @@ function parseXmlDocument(xmlText: string): XmlElement {
   return root;
 }
 
-function* xmlDescendants(el: XmlElement, name: string): Generator<XmlElement> {
-  for (const child of el.children) {
-    if (child.name === name) yield child;
-    yield* xmlDescendants(child, name);
+/** Iterative pre-order traversal (immune to call-stack overflow on nested XML). */
+function* xmlDescendants(root: XmlElement, name: string): Generator<XmlElement> {
+  const stack: XmlElement[] = [];
+  for (let i = root.children.length - 1; i >= 0; i--) {
+    stack.push(root.children[i]!);
+  }
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    if (el.name === name) yield el;
+    for (let i = el.children.length - 1; i >= 0; i--) {
+      stack.push(el.children[i]!);
+    }
   }
 }
 
