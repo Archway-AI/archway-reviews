@@ -1,13 +1,17 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
+import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
 import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   MAX_IMAGES_PER_REVIEW,
+  MAX_VIDEOS_PER_REVIEW,
+  detectMediaKind,
   inspectAndSanitizeImage,
-  type AllowedImageMime,
+  inspectVideoUpload,
+  type AllowedMediaMime,
 } from "../domain/media-upload.ts";
 import { requestTransition } from "../domain/request.ts";
 import { isPgError, withTenantTransaction, type Db } from "../store/db.ts";
@@ -50,13 +54,15 @@ export interface CollectionServiceDeps {
   readonly clock: Clock;
   readonly keyring: Keyring;
   readonly core: ReviewCore;
-  /** Optional external object storage hook receiving sanitized EXIF-stripped image bytes. */
+  /** Optional external object storage hook receiving sanitized image or validated video bytes. */
   readonly putMediaBlob?: (input: {
     readonly tenantId: string;
     readonly storageKey: string;
-    readonly mimeType: AllowedImageMime;
+    readonly mimeType: AllowedMediaMime;
     readonly bytes: Uint8Array;
   }) => Promise<void>;
+  /** Optional billing entitlement resolver gating paid media capabilities (e.g. video reviews). */
+  readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
 }
 
 export interface CollectionService {
@@ -87,8 +93,9 @@ export interface CollectionService {
     bytes: Uint8Array,
   ): Promise<{
     readonly mediaId: string;
+    readonly kind: "image" | "video";
     readonly storageKey: string;
-    readonly mimeType: AllowedImageMime;
+    readonly mimeType: AllowedMediaMime;
     readonly width: number | null;
     readonly height: number | null;
     readonly strippedMetadata: boolean;
@@ -127,7 +134,7 @@ function isSignedLinkDuplicate(error: unknown): boolean {
 }
 
 export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
-  const { pool, clock, keyring, core, putMediaBlob } = deps;
+  const { pool, clock, keyring, core, putMediaBlob, getEntitlements } = deps;
 
   function verifyToken(token: string) {
     const res = verifyCollectionLinkToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
@@ -312,44 +319,92 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
 
     async uploadMediaByToken(token, reviewId, bytes) {
       const claims = verifyToken(token);
-      const checked = inspectAndSanitizeImage(bytes);
-      if (!checked.ok) {
-        throw new ReviewError("invalid_content", { reason: checked.error });
+      const detected = detectMediaKind(bytes);
+      let kind: "image" | "video";
+      let extension: string;
+      let mimeType: AllowedMediaMime;
+      let width: number | null = null;
+      let height: number | null = null;
+      let uploadBytes: Uint8Array;
+      let sha256: string;
+      let strippedMetadata = false;
+
+      if (detected === "video") {
+        if (getEntitlements) {
+          const entitlements = await getEntitlements(claims.tenantId);
+          if (!hasCapability(entitlements, "videoReviews")) {
+            throw new ReviewError("actor_not_allowed", {
+              reason: "plan_entitlement_required",
+              capability: "videoReviews",
+            });
+          }
+        }
+        const checked = inspectVideoUpload(bytes);
+        if (!checked.ok) {
+          throw new ReviewError("invalid_content", { reason: checked.error });
+        }
+        kind = "video";
+        extension = checked.extension;
+        mimeType = checked.mimeType;
+        uploadBytes = bytes;
+        sha256 = checked.sha256;
+      } else {
+        const checked = inspectAndSanitizeImage(bytes);
+        if (!checked.ok) {
+          throw new ReviewError("invalid_content", { reason: checked.error });
+        }
+        kind = "image";
+        extension = checked.extension;
+        mimeType = checked.mimeType;
+        width = checked.width;
+        height = checked.height;
+        uploadBytes = checked.sanitizedBytes;
+        sha256 = checked.sha256;
+        strippedMetadata = checked.strippedMetadata;
       }
+
       const now = clock.now();
-      const storageKey = `media/${claims.tenantId}/${randomUUID()}.${checked.extension}`;
+      const storageKey = `media/${claims.tenantId}/${randomUUID()}.${extension}`;
 
       const saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
         await readLiveOrder(db, claims.tenantId, claims.orderId);
-        // Ensure the review belongs to this tenant & signed link's order!
+        // Lock the owning review row so concurrent media uploads serialize against per-review caps.
         const owner = await db.query<{ id: string }>(
-          `select id from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased'`,
+          `select id from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased' for update`,
           [claims.tenantId, reviewId, claims.orderId],
         );
         if (!owner.rows[0]) throw new ReviewError("not_found");
 
-        const existingCount = await countMediaForReview(db, claims.tenantId, reviewId);
-        if (existingCount >= MAX_IMAGES_PER_REVIEW) {
-          throw new ReviewError("invalid_content", { reason: "max_images_exceeded" });
+        if (kind === "video") {
+          const existingVideos = await countMediaForReview(db, claims.tenantId, reviewId, "video");
+          if (existingVideos >= MAX_VIDEOS_PER_REVIEW) {
+            throw new ReviewError("invalid_content", { reason: "max_videos_exceeded" });
+          }
+        } else {
+          const existingImages = await countMediaForReview(db, claims.tenantId, reviewId, "image");
+          if (existingImages >= MAX_IMAGES_PER_REVIEW) {
+            throw new ReviewError("invalid_content", { reason: "max_images_exceeded" });
+          }
         }
 
         const inserted = await insertSanitizedMedia(db, {
           tenantId: claims.tenantId,
           reviewId,
+          kind,
           storageKey,
-          mimeType: checked.mimeType,
-          byteLength: checked.sanitizedBytes.byteLength,
-          sha256: checked.sha256,
-          width: checked.width,
-          height: checked.height,
+          mimeType,
+          byteLength: uploadBytes.byteLength,
+          sha256,
+          width,
+          height,
           now,
         });
 
         await putMediaBlob?.({
           tenantId: claims.tenantId,
           storageKey: inserted.storageKey,
-          mimeType: checked.mimeType,
-          bytes: checked.sanitizedBytes,
+          mimeType,
+          bytes: uploadBytes,
         });
 
         return inserted;
@@ -357,11 +412,12 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
 
       return {
         mediaId: saved.mediaId,
+        kind,
         storageKey: saved.storageKey,
-        mimeType: checked.mimeType,
-        width: checked.width,
-        height: checked.height,
-        strippedMetadata: checked.strippedMetadata,
+        mimeType,
+        width,
+        height,
+        strippedMetadata,
       };
     },
 

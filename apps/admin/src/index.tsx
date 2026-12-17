@@ -14,11 +14,15 @@ import {
   Separator,
   type ArchwayShellNavItem,
 } from "@archwayai/ui";
-import { useId, useState } from "react";
+import { type ComponentProps, useId, useState } from "react";
 import type { ExperimentLiftReport } from "../../../src/domain/cro-stats.ts";
 import type { ProductGroupScope } from "../../../src/domain/product-groups.ts";
 import { REJECTION_REASONS } from "../../../src/domain/reasons.ts";
-import { lintMerchantReply, type ReplyLintRule } from "../../../src/domain/reply-lint.ts";
+import {
+  lintMerchantReply,
+  type ReplyLintResult,
+  type ReplyLintRule,
+} from "../../../src/domain/reply-lint.ts";
 import type { ProfileChange } from "../../../src/domain/reviews-profile.ts";
 import {
   SYNDICATION_CHANNELS,
@@ -26,12 +30,33 @@ import {
 } from "../../../src/domain/syndication-feed.ts";
 import type { ModerationItem } from "../../../src/domain/views.ts";
 import type { ImportReport } from "../../../src/service/importers.ts";
-import type { AdminImportFormat } from "./client.ts";
+import type {
+  AdminImportFormat,
+  AdminQaQuestion,
+  AdminAiSummary,
+  AdminAiReplyDraft,
+  AdminIncentiveProgram,
+  AdminIncentiveIssuance,
+  AdminOutboundWebhookEndpoint,
+  AdminBillingSnapshot,
+} from "./client.ts";
 
 export * from "./client.ts";
+export { createShopifyEmbeddedAdminClient } from "./shopify-embedded.ts";
 
 export type AdminSectionId =
-  "moderation" | "replies" | "requests" | "cro" | "importers" | "groups" | "feeds" | "profile";
+  | "moderation"
+  | "replies"
+  | "requests"
+  | "cro"
+  | "importers"
+  | "groups"
+  | "feeds"
+  | "profile"
+  | "qa"
+  | "ai"
+  | "incentives"
+  | "integrations";
 
 /**
  * FTC 16 CFR 465 Rating-Blind Moderation Queue.
@@ -135,7 +160,7 @@ export function RequestHealthCard(props: {
           {states.map(([state, count]) => (
             <div key={state} className="rounded-md border p-3">
               <div className="text-xs uppercase opacity-70">{state}</div>
-              <div className="text-2xl font-semibold">{count}</div>
+              <div className="text-2xl font-semibold tabular-nums">{count}</div>
             </div>
           ))}
         </div>
@@ -174,6 +199,9 @@ export function CheckoutCroLiftDashboard(props: {
   readonly report: ExperimentLiftReport;
   readonly onRefreshRollups?: () => void;
 }) {
+  const control = props.report.variants.find(
+    (v) => v.variantKey === props.report.controlVariantKey,
+  );
   return (
     <Card>
       <CardHeader>
@@ -193,7 +221,7 @@ export function CheckoutCroLiftDashboard(props: {
         </div>
       </CardHeader>
       <CardContent>
-        <table className="w-full text-left text-sm">
+        <table className="w-full text-left text-sm tabular-nums">
           <thead>
             <tr className="border-b">
               <th className="py-2">Variant</th>
@@ -212,23 +240,29 @@ export function CheckoutCroLiftDashboard(props: {
                 <td className="py-2 font-medium">{v.variantKey}</td>
                 <td className="py-2">{v.sessions.toLocaleString("en-US")}</td>
                 <td className="py-2">{v.orders.toLocaleString("en-US")}</td>
-                <td className="py-2">{(v.completionRate * 100).toFixed(1)}%</td>
-                <td className="py-2">{fmtUsd(v.revenuePerSessionCents)}</td>
-                <td className="py-2">{fmtUsd(v.aovCents)}</td>
                 <td className="py-2">
-                  {v.liftVsControl
-                    ? `${fmtPct(v.liftVsControl.completionRateRelative)} CR · ${fmtPct(v.liftVsControl.rpsRelative)} RPS`
-                    : "Baseline"}
+                  {v.sessions ? `${(v.completionRate * 100).toFixed(1)}%` : "—"}
+                </td>
+                <td className="py-2">{v.sessions ? fmtUsd(v.revenuePerSessionCents) : "—"}</td>
+                <td className="py-2">{v.orders ? fmtUsd(v.aovCents) : "—"}</td>
+                <td className="py-2">
+                  {v === control
+                    ? "Baseline"
+                    : v.sessions && control?.sessions && v.liftVsControl
+                      ? `${fmtPct(v.liftVsControl.completionRateRelative)} CR · ${fmtPct(v.liftVsControl.rpsRelative)} RPS`
+                      : "—"}
                 </td>
                 <td className="py-2">
-                  {v.liftVsControl ? (
+                  {v === control ? (
+                    <Badge tone="neutral">Control</Badge>
+                  ) : v.sessions && control?.sessions && v.liftVsControl ? (
                     <Badge tone={v.liftVsControl.isStatisticallySignificant ? "ok" : "neutral"}>
                       {v.liftVsControl.isStatisticallySignificant
                         ? `Significant (P=${(v.liftVsControl.bayesianProbToBeatControl * 100).toFixed(1)}%)`
                         : `Collecting (P=${(v.liftVsControl.bayesianProbToBeatControl * 100).toFixed(1)}%)`}
                     </Badge>
                   ) : (
-                    <Badge tone="neutral">Control</Badge>
+                    "—"
                   )}
                 </td>
               </tr>
@@ -252,9 +286,12 @@ export const IMPORT_FORMAT_OPTIONS: readonly {
   { format: "powerreviews_csv", vendor: "PowerReviews", label: "PowerReviews CSV" },
   { format: "powerreviews_xml", vendor: "PowerReviews", label: "PowerReviews XML" },
   { format: "yotpo", vendor: "Yotpo", label: "Yotpo CSV" },
+  { format: "loox", vendor: "Loox", label: "Loox CSV" },
+  { format: "junip", vendor: "Junip", label: "Junip CSV" },
+  { format: "klaviyo", vendor: "Klaviyo", label: "Klaviyo CSV" },
+  { format: "reviewsio", vendor: "REVIEWS.io", label: "REVIEWS.io CSV" },
 ];
 
-/** Picker across all 5 supported vendors (Judge.me, Okendo, Trustpilot, PowerReviews, Yotpo). */
 export function ImportFormatPicker(props: {
   readonly selected?: AdminImportFormat;
   readonly onSelect?: (format: AdminImportFormat) => void;
@@ -262,9 +299,6 @@ export function ImportFormatPicker(props: {
   return (
     <div className="space-y-2" role="group" aria-label="Import format">
       <h4 className="text-xs font-semibold uppercase opacity-75">Supported formats</h4>
-      <p className="text-xs opacity-75">
-        Judge.me CSV · Okendo CSV · Trustpilot CSV · PowerReviews CSV / XML · Yotpo CSV
-      </p>
       <div className="flex flex-wrap gap-2">
         {IMPORT_FORMAT_OPTIONS.map((opt) => (
           <Button
@@ -283,7 +317,6 @@ export function ImportFormatPicker(props: {
   );
 }
 
-/** Importer Report Panel for Judge.me, Okendo, Trustpilot, PowerReviews & Yotpo batches (R4/R6). */
 export function ImporterReportPanel(props: {
   readonly report: ImportReport;
   readonly selectedFormat?: AdminImportFormat;
@@ -303,7 +336,7 @@ export function ImporterReportPanel(props: {
           <Badge tone="ok">{counts.created} created</Badge>
         </div>
       </CardHeader>
-      <CardContent className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-sm">
+      <CardContent className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-sm tabular-nums">
         <div>Total rows: {counts.total}</div>
         <div>Published: {counts.publishedOnImport}</div>
         <div>Queued blind: {counts.queuedForModeration}</div>
@@ -337,7 +370,8 @@ export function ProfileConfigDiffPanel(props: {
           <div>
             <CardTitle>Config-as-Code · reviews-profile.json</CardTitle>
             <CardDescription>
-              Base version v{props.baseVersion} · Plan hash {props.planHash.slice(0, 12)}
+              Base version v{props.baseVersion} · Plan hash{" "}
+              <span className="font-mono">{props.planHash.slice(0, 12)}</span>
             </CardDescription>
           </div>
           <Badge tone={props.changes.length > 0 ? "accent" : "ok"}>
@@ -350,7 +384,7 @@ export function ProfileConfigDiffPanel(props: {
           <p className="text-sm opacity-75">No drift — live configuration matches profile.</p>
         ) : (
           props.changes.map((c) => (
-            <div key={c.path} className="rounded border p-2 text-xs font-mono">
+            <div key={c.path} className="rounded border p-2 text-xs break-words">
               <strong>{c.op.toUpperCase()}</strong> {c.path}: {JSON.stringify(c.before)} -&gt;{" "}
               {JSON.stringify(c.after)}
             </div>
@@ -376,6 +410,19 @@ const REPLY_LINT_LABELS: Readonly<Record<ReplyLintRule, string>> = {
   public_accusation: "Public accusation",
   conditional_incentive: "Coercion / refund-for-removal",
 };
+
+function ReplyLintFindings({ lint }: { readonly lint: ReplyLintResult }) {
+  if (!lint.hits.length) return null;
+  return (
+    <div className="flex flex-wrap gap-1" role="alert" aria-label="FTC reply lint findings">
+      {lint.hits.map((hit) => (
+        <Badge key={hit.rule} tone="warn" data-lint-rule={hit.rule}>
+          FTC 465.7(a) · {REPLY_LINT_LABELS[hit.rule]}: “{hit.match}”
+        </Badge>
+      ))}
+    </div>
+  );
+}
 
 export interface ReplyDraft {
   readonly body: string;
@@ -436,15 +483,7 @@ export function ReplyComposerPanel(props: {
           value={body}
           onChange={(e) => setBody(e.target.value)}
         />
-        {lint.hits.length > 0 ? (
-          <div className="flex flex-wrap gap-1" role="alert" aria-label="FTC reply lint findings">
-            {lint.hits.map((hit) => (
-              <Badge key={hit.rule} tone="warn" data-lint-rule={hit.rule}>
-                FTC 465.7(a) · {REPLY_LINT_LABELS[hit.rule]}: “{hit.match}”
-              </Badge>
-            ))}
-          </div>
-        ) : null}
+        <ReplyLintFindings lint={lint} />
         <div className="flex flex-wrap items-center gap-4">
           <div className="flex items-center gap-2">
             <Checkbox
@@ -545,7 +584,7 @@ export function ProductGroupsPanel(props: {
                 </Badge>
                 <Badge tone="neutral">{g.productIds.length} products</Badge>
                 <Badge tone={(g.shareCount ?? 0) > 0 ? "ok" : "neutral"}>
-                  {g.shareCount ?? 0} cross-store shares
+                  {g.shareCount ?? "—"} cross-store shares
                 </Badge>
               </div>
             </div>
@@ -596,7 +635,7 @@ export function SyndicationFeedsPanel(props: {
             >
               <div>
                 <div className="font-medium">{SYNDICATION_CHANNEL_LABELS[channel]}</div>
-                <div className="text-xs font-mono opacity-75">{channel}</div>
+                <div className="text-xs opacity-75">{channel}</div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {s?.lastExportCount !== undefined ? (
@@ -604,7 +643,7 @@ export function SyndicationFeedsPanel(props: {
                     {s.lastExportCount.toLocaleString("en-US")} reviews exported
                   </Badge>
                 ) : (
-                  <Badge tone="neutral">No export yet</Badge>
+                  <Badge tone="neutral">— reviews exported</Badge>
                 )}
                 {s?.lastExportedAt ? (
                   <time className="text-xs opacity-75" dateTime={s.lastExportedAt}>
@@ -627,6 +666,405 @@ export function SyndicationFeedsPanel(props: {
   );
 }
 
+interface QaModerationProps {
+  readonly questions: readonly AdminQaQuestion[];
+  readonly initialAnswers?: Readonly<Record<string, string>>;
+  readonly onModerate?: (questionId: string, state: "published" | "hidden") => void;
+  readonly onAnswer?: (questionId: string, input: { body: string }) => void;
+}
+
+function MerchantAnswerComposer(props: {
+  readonly questionId: string;
+  readonly initialBody: string;
+  readonly onAnswer: QaModerationProps["onAnswer"];
+}) {
+  const id = useId();
+  const [body, setBody] = useState(props.initialBody);
+  const lint = lintMerchantReply(body);
+  return (
+    <div className="space-y-2">
+      <Label htmlFor={id}>Merchant answer</Label>
+      <textarea
+        id={id}
+        className="w-full rounded-md border p-2 text-sm"
+        rows={3}
+        maxLength={2000}
+        value={body}
+        onChange={(event) => setBody(event.target.value)}
+      />
+      <ReplyLintFindings lint={lint} />
+      <Button
+        size="sm"
+        variant="primary"
+        disabled={!props.onAnswer || !lint.clean || body.trim().length < 2 || body.length > 2000}
+        onClick={() => props.onAnswer?.(props.questionId, { body: body.trim() })}
+      >
+        Post Answer
+      </Button>
+    </div>
+  );
+}
+
+export function QaModerationPanel(props: QaModerationProps) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Product Q&amp;A</CardTitle>
+        <CardDescription>
+          Moderate questions without ratings. Publish a question before posting a public answer.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {!props.questions.length ? (
+          <p className="text-sm opacity-75">No questions in this queue.</p>
+        ) : null}
+        {props.questions.map((q) => (
+          <article key={q.id} className="space-y-3 rounded-md border p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">{q.authorDisplayName ?? "Anonymous"}</span>
+              <Badge
+                tone={q.state === "pending" ? "warn" : q.state === "published" ? "ok" : "neutral"}
+              >
+                {q.state}
+              </Badge>
+            </div>
+            <p className="text-xs">
+              Product <span className="font-mono break-all">{q.productId}</span>
+            </p>
+            <p className="break-words text-sm">{q.body}</p>
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={!props.onModerate || q.state === "published"}
+                onClick={() => props.onModerate?.(q.id, "published")}
+              >
+                Publish
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!props.onModerate || q.state === "hidden"}
+                onClick={() => props.onModerate?.(q.id, "hidden")}
+              >
+                Hide
+              </Button>
+            </div>
+            {q.state === "published" ? (
+              <MerchantAnswerComposer
+                questionId={q.id}
+                initialBody={props.initialAnswers?.[q.id] ?? ""}
+                onAnswer={props.onAnswer}
+              />
+            ) : null}
+          </article>
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
+
+export function AiGovernancePanel({
+  summary,
+  draft,
+  onRegenerate,
+  onUseDraft,
+}: {
+  readonly summary?: AdminAiSummary | null;
+  readonly draft?: AdminAiReplyDraft | null;
+  readonly onRegenerate?: (productId: string) => void;
+  readonly onUseDraft?: (draft: AdminAiReplyDraft) => void;
+}) {
+  return (
+    <div className="grid gap-4 lg:grid-cols-2">
+      <Card>
+        <CardHeader>
+          <CardTitle>AI Review Summary</CardTitle>
+          {summary ? (
+            <CardDescription className="tabular-nums">
+              <span className="font-mono break-all">{summary.productId}</span> ·{" "}
+              {summary.sourceReviewCount} reviews · {summary.minRatingSeen}–{summary.maxRatingSeen}★
+            </CardDescription>
+          ) : null}
+        </CardHeader>
+        {summary ? (
+          <>
+            <CardContent className="space-y-3 text-sm">
+              <p>{summary.summaryText}</p>
+              {(["positiveThemes", "criticalThemes"] as const).map((key) => (
+                <div key={key} className="space-y-1">
+                  <h4 className="font-semibold">
+                    {key === "positiveThemes" ? "Positive themes" : "Critical themes"}
+                  </h4>
+                  <div className="flex flex-wrap gap-1">
+                    {summary[key].length
+                      ? summary[key].map((theme, index) => (
+                          <Badge key={index} tone={key === "positiveThemes" ? "ok" : "warn"}>
+                            {theme}
+                          </Badge>
+                        ))
+                      : "—"}
+                  </div>
+                </div>
+              ))}
+            </CardContent>
+            <CardFooter>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!onRegenerate}
+                onClick={() => onRegenerate?.(summary.productId)}
+              >
+                Regenerate Summary
+              </Button>
+            </CardFooter>
+          </>
+        ) : (
+          <CardContent>—</CardContent>
+        )}
+      </Card>
+      <Card>
+        <CardHeader>
+          <CardTitle>AI Draft Reply</CardTitle>
+          <CardDescription>Human approval required — never auto-posted or emailed</CardDescription>
+        </CardHeader>
+        {draft ? (
+          <>
+            <CardContent className="space-y-3 text-sm">
+              <p className="whitespace-pre-wrap break-words">{draft.draftBody}</p>
+              <Badge tone={draft.lint.clean ? "ok" : "err"}>
+                {draft.lint.clean ? "Lint clean" : "FTC lint blocked"}
+              </Badge>
+              <ReplyLintFindings lint={draft.lint} />
+            </CardContent>
+            <CardFooter>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={!onUseDraft || !draft.lint.clean}
+                onClick={() => onUseDraft?.(draft)}
+              >
+                Use Draft in Composer
+              </Button>
+            </CardFooter>
+          </>
+        ) : (
+          <CardContent>—</CardContent>
+        )}
+      </Card>
+    </div>
+  );
+}
+
+function rewardLabel(
+  reward: Pick<AdminIncentiveProgram, "rewardType" | "rewardValue" | "currencyCode">,
+) {
+  switch (reward.rewardType) {
+    case "percentage_off":
+      return `${reward.rewardValue}% off`;
+    case "fixed_amount_off":
+      return `${reward.currencyCode} ${(reward.rewardValue / 100).toFixed(2)} off`;
+    case "free_shipping":
+      return "Free shipping";
+  }
+}
+
+export function IncentivesPanel({
+  program,
+  issuances,
+}: {
+  readonly program: AdminIncentiveProgram;
+  readonly issuances: readonly AdminIncentiveIssuance[];
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle>Review Incentives</CardTitle>
+          <Badge tone={program.enabled ? "ok" : "neutral"}>
+            {program.enabled ? "Enabled" : "Disabled"}
+          </Badge>
+        </div>
+        <CardDescription>
+          Equal reward for all 1–5 star reviews · FTC 16 CFR 465 auto-disclosed
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4 text-sm tabular-nums">
+        <Badge tone="accent">FTC 16 CFR 465 · Equal reward for all 1–5★ reviews</Badge>
+        <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div>
+            <dt className="opacity-75">Reward</dt>
+            <dd>{rewardLabel(program)}</dd>
+          </div>
+          <div>
+            <dt className="opacity-75">Coupon prefix</dt>
+            <dd className="font-mono">{program.codePrefix}</dd>
+          </div>
+          <div>
+            <dt className="opacity-75">Expires after</dt>
+            <dd>
+              {program.expiresInDays} {program.expiresInDays === 1 ? "day" : "days"}
+            </dd>
+          </div>
+          <div>
+            <dt className="opacity-75">Media</dt>
+            <dd>{program.requireMedia ? "Required" : "Optional"}</dd>
+          </div>
+        </dl>
+        <div>
+          <h4 className="font-semibold">Disclosure</h4>
+          <p>{program.disclosureText}</p>
+        </div>
+        <Separator />
+        <div className="overflow-x-auto">
+          {issuances.length ? (
+            <table className="w-full text-left tabular-nums">
+              <caption className="mb-2 text-left font-semibold">Recent issuances</caption>
+              <thead>
+                <tr className="border-b">
+                  <th className="py-2">Coupon</th>
+                  <th>Reward</th>
+                  <th>Status</th>
+                  <th>Issued (UTC)</th>
+                  <th>Expires (UTC)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {issuances.map((row) => (
+                  <tr key={row.id} className="border-b last:border-0">
+                    <td className="py-2 font-mono">{row.couponCode ?? "—"}</td>
+                    <td>{rewardLabel(row)}</td>
+                    <td>{row.state}</td>
+                    <td>{row.issuedAt.toISOString().slice(0, 10)}</td>
+                    <td>{row.expiresAt.toISOString().slice(0, 10)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <p>No recent issuances.</p>
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+const CAPABILITY_LABELS = {
+  checkoutCro: "Checkout CRO",
+  productGroups: "Product groups",
+  qaAndAi: "Q&A and AI",
+  outboundWebhooks: "Outbound webhooks",
+  mcpAccess: "MCP access",
+  videoReviews: "Video reviews",
+  incentiveCoupons: "Incentive coupons",
+} satisfies Record<
+  Exclude<keyof AdminBillingSnapshot["entitlements"]["capabilities"], "syndicationChannels">,
+  string
+>;
+
+function displayEndpoint(raw: string) {
+  try {
+    const url = new URL(raw);
+    return url.origin + url.pathname;
+  } catch {
+    return "—";
+  }
+}
+
+export function IntegrationsAndBillingPanel({
+  billing,
+  endpoints,
+  onUpgrade,
+  onRemoveWebhook,
+}: {
+  readonly billing: AdminBillingSnapshot;
+  readonly endpoints: readonly AdminOutboundWebhookEndpoint[];
+  readonly onUpgrade?: () => void;
+  readonly onRemoveWebhook?: (endpointId: string) => void;
+}) {
+  const { planTier, status, monthlyOrderLimit, capabilities, active } = billing.entitlements;
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle>Integrations &amp; Billing</CardTitle>
+          <Button size="sm" variant="primary" disabled={!onUpgrade} onClick={() => onUpgrade?.()}>
+            Upgrade
+          </Button>
+        </div>
+        <CardDescription>
+          Plan <span className="capitalize">{planTier}</span> ·{" "}
+          {billing.subscription.billingInterval} ·{" "}
+          <Badge tone={active ? "ok" : "warn"}>{status.replaceAll("_", " ")}</Badge>
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4 text-sm">
+        <p>
+          Monthly order limit{" "}
+          <strong className="tabular-nums">
+            {monthlyOrderLimit === null ? "Unlimited" : monthlyOrderLimit.toLocaleString("en-US")}
+          </strong>
+        </p>
+        <div className="space-y-2">
+          <h4 className="font-semibold">Included capabilities</h4>
+          <div className="flex flex-wrap gap-1">
+            {active ? (
+              <>
+                {(Object.keys(CAPABILITY_LABELS) as (keyof typeof CAPABILITY_LABELS)[])
+                  .filter((key) => capabilities[key])
+                  .map((key) => (
+                    <Badge key={key} tone="accent">
+                      {CAPABILITY_LABELS[key]}
+                    </Badge>
+                  ))}
+                {capabilities.syndicationChannels.map((channel) => (
+                  <Badge key={channel} tone="accent">
+                    {SYNDICATION_CHANNEL_LABELS[channel]}
+                  </Badge>
+                ))}
+              </>
+            ) : (
+              "—"
+            )}
+          </div>
+        </div>
+        <Separator />
+        <h4 className="font-semibold">Outbound Webhooks</h4>
+        {!endpoints.length ? <p>No endpoints registered.</p> : null}
+        {endpoints.map((endpoint) => (
+          <div
+            key={endpoint.id}
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3"
+          >
+            <div className="min-w-0 space-y-2">
+              <p className="break-all font-mono">{displayEndpoint(endpoint.url)}</p>
+              <div className="flex flex-wrap gap-1">
+                <Badge tone={endpoint.enabled ? "ok" : "neutral"}>
+                  {endpoint.enabled ? "Enabled" : "Disabled"}
+                </Badge>
+                {endpoint.topics.map((topic) => (
+                  <Badge key={topic} tone="neutral">
+                    {topic}
+                  </Badge>
+                ))}
+              </div>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={!onRemoveWebhook}
+              onClick={() => onRemoveWebhook?.(endpoint.id)}
+            >
+              Remove
+            </Button>
+          </div>
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
+
 /** Spreads an optional prop only when defined (`exactOptionalPropertyTypes`). */
 function pick<K extends string, V>(key: K, value: V | undefined): Partial<Record<K, V>> {
   return (value === undefined ? {} : { [key]: value }) as Partial<Record<K, V>>;
@@ -635,6 +1073,10 @@ function pick<K extends string, V>(key: K, value: V | undefined): Partial<Record
 /** Complete Archway Reviews Admin Shell built on `@archwayai/ui` v3 primitives. */
 export function ReviewsAdminApp(props: {
   readonly activeSection: AdminSectionId;
+  readonly qa?: ComponentProps<typeof QaModerationPanel>;
+  readonly ai?: ComponentProps<typeof AiGovernancePanel>;
+  readonly incentives?: ComponentProps<typeof IncentivesPanel>;
+  readonly integrations?: ComponentProps<typeof IntegrationsAndBillingPanel>;
   readonly queueItems: readonly ModerationItem[];
   readonly requestHealth?: {
     readonly byState: Readonly<Record<string, number>>;
@@ -667,17 +1109,25 @@ export function ReviewsAdminApp(props: {
       href: "#moderation",
       count: props.queueItems.length,
     },
+    ...(props.qa ? [{ id: "qa", label: "Product Q&A", href: "#qa" }] : []),
     { id: "replies", label: "Replies", href: "#replies" },
+    ...(props.ai ? [{ id: "ai", label: "AI Governance", href: "#ai" }] : []),
+    ...(props.incentives ? [{ id: "incentives", label: "Incentives", href: "#incentives" }] : []),
     { id: "requests", label: "Request Health", href: "#requests" },
     { id: "cro", label: "Checkout CRO", href: "#cro" },
     { id: "importers", label: "Importers", href: "#importers" },
     { id: "groups", label: "Product Groups", href: "#groups" },
     { id: "feeds", label: "Syndication Feeds", href: "#feeds" },
+    ...(props.integrations
+      ? [{ id: "integrations", label: "Integrations & Billing", href: "#integrations" }]
+      : []),
     { id: "profile", label: "reviews-profile.json", href: "#profile" },
   ];
 
   return (
     <ArchwayAppShell
+      surface="app"
+      className="tabular-nums"
       productName="Archway Reviews"
       productMark={<ArchwayMark />}
       nav={nav}
@@ -691,6 +1141,11 @@ export function ReviewsAdminApp(props: {
             {...pick("onReject", props.onReject)}
           />
         </section>
+        {props.qa ? (
+          <section id="qa">
+            <QaModerationPanel {...props.qa} />
+          </section>
+        ) : null}
         {props.replyTarget ? (
           <section id="replies">
             <ReplyComposerPanel
@@ -699,6 +1154,16 @@ export function ReviewsAdminApp(props: {
               {...pick("reviewExcerpt", props.replyTarget.reviewExcerpt)}
               {...pick("onSubmit", props.onSubmitReply)}
             />
+          </section>
+        ) : null}
+        {props.ai ? (
+          <section id="ai">
+            <AiGovernancePanel {...props.ai} />
+          </section>
+        ) : null}
+        {props.incentives ? (
+          <section id="incentives">
+            <IncentivesPanel {...props.incentives} />
           </section>
         ) : null}
         {props.requestHealth ? (
@@ -755,6 +1220,11 @@ export function ReviewsAdminApp(props: {
             {...pick("onRotateToken", props.onRotateFeedToken)}
           />
         </section>
+        {props.integrations ? (
+          <section id="integrations">
+            <IntegrationsAndBillingPanel {...props.integrations} />
+          </section>
+        ) : null}
         {props.profilePlan ? (
           <section id="profile">
             <ProfileConfigDiffPanel

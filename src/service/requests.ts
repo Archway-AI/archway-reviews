@@ -16,6 +16,7 @@ import {
 } from "@archwayai/sender-port";
 import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
+import type { TenantEntitlements } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { emailHmac } from "../domain/email.ts";
@@ -143,6 +144,8 @@ export interface RequestServiceDeps {
   readonly senderHmacSecret: string;
   readonly appBaseUrl: string;
   readonly onMessagingEvent?: (event: CanonicalMessagingEvent) => void | Promise<void>;
+  /** Optional billing entitlement resolver enforcing `monthlyOrderLimit` on review requests. */
+  readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
 }
 
 export interface RequestService {
@@ -195,7 +198,7 @@ export interface RequestService {
 }
 
 export function createRequestService(deps: RequestServiceDeps): RequestService {
-  const { pool, clock, keyring, senderHmacSecret, appBaseUrl } = deps;
+  const { pool, clock, keyring, senderHmacSecret, appBaseUrl, getEntitlements } = deps;
   const mailProvider = deps.mailProvider ?? new CaptureMailProvider();
   const suppressions = createPgSuppressionStore(pool);
   const deliverability = new InMemoryTenantDeliverabilityStore({
@@ -350,6 +353,22 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (await isTenantUninstalled(db, tenantId)) return failWith("paused");
         if (order.isTestOrder) return failWith("test_order");
         if (!policy.enabled) return failWith("paused");
+        if (step === "first" && getEntitlements) {
+          const entitlements = await getEntitlements(tenantId);
+          if (!entitlements.active) return failWith("paused");
+          if (entitlements.monthlyOrderLimit !== null) {
+            const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+            const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+            const usage = await db.query<{ n: number }>(
+              `select count(*)::int as n from request
+               where tenant_id = $1 and step = 'first' and sent_at >= $2 and sent_at < $3`,
+              [tenantId, monthStart, nextMonth],
+            );
+            if ((usage.rows[0]?.n ?? 0) >= entitlements.monthlyOrderLimit) {
+              return failWith("paused");
+            }
+          }
+        }
         // Never dispatch live mail for a tenant still governed as capture-only (or another adapter).
         if (policy.senderAdapter !== mailProvider.provider) return failWith("paused");
         if (order.cancelledAt !== null) return failWith("order_cancelled");

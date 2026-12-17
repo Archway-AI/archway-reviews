@@ -125,6 +125,28 @@ import {
   type TenantRow,
 } from "../store/tenants.ts";
 
+export type ReviewLifecycleEvent =
+  | {
+      readonly kind: "review.submitted";
+      readonly tenantId: string;
+      readonly reviewId: string;
+      readonly productId: string | null;
+      readonly customerId: string | null;
+      readonly verifiedBuyer: boolean;
+      readonly incentiveDisclosed: boolean;
+    }
+  | {
+      readonly kind: "review.published" | "review.rejected";
+      readonly tenantId: string;
+      readonly reviewId: string;
+      readonly decisionId: string;
+      readonly productId: string | null;
+      readonly customerId: string | null;
+      readonly verifiedBuyer: boolean;
+      readonly incentiveDisclosed: boolean;
+      readonly hasMedia: boolean;
+    };
+
 export interface ReviewCoreDeps {
   readonly pool: pg.Pool;
   /** Every rule reads time here, never from the database. */
@@ -132,6 +154,8 @@ export interface ReviewCoreDeps {
   readonly keyring: Keyring;
   /** Test seam: a throw is a crash just before commit. */
   readonly beforeCommit?: () => void | Promise<void>;
+  /** Optional post-commit event hook for outbound webhooks and Shopify Flow triggers. */
+  readonly onReviewEvent?: (event: ReviewLifecycleEvent) => void | Promise<void>;
 }
 
 export interface SubmitReviewInput {
@@ -938,6 +962,21 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           now,
         });
         return { reviewId };
+      }).then(async (res) => {
+        if (deps.onReviewEvent) {
+          await Promise.resolve(
+            deps.onReviewEvent({
+              kind: "review.submitted",
+              tenantId,
+              reviewId: res.reviewId,
+              productId: input.subject.kind === "product" ? input.subject.productId : null,
+              customerId: input.author?.customerId ?? null,
+              verifiedBuyer: input.verification?.status === "verified_buyer",
+              incentiveDisclosed: input.incentive?.disclosed === true,
+            }),
+          ).catch(() => {});
+        }
+        return res;
       });
     },
 
@@ -982,13 +1021,61 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       if (commandId.trim() === "" || commandId.length > 200)
         throw new ReviewError("invalid_command_id");
       try {
-        return await tx(async (db) => {
+        const outcome = await tx(async (db) => {
           const review = await lockOrThrow(db, tenantId, reviewId);
           const command = parsed.value;
-          return command.action === "change_reason"
-            ? applyChangeReason(db, review, command, actor, commandId, clock.now())
-            : applyDecision(db, review, command, actor, commandId, clock.now());
+          const decision =
+            command.action === "change_reason"
+              ? await applyChangeReason(db, review, command, actor, commandId, clock.now())
+              : await applyDecision(db, review, command, actor, commandId, clock.now());
+          let meta:
+            | {
+                customerId: string | null;
+                verifiedBuyer: boolean;
+                incentiveDisclosed: boolean;
+                hasMedia: boolean;
+              }
+            | undefined;
+          if (
+            deps.onReviewEvent &&
+            (decision.action === "publish" || decision.action === "reject")
+          ) {
+            const detail = await db.query<{
+              customerId: string | null;
+              verifiedBuyer: boolean;
+              incentiveDisclosed: boolean;
+              hasMedia: boolean;
+            }>(
+              `select r.author_customer_id as "customerId",
+                 (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
+                 coalesce((r.incentive->>'disclosed')::boolean, false) as "incentiveDisclosed",
+                 exists (select 1 from review_media m where m.tenant_id = r.tenant_id and m.review_id = r.id) as "hasMedia"
+               from review r where r.tenant_id = $1 and r.id = $2`,
+              [tenantId, review.id],
+            );
+            meta = detail.rows[0];
+          }
+          return { decision, productId: review.productId, meta };
         });
+        if (
+          deps.onReviewEvent &&
+          (outcome.decision.action === "publish" || outcome.decision.action === "reject")
+        ) {
+          await Promise.resolve(
+            deps.onReviewEvent({
+              kind: outcome.decision.action === "publish" ? "review.published" : "review.rejected",
+              tenantId,
+              reviewId: outcome.decision.reviewId,
+              decisionId: outcome.decision.id,
+              productId: outcome.productId,
+              customerId: outcome.meta?.customerId ?? null,
+              verifiedBuyer: outcome.meta?.verifiedBuyer ?? false,
+              incentiveDisclosed: outcome.meta?.incentiveDisclosed ?? false,
+              hasMedia: outcome.meta?.hasMedia ?? false,
+            }),
+          ).catch(() => {});
+        }
+        return outcome.decision;
       } catch (error) {
         if (isPgError(error, "23505")) throw new ReviewError("command_conflict");
         if (isPgError(error, "23503")) throw new ReviewError("invalid_reference");
@@ -1081,6 +1168,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           tenantId,
           reviewId,
         ]);
+        await db.query(
+          `update incentive_issuance
+           set state = 'erased', coupon_code = null, erased_at = $3
+           where tenant_id = $1 and review_id = $2 and state <> 'erased'`,
+          [tenantId, reviewId, now],
+        );
         // Keep the import key and vendor references before they are freed, so a re-import of the
         // same vendor export cannot bring the review back (finding S4).
         await writeTombstones(db, reviewId, now);

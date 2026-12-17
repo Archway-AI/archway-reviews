@@ -8,15 +8,20 @@ handle = "archway-reviews"
 application_url = "https://reviews.example.com"
 embedded = true
 
-# Theme App Extension (PDP widget, stars, JSON-LD) + Checkout UI Extension (Shopify Plus CRO).
-extension_directories = ["extensions/theme-app-extension", "extensions/checkout-ui-extension"]
+# Theme App Extension, Shopify Plus Checkout UI, Flow Triggers, and Customer Accounts UI.
+extension_directories = [
+  "extensions/theme-app-extension",
+  "extensions/checkout-ui-extension",
+  "extensions/flow-triggers",
+  "extensions/customer-account-ui",
+]
 
 [build]
 automatically_update_urls_on_dev = false
 include_config_on_deploy = true
 
 [access_scopes]
-scopes = "read_orders,read_customers,read_fulfillments,write_products"
+scopes = "read_orders,read_customers,read_fulfillments,write_products,write_discounts"
 
 # Install / OAuth callback is served by the @archwayai/host-kit OAuth shell in front of this
 # service; point it at wherever that shell is deployed.
@@ -39,7 +44,7 @@ topics = ["customers_email_marketing_consent/update"]
 uri = "https://reviews.example.com/v1/webhooks/shopify"
 
 [[webhooks.subscriptions]]
-topics = ["app/uninstalled"]
+topics = ["app/uninstalled", "app_subscriptions/update"]
 uri = "https://reviews.example.com/v1/webhooks/shopify"
 
 # Mandatory privacy compliance topics.

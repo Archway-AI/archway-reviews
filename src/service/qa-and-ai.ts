@@ -40,14 +40,38 @@ function displayName(input: AuthoredText) {
   return input.authorDisplayName === undefined ? null : safeText(input.authorDisplayName, 1, 100);
 }
 
+export type QaLifecycleEvent =
+  | {
+      readonly kind: "question.submitted";
+      readonly tenantId: string;
+      readonly questionId: string;
+      readonly productId: string;
+      readonly body: string;
+    }
+  | {
+      readonly kind: "question.published";
+      readonly tenantId: string;
+      readonly questionId: string;
+      readonly productId: string;
+    }
+  | {
+      readonly kind: "answer.published";
+      readonly tenantId: string;
+      readonly questionId: string;
+      readonly answerId: string;
+      readonly authorKind: "merchant" | "verified_buyer";
+    };
+
 export function createQaAndAiService({
   pool,
   keyring,
   clock,
+  onQaEvent,
 }: {
   pool: pg.Pool;
   keyring: Keyring;
   clock: Clock;
+  onQaEvent?: (event: QaLifecycleEvent) => void | Promise<void>;
 }) {
   function run<T>(tenant: string, fn: (db: Db) => Promise<T>) {
     return withTenantTransaction(pool, tenant, fn);
@@ -61,9 +85,21 @@ export function createQaAndAiService({
       const body = validateQuestionBody(input.body);
       const name = displayName(input);
       const email = input.email === undefined ? null : emailHmac(keyring, tenant, input.email);
-      return run(tenant, (db) =>
+      const created = await run(tenant, (db) =>
         store.insertQuestion(db, tenant, product, name, email, body, clock.now()),
       );
+      if (onQaEvent) {
+        await Promise.resolve(
+          onQaEvent({
+            kind: "question.submitted",
+            tenantId: tenant,
+            questionId: created.id,
+            productId: created.productId,
+            body: created.body,
+          }),
+        ).catch(() => {});
+      }
+      return created;
     },
     async moderateQuestion(
       tenant: string,
@@ -74,7 +110,18 @@ export function createQaAndAiService({
       person(actor);
       checkId(id);
       if (state !== "published" && state !== "hidden") throw new ReviewError("invalid_command");
-      return run(tenant, (db) => store.moderate(db, tenant, id, state, clock.now()));
+      const updated = await run(tenant, (db) => store.moderate(db, tenant, id, state, clock.now()));
+      if (onQaEvent && updated.state === "published") {
+        await Promise.resolve(
+          onQaEvent({
+            kind: "question.published",
+            tenantId: tenant,
+            questionId: updated.id,
+            productId: updated.productId,
+          }),
+        ).catch(() => {});
+      }
+      return updated;
     },
     async answerQuestion(
       tenant: string,
@@ -89,9 +136,21 @@ export function createQaAndAiService({
       const body = validateAnswerBody(input.body, input.authorKind, actor, input);
       const name = displayName(input);
       const author = safeText(actor.id, 1, 512);
-      return run(tenant, (db) =>
+      const created = await run(tenant, (db) =>
         store.insertAnswer(db, tenant, id, input.authorKind, author, name, body, clock.now()),
       );
+      if (onQaEvent) {
+        await Promise.resolve(
+          onQaEvent({
+            kind: "answer.published",
+            tenantId: tenant,
+            questionId: id,
+            answerId: created.id,
+            authorKind: created.authorKind,
+          }),
+        ).catch(() => {});
+      }
+      return created;
     },
     async listPublishedQa(
       tenant: string,

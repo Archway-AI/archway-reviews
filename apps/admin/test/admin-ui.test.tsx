@@ -1,7 +1,14 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { REJECTION_REASONS } from "../../../src/domain/reasons.ts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  ADMIN_IMPORT_FORMATS,
+  AiGovernancePanel,
+  createShopifyEmbeddedAdminClient,
+  ImportFormatPicker,
+  IncentivesPanel,
+  IntegrationsAndBillingPanel,
+  QaModerationPanel,
   BlindModerationQueuePanel,
   CheckoutCroLiftDashboard,
   createReviewsAdminClient,
@@ -372,7 +379,7 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
     );
     expect(groups).toContain("Regional store");
     expect(groups).toContain("1 products");
-    expect(groups).toContain("0 cross-store shares");
+    expect(groups).toContain("— cross-store shares");
     expect(groups).toContain("New Group");
 
     const feeds = renderToStaticMarkup(<SyndicationFeedsPanel />);
@@ -463,5 +470,411 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
       detail: { expected: 2 },
     });
     expect((conflict as Error).message).toContain("409");
+  });
+});
+
+const now = new Date("2026-12-01T10:00:00Z");
+const question = {
+  id: "q1",
+  productId: "mug-1",
+  authorDisplayName: "Casey",
+  body: "Is the glaze matte?",
+  state: "pending",
+  submittedAt: now,
+  publishedAt: null,
+} as const;
+const summary = {
+  productId: "mug-1",
+  sourceReviewCount: 37,
+  minRatingSeen: 1,
+  maxRatingSeen: 5,
+  positiveThemes: ["Comfortable grip"],
+  criticalThemes: ["Chips easily"],
+  summaryText: "Easy to hold but prone to chipping.",
+  modelId: "sample",
+  inputHash: "abc",
+  generatedAt: now,
+};
+const draft = {
+  draftBody: "Thanks for telling us about the glaze.",
+  lint: { clean: true, hits: [] },
+  requiresHumanApproval: true,
+} as const;
+const programInput = {
+  enabled: true,
+  rewardType: "percentage_off",
+  rewardValue: 15,
+  currencyCode: null,
+  minOrderCents: null,
+  codePrefix: "MUG",
+  expiresInDays: 30,
+  requireMedia: true,
+  disclosureText: "Reviewers receive a coupon regardless of rating.",
+} as const;
+const program = { ...programInput, tenantId: "fieldwork", updatedAt: now };
+const issuance = {
+  id: "issue-1",
+  tenantId: program.tenantId,
+  reviewId: "rev-1",
+  rewardType: program.rewardType,
+  rewardValue: 15,
+  currencyCode: null,
+  couponCode: "MUG-ABCD",
+  externalDiscountId: null,
+  provider: "sample",
+  state: "issued",
+  issuedAt: now,
+  expiresAt: new Date("2026-12-31T10:00:00Z"),
+  revokedAt: null,
+  erasedAt: null,
+} as const;
+const endpoint = {
+  id: "hook-1",
+  url: "https://example.com/events",
+  topics: ["review.published", "answer.published"],
+  enabled: true,
+  createdAt: now,
+  updatedAt: now,
+};
+const subscription = {
+  planTier: "growth",
+  billingInterval: "monthly",
+  status: "active",
+  externalSubscriptionId: null,
+  monthlyOrderLimit: 750,
+  currentPeriodEnd: null,
+  updatedAt: now,
+} as const;
+const billing = {
+  subscription,
+  entitlements: {
+    planTier: subscription.planTier,
+    status: subscription.status,
+    active: true,
+    inGracePeriod: false,
+    monthlyOrderLimit: 750,
+    capabilities: {
+      checkoutCro: true,
+      productGroups: true,
+      qaAndAi: true,
+      outboundWebhooks: true,
+      mcpAccess: false,
+      videoReviews: true,
+      incentiveCoupons: true,
+      syndicationChannels: [],
+    },
+  },
+};
+
+describe("Admin console parity", () => {
+  it("offers all ten supported import formats", () => {
+    const formats = [
+      "judgeme",
+      "okendo",
+      "trustpilot",
+      "powerreviews_csv",
+      "powerreviews_xml",
+      "yotpo",
+      "loox",
+      "junip",
+      "klaviyo",
+      "reviewsio",
+    ];
+    expect(ADMIN_IMPORT_FORMATS).toEqual(formats);
+    const html = renderToStaticMarkup(<ImportFormatPicker />);
+    expect([...html.matchAll(/data-format="([^"]+)"/g)].map((m) => m[1])).toEqual(formats);
+  });
+
+  it("shows question states without leaking private fields or rating signals", () => {
+    const pending = {
+      ...question,
+      email: "private@example.com",
+      rating: 1,
+      sentiment: "very_negative",
+    };
+    const html = renderToStaticMarkup(
+      <QaModerationPanel
+        questions={[pending, { ...question, id: "q2", state: "hidden" }]}
+        onModerate={() => {}}
+      />,
+    );
+    for (const field of [
+      question.authorDisplayName,
+      question.productId,
+      question.body,
+      "pending",
+      "hidden",
+    ])
+      expect(html).toContain(field);
+    expect(html).not.toMatch(/@example|★|☆|very_negative|data-rating|out of 5/i);
+    expect(buttons(html)).toEqual(
+      expect.arrayContaining([
+        { label: "Publish", disabled: false },
+        { label: "Hide", disabled: false },
+      ]),
+    );
+    expect(html).not.toContain("Post Answer");
+  });
+
+  it.each([
+    { body: "We will give you a refund if you remove your review.", disabled: true },
+    { body: "Yes, the glaze is matte.", disabled: false },
+    { body: "  ", disabled: true },
+  ])("checks a merchant answer before enabling Post Answer ($body)", ({ body, disabled }) => {
+    const html = renderToStaticMarkup(
+      <QaModerationPanel
+        questions={[{ ...question, state: "published", publishedAt: now }]}
+        initialAnswers={{ q1: body }}
+        onAnswer={() => {}}
+      />,
+    );
+    expect(html).toContain("published");
+    expect(buttons(html)).toContainEqual({ label: "Post Answer", disabled });
+    if (body.includes("refund")) expect(html).toContain('data-lint-rule="conditional_incentive"');
+  });
+
+  it("leaves unavailable conversion and price metrics blank", () => {
+    const html = renderToStaticMarkup(
+      <CheckoutCroLiftDashboard
+        report={{
+          experimentId: "exp-1",
+          controlVariantKey: "control",
+          variants: [
+            {
+              variantKey: "control",
+              sessions: 0,
+              orders: 0,
+              revenueCents: 0,
+              completionRate: 0,
+              revenuePerSessionCents: 0,
+              aovCents: 0,
+              liftVsControl: null,
+            },
+          ],
+        }}
+      />,
+    );
+    expect(html.match(/>—<\/td>/g)).toHaveLength(3);
+    expect(html).not.toMatch(/0%|\$0/);
+  });
+
+  it("pairs both themes with the rating span and requires a person to use a draft", () => {
+    const onUseDraft = vi.fn();
+    const html = renderToStaticMarkup(
+      <AiGovernancePanel
+        summary={summary}
+        draft={draft}
+        onRegenerate={() => {}}
+        onUseDraft={onUseDraft}
+      />,
+    );
+    for (const text of [
+      "37",
+      "1–5",
+      summary.summaryText,
+      "Comfortable grip",
+      "Chips easily",
+      draft.draftBody,
+      "Human approval required — never auto-posted or emailed",
+      "Lint clean",
+    ])
+      expect(html).toContain(text);
+    expect(buttons(html)).toContainEqual({ label: "Use Draft in Composer", disabled: false });
+    expect(buttons(html)).toContainEqual({ label: "Regenerate Summary", disabled: false });
+    expect(html).not.toContain("Send Reply");
+    expect(onUseDraft).not.toHaveBeenCalled();
+  });
+
+  it("keeps flagged drafts out of the composer", () => {
+    const flagged = {
+      draftBody: "Our lawyer will be in touch.",
+      lint: { clean: false, hits: [{ rule: "legal_threat", match: "lawyer" }] },
+      requiresHumanApproval: true,
+    } as const;
+    const html = renderToStaticMarkup(<AiGovernancePanel draft={flagged} onUseDraft={() => {}} />);
+    expect(html).toContain('data-lint-rule="legal_threat"');
+    expect(buttons(html)).toContainEqual({ label: "Use Draft in Composer", disabled: true });
+  });
+
+  it("discloses equal rewards and displays coupon history without a rating control", () => {
+    const html = renderToStaticMarkup(<IncentivesPanel program={program} issuances={[issuance]} />);
+    for (const text of [
+      "FTC 16 CFR 465 · Equal reward for all 1–5★ reviews",
+      "Equal reward for all 1–5 star reviews · FTC 16 CFR 465 auto-disclosed",
+      program.disclosureText,
+      "15%",
+      "30",
+      issuance.couponCode,
+    ])
+      expect(html).toContain(text);
+    expect(html).toMatch(/font-mono[^>]*>MUG-ABCD/);
+    expect(html).not.toMatch(/minimum (?:star|rating)|minRating|<select|<input/i);
+  });
+
+  it("shows plan limits, entitlements and webhook topics without signing material", () => {
+    const hook = {
+      ...endpoint,
+      url: endpoint.url + "?key=private-query",
+      signingSecret: "never-display-this",
+    };
+    const html = renderToStaticMarkup(
+      <IntegrationsAndBillingPanel
+        billing={billing}
+        endpoints={[hook]}
+        onUpgrade={() => {}}
+        onRemoveWebhook={() => {}}
+      />,
+    );
+    for (const text of [
+      "growth",
+      "active",
+      "750",
+      "tabular-nums",
+      endpoint.url,
+      ...endpoint.topics,
+    ])
+      expect(html).toContain(text);
+    expect(html).toMatch(/Checkout CRO/i);
+    expect(html).not.toMatch(/never-display-this|private-query|signingSecret/);
+    for (const label of ["Remove", "Upgrade"])
+      expect(buttons(html)).toContainEqual({ label, disabled: false });
+  });
+
+  it("links each configured panel from the app shell", () => {
+    const html = renderToStaticMarkup(
+      <ReviewsAdminApp
+        activeSection="qa"
+        queueItems={[]}
+        qa={{ questions: [question] }}
+        ai={{ summary, draft }}
+        incentives={{ program, issuances: [] }}
+        integrations={{ billing, endpoints: [endpoint] }}
+      />,
+    );
+    expect(html).toContain('data-ds-surface="app"');
+    for (const id of ["qa", "ai", "incentives", "integrations"]) {
+      expect(html).toContain(`id="${id}"`);
+      expect(html).toContain(`href="#${id}"`);
+    }
+  });
+});
+
+describe("Embedded admin transport", () => {
+  it("requests a fresh App Bridge token for every BFF call and fails closed on an empty one", async () => {
+    const { calls, fetchImpl } = mockFetch([{ status: 200, body: [] }]);
+    const getSessionToken = vi
+      .fn()
+      .mockResolvedValueOnce("first")
+      .mockResolvedValueOnce("second")
+      .mockResolvedValueOnce("   ");
+    const client = createShopifyEmbeddedAdminClient({
+      bffBaseUrl: "https://example.com/proxy/",
+      getSessionToken,
+      fetchImpl,
+    });
+    await client.listQaQueue();
+    await client.listQaQueue();
+    await expect(client.listQaQueue()).rejects.toThrow(/token/i);
+    expect(calls.map((c) => c.headers.authorization)).toEqual(["Bearer first", "Bearer second"]);
+    expect(calls[0]?.url).toBe("https://example.com/proxy/v1/admin/qa/questions");
+  });
+
+  it("allows local HTTP development and rejects insecure remote origins", async () => {
+    const { calls, fetchImpl } = mockFetch([{ status: 200, body: [] }]);
+    const options = { getSessionToken: async () => "local", fetchImpl };
+    for (const bffBaseUrl of [
+      "http://example.com",
+      "http://localhost.example.com",
+      "http://localhost@example.com",
+      "javascript:void(0)",
+    ]) {
+      expect(() => createShopifyEmbeddedAdminClient({ ...options, bffBaseUrl })).toThrow();
+    }
+    await createShopifyEmbeddedAdminClient({
+      ...options,
+      bffBaseUrl: "http://localhost:3000",
+    }).listQaQueue();
+    expect(calls.map((c) => c.url)).toEqual(["http://localhost:3000/v1/admin/qa/questions"]);
+  });
+
+  it("uses encoded admin routes, preserves pagination and decodes the backend responses", async () => {
+    const published = { ...question, state: "published", publishedAt: now };
+    const answerInput = {
+      body: "Yes, it is matte.",
+      authorDisplayName: "Fieldwork Goods",
+      leadOverride: false,
+    };
+    const answer = {
+      id: "a1",
+      body: answerInput.body,
+      authorDisplayName: answerInput.authorDisplayName,
+      authorKind: "merchant",
+      createdAt: now,
+    };
+    const attributes = [
+      { attributeKey: "finish", attributeLabel: "Finish", valueText: "Matte", numericScale: 4 },
+    ];
+    const webhookInput = { url: endpoint.url, topics: endpoint.topics, enabled: true };
+    const created = { endpoint, signingSecret: "returned-once" };
+    const plan = {
+      planTier: "growth",
+      billingInterval: "annual",
+      returnUrl: "https://example.com/return",
+    } as const;
+    const checkout = { confirmationUrl: "https://example.com/confirm", subscription };
+    const { calls, fetchImpl } = mockFetch(
+      [
+        [question],
+        published,
+        answer,
+        attributes,
+        summary,
+        draft,
+        program,
+        program,
+        { issuances: [issuance] },
+        { endpoints: [endpoint] },
+        created,
+        { deleted: true },
+        billing,
+        checkout,
+      ].map((body) => ({ status: 200, body })),
+    );
+    const baseUrl = "https://example.com";
+    const client = createReviewsAdminClient({ baseUrl, fetchImpl });
+    expect(
+      await client.listQaQueue({ state: "pending", productId: "mug/1", limit: 10, offset: 0 }),
+    ).toEqual([question]);
+    expect(await client.moderateQuestion("q/1", "published")).toEqual(published);
+    expect(await client.answerQuestion("q/1", answerInput)).toEqual(answer);
+    expect(await client.setReviewAttributes("r/1", attributes)).toEqual(attributes);
+    expect(await client.generateAiSummary("mug/1")).toEqual(summary);
+    expect(await client.draftAiReply("r/1")).toEqual(draft);
+    expect(await client.getIncentiveProgram()).toEqual(program);
+    expect(await client.updateIncentiveProgram(programInput)).toEqual(program);
+    expect(await client.listIncentiveIssuances({ limit: 3, offset: 0 })).toEqual([issuance]);
+    expect(await client.listOutboundWebhooks()).toEqual([endpoint]);
+    expect(await client.createOutboundWebhook(webhookInput)).toEqual(created);
+    expect(await client.deleteOutboundWebhook("hook/1")).toEqual({ deleted: true });
+    expect(await client.getBillingSubscription()).toEqual(billing);
+    expect(await client.createBillingSubscription(plan)).toEqual(checkout);
+    expect(
+      calls.map(({ method, url, body }) => [method, url.replace(baseUrl + "/v1/admin/", ""), body]),
+    ).toEqual([
+      ["GET", "qa/questions?state=pending&productId=mug%2F1&limit=10&offset=0", undefined],
+      ["POST", "qa/questions/q%2F1/moderate", { state: "published" }],
+      ["POST", "qa/questions/q%2F1/answers", answerInput],
+      ["PUT", "reviews/r%2F1/attributes", { attributes }],
+      ["POST", "ai/products/mug%2F1/summary", undefined],
+      ["POST", "ai/reviews/r%2F1/draft-reply", undefined],
+      ["GET", "incentives/program", undefined],
+      ["PUT", "incentives/program", programInput],
+      ["GET", "incentives/issuances?limit=3&offset=0", undefined],
+      ["GET", "outbound-webhooks", undefined],
+      ["POST", "outbound-webhooks", webhookInput],
+      ["DELETE", "outbound-webhooks/hook%2F1", undefined],
+      ["GET", "billing/subscription", undefined],
+      ["POST", "billing/subscribe", plan],
+    ]);
   });
 });

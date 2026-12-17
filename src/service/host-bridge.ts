@@ -17,13 +17,16 @@ import {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type pg from "pg";
+import { mapShopifySubscriptionStatus } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { isRecord } from "../domain/policy.ts";
 import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
+import type { IncentiveService } from "./incentives.ts";
 import type { QaAndAiService } from "./qa-and-ai.ts";
 import type { RequestService } from "./requests.ts";
 import type { ReviewCore } from "./review-core.ts";
+import { planFromShopifySubscriptionName, type BillingService } from "./webhooks-and-billing.ts";
 
 export interface HostWebhookBridgeDeps {
   readonly host: HostAdapter;
@@ -32,6 +35,8 @@ export interface HostWebhookBridgeDeps {
   readonly requests: RequestService;
   readonly cro: CheckoutCroService;
   readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
+  readonly incentives?: Pick<IncentiveService, "eraseForReview">;
+  readonly billing?: Pick<BillingService, "recordSubscriptionUpdate">;
   readonly custody: Pick<TokenCustody, "get">;
   readonly clock: Clock;
   readonly deliveries?: DeliveryLog;
@@ -196,11 +201,19 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const payloadEmail = verifiedPayloadEmail.getStore()?.trim().toLowerCase();
         if (payloadEmail) emails.add(payloadEmail);
 
-        await deps.core.eraseReviewsForCustomer(tenantId, req.customerId);
+        const erasedReviewIds = new Set<string>();
+        for (const id of await deps.core.eraseReviewsForCustomer(tenantId, req.customerId)) {
+          erasedReviewIds.add(id);
+        }
         await deps.qaAndAi?.eraseQaForCustomer(tenantId, req.customerId);
         for (const email of emails) {
-          await deps.core.eraseReviewsForEmail(tenantId, email);
+          for (const id of await deps.core.eraseReviewsForEmail(tenantId, email)) {
+            erasedReviewIds.add(id);
+          }
           await deps.qaAndAi?.eraseQaForEmail(tenantId, email);
+        }
+        for (const reviewId of erasedReviewIds) {
+          await deps.incentives?.eraseForReview(tenantId, reviewId);
         }
         await deps.requests.handleCustomerRedact(
           tenantId,
@@ -341,6 +354,34 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           customerId,
           consent === "subscribed",
         );
+      },
+
+      "app_subscriptions/update": async (event) => {
+        if (!deps.billing) return;
+        const tenantId = resolveReviewsTenantId(event.claimed.tenant);
+        const body = parseJsonObject(event.rawBody);
+        const sub = body && isRecord(body.app_subscription) ? body.app_subscription : null;
+        if (!sub || typeof sub.status !== "string" || typeof sub.name !== "string") return;
+        const parsedPlan = planFromShopifySubscriptionName(sub.name);
+        if (!parsedPlan) return;
+        const status = mapShopifySubscriptionStatus(sub.status);
+        const externalSubscriptionId =
+          typeof sub.admin_graphql_api_id === "string" && sub.admin_graphql_api_id.trim()
+            ? sub.admin_graphql_api_id.trim()
+            : null;
+        const currentPeriodEnd =
+          typeof sub.current_period_end === "string" &&
+          !Number.isNaN(Date.parse(sub.current_period_end))
+            ? new Date(sub.current_period_end)
+            : null;
+        await deps.billing.recordSubscriptionUpdate(tenantId, {
+          host: hostKind,
+          planTier: parsedPlan.planTier,
+          billingInterval: parsedPlan.billingInterval,
+          status,
+          externalSubscriptionId,
+          currentPeriodEnd,
+        });
       },
     },
   });

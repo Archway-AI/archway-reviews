@@ -3,19 +3,30 @@ import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
+import type { IncentiveService } from "./incentives.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
 import type { ReviewCore } from "./review-core.ts";
+import type { OutboundWebhookService } from "./webhooks-and-billing.ts";
 
 export interface WorkerTickSummary {
   tenantsProcessed: number;
   deadlinesPublished: number;
   requestsProcessed: number;
   croRollupRows: number;
+  outboundWebhooksAttempted?: number;
   errors: number;
 }
 
-type Stage = "tenants" | "install" | "deadlines" | "requests" | "cro" | "ratingSync";
+type Stage =
+  | "tenants"
+  | "install"
+  | "deadlines"
+  | "requests"
+  | "cro"
+  | "ratingSync"
+  | "outboundWebhooks"
+  | "incentiveRevocations";
 
 export interface ReviewsWorkerDeps {
   readonly pool: pg.Pool;
@@ -24,6 +35,8 @@ export interface ReviewsWorkerDeps {
   readonly cro: Pick<CheckoutCroService, "refreshDailyRollups">;
   readonly requests: Pick<RequestService, "processDueJobs"> | null;
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
+  readonly outboundWebhooks?: Pick<OutboundWebhookService, "dispatchDueDeliveries">;
+  readonly incentives?: Pick<IncentiveService, "retryPendingRevocations">;
   readonly onError?: (event: { stage: Stage; at: Date }) => void;
 }
 
@@ -37,7 +50,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
   let pending: Promise<WorkerTickSummary> | undefined;
 
   async function tick(): Promise<WorkerTickSummary> {
-    const summary = {
+    const summary: WorkerTickSummary = {
       tenantsProcessed: 0,
       deadlinesPublished: 0,
       requestsProcessed: 0,
@@ -95,8 +108,20 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       summary.deadlinesPublished += decisions?.length ?? 0;
       const rollup = await attempt("cro", () => deps.cro.refreshDailyRollups(id));
       summary.croRollupRows += rollup?.upsertedRows ?? 0;
-      const { ratingSync } = deps;
+      const { ratingSync, outboundWebhooks, incentives } = deps;
       if (ratingSync) await attempt("ratingSync", () => ratingSync.drainOutbox(id));
+      if (incentives) {
+        await attempt("incentiveRevocations", () => incentives.retryPendingRevocations(id));
+      }
+      if (outboundWebhooks) {
+        const res = await attempt("outboundWebhooks", () =>
+          outboundWebhooks.dispatchDueDeliveries(id),
+        );
+        if (res && res.claimed > 0) {
+          summary.outboundWebhooksAttempted =
+            (summary.outboundWebhooksAttempted ?? 0) + res.claimed;
+        }
+      }
     }
     return summary;
   }

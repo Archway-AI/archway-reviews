@@ -4,12 +4,15 @@ import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
 import type { ImportService } from "../service/importers.ts";
+import type { IncentiveService } from "../service/incentives.ts";
+import type { GetMediaBlob } from "../service/media-storage.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
+import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
 import { createAdminModerationHandler, jsonResponse } from "./admin-moderation.ts";
 import { createAdminProfileHandler, type AdminAuthContext } from "./admin-profile.ts";
 import {
@@ -19,13 +22,19 @@ import {
   type CheckoutBlockTenantBinding,
 } from "./checkout-blocks.ts";
 import { createCollectionHandler } from "./collection.ts";
+import {
+  createCustomerAccountReviewsHandler,
+  type CustomerAccountReviewsHandlerDeps,
+} from "./customer-account.ts";
 import { createGoogleFeedHandler } from "./google-feed.ts";
+import { createAdminIncentivesHandler } from "./incentives.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
 import { createPublicReadHandler } from "./public-read.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
 import { createSyndicationFeedHandler } from "./syndication-feed.ts";
+import { createAdminWebhooksAndBillingHandler } from "./webhooks-and-billing.ts";
 import { createWebhooksHandler, type WebhooksHandlerDeps } from "./webhooks.ts";
 
 export interface ReviewsAppRouterDeps {
@@ -62,6 +71,19 @@ export interface ReviewsAppRouterDeps {
   readonly qaAndAi?: QaAndAiService;
   readonly aiSummarizeProvider?: SummarizeProvider;
   readonly aiDraftProvider?: DraftProvider;
+  /** Enables FTC-safe non-conditional incentive coupon endpoints (`/v1/admin/incentives/*`). */
+  readonly incentives?: IncentiveService;
+  /** Enables outbound webhook and billing entitlement endpoints (`/v1/admin/outbound-webhooks*`, `/v1/admin/billing/*`). */
+  readonly outboundWebhooks?: OutboundWebhookService;
+  readonly billing?: BillingService;
+  /** Enables `GET /v1/customer-account/orders/:orderId/reviews` (Shopify Customer Accounts UI Extension). */
+  readonly customerAccount?: Omit<
+    CustomerAccountReviewsHandlerDeps,
+    "pool" | "clock" | "incentives"
+  >;
+  /** Optional blob reader + public base URL so public reviews expose safe published-media URLs. */
+  readonly getMediaBlob?: GetMediaBlob;
+  readonly publicBaseUrl?: string;
   /** Readiness probe; defaults to `select 1` on `pool`. */
   readonly checkReady?: () => Promise<boolean>;
   /** RFC 9728 metadata served at `/.well-known/oauth-protected-resource` when set. */
@@ -78,7 +100,11 @@ export interface ReviewsAppRouterDeps {
 export function createReviewsAppHandler(
   deps: ReviewsAppRouterDeps,
 ): (request: Request) => Promise<Response> {
-  const publicRead = createPublicReadHandler({ pool: deps.pool });
+  const publicRead = createPublicReadHandler({
+    pool: deps.pool,
+    ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
+    ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+  });
   const checkoutBlocks = createCheckoutBlocksHandler({
     cro: deps.cro,
     resolveTenant: deps.resolveCheckoutTenant,
@@ -149,6 +175,28 @@ export function createReviewsAppHandler(
         ...(deps.aiDraftProvider ? { draftProvider: deps.aiDraftProvider } : {}),
       })
     : null;
+  const adminIncentives = deps.incentives
+    ? createAdminIncentivesHandler({
+        incentives: deps.incentives,
+        authenticate: deps.authenticateAdmin,
+      })
+    : null;
+  const adminWebhooksAndBilling =
+    deps.outboundWebhooks && deps.billing
+      ? createAdminWebhooksAndBillingHandler({
+          outboundWebhooks: deps.outboundWebhooks,
+          billing: deps.billing,
+          authenticate: deps.authenticateAdmin,
+        })
+      : null;
+  const customerAccountReviews = deps.customerAccount
+    ? createCustomerAccountReviewsHandler({
+        ...deps.customerAccount,
+        pool: deps.pool,
+        clock: deps.clock,
+        ...(deps.incentives ? { incentives: deps.incentives } : {}),
+      })
+    : null;
   const checkReady =
     deps.checkReady ??
     (async () => {
@@ -191,9 +239,23 @@ export function createReviewsAppHandler(
     if (shopifyCheckoutBlocks && path === "/v1/checkout-blocks/shopify-render") {
       return shopifyCheckoutBlocks(request);
     }
+    if (customerAccountReviews && path.startsWith("/v1/customer-account/orders/")) {
+      return customerAccountReviews(request);
+    }
     if (path.startsWith("/v1/admin/profile")) return adminProfile(request);
     if (path.startsWith("/v1/admin/experiments")) return adminExperiments(request);
     if (path === "/v1/mcp" || path === "/v1/mcp/tools") return mcp(request);
+    if (adminIncentives && path.startsWith("/v1/admin/incentives/")) {
+      return adminIncentives(request);
+    }
+    if (
+      adminWebhooksAndBilling &&
+      (path === "/v1/admin/outbound-webhooks" ||
+        path.startsWith("/v1/admin/outbound-webhooks/") ||
+        path.startsWith("/v1/admin/billing/"))
+    ) {
+      return adminWebhooksAndBilling(request);
+    }
     if (
       adminQaAndAi &&
       (path.startsWith("/v1/admin/qa/") ||

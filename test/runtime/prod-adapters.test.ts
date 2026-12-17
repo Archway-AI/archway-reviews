@@ -218,6 +218,7 @@ it("keeps production integrations optional and parses complete configurations", 
     "read_customers",
     "read_fulfillments",
     "write_products",
+    "write_discounts",
   ]);
   expect(config.commerce?.scopes).toEqual(["read_orders", "read_customers"]);
   expect(config.sesWebhookSecret).toBe(env.SES_WEBHOOK_SECRET);
