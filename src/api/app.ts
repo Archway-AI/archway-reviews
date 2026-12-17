@@ -81,9 +81,10 @@ export interface ReviewsAppRouterDeps {
     CustomerAccountReviewsHandlerDeps,
     "pool" | "clock" | "incentives"
   >;
-  /** Optional blob reader + public base URL so public reviews expose safe published-media URLs. */
+  /** Optional blob reader + public base URL + media browser cache TTL so public reviews expose safe published-media URLs. */
   readonly getMediaBlob?: GetMediaBlob;
   readonly publicBaseUrl?: string;
+  readonly mediaCacheMaxAgeSec?: number;
   /** Readiness probe; defaults to `select 1` on `pool`. */
   readonly checkReady?: () => Promise<boolean>;
   /** RFC 9728 metadata served at `/.well-known/oauth-protected-resource` when set. */
@@ -104,6 +105,9 @@ export function createReviewsAppHandler(
     pool: deps.pool,
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+    ...(deps.mediaCacheMaxAgeSec !== undefined
+      ? { mediaCacheMaxAgeSec: deps.mediaCacheMaxAgeSec }
+      : {}),
   });
   const checkoutBlocks = createCheckoutBlocksHandler({
     cro: deps.cro,

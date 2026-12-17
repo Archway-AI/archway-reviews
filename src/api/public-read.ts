@@ -44,6 +44,7 @@ function json(body: unknown, surrogateKeys: string[]): Response {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "public, max-age=60, s-maxage=300",
       "surrogate-key": surrogateKeys.join(" "),
+      "cache-tag": surrogateKeys.join(","),
       "x-content-type-options": "nosniff",
     },
   });
@@ -60,9 +61,15 @@ const SAFE_PUBLIC_MEDIA_MIMES = new Set([
 
 export function createPublicReadHandler(deps: {
   pool: pg.Pool;
+  mediaCacheMaxAgeSec?: number;
   getMediaBlob?: GetMediaBlob;
   publicBaseUrl?: string;
 }): (request: Request) => Promise<Response> {
+  const rawMaxAge = deps.mediaCacheMaxAgeSec;
+  const mediaCacheMaxAgeSec =
+    rawMaxAge !== undefined && Number.isInteger(rawMaxAge) && rawMaxAge >= 0 && rawMaxAge <= 3600
+      ? rawMaxAge
+      : 300;
   const reads = createPublicReads(deps.pool);
   const basePrefix = deps.publicBaseUrl ? deps.publicBaseUrl.replace(/\/+$/, "") : "";
 
@@ -96,8 +103,9 @@ export function createPublicReadHandler(deps: {
         headers: {
           "content-type": mimeType,
           "content-disposition": "inline",
-          "cache-control": "public, max-age=300, s-maxage=3600",
+          "cache-control": `public, max-age=${mediaCacheMaxAgeSec}, s-maxage=3600`,
           "surrogate-key": `media:${item.id} review:${item.reviewId}`,
+          "cache-tag": `media:${item.id},review:${item.reviewId}`,
           "content-security-policy": "default-src 'none'; sandbox",
           "cross-origin-resource-policy": "cross-origin",
           "x-content-type-options": "nosniff",

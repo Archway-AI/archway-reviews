@@ -25,17 +25,15 @@ export interface OutboxJob {
  * The jobs a removal or a change to the public view needs (§2.5). Written in the same transaction
  * as the change. R6 consumes them; R1 only records them.
  */
-export function jobsFor(input: {
-  reviewId: string;
-  productId: string | null;
-  cause: OutboxCause;
-  decisionId: string | null;
-}): { kind: OutboxKind; payload: Record<string, unknown> }[] {
+export function jobsFor(
+  input: Omit<EnqueueOutboxInput, "tenantId" | "now">,
+): { kind: OutboxKind; payload: Record<string, unknown> }[] {
   const base = { reviewId: input.reviewId, productId: input.productId, cause: input.cause };
   const decision = { ...base, decisionId: input.decisionId };
   const surrogateKeys = [
     `review:${input.reviewId}`,
     input.productId === null ? "store" : `product:${input.productId}`,
+    ...(input.mediaId ? [`media:${input.mediaId}`] : []),
   ];
   const purge = { kind: "purge_cdn" as const, payload: { ...decision, surrogateKeys } };
   if (input.productId === null) return [purge];
@@ -49,6 +47,7 @@ export function jobsFor(input: {
 
 export interface EnqueueOutboxInput {
   readonly tenantId: string;
+  readonly mediaId?: string;
   readonly reviewId: string;
   readonly productId: string | null;
   readonly cause: OutboxCause;
