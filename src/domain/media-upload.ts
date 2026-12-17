@@ -300,3 +300,77 @@ export function inspectAndSanitizeImage(bytes: Uint8Array): SanitizeImageResult 
   if (isWebp(bytes)) return sanitizeWebp(bytes);
   return { ok: false, error: "unsupported_media_type" };
 }
+
+export const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+export const MAX_VIDEOS_PER_REVIEW = 1;
+export type AllowedVideoMime = "video/mp4" | "video/webm" | "video/quicktime";
+export type AllowedMediaMime = AllowedImageMime | AllowedVideoMime;
+
+type VideoContainer = {
+  readonly mimeType: AllowedVideoMime;
+  readonly extension: "mp4" | "webm" | "mov";
+};
+
+export type InspectVideoResult =
+  | (VideoContainer & { readonly ok: true; readonly byteLength: number; readonly sha256: string })
+  | {
+      readonly ok: false;
+      readonly error: "empty_file" | "file_too_large" | "unsupported_media_type" | "corrupt_video";
+    };
+
+const mp4Brands = new Set(["isom", "iso2", "mp41", "mp42", "avc1", "M4V ", "M4A ", "MSNV", "dash"]);
+
+function sniffVideo(bytes: Buffer): VideoContainer | "unsupported_media_type" | "corrupt_video" {
+  if (bytes.length >= 4 && bytes.readUInt32BE(0) === 0x1a45dfa3) {
+    return bytes.subarray(4, 64).includes("webm")
+      ? { mimeType: "video/webm", extension: "webm" }
+      : "unsupported_media_type";
+  }
+  if (bytes.toString("latin1", 4, 8) !== "ftyp") return "unsupported_media_type";
+  const size = bytes.readUInt32BE(0);
+  if (bytes.length < 16 || size < 12 || size > bytes.length) return "corrupt_video";
+  const brand = bytes.toString("latin1", 8, 12);
+  if (brand === "qt  ") return { mimeType: "video/quicktime", extension: "mov" };
+  if (mp4Brands.has(brand)) return { mimeType: "video/mp4", extension: "mp4" };
+  return "unsupported_media_type";
+}
+
+// Overlap chunks so embedded signatures cannot straddle the scan boundary.
+function hasForeignSignature(bytes: Buffer): boolean {
+  const chunk = 64 * 1024;
+  for (let start = 0; start < bytes.length; start += chunk) {
+    const text = bytes.toString("latin1", start, start + chunk + 16);
+    if (
+      /<(?:!doctype|html|head|body|script|svg|iframe|object|embed|img)\b/i.test(text) ||
+      ["PK\x03\x04", "PK\x05\x06", "PK\x07\x08", "\x7fELF", "%PDF-"].some((marker) =>
+        text.includes(marker),
+      )
+    )
+      return true;
+  }
+  return false;
+}
+
+export function inspectVideoUpload(
+  bytes: Uint8Array,
+  maxBytes = MAX_VIDEO_BYTES,
+): InspectVideoResult {
+  if (bytes.byteLength === 0) return { ok: false, error: "empty_file" };
+  if (bytes.byteLength > maxBytes) return { ok: false, error: "file_too_large" };
+  const view = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const container = sniffVideo(view);
+  if (typeof container === "string") return { ok: false, error: container };
+  if (hasForeignSignature(view)) return { ok: false, error: "corrupt_video" };
+  return {
+    ok: true,
+    ...container,
+    byteLength: bytes.byteLength,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+}
+
+export function detectMediaKind(bytes: Uint8Array): "image" | "video" | "unknown" {
+  if (isJpeg(bytes) || isPng(bytes) || isWebp(bytes)) return "image";
+  const view = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return typeof sniffVideo(view) === "string" ? "unknown" : "video";
+}
