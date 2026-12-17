@@ -100,6 +100,19 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
+/**
+ * True when the value can travel as an HTTP header field value: printable US-ASCII only, with no
+ * leading or trailing space. Node's client throws ERR_INVALID_CHAR on anything else.
+ */
+function isHeaderValueSafe(value: string): boolean {
+  if (value.length === 0 || value.trim() !== value) return false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c > 0x7e) return false;
+  }
+  return true;
+}
+
 /** Parses an untrusted target definition. The endpoint passes the shared SSRF guard. */
 export function validateSyndicationTargetInput(
   raw: unknown,
@@ -149,9 +162,8 @@ export function validateSyndicationTargetInput(
   else if (r.credential !== undefined) {
     if (
       typeof r.credential !== "string" ||
-      r.credential.length === 0 ||
       r.credential.length > MAX_CREDENTIAL_LENGTH ||
-      hasControlChars(r.credential)
+      !isHeaderValueSafe(r.credential)
     ) {
       return err("invalid_credential");
     }
@@ -465,17 +477,19 @@ export function evaluateGoogleSellerRatingsEligibility(input: {
   }
 
   const reviewCount12m = seen.size;
-  const averageRating = rated === 0 ? null : Math.round((sum / rated) * 100) / 100;
+  // Google applies the minimum to the true average; rounding first would let 3.499 pass as 3.50.
+  const rawAverage = rated === 0 ? null : sum / rated;
+  const averageRating = rawAverage === null ? null : Math.round(rawAverage * 100) / 100;
   if (!input.merchantDomain?.trim()) issues.push("missing_merchant_domain");
   if (invalidTimestamps > 0) issues.push(`invalid_timestamps:${invalidTimestamps}`);
   if (missingRatings > 0) issues.push(`missing_ratings:${missingRatings}`);
   if (reviewCount12m < GOOGLE_SELLER_RATINGS_MIN_REVIEWS) {
     issues.push(`insufficient_reviews:${reviewCount12m}<${GOOGLE_SELLER_RATINGS_MIN_REVIEWS}`);
   }
-  if (averageRating === null || averageRating < GOOGLE_SELLER_RATINGS_MIN_AVERAGE) {
-    issues.push(
-      `average_rating_below_minimum:${averageRating ?? "none"}<${GOOGLE_SELLER_RATINGS_MIN_AVERAGE}`,
-    );
+  if (rawAverage === null || rawAverage < GOOGLE_SELLER_RATINGS_MIN_AVERAGE) {
+    // Truncated, not rounded, so the reported value never reads as meeting the minimum.
+    const shown = rawAverage === null ? "none" : Math.floor(rawAverage * 1000) / 1000;
+    issues.push(`average_rating_below_minimum:${shown}<${GOOGLE_SELLER_RATINGS_MIN_AVERAGE}`);
   }
   return { eligible: issues.length === 0, reviewCount12m, averageRating, issues };
 }

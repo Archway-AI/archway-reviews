@@ -430,14 +430,71 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     });
   }
 
-  /** One attempt. Errors are a fixed vocabulary: never a credential or a response body. */
+  /**
+   * Holds one claimed row's lease while this dispatcher works on it. A heartbeat renews it during
+   * preparation; `claimForSend` stops the heartbeat and renews once more, so the send and the
+   * final status write both run under one lease that outlives the HTTP timeout. Once a renewal
+   * fails, the lease stays lost and the row is left to whichever dispatcher now holds it.
+   */
+  function holdLease(tenantId: string, deliveryId: string, claimedUntil: Date) {
+    let current = claimedUntil;
+    let lost = false;
+    let chain: Promise<boolean> = Promise.resolve(true);
+    async function renewOnce(): Promise<boolean> {
+      if (lost) return false;
+      const next = new Date(clock.now().getTime() + SYNDICATION_DISPATCH_LEASE_MS);
+      try {
+        const renewed = await run(tenantId, (db) =>
+          db.query(
+            `update retail_syndication_delivery set next_attempt_at = $4
+             where tenant_id = $1 and id = $2 and next_attempt_at = $3
+               and status in ('pending', 'failed')`,
+            [tenantId, deliveryId, current, next],
+          ),
+        );
+        if (renewed.rowCount) {
+          current = next;
+          return true;
+        }
+      } catch {
+        // Ownership is unknown; treat it as lost rather than risk a duplicate send.
+      }
+      lost = true;
+      return false;
+    }
+    // Renewals run one after another, so each compares against the lease the last one wrote.
+    const renew = () => (chain = chain.then(renewOnce));
+    const heartbeat = setInterval(() => void renew(), SYNDICATION_DISPATCH_LEASE_MS / 3);
+    heartbeat.unref();
+    return {
+      get lease(): Date {
+        return current;
+      },
+      renew,
+      claimForSend(): Promise<boolean> {
+        clearInterval(heartbeat);
+        return renew();
+      },
+      /** Stops the heartbeat and waits for a renewal in flight, so `lease` is final. */
+      async release(): Promise<void> {
+        clearInterval(heartbeat);
+        await chain;
+      },
+    };
+  }
+
+  /**
+   * One attempt. Errors are a fixed vocabulary: never a credential or a response body. Returns
+   * null, unsent, when `claimForSend` reports the row's lease was lost during preparation.
+   */
   async function attempt(
     tenantId: string,
     target: TargetRow,
     batchKey: string,
     payload: PartnerPayload,
     payloadSha256: string,
-  ): Promise<{ ok: true; status: number } | { ok: false; failure: Failure }> {
+    claimForSend: () => Promise<boolean>,
+  ): Promise<{ ok: true; status: number } | { ok: false; failure: Failure } | null> {
     const checked = validateHttpsMediaUrl(target.endpointUrl);
     if (!checked.ok) return fail(`ssrf_rejected:${checked.reason}`);
     const hostname = checked.url.hostname.replace(/^\[|\]$/g, "");
@@ -497,6 +554,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       headers[target.authHeaderName] = credential;
       headers["x-archway-signature"] = signSyndicationPayload(credential, timestampSec, body);
     }
+    if (!(await claimForSend())) return null;
     try {
       const { status } = await transport({
         url: checked.url,
@@ -751,34 +809,40 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       for (const row of claimed) {
         // Rows run one at a time, so renew this row's lease before its attempt. If another
         // dispatcher took it after the batch lease ran out, leave it to that dispatcher.
-        const lease = new Date(clock.now().getTime() + SYNDICATION_DISPATCH_LEASE_MS);
-        const renewed = await run(tenantId, (db) =>
-          db.query(
-            `update retail_syndication_delivery set next_attempt_at = $4
-             where tenant_id = $1 and id = $2 and next_attempt_at = $3
-               and status in ('pending', 'failed')`,
-            [tenantId, row.id, leaseUntil, lease],
-          ),
-        );
-        if (!renewed.rowCount) continue;
-        let outcome: { ok: true; status: number } | { ok: false; failure: Failure };
+        const hold = holdLease(tenantId, row.id, leaseUntil);
+        let outcome: { ok: true; status: number } | { ok: false; failure: Failure } | null;
         let fresh: { reviewCount: number; payloadSha256: string; payloadBytes: number } | null =
           null;
         try {
-          const target = await run(tenantId, (db) => readTarget(db, tenantId, row.targetId));
-          if (!target || !target.enabled) {
-            outcome = fail("target_disabled");
-          } else {
-            // Re-render, so a review erased or unpublished since enqueue is not sent.
-            const payload = await renderFor(tenantId, target);
-            const d = digest(payload);
-            fresh = { reviewCount: payload.reviewCount, ...d };
-            outcome = await attempt(tenantId, target, row.batchKey, payload, d.payloadSha256);
+          if (!(await hold.renew())) continue;
+          try {
+            const target = await run(tenantId, (db) => readTarget(db, tenantId, row.targetId));
+            if (!target || !target.enabled) {
+              outcome = fail("target_disabled");
+            } else {
+              // Re-render, so a review erased or unpublished since enqueue is not sent.
+              const payload = await renderFor(tenantId, target);
+              const d = digest(payload);
+              fresh = { reviewCount: payload.reviewCount, ...d };
+              outcome = await attempt(
+                tenantId,
+                target,
+                row.batchKey,
+                payload,
+                d.payloadSha256,
+                hold.claimForSend,
+              );
+            }
+          } catch {
+            // A failure before the send still counts as an attempt, so the row backs off.
+            outcome = fail("render_failed");
           }
-        } catch {
-          // A failure before the send still counts as an attempt, so the row backs off.
-          outcome = fail("render_failed");
+        } finally {
+          await hold.release();
         }
+        // Another dispatcher owns the row now; it sends and records the outcome, not us.
+        if (outcome === null) continue;
+        const lease = hold.lease;
         const finishedAt = clock.now();
         const attempts = row.attempts + 1;
         if (outcome.ok) {

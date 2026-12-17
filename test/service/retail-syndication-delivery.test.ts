@@ -11,7 +11,10 @@ import {
   createRetailSyndicationDeliveryService,
   type SyndicationHttpRequest,
 } from "../../src/service/retail-syndication-delivery.ts";
-import { createShopAppSyncService } from "../../src/service/shop-app-sync.ts";
+import {
+  SHOP_APP_SYNC_MAX_REVIEWS,
+  createShopAppSyncService,
+} from "../../src/service/shop-app-sync.ts";
 import { createSyndicationFeedService } from "../../src/service/syndication-feed.ts";
 import { DAY, createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
@@ -45,15 +48,27 @@ function deliveryService(
     readonly keyring?: Keyring;
     readonly pool?: pg.Pool;
     readonly ips?: Readonly<Record<string, readonly string[]>>;
+    /** Runs at the start of each render and each DNS lookup, to simulate slow preparation. */
+    readonly onRender?: () => Promise<void>;
+    readonly onResolve?: () => Promise<void>;
   } = {},
 ) {
   const pool = options.pool ?? w.pool;
+  const feed = createSyndicationFeedService({ pool, clock: w.clock });
   return createRetailSyndicationDeliveryService({
     pool,
     keyring: options.keyring ?? keyringK1,
     clock: w.clock,
-    syndicationFeed: createSyndicationFeedService({ pool, clock: w.clock }),
-    resolveHostIps: async (host) => options.ips?.[host] ?? [PUBLIC_IP],
+    syndicationFeed: {
+      async *streamPublishedReviews(tenantId, channel) {
+        await options.onRender?.();
+        yield* feed.streamPublishedReviews(tenantId, channel);
+      },
+    },
+    resolveHostIps: async (host) => {
+      await options.onResolve?.();
+      return options.ips?.[host] ?? [PUBLIC_IP];
+    },
     transportImpl: async (request) => {
       rec.requests.push(request);
       if (rec.throwError) throw rec.throwError;
@@ -481,6 +496,54 @@ describe("retail syndication delivery", () => {
     });
   });
 
+  it.each(["render", "dns"] as const)(
+    "does not send when another dispatcher takes the lease during %s",
+    async (stage) => {
+      const { id: tenantId } = await w.tenant(`lease-${stage}.myshopify.com`);
+      await publishedProductReview(tenantId, "prod-l", 4, `l-${stage}`);
+      const rec = recorder();
+      let deliveryId = "";
+      const stolenUntil = new Date(w.clock.now().getTime() + 7 * DAY);
+      // The other dispatcher reclaims the row after this one's lease ran out mid-preparation.
+      const steal = async () => {
+        if (!deliveryId) return; // enqueue renders too, before the row exists
+        await w.pool.query(
+          `update retail_syndication_delivery set next_attempt_at = $2 where id = $1`,
+          [deliveryId, stolenUntil],
+        );
+      };
+      const svc = deliveryService(
+        rec,
+        stage === "render" ? { onRender: steal } : { onResolve: steal },
+      );
+      const target = await svc.upsertTarget(tenantId, {
+        partner: "powerreviews",
+        channel: "retail_syndication",
+        transport: "https_push",
+        endpointUrl: "https://pr.example.com/ingest",
+        credential: SECRET,
+      });
+      ({ deliveryId } = await svc.enqueueDelivery(tenantId, target.id, {
+        batchKey: `lease-${stage}`,
+      }));
+
+      expect(await svc.dispatchDueDeliveries(tenantId)).toEqual({
+        claimed: 1,
+        delivered: 0,
+        retried: 0,
+        deadLettered: 0,
+      });
+      expect(rec.requests).toHaveLength(0);
+      // The new owner's lease and status stand untouched.
+      expect(await deliveryRow(deliveryId)).toMatchObject({
+        status: "pending",
+        attempts: 0,
+        lastError: null,
+        nextAttemptAt: stolenUntil,
+      });
+    },
+  );
+
   it("evaluates Google Seller Ratings over published store reviews in the last 365 days", async () => {
     const { id: tenantId } = await w.tenant("gsr.myshopify.com");
     const stale = await publishedStoreReview(tenantId, 5, "gsr-old");
@@ -518,6 +581,17 @@ describe("retail syndication delivery", () => {
   });
 });
 
+function shopAppRow(id: string, productId: string) {
+  return {
+    id,
+    productId,
+    rating: 4,
+    body: `Shop App body for ${id}.`,
+    createdAt: new Date(w.clock.now().getTime() - DAY).toISOString(),
+    verifiedPurchase: false,
+  };
+}
+
 describe("Shop App sync", () => {
   const session = {
     graphqlEndpoint: "https://shopapp.myshopify.com/admin/api/{version}/graphql.json",
@@ -525,7 +599,10 @@ describe("Shop App sync", () => {
   };
 
   function shopApp(
-    tenantResult: (body: { query: string; variables: Record<string, unknown> }) => unknown,
+    tenantResult: (body: {
+      query: string;
+      variables: Record<string, unknown>;
+    }) => unknown | Promise<unknown>,
     calls: { query: string; variables: Record<string, unknown> }[],
     withSession = true,
   ) {
@@ -547,7 +624,7 @@ describe("Shop App sync", () => {
           variables: Record<string, unknown>;
         };
         calls.push(body);
-        return new Response(JSON.stringify(tenantResult(body)), {
+        return new Response(JSON.stringify(await tenantResult(body)), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
@@ -690,6 +767,189 @@ describe("Shop App sync", () => {
 
     await expect(svc.ingestShopAppReviews(tenantId, { not: "an array" })).rejects.toMatchObject({
       code: "invalid_command",
+    });
+  });
+  type GraphqlCall = { query: string; variables: Record<string, unknown> };
+  const metafieldOk = { data: { metafieldsSet: { metafields: [], userErrors: [] } } };
+
+  function writtenValue(call: GraphqlCall) {
+    const metafield = (call.variables.metafields as Record<string, string>[])[0]!;
+    return JSON.parse(metafield.value!) as {
+      summary: {
+        reviewCount: number;
+        averageRating: number | null;
+        ratingHistogram: Record<string, number>;
+      };
+      reviews: { id: string; rating: number; submittedAt: string }[];
+    };
+  }
+
+  it("serializes syncs of one product across processes, so a stale snapshot never lands last", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-race.myshopify.com");
+    const reviewId = await publishedProductReview(tenantId, "424242", 4, "race-4");
+
+    // Two service instances stand in for two processes: only the database lock is shared.
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const calls: GraphqlCall[] = [];
+    const respond = async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (calls.length === 1) await firstHeld;
+      inFlight -= 1;
+      return metafieldOk;
+    };
+    const a = shopApp(respond, calls);
+    const b = shopApp(respond, calls);
+
+    // A has read the published review and is mid-write when the review is erased.
+    const first = a.syncProductReviewsToShopApp(tenantId, "424242");
+    await expect.poll(() => calls.length).toBe(1);
+    await w.core.eraseReview(tenantId, reviewId);
+    const second = b.syncProductReviewsToShopApp(tenantId, "424242");
+    await expect
+      .poll(async () => {
+        const { rows } = await w.pool.query<{ n: number }>(
+          `select count(*)::int as n from pg_locks l
+           join pg_database d on d.oid = l.database
+           where d.datname = current_database() and l.locktype = 'advisory' and not l.granted`,
+        );
+        return rows[0]!.n;
+      })
+      .toBe(1);
+    expect(calls).toHaveLength(1);
+    releaseFirst();
+
+    expect(await first).toEqual({ productId: "424242", reviewCount: 1 });
+    expect(await second).toEqual({ productId: "424242", reviewCount: 0 });
+    expect(maxInFlight).toBe(1);
+    expect(calls.map((c) => writtenValue(c).summary.reviewCount)).toEqual([1, 0]);
+    expect(writtenValue(calls[1]!).reviews).toEqual([]);
+
+    // Same process: calls queue in memory before they reach the database.
+    const sameProcess = await Promise.all([
+      a.syncProductReviewsToShopApp(tenantId, "424242"),
+      a.syncProductReviewsToShopApp(tenantId, "gid://shopify/Product/424242"),
+    ]);
+    expect(sameProcess.map((r) => r.reviewCount)).toEqual([0, 0]);
+    expect(maxInFlight).toBe(1);
+  });
+
+  it("summarizes every published review in SQL but writes only the newest 100", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-many.myshopify.com");
+    const importer = createImportService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring: keyringK1,
+      core: w.core,
+      resolveProductId: ({ productId }) => productId,
+    });
+    const base = w.clock.now().getTime() - 200 * DAY;
+    const total = SHOP_APP_SYNC_MAX_REVIEWS + 5;
+    const report = await importer.importNormalizedRows(tenantId, {
+      source: "import_judgeme",
+      fileHash: `shopapp-many-${tenantId}`,
+      rows: Array.from({ length: total }, (_, i) => ({
+        source: "import_judgeme" as const,
+        sourceId: `jm-many-${i}`,
+        subjectKind: "product" as const,
+        productId: "555",
+        productHandle: null,
+        sku: null,
+        title: `Title ${i}`,
+        body: `Distinct published body number ${i} for the volume check.`,
+        rating: (i % 5) + 1,
+        submittedAt: new Date(base + i * DAY),
+        authorName: `Author ${i}`,
+        authorEmail: `many-${i}@example.com`,
+        sourceStatus: "published" as const,
+        replyBody: null,
+        replyDate: null,
+        replyIsPublic: false,
+        imageUrls: [],
+        vendorVerifiedClaim: false,
+      })),
+    });
+    expect(report.counts.publishedOnImport).toBe(total);
+
+    const calls: GraphqlCall[] = [];
+    const svc = shopApp(() => metafieldOk, calls);
+    expect(await svc.syncProductReviewsToShopApp(tenantId, "555")).toEqual({
+      productId: "555",
+      reviewCount: total,
+    });
+    const value = writtenValue(calls[0]!);
+    expect(value.summary).toEqual({
+      reviewCount: total,
+      averageRating: 3,
+      ratingHistogram: { "1": 21, "2": 21, "3": 21, "4": 21, "5": 21 },
+    });
+    expect(value.reviews).toHaveLength(SHOP_APP_SYNC_MAX_REVIEWS);
+    // Newest first; the five oldest are the ones left out.
+    expect(value.reviews[0]!.submittedAt).toBe(new Date(base + (total - 1) * DAY).toISOString());
+    expect(value.reviews.at(-1)!.submittedAt).toBe(new Date(base + 5 * DAY).toISOString());
+  });
+
+  it("treats an identical delivery in the same millisecond as a duplicate, not a batch conflict", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-same-ms.myshopify.com");
+    const svc = shopApp(() => ({}), []);
+    const rows = [shopAppRow("sa-ms-1", "888"), shopAppRow("sa-ms-2", "888")];
+    expect(await svc.ingestShopAppReviews(tenantId, rows)).toMatchObject({ imported: 2 });
+    // The test clock has not moved: both calls see the same `clock.now()`.
+    expect(await svc.ingestShopAppReviews(tenantId, rows)).toEqual({
+      imported: 0,
+      skippedTombstoned: 0,
+      skippedDuplicate: 2,
+      invalid: 0,
+    });
+  });
+
+  it("replays a published Shop App review without reopening moderation, and still honors tombstones", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-replay.myshopify.com");
+    const svc = shopApp(() => ({}), []);
+    const kept = shopAppRow("sa-replay-kept", "999");
+    const erasedRow = shopAppRow("sa-replay-erased", "999");
+    expect(await svc.ingestShopAppReviews(tenantId, [kept, erasedRow])).toMatchObject({
+      imported: 2,
+    });
+    const refs = await w.pool.query<{ sourceId: string; reviewId: string }>(
+      `select source_id as "sourceId", review_id as "reviewId" from review_external_ref
+       where tenant_id = $1 and source = 'shop_app'`,
+      [tenantId],
+    );
+    const idOf = (sourceId: string) => refs.rows.find((r) => r.sourceId === sourceId)!.reviewId;
+    await w.decide(tenantId, idOf(kept.id), { action: "publish" }, lead, "pub-sa-replay");
+
+    // Same clock timestamp as the first delivery.
+    expect(await svc.ingestShopAppReviews(tenantId, [kept])).toEqual({
+      imported: 0,
+      skippedTombstoned: 0,
+      skippedDuplicate: 1,
+      invalid: 0,
+    });
+    const remoderation = await w.pool.query<{ n: number }>(
+      `select count(*)::int as n from remoderation_item where tenant_id = $1`,
+      [tenantId],
+    );
+    expect(remoderation.rows[0]!.n).toBe(0);
+    const state = await w.pool.query<{ state: string }>(`select state from review where id = $1`, [
+      idOf(kept.id),
+    ]);
+    expect(state.rows[0]!.state).toBe("published");
+
+    await w.core.eraseReview(tenantId, idOf(erasedRow.id));
+    await w.core.markOutboxDone(
+      tenantId,
+      (await w.core.outbox(tenantId)).map((j) => j.id),
+    );
+    await w.core.finalizeErasure(tenantId, idOf(erasedRow.id));
+    expect(await svc.ingestShopAppReviews(tenantId, [erasedRow])).toEqual({
+      imported: 0,
+      skippedTombstoned: 1,
+      skippedDuplicate: 0,
+      invalid: 0,
     });
   });
 });

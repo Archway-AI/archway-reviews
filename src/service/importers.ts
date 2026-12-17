@@ -100,6 +100,7 @@ export interface ImportService {
       readonly source: ImportSource;
       readonly fileHash: string;
       readonly rows: readonly NormalizedImportRow[];
+      readonly existingRefMode?: ExistingRefMode;
     },
   ): Promise<ImportReport>;
   /**
@@ -112,9 +113,17 @@ export interface ImportService {
       readonly source: ImportSource;
       readonly fileHash: string;
       readonly chunks: ImportRowChunkStream;
+      readonly existingRefMode?: ExistingRefMode;
     },
   ): Promise<ImportReport>;
 }
+
+/**
+ * What a row that matches an existing review does. `remoderate` (the default) gap-fills its reply
+ * and opens a remoderation item when the source status disagrees with ours. `noop` only records
+ * the match: for sources, such as Shop App, whose rows never carry a moderation decision.
+ */
+export type ExistingRefMode = "remoderate" | "noop";
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -161,9 +170,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       readonly source: ImportSource;
       readonly fileHash: string;
       readonly chunks: ImportRowChunkStream;
+      readonly existingRefMode?: ExistingRefMode;
     },
   ): Promise<ImportReport> {
     const now = clock.now();
+    const existingRefMode = input.existingRefMode ?? "remoderate";
 
     // 1. Guard duplicate completed or running batch for exact same file_hash (§7.2).
     const batchId = await withTenantTransaction(pool, tenantId, async (db) => {
@@ -744,6 +755,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               [tenantId, matched.id, row.source, row.sourceId],
             );
           }
+          if (existingRefMode === "noop") {
+            merged++;
+            continue;
+          }
           if (row.replyBody) {
             const hasReply = await db.query(
               "select 1 from reply where tenant_id = $1 and review_id = $2 limit 1",
@@ -898,11 +913,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         chunks: streamReviewsIoCsv(csvText),
       }),
     importNormalizedRows: (tenantId, input) =>
-      runImport(tenantId, {
-        source: input.source,
-        fileHash: input.fileHash,
-        chunks: [input.rows],
-      }),
+      runImport(tenantId, { ...input, chunks: [input.rows] }),
     importNormalizedStream: (tenantId, input) => runImport(tenantId, input),
   };
 }

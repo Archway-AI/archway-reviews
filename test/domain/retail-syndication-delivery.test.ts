@@ -106,9 +106,19 @@ describe("validateSyndicationTargetInput", () => {
     [{ partnerAccountId: "a\nb" }, "invalid_partner_account_id"],
     [{ credential: "" }, "invalid_credential"],
     [{ credential: "a\r\nInjected: 1" }, "invalid_credential"],
+    [{ credential: "bad\nvalue" }, "invalid_credential"],
+    [{ credential: "secret-🔑" }, "invalid_credential"],
+    [{ credential: "caf\u00e9" }, "invalid_credential"],
+    [{ credential: "tab\there" }, "invalid_credential"],
+    [{ credential: " padded " }, "invalid_credential"],
     [{ enabled: "yes" }, "invalid_enabled"],
   ])("refuses %j", (overrides, error) => {
     expect(validateSyndicationTargetInput(target(overrides))).toEqual({ ok: false, error });
+  });
+
+  it("accepts a printable ASCII credential with inner spaces", () => {
+    const result = validateSyndicationTargetInput(target({ credential: "Bearer tok_abc~!" }));
+    expect(result.ok && result.value.credential).toBe("Bearer tok_abc~!");
   });
 
   it("refuses non-objects", () => {
@@ -285,7 +295,19 @@ describe("evaluateGoogleSellerRatingsEligibility", () => {
     expect(result.eligible).toBe(false);
     expect(result.reviewCount12m).toBe(120);
     expect(result.averageRating).toBe(2.67);
-    expect(result.issues).toEqual(["average_rating_below_minimum:2.67<3.5"]);
+    expect(result.issues).toEqual(["average_rating_below_minimum:2.666<3.5"]);
+  });
+
+  it("compares the unrounded average, so 3.499 fails even though it rounds to 3.50", () => {
+    const result = evaluateGoogleSellerRatingsEligibility({
+      merchantDomain: "acme.example.com",
+      now: NOW,
+      reviews: [...storeReviews(499, 4), ...storeReviews(501, 3, 30)],
+    });
+    expect(result.reviewCount12m).toBe(1000);
+    expect(result.averageRating).toBe(3.5);
+    expect(result.eligible).toBe(false);
+    expect(result.issues).toEqual(["average_rating_below_minimum:3.499<3.5"]);
   });
 
   it("excludes reviews older than 365 days and counts duplicates once", () => {
