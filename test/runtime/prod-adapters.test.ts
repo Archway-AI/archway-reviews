@@ -314,6 +314,10 @@ it.each(["configured", "injected"])(
       expect(
         (await post(body.replace(shopify.publicKey, commerce.publicKey), signature)).status,
       ).toBe(401);
+      const invalidJson = "{not-json";
+      expect(
+        (await post(invalidJson, signSesFeedback(env.SES_WEBHOOK_SECRET, invalidJson))).status,
+      ).toBe(401);
       const response = await post(body, signature);
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ ok: true, kind: "delivery" });
@@ -323,3 +327,69 @@ it.each(["configured", "injected"])(
     }
   },
 );
+
+it("persists send idempotency across app restarts under PG18 FORCE RLS for Resend and SES", async () => {
+  const world = await createWorld();
+  try {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ MessageId: "ses-durable-1" }));
+    const sesEnv = {
+      ...base,
+      MAIL_PROVIDER: "ses",
+      SES_REGION: ses.region,
+      SES_ACCESS_KEY_ID: ses.accessKeyId,
+      SES_SECRET_ACCESS_KEY: ses.secretAccessKey,
+    };
+    const firstApp = composeReviewsApp(world.pool, parseRuntimeConfig(sesEnv), world.clock);
+    const tenant = await firstApp.core.createTenant({
+      host: "shopify",
+      shopKey: "durable.myshopify.com",
+    });
+    const sendInput = {
+      ...payload,
+      idempotencyKey: "durable-key-1",
+      workspaceId: tenant.id,
+      tenantKey: tenant.id,
+      stream: "transactional" as const,
+      metadata: { sourceApp: "reviews" as const },
+      fromName: "Reviews",
+      subject: "Thanks!",
+      headers: {},
+    };
+    const firstResult = await firstApp.requests.sender.send(sendInput);
+    expect(firstResult).toMatchObject({
+      ok: true,
+      provider: "ses_tenant",
+      providerMessageId: "ses-durable-1",
+      status: "sent",
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Simulate a fresh server/worker process sharing only Postgres: the same idempotencyKey must
+    // return the cached durable result without calling the live provider a second time.
+    const secondApp = composeReviewsApp(world.pool, parseRuntimeConfig(sesEnv), world.clock);
+    const replay = await secondApp.requests.sender.send(sendInput);
+    expect(replay).toEqual(firstResult);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Confirm FORCE ROW LEVEL SECURITY is enabled on both sender durability tables.
+    const { rows } = await world.pool.query<{
+      relname: string;
+      relrowsecurity: boolean;
+      relforcerowsecurity: boolean;
+    }>(
+      `select relname, relrowsecurity, relforcerowsecurity
+       from pg_class
+       where relname in ('mail_send_idempotency', 'mail_feedback_dedupe')
+       order by relname`,
+    );
+    expect(rows).toEqual([
+      { relname: "mail_feedback_dedupe", relrowsecurity: true, relforcerowsecurity: true },
+      { relname: "mail_send_idempotency", relrowsecurity: true, relforcerowsecurity: true },
+    ]);
+  } finally {
+    vi.restoreAllMocks();
+    await world.close();
+  }
+});

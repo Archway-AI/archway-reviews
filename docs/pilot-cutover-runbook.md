@@ -120,8 +120,9 @@ production.
 
 ### Checkout blocks (Archway Commerce)
 
-Register `POST /v1/checkout-blocks/render` as the checkout block provider, signed with the
-tenant's checkout signing secret and sending `x-archway-public-key`.
+Register `POST /v1/checkout-blocks/render` as the checkout block provider, sending
+`x-archway-public-key` and signing each request with the tenant's secret derived from
+`CHECKOUT_SIGNING_SECRET`.
 
 ### Admin UI (`archway-console`)
 
@@ -166,8 +167,10 @@ blocks; the console moderation queue loads through the BFF and a direct browser 
   admin shows matching metafields.
 - The Google v2.4 and syndication feeds validate and contain canonical product URLs and
   GTIN/MPN/brand where the catalog has them.
-- Switch `senderAdapter` from `capture` to the live provider only after a test send to an
-  internal address succeeds and the provider webhook (`/v1/webhooks/mail/*`) records delivery.
+- Enable live mail delivery (`MAIL_PROVIDER=resend` or `MAIL_PROVIDER=ses` in Doppler, backed
+  by durable PG18 `mail_send_idempotency`) and switch `requestPolicy.senderAdapter` from
+  `capture` only after a test send to an internal address succeeds and the provider webhook
+  (`/v1/webhooks/mail/*`) records delivery.
 
 ## Rollback checklist
 

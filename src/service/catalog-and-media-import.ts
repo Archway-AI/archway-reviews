@@ -1,9 +1,10 @@
 // Catalog product resolver (canonical URL + GTIN/MPN/SKU/brand for the Google v2.4 and Retail
 // Syndication feeds) and the SSRF-guarded remote media importer used by review importers.
 import { randomUUID } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { inspectAndSanitizeImage, MAX_IMAGE_BYTES } from "../domain/media-upload.ts";
 import type { AllowedImageMime } from "../domain/media-upload.ts";
-import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
+import { isPrivateOrReservedIp, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
   postAdminGraphql,
@@ -231,6 +232,12 @@ export interface RemoteMediaImporterDeps {
     readonly bytes: Uint8Array;
   }) => Promise<void>;
   readonly fetchImpl?: typeof fetch;
+  /**
+   * Resolves every IP address for a URL hostname before fetching so hostnames pointing at
+   * private/link-local ranges are refused. Defaults to `node:dns/promises` lookup when using the
+   * real global `fetch`.
+   */
+  readonly resolveHostIps?: (hostname: string) => Promise<readonly string[]>;
   readonly maxBytes?: number;
   readonly maxRedirects?: number;
   readonly timeoutMs?: number;
@@ -299,23 +306,50 @@ async function readCapped(response: Response, maxBytes: number): Promise<Uint8Ar
   return out;
 }
 
+async function defaultResolveHostIps(hostname: string): Promise<readonly string[]> {
+  const entries = await dnsLookup(hostname, { all: true, verbatim: true });
+  return entries.map((entry) => entry.address);
+}
+
 /**
  * Imports one remote image. Every hop (initial URL and each `Location`) passes
- * `validateHttpsMediaUrl`, redirects are followed manually up to `maxRedirects`, the body is
- * streamed under a hard byte cap, and only sanitized (EXIF/GPS-stripped) bytes are persisted.
+ * `validateHttpsMediaUrl` and resolved-IP private-range checks, redirects are followed manually up
+ * to `maxRedirects`, the body is streamed under a hard byte cap, and only sanitized
+ * (EXIF/GPS-stripped) bytes are persisted.
  *
- * The guard checks literal IPs and reserved names; deployments should additionally egress
- * through a proxy or network policy that blocks private ranges, since a public hostname can
- * still resolve to a private address (DNS rebinding).
+ * Deployments should additionally egress through a proxy or network policy that blocks private
+ * ranges as defense-in-depth against TOCTOU DNS rebinding between lookup and connect.
  */
 export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): RemoteMediaImporter {
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const resolveHostIps =
+    deps.resolveHostIps ?? (deps.fetchImpl === undefined ? defaultResolveHostIps : undefined);
   const maxBytes = Math.min(deps.maxBytes ?? MAX_IMAGE_BYTES, MAX_IMAGE_BYTES);
   const maxRedirects = deps.maxRedirects ?? DEFAULT_MEDIA_MAX_REDIRECTS;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_MEDIA_FETCH_TIMEOUT_MS;
 
+  async function assertSafeHop(rawUrl: string): Promise<URL> {
+    const url = assertSafeUrl(rawUrl);
+    if (resolveHostIps) {
+      let ips: readonly string[];
+      try {
+        ips = await resolveHostIps(url.hostname.replace(/^\[|\]$/g, ""));
+      } catch {
+        throw new MediaImportError("ssrf_rejected", "Media hostname lookup failed", "dns_error");
+      }
+      if (ips.length === 0 || ips.some((ip) => isPrivateOrReservedIp(ip))) {
+        throw new MediaImportError(
+          "ssrf_rejected",
+          "Media URL resolved to a private or reserved IP",
+          "private_ip",
+        );
+      }
+    }
+    return url;
+  }
+
   async function fetchFollowingSafeRedirects(rawUrl: string): Promise<Response> {
-    let url = assertSafeUrl(rawUrl);
+    let url = await assertSafeHop(rawUrl);
     const signal = AbortSignal.timeout(timeoutMs);
     for (let hop = 0; ; hop++) {
       const response = await fetchImpl(url.href, {
@@ -337,7 +371,7 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
       if (!next) {
         throw new MediaImportError("ssrf_rejected", "Redirect target is invalid", "invalid_url");
       }
-      url = assertSafeUrl(next.href);
+      url = await assertSafeHop(next.href);
     }
   }
 

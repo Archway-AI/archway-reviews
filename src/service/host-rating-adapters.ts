@@ -6,6 +6,7 @@ import type { HostMetafieldWritePayload, RatingSyncServiceDeps } from "./rating-
 
 export const DEFAULT_ADMIN_API_VERSION = "2026-10";
 export const DEFAULT_PRODUCT_GID_PREFIX = "gid://shopify/Product/";
+export const DEFAULT_HOST_TIMEOUT_MS = 15_000;
 export const MAX_REVALIDATE_TAGS = 20;
 
 export const RATING_NAMESPACE = "reviews";
@@ -47,6 +48,21 @@ async function requireSession(
   return session;
 }
 
+function assertSafeEndpointUrl(rawUrl: string, label: string): string {
+  const url = URL.parse(rawUrl);
+  if (
+    !url ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    (url.protocol !== "https:" &&
+      !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+  ) {
+    throw new HostAdapterError("invalid_endpoint", `${label} must be an HTTPS URL`);
+  }
+  return url.href;
+}
+
 /**
  * POSTs one Admin GraphQL operation and returns `data`. Rejects on non-2xx, unparseable JSON,
  * top-level `errors`, or a missing `data` object. The access token is never echoed in errors.
@@ -57,10 +73,16 @@ export async function postAdminGraphql<T>(
   apiVersion: string,
   query: string,
   variables: Record<string, unknown>,
+  timeoutMs = DEFAULT_HOST_TIMEOUT_MS,
 ): Promise<T> {
-  const endpoint = session.graphqlEndpoint.replaceAll("{version}", apiVersion);
+  const endpoint = assertSafeEndpointUrl(
+    session.graphqlEndpoint.replaceAll("{version}", apiVersion),
+    "Admin GraphQL endpoint",
+  );
   const response = await fetchImpl(endpoint, {
     method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
     headers: {
       "content-type": "application/json",
       accept: "application/json",
@@ -293,6 +315,7 @@ export interface StorefrontRevalidationTarget {
 export interface StorefrontRevalidationAdapterDeps {
   readonly resolveTarget: (tenantId: string) => Promise<StorefrontRevalidationTarget | null>;
   readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
 }
 
 export interface StorefrontRevalidationAdapter {
@@ -306,17 +329,21 @@ export function createStorefrontRevalidationAdapter(
   deps: StorefrontRevalidationAdapterDeps,
 ): StorefrontRevalidationAdapter {
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_HOST_TIMEOUT_MS;
 
   async function revalidate(tenantId: string, tags: readonly string[]): Promise<number> {
     const unique = [...new Set(tags)];
     if (unique.length === 0) return 0;
     const target = await deps.resolveTarget(tenantId);
     if (!target) throw new HostAdapterError("no_target", "No revalidation target for tenant");
+    const revalidateUrl = assertSafeEndpointUrl(target.revalidateUrl, "Revalidation URL");
     let batches = 0;
     for (let i = 0; i < unique.length; i += MAX_REVALIDATE_TAGS) {
       const chunk = unique.slice(i, i + MAX_REVALIDATE_TAGS);
-      const response = await fetchImpl(target.revalidateUrl, {
+      const response = await fetchImpl(revalidateUrl, {
         method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
         headers: { "content-type": "application/json", "x-revalidate-secret": target.secret },
         body: JSON.stringify({ tags: chunk }),
       });

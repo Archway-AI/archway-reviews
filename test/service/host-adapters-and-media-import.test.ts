@@ -497,4 +497,21 @@ describe("createRemoteMediaImporter", () => {
     ).rejects.toMatchObject({ code: "http_error" });
     expect(storage.listKeys()).toEqual([]);
   });
+
+  it("refuses public hostnames whose DNS resolves to private or link-local IPs without fetching", async () => {
+    const storage = createInMemoryMediaStorage();
+    for (const ips of [["127.0.0.1"], ["169.254.169.254"], ["93.184.216.34", "fe80::1"], []]) {
+      const { calls, fetchImpl } = recordingFetch(() => new Response(makeJpegWithExifGps()));
+      const importer = createRemoteMediaImporter({
+        putMediaBlob: storage.putMediaBlob,
+        fetchImpl,
+        resolveHostIps: async () => ips,
+      });
+      await expect(
+        importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
+      ).rejects.toMatchObject({ code: "ssrf_rejected" });
+      expect(calls).toHaveLength(0);
+    }
+    expect(storage.listKeys()).toEqual([]);
+  });
 });

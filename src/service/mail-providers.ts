@@ -16,16 +16,25 @@ function customHeaders(payload: MailProviderSendPayload) {
   });
 }
 
+const DEFAULT_MAIL_TIMEOUT_MS = 15_000;
+
 async function dispatch(
   fetchImpl: typeof fetch,
   url: string,
   headers: Record<string, string>,
   body: string,
   idField: "id" | "MessageId",
+  timeoutMs = DEFAULT_MAIL_TIMEOUT_MS,
 ) {
   let response: Response;
   try {
-    response = await fetchImpl(url, { method: "POST", headers, body, redirect: "error" });
+    response = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body,
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
   } catch {
     throw new Error("Mail delivery failed");
   }
@@ -41,9 +50,10 @@ async function dispatch(
 export function createResendMailProvider(options: {
   apiKey: string;
   apiOrigin?: string;
+  timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }): MailProviderDispatch {
-  const { apiKey, apiOrigin = "https://api.resend.com", fetchImpl = fetch } = options;
+  const { apiKey, apiOrigin = "https://api.resend.com", timeoutMs, fetchImpl = fetch } = options;
   return {
     provider: "resend",
     async sendRaw(payload) {
@@ -66,6 +76,7 @@ export function createResendMailProvider(options: {
         },
         body,
         "id",
+        timeoutMs,
       );
     },
   };
@@ -132,6 +143,7 @@ export function createSesMailProvider(options: {
   secretAccessKey: string;
   configurationSetName?: string;
   endpoint?: string;
+  timeoutMs?: number;
   clock?: Clock;
   fetchImpl?: typeof fetch;
 }): MailProviderDispatch {
@@ -141,6 +153,7 @@ export function createSesMailProvider(options: {
     secretAccessKey,
     configurationSetName,
     endpoint = `https://email.${region}.amazonaws.com`,
+    timeoutMs,
     clock = systemClock,
     fetchImpl = fetch,
   } = options;
@@ -163,7 +176,7 @@ export function createSesMailProvider(options: {
         body,
         now,
       });
-      return dispatch(fetchImpl, url, headers, body, "MessageId");
+      return dispatch(fetchImpl, url, headers, body, "MessageId", timeoutMs);
     },
   };
 }

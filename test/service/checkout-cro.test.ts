@@ -102,18 +102,23 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
     // Find a cartToken that deterministically hits `product_quote`, `rating_plus_trust_grid`, and `control`
     let quoteResp;
     let gridResp;
+    let gridCartToken: string | undefined;
     let controlResp;
     for (let i = 0; i < 100 && (!quoteResp || !gridResp || !controlResp); i++) {
+      const cartToken = `cart_probe_${i}`;
       const resp = await cro.renderBlocks(tenantId, {
         slot: "before_express_checkout",
-        cartToken: `cart_probe_${i}`,
+        cartToken,
         cartLines: [{ productId: "book-hero-1", quantity: 1 }],
         subtotal: 4999,
         currencyCode: "USD",
       });
       const vKey = resp.meta.experiment?.variantKey;
       if (vKey === "product_quote" && !quoteResp) quoteResp = resp;
-      if (vKey === "rating_plus_trust_grid" && !gridResp) gridResp = resp;
+      if (vKey === "rating_plus_trust_grid" && !gridResp) {
+        gridResp = resp;
+        gridCartToken = cartToken;
+      }
       if (vKey === "control" && !controlResp) controlResp = resp;
     }
 
@@ -121,8 +126,15 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
     expect(gridResp).toBeDefined();
     expect(controlResp).toBeDefined();
 
-    // Verify `<50ms` in-DB read performance on warm render
-    expect(gridResp!.meta.renderMs).toBeLessThan(50);
+    // Verify `<50ms` in-DB read performance on a warm render of the assigned cart
+    const warmGridResp = await cro.renderBlocks(tenantId, {
+      slot: "before_express_checkout",
+      cartToken: gridCartToken!,
+      cartLines: [{ productId: "book-hero-1", quantity: 1 }],
+      subtotal: 4999,
+      currencyCode: "USD",
+    });
+    expect(warmGridResp.meta.renderMs).toBeLessThan(50);
 
     // Verify rating_plus_trust_grid matches Magic Story parity fixture with LIVE verified score (4.5 from 5 & 4)
     expect(gridResp!.blocks).toHaveLength(2);

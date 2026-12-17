@@ -183,7 +183,12 @@ function sesFeedback(pool: pg.Pool, secret: string): NonNullable<Adapters["webho
         })
       )
         return false;
-      const body: unknown = JSON.parse(rawBody);
+      let body: unknown;
+      try {
+        body = JSON.parse(rawBody);
+      } catch {
+        return false;
+      }
       if (
         !body ||
         typeof body !== "object" ||
