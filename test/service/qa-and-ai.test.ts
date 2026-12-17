@@ -1,0 +1,464 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createPublicQaAndAiHandler, createAdminQaAndAiHandler } from "../../src/api/qa-and-ai.ts";
+import { emailHmac } from "../../src/domain/email.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import {
+  hashSummaryInputs,
+  validateQuestionBody,
+  validateReviewAttributes,
+} from "../../src/domain/qa-and-ai.ts";
+import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
+import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
+
+const post = (url: string, input: unknown) =>
+  new Request(url, { method: "POST", body: JSON.stringify(input) });
+
+const productId = "prod-1";
+const question = {
+  productId,
+  body: "Does it fit a travel cup holder?",
+  authorDisplayName: "Sam",
+  email: "sam@example.com",
+};
+const answer = { authorKind: "merchant" as const, body: "Yes, it fits." };
+const fit = { attributeKey: "fit", attributeLabel: "Fit", valueText: "Small", numericScale: 2 };
+const summary = {
+  summaryText: "Customers like the shape but some find the cup too small.",
+  criticalThemes: ["Too small"],
+  positiveThemes: ["Good shape"],
+  modelId: "test-model",
+};
+
+describe("Product Q&A, buyer attributes and governed AI", () => {
+  let w: World;
+  let qa: ReturnType<typeof createQaAndAiService>;
+  const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+  beforeAll(async () => {
+    w = await createWorld();
+    qa = createQaAndAiService({ pool: w.pool, keyring, clock: w.clock });
+  });
+  afterAll(() => w.close());
+
+  async function review(tenantId: string, rating: number, publish = true) {
+    const { reviewId } = await w.core.submitReview(
+      tenantId,
+      reviewInput({ content: { rating, body: "Review at " + rating + " stars" } }),
+    );
+    if (publish)
+      await w.decide(tenantId, reviewId, { action: "publish" }, lead, "publish-" + reviewId);
+    return reviewId;
+  }
+
+  it("validates questions and attribute limits and hashes canonical revisions", () => {
+    expect(validateQuestionBody("  12345678  ")).toBe("12345678");
+    for (const body of ["1234567", "x".repeat(1001), "hidden\u0001control"]) {
+      expect(() => validateQuestionBody(body)).toThrow();
+    }
+    for (const attrs of [
+      [fit, fit],
+      [{ ...fit, attributeKey: "1fit" }],
+      [{ ...fit, numericScale: 1.5 }],
+      [{ ...fit, numericScale: 6 }],
+      [{ ...fit, valueText: " " }],
+      [{ ...fit, attributeLabel: "x".repeat(61) }],
+      Array.from({ length: 11 }, (_, i) => ({ ...fit, attributeKey: "fit_" + i })),
+    ])
+      expect(() => validateReviewAttributes(attrs)).toThrow();
+    const a = { id: "a", revision: 1, rating: 2, title: null, body: "Small" };
+    const b = { ...a, id: "b", rating: 4 };
+    expect(hashSummaryInputs([a, b])).toBe(hashSummaryInputs([b, a]));
+    expect(hashSummaryInputs([a, b])).not.toBe(hashSummaryInputs([a, { ...b, revision: 2 }]));
+  });
+
+  it("keeps pending, hidden and erased Q&A private and requires an explicit lead override", async () => {
+    const { id } = await w.tenant();
+    const q = await qa.submitQuestion(id, question);
+    const list = () => qa.listPublishedQa(id, productId);
+    expect(q.state).toBe("pending");
+    expect(await list()).toEqual([]);
+    const stored = async () =>
+      (await w.pool.query("select * from product_question where id=$1", [q.id])).rows[0];
+    const { hmac, keyId } = emailHmac(keyring, id, question.email);
+    expect(await stored()).toMatchObject({ author_email_hmac: hmac, author_email_key_id: keyId });
+    expect(JSON.stringify(await stored())).not.toContain(question.email);
+    await expect(qa.moderateQuestion(id, q.id, "published", agent)).rejects.toMatchObject({
+      code: "actor_not_allowed",
+    });
+    await qa.moderateQuestion(id, q.id, "published", moderator);
+    for (const body of ["We will sue you.", "Change your review for a coupon."]) {
+      await expect(qa.answerQuestion(id, q.id, { ...answer, body }, lead)).rejects.toMatchObject({
+        code: "invalid_content",
+      });
+      await expect(
+        qa.answerQuestion(id, q.id, { ...answer, body, leadOverride: true }, moderator),
+      ).rejects.toMatchObject({ code: "invalid_content" });
+    }
+    const overridden = await qa.answerQuestion(
+      id,
+      q.id,
+      { ...answer, body: "We will sue you.", leadOverride: true },
+      lead,
+    );
+    await w.pool.query("update product_answer set state='hidden' where id=$1", [overridden.id]);
+    await qa.answerQuestion(id, q.id, answer, moderator);
+    const published = await list();
+    expect(published).toMatchObject([{ id: q.id, body: question.body, answers: [answer] }]);
+    expect(JSON.stringify(published)).not.toMatch(/email|hmac|sam@|[0-9a-f]{64}/i);
+    await qa.moderateQuestion(id, q.id, "hidden", lead);
+    expect(await list()).toEqual([]);
+    await qa.moderateQuestion(id, q.id, "published", lead);
+    await qa.eraseQaForEmail(id, " SAM@EXAMPLE.COM ");
+    expect(await stored()).toMatchObject({
+      state: "erased",
+      author_display_name: null,
+      author_email_hmac: null,
+      body: "[erased]",
+    });
+    expect(await list()).toEqual([]);
+    await expect(qa.moderateQuestion(id, q.id, "published", lead)).rejects.toThrow();
+  });
+
+  it("checks buyer identity against the product and erases questions across email key rotations", async () => {
+    const { id } = await w.tenant();
+    const q = await qa.submitQuestion(id, question);
+    await qa.moderateQuestion(id, q.id, "published", lead);
+    const buyer = { kind: "person" as const, id: "cust-1", role: "verified_buyer" };
+    const response = { ...answer, authorKind: "verified_buyer" as const };
+    await expect(qa.answerQuestion(id, q.id, response, moderator)).rejects.toMatchObject({
+      code: "actor_not_allowed",
+    });
+    await expect(qa.answerQuestion(id, q.id, response, buyer)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await w.core.submitReview(
+      id,
+      reviewInput({ verification: { status: "verified_buyer", method: "order_match" } }),
+    );
+    await expect(qa.answerQuestion(id, q.id, response, buyer)).resolves.toMatchObject(response);
+    const rotated = createQaAndAiService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring: derivedKeyring(
+        {
+          k1: new Uint8Array(32).fill(7),
+          k2: new Uint8Array(32).fill(8),
+        },
+        "k2",
+      ),
+    });
+    await rotated.submitQuestion(id, question);
+    expect(await rotated.eraseQaForEmail(id, question.email)).toBe(2);
+    expect(await rotated.eraseQaForEmail(id, question.email)).toBe(0);
+    expect(await rotated.listPublishedQa(id, productId)).toEqual([]);
+  });
+
+  it("replaces attributes atomically and averages only published scaled responses", async () => {
+    const { id } = await w.tenant();
+    const first = await review(id, 1);
+    const second = await review(id, 5);
+    const third = await review(id, 4);
+    const pending = await review(id, 2, false);
+    await qa.setReviewAttributes(id, first, [{ ...fit, attributeKey: "old" }]);
+    await qa.setReviewAttributes(id, first, [fit]);
+    await qa.setReviewAttributes(id, second, [{ ...fit, valueText: "Large", numericScale: 5 }]);
+    await qa.setReviewAttributes(id, third, [
+      { attributeKey: "fit", attributeLabel: "Fit", valueText: "Small" },
+    ]);
+    await qa.setReviewAttributes(id, pending, [{ ...fit, valueText: "Private" }]);
+    await expect(qa.setReviewAttributes(id, first, [fit, fit])).rejects.toThrow();
+    expect(await qa.getProductAttributeSummary(id, productId)).toMatchObject([
+      {
+        attributeKey: "fit",
+        label: "Fit",
+        totalResponses: 3,
+        averageScale: 3.5,
+        valueCounts: expect.arrayContaining([
+          { value: "Small", count: 2 },
+          { value: "Large", count: 1 },
+        ]),
+      },
+    ]);
+  });
+
+  it("balances the full published corpus, serves validated output and suppresses stale summaries", async () => {
+    const { id, publicKey } = await w.tenant();
+    const first = await review(id, 1);
+    await review(id, 5);
+    await review(id, 3, false);
+    let calls = 0;
+    await expect(
+      qa.generateProductSummary(id, productId, async () => {
+        calls++;
+        return summary;
+      }),
+    ).rejects.toThrow();
+    expect(calls).toBe(0);
+    for (const rating of [2, 3, 4]) await review(id, rating);
+    for (const bad of [
+      { criticalThemes: [] },
+      { criticalThemes: ["  "] },
+      { positiveThemes: [] },
+      { summaryText: "Great <b>shape</b> but too small." },
+      { summaryText: "Contact sam@example.com with feedback." },
+    ]) {
+      await expect(
+        qa.generateProductSummary(id, productId, async () => ({ ...summary, ...bad })),
+      ).rejects.toMatchObject({ code: "invalid_content" });
+    }
+    expect(await qa.getProductAiSummary(id, productId)).toBeNull();
+    await qa.generateProductSummary(id, productId, async (reviews) => {
+      expect(reviews.map((r) => r.rating).toSorted()).toEqual([1, 2, 3, 4, 5]);
+      expect(JSON.stringify(reviews)).not.toMatch(/email|customerId|author/i);
+      return summary;
+    });
+    expect(await qa.getProductAiSummary(id, productId)).toMatchObject({
+      ...summary,
+      sourceReviewCount: 5,
+      minRatingSeen: 1,
+      maxRatingSeen: 5,
+    });
+    const handle = createPublicQaAndAiHandler({ pool: w.pool, qaAndAi: qa });
+    const get = (key: string) =>
+      handle(
+        new Request("https://reviews.example/v1/public/" + key + "/products/prod-1/summary-ai"),
+      );
+    expect((await get("unknown")).status).toBe(404);
+    const response = await get(publicKey);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await response.json()).toMatchObject({
+      summaryText: summary.summaryText,
+      criticalThemes: summary.criticalThemes,
+    });
+    await w.core.eraseReview(id, first);
+    expect(await qa.getProductAiSummary(id, productId)).toBeNull();
+  });
+
+  it("refuses a stale provider result and keeps undecided revisions private", async () => {
+    const { id } = await w.tenant();
+    const first = await review(id, 1);
+    await review(id, 4);
+    await review(id, 5);
+    const pending = await review(id, 3, false);
+    let calls = 0;
+    await expect(
+      qa.draftReplyForReview(
+        id,
+        pending,
+        async () => {
+          calls++;
+          return "Thanks!";
+        },
+        lead,
+      ),
+    ).rejects.toThrow();
+    expect(calls).toBe(0);
+    await w.core.submitRevision(id, first, { body: "Unmoderated edit", rating: 5 });
+    await expect(
+      qa.generateProductSummary(id, productId, async (reviews) => {
+        expect(reviews.find((r) => r.id === first)).toMatchObject({
+          rating: 1,
+          body: "Review at 1 stars",
+        });
+        await w.decide(id, pending, { action: "publish" }, lead, "publish-" + pending);
+        return summary;
+      }),
+    ).rejects.toMatchObject({ code: "stale_revision" });
+    expect(await qa.getProductAiSummary(id, productId)).toBeNull();
+  });
+
+  it("provides linted, approval-only drafts without posting replies or leaking PII", async () => {
+    const { id } = await w.tenant();
+    const reviewId = await review(id, 2);
+    await w.core.submitRevision(id, reviewId, { body: "Private pending edit", rating: 5 });
+    const draftBody = "We will sue you.";
+    await expect(
+      qa.draftReplyForReview(id, reviewId, async () => draftBody, agent),
+    ).rejects.toMatchObject({ code: "actor_not_allowed" });
+    const handle = createAdminQaAndAiHandler({
+      qaAndAi: qa,
+      authenticate: async () => ({ tenantId: id, actor: moderator }),
+      draftProvider: async (source) => {
+        expect(source.body).toBe("Review at 2 stars");
+        return draftBody;
+      },
+    });
+    const response = await handle(
+      new Request("https://reviews.example/v1/admin/ai/reviews/" + reviewId + "/draft-reply", {
+        method: "POST",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      draftBody,
+      lint: { clean: false, hits: [{ rule: "legal_threat" }] },
+      requiresHumanApproval: true,
+    });
+    for (const pii of ["sam@example.com", "+1 (312) 555-0199"]) {
+      await expect(
+        qa.draftReplyForReview(id, reviewId, async () => "Please contact " + pii, lead),
+      ).rejects.toThrow();
+    }
+    expect(
+      (await w.pool.query("select id from reply where review_id=$1", [reviewId])).rows,
+    ).toEqual([]);
+  });
+
+  it("takes the tenant and actor from the route and authentication context", async () => {
+    const { id, publicKey } = await w.tenant();
+    const shop = createPublicQaAndAiHandler({ pool: w.pool, qaAndAi: qa });
+    const admin = createAdminQaAndAiHandler({
+      qaAndAi: qa,
+      authenticate: async () => ({ tenantId: id, actor: moderator }),
+      summarizeProvider: async () => summary,
+    });
+    const base = "https://reviews.example/v1/";
+    const product = base + "public/" + publicKey + "/products/prod-1/";
+    const created = await shop(post(product + "questions", { ...question, state: "published" }));
+    expect(created.status).toBe(201);
+    const q = (await created.json()) as { id: string };
+    expect(q).toMatchObject({ state: "pending" });
+    expect(JSON.stringify(q)).not.toMatch(/email|hmac|sam@/i);
+    const path = base + "admin/qa/questions/" + q.id + "/";
+    expect((await admin(post(path + "moderate", { state: "published" }))).status).toBe(200);
+    expect(
+      (
+        await admin(
+          post(path + "answers", { body: "We will sue you.", actor: lead, leadOverride: true }),
+        )
+      ).status,
+    ).toBe(422);
+    expect((await admin(post(path + "answers", answer))).status).toBe(201);
+    expect(await (await shop(new Request(product + "qa"))).json()).toMatchObject([
+      { id: q.id, answers: [answer] },
+    ]);
+    const reviewId = await review(id, 2);
+    const attributes = base + "admin/reviews/" + reviewId + "/attributes";
+    expect(
+      (
+        await admin(
+          new Request(attributes, { method: "PUT", body: JSON.stringify({ attributes: [fit] }) }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(await (await shop(new Request(product + "attributes"))).json()).toMatchObject([
+      { attributeKey: "fit", averageScale: 2 },
+    ]);
+    await review(id, 4);
+    await review(id, 5);
+    expect((await admin(post(base + "admin/ai/products/prod-1/summary", {}))).status).toBe(200);
+  });
+
+  it("forces RLS on every table and isolates data even without query predicates", async () => {
+    const { id } = await w.tenant();
+    const other = await w.tenant();
+    const q = await qa.submitQuestion(id, question);
+    await qa.moderateQuestion(id, q.id, "published", lead);
+    await qa.answerQuestion(id, q.id, answer, moderator);
+    const reviewId = await review(id, 2);
+    await qa.setReviewAttributes(id, reviewId, [fit]);
+    await review(id, 4);
+    await review(id, 5);
+    await qa.generateProductSummary(id, productId, async () => summary);
+
+    await expect(qa.setReviewAttributes(other.id, reviewId, [])).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(qa.answerQuestion(other.id, q.id, answer, lead)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    expect(await qa.listPublishedQa(other.id, productId)).toEqual([]);
+    expect(await qa.getProductAttributeSummary(other.id, productId)).toEqual([]);
+    expect(await qa.getProductAiSummary(other.id, productId)).toBeNull();
+
+    const tables = ["product_question", "product_answer", "review_attribute", "product_ai_summary"];
+    const db = await w.pool.connect();
+    const role = "qa_test_" + id.replaceAll("-", "");
+    try {
+      await db.query("begin");
+      expect(
+        (
+          await db.query(
+            "select relname from pg_class where relnamespace='public'::regnamespace and relname=any($1) and relrowsecurity and relforcerowsecurity",
+            [tables],
+          )
+        ).rowCount,
+      ).toBe(tables.length);
+      await db.query(`create role ${role} nosuperuser nobypassrls`);
+      await db.query(`grant usage on schema public to ${role}`);
+      await db.query(`grant select,insert on ${tables.join(",")} to ${role}`);
+      await db.query(`set local role ${role}`);
+      for (const tenantId of [id, "", other.id]) {
+        await db.query("select set_config('app.tenant_id',$1,true)", [tenantId]);
+        for (const table of tables) {
+          expect((await db.query(`select tenant_id from ${table}`)).rows).toEqual(
+            tenantId === id ? [{ tenant_id: id }] : [],
+          );
+        }
+      }
+      await expect(
+        db.query(
+          "insert into product_question (tenant_id,product_id,body,state,submitted_at) values ($1,$2,$3,'pending',now())",
+          [id, productId, question.body],
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
+    } finally {
+      await db.query("rollback");
+      db.release();
+    }
+  });
+
+  it("deletes review_attribute rows during finalizeErasure and rejects phone numbers in AI summaries", async () => {
+    const { id } = await w.tenant();
+    const r1 = await review(id, 2);
+    const r2 = await review(id, 4);
+    const r3 = await review(id, 5);
+    await qa.setReviewAttributes(id, r1, [fit]);
+    await qa.setReviewAttributes(id, r2, [{ ...fit, valueText: "True to size", numericScale: 3 }]);
+
+    await expect(
+      qa.generateProductSummary(id, productId, async () => ({
+        ...summary,
+        summaryText: "Call +1 (312) 555-0199 for replacement sleeves if stitching loosens.",
+      })),
+    ).rejects.toMatchObject({ code: "invalid_content", detail: { reason: "phone_not_allowed" } });
+
+    await expect(
+      qa.generateProductSummary(id, productId, async () => ({
+        ...summary,
+        criticalThemes: ["Call 312-555-0199 for support"],
+      })),
+    ).rejects.toMatchObject({ code: "invalid_content", detail: { reason: "phone_not_allowed" } });
+
+    // Date-stamped model IDs remain allowed even though summary text/themes block phone numbers.
+    const saved = await qa.generateProductSummary(id, productId, async () => ({
+      ...summary,
+      modelId: "claude-sonnet-20261215",
+    }));
+    expect(saved.modelId).toBe("claude-sonnet-20261215");
+
+    // Finalizing review erasure must delete review_attribute rows even though the review tombstone remains.
+    await w.core.eraseReview(id, r1);
+    await w.core.markOutboxDone(
+      id,
+      (await w.core.outbox(id, { open: true })).map((j) => j.id),
+    );
+    await w.core.finalizeErasure(id, r1);
+    const remaining = await qa.getProductAttributeSummary(id, productId);
+    expect(remaining).toEqual([
+      {
+        attributeKey: "fit",
+        label: "Fit",
+        totalResponses: 1,
+        averageScale: 3,
+        valueCounts: [{ value: "True to size", count: 1 }],
+      },
+    ]);
+    const rawCount = await w.pool.query<{ n: string }>(
+      "select count(*)::text as n from review_attribute where review_id = $1",
+      [r1],
+    );
+    expect(Number(rawCount.rows[0]!.n)).toBe(0);
+    expect(r3).toBeTruthy();
+  });
+});

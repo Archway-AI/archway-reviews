@@ -2,11 +2,13 @@ import { ReviewError } from "../domain/errors.ts";
 import { MAX_IMAGE_BYTES } from "../domain/media-upload.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { CollectionService } from "../service/collection.ts";
+import type { QaAndAiService } from "../service/qa-and-ai.ts";
 import type { RequestService } from "../service/requests.ts";
 
 export interface CollectionHandlerDeps {
   readonly collection: CollectionService;
   readonly requests: Pick<RequestService, "handleOneClickUnsubscribe">;
+  readonly qaAndAi?: Pick<QaAndAiService, "answerQuestion">;
   /** Max public on-site review posts per IP+shop per 60s window. Default 10. */
   readonly publicRateLimitPerMinute?: number;
   readonly onHoneypotHit?: (meta: { readonly publicKey: string; readonly ip: string }) => void;
@@ -159,6 +161,44 @@ export function createCollectionHandler(
             : {}),
         });
         return respond(res.created ? 201 : 200, res);
+      }
+
+      // POST /v1/collect/:token/questions/:questionId/answers (verified-buyer Q&A answer)
+      if (
+        deps.qaAndAi &&
+        request.method === "POST" &&
+        parts.length === 6 &&
+        parts[0] === "v1" &&
+        parts[1] === "collect" &&
+        parts[3] === "questions" &&
+        parts[5] === "answers"
+      ) {
+        const token = decodeURIComponent(parts[2] ?? "");
+        const questionId = decodeURIComponent(parts[4] ?? "");
+        const buyer = await deps.collection.resolveVerifiedBuyerByToken(token);
+        const body = await readJson(request);
+        if (
+          !body ||
+          typeof body.body !== "string" ||
+          (body.authorDisplayName !== undefined && typeof body.authorDisplayName !== "string")
+        ) {
+          return respond(400, { error: "invalid_content" });
+        }
+        const authorDisplayName =
+          body.authorDisplayName !== undefined
+            ? body.authorDisplayName
+            : (buyer.authorDisplayName ?? undefined);
+        const answer = await deps.qaAndAi.answerQuestion(
+          buyer.tenantId,
+          questionId,
+          {
+            body: body.body,
+            authorKind: "verified_buyer",
+            ...(authorDisplayName !== undefined ? { authorDisplayName } : {}),
+          },
+          { kind: "person", id: buyer.customerId, role: "verified_buyer" },
+        );
+        return respond(201, answer);
       }
 
       // POST /v1/collect/:token/reviews/:reviewId/media or /v1/collect/:token/media?reviewId=...

@@ -1062,6 +1062,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if ((await openJobsForReview(db, reviewId)) > 0)
           throw new ReviewError("erasure_jobs_pending");
         const now = clock.now();
+        await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
         await db.query("select set_config('reviews.erasing', 'on', true)");
         await db.query(
           `update review_revision set title = null, body = null, rating = null, body_hash = null,
@@ -1076,6 +1077,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         await db.query("delete from reply where review_id = $1", [reviewId]);
         await db.query("delete from review_media where review_id = $1", [reviewId]);
+        await db.query("delete from review_attribute where tenant_id = $1 and review_id = $2", [
+          tenantId,
+          reviewId,
+        ]);
         // Keep the import key and vendor references before they are freed, so a re-import of the
         // same vendor export cannot bring the review back (finding S4).
         await writeTombstones(db, reviewId, now);

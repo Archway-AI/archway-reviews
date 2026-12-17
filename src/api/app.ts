@@ -5,6 +5,7 @@ import type { CollectionService } from "../service/collection.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
+import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
@@ -21,6 +22,8 @@ import { createGoogleFeedHandler } from "./google-feed.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
 import { createPublicReadHandler } from "./public-read.ts";
+import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
+import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
 import { createSyndicationFeedHandler } from "./syndication-feed.ts";
 import { createWebhooksHandler, type WebhooksHandlerDeps } from "./webhooks.ts";
 
@@ -44,6 +47,16 @@ export interface ReviewsAppRouterDeps {
   readonly productGroups?: ProductGroupService;
   /** Enables `/v1/admin/feeds/:channel/rotate` and `/v1/feeds/:channel/:token`. */
   readonly syndicationFeed?: SyndicationFeedService;
+  /** Enables `POST /v1/checkout-blocks/shopify-render` (Shopify Plus Checkout UI Extension). */
+  readonly shopifyCheckout?: {
+    readonly clientId: string;
+    readonly clientSecret: string;
+    readonly allowedOrigins?: readonly string[];
+  };
+  /** Enables Product Q&A, custom buyer attributes, and governed AI summary/draft routes. */
+  readonly qaAndAi?: QaAndAiService;
+  readonly aiSummarizeProvider?: SummarizeProvider;
+  readonly aiDraftProvider?: DraftProvider;
   /** Readiness probe; defaults to `select 1` on `pool`. */
   readonly checkReady?: () => Promise<boolean>;
   /** RFC 9728 metadata served at `/.well-known/oauth-protected-resource` when set. */
@@ -77,6 +90,7 @@ export function createReviewsAppHandler(
   const collection = createCollectionHandler({
     collection: deps.collection,
     requests: deps.requests,
+    ...(deps.qaAndAi ? { qaAndAi: deps.qaAndAi } : {}),
   });
   const googleFeed = createGoogleFeedHandler({ feed: deps.feed });
   const mcp = createMcpHttpHandler({ mcp: deps.mcp, authenticate: deps.authenticateAdmin });
@@ -98,6 +112,29 @@ export function createReviewsAppHandler(
     ? createSyndicationFeedHandler({
         syndicationFeed: deps.syndicationFeed,
         authenticate: deps.authenticateAdmin,
+      })
+    : null;
+  const shopifyCheckoutBlocks = deps.shopifyCheckout
+    ? createShopifyCheckoutBlocksHandler({
+        cro: deps.cro,
+        pool: deps.pool,
+        shopifyClientId: deps.shopifyCheckout.clientId,
+        shopifyClientSecret: deps.shopifyCheckout.clientSecret,
+        clock: deps.clock,
+        ...(deps.shopifyCheckout.allowedOrigins
+          ? { allowedOrigins: deps.shopifyCheckout.allowedOrigins }
+          : {}),
+      })
+    : null;
+  const publicQaAndAi = deps.qaAndAi
+    ? createPublicQaAndAiHandler({ pool: deps.pool, qaAndAi: deps.qaAndAi, clock: deps.clock })
+    : null;
+  const adminQaAndAi = deps.qaAndAi
+    ? createAdminQaAndAiHandler({
+        qaAndAi: deps.qaAndAi,
+        authenticate: deps.authenticateAdmin,
+        ...(deps.aiSummarizeProvider ? { summarizeProvider: deps.aiSummarizeProvider } : {}),
+        ...(deps.aiDraftProvider ? { draftProvider: deps.aiDraftProvider } : {}),
       })
     : null;
   const checkReady =
@@ -136,9 +173,20 @@ export function createReviewsAppHandler(
       return jsonResponse(200, deps.protectedResourceMetadata());
     }
     if (path === "/v1/checkout-blocks/render") return checkoutBlocks(request);
+    if (shopifyCheckoutBlocks && path === "/v1/checkout-blocks/shopify-render") {
+      return shopifyCheckoutBlocks(request);
+    }
     if (path.startsWith("/v1/admin/profile")) return adminProfile(request);
     if (path.startsWith("/v1/admin/experiments")) return adminExperiments(request);
     if (path === "/v1/mcp" || path === "/v1/mcp/tools") return mcp(request);
+    if (
+      adminQaAndAi &&
+      (path.startsWith("/v1/admin/qa/") ||
+        path.startsWith("/v1/admin/ai/") ||
+        /^\/v1\/admin\/reviews\/[^/]+\/attributes$/.test(path))
+    ) {
+      return adminQaAndAi(request);
+    }
     if (
       path.startsWith("/v1/admin/moderation/") ||
       path.startsWith("/v1/admin/reviews/") ||
@@ -146,6 +194,12 @@ export function createReviewsAppHandler(
       path === "/v1/admin/imports"
     ) {
       return adminModeration(request);
+    }
+    if (
+      publicQaAndAi &&
+      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai)$/.test(path)
+    ) {
+      return publicQaAndAi(request);
     }
     if (
       productGroups &&

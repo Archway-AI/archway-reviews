@@ -8,8 +8,8 @@ handle = "archway-reviews"
 application_url = "https://reviews.example.com"
 embedded = true
 
-# Theme App Extension (PDP widget, stars, JSON-LD blocks).
-extension_directories = ["extensions/theme-app-extension"]
+# Theme App Extension (PDP widget, stars, JSON-LD) + Checkout UI Extension (Shopify Plus CRO).
+extension_directories = ["extensions/theme-app-extension", "extensions/checkout-ui-extension"]
 
 [build]
 automatically_update_urls_on_dev = false

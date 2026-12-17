@@ -1,0 +1,150 @@
+import { createHash } from "node:crypto";
+import type { Actor } from "./actor.ts";
+import { ReviewError } from "./errors.ts";
+import { isRecord } from "./policy.ts";
+import { lintMerchantReply } from "./reply-lint.ts";
+
+const EMAIL = /[^\s@]+@[^\s@]+\.[^\s@]+/u;
+const HTML = /<\s*(?:\/?\s*[a-z]|!|\?)/i;
+const PHONE = /\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6}/u;
+
+function invalid(reason: string): never {
+  throw new ReviewError("invalid_content", { reason });
+}
+
+export function safeText(raw: unknown, min: number, max: number, multiline = false): string {
+  if (typeof raw !== "string" || /\p{Cc}/u.test(multiline ? raw.replace(/[\r\n]/g, "") : raw))
+    invalid("invalid_text");
+  const text = raw.trim();
+  if (text.length < min || text.length > max) invalid("text_length");
+  if (EMAIL.test(text)) invalid("email_not_allowed");
+  return text;
+}
+
+export function validateQuestionBody(raw: unknown): string {
+  return safeText(raw, 8, 1000);
+}
+
+export function validateAnswerBody(
+  raw: unknown,
+  authorKind: "merchant" | "verified_buyer",
+  actor: Actor,
+  options?: { readonly leadOverride?: boolean },
+): string {
+  const body = safeText(raw, 2, 2000, true);
+  if (authorKind === "verified_buyer") return body;
+  if (authorKind !== "merchant") invalid("invalid_author_kind");
+  const lint = lintMerchantReply(body);
+  if (
+    !lint.clean &&
+    !(actor.kind === "person" && actor.role === "lead" && options?.leadOverride === true)
+  ) {
+    throw new ReviewError("invalid_content", { reason: "reply_lint_blocked", hits: lint.hits });
+  }
+  return body;
+}
+
+export interface ReviewAttribute {
+  readonly attributeKey: string;
+  readonly attributeLabel: string;
+  readonly valueText: string;
+  readonly numericScale?: number;
+}
+
+export function validateReviewAttributes(attrs: unknown): ReviewAttribute[] {
+  if (!Array.isArray(attrs) || attrs.length > 10) invalid("invalid_attributes");
+  const seen = new Set<string>();
+  return Array.from(attrs, (attr: unknown) => {
+    if (!isRecord(attr)) invalid("invalid_attribute");
+    const { attributeKey, numericScale } = attr;
+    if (typeof attributeKey !== "string" || !/^[a-z][a-z0-9_]{0,39}$/.test(attributeKey)) {
+      invalid("invalid_attribute_key");
+    }
+    if (seen.has(attributeKey)) invalid("duplicate_attribute_key");
+    seen.add(attributeKey);
+    if (
+      numericScale !== undefined &&
+      (typeof numericScale !== "number" ||
+        !Number.isInteger(numericScale) ||
+        numericScale < 1 ||
+        numericScale > 5)
+    ) {
+      invalid("invalid_numeric_scale");
+    }
+    return {
+      attributeKey,
+      attributeLabel: safeText(attr.attributeLabel, 1, 60),
+      valueText: safeText(attr.valueText, 1, 80),
+      ...(numericScale === undefined ? {} : { numericScale }),
+    };
+  });
+}
+
+export interface SummaryReview {
+  readonly id: string;
+  readonly revision: number;
+  readonly rating: number;
+  readonly title: string | null;
+  readonly body: string | null;
+}
+
+export function hashSummaryInputs(reviews: readonly SummaryReview[]): string {
+  const canonical = reviews
+    .map(({ id, revision, rating, title, body }) => ({ id, revision, rating, title, body }))
+    .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : a.revision - b.revision));
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+export interface SummaryOutput {
+  readonly summaryText: string;
+  readonly positiveThemes: readonly string[];
+  readonly criticalThemes: readonly string[];
+  readonly modelId: string;
+}
+
+function aiText(raw: unknown, min: number, max: number, allowPhone = false): string {
+  const text = safeText(raw, min, max);
+  if (HTML.test(text)) invalid("html_not_allowed");
+  if (!allowPhone && PHONE.test(text)) invalid("phone_not_allowed");
+  return text;
+}
+
+function validateThemes(raw: unknown, count: number): string[] {
+  if (!Array.isArray(raw) || raw.length > 5) invalid("invalid_themes");
+  if (count > 0 && raw.length === 0) invalid("missing_themes");
+  return Array.from(raw, (theme: unknown) => aiText(theme, 2, 120));
+}
+
+/** Counts must come from the published corpus, never from the provider. */
+export function validateBalancedAiSummary(
+  output: unknown,
+  distribution: {
+    readonly sourceReviewCount: number;
+    readonly criticalCount: number;
+    readonly positiveCount: number;
+  },
+): SummaryOutput {
+  const { sourceReviewCount, criticalCount, positiveCount } = distribution;
+  if (
+    ![sourceReviewCount, criticalCount, positiveCount].every(Number.isSafeInteger) ||
+    sourceReviewCount < 3 ||
+    criticalCount < 0 ||
+    positiveCount < 0 ||
+    criticalCount + positiveCount !== sourceReviewCount
+  )
+    invalid("invalid_distribution");
+  if (!isRecord(output)) invalid("invalid_summary");
+  return {
+    summaryText: aiText(output.summaryText, 20, 800),
+    positiveThemes: validateThemes(output.positiveThemes, positiveCount),
+    criticalThemes: validateThemes(output.criticalThemes, criticalCount),
+    modelId: aiText(output.modelId, 1, 256, true),
+  };
+}
+
+export function validateAiDraftReply(raw: unknown) {
+  const draftBody = safeText(raw, 1, 5000, true);
+  if (HTML.test(draftBody)) invalid("html_not_allowed");
+  if (PHONE.test(draftBody)) invalid("phone_not_allowed");
+  return { draftBody, lint: lintMerchantReply(draftBody), requiresHumanApproval: true as const };
+}

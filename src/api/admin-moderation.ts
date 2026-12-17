@@ -78,6 +78,10 @@ export const IMPORT_FORMATS = [
   "powerreviews_csv",
   "powerreviews_xml",
   "yotpo",
+  "loox",
+  "junip",
+  "klaviyo",
+  "reviewsio",
 ] as const;
 export type ImportFormat = (typeof IMPORT_FORMATS)[number];
 
@@ -105,6 +109,14 @@ export function runImport(
       return importer.importPowerReviewsXml(tenantId, payload);
     case "yotpo":
       return importer.importYotpoCsv(tenantId, payload);
+    case "loox":
+      return importer.importLooxCsv(tenantId, payload);
+    case "junip":
+      return importer.importJunipCsv(tenantId, payload);
+    case "klaviyo":
+      return importer.importKlaviyoCsv(tenantId, payload);
+    case "reviewsio":
+      return importer.importReviewsIoCsv(tenantId, payload);
   }
 }
 

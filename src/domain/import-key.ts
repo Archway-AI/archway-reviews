@@ -10,6 +10,10 @@ export const IMPORT_SOURCES = [
   "import_trustpilot",
   "import_powerreviews",
   "import_yotpo",
+  "import_loox",
+  "import_junip",
+  "import_klaviyo",
+  "import_reviewsio",
 ] as const;
 export type ImportSource = (typeof IMPORT_SOURCES)[number];
 
@@ -97,12 +101,38 @@ export function importKeyWindow(
   return out;
 }
 
-/** Minimal RFC 4180 CSV parser handling quoted fields, embedded commas, and escaped `""`. */
-export function parseCsv(csvText: string): Record<string, string>[] {
-  const rows: string[][] = [];
+/**
+ * Minimal RFC 4180 CSV reader handling quoted fields, embedded commas and newlines, escaped `""`
+ * and a UTF-8 BOM. Yields one record per data row, keyed by trimmed, lower-cased header, so
+ * callers can shape and chunk rows without holding every parsed record at once.
+ */
+export function* csvRecords(csvText: string): Generator<Record<string, string>> {
+  let headers: string[] | null = null;
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
+
+  function* flush(): Generator<Record<string, string>> {
+    row.push(field);
+    const cells = row;
+    row = [];
+    field = "";
+    if (!cells.some((cell) => cell.trim() !== "")) return;
+    if (!headers) {
+      headers = cells.map((h) =>
+        h
+          .replace(/^\uFEFF/, "")
+          .trim()
+          .toLowerCase(),
+      );
+      return;
+    }
+    const rec: Record<string, string> = {};
+    for (let c = 0; c < headers.length; c++) {
+      rec[headers[c]!] = (cells[c] ?? "").trim();
+    }
+    yield rec;
+  }
 
   for (let i = 0; i < csvText.length; i++) {
     const ch = csvText[i]!;
@@ -124,26 +154,17 @@ export function parseCsv(csvText: string): Record<string, string>[] {
       field = "";
     } else if (ch === "\r" || ch === "\n") {
       if (ch === "\r" && csvText[i + 1] === "\n") i++;
-      row.push(field);
-      if (row.some((cell) => cell.trim() !== "")) rows.push(row);
-      row = [];
-      field = "";
+      yield* flush();
     } else {
       field += ch;
     }
   }
-  row.push(field);
-  if (row.some((cell) => cell.trim() !== "")) rows.push(row);
-  if (rows.length < 2) return [];
+  yield* flush();
+}
 
-  const headers = rows[0]!.map((h) => h.trim().toLowerCase());
-  return rows.slice(1).map((cells) => {
-    const rec: Record<string, string> = {};
-    for (let c = 0; c < headers.length; c++) {
-      rec[headers[c]!] = (cells[c] ?? "").trim();
-    }
-    return rec;
-  });
+/** Every data row of a CSV export, keyed by trimmed, lower-cased header. */
+export function parseCsv(csvText: string): Record<string, string>[] {
+  return [...csvRecords(csvText)];
 }
 
 function parseDateSafe(raw: string | undefined): Date {
@@ -281,7 +302,7 @@ function isTruthy(raw: string | undefined): boolean {
   return s === "true" || s === "yes" || s === "y" || s === "1" || s === "verified";
 }
 
-interface VendorFields {
+export interface VendorFields {
   readonly sourceId: string;
   readonly productId: string;
   readonly productHandle: string;
@@ -300,7 +321,7 @@ interface VendorFields {
 }
 
 /** Shared shaping for vendor rows. Low-star rows are kept: only unparseable rows are dropped. */
-function toNormalizedRow(
+export function toNormalizedRow(
   source: ImportSource,
   f: VendorFields,
   isStoreReview: boolean,

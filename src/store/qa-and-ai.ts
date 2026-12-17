@@ -1,0 +1,299 @@
+import type { EmailHmac } from "../domain/email.ts";
+import { ReviewError } from "../domain/errors.ts";
+import type { ReviewAttribute, SummaryReview, SummaryOutput } from "../domain/qa-and-ai.ts";
+import type { Db } from "./db.ts";
+
+interface Question {
+  id: string;
+  productId: string;
+  body: string;
+  authorDisplayName: string | null;
+  state: "pending" | "published" | "hidden" | "erased";
+  submittedAt: Date;
+  publishedAt: Date | null;
+}
+
+const questionFields = `id, product_id as "productId", body, author_display_name as "authorDisplayName",
+ state, submitted_at as "submittedAt", published_at as "publishedAt"`;
+
+export async function insertQuestion(
+  db: Db,
+  tenant: string,
+  product: string,
+  name: string | null,
+  email: EmailHmac | null,
+  body: string,
+  now: Date,
+) {
+  const { rows } = await db.query<Question>(
+    `insert into product_question
+     (tenant_id, product_id, author_display_name, author_email_hmac, author_email_key_id, body, state, submitted_at)
+     values ($1, $2, $3, $4, $5, $6, 'pending', $7) returning ${questionFields}`,
+    [tenant, product, name, email?.hmac, email?.keyId, body, now],
+  );
+  return rows[0]!;
+}
+
+export async function moderate(
+  db: Db,
+  tenant: string,
+  id: string,
+  state: "published" | "hidden",
+  now: Date,
+) {
+  const { rows } = await db.query<Question>(
+    `update product_question set state = $3,
+     published_at = case when $3 = 'published' then coalesce(published_at, $4) end
+     where tenant_id = $1 and id = $2 and state <> 'erased' returning ${questionFields}`,
+    [tenant, id, state, now],
+  );
+  if (!rows[0]) throw new ReviewError("not_found");
+  return rows[0];
+}
+
+interface Answer {
+  id: string;
+  authorKind: "merchant" | "verified_buyer";
+  authorDisplayName: string | null;
+  body: string;
+  createdAt: Date;
+}
+
+export async function insertAnswer(
+  db: Db,
+  tenant: string,
+  id: string,
+  kind: Answer["authorKind"],
+  author: string,
+  name: string | null,
+  body: string,
+  now: Date,
+) {
+  const { rows } = await db.query<Answer>(
+    `insert into product_answer
+     (tenant_id, question_id, author_kind, author_id, author_display_name, body, state, created_at)
+     select q.tenant_id, q.id, $3, $4, $5, $6, 'published', $7 from product_question q
+     where q.tenant_id = $1 and q.id = $2 and q.state = 'published'
+     and ($3 = 'merchant' or exists (
+       select 1 from review r where r.tenant_id = q.tenant_id and r.product_id = q.product_id
+       and r.author_customer_id = $4 and r.app_verification_status = 'verified_buyer' and r.state <> 'erased'
+     ) or exists (
+       select 1 from review_request_order o
+       where o.tenant_id = q.tenant_id and o.customer_id = $4
+         and o.revoked_at is null and o.cancelled_at is null and o.is_test_order = false
+         and exists (
+           select 1 from jsonb_array_elements(o.items) item
+           where item->>'productId' = q.product_id
+         )
+     )) for update of q
+     returning id, author_kind as "authorKind", author_display_name as "authorDisplayName", body, created_at as "createdAt"`,
+    [tenant, id, kind, author, name, body, now],
+  );
+  if (!rows[0]) throw new ReviewError("not_found");
+  return rows[0];
+}
+
+export async function publishedQa(
+  db: Db,
+  tenant: string,
+  product: string,
+  limit: number,
+  offset: number,
+) {
+  return (
+    await db.query<Question & { answers: (Omit<Answer, "createdAt"> & { createdAt: string })[] }>(
+      `select ${questionFields},
+       (select coalesce(jsonb_agg(jsonb_build_object('id', a.id, 'authorKind', a.author_kind,
+       'authorDisplayName', a.author_display_name, 'body', a.body, 'createdAt', a.created_at)
+       order by a.created_at, a.id), '[]'::jsonb)
+       from product_answer a where a.tenant_id = q.tenant_id and a.question_id = q.id and a.state = 'published') as answers
+       from product_question q where tenant_id = $1 and product_id = $2 and state = 'published'
+       order by submitted_at desc, id limit $3 offset $4`,
+      [tenant, product, limit, offset],
+    )
+  ).rows;
+}
+
+export async function listQuestionsForAdmin(
+  db: Db,
+  tenant: string,
+  options: {
+    readonly state: "pending" | "published" | "hidden";
+    readonly productId?: string;
+    readonly limit: number;
+    readonly offset: number;
+  },
+) {
+  const params: unknown[] = [tenant, options.state];
+  const productFilter =
+    options.productId !== undefined ? `and product_id = $${params.push(options.productId)}` : "";
+  const limitParam = `$${params.push(options.limit)}`;
+  const offsetParam = `$${params.push(options.offset)}`;
+  return (
+    await db.query<Question>(
+      `select ${questionFields}
+       from product_question
+       where tenant_id = $1 and state = $2 ${productFilter}
+       order by submitted_at desc, id limit ${limitParam} offset ${offsetParam}`,
+      params,
+    )
+  ).rows;
+}
+
+export async function emailKeys(db: Db, tenant: string) {
+  return (
+    await db.query<{ key: string }>(
+      `select distinct author_email_key_id as key from product_question
+       where tenant_id = $1 and author_email_hmac is not null and author_email_key_id is not null`,
+      [tenant],
+    )
+  ).rows;
+}
+
+export async function eraseQuestions(db: Db, tenant: string, hashes: string[]) {
+  const result = await db.query(
+    `update product_question set state = 'erased', body = '[erased]',
+     author_display_name = null, author_email_key_id = null, author_email_hmac = null, published_at = null
+     where tenant_id = $1 and author_email_hmac = any($2::text[])`,
+    [tenant, hashes],
+  );
+  return result.rowCount ?? 0;
+}
+
+export async function eraseAnswersByAuthor(db: Db, tenant: string, customerId: string) {
+  const result = await db.query(
+    `update product_answer set state = 'erased', body = '[erased]',
+     author_display_name = null, author_id = null
+     where tenant_id = $1 and author_kind = 'verified_buyer' and author_id = $2 and state <> 'erased'`,
+    [tenant, customerId],
+  );
+  return result.rowCount ?? 0;
+}
+
+export async function replaceAttributes(
+  db: Db,
+  tenant: string,
+  id: string,
+  attrs: ReviewAttribute[],
+  now: Date,
+) {
+  // Serialize replacements even when the old attribute set is empty.
+  const review = await db.query(
+    "select id from review where tenant_id=$1 and id=$2 and state <> 'erased' for update",
+    [tenant, id],
+  );
+  if (!review.rowCount) throw new ReviewError("not_found");
+  await db.query("delete from review_attribute where tenant_id=$1 and review_id=$2", [tenant, id]);
+  await db.query(
+    `insert into review_attribute
+     (tenant_id, review_id, attribute_key, attribute_label, value_text, numeric_scale, created_at)
+     select $1, $2, "attributeKey", "attributeLabel", "valueText", "numericScale", $4
+     from jsonb_to_recordset($3::jsonb) as a("attributeKey" text, "attributeLabel" text, "valueText" text, "numericScale" smallint)`,
+    [tenant, id, JSON.stringify(attrs), now],
+  );
+  return attrs;
+}
+
+export async function attributeSummary(db: Db, tenant: string, product: string) {
+  return (
+    await db.query<{
+      attributeKey: string;
+      label: string;
+      totalResponses: number;
+      averageScale: number | null;
+      valueCounts: { value: string; count: number }[];
+    }>(
+      `with counts as (
+       select a.attribute_key, min(a.attribute_label) as label, a.value_text, count(*) as n,
+       sum(a.numeric_scale) as points, count(a.numeric_scale) as scales
+       from review_attribute a join review r on r.tenant_id = a.tenant_id and r.id = a.review_id
+       where r.tenant_id = $1 and r.product_id = $2 and r.state = 'published'
+       group by a.attribute_key, a.value_text)
+       select attribute_key as "attributeKey", min(label) as label, sum(n)::int as "totalResponses",
+       (sum(points)/nullif(sum(scales), 0))::float8 as "averageScale",
+       jsonb_agg(jsonb_build_object('value', value_text, 'count', n) order by n desc, value_text) as "valueCounts"
+       from counts group by attribute_key order by attribute_key`,
+      [tenant, product],
+    )
+  ).rows;
+}
+
+const reviewFields = `r.id, v.n as revision, v.rating, v.title, v.body from review r
+     join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id`;
+
+export async function publishedReviews(db: Db, tenant: string, product: string) {
+  return (
+    await db.query<SummaryReview>(
+      `select ${reviewFields} and v.n = r.published_revision
+       where r.tenant_id = $1 and r.product_id = $2 and r.state = 'published' order by r.id`,
+      [tenant, product],
+    )
+  ).rows;
+}
+
+// Mirror ReviewCore.decidedReview. The current revision may still be awaiting moderation.
+export async function decidedReview(db: Db, tenant: string, id: string) {
+  const { rows } = await db.query<SummaryReview>(
+    `select ${reviewFields}
+     join lateral (
+       select d.revision_n from decision d
+       where d.tenant_id = r.tenant_id and d.review_id = r.id and d.scope = 'review' and d.action <> 'revert'
+         and not exists (select 1 from decision undo where undo.reverts_decision_id = d.id)
+       order by d.seq desc limit 1
+     ) effective on v.n = case when r.state = 'rejected' then effective.revision_n
+       else coalesce(r.published_revision, effective.revision_n) end
+     where r.tenant_id = $1 and r.id = $2 and r.state in ('published', 'rejected', 'unpublished')`,
+    [tenant, id],
+  );
+  if (!rows[0]) throw new ReviewError("not_found");
+  return rows[0];
+}
+
+export interface StoredSummary extends SummaryOutput {
+  productId: string;
+  sourceReviewCount: number;
+  minRatingSeen: number;
+  maxRatingSeen: number;
+  inputHash: string;
+  generatedAt: Date;
+}
+
+export async function saveSummary(db: Db, tenant: string, s: StoredSummary) {
+  await db.query(
+    `insert into product_ai_summary
+     (tenant_id, product_id, source_review_count, min_rating_seen, max_rating_seen, positive_themes,
+     critical_themes, summary_text, model_id, input_hash, generated_at)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     on conflict (tenant_id, product_id) do update set
+     source_review_count = excluded.source_review_count, min_rating_seen = excluded.min_rating_seen,
+     max_rating_seen = excluded.max_rating_seen, positive_themes = excluded.positive_themes,
+     critical_themes = excluded.critical_themes, summary_text = excluded.summary_text,
+     model_id = excluded.model_id, input_hash = excluded.input_hash, generated_at = excluded.generated_at`,
+    [
+      tenant,
+      s.productId,
+      s.sourceReviewCount,
+      s.minRatingSeen,
+      s.maxRatingSeen,
+      JSON.stringify(s.positiveThemes),
+      JSON.stringify(s.criticalThemes),
+      s.summaryText,
+      s.modelId,
+      s.inputHash,
+      s.generatedAt,
+    ],
+  );
+}
+
+export async function findSummary(db: Db, tenant: string, product: string) {
+  return (
+    await db.query<StoredSummary>(
+      `select product_id as "productId", source_review_count as "sourceReviewCount",
+       min_rating_seen as "minRatingSeen", max_rating_seen as "maxRatingSeen", positive_themes as "positiveThemes",
+       critical_themes as "criticalThemes", summary_text as "summaryText", model_id as "modelId",
+       input_hash as "inputHash", generated_at as "generatedAt"
+       from product_ai_summary where tenant_id = $1 and product_id = $2`,
+      [tenant, product],
+    )
+  ).rows[0];
+}

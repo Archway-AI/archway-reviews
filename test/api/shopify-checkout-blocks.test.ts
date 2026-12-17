@@ -1,0 +1,395 @@
+import { readFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import checkoutBlocks, {
+  buildShopifyCheckoutViewModel,
+  fetchShopifyCheckoutBlocks,
+} from "../../extensions/checkout-ui-extension/src/CheckoutBlocks.ts";
+import { createShopifyCheckoutBlocksHandler } from "../../src/api/shopify-checkout-blocks.ts";
+import { assignExperimentVariant } from "../../src/domain/checkout-cro.ts";
+import { parseProfile } from "../../src/domain/reviews-profile.ts";
+import {
+  signShopifySessionToken,
+  verifyShopifySessionToken,
+} from "../../src/domain/shopify-session-token.ts";
+import {
+  createCheckoutCroService,
+  type CheckoutCroService,
+} from "../../src/service/checkout-cro.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+
+const apiBaseUrl = "https://reviews.invalid";
+const endpoint = apiBaseUrl + "/v1/checkout-blocks/shopify-render";
+const shop = "pilot.myshopify.com";
+const origin = "https://extensions.shopifycdn.com";
+const clientId = "test-client";
+const clientSecret = "test-client-secret";
+const tenantSecret = "pilot-checkout-signing-secret-32b";
+const cart = {
+  slot: "before_express_checkout",
+  cartToken: "checkout-1",
+  cartLines: [{ productId: "book", quantity: 1 }],
+  subtotal: 4999,
+  currencyCode: "USD",
+} as const;
+const base = parseProfile(
+  JSON.parse(
+    readFileSync(
+      new URL("../../examples/magic-story-pilot.reviews-profile.json", import.meta.url),
+      "utf8",
+    ),
+  ),
+);
+const pilot = { ...base, host: { ...base.host, kind: "shopify", shopDomain: shop } };
+const experiment = pilot.checkoutCro.experiments[0]!;
+
+describe("Shopify checkout render bridge", () => {
+  let w: World;
+  let tenantId: string;
+  let cro: CheckoutCroService;
+  let handler: ReturnType<typeof createShopifyCheckoutBlocksHandler>;
+  let now: number;
+
+  function token(overrides: Record<string, unknown> = {}, secret = clientSecret) {
+    return signShopifySessionToken(
+      {
+        aud: clientId,
+        dest: "https://PILOT.myshopify.com/",
+        exp: now + 120,
+        iat: now,
+        ...overrides,
+      },
+      secret,
+    );
+  }
+
+  function post(authorization = "Bearer " + token(), body = JSON.stringify(cart)) {
+    return handler(
+      new Request(endpoint, { method: "POST", headers: { origin, authorization }, body }),
+    );
+  }
+
+  async function install(id: string, domain: string, removed = false) {
+    await withTenantTransaction(w.pool, id, (db) =>
+      db.query(
+        `insert into host_install (tenant_id, host, shop_domain, installed_at, updated_at, uninstalled_at)
+       values ($1, 'shopify', $2, now(), now(), $3)`,
+        [id, domain, removed ? w.clock.now() : null],
+      ),
+    );
+  }
+
+  beforeAll(async () => {
+    w = await createWorld();
+    now = Math.floor(w.clock.now().getTime() / 1000);
+    tenantId = (await w.core.createTenant({ host: "shopify", shopKey: shop })).id;
+    await install(tenantId, shop);
+    const plan = await w.core.planProfile(tenantId, pilot);
+    await w.core.applyProfile(tenantId, pilot, plan, lead);
+    const { reviewId } = await w.core.submitReview(
+      tenantId,
+      reviewInput({
+        subject: { kind: "product", productId: "book" },
+        content: { title: "Great", body: "My daughter loved her book.", rating: 5 },
+        author: { displayName: "Jordan" },
+        verification: {
+          status: "verified_buyer",
+          method: "signed_link",
+          verifiedAt: w.clock.now(),
+        },
+      }),
+    );
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, "publish-book");
+    cro = createCheckoutCroService({ ...w, tenantSecret: () => tenantSecret });
+    handler = createShopifyCheckoutBlocksHandler({
+      cro,
+      pool: w.pool,
+      clock: w.clock,
+      shopifyClientId: clientId,
+      shopifyClientSecret: clientSecret,
+      allowedOrigins: ["https://preview.example.com"],
+    });
+  });
+  afterAll(() => w.close());
+
+  it.each(["rating_plus_trust_grid", "product_quote", "control"])(
+    "renders and attributes %s",
+    async (variant) => {
+      const { experimentId, variants } = experiment;
+      const cartToken = Array.from({ length: 256 }, (_, i) => "cart-" + i).find(
+        (candidate) =>
+          assignExperimentVariant(tenantSecret, tenantId, experimentId, candidate, variants) ===
+          variant,
+      );
+      if (!cartToken) throw new Error("Missing cart for " + variant);
+      const result = await fetchShopifyCheckoutBlocks({
+        ...cart,
+        cartToken,
+        apiBaseUrl,
+        sessionToken: token(),
+        fetchImpl: (input, init) => handler(new Request(input, init)),
+      });
+      expect(result.ok).toBe(true);
+      const nodes = buildShopifyCheckoutViewModel(result);
+      if (variant === "control") {
+        expect(result.blocks).toMatchObject([{ type: "control_holdout" }]);
+        expect(nodes).toEqual([]);
+      } else {
+        expect(result.blocks[0]).toMatchObject({ type: "rating_banner", score: "5.0" });
+        expect(nodes[0]).toMatchObject({ type: "rating_banner", stars: "★★★★★" });
+        if (variant === "product_quote") {
+          expect(result.blocks[1]).toMatchObject({
+            type: "quote_card",
+            matchedProductId: "book",
+            verifiedBuyer: true,
+          });
+          expect(nodes[1]).toMatchObject({
+            type: "quote_card",
+            verifiedBuyer: true,
+            stars: "★★★★★",
+          });
+          expect(JSON.stringify(nodes)).toContain("My daughter loved her book.");
+        } else {
+          expect(nodes[1]).toMatchObject({ type: "trust_grid" });
+          expect(JSON.stringify(nodes)).toContain("Premium Quality");
+        }
+      }
+      expect(result.cartAttributes).toEqual({
+        checkout_experiments: JSON.stringify({ [experimentId]: variant }),
+      });
+      const attribution = await cro.recordOrderAttribution(tenantId, {
+        orderId: "order-" + variant,
+        cartToken,
+        totalCents: cart.subtotal,
+        currencyCode: cart.currencyCode,
+        checkoutExperiments: JSON.parse(result.cartAttributes.checkout_experiments!),
+      });
+      expect(attribution.recorded).toBe(1);
+    },
+  );
+
+  it("omits attribution for slots without experiments and never caches checkout responses", async () => {
+    const response = await post(undefined, JSON.stringify({ ...cart, slot: "before_pay_button" }));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("access-control-allow-origin")).toBe(origin);
+    expect(await response.json()).toMatchObject({ cartAttributes: {} });
+  });
+
+  it("accepts the inclusive skew boundaries and requires canonical JWT segments", () => {
+    const jwt = token({ exp: now - 60, sub: "buyer" });
+    const options = { clientId, clientSecret, nowSec: now };
+    expect(verifyShopifySessionToken(jwt, options)).toMatchObject({
+      ok: true,
+      shopDomain: shop,
+      sub: "buyer",
+    });
+    expect(verifyShopifySessionToken(token({ nbf: now + 60 }), options).ok).toBe(true);
+    expect(verifyShopifySessionToken(jwt, { ...options, clockSkewSec: 59 }).ok).toBe(false);
+    for (const suffix of ["=", ".", ".fourth"]) {
+      expect(verifyShopifySessionToken(jwt + suffix, options).ok).toBe(false);
+    }
+  });
+
+  it("rejects missing, malformed, invalid, expired and premature credentials", async () => {
+    const unsignedHeader = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+    const invalid = [
+      "",
+      "Basic " + token(),
+      "Bearer malformed",
+      "Bearer " + unsignedHeader + "." + token().split(".").slice(1).join("."),
+      "Bearer " + unsignedHeader + "." + token().split(".")[1] + ".",
+      ...[
+        token({}, "wrong"),
+        token({ aud: "other" }),
+        token({ exp: now - 61 }),
+        token({ nbf: now + 61 }),
+        token({ iat: "now" }),
+        token({ exp: now + 0.5 }),
+        token({ dest: "http://" + shop }),
+        token({ dest: "https://" + shop + "?a=1" }),
+        token({ dest: "https://user@" + shop }),
+        token({ dest: "https://unknown.myshopify.com" }),
+      ].map((t) => "Bearer " + t),
+    ];
+    for (const authorization of invalid) expect((await post(authorization)).status).toBe(401);
+  });
+
+  it("denies a matching tenant both before installation and after removal", async () => {
+    const shopKey = "removed.myshopify.com";
+    const { id } = await w.core.createTenant({ host: "shopify", shopKey });
+    const authorization = "Bearer " + token({ dest: "https://" + shopKey });
+    expect((await post(authorization)).status).toBe(401);
+    await install(id, shopKey, true);
+    expect((await post(authorization)).status).toBe(401);
+  });
+
+  it.each(["OPTIONS", "POST"])(
+    "limits %s CORS headers to trusted origins, even on auth failure",
+    async (method) => {
+      for (const source of [origin, "https://preview.example.com", "https://evil.example.com"]) {
+        const response = await handler(
+          new Request(endpoint, { method, headers: { origin: source } }),
+        );
+        expect(response.status).toBe(method === "OPTIONS" ? 204 : 401);
+        expect(response.headers.get("vary")).toBe("Origin");
+        expect(response.headers.get("access-control-allow-origin")).toBe(
+          source === "https://evil.example.com" ? null : source,
+        );
+        if (source === origin) {
+          expect(response.headers.get("access-control-allow-headers")).toBe(
+            "authorization, content-type",
+          );
+          expect(response.headers.get("access-control-allow-methods")).toBe("POST, OPTIONS");
+        }
+      }
+    },
+  );
+
+  it("rejects malformed JSON and cancels a stream as soon as it exceeds 256 KiB", async () => {
+    expect((await post(undefined, "{")).status).toBe(400);
+    let chunks = 0;
+    let cancelled = false;
+    const body = new ReadableStream(
+      {
+        pull(controller) {
+          if (++chunks > 3) controller.close();
+          else controller.enqueue(new Uint8Array(128 * 1024));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const init = {
+      method: "POST",
+      headers: { authorization: "Bearer " + token() },
+      body,
+      duplex: "half" as const,
+    };
+    expect((await handler(new Request(endpoint, init))).status).toBe(413);
+    expect(chunks).toBe(3);
+    expect(cancelled).toBe(true);
+  });
+});
+
+describe("Shopify checkout network budget", () => {
+  const options = { ...cart, apiBaseUrl, sessionToken: "fixture" };
+  const fallback = { ok: false, blocks: [], cartAttributes: {} };
+  it("fails open on 500 and timeout", async () => {
+    expect(
+      await fetchShopifyCheckoutBlocks({
+        ...options,
+        fetchImpl: async () => new Response(null, { status: 500 }),
+      }),
+    ).toEqual(fallback);
+    expect(
+      await fetchShopifyCheckoutBlocks({
+        ...options,
+        timeoutMs: 5,
+        fetchImpl: (_url, init) =>
+          new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          }),
+      }),
+    ).toEqual(fallback);
+  });
+  it("never sends a session token over insecure remote HTTP", async () => {
+    let called = false;
+    const response = await fetchShopifyCheckoutBlocks({
+      ...options,
+      apiBaseUrl: "http://reviews.invalid",
+      fetchImpl: async () => {
+        called = true;
+        return new Response(null, { status: 500 });
+      },
+    });
+    expect(called).toBe(false);
+    expect(response).toEqual(fallback);
+  });
+});
+
+const signal = (value: unknown) => ({ value, subscribe: vi.fn() });
+
+it("writes independently keyed attributes so concurrent checkout experiments never clobber each other", async () => {
+  const applyAttributeChange = vi.fn();
+  const replaceChildren = vi.fn();
+  vi.stubGlobal("document", { body: { replaceChildren } });
+  vi.stubGlobal("shopify", {
+    settings: signal({ api_base_url: apiBaseUrl, slot: cart.slot }),
+    checkoutToken: signal(cart.cartToken),
+    sessionToken: { get: async () => "fixture" },
+    cost: { subtotalAmount: signal({ amount: 49.99, currencyCode: "USD" }) },
+    lines: signal([]),
+    attributes: signal([{ key: "archway_exp_other", value: "A" }]),
+    instructions: signal({ attributes: { canUpdateAttributes: true } }),
+    applyAttributeChange,
+  });
+  vi.stubGlobal("fetch", async () =>
+    Response.json({
+      blocks: [{ type: "control_holdout" }],
+      cartAttributes: { checkout_experiments: JSON.stringify({ pilot: "control" }) },
+    }),
+  );
+  try {
+    checkoutBlocks();
+    await vi.waitFor(() =>
+      expect(applyAttributeChange).toHaveBeenCalledWith({
+        type: "updateAttribute",
+        key: "archway_exp_pilot",
+        value: "control",
+      }),
+    );
+    expect(replaceChildren).toHaveBeenCalledWith();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("projects callout_banner blocks and bounds stalled sessionToken.get() within the checkout budget", async () => {
+  const nodes = buildShopifyCheckoutViewModel({
+    blocks: [
+      {
+        id: "b1",
+        slot: "before_express_checkout",
+        order: 0,
+        type: "callout_banner",
+        tone: "success",
+        title: "<b>Free Returns</b>",
+        body: "30-day guarantee",
+      },
+    ],
+  });
+  expect(nodes).toEqual([
+    {
+      type: "callout_banner",
+      tone: "success",
+      title: "Free Returns",
+      body: "30-day guarantee",
+    },
+  ]);
+
+  const replaceChildren = vi.fn();
+  const fetchSpy = vi.fn();
+  vi.stubGlobal("document", { body: { replaceChildren } });
+  vi.stubGlobal("shopify", {
+    settings: signal({ api_base_url: apiBaseUrl, slot: cart.slot }),
+    checkoutToken: signal(cart.cartToken),
+    sessionToken: { get: () => new Promise<string>(() => {}) },
+    cost: { subtotalAmount: signal({ amount: 49.99, currencyCode: "USD" }) },
+    lines: signal([]),
+    attributes: signal([]),
+    instructions: signal({ attributes: { canUpdateAttributes: true } }),
+    applyAttributeChange: vi.fn(),
+  });
+  vi.stubGlobal("fetch", fetchSpy);
+  try {
+    checkoutBlocks({ budgetMs: 15 });
+    await vi.waitFor(() => expect(replaceChildren).toHaveBeenCalledWith());
+    expect(fetchSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

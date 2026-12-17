@@ -24,6 +24,10 @@ describe("PowerReviews & Yotpo parsers", () => {
       "import_trustpilot",
       "import_powerreviews",
       "import_yotpo",
+      "import_loox",
+      "import_junip",
+      "import_klaviyo",
+      "import_reviewsio",
     ]);
   });
 

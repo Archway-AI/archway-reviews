@@ -65,6 +65,17 @@ export interface CollectionService {
    * touching any request body, so upload routes can refuse bad links before buffering bytes.
    */
   assertLinkActive(token: string): Promise<void>;
+  /**
+   * Resolves a verified-buyer identity from a signed collection link + unrevoked, non-cancelled,
+   * non-test order so buyer-authenticated endpoints (e.g. Q&A answers) derive `customerId` from
+   * trusted order records rather than caller input.
+   */
+  resolveVerifiedBuyerByToken(token: string): Promise<{
+    readonly tenantId: string;
+    readonly customerId: string;
+    readonly orderId: string;
+    readonly authorDisplayName: string | null;
+  }>;
   loadFormByToken(token: string): Promise<CollectionFormView>;
   submitByToken(
     token: string,
@@ -135,6 +146,22 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       await withTenantTransaction(pool, claims.tenantId, (db) =>
         readLiveOrder(db, claims.tenantId, claims.orderId),
       );
+    },
+
+    async resolveVerifiedBuyerByToken(token) {
+      const claims = verifyToken(token);
+      return withTenantTransaction(pool, claims.tenantId, async (db) => {
+        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
+        if (order.cancelledAt !== null || order.isTestOrder || !order.customerId?.trim()) {
+          throw new ReviewError("not_found");
+        }
+        return {
+          tenantId: claims.tenantId,
+          customerId: order.customerId.trim(),
+          orderId: order.orderId,
+          authorDisplayName: order.authorDisplayName,
+        };
+      });
     },
 
     async loadFormByToken(token) {

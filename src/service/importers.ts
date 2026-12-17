@@ -17,6 +17,12 @@ import {
   type ImportSource,
   type NormalizedImportRow,
 } from "../domain/import-key.ts";
+import {
+  streamJunipCsv,
+  streamKlaviyoCsv,
+  streamLooxCsv,
+  streamReviewsIoCsv,
+} from "../domain/importers-expanded.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { publicationTransition } from "../domain/publication.ts";
 import { runScreening, screeningTransition } from "../domain/screening.ts";
@@ -83,6 +89,10 @@ export interface ImportService {
   importPowerReviewsCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importPowerReviewsXml(tenantId: string, xmlText: string): Promise<ImportReport>;
   importYotpoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
+  importLooxCsv(tenantId: string, csvText: string): Promise<ImportReport>;
+  importJunipCsv(tenantId: string, csvText: string): Promise<ImportReport>;
+  importKlaviyoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
+  importReviewsIoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importNormalizedRows(
     tenantId: string,
     input: {
@@ -552,6 +562,31 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         source: "import_yotpo",
         fileHash: sha256Hex(`yotpo:${csvText}`),
         chunks: [parseYotpoCsv(csvText)],
+      }),
+    // The expanded importers stream bounded chunks of parsed rows into the same pipeline.
+    importLooxCsv: async (tenantId, csvText) =>
+      runImport(tenantId, {
+        source: "import_loox",
+        fileHash: sha256Hex(`loox:${csvText}`),
+        chunks: streamLooxCsv(csvText),
+      }),
+    importJunipCsv: async (tenantId, csvText) =>
+      runImport(tenantId, {
+        source: "import_junip",
+        fileHash: sha256Hex(`junip:${csvText}`),
+        chunks: streamJunipCsv(csvText),
+      }),
+    importKlaviyoCsv: async (tenantId, csvText) =>
+      runImport(tenantId, {
+        source: "import_klaviyo",
+        fileHash: sha256Hex(`klaviyo:${csvText}`),
+        chunks: streamKlaviyoCsv(csvText),
+      }),
+    importReviewsIoCsv: async (tenantId, csvText) =>
+      runImport(tenantId, {
+        source: "import_reviewsio",
+        fileHash: sha256Hex(`reviewsio:${csvText}`),
+        chunks: streamReviewsIoCsv(csvText),
       }),
     importNormalizedRows: (tenantId, input) =>
       runImport(tenantId, {
