@@ -105,7 +105,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         const res = await attempt("outboundWebhooks", () =>
           outboundWebhooks.dispatchDueDeliveries(id),
         );
-        if (res) {
+        if (res && res.claimed > 0) {
           summary.outboundWebhooksAttempted =
             (summary.outboundWebhooksAttempted ?? 0) + res.claimed;
         }
