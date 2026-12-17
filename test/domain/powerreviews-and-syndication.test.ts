@@ -28,6 +28,7 @@ describe("PowerReviews & Yotpo parsers", () => {
       "import_junip",
       "import_klaviyo",
       "import_reviewsio",
+      "shop_app",
     ]);
   });
 

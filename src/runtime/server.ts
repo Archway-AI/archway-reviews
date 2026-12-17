@@ -58,9 +58,21 @@ import { createPublicReads } from "../service/public-reads.ts";
 import { createRatingSyncService } from "../service/rating-sync.ts";
 import { createReplyService } from "../service/replies.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
+import {
+  createRetailSyndicationDeliveryService,
+  type RetailSyndicationDeliveryDeps,
+  type SyndicationHttpTransport,
+} from "../service/retail-syndication-delivery.ts";
 import { createReviewCore } from "../service/review-core.ts";
+import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
+import {
+  createCloudflareStreamAdapter,
+  createMuxAdapter,
+  createVideoProcessingService,
+  type VideoProcessorAdapter,
+} from "../service/video-processing.ts";
 import {
   createBillingService,
   createOutboundWebhookService,
@@ -311,6 +323,11 @@ interface Adapters {
   custody?: TokenCustody;
   outboundWebhookTransport?: WebhookTransport;
   outboundWebhookResolveHostIps?: OutboundWebhookServiceDeps["resolveHostIps"];
+  retailSyndicationTransport?: SyndicationHttpTransport;
+  retailSyndicationResolveHostIps?: RetailSyndicationDeliveryDeps["resolveHostIps"];
+  /** Replaces the configured Cloudflare Stream or Mux adapter; enables video processing alone. */
+  videoAdapter?: VideoProcessorAdapter;
+  videoWebhookSecrets?: Partial<Record<VideoProcessorAdapter["provider"], string>>;
 }
 
 function extractResendTenantHint(rawBody: Uint8Array): {
@@ -561,6 +578,25 @@ export function composeReviewsApp(
       : {}),
   });
   const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
+  const { video } = config;
+  const videoAdapter =
+    adapters.videoAdapter ??
+    (video?.provider === "cloudflare_stream"
+      ? createCloudflareStreamAdapter(video.cloudflareStream)
+      : video?.provider === "mux"
+        ? createMuxAdapter(video.mux)
+        : undefined);
+  const videoWebhookSecrets =
+    adapters.videoWebhookSecrets ??
+    (video?.webhookSecret ? { [video.provider]: video.webhookSecret } : undefined);
+  const videoProcessing = videoAdapter
+    ? createVideoProcessingService({
+        pool,
+        clock,
+        adapter: videoAdapter,
+        ...(videoWebhookSecrets ? { webhookSecrets: videoWebhookSecrets } : {}),
+      })
+    : undefined;
   const core = createReviewCore({
     ...common,
     deleteMediaBlob: storage.deleteMediaBlob,
@@ -767,6 +803,7 @@ export function composeReviewsApp(
     qaAndAi,
     incentives,
     ...(ratingSync ? { ratingSync } : {}),
+    ...(videoProcessing ? { videoProcessing } : {}),
     billing,
     resolveShopSession,
     billingTestMode: config.billingTestMode,
@@ -832,6 +869,7 @@ export function composeReviewsApp(
     ...services,
     putMediaBlob: storage.putMediaBlob,
     getEntitlements,
+    ...(videoProcessing ? { videoProcessing } : {}),
   });
   const feed = createGoogleFeedService(services);
   const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
@@ -861,6 +899,26 @@ export function composeReviewsApp(
   });
   const productGroups = createProductGroupService({ pool, clock });
   const syndicationFeed = createSyndicationFeedService({ pool, clock });
+  const retailSyndicationDelivery = createRetailSyndicationDeliveryService({
+    ...common,
+    syndicationFeed,
+    ...(adapters.retailSyndicationTransport
+      ? { transportImpl: adapters.retailSyndicationTransport }
+      : {}),
+    ...(adapters.retailSyndicationResolveHostIps
+      ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }
+      : {}),
+  });
+  const shopAppSync =
+    shopify || adapters.resolveShopSession
+      ? createShopAppSyncService({
+          pool,
+          clock,
+          resolveShopSession,
+          importer,
+          apiVersion: config.shopifyApiVersion,
+        })
+      : undefined;
   const mcp = createReviewsMcpServer({
     core,
     cro,
@@ -891,6 +949,9 @@ export function composeReviewsApp(
     incentives,
     outboundWebhooks,
     billing,
+    retailSyndicationDelivery,
+    ...(shopAppSync ? { shopAppSync } : {}),
+    ...(videoProcessing ? { videoProcessing } : {}),
     ...(ratingSync ? { ratingSync } : {}),
     mediaCacheMaxAgeSec: config.mediaCacheMaxAgeSec,
     getMediaBlob: storage.getMediaBlob,
@@ -973,12 +1034,17 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       requests: mailConfigured ? deps.requests : null,
       outboundWebhooks: deps.outboundWebhooks,
       incentives: deps.incentives,
+      retailSyndicationDelivery: deps.retailSyndicationDelivery,
+      ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
       ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),
       onError: ({ stage }) => console.error("Maintenance failed", stage),
     });
     const address = await http.start();
     if (!mailConfigured) console.warn("Mail delivery unconfigured. Request jobs remain queued.");
     if (!config.media) console.warn("Media storage is in memory and will reset on restart.");
+    if (config.video && !config.video.webhookSecret) {
+      console.warn("Video webhook secret unset. Provider status webhooks will be refused.");
+    }
     worker.start(config.workerIntervalMs);
     let closing: Promise<void> | undefined;
     function close() {

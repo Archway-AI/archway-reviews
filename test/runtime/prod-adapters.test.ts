@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { signSesFeedback } from "../../src/api/webhooks.ts";
 import { signAwsV4Request } from "../../src/domain/aws-sigv4.ts";
+import { signCloudflareStreamWebhook } from "../../src/domain/video-processing.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
 import {
@@ -398,6 +399,123 @@ describe("runtime AI and token custody", () => {
       expect(overridden.aiSummarizeProvider).toBeTypeOf("function");
     } finally {
       send.mockRestore();
+      await pool.end();
+    }
+  });
+});
+
+describe("runtime video processing", () => {
+  const cloudflareEnv = {
+    VIDEO_PROVIDER: "cloudflare_stream",
+    VIDEO_CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+    VIDEO_CLOUDFLARE_API_TOKEN: "cf-stream-token_1",
+    VIDEO_CLOUDFLARE_WEBHOOK_SECRET: "cf-webhook-secret-123",
+  };
+  const muxEnv = {
+    VIDEO_PROVIDER: "mux",
+    VIDEO_MUX_TOKEN_ID: "01234567-89ab-4cde-8f01-23456789abcd",
+    VIDEO_MUX_TOKEN_SECRET: "mux-token-secret",
+    VIDEO_MUX_WEBHOOK_SECRET: "mux-webhook-secret-12",
+  };
+
+  it("keeps video optional", () => {
+    expect(parseRuntimeConfig(base).video).toBeUndefined();
+  });
+
+  it("parses Cloudflare Stream and Mux configurations", () => {
+    expect(
+      parseRuntimeConfig({
+        ...base,
+        ...cloudflareEnv,
+        VIDEO_CLOUDFLARE_ENDPOINT: "http://localhost:8787/client/v4",
+      }).video,
+    ).toEqual({
+      provider: "cloudflare_stream",
+      cloudflareStream: {
+        accountId: cloudflareEnv.VIDEO_CLOUDFLARE_ACCOUNT_ID,
+        apiToken: cloudflareEnv.VIDEO_CLOUDFLARE_API_TOKEN,
+        endpoint: "http://localhost:8787/client/v4",
+      },
+      webhookSecret: cloudflareEnv.VIDEO_CLOUDFLARE_WEBHOOK_SECRET,
+    });
+    expect(
+      parseRuntimeConfig({ ...base, ...muxEnv, VIDEO_MUX_WEBHOOK_SECRET: undefined }).video,
+    ).toEqual({
+      provider: "mux",
+      mux: { tokenId: muxEnv.VIDEO_MUX_TOKEN_ID, tokenSecret: muxEnv.VIDEO_MUX_TOKEN_SECRET },
+    });
+  });
+
+  it.each([
+    [{ VIDEO_CLOUDFLARE_API_TOKEN: "dangling" }, "VIDEO_PROVIDER"],
+    [{ VIDEO_MUX_WEBHOOK_SECRET: "dangling-secret-123" }, "VIDEO_PROVIDER"],
+    [{ ...cloudflareEnv, VIDEO_PROVIDER: "youtube" }, "VIDEO_PROVIDER"],
+    [{ ...cloudflareEnv, VIDEO_PROVIDER: "" }, "VIDEO_PROVIDER"],
+    [{ ...cloudflareEnv, VIDEO_MUX_TOKEN_ID: muxEnv.VIDEO_MUX_TOKEN_ID }, "VIDEO_PROVIDER"],
+    [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_WEBHOOK_SECRT: "typo-secret-12345" }, "VIDEO_PROVIDER"],
+    [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_API_TOKEN: undefined }, "VIDEO_CLOUDFLARE_API_TOKEN"],
+    [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_ACCOUNT_ID: undefined }, "VIDEO_CLOUDFLARE_ACCOUNT_ID"],
+    [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_ACCOUNT_ID: "not-hex" }, "Cloudflare Stream"],
+    [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_ENDPOINT: "http://stream.example.org" }, "Cloudflare"],
+    [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_WEBHOOK_SECRET: "short" }, "WEBHOOK_SECRET"],
+    [
+      { ...cloudflareEnv, VIDEO_CLOUDFLARE_WEBHOOK_SECRET: "REPLACE_WITH_WEBHOOK_SECRET" },
+      "WEBHOOK_SECRET",
+    ],
+    [{ ...muxEnv, VIDEO_MUX_TOKEN_SECRET: undefined }, "VIDEO_MUX_TOKEN_SECRET"],
+    [{ ...muxEnv, VIDEO_MUX_TOKEN_ID: "not-a-uuid" }, "Mux"],
+    [{ ...muxEnv, VIDEO_MUX_WEBHOOK_SECRET: "change_me_mux_secret" }, "VIDEO_MUX_WEBHOOK_SECRET"],
+  ] as const)("fails closed on partial or invalid video configuration (%#)", (overrides, name) => {
+    expect(() => parseRuntimeConfig({ ...base, ...overrides })).toThrow(name);
+  });
+
+  it("wires the configured provider's signed webhook route and the admin routes", async () => {
+    const pool = new pg.Pool();
+    try {
+      const unconfigured = createReviewsAppHandler(
+        composeReviewsApp(pool, parseRuntimeConfig(base)),
+      );
+      const post = (handler: typeof unconfigured, path: string, headers = {}) =>
+        handler(
+          new Request(`https://reviews.example.org${path}`, {
+            method: "POST",
+            headers,
+            body: "{}",
+          }),
+        );
+      expect((await post(unconfigured, "/v1/webhooks/video/mux")).status).toBe(404);
+      expect((await post(unconfigured, "/v1/admin/syndication/deliveries/dispatch")).status).toBe(
+        401,
+      );
+      expect((await post(unconfigured, "/v1/admin/shop-app/sync")).status).toBe(404);
+
+      const clock = new TestClock();
+      const deps = composeReviewsApp(
+        pool,
+        parseRuntimeConfig({ ...base, ...cloudflareEnv }),
+        clock,
+      );
+      expect(deps.videoProcessing).toBeDefined();
+      const app = createReviewsAppHandler(deps);
+      expect((await post(app, "/v1/webhooks/video/cloudflare_stream")).status).toBe(401);
+      expect((await post(app, "/v1/webhooks/video/mux")).status).toBe(401);
+      const signature = signCloudflareStreamWebhook(
+        "{}",
+        cloudflareEnv.VIDEO_CLOUDFLARE_WEBHOOK_SECRET,
+        Math.floor(clock.now().getTime() / 1000),
+      );
+      const signed = await post(app, "/v1/webhooks/video/cloudflare_stream", {
+        "webhook-signature": signature,
+      });
+      expect(signed.status).toBe(200);
+      expect(await signed.json()).toEqual({ outcome: "ignored" });
+
+      const withShop = composeReviewsApp(pool, parseRuntimeConfig(env));
+      expect(withShop.shopAppSync).toBeDefined();
+      expect(
+        (await post(createReviewsAppHandler(withShop), "/v1/admin/shop-app/sync")).status,
+      ).toBe(401);
+    } finally {
       await pool.end();
     }
   });

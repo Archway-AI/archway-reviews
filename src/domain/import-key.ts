@@ -14,6 +14,7 @@ export const IMPORT_SOURCES = [
   "import_junip",
   "import_klaviyo",
   "import_reviewsio",
+  "shop_app",
 ] as const;
 export type ImportSource = (typeof IMPORT_SOURCES)[number];
 
@@ -225,105 +226,110 @@ function clampRating(raw: string | undefined): number {
   return Number.isInteger(n) && n >= 1 && n <= 5 ? n : 0;
 }
 
+/** One CSV record, keyed by trimmed, lower-cased header, to a row; null drops the record. */
+export type CsvRecordNormalizer = (
+  record: Readonly<Record<string, string>>,
+) => NormalizedImportRow | null;
+
+export const normalizeJudgemeRecord: CsvRecordNormalizer = (r) => {
+  const body = r.body ?? "";
+  const rating = clampRating(r.rating);
+  if (!body || rating === 0) return null;
+  const productId = r.product_id || null;
+  const productHandle = r.product_handle || null;
+  const isStore = !productId && !productHandle;
+  return {
+    source: "import_judgeme",
+    sourceId: r.id || null,
+    subjectKind: isStore ? "store" : "product",
+    productId,
+    productHandle,
+    sku: null,
+    title: r.title || null,
+    body,
+    rating,
+    submittedAt: parseDateSafe(r.review_date || r.date),
+    authorName: r.reviewer_name || r.name || null,
+    authorEmail: r.reviewer_email || r.email || null,
+    sourceStatus: normalizeStatus(r.status || r.curated),
+    replyBody: r.reply || null,
+    replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
+    replyIsPublic: true,
+    imageUrls: parseUrls(r.picture_urls || r.images),
+    vendorVerifiedClaim: (r.verified ?? "").toLowerCase() === "verified-buyer",
+  };
+};
+
 export function parseJudgemeCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText)
-    .map((r): NormalizedImportRow | null => {
-      const body = r.body ?? "";
-      const rating = clampRating(r.rating);
-      if (!body || rating === 0) return null;
-      const productId = r.product_id || null;
-      const productHandle = r.product_handle || null;
-      const isStore = !productId && !productHandle;
-      return {
-        source: "import_judgeme",
-        sourceId: r.id || null,
-        subjectKind: isStore ? "store" : "product",
-        productId,
-        productHandle,
-        sku: null,
-        title: r.title || null,
-        body,
-        rating,
-        submittedAt: parseDateSafe(r.review_date || r.date),
-        authorName: r.reviewer_name || r.name || null,
-        authorEmail: r.reviewer_email || r.email || null,
-        sourceStatus: normalizeStatus(r.status || r.curated),
-        replyBody: r.reply || null,
-        replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
-        replyIsPublic: true,
-        imageUrls: parseUrls(r.picture_urls || r.images),
-        vendorVerifiedClaim: (r.verified ?? "").toLowerCase() === "verified-buyer",
-      };
-    })
-    .filter((row): row is NormalizedImportRow => row !== null);
+  return parseCsv(csvText).map(normalizeJudgemeRecord).filter(isRow);
 }
+
+export const normalizeOkendoRecord: CsvRecordNormalizer = (r) => {
+  const body = r.body ?? "";
+  const rating = clampRating(r.rating);
+  if (!body || rating === 0) return null;
+  const handle = r.handle || null;
+  const productId = r.productid || r.product_id || null;
+  const sku = r.sku || null;
+  const isStore = handle?.toLowerCase() === "site_review" || (!handle && !productId && !sku);
+  return {
+    source: "import_okendo",
+    sourceId: r.reviewid || r.id || null,
+    subjectKind: isStore ? "store" : "product",
+    productId: isStore ? null : productId,
+    productHandle: isStore ? null : handle,
+    sku: isStore ? null : sku,
+    title: r.title || null,
+    body,
+    rating,
+    submittedAt: parseDateSafe(r.datecreated || r.date_created),
+    authorName: r.name || null,
+    authorEmail: r.email || null,
+    sourceStatus: normalizeStatus(r.status),
+    replyBody: r.reply || null,
+    replyDate: r.replydate ? parseDateSafe(r.replydate) : null,
+    replyIsPublic: (r.replyispublic ?? "true").toLowerCase() !== "false",
+    imageUrls: parseUrls(r.imageurls || r.image_urls),
+    vendorVerifiedClaim: (r.isverifiedbuyer ?? "").toLowerCase() === "true",
+  };
+};
 
 export function parseOkendoCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText)
-    .map((r): NormalizedImportRow | null => {
-      const body = r.body ?? "";
-      const rating = clampRating(r.rating);
-      if (!body || rating === 0) return null;
-      const handle = r.handle || null;
-      const productId = r.productid || r.product_id || null;
-      const sku = r.sku || null;
-      const isStore = handle?.toLowerCase() === "site_review" || (!handle && !productId && !sku);
-      return {
-        source: "import_okendo",
-        sourceId: r.reviewid || r.id || null,
-        subjectKind: isStore ? "store" : "product",
-        productId: isStore ? null : productId,
-        productHandle: isStore ? null : handle,
-        sku: isStore ? null : sku,
-        title: r.title || null,
-        body,
-        rating,
-        submittedAt: parseDateSafe(r.datecreated || r.date_created),
-        authorName: r.name || null,
-        authorEmail: r.email || null,
-        sourceStatus: normalizeStatus(r.status),
-        replyBody: r.reply || null,
-        replyDate: r.replydate ? parseDateSafe(r.replydate) : null,
-        replyIsPublic: (r.replyispublic ?? "true").toLowerCase() !== "false",
-        imageUrls: parseUrls(r.imageurls || r.image_urls),
-        vendorVerifiedClaim: (r.isverifiedbuyer ?? "").toLowerCase() === "true",
-      };
-    })
-    .filter((row): row is NormalizedImportRow => row !== null);
+  return parseCsv(csvText).map(normalizeOkendoRecord).filter(isRow);
 }
 
+export const normalizeTrustpilotRecord: CsvRecordNormalizer = (r) => {
+  const body = r.body || r.text || "";
+  const rating = clampRating(r.rating || r.stars);
+  if (!body || rating === 0) return null;
+  const sku = r.sku || null;
+  const productHandle = r.product_handle || r.handle || null;
+  const productId = r.product_id || null;
+  const isStore = !sku && !productHandle && !productId;
+  return {
+    source: "import_trustpilot",
+    sourceId: r.review_id || r.id || null,
+    subjectKind: isStore ? "store" : "product",
+    productId,
+    productHandle,
+    sku,
+    title: r.title || null,
+    body,
+    rating,
+    submittedAt: parseDateSafe(r.created_at || r.date),
+    authorName: r.consumer_name || r.name || null,
+    authorEmail: r.consumer_email || r.email || null,
+    sourceStatus: normalizeStatus(r.status),
+    replyBody: r.reply || r.company_reply || null,
+    replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
+    replyIsPublic: true,
+    imageUrls: parseUrls(r.image_urls),
+    vendorVerifiedClaim: (r.is_verified ?? "").toLowerCase() === "true",
+  };
+};
+
 export function parseTrustpilotCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText)
-    .map((r): NormalizedImportRow | null => {
-      const body = r.body || r.text || "";
-      const rating = clampRating(r.rating || r.stars);
-      if (!body || rating === 0) return null;
-      const sku = r.sku || null;
-      const productHandle = r.product_handle || r.handle || null;
-      const productId = r.product_id || null;
-      const isStore = !sku && !productHandle && !productId;
-      return {
-        source: "import_trustpilot",
-        sourceId: r.review_id || r.id || null,
-        subjectKind: isStore ? "store" : "product",
-        productId,
-        productHandle,
-        sku,
-        title: r.title || null,
-        body,
-        rating,
-        submittedAt: parseDateSafe(r.created_at || r.date),
-        authorName: r.consumer_name || r.name || null,
-        authorEmail: r.consumer_email || r.email || null,
-        sourceStatus: normalizeStatus(r.status),
-        replyBody: r.reply || r.company_reply || null,
-        replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
-        replyIsPublic: true,
-        imageUrls: parseUrls(r.image_urls),
-        vendorVerifiedClaim: (r.is_verified ?? "").toLowerCase() === "true",
-      };
-    })
-    .filter((row): row is NormalizedImportRow => row !== null);
+  return parseCsv(csvText).map(normalizeTrustpilotRecord).filter(isRow);
 }
 
 function isTruthy(raw: string | undefined): boolean {
@@ -385,68 +391,67 @@ function isRow(row: NormalizedImportRow | null): row is NormalizedImportRow {
 }
 
 /** PowerReviews CSV export (`review_id`, `page_id`, `headline`, `comments`, `nickname`, ...). */
+export const normalizePowerReviewsRecord: CsvRecordNormalizer = (r) =>
+  toNormalizedRow(
+    "import_powerreviews",
+    {
+      sourceId: r.review_id || r.pr_review_id || "",
+      productId: r.page_id || r.merchant_product_id || r.product_id || "",
+      productHandle: r.product_handle || "",
+      sku: r.sku || r.upc || "",
+      rating: r.rating ?? "",
+      title: r.headline || r.title || "",
+      body: r.comments || r.body || "",
+      authorName: r.nickname || r.author_name || "",
+      authorEmail: r.email || "",
+      submittedAt: r.created_date || r.created_at || "",
+      verified: r.is_verified_buyer || r.verified_buyer || "",
+      status: r.status ?? "",
+      replyBody: r.merchant_response || "",
+      replyDate: r.merchant_response_date || "",
+      mediaUrls: parseUrls(r.media_urls),
+    },
+    false,
+  );
+
 export function parsePowerReviewsCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText)
-    .map((r) =>
-      toNormalizedRow(
-        "import_powerreviews",
-        {
-          sourceId: r.review_id || r.pr_review_id || "",
-          productId: r.page_id || r.merchant_product_id || r.product_id || "",
-          productHandle: r.product_handle || "",
-          sku: r.sku || r.upc || "",
-          rating: r.rating ?? "",
-          title: r.headline || r.title || "",
-          body: r.comments || r.body || "",
-          authorName: r.nickname || r.author_name || "",
-          authorEmail: r.email || "",
-          submittedAt: r.created_date || r.created_at || "",
-          verified: r.is_verified_buyer || r.verified_buyer || "",
-          status: r.status ?? "",
-          replyBody: r.merchant_response || "",
-          replyDate: r.merchant_response_date || "",
-          mediaUrls: parseUrls(r.media_urls),
-        },
-        false,
-      ),
-    )
-    .filter(isRow);
+  return parseCsv(csvText).map(normalizePowerReviewsRecord).filter(isRow);
 }
 
 /** Yotpo marks site (store) reviews with this product ID in its exports. */
 const YOTPO_SITE_REVIEWS_PRODUCT_ID = "yotpo_site_reviews";
 
 /** Yotpo CSV export (`review_score`, `review_content`, `display_name`, `published`, ...). */
+export const normalizeYotpoRecord: CsvRecordNormalizer = (r) => {
+  const productId = r.product_id || "";
+  const published = (r.published ?? "").trim().toLowerCase();
+  const status =
+    published === "true" ? "published" : published === "false" ? "hidden" : (r.status ?? "");
+  return toNormalizedRow(
+    "import_yotpo",
+    {
+      sourceId: r.review_id || "",
+      productId,
+      productHandle: r.product_handle || "",
+      sku: r.sku || "",
+      rating: r.review_score || r.rating || "",
+      title: r.review_title || r.title || "",
+      body: r.review_content || r.body || "",
+      authorName: r.display_name || r.author_name || "",
+      authorEmail: r.email || "",
+      submittedAt: r.date || r.created_at || "",
+      verified: r.verified_buyer || "",
+      status,
+      replyBody: r.comment_content || "",
+      replyDate: r.comment_created_at || "",
+      mediaUrls: parseUrls(r.published_image_url),
+    },
+    productId.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID,
+  );
+};
+
 export function parseYotpoCsv(csvText: string): NormalizedImportRow[] {
-  return parseCsv(csvText)
-    .map((r) => {
-      const productId = r.product_id || "";
-      const published = (r.published ?? "").trim().toLowerCase();
-      const status =
-        published === "true" ? "published" : published === "false" ? "hidden" : (r.status ?? "");
-      return toNormalizedRow(
-        "import_yotpo",
-        {
-          sourceId: r.review_id || "",
-          productId,
-          productHandle: r.product_handle || "",
-          sku: r.sku || "",
-          rating: r.review_score || r.rating || "",
-          title: r.review_title || r.title || "",
-          body: r.review_content || r.body || "",
-          authorName: r.display_name || r.author_name || "",
-          authorEmail: r.email || "",
-          submittedAt: r.date || r.created_at || "",
-          verified: r.verified_buyer || "",
-          status,
-          replyBody: r.comment_content || "",
-          replyDate: r.comment_created_at || "",
-          mediaUrls: parseUrls(r.published_image_url),
-        },
-        productId.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID,
-      );
-    })
-    .filter(isRow);
+  return parseCsv(csvText).map(normalizeYotpoRecord).filter(isRow);
 }
 
 // --- Minimal safe XML reader ---------------------------------------------------------------------

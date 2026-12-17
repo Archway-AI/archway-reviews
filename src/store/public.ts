@@ -34,6 +34,10 @@ export interface PublicRowWithExtras extends PublicRow {
     readonly kind: string;
     readonly width: number | null;
     readonly height: number | null;
+    /** Present only on a published video whose provider asset is `ready`. */
+    readonly playbackUrl?: string;
+    readonly posterUrl?: string;
+    readonly durationMs?: number;
   }[];
 }
 
@@ -53,11 +57,17 @@ const LATERAL_EXTRAS = `
     select coalesce(
       jsonb_agg(
         jsonb_build_object('id', m.id, 'kind', m.kind, 'width', m.width, 'height', m.height)
+        || case when va.media_id is null then '{}'::jsonb else jsonb_strip_nulls(jsonb_build_object(
+          'playbackUrl', va.playback_url, 'posterUrl', va.poster_url, 'durationMs', va.duration_ms
+        )) end
         order by m.id
       ),
       '[]'::jsonb
     ) as media
     from review_media m
+    left join review_media_video_asset va
+      on va.tenant_id = m.tenant_id and va.media_id = m.id
+      and m.kind = 'video' and va.status = 'ready'
     where m.review_id = r.id and m.status = 'published'
   ) med on true`;
 

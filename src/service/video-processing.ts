@@ -367,6 +367,8 @@ async function readWebhookBody(request: Request): Promise<Uint8Array | null> {
   return Buffer.concat(chunks, size);
 }
 
+export type VideoProcessingService = ReturnType<typeof createVideoProcessingService>;
+
 export function createVideoProcessingService({
   pool,
   clock,
@@ -439,6 +441,7 @@ export function createVideoProcessingService({
         );
       }),
     );
+    return rows.length;
   }
 
   async function recordProcessingAsset(
@@ -517,8 +520,9 @@ export function createVideoProcessingService({
   }
 
   return {
-    async drainPendingVideoCleanups(tenantId: string, limit = 10) {
-      await drainVideoCleanups(tenantId, limit);
+    /** Returns how many due cleanups this call claimed, whether or not each one succeeded. */
+    drainPendingVideoCleanups(tenantId: string, limit = 10): Promise<number> {
+      return drainVideoCleanups(tenantId, limit);
     },
 
     async submitMediaForProcessing(tenantId: string, input: VideoUpload) {

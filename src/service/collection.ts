@@ -28,6 +28,7 @@ import {
 } from "../store/requests.ts";
 import { findTenantByPublicKey } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
+import type { VideoProcessingService } from "./video-processing.ts";
 
 const MAX_SUBMITS_PER_LINK_PRODUCT_DAY = 3;
 
@@ -63,6 +64,8 @@ export interface CollectionServiceDeps {
   }) => Promise<void>;
   /** Optional billing entitlement resolver gating paid media capabilities (e.g. video reviews). */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
+  /** Optional provider transcoding (Cloudflare Stream or Mux) for stored buyer videos. */
+  readonly videoProcessing?: Pick<VideoProcessingService, "submitMediaForProcessing">;
 }
 
 export interface CollectionService {
@@ -99,6 +102,8 @@ export interface CollectionService {
     readonly width: number | null;
     readonly height: number | null;
     readonly strippedMetadata: boolean;
+    /** Set for a video when provider processing is wired. `failed` keeps the stored upload. */
+    readonly videoProcessing?: "processing" | "failed";
   }>;
   submitOnsite(
     publicKey: string,
@@ -136,7 +141,7 @@ function isSignedLinkDuplicate(error: unknown): boolean {
 }
 
 export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
-  const { pool, clock, keyring, core, putMediaBlob, getEntitlements } = deps;
+  const { pool, clock, keyring, core, putMediaBlob, getEntitlements, videoProcessing } = deps;
 
   function verifyToken(token: string) {
     const res = verifyCollectionLinkToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
@@ -417,6 +422,23 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         return inserted;
       });
 
+      // After commit: the provider service locks the media row, and its failure must not lose
+      // the stored upload. A failed submission leaves the video unprocessed, never unsaved.
+      let processing: "processing" | "failed" | undefined;
+      if (kind === "video" && videoProcessing) {
+        processing = await videoProcessing
+          .submitMediaForProcessing(claims.tenantId, {
+            reviewId,
+            mediaId: saved.mediaId,
+            bytes: uploadBytes,
+            mimeType,
+          })
+          .then(
+            () => "processing" as const,
+            () => "failed" as const,
+          );
+      }
+
       return {
         mediaId: saved.mediaId,
         kind,
@@ -425,6 +447,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         width,
         height,
         strippedMetadata,
+        ...(processing ? { videoProcessing: processing } : {}),
       };
     },
 

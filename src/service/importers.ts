@@ -7,17 +7,27 @@ import { ReviewError } from "../domain/errors.ts";
 import {
   deriveImportKey,
   importKeyWindow,
+  normalizeJudgemeRecord,
+  normalizeOkendoRecord,
+  normalizePowerReviewsRecord,
+  normalizeTrustpilotRecord,
+  normalizeYotpoRecord,
   parseJudgemeCsv,
   parseOkendoCsv,
   parsePowerReviewsCsv,
   parsePowerReviewsXml,
   parseTrustpilotCsv,
   parseYotpoCsv,
+  type CsvRecordNormalizer,
   type ImportRowChunkStream,
   type ImportSource,
   type NormalizedImportRow,
 } from "../domain/import-key.ts";
 import {
+  normalizeJunipRecord,
+  normalizeKlaviyoRecord,
+  normalizeLooxRecord,
+  normalizeReviewsIoRecord,
   streamJunipCsv,
   streamKlaviyoCsv,
   streamLooxCsv,
@@ -32,6 +42,7 @@ import {
   type ScreeningState,
 } from "../domain/screening.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
+import { streamCsvRecordBatches } from "../domain/streaming-import.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
@@ -42,6 +53,32 @@ import type { ReviewCore } from "./review-core.ts";
 const IMPORT_TX_CHUNK_SIZE = 500;
 const VERIFY_ORDER_CONCURRENCY = 16;
 const MAX_IMPORT_REPORT_DETAILS = 500;
+
+/** Every CSV export the importer reads, with the review source and row normalizer it maps to. */
+const CSV_IMPORT_FORMATS = {
+  judgeme_csv: { source: "import_judgeme", normalize: normalizeJudgemeRecord },
+  okendo_csv: { source: "import_okendo", normalize: normalizeOkendoRecord },
+  trustpilot_csv: { source: "import_trustpilot", normalize: normalizeTrustpilotRecord },
+  yotpo_csv: { source: "import_yotpo", normalize: normalizeYotpoRecord },
+  powerreviews_csv: { source: "import_powerreviews", normalize: normalizePowerReviewsRecord },
+  loox_csv: { source: "import_loox", normalize: normalizeLooxRecord },
+  junip_csv: { source: "import_junip", normalize: normalizeJunipRecord },
+  klaviyo_csv: { source: "import_klaviyo", normalize: normalizeKlaviyoRecord },
+  reviewsio_csv: { source: "import_reviewsio", normalize: normalizeReviewsIoRecord },
+} as const satisfies Record<
+  string,
+  { readonly source: ImportSource; readonly normalize: CsvRecordNormalizer }
+>;
+export type CsvImportFormat = keyof typeof CSV_IMPORT_FORMATS;
+
+export interface CsvStreamImportInput {
+  readonly source: CsvImportFormat;
+  readonly chunks: AsyncIterable<Uint8Array | string> | Iterable<Uint8Array | string>;
+  /** Hex SHA-256 of the whole export, computed by the caller. Re-sending it is refused. */
+  readonly fileHash: string;
+  /** Records parsed per batch, 1 to 500. Only one batch of records is held at a time. */
+  readonly batchSize?: number;
+}
 
 export interface ImportReport {
   readonly batchId: string;
@@ -94,6 +131,8 @@ export interface ImportService {
   importJunipCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importKlaviyoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importReviewsIoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
+  /** Parses a CSV export incrementally from `chunks`, so the file is never held in memory. */
+  importCsvStream(tenantId: string, input: CsvStreamImportInput): Promise<ImportReport>;
   importNormalizedRows(
     tenantId: string,
     input: {
@@ -912,6 +951,32 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         fileHash: sha256Hex(`reviewsio:${csvText}`),
         chunks: streamReviewsIoCsv(csvText),
       }),
+    async importCsvStream(tenantId, input) {
+      const format = Object.hasOwn(CSV_IMPORT_FORMATS, input.source)
+        ? CSV_IMPORT_FORMATS[input.source]
+        : undefined;
+      const batchSize = input.batchSize ?? IMPORT_TX_CHUNK_SIZE;
+      if (
+        !format ||
+        !/^[0-9a-f]{64}$/.test(input.fileHash) ||
+        !Number.isSafeInteger(batchSize) ||
+        batchSize < 1 ||
+        batchSize > IMPORT_TX_CHUNK_SIZE
+      ) {
+        throw new ReviewError("invalid_command");
+      }
+      async function* rows(): AsyncGenerator<NormalizedImportRow[]> {
+        for await (const batch of streamCsvRecordBatches(input.chunks, batchSize)) {
+          const normalized = batch.flatMap(({ record }) => format!.normalize(record) ?? []);
+          if (normalized.length > 0) yield normalized;
+        }
+      }
+      return runImport(tenantId, {
+        source: format.source,
+        fileHash: sha256Hex(`${input.source}:${input.fileHash}`),
+        chunks: rows(),
+      });
+    },
     importNormalizedRows: (tenantId, input) =>
       runImport(tenantId, { ...input, chunks: [input.rows] }),
     importNormalizedStream: (tenantId, input) => runImport(tenantId, input),

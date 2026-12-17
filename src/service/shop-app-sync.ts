@@ -32,12 +32,7 @@ export const SHOP_APP_SYNC_KEY = "shop_app_sync";
 export const SHOP_APP_SYNC_MAX_REVIEWS = 100;
 export const SHOP_APP_INGEST_MAX_REVIEWS = 1000;
 
-/**
- * Migration 0018 adds `shop_app` to the `review_source` enum. `IMPORT_SOURCES` in
- * `domain/import-key.ts` does not list it yet (that file is outside this change), so the one
- * widening happens here, by name.
- */
-export const SHOP_APP_SOURCE = "shop_app" as ImportSource;
+export const SHOP_APP_SOURCE: ImportSource = "shop_app";
 
 const SHOP_APP_REVIEW_ID = /^[A-Za-z0-9_:./-]{1,128}$/;
 const SHOPIFY_PRODUCT_ID = /^(?:gid:\/\/shopify\/Product\/)?([0-9]{1,20})$/;

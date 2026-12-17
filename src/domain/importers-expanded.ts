@@ -6,6 +6,7 @@
 import {
   csvRecords,
   toNormalizedRow,
+  type CsvRecordNormalizer,
   type ImportSource,
   type NormalizedImportRow,
   type VendorFields,
@@ -164,6 +165,21 @@ function reviewsIoRow(r: CsvRecord): VendorRow {
     isStoreReview: isStoreType(pick(r, "review_type")) || (!productReviewId && !!storeReviewId),
   };
 }
+
+function recordNormalizer(
+  source: ImportSource,
+  toVendorRow: (r: CsvRecord) => VendorRow,
+): CsvRecordNormalizer {
+  return (record) => {
+    const { fields, isStoreReview } = toVendorRow(record);
+    return toNormalizedRow(source, fields, isStoreReview);
+  };
+}
+
+export const normalizeLooxRecord = recordNormalizer("import_loox", looxRow);
+export const normalizeJunipRecord = recordNormalizer("import_junip", junipRow);
+export const normalizeKlaviyoRecord = recordNormalizer("import_klaviyo", klaviyoRow);
+export const normalizeReviewsIoRecord = recordNormalizer("import_reviewsio", reviewsIoRow);
 
 function* streamRows(
   source: ImportSource,

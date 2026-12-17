@@ -94,6 +94,14 @@ token lookups return nothing.
 5. To enable AI review summaries and reply drafts, set `AI_PROVIDER` to `anthropic` or `openai`
    and set `AI_API_KEY` and `AI_MODEL`. Optionally set `AI_BASE_URL` and `AI_TIMEOUT_MS`
    (default 20,000 ms, range 1,000–120,000 ms). Leave all `AI_*` settings unset to disable.
+6. To transcode buyer videos, set `VIDEO_PROVIDER` to `cloudflare_stream` (with
+   `VIDEO_CLOUDFLARE_ACCOUNT_ID` and `VIDEO_CLOUDFLARE_API_TOKEN`) or `mux` (with
+   `VIDEO_MUX_TOKEN_ID` and `VIDEO_MUX_TOKEN_SECRET`). Set the provider's
+   `VIDEO_*_WEBHOOK_SECRET` (at least 16 characters) and point its webhook at
+   `POST /v1/webhooks/video/cloudflare_stream` or `POST /v1/webhooks/video/mux`. Public reads
+   add `playbackUrl`, `posterUrl` and `durationMs` to a video only once the provider reports it
+   ready. The worker retries remote video deletions, and `shop/redact` completes only after
+   every provider video is deleted. A stray or mistyped `VIDEO_*` setting stops startup.
 
 **Verify** (against the deployed origin):
 
@@ -199,6 +207,20 @@ Route both moderation actions through the authenticated BFF. Wire `ReviewsAdminA
 Check the expected checkout response for the selected host and preview media through the BFF.
 Expect `401` on unauthenticated `/v1/admin/*` requests and on an unbound
 `POST /v1/checkout-blocks/commerce-render`.
+
+### Retail syndication and Shop App (person-only admin routes)
+
+| Route                                                  | Purpose                                                   |
+| ------------------------------------------------------ | --------------------------------------------------------- |
+| `GET`/`PUT /v1/admin/syndication/targets`              | List or upsert partner targets. Credentials never return. |
+| `POST /v1/admin/syndication/targets/:targetId/disable` | Stop deliveries to a target.                              |
+| `GET`/`POST /v1/admin/syndication/deliveries`          | List deliveries, or queue `{ targetId, batchKey }`.       |
+| `POST /v1/admin/syndication/deliveries/dispatch`       | Deliver due batches now. The worker also does this.       |
+| `GET /v1/admin/syndication/gsr-eligibility`            | Google Seller Ratings eligibility report.                 |
+| `POST /v1/admin/shop-app/sync`                         | Write a product's Shop App metafield (`{ productId }`).   |
+| `POST /v1/admin/shop-app/ingest`                       | Import Shop App reviews (`{ reviews }`) as pending.       |
+
+The Shop App routes mount only when Shopify credentials are set. Machine actors get `403`.
 
 ## 5. Migrate live reviews
 

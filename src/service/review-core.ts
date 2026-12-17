@@ -271,7 +271,7 @@ export interface ReviewCore {
   /**
    * Executes resumable, chunked `shop/redact` erasure (no review-count cap) and marks
    * `tenant.redacted_at` ONLY once zero unscrubbed reviews, zero open cache-invalidation jobs,
-   * and zero pending media deletions remain.
+   * zero pending media deletions, and zero undeleted provider video assets remain.
    */
   processTenantRedaction(
     tenantId: string,
@@ -280,12 +280,14 @@ export interface ReviewCore {
       readonly batchSize?: number;
       readonly onReviewErased?: (reviewId: string) => Promise<void>;
       readonly drainCacheInvalidations?: () => Promise<void>;
+      readonly drainVideoCleanups?: () => Promise<unknown>;
     },
   ): Promise<{
     readonly completed: boolean;
     readonly remainingReviews: number;
     readonly remainingCacheJobs: number;
     readonly remainingMediaDeletes: number;
+    readonly remainingVideoCleanups: number;
   }>;
   eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
   eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
@@ -1421,6 +1423,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingReviews: 0,
           remainingCacheJobs: 0,
           remainingMediaDeletes: 0,
+          remainingVideoCleanups: 0,
         };
       }
       const batchSize = options.batchSize ?? 500;
@@ -1447,6 +1450,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingReviews: 0,
           remainingCacheJobs: 0,
           remainingMediaDeletes: 0,
+          remainingVideoCleanups: 0,
         };
       }
       if (state.redacted) {
@@ -1455,6 +1459,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingReviews: 0,
           remainingCacheJobs: 0,
           remainingMediaDeletes: 0,
+          remainingVideoCleanups: 0,
         };
       }
 
@@ -1503,6 +1508,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const drained = await core.drainPendingMediaDeletions(tenantId, batchSize);
         if (drained === 0) break;
       }
+      // Finalization deletes `review_media`, which queues each live provider video for cleanup.
+      if (options.drainVideoCleanups) {
+        await options.drainVideoCleanups().catch(() => {});
+      }
 
       // 4. Scrub operational tables and mark `redacted_at` ONLY when every review, cache purge,
       //    and object-storage blob deletion has completed.
@@ -1536,11 +1545,14 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from product_rating_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from escalation where tenant_id = $1", [tenantId]);
+        await db.query("delete from retail_syndication_delivery where tenant_id = $1", [tenantId]);
+        await db.query("delete from retail_syndication_target where tenant_id = $1", [tenantId]);
 
         const counts = await db.query<{
           remainingReviews: number;
           remainingCacheJobs: number;
           remainingMediaDeletes: number;
+          remainingVideoCleanups: number;
         }>(
           `select
              (select count(*)::int from review
@@ -1548,17 +1560,25 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              (select count(*)::int from outbox
               where tenant_id = $1 and done_at is null) as "remainingCacheJobs",
              (select count(*)::int from media_deletion_outbox
-              where tenant_id = $1 and done_at is null) as "remainingMediaDeletes"`,
+              where tenant_id = $1 and done_at is null) as "remainingMediaDeletes",
+             (select count(*)::int from review_media_video_cleanup
+              where tenant_id = $1 and completed_at is null)
+             + (select count(*)::int from review_media_video_asset
+              where tenant_id = $1 and status <> 'deleted') as "remainingVideoCleanups"`,
           [tenantId],
         );
         const remaining = counts.rows[0] ?? {
           remainingReviews: 0,
           remainingCacheJobs: 0,
           remainingMediaDeletes: 0,
+          remainingVideoCleanups: 0,
         };
         const mediaDone = !deps.deleteMediaBlob || remaining.remainingMediaDeletes === 0;
         const completed =
-          remaining.remainingReviews === 0 && remaining.remainingCacheJobs === 0 && mediaDone;
+          remaining.remainingReviews === 0 &&
+          remaining.remainingCacheJobs === 0 &&
+          mediaDone &&
+          remaining.remainingVideoCleanups === 0;
         if (completed) {
           await db.query(
             "update tenant set redacted_at = coalesce(redacted_at, $2) where id = $1",
@@ -1570,6 +1590,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingReviews: remaining.remainingReviews,
           remainingCacheJobs: remaining.remainingCacheJobs,
           remainingMediaDeletes: deps.deleteMediaBlob ? remaining.remainingMediaDeletes : 0,
+          remainingVideoCleanups: remaining.remainingVideoCleanups,
         };
       });
     },
