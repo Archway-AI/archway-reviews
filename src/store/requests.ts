@@ -160,6 +160,30 @@ export async function markOrderTimestamp(
   }
 }
 
+export async function applyCustomerConsentUpdate(
+  db: Db,
+  tenantId: string,
+  customerId: string,
+  subscribed: boolean,
+  now: Date,
+): Promise<void> {
+  await updateCustomerConsentOnOrders(db, tenantId, customerId, subscribed, now);
+  if (subscribed) {
+    // Opt-back-in lifts only the host-consent opt-out; explicit unsubscribes, bounces,
+    // complaints, and erasure suppressions stay in force.
+    await clearHostConsentSuppressions(db, tenantId, customerId);
+  } else {
+    await insertLegacySuppression(db, {
+      tenantId,
+      emailHmac: null,
+      emailKeyId: null,
+      customerId,
+      reason: "host_consent",
+      at: now,
+    });
+  }
+}
+
 export async function updateCustomerConsentOnOrders(
   db: Pick<Db, "query">,
   tenantId: string,

@@ -59,13 +59,16 @@ function tag(name: string, content: string): string {
   return `<${name}>${escapeXml(content)}</${name}>`;
 }
 
+export function reviewUrl(r: Pick<GoogleFeedReviewItem, "productUrl" | "reviewId">): string {
+  return `${r.productUrl}#review-${encodeURIComponent(r.reviewId)}`;
+}
+
 export function renderGoogleProductReviewsFeedV24(input: {
   readonly publisherName: string;
   readonly reviews: readonly GoogleFeedReviewItem[];
 }): string {
   const reviewNodes = input.reviews
     .map((r) => {
-      const reviewUrl = `${r.productUrl}#review-${encodeURIComponent(r.reviewId)}`;
       const idParts: string[] = [];
       if (r.gtin) idParts.push(`<gtins>${tag("gtin", r.gtin)}</gtins>`);
       if (r.mpn) idParts.push(`<mpns>${tag("mpn", r.mpn)}</mpns>`);
@@ -79,7 +82,7 @@ export function renderGoogleProductReviewsFeedV24(input: {
         `      ${tag("review_timestamp", r.timestampIso)}`,
         ...(r.title ? [`      ${tag("title", r.title)}`] : []),
         `      ${tag("content", r.content)}`,
-        `      <review_url type="group">${escapeXml(reviewUrl)}</review_url>`,
+        `      <review_url type="group">${escapeXml(reviewUrl(r))}</review_url>`,
         `      <ratings><overall min="1" max="5">${r.rating}</overall></ratings>`,
         "      <products>",
         "        <product>",

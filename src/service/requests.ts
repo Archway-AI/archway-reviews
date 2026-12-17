@@ -30,7 +30,6 @@ import {
   cancelOpenRequestsForEmailOrCustomer,
   cancelOpenRequestsForTenant,
   claimRequestSend,
-  clearHostConsentSuppressions,
   distinctEmailKeyIdsForRequests,
   findRequestById,
   findRequestByOrderStep,
@@ -49,7 +48,7 @@ import {
   revokeRequestOrdersForRedaction,
   scrubRequestOrdersForCustomer,
   scrubRequestsForRedaction,
-  updateCustomerConsentOnOrders,
+  applyCustomerConsentUpdate,
   updateRequestState,
   upsertRequestOrder,
   type OrderLineItemMeta,
@@ -727,21 +726,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     async handleCustomerConsentUpdate(tenantId, customerId, subscribed) {
       const now = clock.now();
       await withTenantTransaction(pool, tenantId, async (db) => {
-        await updateCustomerConsentOnOrders(db, tenantId, customerId, subscribed, now);
-        if (subscribed) {
-          // Opt-back-in lifts only the host-consent opt-out; explicit unsubscribes, bounces,
-          // complaints, and erasure suppressions stay in force.
-          await clearHostConsentSuppressions(db, tenantId, customerId);
-        } else {
-          await insertLegacySuppression(db, {
-            tenantId,
-            emailHmac: null,
-            emailKeyId: null,
-            customerId,
-            reason: "host_consent",
-            at: now,
-          });
-        }
+        await applyCustomerConsentUpdate(db, tenantId, customerId, subscribed, now);
       });
     },
 

@@ -3,6 +3,7 @@
 // review only for moderation (spam), never for its rating (16 CFR 465).
 import {
   escapeXml,
+  reviewUrl,
   renderGoogleProductReviewsFeedV24,
   type GoogleFeedReviewItem,
 } from "./google-feed.ts";
@@ -52,10 +53,6 @@ function safeJson(value: unknown): string {
     /[<>&\u2028\u2029]/g,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
-}
-
-function reviewUrl(r: SyndicationReviewRecord): string {
-  return `${r.productUrl}#review-${encodeURIComponent(r.reviewId)}`;
 }
 
 function reviewerName(r: SyndicationReviewRecord): string {
