@@ -1,7 +1,10 @@
 import type pg from "pg";
 import { isSafeKey } from "../domain/content.ts";
 import { ReviewError } from "../domain/errors.ts";
-import { parseProductGroupMemberInput } from "../domain/product-groups.ts";
+import {
+  parseProductGroupMemberInput,
+  PRODUCT_GROUP_CACHE_TAG_PREFIX,
+} from "../domain/product-groups.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
 import { withTenantTransaction } from "../store/db.ts";
@@ -22,10 +25,10 @@ export interface ProductGroupsHandlerDeps {
 
 const NOT_FOUND = { error: "not_found" } as const;
 
-function publicJson(body: unknown, productId: string, groupKeys: readonly string[]): Response {
+function publicJson(body: unknown, productId: string, groupIds: readonly string[]): Response {
   const tags = [
     ...(isSafeKey(productId) ? [`product:${productId}`] : []),
-    ...groupKeys.filter(isSafeKey).map((key) => `group:${key}`),
+    ...groupIds.map((id) => `${PRODUCT_GROUP_CACHE_TAG_PREFIX}${id}`),
   ];
   return new Response(JSON.stringify(body), {
     status: 200,
@@ -101,19 +104,19 @@ export function createProductGroupsHandler(
 
     try {
       if (view === "group-rollup") {
-        const rollup = await productGroups.rollup(tenant.id, productId);
-        return publicJson(rollup, productId, rollup.groupKeys);
+        const { rollup, groupIds } = await productGroups.rollupWithGroupIds(tenant.id, productId);
+        return publicJson(rollup, productId, groupIds);
       }
       const url = new URL(request.url);
       const limit = parseIntParam(url.searchParams.get("limit")) ?? 20;
       const offset = parseIntParam(url.searchParams.get("offset")) ?? 0;
-      const [reviews, rollup] = await Promise.all([
-        productGroups.sharedReviews(tenant.id, productId, { limit, offset }),
-        productGroups.rollup(tenant.id, productId),
-      ]);
+      const { reviews, groupIds } = await productGroups.sharedReviewPage(tenant.id, productId, {
+        limit,
+        offset,
+      });
       // Another store's tenant id is an internal handle, not storefront data.
       const shown = reviews.map(({ sourceTenantId: _hidden, ...review }) => review);
-      return publicJson({ productId, limit, offset, reviews: shown }, productId, rollup.groupKeys);
+      return publicJson({ productId, limit, offset, reviews: shown }, productId, groupIds);
     } catch (error) {
       if (error instanceof ReviewError && error.code === "invalid_command") {
         return reviewErrorResponse(error);

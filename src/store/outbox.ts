@@ -1,3 +1,4 @@
+import { PRODUCT_GROUP_CACHE_TAG_PREFIX } from "../domain/product-groups.ts";
 import type { Db } from "./db.ts";
 
 export const OUTBOX_KINDS = [
@@ -77,18 +78,42 @@ export async function enqueueMany(db: Db, items: readonly EnqueueOutboxInput[]):
     }
   }
   if (tenantIds.length === 0) return;
+  // A product's reviews flow out through its own memberships, including to targets of shares of those groups.
   await db.query(
-    `insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
-     select * from unnest(
-       $1::uuid[],
-       $2::uuid[],
-       $3::outbox_kind[],
-       $4::text[],
-       $5::text[],
-       $6::jsonb[],
-       $7::timestamptz[]
-     )`,
-    [tenantIds, reviewIds, kinds, productIds, causes, payloads, createdAts],
+    `with jobs as (
+       select * from unnest(
+         $1::uuid[], $2::uuid[], $3::outbox_kind[], $4::text[], $5::text[], $6::jsonb[], $7::timestamptz[]
+       ) with ordinality as j(tenant_id, review_id, kind, product_id, cause, payload, created_at, job_order)
+     ), purge_products as (
+       select distinct tenant_id, product_id from jobs
+       where kind = 'purge_cdn' and product_id is not null
+     ), group_tags as (
+       select p.tenant_id, p.product_id,
+         jsonb_agg($8::text || m.group_id::text order by m.group_id) as tags
+       from purge_products p
+       join product_review_group_member m on m.tenant_id = p.tenant_id and m.product_id = p.product_id
+       group by p.tenant_id, p.product_id
+     )
+     insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
+     select j.tenant_id, j.review_id, j.kind, j.product_id, j.cause,
+       case when g.tags is null then j.payload
+         else jsonb_set(j.payload, '{surrogateKeys}', (j.payload -> 'surrogateKeys') || g.tags)
+       end,
+       j.created_at
+     from jobs j
+     left join group_tags g
+       on j.kind = 'purge_cdn' and g.tenant_id = j.tenant_id and g.product_id = j.product_id
+     order by j.job_order`,
+    [
+      tenantIds,
+      reviewIds,
+      kinds,
+      productIds,
+      causes,
+      payloads,
+      createdAts,
+      PRODUCT_GROUP_CACHE_TAG_PREFIX,
+    ],
   );
 }
 
@@ -104,7 +129,7 @@ export async function listOutbox(
   const { rows } = await db.query<OutboxJob>(
     `select id::text, review_id as "reviewId", kind, product_id as "productId", cause, payload,
        created_at as "createdAt", done_at as "doneAt"
-     from outbox where tenant_id = $1 ${options.open ? "and done_at is null" : ""} order by id`,
+     from outbox where tenant_id = $1 ${options.open ? "and done_at is null" : ""} order by outbox.id`,
     [tenantId],
   );
   return rows;

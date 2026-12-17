@@ -383,7 +383,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       );
       expect(pdpRes.status).toBe(200);
       expect(pdpRes.headers.get("cache-tag")).toBe(`product:prod-storybook-1,review:${reviewId}`);
-      await h.deps.productGroups.upsertGroup(tenant.id, {
+      const group = await h.deps.productGroups.upsertGroup(tenant.id, {
         groupKey: "books",
         scope: "sku_family",
         title: "Books",
@@ -398,7 +398,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         const tags =
           view === "qa"
             ? ["product:prod-storybook-1"]
-            : ["product:prod-storybook-1", "group:books"];
+            : ["product:prod-storybook-1", `group:${group.id}`];
         expect(res.headers.get("surrogate-key")).toBe(tags.join(" "));
         expect(res.headers.get("cache-tag")).toBe(tags.join(","));
       }

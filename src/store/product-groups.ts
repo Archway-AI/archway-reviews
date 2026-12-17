@@ -53,6 +53,8 @@ const SOURCES_CTE = `
     join review_revision v on v.review_id = r.id and v.n = r.published_revision
   )`;
 
+const FEEDING_GROUP_IDS = `array(select group_id from feeding_groups order by group_id) as "groupIds"`;
+
 const GROUP_COLUMNS = `
   g.id, g.group_key as "groupKey", g.scope, g.title,
   g.created_at as "createdAt", g.updated_at as "updatedAt",
@@ -264,8 +266,9 @@ export async function queryProductGroupRollup(
   db: Query,
   tenantId: string,
   productId: string,
-): Promise<ProductGroupRatingRollup> {
+): Promise<{ rollup: ProductGroupRatingRollup; groupIds: readonly string[] }> {
   const { rows } = await db.query<{
+    groupIds: string[];
     groupKeys: string[];
     h1: number;
     h2: number;
@@ -278,6 +281,7 @@ export async function queryProductGroupRollup(
   }>(
     `with ${SOURCES_CTE}
      select
+       ${FEEDING_GROUP_IDS},
        coalesce(
          (select array_agg(distinct g.group_key order by g.group_key)
           from feeding_groups f
@@ -296,50 +300,65 @@ export async function queryProductGroupRollup(
     [tenantId, productId],
   );
   const row = rows[0];
-  return rollupFromCounts({
-    productId,
-    groupKeys: row?.groupKeys ?? [],
-    histogram: {
-      1: row?.h1 ?? 0,
-      2: row?.h2 ?? 0,
-      3: row?.h3 ?? 0,
-      4: row?.h4 ?? 0,
-      5: row?.h5 ?? 0,
-    },
-    verifiedCount: row?.verifiedCount ?? 0,
-    verifiedRatingSum: row?.verifiedRatingSum ?? 0,
-    includesCrossStoreShares: row?.crossStore ?? false,
-  });
+  return {
+    groupIds: row?.groupIds ?? [],
+    rollup: rollupFromCounts({
+      productId,
+      groupKeys: row?.groupKeys ?? [],
+      histogram: {
+        1: row?.h1 ?? 0,
+        2: row?.h2 ?? 0,
+        3: row?.h3 ?? 0,
+        4: row?.h4 ?? 0,
+        5: row?.h5 ?? 0,
+      },
+      verifiedCount: row?.verifiedCount ?? 0,
+      verifiedRatingSum: row?.verifiedRatingSum ?? 0,
+      includesCrossStoreShares: row?.crossStore ?? false,
+    }),
+  };
 }
 
-/** Deduplicated published reviews for a product's storefront, newest published first. */
+/** Deduplicated published reviews, newest first, with group metadata even on an empty page. */
 export async function querySharedProductReviews(
   db: Query,
   tenantId: string,
   productId: string,
   options: { readonly limit?: number; readonly offset?: number } = {},
-): Promise<readonly SharedProductReviewItem[]> {
-  const { rows } = await db.query<SharedProductReviewItem>(
+): Promise<{ reviews: readonly SharedProductReviewItem[]; groupIds: readonly string[] }> {
+  const { rows } = await db.query<
+    ({ id: null } | SharedProductReviewItem) & { groupIds: string[] }
+  >(
     `with ${SOURCES_CTE}
-     select
-       id,
-       tenant_id as "sourceTenantId",
-       product_id as "sourceProductId",
-       (tenant_id = $1::uuid and product_id <> $2::text) as "isSharedFromSibling",
-       (tenant_id <> $1::uuid) as "isCrossStoreShare",
-       rating, title, body,
-       author_display_name as "authorDisplayName",
-       verified as "verifiedBuyer",
-       case affiliation
-         when 'employee' then 'Employee of this brand'
-         when 'affiliated' then 'Affiliated with this brand'
-       end as "insiderLabel",
-       incentive_disclosed as "incentiveDisclosed",
-       published_at as "publishedAt"
-     from shared_reviews
-     order by published_at desc nulls last, id desc
-     limit $3 offset $4`,
+     select metadata.*, page.*
+     from (select ${FEEDING_GROUP_IDS}) metadata
+     left join (
+       select
+         id,
+         tenant_id as "sourceTenantId",
+         product_id as "sourceProductId",
+         (tenant_id = $1::uuid and product_id <> $2::text) as "isSharedFromSibling",
+         (tenant_id <> $1::uuid) as "isCrossStoreShare",
+         rating, title, body,
+         author_display_name as "authorDisplayName",
+         verified as "verifiedBuyer",
+         case affiliation
+           when 'employee' then 'Employee of this brand'
+           when 'affiliated' then 'Affiliated with this brand'
+         end as "insiderLabel",
+         incentive_disclosed as "incentiveDisclosed",
+         published_at as "publishedAt"
+       from shared_reviews
+       order by published_at desc nulls last, id desc
+       limit $3 offset $4
+     ) page on true
+     order by page."publishedAt" desc nulls last, page.id desc`,
     [tenantId, productId, options.limit ?? 20, options.offset ?? 0],
   );
-  return rows;
+  return {
+    reviews: rows.flatMap(({ groupIds: _groupIds, ...review }) =>
+      review.id === null ? [] : [review],
+    ),
+    groupIds: rows[0]?.groupIds ?? [],
+  };
 }

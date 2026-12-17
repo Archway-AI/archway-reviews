@@ -25,6 +25,7 @@ export type ProductGroupMemberRole = (typeof PRODUCT_GROUP_MEMBER_ROLES)[number]
 
 export const MAX_GROUP_TITLE_CHARS = 200;
 export const MAX_GROUP_MEMBERS_PER_CALL = 500;
+export const PRODUCT_GROUP_CACHE_TAG_PREFIX = "group:";
 
 export interface ProductGroupInput {
   readonly groupKey: string;

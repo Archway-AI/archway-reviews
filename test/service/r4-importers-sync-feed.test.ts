@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createGoogleFeedHandler } from "../../src/api/google-feed.ts";
 import type { NormalizedImportRow } from "../../src/domain/import-key.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createCdnPurgeAdapter } from "../../src/service/cdn-purge.ts";
 import { createGoogleFeedService } from "../../src/service/google-feed.ts";
 import { createImportService } from "../../src/service/importers.ts";
 import { createRatingSyncService } from "../../src/service/rating-sync.ts";
@@ -267,6 +268,100 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     revalidatedChunks.length = 0;
     await sync.revalidateTagsInChunks(Array.from({ length: 25 }, (_, i) => `product:p-${i}`));
     expect(revalidatedChunks.map((c) => c.length)).toEqual([20, 5]);
+  });
+
+  it("resumes only unconfirmed CDN and storefront batches after a 429", async () => {
+    const { id: tenantId } = await w.tenant();
+    const expected = new Set<string>();
+    const reviewIds: string[] = [];
+    for (let i = 0; i < 40; i++) {
+      const productId = i < 4 ? `pair-${i % 2}` : `product-${i}`;
+      const { reviewId } = await w.core.submitReview(
+        tenantId,
+        reviewInput({
+          subject: { kind: "product", productId },
+          order: { orderId: `order-${i}`, lineItemId: `line-${i}` },
+        }),
+      );
+      await w.decide(tenantId, reviewId, { action: "publish" }, lead, `publish-${i}`);
+      expected.add(`review:${reviewId}`);
+      expected.add(`product:${productId}`);
+      reviewIds.push(reviewId);
+    }
+
+    const cdn: string[][] = [];
+    const storefront: string[][] = [];
+    const sync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      purgeCdn: createCdnPurgeAdapter({
+        provider: "cloudflare",
+        zoneId: "test-zone",
+        apiToken: "local-test",
+        fetchImpl: async (_url, init) => {
+          cdn.push(JSON.parse(String(init?.body)).tags);
+          return cdn.length === 2
+            ? new Response(null, { status: 429 })
+            : Response.json({ success: true });
+        },
+      }).toPurgeCdnCallback(),
+      revalidateStorefront: async (tags) => {
+        storefront.push([...tags]);
+        if (storefront.length === 2) throw new Error("Storefront 429");
+      },
+    });
+
+    await expect(sync.drainOutbox(tenantId)).rejects.toThrow("cloudflare purge returned HTTP 429");
+    const open = await w.core.outbox(tenantId, { open: true });
+    expect(open.filter((j) => j.kind === "purge_cdn")).toHaveLength(24);
+    expect(open.filter((j) => j.kind === "purge_cdn").map((j) => j.reviewId)).toEqual(
+      reviewIds.slice(16),
+    );
+    expect(open.filter((j) => j.kind === "revalidate_storefront").map((j) => j.reviewId)).toEqual(
+      reviewIds.slice(11),
+    );
+
+    expect(cdn).toEqual([[...expected].slice(0, 30), [...expected].slice(30, 60)]);
+    expect(storefront).toEqual([[...expected].slice(0, 20), [...expected].slice(20, 40)]);
+    expect(await sync.drainOutbox(tenantId)).toBe(24 + 29);
+    expect(cdn.slice(2).flat()).toEqual([...expected].slice(30));
+    expect(storefront.slice(2).flat()).toEqual([...expected].slice(20));
+    expect(await sync.drainOutbox(tenantId)).toBe(0);
+  });
+
+  it("keeps a single purge job pending until all of its keys have succeeded", async () => {
+    const { id: tenantId } = await w.tenant();
+    const { reviewId } = await w.core.submitReview(tenantId, reviewInput());
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, "publish-many-groups");
+    const keys = Array.from({ length: 257 }, (_, i) => `group:${i}`);
+    await w.pool.query(
+      "update outbox set payload = jsonb_set(payload, '{surrogateKeys}', $2::jsonb) where tenant_id = $1 and kind = 'purge_cdn'",
+      [tenantId, JSON.stringify(keys)],
+    );
+    const batches: string[][] = [];
+    const sync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      purgeCdn: createCdnPurgeAdapter({
+        provider: "fastly",
+        serviceId: "test-service",
+        apiKey: "local-test",
+        fetchImpl: async (_url, init) => {
+          const header = new Headers(init?.headers).get("Surrogate-Key");
+          batches.push(header!.split(" "));
+          return new Response(null, { status: batches.length === 2 ? 429 : 204 });
+        },
+      }).toPurgeCdnCallback(),
+    });
+    await expect(sync.drainOutbox(tenantId)).rejects.toThrow("fastly purge returned HTTP 429");
+    const pending = await w.core.outbox(tenantId, { open: true });
+    expect(pending.filter((j) => j.kind === "purge_cdn")).toHaveLength(1);
+    expect(batches).toEqual([keys.slice(0, 256), keys.slice(256)]);
+    expect(await sync.drainOutbox(tenantId)).toBe(1);
+    expect(batches.slice(2).flat()).toEqual(keys);
+    expect(await sync.drainOutbox(tenantId)).toBe(0);
   });
 
   it("records no sync receipt and leaves the job pending when the host metafield write rejects", async () => {

@@ -93,9 +93,12 @@ export function createCdnPurgeAdapter(config: CdnPurgeAdapterDeps) {
   return {
     purge,
     toPurgeCdnCallback(): NonNullable<RatingSyncServiceDeps["purgeCdn"]> {
-      return async (keys) => {
-        await purge(keys);
-      };
+      return Object.assign(
+        async (keys: readonly string[]) => {
+          await purge(keys);
+        },
+        { maxTagsPerRequest: limit },
+      );
     },
   };
 }
