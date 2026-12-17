@@ -43,6 +43,13 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     personOnly: true,
   },
   {
+    name: "reviews_moderation_media_decide",
+    description:
+      "Reject or restore an individual review photo/video without rejecting the entire review (person-only, strictly rating-blind).",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
     name: "reviews_reply_post",
     description: "Post a public, private-emailed, or internal reply after FTC 465.7(a) lint.",
     readOnly: false,
@@ -319,6 +326,21 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
             args.command,
             auth.actor,
             args.commandId,
+          );
+        }
+
+        case "reviews_moderation_media_decide": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          if (typeof args.reviewId !== "string" || typeof args.mediaId !== "string") {
+            throw new ReviewError("invalid_command", { field: "reviewId|mediaId" });
+          }
+          const { reviewId: _r, mediaId: _m, ...command } = args;
+          return deps.core.moderateMedia(
+            auth.tenantId,
+            args.reviewId,
+            args.mediaId,
+            command,
+            auth.actor,
           );
         }
 

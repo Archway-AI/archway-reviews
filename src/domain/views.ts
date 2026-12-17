@@ -1,8 +1,49 @@
 import type { PublicationState } from "./publication.ts";
+import { err, ok, type Result } from "./result.ts";
 import type { FlagCheck, FlagStatus, ScreeningState } from "./screening.ts";
 
 // Rating-blind moderation (RV2 §0.4): a decision screen shows stars only after a decision. So the
 // types for an undecided review and an undecided revision have no rating field at all.
+
+export const MEDIA_STATUSES = ["pending", "published", "rejected"] as const;
+export type MediaStatus = (typeof MEDIA_STATUSES)[number];
+
+/** One attached buyer photo or video as shown in the rating-blind moderation queue. */
+export interface ModerationMediaView {
+  readonly id: string;
+  readonly kind: "image" | "video";
+  readonly status: MediaStatus;
+  readonly width: number | null;
+  readonly height: number | null;
+}
+
+export const MEDIA_MODERATION_ACTIONS = ["reject", "restore"] as const;
+export type MediaModerationAction = (typeof MEDIA_MODERATION_ACTIONS)[number];
+
+/** Per-media moderation command. Strictly rating-blind; unknown fields are refused at runtime. */
+export interface MediaModerationCommand {
+  readonly action: MediaModerationAction;
+}
+
+export type MediaModerationParseError = {
+  readonly code: "invalid_command" | "unknown_action" | "unknown_field";
+  readonly field: string;
+};
+
+export function parseMediaModerationCommand(
+  input: unknown,
+): Result<MediaModerationCommand, MediaModerationParseError> {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return err({ code: "invalid_command", field: "" });
+  }
+  const record = input as Record<string, unknown>;
+  const extra = Object.keys(record).find((key) => key !== "action");
+  if (extra !== undefined) return err({ code: "unknown_field", field: extra });
+  if (record.action === "reject" || record.action === "restore") {
+    return ok({ action: record.action });
+  }
+  return err({ code: "unknown_action", field: "action" });
+}
 
 export interface FlagView {
   readonly id: string;
@@ -30,6 +71,7 @@ export interface BlindReviewView {
   readonly state: PublicationState;
   readonly submittedAt: Date;
   readonly pending: BlindRevisionView;
+  readonly media?: readonly ModerationMediaView[];
 }
 
 /** The revision the public sees. It has a rating because a person or a rule has decided on it. */

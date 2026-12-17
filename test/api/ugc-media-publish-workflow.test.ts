@@ -1159,4 +1159,370 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       await h.close();
     }
   });
+
+  it("exposes pending media in admin moderation queue/item, serves authenticated admin preview, and lets a person reject or restore individual media without rejecting the review", async () => {
+    const h = await createUgcHarness();
+    try {
+      const {
+        tenant,
+        linkToken,
+        reviewId,
+        uploaded: photoKeep,
+      } = await h.setupDeliveredOrderWithPhoto({
+        shopDomain: "ugc-admin-media.myshopify.com",
+        orderNum: 7009,
+        customerNum: 809,
+        webhookPrefix: "wh-ugc-admin-media",
+      });
+
+      // Upload a second photo to the same pending review so we can reject one and keep the other.
+      const secondUploadRes = await fetch(
+        `${h.baseUrl}/v1/collect/${encodeURIComponent(linkToken)}/reviews/${reviewId}/media`,
+        {
+          method: "POST",
+          headers: { "content-type": "image/png" },
+          body: Buffer.from(makeExifPng()),
+        },
+      );
+      expect(secondUploadRes.status).toBe(201);
+      const photoReject = (await secondUploadRes.json()) as { mediaId: string };
+
+      // 1. Admin queue & single item views expose both pending photos, strictly rating-blind and
+      //    without leaking internal storage keys.
+      const queueRes = await fetch(`${h.baseUrl}/v1/admin/moderation/queue`, {
+        headers: adminHeaders(
+          h.adminSecret,
+          "GET",
+          "/v1/admin/moderation/queue",
+          tenant.id,
+          h.w.clock.now().getTime(),
+          "",
+          MODERATOR_CALLER,
+        ),
+      });
+      expect(queueRes.status).toBe(200);
+      const queue = (await queueRes.json()) as Array<{
+        review: {
+          id: string;
+          media?: Array<{
+            id: string;
+            kind: string;
+            status: string;
+            width: number | null;
+            height: number | null;
+          }>;
+        };
+      }>;
+      const queued = queue.find((item) => item.review.id === reviewId);
+      expect(queued?.review.media).toHaveLength(2);
+      expect(queued?.review.media?.map((m) => m.status)).toEqual(["pending", "pending"]);
+      expect(JSON.stringify(queued)).not.toMatch(/rating|storageKey|storage_key/i);
+
+      const itemPath = `/v1/admin/moderation/items/${reviewId}`;
+      const itemRes = await fetch(`${h.baseUrl}${itemPath}`, {
+        headers: adminHeaders(
+          h.adminSecret,
+          "GET",
+          itemPath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          "",
+          AGENT_CALLER,
+        ),
+      });
+      expect(itemRes.status).toBe(200);
+      const itemBody = (await itemRes.json()) as {
+        review: { media?: Array<{ id: string; status: string }> };
+      };
+      expect(itemBody.review.media?.map((m) => m.id).toSorted()).toEqual(
+        [photoKeep.mediaId, photoReject.mediaId].toSorted(),
+      );
+
+      // 2. Authenticated admin preview serves sanitized pending bytes with no-store + sandbox CSP,
+      //    while unauthenticated and public media endpoints fail closed.
+      const previewPath = `/v1/admin/moderation/items/${reviewId}/media/${photoReject.mediaId}`;
+      expect((await fetch(`${h.baseUrl}${previewPath}`)).status).toBe(401);
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${photoReject.mediaId}`)).status,
+      ).toBe(404);
+      const previewRes = await fetch(`${h.baseUrl}${previewPath}`, {
+        headers: adminHeaders(
+          h.adminSecret,
+          "GET",
+          previewPath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          "",
+          MODERATOR_CALLER,
+        ),
+      });
+      expect(previewRes.status).toBe(200);
+      expect(previewRes.headers.get("content-type")).toBe("image/png");
+      expect(previewRes.headers.get("cache-control")).toBe("no-store");
+      expect(previewRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+      const previewBytes = Buffer.from(await previewRes.arrayBuffer());
+      expect(previewBytes.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+      expect(previewBytes.toString("latin1")).not.toContain("GPS_SECRET_COORD");
+
+      // 3. Per-media moderation is person-only and refuses rating fields (FTC 16 CFR 465).
+      const mediaDecidePath = `/v1/admin/moderation/items/${reviewId}/media/${photoReject.mediaId}/decide`;
+      const rejectBody = JSON.stringify({ action: "reject" });
+      expect(
+        (
+          await fetch(`${h.baseUrl}${mediaDecidePath}`, {
+            method: "POST",
+            headers: adminHeaders(
+              h.adminSecret,
+              "POST",
+              mediaDecidePath,
+              tenant.id,
+              h.w.clock.now().getTime(),
+              rejectBody,
+              AGENT_CALLER,
+            ),
+            body: rejectBody,
+          })
+        ).status,
+      ).toBe(403);
+
+      const ratingBody = JSON.stringify({ action: "reject", rating: 1 });
+      const withRating = await fetch(`${h.baseUrl}${mediaDecidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          mediaDecidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          ratingBody,
+          MODERATOR_CALLER,
+        ),
+        body: ratingBody,
+      });
+      expect(withRating.status).toBe(400);
+      expect(await withRating.json()).toMatchObject({ error: "unknown_field" });
+
+      const rejectedMediaRes = await fetch(`${h.baseUrl}${mediaDecidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          mediaDecidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          rejectBody,
+          MODERATOR_CALLER,
+        ),
+        body: rejectBody,
+      });
+      expect(rejectedMediaRes.status).toBe(200);
+      expect(await rejectedMediaRes.json()).toMatchObject({
+        id: photoReject.mediaId,
+        kind: "image",
+        status: "rejected",
+        width: 24,
+        height: 18,
+      });
+
+      // 4. Publish the review -> keeps photoReject rejected, promotes photoKeep to published.
+      const decidePath = `/v1/admin/moderation/items/${reviewId}/decide`;
+      const pubBody = JSON.stringify({
+        commandId: "cmd-admin-media-pub-1",
+        decision: { action: "publish", revision: 1 },
+      });
+      expect(
+        (
+          await fetch(`${h.baseUrl}${decidePath}`, {
+            method: "POST",
+            headers: adminHeaders(
+              h.adminSecret,
+              "POST",
+              decidePath,
+              tenant.id,
+              h.w.clock.now().getTime(),
+              pubBody,
+              MODERATOR_CALLER,
+            ),
+            body: pubBody,
+          })
+        ).status,
+      ).toBe(200);
+
+      const pdp = (await (
+        await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`)
+      ).json()) as { reviews: WidgetReviewItem[]; summary: WidgetRatingSummary };
+      expect(pdp.reviews).toHaveLength(1);
+      expect(pdp.reviews[0]!.media.map((m) => m.id)).toEqual([photoKeep.mediaId]);
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${photoKeep.mediaId}`)).status,
+      ).toBe(200);
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${photoReject.mediaId}`)).status,
+      ).toBe(404);
+
+      // 5. Post-publish reject & restore on photoKeep immediately update storefront visibility
+      //    and enqueue cache invalidation jobs.
+      const keepDecidePath = `/v1/admin/moderation/items/${reviewId}/media/${photoKeep.mediaId}/decide`;
+      const outboxBefore = (await h.deps.core.outbox(tenant.id)).length;
+      const postRejectRes = await fetch(`${h.baseUrl}${keepDecidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          keepDecidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          rejectBody,
+          LEAD_CALLER,
+        ),
+        body: rejectBody,
+      });
+      expect(postRejectRes.status).toBe(200);
+      expect(await postRejectRes.json()).toMatchObject({
+        id: photoKeep.mediaId,
+        status: "rejected",
+      });
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${photoKeep.mediaId}`)).status,
+      ).toBe(404);
+      expect((await h.deps.core.outbox(tenant.id)).length).toBeGreaterThan(outboxBefore);
+
+      const restoreBody = JSON.stringify({ action: "restore" });
+      const postRestoreRes = await fetch(`${h.baseUrl}${keepDecidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          keepDecidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          restoreBody,
+          LEAD_CALLER,
+        ),
+        body: restoreBody,
+      });
+      expect(postRestoreRes.status).toBe(200);
+      expect(await postRestoreRes.json()).toMatchObject({
+        id: photoKeep.mediaId,
+        status: "published",
+      });
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${photoKeep.mediaId}`)).status,
+      ).toBe(200);
+
+      // 6. After erasure, admin preview returns 404 and per-media decide fails closed with 409.
+      await h.deps.core.eraseReview(tenant.id, reviewId);
+      expect(
+        (
+          await fetch(`${h.baseUrl}${previewPath}`, {
+            headers: adminHeaders(
+              h.adminSecret,
+              "GET",
+              previewPath,
+              tenant.id,
+              h.w.clock.now().getTime(),
+              "",
+              MODERATOR_CALLER,
+            ),
+          })
+        ).status,
+      ).toBe(404);
+      const afterEraseDecide = await fetch(`${h.baseUrl}${keepDecidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          keepDecidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          restoreBody,
+          LEAD_CALLER,
+        ),
+        body: restoreBody,
+      });
+      expect(afterEraseDecide.status).toBe(409);
+      expect(await afterEraseDecide.json()).toMatchObject({ error: "illegal_transition" });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("exposes person-only reviews_moderation_media_decide MCP tool that refuses agents and rating fields", async () => {
+    const h = await createUgcHarness();
+    try {
+      const { tenant, reviewId, uploaded } = await h.setupDeliveredOrderWithPhoto({
+        shopDomain: "ugc-mcp-media.myshopify.com",
+        orderNum: 7010,
+        customerNum: 810,
+        webhookPrefix: "wh-ugc-mcp-media",
+      });
+
+      const mcpCall = (body: unknown, caller: AdminCaller) => {
+        const raw = JSON.stringify(body);
+        return fetch(`${h.baseUrl}/v1/mcp`, {
+          method: "POST",
+          headers: adminHeaders(
+            h.adminSecret,
+            "POST",
+            "/v1/mcp",
+            tenant.id,
+            h.w.clock.now().getTime(),
+            raw,
+            caller,
+          ),
+          body: raw,
+        });
+      };
+
+      expect(
+        (
+          await mcpCall(
+            {
+              tool: "reviews_moderation_media_decide",
+              arguments: { reviewId, mediaId: uploaded.mediaId, action: "reject" },
+            },
+            AGENT_CALLER,
+          )
+        ).status,
+      ).toBe(403);
+
+      expect(
+        (
+          await mcpCall(
+            {
+              tool: "reviews_moderation_media_decide",
+              arguments: { reviewId, mediaId: uploaded.mediaId, action: "reject", rating: 1 },
+            },
+            MODERATOR_CALLER,
+          )
+        ).status,
+      ).toBe(400);
+
+      const rejRes = await mcpCall(
+        {
+          tool: "reviews_moderation_media_decide",
+          arguments: { reviewId, mediaId: uploaded.mediaId, action: "reject" },
+        },
+        MODERATOR_CALLER,
+      );
+      expect(rejRes.status).toBe(200);
+      expect(await rejRes.json()).toMatchObject({
+        result: { id: uploaded.mediaId, status: "rejected" },
+      });
+
+      const restoreRes = await mcpCall(
+        {
+          tool: "reviews_moderation_media_decide",
+          arguments: { reviewId, mediaId: uploaded.mediaId, action: "restore" },
+        },
+        MODERATOR_CALLER,
+      );
+      expect(restoreRes.status).toBe(200);
+      expect(await restoreRes.json()).toMatchObject({
+        result: { id: uploaded.mediaId, status: "pending" },
+      });
+    } finally {
+      await h.close();
+    }
+  });
 });

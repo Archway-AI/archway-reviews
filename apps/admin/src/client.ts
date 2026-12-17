@@ -15,7 +15,11 @@ import type {
 import type { ReviewAttribute, SummaryOutput } from "../../../src/domain/qa-and-ai.ts";
 import type { ReplyLintResult } from "../../../src/domain/reply-lint.ts";
 import type { SyndicationChannel } from "../../../src/domain/syndication-feed.ts";
-import type { ModerationItem } from "../../../src/domain/views.ts";
+import type {
+  MediaModerationAction,
+  ModerationItem,
+  ModerationMediaView,
+} from "../../../src/domain/views.ts";
 import type { ImportReport } from "../../../src/service/importers.ts";
 
 export const ADMIN_IMPORT_FORMATS = [
@@ -196,6 +200,16 @@ export interface ReviewsAdminClient {
     reviewId: string,
     input: { readonly decision: unknown; readonly commandId: string },
   ): Promise<unknown>;
+  moderateReviewMedia(
+    reviewId: string,
+    mediaId: string,
+    action: MediaModerationAction,
+  ): Promise<ModerationMediaView>;
+  getModerationMediaPreviewUrl(reviewId: string, mediaId: string): string;
+  fetchModerationMediaPreview(
+    reviewId: string,
+    mediaId: string,
+  ): Promise<{ readonly contentType: string; readonly bytes: Uint8Array }>;
   postReply(
     reviewId: string,
     input: {
@@ -342,6 +356,40 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     },
     decideReview: (reviewId, input) =>
       call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/decide`, input),
+    moderateReviewMedia: (reviewId, mediaId, action) =>
+      call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/media/${seg(mediaId)}/decide`, {
+        action,
+      }),
+    getModerationMediaPreviewUrl: (reviewId, mediaId) =>
+      `${base}/v1/admin/moderation/items/${seg(reviewId)}/media/${seg(mediaId)}`,
+    async fetchModerationMediaPreview(reviewId, mediaId) {
+      const path = `/v1/admin/moderation/items/${seg(reviewId)}/media/${seg(mediaId)}`;
+      const extra = config.getHeaders ? await config.getHeaders() : {};
+      const res = await doFetch(`${base}${path}`, { method: "GET", headers: extra });
+      if (!res.ok) {
+        let code = "http_error";
+        let detail: unknown;
+        try {
+          const parsed: unknown = await res.json();
+          if (isRecord(parsed) && typeof parsed.error === "string") {
+            code = parsed.error;
+            detail = parsed.detail;
+          }
+        } catch {
+          // Non-JSON error body
+        }
+        throw new ReviewsAdminApiError(
+          res.status,
+          code,
+          `Archway Reviews admin API GET ${path} responded ${res.status} (${code})`,
+          detail,
+        );
+      }
+      return {
+        contentType: res.headers.get("content-type") ?? "application/octet-stream",
+        bytes: new Uint8Array(await res.arrayBuffer()),
+      };
+    },
     postReply: (reviewId, input) =>
       call("POST", `/v1/admin/reviews/${seg(reviewId)}/replies`, input),
     listQaQueue: (options) => call("GET", `/v1/admin/qa/questions${query(options)}`),

@@ -58,15 +58,27 @@ export type AdminSectionId =
   | "incentives"
   | "integrations";
 
+function safeAdminPreviewUrl(url: string | undefined): string | null {
+  if (!url || /[\\\p{Cc}]/u.test(url)) return null;
+  if (url.startsWith("/") && !url.startsWith("//")) return url;
+  if (/^(?:https|blob):/i.test(url) && URL.canParse(url)) return url;
+  return null;
+}
+
 /**
  * FTC 16 CFR 465 Rating-Blind Moderation Queue.
  * Takes `ModerationItem[]` (which structurally omits `rating` by type) so moderators decide
- * strictly on review text and screening flags against closed 16 CFR 465.7(b) reasons.
+ * strictly on review text, screening flags, and attached media previews against closed
+ * 16 CFR 465.7(b) reasons.
  */
 export function BlindModerationQueuePanel(props: {
   readonly items: readonly ModerationItem[];
   readonly onPublish?: (reviewId: string, revisionN: number) => void;
   readonly onReject?: (reviewId: string, revisionN: number, reason: string) => void;
+  readonly getMediaPreviewUrl?: (reviewId: string, mediaId: string) => string | undefined;
+  readonly onPreviewMedia?: (reviewId: string, mediaId: string) => void;
+  readonly onRejectMedia?: (reviewId: string, mediaId: string) => void;
+  readonly onRestoreMedia?: (reviewId: string, mediaId: string) => void;
 }) {
   return (
     <Card>
@@ -86,52 +98,127 @@ export function BlindModerationQueuePanel(props: {
         {props.items.length === 0 ? (
           <p className="text-sm opacity-75">Queue clear — no pending reviews or edits.</p>
         ) : (
-          props.items.map((item) => (
-            <div key={item.review.id} className="rounded-md border p-4 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium">
-                  {item.review.authorDisplayName ?? "Anonymous"} · rev {item.review.pending.n}
-                </span>
-                <Badge tone={item.review.pending.screening === "flagged" ? "warn" : "ok"}>
-                  {item.review.pending.screening}
-                </Badge>
-              </div>
-              {item.review.pending.title ? (
-                <h4 className="font-semibold text-sm">{item.review.pending.title}</h4>
-              ) : null}
-              <p className="text-sm">{item.review.pending.body}</p>
-              {item.review.pending.flags.length > 0 ? (
-                <div className="flex flex-wrap gap-1">
-                  {item.review.pending.flags.map((f) => (
-                    <Badge key={f.id} tone="warn">
-                      {f.check}: {f.status}
-                    </Badge>
+          props.items.map((item) => {
+            const media = item.review.media ?? [];
+            return (
+              <div key={item.review.id} className="rounded-md border p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">
+                    {item.review.authorDisplayName ?? "Anonymous"} · rev {item.review.pending.n}
+                  </span>
+                  <Badge tone={item.review.pending.screening === "flagged" ? "warn" : "ok"}>
+                    {item.review.pending.screening}
+                  </Badge>
+                </div>
+                {item.review.pending.title ? (
+                  <h4 className="font-semibold text-sm">{item.review.pending.title}</h4>
+                ) : null}
+                <p className="text-sm">{item.review.pending.body}</p>
+                {item.review.pending.flags.length > 0 ? (
+                  <div className="flex flex-wrap gap-1">
+                    {item.review.pending.flags.map((f) => (
+                      <Badge key={f.id} tone="warn">
+                        {f.check}: {f.status}
+                      </Badge>
+                    ))}
+                  </div>
+                ) : null}
+                {media.length > 0 ? (
+                  <div className="flex flex-wrap items-start gap-2 pt-1">
+                    {media.map((m, idx) => {
+                      const previewUrl = safeAdminPreviewUrl(
+                        props.getMediaPreviewUrl?.(item.review.id, m.id),
+                      );
+                      const label = `Attachment #${idx + 1}`;
+                      return (
+                        <div
+                          key={m.id}
+                          data-media-id={m.id}
+                          className="inline-flex items-center gap-2 rounded border p-2"
+                        >
+                          {previewUrl && m.kind === "image" ? (
+                            <img
+                              src={previewUrl}
+                              alt={`${label} (${m.id})`}
+                              loading="lazy"
+                              className="h-14 w-14 rounded object-cover"
+                            />
+                          ) : null}
+                          {previewUrl && m.kind === "video" ? (
+                            <video
+                              src={previewUrl}
+                              controls
+                              preload="metadata"
+                              playsInline
+                              aria-label={`${label} (${m.id})`}
+                              className="h-16 w-24 rounded"
+                            />
+                          ) : null}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge tone={m.status === "rejected" ? "warn" : "neutral"}>
+                              {label} · {m.kind} · {m.status}
+                              {m.width && m.height ? ` (${m.width}×${m.height})` : ""}
+                            </Badge>
+                            {props.onPreviewMedia ? (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => props.onPreviewMedia?.(item.review.id, m.id)}
+                              >
+                                Preview media
+                              </Button>
+                            ) : null}
+                            {m.status !== "rejected" ? (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={!props.onRejectMedia}
+                                onClick={() => props.onRejectMedia?.(item.review.id, m.id)}
+                              >
+                                Reject media
+                              </Button>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={!props.onRestoreMedia}
+                                onClick={() => props.onRestoreMedia?.(item.review.id, m.id)}
+                              >
+                                Restore media
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-2 pt-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={!props.onPublish}
+                    onClick={() => props.onPublish?.(item.review.id, item.review.pending.n)}
+                  >
+                    Publish
+                  </Button>
+                  {REJECTION_REASONS.map((reason) => (
+                    <Button
+                      key={reason}
+                      size="sm"
+                      variant="secondary"
+                      disabled={!props.onReject}
+                      onClick={() =>
+                        props.onReject?.(item.review.id, item.review.pending.n, reason)
+                      }
+                    >
+                      Reject: {reason}
+                    </Button>
                   ))}
                 </div>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-2 pt-2">
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={!props.onPublish}
-                  onClick={() => props.onPublish?.(item.review.id, item.review.pending.n)}
-                >
-                  Publish
-                </Button>
-                {REJECTION_REASONS.map((reason) => (
-                  <Button
-                    key={reason}
-                    size="sm"
-                    variant="secondary"
-                    disabled={!props.onReject}
-                    onClick={() => props.onReject?.(item.review.id, item.review.pending.n, reason)}
-                  >
-                    Reject: {reason}
-                  </Button>
-                ))}
               </div>
-            </div>
-          ))
+            );
+          })
         )}
       </CardContent>
     </Card>
@@ -1095,6 +1182,10 @@ export function ReviewsAdminApp(props: {
   readonly selectedImportFormat?: AdminImportFormat;
   readonly onPublish?: (reviewId: string, revisionN: number) => void;
   readonly onReject?: (reviewId: string, revisionN: number, reason: string) => void;
+  readonly getMediaPreviewUrl?: (reviewId: string, mediaId: string) => string | undefined;
+  readonly onPreviewMedia?: (reviewId: string, mediaId: string) => void;
+  readonly onRejectMedia?: (reviewId: string, mediaId: string) => void;
+  readonly onRestoreMedia?: (reviewId: string, mediaId: string) => void;
   readonly onSubmitReply?: (reviewId: string, draft: ReplyDraft) => void;
   readonly onRefreshRollups?: () => void;
   readonly onSelectImportFormat?: (format: AdminImportFormat) => void;
@@ -1139,6 +1230,10 @@ export function ReviewsAdminApp(props: {
             items={props.queueItems}
             {...pick("onPublish", props.onPublish)}
             {...pick("onReject", props.onReject)}
+            {...pick("getMediaPreviewUrl", props.getMediaPreviewUrl)}
+            {...pick("onPreviewMedia", props.onPreviewMedia)}
+            {...pick("onRejectMedia", props.onRejectMedia)}
+            {...pick("onRestoreMedia", props.onRestoreMedia)}
           />
         </section>
         {props.qa ? (

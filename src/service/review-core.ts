@@ -49,11 +49,14 @@ import {
   screeningTransition,
   type FlagEvent,
 } from "../domain/screening.ts";
-import type {
-  BlindRevisionView,
-  DecidedRevisionView,
-  ModerationItem,
-  PublishedContextView,
+import {
+  parseMediaModerationCommand,
+  type BlindRevisionView,
+  type DecidedRevisionView,
+  type MediaStatus,
+  type ModerationItem,
+  type ModerationMediaView,
+  type PublishedContextView,
 } from "../domain/views.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { isPgError, withTenantTransaction, withTransaction, type Db } from "../store/db.ts";
@@ -74,6 +77,7 @@ import {
   type OutboxJob,
 } from "../store/outbox.ts";
 import {
+  adminMediaBlobRef,
   queueRow,
   queueRows,
   erasedAt,
@@ -82,6 +86,7 @@ import {
   reviewForDecidedView,
   revisionWithRating,
   timelineRevisions,
+  type AdminMediaBlobRef,
   type QueueRow,
 } from "../store/reads.ts";
 import {
@@ -293,6 +298,20 @@ export interface ReviewCore {
 
   moderationQueue(tenantId: string): Promise<ModerationItem[]>;
   moderationItem(tenantId: string, reviewId: string): Promise<ModerationItem>;
+  /** Person-only, rating-blind per-media reject/restore without rejecting the entire review. */
+  moderateMedia(
+    tenantId: string,
+    reviewId: string,
+    mediaId: string,
+    command: unknown,
+    actor: DecideActor,
+  ): Promise<ModerationMediaView>;
+  /** Authenticated admin lookup for previewing sanitized media bytes on non-erased reviews. */
+  moderationMediaBlobRef(
+    tenantId: string,
+    reviewId: string,
+    mediaId: string,
+  ): Promise<AdminMediaBlobRef | null>;
   decidedReview(tenantId: string, reviewId: string): Promise<DecidedReviewView>;
   auditTimeline(tenantId: string, reviewId: string): Promise<AuditEntry[]>;
   integrityReport(
@@ -743,6 +762,7 @@ function toModerationItem(row: QueueRow): ModerationItem {
       state: row.state,
       submittedAt: row.submittedAt,
       pending: toBlindRevision(row, row.flags),
+      media: row.media,
     },
     published,
   };
@@ -1653,6 +1673,70 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       const row = await ttx(tenantId, (db) => queueRow(db, tenantId, reviewId));
       if (!row) throw new ReviewError("not_found");
       return toModerationItem(row);
+    },
+
+    async moderateMedia(tenantId, reviewId, mediaId, rawCommand, actor) {
+      if ((actor as Actor).kind !== "person") throw new ReviewError("actor_not_allowed");
+      const parsed = parseMediaModerationCommand(rawCommand);
+      if (!parsed.ok) throw new ReviewError(parsed.error.code, parsed.error);
+      if (!isUuid(tenantId) || !isUuid(reviewId) || !isUuid(mediaId)) {
+        throw new ReviewError("not_found");
+      }
+      return ttx(tenantId, async (db) => {
+        const review = await lockOrThrow(db, tenantId, reviewId);
+        if (review.state === "erased") throw new ReviewError("illegal_transition");
+        const { rows } = await db.query<ModerationMediaView>(
+          `select id, kind, status, width, height from review_media
+           where tenant_id = $1 and review_id = $2 and id = $3 for update`,
+          [tenantId, reviewId, mediaId],
+        );
+        const current = rows[0];
+        if (!current) throw new ReviewError("not_found");
+
+        let nextStatus: MediaStatus;
+        if (parsed.value.action === "reject") {
+          nextStatus = "rejected";
+        } else if (review.state === "pending") {
+          nextStatus = "pending";
+        } else if (review.state === "published") {
+          nextStatus = "published";
+        } else {
+          throw new ReviewError("illegal_transition");
+        }
+
+        if (nextStatus !== current.status) {
+          await db.query(
+            `update review_media set status = $4
+             where tenant_id = $1 and review_id = $2 and id = $3`,
+            [tenantId, reviewId, mediaId, nextStatus],
+          );
+          if (review.state === "published") {
+            await enqueue(db, {
+              tenantId,
+              reviewId: review.id,
+              productId: review.productId,
+              cause: nextStatus === "rejected" ? "unpublish" : "publish",
+              decisionId: null,
+              now: clock.now(),
+            });
+          }
+        }
+        return {
+          id: current.id,
+          kind: current.kind,
+          status: nextStatus,
+          width: current.width,
+          height: current.height,
+        };
+      });
+    },
+
+    async moderationMediaBlobRef(tenantId, reviewId, mediaId) {
+      if (!isUuid(tenantId) || !isUuid(reviewId) || !isUuid(mediaId)) return null;
+      return ttx(
+        tenantId,
+        async (db) => (await adminMediaBlobRef(db, tenantId, reviewId, mediaId)) ?? null,
+      );
     },
 
     async decidedReview(tenantId, reviewId) {
