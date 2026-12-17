@@ -54,8 +54,11 @@ import {
 export const OUTBOUND_WEBHOOK_SECRET_PURPOSE: KeyPurpose = "outbound_webhook_secret";
 
 export const DEFAULT_WEBHOOK_TIMEOUT_MS = 10_000;
-export const DEFAULT_DISPATCH_LIMIT = 50;
+export const DEFAULT_DISPATCH_LIMIT = 20;
 export const MAX_DISPATCH_LIMIT = 500;
+/** Bounded parallel fan-out + per-claim chunk size so all claimed rows finish well inside the 60s lease. */
+const DISPATCH_CONCURRENCY = 8;
+const MAX_CLAIM_BATCH = 24;
 /** A claimed row is hidden from other dispatchers this long; must exceed the HTTP timeout. */
 export const DISPATCH_LEASE_MS = 60_000;
 
@@ -353,41 +356,64 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
       tenantId: string,
       options: { readonly limit?: number } = {},
     ): Promise<DispatchReport> {
-      const limit = boundedInt(options.limit, 1, MAX_DISPATCH_LIMIT, DEFAULT_DISPATCH_LIMIT);
-      const claimedAt = clock.now();
-      const rows = await run(tenantId, (db) =>
-        store.claimDueDeliveries(
-          db,
-          tenantId,
-          claimedAt,
-          limit,
-          new Date(claimedAt.getTime() + DISPATCH_LEASE_MS),
-        ),
-      );
+      const totalLimit = boundedInt(options.limit, 1, MAX_DISPATCH_LIMIT, DEFAULT_DISPATCH_LIMIT);
+      let claimed = 0;
       let delivered = 0;
       let retried = 0;
       let deadLettered = 0;
-      for (const row of rows) {
-        const now = clock.now();
-        const outcome = row.enabled
-          ? await attempt(tenantId, row, now)
-          : { ok: false as const, failure: { statusCode: null, error: "endpoint_disabled" } };
-        const finishedAt = clock.now();
-        if (outcome.ok) {
-          await run(tenantId, (db) =>
-            store.markDelivered(db, tenantId, row.id, outcome.status, finishedAt),
-          );
-          delivered += 1;
-          continue;
-        }
-        const nextAttemptAt = row.enabled ? nextWebhookRetryAt(row.attempts + 1, finishedAt) : null;
-        await run(tenantId, (db) =>
-          store.markFailed(db, tenantId, row.id, { ...outcome.failure, nextAttemptAt }),
+
+      // Claim in bounded batches and process concurrently with lease fencing so no claimed job
+      // sits idle past its 60-second lease waiting behind slow endpoints.
+      while (claimed < totalLimit) {
+        const batchSize = Math.min(totalLimit - claimed, MAX_CLAIM_BATCH);
+        const claimedAt = clock.now();
+        const leaseUntil = new Date(claimedAt.getTime() + DISPATCH_LEASE_MS);
+        const rows = await run(tenantId, (db) =>
+          store.claimDueDeliveries(db, tenantId, claimedAt, batchSize, leaseUntil),
         );
-        if (nextAttemptAt === null) deadLettered += 1;
-        else retried += 1;
+        if (rows.length === 0) break;
+        claimed += rows.length;
+
+        let cursor = 0;
+        const workerCount = Math.min(DISPATCH_CONCURRENCY, rows.length);
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (true) {
+            const idx = cursor++;
+            if (idx >= rows.length) break;
+            const row = rows[idx]!;
+            const now = clock.now();
+            const outcome = row.enabled
+              ? await attempt(tenantId, row, now)
+              : { ok: false as const, failure: { statusCode: null, error: "endpoint_disabled" } };
+            const finishedAt = clock.now();
+            if (outcome.ok) {
+              const updated = await run(tenantId, (db) =>
+                store.markDelivered(db, tenantId, row.id, outcome.status, finishedAt, leaseUntil),
+              );
+              if (updated) delivered += 1;
+              continue;
+            }
+            const nextAttemptAt = row.enabled
+              ? nextWebhookRetryAt(row.attempts + 1, finishedAt)
+              : null;
+            const updated = await run(tenantId, (db) =>
+              store.markFailed(db, tenantId, row.id, {
+                ...outcome.failure,
+                nextAttemptAt,
+                expectedLeaseUntil: leaseUntil,
+              }),
+            );
+            if (updated) {
+              if (nextAttemptAt === null) deadLettered += 1;
+              else retried += 1;
+            }
+          }
+        });
+        await Promise.all(workers);
+        if (rows.length < batchSize) break;
       }
-      return { claimed: rows.length, delivered, retried, deadLettered };
+
+      return { claimed, delivered, retried, deadLettered };
     },
   };
 }
@@ -561,8 +587,10 @@ export function createBillingService(deps: {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly provider?: BillingProvider;
+  /** Trusted server-side toggle for Shopify test charges (never caller-supplied on HTTP). */
+  readonly testMode?: boolean;
 }) {
-  const { pool, clock, provider } = deps;
+  const { pool, clock, provider, testMode = false } = deps;
   function run<T>(tenantId: string, fn: (db: Db) => Promise<T>) {
     return withTenantTransaction(pool, tenantId, fn);
   }
@@ -574,28 +602,53 @@ export function createBillingService(deps: {
     /**
      * Applies an authoritative status from the host (Shopify `app_subscriptions/update` webhook or
      * an admin sync). `status` accepts our values or Shopify's `AppSubscriptionStatus` enum.
+     *
+     * Guards against two billing hazards:
+     * 1. Unapproved `pending` notifications never unlock the requested tier or overwrite current entitlements.
+     * 2. Obsolete terminal notifications from a replaced `externalSubscriptionId` never downgrade an active replacement.
      */
     async recordSubscriptionUpdate(tenantId: string, input: unknown) {
       const parsed = parseSubscriptionUpdate(input);
       if (!parsed.ok) throw new ReviewError("invalid_content", { reason: parsed.error });
       const update = parsed.value;
-      const row = await run(tenantId, (db) =>
-        store.upsertSubscription(
+      const row = await run(tenantId, async (db) => {
+        const current = await store.lockSubscription(db, tenantId);
+        // Never grant or overwrite effective entitlements on an unapproved PENDING subscription.
+        if (update.status === "pending") {
+          return current;
+        }
+        // Ignore stale terminal notifications belonging to an older/replaced subscription ID.
+        const currentIsLive =
+          current !== null &&
+          (current.status === "active" ||
+            current.status === "past_due" ||
+            (current.status === "trial" && current.externalSubscriptionId !== null));
+        const incomingIsNonActive = update.status === "cancelled" || update.status === "frozen";
+        if (
+          currentIsLive &&
+          incomingIsNonActive &&
+          current.externalSubscriptionId !== null &&
+          update.externalSubscriptionId !== null &&
+          current.externalSubscriptionId !== update.externalSubscriptionId
+        ) {
+          return current;
+        }
+        return store.upsertSubscription(
           db,
           tenantId,
           { ...update, monthlyOrderLimit: PLAN_CATALOG[update.planTier].monthlyOrderLimit },
           clock.now(),
-        ),
-      );
-      if (!row) throw new ReviewError("not_found");
+        );
+      });
+      if (!row && update.status !== "pending") throw new ReviewError("not_found");
       return view(row);
     },
 
     /**
      * Starts a host checkout for a self-serve plan and returns the merchant confirmation URL.
-     * The requested tier is NOT granted here: a pending charge only records the external id and
-     * leaves the current tier in place (a merchant who never approves gets no upgrade). The tier
-     * switches when the host confirms via `recordSubscriptionUpdate`.
+     * The requested tier is NOT granted here: a pending charge leaves the current tier in place
+     * (a merchant who never approves gets no upgrade). `test` is derived strictly from trusted
+     * server configuration (`deps.testMode`), never from untrusted request input.
      */
     async createSubscriptionCheckout(
       tenantId: string,
@@ -603,7 +656,6 @@ export function createBillingService(deps: {
         readonly planTier: unknown;
         readonly billingInterval?: unknown;
         readonly returnUrl: unknown;
-        readonly test?: unknown;
         readonly trialDays?: unknown;
       },
       actor: Actor,
@@ -628,9 +680,6 @@ export function createBillingService(deps: {
         typeof input.returnUrl === "string" ? validateHttpsMediaUrl(input.returnUrl) : null;
       if (!returnUrl?.ok)
         throw new ReviewError("invalid_content", { reason: "invalid_return_url" });
-      if (input.test !== undefined && typeof input.test !== "boolean") {
-        throw new ReviewError("invalid_command");
-      }
       const trialDays = boundedInt(input.trialDays, 0, MAX_TRIAL_DAYS, 0);
 
       const result = await provider.createSubscription({
@@ -640,7 +689,7 @@ export function createBillingService(deps: {
         name: shopifySubscriptionName(planTier, billingInterval),
         priceUsd,
         returnUrl: returnUrl.url.href,
-        test: input.test === true,
+        test: testMode,
         trialDays,
       });
 
@@ -669,7 +718,7 @@ export function createBillingService(deps: {
       if (!row) throw new ReviewError("not_found");
       return {
         confirmationUrl: result.confirmationUrl,
-        requested: { planTier, billingInterval, priceUsd, test: input.test === true, trialDays },
+        requested: { planTier, billingInterval, priceUsd, test: testMode, trialDays },
         ...view(row),
       };
     },

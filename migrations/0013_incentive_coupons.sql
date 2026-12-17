@@ -28,15 +28,19 @@ create table incentive_issuance (
   coupon_code text,
   external_discount_id text,
   provider text not null,
-  state text not null check (state in ('issued', 'revoked', 'erased')),
+  state text not null check (state in ('pending', 'issued', 'revoked', 'erased')),
   issued_at timestamptz not null,
   expires_at timestamptz not null,
   revoked_at timestamptz,
   erased_at timestamptz,
+  revocation_pending boolean not null default false,
   unique (tenant_id, review_id),
   foreign key (tenant_id, review_id) references review (tenant_id, id) on delete cascade
 );
 create index incentive_issuance_tenant_issued on incentive_issuance (tenant_id, issued_at desc);
+create index incentive_issuance_revocation_pending
+  on incentive_issuance (tenant_id, erased_at)
+  where revocation_pending = true;
 
 alter table incentive_program enable row level security;
 alter table incentive_program force row level security;

@@ -3,6 +3,7 @@ import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
+import type { IncentiveService } from "./incentives.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
 import type { ReviewCore } from "./review-core.ts";
@@ -18,7 +19,14 @@ export interface WorkerTickSummary {
 }
 
 type Stage =
-  "tenants" | "install" | "deadlines" | "requests" | "cro" | "ratingSync" | "outboundWebhooks";
+  | "tenants"
+  | "install"
+  | "deadlines"
+  | "requests"
+  | "cro"
+  | "ratingSync"
+  | "outboundWebhooks"
+  | "incentiveRevocations";
 
 export interface ReviewsWorkerDeps {
   readonly pool: pg.Pool;
@@ -28,6 +36,7 @@ export interface ReviewsWorkerDeps {
   readonly requests: Pick<RequestService, "processDueJobs"> | null;
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
   readonly outboundWebhooks?: Pick<OutboundWebhookService, "dispatchDueDeliveries">;
+  readonly incentives?: Pick<IncentiveService, "retryPendingRevocations">;
   readonly onError?: (event: { stage: Stage; at: Date }) => void;
 }
 
@@ -99,8 +108,11 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       summary.deadlinesPublished += decisions?.length ?? 0;
       const rollup = await attempt("cro", () => deps.cro.refreshDailyRollups(id));
       summary.croRollupRows += rollup?.upsertedRows ?? 0;
-      const { ratingSync, outboundWebhooks } = deps;
+      const { ratingSync, outboundWebhooks, incentives } = deps;
       if (ratingSync) await attempt("ratingSync", () => ratingSync.drainOutbox(id));
+      if (incentives) {
+        await attempt("incentiveRevocations", () => incentives.retryPendingRevocations(id));
+      }
       if (outboundWebhooks) {
         const res = await attempt("outboundWebhooks", () =>
           outboundWebhooks.dispatchDueDeliveries(id),

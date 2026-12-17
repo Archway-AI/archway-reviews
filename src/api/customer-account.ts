@@ -132,7 +132,7 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
         const items = [];
         for (const item of order.items.slice(0, 50)) {
           const existing = await findReviewByOrderAndProduct(db, tenantId, orderId, item.productId);
-          if (existing) {
+          if (existing && existing.state !== "erased") {
             items.push({
               productId: item.productId,
               title: item.title,
@@ -154,7 +154,9 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
               title: item.title,
               status: "not_reviewed" as const,
               ...(isHttpsBase
-                ? { reviewUrl: `${cleanBase}/v1/collect/${encodeURIComponent(linkToken)}` }
+                ? {
+                    reviewUrl: `${cleanBase}/v1/collect/${encodeURIComponent(linkToken)}?productId=${encodeURIComponent(item.productId)}`,
+                  }
                 : {}),
             });
           }

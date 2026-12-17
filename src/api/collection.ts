@@ -25,9 +25,109 @@ function respond(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: NO_REFERRER_HEADERS });
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function renderCollectionHtmlForm(
+  token: string,
+  view: {
+    readonly orderId: string;
+    readonly items: readonly { readonly productId: string; readonly title: string }[];
+  },
+  selectedProductId: string | null,
+): string {
+  const activeId =
+    (selectedProductId && view.items.some((i) => i.productId === selectedProductId)
+      ? selectedProductId
+      : view.items[0]?.productId) ?? "";
+  const options = view.items
+    .map((item) => {
+      const sel = item.productId === activeId ? " selected" : "";
+      return `<option value="${escapeHtml(item.productId)}"${sel}>${escapeHtml(item.title)}</option>`;
+    })
+    .join("");
+  const submitEndpoint = `/v1/collect/${encodeURIComponent(token)}/submit`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Write a Review</title>
+  <style>
+    body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;color:#111827;background:#ffffff}
+    label{display:block;font-weight:600;margin-top:1rem;margin-bottom:.25rem}
+    input,select,textarea,button{width:100%;box-sizing:border-box;padding:.6rem .75rem;border:1px solid #d1d5db;border-radius:6px;font:inherit}
+    button{margin-top:1.25rem;background:#111827;color:#ffffff;border:none;cursor:pointer;font-weight:600}
+    .status{margin-top:1rem;font-size:.95rem}
+  </style>
+</head>
+<body>
+  <h1>Write a Review</h1>
+  <form id="review-form" data-submit-url="${escapeHtml(submitEndpoint)}">
+    <label for="productId">Product</label>
+    <select id="productId" name="productId" required>${options}</select>
+    <label for="rating">Rating (1 to 5)</label>
+    <select id="rating" name="rating" required>
+      <option value="5">5 — Excellent</option>
+      <option value="4">4 — Good</option>
+      <option value="3">3 — Okay</option>
+      <option value="2">2 — Fair</option>
+      <option value="1">1 — Poor</option>
+    </select>
+    <label for="title">Headline (optional)</label>
+    <input id="title" name="title" maxlength="200" />
+    <label for="body">Your honest review</label>
+    <textarea id="body" name="body" rows="5" required maxlength="5000"></textarea>
+    <label for="authorDisplayName">Display name (optional)</label>
+    <input id="authorDisplayName" name="authorDisplayName" maxlength="100" />
+    <button type="submit">Submit Review</button>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+  </form>
+  <script>
+    document.getElementById("review-form").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      var form = e.currentTarget;
+      var status = document.getElementById("status");
+      status.textContent = "Submitting…";
+      var payload = {
+        productId: form.productId.value,
+        rating: Number(form.rating.value),
+        title: form.title.value.trim() || null,
+        body: form.body.value,
+        authorDisplayName: form.authorDisplayName.value.trim() || undefined
+      };
+      try {
+        var res = await fetch(form.dataset.submitUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        status.textContent = res.ok ? "Thank you! Your review has been submitted." : "Could not submit review. Please check your details and try again.";
+      } catch (_err) {
+        status.textContent = "Network error submitting review. Please try again.";
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
 function mapError(error: unknown): Response {
   if (error instanceof ReviewError) {
-    if (error.code === "actor_not_allowed") return respond(401, { error: "invalid_token" });
+    if (error.code === "actor_not_allowed") {
+      const detail = isRecord(error.detail) ? error.detail : undefined;
+      if (detail?.reason === "plan_entitlement_required") {
+        return respond(403, { error: "plan_entitlement_required", detail: error.detail });
+      }
+      return respond(401, { error: "invalid_token" });
+    }
     if (error.code === "stale_revision") return respond(410, { error: "expired_token" });
     if (error.code === "not_found") return respond(404, { error: "not_found" });
     if (error.code === "command_conflict") return respond(429, { error: "rate_limited" });
@@ -121,7 +221,7 @@ export function createCollectionHandler(
     const parts = url.pathname.split("/").filter(Boolean);
 
     try {
-      // GET /v1/collect/:token
+      // GET /v1/collect/:token (HTML form for browser navigation, JSON context for API callers)
       if (
         request.method === "GET" &&
         parts.length === 3 &&
@@ -130,6 +230,21 @@ export function createCollectionHandler(
       ) {
         const token = decodeURIComponent(parts[2] ?? "");
         const view = await deps.collection.loadFormByToken(token);
+        const accept = request.headers.get("accept") ?? "";
+        if (/\btext\/html\b/i.test(accept) && !/^\s*application\/json\b/i.test(accept)) {
+          const selectedProductId = url.searchParams.get("productId");
+          return new Response(renderCollectionHtmlForm(token, view, selectedProductId), {
+            status: 200,
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "cache-control": "no-store",
+              "referrer-policy": "no-referrer",
+              "x-content-type-options": "nosniff",
+              "content-security-policy":
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+            },
+          });
+        }
         return respond(200, view);
       }
 

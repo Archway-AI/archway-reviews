@@ -4,6 +4,7 @@ import type {
   IncentiveProgramInput,
 } from "../domain/incentives.ts";
 import type { Db } from "./db.ts";
+import { enqueue } from "./outbox.ts";
 
 const PROGRAM_COLUMNS = `
   tenant_id as "tenantId", enabled, reward_type as "rewardType", reward_value as "rewardValue",
@@ -15,7 +16,8 @@ const ISSUANCE_COLUMNS = `
   id, tenant_id as "tenantId", review_id as "reviewId", reward_type as "rewardType",
   reward_value as "rewardValue", currency_code as "currencyCode", coupon_code as "couponCode",
   external_discount_id as "externalDiscountId", provider, state, issued_at as "issuedAt",
-  expires_at as "expiresAt", revoked_at as "revokedAt", erased_at as "erasedAt"`;
+  expires_at as "expiresAt", revoked_at as "revokedAt", erased_at as "erasedAt",
+  revocation_pending as "revocationPending"`;
 
 export async function getProgram(db: Db, tenantId: string): Promise<IncentiveProgram | null> {
   const { rows } = await db.query<IncentiveProgram>(
@@ -67,7 +69,8 @@ export async function listIssuances(
   offset: number,
 ): Promise<IncentiveIssuance[]> {
   const { rows } = await db.query<IncentiveIssuance>(
-    `select ${ISSUANCE_COLUMNS} from incentive_issuance where tenant_id = $1
+    `select ${ISSUANCE_COLUMNS} from incentive_issuance
+     where tenant_id = $1 and state <> 'pending'
      order by issued_at desc, id desc limit $2 offset $3`,
     [tenantId, limit, offset],
   );
@@ -78,14 +81,14 @@ export async function lockReview(
   db: Db,
   tenantId: string,
   reviewId: string,
-): Promise<{ state: string } | null> {
+): Promise<{ state: string; productId: string | null } | null> {
   const ids = [tenantId, reviewId];
   await db.query(
     `select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))`,
     ids,
   );
-  const { rows } = await db.query<{ state: string }>(
-    `select id, state, app_verification_status from review
+  const { rows } = await db.query<{ state: string; productId: string | null }>(
+    `select id, state, product_id as "productId", app_verification_status from review
      where tenant_id = $1 and id = $2 for update`,
     ids,
   );
@@ -112,21 +115,30 @@ export async function hasMedia(db: Db, tenantId: string, reviewId: string): Prom
   return rows[0]!.present;
 }
 
-export async function insertIssuance(
+/**
+ * Persists a durable `pending` issuance reservation BEFORE calling the remote coupon provider so
+ * retries reuse the exact same coupon code and never create untracked duplicate remote discounts.
+ */
+export async function reserveIssuance(
   db: Db,
   tenantId: string,
-  input: Omit<IncentiveIssuance, "id" | "tenantId" | "state" | "revokedAt" | "erasedAt">,
+  input: Omit<
+    IncentiveIssuance,
+    | "id"
+    | "tenantId"
+    | "state"
+    | "externalDiscountId"
+    | "revokedAt"
+    | "erasedAt"
+    | "revocationPending"
+  >,
 ): Promise<IncentiveIssuance> {
   const { rows } = await db.query<IncentiveIssuance>(
-    `with disclosed as (
-       update review set incentive = '{"kind":"coupon","disclosed":true}'::jsonb, updated_at = $9
-       where tenant_id = $1 and id = $2 and state <> 'erased'
-       returning tenant_id, id
-     )
-     insert into incentive_issuance
+    `insert into incentive_issuance
        (tenant_id, review_id, reward_type, reward_value, currency_code, coupon_code,
-        external_discount_id, provider, state, issued_at, expires_at)
-     select tenant_id, id, $3, $4, $5, $6, $7, $8, 'issued', $9, $10 from disclosed
+        external_discount_id, provider, state, issued_at, expires_at, revocation_pending)
+     values ($1, $2, $3, $4, $5, $6, null, $7, 'pending', $8, $9, false)
+     on conflict (tenant_id, review_id) do update set review_id = incentive_issuance.review_id
      returning ${ISSUANCE_COLUMNS}`,
     [
       tenantId,
@@ -135,14 +147,84 @@ export async function insertIssuance(
       input.rewardValue,
       input.currencyCode,
       input.couponCode,
-      input.externalDiscountId,
       input.provider,
       input.issuedAt,
       input.expiresAt,
     ],
   );
-  if (!rows[0]) throw new Error("Failed to disclose incentive on locked review");
+  if (!rows[0]) throw new Error("Failed to reserve incentive issuance");
   return rows[0];
+}
+
+/**
+ * Finalizes a reserved issuance once the remote provider confirms creation, stamps automatic FTC
+ * 16 CFR 465 material-connection disclosure on the review, and enqueues storefront/CDN propagation
+ * jobs in the same transaction when the review is already published.
+ */
+export async function finalizeIssuance(
+  db: Db,
+  tenantId: string,
+  input: {
+    readonly reviewId: string;
+    readonly productId: string | null;
+    readonly reviewState: string;
+    readonly externalDiscountId: string | null;
+    readonly now: Date;
+  },
+): Promise<IncentiveIssuance> {
+  const { rows } = await db.query<IncentiveIssuance>(
+    `with disclosed as (
+       update review set incentive = '{"kind":"coupon","disclosed":true}'::jsonb, updated_at = $4
+       where tenant_id = $1 and id = $2 and state <> 'erased'
+       returning tenant_id as r_tenant_id, id as r_id
+     )
+     update incentive_issuance i
+     set state = 'issued',
+         external_discount_id = coalesce($3, i.external_discount_id)
+     from disclosed d
+     where i.tenant_id = d.r_tenant_id and i.review_id = d.r_id and i.state = 'pending'
+     returning i.id, i.tenant_id as "tenantId", i.review_id as "reviewId",
+       i.reward_type as "rewardType", i.reward_value as "rewardValue",
+       i.currency_code as "currencyCode", i.coupon_code as "couponCode",
+       i.external_discount_id as "externalDiscountId", i.provider, i.state,
+       i.issued_at as "issuedAt", i.expires_at as "expiresAt",
+       i.revoked_at as "revokedAt", i.erased_at as "erasedAt",
+       i.revocation_pending as "revocationPending"`,
+    [tenantId, input.reviewId, input.externalDiscountId, input.now],
+  );
+  if (!rows[0]) throw new Error("Failed to disclose incentive on locked review");
+  if (input.reviewState === "published") {
+    await enqueue(db, {
+      tenantId,
+      reviewId: input.reviewId,
+      productId: input.productId,
+      cause: "publish_revision",
+      decisionId: null,
+      now: input.now,
+    });
+  }
+  return rows[0];
+}
+
+export async function markErasedWithPendingRevocation(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  externalDiscountId: string | null,
+  now: Date,
+): Promise<IncentiveIssuance | null> {
+  const { rows } = await db.query<IncentiveIssuance>(
+    `update incentive_issuance
+     set state = 'erased',
+         coupon_code = null,
+         external_discount_id = coalesce($3, external_discount_id),
+         erased_at = coalesce(erased_at, $4),
+         revocation_pending = (coalesce($3, external_discount_id) is not null and revoked_at is null)
+     where tenant_id = $1 and review_id = $2
+     returning ${ISSUANCE_COLUMNS}`,
+    [tenantId, reviewId, externalDiscountId, now],
+  );
+  return rows[0] ?? null;
 }
 
 export async function eraseIssuance(
@@ -152,10 +234,44 @@ export async function eraseIssuance(
   now: Date,
 ): Promise<IncentiveIssuance | null> {
   const { rows } = await db.query<IncentiveIssuance>(
-    `update incentive_issuance set state = 'erased', coupon_code = null, erased_at = $3
-     where tenant_id = $1 and review_id = $2 and state <> 'erased'
+    `update incentive_issuance
+     set state = 'erased',
+         coupon_code = null,
+         erased_at = coalesce(erased_at, $3),
+         revocation_pending = (external_discount_id is not null and revoked_at is null)
+     where tenant_id = $1 and review_id = $2 and (state <> 'erased' or revocation_pending = true)
      returning ${ISSUANCE_COLUMNS}`,
     [tenantId, reviewId, now],
   );
   return rows[0] ?? null;
+}
+
+export async function markRevocationConfirmed(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  now: Date,
+): Promise<void> {
+  await db.query(
+    `update incentive_issuance
+     set revocation_pending = false, revoked_at = coalesce(revoked_at, $3)
+     where tenant_id = $1 and review_id = $2`,
+    [tenantId, reviewId, now],
+  );
+}
+
+export async function listPendingRevocations(
+  db: Db,
+  tenantId: string,
+  limit = 50,
+): Promise<IncentiveIssuance[]> {
+  const { rows } = await db.query<IncentiveIssuance>(
+    `select ${ISSUANCE_COLUMNS}
+     from incentive_issuance
+     where tenant_id = $1 and revocation_pending = true and external_discount_id is not null
+     order by erased_at asc nulls last, id asc
+     limit $2`,
+    [tenantId, limit],
+  );
+  return rows;
 }

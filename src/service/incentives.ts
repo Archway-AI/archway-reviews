@@ -14,6 +14,11 @@ import { isRecord } from "../domain/policy.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import * as store from "../store/incentives.ts";
+import {
+  DEFAULT_ADMIN_API_VERSION,
+  postAdminGraphql,
+  type ResolveShopSession,
+} from "./host-rating-adapters.ts";
 
 interface CouponInput {
   tenantId: string;
@@ -171,6 +176,138 @@ export function createShopifyDiscountCouponProvider(deps: {
   };
 }
 
+/** Fail-closed coupon provider used in production when no live shop coupon integration exists. */
+export function createUnavailableCouponProvider(): CouponProvider {
+  return {
+    name: "unavailable",
+    async createSingleUseCoupon() {
+      throw new ReviewError("invalid_command", { reason: "coupon_provider_unavailable" });
+    },
+    async revokeCoupon() {
+      throw new ReviewError("invalid_command", { reason: "coupon_provider_unavailable" });
+    },
+  };
+}
+
+/** Tenant-session-backed Shopify Admin GraphQL discount coupon provider. */
+export function createSessionShopifyCouponProvider(deps: {
+  readonly resolveShopSession: ResolveShopSession;
+  readonly apiVersion?: string;
+  readonly fetchImpl?: typeof fetch;
+}): CouponProvider {
+  const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const selection = "{ codeDiscountNode { id } userErrors { field message } }";
+
+  async function requireSession(tenantId: string) {
+    const session = await deps.resolveShopSession(tenantId);
+    if (!session) {
+      throw new ReviewError("invalid_command", { reason: "coupon_provider_unavailable" });
+    }
+    return session;
+  }
+
+  async function mutate(
+    tenantId: string,
+    field: string,
+    query: string,
+    variables: Record<string, unknown>,
+  ): Promise<string> {
+    const session = await requireSession(tenantId);
+    const data = await postAdminGraphql<Record<string, unknown>>(
+      fetchImpl,
+      session,
+      apiVersion,
+      query,
+      variables,
+    );
+    const payload = data[field];
+    if (
+      !isRecord(payload) ||
+      !Array.isArray(payload.userErrors) ||
+      payload.userErrors.length ||
+      !isRecord(payload.codeDiscountNode) ||
+      typeof payload.codeDiscountNode.id !== "string" ||
+      !payload.codeDiscountNode.id.trim()
+    ) {
+      throw new Error("Shopify did not confirm discount");
+    }
+    return payload.codeDiscountNode.id;
+  }
+
+  return {
+    name: "shopify",
+    async createSingleUseCoupon(input) {
+      if (input.rewardType === "fixed_amount_off") {
+        const session = await requireSession(input.tenantId);
+        const data = await postAdminGraphql<{ shop?: { currencyCode?: string } }>(
+          fetchImpl,
+          session,
+          apiVersion,
+          "query ShopCurrency { shop { currencyCode } }",
+          {},
+        );
+        if (!input.currencyCode || data.shop?.currencyCode !== input.currencyCode) {
+          throw new Error("Discount currency must match the shop currency");
+        }
+      }
+      const base = {
+        title: `Review thank-you ${input.code}`,
+        code: input.code,
+        context: { all: "ALL" },
+        usageLimit: 1,
+        appliesOncePerCustomer: true,
+        startsAt: input.startsAt.toISOString(),
+        endsAt: input.expiresAt.toISOString(),
+        ...(input.minOrderCents
+          ? {
+              minimumRequirement: {
+                subtotal: { greaterThanOrEqualToSubtotal: (input.minOrderCents / 100).toFixed(2) },
+              },
+            }
+          : {}),
+      };
+      if (input.rewardType === "free_shipping") {
+        const externalDiscountId = await mutate(
+          input.tenantId,
+          "discountCodeFreeShippingCreate",
+          `mutation CreateShipping($input: DiscountCodeFreeShippingInput!) {
+            discountCodeFreeShippingCreate(freeShippingCodeDiscount: $input) ${selection}
+          }`,
+          { input: { ...base, destination: { all: true } } },
+        );
+        return { externalDiscountId };
+      }
+      const value =
+        input.rewardType === "percentage_off"
+          ? { percentage: input.rewardValue / 100 }
+          : {
+              discountAmount: {
+                amount: (input.rewardValue / 100).toFixed(2),
+                appliesOnEachItem: false,
+              },
+            };
+      const externalDiscountId = await mutate(
+        input.tenantId,
+        "discountCodeBasicCreate",
+        `mutation CreateBasic($input: DiscountCodeBasicInput!) {
+          discountCodeBasicCreate(basicCodeDiscount: $input) ${selection}
+        }`,
+        { input: { ...base, customerGets: { items: { all: true }, value } } },
+      );
+      return { externalDiscountId };
+    },
+    async revokeCoupon({ tenantId, externalDiscountId }) {
+      await mutate(
+        tenantId,
+        "discountCodeDeactivate",
+        `mutation Deactivate($id: ID!) { discountCodeDeactivate(id: $id) ${selection} }`,
+        { id: externalDiscountId },
+      );
+    },
+  };
+}
+
 function requirePerson(actor: Actor) {
   if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
 }
@@ -181,14 +318,43 @@ export function createIncentiveService(deps: {
   pool: pg.Pool;
   clock: Clock;
   couponProvider?: CouponProvider;
+  onCouponIssued?: (event: {
+    readonly tenantId: string;
+    readonly reviewId: string;
+    readonly issuanceId: string;
+    readonly rewardType: RewardType;
+    readonly rewardValue: number;
+    readonly currencyCode: string | null;
+  }) => void | Promise<void>;
 }) {
-  const { pool, clock, couponProvider: provider = createMemoryCouponProvider() } = deps;
-  async function revokeBestEffort(tenantId: string, externalDiscountId: string | null) {
-    if (!externalDiscountId) return;
+  const {
+    pool,
+    clock,
+    couponProvider: provider = createMemoryCouponProvider(),
+    onCouponIssued,
+  } = deps;
+  /** Per-(tenant, review) serialization tail so concurrent issuance calls never double-create remotely. */
+  const reviewQueues = new Map<string, Promise<unknown>>();
+  function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = reviewQueues.get(key) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.catch(() => {});
+    reviewQueues.set(key, tail);
+    void tail.then(() => {
+      if (reviewQueues.get(key) === tail) reviewQueues.delete(key);
+    });
+    return run;
+  }
+  async function tryRevokeRemote(
+    tenantId: string,
+    externalDiscountId: string | null,
+  ): Promise<boolean> {
+    if (!externalDiscountId || !provider.revokeCoupon) return true;
     try {
-      await provider.revokeCoupon?.({ tenantId, externalDiscountId });
+      await provider.revokeCoupon({ tenantId, externalDiscountId });
+      return true;
     } catch {
-      // Preserve the original database error or already committed erasure.
+      return false;
     }
   }
   return {
@@ -240,49 +406,167 @@ export function createIncentiveService(deps: {
     },
     async issueForReview(tenantId: string, reviewId: string): Promise<IssuedCouponResult> {
       if (!isUuid(reviewId)) throw new ReviewError("not_found");
-      return withTenantTransaction<IssuedCouponResult>(pool, tenantId, async (db) => {
-        const review = await store.lockReview(db, tenantId, reviewId);
-        if (!review || review.state === "erased") throw new ReviewError("not_found");
-        const program = await store.getProgram(db, tenantId);
-        if (!program?.enabled) return { issued: false, reason: "program_disabled" };
-        const existing = await store.getIssuance(db, tenantId, reviewId);
-        if (existing) {
-          if (existing.state === "erased") return { issued: false, reason: "erased" };
-          if (existing.state === "revoked") throw new ReviewError("command_conflict");
-          return { issued: true, alreadyIssued: true, issuance: existing };
-        }
-        if (program.requireMedia && !(await store.hasMedia(db, tenantId, reviewId))) {
-          return { issued: false, reason: "media_required" };
-        }
-        const { rewardType, rewardValue, currencyCode, minOrderCents } = program;
-        const code = generateCouponCode(program.codePrefix);
-        const startsAt = clock.now();
-        const expiresAt = new Date(startsAt.getTime() + program.expiresInDays * 86_400_000);
-        const { externalDiscountId } = await provider.createSingleUseCoupon({
-          tenantId,
-          code,
-          rewardType,
-          rewardValue,
-          currencyCode,
-          minOrderCents,
-          startsAt,
-          expiresAt,
-        });
-        try {
-          const issuance = await store.insertIssuance(db, tenantId, {
+      return serialized(`${tenantId}\0${reviewId}`, async () => {
+        // Step 1: Durably reserve the intended coupon code before calling the external provider so
+        // crashes or timeouts can retry against the exact same reservation without minting duplicates.
+        const prep = await withTenantTransaction<
+          | { readonly done: true; readonly result: IssuedCouponResult }
+          | {
+              readonly done: false;
+              readonly reservation: {
+                readonly couponCode: string;
+                readonly rewardType: RewardType;
+                readonly rewardValue: number;
+                readonly currencyCode: string | null;
+                readonly minOrderCents: number | null;
+                readonly startsAt: Date;
+                readonly expiresAt: Date;
+              };
+            }
+        >(pool, tenantId, async (db) => {
+          const review = await store.lockReview(db, tenantId, reviewId);
+          if (!review || review.state === "erased") throw new ReviewError("not_found");
+          const program = await store.getProgram(db, tenantId);
+          if (!program?.enabled) {
+            return { done: true, result: { issued: false, reason: "program_disabled" } };
+          }
+          const existing = await store.getIssuance(db, tenantId, reviewId);
+          if (existing) {
+            if (existing.state === "erased") {
+              return { done: true, result: { issued: false, reason: "erased" } };
+            }
+            if (existing.state === "revoked") throw new ReviewError("command_conflict");
+            if (existing.state === "issued") {
+              return {
+                done: true,
+                result: { issued: true, alreadyIssued: true, issuance: existing },
+              };
+            }
+            // Existing `pending` reservation: retry remote creation with the SAME reserved code.
+            if (existing.couponCode) {
+              return {
+                done: false,
+                reservation: {
+                  couponCode: existing.couponCode,
+                  rewardType: existing.rewardType,
+                  rewardValue: existing.rewardValue,
+                  currencyCode: existing.currencyCode,
+                  minOrderCents: program.minOrderCents,
+                  startsAt: existing.issuedAt,
+                  expiresAt: existing.expiresAt,
+                },
+              };
+            }
+          }
+          if (program.requireMedia && !(await store.hasMedia(db, tenantId, reviewId))) {
+            return { done: true, result: { issued: false, reason: "media_required" } };
+          }
+          const startsAt = clock.now();
+          const expiresAt = new Date(startsAt.getTime() + program.expiresInDays * 86_400_000);
+          const code = generateCouponCode(program.codePrefix);
+          const reserved = await store.reserveIssuance(db, tenantId, {
             reviewId,
-            rewardType,
-            rewardValue,
-            currencyCode,
+            rewardType: program.rewardType,
+            rewardValue: program.rewardValue,
+            currencyCode: program.currencyCode,
             couponCode: code,
-            externalDiscountId,
             provider: provider.name,
             issuedAt: startsAt,
             expiresAt,
           });
-          return { issued: true, alreadyIssued: false, issuance };
+          return {
+            done: false,
+            reservation: {
+              couponCode: reserved.couponCode ?? code,
+              rewardType: reserved.rewardType,
+              rewardValue: reserved.rewardValue,
+              currencyCode: reserved.currencyCode,
+              minOrderCents: program.minOrderCents,
+              startsAt: reserved.issuedAt,
+              expiresAt: reserved.expiresAt,
+            },
+          };
+        });
+
+        if (prep.done) return prep.result;
+
+        // Step 2: Create the single-use remote coupon outside the DB lock using the reserved code.
+        const { externalDiscountId } = await provider.createSingleUseCoupon({
+          tenantId,
+          code: prep.reservation.couponCode,
+          rewardType: prep.reservation.rewardType,
+          rewardValue: prep.reservation.rewardValue,
+          currencyCode: prep.reservation.currencyCode,
+          minOrderCents: prep.reservation.minOrderCents,
+          startsAt: prep.reservation.startsAt,
+          expiresAt: prep.reservation.expiresAt,
+        });
+
+        // Step 3: Finalize the issuance, stamp FTC disclosure, and enqueue propagation if published.
+        try {
+          const finalized = await withTenantTransaction<
+            | {
+                readonly outcome: "issued";
+                readonly issuance: Awaited<ReturnType<typeof store.finalizeIssuance>>;
+              }
+            | {
+                readonly outcome: "already_issued";
+                readonly issuance: Awaited<ReturnType<typeof store.finalizeIssuance>>;
+              }
+            | { readonly outcome: "erased" }
+          >(pool, tenantId, async (db) => {
+            const review = await store.lockReview(db, tenantId, reviewId);
+            const current = await store.getIssuance(db, tenantId, reviewId);
+            if (!review || review.state === "erased" || current?.state === "erased") {
+              await store.markErasedWithPendingRevocation(
+                db,
+                tenantId,
+                reviewId,
+                externalDiscountId,
+                clock.now(),
+              );
+              return { outcome: "erased" };
+            }
+            if (current?.state === "issued") {
+              return { outcome: "already_issued", issuance: current };
+            }
+            const issuance = await store.finalizeIssuance(db, tenantId, {
+              reviewId,
+              productId: review.productId,
+              reviewState: review.state,
+              externalDiscountId,
+              now: clock.now(),
+            });
+            return { outcome: "issued", issuance };
+          });
+
+          if (finalized.outcome === "erased") {
+            if (await tryRevokeRemote(tenantId, externalDiscountId)) {
+              await withTenantTransaction(pool, tenantId, (db) =>
+                store.markRevocationConfirmed(db, tenantId, reviewId, clock.now()),
+              ).catch(() => {});
+            }
+            return { issued: false, reason: "erased" };
+          }
+          if (finalized.outcome === "issued" && onCouponIssued) {
+            await Promise.resolve(
+              onCouponIssued({
+                tenantId,
+                reviewId,
+                issuanceId: finalized.issuance.id,
+                rewardType: finalized.issuance.rewardType,
+                rewardValue: finalized.issuance.rewardValue,
+                currencyCode: finalized.issuance.currencyCode,
+              }),
+            ).catch(() => {});
+          }
+          return {
+            issued: true,
+            alreadyIssued: finalized.outcome === "already_issued",
+            issuance: finalized.issuance,
+          };
         } catch (error) {
-          await revokeBestEffort(tenantId, externalDiscountId);
+          await tryRevokeRemote(tenantId, externalDiscountId);
           throw error;
         }
       });
@@ -292,8 +576,33 @@ export function createIncentiveService(deps: {
         await store.lockReview(db, tenantId, reviewId);
         return store.eraseIssuance(db, tenantId, reviewId, clock.now());
       });
-      if (erased?.provider === provider.name)
-        await revokeBestEffort(tenantId, erased.externalDiscountId);
+      if (
+        erased?.revocationPending &&
+        erased.externalDiscountId &&
+        erased.provider === provider.name
+      ) {
+        if (await tryRevokeRemote(tenantId, erased.externalDiscountId)) {
+          await withTenantTransaction(pool, tenantId, (db) =>
+            store.markRevocationConfirmed(db, tenantId, reviewId, clock.now()),
+          ).catch(() => {});
+        }
+      }
+    },
+    async retryPendingRevocations(tenantId: string, limit = 50): Promise<number> {
+      const pending = await withTenantTransaction(pool, tenantId, (db) =>
+        store.listPendingRevocations(db, tenantId, limit),
+      );
+      let confirmed = 0;
+      for (const row of pending) {
+        if (row.provider !== provider.name || !row.externalDiscountId) continue;
+        if (await tryRevokeRemote(tenantId, row.externalDiscountId)) {
+          await withTenantTransaction(pool, tenantId, (db) =>
+            store.markRevocationConfirmed(db, tenantId, row.reviewId, clock.now()),
+          );
+          confirmed++;
+        }
+      }
+      return confirmed;
     },
   };
 }

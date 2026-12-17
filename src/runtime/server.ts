@@ -1,9 +1,12 @@
 import {
+  SHOPIFY_DEPLOYMENT,
   Secret,
   commerceHost,
   createFetchRouter,
   createMemoryTokenCustody,
+  parseTenantKey,
   shopifyHost,
+  type TokenCustody,
 } from "@archwayai/host-kit";
 import type { SenderPort } from "@archwayai/sender-port";
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -18,6 +21,7 @@ import { createAdminAuthenticator, createProtectedResourceHandler } from "../api
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { SES_SIGNATURE_HEADER, signSesFeedback } from "../api/webhooks.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
+import { MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import type { ProtectedResourceConfig } from "../domain/s2s-auth.ts";
 import { isUuid } from "../domain/uuid.ts";
@@ -25,9 +29,15 @@ import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
 import { createHostWebhookBridge } from "../service/host-bridge.ts";
+import type { ResolveShopSession } from "../service/host-rating-adapters.ts";
 import { createSesMailProvider, createResendMailProvider } from "../service/mail-providers.ts";
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
-import { createIncentiveService, type CouponProvider } from "../service/incentives.ts";
+import {
+  createIncentiveService,
+  createSessionShopifyCouponProvider,
+  createUnavailableCouponProvider,
+  type CouponProvider,
+} from "../service/incentives.ts";
 import { createInMemoryMediaStorage, createS3MediaStorage } from "../service/media-storage.ts";
 import { createProductGroupService } from "../service/product-groups.ts";
 import {
@@ -38,10 +48,12 @@ import {
 import { createReplyService } from "../service/replies.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
 import { createReviewCore } from "../service/review-core.ts";
+import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import {
   createBillingService,
   createOutboundWebhookService,
+  createShopifyBillingProvider,
   type BillingProvider,
   type OutboundWebhookServiceDeps,
   type WebhookTransport,
@@ -53,6 +65,12 @@ import { findTenantByPublicKey, tenantExists } from "../store/tenants.ts";
 import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
 
 const MAX_BODY = 12 * 1024 * 1024;
+
+function isCollectMediaUpload(method: string, path: string): boolean {
+  return (
+    method === "POST" && /^\/v1\/collect\/[^/]+\/(?:reviews\/[^/]+\/)?media(?:\?|$)/.test(path)
+  );
+}
 
 interface ServerDeps extends ReviewsAppRouterDeps {
   host: string;
@@ -85,15 +103,16 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
     }
     return new Response(null, { status: 413, headers: { connection: "close" } });
   }
-  if (Number(headers.get("content-length")) > MAX_BODY) return tooLarge();
+  const method = req.method ?? "GET";
+  const maxBody = isCollectMediaUpload(method, path) ? MAX_VIDEO_BYTES : MAX_BODY;
+  if (Number(headers.get("content-length")) > maxBody) return tooLarge();
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > MAX_BODY) return tooLarge();
+    if (size > maxBody) return tooLarge();
     chunks.push(chunk);
   }
-  const method = req.method ?? "GET";
   if (size && (method === "GET" || method === "HEAD")) return new Response(null, { status: 400 });
   return new Request(origin + path, {
     method,
@@ -103,7 +122,9 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
 }
 
 function isPublicStorefrontRead(path: string): boolean {
-  return path.startsWith("/v1/public/") || /^\/v1\/[^/]+\/(?:reviews|summary)(?:\/|$)/.test(path);
+  return (
+    path.startsWith("/v1/public/") || /^\/v1\/[^/]+\/(?:reviews|summary|media)(?:\/|$)/.test(path)
+  );
 }
 
 function isPublicQuestionPost(path: string): boolean {
@@ -197,6 +218,8 @@ interface Adapters {
   aiDraftProvider?: DraftProvider;
   couponProvider?: CouponProvider;
   billingProvider?: BillingProvider;
+  resolveShopSession?: ResolveShopSession;
+  custody?: TokenCustody;
   outboundWebhookTransport?: WebhookTransport;
   outboundWebhookResolveHostIps?: OutboundWebhookServiceDeps["resolveHostIps"];
 }
@@ -323,18 +346,57 @@ export function composeReviewsApp(
   clock: Clock = systemClock,
   adapters: Adapters = {},
 ) {
-  const { keyring, appBaseUrl, senderHmacSecret, media, oauth } = config;
+  const { keyring, appBaseUrl, senderHmacSecret, media, oauth, shopify, commerce } = config;
   const common = { pool, clock, keyring };
-  const core = createReviewCore(common);
-  const services = { ...common, core };
+  const custody = adapters.custody ?? createMemoryTokenCustody();
+  const resolveShopSession: ResolveShopSession =
+    adapters.resolveShopSession ??
+    (async (tenantId) => {
+      const install = await withTenantTransaction(pool, tenantId, async (db) => {
+        const res = await db.query<{ shopDomain: string; deployment: string }>(
+          `select shop_domain as "shopDomain", deployment from host_install
+           where tenant_id = $1 and host = 'shopify'
+             and install_state = 'installed' and uninstalled_at is null
+           limit 1`,
+          [tenantId],
+        );
+        return res.rows[0] ?? null;
+      });
+      if (!install) return null;
+      const parsedKey = parseTenantKey({
+        kind: "shop",
+        host: "shopify",
+        deployment: SHOPIFY_DEPLOYMENT,
+        shopId: install.deployment,
+      });
+      if (!parsedKey.ok) return null;
+      const token = await custody.get({ tenant: parsedKey.value, app: "reviews" });
+      if (!token) return null;
+      return {
+        graphqlEndpoint: `https://${install.shopDomain}/admin/api/{version}/graphql.json`,
+        accessToken: token.accessToken.reveal(),
+      };
+    });
+
+  const shopifyFlow =
+    shopify || adapters.resolveShopSession
+      ? createShopifyFlowDispatcher({ resolveShopSession })
+      : null;
+
   // Checkout signatures cover only the body. Bind each key to its tenant.
   const tenantSecret = (id: string) =>
     createHmac("sha256", config.checkoutSigningSecret).update(id).digest("hex");
+  const billingProvider =
+    adapters.billingProvider ??
+    (shopify ? createShopifyBillingProvider({ resolveShopSession }) : undefined);
   const billing = createBillingService({
     pool,
     clock,
-    ...(adapters.billingProvider ? { provider: adapters.billingProvider } : {}),
+    testMode: config.billingTestMode,
+    ...(billingProvider ? { provider: billingProvider } : {}),
   });
+  const getEntitlements = async (tenantId: string) =>
+    (await billing.getSubscription(tenantId)).entitlements;
   const outboundWebhooks = createOutboundWebhookService({
     pool,
     clock,
@@ -346,6 +408,54 @@ export function composeReviewsApp(
       ? { resolveHostIps: adapters.outboundWebhookResolveHostIps }
       : {}),
   });
+  const core = createReviewCore({
+    ...common,
+    onReviewEvent: async (event) => {
+      const eventId =
+        event.kind === "review.submitted"
+          ? `${event.kind}:${event.reviewId}`
+          : `${event.kind}:${event.decisionId}`;
+      await outboundWebhooks
+        .enqueueEvent(event.tenantId, {
+          eventId,
+          topic: event.kind,
+          payload: {
+            reviewId: event.reviewId,
+            productId: event.productId,
+            customerId: event.customerId,
+            verifiedBuyer: event.verifiedBuyer,
+            incentiveDisclosed: event.incentiveDisclosed,
+            ...(event.kind !== "review.submitted" ? { hasMedia: event.hasMedia } : {}),
+          },
+        })
+        .catch(() => {});
+      if (shopifyFlow && event.kind === "review.submitted") {
+        await shopifyFlow
+          .dispatch(event.tenantId, {
+            handle: "review-submitted",
+            productId: event.productId,
+            customerId: event.customerId,
+            reviewId: event.reviewId,
+            verifiedBuyer: event.verifiedBuyer,
+            incentiveDisclosed: event.incentiveDisclosed,
+          })
+          .catch(() => {});
+      } else if (shopifyFlow && event.kind === "review.published") {
+        await shopifyFlow
+          .dispatch(event.tenantId, {
+            handle: "review-published",
+            productId: event.productId,
+            customerId: event.customerId,
+            reviewId: event.reviewId,
+            verifiedBuyer: event.verifiedBuyer,
+            incentiveDisclosed: event.incentiveDisclosed,
+            hasMedia: event.hasMedia,
+          })
+          .catch(() => {});
+      }
+    },
+  });
+  const services = { ...common, core };
   const cro = createCheckoutCroService({
     ...services,
     tenantSecret,
@@ -358,15 +468,53 @@ export function composeReviewsApp(
             payload: event.properties,
           })
           .catch(() => {});
+        if (shopifyFlow) {
+          const props = event.properties as Record<string, unknown>;
+          const orderId = typeof props.order_id === "string" ? props.order_id : "";
+          const experimentKey = typeof props.experiment_id === "string" ? props.experiment_id : "";
+          const variantKey = typeof props.variant_key === "string" ? props.variant_key : "";
+          const cents = typeof props.order_total_cents === "number" ? props.order_total_cents : 0;
+          if (orderId && experimentKey && variantKey) {
+            await shopifyFlow
+              .dispatch(event.tenant_id, {
+                handle: "checkout-experiment-converted",
+                orderId,
+                experimentKey,
+                variantKey,
+                orderSubtotal: Math.round(cents) / 100,
+              })
+              .catch(() => {});
+          }
+        }
       }
     },
   });
+  const couponProvider =
+    adapters.couponProvider ??
+    (shopify
+      ? createSessionShopifyCouponProvider({ resolveShopSession })
+      : createUnavailableCouponProvider());
   const incentives = createIncentiveService({
     pool,
     clock,
-    ...(adapters.couponProvider ? { couponProvider: adapters.couponProvider } : {}),
+    couponProvider,
+    onCouponIssued: async (event) => {
+      await outboundWebhooks
+        .enqueueEvent(event.tenantId, {
+          eventId: `incentive.issued:${event.issuanceId}`,
+          topic: "incentive.issued",
+          payload: {
+            issuanceId: event.issuanceId,
+            reviewId: event.reviewId,
+            rewardType: event.rewardType,
+            rewardValue: event.rewardValue,
+            currencyCode: event.currencyCode,
+          },
+        })
+        .catch(() => {});
+    },
   });
-  const { mail, shopify, commerce, sesWebhookSecret, resendWebhookSecrets } = config;
+  const { mail, sesWebhookSecret, resendWebhookSecrets } = config;
   const effectiveMailProvider =
     adapters.mailProvider ??
     (mail?.provider === "ses"
@@ -378,9 +526,45 @@ export function composeReviewsApp(
     ...services,
     senderHmacSecret,
     appBaseUrl,
+    getEntitlements,
     ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider } : {}),
   });
-  const qaAndAi = createQaAndAiService(common);
+  const qaAndAi = createQaAndAiService({
+    ...common,
+    onQaEvent: async (event) => {
+      const eventId =
+        event.kind === "answer.published"
+          ? `${event.kind}:${event.answerId}`
+          : `${event.kind}:${event.questionId}`;
+      await outboundWebhooks
+        .enqueueEvent(event.tenantId, {
+          eventId,
+          topic: event.kind,
+          payload:
+            event.kind === "answer.published"
+              ? {
+                  questionId: event.questionId,
+                  answerId: event.answerId,
+                  authorKind: event.authorKind,
+                }
+              : {
+                  questionId: event.questionId,
+                  productId: event.productId,
+                },
+        })
+        .catch(() => {});
+      if (shopifyFlow && event.kind === "question.submitted") {
+        await shopifyFlow
+          .dispatch(event.tenantId, {
+            handle: "question-submitted",
+            productId: event.productId,
+            questionId: event.questionId,
+            questionText: event.body,
+          })
+          .catch(() => {});
+      }
+    },
+  });
   const bridge = {
     pool,
     clock,
@@ -390,7 +574,7 @@ export function composeReviewsApp(
     qaAndAi,
     incentives,
     billing,
-    custody: createMemoryTokenCustody(),
+    custody,
   };
   const webhooks = {
     ...(shopify && !adapters.webhooks?.shopify
@@ -442,7 +626,11 @@ export function composeReviewsApp(
     ...adapters.webhooks,
   };
   const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
-  const collection = createCollectionService({ ...services, putMediaBlob: storage.putMediaBlob });
+  const collection = createCollectionService({
+    ...services,
+    putMediaBlob: storage.putMediaBlob,
+    getEntitlements,
+  });
   const feed = createGoogleFeedService(services);
   const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
     ? {
@@ -502,6 +690,8 @@ export function composeReviewsApp(
     incentives,
     outboundWebhooks,
     billing,
+    getMediaBlob: storage.getMediaBlob,
+    publicBaseUrl: appBaseUrl,
     ...(adapters.aiSummarizeProvider ? { aiSummarizeProvider: adapters.aiSummarizeProvider } : {}),
     ...(adapters.aiDraftProvider ? { aiDraftProvider: adapters.aiDraftProvider } : {}),
     ...(shopify
@@ -599,6 +789,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       cro: deps.cro,
       requests: mailConfigured ? deps.requests : null,
       outboundWebhooks: deps.outboundWebhooks,
+      incentives: deps.incentives,
       ...(adapters.ratingSync ? { ratingSync: adapters.ratingSync } : {}),
       onError: ({ stage }) => console.error("Maintenance failed", stage),
     });

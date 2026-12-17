@@ -21,7 +21,7 @@ automatically_update_urls_on_dev = false
 include_config_on_deploy = true
 
 [access_scopes]
-scopes = "read_orders,read_customers,read_fulfillments,write_products"
+scopes = "read_orders,read_customers,read_fulfillments,write_products,write_discounts"
 
 # Install / OAuth callback is served by the @archwayai/host-kit OAuth shell in front of this
 # service; point it at wherever that shell is deployed.

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
+import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
 import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -60,6 +61,8 @@ export interface CollectionServiceDeps {
     readonly mimeType: AllowedMediaMime;
     readonly bytes: Uint8Array;
   }) => Promise<void>;
+  /** Optional billing entitlement resolver gating paid media capabilities (e.g. video reviews). */
+  readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
 }
 
 export interface CollectionService {
@@ -131,7 +134,7 @@ function isSignedLinkDuplicate(error: unknown): boolean {
 }
 
 export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
-  const { pool, clock, keyring, core, putMediaBlob } = deps;
+  const { pool, clock, keyring, core, putMediaBlob, getEntitlements } = deps;
 
   function verifyToken(token: string) {
     const res = verifyCollectionLinkToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
@@ -327,6 +330,15 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       let strippedMetadata = false;
 
       if (detected === "video") {
+        if (getEntitlements) {
+          const entitlements = await getEntitlements(claims.tenantId);
+          if (!hasCapability(entitlements, "videoReviews")) {
+            throw new ReviewError("actor_not_allowed", {
+              reason: "plan_entitlement_required",
+              capability: "videoReviews",
+            });
+          }
+        }
         const checked = inspectVideoUpload(bytes);
         if (!checked.ok) {
           throw new ReviewError("invalid_content", { reason: checked.error });
@@ -356,9 +368,9 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
 
       const saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
         await readLiveOrder(db, claims.tenantId, claims.orderId);
-        // Ensure the review belongs to this tenant & signed link's order!
+        // Lock the owning review row so concurrent media uploads serialize against per-review caps.
         const owner = await db.query<{ id: string }>(
-          `select id from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased'`,
+          `select id from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased' for update`,
           [claims.tenantId, reviewId, claims.orderId],
         );
         if (!owner.rows[0]) throw new ReviewError("not_found");

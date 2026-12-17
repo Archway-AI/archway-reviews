@@ -9,6 +9,7 @@ export const BILLING_INTERVALS = ["monthly", "annual"] as const;
 export type BillingInterval = (typeof BILLING_INTERVALS)[number];
 
 export const SUBSCRIPTION_STATUSES = [
+  "pending",
   "trial",
   "active",
   "past_due",
@@ -191,6 +192,7 @@ export function mapShopifySubscriptionStatus(raw: string): SubscriptionStatus {
     case "ACTIVE":
       return "active";
     case "PENDING":
+      return "pending";
     case "TRIAL":
     case "ACCEPTED":
       return "trial";

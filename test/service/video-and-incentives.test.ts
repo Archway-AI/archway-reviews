@@ -134,21 +134,32 @@ describe("review incentives", () => {
     expect(provider.issued).toHaveLength(1);
   });
 
-  it("keeps disclosure and issuance unchanged if the provider rejects and erases even when revocation fails", async () => {
+  it("reuses the reserved code on retry, propagates disclosure for published reviews, and retries failed revocations", async () => {
     const { id } = await w.tenant();
     const { reviewId } = await w.core.submitReview(id, reviewInput());
-    let offline = true;
+    await w.decide(id, reviewId, { action: "publish" }, lead, "pub-for-incentive");
+    const priorJobs = await w.core.outbox(id, { open: true });
+    await w.core.markOutboxDone(
+      id,
+      priorJobs.map((j) => j.id),
+    );
+    let createOffline = true;
+    let revokeOffline = true;
+    const seenCodes: string[] = [];
+    const revokedIds: string[] = [];
     const incentives = createIncentiveService({
       pool: w.pool,
       clock: w.clock,
       couponProvider: {
         name: "test",
-        async createSingleUseCoupon() {
-          if (offline) throw new Error("offline");
+        async createSingleUseCoupon(input) {
+          seenCodes.push(input.code);
+          if (createOffline) throw new Error("offline");
           return { externalDiscountId: "discount-1" };
         },
-        async revokeCoupon() {
-          throw new Error("offline");
+        async revokeCoupon(input) {
+          if (revokeOffline) throw new Error("offline");
+          revokedIds.push(input.externalDiscountId);
         },
       },
     });
@@ -158,28 +169,55 @@ describe("review incentives", () => {
     expect(
       (await w.pool.query("select incentive from review where id=$1", [reviewId])).rows,
     ).toEqual([{ incentive: { kind: "none", disclosed: false } }]);
-    offline = false;
+
+    // Retry reuses the exact same durably reserved coupon code!
+    createOffline = false;
     await incentives.issueForReview(id, reviewId);
+    expect(seenCodes).toHaveLength(2);
+    expect(seenCodes[1]).toBe(seenCodes[0]);
+    // Because the review was ALREADY published, storefront/CDN propagation jobs were enqueued!
+    const propagationJobs = await w.core.outbox(id, { open: true });
+    expect(propagationJobs.map((j) => j.kind).toSorted()).toEqual([
+      "purge_cdn",
+      "revalidate_storefront",
+      "rewrite_widget_metafield",
+      "sync_rating",
+    ]);
+
+    // Erasure scrubs code immediately, keeps `revocationPending = true` while provider is offline,
+    // and `retryPendingRevocations` confirms revocation once provider recovers!
     await incentives.eraseForReview(id, reviewId);
     expect(await incentives.listIssuances(id, {}, lead)).toMatchObject([
-      { state: "erased", couponCode: null },
+      { state: "erased", couponCode: null, revocationPending: true },
+    ]);
+    expect(revokedIds).toEqual([]);
+    revokeOffline = false;
+    expect(await incentives.retryPendingRevocations(id)).toBe(1);
+    expect(revokedIds).toEqual(["discount-1"]);
+    expect(await incentives.listIssuances(id, {}, lead)).toMatchObject([
+      { state: "erased", couponCode: null, revocationPending: false },
     ]);
   });
 
-  it("revokes the remote coupon if persistence fails after creation", async () => {
+  it("revokes the remote coupon if finalization fails after creation", async () => {
     const { id, provider } = await setup();
     const incentives = createIncentiveService({
       pool: w.pool,
       clock: w.clock,
       couponProvider: {
         ...provider,
-        name: "invalid\0postgres-text",
+        async createSingleUseCoupon(input) {
+          await provider.createSingleUseCoupon(input);
+          return { externalDiscountId: "invalid\0postgres-text" };
+        },
       },
     });
     const { reviewId } = await w.core.submitReview(id, reviewInput());
     await incentives.upsertProgram(id, program, lead);
     await expect(incentives.issueForReview(id, reviewId)).rejects.toMatchObject({ code: "22021" });
-    expect(provider.revoked).toEqual([{ tenantId: id, externalDiscountId: "memory:1" }]);
+    expect(provider.revoked).toEqual([
+      { tenantId: id, externalDiscountId: "invalid\0postgres-text" },
+    ]);
     expect(await incentives.listIssuances(id, {}, lead)).toEqual([]);
   });
 

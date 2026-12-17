@@ -111,7 +111,6 @@ export function createAdminWebhooksAndBillingHandler(deps: AdminWebhooksAndBilli
                 planTier: body.planTier,
                 billingInterval: body.billingInterval,
                 returnUrl: body.returnUrl,
-                test: body.test,
                 trialDays: body.trialDays,
               },
               actor,

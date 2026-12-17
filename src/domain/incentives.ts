@@ -34,11 +34,12 @@ export interface IncentiveIssuance {
   readonly couponCode: string | null;
   readonly externalDiscountId: string | null;
   readonly provider: string;
-  readonly state: "issued" | "revoked" | "erased";
+  readonly state: "pending" | "issued" | "revoked" | "erased";
   readonly issuedAt: Date;
   readonly expiresAt: Date;
   readonly revokedAt: Date | null;
   readonly erasedAt: Date | null;
+  readonly revocationPending?: boolean;
 }
 
 export type IssuedCouponResult =

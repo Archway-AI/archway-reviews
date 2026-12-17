@@ -42,7 +42,7 @@ create table tenant_billing_subscription (
   host host_kind not null,
   plan_tier text not null check (plan_tier in ('starter', 'growth', 'scale', 'enterprise')),
   billing_interval text not null check (billing_interval in ('monthly', 'annual')),
-  status text not null check (status in ('trial', 'active', 'past_due', 'cancelled', 'frozen')),
+  status text not null check (status in ('pending', 'trial', 'active', 'past_due', 'cancelled', 'frozen')),
   external_subscription_id text,
   -- null = unlimited
   monthly_order_limit int check (monthly_order_limit is null or monthly_order_limit >= 0),

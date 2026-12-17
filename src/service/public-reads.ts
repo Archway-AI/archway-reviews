@@ -1,11 +1,14 @@
 import type pg from "pg";
+import { withTenantTransaction } from "../store/db.ts";
 import { findTenantByPublicKey } from "../store/tenants.ts";
 import {
   productSummary,
   publishedForProduct,
   publishedMedia,
+  publishedMediaItem,
   publishedReview,
   shownReplies,
+  type PublishedMediaBlobRef,
   type PublicRow,
   type RatingSummary,
 } from "../store/public.ts";
@@ -32,6 +35,7 @@ export interface PublicReview {
     kind: string;
     width: number | null;
     height: number | null;
+    url?: string;
   }[];
 }
 
@@ -77,16 +81,24 @@ export interface PublicReads {
   /** Resolves the shop's public key. Null for any key that is not a shop's. */
   tenantForKey(publicKey: string): Promise<string | null>;
   /** The published review, or null for anything else: pending, rejected, unpublished, erased, missing, another tenant's. */
-  review(tenantId: string, reviewId: string): Promise<PublicReview | null>;
+  review(
+    tenantId: string,
+    reviewId: string,
+    mediaUrlFor?: (mediaId: string) => string,
+  ): Promise<PublicReview | null>;
   productPage(
     tenantId: string,
     productId: string,
-    options: { limit?: number; cursor?: string },
+    options: { limit?: number; cursor?: string; mediaUrlFor?: (mediaId: string) => string },
   ): Promise<PublicPage>;
+  publishedMediaBlobRef(tenantId: string, mediaId: string): Promise<PublishedMediaBlobRef | null>;
 }
 
 export function createPublicReads(pool: pg.Pool): PublicReads {
-  async function present(rows: readonly PublicRow[]): Promise<PublicReview[]> {
+  async function present(
+    rows: readonly PublicRow[],
+    mediaUrlFor?: (mediaId: string) => string,
+  ): Promise<PublicReview[]> {
     const ids = rows.map((row) => row.id);
     const [replies, media] = await Promise.all([
       shownReplies(pool, ids),
@@ -109,7 +121,10 @@ export function createPublicReads(pool: pg.Pool): PublicReads {
         body: r.body,
         postedAt: r.postedAt.toISOString(),
       })),
-      media: media.get(row.id) ?? [],
+      media: (media.get(row.id) ?? []).map((item) => ({
+        ...item,
+        ...(mediaUrlFor ? { url: mediaUrlFor(item.id) } : {}),
+      })),
     }));
   }
 
@@ -118,10 +133,10 @@ export function createPublicReads(pool: pg.Pool): PublicReads {
       return (await findTenantByPublicKey(pool, publicKey))?.id ?? null;
     },
 
-    async review(tenantId, reviewId) {
+    async review(tenantId, reviewId, mediaUrlFor) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) return null;
       const row = await publishedReview(pool, tenantId, reviewId);
-      return row ? ((await present([row]))[0] ?? null) : null;
+      return row ? ((await present([row], mediaUrlFor))[0] ?? null) : null;
     },
 
     async productPage(tenantId, productId, options) {
@@ -134,10 +149,19 @@ export function createPublicReads(pool: pg.Pool): PublicReads {
       const page = rows.slice(0, limit);
       const last = page.at(-1);
       return {
-        reviews: await present(page),
+        reviews: await present(page, options.mediaUrlFor),
         summary: await productSummary(pool, tenantId, productId),
         nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
       };
+    },
+
+    async publishedMediaBlobRef(tenantId, mediaId) {
+      if (!isUuid(tenantId) || !isUuid(mediaId)) return null;
+      return withTenantTransaction(
+        pool,
+        tenantId,
+        async (db) => (await publishedMediaItem(db, tenantId, mediaId)) ?? null,
+      );
     },
   };
 }

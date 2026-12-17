@@ -249,7 +249,14 @@ describe("billing domain", () => {
   it("lists tiers, intervals and statuses", () => {
     expect(PLAN_TIERS).toEqual(["starter", "growth", "scale", "enterprise"]);
     expect(BILLING_INTERVALS).toEqual(["monthly", "annual"]);
-    expect(SUBSCRIPTION_STATUSES).toEqual(["trial", "active", "past_due", "cancelled", "frozen"]);
+    expect(SUBSCRIPTION_STATUSES).toEqual([
+      "pending",
+      "trial",
+      "active",
+      "past_due",
+      "cancelled",
+      "frozen",
+    ]);
   });
 
   it("prices and limits each tier", () => {
@@ -314,7 +321,7 @@ describe("billing domain", () => {
       expect(allowsSyndicationChannel(e, "tiktok_shop")).toBe(true);
       expect(allowsSyndicationChannel(e, "retail_syndication")).toBe(false);
     }
-    for (const status of ["cancelled", "frozen"] as const) {
+    for (const status of ["pending", "cancelled", "frozen"] as const) {
       const e = resolveEntitlements({ planTier: "scale", status });
       expect(e).toMatchObject({ active: false, monthlyOrderLimit: 0 });
       const { syndicationChannels, ...flags } = e.capabilities;
@@ -338,7 +345,7 @@ describe("billing domain", () => {
       ].map(mapShopifySubscriptionStatus),
     ).toEqual([
       "active",
-      "trial",
+      "pending",
       "trial",
       "frozen",
       "cancelled",

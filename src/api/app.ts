@@ -5,6 +5,7 @@ import type { CollectionService } from "../service/collection.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
+import type { GetMediaBlob } from "../service/media-storage.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import type { ReplyService } from "../service/replies.ts";
@@ -80,6 +81,9 @@ export interface ReviewsAppRouterDeps {
     CustomerAccountReviewsHandlerDeps,
     "pool" | "clock" | "incentives"
   >;
+  /** Optional blob reader + public base URL so public reviews expose safe published-media URLs. */
+  readonly getMediaBlob?: GetMediaBlob;
+  readonly publicBaseUrl?: string;
   /** Readiness probe; defaults to `select 1` on `pool`. */
   readonly checkReady?: () => Promise<boolean>;
   /** RFC 9728 metadata served at `/.well-known/oauth-protected-resource` when set. */
@@ -96,7 +100,11 @@ export interface ReviewsAppRouterDeps {
 export function createReviewsAppHandler(
   deps: ReviewsAppRouterDeps,
 ): (request: Request) => Promise<Response> {
-  const publicRead = createPublicReadHandler({ pool: deps.pool });
+  const publicRead = createPublicReadHandler({
+    pool: deps.pool,
+    ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
+    ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+  });
   const checkoutBlocks = createCheckoutBlocksHandler({
     cro: deps.cro,
     resolveTenant: deps.resolveCheckoutTenant,

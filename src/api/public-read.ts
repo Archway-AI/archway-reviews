@@ -1,5 +1,6 @@
 import type pg from "pg";
 import { isSafeKey } from "../domain/content.ts";
+import type { GetMediaBlob } from "../service/media-storage.ts";
 import { BadCursor, createPublicReads } from "../service/public-reads.ts";
 
 // A web-standard handler, `(Request) => Promise<Response>`, so R0's two hosts can mount it as
@@ -48,10 +49,22 @@ function json(body: unknown, surrogateKeys: string[]): Response {
   });
 }
 
+const SAFE_PUBLIC_MEDIA_MIMES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+]);
+
 export function createPublicReadHandler(deps: {
   pool: pg.Pool;
+  getMediaBlob?: GetMediaBlob;
+  publicBaseUrl?: string;
 }): (request: Request) => Promise<Response> {
   const reads = createPublicReads(deps.pool);
+  const basePrefix = deps.publicBaseUrl ? deps.publicBaseUrl.replace(/\/+$/, "") : "";
 
   return async (request) => {
     if (request.method !== "GET") return notFound();
@@ -63,9 +76,37 @@ export function createPublicReadHandler(deps: {
     const tenantId = await reads.tenantForKey(publicKey);
     if (!tenantId) return notFound();
 
+    const originPrefix = basePrefix || url.origin;
+    const mediaUrlFor = (mediaId: string) =>
+      `${originPrefix}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(mediaId)}`;
+
+    if (parts.length === 4 && parts[2] === "media") {
+      const mediaId = decode(parts[3]);
+      if (mediaId === undefined || !deps.getMediaBlob) return notFound();
+      const item = await reads.publishedMediaBlobRef(tenantId, mediaId);
+      if (!item) return notFound();
+      const blob = await deps.getMediaBlob(item.storageKey);
+      if (!blob) return notFound();
+      const mimeType =
+        (item.mimeType && SAFE_PUBLIC_MEDIA_MIMES.has(item.mimeType) ? item.mimeType : null) ??
+        (SAFE_PUBLIC_MEDIA_MIMES.has(blob.mimeType) ? blob.mimeType : null) ??
+        (item.kind === "video" ? "video/mp4" : "image/jpeg");
+      return new Response(new Uint8Array(blob.bytes), {
+        status: 200,
+        headers: {
+          "content-type": mimeType,
+          "content-disposition": "inline",
+          "cache-control": "public, max-age=300, s-maxage=3600",
+          "surrogate-key": `media:${item.id}`,
+          "x-content-type-options": "nosniff",
+        },
+      });
+    }
+
     if (parts.length === 4 && parts[2] === "reviews") {
       const reviewId = decode(parts[3]);
-      const review = reviewId === undefined ? null : await reads.review(tenantId, reviewId);
+      const review =
+        reviewId === undefined ? null : await reads.review(tenantId, reviewId, mediaUrlFor);
       if (!review) return notFound();
       // A stored id that cannot go in a header is left out. The review still answers 200.
       return json({ review }, [
@@ -83,6 +124,7 @@ export function createPublicReadHandler(deps: {
         const page = await reads.productPage(tenantId, productId, {
           ...(limit === null ? {} : { limit: Number.parseInt(limit, 10) || 10 }),
           ...(cursor === null ? {} : { cursor }),
+          mediaUrlFor,
         });
         return json(page, [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)]);
       } catch (error) {

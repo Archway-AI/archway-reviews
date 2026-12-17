@@ -495,13 +495,18 @@ describe("outbound webhooks and billing", () => {
 
   it("starts a checkout without granting the requested tier before approval", async () => {
     const { id } = await w.tenant();
-    const result = await billing.createSubscriptionCheckout(
+    const testBilling = createBillingService({
+      pool: w.pool,
+      clock: w.clock,
+      provider,
+      testMode: true,
+    });
+    const result = await testBilling.createSubscriptionCheckout(
       id,
       {
         planTier: "growth",
         billingInterval: "annual",
         returnUrl: "https://admin.example.com/billing",
-        test: true,
         trialDays: 14,
       },
       lead,
@@ -524,6 +529,15 @@ describe("outbound webhooks and billing", () => {
       test: true,
     });
 
+    // Unapproved PENDING webhook must NEVER unlock paid entitlements or overwrite the current plan.
+    const pendingRes = await billing.recordSubscriptionUpdate(id, {
+      planTier: "scale",
+      status: "PENDING",
+      externalSubscriptionId: "gid://shopify/AppSubscription/pending-1",
+    });
+    expect(pendingRes.subscription.planTier).toBe("starter");
+    expect(pendingRes.entitlements.capabilities.mcpAccess).toBe(false);
+
     await billing.recordSubscriptionUpdate(id, { planTier: "growth", status: "CANCELLED" });
     const locked = await billing.createSubscriptionCheckout(
       id,
@@ -533,7 +547,22 @@ describe("outbound webhooks and billing", () => {
     expect(locked.subscription.status).toBe("cancelled");
     expect(locked.entitlements.active).toBe(false);
 
-    await billing.recordSubscriptionUpdate(id, { planTier: "growth", status: "ACTIVE" });
+    await billing.recordSubscriptionUpdate(id, {
+      planTier: "growth",
+      status: "ACTIVE",
+      externalSubscriptionId: "gid://shopify/AppSubscription/new-2",
+    });
+    // Obsolete CANCELLED webhook from an older subscription ID must NEVER downgrade the active one.
+    const afterObsolete = await billing.recordSubscriptionUpdate(id, {
+      planTier: "growth",
+      status: "CANCELLED",
+      externalSubscriptionId: "gid://shopify/AppSubscription/old-1",
+    });
+    expect(afterObsolete.subscription).toMatchObject({
+      planTier: "growth",
+      status: "active",
+      externalSubscriptionId: "gid://shopify/AppSubscription/new-2",
+    });
     const upgrading = await billing.createSubscriptionCheckout(
       id,
       { planTier: "scale", returnUrl: "https://admin.example.com/b" },
@@ -607,11 +636,16 @@ describe("outbound webhooks and billing", () => {
       }),
       fetchImpl,
     });
-    const svc = createBillingService({ pool: w.pool, clock: w.clock, provider: shopify });
+    const svc = createBillingService({
+      pool: w.pool,
+      clock: w.clock,
+      provider: shopify,
+      testMode: true,
+    });
     const { id } = await w.tenant();
     const out = await svc.createSubscriptionCheckout(
       id,
-      { planTier: "scale", returnUrl: "https://admin.example.com/b", test: true },
+      { planTier: "scale", returnUrl: "https://admin.example.com/b" },
       lead,
     );
     expect(out.confirmationUrl).toBe("https://pilot.myshopify.com/admin/charges/1/confirm");
@@ -709,13 +743,16 @@ describe("outbound webhooks and billing", () => {
     expect(await sub.json()).toMatchObject({
       subscription: { planTier: "growth", status: "active" },
     });
+    // Caller-supplied `test: true` on the HTTP body must be ignored (derived from trusted server config).
     const subscribe = await call("POST", "/v1/admin/billing/subscribe", {
       planTier: "scale",
       returnUrl: "https://admin.example.com/b",
+      test: true,
     });
     expect(subscribe.status).toBe(201);
     expect(await subscribe.json()).toMatchObject({
       confirmationUrl: expect.stringMatching(/^https:/),
+      requested: { test: false },
     });
 
     expect((await call("GET", "/v1/admin/outbound-webhooks", undefined, "nobody")).status).toBe(

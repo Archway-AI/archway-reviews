@@ -157,13 +157,16 @@ export async function markDelivered(
   id: string,
   statusCode: number,
   now: Date,
-): Promise<void> {
-  await db.query(
+  expectedLeaseUntil?: Date,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
     `update outbound_webhook_delivery set status = 'delivered', attempts = attempts + 1,
      last_status_code = $3, last_error = null, delivered_at = $4
-     where tenant_id = $1 and id = $2 and status = 'pending'`,
-    [tenantId, id, statusCode, now],
+     where tenant_id = $1 and id = $2 and status = 'pending'
+       and ($5::timestamptz is null or next_attempt_at = $5::timestamptz)`,
+    [tenantId, id, statusCode, now, expectedLeaseUntil ?? null],
   );
+  return (rowCount ?? 0) > 0;
 }
 
 export async function markFailed(
@@ -175,16 +178,26 @@ export async function markFailed(
     readonly error: string;
     /** `null` moves the row to `dead_letter`. */
     readonly nextAttemptAt: Date | null;
+    readonly expectedLeaseUntil?: Date;
   },
-): Promise<void> {
-  await db.query(
+): Promise<boolean> {
+  const { rowCount } = await db.query(
     `update outbound_webhook_delivery set attempts = attempts + 1,
      status = case when $5::timestamptz is null then 'dead_letter' else 'pending' end,
      next_attempt_at = coalesce($5::timestamptz, next_attempt_at),
      last_status_code = $3, last_error = $4
-     where tenant_id = $1 and id = $2 and status = 'pending'`,
-    [tenantId, id, outcome.statusCode, outcome.error.slice(0, 500), outcome.nextAttemptAt],
+     where tenant_id = $1 and id = $2 and status = 'pending'
+       and ($6::timestamptz is null or next_attempt_at = $6::timestamptz)`,
+    [
+      tenantId,
+      id,
+      outcome.statusCode,
+      outcome.error.slice(0, 500),
+      outcome.nextAttemptAt,
+      outcome.expectedLeaseUntil ?? null,
+    ],
   );
+  return (rowCount ?? 0) > 0;
 }
 
 export interface OutboundWebhookDelivery {
@@ -235,6 +248,17 @@ export interface BillingSubscriptionRow {
 const subscriptionFields = `plan_tier as "planTier", billing_interval as "billingInterval", status,
  external_subscription_id as "externalSubscriptionId", monthly_order_limit as "monthlyOrderLimit",
  current_period_end as "currentPeriodEnd", updated_at as "updatedAt"`;
+
+export async function lockSubscription(
+  db: Db,
+  tenantId: string,
+): Promise<BillingSubscriptionRow | null> {
+  const { rows } = await db.query<BillingSubscriptionRow>(
+    `select ${subscriptionFields} from tenant_billing_subscription where tenant_id = $1 for update`,
+    [tenantId],
+  );
+  return rows[0] ?? null;
+}
 
 export async function getSubscription(
   db: Db,

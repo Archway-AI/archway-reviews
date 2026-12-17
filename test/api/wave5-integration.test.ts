@@ -160,6 +160,85 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       expect(submitRes.status).toBe(201);
       const { reviewId } = (await submitRes.json()) as { reviewId: string };
 
+      // Starter plan blocks video uploads (403 entitlement check) while keeping review submission open!
+      const starterVideoRes = await app(
+        new Request(
+          `${baseEnv.APP_BASE_URL}/v1/collect/${encodeURIComponent(token)}/reviews/${reviewId}/media`,
+          {
+            method: "POST",
+            headers: { "content-type": "video/mp4" },
+            body: Buffer.from(makeMp4Bytes()),
+          },
+        ),
+      );
+      expect(starterVideoRes.status).toBe(403);
+
+      // Starter also blocks outbound webhooks until upgraded to Growth via `app_subscriptions/update`.
+      const webhookCreateBody = JSON.stringify({
+        url: "https://hooks.merchant.example/reviews",
+        topics: ["review.published", "incentive.issued"],
+      });
+      const blockedRes = await app(
+        new Request(`${baseEnv.APP_BASE_URL}/v1/admin/outbound-webhooks`, {
+          method: "POST",
+          headers: adminHeaders(
+            "POST",
+            "/v1/admin/outbound-webhooks",
+            tenant.id,
+            w.clock.now().getTime(),
+            webhookCreateBody,
+          ),
+          body: webhookCreateBody,
+        }),
+      );
+      expect(blockedRes.status).toBe(403);
+
+      // Upgrade tenant to Growth via signed Shopify `app_subscriptions/update` webhook!
+      const subWh = signedWebhook({
+        secret: shopifySecret,
+        shopDomain,
+        topic: "app_subscriptions/update",
+        webhookId: "wh-w5-sub-1",
+        body: {
+          app_subscription: {
+            admin_graphql_api_id: "gid://shopify/AppSubscription/8811",
+            name: shopifySubscriptionName("growth", "monthly"),
+            status: "ACTIVE",
+            current_period_end: "2027-01-15T00:00:00Z",
+          },
+        },
+      });
+      expect(
+        (
+          await app(
+            new Request(`${baseEnv.APP_BASE_URL}/v1/webhooks/shopify`, {
+              method: "POST",
+              headers: subWh.headers,
+              body: subWh.body,
+            }),
+          )
+        ).status,
+      ).toBe(200);
+
+      // Register outbound webhook endpoint BEFORE publishing / issuing coupon so automatic lifecycle events enqueue!
+      const hookCreateRes = await app(
+        new Request(`${baseEnv.APP_BASE_URL}/v1/admin/outbound-webhooks`, {
+          method: "POST",
+          headers: adminHeaders(
+            "POST",
+            "/v1/admin/outbound-webhooks",
+            tenant.id,
+            w.clock.now().getTime(),
+            webhookCreateBody,
+          ),
+          body: webhookCreateBody,
+        }),
+      );
+      expect(hookCreateRes.status).toBe(201);
+      const createdWh = (await hookCreateRes.json()) as { signingSecret: string };
+      expect(createdWh.signingSecret).toMatch(/^whsec_/);
+
+      // Growth plan unlocks MP4 video upload (201) while still capping at 1 video per review (400)!
       const videoRes = await app(
         new Request(
           `${baseEnv.APP_BASE_URL}/v1/collect/${encodeURIComponent(token)}/reviews/${reviewId}/media`,
@@ -171,11 +250,22 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         ),
       );
       expect(videoRes.status).toBe(201);
-      expect(await videoRes.json()).toMatchObject({
+      const uploadedVideo = (await videoRes.json()) as {
+        mediaId: string;
+        kind: string;
+        mimeType: string;
+        strippedMetadata: boolean;
+      };
+      expect(uploadedVideo).toMatchObject({
         kind: "video",
         mimeType: "video/mp4",
         strippedMetadata: false,
       });
+      // Mark media published so public storefront read exposes a working published-media URL!
+      await w.pool.query(
+        `update review_media set status = 'published' where tenant_id = $1 and id = $2`,
+        [tenant.id, uploadedVideo.mediaId],
+      );
 
       // Second video on the same review is rejected (MAX_VIDEOS_PER_REVIEW = 1).
       const secondVideoRes = await app(
@@ -252,13 +342,23 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       );
       expect(pubRes.status).toBe(200);
       const pubBody = (await pubRes.json()) as {
-        reviews: Array<{ id: string; rating: number; incentiveDisclosed: boolean }>;
+        reviews: Array<{
+          id: string;
+          rating: number;
+          incentiveDisclosed: boolean;
+          media: Array<{ id: string; kind: string; url?: string }>;
+        }>;
       };
       expect(pubBody.reviews[0]).toMatchObject({
         id: reviewId,
         rating: 1,
         incentiveDisclosed: true,
       });
+      expect(pubBody.reviews[0]!.media[0]?.url).toContain(`/v1/${tenant.publicKey}/media/`);
+      const mediaFetch = await app(new Request(pubBody.reviews[0]!.media[0]!.url!));
+      expect(mediaFetch.status).toBe(200);
+      expect(mediaFetch.headers.get("content-type")).toBe("video/mp4");
+      expect(new Uint8Array(await mediaFetch.arrayBuffer())).toEqual(makeMp4Bytes());
 
       // 4. Customer Accounts Order-Status Block (`GET /v1/customer-account/orders/9501/reviews`)
       const nowSec = Math.floor(w.clock.now().getTime() / 1000);
@@ -292,11 +392,22 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         status: "not_reviewed",
       });
       expect(orderStatus.items[1]!.reviewUrl).toMatch(
-        /^https:\/\/reviews\.example\.org\/v1\/collect\//,
+        /^https:\/\/reviews\.example\.org\/v1\/collect\/[^?]+\?productId=book-b$/,
       );
-      // Following the Customer Accounts reviewUrl actually submits a verified review for `book-b`!
+      // Opening reviewUrl in a browser returns a rendered HTML review form pre-selecting `book-b`!
+      const formHtmlRes = await app(
+        new Request(orderStatus.items[1]!.reviewUrl!, {
+          headers: { accept: "text/html,application/xhtml+xml" },
+        }),
+      );
+      expect(formHtmlRes.status).toBe(200);
+      expect(formHtmlRes.headers.get("content-type")).toContain("text/html");
+      const formHtml = await formHtmlRes.text();
+      expect(formHtml).toContain('<option value="book-b" selected>');
+      // Following the form's submit endpoint submits a verified review for `book-b`!
+      const baseCollectUrl = orderStatus.items[1]!.reviewUrl!.split("?")[0]!;
       const caSubmitRes = await app(
-        new Request(`${orderStatus.items[1]!.reviewUrl}/submit`, {
+        new Request(`${baseCollectUrl}/submit`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
@@ -327,74 +438,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       });
       expect(deniedStatus.ok).toBe(false);
 
-      // 5. Billing (`app_subscriptions/update` webhook) unlocks outbound webhooks + worker dispatch!
-      const webhookCreateBody = JSON.stringify({
-        url: "https://hooks.merchant.example/reviews",
-        topics: ["review.published"],
-      });
-      const blockedRes = await app(
-        new Request(`${baseEnv.APP_BASE_URL}/v1/admin/outbound-webhooks`, {
-          method: "POST",
-          headers: adminHeaders(
-            "POST",
-            "/v1/admin/outbound-webhooks",
-            tenant.id,
-            w.clock.now().getTime(),
-            webhookCreateBody,
-          ),
-          body: webhookCreateBody,
-        }),
-      );
-      expect(blockedRes.status).toBe(403);
-
-      const subWh = signedWebhook({
-        secret: shopifySecret,
-        shopDomain,
-        topic: "app_subscriptions/update",
-        webhookId: "wh-w5-sub-1",
-        body: {
-          app_subscription: {
-            admin_graphql_api_id: "gid://shopify/AppSubscription/42",
-            name: shopifySubscriptionName("growth", "monthly"),
-            status: "ACTIVE",
-            current_period_end: "2027-01-15T00:00:00.000Z",
-          },
-        },
-      });
-      expect(
-        (
-          await app(
-            new Request(`${baseEnv.APP_BASE_URL}/v1/webhooks/shopify`, {
-              method: "POST",
-              headers: subWh.headers,
-              body: subWh.body,
-            }),
-          )
-        ).status,
-      ).toBe(200);
-
-      const createdWhRes = await app(
-        new Request(`${baseEnv.APP_BASE_URL}/v1/admin/outbound-webhooks`, {
-          method: "POST",
-          headers: adminHeaders(
-            "POST",
-            "/v1/admin/outbound-webhooks",
-            tenant.id,
-            w.clock.now().getTime(),
-            webhookCreateBody,
-          ),
-          body: webhookCreateBody,
-        }),
-      );
-      expect(createdWhRes.status).toBe(201);
-      const createdWh = (await createdWhRes.json()) as { signingSecret: string };
-      expect(createdWh.signingSecret).toMatch(/^whsec_/);
-
-      await deps.outboundWebhooks.enqueueEvent(tenant.id, {
-        eventId: "evt-w5-1",
-        topic: "review.published",
-        payload: { reviewId, productId: "book-a" },
-      });
+      // 5. Worker dispatches the AUTOMATICALLY enqueued `incentive.issued` and `review.published` webhooks!
       const worker = createReviewsWorkerRunner({
         pool: w.pool,
         clock: w.clock,
@@ -402,11 +446,15 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         cro: deps.cro,
         requests: null,
         outboundWebhooks: deps.outboundWebhooks,
+        incentives: deps.incentives,
       });
       const tick = await worker.runTick();
-      expect(tick.outboundWebhooksAttempted).toBe(1);
-      expect(deliveredWebhooks).toHaveLength(1);
-      expect(deliveredWebhooks[0]!.headers["x-archway-topic"]).toBe("review.published");
+      expect(tick.outboundWebhooksAttempted).toBe(2);
+      expect(deliveredWebhooks).toHaveLength(2);
+      expect(deliveredWebhooks.map((d) => d.headers["x-archway-topic"]).toSorted()).toEqual([
+        "incentive.issued",
+        "review.published",
+      ]);
 
       // 6. Typed `apps/admin` client round-trip against live HTTP router!
       const adminClient = createReviewsAdminClient({
@@ -461,6 +509,85 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       const issuancesAfter = await adminClient.listIncentiveIssuances();
       expect(issuancesAfter[0]).toMatchObject({ state: "erased", couponCode: null });
       expect(couponProvider.revoked).toHaveLength(1);
+    } finally {
+      await w.close();
+    }
+  });
+
+  it("dispatches rating-blind Shopify Flow triggers and refuses unconfigured production coupons", async () => {
+    const w = await createWorld();
+    try {
+      const flowPayloads: Array<{ handle: string; payload: Record<string, unknown> }> = [];
+      const flow = (await import("../../src/service/shopify-flow.ts")).createShopifyFlowDispatcher({
+        resolveShopSession: async () => ({
+          graphqlEndpoint: "https://flow.myshopify.com/admin/api/{version}/graphql.json",
+          accessToken: "shpat_flow",
+        }),
+        fetchImpl: (async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body)) as {
+            variables: { handle: string; payload: Record<string, unknown> };
+          };
+          flowPayloads.push(parsed.variables);
+          return Response.json({ data: { flowTriggerReceive: { userErrors: [] } } });
+        }) as typeof fetch,
+      });
+      const sent = await flow.dispatch("00000000-0000-4000-8000-000000000001", {
+        handle: "review-published",
+        productId: "42",
+        customerId: "99",
+        reviewId: "rev-1",
+        verifiedBuyer: true,
+        incentiveDisclosed: false,
+        hasMedia: true,
+      });
+      expect(sent).toBe(true);
+      expect(flowPayloads).toEqual([
+        {
+          handle: "review-published",
+          payload: {
+            product_id: "gid://shopify/Product/42",
+            customer_id: "gid://shopify/Customer/99",
+            "Review ID": "rev-1",
+            "Verified buyer": true,
+            "Incentive disclosed": false,
+            "Has media": true,
+          },
+        },
+      ]);
+
+      // Without Shopify or an injected coupon provider, production composition fails closed instead
+      // of silently minting fake in-memory coupons!
+      const noShopEnv = { ...baseEnv };
+      delete (noShopEnv as Record<string, unknown>).SHOPIFY_CLIENT_ID;
+      delete (noShopEnv as Record<string, unknown>).SHOPIFY_CLIENT_SECRET;
+      const noShopDeps = composeReviewsApp(w.pool, parseRuntimeConfig(noShopEnv), w.clock);
+      const t = await noShopDeps.core.createTenant({
+        host: "commerce",
+        shopKey: "no-coupon.example",
+      });
+      await noShopDeps.incentives.upsertProgram(
+        t.id,
+        {
+          enabled: true,
+          rewardType: "percentage_off",
+          rewardValue: 10,
+          currencyCode: null,
+          minOrderCents: null,
+          codePrefix: "LIVE",
+          expiresInDays: 14,
+          requireMedia: false,
+          disclosureText: "Equal thank-you coupon for honest reviews across all ratings.",
+        },
+        lead,
+      );
+      const { reviewId } = await noShopDeps.core.submitReview(t.id, {
+        subject: { kind: "product", productId: "p-1" },
+        content: { rating: 4, body: "Great build quality!" },
+      });
+      await expect(noShopDeps.incentives.issueForReview(t.id, reviewId)).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "coupon_provider_unavailable" },
+      });
     } finally {
       await w.close();
     }
