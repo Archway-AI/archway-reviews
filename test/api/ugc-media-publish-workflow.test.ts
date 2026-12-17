@@ -1005,4 +1005,158 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       await h.close();
     }
   });
+
+  it("reports review.published hasMedia=true only for published media and false when all media are rejected", async () => {
+    const h = await createUgcHarness();
+    try {
+      // Case 1: Published media -> review.published webhook payload reports hasMedia: true.
+      const pubCase = await h.setupDeliveredOrderWithPhoto({
+        shopDomain: "ugc-hasmedia-pub.myshopify.com",
+        orderNum: 7007,
+        customerNum: 807,
+        webhookPrefix: "wh-ugc-hm-pub",
+      });
+      await h.deps.billing.recordSubscriptionUpdate(pubCase.tenant.id, {
+        host: "shopify",
+        planTier: "growth",
+        billingInterval: "monthly",
+        status: "active",
+        externalSubscriptionId: "sub-hm-pub",
+        currentPeriodEnd: null,
+      });
+      const hookBody = JSON.stringify({
+        url: "https://hooks.merchant.example/reviews",
+        topics: ["review.published"],
+      });
+      expect(
+        (
+          await fetch(`${h.baseUrl}/v1/admin/outbound-webhooks`, {
+            method: "POST",
+            headers: adminHeaders(
+              h.adminSecret,
+              "POST",
+              "/v1/admin/outbound-webhooks",
+              pubCase.tenant.id,
+              h.w.clock.now().getTime(),
+              hookBody,
+            ),
+            body: hookBody,
+          })
+        ).status,
+      ).toBe(201);
+
+      const pubPath = `/v1/admin/moderation/items/${pubCase.reviewId}/decide`;
+      const pubDecision = JSON.stringify({
+        commandId: "cmd-hm-pub-1",
+        decision: { action: "publish", revision: 1 },
+      });
+      expect(
+        (
+          await fetch(`${h.baseUrl}${pubPath}`, {
+            method: "POST",
+            headers: adminHeaders(
+              h.adminSecret,
+              "POST",
+              pubPath,
+              pubCase.tenant.id,
+              h.w.clock.now().getTime(),
+              pubDecision,
+            ),
+            body: pubDecision,
+          })
+        ).status,
+      ).toBe(200);
+
+      const pubDeliveries = await h.w.pool.query<{ payload: { hasMedia?: boolean } }>(
+        `select payload_json as payload from outbound_webhook_delivery
+         where tenant_id = $1 and topic = 'review.published'`,
+        [pubCase.tenant.id],
+      );
+      expect(pubDeliveries.rows).toHaveLength(1);
+      expect(pubDeliveries.rows[0]!.payload.hasMedia).toBe(true);
+
+      // Case 2: Only rejected media -> review.published webhook payload reports hasMedia: false
+      // and storefront omits the rejected photo.
+      const rejCase = await h.setupDeliveredOrderWithPhoto({
+        shopDomain: "ugc-hasmedia-rej.myshopify.com",
+        orderNum: 7008,
+        customerNum: 808,
+        webhookPrefix: "wh-ugc-hm-rej",
+      });
+      await h.deps.billing.recordSubscriptionUpdate(rejCase.tenant.id, {
+        host: "shopify",
+        planTier: "growth",
+        billingInterval: "monthly",
+        status: "active",
+        externalSubscriptionId: "sub-hm-rej",
+        currentPeriodEnd: null,
+      });
+      expect(
+        (
+          await fetch(`${h.baseUrl}/v1/admin/outbound-webhooks`, {
+            method: "POST",
+            headers: adminHeaders(
+              h.adminSecret,
+              "POST",
+              "/v1/admin/outbound-webhooks",
+              rejCase.tenant.id,
+              h.w.clock.now().getTime(),
+              hookBody,
+            ),
+            body: hookBody,
+          })
+        ).status,
+      ).toBe(201);
+
+      await h.w.pool.query(
+        `update review_media set status = 'rejected' where tenant_id = $1 and id = $2`,
+        [rejCase.tenant.id, rejCase.uploaded.mediaId],
+      );
+
+      const rejPath = `/v1/admin/moderation/items/${rejCase.reviewId}/decide`;
+      const rejDecision = JSON.stringify({
+        commandId: "cmd-hm-rej-1",
+        decision: { action: "publish", revision: 1 },
+      });
+      expect(
+        (
+          await fetch(`${h.baseUrl}${rejPath}`, {
+            method: "POST",
+            headers: adminHeaders(
+              h.adminSecret,
+              "POST",
+              rejPath,
+              rejCase.tenant.id,
+              h.w.clock.now().getTime(),
+              rejDecision,
+            ),
+            body: rejDecision,
+          })
+        ).status,
+      ).toBe(200);
+
+      const rejDeliveries = await h.w.pool.query<{ payload: { hasMedia?: boolean } }>(
+        `select payload_json as payload from outbound_webhook_delivery
+         where tenant_id = $1 and topic = 'review.published'`,
+        [rejCase.tenant.id],
+      );
+      expect(rejDeliveries.rows).toHaveLength(1);
+      expect(rejDeliveries.rows[0]!.payload.hasMedia).toBe(false);
+
+      const rejPdp = (await (
+        await fetch(`${h.baseUrl}/v1/${rejCase.tenant.publicKey}/products/prod-storybook-1/reviews`)
+      ).json()) as { reviews: WidgetReviewItem[] };
+      expect(rejPdp.reviews).toHaveLength(1);
+      expect(rejPdp.reviews[0]!.media).toEqual([]);
+      expect(
+        (
+          await fetch(
+            `${h.baseUrl}/v1/${rejCase.tenant.publicKey}/media/${rejCase.uploaded.mediaId}`,
+          )
+        ).status,
+      ).toBe(404);
+    } finally {
+      await h.close();
+    }
+  });
 });
