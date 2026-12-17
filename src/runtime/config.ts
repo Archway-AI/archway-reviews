@@ -2,6 +2,12 @@ import { parseDeployment } from "@archwayai/host-kit";
 import { isIP } from "node:net";
 import { derivedKeyring, MIN_MASTER_BYTES } from "../domain/keyring.ts";
 import { isUuid } from "../domain/uuid.ts";
+import {
+  validateCloudflareStreamConfig,
+  validateMuxConfig,
+  type CloudflareStreamConfig,
+  type MuxConfig,
+} from "../domain/video-processing.ts";
 import type { AiProviderConfig, AiProviderName } from "../service/ai-providers.ts";
 import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purge.ts";
 import { DEFAULT_ADMIN_API_VERSION } from "../service/host-rating-adapters.ts";
@@ -46,6 +52,12 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     if (Buffer.byteLength(value) < 32 || PLACEHOLDER_SECRET.test(value)) invalid(name);
     return value;
   }
+  /** A provider credential: any length, but never an example placeholder. */
+  function credential(name: string) {
+    const value = required(name);
+    if (PLACEHOLDER_SECRET.test(value)) invalid(name);
+    return value;
+  }
   function number(name: string, fallback: number, max: number, min = 1) {
     if (env[name] === undefined) return fallback;
     const value = required(name);
@@ -69,19 +81,14 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     return originOnly ? url.origin : value;
   }
   function cdnConfig(): CdnPurgeConfig | undefined {
-    const token = (name: string) => {
-      const value = required(name);
-      if (PLACEHOLDER_SECRET.test(value)) invalid(name);
-      return value;
-    };
     switch (env.CDN_PURGE_PROVIDER) {
       case undefined:
         return undefined;
       case "cloudflare":
         return {
           provider: "cloudflare",
-          zoneId: token("CDN_CLOUDFLARE_ZONE_ID"),
-          apiToken: token("CDN_CLOUDFLARE_API_TOKEN"),
+          zoneId: credential("CDN_CLOUDFLARE_ZONE_ID"),
+          apiToken: credential("CDN_CLOUDFLARE_API_TOKEN"),
           ...(env.CDN_CLOUDFLARE_ENDPOINT !== undefined
             ? { endpoint: webUrl("CDN_CLOUDFLARE_ENDPOINT") }
             : {}),
@@ -89,8 +96,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       case "fastly":
         return {
           provider: "fastly",
-          serviceId: token("CDN_FASTLY_SERVICE_ID"),
-          apiKey: token("CDN_FASTLY_API_KEY"),
+          serviceId: credential("CDN_FASTLY_SERVICE_ID"),
+          apiKey: credential("CDN_FASTLY_API_KEY"),
           ...(env.CDN_FASTLY_ENDPOINT !== undefined
             ? { endpoint: webUrl("CDN_FASTLY_ENDPOINT") }
             : {}),
@@ -146,6 +153,66 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       ...(env.AI_BASE_URL !== undefined ? { baseUrl: webUrl("AI_BASE_URL") } : {}),
     };
   }
+  function videoConfig():
+    | {
+        readonly provider: "cloudflare_stream";
+        readonly cloudflareStream: CloudflareStreamConfig;
+        readonly webhookSecret?: string;
+      }
+    | { readonly provider: "mux"; readonly mux: MuxConfig; readonly webhookSecret?: string }
+    | undefined {
+    const provider = env.VIDEO_PROVIDER;
+    const prefix =
+      provider === "cloudflare_stream"
+        ? "VIDEO_CLOUDFLARE_"
+        : provider === "mux"
+          ? "VIDEO_MUX_"
+          : "";
+    const names =
+      provider === "cloudflare_stream"
+        ? ["ACCOUNT_ID", "API_TOKEN", "ENDPOINT", "WEBHOOK_SECRET"]
+        : ["TOKEN_ID", "TOKEN_SECRET", "ENDPOINT", "WEBHOOK_SECRET"];
+    const allowed = new Set(["VIDEO_PROVIDER", ...names.map((name) => prefix + name)]);
+    // Fail closed on a dangling or mistyped VIDEO_* variable, including the other provider's.
+    for (const name of Object.keys(env)) {
+      if (name.startsWith("VIDEO_") && env[name] !== undefined && !allowed.has(name)) {
+        invalid("VIDEO_PROVIDER");
+      }
+    }
+    if (provider === undefined) return undefined;
+    if (!prefix) invalid("VIDEO_PROVIDER");
+    const optional = (name: string) => (env[name] !== undefined ? required(name) : undefined);
+    const webhookSecretName = prefix + "WEBHOOK_SECRET";
+    const webhookSecret = optional(webhookSecretName);
+    if (
+      webhookSecret !== undefined &&
+      (webhookSecret.length < 16 || PLACEHOLDER_SECRET.test(webhookSecret))
+    ) {
+      invalid(webhookSecretName);
+    }
+    const endpoint = optional(prefix + "ENDPOINT");
+    const withSecret = webhookSecret !== undefined ? { webhookSecret } : {};
+    if (provider === "cloudflare_stream") {
+      return {
+        provider,
+        cloudflareStream: validateCloudflareStreamConfig({
+          accountId: required("VIDEO_CLOUDFLARE_ACCOUNT_ID"),
+          apiToken: credential("VIDEO_CLOUDFLARE_API_TOKEN"),
+          ...(endpoint !== undefined ? { endpoint } : {}),
+        }),
+        ...withSecret,
+      };
+    }
+    return {
+      provider: "mux",
+      mux: validateMuxConfig({
+        tokenId: required("VIDEO_MUX_TOKEN_ID"),
+        tokenSecret: credential("VIDEO_MUX_TOKEN_SECRET"),
+        ...(endpoint !== undefined ? { endpoint } : {}),
+      }),
+      ...withSecret,
+    };
+  }
   function hostConfig(prefix: "SHOPIFY" | "COMMERCE") {
     const clientId = required(prefix + "_CLIENT_ID");
     const clientSecret = required(prefix + "_CLIENT_SECRET");
@@ -199,6 +266,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   if (!/^\d{4}-\d{2}$/.test(shopifyApiVersion)) invalid("SHOPIFY_API_VERSION");
   const mail = mailConfig();
   const ai = aiConfig();
+  const video = videoConfig();
   const resendWebhookSecretsList = resendWebhookSecrets();
   const shopify =
     env.SHOPIFY_CLIENT_ID !== undefined || env.SHOPIFY_CLIENT_SECRET !== undefined
@@ -270,6 +338,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     ...(storefrontRevalidate ? { storefrontRevalidate } : {}),
     ...(mail ? { mail } : {}),
     ...(ai ? { ai } : {}),
+    ...(video ? { video } : {}),
     ...(resendWebhookSecretsList ? { resendWebhookSecrets: resendWebhookSecretsList } : {}),
     ...(env.SES_WEBHOOK_SECRET !== undefined
       ? { sesWebhookSecret: secret("SES_WEBHOOK_SECRET") }

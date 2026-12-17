@@ -34,6 +34,10 @@ export interface PublicReview {
     width: number | null;
     height: number | null;
     url?: string;
+    /** Only on a published video whose provider asset is ready. */
+    playbackUrl?: string;
+    posterUrl?: string;
+    durationMs?: number;
   }[];
 }
 
@@ -118,6 +122,13 @@ function formatRow(
       width: m.width,
       height: m.height,
       ...(mediaUrlFor ? { url: mediaUrlFor(m.id) } : {}),
+      ...(m.playbackUrl !== undefined && m.posterUrl !== undefined
+        ? {
+            playbackUrl: m.playbackUrl,
+            posterUrl: m.posterUrl,
+            ...(m.durationMs !== undefined ? { durationMs: m.durationMs } : {}),
+          }
+        : {}),
     })),
   };
 }

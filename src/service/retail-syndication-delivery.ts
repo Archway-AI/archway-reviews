@@ -36,6 +36,7 @@ import type { SyndicationChannel, SyndicationReviewRecord } from "../domain/synd
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
+import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 import type { SyndicationFeedService } from "./syndication-feed.ts";
 
 /** HKDF `info` that separates the credential subkey from every other `feed_token` use. */
@@ -580,6 +581,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const input = parsed.value;
       const now = clock.now();
       return run(tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         // Serialize upserts per (tenant, partner): the credential is sealed to the row's id.
         await db.query(
           `select pg_advisory_xact_lock(hashtextextended($1::text || ':retail_target:' || $2, 0))`,
@@ -726,6 +728,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const { payloadSha256, payloadBytes } = digest(payload);
       const now = clock.now();
       return run(tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         const inserted = await db.query<{ id: string }>(
           `insert into retail_syndication_delivery (id, tenant_id, target_id, batch_key, status,
              review_count, payload_sha256, payload_bytes, attempts, next_attempt_at, created_at)
@@ -781,6 +784,10 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const claimedAt = clock.now();
       const leaseUntil = new Date(claimedAt.getTime() + SYNDICATION_DISPATCH_LEASE_MS);
       const claimed = await run(tenantId, async (db) => {
+        const lifecycle = await lockTenantLifecycle(db, tenantId);
+        if (!lifecycle) throw new ReviewError("not_found");
+        // Never send for an uninstalled or redacting tenant.
+        if (lifecycle === "inactive") return [];
         const { rows } = await db.query<{
           id: string;
           targetId: string;

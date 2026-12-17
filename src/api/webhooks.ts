@@ -3,6 +3,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { parseSesEventPayload, verifyAndParseResendWebhook } from "@archwayai/sender-port";
 import type { Clock } from "../domain/deadline.ts";
 import type { RequestService } from "../service/requests.ts";
+import type { VideoProcessingService } from "../service/video-processing.ts";
 
 export interface WebhooksHandlerDeps {
   readonly shopify?: WebhookReceiver;
@@ -20,6 +21,8 @@ export interface WebhooksHandlerDeps {
   readonly sesWebhookSecret?: string;
   /** Caller-provided SES/SNS authenticity check (for example SNS message signature verification). */
   readonly verifySesFeedback?: (request: Request, rawBody: string) => Promise<boolean>;
+  /** Enables the signed Cloudflare Stream and Mux status webhooks. */
+  readonly videoProcessing?: Pick<VideoProcessingService, "handleProviderWebhook">;
   readonly clock?: Clock;
 }
 
@@ -77,6 +80,8 @@ function respond(status: number, body: unknown): Response {
  *   POST /v1/webhooks/mail/resend    -> `@archwayai/sender-port` Standard Webhooks feedback parser
  *   POST /v1/webhooks/mail/ses       -> `@archwayai/sender-port` SES v2 feedback parser, after an
  *                                       HMAC `X-Archway-Ses-Signature` or `verifySesFeedback` check
+ *   POST /v1/webhooks/video/cloudflare_stream, /v1/webhooks/video/mux
+ *                                    -> signed video provider status events (`videoProcessing`)
  */
 export function createWebhooksHandler(
   deps: WebhooksHandlerDeps,
@@ -85,6 +90,15 @@ export function createWebhooksHandler(
     if (request.method !== "POST") return respond(404, { error: "not_found" });
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "");
+
+    if (deps.videoProcessing) {
+      if (path === "/v1/webhooks/video/cloudflare_stream") {
+        return deps.videoProcessing.handleProviderWebhook("cloudflare_stream", request);
+      }
+      if (path === "/v1/webhooks/video/mux") {
+        return deps.videoProcessing.handleProviderWebhook("mux", request);
+      }
+    }
 
     if (path === "/v1/webhooks/shopify" && deps.shopify) {
       const rawBody = new Uint8Array(await request.arrayBuffer());

@@ -15,6 +15,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { ImportSource, NormalizedImportRow } from "../domain/import-key.ts";
 import { withTenantTransaction } from "../store/db.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
   HostAdapterError,
@@ -32,12 +33,7 @@ export const SHOP_APP_SYNC_KEY = "shop_app_sync";
 export const SHOP_APP_SYNC_MAX_REVIEWS = 100;
 export const SHOP_APP_INGEST_MAX_REVIEWS = 1000;
 
-/**
- * Migration 0018 adds `shop_app` to the `review_source` enum. `IMPORT_SOURCES` in
- * `domain/import-key.ts` does not list it yet (that file is outside this change), so the one
- * widening happens here, by name.
- */
-export const SHOP_APP_SOURCE = "shop_app" as ImportSource;
+export const SHOP_APP_SOURCE: ImportSource = "shop_app";
 
 const SHOP_APP_REVIEW_ID = /^[A-Za-z0-9_:./-]{1,128}$/;
 const SHOPIFY_PRODUCT_ID = /^(?:gid:\/\/shopify\/Product\/)?([0-9]{1,20})$/;
@@ -204,6 +200,7 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
             `select pg_advisory_xact_lock(hashtextextended($1::text || ':shop_app_sync:' || $2, 0))`,
             [tenantId, canonicalId],
           );
+          await assertTenantActive(db, tenantId);
           // The summary covers every published review; only the newest bodies are loaded.
           const summary = await db.query<{
             reviewCount: number;
@@ -309,6 +306,7 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
       if (!Array.isArray(rawReviews) || rawReviews.length > SHOP_APP_INGEST_MAX_REVIEWS) {
         throw new ReviewError("invalid_command", { reason: "invalid_shop_app_reviews" });
       }
+      await withTenantTransaction(pool, tenantId, (db) => assertTenantActive(db, tenantId));
       const now = clock.now();
       const rows: NormalizedImportRow[] = [];
       const seen = new Set<string>();

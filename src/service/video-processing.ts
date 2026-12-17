@@ -20,6 +20,7 @@ import {
 } from "../domain/video-processing.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { enqueue } from "../store/outbox.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 
 interface VideoUpload {
   readonly reviewId: string;
@@ -332,6 +333,8 @@ async function lockSubmissionTarget(
   db: Db,
   { tenantId, reviewId, mediaId }: ProcessingTarget,
 ): Promise<ExistingVideoAsset | undefined> {
+  // A redaction requested mid-upload fails the commit, which queues the new asset for cleanup.
+  await assertTenantActive(db, tenantId);
   const review = await lockParentReview(db, tenantId, reviewId);
   if (!review || review.state === "erased") throw new ReviewError("not_found");
   const { rowCount } = await db.query(
@@ -366,6 +369,8 @@ async function readWebhookBody(request: Request): Promise<Uint8Array | null> {
   }
   return Buffer.concat(chunks, size);
 }
+
+export type VideoProcessingService = ReturnType<typeof createVideoProcessingService>;
 
 export function createVideoProcessingService({
   pool,
@@ -439,6 +444,7 @@ export function createVideoProcessingService({
         );
       }),
     );
+    return rows.length;
   }
 
   async function recordProcessingAsset(
@@ -517,8 +523,81 @@ export function createVideoProcessingService({
   }
 
   return {
-    async drainPendingVideoCleanups(tenantId: string, limit = 10) {
-      await drainVideoCleanups(tenantId, limit);
+    /** Returns how many due cleanups this call claimed, whether or not each one succeeded. */
+    drainPendingVideoCleanups(tenantId: string, limit = 10): Promise<number> {
+      return drainVideoCleanups(tenantId, limit);
+    },
+
+    /**
+     * Settles queued uploads whose provider asset appeared after the submit request gave up.
+     * Returns how many rows changed.
+     */
+    async reconcileQueuedUploads(tenantId: string, limit = 10): Promise<number> {
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
+      const { reconcileUpload } = adapter;
+      if (!reconcileUpload) return 0;
+      const provider = adapter.provider;
+      const { rows } = await withTenantTransaction(pool, tenantId, (db) =>
+        db.query<{ mediaId: string; reviewId: string; externalUploadId: string }>(
+          `select media_id as "mediaId", review_id as "reviewId",
+                  external_upload_id as "externalUploadId"
+           from public.review_media_video_asset
+           where tenant_id = $1 and provider = $2 and status = 'queued'
+             and external_upload_id is not null and external_asset_id is null
+           order by updated_at asc limit $3`,
+          [tenantId, provider, limit],
+        ),
+      );
+      let changed = 0;
+      const failures: unknown[] = [];
+      for (const row of rows) {
+        let state: UploadReconciliation;
+        try {
+          state = await reconcileUpload(row.externalUploadId);
+        } catch (error) {
+          failures.push(error);
+          continue;
+        }
+        if (state.status === "waiting") continue;
+        const now = clock.now();
+        const orphan = await withTenantTransaction(pool, tenantId, async (db) => {
+          const review = await lockParentReview(db, tenantId, row.reviewId);
+          if (state.status !== "asset_created") {
+            const { rowCount } = await db.query(
+              `update public.review_media_video_asset
+               set status = 'failed', last_error = $3, updated_at = $4
+               where tenant_id = $1 and media_id = $2 and status = 'queued'
+                 and external_asset_id is null`,
+              [tenantId, row.mediaId, `upload_${state.status}`, now],
+            );
+            changed += rowCount ?? 0;
+            return undefined;
+          }
+          const externalAssetId = assetId(state.externalAssetId);
+          // An erased review keeps no new provider asset.
+          if (!review || review.state === "erased") return externalAssetId;
+          const { rowCount } = await db.query(
+            `update public.review_media_video_asset
+             set external_asset_id = $3, status = 'processing', last_error = null, updated_at = $4
+             where tenant_id = $1 and media_id = $2 and status = 'queued'
+               and external_asset_id is null`,
+            [tenantId, row.mediaId, externalAssetId, now],
+          );
+          changed += rowCount ?? 0;
+          return undefined;
+        });
+        if (orphan !== undefined) {
+          await queueSubmissionCleanup(
+            { tenantId, reviewId: row.reviewId, mediaId: row.mediaId },
+            "asset",
+            orphan,
+            row.externalUploadId,
+          );
+          changed++;
+        }
+      }
+      if (failures.length > 0) throw failures[0];
+      return changed;
     },
 
     async submitMediaForProcessing(tenantId: string, input: VideoUpload) {
@@ -716,8 +795,21 @@ export function createVideoProcessingService({
               remoteDeleted ? null : DELETE_ERROR,
             ],
           );
-          if (remoteDeleted) deleted++;
-          else pending++;
+          if (remoteDeleted) {
+            deleted++;
+            continue;
+          }
+          // Retry the provider delete now, not only after finalization cascades the row away.
+          await db.query(
+            `insert into public.review_media_video_cleanup
+               (id, tenant_id, provider, ref_kind, external_ref_id, next_attempt_at, created_at)
+             values ($1, $2, $3, $4, $5, $6, $6)
+             on conflict (tenant_id, provider, ref_kind, external_ref_id) do update
+               set completed_at = null, attempts = 0, last_error = null,
+                   next_attempt_at = excluded.next_attempt_at`,
+            [randomUUID(), tenantId, row.provider, row.refKind, row.externalRefId, now],
+          );
+          pending++;
         }
         return { deleted, pending };
       });

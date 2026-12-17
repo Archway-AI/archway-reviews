@@ -211,3 +211,24 @@ export async function* streamCsvRecordBatches(
   }
   if (batch.length > 0) yield batch;
 }
+
+/** Groups rows into batches closed at `batchSize` rows or once `sizeOf` totals `maxBatchBytes`. */
+export async function* batchByCountAndBytes<T>(
+  rows: AsyncIterable<T>,
+  batchSize: number,
+  maxBatchBytes: number,
+  sizeOf: (row: T) => number,
+): AsyncGenerator<T[]> {
+  let batch: T[] = [];
+  let bytes = 0;
+  for await (const row of rows) {
+    batch.push(row);
+    bytes += sizeOf(row);
+    if (batch.length >= batchSize || bytes >= maxBatchBytes) {
+      yield batch;
+      batch = [];
+      bytes = 0;
+    }
+  }
+  if (batch.length > 0) yield batch;
+}

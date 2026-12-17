@@ -6,7 +6,9 @@ import type { CheckoutCroService } from "./checkout-cro.ts";
 import type { IncentiveService } from "./incentives.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
+import type { RetailSyndicationDeliveryService } from "./retail-syndication-delivery.ts";
 import type { ReviewCore } from "./review-core.ts";
+import type { VideoProcessingService } from "./video-processing.ts";
 import type { OutboundWebhookService } from "./webhooks-and-billing.ts";
 
 export interface WorkerTickSummary {
@@ -15,6 +17,8 @@ export interface WorkerTickSummary {
   requestsProcessed: number;
   croRollupRows: number;
   outboundWebhooksAttempted?: number;
+  retailSyndicationClaimed?: number;
+  videoCleanupsProcessed?: number;
   errors: number;
 }
 
@@ -29,6 +33,9 @@ type Stage =
   | "mediaDeletion"
   | "tenantRedaction"
   | "outboundWebhooks"
+  | "retailSyndication"
+  | "videoCleanup"
+  | "videoReconcile"
   | "incentiveRevocations";
 
 export interface ReviewsWorkerDeps {
@@ -47,6 +54,15 @@ export interface ReviewsWorkerDeps {
   readonly outboundWebhooks?: Pick<OutboundWebhookService, "dispatchDueDeliveries">;
   readonly incentives?: Pick<IncentiveService, "retryPendingRevocations"> &
     Partial<Pick<IncentiveService, "eraseForReview">>;
+  readonly retailSyndicationDelivery?: Pick<
+    RetailSyndicationDeliveryService,
+    "dispatchDueDeliveries"
+  >;
+  readonly videoProcessing?: Pick<
+    VideoProcessingService,
+    "eraseVideoAssetsForReview" | "drainPendingVideoCleanups"
+  > &
+    Partial<Pick<VideoProcessingService, "reconcileQueuedUploads">>;
   readonly onError?: (event: { stage: Stage; at: Date }) => void;
 }
 
@@ -124,7 +140,13 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       );
       if (hostActive === undefined) continue;
       const active = !tenantUninstalled && hostActive;
-      const { ratingSync, outboundWebhooks, incentives } = deps;
+      const {
+        ratingSync,
+        outboundWebhooks,
+        incentives,
+        retailSyndicationDelivery,
+        videoProcessing,
+      } = deps;
 
       if (active) {
         summary.tenantsProcessed++;
@@ -142,6 +164,18 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
               (summary.outboundWebhooksAttempted ?? 0) + res.claimed;
           }
         }
+        if (retailSyndicationDelivery) {
+          const res = await attempt("retailSyndication", () =>
+            retailSyndicationDelivery.dispatchDueDeliveries(id),
+          );
+          if (res && res.claimed > 0) {
+            summary.retailSyndicationClaimed =
+              (summary.retailSyndicationClaimed ?? 0) + res.claimed;
+          }
+        }
+        if (videoProcessing?.reconcileQueuedUploads) {
+          await attempt("videoReconcile", () => videoProcessing.reconcileQueuedUploads!(id));
+        }
       } else {
         // Privacy & erasure cleanup MUST still run for uninstalled tenants! Host-side metafield
         // writes cannot run post-uninstall, but CDN purges, erasure finalization, durable media
@@ -150,12 +184,16 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
           await attempt("tenantRedaction", () =>
             deps.core.processTenantRedaction!(id, {
               maxBatches: 10,
-              ...(incentives?.eraseForReview
+              ...(incentives?.eraseForReview || videoProcessing
                 ? {
                     onReviewErased: async (reviewId) => {
-                      await incentives.eraseForReview!(id, reviewId);
+                      await incentives?.eraseForReview?.(id, reviewId);
+                      await videoProcessing?.eraseVideoAssetsForReview(id, reviewId);
                     },
                   }
+                : {}),
+              ...(videoProcessing
+                ? { drainVideoCleanups: () => videoProcessing.drainPendingVideoCleanups(id) }
                 : {}),
               ...(ratingSync
                 ? {
@@ -181,13 +219,21 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         }
       }
 
-      // Run pending erasure finalization, durable media blob deletions, and coupon revocations
-      // for BOTH active and uninstalled tenants.
+      // Run pending erasure finalization, durable media blob and provider video deletions, and
+      // coupon revocations for BOTH active and uninstalled tenants.
       if (deps.core.finalizePendingErasures) {
         await attempt("erasure", () => deps.core.finalizePendingErasures!(id));
       }
       if (deps.core.drainPendingMediaDeletions) {
         await attempt("mediaDeletion", () => deps.core.drainPendingMediaDeletions!(id));
+      }
+      if (videoProcessing) {
+        const claimed = await attempt("videoCleanup", () =>
+          videoProcessing.drainPendingVideoCleanups(id),
+        );
+        if (claimed) {
+          summary.videoCleanupsProcessed = (summary.videoCleanupsProcessed ?? 0) + claimed;
+        }
       }
       if (incentives) {
         await attempt("incentiveRevocations", () => incentives.retryPendingRevocations(id));

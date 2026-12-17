@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { PublishPolicyConfig } from "../domain/policy.ts";
+import { ReviewError } from "../domain/errors.ts";
 import type { Db } from "./db.ts";
 
 export interface TenantRow {
@@ -55,6 +56,34 @@ export async function tenantExists(db: Pick<Db, "query">, tenantId: string): Pro
 export async function lockTenant(db: Db, tenantId: string): Promise<boolean> {
   const { rowCount } = await db.query("select 1 from tenant where id = $1 for update", [tenantId]);
   return (rowCount ?? 0) > 0;
+}
+
+/**
+ * Share-locks the tenant row and reports whether the tenant is live. An uninstalled tenant, or
+ * one whose redaction was requested or finished, is "inactive". `undefined` means no tenant.
+ */
+export async function lockTenantLifecycle(
+  db: Db,
+  tenantId: string,
+): Promise<"active" | "inactive" | undefined> {
+  const { rows } = await db.query<{ inactive: boolean }>(
+    `select (uninstalled_at is not null or redact_requested_at is not null
+             or redacted_at is not null) as inactive
+     from tenant where id = $1 for share`,
+    [tenantId],
+  );
+  const row = rows[0];
+  if (!row) return undefined;
+  return row.inactive ? "inactive" : "active";
+}
+
+/** Throws `not_found` for a missing tenant and `illegal_transition` for an inactive one. */
+export async function assertTenantActive(db: Db, tenantId: string): Promise<void> {
+  const lifecycle = await lockTenantLifecycle(db, tenantId);
+  if (!lifecycle) throw new ReviewError("not_found");
+  if (lifecycle === "inactive") {
+    throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+  }
 }
 
 export interface PolicyRow {

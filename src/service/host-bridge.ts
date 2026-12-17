@@ -34,6 +34,7 @@ import type { QaAndAiService } from "./qa-and-ai.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
 import type { ReviewCore } from "./review-core.ts";
+import type { VideoProcessingService } from "./video-processing.ts";
 import { planFromShopifySubscriptionName, type BillingService } from "./webhooks-and-billing.ts";
 
 const ACTIVE_SUBSCRIPTIONS_QUERY = `query ArchwayVerifyActiveSubscriptions {
@@ -68,6 +69,10 @@ export interface HostWebhookBridgeDeps {
   readonly cro: CheckoutCroService;
   readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
   readonly incentives?: Pick<IncentiveService, "eraseForReview">;
+  readonly videoProcessing?: Pick<
+    VideoProcessingService,
+    "eraseVideoAssetsForReview" | "drainPendingVideoCleanups"
+  >;
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
   readonly billing?: Pick<BillingService, "recordSubscriptionUpdate">;
   readonly resolveShopSession?: ResolveShopSession;
@@ -210,10 +215,15 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
   async function redactShopTenant(tenantId: string): Promise<void> {
     const accepted = await deps.core.requestTenantRedaction(tenantId);
     if (!accepted) return;
+    const { videoProcessing } = deps;
     await deps.core.processTenantRedaction(tenantId, {
       onReviewErased: async (reviewId) => {
         await deps.incentives?.eraseForReview(tenantId, reviewId);
+        await videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
       },
+      ...(videoProcessing
+        ? { drainVideoCleanups: () => videoProcessing.drainPendingVideoCleanups(tenantId) }
+        : {}),
       ...(deps.ratingSync
         ? {
             drainCacheInvalidations: async () => {
@@ -298,6 +308,11 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         }
         for (const reviewId of erasedReviewIds) {
           await deps.incentives?.eraseForReview(tenantId, reviewId);
+          await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
+        }
+        if (erasedReviewIds.size > 0) {
+          // A failed provider delete stays queued for the worker; the erasure itself stands.
+          await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
         }
         await deps.requests.handleCustomerRedact(
           tenantId,

@@ -10,8 +10,11 @@ import type { ProductGroupService } from "../service/product-groups.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
+import type { RetailSyndicationDeliveryService } from "../service/retail-syndication-delivery.ts";
 import type { ReviewCore } from "../service/review-core.ts";
+import type { ShopAppSyncService } from "../service/shop-app-sync.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
+import type { VideoProcessingService } from "../service/video-processing.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
 import { createAdminModerationHandler, jsonResponse } from "./admin-moderation.ts";
 import { createAdminProfileHandler, type AdminAuthContext } from "./admin-profile.ts";
@@ -33,6 +36,7 @@ import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
 import { createPublicReadHandler } from "./public-read.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
+import { createRetailSyndicationHandler } from "./retail-syndication.ts";
 import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
 import { createSyndicationFeedHandler } from "./syndication-feed.ts";
 import { createAdminWebhooksAndBillingHandler } from "./webhooks-and-billing.ts";
@@ -78,6 +82,12 @@ export interface ReviewsAppRouterDeps {
   /** Enables outbound webhook and billing entitlement endpoints (`/v1/admin/outbound-webhooks*`, `/v1/admin/billing/*`). */
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
+  /** Enables `/v1/admin/syndication/*` (retail partner targets, deliveries, GSR eligibility). */
+  readonly retailSyndicationDelivery?: RetailSyndicationDeliveryService;
+  /** Enables `/v1/admin/shop-app/sync` and `/v1/admin/shop-app/ingest`. */
+  readonly shopAppSync?: ShopAppSyncService;
+  /** Enables `/v1/webhooks/video/cloudflare_stream` and `/v1/webhooks/video/mux`. */
+  readonly videoProcessing?: Pick<VideoProcessingService, "handleProviderWebhook">;
   /** Enables `GET /v1/customer-account/orders/:orderId/reviews` (Shopify Customer Accounts UI Extension). */
   readonly customerAccount?: Omit<
     CustomerAccountReviewsHandlerDeps,
@@ -196,6 +206,16 @@ export function createReviewsAppHandler(
           authenticate: deps.authenticateAdmin,
         })
       : null;
+  const retailSyndication =
+    deps.retailSyndicationDelivery || deps.shopAppSync
+      ? createRetailSyndicationHandler({
+          authenticate: deps.authenticateAdmin,
+          ...(deps.retailSyndicationDelivery
+            ? { retailSyndicationDelivery: deps.retailSyndicationDelivery }
+            : {}),
+          ...(deps.shopAppSync ? { shopAppSync: deps.shopAppSync } : {}),
+        })
+      : null;
   const customerAccountReviews = deps.customerAccount
     ? createCustomerAccountReviewsHandler({
         ...deps.customerAccount,
@@ -211,6 +231,7 @@ export function createReviewsAppHandler(
       return true;
     });
   const webhooks = createWebhooksHandler({
+    ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
     ...deps.webhooks,
     requests: deps.requests,
     clock: deps.clock,
@@ -263,6 +284,12 @@ export function createReviewsAppHandler(
         path.startsWith("/v1/admin/billing/"))
     ) {
       return adminWebhooksAndBilling(request);
+    }
+    if (
+      retailSyndication &&
+      (path.startsWith("/v1/admin/syndication/") || path.startsWith("/v1/admin/shop-app/"))
+    ) {
+      return retailSyndication(request);
     }
     if (
       adminQaAndAi &&
