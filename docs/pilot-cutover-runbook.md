@@ -91,6 +91,9 @@ token lookups return nothing.
    `STOREFRONT_REVALIDATE_URL` and `STOREFRONT_REVALIDATE_SECRET` (at least 32 bytes)
    for storefront revalidation. Purge and revalidation jobs stay pending until their respective
    callbacks succeed.
+5. To enable AI review summaries and reply drafts, set `AI_PROVIDER` to `anthropic` or `openai`
+   and set `AI_API_KEY` and `AI_MODEL`. Optionally set `AI_BASE_URL` and `AI_TIMEOUT_MS`
+   (default 20,000 ms, range 1,000–120,000 ms). Leave all `AI_*` settings unset to disable.
 
 **Verify** (against the deployed origin):
 
@@ -119,6 +122,21 @@ syndication feeds.
 production.
 
 ## 4. Mount the host surfaces
+
+### Host installation
+
+Apply `0017_token_custody.sql` before enabling host OAuth. PostgreSQL 18 stores encrypted grants
+in `host_token_custody`. Register the configured host's callback URL on `APP_BASE_URL` and
+start the installation in the merchant's browser.
+
+| Host             | Start installation                            | Callback                     |
+| ---------------- | --------------------------------------------- | ---------------------------- |
+| Shopify          | `GET /v1/auth/shopify/install?shop=<domain>`  | `/v1/auth/shopify/callback`  |
+| Archway Commerce | `GET /v1/auth/commerce/install?shop=<domain>` | `/v1/auth/commerce/callback` |
+
+The browser must return to the same application instance within 10 minutes. The authorization
+state lives in memory until the callback consumes it. Verify that the callback returns
+`200` with the shop, scopes, token mode and grant time.
 
 ### Storefront widgets (`archway-shop`)
 

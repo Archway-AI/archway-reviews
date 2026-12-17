@@ -1,0 +1,365 @@
+import {
+  beginOAuth,
+  completeOAuth,
+  parseShopDomain,
+  type CallbackError,
+  type HostAdapter,
+  type HostId,
+  type InstallGrant,
+  type OAuthStateRecord,
+  type OAuthStateStore,
+  type TokenCustody,
+} from "@archwayai/host-kit";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import type pg from "pg";
+import type { Clock } from "../domain/deadline.ts";
+import type { Keyring } from "../domain/keyring.ts";
+import { DEFAULT_PUBLISH_POLICY } from "../domain/policy.ts";
+import { DEFAULT_REQUEST_POLICY, DEFAULT_REVIEWS_PROFILE } from "../domain/reviews-profile.ts";
+import { isUuid } from "../domain/uuid.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import { insertProfileRevision, insertRequestPolicy } from "../store/profiles.ts";
+import { findTenantIdByHostShop } from "../store/requests.ts";
+import { insertPolicy } from "../store/tenants.ts";
+
+const APP = "reviews";
+const STATE_TTL_MS = 10 * 60_000;
+const SESSION_KEY = "reviews:host-oauth:session";
+const SESSION_VALUE = /^([\w-]{43})\.([\w-]{43})$/;
+
+export function createBoundedOAuthStateStore({
+  now,
+  capacity = 10_000,
+}: {
+  now: () => Date;
+  capacity?: number;
+}): OAuthStateStore & { peek(state: string): OAuthStateRecord | undefined } {
+  if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error("invalid state capacity");
+  const records = new Map<string, OAuthStateRecord>();
+  let nextExpiry = Infinity;
+
+  function peek(state: string) {
+    const record = records.get(state);
+    if (!record || record.expiresAt.getTime() > now().getTime()) return record;
+    records.delete(state);
+    return undefined;
+  }
+
+  return {
+    peek,
+    async put(record) {
+      const time = now().getTime();
+      if (time >= nextExpiry) {
+        nextExpiry = Infinity;
+        for (const [state, held] of records) {
+          const expiry = held.expiresAt.getTime();
+          if (expiry <= time) records.delete(state);
+          else nextExpiry = Math.min(nextExpiry, expiry);
+        }
+      }
+      const expiry = record.expiresAt.getTime();
+      if (expiry <= time) return;
+      records.delete(record.state);
+      if (records.size >= capacity) {
+        const oldest = records.keys().next().value;
+        if (oldest !== undefined) records.delete(oldest);
+      }
+      records.set(record.state, record);
+      nextExpiry = Math.min(nextExpiry, expiry);
+    },
+    async take(state) {
+      const record = peek(state);
+      records.delete(state);
+      return record;
+    },
+  };
+}
+
+interface HostOAuthDeps {
+  readonly pool: pg.Pool;
+  readonly keyring: Keyring;
+  readonly custody: TokenCustody;
+  readonly clock: Clock;
+  readonly appBaseUrl: string;
+  readonly hosts: Readonly<Partial<Record<HostId, HostAdapter>>>;
+  /** Verified Commerce organization UUID bound to this Commerce app deployment. */
+  readonly commerceOrgId?: string;
+}
+
+class HostOAuthError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string) {
+    super(code);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function responseHeaders(cookies: readonly string[] = []) {
+  const headers = new Headers({
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+  });
+  for (const cookie of cookies) headers.append("set-cookie", cookie);
+  return headers;
+}
+
+function failure(status: number, error: string) {
+  return Response.json({ error }, { status, headers: responseHeaders() });
+}
+
+function callbackStatus(code: CallbackError): number {
+  switch (code) {
+    case "invalid_query":
+    case "unknown_shop":
+    case "bot_detected":
+      return 400;
+    case "unknown_state":
+    case "state_expired":
+    case "session_mismatch":
+    case "host_mismatch":
+    case "shop_mismatch":
+    case "state_cookie_missing":
+    case "invalid_callback":
+    case "scope_insufficient":
+      return 401;
+    default:
+      return 502;
+  }
+}
+
+async function readPriorState(pool: pg.Pool, tenantId: string | undefined, host: HostId) {
+  if (!tenantId) return "absent";
+  return withTenantTransaction(pool, tenantId, async (db) => {
+    const { rows } = await db.query<{ install_state: string; uninstalled_at: Date | null }>(
+      "select install_state, uninstalled_at from host_install where tenant_id = $1 and host = $2",
+      [tenantId, host],
+    );
+    const install = rows[0];
+    if (!install) return "absent";
+    return install.install_state === "uninstalled" || install.uninstalled_at
+      ? "uninstalled"
+      : "installed";
+  });
+}
+
+async function resolveExistingTenantId(
+  pool: pg.Pool,
+  host: HostId,
+  shop: string,
+  commerceOrgId?: string,
+): Promise<string | undefined> {
+  const byShop = await findTenantIdByHostShop(pool, host, shop);
+  if (host !== "commerce" || !commerceOrgId) return byShop;
+  const byOrg = await pool.query<{ id: string }>(
+    "select id from tenant where host = 'commerce' and id = $1 limit 1",
+    [commerceOrgId],
+  );
+  const orgTenantId = byOrg.rows[0]?.id;
+  if (byShop && orgTenantId && byShop !== orgTenantId) {
+    throw new HostOAuthError(409, "org_shop_conflict");
+  }
+  if (byShop && !orgTenantId && byShop !== commerceOrgId) {
+    throw new HostOAuthError(409, "org_shop_conflict");
+  }
+  return orgTenantId ?? byShop;
+}
+
+async function persistInstall(
+  pool: pg.Pool,
+  existingId: string | undefined,
+  grant: InstallGrant,
+  commerceOrgId?: string,
+) {
+  const { shop, tenant, scopes, grantedAt: now } = grant;
+  const { host } = tenant;
+  // The Shopify session resolver reads this column as the numeric shop ID.
+  const deployment = tenant.host === "shopify" ? tenant.shopId : tenant.deployment;
+  const newTenantId = host === "commerce" && commerceOrgId ? commerceOrgId : undefined;
+
+  async function save(knownId: string | undefined) {
+    const tenantId = knownId ?? newTenantId ?? randomUUID();
+    return withTenantTransaction(pool, tenantId, async (db) => {
+      if (knownId) {
+        const current = await db.query<{
+          redact_requested_at: Date | null;
+          redacted_at: Date | null;
+        }>("select redact_requested_at, redacted_at from tenant where id = $1 for update", [
+          tenantId,
+        ]);
+        const row = current.rows[0];
+        if (!row) return false;
+        if (row.redact_requested_at !== null && row.redacted_at === null) {
+          throw new HostOAuthError(409, "redaction_in_progress");
+        }
+        // Reactivating a previously uninstalled or completed-redaction tenant starts a fresh
+        // redaction lifecycle so future `shop/redact` requests erase post-reinstall data.
+        await db.query(
+          `update tenant
+           set uninstalled_at = null, redact_requested_at = null, redacted_at = null
+           where id = $1`,
+          [tenantId],
+        );
+      } else {
+        const inserted = await db.query(
+          `insert into tenant (id, host, shop_key, public_key, created_at)
+           values ($1, $2, $3, $4, $5) on conflict do nothing`,
+          [tenantId, host, shop, `pk_${randomBytes(18).toString("base64url")}`, now],
+        );
+        if (!inserted.rowCount) return false;
+        const defaults = { tenantId, approvedById: "system", approvedByRole: "default", now };
+        await insertPolicy(db, { ...defaults, config: DEFAULT_PUBLISH_POLICY });
+        await insertRequestPolicy(db, { ...defaults, config: DEFAULT_REQUEST_POLICY });
+        await insertProfileRevision(db, {
+          ...defaults,
+          profile: {
+            ...DEFAULT_REVIEWS_PROFILE,
+            host: { ...DEFAULT_REVIEWS_PROFILE.host, kind: host, shopDomain: shop },
+          },
+        });
+      }
+
+      await db.query(
+        `insert into host_install
+           (tenant_id, host, deployment, shop_domain, install_state, scopes, installed_at, updated_at)
+         values ($1, $2, $3, $4, 'installed', $5, $6, $6)
+         on conflict (tenant_id) do update set
+           host = excluded.host, deployment = excluded.deployment, shop_domain = excluded.shop_domain,
+           install_state = 'installed', scopes = excluded.scopes, installed_at = excluded.installed_at,
+           uninstalled_at = null, updated_at = excluded.updated_at`,
+        [tenantId, host, deployment, shop, scopes, now],
+      );
+      return true;
+    });
+  }
+
+  if (await save(existingId)) return;
+  const concurrentId = await resolveExistingTenantId(pool, host, shop, commerceOrgId);
+  if (!concurrentId || !(await save(concurrentId))) throw new Error("could not bind host install");
+}
+
+export function createHostOAuthHandler(deps: HostOAuthDeps) {
+  const { appBaseUrl, clock, custody, hosts, keyring, pool, commerceOrgId } = deps;
+  if (commerceOrgId !== undefined && !isUuid(commerceOrgId)) {
+    throw new Error("Invalid commerceOrgId");
+  }
+  const secure = new URL(appBaseUrl).protocol === "https:";
+  const now = () => clock.now();
+  const states = createBoundedOAuthStateStore({ now });
+  const commerceCustody: TokenCustody = {
+    get: (grant) => custody.get(grant),
+    delete: (grant, expected) => custody.delete(grant, expected),
+    put(grant, record, expected) {
+      // A Commerce client ID identifies one grant. A different shop cannot take it over.
+      if (expected && expected !== "none" && expected.shop !== record.shop)
+        return Promise.resolve(false);
+      return custody.put(grant, record, expected);
+    },
+  };
+  const signingKey = keyring.tenantKey(
+    SESSION_KEY,
+    keyring.currentKeyId(SESSION_KEY),
+    "host_token_custody",
+  );
+
+  function sign(host: HostId, sessionId: string) {
+    return createHmac("sha256", signingKey).update(`${host}:${sessionId}`).digest("base64url");
+  }
+
+  return async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+    const route = /^\/v1\/auth\/(shopify|commerce)\/(install|callback)\/?$/.exec(url.pathname);
+    const hostId = route?.[1];
+    if (request.method !== "GET" || (hostId !== "shopify" && hostId !== "commerce"))
+      return failure(404, "not_found");
+    const host = hosts[hostId];
+    if (!host) return failure(404, "not_found");
+    if (hostId === "commerce" && !commerceOrgId) return failure(404, "not_found");
+
+    const authPath = `/v1/auth/${hostId}`;
+    const name = `${secure ? "__Host-" : ""}reviews_oauth_${hostId}`;
+    // Browsers reject __Host- cookies with Path other than /.
+    const attributes = `Path=${secure ? "/" : authPath}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
+    const cookie = (value: string, maxAge: number) =>
+      `${name}=${value}; ${attributes}; Max-Age=${maxAge}`;
+    const oauth = {
+      host,
+      states,
+      custody: hostId === "commerce" ? commerceCustody : custody,
+      callbackPath: `${authPath}/callback`,
+      now,
+      stateTtlMs: STATE_TTL_MS,
+    };
+    const shopInput = url.searchParams.get("shop");
+    if (route?.[2] === "install") {
+      try {
+        const sessionId = randomBytes(32).toString("base64url");
+        const result = await beginOAuth(oauth, { request, shop: shopInput, sessionId, app: APP });
+        if (!result.ok) return failure(result.error === "begin_failed" ? 502 : 400, result.error);
+        const headers = responseHeaders([
+          cookie(`${sessionId}.${sign(hostId, sessionId)}`, STATE_TTL_MS / 1000),
+          ...result.value.setCookie,
+        ]);
+        headers.set("location", result.value.redirectTo);
+        return new Response(null, { status: 302, headers });
+      } catch {
+        return failure(502, "begin_failed");
+      }
+    }
+
+    const cookies = (request.headers.get("cookie") ?? "")
+      .split(";")
+      .map((value) => value.trim())
+      .filter((value) => value.startsWith(`${name}=`));
+    const value = cookies.length === 1 ? cookies[0]?.slice(name.length + 1) : undefined;
+    const [, sessionId, signature] = SESSION_VALUE.exec(value ?? "") ?? [];
+    if (
+      !sessionId ||
+      !signature ||
+      !timingSafeEqual(Buffer.from(signature), Buffer.from(sign(hostId, sessionId)))
+    )
+      return failure(401, "invalid_session");
+
+    const shop = parseShopDomain(shopInput);
+    const state = url.searchParams.get("state");
+    const queryNames = [...url.searchParams.keys()];
+    if (!shop.ok || !state || new Set(queryNames).size !== queryNames.length)
+      return failure(400, "invalid_query");
+    const record = states.peek(state);
+    if (!record) return failure(401, "unknown_state");
+    if (record.sessionId !== sessionId) return failure(401, "session_mismatch");
+    if (record.host !== hostId) return failure(401, "host_mismatch");
+    if (record.shop !== shop.value) return failure(401, "shop_mismatch");
+
+    let install;
+    let existingId;
+    try {
+      existingId = await resolveExistingTenantId(pool, hostId, shop.value, commerceOrgId);
+      const priorState = await readPriorState(pool, existingId, hostId);
+      install = await completeOAuth(oauth, { request, sessionId, app: APP, priorState });
+    } catch (error) {
+      if (error instanceof HostOAuthError) return failure(error.status, error.code);
+      return failure(502, "callback_failed");
+    }
+    if (!install.ok) return failure(callbackStatus(install.error.code), install.error.code);
+    const grant = install.value;
+    try {
+      await persistInstall(pool, existingId, grant, commerceOrgId);
+    } catch (error) {
+      if (error instanceof HostOAuthError) return failure(error.status, error.code);
+      return failure(502, "install_failed");
+    }
+    return Response.json(
+      {
+        ok: true,
+        host: hostId,
+        shop: grant.shop,
+        scopes: grant.scopes,
+        tokenMode: grant.tokenMode,
+        grantedAt: grant.grantedAt,
+      },
+      { headers: responseHeaders([cookie("", 0), ...grant.setCookie]) },
+    );
+  };
+}
