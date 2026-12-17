@@ -58,15 +58,25 @@ export type AdminSectionId =
   | "incentives"
   | "integrations";
 
+function safeAdminPreviewUrl(url: string | undefined): string | null {
+  if (!url || /[\\\p{Cc}]/u.test(url)) return null;
+  if (url.startsWith("/") && !url.startsWith("//")) return url;
+  if (/^(?:https|blob):/i.test(url) && URL.canParse(url)) return url;
+  return null;
+}
+
 /**
  * FTC 16 CFR 465 Rating-Blind Moderation Queue.
  * Takes `ModerationItem[]` (which structurally omits `rating` by type) so moderators decide
- * strictly on review text and screening flags against closed 16 CFR 465.7(b) reasons.
+ * strictly on review text, screening flags, and attached media previews against closed
+ * 16 CFR 465.7(b) reasons.
  */
 export function BlindModerationQueuePanel(props: {
   readonly items: readonly ModerationItem[];
   readonly onPublish?: (reviewId: string, revisionN: number) => void;
   readonly onReject?: (reviewId: string, revisionN: number, reason: string) => void;
+  readonly getMediaPreviewUrl?: (reviewId: string, mediaId: string) => string | undefined;
+  readonly onPreviewMedia?: (reviewId: string, mediaId: string) => void;
   readonly onRejectMedia?: (reviewId: string, mediaId: string) => void;
   readonly onRestoreMedia?: (reviewId: string, mediaId: string) => void;
 }) {
@@ -114,37 +124,73 @@ export function BlindModerationQueuePanel(props: {
                   </div>
                 ) : null}
                 {media.length > 0 ? (
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    {media.map((m) => (
-                      <div
-                        key={m.id}
-                        className="inline-flex items-center gap-1.5 rounded border px-2 py-1"
-                      >
-                        <Badge tone={m.status === "rejected" ? "warn" : "neutral"}>
-                          {m.kind} · {m.status}
-                          {m.width && m.height ? ` (${m.width}×${m.height})` : ""}
-                        </Badge>
-                        {m.status !== "rejected" ? (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            disabled={!props.onRejectMedia}
-                            onClick={() => props.onRejectMedia?.(item.review.id, m.id)}
-                          >
-                            Reject media
-                          </Button>
-                        ) : (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            disabled={!props.onRestoreMedia}
-                            onClick={() => props.onRestoreMedia?.(item.review.id, m.id)}
-                          >
-                            Restore media
-                          </Button>
-                        )}
-                      </div>
-                    ))}
+                  <div className="flex flex-wrap items-start gap-2 pt-1">
+                    {media.map((m, idx) => {
+                      const previewUrl = safeAdminPreviewUrl(
+                        props.getMediaPreviewUrl?.(item.review.id, m.id),
+                      );
+                      const label = `Attachment #${idx + 1}`;
+                      return (
+                        <div
+                          key={m.id}
+                          data-media-id={m.id}
+                          className="inline-flex items-center gap-2 rounded border p-2"
+                        >
+                          {previewUrl && m.kind === "image" ? (
+                            <img
+                              src={previewUrl}
+                              alt={`${label} (${m.id})`}
+                              loading="lazy"
+                              className="h-14 w-14 rounded object-cover"
+                            />
+                          ) : null}
+                          {previewUrl && m.kind === "video" ? (
+                            <video
+                              src={previewUrl}
+                              controls
+                              preload="metadata"
+                              playsInline
+                              aria-label={`${label} (${m.id})`}
+                              className="h-16 w-24 rounded"
+                            />
+                          ) : null}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge tone={m.status === "rejected" ? "warn" : "neutral"}>
+                              {label} · {m.kind} · {m.status}
+                              {m.width && m.height ? ` (${m.width}×${m.height})` : ""}
+                            </Badge>
+                            {props.onPreviewMedia ? (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => props.onPreviewMedia?.(item.review.id, m.id)}
+                              >
+                                Preview media
+                              </Button>
+                            ) : null}
+                            {m.status !== "rejected" ? (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={!props.onRejectMedia}
+                                onClick={() => props.onRejectMedia?.(item.review.id, m.id)}
+                              >
+                                Reject media
+                              </Button>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={!props.onRestoreMedia}
+                                onClick={() => props.onRestoreMedia?.(item.review.id, m.id)}
+                              >
+                                Restore media
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 ) : null}
                 <div className="flex flex-wrap items-center gap-2 pt-2">
@@ -1136,6 +1182,10 @@ export function ReviewsAdminApp(props: {
   readonly selectedImportFormat?: AdminImportFormat;
   readonly onPublish?: (reviewId: string, revisionN: number) => void;
   readonly onReject?: (reviewId: string, revisionN: number, reason: string) => void;
+  readonly getMediaPreviewUrl?: (reviewId: string, mediaId: string) => string | undefined;
+  readonly onPreviewMedia?: (reviewId: string, mediaId: string) => void;
+  readonly onRejectMedia?: (reviewId: string, mediaId: string) => void;
+  readonly onRestoreMedia?: (reviewId: string, mediaId: string) => void;
   readonly onSubmitReply?: (reviewId: string, draft: ReplyDraft) => void;
   readonly onRefreshRollups?: () => void;
   readonly onSelectImportFormat?: (format: AdminImportFormat) => void;
@@ -1180,6 +1230,10 @@ export function ReviewsAdminApp(props: {
             items={props.queueItems}
             {...pick("onPublish", props.onPublish)}
             {...pick("onReject", props.onReject)}
+            {...pick("getMediaPreviewUrl", props.getMediaPreviewUrl)}
+            {...pick("onPreviewMedia", props.onPreviewMedia)}
+            {...pick("onRejectMedia", props.onRejectMedia)}
+            {...pick("onRestoreMedia", props.onRestoreMedia)}
           />
         </section>
         {props.qa ? (

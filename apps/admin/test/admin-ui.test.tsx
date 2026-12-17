@@ -878,10 +878,12 @@ describe("Embedded admin transport", () => {
     ]);
   });
 
-  it("renders attached review media in BlindModerationQueuePanel and exposes moderateReviewMedia on admin client", async () => {
-    const html = renderToStaticMarkup(
-      <BlindModerationQueuePanel
-        items={[
+  it("renders distinguishable media previews and forwards media callbacks through ReviewsAdminApp and admin client", async () => {
+    const clientForUrls = createReviewsAdminClient({ baseUrl: "https://bff.example.com/reviews" });
+    const shellHtml = renderToStaticMarkup(
+      <ReviewsAdminApp
+        activeSection="moderation"
+        queueItems={[
           {
             ...queueItem,
             review: {
@@ -893,15 +895,36 @@ describe("Embedded admin transport", () => {
             },
           },
         ]}
+        getMediaPreviewUrl={(reviewId, mediaId) =>
+          clientForUrls.getModerationMediaPreviewUrl(reviewId, mediaId)
+        }
+        onPreviewMedia={() => {}}
         onRejectMedia={() => {}}
         onRestoreMedia={() => {}}
       />,
     );
-    expect(html).toContain("image · pending");
-    expect(html).toContain("video · rejected");
-    expect(html).toContain("Reject media");
-    expect(html).toContain("Restore media");
-    expect(html).not.toContain("★");
+    expect(shellHtml).toContain('data-media-id="med-1"');
+    expect(shellHtml).toContain('data-media-id="med-2"');
+    expect(shellHtml).toContain("Attachment #1 · image · pending");
+    expect(shellHtml).toContain("Attachment #2 · video · rejected");
+    expect(shellHtml).toContain(
+      '<img src="https://bff.example.com/reviews/v1/admin/moderation/items/rev-101/media/med-1" alt="Attachment #1 (med-1)"',
+    );
+    expect(shellHtml).toContain(
+      '<video src="https://bff.example.com/reviews/v1/admin/moderation/items/rev-101/media/med-2"',
+    );
+    expect(shellHtml).not.toContain("★");
+
+    // Callbacks forwarded through ReviewsAdminApp enable all media buttons (none stuck disabled).
+    const mediaButtons = buttons(shellHtml).filter((b) =>
+      ["Preview media", "Reject media", "Restore media"].includes(b.label),
+    );
+    expect(mediaButtons).toEqual([
+      { label: "Preview media", disabled: false },
+      { label: "Reject media", disabled: false },
+      { label: "Preview media", disabled: false },
+      { label: "Restore media", disabled: false },
+    ]);
 
     const { calls, fetchImpl } = mockFetch([
       {
@@ -909,7 +932,11 @@ describe("Embedded admin transport", () => {
         body: { id: "med-1", kind: "image", status: "rejected", width: 24, height: 18 },
       },
     ]);
-    const client = createReviewsAdminClient({ baseUrl: "https://example.com", fetchImpl });
+    const client = createReviewsAdminClient({
+      baseUrl: "https://example.com",
+      fetchImpl,
+      getHeaders: async () => ({ authorization: "Bearer tok" }),
+    });
     expect(await client.moderateReviewMedia("rev/1", "med/1", "reject")).toEqual({
       id: "med-1",
       kind: "image",
@@ -917,11 +944,36 @@ describe("Embedded admin transport", () => {
       width: 24,
       height: 18,
     });
-    expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({
       method: "POST",
       url: "https://example.com/v1/admin/moderation/items/rev%2F1/media/med%2F1/decide",
       body: { action: "reject" },
     });
+
+    // Authenticated binary preview helper sends auth headers to the admin preview route.
+    const binaryCalls: Array<{ url: string; auth: string | undefined }> = [];
+    const binaryClient = createReviewsAdminClient({
+      baseUrl: "https://example.com",
+      getHeaders: async () => ({ authorization: "Bearer preview-tok" }),
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        binaryCalls.push({
+          url,
+          auth: (init?.headers as Record<string, string> | undefined)?.authorization,
+        });
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      }) as unknown as typeof fetch,
+    });
+    const preview = await binaryClient.fetchModerationMediaPreview("rev/1", "med/1");
+    expect(preview.contentType).toBe("image/png");
+    expect([...preview.bytes]).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    expect(binaryCalls).toEqual([
+      {
+        url: "https://example.com/v1/admin/moderation/items/rev%2F1/media/med%2F1",
+        auth: "Bearer preview-tok",
+      },
+    ]);
   });
 });
