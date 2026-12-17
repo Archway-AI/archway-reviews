@@ -1,0 +1,25 @@
+api_version = "2026-10"
+
+[[extensions]]
+type = "ui_extension"
+name = "Archway Order Reviews"
+handle = "archway-order-reviews"
+
+[[extensions.targeting]]
+target = "customer-account.order-status.block.render"
+module = "./src/OrderReviewsBlock.ts"
+
+[extensions.capabilities]
+network_access = true
+
+[[extensions.settings.fields]]
+key = "api_base_url"
+type = "single_line_text_field"
+name = "Archway Reviews API base URL"
+description = "Enter the trusted HTTPS endpoint for your Archway Reviews installation."
+
+[[extensions.settings.fields]]
+key = "heading"
+type = "single_line_text_field"
+name = "Heading"
+description = "Shown above the list of products to review. Defaults to “Review your order”."
