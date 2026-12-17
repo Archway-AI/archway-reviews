@@ -371,11 +371,16 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
         await readLiveOrder(db, claims.tenantId, claims.orderId);
         // Lock the owning review row so concurrent media uploads serialize against per-review caps.
-        const owner = await db.query<{ id: string }>(
-          `select id from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased' for update`,
+        // Refuse erased reviews as 404 (no existence leak) and non-pending reviews as 409 so
+        // rejected/unpublished/already-published reviews cannot accumulate unmoderated media.
+        const owner = await db.query<{ id: string; state: string }>(
+          `select id, state from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased' for update`,
           [claims.tenantId, reviewId, claims.orderId],
         );
         if (!owner.rows[0]) throw new ReviewError("not_found");
+        if (owner.rows[0].state !== "pending") {
+          throw new ReviewError("illegal_transition");
+        }
 
         if (kind === "video") {
           const existingVideos = await countMediaForReview(db, claims.tenantId, reviewId, "video");

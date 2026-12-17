@@ -1,10 +1,15 @@
 import { randomSecret, signedWebhook } from "@archwayai/host-kit/testing";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import {
+  renderReviewsWidgetSectionHtml,
+  type WidgetRatingSummary,
+  type WidgetReviewItem,
+} from "../../packages/reviews-widgets/src/index.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
-import { createWorld, lead } from "../support/world.ts";
+import { agent, createWorld, DAY, lead, moderator } from "../support/world.ts";
 
 function pngChunk(type: string, data: Buffer): Buffer {
   const len = Buffer.alloc(4);
@@ -30,6 +35,16 @@ function makeExifPng(): Uint8Array {
   return new Uint8Array(Buffer.concat([sig, pngChunk("IHDR", ihdr), exif, idat, iend]));
 }
 
+interface AdminCaller {
+  readonly id: string;
+  readonly kind: "person" | "agent";
+  readonly role: "lead" | "moderator";
+}
+
+const LEAD_CALLER: AdminCaller = { id: lead.id, kind: "person", role: "lead" };
+const MODERATOR_CALLER: AdminCaller = { id: moderator.id, kind: "person", role: "moderator" };
+const AGENT_CALLER: AdminCaller = { id: agent.id, kind: "agent", role: "moderator" };
+
 function adminHeaders(
   secret: string,
   method: string,
@@ -37,6 +52,7 @@ function adminHeaders(
   tenantId: string,
   nowMs: number,
   body = "",
+  caller: AdminCaller = LEAD_CALLER,
 ): Record<string, string> {
   const timestamp = Math.floor(nowMs / 1000);
   const signature = signAdminS2SRequest({
@@ -46,237 +62,298 @@ function adminHeaders(
     pathnameAndQuery: path,
     rawBody: body,
     tenantId,
-    actorId: lead.id,
-    actorKind: "person",
-    role: "lead",
+    actorId: caller.id,
+    actorKind: caller.kind,
+    role: caller.role,
   });
   return {
     "content-type": "application/json",
     "x-archway-timestamp": String(timestamp),
     "x-archway-tenant": tenantId,
-    "x-archway-actor": lead.id,
-    "x-archway-actor-kind": "person",
-    "x-archway-role": "lead",
+    "x-archway-actor": caller.id,
+    "x-archway-actor-kind": caller.kind,
+    "x-archway-role": caller.role,
     "x-archway-admin-signature": signature,
+  };
+}
+
+async function createUgcHarness() {
+  const w = await createWorld();
+  const adminSecret = randomSecret();
+  const shopifySecret = randomSecret();
+  const sentEmails: Array<{ readonly text: string; readonly html: string }> = [];
+  let flowDispatchAttempts = 0;
+
+  const config = parseRuntimeConfig({
+    DATABASE_URL: w.pool.options.connectionString!,
+    HOST: "127.0.0.1",
+    PORT: "3000",
+    APP_BASE_URL: "https://reviews.example.org",
+    KEYRING_JSON: JSON.stringify({ primary: randomBytes(32).toString("base64") }),
+    KEYRING_PRIMARY_KEY_ID: "primary",
+    CHECKOUT_SIGNING_SECRET: randomSecret(),
+    SENDER_HMAC_SECRET: randomSecret(),
+    ADMIN_HMAC_SECRET: adminSecret,
+    SHOPIFY_CLIENT_ID: "shopify-ugc-workflow",
+    SHOPIFY_CLIENT_SECRET: shopifySecret,
+  });
+
+  const deps = composeReviewsApp(w.pool, config, w.clock, {
+    mailProvider: {
+      provider: "capture",
+      async sendRaw(payload) {
+        sentEmails.push({ text: payload.text, html: payload.html });
+        return { providerMessageId: `cap-${sentEmails.length}` };
+      },
+    },
+    resolveShopSession: async () => {
+      flowDispatchAttempts += 1;
+      return null;
+    },
+  });
+  const http = createNodeReviewsServer({ ...deps, port: 0 });
+  const addr = await http.start();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  async function setupDeliveredOrderWithPhoto(opts: {
+    readonly shopDomain: string;
+    readonly orderNum: number;
+    readonly customerNum: number;
+    readonly webhookPrefix: string;
+  }) {
+    const tenant = await deps.core.createTenant({ host: "shopify", shopKey: opts.shopDomain });
+
+    // Configure post-fulfillment requests via normal Admin Config-as-Code HTTP routes.
+    const exportRes = await fetch(`${baseUrl}/v1/admin/profile`, {
+      headers: adminHeaders(
+        adminSecret,
+        "GET",
+        "/v1/admin/profile",
+        tenant.id,
+        w.clock.now().getTime(),
+      ),
+    });
+    expect(exportRes.status).toBe(200);
+    const current = (await exportRes.json()) as {
+      version: number;
+      profile: { requestPolicy: Record<string, unknown> } & Record<string, unknown>;
+    };
+    const desiredProfile = {
+      ...current.profile,
+      requestPolicy: {
+        ...current.profile.requestPolicy,
+        enabled: true,
+        senderAdapter: "capture",
+        senderName: "UGC Store",
+        senderDomain: "reviews.example.com",
+        delayDays: 0,
+        postalAddress: "100 Main St, Austin, TX 78701",
+      },
+    };
+    const planBody = JSON.stringify({ proposal: desiredProfile });
+    const planRes = await fetch(`${baseUrl}/v1/admin/profile/diff`, {
+      method: "POST",
+      headers: adminHeaders(
+        adminSecret,
+        "POST",
+        "/v1/admin/profile/diff",
+        tenant.id,
+        w.clock.now().getTime(),
+        planBody,
+      ),
+      body: planBody,
+    });
+    expect(planRes.status).toBe(200);
+    const plan = (await planRes.json()) as { planHash: string };
+
+    const applyBody = JSON.stringify({
+      proposal: desiredProfile,
+      expectedVersion: current.version,
+      planHash: plan.planHash,
+    });
+    const applyRes = await fetch(`${baseUrl}/v1/admin/profile/apply`, {
+      method: "POST",
+      headers: adminHeaders(
+        adminSecret,
+        "POST",
+        "/v1/admin/profile/apply",
+        tenant.id,
+        w.clock.now().getTime(),
+        applyBody,
+      ),
+      body: applyBody,
+    });
+    expect(applyRes.status).toBe(200);
+
+    const { token: feedToken } = await deps.feed.rotateToken(tenant.id);
+
+    // Deliver signed Shopify order + delivery webhooks through POST /v1/webhooks/shopify.
+    const orderWh = signedWebhook({
+      secret: shopifySecret,
+      shopDomain: opts.shopDomain,
+      topic: "orders/create",
+      webhookId: `${opts.webhookPrefix}-order`,
+      body: {
+        id: opts.orderNum,
+        test: false,
+        email: `buyer-${opts.orderNum}@ugc.example.com`,
+        buyer_accepts_marketing: true,
+        customer: { id: opts.customerNum, first_name: "Maya" },
+        line_items: [{ id: 101, product_id: "prod-storybook-1", title: "Bedtime Storybook" }],
+      },
+    });
+    expect(
+      (
+        await fetch(`${baseUrl}/v1/webhooks/shopify`, {
+          method: "POST",
+          headers: orderWh.headers,
+          body: orderWh.body,
+        })
+      ).status,
+    ).toBe(200);
+
+    const deliveredWh = signedWebhook({
+      secret: shopifySecret,
+      shopDomain: opts.shopDomain,
+      topic: "fulfillments/update",
+      webhookId: `${opts.webhookPrefix}-delivered`,
+      body: { order_id: opts.orderNum, shipment_status: "delivered" },
+    });
+    expect(
+      (
+        await fetch(`${baseUrl}/v1/webhooks/shopify`, {
+          method: "POST",
+          headers: deliveredWh.headers,
+          body: deliveredWh.body,
+        })
+      ).status,
+    ).toBe(200);
+
+    // Process due request workflow -> extract signed collection token from dispatched email.
+    const emailIdx = sentEmails.length;
+    expect(await deps.requests.processDueJobs("ugc-worker", 10)).toBeGreaterThanOrEqual(1);
+    expect(sentEmails.length).toBe(emailIdx + 1);
+    const tokenMatch = /\/v1\/collect\/([A-Za-z0-9._-]+)/.exec(sentEmails[emailIdx]!.text);
+    expect(tokenMatch?.[1]).toBeTruthy();
+    const linkToken = tokenMatch![1]!;
+
+    // Buyer loads 1-tap form, submits verified review, and uploads an EXIF-bearing photo.
+    const formRes = await fetch(`${baseUrl}/v1/collect/${encodeURIComponent(linkToken)}`);
+    expect(formRes.status).toBe(200);
+
+    const submitRes = await fetch(`${baseUrl}/v1/collect/${encodeURIComponent(linkToken)}/submit`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        productId: "prod-storybook-1",
+        rating: 5,
+        title: "Our kids read it nightly",
+        body: "Gorgeous illustrations and sturdy binding — sharing a photo of the cover!",
+      }),
+    });
+    expect(submitRes.status).toBe(201);
+    const { reviewId } = (await submitRes.json()) as { reviewId: string };
+
+    const mediaUploadRes = await fetch(
+      `${baseUrl}/v1/collect/${encodeURIComponent(linkToken)}/reviews/${reviewId}/media`,
+      {
+        method: "POST",
+        headers: { "content-type": "image/png" },
+        body: Buffer.from(makeExifPng()),
+      },
+    );
+    expect(mediaUploadRes.status).toBe(201);
+    const uploaded = (await mediaUploadRes.json()) as {
+      mediaId: string;
+      kind: string;
+      width: number;
+      height: number;
+      strippedMetadata: boolean;
+    };
+    expect(uploaded).toMatchObject({
+      kind: "image",
+      width: 24,
+      height: 18,
+      strippedMetadata: true,
+    });
+
+    return { tenant, linkToken, reviewId, uploaded, feedToken };
+  }
+
+  function renderWidgetForPdp(pdp: {
+    readonly reviews: readonly WidgetReviewItem[];
+    readonly summary: WidgetRatingSummary;
+  }): string {
+    return renderReviewsWidgetSectionHtml({
+      subjectKind: "product",
+      summary: pdp.summary,
+      reviews: pdp.reviews,
+      jsonLd: {
+        productName: "Bedtime Storybook",
+        productUrl: "https://ugc-workflow.myshopify.com/products/prod-storybook-1",
+        productId: "prod-storybook-1",
+      },
+    });
+  }
+
+  return {
+    w,
+    deps,
+    baseUrl,
+    adminSecret,
+    shopifySecret,
+    getFlowDispatchAttempts: () => flowDispatchAttempts,
+    setupDeliveredOrderWithPhoto,
+    renderWidgetForPdp,
+    async close() {
+      await http.close();
+      await w.close();
+    },
   };
 }
 
 describe("Verified-buyer photo review -> moderation publish -> storefront media workflow", () => {
   it("publishes buyer-uploaded review media on moderation publish through the normal HTTP entry point", async () => {
-    const w = await createWorld();
-    const adminSecret = randomSecret();
-    const shopifySecret = randomSecret();
-    const sentEmails: Array<{ readonly text: string; readonly html: string }> = [];
-
-    const config = parseRuntimeConfig({
-      DATABASE_URL: w.pool.options.connectionString!,
-      HOST: "127.0.0.1",
-      PORT: "3000",
-      APP_BASE_URL: "https://reviews.example.org",
-      KEYRING_JSON: JSON.stringify({ primary: randomBytes(32).toString("base64") }),
-      KEYRING_PRIMARY_KEY_ID: "primary",
-      CHECKOUT_SIGNING_SECRET: randomSecret(),
-      SENDER_HMAC_SECRET: randomSecret(),
-      ADMIN_HMAC_SECRET: adminSecret,
-      SHOPIFY_CLIENT_ID: "shopify-ugc-workflow",
-      SHOPIFY_CLIENT_SECRET: shopifySecret,
-    });
-
-    const deps = composeReviewsApp(w.pool, config, w.clock, {
-      mailProvider: {
-        provider: "capture",
-        async sendRaw(payload) {
-          sentEmails.push({ text: payload.text, html: payload.html });
-          return { providerMessageId: `cap-${sentEmails.length}` };
-        },
-      },
-    });
-    const http = createNodeReviewsServer({ ...deps, port: 0 });
-    const addr = await http.start();
-    const baseUrl = `http://127.0.0.1:${addr.port}`;
-
+    const h = await createUgcHarness();
     try {
-      const shopDomain = "ugc-workflow.myshopify.com";
-      const tenant = await deps.core.createTenant({ host: "shopify", shopKey: shopDomain });
-
-      // 1. Configure post-fulfillment requests via normal Admin Config-as-Code HTTP routes.
-      const exportRes = await fetch(`${baseUrl}/v1/admin/profile`, {
-        headers: adminHeaders(
-          adminSecret,
-          "GET",
-          "/v1/admin/profile",
-          tenant.id,
-          w.clock.now().getTime(),
-        ),
-      });
-      expect(exportRes.status).toBe(200);
-      const current = (await exportRes.json()) as {
-        version: number;
-        profile: { requestPolicy: Record<string, unknown> } & Record<string, unknown>;
-      };
-      const desiredProfile = {
-        ...current.profile,
-        requestPolicy: {
-          ...current.profile.requestPolicy,
-          enabled: true,
-          senderAdapter: "capture",
-          senderName: "UGC Store",
-          senderDomain: "reviews.example.com",
-          delayDays: 0,
-          postalAddress: "100 Main St, Austin, TX 78701",
-        },
-      };
-      const planBody = JSON.stringify({ proposal: desiredProfile });
-      const planRes = await fetch(`${baseUrl}/v1/admin/profile/diff`, {
-        method: "POST",
-        headers: adminHeaders(
-          adminSecret,
-          "POST",
-          "/v1/admin/profile/diff",
-          tenant.id,
-          w.clock.now().getTime(),
-          planBody,
-        ),
-        body: planBody,
-      });
-      expect(planRes.status).toBe(200);
-      const plan = (await planRes.json()) as { planHash: string };
-
-      const applyBody = JSON.stringify({
-        proposal: desiredProfile,
-        expectedVersion: current.version,
-        planHash: plan.planHash,
-      });
-      const applyRes = await fetch(`${baseUrl}/v1/admin/profile/apply`, {
-        method: "POST",
-        headers: adminHeaders(
-          adminSecret,
-          "POST",
-          "/v1/admin/profile/apply",
-          tenant.id,
-          w.clock.now().getTime(),
-          applyBody,
-        ),
-        body: applyBody,
-      });
-      expect(applyRes.status).toBe(200);
-
-      // 2. Deliver signed Shopify order + delivery webhooks through POST /v1/webhooks/shopify.
-      const orderWh = signedWebhook({
-        secret: shopifySecret,
-        shopDomain,
-        topic: "orders/create",
-        webhookId: "wh-ugc-order-1",
-        body: {
-          id: 7001,
-          test: false,
-          email: "buyer@ugc.example.com",
-          buyer_accepts_marketing: true,
-          customer: { id: 801, first_name: "Maya" },
-          line_items: [{ id: 101, product_id: "prod-storybook-1", title: "Bedtime Storybook" }],
-        },
-      });
-      expect(
-        (
-          await fetch(`${baseUrl}/v1/webhooks/shopify`, {
-            method: "POST",
-            headers: orderWh.headers,
-            body: orderWh.body,
-          })
-        ).status,
-      ).toBe(200);
-
-      const deliveredWh = signedWebhook({
-        secret: shopifySecret,
-        shopDomain,
-        topic: "fulfillments/update",
-        webhookId: "wh-ugc-delivered-1",
-        body: { order_id: 7001, shipment_status: "delivered" },
-      });
-      expect(
-        (
-          await fetch(`${baseUrl}/v1/webhooks/shopify`, {
-            method: "POST",
-            headers: deliveredWh.headers,
-            body: deliveredWh.body,
-          })
-        ).status,
-      ).toBe(200);
-
-      // 3. Process due request workflow -> extract real signed collection token from dispatched email.
-      expect(await deps.requests.processDueJobs("ugc-worker", 10)).toBeGreaterThanOrEqual(1);
-      expect(sentEmails).toHaveLength(1);
-      const tokenMatch = /\/v1\/collect\/([A-Za-z0-9._-]+)/.exec(sentEmails[0]!.text);
-      expect(tokenMatch?.[1]).toBeTruthy();
-      const linkToken = tokenMatch![1]!;
-
-      // 4. Buyer loads 1-tap form, submits verified review, and uploads an EXIF-bearing photo.
-      const formRes = await fetch(`${baseUrl}/v1/collect/${encodeURIComponent(linkToken)}`);
-      expect(formRes.status).toBe(200);
-
-      const submitRes = await fetch(
-        `${baseUrl}/v1/collect/${encodeURIComponent(linkToken)}/submit`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            productId: "prod-storybook-1",
-            rating: 5,
-            title: "Our kids read it nightly",
-            body: "Gorgeous illustrations and sturdy binding — sharing a photo of the cover!",
-          }),
-        },
-      );
-      expect(submitRes.status).toBe(201);
-      const { reviewId } = (await submitRes.json()) as { reviewId: string };
-
-      const mediaUploadRes = await fetch(
-        `${baseUrl}/v1/collect/${encodeURIComponent(linkToken)}/reviews/${reviewId}/media`,
-        {
-          method: "POST",
-          headers: { "content-type": "image/png" },
-          body: Buffer.from(makeExifPng()),
-        },
-      );
-      expect(mediaUploadRes.status).toBe(201);
-      const uploaded = (await mediaUploadRes.json()) as {
-        mediaId: string;
-        kind: string;
-        width: number;
-        height: number;
-        strippedMetadata: boolean;
-      };
-      expect(uploaded).toMatchObject({
-        kind: "image",
-        width: 24,
-        height: 18,
-        strippedMetadata: true,
+      const { tenant, reviewId, uploaded } = await h.setupDeliveredOrderWithPhoto({
+        shopDomain: "ugc-workflow.myshopify.com",
+        orderNum: 7001,
+        customerNum: 801,
+        webhookPrefix: "wh-ugc-1",
       });
 
-      // 5. Before moderation publish, neither review nor uploaded photo leaks publicly.
+      // Before moderation publish, neither review nor uploaded photo leaks publicly.
       const prePageRes = await fetch(
-        `${baseUrl}/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`,
+        `${h.baseUrl}/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`,
       );
       expect(prePageRes.status).toBe(200);
-      expect(((await prePageRes.json()) as { reviews: unknown[] }).reviews).toHaveLength(0);
+      const prePdp = (await prePageRes.json()) as {
+        reviews: WidgetReviewItem[];
+        summary: WidgetRatingSummary;
+      };
+      expect(prePdp.reviews).toHaveLength(0);
+      expect(h.renderWidgetForPdp(prePdp)).toContain('data-count="0"');
+      expect(h.renderWidgetForPdp(prePdp)).not.toContain("<img");
       expect(
-        (await fetch(`${baseUrl}/v1/${tenant.publicKey}/media/${uploaded.mediaId}`)).status,
+        (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${uploaded.mediaId}`)).status,
       ).toBe(404);
 
-      // 6. Merchant moderator inspects the blind queue and publishes the review via Admin HTTP API.
-      const queueRes = await fetch(`${baseUrl}/v1/admin/moderation/queue`, {
+      // Merchant moderator inspects the blind top-level queue array and publishes the review.
+      const queueRes = await fetch(`${h.baseUrl}/v1/admin/moderation/queue`, {
         headers: adminHeaders(
-          adminSecret,
+          h.adminSecret,
           "GET",
           "/v1/admin/moderation/queue",
           tenant.id,
-          w.clock.now().getTime(),
+          h.w.clock.now().getTime(),
         ),
       });
       expect(queueRes.status).toBe(200);
       const queue = (await queueRes.json()) as Array<{
         review: { id: string; pending: { n: number } };
       }>;
+      expect(Array.isArray(queue)).toBe(true);
       const queued = queue.find((i) => i.review.id === reviewId);
       expect(queued).toBeDefined();
 
@@ -285,32 +362,28 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         commandId: "cmd-ugc-publish-1",
         decision: { action: "publish", revision: queued!.review.pending.n },
       });
-      const decideRes = await fetch(`${baseUrl}${decidePath}`, {
+      const decideRes = await fetch(`${h.baseUrl}${decidePath}`, {
         method: "POST",
         headers: adminHeaders(
-          adminSecret,
+          h.adminSecret,
           "POST",
           decidePath,
           tenant.id,
-          w.clock.now().getTime(),
+          h.w.clock.now().getTime(),
           decideBody,
         ),
         body: decideBody,
       });
       expect(decideRes.status).toBe(200);
 
-      // 7. Observable acceptance check: storefront PDP & single-review API expose the published
-      //    photo with a working URL, and GET /v1/:publicKey/media/:mediaId serves sanitized bytes.
+      // Storefront PDP, widget SSR, single-review API, and media endpoint expose published photo.
       const pdpRes = await fetch(
-        `${baseUrl}/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`,
+        `${h.baseUrl}/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`,
       );
       expect(pdpRes.status).toBe(200);
       const pdp = (await pdpRes.json()) as {
-        reviews: Array<{
-          id: string;
-          verifiedBuyer: boolean;
-          media: Array<{ id: string; kind: string; width: number; height: number; url?: string }>;
-        }>;
+        reviews: WidgetReviewItem[];
+        summary: WidgetRatingSummary;
       };
       expect(pdp.reviews).toHaveLength(1);
       expect(pdp.reviews[0]!.id).toBe(reviewId);
@@ -325,15 +398,20 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(pdp.reviews[0]!.media[0]!.url).toContain(
         `/v1/${tenant.publicKey}/media/${uploaded.mediaId}`,
       );
+      const widgetHtml = h.renderWidgetForPdp(pdp);
+      expect(widgetHtml).toContain('data-rating="5.0" data-count="1"');
+      expect(widgetHtml).toContain(
+        `<img loading="lazy" src="https://reviews.example.org/v1/${tenant.publicKey}/media/${uploaded.mediaId}"`,
+      );
 
-      const singleRes = await fetch(`${baseUrl}/v1/${tenant.publicKey}/reviews/${reviewId}`);
+      const singleRes = await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/reviews/${reviewId}`);
       expect(singleRes.status).toBe(200);
       const single = (await singleRes.json()) as {
         review: { media: Array<{ id: string; url?: string }> };
       };
       expect(single.review.media.map((m) => m.id)).toEqual([uploaded.mediaId]);
 
-      const mediaRes = await fetch(`${baseUrl}/v1/${tenant.publicKey}/media/${uploaded.mediaId}`);
+      const mediaRes = await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${uploaded.mediaId}`);
       expect(mediaRes.status).toBe(200);
       expect(mediaRes.headers.get("content-type")).toBe("image/png");
       expect(mediaRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
@@ -344,8 +422,587 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(servedBytes.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
       expect(servedBytes.toString("latin1")).not.toContain("GPS_SECRET_COORD");
     } finally {
-      await http.close();
-      await w.close();
+      await h.close();
+    }
+  });
+
+  it("enforces actor gating, duplicate approval idempotency without re-firing Flow hooks, and conflict errors", async () => {
+    const h = await createUgcHarness();
+    try {
+      const { tenant, reviewId, uploaded, feedToken } = await h.setupDeliveredOrderWithPhoto({
+        shopDomain: "ugc-dup.myshopify.com",
+        orderNum: 7002,
+        customerNum: 802,
+        webhookPrefix: "wh-ugc-dup",
+      });
+
+      const decidePath = `/v1/admin/moderation/items/${reviewId}/decide`;
+      const pubBody = JSON.stringify({
+        commandId: "cmd-dup-pub-1",
+        decision: { action: "publish", revision: 1 },
+      });
+
+      // Agents may read the queue (200) but cannot decide (403).
+      const agentQueue = await fetch(`${h.baseUrl}/v1/admin/moderation/queue`, {
+        headers: adminHeaders(
+          h.adminSecret,
+          "GET",
+          "/v1/admin/moderation/queue",
+          tenant.id,
+          h.w.clock.now().getTime(),
+          "",
+          AGENT_CALLER,
+        ),
+      });
+      expect(agentQueue.status).toBe(200);
+      expect(Array.isArray(await agentQueue.json())).toBe(true);
+
+      const agentDecide = await fetch(`${h.baseUrl}${decidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          decidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          pubBody,
+          AGENT_CALLER,
+        ),
+        body: pubBody,
+      });
+      expect(agentDecide.status).toBe(403);
+
+      // Person (moderator) publishes -> 200, fires Flow once, creates 1 decision and 4 outbox jobs.
+      const flowBeforePublish = h.getFlowDispatchAttempts();
+      const firstPub = await fetch(`${h.baseUrl}${decidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          decidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          pubBody,
+          MODERATOR_CALLER,
+        ),
+        body: pubBody,
+      });
+      expect(firstPub.status).toBe(200);
+      const firstDecision = (await firstPub.json()) as { id: string };
+      expect(h.getFlowDispatchAttempts()).toBe(flowBeforePublish + 1);
+
+      // Duplicate approval with SAME commandId -> 200 idempotent replay, ZERO duplicate Flow fires or DB writes.
+      const replaySame = await fetch(`${h.baseUrl}${decidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          decidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          pubBody,
+          LEAD_CALLER,
+        ),
+        body: pubBody,
+      });
+      expect(replaySame.status).toBe(200);
+      expect(((await replaySame.json()) as { id: string }).id).toBe(firstDecision.id);
+      expect(h.getFlowDispatchAttempts()).toBe(flowBeforePublish + 1);
+
+      const decCount = await h.w.pool.query<{ n: number }>(
+        "select count(*)::int as n from decision where tenant_id = $1 and review_id = $2",
+        [tenant.id, reviewId],
+      );
+      expect(decCount.rows[0]!.n).toBe(1);
+      expect((await h.deps.core.outbox(tenant.id)).length).toBe(4);
+
+      // Duplicate approval with NEW commandId -> 409 no_pending_revision.
+      const newPubBody = JSON.stringify({
+        commandId: "cmd-dup-pub-2",
+        decision: { action: "publish", revision: 1 },
+      });
+      const replayNew = await fetch(`${h.baseUrl}${decidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          decidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          newPubBody,
+        ),
+        body: newPubBody,
+      });
+      expect(replayNew.status).toBe(409);
+      expect(await replayNew.json()).toMatchObject({ error: "no_pending_revision" });
+
+      // Same commandId reused with conflicting action -> 409 command_conflict.
+      const conflictBody = JSON.stringify({
+        commandId: "cmd-dup-pub-1",
+        decision: {
+          action: "unpublish",
+          revision: 1,
+          reason: "unrelated",
+          evidence: { kind: "span", quote: "Gorgeous illustrations" },
+        },
+      });
+      const conflictRes = await fetch(`${h.baseUrl}${decidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          decidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          conflictBody,
+        ),
+        body: conflictBody,
+      });
+      expect(conflictRes.status).toBe(409);
+      expect(await conflictRes.json()).toMatchObject({ error: "command_conflict" });
+
+      // Google v2.4 feed exports the published review without leaking media IDs.
+      const feedRes = await fetch(`${h.baseUrl}/v1/feeds/google/${feedToken}`);
+      expect(feedRes.status).toBe(200);
+      const feedXml = await feedRes.text();
+      expect(feedXml).toContain(reviewId);
+      expect(feedXml).toContain("<is_spam>false</is_spam>");
+      expect(feedXml).not.toContain(uploaded.mediaId);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("refuses late publish, buyer revision, and media uploads after rejection or unpublish, keeping widget and feed empty", async () => {
+    const h = await createUgcHarness();
+    try {
+      // Case A: Rejected review.
+      const rej = await h.setupDeliveredOrderWithPhoto({
+        shopDomain: "ugc-rej.myshopify.com",
+        orderNum: 7003,
+        customerNum: 803,
+        webhookPrefix: "wh-ugc-rej",
+      });
+      const rejDecidePath = `/v1/admin/moderation/items/${rej.reviewId}/decide`;
+      const rejBody = JSON.stringify({
+        commandId: "cmd-rej-1",
+        decision: {
+          action: "reject",
+          revision: 1,
+          reason: "unrelated",
+          evidence: { kind: "span", quote: "Gorgeous illustrations" },
+        },
+      });
+      expect(
+        (
+          await fetch(`${h.baseUrl}${rejDecidePath}`, {
+            method: "POST",
+            headers: adminHeaders(
+              h.adminSecret,
+              "POST",
+              rejDecidePath,
+              rej.tenant.id,
+              h.w.clock.now().getTime(),
+              rejBody,
+            ),
+            body: rejBody,
+          })
+        ).status,
+      ).toBe(200);
+
+      // Public reads, widget HTML, and Google feed remain empty.
+      const rejPdpRes = await fetch(
+        `${h.baseUrl}/v1/${rej.tenant.publicKey}/products/prod-storybook-1/reviews`,
+      );
+      const rejPdp = (await rejPdpRes.json()) as {
+        reviews: WidgetReviewItem[];
+        summary: WidgetRatingSummary;
+      };
+      expect(rejPdp.reviews).toHaveLength(0);
+      expect(rejPdp.summary.count).toBe(0);
+      expect(h.renderWidgetForPdp(rejPdp)).toContain('data-count="0"');
+      expect(h.renderWidgetForPdp(rejPdp)).not.toContain("<img");
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${rej.tenant.publicKey}/reviews/${rej.reviewId}`)).status,
+      ).toBe(404);
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${rej.tenant.publicKey}/media/${rej.uploaded.mediaId}`))
+          .status,
+      ).toBe(404);
+      expect(
+        await (await fetch(`${h.baseUrl}/v1/feeds/google/${rej.feedToken}`)).text(),
+      ).not.toContain(rej.reviewId);
+
+      // Late publish, late buyer revision, and late media upload are all refused with 409.
+      const latePubBody = JSON.stringify({
+        commandId: "cmd-rej-late-pub",
+        decision: { action: "publish", revision: 1 },
+      });
+      const latePub = await fetch(`${h.baseUrl}${rejDecidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          rejDecidePath,
+          rej.tenant.id,
+          h.w.clock.now().getTime(),
+          latePubBody,
+        ),
+        body: latePubBody,
+      });
+      expect(latePub.status).toBe(409);
+      expect(await latePub.json()).toMatchObject({ error: "illegal_transition" });
+
+      const lateSubmit = await fetch(
+        `${h.baseUrl}/v1/collect/${encodeURIComponent(rej.linkToken)}/submit`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            productId: "prod-storybook-1",
+            rating: 5,
+            body: "Late revision after rejection.",
+          }),
+        },
+      );
+      expect(lateSubmit.status).toBe(409);
+      expect(await lateSubmit.json()).toMatchObject({ error: "illegal_transition" });
+
+      const lateMediaRej = await fetch(
+        `${h.baseUrl}/v1/collect/${encodeURIComponent(rej.linkToken)}/reviews/${rej.reviewId}/media`,
+        {
+          method: "POST",
+          headers: { "content-type": "image/png" },
+          body: Buffer.from(makeExifPng()),
+        },
+      );
+      expect(lateMediaRej.status).toBe(409);
+      expect(await lateMediaRej.json()).toMatchObject({ error: "illegal_transition" });
+
+      const mediaCount = await h.w.pool.query<{ n: number }>(
+        "select count(*)::int as n from review_media where tenant_id = $1 and review_id = $2",
+        [rej.tenant.id, rej.reviewId],
+      );
+      expect(mediaCount.rows[0]!.n).toBe(1);
+
+      // Case B: Unpublished review also refuses late media uploads and hides media publicly.
+      const unp = await h.setupDeliveredOrderWithPhoto({
+        shopDomain: "ugc-unp.myshopify.com",
+        orderNum: 7004,
+        customerNum: 804,
+        webhookPrefix: "wh-ugc-unp",
+      });
+      const unpPath = `/v1/admin/moderation/items/${unp.reviewId}/decide`;
+      const pubBody = JSON.stringify({
+        commandId: "cmd-unp-pub",
+        decision: { action: "publish", revision: 1 },
+      });
+      expect(
+        (
+          await fetch(`${h.baseUrl}${unpPath}`, {
+            method: "POST",
+            headers: adminHeaders(
+              h.adminSecret,
+              "POST",
+              unpPath,
+              unp.tenant.id,
+              h.w.clock.now().getTime(),
+              pubBody,
+            ),
+            body: pubBody,
+          })
+        ).status,
+      ).toBe(200);
+      // Already-published reviews also refuse unmoderated late media uploads.
+      const lateMediaPub = await fetch(
+        `${h.baseUrl}/v1/collect/${encodeURIComponent(unp.linkToken)}/reviews/${unp.reviewId}/media`,
+        {
+          method: "POST",
+          headers: { "content-type": "image/png" },
+          body: Buffer.from(makeExifPng()),
+        },
+      );
+      expect(lateMediaPub.status).toBe(409);
+      expect(await lateMediaPub.json()).toMatchObject({ error: "illegal_transition" });
+
+      const unpBody = JSON.stringify({
+        commandId: "cmd-unp-hide",
+        decision: {
+          action: "unpublish",
+          revision: 1,
+          reason: "unrelated",
+          evidence: { kind: "span", quote: "Gorgeous illustrations" },
+        },
+      });
+      expect(
+        (
+          await fetch(`${h.baseUrl}${unpPath}`, {
+            method: "POST",
+            headers: adminHeaders(
+              h.adminSecret,
+              "POST",
+              unpPath,
+              unp.tenant.id,
+              h.w.clock.now().getTime(),
+              unpBody,
+            ),
+            body: unpBody,
+          })
+        ).status,
+      ).toBe(200);
+
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${unp.tenant.publicKey}/media/${unp.uploaded.mediaId}`))
+          .status,
+      ).toBe(404);
+      const lateMediaUnp = await fetch(
+        `${h.baseUrl}/v1/collect/${encodeURIComponent(unp.linkToken)}/reviews/${unp.reviewId}/media`,
+        {
+          method: "POST",
+          headers: { "content-type": "image/png" },
+          body: Buffer.from(makeExifPng()),
+        },
+      );
+      expect(lateMediaUnp.status).toBe(409);
+      expect(await lateMediaUnp.json()).toMatchObject({ error: "illegal_transition" });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("fails closed on both new and pre-erasure commandId replays after two-stage erasure and scrubs media", async () => {
+    const h = await createUgcHarness();
+    try {
+      const { tenant, linkToken, reviewId, uploaded, feedToken } =
+        await h.setupDeliveredOrderWithPhoto({
+          shopDomain: "ugc-erase.myshopify.com",
+          orderNum: 7005,
+          customerNum: 805,
+          webhookPrefix: "wh-ugc-erase",
+        });
+
+      const decidePath = `/v1/admin/moderation/items/${reviewId}/decide`;
+      const pubBody = JSON.stringify({
+        commandId: "cmd-erase-pub-1",
+        decision: { action: "publish", revision: 1 },
+      });
+      expect(
+        (
+          await fetch(`${h.baseUrl}${decidePath}`, {
+            method: "POST",
+            headers: adminHeaders(
+              h.adminSecret,
+              "POST",
+              decidePath,
+              tenant.id,
+              h.w.clock.now().getTime(),
+              pubBody,
+            ),
+            body: pubBody,
+          })
+        ).status,
+      ).toBe(200);
+
+      // Export feed once (`not_sent` -> `sent`), complete initial outbox, then run stage-1 erasure.
+      expect(await (await fetch(`${h.baseUrl}/v1/feeds/google/${feedToken}`)).text()).toContain(
+        reviewId,
+      );
+      await h.deps.core.markOutboxDone(
+        tenant.id,
+        (await h.deps.core.outbox(tenant.id, { open: true })).map((j) => j.id),
+      );
+      await h.deps.core.eraseReview(tenant.id, reviewId);
+
+      // Stage-1 erasure immediately hides public review, media, widget, and feed.
+      const stage1Pdp = (await (
+        await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`)
+      ).json()) as { reviews: WidgetReviewItem[]; summary: WidgetRatingSummary };
+      expect(stage1Pdp.reviews).toHaveLength(0);
+      expect(h.renderWidgetForPdp(stage1Pdp)).toContain('data-count="0"');
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${uploaded.mediaId}`)).status,
+      ).toBe(404);
+      expect(await (await fetch(`${h.baseUrl}/v1/feeds/google/${feedToken}`)).text()).not.toContain(
+        reviewId,
+      );
+
+      // Complete erase outbox and run stage-2 finalizeErasure -> media rows & blobs scrubbed.
+      const eraseOutbox = await h.deps.core.outbox(tenant.id, { open: true });
+      expect(eraseOutbox).toHaveLength(4);
+      await h.deps.core.markOutboxDone(
+        tenant.id,
+        eraseOutbox.map((j) => j.id),
+      );
+      await h.deps.core.finalizeErasure(tenant.id, reviewId);
+
+      const mediaRows = await h.w.pool.query<{ n: number }>(
+        "select count(*)::int as n from review_media where tenant_id = $1 and review_id = $2",
+        [tenant.id, reviewId],
+      );
+      expect(mediaRows.rows[0]!.n).toBe(0);
+      const delOutbox = await h.w.pool.query<{ done: boolean }>(
+        "select done_at is not null as done from media_deletion_outbox where tenant_id = $1",
+        [tenant.id],
+      );
+      expect(delOutbox.rows).toEqual([{ done: true }]);
+
+      const flowBeforeReplay = h.getFlowDispatchAttempts();
+
+      // Late publish with NEW commandId -> 409 illegal_transition.
+      const lateNewBody = JSON.stringify({
+        commandId: "cmd-erase-pub-new",
+        decision: { action: "publish", revision: 1 },
+      });
+      const lateNew = await fetch(`${h.baseUrl}${decidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          decidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          lateNewBody,
+        ),
+        body: lateNewBody,
+      });
+      expect(lateNew.status).toBe(409);
+      expect(await lateNew.json()).toMatchObject({ error: "illegal_transition" });
+
+      // Late replay of OLD pre-erasure commandId MUST ALSO fail closed with 409 and fire zero events.
+      const lateOld = await fetch(`${h.baseUrl}${decidePath}`, {
+        method: "POST",
+        headers: adminHeaders(
+          h.adminSecret,
+          "POST",
+          decidePath,
+          tenant.id,
+          h.w.clock.now().getTime(),
+          pubBody,
+        ),
+        body: pubBody,
+      });
+      expect(lateOld.status).toBe(409);
+      expect(await lateOld.json()).toMatchObject({ error: "illegal_transition" });
+      expect(h.getFlowDispatchAttempts()).toBe(flowBeforeReplay);
+
+      // Late buyer media upload against erased review -> 404.
+      const lateMedia = await fetch(
+        `${h.baseUrl}/v1/collect/${encodeURIComponent(linkToken)}/reviews/${reviewId}/media`,
+        {
+          method: "POST",
+          headers: { "content-type": "image/png" },
+          body: Buffer.from(makeExifPng()),
+        },
+      );
+      expect(lateMedia.status).toBe(404);
+
+      // Shopify customers/redact revokes the order link so late buyer submits also fail with 404.
+      const redactWh = signedWebhook({
+        secret: h.shopifySecret,
+        shopDomain: "ugc-erase.myshopify.com",
+        topic: "customers/redact",
+        webhookId: "wh-ugc-erase-redact",
+        body: {
+          shop_domain: "ugc-erase.myshopify.com",
+          customer: { id: 805, email: "buyer-7005@ugc.example.com" },
+          orders_to_redact: [7005],
+        },
+      });
+      expect(
+        (
+          await fetch(`${h.baseUrl}/v1/webhooks/shopify`, {
+            method: "POST",
+            headers: redactWh.headers,
+            body: redactWh.body,
+          })
+        ).status,
+      ).toBe(200);
+      const lateSubmitAfterRedact = await fetch(
+        `${h.baseUrl}/v1/collect/${encodeURIComponent(linkToken)}/submit`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            productId: "prod-storybook-1",
+            rating: 5,
+            body: "Resubmit after customers/redact.",
+          }),
+        },
+      );
+      expect(lateSubmitAfterRedact.status).toBe(404);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("exposes wildcard CORS on public product reviews endpoint while keeping admin/feed routes non-wildcard, and promotes pending media on deadline sweep", async () => {
+    const h = await createUgcHarness();
+    try {
+      const { tenant, reviewId, uploaded, feedToken } = await h.setupDeliveredOrderWithPhoto({
+        shopDomain: "ugc-cors.myshopify.com",
+        orderNum: 7006,
+        customerNum: 806,
+        webhookPrefix: "wh-ugc-cors",
+      });
+
+      // Public product reviews GET + OPTIONS preflight allow cross-origin widget hydration.
+      const pdpPath = `/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`;
+      const preflight = await fetch(`${h.baseUrl}${pdpPath}`, {
+        method: "OPTIONS",
+        headers: { origin: "https://storefront.example.com" },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+
+      const pdpGet = await fetch(`${h.baseUrl}${pdpPath}`, {
+        headers: { origin: "https://storefront.example.com" },
+      });
+      expect(pdpGet.status).toBe(200);
+      expect(pdpGet.headers.get("access-control-allow-origin")).toBe("*");
+
+      // Admin queue and rotating feed must NOT emit wildcard CORS.
+      const adminQueue = await fetch(`${h.baseUrl}/v1/admin/moderation/queue`, {
+        headers: {
+          ...adminHeaders(
+            h.adminSecret,
+            "GET",
+            "/v1/admin/moderation/queue",
+            tenant.id,
+            h.w.clock.now().getTime(),
+          ),
+          origin: "https://evil.example.com",
+        },
+      });
+      expect(adminQueue.status).toBe(200);
+      expect(adminQueue.headers.get("access-control-allow-origin")).toBeNull();
+
+      const feedGet = await fetch(`${h.baseUrl}/v1/feeds/google/${feedToken}`, {
+        headers: { origin: "https://evil.example.com" },
+      });
+      expect(feedGet.status).toBe(200);
+      expect(feedGet.headers.get("access-control-allow-origin")).toBeNull();
+
+      // Deadline rule sweep promotes pending review media alongside automatic publication.
+      h.w.clock.advance(14 * DAY);
+      const swept = await h.deps.core.sweepDeadlines(tenant.id);
+      expect(swept).toHaveLength(1);
+      expect(swept[0]!.actor).toMatchObject({ kind: "rule", rule: "deadline" });
+
+      const afterSweepPdp = (await (await fetch(`${h.baseUrl}${pdpPath}`)).json()) as {
+        reviews: WidgetReviewItem[];
+        summary: WidgetRatingSummary;
+      };
+      expect(afterSweepPdp.reviews).toHaveLength(1);
+      expect(afterSweepPdp.reviews[0]!.id).toBe(reviewId);
+      expect(afterSweepPdp.reviews[0]!.media.map((m) => m.id)).toEqual([uploaded.mediaId]);
+      expect(h.renderWidgetForPdp(afterSweepPdp)).toContain(
+        `/v1/${tenant.publicKey}/media/${uploaded.mediaId}`,
+      );
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${uploaded.mediaId}`)).status,
+      ).toBe(200);
+    } finally {
+      await h.close();
     }
   });
 });

@@ -161,7 +161,7 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
 function isPublicStorefrontRead(path: string): boolean {
   return (
     path.startsWith("/v1/public/") ||
-    /^\/v1\/(?!admin\/|collect\/|feeds\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:reviews|summary|media)(?:\/|$)/.test(
+    /^\/v1\/(?!admin\/|collect\/|feeds\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
       path,
     )
   );
