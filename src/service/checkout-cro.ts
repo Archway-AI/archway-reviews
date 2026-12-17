@@ -170,7 +170,14 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
               verifiedAverageRating: null,
             };
 
-        const cartProductIds = [...new Set(req.cartLines.map((l) => l.productId))];
+        const cartProductIds = [
+          ...new Set(
+            req.cartLines.flatMap((l) => {
+              const m = /^gid:\/\/shopify\/Product\/([1-9]\d*)$/.exec(l.productId);
+              return m ? [l.productId, m[1]!] : [l.productId];
+            }),
+          ),
+        ];
         const quotesByBlockId = new Map<
           string,
           Awaited<ReturnType<typeof findTopPublishedQuote>>

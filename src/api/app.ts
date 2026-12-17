@@ -17,6 +17,7 @@ import { createAdminProfileHandler, type AdminAuthContext } from "./admin-profil
 import {
   createAdminExperimentsHandler,
   createCheckoutBlocksHandler,
+  createCommerceCheckoutBlocksHandler,
   type CheckoutBlockTenantBinding,
 } from "./checkout-blocks.ts";
 import { createCollectionHandler } from "./collection.ts";
@@ -46,6 +47,10 @@ export interface ReviewsAppRouterDeps {
   readonly mcp: ReviewsMcpServer;
   readonly authenticateAdmin: (request: Request) => Promise<AdminAuthContext | null>;
   readonly resolveCheckoutTenant: (request: Request) => Promise<CheckoutBlockTenantBinding | null>;
+  /** Enables `POST /v1/checkout-blocks/commerce-render` (`CHECKOUTBLOCKS1B-v1` single-block adapter). */
+  readonly resolveCommerceCheckoutTenant?: (
+    request: Request,
+  ) => Promise<CheckoutBlockTenantBinding | null>;
   readonly webhooks?: Omit<WebhooksHandlerDeps, "requests" | "clock">;
   /** Enables `POST /v1/admin/reviews/:reviewId/replies`. */
   readonly replies?: ReplyService;
@@ -97,6 +102,13 @@ export function createReviewsAppHandler(
     resolveTenant: deps.resolveCheckoutTenant,
     clock: deps.clock,
   });
+  const commerceCheckoutBlocks = deps.resolveCommerceCheckoutTenant
+    ? createCommerceCheckoutBlocksHandler({
+        cro: deps.cro,
+        resolveTenant: deps.resolveCommerceCheckoutTenant,
+        clock: deps.clock,
+      })
+    : null;
   const adminProfile = createAdminProfileHandler({
     core: deps.core,
     authenticate: deps.authenticateAdmin,
@@ -213,6 +225,9 @@ export function createReviewsAppHandler(
       return jsonResponse(200, deps.protectedResourceMetadata());
     }
     if (path === "/v1/checkout-blocks/render") return checkoutBlocks(request);
+    if (commerceCheckoutBlocks && path === "/v1/checkout-blocks/commerce-render") {
+      return commerceCheckoutBlocks(request);
+    }
     if (shopifyCheckoutBlocks && path === "/v1/checkout-blocks/shopify-render") {
       return shopifyCheckoutBlocks(request);
     }

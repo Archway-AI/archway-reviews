@@ -94,6 +94,60 @@ export type RenderedCheckoutBlock =
   | RenderedCalloutBannerBlock
   | RenderedControlHoldoutBlock;
 
+/** Commerce `#182` (`CHECKOUTBLOCKS1B`) enforces a 16 KiB response body limit. */
+export const COMMERCE_MAX_PROVIDER_RESPONSE_BYTES = 16_384;
+
+export interface CommerceProviderExperiment {
+  readonly experimentId: string;
+  readonly variantKey: string;
+}
+
+/**
+ * Single top-level content block expected by `archway-commerce`'s `readProviderResult()`.
+ * Placement keys (`id`, `slot`, `enabled`, `order`, `source`, `variants`) are structurally absent.
+ */
+export type CommerceProviderBlock =
+  | {
+      readonly type: "rating_banner";
+      readonly score: string;
+      readonly maxStars: 5;
+      readonly starStyle: "trustpilot" | "stars";
+      readonly starColor: HexColor;
+      readonly label: string;
+      readonly backgroundColor: HexColor;
+      readonly backgroundEndColor?: HexColor;
+      readonly borderColor?: HexColor;
+      readonly textColor?: HexColor;
+      readonly experiment?: CommerceProviderExperiment;
+    }
+  | {
+      readonly type: "trust_grid";
+      readonly columns: 1 | 2;
+      readonly items: readonly {
+        readonly icon: BuiltinTrustIcon | { readonly url: string; readonly alt: string };
+        readonly title: string;
+        readonly subtitle: string;
+      }[];
+      readonly experiment?: CommerceProviderExperiment;
+    }
+  | {
+      readonly type: "callout_banner";
+      readonly tone: "info" | "success" | "warning" | "neutral";
+      readonly title: string;
+      readonly body: string;
+      readonly experiment?: CommerceProviderExperiment;
+    }
+  | {
+      readonly type: "quote_card";
+      readonly quote: string;
+      readonly attribution: string;
+      readonly experiment?: CommerceProviderExperiment;
+    }
+  | {
+      readonly type: "control_holdout";
+      readonly experiment?: CommerceProviderExperiment;
+    };
+
 export interface CheckoutCartLine {
   readonly productId: string;
   readonly variantId?: string;
@@ -443,6 +497,196 @@ export function parseCheckoutBlockRenderRequest(raw: unknown): CheckoutBlockRend
     currencyCode,
     ...(countryCode ? { countryCode } : {}),
   };
+}
+
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  "BIF",
+  "CLP",
+  "DJF",
+  "GNF",
+  "ISK",
+  "JPY",
+  "KMF",
+  "KRW",
+  "MGA",
+  "PYG",
+  "RWF",
+  "UGX",
+  "VND",
+  "VUV",
+  "XAF",
+  "XOF",
+  "XPF",
+]);
+const THREE_DECIMAL_CURRENCIES = new Set(["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"]);
+
+function parseCommerceSubtotalToMinor(raw: unknown, currencyCode: unknown): number {
+  if (typeof raw === "number") return raw;
+  if (typeof raw !== "string") {
+    throw new ReviewError("invalid_command", { field: "subtotal" });
+  }
+  const trimmed = raw.trim();
+  const match = /^(\d{1,12})(?:\.(\d{1,3}))?$/.exec(trimmed);
+  if (!match) throw new ReviewError("invalid_command", { field: "subtotal" });
+  const decimals =
+    typeof currencyCode === "string" && ZERO_DECIMAL_CURRENCIES.has(currencyCode)
+      ? 0
+      : typeof currencyCode === "string" && THREE_DECIMAL_CURRENCIES.has(currencyCode)
+        ? 3
+        : 2;
+  const whole = Number(match[1]);
+  const fracRaw = match[2] ?? "";
+  if (fracRaw.length > decimals) {
+    throw new ReviewError("invalid_command", { field: "subtotal" });
+  }
+  const frac = decimals === 0 ? 0 : Number(fracRaw.padEnd(decimals, "0"));
+  return whole * 10 ** decimals + frac;
+}
+
+/**
+ * Adapts Commerce `#182`'s `CHECKOUTBLOCKS1B` request JSON (`subtotal` as decimal string,
+ * nullable `countryCode`, `orgId` + `clientId` fields) into `CheckoutBlockRenderRequest`.
+ */
+export function parseCommerceCheckoutRenderRequest(
+  raw: unknown,
+): CheckoutBlockRenderRequest & { readonly orgId?: string } {
+  if (!isRecord(raw)) throw new ReviewError("invalid_command", { reason: "expected object" });
+  const subtotal = parseCommerceSubtotalToMinor(raw.subtotal, raw.currencyCode);
+  const adapted: Record<string, unknown> = {
+    ...raw,
+    subtotal,
+  };
+  if (raw.countryCode === null || raw.countryCode === "") {
+    delete adapted.countryCode;
+  }
+  const base = parseCheckoutBlockRenderRequest(adapted);
+  const orgId =
+    typeof raw.orgId === "string" && raw.orgId.trim().length > 0 && raw.orgId.length <= 200
+      ? raw.orgId.trim()
+      : undefined;
+  return { ...base, ...(orgId ? { orgId } : {}) };
+}
+
+const COMMERCE_IDENTIFIER_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
+function sanitizeCommercePlainText(text: string, maxChars: number): string {
+  const cleaned = text
+    .replace(/[<>]|[\p{Cc}\u2028\u2029]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = [...cleaned];
+  if (chars.length <= maxChars) return cleaned;
+  return (
+    chars
+      .slice(0, Math.max(1, maxChars - 1))
+      .join("")
+      .trimEnd() + "…"
+  );
+}
+
+function toCommerceExperiment(
+  exp: CheckoutBlockExperimentMeta | undefined,
+): CommerceProviderExperiment | undefined {
+  if (!exp) return undefined;
+  if (
+    !COMMERCE_IDENTIFIER_RE.test(exp.experimentId) ||
+    !COMMERCE_IDENTIFIER_RE.test(exp.variantKey) ||
+    Object.hasOwn(Object.prototype, exp.experimentId) ||
+    Object.hasOwn(Object.prototype, exp.variantKey)
+  ) {
+    return undefined;
+  }
+  return { experimentId: exp.experimentId, variantKey: exp.variantKey };
+}
+
+/**
+ * Builds Commerce's `quote_card.attribution` (<= 100 plain chars) while keeping FTC 16 CFR 465
+ * material-connection disclosures (`insiderLabel`, `Incentivized review`) intact even when the
+ * author name is long.
+ */
+export function formatCommerceQuoteAttribution(
+  block: Pick<
+    RenderedQuoteCardBlock,
+    "authorName" | "verifiedBuyer" | "insiderLabel" | "incentiveDisclosed"
+  >,
+): string {
+  const requiredBadges: string[] = [];
+  if (block.verifiedBuyer) requiredBadges.push("Verified Buyer");
+  if (block.insiderLabel) {
+    const cleanInsider = sanitizeCommercePlainText(block.insiderLabel, 40);
+    if (cleanInsider) requiredBadges.push(cleanInsider);
+  }
+  if (block.incentiveDisclosed) requiredBadges.push("Incentivized review");
+
+  const suffix = requiredBadges.length > 0 ? ` · ${requiredBadges.join(" · ")}` : "";
+  const suffixLen = [...suffix].length;
+  const maxAuthor = Math.max(8, 100 - suffixLen);
+  const rawAuthor = sanitizeCommercePlainText(block.authorName || "Verified Customer", maxAuthor);
+  const combined = `${rawAuthor || "Customer"}${suffix}`;
+  return sanitizeCommercePlainText(combined, 100);
+}
+
+/**
+ * Projects `archway-reviews`'s ordered rendered blocks into the single top-level content block
+ * expected by `archway-commerce`'s `readProviderResult()` (no placement keys, strict plain text).
+ */
+export function toCommerceProviderBlock(
+  blocks: readonly RenderedCheckoutBlock[],
+): CommerceProviderBlock | null {
+  for (const block of blocks) {
+    const experiment = toCommerceExperiment(block.experiment);
+    const expPart = experiment ? { experiment } : {};
+    switch (block.type) {
+      case "control_holdout":
+        return { type: "control_holdout", ...expPart };
+      case "rating_banner": {
+        const score = sanitizeCommercePlainText(block.score, 10);
+        const label = sanitizeCommercePlainText(block.label, 120);
+        if (!score || !label) continue;
+        return {
+          type: "rating_banner",
+          score,
+          maxStars: 5,
+          starStyle: block.starStyle,
+          starColor: block.starColor,
+          label,
+          backgroundColor: block.backgroundColor,
+          ...(block.backgroundEndColor ? { backgroundEndColor: block.backgroundEndColor } : {}),
+          ...(block.borderColor ? { borderColor: block.borderColor } : {}),
+          ...(block.textColor ? { textColor: block.textColor } : {}),
+          ...expPart,
+        };
+      }
+      case "trust_grid": {
+        const items = block.items
+          .slice(0, 6)
+          .map((item) => ({
+            icon:
+              typeof item.icon === "string"
+                ? item.icon
+                : { url: item.icon.url, alt: sanitizeCommercePlainText(item.icon.alt, 100) },
+            title: sanitizeCommercePlainText(item.title, 60),
+            subtitle: sanitizeCommercePlainText(item.subtitle, 120),
+          }))
+          .filter((item) => item.title.length > 0 && item.subtitle.length > 0);
+        if (items.length < 2) continue;
+        return { type: "trust_grid", columns: block.columns, items, ...expPart };
+      }
+      case "callout_banner": {
+        const title = sanitizeCommercePlainText(block.title, 100);
+        const body = sanitizeCommercePlainText(block.body, 280);
+        if (!title || !body) continue;
+        return { type: "callout_banner", tone: block.tone, title, body, ...expPart };
+      }
+      case "quote_card": {
+        const quote = sanitizeCommercePlainText(block.quote, 400);
+        const attribution = formatCommerceQuoteAttribution(block);
+        if (!quote || !attribution) continue;
+        return { type: "quote_card", quote, attribution, ...expPart };
+      }
+    }
+  }
+  return null;
 }
 
 export function buildCheckoutBlockViewedEvent(params: {
