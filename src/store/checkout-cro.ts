@@ -1,5 +1,6 @@
 import type { QuoteCandidate, StoreSummarySnapshot } from "../domain/checkout-cro.ts";
 import type { VariantAggregateInput } from "../domain/cro-stats.ts";
+import type { ReviewsProfileV1 } from "../domain/reviews-profile.ts";
 import type { Db } from "./db.ts";
 
 /**
@@ -74,6 +75,132 @@ export async function refreshStoreRatingSummary(
   };
 }
 
+/**
+ * Applies an O(1) incremental delta to `store_rating_summary` when one or more reviews enter,
+ * exit, or update their published rating. Serializes with `refreshStoreRatingSummary` via the same
+ * transaction-scoped advisory lock so concurrent refreshes cannot overwrite committed deltas.
+ * Returns `true` if the summary row was updated in-place, or `false` if the row does not exist yet
+ * (or would underflow, signaling a full `refreshStoreRatingSummary`).
+ */
+export async function applyStoreRatingSummaryDelta(
+  db: Pick<Db, "query">,
+  input: {
+    readonly tenantId: string;
+    readonly countDelta: number;
+    readonly verifiedDelta: number;
+    readonly ratingDelta: number;
+    readonly verifiedRatingDelta: number;
+    readonly histDelta: readonly [number, number, number, number, number];
+    readonly now: Date;
+  },
+): Promise<boolean> {
+  // Separate lock statement guarantees a fresh MVCC snapshot if a concurrent refresh just inserted/updated the row.
+  await db.query(
+    "select pg_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0))",
+    [input.tenantId],
+  );
+  const { rowCount } = await db.query(
+    `update store_rating_summary
+     set published_count = published_count + $2,
+         verified_count = verified_count + $3,
+         rating_sum = rating_sum + $4,
+         verified_rating_sum = verified_rating_sum + $5,
+         histogram = array[
+           histogram[1] + $6,
+           histogram[2] + $7,
+           histogram[3] + $8,
+           histogram[4] + $9,
+           histogram[5] + $10
+         ],
+         updated_at = $11
+     where tenant_id = $1
+       and published_count + $2 >= 0
+       and verified_count + $3 >= 0
+       and rating_sum + $4 >= 0
+       and verified_rating_sum + $5 >= 0
+       and histogram[1] + $6 >= 0
+       and histogram[2] + $7 >= 0
+       and histogram[3] + $8 >= 0
+       and histogram[4] + $9 >= 0
+       and histogram[5] + $10 >= 0`,
+    [
+      input.tenantId,
+      input.countDelta,
+      input.verifiedDelta,
+      input.ratingDelta,
+      input.verifiedRatingDelta,
+      input.histDelta[0],
+      input.histDelta[1],
+      input.histDelta[2],
+      input.histDelta[3],
+      input.histDelta[4],
+      input.now,
+    ],
+  );
+  return (rowCount ?? 0) === 1;
+}
+
+/**
+ * Fetches the active tenant profile revision, precomputed store rating summary, and any existing
+ * sticky experiment assignments for `cartToken` in ONE read-only SQL round-trip.
+ */
+export async function readRenderContext(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  cartToken: string,
+): Promise<{
+  readonly profile: ReviewsProfileV1;
+  readonly summary: StoreSummarySnapshot | null;
+  readonly assignments: Readonly<Record<string, string>>;
+} | null> {
+  const { rows } = await db.query<{
+    profile: ReviewsProfileV1;
+    publishedCount: number | null;
+    verifiedCount: number | null;
+    ratingSum: number | null;
+    verifiedRatingSum: number | null;
+    assignments: Record<string, string>;
+  }>(
+    `with rev as (
+       select profile
+       from tenant_profile_revision
+       where tenant_id = $1
+       order by version desc
+       limit 1
+     )
+     select
+       rev.profile,
+       s.published_count as "publishedCount",
+       s.verified_count as "verifiedCount",
+       s.rating_sum as "ratingSum",
+       s.verified_rating_sum as "verifiedRatingSum",
+       coalesce(
+         (select jsonb_object_agg(e.experiment_id, e.variant_key)
+          from checkout_cro_exposure e
+          where e.tenant_id = $1 and e.cart_token = $2),
+         '{}'::jsonb
+       ) as assignments
+     from rev
+     left join store_rating_summary s on s.tenant_id = $1`,
+    [tenantId, cartToken],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  const summary: StoreSummarySnapshot | null =
+    row.publishedCount === null
+      ? null
+      : {
+          publishedCount: row.publishedCount,
+          verifiedCount: row.verifiedCount ?? 0,
+          averageRating: row.publishedCount > 0 ? (row.ratingSum ?? 0) / row.publishedCount : null,
+          verifiedAverageRating:
+            (row.verifiedCount ?? 0) > 0
+              ? (row.verifiedRatingSum ?? 0) / (row.verifiedCount ?? 1)
+              : null,
+        };
+  return { profile: row.profile, summary, assignments: row.assignments ?? {} };
+}
+
 /** Single indexed point lookup on `store_rating_summary`; initializes lazily if absent. */
 export async function readStoreRatingSummary(
   db: Pick<Db, "query">,
@@ -107,9 +234,11 @@ export async function readStoreRatingSummary(
 
 /**
  * Finds the top published quote for `quote_card`.
- * Strictly joins `state = 'published'` and `published_revision` so pending/rejected edits never leak.
- * Prefers exact cart `productIds` first when `matchMode === 'cart_product_first'`, falling back to
- * store-wide top verified review.
+ * Strictly filters `state = 'published'` and reads `published_rating` (populated only from
+ * `published_revision` on publish) so pending/rejected edits never leak.
+ * Uses O(log N) B-tree index seeks ordered by `(published_rating desc, submitted_at desc, id desc)`
+ * (per cart product via LATERAL, then store fallback) and joins `review_revision` only ONCE after
+ * `LIMIT 1`, avoiding full-store scans even when a product has zero 5-star reviews.
  */
 export async function findTopPublishedQuote(
   db: Pick<Db, "query">,
@@ -121,40 +250,158 @@ export async function findTopPublishedQuote(
     readonly minRating: 4 | 5;
   },
 ): Promise<QuoteCandidate | null> {
+  const verifiedClause = params.verifiedOnly
+    ? "and r.app_verification_status = 'verified_buyer'"
+    : "";
+  const hasCart = params.matchMode === "cart_product_first" && params.cartProductIds.length > 0;
+  const ratingCond = params.minRating === 5 ? "r.published_rating = 5" : "r.published_rating >= 4";
+
+  const storeBranch = `(
+    select
+      r.id,
+      r.product_id,
+      r.published_revision,
+      r.published_rating,
+      r.author_display_name,
+      r.app_verification_status,
+      r.incentive,
+      r.affiliation
+    from review r
+    where r.tenant_id = $1
+      and r.state = 'published'
+      and ${ratingCond}
+      ${verifiedClause}
+    order by r.published_rating desc, r.submitted_at desc, r.id desc
+    limit 1
+  )`;
+
+  const winnerCte = hasCart
+    ? `(
+        select
+          q.id,
+          q.product_id,
+          q.published_revision,
+          q.published_rating,
+          q.author_display_name,
+          q.app_verification_status,
+          q.incentive,
+          q.affiliation
+        from unnest($2::text[]) as p(product_id)
+        cross join lateral (
+          select
+            r.id,
+            r.product_id,
+            r.published_revision,
+            r.published_rating,
+            r.submitted_at,
+            r.author_display_name,
+            r.app_verification_status,
+            r.incentive,
+            r.affiliation
+          from review r
+          where r.tenant_id = $1
+            and r.state = 'published'
+            and r.subject_kind = 'product'
+            and r.product_id = p.product_id
+            and ${ratingCond}
+            ${verifiedClause}
+          order by r.published_rating desc, r.submitted_at desc, r.id desc
+          limit 1
+        ) q
+        order by q.published_rating desc, q.submitted_at desc, q.id desc
+        limit 1
+      )
+      union all
+      ${storeBranch}
+      limit 1`
+    : storeBranch;
+
+  const queryParams: unknown[] = hasCart
+    ? [params.tenantId, params.cartProductIds]
+    : [params.tenantId];
+
   const { rows } = await db.query<QuoteCandidate>(
-    `select
-       r.id as "reviewId",
-       r.product_id as "productId",
-       v.rating,
+    `with winner as (
+       ${winnerCte}
+     )
+     select
+       w.id as "reviewId",
+       w.product_id as "productId",
+       w.published_rating as rating,
        v.body,
-       r.author_display_name as "authorName",
-       (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
-       coalesce((r.incentive->>'disclosed')::boolean,false) as "incentiveDisclosed",
-       r.affiliation
-     from review r
-     join review_revision v on v.review_id = r.id and v.n = r.published_revision
-     where r.tenant_id = $1
-       and r.state = 'published'
-       and v.rating >= $2
-       and ($3::boolean = false or r.app_verification_status = 'verified_buyer')
-     order by
-       case
-         when $4::text = 'cart_product_first' and r.product_id = any($5::text[]) then 0
-         else 1
-       end asc,
-       v.rating desc,
-       r.submitted_at desc,
-       r.id desc
-     limit 1`,
-    [
-      params.tenantId,
-      params.minRating,
-      params.verifiedOnly,
-      params.matchMode,
-      params.cartProductIds,
-    ],
+       w.author_display_name as "authorName",
+       (w.app_verification_status = 'verified_buyer') as "verifiedBuyer",
+       coalesce((w.incentive->>'disclosed')::boolean, false) as "incentiveDisclosed",
+       w.affiliation
+     from winner w
+     join review_revision v on v.review_id = w.id and v.n = w.published_revision`,
+    queryParams,
   );
   return rows[0] ?? null;
+}
+
+/**
+ * Atomically resolves or inserts the durable sticky variant assignment for `(tenant, experiment, cart)`
+ * in one SQL statement without an advisory lock. If an existing exposure holds a variant key no
+ * longer present in `validVariantKeys`, it is atomically reassigned to `candidateVariantKey`.
+ */
+export async function upsertCheckoutAssignment(
+  db: Db,
+  input: {
+    readonly tenantId: string;
+    readonly experimentId: string;
+    readonly cartToken: string;
+    readonly candidateVariantKey: string;
+    readonly validVariantKeys: readonly string[];
+    readonly slot: string;
+    readonly currencyCode: string;
+    readonly subtotalCents: number;
+    readonly exposedAt: Date;
+  },
+): Promise<{ readonly variantKey: string; readonly newlyExposed: boolean }> {
+  const { rows } = await db.query<{ variantKey: string; newlyExposed: boolean }>(
+    `with ins as (
+       insert into checkout_cro_exposure
+         (tenant_id, experiment_id, cart_token, variant_key, slot, currency_code, subtotal_cents, exposed_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8)
+       on conflict (tenant_id, experiment_id, cart_token) do update set
+         variant_key = excluded.variant_key,
+         exposed_at = excluded.exposed_at,
+         slot = excluded.slot,
+         currency_code = excluded.currency_code,
+         subtotal_cents = excluded.subtotal_cents
+       where not (checkout_cro_exposure.variant_key = any($9::text[]))
+       returning variant_key, true as newly_exposed
+     )
+     select variant_key as "variantKey", newly_exposed as "newlyExposed" from ins
+     union all
+     select variant_key as "variantKey", false as "newlyExposed"
+     from checkout_cro_exposure
+     where tenant_id = $1 and experiment_id = $2 and cart_token = $3
+       and not exists (select 1 from ins)
+     limit 1`,
+    [
+      input.tenantId,
+      input.experimentId,
+      input.cartToken,
+      input.candidateVariantKey,
+      input.slot,
+      input.currencyCode,
+      Math.max(0, Math.round(input.subtotalCents)),
+      input.exposedAt,
+      input.validVariantKeys,
+    ],
+  );
+  if (rows[0]) return rows[0];
+  // Rare MVCC first-insert race: another transaction inserted and committed while we waited on the
+  // unique key conflict, so the CTE's snapshot missed it. A fresh read observes the committed row.
+  const committed = await readCheckoutAssignment(
+    db,
+    input.tenantId,
+    input.experimentId,
+    input.cartToken,
+  );
+  return { variantKey: committed ?? input.candidateVariantKey, newlyExposed: false };
 }
 
 /** The exposure primary key is the durable cart assignment. */

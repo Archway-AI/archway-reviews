@@ -1,6 +1,7 @@
 import type { IntegrityRow } from "../domain/integrity.ts";
 import type { PublicationState } from "../domain/publication.ts";
 import type { ScreeningState } from "../domain/screening.ts";
+import type { FlagView } from "../domain/views.ts";
 import type { Db } from "./db.ts";
 
 /** One pending item for the moderation queue. The query never selects the pending rating. */
@@ -16,6 +17,7 @@ export interface QueueRow {
   readonly body: string;
   readonly revisionSubmittedAt: Date;
   readonly screening: ScreeningState;
+  readonly flags: readonly FlagView[];
   readonly pubN: number | null;
   readonly pubTitle: string | null;
   readonly pubBody: string | null;
@@ -27,10 +29,19 @@ const QUEUE_SELECT = `
     r.author_display_name as "authorDisplayName", r.state, r.submitted_at as "submittedAt",
     cur.n as "revisionN", cur.title, cur.body, cur.submitted_at as "revisionSubmittedAt",
     coalesce(sr.state, 'not_run') as screening,
+    coalesce(fl.flags, '[]'::jsonb) as flags,
     pub.n as "pubN", pub.title as "pubTitle", pub.body as "pubBody"
   from review r
   join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
   left join screening_result sr on sr.review_id = r.id and sr.revision_n = r.current_revision
+  left join lateral (
+    select jsonb_agg(
+      jsonb_build_object('id', f.id, 'check', f.check_kind, 'span', f.span, 'status', f.status)
+      order by f.created_at, f.id
+    ) as flags
+    from screening_flag f
+    where f.review_id = r.id and f.revision_n = r.current_revision
+  ) fl on true
   left join review_revision pub on pub.review_id = r.id and pub.n = r.published_revision`;
 
 // Waiting for a decision: a pending review, or a published review with an edit nobody has rejected.

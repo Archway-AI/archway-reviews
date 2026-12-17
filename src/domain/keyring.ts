@@ -34,26 +34,47 @@ export const MIN_MASTER_BYTES = 32;
  * store lookup. Where the masters come from is the host's concern. What this code does hold: a
  * master under 32 bytes is refused, and `tenantKeyIds` rotates one tenant without the others.
  */
+/** Maximum number of derived 32-byte per-(keyId, purpose, tenant) keys retained in memory. */
+const MAX_CACHED_KEYS = 2048;
+
 export function derivedKeyring(
   masters: Readonly<Record<string, Uint8Array>>,
   currentKeyId: string,
   options: { readonly tenantKeyIds?: Readonly<Record<string, string>> } = {},
 ): Keyring {
+  const immutableMasters: Record<string, Uint8Array> = Object.create(null);
   for (const [keyId, master] of Object.entries(masters)) {
     if (master.byteLength < MIN_MASTER_BYTES) {
       throw new Error(`master key ${keyId} must be at least ${MIN_MASTER_BYTES} bytes`);
     }
+    // Defensive copy ensures callers cannot mutate master material after construction.
+    immutableMasters[keyId] = new Uint8Array(master);
   }
-  const overrides = options.tenantKeyIds ?? {};
+  const overrides: Record<string, string> = Object.assign(
+    Object.create(null),
+    options.tenantKeyIds ?? {},
+  );
   for (const keyId of [currentKeyId, ...Object.values(overrides)]) {
-    if (!(keyId in masters)) throw new Error(`unknown key id: ${keyId}`);
+    if (!(keyId in immutableMasters)) throw new Error(`unknown key id: ${keyId}`);
   }
+  // HKDF-SHA256(master, tenantId, info) is deterministic and immutable for a keyring instance.
+  // Caching derived 32-byte keys in a bounded LRU avoids repeating OpenSSL HKDF on hot paths.
+  const derivedCache = new Map<string, Uint8Array>();
   return {
     currentKeyId: (tenantId) => overrides[tenantId] ?? currentKeyId,
     tenantKey(tenantId, keyId, purpose) {
-      const master = masters[keyId];
+      const master = immutableMasters[keyId];
       if (!master) throw new Error(`unknown key id: ${keyId}`);
-      return new Uint8Array(
+      const cacheKey = `${keyId}\0${purpose}\0${tenantId}`;
+      const cached = derivedCache.get(cacheKey);
+      if (cached) {
+        if (derivedCache.size > 1) {
+          derivedCache.delete(cacheKey);
+          derivedCache.set(cacheKey, cached);
+        }
+        return cached.slice();
+      }
+      const derived = new Uint8Array(
         hkdfSync(
           "sha256",
           master,
@@ -62,6 +83,12 @@ export function derivedKeyring(
           32,
         ),
       );
+      if (derivedCache.size >= MAX_CACHED_KEYS) {
+        const oldest = derivedCache.keys().next().value;
+        if (oldest !== undefined) derivedCache.delete(oldest);
+      }
+      derivedCache.set(cacheKey, derived);
+      return derived.slice();
     },
   };
 }

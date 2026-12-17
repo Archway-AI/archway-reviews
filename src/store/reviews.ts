@@ -13,12 +13,16 @@ export interface ReviewRow {
   readonly state: PublicationState;
   readonly currentRevision: number;
   readonly publishedRevision: number | null;
+  readonly publishedRating?: number | null;
   readonly submittedAt: Date;
+  readonly verified?: boolean;
 }
 
 const REVIEW_COLUMNS = `id, tenant_id as "tenantId", subject_kind as "subjectKind",
   product_id as "productId", state, current_revision as "currentRevision",
-  published_revision as "publishedRevision", submitted_at as "submittedAt"`;
+  published_revision as "publishedRevision", published_rating as "publishedRating",
+  submitted_at as "submittedAt",
+  (app_verification_status = 'verified_buyer') as verified`;
 
 export interface NewReview {
   readonly tenantId: string;
@@ -100,14 +104,20 @@ export async function setReviewState(
     publishedAt: boolean;
     now: Date;
   },
-): Promise<void> {
+): Promise<number | null> {
   // Conditional on the state and revision the caller read under the lock: a stale caller changes nothing.
-  const { rowCount } = await db.query(
+  // `published_rating` is populated ONLY when `state = 'published'` and cleared to NULL otherwise,
+  // preserving FTC 16 CFR 465 blind moderation while enabling index-only storefront/CRO queries.
+  const { rows, rowCount } = await db.query<{ publishedRating: number | null }>(
     `update review set state = $3::publication_state, published_revision = $4::int,
+       published_rating = case when $3::publication_state = 'published'
+         then (select v.rating from review_revision v where v.review_id = review.id and v.n = $4::int)
+         else null end,
        updated_at = $5::timestamptz,
        published_at = case when $6::boolean then coalesce(published_at, $5::timestamptz) else published_at end,
        erased_at = case when $3::publication_state = 'erased' then $5::timestamptz else erased_at end
-     where id = $1 and state = $2::publication_state and current_revision = $7::int`,
+     where id = $1 and state = $2::publication_state and current_revision = $7::int
+     returning published_rating as "publishedRating"`,
     [
       input.review.id,
       input.review.state,
@@ -119,6 +129,7 @@ export async function setReviewState(
     ],
   );
   if (rowCount !== 1) throw new Error(`review ${input.review.id} changed under its lock`);
+  return rows[0]?.publishedRating ?? null;
 }
 
 export async function insertRevision(
@@ -297,4 +308,17 @@ export async function setFeedState(
     input.state,
     input.now,
   ]);
+}
+
+/** Batch transition of newly exported product reviews from `not_sent` to `sent` in one statement. */
+export async function markFeedEntriesSent(
+  db: Db,
+  input: { tenantId: string; reviewIds: readonly string[]; now: Date },
+): Promise<void> {
+  if (input.reviewIds.length === 0) return;
+  await db.query(
+    `update feed_entry set state = 'sent', updated_at = $3
+     where tenant_id = $1 and review_id = any($2::uuid[]) and state = 'not_sent'`,
+    [input.tenantId, input.reviewIds, input.now],
+  );
 }

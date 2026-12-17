@@ -47,32 +47,54 @@ export function jobsFor(input: {
   ];
 }
 
-export async function enqueue(
-  db: Db,
-  input: {
-    tenantId: string;
-    reviewId: string;
-    productId: string | null;
-    cause: OutboxCause;
-    decisionId: string | null;
-    now: Date;
-  },
-): Promise<void> {
-  for (const job of jobsFor(input)) {
-    await db.query(
-      `insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
-       values ($1,$2,$3,$4,$5,$6,$7)`,
-      [
-        input.tenantId,
-        input.reviewId,
-        job.kind,
-        input.productId,
-        input.cause,
-        JSON.stringify(job.payload),
-        input.now,
-      ],
-    );
+export interface EnqueueOutboxInput {
+  readonly tenantId: string;
+  readonly reviewId: string;
+  readonly productId: string | null;
+  readonly cause: OutboxCause;
+  readonly decisionId: string | null;
+  readonly now: Date;
+}
+
+export async function enqueueMany(db: Db, items: readonly EnqueueOutboxInput[]): Promise<void> {
+  if (items.length === 0) return;
+  const tenantIds: string[] = [];
+  const reviewIds: string[] = [];
+  const kinds: OutboxKind[] = [];
+  const productIds: (string | null)[] = [];
+  const causes: OutboxCause[] = [];
+  const payloads: string[] = [];
+  const createdAts: Date[] = [];
+
+  for (const item of items) {
+    for (const job of jobsFor(item)) {
+      tenantIds.push(item.tenantId);
+      reviewIds.push(item.reviewId);
+      kinds.push(job.kind);
+      productIds.push(item.productId);
+      causes.push(item.cause);
+      payloads.push(JSON.stringify(job.payload));
+      createdAts.push(item.now);
+    }
   }
+  if (tenantIds.length === 0) return;
+  await db.query(
+    `insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
+     select * from unnest(
+       $1::uuid[],
+       $2::uuid[],
+       $3::outbox_kind[],
+       $4::text[],
+       $5::text[],
+       $6::jsonb[],
+       $7::timestamptz[]
+     )`,
+    [tenantIds, reviewIds, kinds, productIds, causes, payloads, createdAts],
+  );
+}
+
+export async function enqueue(db: Db, input: EnqueueOutboxInput): Promise<void> {
+  await enqueueMany(db, [input]);
 }
 
 export async function listOutbox(

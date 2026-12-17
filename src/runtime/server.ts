@@ -739,32 +739,12 @@ export function composeReviewsApp(
         }
       }
       const orgUuid = isUuid(orgId) ? orgId : null;
-      const { rows } = await pool.query<{ id: string }>(
-        `select id
-         from tenant
-         where host = 'commerce'
-           and uninstalled_at is null
-           and (
-             lower(shop_key) = $1
-             or ($2::uuid is not null and id = $2::uuid)
-           )
-         order by case when lower(shop_key) = $1 then 0 else 1 end
-         limit 1`,
-        [orgId.toLowerCase(), orgUuid],
+      const { rows } = await pool.query<{ tenant_id: string }>(
+        `select tenant_id from resolve_installed_commerce_tenant($1, $2)`,
+        [orgId, orgUuid],
       );
-      const tenantId = rows[0]?.id;
+      const tenantId = rows[0]?.tenant_id;
       if (!tenantId) return null;
-      const installed = await withTenantTransaction(pool, tenantId, async (db) => {
-        const res = await db.query(
-          `select 1 from host_install
-           where tenant_id = $1 and host = 'commerce'
-             and install_state = 'installed' and uninstalled_at is null
-           limit 1`,
-          [tenantId],
-        );
-        return (res.rowCount ?? 0) > 0;
-      });
-      if (!installed) return null;
       return {
         tenantId,
         signingSecret: commerce ? commerce.clientSecret : tenantSecret(tenantId),
