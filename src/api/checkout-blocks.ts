@@ -1,6 +1,12 @@
-import { verifyCheckoutBlockSignature } from "../domain/checkout-cro.ts";
+import {
+  COMMERCE_MAX_PROVIDER_RESPONSE_BYTES,
+  parseCommerceCheckoutRenderRequest,
+  toCommerceProviderBlock,
+  verifyCheckoutBlockSignature,
+} from "../domain/checkout-cro.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { isRecord } from "../domain/policy.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 
@@ -102,6 +108,133 @@ export function createCheckoutBlocksHandler(
     try {
       const rendered = await deps.cro.renderBlocks(binding.tenantId, parsed);
       return respond(200, rendered);
+    } catch (error) {
+      if (error instanceof ReviewError) {
+        if (error.code === "not_found") return respond(404, { error: "not_found" });
+        return respond(400, { error: error.code, detail: error.detail });
+      }
+      return respond(500, { error: "internal_error" });
+    }
+  };
+}
+
+export interface CommerceCheckoutBlocksHandlerDeps {
+  readonly cro: CheckoutCroService;
+  readonly resolveTenant: (request: Request) => Promise<CheckoutBlockTenantBinding | null>;
+  readonly clock?: Clock;
+  /** Maximum clock skew in seconds. Default 300. */
+  readonly timestampToleranceSec?: number;
+}
+
+/**
+ * Thin `CHECKOUTBLOCKS1B-v1` adapter for `archway-commerce`'s `readProviderResult()`:
+ *   POST /v1/checkout-blocks/commerce-render
+ *
+ * - Resolves tenant + installed-app secret via `X-Archway-Client-Id` & `X-Archway-Org-Id`
+ * - Enforces replay-protected `X-Archway-Timestamp` (<= 300s) + `X-Archway-Signature` (`v1=<hex>` over `<ts>.<body>`)
+ * - Adapts Commerce's decimal `subtotal` and nullable `countryCode`
+ * - Returns HTTP 200 with a SINGLE top-level content block (<= 16 KiB, zero placement fields),
+ *   or HTTP 204 when no block applies to the requested slot.
+ */
+export function createCommerceCheckoutBlocksHandler(
+  deps: CommerceCheckoutBlocksHandlerDeps,
+): (request: Request) => Promise<Response> {
+  const toleranceSec = deps.timestampToleranceSec ?? 300;
+
+  return async (request) => {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "");
+    if (request.method !== "POST" || path !== "/v1/checkout-blocks/commerce-render") {
+      return respond(404, { error: "not_found" });
+    }
+
+    const headerClientId = request.headers.get("x-archway-client-id")?.trim();
+    const headerOrgId = request.headers.get("x-archway-org-id")?.trim();
+    if (!headerClientId || !headerOrgId) {
+      return respond(401, { error: "unauthorized" });
+    }
+
+    const binding = await deps.resolveTenant(request);
+    if (!binding) return respond(401, { error: "unauthorized" });
+
+    const tsHeader = request.headers.get("x-archway-timestamp");
+    if (tsHeader === null || !/^\d{1,15}$/.test(tsHeader)) {
+      return respond(401, { error: "invalid_timestamp" });
+    }
+    const nowSec = Math.floor((deps.clock?.now().getTime() ?? Date.now()) / 1000);
+    if (Math.abs(nowSec - Number(tsHeader)) > toleranceSec) {
+      return respond(401, { error: "timestamp_out_of_window" });
+    }
+
+    const reader = request.body?.getReader();
+    if (!reader) return respond(400, { error: "invalid_body" });
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_BODY_BYTES) {
+          void reader.cancel().catch(() => {});
+          return respond(413, { error: "payload_too_large" });
+        }
+        if (value.byteLength) chunks.push(value);
+      }
+    } catch {
+      return respond(400, { error: "invalid_body" });
+    } finally {
+      reader.releaseLock();
+    }
+    if (!size) return respond(400, { error: "invalid_body" });
+
+    const rawBytes = Buffer.concat(chunks, size);
+    const sig = request.headers.get("x-archway-signature");
+    if (!verifyCheckoutBlockSignature(rawBytes, sig, binding.signingSecret, tsHeader)) {
+      return respond(401, { error: "invalid_signature" });
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBytes));
+    } catch {
+      return respond(400, { error: "invalid_json" });
+    }
+    if (!isRecord(parsed)) return respond(400, { error: "invalid_json" });
+
+    // Refuse header/body tenant confusion before evaluating blocks.
+    if (
+      parsed.orgId !== undefined &&
+      (typeof parsed.orgId !== "string" ||
+        parsed.orgId.trim().toLowerCase() !== headerOrgId.toLowerCase())
+    ) {
+      return respond(401, { error: "unauthorized" });
+    }
+    if (
+      parsed.clientId !== undefined &&
+      (typeof parsed.clientId !== "string" || parsed.clientId.trim() !== headerClientId)
+    ) {
+      return respond(401, { error: "unauthorized" });
+    }
+
+    try {
+      const normalized = parseCommerceCheckoutRenderRequest(parsed);
+      const rendered = await deps.cro.renderBlocks(binding.tenantId, normalized);
+      const singleBlock = toCommerceProviderBlock(rendered.blocks);
+      if (!singleBlock) {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }
+      const serialized = JSON.stringify(singleBlock);
+      if (Buffer.byteLength(serialized, "utf8") > COMMERCE_MAX_PROVIDER_RESPONSE_BYTES) {
+        return respond(500, { error: "provider_response_too_large" });
+      }
+      return new Response(serialized, { status: 200, headers: JSON_HEADERS });
     } catch (error) {
       if (error instanceof ReviewError) {
         if (error.code === "not_found") return respond(404, { error: "not_found" });
