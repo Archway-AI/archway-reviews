@@ -1,6 +1,11 @@
 import { randomSecret, signedWebhook } from "@archwayai/host-kit/testing";
-import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/sender-port";
-import { createHash, randomBytes } from "node:crypto";
+import {
+  ActiveDispatchInFlightError,
+  CaptureMailProvider,
+  type FeedbackResult,
+  type MailProviderSendPayload,
+} from "@archwayai/sender-port";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { signSesFeedback } from "../../src/api/webhooks.ts";
@@ -11,7 +16,8 @@ import {
   createResendMailProvider,
   createSesMailProvider,
 } from "../../src/service/mail-providers.ts";
-import { createWorld, TestClock } from "../support/world.ts";
+import { createPgFeedbackDedupeStore } from "../../src/service/sender-stores.ts";
+import { createWorld, reviewInput, TestClock } from "../support/world.ts";
 
 const apiKey = randomSecret();
 const ses = {
@@ -58,6 +64,7 @@ describe("production mail dispatch", () => {
       html: payload.html,
       text: payload.text,
       headers: { ...payload.headers, "X-Custom": "okBcc: injected@example.org" },
+      tags: [{ name: "workspace_id", value: payload.workspaceId }],
     });
   });
 
@@ -165,10 +172,30 @@ const base = {
   CHECKOUT_SIGNING_SECRET: randomSecret(),
   SENDER_HMAC_SECRET: randomSecret(),
 };
+const resendWebhookKeyBytes = randomBytes(32);
+const resendWebhookSecret = `whsec_${resendWebhookKeyBytes.toString("base64")}`;
+
+function signResendWebhook(
+  secretBytes: Buffer,
+  id: string,
+  timestampSec: number,
+  body: string,
+): Record<string, string> {
+  const sig = createHmac("sha256", secretBytes)
+    .update(`${id}.${timestampSec}.${body}`)
+    .digest("base64");
+  return {
+    "svix-id": id,
+    "svix-timestamp": String(timestampSec),
+    "svix-signature": `v1,${sig}`,
+  };
+}
+
 const env = {
   ...base,
   MAIL_PROVIDER: "resend",
   RESEND_API_KEY: apiKey,
+  RESEND_WEBHOOK_SECRET: resendWebhookSecret,
   SES_WEBHOOK_SECRET: randomSecret(),
   SHOPIFY_CLIENT_ID: "shopify-client",
   SHOPIFY_CLIENT_SECRET: randomSecret(),
@@ -222,6 +249,7 @@ it.each([
     "SES_SECRET_ACCESS_KEY",
   ],
   [{ SES_WEBHOOK_SECRET: "short" }, "SES_WEBHOOK_SECRET"],
+  [{ RESEND_WEBHOOK_SECRET: "whsec_c2hvcnQ=" }, "RESEND_WEBHOOK_SECRET"],
   [{ SHOPIFY_CLIENT_ID: "example" }, "SHOPIFY_CLIENT_SECRET"],
   [
     { COMMERCE_CLIENT_ID: "example", COMMERCE_CLIENT_SECRET: randomSecret() },
@@ -321,12 +349,216 @@ it.each(["configured", "injected"])(
       const response = await post(body, signature);
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ ok: true, kind: "delivery" });
+
+      // Resend Standard Webhooks feedback route is mounted by default when RESEND_WEBHOOK_SECRET is set.
+      const resendBody = JSON.stringify({
+        type: "email.delivered",
+        created_at: world.clock.now().toISOString(),
+        data: {
+          email_id: "resend-1",
+          to: [payload.toEmail],
+          tags: { workspace_id: shopify.id },
+        },
+      });
+      const ts = Math.floor(world.clock.now().getTime() / 1000);
+      const badResend = await app(
+        new Request(`${base.APP_BASE_URL}/v1/webhooks/mail/resend`, {
+          method: "POST",
+          headers: signResendWebhook(randomBytes(32), "msg_bad", ts, resendBody),
+          body: resendBody,
+        }),
+      );
+      expect(badResend.status).toBe(401);
+      const okResend = await app(
+        new Request(`${base.APP_BASE_URL}/v1/webhooks/mail/resend`, {
+          method: "POST",
+          headers: signResendWebhook(resendWebhookKeyBytes, "msg_1", ts, resendBody),
+          body: resendBody,
+        }),
+      );
+      expect(okResend.status).toBe(200);
+      expect(await okResend.json()).toEqual({ ok: true, kind: "delivery" });
     } finally {
       vi.restoreAllMocks();
       await world.close();
     }
   },
 );
+
+it("enforces tenant requestPolicy.senderAdapter so capture-only tenants never send live email", async () => {
+  const world = await createWorld();
+  try {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(Response.json({ id: "resend-live-1" }));
+    const deps = composeReviewsApp(world.pool, parseRuntimeConfig(env), world.clock);
+    const tenant = await deps.core.createTenant({
+      host: "shopify",
+      shopKey: "capture-guard.myshopify.com",
+    });
+
+    // Enable review requests while keeping governed senderAdapter="capture".
+    const exported = await deps.core.exportProfile(tenant.id);
+    const captureProfile = {
+      ...exported.profile,
+      requestPolicy: {
+        ...exported.profile.requestPolicy,
+        enabled: true,
+        delayDays: 0,
+        consentMode: "existing_customer_optout" as const,
+        senderName: "Example Store",
+        senderDomain: "reviews.example.org",
+        postalAddress: "123 Example St, Austin, TX 78701",
+        senderAdapter: "capture" as const,
+      },
+    };
+    const diff1 = await deps.core.planProfile(tenant.id, captureProfile);
+    await deps.core.applyProfile(
+      tenant.id,
+      captureProfile,
+      {
+        tenantId: tenant.id,
+        baseVersion: exported.version,
+        planHash: diff1.planHash,
+      },
+      { kind: "person", id: "lead-1", role: "lead" },
+    );
+
+    await deps.requests.recordOrderCreated(tenant.id, {
+      orderId: "ord-cap-1",
+      email: "buyer@example.org",
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [{ lineItemId: "li-1", productId: "p-1", title: "Book", imageUrl: null }],
+    });
+    await deps.requests.handleFulfillmentDelivered(tenant.id, "ord-cap-1");
+    await deps.requests.processDueJobs("w-1", 10);
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+    // Merchant replies must also refuse live email while tenant stays on capture.
+    const { reviewId } = await deps.core.submitReview(tenant.id, reviewInput());
+    await expect(
+      deps.replies.postReply(
+        tenant.id,
+        reviewId,
+        {
+          shownOnSite: false,
+          emailed: true,
+          body: "Thanks for your feedback!",
+          recipientEmail: "buyer@example.org",
+        },
+        { kind: "person", id: "mod-1", role: "moderator" },
+      ),
+    ).rejects.toThrow();
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+    // Switching governed senderAdapter to "resend" unlocks live delivery.
+    const exported2 = await deps.core.exportProfile(tenant.id);
+    const liveProfile = {
+      ...exported2.profile,
+      requestPolicy: { ...exported2.profile.requestPolicy, senderAdapter: "resend" as const },
+    };
+    const diff2 = await deps.core.planProfile(tenant.id, liveProfile);
+    await deps.core.applyProfile(
+      tenant.id,
+      liveProfile,
+      {
+        tenantId: tenant.id,
+        baseVersion: exported2.version,
+        planHash: diff2.planHash,
+      },
+      { kind: "person", id: "lead-1", role: "lead" },
+    );
+
+    await deps.requests.recordOrderCreated(tenant.id, {
+      orderId: "ord-live-1",
+      email: "buyer2@example.org",
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [{ lineItemId: "li-2", productId: "p-1", title: "Book", imageUrl: null }],
+    });
+    await deps.requests.handleFulfillmentDelivered(tenant.id, "ord-live-1");
+    await deps.requests.processDueJobs("w-1", 10);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.restoreAllMocks();
+    await world.close();
+  }
+});
+
+it("serializes feedback deduplication across independent store instances via Postgres leases", async () => {
+  const world = await createWorld();
+  try {
+    const tenant = await world.tenant();
+    const storeA = createPgFeedbackDedupeStore(world.pool, world.clock);
+    const storeB = createPgFeedbackDedupeStore(world.pool, world.clock);
+    const dedupeKey = JSON.stringify([
+      tenant.id,
+      "resend",
+      "transactional",
+      "delivery",
+      "m-1",
+      "h",
+    ]);
+    const sampleResult: FeedbackResult = {
+      event: {
+        protocol_version: "archway.event.v1",
+        event_id: "evt-1",
+        tenant_id: tenant.id,
+        type: "track",
+        event_name: "message_delivered",
+        occurred_at: world.clock.now().toISOString(),
+        source: "server",
+        identity: { instance_id: null, session_id: null, user_id: null },
+        properties: {},
+      },
+      deliverability: { status: "healthy", complaintRate: 0, hardBounceRate: 0 },
+    };
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let startedFirst!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      startedFirst = resolve;
+    });
+
+    let runs = 0;
+    const opA = storeA.runOnce(dedupeKey, async (ctx) => {
+      runs++;
+      startedFirst();
+      await firstGate;
+      await ctx.recordResult(sampleResult, { eventPublished: false });
+      await ctx.markEventPublished();
+      return sampleResult;
+    });
+
+    await firstStarted;
+    // Independent instance B must be blocked by Postgres ownership while A holds the lease.
+    await expect(
+      storeB.runOnce(dedupeKey, async () => {
+        runs++;
+        return sampleResult;
+      }),
+    ).rejects.toBeInstanceOf(ActiveDispatchInFlightError);
+
+    releaseFirst();
+    expect(await opA).toEqual(sampleResult);
+    expect(runs).toBe(1);
+
+    // Once completed and published, B returns the durable cached result without re-running.
+    expect(
+      await storeB.runOnce(dedupeKey, async () => {
+        runs++;
+        return sampleResult;
+      }),
+    ).toEqual(sampleResult);
+    expect(runs).toBe(1);
+  } finally {
+    await world.close();
+  }
+});
 
 it("persists send idempotency across app restarts under PG18 FORCE RLS for Resend and SES", async () => {
   const world = await createWorld();

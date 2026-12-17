@@ -102,7 +102,29 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     if (scopes.some((scope) => !scope)) invalid(name);
     return { clientId, clientSecret, scopes };
   }
+  function resendWebhookSecrets() {
+    if (env.RESEND_WEBHOOK_SECRET === undefined) return undefined;
+    const secrets = required("RESEND_WEBHOOK_SECRET")
+      .split(",")
+      .map((item) => item.trim());
+    if (
+      secrets.length === 0 ||
+      secrets.some((item) => {
+        if (!item) return true;
+        const raw = item.startsWith("whsec_") ? item.slice(6).trim() : item;
+        const decoded = Buffer.from(raw, "base64");
+        return (
+          decoded.length < 16 ||
+          (decoded.toString("base64") !== raw && decoded.toString("base64url") !== raw)
+        );
+      })
+    ) {
+      invalid("RESEND_WEBHOOK_SECRET");
+    }
+    return secrets;
+  }
   const mail = mailConfig();
+  const resendWebhookSecretsList = resendWebhookSecrets();
   const shopify =
     env.SHOPIFY_CLIENT_ID !== undefined || env.SHOPIFY_CLIENT_SECRET !== undefined
       ? hostConfig("SHOPIFY")
@@ -151,6 +173,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     checkoutSigningSecret: secret("CHECKOUT_SIGNING_SECRET"),
     senderHmacSecret: secret("SENDER_HMAC_SECRET"),
     ...(mail ? { mail } : {}),
+    ...(resendWebhookSecretsList ? { resendWebhookSecrets: resendWebhookSecretsList } : {}),
     ...(env.SES_WEBHOOK_SECRET !== undefined
       ? { sesWebhookSecret: secret("SES_WEBHOOK_SECRET") }
       : {}),

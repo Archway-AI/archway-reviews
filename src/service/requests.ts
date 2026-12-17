@@ -350,6 +350,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (await isTenantUninstalled(db, tenantId)) return failWith("paused");
         if (order.isTestOrder) return failWith("test_order");
         if (!policy.enabled) return failWith("paused");
+        // Never dispatch live mail for a tenant still governed as capture-only (or another adapter).
+        if (policy.senderAdapter !== mailProvider.provider) return failWith("paused");
         if (order.cancelledAt !== null) return failWith("order_cancelled");
         if (!order.recipientEmailEnc || !order.recipientEmailEncKeyId || !order.emailHmac) {
           return failWith("no_email");
@@ -434,6 +436,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendOutcome = await ctx.step(
       "dispatch_mail",
       async () => {
+        if (policy.senderAdapter !== mailProvider.provider) {
+          return { ok: false as const, reason: "paused" as RequestExitReason };
+        }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
           if (await isTenantUninstalled(db, tenantId)) return "uninstalled" as const;
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");

@@ -246,8 +246,35 @@ export function createPgSendIdempotencyStore(pool: pg.Pool, clock: Clock): SendI
   };
 }
 
-/** Durable PostgreSQL 18 FORCE RLS feedback deduplication store for `@archwayai/sender-port`. */
-export function createPgFeedbackDedupeStore(pool: pg.Pool, clock: Clock): FeedbackDedupeStore {
+const DEFAULT_FEEDBACK_LEASE_MS = 30_000;
+
+type StoredFeedbackRow =
+  | {
+      readonly state: "processing";
+      readonly leaseExpiresAtMs: number;
+    }
+  | {
+      readonly state: "completed";
+      readonly result: FeedbackResult;
+      readonly eventPublished: boolean;
+      readonly publishLeaseExpiresAtMs?: number;
+    };
+
+type FeedbackClaimOutcome =
+  | { readonly action: "cached"; readonly result: FeedbackResult }
+  | { readonly action: "in_flight" }
+  | { readonly action: "run"; readonly existing: FeedbackDedupeRecord | null };
+
+/**
+ * Durable PostgreSQL 18 FORCE RLS feedback deduplication store for `@archwayai/sender-port`.
+ * Acquires a database-backed lease before executing the callback so independent workers across
+ * replicas never process the same webhook event or publish its canonical event twice.
+ */
+export function createPgFeedbackDedupeStore(
+  pool: pg.Pool,
+  clock: Clock,
+  leaseMs = DEFAULT_FEEDBACK_LEASE_MS,
+): FeedbackDedupeStore {
   const inFlight = new Map<string, Promise<FeedbackResult>>();
 
   return {
@@ -257,48 +284,143 @@ export function createPgFeedbackDedupeStore(pool: pg.Pool, clock: Clock): Feedba
 
       const op = (async () => {
         const tenantId = parseFeedbackWorkspaceId(dedupeKey);
-        const cached = await withTenantTransaction(pool, tenantId, async (db) => {
-          const { rows } = await db.query<{ record: FeedbackDedupeRecord }>(
-            `select record
-             from mail_feedback_dedupe
-             where tenant_id = $1 and dedupe_key = $2`,
-            [tenantId, dedupeKey],
-          );
-          return rows[0]?.record ?? null;
-        });
-        if (cached && cached.eventPublished) {
-          return cached.result;
-        }
-        return run({
-          existing: cached,
-          async recordResult(result, options) {
-            const record: FeedbackDedupeRecord = {
-              result,
-              eventPublished: options?.eventPublished ?? true,
+        const now = clock.now();
+        const nowMs = now.getTime();
+        const leaseUntil = nowMs + leaseMs;
+
+        const claim = await withTenantTransaction(
+          pool,
+          tenantId,
+          async (db): Promise<FeedbackClaimOutcome> => {
+            const initial: StoredFeedbackRow = {
+              state: "processing",
+              leaseExpiresAtMs: leaseUntil,
             };
-            await withTenantTransaction(pool, tenantId, async (db) => {
+            const inserted = await db.query(
+              `insert into mail_feedback_dedupe (tenant_id, dedupe_key, record, updated_at)
+               values ($1, $2, $3::jsonb, $4)
+               on conflict (tenant_id, dedupe_key) do nothing`,
+              [tenantId, dedupeKey, JSON.stringify(initial), now],
+            );
+            if ((inserted.rowCount ?? 0) > 0) {
+              return { action: "run", existing: null };
+            }
+
+            const { rows } = await db.query<{ record: StoredFeedbackRow }>(
+              `select record
+               from mail_feedback_dedupe
+               where tenant_id = $1 and dedupe_key = $2
+               for update`,
+              [tenantId, dedupeKey],
+            );
+            const current = rows[0]?.record;
+            if (!current) {
               await db.query(
                 `insert into mail_feedback_dedupe (tenant_id, dedupe_key, record, updated_at)
-                 values ($1, $2, $3::jsonb, $4)
-                 on conflict (tenant_id, dedupe_key) do update set
-                   record = excluded.record,
-                   updated_at = excluded.updated_at`,
-                [tenantId, dedupeKey, JSON.stringify(record), clock.now()],
+                 values ($1, $2, $3::jsonb, $4)`,
+                [tenantId, dedupeKey, JSON.stringify(initial), now],
               );
-            });
-          },
-          async markEventPublished() {
-            await withTenantTransaction(pool, tenantId, async (db) => {
+              return { action: "run", existing: null };
+            }
+            if (current.state === "completed") {
+              if (current.eventPublished) {
+                return { action: "cached", result: current.result };
+              }
+              if (
+                current.publishLeaseExpiresAtMs !== undefined &&
+                current.publishLeaseExpiresAtMs > nowMs
+              ) {
+                return { action: "in_flight" };
+              }
+              const leased: StoredFeedbackRow = {
+                ...current,
+                publishLeaseExpiresAtMs: leaseUntil,
+              };
               await db.query(
                 `update mail_feedback_dedupe
-                 set record = jsonb_set(record, '{eventPublished}', 'true'::jsonb, true),
-                     updated_at = $3
+                 set record = $3::jsonb, updated_at = $4
                  where tenant_id = $1 and dedupe_key = $2`,
+                [tenantId, dedupeKey, JSON.stringify(leased), now],
+              );
+              return {
+                action: "run",
+                existing: { result: current.result, eventPublished: false },
+              };
+            }
+            if (current.leaseExpiresAtMs > nowMs) {
+              return { action: "in_flight" };
+            }
+            await db.query(
+              `update mail_feedback_dedupe
+               set record = $3::jsonb, updated_at = $4
+               where tenant_id = $1 and dedupe_key = $2`,
+              [tenantId, dedupeKey, JSON.stringify(initial), now],
+            );
+            return { action: "run", existing: null };
+          },
+        );
+
+        if (claim.action === "cached") return claim.result;
+        if (claim.action === "in_flight") throw new ActiveDispatchInFlightError(dedupeKey);
+
+        let recorded = claim.existing !== null;
+        try {
+          return await run({
+            existing: claim.existing,
+            async recordResult(result, options) {
+              const eventPublished = options?.eventPublished ?? true;
+              const record: StoredFeedbackRow = {
+                state: "completed",
+                result,
+                eventPublished,
+                ...(!eventPublished ? { publishLeaseExpiresAtMs: leaseUntil } : {}),
+              };
+              await withTenantTransaction(pool, tenantId, async (db) => {
+                await db.query(
+                  `insert into mail_feedback_dedupe (tenant_id, dedupe_key, record, updated_at)
+                   values ($1, $2, $3::jsonb, $4)
+                   on conflict (tenant_id, dedupe_key) do update set
+                     record = excluded.record,
+                     updated_at = excluded.updated_at`,
+                  [tenantId, dedupeKey, JSON.stringify(record), clock.now()],
+                );
+              });
+              recorded = true;
+            },
+            async markEventPublished() {
+              await withTenantTransaction(pool, tenantId, async (db) => {
+                await db.query(
+                  `update mail_feedback_dedupe
+                   set record = (record - 'publishLeaseExpiresAtMs') || '{"eventPublished":true}'::jsonb,
+                       updated_at = $3
+                   where tenant_id = $1 and dedupe_key = $2`,
+                  [tenantId, dedupeKey, clock.now()],
+                );
+              });
+            },
+          });
+        } catch (err) {
+          await withTenantTransaction(pool, tenantId, async (db) => {
+            if (!recorded) {
+              await db.query(
+                `delete from mail_feedback_dedupe
+                 where tenant_id = $1 and dedupe_key = $2 and record->>'state' = 'processing'`,
+                [tenantId, dedupeKey],
+              );
+            } else {
+              await db.query(
+                `update mail_feedback_dedupe
+                 set record = record - 'publishLeaseExpiresAtMs', updated_at = $3
+                 where tenant_id = $1
+                   and dedupe_key = $2
+                   and record->>'state' = 'completed'
+                   and (record->>'eventPublished')::boolean = false`,
                 [tenantId, dedupeKey, clock.now()],
               );
-            });
-          },
-        });
+            }
+          }).catch(() => {});
+          throw err;
+        }
       })().finally(() => {
         inFlight.delete(dedupeKey);
       });

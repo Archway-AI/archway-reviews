@@ -10,8 +10,8 @@ export const DEFAULT_HOST_TIMEOUT_MS = 15_000;
 export const MAX_REVALIDATE_TAGS = 20;
 
 export const RATING_NAMESPACE = "reviews";
-export const WIDGET_NAMESPACE = "$app:reviews";
-export const WIDGET_KEY = "widget_payload";
+export const WIDGET_NAMESPACE = "$app:archway_reviews";
+export const WIDGET_KEY = "widget_data";
 
 export interface HostShopSession {
   /** Full Admin GraphQL endpoint; `{version}` is replaced with the configured API version. */

@@ -2,6 +2,8 @@
 // Syndication feeds) and the SSRF-guarded remote media importer used by review importers.
 import { randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
+import { request as nodeHttpsRequest } from "node:https";
+import { Readable } from "node:stream";
 import { inspectAndSanitizeImage, MAX_IMAGE_BYTES } from "../domain/media-upload.ts";
 import type { AllowedImageMime } from "../domain/media-upload.ts";
 import { isPrivateOrReservedIp, validateHttpsMediaUrl } from "../domain/ssrf.ts";
@@ -151,14 +153,20 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
 
     for (let i = 0; i < missing.length; i += CATALOG_BATCH_SIZE) {
       const batch = missing.slice(i, i + CATALOG_BATCH_SIZE);
-      const gidToId = new Map(batch.map((id) => [toProductGid(id, session.productGidPrefix), id]));
+      const gidToIds = new Map<string, string[]>();
+      for (const id of batch) {
+        const gid = toProductGid(id, session.productGidPrefix);
+        const list = gidToIds.get(gid);
+        if (list) list.push(id);
+        else gidToIds.set(gid, [id]);
+      }
       const data = await postAdminGraphql<{ nodes?: readonly (ProductNode | null)[] }>(
         fetchImpl,
         session,
         apiVersion,
         CATALOG_NODES_QUERY,
         {
-          ids: [...gidToId.keys()],
+          ids: [...gidToIds.keys()],
           mpnNamespace: mpnMetafield.namespace,
           mpnKey: mpnMetafield.key,
         },
@@ -166,12 +174,14 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
       const found = new Set<string>();
       for (const node of data.nodes ?? []) {
         if (!node?.id) continue;
-        const productId = gidToId.get(node.id);
-        if (productId === undefined) continue;
-        const meta = toMeta(productId, node, baseUrl);
-        found.add(productId);
-        result.set(productId, meta);
-        tenantCache.set(productId, { value: meta, expiresAt: at + ttlMs });
+        const matchedIds = gidToIds.get(node.id);
+        if (!matchedIds) continue;
+        for (const productId of matchedIds) {
+          const meta = toMeta(productId, node, baseUrl);
+          found.add(productId);
+          result.set(productId, meta);
+          tenantCache.set(productId, { value: meta, expiresAt: at + ttlMs });
+        }
       }
       for (const productId of batch) {
         if (!found.has(productId)) {
@@ -231,13 +241,18 @@ export interface RemoteMediaImporterDeps {
     readonly mimeType: AllowedImageMime;
     readonly bytes: Uint8Array;
   }) => Promise<void>;
+  /**
+   * Optional custom transport (for tests or a private-range-blocking egress proxy). When omitted,
+   * the default transport connects directly to the validated IP over `node:https` with SNI and TLS
+   * certificate verification pinned to the URL hostname, preventing DNS rebinding.
+   */
   readonly fetchImpl?: typeof fetch;
   /**
    * Resolves every IP address for a URL hostname before fetching so hostnames pointing at
-   * private/link-local ranges are refused. Defaults to `node:dns/promises` lookup when using the
-   * real global `fetch`.
+   * private/link-local ranges are refused. Always defaults to `node:dns/promises` lookup.
    */
   readonly resolveHostIps?: (hostname: string) => Promise<readonly string[]>;
+  readonly httpsRequestImpl?: typeof nodeHttpsRequest;
   readonly maxBytes?: number;
   readonly maxRedirects?: number;
   readonly timeoutMs?: number;
@@ -312,52 +327,107 @@ async function defaultResolveHostIps(hostname: string): Promise<readonly string[
 }
 
 /**
+ * Fetches an HTTPS URL by pinning the TCP connection strictly to a previously validated IP while
+ * keeping TLS SNI, certificate hostname verification, and the HTTP Host header bound to
+ * `url.hostname` — closing the DNS-rebinding TOCTOU window without external dependencies.
+ */
+function fetchPinnedHttps(
+  requestImpl: typeof nodeHttpsRequest,
+  url: URL,
+  pinnedIp: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  const family = pinnedIp.includes(":") ? 6 : 4;
+  return new Promise<Response>((resolve, reject) => {
+    const req = requestImpl(
+      {
+        protocol: "https:",
+        hostname: url.hostname,
+        port: url.port ? Number(url.port) : 443,
+        path: `${url.pathname}${url.search}`,
+        method: "GET",
+        servername: url.hostname,
+        headers: {
+          host: url.host,
+          accept: "image/jpeg, image/png, image/webp",
+        },
+        signal,
+        lookup(_host, opts, cb) {
+          if (opts && typeof opts === "object" && opts.all) {
+            cb(null, [{ address: pinnedIp, family }]);
+          } else {
+            cb(null, pinnedIp, family);
+          }
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 502;
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (Array.isArray(value)) {
+            for (const v of value) headers.append(key, v);
+          } else if (value !== undefined) {
+            headers.set(key, value);
+          }
+        }
+        if (status === 204 || status === 304 || REDIRECT_STATUSES.has(status)) {
+          res.resume();
+          resolve(new Response(null, { status, headers }));
+          return;
+        }
+        resolve(
+          new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/**
  * Imports one remote image. Every hop (initial URL and each `Location`) passes
- * `validateHttpsMediaUrl` and resolved-IP private-range checks, redirects are followed manually up
- * to `maxRedirects`, the body is streamed under a hard byte cap, and only sanitized
- * (EXIF/GPS-stripped) bytes are persisted.
- *
- * Deployments should additionally egress through a proxy or network policy that blocks private
- * ranges as defense-in-depth against TOCTOU DNS rebinding between lookup and connect.
+ * `validateHttpsMediaUrl` and DNS resolved-IP private-range checks; the default transport pins the
+ * HTTPS socket directly to the validated IP (preventing DNS rebinding), follows at most
+ * `maxRedirects` manually, streams under a hard byte cap, and persists only EXIF/GPS-stripped bytes.
  */
 export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): RemoteMediaImporter {
-  const fetchImpl = deps.fetchImpl ?? fetch;
-  const resolveHostIps =
-    deps.resolveHostIps ?? (deps.fetchImpl === undefined ? defaultResolveHostIps : undefined);
+  const resolveHostIps = deps.resolveHostIps ?? defaultResolveHostIps;
+  const requestImpl = deps.httpsRequestImpl ?? nodeHttpsRequest;
   const maxBytes = Math.min(deps.maxBytes ?? MAX_IMAGE_BYTES, MAX_IMAGE_BYTES);
   const maxRedirects = deps.maxRedirects ?? DEFAULT_MEDIA_MAX_REDIRECTS;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_MEDIA_FETCH_TIMEOUT_MS;
 
-  async function assertSafeHop(rawUrl: string): Promise<URL> {
+  async function assertSafeHop(rawUrl: string): Promise<{ url: URL; pinnedIp: string }> {
     const url = assertSafeUrl(rawUrl);
-    if (resolveHostIps) {
-      let ips: readonly string[];
-      try {
-        ips = await resolveHostIps(url.hostname.replace(/^\[|\]$/g, ""));
-      } catch {
-        throw new MediaImportError("ssrf_rejected", "Media hostname lookup failed", "dns_error");
-      }
-      if (ips.length === 0 || ips.some((ip) => isPrivateOrReservedIp(ip))) {
-        throw new MediaImportError(
-          "ssrf_rejected",
-          "Media URL resolved to a private or reserved IP",
-          "private_ip",
-        );
-      }
+    let ips: readonly string[];
+    try {
+      ips = await resolveHostIps(url.hostname.replace(/^\[|\]$/g, ""));
+    } catch {
+      throw new MediaImportError("ssrf_rejected", "Media hostname lookup failed", "dns_error");
     }
-    return url;
+    if (ips.length === 0 || ips.some((ip) => isPrivateOrReservedIp(ip))) {
+      throw new MediaImportError(
+        "ssrf_rejected",
+        "Media URL resolved to a private or reserved IP",
+        "private_ip",
+      );
+    }
+    return { url, pinnedIp: ips[0]! };
   }
 
   async function fetchFollowingSafeRedirects(rawUrl: string): Promise<Response> {
-    let url = await assertSafeHop(rawUrl);
+    let hopTarget = await assertSafeHop(rawUrl);
     const signal = AbortSignal.timeout(timeoutMs);
     for (let hop = 0; ; hop++) {
-      const response = await fetchImpl(url.href, {
-        method: "GET",
-        redirect: "manual",
-        headers: { accept: "image/jpeg, image/png, image/webp" },
-        signal,
-      });
+      const response = deps.fetchImpl
+        ? await deps.fetchImpl(hopTarget.url.href, {
+            method: "GET",
+            redirect: "manual",
+            headers: { accept: "image/jpeg, image/png, image/webp" },
+            signal,
+          })
+        : await fetchPinnedHttps(requestImpl, hopTarget.url, hopTarget.pinnedIp, signal);
       if (!REDIRECT_STATUSES.has(response.status)) return response;
       await discardBody(response);
       if (hop >= maxRedirects) {
@@ -367,11 +437,11 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
       if (!location) {
         throw new MediaImportError("redirect_without_location", "Redirect has no Location");
       }
-      const next = URL.parse(location, url.href);
+      const next = URL.parse(location, hopTarget.url.href);
       if (!next) {
         throw new MediaImportError("ssrf_rejected", "Redirect target is invalid", "invalid_url");
       }
-      url = await assertSafeHop(next.href);
+      hopTarget = await assertSafeHop(next.href);
     }
   }
 

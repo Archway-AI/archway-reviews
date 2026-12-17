@@ -65,6 +65,7 @@ export function createResendMailProvider(options: {
         html: payload.html,
         text: payload.text,
         headers: Object.fromEntries(customHeaders(payload)),
+        tags: [{ name: "workspace_id", value: clean(payload.workspaceId) }],
       });
       return dispatch(
         fetchImpl,

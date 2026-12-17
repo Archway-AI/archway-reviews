@@ -1,3 +1,7 @@
+import { EventEmitter } from "node:events";
+import type { ClientRequest, IncomingMessage } from "node:http";
+import type { request as nodeHttpsRequest } from "node:https";
+import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import {
   createGraphqlCatalogResolver,
@@ -155,8 +159,8 @@ describe("createHostGraphqlRatingAdapter", () => {
     expect(metafieldsInput(calls[0]!)).toEqual([
       {
         ownerId: "gid://shopify/Product/55",
-        namespace: "$app:reviews",
-        key: "widget_payload",
+        namespace: "$app:archway_reviews",
+        key: "widget_data",
         type: "json",
         value: JSON.stringify({ average: 4.8, count: 12 }),
       },
@@ -334,6 +338,23 @@ describe("createGraphqlCatalogResolver", () => {
     expect(calls).toHaveLength(3);
     expect(calls[2]!.body.variables?.ids).toEqual(["gid://shopify/Product/1"]);
   });
+
+  it("resolves and caches both raw ID and normalized GID when both appear in one batch", async () => {
+    const { calls, fetchImpl } = recordingFetch(() => json({ data: { nodes: [nodes[0]!] } }));
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://store.example.com",
+      fetchImpl,
+    });
+    const result = await resolver.resolveProducts(TENANT, ["1", "gid://shopify/Product/1"]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body.variables?.ids).toEqual(["gid://shopify/Product/1"]);
+    expect(result.get("1")?.sku).toBe("SKU-1");
+    expect(result.get("gid://shopify/Product/1")?.sku).toBe("SKU-1");
+    // Both IDs are cached as present (not missing).
+    expect((await resolver.resolveProduct(TENANT, "1"))?.sku).toBe("SKU-1");
+    expect(calls).toHaveLength(1);
+  });
 });
 
 /** Minimal valid JPEG with an APP1 EXIF GPS segment and a SOF0 16x12 header. */
@@ -350,11 +371,17 @@ function makeJpegWithExifGps(): Uint8Array {
 const redirect = (location: string, status = 302) =>
   new Response(null, { status, headers: { location } });
 
+const publicDns = async () => ["93.184.216.34"];
+
 describe("createRemoteMediaImporter", () => {
   it("rejects unsafe initial URLs without fetching", async () => {
     const storage = createInMemoryMediaStorage();
     const { calls, fetchImpl } = recordingFetch(() => new Response(makeJpegWithExifGps()));
-    const importer = createRemoteMediaImporter({ putMediaBlob: storage.putMediaBlob, fetchImpl });
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+      resolveHostIps: publicDns,
+    });
     for (const rawUrl of [
       "http://cdn.example.com/a.jpg",
       "https://localhost/a.jpg",
@@ -376,7 +403,11 @@ describe("createRemoteMediaImporter", () => {
     async (target) => {
       const storage = createInMemoryMediaStorage();
       const { calls, fetchImpl } = recordingFetch(() => redirect(target));
-      const importer = createRemoteMediaImporter({ putMediaBlob: storage.putMediaBlob, fetchImpl });
+      const importer = createRemoteMediaImporter({
+        putMediaBlob: storage.putMediaBlob,
+        fetchImpl,
+        resolveHostIps: publicDns,
+      });
       await expect(
         importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
       ).rejects.toMatchObject({ code: "ssrf_rejected" });
@@ -395,6 +426,7 @@ describe("createRemoteMediaImporter", () => {
     const importer = createRemoteMediaImporter({
       putMediaBlob: storage.putMediaBlob,
       fetchImpl,
+      resolveHostIps: publicDns,
       maxRedirects: 2,
     });
     await expect(
@@ -426,7 +458,11 @@ describe("createRemoteMediaImporter", () => {
         }),
         { status: 200, headers: { "content-type": "image/jpeg" } },
       )) as typeof fetch;
-    const importer = createRemoteMediaImporter({ putMediaBlob: storage.putMediaBlob, fetchImpl });
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+      resolveHostIps: publicDns,
+    });
     const error = await importer
       .importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/huge.jpg" })
       .catch((e: unknown) => e);
@@ -443,7 +479,11 @@ describe("createRemoteMediaImporter", () => {
       new Response("x", {
         headers: { "content-length": String(11 * 1024 * 1024) },
       })) as typeof fetch;
-    const importer = createRemoteMediaImporter({ putMediaBlob: storage.putMediaBlob, fetchImpl });
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+      resolveHostIps: publicDns,
+    });
     await expect(
       importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/big.jpg" }),
     ).rejects.toMatchObject({ code: "too_large" });
@@ -457,7 +497,11 @@ describe("createRemoteMediaImporter", () => {
         ? redirect("https://images.example.net/final.jpg", 307)
         : new Response(jpeg, { status: 200, headers: { "content-type": "image/jpeg" } }),
     );
-    const importer = createRemoteMediaImporter({ putMediaBlob: storage.putMediaBlob, fetchImpl });
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+      resolveHostIps: publicDns,
+    });
     const out = await importer.importFromUrl({
       tenantId: TENANT,
       rawUrl: "https://cdn.example.com/start.jpg",
@@ -484,6 +528,7 @@ describe("createRemoteMediaImporter", () => {
     const pdf = createRemoteMediaImporter({
       putMediaBlob: storage.putMediaBlob,
       fetchImpl: (async () => new Response("%PDF-1.7 not an image")) as typeof fetch,
+      resolveHostIps: publicDns,
     });
     await expect(
       pdf.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
@@ -491,6 +536,7 @@ describe("createRemoteMediaImporter", () => {
     const notFound = createRemoteMediaImporter({
       putMediaBlob: storage.putMediaBlob,
       fetchImpl: (async () => new Response("", { status: 404 })) as typeof fetch,
+      resolveHostIps: publicDns,
     });
     await expect(
       notFound.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
@@ -513,5 +559,68 @@ describe("createRemoteMediaImporter", () => {
       expect(calls).toHaveLength(0);
     }
     expect(storage.listKeys()).toEqual([]);
+  });
+
+  it("keeps DNS validation enabled even when fetchImpl is supplied without resolveHostIps", async () => {
+    const storage = createInMemoryMediaStorage();
+    const { calls, fetchImpl } = recordingFetch(() => new Response(makeJpegWithExifGps()));
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+    });
+    await expect(
+      importer.importFromUrl({
+        tenantId: TENANT,
+        rawUrl: "https://nonexistent.example.invalid/a.jpg",
+      }),
+    ).rejects.toMatchObject({ code: "ssrf_rejected", reason: "dns_error" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("pins default HTTPS transport sockets to the validated IP while preserving TLS SNI", async () => {
+    const storage = createInMemoryMediaStorage();
+    const jpeg = makeJpegWithExifGps();
+    let capturedServername: string | undefined;
+    let pinnedAddresses: unknown;
+    const httpsRequestImpl = ((
+      options: Parameters<typeof nodeHttpsRequest>[0],
+      onResponse?: (res: IncomingMessage) => void,
+    ) => {
+      const opts = options as {
+        servername?: string;
+        lookup?: (
+          host: string,
+          opts: { all?: boolean },
+          cb: (err: Error | null, addr: unknown, family?: number) => void,
+        ) => void;
+      };
+      capturedServername = opts.servername;
+      opts.lookup?.("cdn.example.com", { all: true }, (_err, addrs) => {
+        pinnedAddresses = addrs;
+      });
+      const req = new EventEmitter() as ClientRequest;
+      req.end = (() => {
+        const res = Readable.from([jpeg]) as unknown as IncomingMessage;
+        res.statusCode = 200;
+        res.headers = { "content-type": "image/jpeg" };
+        onResponse?.(res);
+        return req;
+      }) as ClientRequest["end"];
+      return req;
+    }) as typeof nodeHttpsRequest;
+
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      resolveHostIps: async () => ["93.184.216.34"],
+      httpsRequestImpl,
+    });
+    const out = await importer.importFromUrl({
+      tenantId: TENANT,
+      rawUrl: "https://cdn.example.com/pinned.jpg",
+    });
+    expect(capturedServername).toBe("cdn.example.com");
+    expect(pinnedAddresses).toEqual([{ address: "93.184.216.34", family: 4 }]);
+    expect(out.strippedMetadata).toBe(true);
+    expect(storage.listKeys()).toEqual([out.storageKey]);
   });
 });

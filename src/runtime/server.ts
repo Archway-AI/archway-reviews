@@ -17,7 +17,9 @@ import { createAdminAuthenticator, createProtectedResourceHandler } from "../api
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { SES_SIGNATURE_HEADER, signSesFeedback } from "../api/webhooks.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
+import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import type { ProtectedResourceConfig } from "../domain/s2s-auth.ts";
+import { isUuid } from "../domain/uuid.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
@@ -31,7 +33,9 @@ import { createRequestService, type RequestServiceDeps } from "../service/reques
 import { createReviewCore } from "../service/review-core.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
-import { findTenantByPublicKey } from "../store/tenants.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
+import { findTenantByPublicKey, tenantExists } from "../store/tenants.ts";
 import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
 
 const MAX_BODY = 12 * 1024 * 1024;
@@ -168,42 +172,120 @@ interface Adapters {
   resolveProductId?: ImportServiceDeps["resolveProductId"];
 }
 
-// The SES relay must put publicKey inside the signed JSON. Unsigned routing
-// headers would let the same feedback be replayed against another tenant.
-function sesFeedback(pool: pg.Pool, secret: string): NonNullable<Adapters["webhooks"]> {
-  const publicKeys = new WeakMap<Request, string>();
-  return {
-    async verifySesFeedback(request, rawBody) {
-      const expected = Buffer.from(signSesFeedback(secret, rawBody));
-      const header = request.headers.get(SES_SIGNATURE_HEADER);
-      if (
-        !header?.split(/[\s,]+/).some((value) => {
-          const given = Buffer.from(value);
-          return given.length === expected.length && timingSafeEqual(given, expected);
-        })
-      )
-        return false;
-      let body: unknown;
-      try {
-        body = JSON.parse(rawBody);
-      } catch {
-        return false;
+function extractResendTenantHint(rawBody: Uint8Array): {
+  workspaceId?: string;
+  publicKey?: string;
+} {
+  let body: unknown;
+  try {
+    body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBody));
+  } catch {
+    return {};
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return {};
+  const rec = body as Record<string, unknown>;
+  const data =
+    rec.data && typeof rec.data === "object" && !Array.isArray(rec.data)
+      ? (rec.data as Record<string, unknown>)
+      : undefined;
+  const tags = data?.tags;
+  if (tags && typeof tags === "object" && !Array.isArray(tags)) {
+    const tagRec = tags as Record<string, unknown>;
+    if (typeof tagRec.workspace_id === "string" && isUuid(tagRec.workspace_id)) {
+      return { workspaceId: tagRec.workspace_id };
+    }
+    if (typeof tagRec.public_key === "string" && tagRec.public_key.length > 0) {
+      return { publicKey: tagRec.public_key };
+    }
+  }
+  if (Array.isArray(tags)) {
+    for (const item of tags) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const entry = item as Record<string, unknown>;
+      if (entry.name === "workspace_id" && typeof entry.value === "string" && isUuid(entry.value)) {
+        return { workspaceId: entry.value };
       }
       if (
-        !body ||
-        typeof body !== "object" ||
-        !("publicKey" in body) ||
-        typeof body.publicKey !== "string"
-      )
-        return false;
-      publicKeys.set(request, body.publicKey);
-      return true;
-    },
-    async resolveMailWorkspaceId(request) {
-      const key = publicKeys.get(request);
-      return key ? ((await findTenantByPublicKey(pool, key))?.id ?? null) : null;
+        entry.name === "public_key" &&
+        typeof entry.value === "string" &&
+        entry.value.length > 0
+      ) {
+        return { publicKey: entry.value };
+      }
+    }
+  }
+  if (typeof rec.publicKey === "string" && rec.publicKey.length > 0) {
+    return { publicKey: rec.publicKey };
+  }
+  return {};
+}
+
+// Both SES and Resend feedback tenant routing must come strictly from the verified signed JSON
+// payload (never from an unsigned header that could replay feedback across tenants).
+function mailFeedbackWebhooks(
+  pool: pg.Pool,
+  options: { sesWebhookSecret?: string; resendWebhookSecrets?: readonly string[] },
+): NonNullable<Adapters["webhooks"]> {
+  const sesPublicKeys = new WeakMap<Request, string>();
+  const { sesWebhookSecret, resendWebhookSecrets } = options;
+  return {
+    ...(resendWebhookSecrets ? { resendSecrets: resendWebhookSecrets } : {}),
+    ...(sesWebhookSecret
+      ? {
+          async verifySesFeedback(request, rawBody) {
+            const expected = Buffer.from(signSesFeedback(sesWebhookSecret, rawBody));
+            const header = request.headers.get(SES_SIGNATURE_HEADER);
+            if (
+              !header?.split(/[\s,]+/).some((value) => {
+                const given = Buffer.from(value);
+                return given.length === expected.length && timingSafeEqual(given, expected);
+              })
+            )
+              return false;
+            let body: unknown;
+            try {
+              body = JSON.parse(rawBody);
+            } catch {
+              return false;
+            }
+            if (
+              !body ||
+              typeof body !== "object" ||
+              !("publicKey" in body) ||
+              typeof body.publicKey !== "string"
+            )
+              return false;
+            sesPublicKeys.set(request, body.publicKey);
+            return true;
+          },
+        }
+      : {}),
+    async resolveMailWorkspaceId(request, rawBody) {
+      const sesKey = sesPublicKeys.get(request);
+      if (sesKey) {
+        return (await findTenantByPublicKey(pool, sesKey))?.id ?? null;
+      }
+      if (resendWebhookSecrets && rawBody) {
+        const hint = extractResendTenantHint(rawBody);
+        if (hint.workspaceId) {
+          return (await tenantExists(pool, hint.workspaceId)) ? hint.workspaceId : null;
+        }
+        if (hint.publicKey) {
+          return (await findTenantByPublicKey(pool, hint.publicKey))?.id ?? null;
+        }
+      }
+      return null;
     },
   };
+}
+
+async function resolveTenantSenderAdapter(pool: pg.Pool, tenantId: string) {
+  return withTenantTransaction(pool, tenantId, async (db) => {
+    const rp = await activeRequestPolicy(db, tenantId);
+    if (rp) return rp.config.senderAdapter;
+    const prof = await activeProfileRevision(db, tenantId);
+    return prof?.profile.requestPolicy.senderAdapter ?? DEFAULT_REQUEST_POLICY.senderAdapter;
+  });
 }
 
 export function composeReviewsApp(
@@ -220,7 +302,7 @@ export function composeReviewsApp(
   const tenantSecret = (id: string) =>
     createHmac("sha256", config.checkoutSigningSecret).update(id).digest("hex");
   const cro = createCheckoutCroService({ ...services, tenantSecret });
-  const { mail, shopify, commerce, sesWebhookSecret } = config;
+  const { mail, shopify, commerce, sesWebhookSecret, resendWebhookSecrets } = config;
   const effectiveMailProvider =
     adapters.mailProvider ??
     (mail?.provider === "ses"
@@ -271,19 +353,41 @@ export function composeReviewsApp(
           }),
         }
       : {}),
-    ...(sesWebhookSecret
+    ...(sesWebhookSecret || resendWebhookSecrets
       ? adapters.webhooks?.resolveMailWorkspaceId
-        ? { sesWebhookSecret }
-        : sesFeedback(pool, sesWebhookSecret)
+        ? {
+            ...(sesWebhookSecret ? { sesWebhookSecret } : {}),
+            ...(resendWebhookSecrets ? { resendSecrets: resendWebhookSecrets } : {}),
+          }
+        : mailFeedbackWebhooks(pool, {
+            ...(sesWebhookSecret ? { sesWebhookSecret } : {}),
+            ...(resendWebhookSecrets ? { resendWebhookSecrets } : {}),
+          })
       : {}),
     ...adapters.webhooks,
   };
   const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
   const collection = createCollectionService({ ...services, putMediaBlob: storage.putMediaBlob });
   const feed = createGoogleFeedService(services);
+  const guardedReplySender = effectiveMailProvider
+    ? {
+        async send(req: Parameters<typeof requests.sender.send>[0]) {
+          const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
+          if (adapter !== effectiveMailProvider.provider) {
+            return {
+              ok: false as const,
+              deliveryId: "capture_blocked",
+              provider: effectiveMailProvider.provider,
+              status: "rejected" as const,
+            };
+          }
+          return requests.sender.send(req);
+        },
+      }
+    : undefined;
   const replies = createReplyService({
     ...services,
-    ...(effectiveMailProvider ? { sender: requests.sender } : {}),
+    ...(guardedReplySender ? { sender: guardedReplySender } : {}),
   });
   const importer = createImportService({
     ...services,
