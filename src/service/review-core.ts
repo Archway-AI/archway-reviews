@@ -519,6 +519,19 @@ async function applyDecision(
       });
   }
 
+  // Promote pending buyer-uploaded media alongside review publication (preserving any rejected media).
+  if (
+    event === "publish" ||
+    event === "publish_revision" ||
+    (event === "revert" && step.to === "published")
+  ) {
+    await db.query(
+      `update review_media set status = 'published'
+       where tenant_id = $1 and review_id = $2 and status = 'pending'`,
+      [review.tenantId, review.id],
+    );
+  }
+
   const record = await insertDecision(db, review.tenantId, {
     reviewId: review.id,
     revisionN,
