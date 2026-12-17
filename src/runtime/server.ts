@@ -61,14 +61,35 @@ import {
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
-import { findTenantByPublicKey, tenantExists } from "../store/tenants.ts";
+import {
+  findActiveTenantByPublicKey,
+  findTenantByPublicKey,
+  tenantExists,
+} from "../store/tenants.ts";
 import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
 
 const MAX_BODY = 12 * 1024 * 1024;
+const MAX_JSON_BODY = 1024 * 1024;
 
 function isCollectMediaUpload(method: string, path: string): boolean {
   return (
     method === "POST" && /^\/v1\/collect\/[^/]+\/(?:reviews\/[^/]+\/)?media(?:\?|$)/.test(path)
+  );
+}
+
+function isLargeBodyRoute(path: string): boolean {
+  const pathname = path.split("?")[0] ?? "/";
+  return pathname === "/v1/mcp" || pathname.startsWith("/v1/admin/import");
+}
+
+function isSingleValueHeader(name: string): boolean {
+  return (
+    name === "authorization" ||
+    name === "origin" ||
+    name.startsWith("x-archway-") ||
+    name.startsWith("x-shopify-") ||
+    name.startsWith("svix-") ||
+    name.startsWith("webhook-")
   );
 }
 
@@ -80,13 +101,19 @@ interface ServerDeps extends ReviewsAppRouterDeps {
 
 async function toRequest(req: IncomingMessage, origin: string): Promise<Request | Response> {
   const path = req.url ?? "/";
-  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.includes("#"))
+  const pathname = path.split("?")[0] ?? "/";
+  if (
+    !path.startsWith("/") ||
+    path.startsWith("//") ||
+    path.includes("\\") ||
+    path.includes("#") ||
+    pathname.split("/").some((segment) => segment === "..")
+  )
     return new Response(null, { status: 400 });
   const headers = new Headers();
   for (const [name, values] of Object.entries(req.headersDistinct)) {
     if (!values) continue;
-    if (values.length > 1 && (name === "authorization" || name.startsWith("x-archway-")))
-      return new Response(null, { status: 400 });
+    if (values.length > 1 && isSingleValueHeader(name)) return new Response(null, { status: 400 });
     for (const value of values) headers.append(name, value);
   }
   headers.delete("cf-connecting-ip");
@@ -104,7 +131,17 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
     return new Response(null, { status: 413, headers: { connection: "close" } });
   }
   const method = req.method ?? "GET";
-  const maxBody = isCollectMediaUpload(method, path) ? MAX_VIDEO_BYTES : MAX_BODY;
+  if (isCollectMediaUpload(method, path)) {
+    if (Number(headers.get("content-length")) > MAX_VIDEO_BYTES) return tooLarge();
+    // Stream media upload bodies lazily so collection token verification runs before buffering bytes.
+    return new Request(origin + path, {
+      method,
+      headers,
+      body: Readable.toWeb(req) as ReadableStream<Uint8Array>,
+      duplex: "half",
+    } as RequestInit);
+  }
+  const maxBody = isLargeBodyRoute(path) ? MAX_BODY : MAX_JSON_BODY;
   if (Number(headers.get("content-length")) > maxBody) return tooLarge();
   let size = 0;
   const chunks: Buffer[] = [];
@@ -123,7 +160,10 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
 
 function isPublicStorefrontRead(path: string): boolean {
   return (
-    path.startsWith("/v1/public/") || /^\/v1\/[^/]+\/(?:reviews|summary|media)(?:\/|$)/.test(path)
+    path.startsWith("/v1/public/") ||
+    /^\/v1\/(?!admin\/|collect\/|feeds\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:reviews|summary|media)(?:\/|$)/.test(
+      path,
+    )
   );
 }
 
@@ -178,12 +218,17 @@ export function createNodeReviewsServer(deps: ServerDeps) {
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const input = await toRequest(req, origin);
     const response = input instanceof Response ? input : await route(input);
+    const unreadStream = !req.readableEnded;
     res.statusCode = response.status;
     response.headers.forEach((value, name) => res.setHeader(name, value));
+    if (unreadStream && !res.hasHeader("connection")) {
+      res.setHeader("connection", "close");
+    }
     const cookies = response.headers.getSetCookie();
     if (cookies.length) res.setHeader("set-cookie", cookies);
     if (response.body) await pipeline(Readable.fromWeb(response.body), res);
     else res.end();
+    if (unreadStream && !req.destroyed) req.destroy();
   }
   const server = createServer((req, res) => {
     handle(req, res).catch(() => {
@@ -191,6 +236,11 @@ export function createNodeReviewsServer(deps: ServerDeps) {
       else res.writeHead(500, { connection: "close" }).end();
     });
   });
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 5_000;
+  server.maxHeadersCount = 64;
+  server.maxConnections = 1000;
   return {
     server,
     async start() {
@@ -201,10 +251,12 @@ export function createNodeReviewsServer(deps: ServerDeps) {
       return address;
     },
     async close() {
-      if (server.listening)
+      if (server.listening) {
+        server.closeIdleConnections();
         await new Promise<void>((resolve, reject) =>
           server.close((err) => (err ? reject(err) : resolve())),
         );
+      }
     },
   };
 }
@@ -408,8 +460,10 @@ export function composeReviewsApp(
       ? { resolveHostIps: adapters.outboundWebhookResolveHostIps }
       : {}),
   });
+  const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
   const core = createReviewCore({
     ...common,
+    deleteMediaBlob: storage.deleteMediaBlob,
     onReviewEvent: async (event) => {
       const eventId =
         event.kind === "review.submitted"
@@ -498,6 +552,7 @@ export function composeReviewsApp(
     pool,
     clock,
     couponProvider,
+    getEntitlements,
     onCouponIssued: async (event) => {
       await outboundWebhooks
         .enqueueEvent(event.tenantId, {
@@ -573,7 +628,10 @@ export function composeReviewsApp(
     cro,
     qaAndAi,
     incentives,
+    ...(adapters.ratingSync ? { ratingSync: adapters.ratingSync } : {}),
     billing,
+    resolveShopSession,
+    billingTestMode: config.billingTestMode,
     custody,
   };
   const webhooks = {
@@ -625,7 +683,6 @@ export function composeReviewsApp(
       : {}),
     ...adapters.webhooks,
   };
-  const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
   const collection = createCollectionService({
     ...services,
     putMediaBlob: storage.putMediaBlob,
@@ -724,7 +781,7 @@ export function composeReviewsApp(
     },
     async resolveCheckoutTenant(request: Request) {
       const key = request.headers.get("x-archway-public-key");
-      const tenant = key && (await findTenantByPublicKey(pool, key));
+      const tenant = key && (await findActiveTenantByPublicKey(pool, key));
       return tenant ? { tenantId: tenant.id, signingSecret: tenantSecret(tenant.id) } : null;
     },
     async resolveCommerceCheckoutTenant(request: Request) {

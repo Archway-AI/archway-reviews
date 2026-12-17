@@ -39,6 +39,7 @@ export function createGoogleFeedHandler(deps: {
       headers: {
         "content-type": "application/xml; charset=utf-8",
         "cache-control": "private, max-age=300",
+        "referrer-policy": "no-referrer",
         "x-content-type-options": "nosniff",
       },
     });

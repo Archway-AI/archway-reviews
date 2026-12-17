@@ -58,16 +58,27 @@ function parseIpv6(ip: string): number[] | null {
 
 function isPrivateOrReservedIpv6(hextets: readonly number[]): boolean {
   const [h0, h1, h2, h3, h4, h5] = hextets as [number, number, number, number, number, number];
-  const firstFiveZero = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0;
+  const firstFourZero = h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0;
+  const firstFiveZero = firstFourZero && h4 === 0;
   // ::ffff:0:0/96 IPv4-mapped — always refused, whatever IPv4 it embeds.
   if (firstFiveZero && h5 === 0xffff) return true;
+  // ::ffff:0:0:0/96 IPv4-translated (SIIT, RFC 2765) — always refused.
+  if (firstFourZero && h4 === 0xffff && h5 === 0) return true;
   // ::/96 covers `::`, `::1` and deprecated IPv4-compatible addresses.
   if (firstFiveZero && h5 === 0) return true;
-  if (h0 === 0x64 && h1 === 0xff9b) return true; // 64:ff9b::/96 NAT64 can reach IPv4 internals
+  if (h0 === 0x0064 && h1 === 0xff9b) return true; // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
+  if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true; // 100::/64 Discard-Only
+  if (h0 === 0x2001 && h1 === 0x0000) return true; // 2001::/32 Teredo
+  if (h0 === 0x2001 && (h1 & 0xfff0) === 0x0010) return true; // 2001:10::/28 ORCHID
+  if (h0 === 0x2001 && (h1 & 0xfff0) === 0x0020) return true; // 2001:20::/28 ORCHIDv2
+  if (h0 === 0x2001 && h1 === 0x0db8) return true; // 2001:db8::/32 Documentation
+  if (h0 === 0x2002) return true; // 2002::/16 6to4 (embeds IPv4)
   if ((h0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
   if ((h0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
   if ((h0 & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
   if ((h0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  // Default-deny non-global unicast (anything outside 2000::/3).
+  if ((h0 & 0xe000) !== 0x2000) return true;
   return false;
 }
 
@@ -83,13 +94,18 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     .replace(/^\[|\]$/g, "");
   const v4 = parseIpv4(trimmed);
   if (v4) {
-    const [a, b] = v4;
+    const [a, b, c] = v4;
     if (a === 0) return true; // 0.0.0.0/8
     if (a === 10) return true; // 10.0.0.0/8
     if (a === 127) return true; // 127.0.0.0/8 loopback
     if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & AWS/GCP metadata
     if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24 & 192.0.2.0/24
+    if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 6to4 relay
     if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+    if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
     if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Tailscale
     if (a >= 224) return true; // multicast & reserved
     return false;
@@ -114,13 +130,20 @@ export function validateHttpsMediaUrl(
   if (parsed.username || parsed.password) {
     return { ok: false, reason: "credentials_in_url" };
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  // Strip brackets and trailing FQDN dots so `localhost.` or `metadata.google.internal.` cannot bypass checks.
+  const host = parsed.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
   if (
+    !host ||
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    host === "metadata.google.internal"
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    (!host.includes(".") && !host.includes(":"))
   ) {
     return { ok: false, reason: "forbidden_host" };
   }

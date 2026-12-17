@@ -254,24 +254,46 @@ export async function markRevocationConfirmed(
 ): Promise<void> {
   await db.query(
     `update incentive_issuance
-     set revocation_pending = false, revoked_at = coalesce(revoked_at, $3)
+     set revocation_pending = false,
+         revoked_at = coalesce(revoked_at, $3),
+         revocation_next_attempt_at = null
      where tenant_id = $1 and review_id = $2`,
     [tenantId, reviewId, now],
+  );
+}
+
+export async function markRevocationFailed(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  nextAttemptAt: Date | null,
+): Promise<void> {
+  await db.query(
+    `update incentive_issuance
+     set revocation_attempts = revocation_attempts + 1,
+         revocation_next_attempt_at = $3,
+         revocation_pending = case when $3::timestamptz is null then false else revocation_pending end
+     where tenant_id = $1 and review_id = $2 and revocation_pending = true`,
+    [tenantId, reviewId, nextAttemptAt],
   );
 }
 
 export async function listPendingRevocations(
   db: Db,
   tenantId: string,
+  now: Date,
   limit = 50,
-): Promise<IncentiveIssuance[]> {
-  const { rows } = await db.query<IncentiveIssuance>(
-    `select ${ISSUANCE_COLUMNS}
+): Promise<(IncentiveIssuance & { readonly revocationAttempts: number })[]> {
+  const { rows } = await db.query<IncentiveIssuance & { readonly revocationAttempts: number }>(
+    `select ${ISSUANCE_COLUMNS}, revocation_attempts as "revocationAttempts"
      from incentive_issuance
-     where tenant_id = $1 and revocation_pending = true and external_discount_id is not null
-     order by erased_at asc nulls last, id asc
-     limit $2`,
-    [tenantId, limit],
+     where tenant_id = $1
+       and revocation_pending = true
+       and external_discount_id is not null
+       and (revocation_next_attempt_at is null or revocation_next_attempt_at <= $2)
+     order by revocation_next_attempt_at asc nulls first, erased_at asc nulls last, id asc
+     limit $3`,
+    [tenantId, now, limit],
   );
   return rows;
 }

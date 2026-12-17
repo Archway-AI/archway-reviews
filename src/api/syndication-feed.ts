@@ -67,6 +67,7 @@ export function createSyndicationFeedHandler(
       headers: {
         "content-type": feed.contentType,
         "cache-control": "private, max-age=300",
+        "referrer-policy": "no-referrer",
         "x-content-type-options": "nosniff",
       },
     });

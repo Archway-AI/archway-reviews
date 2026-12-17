@@ -97,7 +97,9 @@ export function createPublicReadHandler(deps: {
           "content-type": mimeType,
           "content-disposition": "inline",
           "cache-control": "public, max-age=300, s-maxage=3600",
-          "surrogate-key": `media:${item.id}`,
+          "surrogate-key": `media:${item.id} review:${item.reviewId}`,
+          "content-security-policy": "default-src 'none'; sandbox",
+          "cross-origin-resource-policy": "cross-origin",
           "x-content-type-options": "nosniff",
         },
       });

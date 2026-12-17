@@ -23,6 +23,13 @@ export interface CustomerAccountReviewsHandlerDeps {
   readonly allowedOrigins?: readonly string[];
 }
 
+const CUSTOMER_GID = /^gid:\/\/shopify\/Customer\/([1-9]\d*)$/;
+
+function parseCustomerGid(raw: string): string | null {
+  const match = CUSTOMER_GID.exec(raw.trim());
+  return match ? match[1]! : null;
+}
+
 function normalizeCustomerId(raw: string): string {
   return raw.replace(/^gid:\/\/shopify\/Customer\//, "").trim();
 }
@@ -99,9 +106,10 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
       clientId: deps.shopifyClientId,
       clientSecret: deps.shopifyClientSecret,
       nowSec,
+      rejectAdminIssuer: true,
     });
     if (!verified.ok || !verified.sub) return respond(401, { error: "unauthorized" });
-    const customerId = normalizeCustomerId(verified.sub);
+    const customerId = parseCustomerGid(verified.sub);
     if (!customerId) return respond(401, { error: "unauthorized" });
 
     let rawOrderId: string;

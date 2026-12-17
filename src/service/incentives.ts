@@ -1,5 +1,6 @@
 import type pg from "pg";
 import type { Actor } from "../domain/actor.ts";
+import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
@@ -314,10 +315,19 @@ function requirePerson(actor: Actor) {
 
 export type IncentiveService = ReturnType<typeof createIncentiveService>;
 
+const MAX_REVOCATION_ATTEMPTS = 10;
+
+function nextRevocationRetryAt(attemptsAfterFailure: number, now: Date): Date | null {
+  if (attemptsAfterFailure >= MAX_REVOCATION_ATTEMPTS) return null;
+  const delaySec = Math.min(60 * 2 ** (attemptsAfterFailure - 1), 86_400);
+  return new Date(now.getTime() + delaySec * 1000);
+}
+
 export function createIncentiveService(deps: {
   pool: pg.Pool;
   clock: Clock;
   couponProvider?: CouponProvider;
+  getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
   onCouponIssued?: (event: {
     readonly tenantId: string;
     readonly reviewId: string;
@@ -331,6 +341,7 @@ export function createIncentiveService(deps: {
     pool,
     clock,
     couponProvider: provider = createMemoryCouponProvider(),
+    getEntitlements,
     onCouponIssued,
   } = deps;
   /** Per-(tenant, review) serialization tail so concurrent issuance calls never double-create remotely. */
@@ -406,6 +417,15 @@ export function createIncentiveService(deps: {
     },
     async issueForReview(tenantId: string, reviewId: string): Promise<IssuedCouponResult> {
       if (!isUuid(reviewId)) throw new ReviewError("not_found");
+      if (getEntitlements) {
+        const entitlements = await getEntitlements(tenantId);
+        if (!hasCapability(entitlements, "incentiveCoupons")) {
+          throw new ReviewError("actor_not_allowed", {
+            reason: "plan_entitlement_required",
+            capability: "incentiveCoupons",
+          });
+        }
+      }
       return serialized(`${tenantId}\0${reviewId}`, async () => {
         // Step 1: Durably reserve the intended coupon code before calling the external provider so
         // crashes or timeouts can retry against the exact same reservation without minting duplicates.
@@ -589,8 +609,9 @@ export function createIncentiveService(deps: {
       }
     },
     async retryPendingRevocations(tenantId: string, limit = 50): Promise<number> {
+      const now = clock.now();
       const pending = await withTenantTransaction(pool, tenantId, (db) =>
-        store.listPendingRevocations(db, tenantId, limit),
+        store.listPendingRevocations(db, tenantId, now, limit),
       );
       let confirmed = 0;
       for (const row of pending) {
@@ -600,6 +621,11 @@ export function createIncentiveService(deps: {
             store.markRevocationConfirmed(db, tenantId, row.reviewId, clock.now()),
           );
           confirmed++;
+        } else {
+          const nextAttemptAt = nextRevocationRetryAt(row.revocationAttempts + 1, clock.now());
+          await withTenantTransaction(pool, tenantId, (db) =>
+            store.markRevocationFailed(db, tenantId, row.reviewId, nextAttemptAt),
+          ).catch(() => {});
         }
       }
       return confirmed;

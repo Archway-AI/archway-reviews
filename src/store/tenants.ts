@@ -33,6 +33,19 @@ export async function findTenantByPublicKey(
   return rows[0];
 }
 
+export async function findActiveTenantByPublicKey(
+  db: Pick<Db, "query">,
+  publicKey: string,
+): Promise<TenantRow | undefined> {
+  const { rows } = await db.query<TenantRow>(
+    `select id, host, shop_key as "shopKey", public_key as "publicKey"
+     from tenant
+     where public_key = $1 and uninstalled_at is null`,
+    [publicKey],
+  );
+  return rows[0];
+}
+
 export async function tenantExists(db: Pick<Db, "query">, tenantId: string): Promise<boolean> {
   const { rowCount } = await db.query("select 1 from tenant where id = $1", [tenantId]);
   return (rowCount ?? 0) > 0;

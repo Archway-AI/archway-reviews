@@ -46,7 +46,10 @@ export interface RatingSyncService {
    * Returns the number of jobs acknowledged; rethrows the first callback failure after acking the
    * jobs that did succeed.
    */
-  drainOutbox(tenantId: string): Promise<number>;
+  drainOutbox(
+    tenantId: string,
+    options?: { readonly skipHostMetafields?: boolean },
+  ): Promise<number>;
   revalidateTagsInChunks(tags: readonly string[]): Promise<number>;
 }
 
@@ -203,7 +206,7 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
     syncProductRating,
     revalidateTagsInChunks,
 
-    async drainOutbox(tenantId) {
+    async drainOutbox(tenantId, options) {
       const jobs = await core.outbox(tenantId, { open: true });
       if (jobs.length === 0) return 0;
 
@@ -231,18 +234,23 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
       const ofKind = (kind: OutboxJob["kind"]) => jobs.filter((j) => j.kind === kind);
 
       // Product-less rating/widget jobs have no external effect to wait for.
+      // When a tenant is uninstalled (`skipHostMetafields`), host-side metafield writes can no
+      // longer authenticate against the uninstalled store, so acknowledge ONLY those host-only
+      // jobs while still executing & confirming CDN purges and storefront revalidation.
       for (const job of jobs) {
         const productScoped = job.kind === "sync_rating" || job.kind === "rewrite_widget_metafield";
-        if (productScoped && job.productId === null) doneIds.push(job.id);
+        if (productScoped && (job.productId === null || options?.skipHostMetafields)) {
+          doneIds.push(job.id);
+        }
       }
 
       const { writeHostMetafields, writeWidgetMetafield, purgeCdn, revalidateStorefront } = deps;
-      if (writeHostMetafields) {
+      if (!options?.skipHostMetafields && writeHostMetafields) {
         for (const [productId, group] of byProduct("sync_rating")) {
           await runGroup(group, () => syncProductRating(tenantId, productId));
         }
       }
-      if (writeWidgetMetafield) {
+      if (!options?.skipHostMetafields && writeWidgetMetafield) {
         for (const [productId, group] of byProduct("rewrite_widget_metafield")) {
           await runGroup(group, () => writeWidgetMetafield({ tenantId, productId }));
         }

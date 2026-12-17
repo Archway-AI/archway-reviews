@@ -233,10 +233,13 @@ export async function publishedReviews(db: Db, tenant: string, product: string) 
 
 // Mirror ReviewCore.decidedReview. The current revision may still be awaiting moderation.
 export async function decidedReview(db: Db, tenant: string, id: string) {
-  const { rows } = await db.query<SummaryReview>(
-    `select ${reviewFields}
+  const { rows } = await db.query<SummaryReview & { readonly effectiveReason: string | null }>(
+    `select r.id, v.n as revision, v.rating, v.title, v.body,
+       effective.reason_code::text as "effectiveReason"
+     from review r
+     join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id
      join lateral (
-       select d.revision_n from decision d
+       select d.revision_n, d.reason_code from decision d
        where d.tenant_id = r.tenant_id and d.review_id = r.id and d.scope = 'review' and d.action <> 'revert'
          and not exists (select 1 from decision undo where undo.reverts_decision_id = d.id)
        order by d.seq desc limit 1

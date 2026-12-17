@@ -14,13 +14,16 @@ import {
 import { isUuid } from "../domain/uuid.ts";
 import { isPgError, withTenantTransaction } from "../store/db.ts";
 import {
+  acceptProductGroupShare,
   addProductGroupMembers,
   findProductGroup,
   grantProductGroupShare,
+  listIncomingProductGroupShares,
   listProductGroups,
   queryProductGroupRollup,
   querySharedProductReviews,
   removeProductGroupMember,
+  revokeIncomingProductGroupShare,
   revokeProductGroupShare,
   upsertProductGroup,
 } from "../store/product-groups.ts";
@@ -51,6 +54,10 @@ export interface ProductGroupService {
   /** Run as the owner tenant: the grant is always written under the owner's RLS context. */
   grantShare(ownerTenantId: string, target: ShareTarget): Promise<ProductGroupShare>;
   revokeShare(ownerTenantId: string, target: ShareTarget): Promise<{ revoked: boolean }>;
+  /** Run as the target tenant to view, accept, or revoke incoming cross-store shares. */
+  listIncomingShares(targetTenantId: string): Promise<readonly ProductGroupShare[]>;
+  acceptShare(targetTenantId: string, shareId: string): Promise<ProductGroupShare>;
+  revokeIncomingShare(targetTenantId: string, shareId: string): Promise<{ revoked: boolean }>;
   rollup(tenantId: string, productId: string): Promise<ProductGroupRatingRollup>;
   sharedReviews(
     tenantId: string,
@@ -149,6 +156,32 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
       const target = parseShareTarget(ownerTenantId, rawTarget);
       const revoked = await withTenantTransaction(pool, ownerTenantId, (db) =>
         revokeProductGroupShare(db, { ownerTenantId, ...target }),
+      );
+      return { revoked };
+    },
+
+    async listIncomingShares(targetTenantId) {
+      requireTenant(targetTenantId);
+      return withTenantTransaction(pool, targetTenantId, (db) =>
+        listIncomingProductGroupShares(db, targetTenantId),
+      );
+    },
+
+    async acceptShare(targetTenantId, shareId) {
+      requireTenant(targetTenantId);
+      if (!isUuid(shareId)) throw new ReviewError("not_found");
+      const accepted = await withTenantTransaction(pool, targetTenantId, (db) =>
+        acceptProductGroupShare(db, targetTenantId, shareId, clock.now()),
+      );
+      if (!accepted) throw new ReviewError("not_found");
+      return accepted;
+    },
+
+    async revokeIncomingShare(targetTenantId, shareId) {
+      requireTenant(targetTenantId);
+      if (!isUuid(shareId)) throw new ReviewError("not_found");
+      const revoked = await withTenantTransaction(pool, targetTenantId, (db) =>
+        revokeIncomingProductGroupShare(db, targetTenantId, shareId, clock.now()),
       );
       return { revoked };
     },

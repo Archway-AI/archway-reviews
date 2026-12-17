@@ -31,9 +31,8 @@ function encodeSegment(segment: string): string {
   );
 }
 
-/** Path-style PUT with an explicit payload digest for S3 and R2. */
-export function signS3PutRequest(input: S3PutInput) {
-  const { endpoint, bucket, key, region, accessKeyId, secretAccessKey, now } = input;
+function buildS3TargetUrl(input: S3StorageConfig & { readonly key: string }): URL {
+  const { endpoint, bucket, key, region, accessKeyId, secretAccessKey } = input;
   if (
     !key ||
     key.startsWith("/") ||
@@ -63,6 +62,13 @@ export function signS3PutRequest(input: S3PutInput) {
     throw new Error("Invalid S3 configuration");
   }
   url.pathname = `${url.pathname.replace(/\/$/, "")}/${bucket}/${key.split("/").map(encodeSegment).join("/")}`;
+  return url;
+}
+
+/** Path-style PUT with an explicit payload digest for S3 and R2. */
+export function signS3PutRequest(input: S3PutInput) {
+  const { region, accessKeyId, secretAccessKey, now } = input;
+  const url = buildS3TargetUrl(input);
 
   const contentType = input.contentType.trim().replace(/[ \t]+/g, " ");
   if (!contentType || /\p{Cc}/u.test(contentType)) throw new Error("Invalid S3 content type");
@@ -96,38 +102,9 @@ export interface S3GetInput extends S3StorageConfig {
   readonly now: Date;
 }
 
-/** Path-style GET with empty-payload digest for reading stored media blobs from S3/R2. */
-export function signS3GetRequest(input: S3GetInput) {
-  const { endpoint, bucket, key, region, accessKeyId, secretAccessKey, now } = input;
-  if (
-    !key ||
-    key.startsWith("/") ||
-    key.includes("\\") ||
-    /\p{Cc}/u.test(key) ||
-    key.split("/").some((part) => part === "." || part === "..")
-  ) {
-    throw new Error("Invalid S3 object key");
-  }
-
-  const url = URL.parse(endpoint);
-  if (
-    !url ||
-    url.username ||
-    url.password ||
-    endpoint.includes("?") ||
-    endpoint.includes("#") ||
-    !(
-      url.protocol === "https:" ||
-      (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
-    ) ||
-    !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(bucket) ||
-    !/^[a-zA-Z0-9-]+$/.test(region) ||
-    !/^[a-zA-Z0-9_-]+$/.test(accessKeyId) ||
-    !secretAccessKey
-  ) {
-    throw new Error("Invalid S3 configuration");
-  }
-  url.pathname = `${url.pathname.replace(/\/$/, "")}/${bucket}/${key.split("/").map(encodeSegment).join("/")}`;
+function signS3EmptyPayloadRequest(method: "GET" | "DELETE", input: S3GetInput) {
+  const { region, accessKeyId, secretAccessKey, now } = input;
+  const url = buildS3TargetUrl(input);
 
   const timestamp = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
   const date = timestamp.slice(0, 8);
@@ -141,7 +118,7 @@ export function signS3GetRequest(input: S3GetInput) {
   const canonicalHeaders = Object.entries(headers)
     .map(([name, value]) => `${name}:${value}\n`)
     .join("");
-  const canonical = ["GET", url.pathname, "", canonicalHeaders, signedHeaders, payloadHash].join(
+  const canonical = [method, url.pathname, "", canonicalHeaders, signedHeaders, payloadHash].join(
     "\n",
   );
   const scope = `${date}/${region}/s3/aws4_request`;
@@ -151,4 +128,14 @@ export function signS3GetRequest(input: S3GetInput) {
   const signature = hmac(signingKey, toSign).toString("hex");
   const authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
   return { url: url.href, headers: { ...headers, authorization } };
+}
+
+/** Path-style GET with empty-payload digest for reading stored media blobs from S3/R2. */
+export function signS3GetRequest(input: S3GetInput) {
+  return signS3EmptyPayloadRequest("GET", input);
+}
+
+/** Path-style DELETE with empty-payload digest for GDPR erasure of stored media blobs on S3/R2. */
+export function signS3DeleteRequest(input: S3GetInput) {
+  return signS3EmptyPayloadRequest("DELETE", input);
 }

@@ -222,16 +222,18 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
 
     async listReplies(tenantId, reviewId) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) return [];
-      const { rows } = await pool.query<ReplyRecord>(
-        `select
-           id, review_id as "reviewId", shown_on_site as "shownOnSite", emailed, body,
-           author_id as "authorId", posted_at as "postedAt", edited_at as "editedAt"
-         from reply
-         where tenant_id = $1 and review_id = $2
-         order by posted_at asc, id asc`,
-        [tenantId, reviewId],
-      );
-      return rows;
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const { rows } = await db.query<ReplyRecord>(
+          `select
+             id, review_id as "reviewId", shown_on_site as "shownOnSite", emailed, body,
+             author_id as "authorId", posted_at as "postedAt", edited_at as "editedAt"
+           from reply
+           where tenant_id = $1 and review_id = $2
+           order by posted_at asc, id asc`,
+          [tenantId, reviewId],
+        );
+        return rows;
+      });
     },
   };
 }

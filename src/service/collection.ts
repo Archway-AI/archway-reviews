@@ -112,7 +112,7 @@ function utcDay(d: Date): string {
 
 /**
  * Reads the order behind a signed link and refuses it once `customers/redact` has revoked the
- * order's links, so an unexpired token cannot be replayed after erasure.
+ * order's links, or if the order was cancelled or marked as a test order.
  */
 async function readLiveOrder(
   db: Pick<Db, "query">,
@@ -120,7 +120,9 @@ async function readLiveOrder(
   orderId: string,
 ): Promise<ReviewRequestOrderRow> {
   const order = await readRequestOrder(db, tenantId, orderId);
-  if (!order || order.revokedAt !== null) throw new ReviewError("not_found");
+  if (!order || order.revokedAt !== null || order.cancelledAt !== null || order.isTestOrder) {
+    throw new ReviewError("not_found");
+  }
   return order;
 }
 

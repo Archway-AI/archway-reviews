@@ -41,6 +41,7 @@ import type { ReviewCore } from "./review-core.ts";
 
 const IMPORT_TX_CHUNK_SIZE = 500;
 const VERIFY_ORDER_CONCURRENCY = 16;
+const MAX_IMPORT_REPORT_DETAILS = 500;
 
 export interface ImportReport {
   readonly batchId: string;
@@ -165,25 +166,27 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     const now = clock.now();
 
     // 1. Guard duplicate completed or running batch for exact same file_hash (§7.2).
-    const existingBatch = await pool.query<{ status: string }>(
-      `select status from import_batch
-       where tenant_id = $1 and file_hash = $2 and status in ('completed', 'running')
-       limit 1`,
-      [tenantId, input.fileHash],
-    );
-    if (existingBatch.rows[0]) {
-      throw new ReviewError("command_conflict", {
-        reason: `import_batch_already_${existingBatch.rows[0].status}`,
-      });
-    }
+    const batchId = await withTenantTransaction(pool, tenantId, async (db) => {
+      const existingBatch = await db.query<{ status: string }>(
+        `select status from import_batch
+         where tenant_id = $1 and file_hash = $2 and status in ('completed', 'running')
+         limit 1`,
+        [tenantId, input.fileHash],
+      );
+      if (existingBatch.rows[0]) {
+        throw new ReviewError("command_conflict", {
+          reason: `import_batch_already_${existingBatch.rows[0].status}`,
+        });
+      }
 
-    const batchInsert = await pool.query<{ id: string }>(
-      `insert into import_batch (tenant_id, source, file_hash, status, created_at)
-       values ($1, $2, $3, 'running', $4)
-       returning id`,
-      [tenantId, input.source, input.fileHash, now],
-    );
-    const batchId = batchInsert.rows[0]!.id;
+      const batchInsert = await db.query<{ id: string }>(
+        `insert into import_batch (tenant_id, source, file_hash, status, created_at)
+         values ($1, $2, $3, 'running', $4)
+         returning id`,
+        [tenantId, input.source, input.fileHash, now],
+      );
+      return batchInsert.rows[0]!.id;
+    });
 
     let created = 0;
     let publishedOnImport = 0;
@@ -191,6 +194,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     let merged = 0;
     let remoderationOpened = 0;
     let tombstoneSkipped = 0;
+    let unmappedCount = 0;
     const unmapped: { rowIndex: number; reason: string }[] = [];
     const conflicts: { rowIndex: number; reason: string }[] = [];
     const rejectedMediaUrls: string[] = [];
@@ -218,14 +222,17 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           rating: row.rating,
         });
         if (!parsedContent.ok) {
-          unmapped.push({ rowIndex: i, reason: "invalid_content" });
+          unmappedCount++;
+          if (unmapped.length < MAX_IMPORT_REPORT_DETAILS) {
+            unmapped.push({ rowIndex: i, reason: "invalid_content" });
+          }
           continue;
         }
 
         // SSRF validation on all media URLs (bad URLs reported & stripped, review still imports, §5.6).
         for (const mediaUrl of row.imageUrls) {
           const check = validateHttpsMediaUrl(mediaUrl);
-          if (!check.ok) {
+          if (!check.ok && rejectedMediaUrls.length < MAX_IMPORT_REPORT_DETAILS) {
             rejectedMediaUrls.push(mediaUrl);
           }
         }
@@ -238,7 +245,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             sku: row.sku,
           });
           if (!resolvedProductId) {
-            unmapped.push({ rowIndex: i, reason: "product_unmatched" });
+            unmappedCount++;
+            if (unmapped.length < MAX_IMPORT_REPORT_DETAILS) {
+              unmapped.push({ rowIndex: i, reason: "product_unmatched" });
+            }
             continue;
           }
         }
@@ -276,10 +286,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
       // Mandatory erasure tombstone probe across BOTH vendor refs AND +/-1 day import key windows
       // executed in ONE batched SQL query for the entire chunk (§9).
-      const tombstones = await batchTombstoneHits(pool, tenantId, {
-        importKeys: [...candidateKeySet],
-        refs: [...refMap.values()],
-      });
+      const tombstones = await withTenantTransaction(pool, tenantId, (db) =>
+        batchTombstoneHits(db, tenantId, {
+          importKeys: [...candidateKeySet],
+          refs: [...refMap.values()],
+        }),
+      );
 
       const live: PreparedRow[] = [];
       for (const item of prepared) {
@@ -791,7 +803,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         merged,
         remoderationOpened,
         tombstoneSkipped,
-        unmapped: unmapped.length,
+        unmapped: unmappedCount,
         conflicts: conflicts.length,
       };
 
@@ -799,8 +811,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         await db.query(
           `update import_batch
            set status = 'completed', counts = $2::jsonb, unmapped = $3::jsonb, finished_at = $4
-           where id = $1`,
-          [batchId, JSON.stringify(counts), JSON.stringify(unmapped), clock.now()],
+           where tenant_id = $1 and id = $5`,
+          [tenantId, JSON.stringify(counts), JSON.stringify(unmapped), clock.now(), batchId],
         );
       });
 
@@ -813,10 +825,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         rejectedMediaUrls,
       };
     } catch (error) {
-      await pool.query(
-        `update import_batch set status = 'failed', finished_at = $2 where id = $1`,
-        [batchId, clock.now()],
-      );
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await db.query(
+          `update import_batch set status = 'failed', finished_at = $2 where tenant_id = $1 and id = $3`,
+          [tenantId, clock.now(), batchId],
+        );
+      });
       throw error;
     }
   }

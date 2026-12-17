@@ -265,7 +265,12 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
       ownerTenantId: a,
       targetTenantId: b,
       targetProductId: "product-uk-1",
+      status: "pending",
     });
+    // Pending share does NOT inject reviews into B until B explicitly accepts (two-party consent).
+    expect((await groups.rollup(b, "product-uk-1")).publishedCount).toBe(1);
+    const accepted = await groups.acceptShare(b, share.id);
+    expect(accepted.status).toBe("accepted");
     // Idempotent.
     const again = await groups.grantShare(a, {
       groupKey: "hero",
@@ -273,6 +278,7 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
       targetProductId: "product-uk-1",
     });
     expect(again.id).toBe(share.id);
+    expect(again.status).toBe("accepted");
 
     const shared = await groups.rollup(b, "product-uk-1");
     expect(shared).toMatchObject({
@@ -363,11 +369,12 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
       { productId: "lamp-brass" },
       { productId: "lamp-steel" },
     ]);
-    await groups.grantShare(owner, {
+    const share = await groups.grantShare(owner, {
       groupKey: "lamp",
       targetTenantId: target,
       targetProductId: "lamp-eu",
     });
+    await groups.acceptShare(target, share.id);
 
     for (const [tenantId, productId] of [
       [owner, "lamp-steel"],
@@ -396,11 +403,12 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     await groups.addMembers(a, "shared", [{ productId: "owner-shared" }]);
     await groups.upsertGroup(a, { groupKey: "private", scope: "sku_family", title: "Private" });
     await groups.addMembers(a, "private", [{ productId: "owner-private" }]);
-    await groups.grantShare(a, {
+    const granted = await groups.grantShare(a, {
       groupKey: "shared",
       targetTenantId: b,
       targetProductId: "target-1",
     });
+    await groups.acceptShare(b, granted.id);
 
     const role = "reviews_product_groups_rls_tester";
     const client = await w.pool.connect();
@@ -490,10 +498,10 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
         ).toBe(0);
         expect((await client.query("delete from product_review_group_member")).rowCount).toBe(0);
         expect((await client.query("delete from product_review_group_share")).rowCount).toBe(0);
-        expect(
-          (await client.query("update product_review_group_share set target_product_id = 'other'"))
-            .rowCount,
-        ).toBe(0);
+        // Target may only update share consent status, never tamper with target_product_id.
+        await expect(
+          client.query("update product_review_group_share set target_product_id = 'other'"),
+        ).rejects.toMatchObject({ code: "42501" });
       });
 
       // B cannot forge a share owned by A, nor add members to A's group.

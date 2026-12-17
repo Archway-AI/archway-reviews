@@ -178,15 +178,16 @@ describe("Shopify checkout render bridge", () => {
   });
 
   it("accepts the inclusive skew boundaries and requires canonical JWT segments", () => {
-    const jwt = token({ exp: now - 60, sub: "buyer" });
+    const jwt = token({ exp: now - 10, sub: "buyer" });
     const options = { clientId, clientSecret, nowSec: now };
     expect(verifyShopifySessionToken(jwt, options)).toMatchObject({
       ok: true,
       shopDomain: shop,
       sub: "buyer",
     });
-    expect(verifyShopifySessionToken(token({ nbf: now + 60 }), options).ok).toBe(true);
-    expect(verifyShopifySessionToken(jwt, { ...options, clockSkewSec: 59 }).ok).toBe(false);
+    expect(verifyShopifySessionToken(token({ nbf: now + 10 }), options).ok).toBe(true);
+    expect(verifyShopifySessionToken(token({ exp: now - 11 }), options).ok).toBe(false);
+    expect(verifyShopifySessionToken(jwt, { ...options, clockSkewSec: 9 }).ok).toBe(false);
     for (const suffix of ["=", ".", ".fourth"]) {
       expect(verifyShopifySessionToken(jwt + suffix, options).ok).toBe(false);
     }

@@ -417,7 +417,7 @@ describe("outbound webhooks and billing", () => {
         destroy() {},
         end(body: string) {
           written = body;
-          callback({ statusCode: 301, resume() {} });
+          callback({ statusCode: 301, resume() {}, destroy() {} });
         },
       };
     }) as unknown as typeof httpsRequest;

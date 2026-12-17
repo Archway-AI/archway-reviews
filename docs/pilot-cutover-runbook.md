@@ -30,10 +30,12 @@ Each step has a **Verify** line. Do not continue past a failed verification.
    grant select, insert, update, delete on all tables in schema public to reviews_app;
    grant usage, select on all sequences in schema public to reviews_app;
 
-   -- Narrow SECURITY DEFINER lookup used to resolve rotating feed tokens before tenant context
-   -- is set. This is the only route by which the app role may read feed_token across tenants.
+   -- Narrow SECURITY DEFINER lookups used before tenant context is set. These are the only
+   -- routes by which the app role may resolve feed tokens or Commerce tenants across tenants.
    revoke all on function resolve_feed_token(text, text, timestamptz) from public;
    grant execute on function resolve_feed_token(text, text, timestamptz) to reviews_app;
+   revoke all on function resolve_installed_commerce_tenant(text, uuid) from public;
+   grant execute on function resolve_installed_commerce_tenant(text, uuid) to reviews_app;
 
    -- Future migrations run as the owner; keep the app role's grants current.
    alter default privileges in schema public
@@ -52,7 +54,9 @@ select rolname, rolbypassrls, rolsuper from pg_roles where rolname = 'reviews_ap
 -- expect rolbypassrls = false, rolsuper = false
 select has_function_privilege('reviews_app',
   'resolve_feed_token(text, text, timestamptz)', 'execute');
--- expect true
+select has_function_privilege('reviews_app',
+  'resolve_installed_commerce_tenant(text, uuid)', 'execute');
+-- expect true for both
 select relname from pg_class
 where relkind = 'r' and relnamespace = 'public'::regnamespace
   and relrowsecurity and not relforcerowsecurity;

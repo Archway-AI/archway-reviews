@@ -47,12 +47,17 @@ export interface ProductGroup {
   readonly updatedAt: Date;
 }
 
+export type ProductGroupShareStatus = "pending" | "accepted" | "revoked";
+
 export interface ProductGroupShare {
   readonly id: string;
   readonly ownerTenantId: string;
   readonly groupId: string;
   readonly targetTenantId: string;
   readonly targetProductId: string;
+  readonly status: ProductGroupShareStatus;
+  readonly acceptedAt: Date | null;
+  readonly revokedAt: Date | null;
   readonly createdAt: Date;
 }
 

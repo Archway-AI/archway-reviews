@@ -278,7 +278,12 @@ export function createAdminExperimentsHandler(deps: {
         parts[2] === "experiments" &&
         parts[4] === "report"
       ) {
-        const experimentId = decodeURIComponent(parts[3] ?? "");
+        let experimentId: string;
+        try {
+          experimentId = decodeURIComponent(parts[3] ?? "");
+        } catch {
+          return respond(404, { error: "not_found" });
+        }
         const report = await deps.cro.experimentLiftReport(auth.tenantId, experimentId);
         return respond(200, report);
       }
@@ -290,6 +295,7 @@ export function createAdminExperimentsHandler(deps: {
         parts[2] === "experiments" &&
         parts[3] === "rollup"
       ) {
+        if (auth.actor.kind !== "person") return respond(403, { error: "actor_not_allowed" });
         const result = await deps.cro.refreshDailyRollups(auth.tenantId);
         return respond(200, result);
       }

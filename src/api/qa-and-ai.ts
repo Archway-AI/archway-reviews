@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { isSafeKey } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
@@ -29,6 +30,17 @@ interface AdminQaAndAiHandlerDeps {
 }
 
 const notFound = () => jsonResponse(404, { error: "not_found" });
+const MAX_RATE_BUCKETS = 4096;
+
+function publicCacheJson(body: unknown, productId: string): Response {
+  const headers: Record<string, string> = {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "public, max-age=60, s-maxage=300",
+    "x-content-type-options": "nosniff",
+  };
+  if (isSafeKey(productId)) headers["surrogate-key"] = `product:${productId}`;
+  return new Response(JSON.stringify(body), { status: 200, headers });
+}
 
 async function readAuthoredText(request: Request) {
   const input = await readJsonBody(request);
@@ -57,11 +69,22 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
     const now = clock?.now().getTime() ?? Date.now();
     const cutoff = now - 60_000;
     const recent = (buckets.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (!buckets.has(key) && buckets.size >= MAX_RATE_BUCKETS) {
+      for (const [k, timestamps] of buckets) {
+        if (timestamps.every((ts) => ts <= cutoff)) buckets.delete(k);
+      }
+      if (buckets.size >= MAX_RATE_BUCKETS) {
+        const oldest = buckets.keys().next().value;
+        if (oldest !== undefined) buckets.delete(oldest);
+      }
+    }
     if (recent.length >= rateLimit) {
+      buckets.delete(key);
       buckets.set(key, recent);
       return false;
     }
     recent.push(now);
+    buckets.delete(key);
     buckets.set(key, recent);
     return true;
   }
@@ -119,18 +142,21 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
       if (!tenant) return notFound();
       switch (match[3]) {
         case "qa":
-          return jsonResponse(
-            200,
+          return publicCacheJson(
             await qaAndAi.listPublishedQa(tenant.id, productId, {
               limit: Number(url.searchParams.get("limit") ?? 50),
               offset: Number(url.searchParams.get("offset") ?? 0),
             }),
+            productId,
           );
         case "attributes":
-          return jsonResponse(200, await qaAndAi.getProductAttributeSummary(tenant.id, productId));
+          return publicCacheJson(
+            await qaAndAi.getProductAttributeSummary(tenant.id, productId),
+            productId,
+          );
         case "summary-ai": {
           const summary = await qaAndAi.getProductAiSummary(tenant.id, productId);
-          return summary ? jsonResponse(200, summary) : notFound();
+          return summary ? publicCacheJson(summary, productId) : notFound();
         }
         default:
           return notFound();

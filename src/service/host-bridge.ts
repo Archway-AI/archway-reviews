@@ -20,13 +20,44 @@ import type pg from "pg";
 import { mapShopifySubscriptionStatus } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { isRecord } from "../domain/policy.ts";
+import { withTenantTransaction } from "../store/db.ts";
 import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
+import {
+  DEFAULT_ADMIN_API_VERSION,
+  postAdminGraphql,
+  type ResolveShopSession,
+} from "./host-rating-adapters.ts";
 import type { IncentiveService } from "./incentives.ts";
 import type { QaAndAiService } from "./qa-and-ai.ts";
+import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { planFromShopifySubscriptionName, type BillingService } from "./webhooks-and-billing.ts";
+
+const ACTIVE_SUBSCRIPTIONS_QUERY = `query ArchwayVerifyActiveSubscriptions {
+  currentAppInstallation {
+    activeSubscriptions {
+      id
+      name
+      status
+      test
+      currentPeriodEnd
+    }
+  }
+}`;
+
+interface ActiveSubscriptionsPayload {
+  readonly currentAppInstallation?: {
+    readonly activeSubscriptions?: readonly {
+      readonly id?: string | null;
+      readonly name?: string | null;
+      readonly status?: string | null;
+      readonly test?: boolean | null;
+      readonly currentPeriodEnd?: string | null;
+    }[];
+  } | null;
+}
 
 export interface HostWebhookBridgeDeps {
   readonly host: HostAdapter;
@@ -36,7 +67,12 @@ export interface HostWebhookBridgeDeps {
   readonly cro: CheckoutCroService;
   readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
   readonly incentives?: Pick<IncentiveService, "eraseForReview">;
+  readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
   readonly billing?: Pick<BillingService, "recordSubscriptionUpdate">;
+  readonly resolveShopSession?: ResolveShopSession;
+  readonly billingTestMode?: boolean;
+  readonly fetchImpl?: typeof fetch;
+  readonly apiVersion?: string;
   readonly custody: Pick<TokenCustody, "get">;
   readonly clock: Clock;
   readonly deliveries?: DeliveryLog;
@@ -165,6 +201,25 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
   const hostKind = deps.host.id === "commerce" ? "commerce" : "shopify";
   const keyToTenantId = new Map<string, string>();
   const verifiedPayloadEmail = new AsyncLocalStorage<string | null>();
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
+
+  async function redactShopTenant(tenantId: string): Promise<void> {
+    const accepted = await deps.core.requestTenantRedaction(tenantId);
+    if (!accepted) return;
+    await deps.core.processTenantRedaction(tenantId, {
+      onReviewErased: async (reviewId) => {
+        await deps.incentives?.eraseForReview(tenantId, reviewId);
+      },
+      ...(deps.ratingSync
+        ? {
+            drainCacheInvalidations: async () => {
+              await deps.ratingSync!.drainOutbox(tenantId, { skipHostMetafields: true });
+            },
+          }
+        : {}),
+    });
+  }
 
   function resolveReviewsTenantId(tenantKey: TenantKey): string {
     const mapped = keyToTenantId.get(tenantKeyToString(tenantKey));
@@ -205,6 +260,11 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         for (const id of await deps.core.eraseReviewsForCustomer(tenantId, req.customerId)) {
           erasedReviewIds.add(id);
         }
+        if (req.ordersToRedact && req.ordersToRedact.length > 0) {
+          for (const id of await deps.core.eraseReviewsForOrders(tenantId, req.ordersToRedact)) {
+            erasedReviewIds.add(id);
+          }
+        }
         await deps.qaAndAi?.eraseQaForCustomer(tenantId, req.customerId);
         for (const email of emails) {
           for (const id of await deps.core.eraseReviewsForEmail(tenantId, email)) {
@@ -221,13 +281,56 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           [...emails],
           req.ordersToRedact,
         );
+
+        const orderIds = req.ordersToRedact ?? [];
+        const reviewIdList = [...erasedReviewIds];
+        const deletedCro = await withTenantTransaction(deps.pool, tenantId, async (db) => {
+          await db.query(
+            `update outbound_webhook_delivery
+             set payload_json = '{}'::jsonb,
+                 status = case when status in ('pending', 'failed') then 'dead_letter' else status end
+             where tenant_id = $1
+               and (
+                 payload_json->>'customerId' = $2
+                 or payload_json->>'reviewId' = any($3::text[])
+                 or payload_json->>'orderId' = any($4::text[])
+               )`,
+            [tenantId, req.customerId, reviewIdList, [...orderIds]],
+          );
+          if (orderIds.length === 0) return false;
+          const delAttr = await db.query<{ cartToken: string | null }>(
+            `delete from checkout_cro_order_attribution
+             where tenant_id = $1 and order_id = any($2::text[])
+             returning cart_token as "cartToken"`,
+            [tenantId, [...orderIds]],
+          );
+          const cartTokens = [
+            ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
+          ];
+          if (cartTokens.length > 0) {
+            await db.query(
+              `delete from checkout_cro_exposure
+               where tenant_id = $1 and cart_token = any($2::text[])`,
+              [tenantId, cartTokens],
+            );
+          }
+          return (delAttr.rowCount ?? 0) > 0;
+        });
+        if (deletedCro) {
+          await deps.cro.refreshDailyRollups(tenantId);
+        }
+        // Finalize any erased reviews that have zero open outbox jobs right away.
+        await deps.core.finalizePendingErasures(tenantId);
       } else {
-        const { rows } = await deps.pool.query(
-          `select id, product_id as "productId", state, submitted_at as "submittedAt"
-           from review
-           where tenant_id = $1 and author_customer_id = $2`,
-          [tenantId, req.customerId],
-        );
+        const rows = await withTenantTransaction(deps.pool, tenantId, async (db) => {
+          const res = await db.query(
+            `select id, product_id as "productId", state, submitted_at as "submittedAt"
+             from review
+             where tenant_id = $1 and author_customer_id = $2`,
+            [tenantId, req.customerId],
+          );
+          return res.rows;
+        });
         await deps.onDataRequest?.({
           tenantId,
           customerId: req.customerId,
@@ -237,9 +340,15 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       }
     },
     onShopLifecycle: async (event) => {
+      const tenantId = resolveReviewsTenantId(event.tenant);
       if (event.topic === "app/uninstalled") {
-        // Persist the uninstall and stop every queued request before any further dispatch.
-        await deps.requests.handleAppUninstalled(resolveReviewsTenantId(event.tenant));
+        // Ignore a spoofed/stale uninstall event if host-kit confirmed the install is still live.
+        const hostStatus = (event as { hostAnswer?: { status?: string } }).hostAnswer?.status;
+        if (hostStatus !== "live") {
+          await deps.requests.handleAppUninstalled(tenantId);
+        }
+      } else if (event.topic === "shop/redact") {
+        await redactShopTenant(tenantId);
       }
       await deps.onShopLifecycle?.(event);
     },
@@ -307,6 +416,10 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
         if (!body || body.id === undefined || body.id === null) return;
+        const isFulfilledPayload =
+          body.fulfillment_status === "fulfilled" ||
+          (Array.isArray(body.fulfillments) && body.fulfillments.length > 0);
+        if (!isFulfilledPayload) return;
         await deps.requests.handleOrderFulfilled(tenantId, String(body.id));
       },
 
@@ -314,6 +427,11 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
         if (!body || body.id === undefined || body.id === null) return;
+        const isCancelledPayload =
+          body.cancelled_at != null ||
+          body.cancel_reason != null ||
+          body.financial_status === "voided";
+        if (!isCancelledPayload) return;
         await deps.requests.handleOrderCancelled(tenantId, String(body.id));
       },
 
@@ -362,22 +480,71 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const body = parseJsonObject(event.rawBody);
         const sub = body && isRecord(body.app_subscription) ? body.app_subscription : null;
         if (!sub || typeof sub.status !== "string" || typeof sub.name !== "string") return;
+        if (sub.test === true && deps.billingTestMode !== true) return;
         const parsedPlan = planFromShopifySubscriptionName(sub.name);
         if (!parsedPlan) return;
-        const status = mapShopifySubscriptionStatus(sub.status);
-        const externalSubscriptionId =
+        let status = mapShopifySubscriptionStatus(sub.status);
+        let planTier = parsedPlan.planTier;
+        let billingInterval = parsedPlan.billingInterval;
+        let externalSubscriptionId =
           typeof sub.admin_graphql_api_id === "string" && sub.admin_graphql_api_id.trim()
             ? sub.admin_graphql_api_id.trim()
             : null;
-        const currentPeriodEnd =
+        let currentPeriodEnd =
           typeof sub.current_period_end === "string" &&
           !Number.isNaN(Date.parse(sub.current_period_end))
             ? new Date(sub.current_period_end)
             : null;
+
+        // Shopify does not sign `X-Shopify-Shop-Domain`; when an authoritative OAuth session exists
+        // for the resolved tenant, verify subscription truth directly against Shopify Admin GraphQL.
+        if (hostKind === "shopify" && deps.resolveShopSession) {
+          const session = await deps.resolveShopSession(tenantId);
+          if (session) {
+            const data = await postAdminGraphql<ActiveSubscriptionsPayload>(
+              fetchImpl,
+              session,
+              apiVersion,
+              ACTIVE_SUBSCRIPTIONS_QUERY,
+              {},
+            );
+            const activeSubs = data.currentAppInstallation?.activeSubscriptions ?? [];
+            const matched = activeSubs.find(
+              (entry) =>
+                (externalSubscriptionId !== null && entry.id === externalSubscriptionId) ||
+                (externalSubscriptionId === null && entry.name === sub.name),
+            );
+            if (status === "active" || status === "trial") {
+              if (!matched) return;
+              if (matched.test === true && deps.billingTestMode !== true) return;
+              const verifiedPlan = matched.name
+                ? planFromShopifySubscriptionName(matched.name)
+                : null;
+              if (!verifiedPlan) return;
+              planTier = verifiedPlan.planTier;
+              billingInterval = verifiedPlan.billingInterval;
+              status = mapShopifySubscriptionStatus(matched.status ?? sub.status);
+              externalSubscriptionId = matched.id ?? externalSubscriptionId;
+              currentPeriodEnd =
+                typeof matched.currentPeriodEnd === "string" &&
+                !Number.isNaN(Date.parse(matched.currentPeriodEnd))
+                  ? new Date(matched.currentPeriodEnd)
+                  : currentPeriodEnd;
+            } else if (
+              (status === "cancelled" || status === "frozen") &&
+              matched &&
+              mapShopifySubscriptionStatus(matched.status ?? "") === "active"
+            ) {
+              // Refute spoofed cancellation/freeze when Shopify reports the subscription still active.
+              return;
+            }
+          }
+        }
+
         await deps.billing.recordSubscriptionUpdate(tenantId, {
           host: hostKind,
-          planTier: parsedPlan.planTier,
-          billingInterval: parsedPlan.billingInterval,
+          planTier,
+          billingInterval,
           status,
           externalSubscriptionId,
           currentPeriodEnd,

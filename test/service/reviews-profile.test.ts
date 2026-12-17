@@ -2,7 +2,12 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { DEFAULT_PUBLISH_POLICY } from "../../src/domain/policy.ts";
+import {
+  DEFAULT_REQUEST_POLICY,
+  REVIEWS_PROFILE_SCHEMA_VERSION,
+} from "../../src/domain/reviews-profile.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
 import { agent, createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
 const pilotFixturePath = join(
@@ -95,14 +100,31 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
   });
 
   it("backfills a pre-0003 profile from live policies and supports an approved retry", async () => {
-    const { id } = await w.core.createTenant({ host: "commerce", shopKey: "old.example.com" });
+    const now = w.clock.now();
     const legacy = {
       schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
       publishPolicy: { deadline_days: 5 },
       requestPolicy: { delayDays: 3 },
     };
-    await w.core.applyProfile(id, legacy, await w.core.planProfile(id, legacy), lead);
-    await w.pool.query("delete from tenant_profile_revision where tenant_id = $1", [id]);
+    const { rows } = await w.pool.query<{ id: string }>(
+      `insert into tenant (host, shop_key, public_key, created_at)
+       values ('commerce', 'old.example.com', 'pk_pre0003_legacy_backfill', $1)
+       returning id`,
+      [now],
+    );
+    const id = rows[0]!.id;
+    await withTenantTransaction(w.pool, id, async (db) => {
+      await db.query(
+        `insert into publish_policy (tenant_id, version, config, approved_by_id, approved_by_role, created_at)
+         values ($1, 1, $2::jsonb, 'lead-1', 'lead', $3)`,
+        [id, JSON.stringify({ ...DEFAULT_PUBLISH_POLICY, deadline_days: 5 }), now],
+      );
+      await db.query(
+        `insert into request_policy (tenant_id, version, config, approved_by_id, approved_by_role, created_at)
+         values ($1, 1, $2::jsonb, 'lead-1', 'lead', $3)`,
+        [id, JSON.stringify({ ...DEFAULT_REQUEST_POLICY, delayDays: 3 }), now],
+      );
+    });
     const before = await w.core.exportProfile(id);
     expect(before.version).toBe(1);
     const plan = await w.core.planProfile(id, pilotFixture);
