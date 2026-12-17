@@ -147,6 +147,7 @@ function mapError(error: unknown): Response {
     }
     if (error.code === "stale_revision") return respond(410, { error: "expired_token" });
     if (error.code === "not_found") return respond(404, { error: "not_found" });
+    if (error.code === "illegal_transition") return respond(409, { error: "illegal_transition" });
     if (error.code === "command_conflict") return respond(429, { error: "rate_limited" });
     if (error.code === "invalid_content") {
       const detail = isRecord(error.detail) ? error.detail : undefined;

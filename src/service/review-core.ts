@@ -431,7 +431,9 @@ async function applyDecision(
   actor: Actor,
   commandId: string,
   now: Date,
-): Promise<DecisionRecord> {
+): Promise<{ readonly record: DecisionRecord; readonly replayed: boolean }> {
+  // Erasure is terminal: even a late replay of a pre-erasure commandId must fail closed.
+  if (review.state === "erased") throw new ReviewError("illegal_transition");
   const replay = await decisionByCommandId(db, review.tenantId, commandId);
   if (replay) {
     const same =
@@ -443,7 +445,7 @@ async function applyDecision(
         : true) &&
       (command.action === "revert" ? replay.revertsDecisionId === command.decisionId : true);
     if (!same) throw new ReviewError("command_conflict");
-    return replay;
+    return { record: replay, replayed: true };
   }
 
   const awaitingRevision = review.state === "published";
@@ -612,7 +614,7 @@ async function applyDecision(
       now,
     });
   }
-  return record;
+  return { record, replayed: false };
 }
 
 /**
@@ -628,7 +630,8 @@ async function applyChangeReason(
   actor: Actor,
   commandId: string,
   now: Date,
-): Promise<DecisionRecord> {
+): Promise<{ readonly record: DecisionRecord; readonly replayed: boolean }> {
+  if (review.state === "erased") throw new ReviewError("illegal_transition");
   const replay = await decisionByCommandId(db, review.tenantId, commandId);
   if (replay) {
     const same =
@@ -637,7 +640,7 @@ async function applyChangeReason(
       (replay.action === "reject" || replay.action === "unpublish") &&
       replay.revertsDecisionId === null;
     if (!same) throw new ReviewError("command_conflict");
-    return replay;
+    return { record: replay, replayed: true };
   }
   const target = isUuid(command.decisionId)
     ? await decisionById(db, review.tenantId, review.id, command.decisionId)
@@ -1131,7 +1134,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const outcome = await ttx(tenantId, async (db) => {
           const review = await lockOrThrow(db, tenantId, reviewId);
           const command = parsed.value;
-          const decision =
+          const { record: decision, replayed } =
             command.action === "change_reason"
               ? await applyChangeReason(db, review, command, actor, commandId, clock.now())
               : await applyDecision(db, review, command, actor, commandId, clock.now());
@@ -1144,6 +1147,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
               }
             | undefined;
           if (
+            !replayed &&
             deps.onReviewEvent &&
             (decision.action === "publish" || decision.action === "reject")
           ) {
@@ -1156,15 +1160,21 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
               `select r.author_customer_id as "customerId",
                  (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
                  coalesce((r.incentive->>'disclosed')::boolean, false) as "incentiveDisclosed",
-                 exists (select 1 from review_media m where m.tenant_id = r.tenant_id and m.review_id = r.id) as "hasMedia"
+                 exists (
+                   select 1 from review_media m
+                   where m.tenant_id = r.tenant_id
+                     and m.review_id = r.id
+                     and ($3::text <> 'publish' or m.status = 'published')
+                 ) as "hasMedia"
                from review r where r.tenant_id = $1 and r.id = $2`,
-              [tenantId, review.id],
+              [tenantId, review.id, decision.action],
             );
             meta = detail.rows[0];
           }
-          return { decision, productId: review.productId, meta };
+          return { decision, replayed, productId: review.productId, meta };
         });
         if (
+          !outcome.replayed &&
           deps.onReviewEvent &&
           (outcome.decision.action === "publish" || outcome.decision.action === "reject")
         ) {
@@ -1234,14 +1244,16 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           const row = await queueRow(db, tenantId, id);
           if (!row) return undefined;
           if (!isOverdue(deadlineSince(row), now, days)) return undefined;
-          return applyDecision(
-            db,
-            review,
-            { action: "publish", revision: review.currentRevision },
-            { kind: "rule", name: "deadline", policyVersion: policy.version },
-            `deadline:${review.id}:${review.currentRevision}`,
-            now,
-          );
+          return (
+            await applyDecision(
+              db,
+              review,
+              { action: "publish", revision: review.currentRevision },
+              { kind: "rule", name: "deadline", policyVersion: policy.version },
+              `deadline:${review.id}:${review.currentRevision}`,
+              now,
+            )
+          ).record;
         });
         if (record) decided.push(record);
       }
