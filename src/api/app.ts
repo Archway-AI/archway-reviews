@@ -90,6 +90,7 @@ export function createReviewsAppHandler(
   const collection = createCollectionHandler({
     collection: deps.collection,
     requests: deps.requests,
+    ...(deps.qaAndAi ? { qaAndAi: deps.qaAndAi } : {}),
   });
   const googleFeed = createGoogleFeedHandler({ feed: deps.feed });
   const mcp = createMcpHttpHandler({ mcp: deps.mcp, authenticate: deps.authenticateAdmin });
@@ -126,7 +127,7 @@ export function createReviewsAppHandler(
       })
     : null;
   const publicQaAndAi = deps.qaAndAi
-    ? createPublicQaAndAiHandler({ pool: deps.pool, qaAndAi: deps.qaAndAi })
+    ? createPublicQaAndAiHandler({ pool: deps.pool, qaAndAi: deps.qaAndAi, clock: deps.clock })
     : null;
   const adminQaAndAi = deps.qaAndAi
     ? createAdminQaAndAiHandler({

@@ -130,6 +130,13 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     personOnly: false,
   },
   {
+    name: "reviews_qa_queue",
+    description:
+      "List tenant-scoped Product Q&A questions by moderation state (default: pending) for review before publishing.",
+    readOnly: true,
+    personOnly: true,
+  },
+  {
     name: "reviews_qa_moderate",
     description: "Publish or hide a Product Q&A question (person-only).",
     readOnly: false,
@@ -178,6 +185,7 @@ const PRODUCT_GROUP_TOOLS: ReadonlySet<string> = new Set([
 
 const QA_AND_AI_TOOLS: ReadonlySet<string> = new Set([
   "reviews_qa_list",
+  "reviews_qa_queue",
   "reviews_qa_moderate",
   "reviews_qa_answer",
   "reviews_attributes_summary",
@@ -381,6 +389,31 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
             ...(args.limit !== undefined ? { limit: args.limit } : {}),
             ...(args.offset !== undefined ? { offset: args.offset } : {}),
           });
+        }
+
+        case "reviews_qa_queue": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          const state = args.state ?? "pending";
+          if (
+            (state !== "pending" && state !== "published" && state !== "hidden") ||
+            (args.productId !== undefined && typeof args.productId !== "string") ||
+            (args.limit !== undefined && typeof args.limit !== "number") ||
+            (args.offset !== undefined && typeof args.offset !== "number")
+          ) {
+            throw new ReviewError("invalid_command", {
+              field: "state|productId|limit|offset",
+            });
+          }
+          return qaAndAi().listAdminQuestions(
+            auth.tenantId,
+            {
+              state,
+              ...(args.productId !== undefined ? { productId: args.productId } : {}),
+              ...(args.limit !== undefined ? { limit: args.limit } : {}),
+              ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            },
+            auth.actor,
+          );
         }
 
         case "reviews_qa_moderate": {

@@ -313,10 +313,9 @@ describe("Shopify checkout network budget", () => {
 
 const signal = (value: unknown) => ({ value, subscribe: vi.fn() });
 
-it("writes the control assignment in checkout without displaying a block or losing other experiments", async () => {
+it("writes independently keyed attributes so concurrent checkout experiments never clobber each other", async () => {
   const applyAttributeChange = vi.fn();
   const replaceChildren = vi.fn();
-  const key = "checkout_experiments";
   vi.stubGlobal("document", { body: { replaceChildren } });
   vi.stubGlobal("shopify", {
     settings: signal({ api_base_url: apiBaseUrl, slot: cart.slot }),
@@ -324,14 +323,14 @@ it("writes the control assignment in checkout without displaying a block or losi
     sessionToken: { get: async () => "fixture" },
     cost: { subtotalAmount: signal({ amount: 49.99, currencyCode: "USD" }) },
     lines: signal([]),
-    attributes: signal([{ key, value: JSON.stringify({ other: "A" }) }]),
+    attributes: signal([{ key: "archway_exp_other", value: "A" }]),
     instructions: signal({ attributes: { canUpdateAttributes: true } }),
     applyAttributeChange,
   });
   vi.stubGlobal("fetch", async () =>
     Response.json({
       blocks: [{ type: "control_holdout" }],
-      cartAttributes: { [key]: JSON.stringify({ pilot: "control" }) },
+      cartAttributes: { checkout_experiments: JSON.stringify({ pilot: "control" }) },
     }),
   );
   try {
@@ -339,11 +338,57 @@ it("writes the control assignment in checkout without displaying a block or losi
     await vi.waitFor(() =>
       expect(applyAttributeChange).toHaveBeenCalledWith({
         type: "updateAttribute",
-        key,
-        value: JSON.stringify({ other: "A", pilot: "control" }),
+        key: "archway_exp_pilot",
+        value: "control",
       }),
     );
     expect(replaceChildren).toHaveBeenCalledWith();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("projects callout_banner blocks and bounds stalled sessionToken.get() within the checkout budget", async () => {
+  const nodes = buildShopifyCheckoutViewModel({
+    blocks: [
+      {
+        id: "b1",
+        slot: "before_express_checkout",
+        order: 0,
+        type: "callout_banner",
+        tone: "success",
+        title: "<b>Free Returns</b>",
+        body: "30-day guarantee",
+      },
+    ],
+  });
+  expect(nodes).toEqual([
+    {
+      type: "callout_banner",
+      tone: "success",
+      title: "Free Returns",
+      body: "30-day guarantee",
+    },
+  ]);
+
+  const replaceChildren = vi.fn();
+  const fetchSpy = vi.fn();
+  vi.stubGlobal("document", { body: { replaceChildren } });
+  vi.stubGlobal("shopify", {
+    settings: signal({ api_base_url: apiBaseUrl, slot: cart.slot }),
+    checkoutToken: signal(cart.cartToken),
+    sessionToken: { get: () => new Promise<string>(() => {}) },
+    cost: { subtotalAmount: signal({ amount: 49.99, currencyCode: "USD" }) },
+    lines: signal([]),
+    attributes: signal([]),
+    instructions: signal({ attributes: { canUpdateAttributes: true } }),
+    applyAttributeChange: vi.fn(),
+  });
+  vi.stubGlobal("fetch", fetchSpy);
+  try {
+    checkoutBlocks({ budgetMs: 15 });
+    await vi.waitFor(() => expect(replaceChildren).toHaveBeenCalledWith());
+    expect(fetchSpy).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllGlobals();
   }

@@ -108,6 +108,44 @@ export function createQaAndAiService({
         throw new ReviewError("invalid_command");
       return run(tenant, (db) => store.publishedQa(db, tenant, product, limit, offset));
     },
+    async listAdminQuestions(
+      tenant: string,
+      {
+        state = "pending",
+        productId,
+        limit = 50,
+        offset = 0,
+      }: {
+        state?: "pending" | "published" | "hidden";
+        productId?: string;
+        limit?: number;
+        offset?: number;
+      } = {},
+      actor: Actor,
+    ) {
+      person(actor);
+      if (state !== "pending" && state !== "published" && state !== "hidden") {
+        throw new ReviewError("invalid_command");
+      }
+      if (
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > 100 ||
+        !Number.isSafeInteger(offset) ||
+        offset < 0
+      ) {
+        throw new ReviewError("invalid_command");
+      }
+      const normalizedProduct = productId === undefined ? undefined : safeText(productId, 1, 512);
+      return run(tenant, (db) =>
+        store.listQuestionsForAdmin(db, tenant, {
+          state,
+          ...(normalizedProduct !== undefined ? { productId: normalizedProduct } : {}),
+          limit,
+          offset,
+        }),
+      );
+    },
     async eraseQaForEmail(tenant: string, email: string) {
       return run(tenant, async (db) => {
         const keys = await store.emailKeys(db, tenant);
@@ -117,6 +155,11 @@ export function createQaAndAiService({
           keys.map(({ key }) => emailHmac(keyring, tenant, email, key).hmac),
         );
       });
+    },
+    async eraseQaForCustomer(tenant: string, customerId: string) {
+      const normalized = customerId.trim();
+      if (!normalized) return 0;
+      return run(tenant, (db) => store.eraseAnswersByAuthor(db, tenant, normalized));
     },
     async setReviewAttributes(tenant: string, id: string, attributes: unknown) {
       checkId(id);

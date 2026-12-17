@@ -171,7 +171,7 @@ describe("parseKlaviyoCsv", () => {
     });
   });
 
-  it("accepts body / reply / reply_date / media_urls aliases", () => {
+  it("accepts body / reply / reply_date / media_urls aliases and official state / image_urls / replied_at columns", () => {
     const [row] = parseKlaviyoCsv(
       [
         "id,rating,body,author,product_id,reply,reply_date,media_urls",
@@ -183,6 +183,19 @@ describe("parseKlaviyoCsv", () => {
       replyBody: "Thanks",
       replyDate: new Date("2026-10-10"),
       imageUrls: ["https://cdn.klaviyo.com/a.jpg", "https://cdn.klaviyo.com/b.jpg"],
+    });
+
+    const [official] = parseKlaviyoCsv(
+      [
+        "id,state,rating,content,author,product_id,image_urls,public_reply,replied_at",
+        'k-10,unpublished,4,Private draft,Uma,444,"https://cdn.klaviyo.com/u1.jpg,https://cdn.klaviyo.com/u2.jpg",Received,2026-11-09',
+      ].join("\n"),
+    );
+    expect(official).toMatchObject({
+      sourceStatus: "hidden",
+      replyBody: "Received",
+      replyDate: new Date("2026-11-09"),
+      imageUrls: ["https://cdn.klaviyo.com/u1.jpg", "https://cdn.klaviyo.com/u2.jpg"],
     });
   });
 });
@@ -234,6 +247,16 @@ describe("parseReviewsIoCsv", () => {
       ["product", "555"],
     ]);
     expect(typed[0]!.imageUrls).toEqual(["https://media.reviews.io/9.jpg"]);
+
+    const standardExport = parseReviewsIoCsv(
+      ["id,product_id,rating,review,Name,Date", "r-11,555,5,Great fit,Valerie,2026-10-15"].join(
+        "\n",
+      ),
+    );
+    expect(standardExport[0]).toMatchObject({
+      authorName: "Valerie",
+      submittedAt: new Date("2026-10-15"),
+    });
   });
 });
 

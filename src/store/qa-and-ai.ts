@@ -77,6 +77,14 @@ export async function insertAnswer(
      and ($3 = 'merchant' or exists (
        select 1 from review r where r.tenant_id = q.tenant_id and r.product_id = q.product_id
        and r.author_customer_id = $4 and r.app_verification_status = 'verified_buyer' and r.state <> 'erased'
+     ) or exists (
+       select 1 from review_request_order o
+       where o.tenant_id = q.tenant_id and o.customer_id = $4
+         and o.revoked_at is null and o.cancelled_at is null and o.is_test_order = false
+         and exists (
+           select 1 from jsonb_array_elements(o.items) item
+           where item->>'productId' = q.product_id
+         )
      )) for update of q
      returning id, author_kind as "authorKind", author_display_name as "authorDisplayName", body, created_at as "createdAt"`,
     [tenant, id, kind, author, name, body, now],
@@ -106,6 +114,32 @@ export async function publishedQa(
   ).rows;
 }
 
+export async function listQuestionsForAdmin(
+  db: Db,
+  tenant: string,
+  options: {
+    readonly state: "pending" | "published" | "hidden";
+    readonly productId?: string;
+    readonly limit: number;
+    readonly offset: number;
+  },
+) {
+  const params: unknown[] = [tenant, options.state];
+  const productFilter =
+    options.productId !== undefined ? `and product_id = $${params.push(options.productId)}` : "";
+  const limitParam = `$${params.push(options.limit)}`;
+  const offsetParam = `$${params.push(options.offset)}`;
+  return (
+    await db.query<Question>(
+      `select ${questionFields}
+       from product_question
+       where tenant_id = $1 and state = $2 ${productFilter}
+       order by submitted_at desc, id limit ${limitParam} offset ${offsetParam}`,
+      params,
+    )
+  ).rows;
+}
+
 export async function emailKeys(db: Db, tenant: string) {
   return (
     await db.query<{ key: string }>(
@@ -122,6 +156,16 @@ export async function eraseQuestions(db: Db, tenant: string, hashes: string[]) {
      author_display_name = null, author_email_key_id = null, author_email_hmac = null, published_at = null
      where tenant_id = $1 and author_email_hmac = any($2::text[])`,
     [tenant, hashes],
+  );
+  return result.rowCount ?? 0;
+}
+
+export async function eraseAnswersByAuthor(db: Db, tenant: string, customerId: string) {
+  const result = await db.query(
+    `update product_answer set state = 'erased', body = '[erased]',
+     author_display_name = null, author_id = null
+     where tenant_id = $1 and author_kind = 'verified_buyer' and author_id = $2 and state <> 'erased'`,
+    [tenant, customerId],
   );
   return result.rowCount ?? 0;
 }

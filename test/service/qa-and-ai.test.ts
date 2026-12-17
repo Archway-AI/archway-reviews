@@ -407,4 +407,58 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
       db.release();
     }
   });
+
+  it("deletes review_attribute rows during finalizeErasure and rejects phone numbers in AI summaries", async () => {
+    const { id } = await w.tenant();
+    const r1 = await review(id, 2);
+    const r2 = await review(id, 4);
+    const r3 = await review(id, 5);
+    await qa.setReviewAttributes(id, r1, [fit]);
+    await qa.setReviewAttributes(id, r2, [{ ...fit, valueText: "True to size", numericScale: 3 }]);
+
+    await expect(
+      qa.generateProductSummary(id, productId, async () => ({
+        ...summary,
+        summaryText: "Call +1 (312) 555-0199 for replacement sleeves if stitching loosens.",
+      })),
+    ).rejects.toMatchObject({ code: "invalid_content", detail: { reason: "phone_not_allowed" } });
+
+    await expect(
+      qa.generateProductSummary(id, productId, async () => ({
+        ...summary,
+        criticalThemes: ["Call 312-555-0199 for support"],
+      })),
+    ).rejects.toMatchObject({ code: "invalid_content", detail: { reason: "phone_not_allowed" } });
+
+    // Date-stamped model IDs remain allowed even though summary text/themes block phone numbers.
+    const saved = await qa.generateProductSummary(id, productId, async () => ({
+      ...summary,
+      modelId: "claude-sonnet-20261215",
+    }));
+    expect(saved.modelId).toBe("claude-sonnet-20261215");
+
+    // Finalizing review erasure must delete review_attribute rows even though the review tombstone remains.
+    await w.core.eraseReview(id, r1);
+    await w.core.markOutboxDone(
+      id,
+      (await w.core.outbox(id, { open: true })).map((j) => j.id),
+    );
+    await w.core.finalizeErasure(id, r1);
+    const remaining = await qa.getProductAttributeSummary(id, productId);
+    expect(remaining).toEqual([
+      {
+        attributeKey: "fit",
+        label: "Fit",
+        totalResponses: 1,
+        averageScale: 3,
+        valueCounts: [{ value: "True to size", count: 1 }],
+      },
+    ]);
+    const rawCount = await w.pool.query<{ n: string }>(
+      "select count(*)::text as n from review_attribute where review_id = $1",
+      [r1],
+    );
+    expect(Number(rawCount.rows[0]!.n)).toBe(0);
+    expect(r3).toBeTruthy();
+  });
 });

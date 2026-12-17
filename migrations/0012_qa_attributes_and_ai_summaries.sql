@@ -29,6 +29,8 @@ create table product_answer (
   foreign key (tenant_id, question_id) references product_question (tenant_id, id) on delete cascade
 );
 create index answer_question on product_answer (tenant_id, question_id, created_at asc);
+create index answer_author on product_answer (tenant_id, author_id)
+  where author_id is not null;
 
 create table review_attribute (
   tenant_id uuid not null references tenant (id) on delete cascade,

@@ -1,4 +1,5 @@
 import type pg from "pg";
+import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
@@ -14,6 +15,10 @@ import type { AdminAuthContext } from "./admin-profile.ts";
 interface PublicQaAndAiHandlerDeps {
   readonly pool: pg.Pool;
   readonly qaAndAi: QaAndAiService;
+  readonly clock?: Clock;
+  /** Max public question submissions per IP+shop per 60s window. Default 10. */
+  readonly publicRateLimitPerMinute?: number;
+  readonly onHoneypotHit?: (meta: { readonly publicKey: string; readonly ip: string }) => void;
 }
 
 interface AdminQaAndAiHandlerDeps {
@@ -43,7 +48,24 @@ async function readAuthoredText(request: Request) {
   return { text, input };
 }
 
-export function createPublicQaAndAiHandler({ pool, qaAndAi }: PublicQaAndAiHandlerDeps) {
+export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
+  const { pool, qaAndAi, clock, onHoneypotHit } = deps;
+  const rateLimit = deps.publicRateLimitPerMinute ?? 10;
+  const buckets = new Map<string, number[]>();
+
+  function allowRate(key: string): boolean {
+    const now = clock?.now().getTime() ?? Date.now();
+    const cutoff = now - 60_000;
+    const recent = (buckets.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (recent.length >= rateLimit) {
+      buckets.set(key, recent);
+      return false;
+    }
+    recent.push(now);
+    buckets.set(key, recent);
+    return true;
+  }
+
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const match =
@@ -57,22 +79,45 @@ export function createPublicQaAndAiHandler({ pool, qaAndAi }: PublicQaAndAiHandl
       return notFound();
 
     try {
+      if (match[3] === "questions") {
+        const ip =
+          request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+          request.headers.get("cf-connecting-ip")?.trim() ||
+          "unknown";
+        if (!allowRate(`${publicKey}:${ip}`)) {
+          return jsonResponse(429, { error: "rate_limited" });
+        }
+        const input = await readJsonBody(request);
+        if (!input) throw new ReviewError("invalid_command");
+        if (typeof input.website === "string" && input.website.trim().length > 0) {
+          onHoneypotHit?.({ publicKey, ip });
+          return jsonResponse(202, { accepted: true });
+        }
+        if (
+          typeof input.body !== "string" ||
+          (input.authorDisplayName !== undefined && typeof input.authorDisplayName !== "string") ||
+          (input.email !== undefined && typeof input.email !== "string")
+        ) {
+          throw new ReviewError("invalid_command");
+        }
+        const tenant = await findTenantByPublicKey(pool, publicKey);
+        if (!tenant) return notFound();
+        return jsonResponse(
+          201,
+          await qaAndAi.submitQuestion(tenant.id, {
+            productId,
+            body: input.body,
+            ...(input.authorDisplayName !== undefined
+              ? { authorDisplayName: input.authorDisplayName }
+              : {}),
+            ...(input.email !== undefined ? { email: input.email } : {}),
+          }),
+        );
+      }
+
       const tenant = await findTenantByPublicKey(pool, publicKey);
       if (!tenant) return notFound();
       switch (match[3]) {
-        case "questions": {
-          const { text, input } = await readAuthoredText(request);
-          if (input.email !== undefined && typeof input.email !== "string")
-            throw new ReviewError("invalid_command");
-          return jsonResponse(
-            201,
-            await qaAndAi.submitQuestion(tenant.id, {
-              productId,
-              ...text,
-              ...(input.email !== undefined ? { email: input.email } : {}),
-            }),
-          );
-        }
         case "qa":
           return jsonResponse(
             200,
@@ -99,9 +144,42 @@ export function createPublicQaAndAiHandler({ pool, qaAndAi }: PublicQaAndAiHandl
 export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
   const { qaAndAi, summarizeProvider, draftProvider } = deps;
   return async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+    const pathname = url.pathname.replace(/\/+$/, "");
+
+    if (request.method === "GET" && pathname === "/v1/admin/qa/questions") {
+      try {
+        const auth = await deps.authenticate(request);
+        if (!auth) return jsonResponse(401, { error: "unauthorized" });
+        if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+        const stateParam = url.searchParams.get("state") ?? "pending";
+        if (stateParam !== "pending" && stateParam !== "published" && stateParam !== "hidden") {
+          throw new ReviewError("invalid_command");
+        }
+        const productIdParam = url.searchParams.get("productId") ?? undefined;
+        const limitParam = url.searchParams.get("limit");
+        const offsetParam = url.searchParams.get("offset");
+        return jsonResponse(
+          200,
+          await qaAndAi.listAdminQuestions(
+            auth.tenantId,
+            {
+              state: stateParam,
+              ...(productIdParam !== undefined ? { productId: productIdParam } : {}),
+              limit: limitParam === null ? 50 : Number(limitParam),
+              offset: offsetParam === null ? 0 : Number(offsetParam),
+            },
+            auth.actor,
+          ),
+        );
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
+
     const match =
-      /^\/v1\/admin\/(qa\/questions|reviews|ai\/products|ai\/reviews)\/([^/]+)\/([^/]+)\/?$/.exec(
-        new URL(request.url).pathname,
+      /^\/v1\/admin\/(qa\/questions|reviews|ai\/products|ai\/reviews)\/([^/]+)\/([^/]+)$/.exec(
+        pathname,
       );
     if (!match) return notFound();
     const id = decodePathSegment(match[2] ?? "");

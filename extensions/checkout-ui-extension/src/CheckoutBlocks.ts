@@ -86,6 +86,12 @@ type ViewNode =
   | { type: "rating_banner"; stars: string; score: string; label: string }
   | { type: "trust_grid"; columns: 1 | 2; items: { title: string; subtitle: string }[] }
   | {
+      type: "callout_banner";
+      tone: "info" | "success" | "warning" | "neutral";
+      title: string;
+      body: string;
+    }
+  | {
       type: "quote_card";
       heading: string;
       stars: string;
@@ -120,6 +126,14 @@ export function buildShopifyCheckoutViewModel(
             title: plain(title),
             subtitle: plain(subtitle),
           })),
+        });
+        break;
+      case "callout_banner":
+        nodes.push({
+          type,
+          tone: block.tone,
+          title: plain(block.title),
+          body: plain(block.body),
         });
         break;
       case "quote_card":
@@ -192,6 +206,13 @@ function renderNode(node: ViewNode): CheckoutElement {
     }
     return grid;
   }
+  if (node.type === "callout_banner") {
+    const banner = document.createElement("s-banner");
+    banner.setAttribute("tone", node.tone === "neutral" ? "auto" : node.tone);
+    if (node.title) banner.append(element("s-heading", node.title));
+    if (node.body) banner.append(element("s-text", node.body));
+    return banner;
+  }
   const card = document.createElement("s-stack");
   if (node.heading) card.append(element("s-heading", node.heading));
   card.append(
@@ -216,21 +237,45 @@ function parseObjectOrEmpty(raw: string | undefined): Record<string, unknown> {
   }
 }
 
+const CHECKOUT_BUDGET_MS = 800;
+const EXPERIMENT_ATTR_PREFIX = "archway_exp_";
+
 async function applyAssignment(assignment: string) {
   if (!shopify.instructions.value.attributes.canUpdateAttributes) return;
-  const key = "checkout_experiments";
-  const previous = shopify.attributes.value.find((attr) => attr.key === key)?.value;
-  const value = JSON.stringify({
-    ...parseObjectOrEmpty(previous),
-    ...parseObjectOrEmpty(assignment),
-  });
-  if (value !== previous)
-    await shopify.applyAttributeChange({ type: "updateAttribute", key, value });
+  const parsed = parseObjectOrEmpty(assignment);
+  for (const [experimentId, variantKey] of Object.entries(parsed)) {
+    if (!experimentId || typeof variantKey !== "string" || !variantKey) continue;
+    // Write one attribute per experiment so concurrent checkout blocks never overwrite each other.
+    const key = EXPERIMENT_ATTR_PREFIX + experimentId;
+    const previous = shopify.attributes.value.find((attr) => attr.key === key)?.value;
+    if (variantKey !== previous) {
+      await shopify.applyAttributeChange({ type: "updateAttribute", key, value: variantKey });
+    }
+  }
 }
 
-export default function checkoutBlocks() {
+async function getSessionTokenBounded(budgetMs: number): Promise<string | null> {
+  if (budgetMs <= 0) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      shopify.sessionToken.get().then((t) => (typeof t === "string" && t.length > 0 ? t : null)),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), budgetMs);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export default function checkoutBlocks(options?: { readonly budgetMs?: number }) {
+  const budgetMs = Math.min(options?.budgetMs ?? CHECKOUT_BUDGET_MS, CHECKOUT_BUDGET_MS);
   let revision = 0;
   async function refresh(current: number) {
+    const deadline = Date.now() + budgetMs;
     const { api_base_url: apiBaseUrl, slot = "before_express_checkout" } = shopify.settings.value;
     const cartToken = shopify.checkoutToken.value;
     if (!apiBaseUrl || !cartToken) {
@@ -238,8 +283,13 @@ export default function checkoutBlocks() {
       return;
     }
     const { amount, currencyCode } = shopify.cost.subtotalAmount.value;
-    const sessionToken = await shopify.sessionToken.get();
+    const sessionToken = await getSessionTokenBounded(deadline - Date.now());
     if (current !== revision) return;
+    const remainingMs = deadline - Date.now();
+    if (!sessionToken || remainingMs <= 0) {
+      document.body.replaceChildren();
+      return;
+    }
     const response = await fetchShopifyCheckoutBlocks({
       apiBaseUrl,
       slot,
@@ -253,6 +303,7 @@ export default function checkoutBlocks() {
         quantity,
       })),
       sessionToken,
+      timeoutMs: remainingMs,
     });
     if (current !== revision) return;
     document.body.replaceChildren(...buildShopifyCheckoutViewModel(response).map(renderNode));

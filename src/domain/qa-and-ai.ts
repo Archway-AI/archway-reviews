@@ -102,9 +102,10 @@ export interface SummaryOutput {
   readonly modelId: string;
 }
 
-function aiText(raw: unknown, min: number, max: number): string {
+function aiText(raw: unknown, min: number, max: number, allowPhone = false): string {
   const text = safeText(raw, min, max);
   if (HTML.test(text)) invalid("html_not_allowed");
+  if (!allowPhone && PHONE.test(text)) invalid("phone_not_allowed");
   return text;
 }
 
@@ -137,7 +138,7 @@ export function validateBalancedAiSummary(
     summaryText: aiText(output.summaryText, 20, 800),
     positiveThemes: validateThemes(output.positiveThemes, positiveCount),
     criticalThemes: validateThemes(output.criticalThemes, criticalCount),
-    modelId: aiText(output.modelId, 1, 256),
+    modelId: aiText(output.modelId, 1, 256, true),
   };
 }
 

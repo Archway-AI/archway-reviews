@@ -14,6 +14,7 @@ import {
   type TokenCustody,
   type WebhookReceiver,
 } from "@archwayai/host-kit";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
@@ -30,7 +31,7 @@ export interface HostWebhookBridgeDeps {
   readonly core: ReviewCore;
   readonly requests: RequestService;
   readonly cro: CheckoutCroService;
-  readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail">;
+  readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
   readonly custody: Pick<TokenCustody, "get">;
   readonly clock: Clock;
   readonly deliveries?: DeliveryLog;
@@ -54,37 +55,38 @@ function parseJsonObject(rawBody: string): Record<string, unknown> | null {
   }
 }
 
+const EXPERIMENT_ATTR_PREFIX = "archway_exp_";
+
 function extractCheckoutExperiments(order: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
   if (isRecord(order.checkout_experiments)) {
-    const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(order.checkout_experiments)) {
       if (typeof v === "string" && v.length > 0) out[k] = v;
     }
-    return out;
   }
   if (Array.isArray(order.note_attributes)) {
     for (const attr of order.note_attributes) {
-      if (
-        isRecord(attr) &&
-        attr.name === "checkout_experiments" &&
-        typeof attr.value === "string"
-      ) {
+      if (!isRecord(attr) || typeof attr.name !== "string" || typeof attr.value !== "string") {
+        continue;
+      }
+      if (attr.name === "checkout_experiments") {
         try {
           const parsed: unknown = JSON.parse(attr.value);
           if (isRecord(parsed)) {
-            const out: Record<string, string> = {};
             for (const [k, v] of Object.entries(parsed)) {
               if (typeof v === "string" && v.length > 0) out[k] = v;
             }
-            return out;
           }
         } catch {
-          return {};
+          // Ignore malformed legacy attribute JSON so independently keyed attributes still decode.
         }
+      } else if (attr.name.startsWith(EXPERIMENT_ATTR_PREFIX)) {
+        const expId = attr.name.slice(EXPERIMENT_ATTR_PREFIX.length);
+        if (expId.length > 0 && attr.value.length > 0) out[expId] = attr.value;
       }
     }
   }
-  return {};
+  return out;
 }
 
 function parseCents(raw: unknown): number {
@@ -157,6 +159,7 @@ function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
 export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookReceiver {
   const hostKind = deps.host.id === "commerce" ? "commerce" : "shopify";
   const keyToTenantId = new Map<string, string>();
+  const verifiedPayloadEmail = new AsyncLocalStorage<string | null>();
 
   function resolveReviewsTenantId(tenantKey: TenantKey): string {
     const mapped = keyToTenantId.get(tenantKeyToString(tenantKey));
@@ -164,7 +167,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     return mapped;
   }
 
-  return createWebhookReceiver({
+  const receiver = createWebhookReceiver({
     host: deps.host,
     app: "reviews",
     custody: deps.custody,
@@ -181,22 +184,28 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     erase: async (req) => {
       const tenantId = resolveReviewsTenantId(req.tenant);
       if (req.kind === "customer_redact") {
-        // Recover the order emails (and revoke their collection links) BEFORE the order rows are
-        // scrubbed: the host payload carries no email, and email-only on-site reviews must go too.
+        // Recover stored order emails BEFORE scrubbing, AND merge any email carried on the
+        // host-verified customers/redact payload so email-only reviews/questions without an order
+        // row are still erased.
         const targets = await deps.requests.recoverRedactionTargets(
           tenantId,
           req.customerId,
           req.ordersToRedact,
         );
+        const emails = new Set(targets.emails.map((email) => email.trim().toLowerCase()));
+        const payloadEmail = verifiedPayloadEmail.getStore()?.trim().toLowerCase();
+        if (payloadEmail) emails.add(payloadEmail);
+
         await deps.core.eraseReviewsForCustomer(tenantId, req.customerId);
-        for (const email of targets.emails) {
+        await deps.qaAndAi?.eraseQaForCustomer(tenantId, req.customerId);
+        for (const email of emails) {
           await deps.core.eraseReviewsForEmail(tenantId, email);
           await deps.qaAndAi?.eraseQaForEmail(tenantId, email);
         }
         await deps.requests.handleCustomerRedact(
           tenantId,
           req.customerId,
-          targets.emails,
+          [...emails],
           req.ordersToRedact,
         );
       } else {
@@ -335,4 +344,20 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       },
     },
   });
+
+  return {
+    receive(input) {
+      const rawText =
+        typeof input.rawBody === "string"
+          ? input.rawBody
+          : new TextDecoder("utf-8").decode(input.rawBody);
+      const parsed = parseJsonObject(rawText);
+      const customer = parsed && isRecord(parsed.customer) ? parsed.customer : null;
+      const email =
+        typeof customer?.email === "string" && customer.email.trim().length > 0
+          ? customer.email.trim()
+          : null;
+      return verifiedPayloadEmail.run(email, () => receiver.receive(input));
+    },
+  };
 }
