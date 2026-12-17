@@ -2,6 +2,7 @@
 // (`qa-and-ai.ts`) redacts PII before calling them and re-validates what they return; these
 // adapters add a strict transport (HTTPS, timeout, no redirects, bounded body) and a strict JSON
 // contract, and fail closed on anything else.
+import { ReviewError } from "../domain/errors.ts";
 import type { SummaryOutput, SummaryReview } from "../domain/qa-and-ai.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { DraftProvider, SummarizeProvider } from "./qa-and-ai.ts";
@@ -54,7 +55,7 @@ const MAX_INPUT_FIELD_CHARS = 2000;
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export const SUMMARY_SYSTEM_PROMPT = [
-  "You summarize verified-buyer product reviews for a store's product page.",
+  "You summarize published product reviews for a store's product page.",
   "Rules (FTC 16 CFR Part 465 — Consumer Reviews and Testimonials):",
   "- Be neutral and rating-balanced. Represent both positive and critical themes in proportion to the reviews provided.",
   "- Never suppress, soften or omit negative or critical feedback. If any review is rated 3 stars or lower, criticalThemes must not be empty.",
@@ -224,16 +225,21 @@ const clip = (value: string | null) =>
   value === null ? null : value.slice(0, MAX_INPUT_FIELD_CHARS);
 
 function summaryUserMessage(reviews: readonly SummaryReview[]): string {
-  const sample = reviews.slice(0, MAX_INPUT_REVIEWS);
-  const critical = sample.filter((r) => r.rating <= 3).length;
+  if (reviews.length > MAX_INPUT_REVIEWS) {
+    throw new ReviewError("invalid_content", {
+      reason: "too_many_reviews",
+      limit: MAX_INPUT_REVIEWS,
+    });
+  }
+  const critical = reviews.filter((r) => r.rating <= 3).length;
   return JSON.stringify({
     task: "summarize_reviews",
     ratingDistribution: {
-      total: sample.length,
+      total: reviews.length,
       critical,
-      positive: sample.length - critical,
+      positive: reviews.length - critical,
     },
-    reviews: sample.map((r) => ({ rating: r.rating, title: clip(r.title), body: clip(r.body) })),
+    reviews: reviews.map((r) => ({ rating: r.rating, title: clip(r.title), body: clip(r.body) })),
   });
 }
 

@@ -763,7 +763,10 @@ describe("createAiProviders", () => {
         body: "Shrank after washing.",
       };
 
-      await expectSafeFailure(summarizeProvider([...positive, critical]), "input_too_large");
+      await expect(summarizeProvider([...positive, critical])).rejects.toMatchObject({
+        code: "invalid_content",
+        detail: { reason: "too_many_reviews", limit: 200 },
+      });
       expect(calls).toHaveLength(0);
 
       await summarizeProvider([...positive.slice(1), critical]);
