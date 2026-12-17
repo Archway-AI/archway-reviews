@@ -7,7 +7,9 @@ import {
   mintUnsubscribeToken,
   verifyUnsubscribeToken,
   type CanonicalMessagingEvent,
+  type FeedbackDedupeStore,
   type MailProviderDispatch,
+  type SendIdempotencyStore,
   type SuppressionReason,
   type SuppressionRecord,
   type SuppressionStore,
@@ -50,6 +52,7 @@ import {
   type OrderLineItemMeta,
 } from "../store/requests.ts";
 import type { ReviewCore } from "./review-core.ts";
+import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sender-stores.ts";
 
 const WORKFLOW_SEND_REVIEW_REQUEST = "reviews.send_request";
 const DAY_MS = 86_400_000;
@@ -135,6 +138,8 @@ export interface RequestServiceDeps {
   readonly keyring: Keyring;
   readonly core: Pick<ReviewCore, "exportProfile">;
   readonly mailProvider?: MailProviderDispatch;
+  readonly idempotencyStore?: SendIdempotencyStore;
+  readonly feedbackDedupeStore?: FeedbackDedupeStore;
   readonly senderHmacSecret: string;
   readonly appBaseUrl: string;
   readonly onMessagingEvent?: (event: CanonicalMessagingEvent) => void | Promise<void>;
@@ -201,6 +206,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     suppressions,
     deliverability,
     marketingProvider: mailProvider,
+    idempotencyStore: deps.idempotencyStore ?? createPgSendIdempotencyStore(pool, clock),
+    feedbackDedupeStore: deps.feedbackDedupeStore ?? createPgFeedbackDedupeStore(pool, clock),
     defaultUnsubscribeBaseUrl: `${appBaseUrl.replace(/\/+$/, "")}/v1/unsubscribe`,
     now: () => clock.now().getTime(),
     ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
@@ -343,6 +350,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (await isTenantUninstalled(db, tenantId)) return failWith("paused");
         if (order.isTestOrder) return failWith("test_order");
         if (!policy.enabled) return failWith("paused");
+        // Never dispatch live mail for a tenant still governed as capture-only (or another adapter).
+        if (policy.senderAdapter !== mailProvider.provider) return failWith("paused");
         if (order.cancelledAt !== null) return failWith("order_cancelled");
         if (!order.recipientEmailEnc || !order.recipientEmailEncKeyId || !order.emailHmac) {
           return failWith("no_email");
@@ -427,6 +436,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendOutcome = await ctx.step(
       "dispatch_mail",
       async () => {
+        if (policy.senderAdapter !== mailProvider.provider) {
+          return { ok: false as const, reason: "paused" as RequestExitReason };
+        }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
           if (await isTenantUninstalled(db, tenantId)) return "uninstalled" as const;
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");

@@ -1,4 +1,12 @@
-import { createHmac } from "node:crypto";
+import {
+  Secret,
+  commerceHost,
+  createFetchRouter,
+  createMemoryTokenCustody,
+  shopifyHost,
+} from "@archwayai/host-kit";
+import type { SenderPort } from "@archwayai/sender-port";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Readable } from "node:stream";
@@ -8,11 +16,16 @@ import pg from "pg";
 import { createReviewsAppHandler, type ReviewsAppRouterDeps } from "../api/app.ts";
 import { createAdminAuthenticator, createProtectedResourceHandler } from "../api/auth.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
+import { SES_SIGNATURE_HEADER, signSesFeedback } from "../api/webhooks.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
+import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import type { ProtectedResourceConfig } from "../domain/s2s-auth.ts";
+import { isUuid } from "../domain/uuid.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
+import { createHostWebhookBridge } from "../service/host-bridge.ts";
+import { createSesMailProvider, createResendMailProvider } from "../service/mail-providers.ts";
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
 import { createInMemoryMediaStorage, createS3MediaStorage } from "../service/media-storage.ts";
 import { createProductGroupService } from "../service/product-groups.ts";
@@ -21,7 +34,9 @@ import { createRequestService, type RequestServiceDeps } from "../service/reques
 import { createReviewCore } from "../service/review-core.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
-import { findTenantByPublicKey } from "../store/tenants.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
+import { findTenantByPublicKey, tenantExists } from "../store/tenants.ts";
 import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
 
 const MAX_BODY = 12 * 1024 * 1024;
@@ -74,13 +89,14 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
   });
 }
 
+function isPublicStorefrontRead(path: string): boolean {
+  return path.startsWith("/v1/public/") || /^\/v1\/[^/]+\/(?:reviews|summary)(?:\/|$)/.test(path);
+}
+
 export function createNodeReviewsServer(deps: ServerDeps) {
   const app = createReviewsAppHandler(deps);
   const metadata = createProtectedResourceHandler(deps.protectedResource);
   const origin = new URL(deps.protectedResource.resourceUrl).origin;
-  function isPublicStorefrontRead(path: string): boolean {
-    return path.startsWith("/v1/public/") || /^\/v1\/[^/]+\/(?:reviews|summary)(?:\/|$)/.test(path);
-  }
   async function route(request: Request) {
     const path = new URL(request.url).pathname;
     if (request.method === "OPTIONS" && isPublicStorefrontRead(path)) {
@@ -157,6 +173,122 @@ interface Adapters {
   resolveProductId?: ImportServiceDeps["resolveProductId"];
 }
 
+function extractResendTenantHint(rawBody: Uint8Array): {
+  workspaceId?: string;
+  publicKey?: string;
+} {
+  let body: unknown;
+  try {
+    body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBody));
+  } catch {
+    return {};
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return {};
+  const rec = body as Record<string, unknown>;
+  const data =
+    rec.data && typeof rec.data === "object" && !Array.isArray(rec.data)
+      ? (rec.data as Record<string, unknown>)
+      : undefined;
+  const tags = data?.tags;
+  if (tags && typeof tags === "object" && !Array.isArray(tags)) {
+    const tagRec = tags as Record<string, unknown>;
+    if (typeof tagRec.workspace_id === "string" && isUuid(tagRec.workspace_id)) {
+      return { workspaceId: tagRec.workspace_id };
+    }
+    if (typeof tagRec.public_key === "string" && tagRec.public_key.length > 0) {
+      return { publicKey: tagRec.public_key };
+    }
+  }
+  if (Array.isArray(tags)) {
+    for (const item of tags) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const entry = item as Record<string, unknown>;
+      if (entry.name === "workspace_id" && typeof entry.value === "string" && isUuid(entry.value)) {
+        return { workspaceId: entry.value };
+      }
+      if (
+        entry.name === "public_key" &&
+        typeof entry.value === "string" &&
+        entry.value.length > 0
+      ) {
+        return { publicKey: entry.value };
+      }
+    }
+  }
+  if (typeof rec.publicKey === "string" && rec.publicKey.length > 0) {
+    return { publicKey: rec.publicKey };
+  }
+  return {};
+}
+
+// Both SES and Resend feedback tenant routing must come strictly from the verified signed JSON
+// payload (never from an unsigned header that could replay feedback across tenants).
+function mailFeedbackWebhooks(
+  pool: pg.Pool,
+  options: { sesWebhookSecret?: string; resendWebhookSecrets?: readonly string[] },
+): NonNullable<Adapters["webhooks"]> {
+  const sesPublicKeys = new WeakMap<Request, string>();
+  const { sesWebhookSecret, resendWebhookSecrets } = options;
+  return {
+    ...(resendWebhookSecrets ? { resendSecrets: resendWebhookSecrets } : {}),
+    ...(sesWebhookSecret
+      ? {
+          async verifySesFeedback(request, rawBody) {
+            const expected = Buffer.from(signSesFeedback(sesWebhookSecret, rawBody));
+            const header = request.headers.get(SES_SIGNATURE_HEADER);
+            if (
+              !header?.split(/[\s,]+/).some((value) => {
+                const given = Buffer.from(value);
+                return given.length === expected.length && timingSafeEqual(given, expected);
+              })
+            )
+              return false;
+            let body: unknown;
+            try {
+              body = JSON.parse(rawBody);
+            } catch {
+              return false;
+            }
+            if (
+              !body ||
+              typeof body !== "object" ||
+              !("publicKey" in body) ||
+              typeof body.publicKey !== "string"
+            )
+              return false;
+            sesPublicKeys.set(request, body.publicKey);
+            return true;
+          },
+        }
+      : {}),
+    async resolveMailWorkspaceId(request, rawBody) {
+      const sesKey = sesPublicKeys.get(request);
+      if (sesKey) {
+        return (await findTenantByPublicKey(pool, sesKey))?.id ?? null;
+      }
+      if (resendWebhookSecrets && rawBody) {
+        const hint = extractResendTenantHint(rawBody);
+        if (hint.workspaceId) {
+          return (await tenantExists(pool, hint.workspaceId)) ? hint.workspaceId : null;
+        }
+        if (hint.publicKey) {
+          return (await findTenantByPublicKey(pool, hint.publicKey))?.id ?? null;
+        }
+      }
+      return null;
+    },
+  };
+}
+
+async function resolveTenantSenderAdapter(pool: pg.Pool, tenantId: string) {
+  return withTenantTransaction(pool, tenantId, async (db) => {
+    const rp = await activeRequestPolicy(db, tenantId);
+    if (rp) return rp.config.senderAdapter;
+    const prof = await activeProfileRevision(db, tenantId);
+    return prof?.profile.requestPolicy.senderAdapter ?? DEFAULT_REQUEST_POLICY.senderAdapter;
+  });
+}
+
 export function composeReviewsApp(
   pool: pg.Pool,
   config: RuntimeConfig,
@@ -171,18 +303,92 @@ export function composeReviewsApp(
   const tenantSecret = (id: string) =>
     createHmac("sha256", config.checkoutSigningSecret).update(id).digest("hex");
   const cro = createCheckoutCroService({ ...services, tenantSecret });
+  const { mail, shopify, commerce, sesWebhookSecret, resendWebhookSecrets } = config;
+  const effectiveMailProvider =
+    adapters.mailProvider ??
+    (mail?.provider === "ses"
+      ? createSesMailProvider({ ...mail, clock })
+      : mail
+        ? createResendMailProvider(mail)
+        : undefined);
   const requests = createRequestService({
     ...services,
     senderHmacSecret,
     appBaseUrl,
-    ...(adapters.mailProvider ? { mailProvider: adapters.mailProvider } : {}),
+    ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider } : {}),
   });
+  const bridge = { pool, clock, core, requests, cro, custody: createMemoryTokenCustody() };
+  const webhooks = {
+    ...(shopify && !adapters.webhooks?.shopify
+      ? {
+          shopify: createHostWebhookBridge({
+            ...bridge,
+            host: shopifyHost({
+              ...shopify,
+              appOrigin: appBaseUrl,
+              clientSecret: new Secret(shopify.clientSecret),
+              router: createFetchRouter(),
+            }),
+          }),
+        }
+      : {}),
+    ...(commerce && !adapters.webhooks?.commerce
+      ? {
+          commerce: createHostWebhookBridge({
+            ...bridge,
+            host: {
+              ...commerceHost({
+                origin: commerce.apiOrigin,
+                deployment: new URL(commerce.apiOrigin).host,
+                appOrigin: appBaseUrl,
+                scopes: commerce.scopes,
+                router: createFetchRouter(),
+                credentialsFor: () => ({
+                  clientId: commerce.clientId,
+                  clientSecret: new Secret(commerce.clientSecret),
+                }),
+              }),
+              // A shared deployment secret cannot prove the shop header.
+              shopProof: "header_only",
+            },
+          }),
+        }
+      : {}),
+    ...(sesWebhookSecret || resendWebhookSecrets
+      ? adapters.webhooks?.resolveMailWorkspaceId
+        ? {
+            ...(sesWebhookSecret ? { sesWebhookSecret } : {}),
+            ...(resendWebhookSecrets ? { resendSecrets: resendWebhookSecrets } : {}),
+          }
+        : mailFeedbackWebhooks(pool, {
+            ...(sesWebhookSecret ? { sesWebhookSecret } : {}),
+            ...(resendWebhookSecrets ? { resendWebhookSecrets } : {}),
+          })
+      : {}),
+    ...adapters.webhooks,
+  };
   const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
   const collection = createCollectionService({ ...services, putMediaBlob: storage.putMediaBlob });
   const feed = createGoogleFeedService(services);
+  const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
+    ? {
+        async send(req) {
+          const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
+          if (adapter !== effectiveMailProvider.provider) {
+            return {
+              ok: false,
+              deliveryId: "capture_blocked",
+              provider: effectiveMailProvider.provider,
+              status: "rejected",
+            };
+          }
+          return requests.sender.send(req);
+        },
+      }
+    : undefined;
   const replies = createReplyService({
     ...services,
-    ...(adapters.mailProvider ? { sender: requests.sender } : {}),
+    ...(guardedReplySender ? { sender: guardedReplySender } : {}),
   });
   const importer = createImportService({
     ...services,
@@ -213,7 +419,7 @@ export function composeReviewsApp(
     productGroups,
     syndicationFeed,
     mcp,
-    ...(adapters.webhooks ? { webhooks: adapters.webhooks } : {}),
+    ...(Object.keys(webhooks).length ? { webhooks } : {}),
     host: config.host,
     port: config.port,
     authenticateAdmin: createAdminAuthenticator({
@@ -242,18 +448,18 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
     const deps = composeReviewsApp(pool, config, systemClock, adapters);
     const http = createNodeReviewsServer(deps);
     // Never acknowledge a production send via the service's capture-only fallback.
+    const mailConfigured = adapters.mailProvider ?? config.mail;
     const worker = createReviewsWorkerRunner({
       pool,
       clock: deps.clock,
       core: deps.core,
       cro: deps.cro,
-      requests: adapters.mailProvider ? deps.requests : null,
+      requests: mailConfigured ? deps.requests : null,
       ...(adapters.ratingSync ? { ratingSync: adapters.ratingSync } : {}),
       onError: ({ stage }) => console.error("Maintenance failed", stage),
     });
     const address = await http.start();
-    if (!adapters.mailProvider)
-      console.warn("Mail delivery unconfigured. Request jobs remain queued.");
+    if (!mailConfigured) console.warn("Mail delivery unconfigured. Request jobs remain queued.");
     if (!config.media) console.warn("Media storage is in memory and will reset on restart.");
     worker.start(config.workerIntervalMs);
     let closing: Promise<void> | undefined;

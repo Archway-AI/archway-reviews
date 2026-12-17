@@ -9,7 +9,10 @@ export interface WebhooksHandlerDeps {
   readonly commerce?: WebhookReceiver;
   readonly requests: Pick<RequestService, "sender">;
   readonly resendSecrets?: readonly string[];
-  readonly resolveMailWorkspaceId?: (request: Request) => Promise<string | null>;
+  readonly resolveMailWorkspaceId?: (
+    request: Request,
+    rawBody?: Uint8Array,
+  ) => Promise<string | null>;
   /**
    * Shared secret for `X-Archway-Ses-Signature: v1=<hex HMAC-SHA256(rawBody)>` on the SES feedback
    * route (set by the SNS -> HTTPS relay). The SES route fails closed without this or a verifier.
@@ -96,8 +99,6 @@ export function createWebhooksHandler(
     }
 
     if (path === "/v1/webhooks/mail/resend" && deps.resendSecrets && deps.resolveMailWorkspaceId) {
-      const workspaceId = await deps.resolveMailWorkspaceId(request);
-      if (!workspaceId) return respond(401, { error: "unknown_workspace" });
       const rawBody = new Uint8Array(await request.arrayBuffer());
       const verified = verifyAndParseResendWebhook({
         rawBody,
@@ -106,6 +107,8 @@ export function createWebhooksHandler(
         ...(deps.clock ? { nowSec: Math.floor(deps.clock.now().getTime() / 1000) } : {}),
       });
       if (!verified.ok) return respond(401, { error: verified.reason });
+      const workspaceId = await deps.resolveMailWorkspaceId(request, rawBody);
+      if (!workspaceId) return respond(401, { error: "unknown_workspace" });
       for (const email of verified.event.recipients) {
         await deps.requests.sender.handleFeedback({
           workspaceId,
@@ -128,7 +131,7 @@ export function createWebhooksHandler(
       if (!(await sesFeedbackAuthentic(deps, request, rawBody))) {
         return respond(401, { error: "invalid_signature" });
       }
-      const workspaceId = await deps.resolveMailWorkspaceId(request);
+      const workspaceId = await deps.resolveMailWorkspaceId(request, rawBody);
       if (!workspaceId) return respond(401, { error: "unknown_workspace" });
       const parsed = parseSesEventPayload(rawBody);
       if (!parsed.ok) return respond(400, { error: parsed.reason });

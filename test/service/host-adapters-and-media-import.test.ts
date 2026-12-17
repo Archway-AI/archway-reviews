@@ -1,0 +1,626 @@
+import { EventEmitter } from "node:events";
+import type { ClientRequest, IncomingMessage } from "node:http";
+import type { request as nodeHttpsRequest } from "node:https";
+import { Readable } from "node:stream";
+import { describe, expect, it } from "vitest";
+import {
+  createGraphqlCatalogResolver,
+  createRemoteMediaImporter,
+  MediaImportError,
+} from "../../src/service/catalog-and-media-import.ts";
+import {
+  createHostGraphqlRatingAdapter,
+  createStorefrontRevalidationAdapter,
+  HostAdapterError,
+} from "../../src/service/host-rating-adapters.ts";
+import { createInMemoryMediaStorage } from "../../src/service/media-storage.ts";
+import type { RatingSyncServiceDeps } from "../../src/service/rating-sync.ts";
+
+const TENANT = "33333333-3333-4333-8333-333333333333";
+const SESSION = {
+  graphqlEndpoint: "https://shop.example.com/admin/api/{version}/graphql.json",
+  accessToken: "test-token-not-a-secret",
+};
+
+interface Call {
+  readonly url: string;
+  readonly init: RequestInit;
+  readonly body: { query?: string; variables?: Record<string, unknown>; tags?: string[] };
+}
+
+function recordingFetch(respond: (call: Call) => Response | Promise<Response>) {
+  const calls: Call[] = [];
+  const fetchImpl = (async (input: string | URL | Request, init: RequestInit = {}) => {
+    const call: Call = {
+      url: String(input),
+      init,
+      body: typeof init.body === "string" ? JSON.parse(init.body) : {},
+    };
+    calls.push(call);
+    return respond(call);
+  }) as typeof fetch;
+  return { calls, fetchImpl };
+}
+
+const json = (data: unknown, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+
+function metafieldsInput(call: Call): Record<string, unknown>[] {
+  return call.body.variables?.metafields as Record<string, unknown>[];
+}
+
+describe("createHostGraphqlRatingAdapter", () => {
+  it("writes reviews.rating + rating_count via metafieldsSet with compareDigest", async () => {
+    const { calls, fetchImpl } = recordingFetch(() =>
+      json({
+        data: {
+          metafieldsSet: {
+            metafields: [
+              { namespace: "reviews", key: "rating", compareDigest: "digest-2" },
+              { namespace: "reviews", key: "rating_count", compareDigest: "digest-x" },
+            ],
+            userErrors: [],
+          },
+        },
+      }),
+    );
+    const adapter = createHostGraphqlRatingAdapter({
+      resolveShopSession: async () => SESSION,
+      fetchImpl,
+    });
+    const ratingJson = JSON.stringify({ value: "4.5", scale_min: "1.0", scale_max: "5.0" });
+    const out = await adapter.writeHostMetafields({
+      tenantId: TENANT,
+      productId: "123",
+      ratingJson,
+      ratingCount: 7,
+      compareDigest: "digest-1",
+    });
+    expect(out).toEqual({ compareDigest: "digest-2" });
+    expect(calls).toHaveLength(1);
+    const call = calls[0]!;
+    expect(call.url).toBe("https://shop.example.com/admin/api/2026-10/graphql.json");
+    expect(new Headers(call.init.headers).get("x-shopify-access-token")).toBe(SESSION.accessToken);
+    expect(call.body.query).toContain("metafieldsSet");
+    expect(metafieldsInput(call)).toEqual([
+      {
+        ownerId: "gid://shopify/Product/123",
+        namespace: "reviews",
+        key: "rating",
+        type: "rating",
+        value: ratingJson,
+        compareDigest: "digest-1",
+      },
+      {
+        ownerId: "gid://shopify/Product/123",
+        namespace: "reviews",
+        key: "rating_count",
+        type: "number_integer",
+        value: "7",
+      },
+    ]);
+  });
+
+  it("deletes reviews.rating and writes a zero count when ratingJson is null", async () => {
+    const { calls, fetchImpl } = recordingFetch((call) =>
+      call.body.query?.includes("metafieldsDelete")
+        ? json({ data: { metafieldsDelete: { deletedMetafields: [], userErrors: [] } } })
+        : json({ data: { metafieldsSet: { metafields: [], userErrors: [] } } }),
+    );
+    const adapter = createHostGraphqlRatingAdapter({
+      resolveShopSession: async () => ({ ...SESSION, productGidPrefix: "gid://commerce/Product/" }),
+      fetchImpl,
+    });
+    const out = await adapter.writeHostMetafields({
+      tenantId: TENANT,
+      productId: "sku-9",
+      ratingJson: null,
+      ratingCount: 0,
+    });
+    expect(out).toEqual({ compareDigest: null });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.body.query).toContain("metafieldsDelete");
+    expect(metafieldsInput(calls[0]!)).toEqual([
+      { ownerId: "gid://commerce/Product/sku-9", namespace: "reviews", key: "rating" },
+    ]);
+    expect(calls[1]!.body.query).toContain("metafieldsSet");
+    expect(metafieldsInput(calls[1]!)).toEqual([
+      {
+        ownerId: "gid://commerce/Product/sku-9",
+        namespace: "reviews",
+        key: "rating_count",
+        type: "number_integer",
+        value: "0",
+      },
+    ]);
+    // Never an out-of-range "0.0" rating.
+    expect(JSON.stringify(calls)).not.toContain("0.0");
+  });
+
+  it("writes the $app:reviews widget_payload JSON metafield (direct or via loader)", async () => {
+    const { calls, fetchImpl } = recordingFetch(() =>
+      json({ data: { metafieldsSet: { metafields: [], userErrors: [] } } }),
+    );
+    const adapter = createHostGraphqlRatingAdapter({
+      resolveShopSession: async () => SESSION,
+      fetchImpl,
+      loadWidgetPayload: async ({ productId }) => ({ productId, loaded: true }),
+    });
+    await adapter.writeWidgetMetafield({
+      tenantId: TENANT,
+      productId: "gid://shopify/Product/55",
+      payload: { average: 4.8, count: 12 },
+    });
+    // Outbox-shaped call: RatingSyncServiceDeps passes only (tenantId, productId).
+    const outboxCallback: NonNullable<RatingSyncServiceDeps["writeWidgetMetafield"]> =
+      adapter.toRatingSyncDeps().writeWidgetMetafield;
+    await outboxCallback({ tenantId: TENANT, productId: "56" });
+
+    expect(metafieldsInput(calls[0]!)).toEqual([
+      {
+        ownerId: "gid://shopify/Product/55",
+        namespace: "$app:archway_reviews",
+        key: "widget_data",
+        type: "json",
+        value: JSON.stringify({ average: 4.8, count: 12 }),
+      },
+    ]);
+    expect(metafieldsInput(calls[1]!)[0]).toMatchObject({
+      ownerId: "gid://shopify/Product/56",
+      value: JSON.stringify({ productId: "56", loaded: true }),
+    });
+  });
+
+  it("fails closed on userErrors, GraphQL errors, HTTP errors and missing sessions", async () => {
+    const payload = {
+      tenantId: TENANT,
+      productId: "1",
+      ratingJson: JSON.stringify({ value: "5.0", scale_min: "1.0", scale_max: "5.0" }),
+      ratingCount: 1,
+    };
+    const userErrors = createHostGraphqlRatingAdapter({
+      resolveShopSession: async () => SESSION,
+      fetchImpl: recordingFetch(() =>
+        json({
+          data: {
+            metafieldsSet: {
+              metafields: [],
+              userErrors: [{ field: ["metafields", "0"], message: "stale", code: "STALE_OBJECT" }],
+            },
+          },
+        }),
+      ).fetchImpl,
+    });
+    await expect(userErrors.writeHostMetafields(payload)).rejects.toMatchObject({
+      code: "user_errors",
+    });
+
+    const gqlErrors = createHostGraphqlRatingAdapter({
+      resolveShopSession: async () => SESSION,
+      fetchImpl: recordingFetch(() => json({ errors: [{ message: "Throttled" }] })).fetchImpl,
+    });
+    await expect(gqlErrors.writeHostMetafields(payload)).rejects.toMatchObject({
+      code: "graphql_errors",
+    });
+
+    const httpError = createHostGraphqlRatingAdapter({
+      resolveShopSession: async () => SESSION,
+      fetchImpl: recordingFetch(() => json({}, 401)).fetchImpl,
+    });
+    await expect(httpError.writeHostMetafields(payload)).rejects.toMatchObject({
+      code: "http_error",
+    });
+
+    const { calls, fetchImpl } = recordingFetch(() => json({}));
+    const noSession = createHostGraphqlRatingAdapter({
+      resolveShopSession: async () => null,
+      fetchImpl,
+    });
+    await expect(noSession.writeHostMetafields(payload)).rejects.toBeInstanceOf(HostAdapterError);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("createStorefrontRevalidationAdapter", () => {
+  it("splits 45 tags into batches of 20, 20, 5 with the secret header", async () => {
+    const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 204 }));
+    const adapter = createStorefrontRevalidationAdapter({
+      resolveTarget: async () => ({
+        revalidateUrl: "https://storefront.example.com/api/revalidate",
+        secret: "revalidate-placeholder",
+      }),
+      fetchImpl,
+    });
+    const tags = Array.from({ length: 45 }, (_, i) => `product:${i}`);
+    expect(await adapter.revalidate(TENANT, tags)).toBe(3);
+    expect(calls.map((c) => c.body.tags?.length)).toEqual([20, 20, 5]);
+    expect(calls.flatMap((c) => c.body.tags)).toEqual(tags);
+    for (const call of calls) {
+      expect(call.init.method).toBe("POST");
+      expect(new Headers(call.init.headers).get("x-revalidate-secret")).toBe(
+        "revalidate-placeholder",
+      );
+    }
+
+    const bound: NonNullable<RatingSyncServiceDeps["revalidateStorefront"]> =
+      adapter.forTenant(TENANT);
+    await bound(["review:1"]);
+    expect(calls).toHaveLength(4);
+  });
+
+  it("fails closed on non-2xx and on a missing target", async () => {
+    const failing = createStorefrontRevalidationAdapter({
+      resolveTarget: async () => ({ revalidateUrl: "https://s.example.com/r", secret: "x" }),
+      fetchImpl: recordingFetch(() => new Response("nope", { status: 500 })).fetchImpl,
+    });
+    await expect(failing.revalidate(TENANT, ["a"])).rejects.toMatchObject({ code: "http_error" });
+    const missing = createStorefrontRevalidationAdapter({ resolveTarget: async () => null });
+    await expect(missing.revalidate(TENANT, ["a"])).rejects.toMatchObject({ code: "no_target" });
+  });
+});
+
+describe("createGraphqlCatalogResolver", () => {
+  const nodes = [
+    {
+      id: "gid://shopify/Product/1",
+      title: "Hardcover Book",
+      handle: "hardcover-book",
+      onlineStoreUrl: "https://store.example.com/products/hardcover-book",
+      vendor: "Example Brand",
+      mpn: { value: "MPN-1" },
+      variants: { nodes: [{ sku: "SKU-1", barcode: "0123456789012" }] },
+    },
+    {
+      id: "gid://shopify/Product/2",
+      title: "Unpublished Book",
+      handle: "unpublished-book",
+      onlineStoreUrl: null,
+      vendor: "",
+      mpn: null,
+      variants: { nodes: [{ sku: "", barcode: null }] },
+    },
+    null,
+  ];
+
+  it("builds canonical productUrl, gtin/sku/brand/mpn, falls back to /products/{handle}, and caches", async () => {
+    let clock = 1_000;
+    const { calls, fetchImpl } = recordingFetch(() => json({ data: { nodes } }));
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://store.example.com/",
+      fetchImpl,
+      cacheTtlMs: 60_000,
+      now: () => clock,
+    });
+    const result = await resolver.resolveProducts(TENANT, ["1", "2", "3"]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body.query).toContain("nodes(ids: $ids)");
+    expect(calls[0]!.body.variables?.ids).toEqual([
+      "gid://shopify/Product/1",
+      "gid://shopify/Product/2",
+      "gid://shopify/Product/3",
+    ]);
+    expect(result.get("1")).toEqual({
+      productId: "1",
+      title: "Hardcover Book",
+      productUrl: "https://store.example.com/products/hardcover-book",
+      handle: "hardcover-book",
+      brand: "Example Brand",
+      sku: "SKU-1",
+      gtin: "0123456789012",
+      mpn: "MPN-1",
+    });
+    expect(result.get("2")).toEqual({
+      productId: "2",
+      title: "Unpublished Book",
+      productUrl: "https://store.example.com/products/unpublished-book",
+      handle: "unpublished-book",
+      brand: null,
+      sku: null,
+      gtin: null,
+      mpn: null,
+    });
+    expect(result.has("3")).toBe(false);
+
+    // Within TTL: served from cache, including the confirmed-missing product.
+    clock += 59_000;
+    expect((await resolver.resolveProduct(TENANT, "1"))?.sku).toBe("SKU-1");
+    expect(await resolver.resolveProduct(TENANT, "3")).toBeNull();
+    expect(calls).toHaveLength(1);
+
+    // Per-tenant cache: another tenant fetches independently.
+    await resolver.resolveProduct("44444444-4444-4444-8444-444444444444", "1");
+    expect(calls).toHaveLength(2);
+
+    // After TTL: refetched.
+    clock += 2_000;
+    await resolver.resolveProduct(TENANT, "1");
+    expect(calls).toHaveLength(3);
+    expect(calls[2]!.body.variables?.ids).toEqual(["gid://shopify/Product/1"]);
+  });
+
+  it("resolves and caches both raw ID and normalized GID when both appear in one batch", async () => {
+    const { calls, fetchImpl } = recordingFetch(() => json({ data: { nodes: [nodes[0]!] } }));
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://store.example.com",
+      fetchImpl,
+    });
+    const result = await resolver.resolveProducts(TENANT, ["1", "gid://shopify/Product/1"]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body.variables?.ids).toEqual(["gid://shopify/Product/1"]);
+    expect(result.get("1")?.sku).toBe("SKU-1");
+    expect(result.get("gid://shopify/Product/1")?.sku).toBe("SKU-1");
+    // Both IDs are cached as present (not missing).
+    expect((await resolver.resolveProduct(TENANT, "1"))?.sku).toBe("SKU-1");
+    expect(calls).toHaveLength(1);
+  });
+});
+
+/** Minimal valid JPEG with an APP1 EXIF GPS segment and a SOF0 16x12 header. */
+function makeJpegWithExifGps(): Uint8Array {
+  const soi = [0xff, 0xd8];
+  const exifPayload = Buffer.from("Exif\0\0GPSLatitude=30.2672,-97.7431", "utf8");
+  const app1Len = exifPayload.length + 2;
+  const app1 = [0xff, 0xe1, (app1Len >> 8) & 0xff, app1Len & 0xff, ...exifPayload];
+  const sof0 = [0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x0c, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00];
+  const sos = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xab, 0xff, 0xd9];
+  return new Uint8Array([...soi, ...app1, ...sof0, ...sos]);
+}
+
+const redirect = (location: string, status = 302) =>
+  new Response(null, { status, headers: { location } });
+
+const publicDns = async () => ["93.184.216.34"];
+
+describe("createRemoteMediaImporter", () => {
+  it("rejects unsafe initial URLs without fetching", async () => {
+    const storage = createInMemoryMediaStorage();
+    const { calls, fetchImpl } = recordingFetch(() => new Response(makeJpegWithExifGps()));
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+      resolveHostIps: publicDns,
+    });
+    for (const rawUrl of [
+      "http://cdn.example.com/a.jpg",
+      "https://localhost/a.jpg",
+      "https://10.0.0.5/a.jpg",
+      "https://169.254.169.254/latest/meta-data",
+      "https://[::ffff:127.0.0.1]/a.jpg",
+      "https://user:pass@cdn.example.com/a.jpg",
+    ]) {
+      await expect(importer.importFromUrl({ tenantId: TENANT, rawUrl })).rejects.toMatchObject({
+        code: "ssrf_rejected",
+      });
+    }
+    expect(calls).toHaveLength(0);
+    expect(storage.listKeys()).toEqual([]);
+  });
+
+  it.each(["http://169.254.169.254/latest/meta-data", "https://[::ffff:127.0.0.1]/secret"])(
+    "rejects a 302 redirect to %s and never fetches it",
+    async (target) => {
+      const storage = createInMemoryMediaStorage();
+      const { calls, fetchImpl } = recordingFetch(() => redirect(target));
+      const importer = createRemoteMediaImporter({
+        putMediaBlob: storage.putMediaBlob,
+        fetchImpl,
+        resolveHostIps: publicDns,
+      });
+      await expect(
+        importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
+      ).rejects.toMatchObject({ code: "ssrf_rejected" });
+      expect(calls.map((c) => c.url)).toEqual(["https://cdn.example.com/a.jpg"]);
+      expect(calls[0]!.init.redirect).toBe("manual");
+      expect(storage.listKeys()).toEqual([]);
+    },
+  );
+
+  it("follows safe redirects up to maxRedirects and refuses beyond it", async () => {
+    const storage = createInMemoryMediaStorage();
+    const { calls, fetchImpl } = recordingFetch((call) => {
+      const n = Number(new URL(call.url).searchParams.get("n") ?? "0");
+      return redirect(`/hop?n=${n + 1}`, 301);
+    });
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+      resolveHostIps: publicDns,
+      maxRedirects: 2,
+    });
+    await expect(
+      importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/hop" }),
+    ).rejects.toMatchObject({ code: "too_many_redirects" });
+    expect(calls.map((c) => c.url)).toEqual([
+      "https://cdn.example.com/hop",
+      "https://cdn.example.com/hop?n=1",
+      "https://cdn.example.com/hop?n=2",
+    ]);
+  });
+
+  it("aborts streaming once the body exceeds 10 MiB and cancels the stream", async () => {
+    const storage = createInMemoryMediaStorage();
+    let pulled = 0;
+    let cancelled = false;
+    const chunk = new Uint8Array(1024 * 1024);
+    const fetchImpl = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled++;
+            controller.enqueue(chunk);
+            if (pulled >= 64) controller.close();
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 200, headers: { "content-type": "image/jpeg" } },
+      )) as typeof fetch;
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+      resolveHostIps: publicDns,
+    });
+    const error = await importer
+      .importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/huge.jpg" })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(MediaImportError);
+    expect((error as MediaImportError).code).toBe("too_large");
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThan(16);
+    expect(storage.listKeys()).toEqual([]);
+  });
+
+  it("rejects early on an oversized Content-Length", async () => {
+    const storage = createInMemoryMediaStorage();
+    const fetchImpl = (async () =>
+      new Response("x", {
+        headers: { "content-length": String(11 * 1024 * 1024) },
+      })) as typeof fetch;
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+      resolveHostIps: publicDns,
+    });
+    await expect(
+      importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/big.jpg" }),
+    ).rejects.toMatchObject({ code: "too_large" });
+  });
+
+  it("strips EXIF from a redirected JPEG and persists it via putMediaBlob", async () => {
+    const storage = createInMemoryMediaStorage();
+    const jpeg = makeJpegWithExifGps();
+    const { calls, fetchImpl } = recordingFetch((call) =>
+      call.url.endsWith("/start.jpg")
+        ? redirect("https://images.example.net/final.jpg", 307)
+        : new Response(jpeg, { status: 200, headers: { "content-type": "image/jpeg" } }),
+    );
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+      resolveHostIps: publicDns,
+    });
+    const out = await importer.importFromUrl({
+      tenantId: TENANT,
+      rawUrl: "https://cdn.example.com/start.jpg",
+    });
+    expect(calls).toHaveLength(2);
+    expect(out.mimeType).toBe("image/jpeg");
+    expect(out.width).toBe(16);
+    expect(out.height).toBe(12);
+    expect(out.strippedMetadata).toBe(true);
+    expect(out.storageKey).toMatch(new RegExp(`^media/${TENANT}/[0-9a-f-]{36}\\.jpg$`));
+    expect(out.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(out.byteLength).toBeLessThan(jpeg.byteLength);
+
+    const stored = storage.get(out.storageKey);
+    expect(stored).toMatchObject({ tenantId: TENANT, mimeType: "image/jpeg" });
+    expect(stored?.bytes.byteLength).toBe(out.byteLength);
+    const text = Buffer.from(stored!.bytes).toString("utf8");
+    expect(text).not.toContain("Exif");
+    expect(text).not.toContain("GPSLatitude");
+  });
+
+  it("refuses non-image bodies and non-2xx responses without persisting", async () => {
+    const storage = createInMemoryMediaStorage();
+    const pdf = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl: (async () => new Response("%PDF-1.7 not an image")) as typeof fetch,
+      resolveHostIps: publicDns,
+    });
+    await expect(
+      pdf.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
+    ).rejects.toMatchObject({ code: "unsupported_media_type" });
+    const notFound = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl: (async () => new Response("", { status: 404 })) as typeof fetch,
+      resolveHostIps: publicDns,
+    });
+    await expect(
+      notFound.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
+    ).rejects.toMatchObject({ code: "http_error" });
+    expect(storage.listKeys()).toEqual([]);
+  });
+
+  it("refuses public hostnames whose DNS resolves to private or link-local IPs without fetching", async () => {
+    const storage = createInMemoryMediaStorage();
+    for (const ips of [["127.0.0.1"], ["169.254.169.254"], ["93.184.216.34", "fe80::1"], []]) {
+      const { calls, fetchImpl } = recordingFetch(() => new Response(makeJpegWithExifGps()));
+      const importer = createRemoteMediaImporter({
+        putMediaBlob: storage.putMediaBlob,
+        fetchImpl,
+        resolveHostIps: async () => ips,
+      });
+      await expect(
+        importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
+      ).rejects.toMatchObject({ code: "ssrf_rejected" });
+      expect(calls).toHaveLength(0);
+    }
+    expect(storage.listKeys()).toEqual([]);
+  });
+
+  it("keeps DNS validation enabled even when fetchImpl is supplied without resolveHostIps", async () => {
+    const storage = createInMemoryMediaStorage();
+    const { calls, fetchImpl } = recordingFetch(() => new Response(makeJpegWithExifGps()));
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      fetchImpl,
+    });
+    await expect(
+      importer.importFromUrl({
+        tenantId: TENANT,
+        rawUrl: "https://nonexistent.example.invalid/a.jpg",
+      }),
+    ).rejects.toMatchObject({ code: "ssrf_rejected", reason: "dns_error" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("pins default HTTPS transport sockets to the validated IP while preserving TLS SNI", async () => {
+    const storage = createInMemoryMediaStorage();
+    const jpeg = makeJpegWithExifGps();
+    let capturedServername: string | undefined;
+    let pinnedAddresses: unknown;
+    const httpsRequestImpl = ((
+      options: Parameters<typeof nodeHttpsRequest>[0],
+      onResponse?: (res: IncomingMessage) => void,
+    ) => {
+      const opts = options as {
+        servername?: string;
+        lookup?: (
+          host: string,
+          opts: { all?: boolean },
+          cb: (err: Error | null, addr: unknown, family?: number) => void,
+        ) => void;
+      };
+      capturedServername = opts.servername;
+      opts.lookup?.("cdn.example.com", { all: true }, (_err, addrs) => {
+        pinnedAddresses = addrs;
+      });
+      const req = new EventEmitter() as ClientRequest;
+      req.end = (() => {
+        const res = Readable.from([jpeg]) as unknown as IncomingMessage;
+        res.statusCode = 200;
+        res.headers = { "content-type": "image/jpeg" };
+        onResponse?.(res);
+        return req;
+      }) as ClientRequest["end"];
+      return req;
+    }) as typeof nodeHttpsRequest;
+
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      resolveHostIps: async () => ["93.184.216.34"],
+      httpsRequestImpl,
+    });
+    const out = await importer.importFromUrl({
+      tenantId: TENANT,
+      rawUrl: "https://cdn.example.com/pinned.jpg",
+    });
+    expect(capturedServername).toBe("cdn.example.com");
+    expect(pinnedAddresses).toEqual([{ address: "93.184.216.34", family: 4 }]);
+    expect(out.strippedMetadata).toBe(true);
+    expect(storage.listKeys()).toEqual([out.storageKey]);
+  });
+});

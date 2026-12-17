@@ -1,0 +1,51 @@
+# Shopify CLI app manifest template for Archway Reviews.
+# Replace the placeholders per environment (or keep one shopify.app.<env>.toml per environment
+# and select it with `shopify app config use`). Never put the client secret in this file.
+
+client_id = "REPLACE_WITH_SHOPIFY_CLIENT_ID"
+name = "Archway Reviews"
+handle = "archway-reviews"
+application_url = "https://reviews.example.com"
+embedded = true
+
+# Theme App Extension (PDP widget, stars, JSON-LD blocks).
+extension_directories = ["extensions/theme-app-extension"]
+
+[build]
+automatically_update_urls_on_dev = false
+include_config_on_deploy = true
+
+[access_scopes]
+scopes = "read_orders,read_customers,read_fulfillments,write_products"
+
+# Install / OAuth callback is served by the @archwayai/host-kit OAuth shell in front of this
+# service; point it at wherever that shell is deployed.
+[auth]
+redirect_urls = ["https://reviews.example.com/v1/auth/shopify/callback"]
+
+[webhooks]
+api_version = "2026-10"
+
+[[webhooks.subscriptions]]
+topics = ["orders/create", "orders/fulfilled", "orders/cancelled"]
+uri = "https://reviews.example.com/v1/webhooks/shopify"
+
+[[webhooks.subscriptions]]
+topics = ["fulfillments/update", "fulfillment_events/create"]
+uri = "https://reviews.example.com/v1/webhooks/shopify"
+
+[[webhooks.subscriptions]]
+topics = ["customers_email_marketing_consent/update"]
+uri = "https://reviews.example.com/v1/webhooks/shopify"
+
+[[webhooks.subscriptions]]
+topics = ["app/uninstalled"]
+uri = "https://reviews.example.com/v1/webhooks/shopify"
+
+# Mandatory privacy compliance topics.
+[[webhooks.subscriptions]]
+compliance_topics = ["customers/data_request", "customers/redact", "shop/redact"]
+uri = "https://reviews.example.com/v1/webhooks/shopify"
+
+[pos]
+embedded = false
