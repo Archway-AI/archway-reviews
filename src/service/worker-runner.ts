@@ -35,6 +35,7 @@ type Stage =
   | "outboundWebhooks"
   | "retailSyndication"
   | "videoCleanup"
+  | "videoReconcile"
   | "incentiveRevocations";
 
 export interface ReviewsWorkerDeps {
@@ -60,7 +61,8 @@ export interface ReviewsWorkerDeps {
   readonly videoProcessing?: Pick<
     VideoProcessingService,
     "eraseVideoAssetsForReview" | "drainPendingVideoCleanups"
-  >;
+  > &
+    Partial<Pick<VideoProcessingService, "reconcileQueuedUploads">>;
   readonly onError?: (event: { stage: Stage; at: Date }) => void;
 }
 
@@ -170,6 +172,9 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
             summary.retailSyndicationClaimed =
               (summary.retailSyndicationClaimed ?? 0) + res.claimed;
           }
+        }
+        if (videoProcessing?.reconcileQueuedUploads) {
+          await attempt("videoReconcile", () => videoProcessing.reconcileQueuedUploads!(id));
         }
       } else {
         // Privacy & erasure cleanup MUST still run for uninstalled tenants! Host-side metafield

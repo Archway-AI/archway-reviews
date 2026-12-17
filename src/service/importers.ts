@@ -42,7 +42,7 @@ import {
   type ScreeningState,
 } from "../domain/screening.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
-import { streamCsvRecordBatches } from "../domain/streaming-import.ts";
+import { batchByCountAndBytes, streamCsvRecords } from "../domain/streaming-import.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
@@ -51,6 +51,8 @@ import { batchTombstoneHits } from "../store/tombstones.ts";
 import type { ReviewCore } from "./review-core.ts";
 
 const IMPORT_TX_CHUNK_SIZE = 500;
+/** A streamed chunk also closes once its normalized rows reach about this many bytes. */
+const IMPORT_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const VERIFY_ORDER_CONCURRENCY = 16;
 const MAX_IMPORT_REPORT_DETAILS = 500;
 
@@ -965,16 +967,22 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       ) {
         throw new ReviewError("invalid_command");
       }
-      async function* rows(): AsyncGenerator<NormalizedImportRow[]> {
-        for await (const batch of streamCsvRecordBatches(input.chunks, batchSize)) {
-          const normalized = batch.flatMap(({ record }) => format!.normalize(record) ?? []);
-          if (normalized.length > 0) yield normalized;
+      // Normalize each record as it is parsed, so unused vendor columns are never batched.
+      async function* normalized(): AsyncGenerator<NormalizedImportRow> {
+        for await (const { record } of streamCsvRecords(input.chunks)) {
+          const row = format!.normalize(record);
+          if (row) yield row;
         }
       }
       return runImport(tenantId, {
         source: format.source,
         fileHash: sha256Hex(`${input.source}:${input.fileHash}`),
-        chunks: rows(),
+        chunks: batchByCountAndBytes(
+          normalized(),
+          batchSize,
+          IMPORT_STREAM_CHUNK_BYTES,
+          (row) => row.body.length + (row.title?.length ?? 0) + (row.replyBody?.length ?? 0) + 256,
+        ),
       });
     },
     importNormalizedRows: (tenantId, input) =>

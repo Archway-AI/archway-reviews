@@ -52,6 +52,12 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     if (Buffer.byteLength(value) < 32 || PLACEHOLDER_SECRET.test(value)) invalid(name);
     return value;
   }
+  /** A provider credential: any length, but never an example placeholder. */
+  function credential(name: string) {
+    const value = required(name);
+    if (PLACEHOLDER_SECRET.test(value)) invalid(name);
+    return value;
+  }
   function number(name: string, fallback: number, max: number, min = 1) {
     if (env[name] === undefined) return fallback;
     const value = required(name);
@@ -75,19 +81,14 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     return originOnly ? url.origin : value;
   }
   function cdnConfig(): CdnPurgeConfig | undefined {
-    const token = (name: string) => {
-      const value = required(name);
-      if (PLACEHOLDER_SECRET.test(value)) invalid(name);
-      return value;
-    };
     switch (env.CDN_PURGE_PROVIDER) {
       case undefined:
         return undefined;
       case "cloudflare":
         return {
           provider: "cloudflare",
-          zoneId: token("CDN_CLOUDFLARE_ZONE_ID"),
-          apiToken: token("CDN_CLOUDFLARE_API_TOKEN"),
+          zoneId: credential("CDN_CLOUDFLARE_ZONE_ID"),
+          apiToken: credential("CDN_CLOUDFLARE_API_TOKEN"),
           ...(env.CDN_CLOUDFLARE_ENDPOINT !== undefined
             ? { endpoint: webUrl("CDN_CLOUDFLARE_ENDPOINT") }
             : {}),
@@ -95,8 +96,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       case "fastly":
         return {
           provider: "fastly",
-          serviceId: token("CDN_FASTLY_SERVICE_ID"),
-          apiKey: token("CDN_FASTLY_API_KEY"),
+          serviceId: credential("CDN_FASTLY_SERVICE_ID"),
+          apiKey: credential("CDN_FASTLY_API_KEY"),
           ...(env.CDN_FASTLY_ENDPOINT !== undefined
             ? { endpoint: webUrl("CDN_FASTLY_ENDPOINT") }
             : {}),
@@ -196,7 +197,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
         provider,
         cloudflareStream: validateCloudflareStreamConfig({
           accountId: required("VIDEO_CLOUDFLARE_ACCOUNT_ID"),
-          apiToken: required("VIDEO_CLOUDFLARE_API_TOKEN"),
+          apiToken: credential("VIDEO_CLOUDFLARE_API_TOKEN"),
           ...(endpoint !== undefined ? { endpoint } : {}),
         }),
         ...withSecret,
@@ -206,7 +207,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       provider: "mux",
       mux: validateMuxConfig({
         tokenId: required("VIDEO_MUX_TOKEN_ID"),
-        tokenSecret: required("VIDEO_MUX_TOKEN_SECRET"),
+        tokenSecret: credential("VIDEO_MUX_TOKEN_SECRET"),
         ...(endpoint !== undefined ? { endpoint } : {}),
       }),
       ...withSecret,

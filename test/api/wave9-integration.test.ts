@@ -29,7 +29,7 @@ const adminSecret = randomSecret();
 const videoSecret = "synthetic-video-webhook-fixture";
 const PARTNER_SECRET = "partner-secret-DO-NOT-LEAK-123";
 const PUBLIC_IP = "93.184.216.34";
-const config = parseRuntimeConfig({
+const env = {
   DATABASE_URL: "postgresql://localhost/reviews",
   APP_BASE_URL: APP,
   KEYRING_JSON: JSON.stringify({ primary: randomBytes(32).toString("base64") }),
@@ -37,7 +37,8 @@ const config = parseRuntimeConfig({
   CHECKOUT_SIGNING_SECRET: randomSecret(),
   SENDER_HMAC_SECRET: randomSecret(),
   ADMIN_HMAC_SECRET: adminSecret,
-});
+};
+const config = parseRuntimeConfig(env);
 const videoBytes = Buffer.from("000000106674797069736f6d00000000", "hex");
 
 const JUDGEME_CSV = [
@@ -64,6 +65,13 @@ function byteChunks(text: string, size: number): Uint8Array[] {
     chunks.push(bytes.subarray(offset, offset + size));
   }
   return chunks;
+}
+
+async function resolveShopSession() {
+  return {
+    graphqlEndpoint: "https://w9-shop.myshopify.com/admin/api/{version}/graphql.json",
+    accessToken: "shpat_w9_fixture",
+  };
 }
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -114,10 +122,7 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       return Response.json({ data: {} });
     });
     deps = composeReviewsApp(w.pool, config, w.clock, {
-      resolveShopSession: async () => ({
-        graphqlEndpoint: "https://w9-shop.myshopify.com/admin/api/{version}/graphql.json",
-        accessToken: "shpat_w9_fixture",
-      }),
+      resolveShopSession,
       retailSyndicationResolveHostIps: async () => [PUBLIC_IP],
       retailSyndicationTransport: async (request) => {
         partnerRequests.push(request);
@@ -608,10 +613,12 @@ describe("Wave 9 wiring over PostgreSQL", () => {
         fileHash,
       }),
     ).rejects.toMatchObject({ code: "command_conflict" });
+    // A different file: the hash covers exactly the bytes streamed.
+    const rerunText = `${JUDGEME_CSV}\n`;
     const rerun = await deps.importer.importCsvStream(streamed.id, {
       source: "judgeme_csv",
-      chunks: [JUDGEME_CSV],
-      fileHash: sha256(`${JUDGEME_CSV}\n`),
+      chunks: [rerunText],
+      fileHash: sha256(rerunText),
     });
     expect(rerun.counts).toMatchObject({ created: 0, merged: 5 });
 
@@ -634,5 +641,128 @@ describe("Wave 9 wiring over PostgreSQL", () => {
         deps.importer.importCsvStream(streamed.id, { ...input, chunks: [JUDGEME_CSV] } as never),
       ).rejects.toMatchObject({ code: "invalid_command" });
     }
+  });
+
+  it.each([
+    ["uninstalled", "uninstalled_at = $2"],
+    ["redacted", "redact_requested_at = $2, redacted_at = $2"],
+  ])(
+    "refuses syndication and Shop App writes for a %s tenant and sends nothing",
+    async (label, set) => {
+      const tenant = await deps.core.createTenant({
+        host: "shopify",
+        shopKey: `w9-inactive-${label}.myshopify.com`,
+      });
+      await publishedReview(tenant.id, "prod-inactive", `inactive-${label}`);
+      const targetInput = {
+        partner: "walmart",
+        channel: "retail_syndication",
+        transport: "https_push",
+        endpointUrl: "https://walmart.example.com/reviews",
+      };
+      const target = await deps.retailSyndicationDelivery.upsertTarget(tenant.id, targetInput);
+      await deps.retailSyndicationDelivery.enqueueDelivery(tenant.id, target.id, {
+        batchKey: "before-inactive",
+      });
+      await w.pool.query(`update tenant set ${set} where id = $1`, [tenant.id, w.clock.now()]);
+      const sent = partnerRequests.length;
+
+      const targetsPath = "/v1/admin/syndication/targets";
+      const put = await app(admin("PUT", targetsPath, tenant.id, JSON.stringify(targetInput)));
+      expect(put.status).toBe(409);
+      const enqueue = await app(
+        admin(
+          "POST",
+          "/v1/admin/syndication/deliveries",
+          tenant.id,
+          JSON.stringify({ targetId: target.id, batchKey: "after-inactive" }),
+        ),
+      );
+      expect(enqueue.status).toBe(409);
+      const ingest = await app(
+        admin(
+          "POST",
+          "/v1/admin/shop-app/ingest",
+          tenant.id,
+          JSON.stringify({
+            reviews: [
+              {
+                id: `sa-inactive-${label}`,
+                productId: "gid://shopify/Product/424242",
+                rating: 5,
+                body: "Lovely.",
+                createdAt: "2026-11-20T10:00:00.000Z",
+                verifiedPurchase: false,
+              },
+            ],
+          }),
+        ),
+      );
+      expect(ingest.status).toBe(409);
+      await expect(
+        deps.shopAppSync!.syncProductReviewsToShopApp(tenant.id, "424242"),
+      ).rejects.toMatchObject({ code: "illegal_transition" });
+
+      const dispatched = await app(
+        admin("POST", "/v1/admin/syndication/deliveries/dispatch", tenant.id, "{}"),
+      );
+      expect(dispatched.status).toBe(200);
+      expect(await dispatched.json()).toMatchObject({ claimed: 0, delivered: 0 });
+      expect(partnerRequests).toHaveLength(sent);
+      expect(await tenantCount("retail_syndication_delivery", tenant.id)).toBe(1);
+    },
+  );
+
+  it("rewrites the Shop App metafield without an erased review, retrying a failed write", async () => {
+    const eraseDeps = composeReviewsApp(
+      w.pool,
+      parseRuntimeConfig({
+        ...env,
+        CDN_PURGE_PROVIDER: "fastly",
+        CDN_FASTLY_SERVICE_ID: "w9-fastly-service",
+        CDN_FASTLY_API_KEY: "w9-fastly-key-fixture",
+      }),
+      w.clock,
+      { resolveShopSession },
+    );
+    const tenant = await deps.core.createTenant({
+      host: "shopify",
+      shopKey: "w9-shopapp-erase.myshopify.com",
+    });
+    const erasedId = await publishedReview(tenant.id, "777001", "sa-erase-a");
+    await publishedReview(tenant.id, "777001", "sa-erase-b");
+    await eraseDeps.ratingSync!.drainOutbox(tenant.id);
+    await deps.core.eraseReview(tenant.id, erasedId);
+
+    const openEraseJobs = async () =>
+      (await deps.core.outbox(tenant.id, { open: true })).filter(
+        (job) => job.cause === "erase" && job.kind === "rewrite_widget_metafield",
+      );
+    expect(await openEraseJobs()).toHaveLength(1);
+
+    const writes = metafieldCalls.length;
+    fetchSpy.mockImplementationOnce(async () => new Response(null, { status: 503 }));
+    await expect(eraseDeps.ratingSync!.drainOutbox(tenant.id)).rejects.toThrow();
+    expect(metafieldCalls).toHaveLength(writes);
+    expect(await openEraseJobs()).toHaveLength(1);
+
+    await eraseDeps.ratingSync!.drainOutbox(tenant.id);
+    expect(await openEraseJobs()).toHaveLength(0);
+    const metafield = (
+      metafieldCalls.at(-1)!.variables.metafields as {
+        ownerId: string;
+        key: string;
+        value: string;
+      }[]
+    )[0]!;
+    expect(metafield).toMatchObject({
+      ownerId: "gid://shopify/Product/777001",
+      key: SHOP_APP_SYNC_KEY,
+    });
+    expect(metafield.value).not.toContain("sa-erase-a");
+    expect(JSON.parse(metafield.value)).toMatchObject({
+      summary: { reviewCount: 1 },
+      reviews: [{ body: "Review body sa-erase-b." }],
+    });
   });
 });

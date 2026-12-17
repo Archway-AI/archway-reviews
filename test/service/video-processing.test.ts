@@ -98,7 +98,7 @@ describe("Postgres video processing", () => {
       await db.query(migration);
       await db.query(`
         grant usage on schema public to reviews_app;
-        grant select, update on public.review, public.review_media to reviews_app;
+        grant select, update on public.review, public.review_media, public.tenant to reviews_app;
         grant select on public.product_review_group_member, public.product_review_group_share
           to reviews_app;
         grant select, insert on public.outbox to reviews_app;
@@ -200,6 +200,13 @@ describe("Postgres video processing", () => {
       );
       return rows[0];
     });
+  }
+
+  async function setRedactionRequested(tenantId: string) {
+    await w.pool.query("update tenant set redact_requested_at = $2 where id = $1", [
+      tenantId,
+      w.clock.now(),
+    ]);
   }
 
   async function storedCleanup(tenantId: string, externalRefId: string) {
@@ -762,5 +769,139 @@ describe("Postgres video processing", () => {
       pending: 0,
     });
     expect(deleteAsset.mock.calls).toEqual([[externalAssetId], [externalAssetId]]);
+  });
+
+  it("queues a failed eager erase delete for the drain before finalization runs", async () => {
+    const media = await mediaFixture();
+    const { tenantId, reviewId } = media;
+    const { externalAssetId, deleteAsset, video } = processingFixture("cloudflare_stream");
+    await video.submitMediaForProcessing(tenantId, media);
+    await w.core.eraseReview(tenantId, reviewId);
+
+    deleteAsset.mockRejectedValueOnce(Object.assign(new Error("unavailable"), { status: 503 }));
+    expect(await video.eraseVideoAssetsForReview(tenantId, reviewId)).toEqual({
+      deleted: 0,
+      pending: 1,
+    });
+    // The erasure's cache jobs are still open, so finalization (and its cascade) cannot run yet.
+    const open = await withTenantTransaction(app, tenantId, (db) =>
+      listOutbox(db, tenantId, { open: true }),
+    );
+    expect(open.length).toBeGreaterThan(0);
+    expect(await storedCleanup(tenantId, externalAssetId)).toMatchObject({
+      refKind: "asset",
+      attempts: 0,
+      completedAt: null,
+    });
+
+    expect(await video.drainPendingVideoCleanups(tenantId)).toBe(1);
+    expect(deleteAsset.mock.calls).toEqual([[externalAssetId], [externalAssetId]]);
+    expect(await storedCleanup(tenantId, externalAssetId)).toMatchObject({
+      completedAt: w.clock.now(),
+    });
+  });
+
+  it("refuses a video upload once tenant redaction is requested, even mid-upload", async () => {
+    const before = await mediaFixture();
+    const early = processingFixture("cloudflare_stream");
+    await setRedactionRequested(before.tenantId);
+    await expect(
+      early.video.submitMediaForProcessing(before.tenantId, before),
+    ).rejects.toMatchObject({ code: "illegal_transition" });
+    expect(early.submitUpload).not.toHaveBeenCalled();
+
+    const during = await mediaFixture();
+    const late = processingFixture("cloudflare_stream");
+    late.submitUpload.mockImplementationOnce(async () => {
+      await setRedactionRequested(during.tenantId);
+      return { externalAssetId: late.externalAssetId };
+    });
+    await expect(
+      late.video.submitMediaForProcessing(during.tenantId, during),
+    ).rejects.toMatchObject({ code: "illegal_transition" });
+    expect(await storedAsset(during.tenantId, during.mediaId)).toBeUndefined();
+    expect(late.deleteAsset).toHaveBeenCalledExactlyOnceWith(late.externalAssetId);
+    expect(await storedCleanup(during.tenantId, late.externalAssetId)).toMatchObject({
+      refKind: "asset",
+      completedAt: expect.any(Date),
+    });
+  });
+
+  it("reconciles slow queued Mux uploads and cleans up an asset whose review was erased", async () => {
+    const created = await mediaFixture();
+    const { tenantId } = created;
+    const errored = await mediaFixture({ tenantId });
+    const waiting = await mediaFixture({ tenantId });
+    const erased = await mediaFixture({ tenantId });
+    const states: Record<
+      string,
+      Awaited<ReturnType<NonNullable<VideoProcessorAdapter["reconcileUpload"]>>>
+    > = {
+      "upload-created": { status: "asset_created", externalAssetId: "asset-created" },
+      "upload-errored": { status: "errored" },
+      "upload-waiting": { status: "waiting" },
+      "upload-erased": { status: "asset_created", externalAssetId: "asset-erased" },
+    };
+    const queued: [typeof created, string][] = [
+      [created, "upload-created"],
+      [errored, "upload-errored"],
+      [waiting, "upload-waiting"],
+      [erased, "upload-erased"],
+    ];
+    await withTenantTransaction(w.pool, tenantId, async (db) => {
+      for (const [media, uploadId] of queued) {
+        await db.query(
+          `insert into public.review_media_video_asset
+             (tenant_id, review_id, media_id, provider, external_upload_id, status,
+              created_at, updated_at)
+           values ($1, $2, $3, 'mux', $4, 'queued', $5, $5)`,
+          [tenantId, media.reviewId, media.mediaId, uploadId, w.clock.now()],
+        );
+      }
+    });
+    await w.core.eraseReview(tenantId, erased.reviewId);
+
+    const deleteAsset = vi.fn<VideoProcessorAdapter["deleteAsset"]>(async () => {});
+    const video = createVideoProcessingService({
+      pool: app,
+      clock: w.clock,
+      adapter: {
+        provider: "mux",
+        submitUpload: vi.fn(),
+        deleteAsset,
+        reconcileUpload: async (uploadId) => states[uploadId]!,
+      },
+    });
+    expect(
+      await processingFixture("cloudflare_stream").video.reconcileQueuedUploads(tenantId),
+    ).toBe(0);
+
+    expect(await video.reconcileQueuedUploads(tenantId)).toBe(3);
+    expect(await storedAsset(tenantId, created.mediaId)).toMatchObject({
+      status: "processing",
+      externalAssetId: "asset-created",
+      externalUploadId: "upload-created",
+    });
+    expect(await storedAsset(tenantId, errored.mediaId)).toMatchObject({
+      status: "failed",
+      externalAssetId: null,
+      lastError: "upload_errored",
+    });
+    expect(await storedAsset(tenantId, waiting.mediaId)).toMatchObject({
+      status: "queued",
+      externalAssetId: null,
+    });
+    expect(await storedAsset(tenantId, erased.mediaId)).toMatchObject({
+      status: "failed",
+      externalAssetId: null,
+    });
+    expect(deleteAsset).toHaveBeenCalledExactlyOnceWith("asset-erased");
+    expect(await storedCleanup(tenantId, "asset-erased")).toMatchObject({
+      refKind: "asset",
+      completedAt: expect.any(Date),
+    });
+
+    // Settled rows are not reconciled twice.
+    expect(await video.reconcileQueuedUploads(tenantId)).toBe(0);
   });
 });

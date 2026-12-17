@@ -465,6 +465,19 @@ describe("runtime video processing", () => {
     [{ ...muxEnv, VIDEO_MUX_TOKEN_SECRET: undefined }, "VIDEO_MUX_TOKEN_SECRET"],
     [{ ...muxEnv, VIDEO_MUX_TOKEN_ID: "not-a-uuid" }, "Mux"],
     [{ ...muxEnv, VIDEO_MUX_WEBHOOK_SECRET: "change_me_mux_secret" }, "VIDEO_MUX_WEBHOOK_SECRET"],
+    [
+      { ...cloudflareEnv, VIDEO_CLOUDFLARE_API_TOKEN: "REPLACE_WITH_STREAM_API_TOKEN" },
+      "VIDEO_CLOUDFLARE_API_TOKEN",
+    ],
+    [
+      { ...cloudflareEnv, VIDEO_CLOUDFLARE_API_TOKEN: "CHANGE_ME_token" },
+      "VIDEO_CLOUDFLARE_API_TOKEN",
+    ],
+    [
+      { ...muxEnv, VIDEO_MUX_TOKEN_SECRET: "REPLACE_WITH_MUX_TOKEN_SECRET" },
+      "VIDEO_MUX_TOKEN_SECRET",
+    ],
+    [{ ...muxEnv, VIDEO_MUX_TOKEN_SECRET: "CHANGE_ME_mux_secret" }, "VIDEO_MUX_TOKEN_SECRET"],
   ] as const)("fails closed on partial or invalid video configuration (%#)", (overrides, name) => {
     expect(() => parseRuntimeConfig({ ...base, ...overrides })).toThrow(name);
   });

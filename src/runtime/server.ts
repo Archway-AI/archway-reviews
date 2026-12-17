@@ -24,6 +24,7 @@ import { createHostOAuthHandler } from "../api/host-oauth.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { SES_SIGNATURE_HEADER, signSesFeedback } from "../api/webhooks.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
+import { ReviewError } from "../domain/errors.ts";
 import { MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import type { ProtectedResourceConfig } from "../domain/s2s-auth.ts";
@@ -37,6 +38,7 @@ import { createHostWebhookBridge } from "../service/host-bridge.ts";
 import {
   createHostGraphqlRatingAdapter,
   createStorefrontRevalidationAdapter,
+  HostAdapterError,
   type ResolveShopSession,
 } from "../service/host-rating-adapters.ts";
 import { createSesMailProvider, createResendMailProvider } from "../service/mail-providers.ts";
@@ -756,6 +758,39 @@ export function composeReviewsApp(
       }
     },
   });
+  const importer = createImportService({
+    ...services,
+    resolveProductId:
+      adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
+  });
+  const shopAppSync =
+    shopify || adapters.resolveShopSession
+      ? createShopAppSyncService({
+          pool,
+          clock,
+          resolveShopSession,
+          importer,
+          apiVersion: config.shopifyApiVersion,
+        })
+      : undefined;
+  /** Rewrites the Shop App metafield so an erased review's content leaves Shopify. */
+  async function rewriteShopAppAfterErasure(tenantId: string, productId: string) {
+    if (!shopAppSync) return;
+    try {
+      await shopAppSync.syncProductReviewsToShopApp(tenantId, productId);
+    } catch (error) {
+      // Nothing to rewrite for a shop with no Shopify session, a product id Shopify cannot own,
+      // or an inactive tenant, which gets no host writes.
+      if (error instanceof HostAdapterError && error.code === "no_session") return;
+      if (
+        error instanceof ReviewError &&
+        (error.code === "invalid_command" || error.code === "illegal_transition")
+      ) {
+        return;
+      }
+      throw error;
+    }
+  }
   function configuredRatingSync() {
     const { cdnPurge, storefrontRevalidate, shopifyApiVersion } = config;
     if (!shopify && !cdnPurge && !storefrontRevalidate) return undefined;
@@ -791,6 +826,7 @@ export function composeReviewsApp(
       ...host?.toRatingSyncDeps(),
       ...(cdnPurge ? { purgeCdn: createCdnPurgeAdapter(cdnPurge).toPurgeCdnCallback() } : {}),
       ...(storefront ? { revalidateStorefront: storefront.forTenant("deployment") } : {}),
+      ...(shopAppSync ? { onProductErased: rewriteShopAppAfterErasure } : {}),
     });
   }
   const ratingSync = adapters.ratingSync ?? configuredRatingSync();
@@ -892,11 +928,6 @@ export function composeReviewsApp(
     ...services,
     ...(guardedReplySender ? { sender: guardedReplySender } : {}),
   });
-  const importer = createImportService({
-    ...services,
-    resolveProductId:
-      adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
-  });
   const productGroups = createProductGroupService({ pool, clock });
   const syndicationFeed = createSyndicationFeedService({ pool, clock });
   const retailSyndicationDelivery = createRetailSyndicationDeliveryService({
@@ -909,16 +940,6 @@ export function composeReviewsApp(
       ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }
       : {}),
   });
-  const shopAppSync =
-    shopify || adapters.resolveShopSession
-      ? createShopAppSyncService({
-          pool,
-          clock,
-          resolveShopSession,
-          importer,
-          apiVersion: config.shopifyApiVersion,
-        })
-      : undefined;
   const mcp = createReviewsMcpServer({
     core,
     cro,

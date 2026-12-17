@@ -32,6 +32,11 @@ export interface RatingSyncServiceDeps {
     readonly maxTagsPerRequest?: number;
   };
   readonly revalidateStorefront?: (tags: readonly string[]) => Promise<void>;
+  /**
+   * Rewrites host copies of a product's review content after an erasure. Runs with the product's
+   * `rewrite_widget_metafield` jobs, which stay open until it resolves.
+   */
+  readonly onProductErased?: (tenantId: string, productId: string) => Promise<void>;
 }
 
 export interface RatingSyncService {
@@ -282,15 +287,27 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         }
       }
 
-      const { writeHostMetafields, writeWidgetMetafield, purgeCdn, revalidateStorefront } = deps;
+      const {
+        writeHostMetafields,
+        writeWidgetMetafield,
+        onProductErased,
+        purgeCdn,
+        revalidateStorefront,
+      } = deps;
       if (!options?.skipHostMetafields && writeHostMetafields) {
         for (const [productId, group] of byProduct("sync_rating")) {
           await runGroup(group, () => syncProductRating(tenantId, productId));
         }
       }
-      if (!options?.skipHostMetafields && writeWidgetMetafield) {
-        for (const [productId, group] of byProduct("rewrite_widget_metafield")) {
-          await runGroup(group, () => writeWidgetMetafield({ tenantId, productId }));
+      if (!options?.skipHostMetafields && (writeWidgetMetafield || onProductErased)) {
+        for (const [productId, all] of byProduct("rewrite_widget_metafield")) {
+          const erase = all.some((job) => job.cause === "erase") ? onProductErased : undefined;
+          // Without a widget writer, only the erase jobs have work to confirm.
+          const group = writeWidgetMetafield ? all : all.filter((job) => job.cause === "erase");
+          await runGroup(group, async () => {
+            await writeWidgetMetafield?.({ tenantId, productId });
+            await erase?.(tenantId, productId);
+          });
         }
       }
       if (purgeCdn) {

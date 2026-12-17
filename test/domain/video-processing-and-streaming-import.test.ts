@@ -3,6 +3,7 @@ import { queryObjects } from "node:v8";
 import { describe, expect, it } from "vitest";
 import { ReviewError } from "../../src/domain/errors.ts";
 import {
+  batchByCountAndBytes,
   streamCsvRecordBatches,
   streamCsvRecords,
   type StreamingCsvOptions,
@@ -369,4 +370,28 @@ describe("streaming CSV", () => {
     expect(rowsPerSecond).toBeGreaterThan(10_000);
     expect(peakRetainedHeapDeltaBytes).toBeLessThan(8 * 1024 * 1024);
   }, 30_000);
+});
+
+async function* from<T>(items: readonly T[]) {
+  yield* items;
+}
+
+async function batchSizes(sizes: readonly number[], batchSize: number, maxBytes: number) {
+  const out: number[][] = [];
+  for await (const batch of batchByCountAndBytes(from(sizes), batchSize, maxBytes, (n) => n)) {
+    out.push(batch);
+  }
+  return out;
+}
+
+describe("batchByCountAndBytes", () => {
+  it("closes a batch at the row count or the byte budget, whichever comes first", async () => {
+    expect(await batchSizes([1, 1, 1, 1, 1], 2, 100)).toEqual([[1, 1], [1, 1], [1]]);
+    expect(await batchSizes([40, 40, 40, 10, 10], 500, 100)).toEqual([
+      [40, 40, 40],
+      [10, 10],
+    ]);
+    expect(await batchSizes([250, 1], 500, 100)).toEqual([[250], [1]]);
+    expect(await batchSizes([], 2, 100)).toEqual([]);
+  });
 });
