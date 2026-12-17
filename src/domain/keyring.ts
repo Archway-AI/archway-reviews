@@ -11,7 +11,8 @@ export type KeyPurpose =
   | "order_pii"
   | "import_key"
   | "feed_token"
-  | "outbound_webhook_secret";
+  | "outbound_webhook_secret"
+  | "host_token_custody";
 
 export interface Keyring {
   /** The key id new values are made with for this tenant. A tenant can rotate alone. */
