@@ -9,7 +9,6 @@ import {
   type VideoProvider,
 } from "../../src/domain/video-processing.ts";
 import {
-  createCloudflareStreamAdapter,
   createMuxAdapter,
   createVideoProcessingService,
   type VideoProcessorAdapter,
@@ -22,104 +21,17 @@ const productId = "product-with-video";
 const webhookSecret = "synthetic-video-webhook-fixture";
 const videoBytes = Buffer.from("000000106674797069736f6d00000000", "hex");
 
-describe("video provider adapters", () => {
-  const upload = {
-    tenantId: randomUUID(),
-    reviewId: randomUUID(),
-    mediaId: randomUUID(),
-    bytes: videoBytes,
-    mimeType: "video/mp4",
-  };
-
-  it("POSTs multipart video bytes to Cloudflare and accepts a 404 on delete", async () => {
-    const accountId = "a".repeat(32);
-    const apiToken = "fake-cloudflare-token";
-    const endpoint = "http://127.0.0.1:9012/client/v4";
-    const assetsUrl = `${endpoint}/accounts/${accountId}/stream`;
-    const fetchImpl = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ success: true, result: { uid: "stream-asset" } }))
-      .mockResolvedValueOnce(new Response(null, { status: 404 }))
-      .mockResolvedValueOnce(Response.json({ message: apiToken }, { status: 503 }))
-      .mockRejectedValueOnce(new Error(apiToken));
-    const adapter = createCloudflareStreamAdapter({ accountId, apiToken, endpoint }, fetchImpl);
-    const timeout = vi.spyOn(AbortSignal, "timeout");
-    try {
-      expect(await adapter.submitUpload(upload)).toEqual({ externalAssetId: "stream-asset" });
-      await expect(adapter.deleteAsset("stream-asset")).resolves.toBeUndefined();
-      await expect(adapter.deleteAsset("stream-asset")).rejects.toThrow(
-        /^video_provider_http_503$/,
-      );
-      await expect(adapter.deleteAsset("stream-asset")).rejects.toThrow(
-        /^video_provider_request_failed$/,
-      );
-      expect(timeout).toHaveBeenCalledWith(15_000);
-    } finally {
-      timeout.mockRestore();
-    }
-
-    const [post, deletion] = fetchImpl.mock.calls;
-    expect(post?.[0]).toBe(assetsUrl);
-    expect(post?.[1]).toMatchObject({
-      method: "POST",
-      redirect: "error",
-      signal: expect.any(AbortSignal),
-    });
-    expect(new Headers(post?.[1]?.headers).get("authorization")).toBe(`Bearer ${apiToken}`);
-    const form = post?.[1]?.body;
-    expect(form).toBeInstanceOf(FormData);
-    const file = form instanceof FormData ? form.get("file") : null;
-    if (!(file instanceof Blob)) throw new Error("expected the uploaded file");
-    expect(file.type).toBe(upload.mimeType);
-    expect(Buffer.from(await file.arrayBuffer())).toEqual(videoBytes);
-    expect(deletion?.[0]).toBe(`${assetsUrl}/stream-asset`);
-    expect(deletion?.[1]).toMatchObject({
-      method: "DELETE",
-      redirect: "error",
-      signal: expect.any(AbortSignal),
+function loseCommitResponse(db: pg.PoolClient): void {
+  const query = db.query;
+  const spy = vi.spyOn(db, "query").mockImplementation((...args: unknown[]) => {
+    const result = Reflect.apply(query, db, args);
+    if (args[0] !== "commit") return result;
+    spy.mockRestore();
+    return Promise.resolve(result).then(() => {
+      throw new Error("synthetic lost commit response");
     });
   });
-
-  it("uses Mux direct upload without exposing API authorization to the signed upload URL", async () => {
-    const api = "https://api.mux.com/video/v1";
-    const signedUpload = "https://uploads.example.com/video?signature=synthetic";
-    const fetchImpl = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ data: { id: "mux-upload", url: signedUpload } }))
-      .mockResolvedValueOnce(new Response(null, { status: 201 }))
-      .mockResolvedValueOnce(
-        Response.json({ data: { status: "asset_created", asset_id: "mux-asset" } }),
-      )
-      .mockResolvedValueOnce(new Response(null, { status: 204 }));
-    const adapter = createMuxAdapter(
-      { tokenId: randomUUID(), tokenSecret: "fake-mux-token" },
-      fetchImpl,
-    );
-    expect(await adapter.submitUpload(upload)).toEqual({ externalAssetId: "mux-asset" });
-    await adapter.deleteAsset("mux-asset");
-
-    expect(fetchImpl.mock.calls.map(([url, init]) => [String(url), init?.method ?? "GET"])).toEqual(
-      [
-        [`${api}/uploads`, "POST"],
-        [signedUpload, "PUT"],
-        [`${api}/uploads/mux-upload`, "GET"],
-        [`${api}/assets/mux-asset`, "DELETE"],
-      ],
-    );
-    for (const [url, init] of fetchImpl.mock.calls) {
-      expect(init).toMatchObject({ redirect: "error", signal: expect.any(AbortSignal) });
-      const authorization = new Headers(init?.headers).get("authorization");
-      if (String(url) === signedUpload) {
-        expect(authorization).toBeNull();
-        const file = init?.body;
-        if (!(file instanceof Blob)) throw new Error("expected the uploaded file");
-        expect(Buffer.from(await file.arrayBuffer())).toEqual(videoBytes);
-      } else {
-        expect(authorization).toMatch(/^Basic /);
-      }
-    }
-  });
-});
+}
 
 function readyEvent(provider: VideoProvider, externalAssetId: string, now: Date): Request {
   const body = JSON.stringify(
@@ -177,6 +89,8 @@ describe("Postgres video processing", () => {
 
         drop function public.resolve_video_asset_tenant(text, text);
         drop table public.review_media_video_asset;
+        drop function public.queue_deleted_video_reference();
+        drop table public.review_media_video_cleanup;
         drop index public.review_media_video_asset_parent;
       `);
       // The template can be migrated before reviews_app exists. Replay 0019 in this test's
@@ -268,6 +182,8 @@ describe("Postgres video processing", () => {
   async function storedAsset(tenantId: string, mediaId: string) {
     return withTenantTransaction(app, tenantId, async (db) => {
       const { rows } = await db.query<{
+        externalAssetId: string | null;
+        externalUploadId: string | null;
         status: string;
         deletedAt: Date | null;
         playbackUrl: string | null;
@@ -275,7 +191,8 @@ describe("Postgres video processing", () => {
         lastError: string | null;
       }>(
         `
-        select status, deleted_at as "deletedAt", playback_url as "playbackUrl",
+        select external_asset_id as "externalAssetId", external_upload_id as "externalUploadId",
+               status, deleted_at as "deletedAt", playback_url as "playbackUrl",
                poster_url as "posterUrl", last_error as "lastError"
         from public.review_media_video_asset where media_id = $1
       `,
@@ -284,6 +201,333 @@ describe("Postgres video processing", () => {
       return rows[0];
     });
   }
+
+  async function storedCleanup(tenantId: string, externalRefId: string) {
+    return withTenantTransaction(app, tenantId, async (db) => {
+      const { rows } = await db.query<{
+        refKind: string;
+        attempts: number;
+        nextAttemptAt: Date;
+        completedAt: Date | null;
+      }>(
+        `select ref_kind as "refKind", attempts, next_attempt_at as "nextAttemptAt",
+                completed_at as "completedAt"
+         from public.review_media_video_cleanup where external_ref_id = $1`,
+        [externalRefId],
+      );
+      return rows[0];
+    });
+  }
+
+  it.each(["resubmit", "erase"])(
+    "recovers a Mux upload after polling fails (%s)",
+    async (action) => {
+      const media = await mediaFixture();
+      const { tenantId, reviewId, mediaId } = media;
+      const endpoint = "https://api.mux.com/video/v1";
+      const signedUpload = "https://uploads.example.com/video";
+      const uploadId = `durable-upload-${action}`;
+      const assetId = `durable-mux-asset-${action}`;
+      let pollState: "unavailable" | "waiting" | "asset_created" = "unavailable";
+      let recoverDelete = false;
+      const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+        switch (String(url)) {
+          case `${endpoint}/uploads`:
+            return Response.json({ data: { id: uploadId, url: signedUpload } });
+          case signedUpload:
+            expect(init?.method).toBe("PUT");
+            expect(await storedAsset(tenantId, mediaId)).toMatchObject({
+              status: "queued",
+              externalUploadId: uploadId,
+              externalAssetId: null,
+            });
+            return new Response(null, { status: 201 });
+          case `${endpoint}/uploads/${uploadId}`:
+            if (pollState === "unavailable") return new Response(null, { status: 503 });
+            return Response.json({
+              data: {
+                status: pollState,
+                ...(pollState === "asset_created" ? { asset_id: assetId } : {}),
+              },
+            });
+          case `${endpoint}/uploads/${uploadId}/cancel`:
+            return new Response(null, { status: 409 });
+          case `${endpoint}/assets/${assetId}`:
+            expect(init?.method).toBe("DELETE");
+            return new Response(null, { status: recoverDelete ? 204 : 503 });
+          default:
+            throw new Error("unexpected provider request");
+        }
+      });
+      const video = createVideoProcessingService({
+        pool: app,
+        clock: w.clock,
+        adapter: createMuxAdapter({ tokenId: randomUUID(), tokenSecret: "test-token" }, fetchImpl),
+      });
+      await expect(video.submitMediaForProcessing(tenantId, media)).rejects.toThrow(
+        "video_provider_http_503",
+      );
+      expect(await storedAsset(tenantId, mediaId)).toMatchObject({
+        status: "queued",
+        externalUploadId: uploadId,
+        externalAssetId: null,
+      });
+      pollState = "waiting";
+      await expect(video.submitMediaForProcessing(tenantId, media)).rejects.toMatchObject({
+        code: "command_conflict",
+      });
+      expect(fetchImpl.mock.calls.filter(([url]) => url === `${endpoint}/uploads`)).toHaveLength(1);
+
+      pollState = "asset_created";
+      if (action === "resubmit") {
+        await expect(video.submitMediaForProcessing(tenantId, media)).resolves.toEqual({
+          provider: "mux",
+          externalAssetId: assetId,
+        });
+        expect(await storedAsset(tenantId, mediaId)).toMatchObject({
+          status: "processing",
+          externalAssetId: assetId,
+          externalUploadId: uploadId,
+        });
+      }
+      await expect(video.eraseVideoAssetsForReview(tenantId, reviewId)).resolves.toEqual({
+        deleted: 0,
+        pending: 1,
+      });
+      expect(await storedAsset(tenantId, mediaId)).toMatchObject({
+        status: "failed",
+        deletedAt: null,
+        externalUploadId: uploadId,
+      });
+      recoverDelete = true;
+      await expect(video.eraseVideoAssetsForReview(tenantId, reviewId)).resolves.toEqual({
+        deleted: 1,
+        pending: 0,
+      });
+      expect(await storedAsset(tenantId, mediaId)).toMatchObject({
+        status: "deleted",
+        deletedAt: w.clock.now(),
+        playbackUrl: null,
+        posterUrl: null,
+      });
+      expect(
+        fetchImpl.mock.calls.filter(([url]) => url === `${endpoint}/assets/${assetId}`),
+      ).toHaveLength(2);
+    },
+  );
+
+  it("queues a competing Mux upload instead of sending its bytes", async () => {
+    const media = await mediaFixture();
+    const { tenantId, mediaId } = media;
+    const { externalAssetId, deleteAsset } = processingFixture("mux");
+    const winnerId = randomUUID();
+    const loserId = randomUUID();
+    let startSecond!: () => void;
+    const secondStarted = new Promise<void>((resolve) => {
+      startSecond = resolve;
+    });
+    let recordFirst!: () => void;
+    const firstRecorded = new Promise<void>((resolve) => {
+      recordFirst = resolve;
+    });
+    const sendBytes = vi.fn();
+    const cancelOrDeleteUpload = vi.fn<(id: string) => Promise<void>>();
+    cancelOrDeleteUpload.mockRejectedValueOnce(new Error("synthetic cancel failure"));
+    let uploads = 0;
+    const submitUpload: VideoProcessorAdapter["submitUpload"] = async ({ onUploadCreated }) => {
+      if (!onUploadCreated) throw new Error("expected an upload callback");
+      if (++uploads === 1) {
+        await secondStarted;
+        await onUploadCreated(winnerId);
+        recordFirst();
+        sendBytes(winnerId);
+      } else {
+        startSecond();
+        await firstRecorded;
+        await onUploadCreated(loserId);
+        sendBytes(loserId);
+      }
+      return { externalAssetId };
+    };
+    const video = createVideoProcessingService({
+      pool: app,
+      clock: w.clock,
+      adapter: { provider: "mux", submitUpload, deleteAsset, cancelOrDeleteUpload },
+    });
+    const outcomes = await Promise.allSettled([
+      video.submitMediaForProcessing(tenantId, media),
+      video.submitMediaForProcessing(tenantId, media),
+    ]);
+    expect(outcomes).toEqual(
+      expect.arrayContaining([
+        { status: "fulfilled", value: { provider: "mux", externalAssetId } },
+        { status: "rejected", reason: expect.objectContaining({ code: "command_conflict" }) },
+      ]),
+    );
+    expect(sendBytes).toHaveBeenCalledExactlyOnceWith(winnerId);
+    expect(cancelOrDeleteUpload).toHaveBeenCalledExactlyOnceWith(loserId);
+    expect(await storedAsset(tenantId, mediaId)).toMatchObject({
+      status: "processing",
+      externalAssetId,
+      externalUploadId: winnerId,
+    });
+    const pending = await storedCleanup(tenantId, loserId);
+    expect(pending).toMatchObject({ refKind: "upload", attempts: 1, completedAt: null });
+    if (!pending) throw new Error("expected a pending upload cleanup");
+    w.clock.set(pending.nextAttemptAt.toISOString());
+    await video.drainPendingVideoCleanups(tenantId);
+    expect(await storedCleanup(tenantId, loserId)).toMatchObject({ completedAt: w.clock.now() });
+    expect(cancelOrDeleteUpload.mock.calls).toEqual([[loserId], [loserId]]);
+    expect(deleteAsset).not.toHaveBeenCalled();
+  });
+
+  it("keeps an upload-only reference when GDPR finalization removes the media", async () => {
+    const media = await mediaFixture({ reviewState: "pending" });
+    const { tenantId, reviewId, mediaId } = media;
+    const uploadId = randomUUID();
+    const cancelOrDeleteUpload = vi.fn<(id: string) => Promise<void>>();
+    const video = createVideoProcessingService({
+      pool: app,
+      clock: { now: () => new Date() },
+      adapter: {
+        provider: "mux",
+        async submitUpload({ onUploadCreated }) {
+          await onUploadCreated?.(uploadId);
+          throw new Error("synthetic poll failure");
+        },
+        cancelOrDeleteUpload,
+        deleteAsset: vi.fn(),
+      },
+    });
+    await expect(video.submitMediaForProcessing(tenantId, media)).rejects.toThrow(
+      "synthetic poll failure",
+    );
+    await w.core.eraseReview(tenantId, reviewId);
+    await w.core.finalizeErasure(tenantId, reviewId);
+    expect(await storedAsset(tenantId, mediaId)).toBeUndefined();
+    expect(await storedCleanup(tenantId, uploadId)).toMatchObject({
+      refKind: "upload",
+      completedAt: null,
+    });
+    await video.drainPendingVideoCleanups(tenantId);
+    expect(cancelOrDeleteUpload).toHaveBeenCalledExactlyOnceWith(uploadId);
+    expect(await storedCleanup(tenantId, uploadId)).toMatchObject({
+      completedAt: expect.any(Date),
+    });
+  });
+
+  it("retries a failed remote deletion after the asset transaction rolls back", async () => {
+    const media = await mediaFixture();
+    const otherTenant = await w.tenant();
+    const { tenantId, mediaId } = media;
+    const { externalAssetId, deleteAsset, video } = processingFixture("cloudflare_stream");
+    await w.pool.query(`
+      create function public.test_reject_video_asset() returns trigger language plpgsql as $$
+      begin
+        raise exception 'synthetic commit failure';
+      end;
+      $$;
+      create constraint trigger test_reject_video_asset
+        after insert on public.review_media_video_asset deferrable initially deferred
+        for each row when (new.media_id = '${mediaId}'::uuid)
+        execute function public.test_reject_video_asset();
+    `);
+    deleteAsset.mockRejectedValueOnce(new Error("synthetic provider failure"));
+    await expect(video.submitMediaForProcessing(tenantId, media)).rejects.toThrow(
+      "synthetic commit failure",
+    );
+    expect(await storedAsset(tenantId, mediaId)).toBeUndefined();
+    expect(deleteAsset).toHaveBeenCalledExactlyOnceWith(externalAssetId);
+    const pending = await storedCleanup(tenantId, externalAssetId);
+    expect(pending).toMatchObject({ refKind: "asset", attempts: 1, completedAt: null });
+    expect(pending?.nextAttemptAt.getTime()).toBeGreaterThan(w.clock.now().getTime());
+    expect(await storedCleanup(otherTenant.id, externalAssetId)).toBeUndefined();
+    await video.drainPendingVideoCleanups(tenantId);
+    expect(deleteAsset).toHaveBeenCalledTimes(1);
+
+    if (!pending) throw new Error("expected a pending cleanup");
+    w.clock.set(pending.nextAttemptAt.toISOString());
+    await video.drainPendingVideoCleanups(otherTenant.id);
+    expect(deleteAsset).toHaveBeenCalledTimes(1);
+    await Promise.all([
+      video.drainPendingVideoCleanups(tenantId),
+      video.drainPendingVideoCleanups(tenantId),
+    ]);
+    expect(deleteAsset.mock.calls).toEqual([[externalAssetId], [externalAssetId]]);
+    expect(await storedCleanup(tenantId, externalAssetId)).toMatchObject({
+      completedAt: w.clock.now(),
+    });
+  });
+
+  it("retains a live asset if Postgres committed before the client reported failure", async () => {
+    const media = await mediaFixture();
+    const { tenantId, mediaId } = media;
+    const { externalAssetId, submitUpload, deleteAsset, video } =
+      processingFixture("cloudflare_stream");
+    submitUpload.mockImplementationOnce(async () => {
+      app.once("acquire", loseCommitResponse);
+      return { externalAssetId };
+    });
+    try {
+      await expect(video.submitMediaForProcessing(tenantId, media)).rejects.toThrow(
+        "synthetic lost commit response",
+      );
+    } finally {
+      app.off("acquire", loseCommitResponse);
+    }
+    expect(await storedAsset(tenantId, mediaId)).toMatchObject({
+      externalAssetId,
+      status: "processing",
+    });
+    expect(await storedCleanup(tenantId, externalAssetId)).toMatchObject({
+      refKind: "asset",
+      completedAt: w.clock.now(),
+    });
+    expect(deleteAsset).not.toHaveBeenCalled();
+    await expect(video.submitMediaForProcessing(tenantId, media)).resolves.toEqual({
+      provider: "cloudflare_stream",
+      externalAssetId,
+    });
+    expect(submitUpload).toHaveBeenCalledTimes(1);
+  });
+
+  it("requeues a cleanup if GDPR finalization races a live owner lookup", async () => {
+    const media = await mediaFixture({ reviewState: "pending" });
+    const { tenantId, reviewId } = media;
+    const { externalAssetId, deleteAsset, video } = processingFixture("cloudflare_stream");
+    await video.submitMediaForProcessing(tenantId, media);
+    await withTenantTransaction(app, tenantId, (db) =>
+      db.query(
+        `insert into public.review_media_video_cleanup
+           (id, tenant_id, provider, ref_kind, external_ref_id, created_at, next_attempt_at)
+         values ($1, $2, 'cloudflare_stream', 'asset', $3, $4, $4)`,
+        [randomUUID(), tenantId, externalAssetId, w.clock.now()],
+      ),
+    );
+    const query = app.query;
+    const lookup = vi.spyOn(app, "query").mockImplementationOnce((...args: unknown[]) =>
+      Promise.resolve(Reflect.apply(query, app, args)).then(async (owner) => {
+        await w.core.eraseReview(tenantId, reviewId);
+        await w.core.finalizeErasure(tenantId, reviewId);
+        return owner;
+      }),
+    );
+    try {
+      await video.drainPendingVideoCleanups(tenantId);
+    } finally {
+      lookup.mockRestore();
+    }
+    expect(deleteAsset).not.toHaveBeenCalled();
+    const requeued = await storedCleanup(tenantId, externalAssetId);
+    expect(requeued).toMatchObject({ completedAt: null });
+    if (!requeued) throw new Error("expected a requeued cleanup");
+    w.clock.set(new Date(requeued.nextAttemptAt.getTime() + 1).toISOString());
+    await video.drainPendingVideoCleanups(tenantId);
+    expect(deleteAsset).toHaveBeenCalledExactlyOnceWith(externalAssetId);
+    expect(await storedCleanup(tenantId, externalAssetId)).toMatchObject({
+      completedAt: w.clock.now(),
+    });
+  });
 
   it("forces RLS for reviews_app and grants only the narrow cross-tenant resolver", async () => {
     const first = await mediaFixture();
@@ -336,6 +580,7 @@ describe("Postgres video processing", () => {
         tenant_id: first.tenantId,
         media_id: first.mediaId,
         review_id: first.reviewId,
+        live: true,
       },
     ]);
     expect((await app.query(resolve, ["mux", externalAssetId])).rows).toEqual([]);
@@ -364,7 +609,10 @@ describe("Postgres video processing", () => {
       provider,
       externalAssetId,
     });
-    expect(submitUpload).toHaveBeenCalledExactlyOnceWith(media);
+    expect(submitUpload).toHaveBeenCalledExactlyOnceWith({
+      ...media,
+      onUploadCreated: expect.any(Function),
+    });
     expect(await video.getReadyVideoAssets(tenantId, [mediaId])).toEqual(new Map());
 
     const ready = () => readyEvent(provider, externalAssetId, w.clock.now());

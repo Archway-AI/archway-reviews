@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
@@ -27,11 +28,22 @@ interface VideoUpload {
   readonly mimeType: string;
 }
 
+type UploadReconciliation =
+  | { readonly status: "waiting" | "cancelled" | "errored" }
+  | { readonly status: "asset_created"; readonly externalAssetId: string };
+
 export interface VideoProcessorAdapter {
   readonly provider: VideoProvider;
-  submitUpload(input: VideoUpload & { readonly tenantId: string }): Promise<{
+  submitUpload(
+    input: VideoUpload & {
+      readonly tenantId: string;
+      readonly onUploadCreated?: (externalUploadId: string) => Promise<void>;
+    },
+  ): Promise<{
     readonly externalAssetId: string;
   }>;
+  reconcileUpload?(externalUploadId: string): Promise<UploadReconciliation>;
+  cancelOrDeleteUpload?(externalUploadId: string): Promise<void>;
   /** A provider's HTTP 404 counts as success. */
   deleteAsset(externalAssetId: string): Promise<void>;
 }
@@ -135,6 +147,17 @@ function muxUploadUrl(value: unknown, api: string): URL {
   throw new VideoProviderError();
 }
 
+function parseMuxUploadState(payload: Record<string, unknown>): UploadReconciliation {
+  const state = object(payload.data);
+  const status = state?.status;
+  if (status === "asset_created" || state?.asset_id != null) {
+    return { status: "asset_created", externalAssetId: assetId(state?.asset_id) };
+  }
+  if (status === "waiting" || status === "cancelled" || status === "errored") return { status };
+  if (status === "timed_out") return { status: "errored" };
+  throw new VideoProviderError();
+}
+
 export function createMuxAdapter(
   options: unknown,
   fetchImpl: typeof fetch = fetch,
@@ -142,13 +165,24 @@ export function createMuxAdapter(
   const config = validateMuxConfig(options);
   const api = (config.endpoint ?? "https://api.mux.com/video/v1").replace(/\/+$/, "");
   const authorization = `Basic ${Buffer.from(`${config.tokenId}:${config.tokenSecret}`).toString("base64")}`;
+  const uploads = `${api}/uploads`;
+
+  async function reconcileUpload(externalUploadId: string, signal?: AbortSignal) {
+    const payload = await providerJson(
+      await providerRequest(fetchImpl, `${uploads}/${assetId(externalUploadId)}`, {
+        headers: { authorization },
+        ...(signal && { signal }),
+      }),
+    );
+    return parseMuxUploadState(payload);
+  }
 
   const adapter: VideoProcessorAdapter = {
     provider: "mux",
     async submitUpload(input) {
       const signal = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
       const payload = await providerJson(
-        await providerRequest(fetchImpl, `${api}/uploads`, {
+        await providerRequest(fetchImpl, uploads, {
           method: "POST",
           headers: { authorization, "content-type": "application/json" },
           body: JSON.stringify({
@@ -158,46 +192,40 @@ export function createMuxAdapter(
         }),
       );
       const data = object(payload.data);
-      const upload = `${api}/uploads/${assetId(data?.id)}`;
-      try {
-        await discardResponse(
-          await providerRequest(fetchImpl, muxUploadUrl(data?.url, api), {
-            method: "PUT",
-            body: uploadFile(input),
-            signal,
-          }),
-        );
-        // Direct uploads first have an upload ID. Asset webhooks and DELETE use the asset ID.
-        while (!signal.aborted) {
-          const result = await providerJson(
-            await providerRequest(fetchImpl, upload, { headers: { authorization }, signal }),
-          );
-          const state = object(result.data);
-          if (state?.status === "asset_created") {
-            return { externalAssetId: assetId(state.asset_id) };
-          }
-          if (state?.status !== "waiting") break;
-          await delay(250, undefined, { signal });
-        }
-        throw new VideoProviderError();
-      } catch (error) {
-        // A failed upload can still have created an asset if its response was lost.
-        await discardResponse(
-          await providerRequest(fetchImpl, `${upload}/cancel`, {
-            method: "PUT",
-            headers: { authorization },
-          }),
-        )
-          .catch(async () => {
-            const state = await providerJson(
-              await providerRequest(fetchImpl, upload, { headers: { authorization } }),
-            );
-            const id = object(state.data)?.asset_id;
-            if (isVideoAssetId(id)) await adapter.deleteAsset(id);
-          })
-          .catch(() => {});
-        throw error instanceof VideoProviderError ? error : new VideoProviderError();
+      const externalUploadId = assetId(data?.id);
+      await input.onUploadCreated?.(externalUploadId);
+      await discardResponse(
+        await providerRequest(fetchImpl, muxUploadUrl(data?.url, api), {
+          method: "PUT",
+          body: uploadFile(input),
+          signal,
+        }),
+      );
+      while (!signal.aborted) {
+        const state = await reconcileUpload(externalUploadId, signal);
+        if (state.status === "asset_created") return { externalAssetId: state.externalAssetId };
+        if (state.status !== "waiting") break;
+        await delay(250);
       }
+      throw new VideoProviderError();
+    },
+    reconcileUpload,
+    async cancelOrDeleteUpload(externalUploadId) {
+      const upload = `${uploads}/${assetId(externalUploadId)}`;
+      try {
+        const response = await providerRequest(fetchImpl, `${upload}/cancel`, {
+          method: "PUT",
+          headers: { authorization },
+        });
+        if (response.ok && response.body === null) return;
+        if (parseMuxUploadState(await providerJson(response)).status === "cancelled") return;
+      } catch (error) {
+        if (!(error instanceof VideoProviderError)) throw error;
+      }
+
+      const state = await reconcileUpload(externalUploadId);
+      if (state.status === "asset_created") return adapter.deleteAsset(state.externalAssetId);
+      if (state.status !== "cancelled") throw new VideoProviderError();
     },
     async deleteAsset(externalAssetId) {
       await discardResponse(
@@ -229,6 +257,7 @@ interface AssetOwner {
   readonly tenantId: string;
   readonly mediaId: string;
   readonly reviewId: string;
+  readonly live: boolean;
 }
 
 async function resolveAssetOwner(
@@ -237,7 +266,7 @@ async function resolveAssetOwner(
   externalAssetId: string,
 ): Promise<AssetOwner | undefined> {
   const { rows } = await pool.query<AssetOwner>(
-    `select tenant_id as "tenantId", media_id as "mediaId", review_id as "reviewId"
+    `select tenant_id as "tenantId", media_id as "mediaId", review_id as "reviewId", live
      from public.resolve_video_asset_tenant($1, $2)`,
     [provider, externalAssetId],
   );
@@ -272,6 +301,58 @@ const WEBHOOKS = {
 
 const MAX_WEBHOOK_BYTES = 1024 * 1024;
 const DELETE_ERROR = "provider-delete: failed";
+const CLEANUP_LEASE_MS = 60_000;
+
+interface ExistingVideoAsset {
+  readonly provider: VideoProvider;
+  readonly externalAssetId: string | null;
+  readonly externalUploadId: string | null;
+  readonly status: VideoAssetStatus;
+  readonly lastError: string | null;
+}
+
+interface VideoReference {
+  readonly provider: VideoProvider;
+  readonly refKind: "asset" | "upload";
+  readonly externalRefId: string;
+}
+
+interface VideoCleanup extends VideoReference {
+  readonly id: string;
+  readonly attempts: number;
+}
+
+interface ProcessingTarget {
+  readonly tenantId: string;
+  readonly reviewId: string;
+  readonly mediaId: string;
+}
+
+async function lockSubmissionTarget(
+  db: Db,
+  { tenantId, reviewId, mediaId }: ProcessingTarget,
+): Promise<ExistingVideoAsset | undefined> {
+  const review = await lockParentReview(db, tenantId, reviewId);
+  if (!review || review.state === "erased") throw new ReviewError("not_found");
+  const { rowCount } = await db.query(
+    `select id from review_media
+     where tenant_id = $1 and review_id = $2 and id = $3 and kind = 'video'
+     for update`,
+    [tenantId, reviewId, mediaId],
+  );
+  if (!rowCount) throw new ReviewError("not_found");
+  const { rows } = await db.query<ExistingVideoAsset>(
+    `select provider, external_asset_id as "externalAssetId", external_upload_id as "externalUploadId",
+            status, last_error as "lastError"
+     from public.review_media_video_asset where tenant_id = $1 and media_id = $2`,
+    [tenantId, mediaId],
+  );
+  const existing = rows[0];
+  if (existing?.status === "deleted" || existing?.lastError === DELETE_ERROR) {
+    throw new ReviewError("illegal_transition");
+  }
+  return existing;
+}
 
 async function readWebhookBody(request: Request): Promise<Uint8Array | null> {
   const chunks: Uint8Array[] = [];
@@ -292,7 +373,154 @@ export function createVideoProcessingService({
   adapter,
   webhookSecrets,
 }: VideoProcessingDeps) {
+  async function deleteRemoteReference(ref: VideoReference): Promise<void> {
+    if (ref.provider !== adapter.provider) throw new VideoProviderError();
+    if (ref.refKind === "upload") {
+      if (!adapter.cancelOrDeleteUpload) throw new VideoProviderError();
+      await adapter.cancelOrDeleteUpload(ref.externalRefId);
+      return;
+    }
+    try {
+      await adapter.deleteAsset(ref.externalRefId);
+    } catch (error) {
+      if (object(error)?.status !== 404) throw error;
+    }
+  }
+
+  async function drainVideoCleanups(tenantId: string, limit: number, ref?: VideoReference) {
+    if (!isUuid(tenantId)) throw new ReviewError("not_found");
+    const now = clock.now();
+    const leaseUntil = new Date(now.getTime() + CLEANUP_LEASE_MS);
+    const { rows } = await withTenantTransaction(pool, tenantId, (db) =>
+      db.query<VideoCleanup>(
+        `with due as (
+           select id from public.review_media_video_cleanup
+           where tenant_id = $1 and provider = $2 and completed_at is null and next_attempt_at <= $3
+             and ($6::text is null or (ref_kind = $6 and external_ref_id = $7))
+           order by next_attempt_at, id limit $4 for update skip locked
+         )
+         update public.review_media_video_cleanup c set next_attempt_at = $5
+         from due where c.id = due.id
+         returning c.id, c.provider, c.ref_kind as "refKind",
+                   c.external_ref_id as "externalRefId", c.attempts`,
+        [tenantId, adapter.provider, now, limit, leaseUntil, ref?.refKind, ref?.externalRefId],
+      ),
+    );
+
+    await Promise.all(
+      rows.map(async (row) => {
+        let lastError: string | null = null;
+        try {
+          const owner =
+            row.refKind === "asset"
+              ? await resolveAssetOwner(pool, row.provider, row.externalRefId)
+              : undefined;
+          if (!owner?.live) await deleteRemoteReference(row);
+        } catch {
+          lastError = DELETE_ERROR;
+        }
+        const finishedAt = clock.now();
+        const backoffMs = Math.min(3_600_000, 1_000 * 2 ** Math.min(row.attempts, 12));
+        await withTenantTransaction(pool, tenantId, (db) =>
+          db.query(
+            `update public.review_media_video_cleanup
+             set completed_at = $4, last_error = $5, next_attempt_at = $6,
+                 attempts = attempts + case when $4::timestamptz is null then 1 else 0 end
+             where tenant_id = $1 and id = $2 and next_attempt_at = $3 and completed_at is null`,
+            [
+              tenantId,
+              row.id,
+              leaseUntil,
+              lastError ? null : finishedAt,
+              lastError,
+              lastError ? new Date(finishedAt.getTime() + backoffMs) : finishedAt,
+            ],
+          ),
+        );
+      }),
+    );
+  }
+
+  async function recordProcessingAsset(
+    target: ProcessingTarget,
+    externalAssetId: string,
+    externalUploadId?: string,
+  ) {
+    const { tenantId, reviewId, mediaId } = target;
+    const provider = adapter.provider;
+    return withTenantTransaction(pool, tenantId, async (db) => {
+      const existing = await lockSubmissionTarget(db, target);
+      if (existing?.provider === provider && existing.externalAssetId === externalAssetId) {
+        return { provider, externalAssetId };
+      }
+      const now = clock.now();
+      if (externalUploadId !== undefined) {
+        if (
+          existing?.provider !== provider ||
+          existing.externalUploadId !== externalUploadId ||
+          existing.externalAssetId !== null
+        ) {
+          throw new ReviewError("command_conflict");
+        }
+        await db.query(
+          `update public.review_media_video_asset
+           set external_asset_id = $3, status = 'processing', last_error = null, updated_at = $4
+           where tenant_id = $1 and media_id = $2`,
+          [tenantId, mediaId, externalAssetId, now],
+        );
+      } else {
+        if (existing) throw new ReviewError("command_conflict");
+        await db.query(
+          `insert into public.review_media_video_asset
+             (tenant_id, review_id, media_id, provider, external_asset_id, status, created_at, updated_at)
+           values ($1, $2, $3, $4, $5, 'processing', $6, $6)`,
+          [tenantId, reviewId, mediaId, provider, externalAssetId, now],
+        );
+      }
+      return { provider, externalAssetId };
+    });
+  }
+
+  async function queueSubmissionCleanup(
+    { tenantId, reviewId, mediaId }: ProcessingTarget,
+    refKind: VideoReference["refKind"],
+    externalRefId: string,
+    externalUploadId: string | undefined,
+  ): Promise<void> {
+    const provider = adapter.provider;
+    await withTenantTransaction(pool, tenantId, async (db) => {
+      // Wait for a commit with an uncertain outcome before exposing cleanup to workers.
+      await lockParentReview(db, tenantId, reviewId);
+      const now = clock.now();
+      if (refKind === "asset" && externalUploadId !== undefined) {
+        await db.query(
+          `update public.review_media_video_asset
+           set status = 'failed', last_error = $5, updated_at = $6
+           where tenant_id = $1 and media_id = $2 and provider = $3 and external_upload_id = $4
+             and external_asset_id is null and status <> 'deleted'`,
+          [tenantId, mediaId, provider, externalUploadId, DELETE_ERROR, now],
+        );
+      }
+      await db.query(
+        `insert into public.review_media_video_cleanup
+           (id, tenant_id, provider, ref_kind, external_ref_id, next_attempt_at, created_at)
+         values ($1, $2, $3, $4, $5, $6, $6)
+         on conflict (tenant_id, provider, ref_kind, external_ref_id) do nothing`,
+        [randomUUID(), tenantId, provider, refKind, externalRefId, now],
+      );
+    });
+    try {
+      await drainVideoCleanups(tenantId, 1, { provider, refKind, externalRefId });
+    } catch {
+      // The committed cleanup remains due after the lease expires, even if this drain fails.
+    }
+  }
+
   return {
+    async drainPendingVideoCleanups(tenantId: string, limit = 10) {
+      await drainVideoCleanups(tenantId, limit);
+    },
+
     async submitMediaForProcessing(tenantId: string, input: VideoUpload) {
       if (![tenantId, input.reviewId, input.mediaId].every(isUuid)) {
         throw new ReviewError("not_found");
@@ -305,67 +533,61 @@ export function createVideoProcessingService({
         throw new ReviewError("invalid_content", { reason: "invalid_video_upload" });
       }
 
-      const submission: { externalAssetId?: string } = {};
+      const target = { tenantId, reviewId: input.reviewId, mediaId: input.mediaId };
+      const existing = await withTenantTransaction(pool, tenantId, (db) =>
+        lockSubmissionTarget(db, target),
+      );
+      if (existing?.externalAssetId) {
+        return { provider: existing.provider, externalAssetId: existing.externalAssetId };
+      }
+      if (existing?.externalUploadId) {
+        if (existing.provider !== adapter.provider || !adapter.reconcileUpload) {
+          throw new ReviewError("command_conflict");
+        }
+        const state = await adapter.reconcileUpload(existing.externalUploadId);
+        if (state.status === "asset_created") {
+          return recordProcessingAsset(
+            target,
+            assetId(state.externalAssetId),
+            existing.externalUploadId,
+          );
+        }
+        throw new ReviewError(
+          state.status === "waiting" ? "command_conflict" : "illegal_transition",
+        );
+      }
+
+      let externalUploadId: string | undefined;
+      let externalAssetId: string | undefined;
+      let uploadRecorded = false;
       try {
-        return await withTenantTransaction(pool, tenantId, async (db) => {
-          const review = await lockParentReview(db, tenantId, input.reviewId);
-          if (!review || review.state === "erased") throw new ReviewError("not_found");
-          const { rowCount } = await db.query(
-            `select id from review_media
-             where tenant_id = $1 and review_id = $2 and id = $3 and kind = 'video'
-             for update`,
-            [tenantId, input.reviewId, input.mediaId],
-          );
-          if (!rowCount) throw new ReviewError("not_found");
-
-          const {
-            rows: [existing],
-          } = await db.query<{
-            provider: VideoProvider;
-            externalAssetId: string;
-            status: VideoAssetStatus;
-            lastError: string | null;
-          }>(
-            `select provider, external_asset_id as "externalAssetId", status, last_error as "lastError"
-             from public.review_media_video_asset where tenant_id = $1 and media_id = $2`,
-            [tenantId, input.mediaId],
-          );
-          if (existing) {
-            if (existing.status === "deleted" || existing.lastError === DELETE_ERROR) {
-              throw new ReviewError("illegal_transition");
-            }
-            return { provider: existing.provider, externalAssetId: existing.externalAssetId };
-          }
-
-          const upload = await adapter
-            .submitUpload({ ...input, tenantId })
-            .catch((error: unknown) => {
-              throw error instanceof VideoProviderError ? error : new VideoProviderError();
+        const upload = await adapter.submitUpload({
+          ...input,
+          tenantId,
+          async onUploadCreated(id) {
+            const uploadId = assetId(id);
+            externalUploadId = uploadId;
+            await withTenantTransaction(pool, tenantId, async (db) => {
+              await lockSubmissionTarget(db, target);
+              const { rowCount } = await db.query(
+                `insert into public.review_media_video_asset
+                   (tenant_id, review_id, media_id, provider, external_upload_id, status, created_at, updated_at)
+                 values ($1, $2, $3, $4, $5, 'queued', $6, $6)
+                 on conflict (media_id) do nothing returning media_id`,
+                [tenantId, input.reviewId, input.mediaId, adapter.provider, uploadId, clock.now()],
+              );
+              if (!rowCount) throw new ReviewError("command_conflict");
             });
-          const externalAssetId = assetId(upload.externalAssetId);
-          submission.externalAssetId = externalAssetId;
-          await db.query(
-            `insert into public.review_media_video_asset
-               (tenant_id, review_id, media_id, provider, external_asset_id, status, created_at, updated_at)
-             values ($1, $2, $3, $4, $5, 'processing', $6, $6)`,
-            [
-              tenantId,
-              input.reviewId,
-              input.mediaId,
-              adapter.provider,
-              externalAssetId,
-              clock.now(),
-            ],
-          );
-          return { provider: adapter.provider, externalAssetId };
+            uploadRecorded = true;
+          },
         });
+        externalAssetId = assetId(upload.externalAssetId);
+        return await recordProcessingAsset(target, externalAssetId, externalUploadId);
       } catch (error) {
-        const { externalAssetId } = submission;
-        if (externalAssetId) {
-          // A failed commit can still have persisted the row. Only clean up an unclaimed asset.
-          await resolveAssetOwner(pool, adapter.provider, externalAssetId)
-            .then((owner) => (owner ? undefined : adapter.deleteAsset(externalAssetId)))
-            .catch(() => {});
+        if (externalAssetId !== undefined) {
+          await queueSubmissionCleanup(target, "asset", externalAssetId, externalUploadId);
+        } else if (externalUploadId !== undefined && !uploadRecorded) {
+          await queueSubmissionCleanup(target, "upload", externalUploadId, undefined);
         }
         throw error;
       }
@@ -463,26 +685,21 @@ export function createVideoProcessingService({
         let deleted = 0;
         let pending = 0;
         if (!(await lockParentReview(db, tenantId, reviewId))) return { deleted, pending };
-        const { rows } = await db.query<{
-          mediaId: string;
-          provider: VideoProvider;
-          externalAssetId: string;
-        }>(
-          `select media_id as "mediaId", provider, external_asset_id as "externalAssetId"
+        const { rows } = await db.query<VideoReference & { mediaId: string }>(
+          `select media_id as "mediaId", provider,
+                  case when external_asset_id is not null then 'asset' else 'upload' end as "refKind",
+                  coalesce(external_asset_id, external_upload_id) as "externalRefId"
            from public.review_media_video_asset
            where tenant_id = $1 and review_id = $2 and status <> 'deleted'
            order by media_id`,
           [tenantId, reviewId],
         );
         for (const row of rows) {
-          let remoteDeleted = false;
-          if (row.provider === adapter.provider) {
-            try {
-              await adapter.deleteAsset(row.externalAssetId);
-              remoteDeleted = true;
-            } catch (error) {
-              remoteDeleted = object(error)?.status === 404;
-            }
+          let remoteDeleted = true;
+          try {
+            await deleteRemoteReference(row);
+          } catch {
+            remoteDeleted = false;
           }
           const now = clock.now();
           await db.query(
