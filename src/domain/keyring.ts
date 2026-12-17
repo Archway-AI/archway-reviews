@@ -5,7 +5,13 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
  * rotate (§5.6). Rotating changes every value computed with the key, so a row stores the id of
  * the key that made it and the old key stays readable until a re-key job ends (§7.2).
  */
-export type KeyPurpose = "email" | "collection_link" | "order_pii" | "import_key" | "feed_token";
+export type KeyPurpose =
+  | "email"
+  | "collection_link"
+  | "order_pii"
+  | "import_key"
+  | "feed_token"
+  | "outbound_webhook_secret";
 
 export interface Keyring {
   /** The key id new values are made with for this tenant. A tenant can rotate alone. */

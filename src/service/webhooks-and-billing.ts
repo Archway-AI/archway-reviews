@@ -50,12 +50,8 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 
-/**
- * Key purpose for endpoint signing secrets. Integration note: add `"outbound_webhook_secret"` to
- * the `KeyPurpose` union in src/domain/keyring.ts (owned outside this lane); HKDF binds the
- * purpose string into the key, so the cast changes no bytes.
- */
-export const OUTBOUND_WEBHOOK_SECRET_PURPOSE = "outbound_webhook_secret" as string as KeyPurpose;
+/** Key purpose for endpoint signing secrets stored encrypted at rest via tenant keyring. */
+export const OUTBOUND_WEBHOOK_SECRET_PURPOSE: KeyPurpose = "outbound_webhook_secret";
 
 export const DEFAULT_WEBHOOK_TIMEOUT_MS = 10_000;
 export const DEFAULT_DISPATCH_LIMIT = 50;

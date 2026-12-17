@@ -27,6 +27,7 @@ import { createGoogleFeedService } from "../service/google-feed.ts";
 import { createHostWebhookBridge } from "../service/host-bridge.ts";
 import { createSesMailProvider, createResendMailProvider } from "../service/mail-providers.ts";
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
+import { createIncentiveService, type CouponProvider } from "../service/incentives.ts";
 import { createInMemoryMediaStorage, createS3MediaStorage } from "../service/media-storage.ts";
 import { createProductGroupService } from "../service/product-groups.ts";
 import {
@@ -38,6 +39,13 @@ import { createReplyService } from "../service/replies.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
 import { createReviewCore } from "../service/review-core.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
+import {
+  createBillingService,
+  createOutboundWebhookService,
+  type BillingProvider,
+  type OutboundWebhookServiceDeps,
+  type WebhookTransport,
+} from "../service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
@@ -187,6 +195,10 @@ interface Adapters {
   resolveProductId?: ImportServiceDeps["resolveProductId"];
   aiSummarizeProvider?: SummarizeProvider;
   aiDraftProvider?: DraftProvider;
+  couponProvider?: CouponProvider;
+  billingProvider?: BillingProvider;
+  outboundWebhookTransport?: WebhookTransport;
+  outboundWebhookResolveHostIps?: OutboundWebhookServiceDeps["resolveHostIps"];
 }
 
 function extractResendTenantHint(rawBody: Uint8Array): {
@@ -318,7 +330,42 @@ export function composeReviewsApp(
   // Checkout signatures cover only the body. Bind each key to its tenant.
   const tenantSecret = (id: string) =>
     createHmac("sha256", config.checkoutSigningSecret).update(id).digest("hex");
-  const cro = createCheckoutCroService({ ...services, tenantSecret });
+  const billing = createBillingService({
+    pool,
+    clock,
+    ...(adapters.billingProvider ? { provider: adapters.billingProvider } : {}),
+  });
+  const outboundWebhooks = createOutboundWebhookService({
+    pool,
+    clock,
+    keyring,
+    ...(adapters.outboundWebhookTransport
+      ? { transportImpl: adapters.outboundWebhookTransport }
+      : {}),
+    ...(adapters.outboundWebhookResolveHostIps
+      ? { resolveHostIps: adapters.outboundWebhookResolveHostIps }
+      : {}),
+  });
+  const cro = createCheckoutCroService({
+    ...services,
+    tenantSecret,
+    onEvent: async (event) => {
+      if (event.event_name === "checkout_experiment_converted") {
+        await outboundWebhooks
+          .enqueueEvent(event.tenant_id, {
+            eventId: event.event_id,
+            topic: "checkout.experiment_converted",
+            payload: event.properties,
+          })
+          .catch(() => {});
+      }
+    },
+  });
+  const incentives = createIncentiveService({
+    pool,
+    clock,
+    ...(adapters.couponProvider ? { couponProvider: adapters.couponProvider } : {}),
+  });
   const { mail, shopify, commerce, sesWebhookSecret, resendWebhookSecrets } = config;
   const effectiveMailProvider =
     adapters.mailProvider ??
@@ -334,7 +381,17 @@ export function composeReviewsApp(
     ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider } : {}),
   });
   const qaAndAi = createQaAndAiService(common);
-  const bridge = { pool, clock, core, requests, cro, qaAndAi, custody: createMemoryTokenCustody() };
+  const bridge = {
+    pool,
+    clock,
+    core,
+    requests,
+    cro,
+    qaAndAi,
+    incentives,
+    billing,
+    custody: createMemoryTokenCustody(),
+  };
   const webhooks = {
     ...(shopify && !adapters.webhooks?.shopify
       ? {
@@ -423,6 +480,9 @@ export function composeReviewsApp(
     productGroups,
     syndicationFeed,
     qaAndAi,
+    incentives,
+    outboundWebhooks,
+    billing,
     ...(adapters.aiSummarizeProvider ? { aiSummarizeProvider: adapters.aiSummarizeProvider } : {}),
     ...(adapters.aiDraftProvider ? { aiDraftProvider: adapters.aiDraftProvider } : {}),
   });
@@ -439,6 +499,9 @@ export function composeReviewsApp(
     productGroups,
     syndicationFeed,
     qaAndAi,
+    incentives,
+    outboundWebhooks,
+    billing,
     ...(adapters.aiSummarizeProvider ? { aiSummarizeProvider: adapters.aiSummarizeProvider } : {}),
     ...(adapters.aiDraftProvider ? { aiDraftProvider: adapters.aiDraftProvider } : {}),
     ...(shopify
@@ -446,6 +509,12 @@ export function composeReviewsApp(
           shopifyCheckout: {
             clientId: shopify.clientId,
             clientSecret: shopify.clientSecret,
+          },
+          customerAccount: {
+            keyring,
+            appBaseUrl,
+            shopifyClientId: shopify.clientId,
+            shopifyClientSecret: shopify.clientSecret,
           },
         }
       : {}),
@@ -486,6 +555,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       core: deps.core,
       cro: deps.cro,
       requests: mailConfigured ? deps.requests : null,
+      outboundWebhooks: deps.outboundWebhooks,
       ...(adapters.ratingSync ? { ratingSync: adapters.ratingSync } : {}),
       onError: ({ stage }) => console.error("Maintenance failed", stage),
     });

@@ -617,11 +617,17 @@ export async function countMediaForReview(
   db: Pick<Db, "query">,
   tenantId: string,
   reviewId: string,
+  kind?: "image" | "video",
 ): Promise<number> {
-  const { rows } = await db.query<{ n: string }>(
-    "select count(*)::text as n from review_media where tenant_id = $1 and review_id = $2",
-    [tenantId, reviewId],
-  );
+  const { rows } = kind
+    ? await db.query<{ n: string }>(
+        "select count(*)::text as n from review_media where tenant_id = $1 and review_id = $2 and kind = $3",
+        [tenantId, reviewId, kind],
+      )
+    : await db.query<{ n: string }>(
+        "select count(*)::text as n from review_media where tenant_id = $1 and review_id = $2",
+        [tenantId, reviewId],
+      );
   return Number(rows[0]?.n ?? 0);
 }
 
@@ -630,6 +636,7 @@ export async function insertSanitizedMedia(
   input: {
     readonly tenantId: string;
     readonly reviewId: string;
+    readonly kind?: "image" | "video";
     readonly storageKey: string;
     readonly mimeType: string;
     readonly byteLength: number;
@@ -639,11 +646,12 @@ export async function insertSanitizedMedia(
     readonly now: Date;
   },
 ): Promise<{ readonly mediaId: string; readonly storageKey: string }> {
+  const kind = input.kind ?? "image";
   const media = await db.query<{ id: string }>(
     `insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height)
-     values ($1, $2, 'image', $3, 'pending', $4, $5)
+     values ($1, $2, $3, $4, 'pending', $5, $6)
      returning id`,
-    [input.tenantId, input.reviewId, input.storageKey, input.width, input.height],
+    [input.tenantId, input.reviewId, kind, input.storageKey, input.width, input.height],
   );
   const mediaId = media.rows[0]!.id;
   await db.query(

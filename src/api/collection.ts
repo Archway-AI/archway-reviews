@@ -1,5 +1,5 @@
 import { ReviewError } from "../domain/errors.ts";
-import { MAX_IMAGE_BYTES } from "../domain/media-upload.ts";
+import { MAX_IMAGE_BYTES, MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
@@ -217,7 +217,9 @@ export function createCollectionHandler(
         if (!reviewId) return respond(400, { error: "invalid_content" });
         // Refuse forged, expired, or revoked links before buffering any upload bytes.
         await deps.collection.assertLinkActive(token);
-        const bytes = await readBodyCapped(request, MAX_IMAGE_BYTES);
+        const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+        const maxBytes = contentType.startsWith("video/") ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+        const bytes = await readBodyCapped(request, maxBytes);
         if (!bytes) return respond(413, { error: "file_too_large" });
         const saved = await deps.collection.uploadMediaByToken(token, reviewId, bytes);
         return respond(201, saved);

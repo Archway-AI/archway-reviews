@@ -1081,6 +1081,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           tenantId,
           reviewId,
         ]);
+        await db.query(
+          `update incentive_issuance
+           set state = 'erased', coupon_code = null, erased_at = $3
+           where tenant_id = $1 and review_id = $2 and state <> 'erased'`,
+          [tenantId, reviewId, now],
+        );
         // Keep the import key and vendor references before they are freed, so a re-import of the
         // same vendor export cannot bring the review back (finding S4).
         await writeTombstones(db, reviewId, now);

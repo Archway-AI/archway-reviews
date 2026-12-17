@@ -4,12 +4,14 @@ import { isRecord } from "../domain/policy.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import { isSyndicationChannel } from "../domain/syndication-feed.ts";
 import type { ImportService } from "../service/importers.ts";
+import type { IncentiveService } from "../service/incentives.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
+import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
 import { IMPORT_FORMATS, isImportFormat, runImport } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 
@@ -175,6 +177,40 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     readOnly: true,
     personOnly: true,
   },
+  {
+    name: "reviews_incentive_program_get",
+    description:
+      "Read the tenant's FTC 16 CFR 465 non-conditional incentive coupon program (equal reward across all 1-5 star ratings).",
+    readOnly: true,
+    personOnly: false,
+  },
+  {
+    name: "reviews_incentive_program_set",
+    description:
+      "Configure the tenant's FTC-safe non-conditional incentive coupon program (person-only; rejects any rating or sentiment gate).",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
+    name: "reviews_incentive_issue",
+    description:
+      "Idempotently issue a single-use incentive coupon for a review regardless of star rating and stamp FTC material-connection disclosure (person-only).",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
+    name: "reviews_outbound_webhooks_list",
+    description:
+      "List registered outbound webhook endpoints for the tenant (person-only; signing secrets are never returned).",
+    readOnly: true,
+    personOnly: true,
+  },
+  {
+    name: "reviews_billing_subscription_get",
+    description: "Read the tenant's current billing subscription tier and capability entitlements.",
+    readOnly: true,
+    personOnly: false,
+  },
 ] as const;
 
 const PRODUCT_GROUP_TOOLS: ReadonlySet<string> = new Set([
@@ -192,6 +228,12 @@ const QA_AND_AI_TOOLS: ReadonlySet<string> = new Set([
   "reviews_ai_summary_get",
 ]);
 
+const INCENTIVE_TOOLS: ReadonlySet<string> = new Set([
+  "reviews_incentive_program_get",
+  "reviews_incentive_program_set",
+  "reviews_incentive_issue",
+]);
+
 export interface ReviewsMcpServerDeps {
   readonly core: ReviewCore;
   readonly cro: CheckoutCroService;
@@ -203,6 +245,9 @@ export interface ReviewsMcpServerDeps {
   readonly qaAndAi?: QaAndAiService;
   readonly aiSummarizeProvider?: SummarizeProvider;
   readonly aiDraftProvider?: DraftProvider;
+  readonly incentives?: IncentiveService;
+  readonly outboundWebhooks?: OutboundWebhookService;
+  readonly billing?: BillingService;
 }
 
 export interface ReviewsMcpServer {
@@ -231,6 +276,11 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
     return deps.qaAndAi;
   };
 
+  const incentives = (): IncentiveService => {
+    if (!deps.incentives) throw new ReviewError("not_found", { tool: "incentives" });
+    return deps.incentives;
+  };
+
   return {
     listTools: () =>
       REVIEWS_MCP_TOOLS.filter(
@@ -240,7 +290,10 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
           (deps.qaAndAi || !QA_AND_AI_TOOLS.has(tool.name)) &&
           ((deps.qaAndAi && deps.aiSummarizeProvider) ||
             tool.name !== "reviews_ai_summary_generate") &&
-          ((deps.qaAndAi && deps.aiDraftProvider) || tool.name !== "reviews_ai_reply_draft"),
+          ((deps.qaAndAi && deps.aiDraftProvider) || tool.name !== "reviews_ai_reply_draft") &&
+          (deps.incentives || !INCENTIVE_TOOLS.has(tool.name)) &&
+          (deps.outboundWebhooks || tool.name !== "reviews_outbound_webhooks_list") &&
+          (deps.billing || tool.name !== "reviews_billing_subscription_get"),
       ),
 
     async callTool(auth, toolName, args) {
@@ -493,6 +546,33 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
             deps.aiDraftProvider,
             auth.actor,
           );
+        }
+
+        case "reviews_incentive_program_get":
+          return incentives().getProgram(auth.tenantId);
+
+        case "reviews_incentive_program_set": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          return incentives().upsertProgram(auth.tenantId, args, auth.actor);
+        }
+
+        case "reviews_incentive_issue": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          if (typeof args.reviewId !== "string") {
+            throw new ReviewError("invalid_command", { field: "reviewId" });
+          }
+          return incentives().issueForReview(auth.tenantId, args.reviewId);
+        }
+
+        case "reviews_outbound_webhooks_list": {
+          if (!deps.outboundWebhooks) throw new ReviewError("not_found", { tool: toolName });
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          return deps.outboundWebhooks.listEndpoints(auth.tenantId, auth.actor);
+        }
+
+        case "reviews_billing_subscription_get": {
+          if (!deps.billing) throw new ReviewError("not_found", { tool: toolName });
+          return deps.billing.getSubscription(auth.tenantId);
         }
 
         default:
