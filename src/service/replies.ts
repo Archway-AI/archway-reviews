@@ -30,7 +30,7 @@ export interface PostReplyInput {
 export interface ReplyServiceDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
-  readonly sender?: SenderPort;
+  readonly sender?: Pick<SenderPort, "send">;
 }
 
 export interface ReplyService {

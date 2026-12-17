@@ -5,6 +5,7 @@ import {
   createMemoryTokenCustody,
   shopifyHost,
 } from "@archwayai/host-kit";
+import type { SenderPort } from "@archwayai/sender-port";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -369,16 +370,16 @@ export function composeReviewsApp(
   const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
   const collection = createCollectionService({ ...services, putMediaBlob: storage.putMediaBlob });
   const feed = createGoogleFeedService(services);
-  const guardedReplySender = effectiveMailProvider
+  const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
     ? {
-        async send(req: Parameters<typeof requests.sender.send>[0]) {
+        async send(req) {
           const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
           if (adapter !== effectiveMailProvider.provider) {
             return {
-              ok: false as const,
+              ok: false,
               deliveryId: "capture_blocked",
               provider: effectiveMailProvider.provider,
-              status: "rejected" as const,
+              status: "rejected",
             };
           }
           return requests.sender.send(req);
