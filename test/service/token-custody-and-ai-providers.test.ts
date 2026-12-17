@@ -490,6 +490,7 @@ describe("createAnthropicAiProviders", () => {
     expect(headers["content-type"]).toBe("application/json");
     const body = JSON.parse(String(call.init.body));
     expect(body.model).toBe("claude-sonnet-5-5");
+    expect(body.system).not.toMatch(/verified[- ]buyer/i);
     expect(body.system).toMatch(/neutral/i);
     expect(body.system).toMatch(/critical/i);
     expect(body.system).toMatch(/465/);
@@ -667,6 +668,7 @@ describe("createOpenAiAiProviders", () => {
     expect(body.model).toBe("gpt-test");
     expect(body.response_format).toEqual({ type: "json_object" });
     expect(body.messages[0].role).toBe("system");
+    expect(body.messages[0].content).not.toMatch(/verified[- ]buyer/i);
     expect(body.messages[0].content).toMatch(/rating-balanced/);
   });
 
@@ -730,6 +732,50 @@ describe("createOpenAiAiProviders", () => {
 });
 
 describe("createAiProviders", () => {
+  it.each(["anthropic", "openai"] as const)(
+    "%s refuses more than 200 reviews before sending a partial summary request",
+    async (provider) => {
+      const { impl, calls } = fakeFetch(() =>
+        json(
+          provider === "anthropic"
+            ? anthropicBody(JSON.stringify(goodSummary))
+            : openAiBody(JSON.stringify(goodSummary)),
+        ),
+      );
+      const { summarizeProvider } = createAiProviders({
+        provider,
+        apiKey: API_KEY,
+        model: "m-1",
+        fetchImpl: impl,
+      });
+      const positive = Array.from({ length: 200 }, (_, i) => ({
+        id: String(i),
+        revision: 1,
+        rating: 5,
+        title: null,
+        body: "Great fit.",
+      }));
+      const critical = {
+        id: "200",
+        revision: 1,
+        rating: 2,
+        title: null,
+        body: "Shrank after washing.",
+      };
+
+      await expectSafeFailure(summarizeProvider([...positive, critical]), "input_too_large");
+      expect(calls).toHaveLength(0);
+
+      await summarizeProvider([...positive.slice(1), critical]);
+      expect(calls).toHaveLength(1);
+      const body = JSON.parse(String(calls[0]?.init.body));
+      const user = JSON.parse(body.messages.at(-1).content);
+      expect(user.ratingDistribution).toEqual({ total: 200, positive: 199, critical: 1 });
+      expect(user.reviews).toHaveLength(200);
+      expect(user.reviews.at(-1)).toMatchObject({ rating: 2, body: critical.body });
+    },
+  );
+
   it("dispatches on provider", async () => {
     const anthropic = fakeFetch(() =>
       json(anthropicBody(JSON.stringify({ draftBody: "Thanks!" }))),
