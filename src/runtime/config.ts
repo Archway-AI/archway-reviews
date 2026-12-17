@@ -1,3 +1,4 @@
+import { parseDeployment } from "@archwayai/host-kit";
 import { isIP } from "node:net";
 import { derivedKeyring, MIN_MASTER_BYTES } from "../domain/keyring.ts";
 
@@ -62,6 +63,57 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       invalid(name);
     return originOnly ? url.origin : value;
   }
+  function mailConfig() {
+    switch (env.MAIL_PROVIDER) {
+      case undefined:
+        return undefined;
+      case "resend":
+        return { provider: "resend" as const, apiKey: required("RESEND_API_KEY") };
+      case "ses": {
+        const region = required("SES_REGION");
+        const accessKeyId = required("SES_ACCESS_KEY_ID");
+        if (!/^[a-z0-9-]+$/.test(region)) invalid("SES_REGION");
+        if (!/^[A-Za-z0-9_-]+$/.test(accessKeyId)) invalid("SES_ACCESS_KEY_ID");
+        return {
+          provider: "ses" as const,
+          region,
+          accessKeyId,
+          secretAccessKey: required("SES_SECRET_ACCESS_KEY"),
+          ...(env.SES_CONFIGURATION_SET !== undefined
+            ? { configurationSetName: required("SES_CONFIGURATION_SET") }
+            : {}),
+          ...(env.SES_ENDPOINT !== undefined ? { endpoint: webUrl("SES_ENDPOINT", true) } : {}),
+        };
+      }
+      default:
+        invalid("MAIL_PROVIDER");
+    }
+  }
+  function hostConfig(prefix: "SHOPIFY" | "COMMERCE") {
+    const clientId = required(prefix + "_CLIENT_ID");
+    const clientSecret = required(prefix + "_CLIENT_SECRET");
+    const name = prefix + "_SCOPES";
+    const scopes =
+      env[name] === undefined
+        ? ["read_orders", "read_customers", "read_fulfillments", "write_products"]
+        : required(name)
+            .split(",")
+            .map((scope) => scope.trim());
+    if (scopes.some((scope) => !scope)) invalid(name);
+    return { clientId, clientSecret, scopes };
+  }
+  const mail = mailConfig();
+  const shopify =
+    env.SHOPIFY_CLIENT_ID !== undefined || env.SHOPIFY_CLIENT_SECRET !== undefined
+      ? hostConfig("SHOPIFY")
+      : undefined;
+  const commerce = ["COMMERCE_CLIENT_ID", "COMMERCE_CLIENT_SECRET", "COMMERCE_API_ORIGIN"].some(
+    (name) => env[name] !== undefined,
+  )
+    ? { ...hostConfig("COMMERCE"), apiOrigin: webUrl("COMMERCE_API_ORIGIN", true) }
+    : undefined;
+  if (commerce && !parseDeployment("commerce", new URL(commerce.apiOrigin).host).ok)
+    invalid("COMMERCE_API_ORIGIN");
   const databaseUrl = required("DATABASE_URL");
   const db = URL.parse(databaseUrl);
   if (!db?.hostname || !["postgresql:", "postgres:"].includes(db.protocol)) invalid("DATABASE_URL");
@@ -98,6 +150,12 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     keyring: parseKeyring(required("KEYRING_JSON"), required("KEYRING_PRIMARY_KEY_ID")),
     checkoutSigningSecret: secret("CHECKOUT_SIGNING_SECRET"),
     senderHmacSecret: secret("SENDER_HMAC_SECRET"),
+    ...(mail ? { mail } : {}),
+    ...(env.SES_WEBHOOK_SECRET !== undefined
+      ? { sesWebhookSecret: secret("SES_WEBHOOK_SECRET") }
+      : {}),
+    ...(shopify ? { shopify } : {}),
+    ...(commerce ? { commerce } : {}),
     ...(env.ADMIN_HMAC_SECRET !== undefined
       ? { adminHmacSecret: secret("ADMIN_HMAC_SECRET") }
       : {}),
