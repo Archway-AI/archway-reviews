@@ -1,0 +1,955 @@
+import { createHash } from "node:crypto";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
+import {
+  SYNDICATION_RETRY_DELAYS_MS,
+  signSyndicationPayload,
+} from "../../src/domain/retail-syndication-delivery.ts";
+import { createImportService } from "../../src/service/importers.ts";
+import {
+  createRetailSyndicationDeliveryService,
+  type SyndicationHttpRequest,
+} from "../../src/service/retail-syndication-delivery.ts";
+import {
+  SHOP_APP_SYNC_MAX_REVIEWS,
+  createShopAppSyncService,
+} from "../../src/service/shop-app-sync.ts";
+import { createSyndicationFeedService } from "../../src/service/syndication-feed.ts";
+import { DAY, createWorld, lead, reviewInput, type World } from "../support/world.ts";
+
+const k1 = new Uint8Array(32).fill(7);
+const k2 = new Uint8Array(32).fill(9);
+const keyringK1 = derivedKeyring({ k1 }, "k1");
+const PUBLIC_IP = "93.184.216.34";
+const SECRET = "partner-secret-DO-NOT-LEAK-123";
+
+let w: World;
+beforeAll(async () => {
+  w = await createWorld();
+});
+afterAll(async () => {
+  await w.close();
+});
+
+interface Recorder {
+  readonly requests: SyndicationHttpRequest[];
+  status: number;
+  throwError: Error | null;
+}
+
+function recorder(status = 200): Recorder {
+  return { requests: [], status, throwError: null };
+}
+
+function deliveryService(
+  rec: Recorder,
+  options: {
+    readonly keyring?: Keyring;
+    readonly pool?: pg.Pool;
+    readonly ips?: Readonly<Record<string, readonly string[]>>;
+    /** Runs at the start of each render and each DNS lookup, to simulate slow preparation. */
+    readonly onRender?: () => Promise<void>;
+    readonly onResolve?: () => Promise<void>;
+  } = {},
+) {
+  const pool = options.pool ?? w.pool;
+  const feed = createSyndicationFeedService({ pool, clock: w.clock });
+  return createRetailSyndicationDeliveryService({
+    pool,
+    keyring: options.keyring ?? keyringK1,
+    clock: w.clock,
+    syndicationFeed: {
+      async *streamPublishedReviews(tenantId, channel) {
+        await options.onRender?.();
+        yield* feed.streamPublishedReviews(tenantId, channel);
+      },
+    },
+    resolveHostIps: async (host) => {
+      await options.onResolve?.();
+      return options.ips?.[host] ?? [PUBLIC_IP];
+    },
+    transportImpl: async (request) => {
+      rec.requests.push(request);
+      if (rec.throwError) throw rec.throwError;
+      return { status: rec.status };
+    },
+  });
+}
+
+async function publishedProductReview(
+  tenantId: string,
+  productId: string,
+  rating: number,
+  tag: string,
+): Promise<string> {
+  const { reviewId } = await w.core.submitReview(
+    tenantId,
+    reviewInput({
+      subject: { kind: "product", productId },
+      content: { title: `Title ${tag}`, body: `Review body ${tag} for ${productId}.`, rating },
+      author: { customerId: `cust-${tag}`, displayName: `Buyer ${tag}`, email: `${tag}@ex.com` },
+      order: { orderId: `order-${tag}`, lineItemId: `li-${tag}` },
+    }),
+  );
+  await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${tag}`);
+  return reviewId;
+}
+
+async function publishedStoreReview(tenantId: string, rating: number, tag: string) {
+  const { reviewId } = await w.core.submitReview(
+    tenantId,
+    reviewInput({
+      subject: { kind: "store" },
+      content: { title: `Store ${tag}`, body: `Store review body ${tag}.`, rating },
+      author: { customerId: `cust-${tag}`, displayName: `Shopper ${tag}`, email: `${tag}@ex.com` },
+      order: { orderId: `order-${tag}`, lineItemId: `li-${tag}` },
+    }),
+  );
+  await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${tag}`);
+  return reviewId;
+}
+
+async function deliveryRow(id: string) {
+  const { rows } = await w.pool.query(
+    `select status, attempts, next_attempt_at as "nextAttemptAt", last_http_status as "lastHttpStatus",
+       last_error as "lastError", payload_sha256 as "payloadSha256", review_count as "reviewCount"
+     from retail_syndication_delivery where id = $1`,
+    [id],
+  );
+  return rows[0] as {
+    status: string;
+    attempts: number;
+    nextAttemptAt: Date;
+    lastHttpStatus: number | null;
+    lastError: string | null;
+    payloadSha256: string;
+    reviewCount: number;
+  };
+}
+
+describe("retail syndication targets", () => {
+  it("seals credentials, redacts views, rotates keys and fails closed on AAD tampering", async () => {
+    const { id: tenantId } = await w.tenant("targets.myshopify.com");
+    const rec = recorder();
+    const svc = deliveryService(rec);
+
+    const view = await svc.upsertTarget(tenantId, {
+      partner: "walmart",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://walmart.example.com/reviews?sig=presigned-secret",
+      partnerAccountId: "seller-1",
+      credential: SECRET,
+    });
+    expect(view).toMatchObject({
+      partner: "walmart",
+      hasCredential: true,
+      authHeaderName: "authorization",
+      endpointUrl: "https://walmart.example.com/reviews?[redacted]",
+      enabled: true,
+    });
+    expect(JSON.stringify(view)).not.toContain(SECRET);
+    expect(JSON.stringify(view)).not.toContain("presigned-secret");
+
+    const { rows: raw } = await w.pool.query(
+      `select key_id, credential_ciphertext, credential_iv, credential_tag
+       from retail_syndication_target where id = $1`,
+      [view.id],
+    );
+    expect(raw[0].key_id).toBe("k1");
+    expect(raw[0].credential_iv).toHaveLength(12);
+    expect(raw[0].credential_tag).toHaveLength(16);
+    expect(Buffer.from(raw[0].credential_ciphertext).includes(Buffer.from(SECRET))).toBe(false);
+
+    // Omitting the credential keeps it; the id is stable per (tenant, partner).
+    const again = await svc.upsertTarget(tenantId, {
+      partner: "walmart",
+      channel: "retail_syndication",
+      transport: "signed_put",
+      endpointUrl: "https://walmart.example.com/v2",
+    });
+    expect(again).toMatchObject({ id: view.id, hasCredential: true, transport: "signed_put" });
+    expect(await svc.listTargets(tenantId)).toHaveLength(1);
+
+    await expect(
+      svc.upsertTarget(tenantId, {
+        partner: "walmart",
+        channel: "retail_syndication",
+        transport: "https_push",
+        endpointUrl: "https://169.254.169.254/latest",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_content" });
+    await expect(
+      svc.upsertTarget(tenantId, { partner: "amazon", channel: "x", transport: "y" }),
+    ).rejects.toMatchObject({ code: "invalid_content" });
+
+    // Key rotation: a k2-current keyring still opens k1 rows; a new credential is sealed with k2.
+    await publishedProductReview(tenantId, "prod-rot", 2, "rot-1");
+    const rotated = derivedKeyring({ k1, k2 }, "k2");
+    const rotatedSvc = deliveryService(rec, { keyring: rotated });
+    const first = await rotatedSvc.enqueueDelivery(tenantId, view.id, { batchKey: "rot-1" });
+    expect(await rotatedSvc.dispatchDueDeliveries(tenantId)).toMatchObject({ delivered: 1 });
+    expect(rec.requests.at(-1)!.headers.authorization).toBe(SECRET);
+    expect(rec.requests.at(-1)!.method).toBe("PUT");
+    expect((await deliveryRow(first.deliveryId)).status).toBe("delivered");
+
+    await rotatedSvc.upsertTarget(tenantId, {
+      partner: "walmart",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://walmart.example.com/v2",
+      credential: `${SECRET}-v2`,
+    });
+    const { rows: afterRotate } = await w.pool.query(
+      "select key_id from retail_syndication_target where id = $1",
+      [view.id],
+    );
+    expect(afterRotate[0].key_id).toBe("k2");
+    await rotatedSvc.enqueueDelivery(tenantId, view.id, { batchKey: "rot-2" });
+    await rotatedSvc.dispatchDueDeliveries(tenantId);
+    expect(rec.requests.at(-1)!.headers.authorization).toBe(`${SECRET}-v2`);
+
+    // AAD binds the ciphertext to (tenant, target, partner): a copied credential does not open.
+    const other = await svc.upsertTarget(tenantId, {
+      partner: "target",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://target.example.com/in",
+      credential: "target-secret",
+    });
+    await w.pool.query(
+      `update retail_syndication_target t set key_id = s.key_id,
+         credential_ciphertext = s.credential_ciphertext, credential_iv = s.credential_iv,
+         credential_tag = s.credential_tag
+       from retail_syndication_target s where t.id = $1 and s.id = $2`,
+      [other.id, view.id],
+    );
+    const sent = rec.requests.length;
+    const tampered = await rotatedSvc.enqueueDelivery(tenantId, other.id, { batchKey: "aad" });
+    expect(await rotatedSvc.dispatchDueDeliveries(tenantId)).toMatchObject({ retried: 1 });
+    expect(rec.requests.length).toBe(sent);
+    expect(await deliveryRow(tampered.deliveryId)).toMatchObject({
+      status: "failed",
+      lastError: "credential_unavailable",
+    });
+
+    // Disabling stops new batches.
+    expect(await svc.disableTarget(tenantId, other.id)).toMatchObject({ enabled: false });
+    await expect(
+      svc.enqueueDelivery(tenantId, other.id, { batchKey: "after-disable" }),
+    ).rejects.toMatchObject({ code: "invalid_command" });
+    await expect(
+      svc.disableTarget(tenantId, "00000000-0000-4000-8000-000000000000"),
+    ).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("is FORCE RLS on both tables and invisible to NOBYPASSRLS reviews_app without app.tenant_id", async () => {
+    const { id: tenantA } = await w.tenant("rls-a.myshopify.com");
+    const { id: tenantB } = await w.tenant("rls-b.myshopify.com");
+    const rec = recorder();
+    const svc = deliveryService(rec);
+    await publishedProductReview(tenantA, "prod-rls", 4, "rls-a");
+    const targetA = await svc.upsertTarget(tenantA, {
+      partner: "bazaarvoice",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://bv.example.com/in",
+    });
+    await svc.enqueueDelivery(tenantA, targetA.id, { batchKey: "rls" });
+    await svc.upsertTarget(tenantB, {
+      partner: "bazaarvoice",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://bv.example.com/in",
+    });
+
+    const role = "reviews_app";
+    const admin = await w.pool.connect();
+    try {
+      await admin.query(`
+        do $$
+        begin
+          if not exists (select 1 from pg_roles where rolname = '${role}') then
+            create role ${role} nosuperuser nocreatedb nocreaterole nobypassrls;
+          end if;
+        exception when duplicate_object then null;
+        end $$;
+      `);
+      await admin.query(`grant usage on schema public to ${role}`);
+      await admin.query(
+        `grant select, insert, update, delete
+         on public.retail_syndication_target, public.retail_syndication_delivery to ${role}`,
+      );
+      const { rows: roleRows } = await admin.query(
+        "select rolbypassrls, rolsuper from pg_roles where rolname = $1",
+        [role],
+      );
+      expect(roleRows[0]).toEqual({ rolbypassrls: false, rolsuper: false });
+      const { rows: rls } = await admin.query(
+        `select relname, relrowsecurity, relforcerowsecurity from pg_class
+         where relnamespace = 'public'::regnamespace
+           and relname in ('retail_syndication_target', 'retail_syndication_delivery')
+         order by relname`,
+      );
+      expect(rls).toEqual([
+        {
+          relname: "retail_syndication_delivery",
+          relrowsecurity: true,
+          relforcerowsecurity: true,
+        },
+        { relname: "retail_syndication_target", relrowsecurity: true, relforcerowsecurity: true },
+      ]);
+    } finally {
+      admin.release();
+    }
+
+    const restricted = new pg.Pool({
+      connectionString: w.pool.options.connectionString,
+      options: `-c role=${role}`,
+      max: 2,
+    });
+    try {
+      for (const table of ["retail_syndication_target", "retail_syndication_delivery"]) {
+        const { rows } = await restricted.query(`select count(*)::int as n from public.${table}`);
+        expect(rows[0].n).toBe(0);
+      }
+      const client = await restricted.connect();
+      try {
+        await client.query("begin");
+        await client.query("select set_config('app.tenant_id', $1, true)", [tenantA]);
+        const { rows: targets } = await client.query(
+          "select tenant_id from public.retail_syndication_target",
+        );
+        expect(targets).toEqual([{ tenant_id: tenantA }]);
+        const { rows: deliveries } = await client.query(
+          "select tenant_id from public.retail_syndication_delivery",
+        );
+        expect(deliveries).toEqual([{ tenant_id: tenantA }]);
+        await client.query("savepoint s");
+        await expect(
+          client.query("update public.retail_syndication_target set tenant_id = $1", [tenantB]),
+        ).rejects.toMatchObject({ code: "42501" });
+        await client.query("rollback to savepoint s");
+        await client.query("commit");
+      } finally {
+        client.release();
+      }
+
+      // The service itself runs under NOBYPASSRLS and sees only its tenant.
+      const appSvc = createRetailSyndicationDeliveryService({
+        pool: restricted,
+        keyring: keyringK1,
+        clock: w.clock,
+        syndicationFeed: createSyndicationFeedService({ pool: restricted, clock: w.clock }),
+      });
+      expect((await appSvc.listTargets(tenantA)).map((t) => t.id)).toEqual([targetA.id]);
+      expect(await appSvc.listDeliveries(tenantA)).toHaveLength(1);
+      expect(await appSvc.listDeliveries(tenantB)).toHaveLength(0);
+    } finally {
+      await restricted.end();
+    }
+  });
+});
+
+describe("retail syndication delivery", () => {
+  it("enqueues idempotently, dispatches signed payloads with low stars, and re-renders on retry", async () => {
+    const { id: tenantId } = await w.tenant("deliver.myshopify.com");
+    const lowStar = await publishedProductReview(tenantId, "prod-d", 1, "d-1");
+    const highStar = await publishedProductReview(tenantId, "prod-d", 5, "d-5");
+    const rec = recorder(202);
+    const svc = deliveryService(rec);
+    const target = await svc.upsertTarget(tenantId, {
+      partner: "powerreviews",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://pr.example.com/ingest",
+      authHeaderName: "x-api-key",
+      credential: SECRET,
+    });
+
+    const first = await svc.enqueueDelivery(tenantId, target.id, { batchKey: "2026-12-01" });
+    expect(first).toMatchObject({ duplicate: false, reviewCount: 2 });
+    expect(first.payloadSha256).toMatch(/^[0-9a-f]{64}$/);
+    const again = await svc.enqueueDelivery(tenantId, target.id, { batchKey: "2026-12-01" });
+    expect(again).toEqual({ ...first, duplicate: true });
+    await expect(
+      svc.enqueueDelivery(tenantId, target.id, { batchKey: "bad key\n" }),
+    ).rejects.toMatchObject({ code: "invalid_command" });
+
+    expect(await svc.dispatchDueDeliveries(tenantId)).toEqual({
+      claimed: 1,
+      delivered: 1,
+      retried: 0,
+      deadLettered: 0,
+    });
+    const req = rec.requests[0]!;
+    expect(req.method).toBe("POST");
+    expect(req.pinnedIp).toBe(PUBLIC_IP);
+    expect(req.body).toContain(`<review id="${lowStar}">`);
+    expect(req.body).toContain(`<review id="${highStar}">`);
+    expect(req.headers["x-api-key"]).toBe(SECRET);
+    expect(req.headers["x-archway-batch-key"]).toBe("2026-12-01");
+    expect(req.headers["x-archway-payload-sha256"]).toBe(
+      createHash("sha256").update(req.body).digest("hex"),
+    );
+    const ts = Number(req.headers["x-archway-syndication-timestamp"]);
+    expect(req.headers["x-archway-signature"]).toBe(signSyndicationPayload(SECRET, ts, req.body));
+    expect(await deliveryRow(first.deliveryId)).toMatchObject({
+      status: "delivered",
+      attempts: 1,
+      lastHttpStatus: 202,
+      lastError: null,
+    });
+    expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 0 });
+
+    // An erased review is gone from the next attempt even though it was there at enqueue.
+    const second = await svc.enqueueDelivery(tenantId, target.id, { batchKey: "2026-12-02" });
+    expect(second.reviewCount).toBe(2);
+    await w.core.eraseReview(tenantId, lowStar);
+    await svc.dispatchDueDeliveries(tenantId);
+    expect(rec.requests[1]!.body).not.toContain(lowStar);
+    expect(rec.requests[1]!.body).toContain(highStar);
+    expect(await deliveryRow(second.deliveryId)).toMatchObject({
+      status: "delivered",
+      reviewCount: 1,
+    });
+
+    expect(
+      (await svc.listDeliveries(tenantId, { targetId: target.id })).map((d) => d.batchKey),
+    ).toEqual(expect.arrayContaining(["2026-12-01", "2026-12-02"]));
+  });
+
+  it("backs off on the schedule, dead-letters after six attempts and never stores the credential", async () => {
+    const { id: tenantId } = await w.tenant("retry.myshopify.com");
+    await publishedProductReview(tenantId, "prod-r", 3, "r-3");
+    const rec = recorder(503);
+    const svc = deliveryService(rec);
+    const target = await svc.upsertTarget(tenantId, {
+      partner: "target",
+      channel: "retail_syndication",
+      transport: "sftp_manifest",
+      endpointUrl: "https://handoff.example.com/manifest",
+      credential: SECRET,
+    });
+    const { deliveryId } = await svc.enqueueDelivery(tenantId, target.id, { batchKey: "retry" });
+
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const started = w.clock.now();
+      expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, retried: 1 });
+      const row = await deliveryRow(deliveryId);
+      expect(row).toMatchObject({
+        status: "failed",
+        attempts: attempt,
+        lastHttpStatus: 503,
+        lastError: "http_503",
+      });
+      expect(row.nextAttemptAt.getTime()).toBe(
+        started.getTime() + SYNDICATION_RETRY_DELAYS_MS[attempt - 1]!,
+      );
+      // Not due yet.
+      expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 0 });
+      w.clock.advance(SYNDICATION_RETRY_DELAYS_MS[attempt - 1]!);
+    }
+    expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({
+      claimed: 1,
+      deadLettered: 1,
+    });
+    expect(await deliveryRow(deliveryId)).toMatchObject({ status: "dead_letter", attempts: 6 });
+    w.clock.advance(DAY);
+    expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 0 });
+
+    // The manifest wraps the partner payload and its digest.
+    const manifest = JSON.parse(rec.requests[0]!.body) as Record<string, unknown>;
+    expect(manifest).toMatchObject({ partner: "target", batch_key: "retry", review_count: 1 });
+
+    // A transport error that echoes the secret is reduced to a fixed code.
+    rec.throwError = new Error(`connect failed for ${SECRET}`);
+    const leaky = await svc.enqueueDelivery(tenantId, target.id, { batchKey: "leaky" });
+    await svc.dispatchDueDeliveries(tenantId);
+    expect(await deliveryRow(leaky.deliveryId)).toMatchObject({ lastError: "network_error" });
+
+    const { rows } = await w.pool.query(
+      "select coalesce(string_agg(last_error, '|'), '') as errors from retail_syndication_delivery where tenant_id = $1",
+      [tenantId],
+    );
+    expect(rows[0].errors).not.toContain(SECRET);
+  });
+
+  it("re-checks SSRF at dispatch: a host that now resolves privately is refused unsent", async () => {
+    const { id: tenantId } = await w.tenant("ssrf.myshopify.com");
+    await publishedProductReview(tenantId, "prod-s", 4, "s-4");
+    const rec = recorder();
+    const svc = deliveryService(rec, { ips: { "rebind.example.com": ["10.0.0.7"] } });
+    const target = await svc.upsertTarget(tenantId, {
+      partner: "bazaarvoice",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://rebind.example.com/in",
+    });
+    const { deliveryId } = await svc.enqueueDelivery(tenantId, target.id, { batchKey: "ssrf" });
+    expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ retried: 1 });
+    expect(rec.requests).toHaveLength(0);
+    expect(await deliveryRow(deliveryId)).toMatchObject({
+      status: "failed",
+      lastError: "ssrf_rejected:private_ip",
+    });
+  });
+
+  it.each(["render", "dns"] as const)(
+    "does not send when another dispatcher takes the lease during %s",
+    async (stage) => {
+      const { id: tenantId } = await w.tenant(`lease-${stage}.myshopify.com`);
+      await publishedProductReview(tenantId, "prod-l", 4, `l-${stage}`);
+      const rec = recorder();
+      let deliveryId = "";
+      const stolenUntil = new Date(w.clock.now().getTime() + 7 * DAY);
+      // The other dispatcher reclaims the row after this one's lease ran out mid-preparation.
+      const steal = async () => {
+        if (!deliveryId) return; // enqueue renders too, before the row exists
+        await w.pool.query(
+          `update retail_syndication_delivery set next_attempt_at = $2 where id = $1`,
+          [deliveryId, stolenUntil],
+        );
+      };
+      const svc = deliveryService(
+        rec,
+        stage === "render" ? { onRender: steal } : { onResolve: steal },
+      );
+      const target = await svc.upsertTarget(tenantId, {
+        partner: "powerreviews",
+        channel: "retail_syndication",
+        transport: "https_push",
+        endpointUrl: "https://pr.example.com/ingest",
+        credential: SECRET,
+      });
+      ({ deliveryId } = await svc.enqueueDelivery(tenantId, target.id, {
+        batchKey: `lease-${stage}`,
+      }));
+
+      expect(await svc.dispatchDueDeliveries(tenantId)).toEqual({
+        claimed: 1,
+        delivered: 0,
+        retried: 0,
+        deadLettered: 0,
+      });
+      expect(rec.requests).toHaveLength(0);
+      // The new owner's lease and status stand untouched.
+      expect(await deliveryRow(deliveryId)).toMatchObject({
+        status: "pending",
+        attempts: 0,
+        lastError: null,
+        nextAttemptAt: stolenUntil,
+      });
+    },
+  );
+
+  it("evaluates Google Seller Ratings over published store reviews in the last 365 days", async () => {
+    const { id: tenantId } = await w.tenant("gsr.myshopify.com");
+    const stale = await publishedStoreReview(tenantId, 5, "gsr-old");
+    w.clock.advance(400 * DAY);
+    const one = await publishedStoreReview(tenantId, 1, "gsr-1");
+    const two = await publishedStoreReview(tenantId, 2, "gsr-2");
+    await publishedProductReview(tenantId, "prod-gsr", 5, "gsr-p");
+
+    const rec = recorder();
+    const svc = deliveryService(rec);
+    expect(await svc.evaluateGoogleSellerRatings(tenantId)).toEqual({
+      eligible: false,
+      reviewCount12m: 2,
+      averageRating: 1.5,
+      issues: ["insufficient_reviews:2<100", "average_rating_below_minimum:1.5<3.5"],
+    });
+
+    const target = await svc.upsertTarget(tenantId, {
+      partner: "google_seller_ratings",
+      channel: "google_v2_4",
+      transport: "https_push",
+      endpointUrl: "https://gsr.example.com/in",
+    });
+    expect(await svc.enqueueDelivery(tenantId, target.id, { batchKey: "gsr" })).toMatchObject({
+      reviewCount: 2,
+    });
+    await svc.dispatchDueDeliveries(tenantId);
+    const body = JSON.parse(rec.requests[0]!.body) as {
+      merchant: { domain: string };
+      reviews: { reviewId: string }[];
+    };
+    expect(body.merchant.domain).toBe("gsr.myshopify.com");
+    expect(body.reviews.map((r) => r.reviewId).toSorted()).toEqual([one, two].toSorted());
+    expect(body.reviews.map((r) => r.reviewId)).not.toContain(stale);
+  });
+});
+
+function shopAppRow(id: string, productId: string) {
+  return {
+    id,
+    productId,
+    rating: 4,
+    body: `Shop App body for ${id}.`,
+    createdAt: new Date(w.clock.now().getTime() - DAY).toISOString(),
+    verifiedPurchase: false,
+  };
+}
+
+describe("Shop App sync", () => {
+  const session = {
+    graphqlEndpoint: "https://shopapp.myshopify.com/admin/api/{version}/graphql.json",
+    accessToken: "shpat_test_token",
+  };
+
+  function shopApp(
+    tenantResult: (body: {
+      query: string;
+      variables: Record<string, unknown>;
+    }) => unknown | Promise<unknown>,
+    calls: { query: string; variables: Record<string, unknown> }[],
+    withSession = true,
+  ) {
+    const importer = createImportService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring: keyringK1,
+      core: w.core,
+      resolveProductId: ({ productId }) => productId,
+    });
+    return createShopAppSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      importer,
+      resolveShopSession: async () => (withSession ? session : null),
+      fetchImpl: (async (_url: string, init: { body: string }) => {
+        const body = JSON.parse(init.body) as {
+          query: string;
+          variables: Record<string, unknown>;
+        };
+        calls.push(body);
+        return new Response(JSON.stringify(await tenantResult(body)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof fetch,
+    });
+  }
+
+  it("writes every published rating and disclosure to the shop_app_sync metafield, failing closed", async () => {
+    const { id: tenantId } = await w.tenant("shopapp.myshopify.com");
+    await publishedProductReview(tenantId, "123456", 2, "sa-2");
+    await publishedProductReview(tenantId, "123456", 5, "sa-5");
+    const calls: { query: string; variables: Record<string, unknown> }[] = [];
+    const ok = shopApp(
+      () => ({ data: { metafieldsSet: { metafields: [], userErrors: [] } } }),
+      calls,
+    );
+    expect(await ok.syncProductReviewsToShopApp(tenantId, "gid://shopify/Product/123456")).toEqual({
+      productId: "123456",
+      reviewCount: 2,
+    });
+    const metafield = (calls[0]!.variables.metafields as Record<string, string>[])[0]!;
+    expect(metafield).toMatchObject({
+      ownerId: "gid://shopify/Product/123456",
+      namespace: "$app:archway_reviews",
+      key: "shop_app_sync",
+      type: "json",
+    });
+    const value = JSON.parse(metafield.value!) as {
+      summary: { reviewCount: number; averageRating: number };
+      reviews: { rating: number; disclosures: Record<string, unknown> }[];
+    };
+    expect(value.summary).toMatchObject({ reviewCount: 2, averageRating: 3.5 });
+    expect(value.reviews.map((r) => r.rating).toSorted()).toEqual([2, 5]);
+    expect(value.reviews[0]!.disclosures).toHaveProperty("insiderLabel");
+
+    const userErrors = shopApp(
+      () => ({
+        data: { metafieldsSet: { metafields: [], userErrors: [{ message: "bad value" }] } },
+      }),
+      [],
+    );
+    await expect(userErrors.syncProductReviewsToShopApp(tenantId, "123456")).rejects.toMatchObject({
+      code: "user_errors",
+    });
+    const gqlErrors = shopApp(() => ({ errors: [{ message: "throttled" }] }), []);
+    await expect(gqlErrors.syncProductReviewsToShopApp(tenantId, "123456")).rejects.toMatchObject({
+      code: "graphql_errors",
+    });
+    const noSession = shopApp(() => ({}), [], false);
+    await expect(noSession.syncProductReviewsToShopApp(tenantId, "123456")).rejects.toMatchObject({
+      code: "no_session",
+    });
+    await expect(ok.syncProductReviewsToShopApp(tenantId, "not a product")).rejects.toMatchObject({
+      code: "invalid_command",
+    });
+  });
+
+  it("ingests Shop App reviews idempotently, strips control characters and refuses tombstones", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-in.myshopify.com");
+    const svc = shopApp(() => ({}), []);
+    const nul = String.fromCharCode(0);
+    const bell = String.fromCharCode(7);
+    const createdAt = new Date(w.clock.now().getTime() - DAY).toISOString();
+    const valid = [
+      {
+        id: "sa-review-1",
+        productId: "gid://shopify/Product/777",
+        rating: 1,
+        title: "Disappointed",
+        body: `Arrived broken${nul}${bell}, sadly.`,
+        authorName: "Pat",
+        createdAt,
+        verifiedPurchase: true,
+        orderId: "gid://shopify/Order/9001",
+      },
+      {
+        id: "sa-review-2",
+        productId: "777",
+        rating: 5,
+        body: "Love it, would buy again.",
+        createdAt,
+        verifiedPurchase: false,
+      },
+    ];
+    const invalid = [
+      { ...valid[1], id: "sa-bad-rating", rating: 6 },
+      { ...valid[1], id: "sa-no-flag", verifiedPurchase: undefined },
+      { ...valid[0], id: "sa-no-order", orderId: undefined },
+      { ...valid[1], id: "sa-bad-product", productId: "../etc" },
+      "not an object",
+    ];
+
+    expect(await svc.ingestShopAppReviews(tenantId, [...valid, ...invalid])).toEqual({
+      imported: 2,
+      skippedTombstoned: 0,
+      skippedDuplicate: 0,
+      invalid: 5,
+    });
+    const { rows } = await w.pool.query<{ source: string; sourceId: string; body: string }>(
+      `select r.source::text as source, x.source_id as "sourceId", v.body
+       from review r
+       join review_external_ref x on x.review_id = r.id
+       join review_revision v on v.review_id = r.id and v.n = r.current_revision
+       where r.tenant_id = $1 order by x.source_id`,
+      [tenantId],
+    );
+    expect(rows.map((r) => [r.source, r.sourceId])).toEqual([
+      ["shop_app", "sa-review-1"],
+      ["shop_app", "sa-review-2"],
+    ]);
+    expect(rows[0]!.body).toBe("Arrived broken, sadly.");
+
+    w.clock.advance(1000);
+    expect(await svc.ingestShopAppReviews(tenantId, valid)).toEqual({
+      imported: 0,
+      skippedTombstoned: 0,
+      skippedDuplicate: 2,
+      invalid: 0,
+    });
+
+    // Erase one; a resend of it is refused by its tombstone.
+    const { rows: erased } = await w.pool.query<{ id: string }>(
+      `select review_id as id from review_external_ref
+       where tenant_id = $1 and source = 'shop_app' and source_id = 'sa-review-1'`,
+      [tenantId],
+    );
+    await w.core.eraseReview(tenantId, erased[0]!.id);
+    await w.core.markOutboxDone(
+      tenantId,
+      (await w.core.outbox(tenantId)).map((j) => j.id),
+    );
+    await w.core.finalizeErasure(tenantId, erased[0]!.id);
+    w.clock.advance(1000);
+    expect(await svc.ingestShopAppReviews(tenantId, [valid[0]])).toEqual({
+      imported: 0,
+      skippedTombstoned: 1,
+      skippedDuplicate: 0,
+      invalid: 0,
+    });
+
+    await expect(svc.ingestShopAppReviews(tenantId, { not: "an array" })).rejects.toMatchObject({
+      code: "invalid_command",
+    });
+  });
+  type GraphqlCall = { query: string; variables: Record<string, unknown> };
+  const metafieldOk = { data: { metafieldsSet: { metafields: [], userErrors: [] } } };
+
+  function writtenValue(call: GraphqlCall) {
+    const metafield = (call.variables.metafields as Record<string, string>[])[0]!;
+    return JSON.parse(metafield.value!) as {
+      summary: {
+        reviewCount: number;
+        averageRating: number | null;
+        ratingHistogram: Record<string, number>;
+      };
+      reviews: { id: string; rating: number; submittedAt: string }[];
+    };
+  }
+
+  it("serializes syncs of one product across processes, so a stale snapshot never lands last", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-race.myshopify.com");
+    const reviewId = await publishedProductReview(tenantId, "424242", 4, "race-4");
+
+    // Two service instances stand in for two processes: only the database lock is shared.
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const calls: GraphqlCall[] = [];
+    const respond = async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (calls.length === 1) await firstHeld;
+      inFlight -= 1;
+      return metafieldOk;
+    };
+    const a = shopApp(respond, calls);
+    const b = shopApp(respond, calls);
+
+    // A has read the published review and is mid-write when the review is erased.
+    const first = a.syncProductReviewsToShopApp(tenantId, "424242");
+    await expect.poll(() => calls.length).toBe(1);
+    await w.core.eraseReview(tenantId, reviewId);
+    const second = b.syncProductReviewsToShopApp(tenantId, "424242");
+    await expect
+      .poll(async () => {
+        const { rows } = await w.pool.query<{ n: number }>(
+          `select count(*)::int as n from pg_locks l
+           join pg_database d on d.oid = l.database
+           where d.datname = current_database() and l.locktype = 'advisory' and not l.granted`,
+        );
+        return rows[0]!.n;
+      })
+      .toBe(1);
+    expect(calls).toHaveLength(1);
+    releaseFirst();
+
+    expect(await first).toEqual({ productId: "424242", reviewCount: 1 });
+    expect(await second).toEqual({ productId: "424242", reviewCount: 0 });
+    expect(maxInFlight).toBe(1);
+    expect(calls.map((c) => writtenValue(c).summary.reviewCount)).toEqual([1, 0]);
+    expect(writtenValue(calls[1]!).reviews).toEqual([]);
+
+    // Same process: calls queue in memory before they reach the database.
+    const sameProcess = await Promise.all([
+      a.syncProductReviewsToShopApp(tenantId, "424242"),
+      a.syncProductReviewsToShopApp(tenantId, "gid://shopify/Product/424242"),
+    ]);
+    expect(sameProcess.map((r) => r.reviewCount)).toEqual([0, 0]);
+    expect(maxInFlight).toBe(1);
+  });
+
+  it("summarizes every published review in SQL but writes only the newest 100", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-many.myshopify.com");
+    const importer = createImportService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring: keyringK1,
+      core: w.core,
+      resolveProductId: ({ productId }) => productId,
+    });
+    const base = w.clock.now().getTime() - 200 * DAY;
+    const total = SHOP_APP_SYNC_MAX_REVIEWS + 5;
+    const report = await importer.importNormalizedRows(tenantId, {
+      source: "import_judgeme",
+      fileHash: `shopapp-many-${tenantId}`,
+      rows: Array.from({ length: total }, (_, i) => ({
+        source: "import_judgeme" as const,
+        sourceId: `jm-many-${i}`,
+        subjectKind: "product" as const,
+        productId: "555",
+        productHandle: null,
+        sku: null,
+        title: `Title ${i}`,
+        body: `Distinct published body number ${i} for the volume check.`,
+        rating: (i % 5) + 1,
+        submittedAt: new Date(base + i * DAY),
+        authorName: `Author ${i}`,
+        authorEmail: `many-${i}@example.com`,
+        sourceStatus: "published" as const,
+        replyBody: null,
+        replyDate: null,
+        replyIsPublic: false,
+        imageUrls: [],
+        vendorVerifiedClaim: false,
+      })),
+    });
+    expect(report.counts.publishedOnImport).toBe(total);
+
+    const calls: GraphqlCall[] = [];
+    const svc = shopApp(() => metafieldOk, calls);
+    expect(await svc.syncProductReviewsToShopApp(tenantId, "555")).toEqual({
+      productId: "555",
+      reviewCount: total,
+    });
+    const value = writtenValue(calls[0]!);
+    expect(value.summary).toEqual({
+      reviewCount: total,
+      averageRating: 3,
+      ratingHistogram: { "1": 21, "2": 21, "3": 21, "4": 21, "5": 21 },
+    });
+    expect(value.reviews).toHaveLength(SHOP_APP_SYNC_MAX_REVIEWS);
+    // Newest first; the five oldest are the ones left out.
+    expect(value.reviews[0]!.submittedAt).toBe(new Date(base + (total - 1) * DAY).toISOString());
+    expect(value.reviews.at(-1)!.submittedAt).toBe(new Date(base + 5 * DAY).toISOString());
+  });
+
+  it("treats an identical delivery in the same millisecond as a duplicate, not a batch conflict", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-same-ms.myshopify.com");
+    const svc = shopApp(() => ({}), []);
+    const rows = [shopAppRow("sa-ms-1", "888"), shopAppRow("sa-ms-2", "888")];
+    expect(await svc.ingestShopAppReviews(tenantId, rows)).toMatchObject({ imported: 2 });
+    // The test clock has not moved: both calls see the same `clock.now()`.
+    expect(await svc.ingestShopAppReviews(tenantId, rows)).toEqual({
+      imported: 0,
+      skippedTombstoned: 0,
+      skippedDuplicate: 2,
+      invalid: 0,
+    });
+  });
+
+  it("replays a published Shop App review without reopening moderation, and still honors tombstones", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-replay.myshopify.com");
+    const svc = shopApp(() => ({}), []);
+    const kept = shopAppRow("sa-replay-kept", "999");
+    const erasedRow = shopAppRow("sa-replay-erased", "999");
+    expect(await svc.ingestShopAppReviews(tenantId, [kept, erasedRow])).toMatchObject({
+      imported: 2,
+    });
+    const refs = await w.pool.query<{ sourceId: string; reviewId: string }>(
+      `select source_id as "sourceId", review_id as "reviewId" from review_external_ref
+       where tenant_id = $1 and source = 'shop_app'`,
+      [tenantId],
+    );
+    const idOf = (sourceId: string) => refs.rows.find((r) => r.sourceId === sourceId)!.reviewId;
+    await w.decide(tenantId, idOf(kept.id), { action: "publish" }, lead, "pub-sa-replay");
+
+    // Same clock timestamp as the first delivery.
+    expect(await svc.ingestShopAppReviews(tenantId, [kept])).toEqual({
+      imported: 0,
+      skippedTombstoned: 0,
+      skippedDuplicate: 1,
+      invalid: 0,
+    });
+    const remoderation = await w.pool.query<{ n: number }>(
+      `select count(*)::int as n from remoderation_item where tenant_id = $1`,
+      [tenantId],
+    );
+    expect(remoderation.rows[0]!.n).toBe(0);
+    const state = await w.pool.query<{ state: string }>(`select state from review where id = $1`, [
+      idOf(kept.id),
+    ]);
+    expect(state.rows[0]!.state).toBe("published");
+
+    await w.core.eraseReview(tenantId, idOf(erasedRow.id));
+    await w.core.markOutboxDone(
+      tenantId,
+      (await w.core.outbox(tenantId)).map((j) => j.id),
+    );
+    await w.core.finalizeErasure(tenantId, idOf(erasedRow.id));
+    expect(await svc.ingestShopAppReviews(tenantId, [erasedRow])).toEqual({
+      imported: 0,
+      skippedTombstoned: 1,
+      skippedDuplicate: 0,
+      invalid: 0,
+    });
+  });
+});
