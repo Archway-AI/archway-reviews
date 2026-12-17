@@ -117,7 +117,7 @@ function validComparison(
   );
 }
 
-function validReport(
+export function validReport(
   value: unknown,
   experimentId: string,
   controlVariantKey: string | null,

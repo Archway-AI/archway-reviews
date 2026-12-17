@@ -36,9 +36,7 @@ function unexpected(): never {
 }
 
 /**
- * Pass a report through the original `createWasmExperimentKernel` validator. That validator holds
- * the private `validReport`/`validComparison` checks, so this proves every projected report
- * meets Reviews' contract.
+ * Check that the original JSON bindings accept the projected report without changing it.
  */
 function legacyValidated(
   kernel: CheckoutExperimentKernel,
@@ -451,15 +449,24 @@ describe("Convert WASM host bridge (fake guest)", () => {
     expect(guest.live.size).toBe(0);
   });
 
-  it("maps Convert's zero-SE placeholder to null and applies the sample floor", () => {
+  it("maps Convert's zero-SE placeholder to null for two zero-order arms", () => {
+    const rates = { checkoutCompletionRate: 0, aovCents: 0, rpsCents: 0 };
     const treatment = {
-      ...recordedConvertLift.treatments[0],
+      variantKey: "test",
+      ...rates,
+      conversionLiftAbs: 0,
+      conversionLiftRel: null,
+      aovLiftCents: 0,
+      rpsLiftCents: 0,
+      rpsLiftPValue: null,
+      bayesianWinProbability: 0.5,
       zScore: 0,
       pValue: 1,
       isStatisticallySignificant: false,
     };
     const guest = new FakeGuest({
-      compute_lift_json: () => JSON.stringify({ ...recordedConvertLift, treatments: [treatment] }),
+      compute_lift_json: () =>
+        JSON.stringify({ control: { variantKey: "base", ...rates }, treatments: [treatment] }),
     });
     const kernel = createConvertWasmExperimentKernel(guest.instance());
     const zero = [
@@ -469,6 +476,7 @@ describe("Convert WASM host bridge (fake guest)", () => {
     const lift = kernel.computeLift("exp", "base", zero).variants[1]?.liftVsControl;
     expect(lift?.completionZScore).toBeNull();
     expect(lift?.completionPValue).toBeNull();
+    expect(lift?.isStatisticallySignificant).toBe(false);
   });
 
   it("refuses to claim significance Convert did not", () => {
@@ -488,6 +496,20 @@ describe("Convert WASM host bridge (fake guest)", () => {
   it.each([
     ["missing treatments", { ...recordedConvertLift, treatments: [] }],
     ["wrong control", { ...recordedConvertLift, control: { variantKey: "test" } }],
+    [
+      "inconsistent completion rate",
+      {
+        ...recordedConvertLift,
+        treatments: [{ ...recordedConvertLift.treatments[0], checkoutCompletionRate: 0.4 }],
+      },
+    ],
+    [
+      "inconsistent revenue lift",
+      {
+        ...recordedConvertLift,
+        treatments: [{ ...recordedConvertLift.treatments[0], rpsLiftCents: 34 }],
+      },
+    ],
     [
       "non-finite z",
       {

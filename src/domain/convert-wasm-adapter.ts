@@ -79,7 +79,7 @@ import {
   type VariantLiftComparison,
   type VariantLiftMetrics,
 } from "./cro-stats.ts";
-import type { CheckoutExperimentKernel } from "./experiment-kernel.ts";
+import { validReport, type CheckoutExperimentKernel } from "./experiment-kernel.ts";
 
 export const CONVERT_WASM_KERNEL_VERSION = 1n;
 /** Largest JSON response the host will copy out of linear memory. */
@@ -506,7 +506,7 @@ export function projectConvertLift(
   }
   if (arms.size !== sorted.length - 1) throw new ConvertWasmError("Invalid WASM lift report");
 
-  return {
+  const report = {
     experimentId,
     controlVariantKey: control.variantKey,
     variants: sorted.map((v) => {
@@ -516,6 +516,9 @@ export function projectConvertLift(
       return project(v, control, controlMetrics, arm);
     }),
   };
+  if (!validReport(report, experimentId, controlVariantKey, aggregates))
+    throw new ConvertWasmError("Invalid WASM lift report");
+  return report;
 }
 
 /** Build the `compute_lift_json` request, or null when Convert's lift is undefined (rule G). */
