@@ -15,7 +15,11 @@ import type {
 import type { ReviewAttribute, SummaryOutput } from "../../../src/domain/qa-and-ai.ts";
 import type { ReplyLintResult } from "../../../src/domain/reply-lint.ts";
 import type { SyndicationChannel } from "../../../src/domain/syndication-feed.ts";
-import type { ModerationItem } from "../../../src/domain/views.ts";
+import type {
+  MediaModerationAction,
+  ModerationItem,
+  ModerationMediaView,
+} from "../../../src/domain/views.ts";
 import type { ImportReport } from "../../../src/service/importers.ts";
 
 export const ADMIN_IMPORT_FORMATS = [
@@ -196,6 +200,11 @@ export interface ReviewsAdminClient {
     reviewId: string,
     input: { readonly decision: unknown; readonly commandId: string },
   ): Promise<unknown>;
+  moderateReviewMedia(
+    reviewId: string,
+    mediaId: string,
+    action: MediaModerationAction,
+  ): Promise<ModerationMediaView>;
   postReply(
     reviewId: string,
     input: {
@@ -342,6 +351,10 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     },
     decideReview: (reviewId, input) =>
       call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/decide`, input),
+    moderateReviewMedia: (reviewId, mediaId, action) =>
+      call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/media/${seg(mediaId)}/decide`, {
+        action,
+      }),
     postReply: (reviewId, input) =>
       call("POST", `/v1/admin/reviews/${seg(reviewId)}/replies`, input),
     listQaQueue: (options) => call("GET", `/v1/admin/qa/questions${query(options)}`),

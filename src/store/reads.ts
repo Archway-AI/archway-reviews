@@ -1,7 +1,7 @@
 import type { IntegrityRow } from "../domain/integrity.ts";
 import type { PublicationState } from "../domain/publication.ts";
 import type { ScreeningState } from "../domain/screening.ts";
-import type { FlagView } from "../domain/views.ts";
+import type { FlagView, MediaStatus, ModerationMediaView } from "../domain/views.ts";
 import type { Db } from "./db.ts";
 
 /** One pending item for the moderation queue. The query never selects the pending rating. */
@@ -18,6 +18,7 @@ export interface QueueRow {
   readonly revisionSubmittedAt: Date;
   readonly screening: ScreeningState;
   readonly flags: readonly FlagView[];
+  readonly media: readonly ModerationMediaView[];
   readonly pubN: number | null;
   readonly pubTitle: string | null;
   readonly pubBody: string | null;
@@ -30,6 +31,7 @@ const QUEUE_SELECT = `
     cur.n as "revisionN", cur.title, cur.body, cur.submitted_at as "revisionSubmittedAt",
     coalesce(sr.state, 'not_run') as screening,
     coalesce(fl.flags, '[]'::jsonb) as flags,
+    coalesce(md.media, '[]'::jsonb) as media,
     pub.n as "pubN", pub.title as "pubTitle", pub.body as "pubBody"
   from review r
   join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
@@ -42,6 +44,14 @@ const QUEUE_SELECT = `
     from screening_flag f
     where f.review_id = r.id and f.revision_n = r.current_revision
   ) fl on true
+  left join lateral (
+    select jsonb_agg(
+      jsonb_build_object('id', m.id, 'kind', m.kind, 'status', m.status, 'width', m.width, 'height', m.height)
+      order by m.id
+    ) as media
+    from review_media m
+    where m.tenant_id = r.tenant_id and m.review_id = r.id
+  ) md on true
   left join review_revision pub on pub.review_id = r.id and pub.n = r.published_revision`;
 
 // Waiting for a decision: a pending review, or a published review with an edit nobody has rejected.
@@ -66,6 +76,36 @@ export async function queueRow(
   const { rows } = await db.query<QueueRow>(
     `${QUEUE_SELECT} where r.tenant_id = $1 and r.id = $2 and ${AWAITING}`,
     [tenantId, reviewId],
+  );
+  return rows[0];
+}
+
+export interface AdminMediaBlobRef {
+  readonly id: string;
+  readonly reviewId: string;
+  readonly kind: "image" | "video";
+  readonly status: MediaStatus;
+  readonly storageKey: string;
+  readonly mimeType: string | null;
+}
+
+/**
+ * Resolves a single review media item for authenticated admin preview within `tenantId`.
+ * Returns `undefined` for erased reviews, mismatched review/media pairs, or other tenants.
+ */
+export async function adminMediaBlobRef(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  reviewId: string,
+  mediaId: string,
+): Promise<AdminMediaBlobRef | undefined> {
+  const { rows } = await db.query<AdminMediaBlobRef>(
+    `select m.id, m.review_id as "reviewId", m.kind, m.status, m.storage_key as "storageKey", b.mime_type as "mimeType"
+     from review_media m
+     join review r on r.tenant_id = m.tenant_id and r.id = m.review_id
+     left join review_media_blob b on b.tenant_id = m.tenant_id and b.media_id = m.id
+     where m.tenant_id = $1 and m.review_id = $2 and m.id = $3 and r.state <> 'erased'`,
+    [tenantId, reviewId, mediaId],
   );
   return rows[0];
 }

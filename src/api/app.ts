@@ -138,6 +138,7 @@ export function createReviewsAppHandler(
     authenticate: deps.authenticateAdmin,
     ...(deps.replies ? { replies: deps.replies } : {}),
     ...(deps.importer ? { importer: deps.importer } : {}),
+    ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
   });
   const productGroups = deps.productGroups
     ? createProductGroupsHandler({

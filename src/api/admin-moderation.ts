@@ -1,10 +1,20 @@
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { ImportReport, ImportService } from "../service/importers.ts";
+import type { GetMediaBlob } from "../service/media-storage.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
+
+const SAFE_ADMIN_MEDIA_MIMES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+]);
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -121,10 +131,14 @@ export function runImport(
 }
 
 export interface AdminModerationHandlerDeps {
-  readonly core: Pick<ReviewCore, "moderationQueue" | "moderationItem" | "decide">;
+  readonly core: Pick<
+    ReviewCore,
+    "moderationQueue" | "moderationItem" | "decide" | "moderateMedia" | "moderationMediaBlobRef"
+  >;
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies?: Pick<ReplyService, "postReply">;
   readonly importer?: ImportService;
+  readonly getMediaBlob?: GetMediaBlob;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
 }
 
@@ -132,14 +146,16 @@ export interface AdminModerationHandlerDeps {
  * Admin moderation, replies, request health and imports:
  *   GET  /v1/admin/moderation/queue
  *   GET  /v1/admin/moderation/items/:reviewId
- *   POST /v1/admin/moderation/items/:reviewId/decide   { decision, commandId }
- *   POST /v1/admin/reviews/:reviewId/replies           { body, shownOnSite, emailed }
+ *   GET  /v1/admin/moderation/items/:reviewId/media/:mediaId
+ *   POST /v1/admin/moderation/items/:reviewId/media/:mediaId/decide   { action: "reject" | "restore" }
+ *   POST /v1/admin/moderation/items/:reviewId/decide                  { decision, commandId }
+ *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed }
  *   GET  /v1/admin/requests/health
- *   POST /v1/admin/imports                             { format, payload }
+ *   POST /v1/admin/imports                                            { format, payload }
  *
  * Queue and item reads are the core's rating-blind views (16 CFR 465). Every mutation is
- * person-only, and the decision body goes to `core.decide` unread, so its closed reasons and
- * unknown-field refusal (a `rating` included) stay the only gate.
+ * person-only, and the decision body goes to `core.decide` / `core.moderateMedia` unread, so its
+ * closed reasons and unknown-field refusal (a `rating` included) stay the only gate.
  */
 export function createAdminModerationHandler(
   deps: AdminModerationHandlerDeps,
@@ -149,6 +165,56 @@ export function createAdminModerationHandler(
     if (!auth) return jsonResponse(401, { error: "unauthorized" });
 
     const rest = new URL(request.url).pathname.replace(/\/+$/, "").replace(/^\/v1\/admin\//, "");
+    const mediaRoute = /^moderation\/items\/([^/]+)\/media\/([^/]+)(\/decide)?$/.exec(rest);
+    if (mediaRoute) {
+      const reviewId = decodePathSegment(mediaRoute[1] ?? "");
+      const mediaId = decodePathSegment(mediaRoute[2] ?? "");
+      if (reviewId === null || mediaId === null) return jsonResponse(404, { error: "not_found" });
+      try {
+        if (request.method === "GET" && !mediaRoute[3]) {
+          if (!deps.getMediaBlob) return jsonResponse(404, { error: "not_found" });
+          const ref = await deps.core.moderationMediaBlobRef(auth.tenantId, reviewId, mediaId);
+          if (!ref) return jsonResponse(404, { error: "not_found" });
+          const blob = await deps.getMediaBlob(ref.storageKey);
+          if (!blob) return jsonResponse(404, { error: "not_found" });
+          const mimeType =
+            (ref.mimeType && SAFE_ADMIN_MEDIA_MIMES.has(ref.mimeType) ? ref.mimeType : null) ??
+            (SAFE_ADMIN_MEDIA_MIMES.has(blob.mimeType) ? blob.mimeType : null) ??
+            (ref.kind === "video" ? "video/mp4" : "image/jpeg");
+          return new Response(new Uint8Array(blob.bytes), {
+            status: 200,
+            headers: {
+              "content-type": mimeType,
+              "content-disposition": "inline",
+              "cache-control": "no-store",
+              "content-security-policy": "default-src 'none'; sandbox",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
+        if (request.method === "POST" && mediaRoute[3] === "/decide") {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          const body = await readJsonBody(request);
+          if (!body) {
+            throw new ReviewError("invalid_command", {
+              expected: '{ action: "reject" | "restore" }',
+            });
+          }
+          const updated = await deps.core.moderateMedia(
+            auth.tenantId,
+            reviewId,
+            mediaId,
+            body,
+            auth.actor,
+          );
+          return jsonResponse(200, updated);
+        }
+        return jsonResponse(404, { error: "not_found" });
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
+
     const withId = /^(moderation\/items|reviews)\/([^/]+)(\/.*)?$/.exec(rest);
     const route = `${request.method} ${withId ? `${withId[1]}/:id${withId[3] ?? ""}` : rest}`;
     const id = decodePathSegment(withId?.[2] ?? "");

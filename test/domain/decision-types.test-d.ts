@@ -8,7 +8,9 @@ import type { ScreeningInput } from "../../src/domain/screening.ts";
 import type {
   BlindReviewView,
   BlindRevisionView,
+  MediaModerationCommand,
   ModerationItem,
+  ModerationMediaView,
   PublishedContextView,
 } from "../../src/domain/views.ts";
 
@@ -28,6 +30,8 @@ test("the screening input has no rating or sentiment field", () => {
 test("the views of an undecided review have no rating field", () => {
   expectTypeOf<Extract<AllKeys<BlindReviewView>, Forbidden>>().toEqualTypeOf<never>();
   expectTypeOf<Extract<AllKeys<BlindRevisionView>, Forbidden>>().toEqualTypeOf<never>();
+  expectTypeOf<Extract<AllKeys<ModerationMediaView>, Forbidden>>().toEqualTypeOf<never>();
+  expectTypeOf<Extract<AllKeys<MediaModerationCommand>, Forbidden>>().toEqualTypeOf<never>();
 });
 
 test("the decision record the log stores has no rating or sentiment field", () => {

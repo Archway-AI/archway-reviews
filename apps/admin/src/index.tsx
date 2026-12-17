@@ -67,6 +67,8 @@ export function BlindModerationQueuePanel(props: {
   readonly items: readonly ModerationItem[];
   readonly onPublish?: (reviewId: string, revisionN: number) => void;
   readonly onReject?: (reviewId: string, revisionN: number, reason: string) => void;
+  readonly onRejectMedia?: (reviewId: string, mediaId: string) => void;
+  readonly onRestoreMedia?: (reviewId: string, mediaId: string) => void;
 }) {
   return (
     <Card>
@@ -86,52 +88,91 @@ export function BlindModerationQueuePanel(props: {
         {props.items.length === 0 ? (
           <p className="text-sm opacity-75">Queue clear — no pending reviews or edits.</p>
         ) : (
-          props.items.map((item) => (
-            <div key={item.review.id} className="rounded-md border p-4 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium">
-                  {item.review.authorDisplayName ?? "Anonymous"} · rev {item.review.pending.n}
-                </span>
-                <Badge tone={item.review.pending.screening === "flagged" ? "warn" : "ok"}>
-                  {item.review.pending.screening}
-                </Badge>
-              </div>
-              {item.review.pending.title ? (
-                <h4 className="font-semibold text-sm">{item.review.pending.title}</h4>
-              ) : null}
-              <p className="text-sm">{item.review.pending.body}</p>
-              {item.review.pending.flags.length > 0 ? (
-                <div className="flex flex-wrap gap-1">
-                  {item.review.pending.flags.map((f) => (
-                    <Badge key={f.id} tone="warn">
-                      {f.check}: {f.status}
-                    </Badge>
+          props.items.map((item) => {
+            const media = item.review.media ?? [];
+            return (
+              <div key={item.review.id} className="rounded-md border p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">
+                    {item.review.authorDisplayName ?? "Anonymous"} · rev {item.review.pending.n}
+                  </span>
+                  <Badge tone={item.review.pending.screening === "flagged" ? "warn" : "ok"}>
+                    {item.review.pending.screening}
+                  </Badge>
+                </div>
+                {item.review.pending.title ? (
+                  <h4 className="font-semibold text-sm">{item.review.pending.title}</h4>
+                ) : null}
+                <p className="text-sm">{item.review.pending.body}</p>
+                {item.review.pending.flags.length > 0 ? (
+                  <div className="flex flex-wrap gap-1">
+                    {item.review.pending.flags.map((f) => (
+                      <Badge key={f.id} tone="warn">
+                        {f.check}: {f.status}
+                      </Badge>
+                    ))}
+                  </div>
+                ) : null}
+                {media.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {media.map((m) => (
+                      <div
+                        key={m.id}
+                        className="inline-flex items-center gap-1.5 rounded border px-2 py-1"
+                      >
+                        <Badge tone={m.status === "rejected" ? "warn" : "neutral"}>
+                          {m.kind} · {m.status}
+                          {m.width && m.height ? ` (${m.width}×${m.height})` : ""}
+                        </Badge>
+                        {m.status !== "rejected" ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={!props.onRejectMedia}
+                            onClick={() => props.onRejectMedia?.(item.review.id, m.id)}
+                          >
+                            Reject media
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={!props.onRestoreMedia}
+                            onClick={() => props.onRestoreMedia?.(item.review.id, m.id)}
+                          >
+                            Restore media
+                          </Button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-2 pt-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={!props.onPublish}
+                    onClick={() => props.onPublish?.(item.review.id, item.review.pending.n)}
+                  >
+                    Publish
+                  </Button>
+                  {REJECTION_REASONS.map((reason) => (
+                    <Button
+                      key={reason}
+                      size="sm"
+                      variant="secondary"
+                      disabled={!props.onReject}
+                      onClick={() =>
+                        props.onReject?.(item.review.id, item.review.pending.n, reason)
+                      }
+                    >
+                      Reject: {reason}
+                    </Button>
                   ))}
                 </div>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-2 pt-2">
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={!props.onPublish}
-                  onClick={() => props.onPublish?.(item.review.id, item.review.pending.n)}
-                >
-                  Publish
-                </Button>
-                {REJECTION_REASONS.map((reason) => (
-                  <Button
-                    key={reason}
-                    size="sm"
-                    variant="secondary"
-                    disabled={!props.onReject}
-                    onClick={() => props.onReject?.(item.review.id, item.review.pending.n, reason)}
-                  >
-                    Reject: {reason}
-                  </Button>
-                ))}
               </div>
-            </div>
-          ))
+            );
+          })
         )}
       </CardContent>
     </Card>

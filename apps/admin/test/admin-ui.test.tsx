@@ -877,4 +877,51 @@ describe("Embedded admin transport", () => {
       ["POST", "billing/subscribe", plan],
     ]);
   });
+
+  it("renders attached review media in BlindModerationQueuePanel and exposes moderateReviewMedia on admin client", async () => {
+    const html = renderToStaticMarkup(
+      <BlindModerationQueuePanel
+        items={[
+          {
+            ...queueItem,
+            review: {
+              ...queueItem.review,
+              media: [
+                { id: "med-1", kind: "image", status: "pending", width: 24, height: 18 },
+                { id: "med-2", kind: "video", status: "rejected", width: null, height: null },
+              ],
+            },
+          },
+        ]}
+        onRejectMedia={() => {}}
+        onRestoreMedia={() => {}}
+      />,
+    );
+    expect(html).toContain("image · pending");
+    expect(html).toContain("video · rejected");
+    expect(html).toContain("Reject media");
+    expect(html).toContain("Restore media");
+    expect(html).not.toContain("★");
+
+    const { calls, fetchImpl } = mockFetch([
+      {
+        status: 200,
+        body: { id: "med-1", kind: "image", status: "rejected", width: 24, height: 18 },
+      },
+    ]);
+    const client = createReviewsAdminClient({ baseUrl: "https://example.com", fetchImpl });
+    expect(await client.moderateReviewMedia("rev/1", "med/1", "reject")).toEqual({
+      id: "med-1",
+      kind: "image",
+      status: "rejected",
+      width: 24,
+      height: 18,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      method: "POST",
+      url: "https://example.com/v1/admin/moderation/items/rev%2F1/media/med%2F1/decide",
+      body: { action: "reject" },
+    });
+  });
 });
