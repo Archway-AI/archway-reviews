@@ -18,6 +18,7 @@ import { validateIncentiveProgramInput } from "../../src/domain/incentives.ts";
 import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
 import { inspectAndSanitizeImage, inspectVideoUpload } from "../../src/domain/media-upload.ts";
 import { prepareOutboundPayload } from "../../src/domain/outbound-webhooks.ts";
+import { redactPiiForAi } from "../../src/domain/qa-and-ai.ts";
 import { validateHttpsMediaUrl } from "../../src/domain/ssrf.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
@@ -29,6 +30,7 @@ import { createIncentiveService } from "../../src/service/incentives.ts";
 import { createInMemoryMediaStorage } from "../../src/service/media-storage.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
+import { createRatingSyncService } from "../../src/service/rating-sync.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import {
@@ -37,6 +39,7 @@ import {
   createOutboundWebhookService,
   shopifySubscriptionName,
 } from "../../src/service/webhooks-and-billing.ts";
+import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { agent, createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
@@ -378,8 +381,16 @@ describe("PR #16 security audit hardening suite", () => {
       ),
     ).rejects.toMatchObject({ code: "42501" });
 
-    // Target accepts -> reviews flow; target revokes -> reviews stop immediately.
+    // Target accepts -> owner cannot retarget the accepted share to another product or tenant!
     await groups.acceptShare(target, share.id);
+    await expect(
+      withTenantTransaction(w.pool, owner, (db) =>
+        db.query(
+          "update product_review_group_share set target_product_id = 'hijacked-sku' where id = $1",
+          [share.id],
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "42501" });
     expect((await groups.rollup(target, "target-sku")).publishedCount).toBe(1);
     expect(await groups.revokeIncomingShare(target, share.id)).toEqual({ revoked: true });
     expect((await groups.rollup(target, "target-sku")).publishedCount).toBe(0);
@@ -1269,5 +1280,195 @@ describe("PR #16 security audit hardening suite", () => {
     // Second immediate call skips row because `revocation_next_attempt_at` is in the future!
     expect(await incentives.retryPendingRevocations(tenant.id)).toBe(0);
     expect(revokeCalls).toBe(2);
+  });
+
+  it("handles linear-time email redaction, durable media deletion retries, and resumable post-uninstall shop/redact with confirmed CDN purges", async () => {
+    // 1. Linear-time email redaction (no quadratic backtracking on 100k chars without whitespace/@).
+    const longNoAt = "a".repeat(100_000);
+    const t0 = performance.now();
+    expect(redactPiiForAi(longNoAt)).toBe(longNoAt);
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(redactPiiForAi("Contact (alice@example.com) or 555-234-5678.")).toBe(
+      "Contact ([redacted]) or [redacted].",
+    );
+
+    // 2. Durable media_deletion_outbox retries failed S3 deletes, and shop/redact + worker-runner
+    //    never mark purge_cdn/revalidate_storefront done without executing them and resume cleanly
+    //    on uninstalled tenants.
+    const shop = "sec-durable-redact.myshopify.com";
+    const { id: tenantId } = await w.tenant(shop);
+    const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(6) }, "k1");
+
+    let failBlobDelete = true;
+    const deletedBlobs: string[] = [];
+    const core = createReviewCore({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      deleteMediaBlob: async (storageKey) => {
+        if (failBlobDelete) throw new Error("transient S3 503");
+        deletedBlobs.push(storageKey);
+      },
+    });
+
+    let failCdnPurge = true;
+    const purgedKeys: string[] = [];
+    const revalidatedTags: string[] = [];
+    let hostMetafieldCalls = 0;
+    const ratingSync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core,
+      writeHostMetafields: async (payload) => {
+        if (payload.tenantId === tenantId) hostMetafieldCalls++;
+      },
+      writeWidgetMetafield: async (input) => {
+        if (input.tenantId === tenantId) hostMetafieldCalls++;
+      },
+      purgeCdn: async (keys) => {
+        if (failCdnPurge) throw new Error("transient CDN 503");
+        purgedKeys.push(...keys);
+      },
+      revalidateStorefront: async (tags) => {
+        revalidatedTags.push(...tags);
+      },
+    });
+
+    const cro = createCheckoutCroService({
+      pool: w.pool,
+      clock: w.clock,
+      core,
+      tenantSecret: () => "cro-durable-redact",
+    });
+    const requests = createRequestService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core,
+      mailProvider: new CaptureMailProvider(),
+      senderHmacSecret: "sender-durable-redact-32bytes!!!",
+      appBaseUrl: "https://reviews.example.com",
+    });
+    const collection = createCollectionService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core,
+    });
+
+    await requests.recordOrderCreated(tenantId, {
+      orderId: "ord-dur-1",
+      customerId: "c-dur-1",
+      email: "dur@example.com",
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [{ lineItemId: "li-d1", productId: "prod-dur-1", title: "Coat", imageUrl: null }],
+    });
+    await requests.handleFulfillmentDelivered(tenantId, "ord-dur-1");
+    const token = requests.mintLinkForOrder(tenantId, "ord-dur-1")!;
+    const { reviewId } = await collection.submitByToken(token, {
+      productId: "prod-dur-1",
+      rating: 5,
+      body: "Warm winter coat!",
+    });
+    const media = await collection.uploadMediaByToken(token, reviewId, minimalPng());
+    await core.decide(tenantId, reviewId, { action: "publish", revision: 1 }, lead, "pub-dur-1");
+    // Drain publish outbox while tenant is still active.
+    failCdnPurge = false;
+    await ratingSync.drainOutbox(tenantId);
+    purgedKeys.length = 0;
+    revalidatedTags.length = 0;
+    hostMetafieldCalls = 0;
+
+    // Now uninstall the tenant and simulate transient CDN + S3 failures during shop/redact.
+    await requests.handleAppUninstalled(tenantId);
+    failCdnPurge = true;
+    failBlobDelete = true;
+
+    const host = shopifyHost({
+      clientId: "cid-dur",
+      clientSecret: new Secret(SHOPIFY_SECRET),
+      scopes: ["read_orders"],
+      appOrigin: "https://reviews.example.com",
+      router: createFetchRouter(),
+    });
+    const bridge = createHostWebhookBridge({
+      host,
+      pool: w.pool,
+      core,
+      requests,
+      cro,
+      ratingSync,
+      custody: createMemoryTokenCustody(),
+      clock: w.clock,
+    });
+
+    await bridge.receive(
+      signedShopifyWebhook({
+        topic: "shop/redact",
+        shopDomain: shop,
+        webhookId: "wh-dur-shop-redact-1",
+        body: { shop_id: 1, shop_domain: shop },
+      }),
+    );
+
+    // CDN purge failed -> purge_cdn job stayed OPEN, host metafields were NOT called, and
+    // tenant.redacted_at stays NULL while redact_requested_at is durably persisted!
+    expect(hostMetafieldCalls).toBe(0);
+    const tenantAfterFail = await w.pool.query<{ req: Date | null; done: Date | null }>(
+      "select redact_requested_at as req, redacted_at as done from tenant where id = $1",
+      [tenantId],
+    );
+    expect(tenantAfterFail.rows[0]?.req).not.toBeNull();
+    expect(tenantAfterFail.rows[0]?.done).toBeNull();
+    const openPurge = await w.pool.query(
+      "select 1 from outbox where tenant_id = $1 and kind = 'purge_cdn' and done_at is null",
+      [tenantId],
+    );
+    expect(openPurge.rowCount).toBe(1);
+
+    // Recover CDN purge first (S3 still failing) -> worker runs for uninstalled tenant, confirms
+    // CDN purge, scrubs review, queues media_deletion_outbox (still open), keeps redacted_at NULL.
+    failCdnPurge = false;
+    const worker = createReviewsWorkerRunner({
+      pool: w.pool,
+      clock: w.clock,
+      core,
+      cro,
+      requests: null,
+      ratingSync,
+    });
+    await worker.runTick();
+    expect(hostMetafieldCalls).toBe(0);
+    expect(purgedKeys).toContain(`review:${reviewId}`);
+    expect(deletedBlobs).toEqual([]);
+    const pendingBlob = await w.pool.query<{ storage_key: string; done_at: Date | null }>(
+      "select storage_key, done_at from media_deletion_outbox where tenant_id = $1",
+      [tenantId],
+    );
+    expect(pendingBlob.rows).toEqual([{ storage_key: media.storageKey, done_at: null }]);
+    expect(
+      (
+        await w.pool.query<{ done: Date | null }>(
+          "select redacted_at as done from tenant where id = $1",
+          [tenantId],
+        )
+      ).rows[0]?.done,
+    ).toBeNull();
+
+    // Recover S3 & advance clock past backoff -> next worker tick deletes the blob and marks
+    // tenant.redacted_at complete!
+    failBlobDelete = false;
+    w.clock.advance(5 * 60_000);
+    await worker.runTick();
+    expect(deletedBlobs).toEqual([media.storageKey]);
+    expect(
+      (
+        await w.pool.query<{ done: Date | null }>(
+          "select redacted_at as done from tenant where id = $1",
+          [tenantId],
+        )
+      ).rows[0]?.done,
+    ).not.toBeNull();
   });
 });

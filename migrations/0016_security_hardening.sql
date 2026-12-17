@@ -37,6 +37,15 @@ $$;
 revoke all on function public.resolve_feed_token(text, text, timestamptz) from public;
 revoke all on function public.resolve_installed_commerce_tenant(text, uuid) from public;
 
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'reviews_app') then
+    grant execute on function public.resolve_feed_token(text, text, timestamptz) to reviews_app;
+    grant execute on function public.resolve_installed_commerce_tenant(text, uuid) to reviews_app;
+  end if;
+end;
+$$;
+
 -- 2. Append-only & tombstone trigger hardening ----------------------------------------------------
 
 create or replace function public.reviews_decision_append_only()
@@ -220,17 +229,19 @@ as $$
 declare
   caller_tenant uuid := nullif(current_setting('app.tenant_id', true), '')::uuid;
 begin
-  if caller_tenant is not null and caller_tenant = old.target_tenant_id then
-    if new.id is distinct from old.id
-       or new.owner_tenant_id is distinct from old.owner_tenant_id
-       or new.group_id is distinct from old.group_id
-       or new.target_tenant_id is distinct from old.target_tenant_id
-       or new.target_product_id is distinct from old.target_product_id
-       or new.created_at is distinct from old.created_at
-    then
-      raise exception 'share target may only update share consent status' using errcode = '42501';
-    end if;
-  elsif caller_tenant is not null and caller_tenant = old.owner_tenant_id then
+  -- Consent scope is strictly immutable after creation so neither owner nor target can retarget
+  -- an existing share grant onto another tenant, group, or product without fresh consent.
+  if new.id is distinct from old.id
+     or new.owner_tenant_id is distinct from old.owner_tenant_id
+     or new.group_id is distinct from old.group_id
+     or new.target_tenant_id is distinct from old.target_tenant_id
+     or new.target_product_id is distinct from old.target_product_id
+     or new.created_at is distinct from old.created_at
+  then
+    raise exception 'product review group share scope is immutable' using errcode = '42501';
+  end if;
+
+  if caller_tenant is not null and caller_tenant = old.owner_tenant_id then
     if new.status = 'accepted' and old.status is distinct from 'accepted' then
       raise exception 'only share target may accept a share' using errcode = '42501';
     end if;
@@ -389,3 +400,31 @@ alter table public.incentive_issuance
 
 alter table public.suppression
   add column if not exists erasure_locked boolean not null default false;
+
+-- 6. Durable media-blob deletion outbox & resumable shop/redact state -----------------------------
+
+alter table public.tenant
+  add column if not exists redact_requested_at timestamptz,
+  add column if not exists redacted_at timestamptz;
+
+create table if not exists public.media_deletion_outbox (
+  id bigint generated always as identity primary key,
+  tenant_id uuid not null references public.tenant (id) on delete cascade,
+  storage_key text not null,
+  created_at timestamptz not null,
+  attempts int not null default 0,
+  next_attempt_at timestamptz not null,
+  done_at timestamptz
+);
+
+create index if not exists media_deletion_outbox_open
+  on public.media_deletion_outbox (tenant_id, next_attempt_at, id)
+  where done_at is null;
+
+alter table public.media_deletion_outbox enable row level security;
+alter table public.media_deletion_outbox force row level security;
+
+drop policy if exists media_deletion_outbox_tenant_isolation on public.media_deletion_outbox;
+create policy media_deletion_outbox_tenant_isolation on public.media_deletion_outbox
+  using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
+  with check (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);

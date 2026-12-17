@@ -4,11 +4,63 @@ import { ReviewError } from "./errors.ts";
 import { isRecord } from "./policy.ts";
 import { lintMerchantReply } from "./reply-lint.ts";
 
-const EMAIL = /[^\s@]+@[^\s@]+\.[^\s@]+/u;
-const EMAIL_GLOBAL = /[^\s@]+@[^\s@]+\.[^\s@]+/gu;
 const HTML = /<\s*(?:\/?\s*[a-z]|!|\?)/i;
 const PHONE = /\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6}/u;
 const PHONE_GLOBAL = /\+?\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6,}/gu;
+
+/**
+ * Linear-time O(N) check matching `[^\s@]+@[^\s@]+\.[^\s@]+` within a whitespace-free token
+ * without regex backtracking on long inputs lacking `@` or whitespace.
+ */
+function isEmailToken(token: string): boolean {
+  let pos = token.indexOf("@");
+  while (pos !== -1) {
+    const prevAt = pos > 0 ? token.lastIndexOf("@", pos - 1) : -1;
+    const nextAt = token.indexOf("@", pos + 1);
+    const localLen = pos - (prevAt + 1);
+    const domainEnd = nextAt === -1 ? token.length : nextAt;
+    const domain = token.slice(pos + 1, domainEnd);
+    const dot = domain.indexOf(".", 1);
+    if (localLen > 0 && dot > 0 && dot < domain.length - 1) return true;
+    pos = nextAt;
+  }
+  return false;
+}
+
+function containsEmail(text: string): boolean {
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i]!)) i++;
+    const start = i;
+    while (i < text.length && !/\s/.test(text[i]!)) i++;
+    if (i > start && isEmailToken(text.slice(start, i))) return true;
+  }
+  return false;
+}
+
+function redactEmailsLinear(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const wsStart = i;
+    while (i < text.length && /\s/.test(text[i]!)) i++;
+    if (i > wsStart) out += text.slice(wsStart, i);
+    const tokStart = i;
+    while (i < text.length && !/\s/.test(text[i]!)) i++;
+    if (i > tokStart) {
+      const token = text.slice(tokStart, i);
+      if (!isEmailToken(token)) {
+        out += token;
+      } else {
+        const leading = /^[()[\]{}<>.,;:!?"'`]+/.exec(token)?.[0] ?? "";
+        const trailing = /[()[\]{}<>.,;:!?"'`]+$/.exec(token.slice(leading.length))?.[0] ?? "";
+        const core = token.slice(leading.length, token.length - trailing.length);
+        out += isEmailToken(core) ? `${leading}[redacted]${trailing}` : "[redacted]";
+      }
+    }
+  }
+  return out;
+}
 
 function invalid(reason: string): never {
   throw new ReviewError("invalid_content", { reason });
@@ -19,16 +71,13 @@ export function safeText(raw: unknown, min: number, max: number, multiline = fal
     invalid("invalid_text");
   const text = raw.trim();
   if (text.length < min || text.length > max) invalid("text_length");
-  if (EMAIL.test(text.normalize("NFKC"))) invalid("email_not_allowed");
+  if (containsEmail(text.normalize("NFKC"))) invalid("email_not_allowed");
   return text;
 }
 
 /** Strips emails and phone-like digit sequences before sending review text to an external AI model. */
 export function redactPiiForAi(text: string): string {
-  return text
-    .normalize("NFKC")
-    .replace(EMAIL_GLOBAL, "[redacted]")
-    .replace(PHONE_GLOBAL, "[redacted]");
+  return redactEmailsLinear(text.normalize("NFKC")).replace(PHONE_GLOBAL, "[redacted]");
 }
 
 export function validateQuestionBody(raw: unknown): string {

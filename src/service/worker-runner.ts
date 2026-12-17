@@ -26,6 +26,8 @@ type Stage =
   | "cro"
   | "ratingSync"
   | "erasure"
+  | "mediaDeletion"
+  | "tenantRedaction"
   | "outboundWebhooks"
   | "incentiveRevocations";
 
@@ -33,12 +35,18 @@ export interface ReviewsWorkerDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly core: Pick<ReviewCore, "sweepDeadlines"> &
-    Partial<Pick<ReviewCore, "finalizePendingErasures">>;
+    Partial<
+      Pick<
+        ReviewCore,
+        "finalizePendingErasures" | "drainPendingMediaDeletions" | "processTenantRedaction"
+      >
+    >;
   readonly cro: Pick<CheckoutCroService, "refreshDailyRollups">;
   readonly requests: Pick<RequestService, "processDueJobs"> | null;
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
   readonly outboundWebhooks?: Pick<OutboundWebhookService, "dispatchDueDeliveries">;
-  readonly incentives?: Pick<IncentiveService, "retryPendingRevocations">;
+  readonly incentives?: Pick<IncentiveService, "retryPendingRevocations"> &
+    Partial<Pick<IncentiveService, "eraseForReview">>;
   readonly onError?: (event: { stage: Stage; at: Date }) => void;
 }
 
@@ -83,8 +91,18 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         0;
 
     const page = await attempt("tenants", () =>
-      deps.pool.query<{ id: string }>(
-        "select id from tenant where ($1::uuid is null or id > $1) order by id limit $2",
+      deps.pool.query<{
+        id: string;
+        tenantUninstalled: boolean;
+        redactPending: boolean;
+      }>(
+        `select
+           id,
+           uninstalled_at is not null as "tenantUninstalled",
+           (redact_requested_at is not null and redacted_at is null) as "redactPending"
+         from tenant
+         where ($1::uuid is null or id > $1)
+         order by id limit $2`,
         [cursor, TENANTS_PER_TICK + 1],
       ),
     );
@@ -92,10 +110,10 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
     const tenants = page.rows.slice(0, TENANTS_PER_TICK);
     cursor = page.rows.length > TENANTS_PER_TICK ? (tenants.at(-1)?.id ?? null) : null;
 
-    for (const { id } of tenants) {
-      // Only host_install has uninstalled_at. Read under its tenant RLS policy
+    for (const { id, tenantUninstalled, redactPending } of tenants) {
+      // Only host_install has per-install uninstalled_at. Read under its tenant RLS policy
       // and include tenants provisioned without a host install.
-      const active = await attempt("install", () =>
+      const hostActive = await attempt("install", () =>
         withTenantTransaction(deps.pool, id, async (db) => {
           const result = await db.query(
             "select 1 from host_install where tenant_id = $1 and uninstalled_at is not null",
@@ -104,28 +122,75 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
           return result.rows.length === 0;
         }),
       );
-      if (!active) continue;
-      summary.tenantsProcessed++;
-      const decisions = await attempt("deadlines", () => deps.core.sweepDeadlines(id));
-      summary.deadlinesPublished += decisions?.length ?? 0;
-      const rollup = await attempt("cro", () => deps.cro.refreshDailyRollups(id));
-      summary.croRollupRows += rollup?.upsertedRows ?? 0;
+      if (hostActive === undefined) continue;
+      const active = !tenantUninstalled && hostActive;
       const { ratingSync, outboundWebhooks, incentives } = deps;
-      if (ratingSync) await attempt("ratingSync", () => ratingSync.drainOutbox(id));
+
+      if (active) {
+        summary.tenantsProcessed++;
+        const decisions = await attempt("deadlines", () => deps.core.sweepDeadlines(id));
+        summary.deadlinesPublished += decisions?.length ?? 0;
+        const rollup = await attempt("cro", () => deps.cro.refreshDailyRollups(id));
+        summary.croRollupRows += rollup?.upsertedRows ?? 0;
+        if (ratingSync) await attempt("ratingSync", () => ratingSync.drainOutbox(id));
+        if (outboundWebhooks) {
+          const res = await attempt("outboundWebhooks", () =>
+            outboundWebhooks.dispatchDueDeliveries(id),
+          );
+          if (res && res.claimed > 0) {
+            summary.outboundWebhooksAttempted =
+              (summary.outboundWebhooksAttempted ?? 0) + res.claimed;
+          }
+        }
+      } else {
+        // Privacy & erasure cleanup MUST still run for uninstalled tenants! Host-side metafield
+        // writes cannot run post-uninstall, but CDN purges, erasure finalization, durable media
+        // blob deletions, incentive revocations, and resumable `shop/redact` must finish cleanly.
+        if (redactPending && deps.core.processTenantRedaction) {
+          await attempt("tenantRedaction", () =>
+            deps.core.processTenantRedaction!(id, {
+              maxBatches: 10,
+              ...(incentives?.eraseForReview
+                ? {
+                    onReviewErased: async (reviewId) => {
+                      await incentives.eraseForReview!(id, reviewId);
+                    },
+                  }
+                : {}),
+              ...(ratingSync
+                ? {
+                    drainCacheInvalidations: async () => {
+                      await ratingSync.drainOutbox(id, { skipHostMetafields: true });
+                    },
+                  }
+                : {}),
+            }),
+          );
+        } else {
+          await attempt("ratingSync", async () => {
+            await withTenantTransaction(deps.pool, id, (db) =>
+              db.query(
+                `update outbox set done_at = coalesce(done_at, $2)
+                 where tenant_id = $1 and done_at is null
+                   and kind in ('sync_rating', 'rewrite_widget_metafield')`,
+                [id, deps.clock.now()],
+              ),
+            );
+            if (ratingSync) await ratingSync.drainOutbox(id, { skipHostMetafields: true });
+          });
+        }
+      }
+
+      // Run pending erasure finalization, durable media blob deletions, and coupon revocations
+      // for BOTH active and uninstalled tenants.
       if (deps.core.finalizePendingErasures) {
         await attempt("erasure", () => deps.core.finalizePendingErasures!(id));
       }
+      if (deps.core.drainPendingMediaDeletions) {
+        await attempt("mediaDeletion", () => deps.core.drainPendingMediaDeletions!(id));
+      }
       if (incentives) {
         await attempt("incentiveRevocations", () => incentives.retryPendingRevocations(id));
-      }
-      if (outboundWebhooks) {
-        const res = await attempt("outboundWebhooks", () =>
-          outboundWebhooks.dispatchDueDeliveries(id),
-        );
-        if (res && res.claimed > 0) {
-          summary.outboundWebhooksAttempted =
-            (summary.outboundWebhooksAttempted ?? 0) + res.claimed;
-        }
       }
     }
     return summary;

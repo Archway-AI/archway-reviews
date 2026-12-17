@@ -21,11 +21,7 @@ import { mapShopifySubscriptionStatus } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { isRecord } from "../domain/policy.ts";
 import { withTenantTransaction } from "../store/db.ts";
-import {
-  findTenantIdByHostShop,
-  isTenantUninstalled,
-  type OrderLineItemMeta,
-} from "../store/requests.ts";
+import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -34,6 +30,7 @@ import {
 } from "./host-rating-adapters.ts";
 import type { IncentiveService } from "./incentives.ts";
 import type { QaAndAiService } from "./qa-and-ai.ts";
+import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { planFromShopifySubscriptionName, type BillingService } from "./webhooks-and-billing.ts";
@@ -70,6 +67,7 @@ export interface HostWebhookBridgeDeps {
   readonly cro: CheckoutCroService;
   readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
   readonly incentives?: Pick<IncentiveService, "eraseForReview">;
+  readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
   readonly billing?: Pick<BillingService, "recordSubscriptionUpdate">;
   readonly resolveShopSession?: ResolveShopSession;
   readonly billingTestMode?: boolean;
@@ -207,61 +205,19 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
 
   async function redactShopTenant(tenantId: string): Promise<void> {
-    const uninstalled = await withTenantTransaction(deps.pool, tenantId, (db) =>
-      isTenantUninstalled(db, tenantId),
-    );
-    if (!uninstalled) return;
-
-    // 1. Erase every non-erased review, drain outbox markers, and finalize scrubbing + media deletes.
-    const reviewIds = await withTenantTransaction(deps.pool, tenantId, async (db) => {
-      const { rows } = await db.query<{ id: string }>(
-        "select id from review where tenant_id = $1 and state <> 'erased'",
-        [tenantId],
-      );
-      return rows.map((r) => r.id);
-    });
-    for (const reviewId of reviewIds) {
-      await deps.core.eraseReview(tenantId, reviewId);
-      await deps.incentives?.eraseForReview(tenantId, reviewId);
-    }
-    const now = deps.clock.now();
-    await withTenantTransaction(deps.pool, tenantId, async (db) => {
-      await db.query(
-        "update outbox set done_at = coalesce(done_at, $2) where tenant_id = $1 and done_at is null",
-        [tenantId, now],
-      );
-    });
-    for (let pass = 0; pass < 100; pass++) {
-      const finalized = await deps.core.finalizePendingErasures(tenantId, 500);
-      if (finalized.length === 0) break;
-    }
-
-    // 2. Scrub / delete all tenant operational & PII tables under FORCE RLS.
-    await withTenantTransaction(deps.pool, tenantId, async (db) => {
-      await db.query("delete from product_answer where tenant_id = $1", [tenantId]);
-      await db.query("delete from product_question where tenant_id = $1", [tenantId]);
-      await db.query("delete from product_ai_summary where tenant_id = $1", [tenantId]);
-      await db.query("delete from outbound_webhook_delivery where tenant_id = $1", [tenantId]);
-      await db.query("delete from outbound_webhook_endpoint where tenant_id = $1", [tenantId]);
-      await db.query("delete from checkout_cro_order_attribution where tenant_id = $1", [tenantId]);
-      await db.query("delete from checkout_cro_exposure where tenant_id = $1", [tenantId]);
-      await db.query("delete from checkout_cro_daily_rollup where tenant_id = $1", [tenantId]);
-      await db.query("delete from feed_token where tenant_id = $1", [tenantId]);
-      await db.query("delete from mail_send_idempotency where tenant_id = $1", [tenantId]);
-      await db.query("delete from mail_feedback_dedupe where tenant_id = $1", [tenantId]);
-      await db.query("delete from mail_suppression_v2 where tenant_id = $1", [tenantId]);
-      await db.query("delete from suppression where tenant_id = $1", [tenantId]);
-      await db.query("delete from collection_submit_rate where tenant_id = $1", [tenantId]);
-      await db.query("delete from request where tenant_id = $1", [tenantId]);
-      await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);
-      await db.query("delete from incentive_issuance where tenant_id = $1", [tenantId]);
-      await db.query("delete from incentive_program where tenant_id = $1", [tenantId]);
-      await db.query("delete from review_attribute where tenant_id = $1", [tenantId]);
-      await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
-      await db.query("delete from import_batch where tenant_id = $1", [tenantId]);
-      await db.query("delete from product_rating_summary where tenant_id = $1", [tenantId]);
-      await db.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
-      await db.query("delete from escalation where tenant_id = $1", [tenantId]);
+    const accepted = await deps.core.requestTenantRedaction(tenantId);
+    if (!accepted) return;
+    await deps.core.processTenantRedaction(tenantId, {
+      onReviewErased: async (reviewId) => {
+        await deps.incentives?.eraseForReview(tenantId, reviewId);
+      },
+      ...(deps.ratingSync
+        ? {
+            drainCacheInvalidations: async () => {
+              await deps.ratingSync!.drainOutbox(tenantId, { skipHostMetafields: true });
+            },
+          }
+        : {}),
     });
   }
 

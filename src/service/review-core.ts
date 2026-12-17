@@ -259,6 +259,29 @@ export interface ReviewCore {
   finalizeErasure(tenantId: string, reviewId: string): Promise<void>;
   /** Finalizes erased reviews for `tenantId` that have zero remaining open outbox jobs. */
   finalizePendingErasures(tenantId: string, limit?: number): Promise<string[]>;
+  /** Drains durable `media_deletion_outbox` rows via `deleteMediaBlob` with retry backoff. */
+  drainPendingMediaDeletions(tenantId: string, limit?: number): Promise<number>;
+  /** Marks an uninstalled tenant as pending full GDPR `shop/redact` cleanup. */
+  requestTenantRedaction(tenantId: string): Promise<boolean>;
+  /**
+   * Executes resumable, chunked `shop/redact` erasure (no review-count cap) and marks
+   * `tenant.redacted_at` ONLY once zero unscrubbed reviews, zero open cache-invalidation jobs,
+   * and zero pending media deletions remain.
+   */
+  processTenantRedaction(
+    tenantId: string,
+    options?: {
+      readonly maxBatches?: number;
+      readonly batchSize?: number;
+      readonly onReviewErased?: (reviewId: string) => Promise<void>;
+      readonly drainCacheInvalidations?: () => Promise<void>;
+    },
+  ): Promise<{
+    readonly completed: boolean;
+    readonly remainingReviews: number;
+    readonly remainingCacheJobs: number;
+    readonly remainingMediaDeletes: number;
+  }>;
   eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
   eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
   eraseReviewsForOrders(tenantId: string, orderIds: readonly string[]): Promise<string[]>;
@@ -1232,16 +1255,20 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async finalizeErasure(tenantId, reviewId) {
-      const mediaKeysToDelete = await ttx(tenantId, async (db) => {
+      await ttx(tenantId, async (db) => {
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
         if ((await openJobsForReview(db, reviewId)) > 0)
           throw new ReviewError("erasure_jobs_pending");
         const now = clock.now();
-        const mediaRows = await db.query<{ storageKey: string }>(
-          `select storage_key as "storageKey" from review_media
+        // Durably queue object-storage deletion BEFORE removing `review_media` rows so transient
+        // S3/R2 errors are always retried and storage keys are never lost.
+        await db.query(
+          `insert into media_deletion_outbox (tenant_id, storage_key, created_at, next_attempt_at)
+           select tenant_id, storage_key, $3, $3
+           from review_media
            where tenant_id = $1 and review_id = $2`,
-          [tenantId, reviewId],
+          [tenantId, reviewId, now],
         );
         await db.query("select set_config('reviews.erasing', 'on', true)");
         await db.query(
@@ -1295,13 +1322,224 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              updated_at = $2 where id = $1`,
           [reviewId, now],
         );
-        return mediaRows.rows.map((r) => r.storageKey);
       });
-      if (deps.deleteMediaBlob && mediaKeysToDelete.length > 0) {
-        for (const storageKey of mediaKeysToDelete) {
-          await deps.deleteMediaBlob(storageKey).catch(() => {});
+      if (deps.deleteMediaBlob) {
+        await core.drainPendingMediaDeletions(tenantId).catch(() => {});
+      }
+    },
+
+    async drainPendingMediaDeletions(tenantId, limit = 100) {
+      if (!isUuid(tenantId) || !deps.deleteMediaBlob) return 0;
+      const now = clock.now();
+      const pending = await ttx(tenantId, async (db) => {
+        const { rows } = await db.query<{ id: string; storageKey: string; attempts: number }>(
+          `select id::text as id, storage_key as "storageKey", attempts
+           from media_deletion_outbox
+           where tenant_id = $1 and done_at is null and next_attempt_at <= $2
+           order by next_attempt_at asc, id asc
+           limit $3`,
+          [tenantId, now, limit],
+        );
+        return rows;
+      });
+      let deleted = 0;
+      for (const row of pending) {
+        try {
+          await deps.deleteMediaBlob(row.storageKey);
+          await ttx(tenantId, (db) =>
+            db.query(
+              `update media_deletion_outbox set done_at = $3 where tenant_id = $1 and id = $2::bigint`,
+              [tenantId, row.id, clock.now()],
+            ),
+          );
+          deleted++;
+        } catch {
+          const delaySec = Math.min(60 * 2 ** Math.min(row.attempts, 12), 86_400);
+          const nextAttempt = new Date(clock.now().getTime() + delaySec * 1000);
+          await ttx(tenantId, (db) =>
+            db.query(
+              `update media_deletion_outbox
+               set attempts = attempts + 1, next_attempt_at = $3
+               where tenant_id = $1 and id = $2::bigint and done_at is null`,
+              [tenantId, row.id, nextAttempt],
+            ),
+          ).catch(() => {});
         }
       }
+      return deleted;
+    },
+
+    async requestTenantRedaction(tenantId) {
+      if (!isUuid(tenantId)) return false;
+      return ttx(tenantId, async (db) => {
+        const { rowCount } = await db.query(
+          `update tenant
+           set redact_requested_at = coalesce(redact_requested_at, $2)
+           where id = $1 and uninstalled_at is not null`,
+          [tenantId, clock.now()],
+        );
+        return (rowCount ?? 0) > 0;
+      });
+    },
+
+    async processTenantRedaction(tenantId, options = {}) {
+      if (!isUuid(tenantId)) {
+        return {
+          completed: false,
+          remainingReviews: 0,
+          remainingCacheJobs: 0,
+          remainingMediaDeletes: 0,
+        };
+      }
+      const batchSize = options.batchSize ?? 500;
+      const maxBatches = options.maxBatches ?? Number.POSITIVE_INFINITY;
+
+      const state = await ttx(tenantId, async (db) => {
+        const { rows } = await db.query<{
+          uninstalled: boolean;
+          redactRequested: boolean;
+          redacted: boolean;
+        }>(
+          `select
+             uninstalled_at is not null as uninstalled,
+             redact_requested_at is not null as "redactRequested",
+             redacted_at is not null as redacted
+           from tenant where id = $1`,
+          [tenantId],
+        );
+        return rows[0];
+      });
+      if (!state || !state.uninstalled || !state.redactRequested) {
+        return {
+          completed: false,
+          remainingReviews: 0,
+          remainingCacheJobs: 0,
+          remainingMediaDeletes: 0,
+        };
+      }
+      if (state.redacted) {
+        return {
+          completed: true,
+          remainingReviews: 0,
+          remainingCacheJobs: 0,
+          remainingMediaDeletes: 0,
+        };
+      }
+
+      // 1. Erase non-erased reviews in bounded chunks (no hardcoded 50k cap).
+      for (let pass = 0; pass < maxBatches; pass++) {
+        const batch = await ttx(tenantId, async (db) => {
+          const { rows } = await db.query<{ id: string }>(
+            `select id from review
+             where tenant_id = $1 and state <> 'erased'
+             order by id asc
+             limit $2`,
+            [tenantId, batchSize],
+          );
+          return rows.map((r) => r.id);
+        });
+        if (batch.length === 0) break;
+        for (const reviewId of batch) {
+          await core.eraseReview(tenantId, reviewId);
+          await options.onReviewErased?.(reviewId);
+        }
+      }
+
+      // 2. Host metafield writes cannot run after app/uninstalled, so acknowledge ONLY host-only
+      //    outbox jobs; cache-invalidation jobs (`purge_cdn`, `revalidate_storefront`) MUST be
+      //    executed and confirmed via `drainCacheInvalidations` before being acknowledged.
+      await ttx(tenantId, async (db) => {
+        await db.query(
+          `update outbox
+           set done_at = coalesce(done_at, $2)
+           where tenant_id = $1
+             and done_at is null
+             and kind in ('sync_rating', 'rewrite_widget_metafield')`,
+          [tenantId, clock.now()],
+        );
+      });
+      if (options.drainCacheInvalidations) {
+        await options.drainCacheInvalidations().catch(() => {});
+      }
+
+      // 3. Finalize eligible pending erasures & drain durable media-blob deletions.
+      for (let pass = 0; pass < maxBatches; pass++) {
+        const finalized = await core.finalizePendingErasures(tenantId, batchSize);
+        if (finalized.length === 0) break;
+      }
+      for (let pass = 0; pass < maxBatches; pass++) {
+        const drained = await core.drainPendingMediaDeletions(tenantId, batchSize);
+        if (drained === 0) break;
+      }
+
+      // 4. Scrub operational tables and mark `redacted_at` ONLY when every review, cache purge,
+      //    and object-storage blob deletion has completed.
+      return ttx(tenantId, async (db) => {
+        await db.query("delete from product_answer where tenant_id = $1", [tenantId]);
+        await db.query("delete from product_question where tenant_id = $1", [tenantId]);
+        await db.query("delete from product_ai_summary where tenant_id = $1", [tenantId]);
+        await db.query("delete from outbound_webhook_delivery where tenant_id = $1", [tenantId]);
+        await db.query("delete from outbound_webhook_endpoint where tenant_id = $1", [tenantId]);
+        await db.query("delete from checkout_cro_order_attribution where tenant_id = $1", [
+          tenantId,
+        ]);
+        await db.query("delete from checkout_cro_exposure where tenant_id = $1", [tenantId]);
+        await db.query("delete from checkout_cro_daily_rollup where tenant_id = $1", [tenantId]);
+        await db.query("delete from feed_token where tenant_id = $1", [tenantId]);
+        await db.query("delete from mail_send_idempotency where tenant_id = $1", [tenantId]);
+        await db.query("delete from mail_feedback_dedupe where tenant_id = $1", [tenantId]);
+        await db.query("delete from mail_suppression_v2 where tenant_id = $1", [tenantId]);
+        await db.query("delete from suppression where tenant_id = $1", [tenantId]);
+        await db.query("delete from collection_submit_rate where tenant_id = $1", [tenantId]);
+        await db.query("delete from request where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);
+        await db.query(
+          "delete from incentive_issuance where tenant_id = $1 and not revocation_pending",
+          [tenantId],
+        );
+        await db.query("delete from incentive_program where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_attribute where tenant_id = $1", [tenantId]);
+        await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
+        await db.query("delete from import_batch where tenant_id = $1", [tenantId]);
+        await db.query("delete from product_rating_summary where tenant_id = $1", [tenantId]);
+        await db.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
+        await db.query("delete from escalation where tenant_id = $1", [tenantId]);
+
+        const counts = await db.query<{
+          remainingReviews: number;
+          remainingCacheJobs: number;
+          remainingMediaDeletes: number;
+        }>(
+          `select
+             (select count(*)::int from review
+              where tenant_id = $1 and (state <> 'erased' or scrubbed_at is null)) as "remainingReviews",
+             (select count(*)::int from outbox
+              where tenant_id = $1 and done_at is null) as "remainingCacheJobs",
+             (select count(*)::int from media_deletion_outbox
+              where tenant_id = $1 and done_at is null) as "remainingMediaDeletes"`,
+          [tenantId],
+        );
+        const remaining = counts.rows[0] ?? {
+          remainingReviews: 0,
+          remainingCacheJobs: 0,
+          remainingMediaDeletes: 0,
+        };
+        const mediaDone = !deps.deleteMediaBlob || remaining.remainingMediaDeletes === 0;
+        const completed =
+          remaining.remainingReviews === 0 && remaining.remainingCacheJobs === 0 && mediaDone;
+        if (completed) {
+          await db.query(
+            "update tenant set redacted_at = coalesce(redacted_at, $2) where id = $1",
+            [tenantId, clock.now()],
+          );
+        }
+        return {
+          completed,
+          remainingReviews: remaining.remainingReviews,
+          remainingCacheJobs: remaining.remainingCacheJobs,
+          remainingMediaDeletes: deps.deleteMediaBlob ? remaining.remainingMediaDeletes : 0,
+        };
+      });
     },
 
     async finalizePendingErasures(tenantId, limit = 100) {

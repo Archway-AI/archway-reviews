@@ -628,6 +628,7 @@ export function composeReviewsApp(
     cro,
     qaAndAi,
     incentives,
+    ...(adapters.ratingSync ? { ratingSync: adapters.ratingSync } : {}),
     billing,
     resolveShopSession,
     billingTestMode: config.billingTestMode,
