@@ -51,6 +51,9 @@ function deliveryService(
     /** Runs at the start of each render and each DNS lookup, to simulate slow preparation. */
     readonly onRender?: () => Promise<void>;
     readonly onResolve?: () => Promise<void>;
+    /** Runs when a request reaches the partner, to simulate a slow endpoint. */
+    readonly onSend?: () => void;
+    readonly maxTickMs?: number;
   } = {},
 ) {
   const pool = options.pool ?? w.pool;
@@ -69,8 +72,10 @@ function deliveryService(
       await options.onResolve?.();
       return options.ips?.[host] ?? [PUBLIC_IP];
     },
+    ...(options.maxTickMs === undefined ? {} : { maxTickMs: options.maxTickMs }),
     transportImpl: async (request) => {
       rec.requests.push(request);
+      options.onSend?.();
       if (rec.throwError) throw rec.throwError;
       return { status: rec.status };
     },
@@ -129,6 +134,56 @@ async function deliveryRow(id: string) {
 }
 
 describe("retail syndication targets", () => {
+  it("refuses to carry a stored credential to another origin or auth header", async () => {
+    const { id: tenantId } = await w.tenant("credential-move.myshopify.com");
+    const svc = deliveryService(recorder());
+    const kept = {
+      partner: "walmart",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://walmart.example.com/reviews",
+      authHeaderName: "x-api-key",
+    };
+    await svc.upsertTarget(tenantId, { ...kept, credential: SECRET });
+
+    // Same origin and header: the stored credential stays.
+    expect(
+      await svc.upsertTarget(tenantId, {
+        ...kept,
+        endpointUrl: "https://walmart.example.com/v2/reviews",
+      }),
+    ).toMatchObject({ hasCredential: true });
+
+    for (const change of [
+      { endpointUrl: "https://collector.example.net/reviews" },
+      { authHeaderName: "x-forwarded-key" },
+    ]) {
+      await expect(svc.upsertTarget(tenantId, { ...kept, ...change })).rejects.toMatchObject({
+        code: "invalid_content",
+        detail: { reason: "credential_required_on_endpoint_change" },
+      });
+    }
+    const { rows } = await w.pool.query(
+      `select endpoint_url, auth_header_name from retail_syndication_target where tenant_id = $1`,
+      [tenantId],
+    );
+    expect(rows).toEqual([
+      { endpoint_url: "https://walmart.example.com/v2/reviews", auth_header_name: "x-api-key" },
+    ]);
+
+    // Naming the credential, or clearing it, makes the move explicit.
+    const moved = { ...kept, endpointUrl: "https://collector.example.net/reviews" };
+    expect(await svc.upsertTarget(tenantId, { ...moved, credential: null })).toMatchObject({
+      hasCredential: false,
+    });
+    expect(
+      await svc.upsertTarget(tenantId, { ...moved, authHeaderName: "x-forwarded-key" }),
+    ).toMatchObject({ hasCredential: false, authHeaderName: "x-forwarded-key" });
+    expect(
+      await svc.upsertTarget(tenantId, { ...kept, credential: "a-new-partner-credential-1" }),
+    ).toMatchObject({ hasCredential: true });
+  });
+
   it("seals credentials, redacts views, rotates keys and fails closed on AAD tampering", async () => {
     const { id: tenantId } = await w.tenant("targets.myshopify.com");
     const rec = recorder();
@@ -418,6 +473,54 @@ describe("retail syndication delivery", () => {
     expect(
       (await svc.listDeliveries(tenantId, { targetId: target.id })).map((d) => d.batchKey),
     ).toEqual(expect.arrayContaining(["2026-12-01", "2026-12-02"]));
+  });
+
+  it("stops starting deliveries once the tenant's tick budget is spent and hands the rest back at once", async () => {
+    const { id: tenantId } = await w.tenant("budget.myshopify.com");
+    await publishedProductReview(tenantId, "prod-b", 4, "b-4");
+    const rec = recorder();
+    let slowSends = 1;
+    const svc = deliveryService(rec, {
+      maxTickMs: 5_000,
+      // The first request takes six seconds of the five second budget.
+      onSend: () => {
+        if (slowSends-- > 0) w.clock.advance(6_000);
+      },
+    });
+    const target = await svc.upsertTarget(tenantId, {
+      partner: "powerreviews",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://pr.example.com/ingest",
+    });
+    const ids: string[] = [];
+    for (const batchKey of ["budget-1", "budget-2", "budget-3"]) {
+      ids.push((await svc.enqueueDelivery(tenantId, target.id, { batchKey })).deliveryId);
+    }
+
+    expect(await svc.dispatchDueDeliveries(tenantId)).toEqual({
+      claimed: 3,
+      delivered: 1,
+      retried: 0,
+      deadLettered: 0,
+    });
+    expect(rec.requests).toHaveLength(1);
+    const rows = await Promise.all(ids.map(deliveryRow));
+    const waiting = rows.filter((row) => row.status === "pending");
+    expect(waiting).toHaveLength(2);
+    // Not attempted, and due now rather than when the 120 second lease would have run out.
+    for (const row of waiting) {
+      expect(row.attempts).toBe(0);
+      expect(row.nextAttemptAt).toEqual(w.clock.now());
+    }
+
+    expect(await svc.dispatchDueDeliveries(tenantId)).toEqual({
+      claimed: 2,
+      delivered: 2,
+      retried: 0,
+      deadLettered: 0,
+    });
+    expect(rec.requests).toHaveLength(3);
   });
 
   it("backs off on the schedule, dead-letters after six attempts and never stores the credential", async () => {

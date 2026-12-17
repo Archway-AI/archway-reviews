@@ -231,6 +231,19 @@ export async function publishedReviews(db: Db, tenant: string, product: string) 
   ).rows;
 }
 
+/** `hashSummaryInputs` of the product's published reviews, computed without reading a body. */
+export async function publishedInputHash(db: Db, tenant: string, product: string) {
+  const { rows } = await db.query<{ hash: string }>(
+    `select encode(sha256(convert_to(coalesce(
+       string_agg(r.id::text || ':' || r.published_revision, ',' order by r.id::text collate "C"),
+       ''), 'UTF8')), 'hex') as hash
+     from review r
+     where r.tenant_id = $1 and r.product_id = $2 and r.state = 'published'`,
+    [tenant, product],
+  );
+  return rows[0]!.hash;
+}
+
 // Mirror ReviewCore.decidedReview. The current revision may still be awaiting moderation.
 export async function decidedReview(db: Db, tenant: string, id: string) {
   const { rows } = await db.query<SummaryReview & { readonly effectiveReason: string | null }>(

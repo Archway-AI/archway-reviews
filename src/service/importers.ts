@@ -58,26 +58,76 @@ const MAX_IMPORT_REPORT_DETAILS = 500;
 
 /** Every CSV export the importer reads, with the review source and row normalizer it maps to. */
 const CSV_IMPORT_FORMATS = {
-  judgeme_csv: { source: "import_judgeme", normalize: normalizeJudgemeRecord },
-  okendo_csv: { source: "import_okendo", normalize: normalizeOkendoRecord },
-  trustpilot_csv: { source: "import_trustpilot", normalize: normalizeTrustpilotRecord },
-  yotpo_csv: { source: "import_yotpo", normalize: normalizeYotpoRecord },
-  powerreviews_csv: { source: "import_powerreviews", normalize: normalizePowerReviewsRecord },
-  loox_csv: { source: "import_loox", normalize: normalizeLooxRecord },
-  junip_csv: { source: "import_junip", normalize: normalizeJunipRecord },
-  klaviyo_csv: { source: "import_klaviyo", normalize: normalizeKlaviyoRecord },
-  reviewsio_csv: { source: "import_reviewsio", normalize: normalizeReviewsIoRecord },
+  judgeme_csv: {
+    source: "import_judgeme",
+    hashScope: "judgeme",
+    normalize: normalizeJudgemeRecord,
+  },
+  okendo_csv: {
+    source: "import_okendo",
+    hashScope: "okendo",
+    normalize: normalizeOkendoRecord,
+  },
+  trustpilot_csv: {
+    source: "import_trustpilot",
+    hashScope: "trustpilot",
+    normalize: normalizeTrustpilotRecord,
+  },
+  yotpo_csv: {
+    source: "import_yotpo",
+    hashScope: "yotpo",
+    normalize: normalizeYotpoRecord,
+  },
+  powerreviews_csv: {
+    source: "import_powerreviews",
+    hashScope: "powerreviews",
+    normalize: normalizePowerReviewsRecord,
+  },
+  loox_csv: {
+    source: "import_loox",
+    hashScope: "loox",
+    normalize: normalizeLooxRecord,
+  },
+  junip_csv: {
+    source: "import_junip",
+    hashScope: "junip",
+    normalize: normalizeJunipRecord,
+  },
+  klaviyo_csv: {
+    source: "import_klaviyo",
+    hashScope: "klaviyo",
+    normalize: normalizeKlaviyoRecord,
+  },
+  reviewsio_csv: {
+    source: "import_reviewsio",
+    hashScope: "reviewsio",
+    normalize: normalizeReviewsIoRecord,
+  },
 } as const satisfies Record<
   string,
-  { readonly source: ImportSource; readonly normalize: CsvRecordNormalizer }
+  {
+    readonly source: ImportSource;
+    readonly hashScope: string;
+    readonly normalize: CsvRecordNormalizer;
+  }
 >;
 export type CsvImportFormat = keyof typeof CSV_IMPORT_FORMATS;
+
+/**
+ * The batch hash of a CSV export held as text. One file is refused a second time whether it is
+ * sent whole or as a stream, because both paths store this value.
+ */
+export function csvImportFileHash(format: CsvImportFormat, csvText: string): string {
+  return sha256Hex(`${CSV_IMPORT_FORMATS[format].hashScope}:${csvText}`);
+}
 
 export interface CsvStreamImportInput {
   readonly source: CsvImportFormat;
   readonly chunks: AsyncIterable<Uint8Array | string> | Iterable<Uint8Array | string>;
   /** Hex SHA-256 of the whole export, computed by the caller. Re-sending it is refused. */
   readonly fileHash: string;
+  /** True when `fileHash` is already the batch hash from `csvImportFileHash`. */
+  readonly fileHashIsBatchHash?: boolean;
   /** Records parsed per batch, 1 to 500. Only one batch of records is held at a time. */
   readonly batchSize?: number;
 }
@@ -542,7 +592,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
              )
              select
                u.id, $1::uuid, u.subject_kind::subject_kind, u.product_id, null, null,
-               u.author_display_name, u.author_email_hmac, u.author_email_key_id, null, null,
+               u.author_display_name, u.author_email_hmac, u.author_email_key_id, u.order_id, null,
                null, u.source::review_source, 'unsolicited'::collection_method,
                u.verification_status::verification_status, u.verification_method::verification_method,
                u.verified_at, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
@@ -564,11 +614,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                $15::smallint[],
                $16::timestamptz[],
                $17::timestamptz[],
-               $18::text[]
+               $18::text[],
+               $19::text[]
              ) as u(
                id, subject_kind, product_id, author_display_name, author_email_hmac,
                author_email_key_id, source, verification_status, verification_method, verified_at,
-               state, published_revision, published_rating, submitted_at, published_at, import_key
+               state, published_revision, published_rating, submitted_at, published_at, import_key,
+               order_id
              )`,
             [
               tenantId,
@@ -589,6 +641,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               newPlans.map((p) => p.submittedAt),
               newPlans.map((p) => p.publishedAt),
               newPlans.map((p) => p.prep.importKey),
+              newPlans.map((p) => p.prep.row.orderId ?? null),
             ],
           );
 
@@ -895,25 +948,25 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     importJudgemeCsv: (tenantId, csvText) =>
       runImport(tenantId, {
         source: "import_judgeme",
-        fileHash: sha256Hex(`judgeme:${csvText}`),
+        fileHash: csvImportFileHash("judgeme_csv", csvText),
         chunks: [parseJudgemeCsv(csvText)],
       }),
     importOkendoCsv: (tenantId, csvText) =>
       runImport(tenantId, {
         source: "import_okendo",
-        fileHash: sha256Hex(`okendo:${csvText}`),
+        fileHash: csvImportFileHash("okendo_csv", csvText),
         chunks: [parseOkendoCsv(csvText)],
       }),
     importTrustpilotCsv: (tenantId, csvText) =>
       runImport(tenantId, {
         source: "import_trustpilot",
-        fileHash: sha256Hex(`trustpilot:${csvText}`),
+        fileHash: csvImportFileHash("trustpilot_csv", csvText),
         chunks: [parseTrustpilotCsv(csvText)],
       }),
     importPowerReviewsCsv: async (tenantId, csvText) =>
       runImport(tenantId, {
         source: "import_powerreviews",
-        fileHash: sha256Hex(`powerreviews:${csvText}`),
+        fileHash: csvImportFileHash("powerreviews_csv", csvText),
         chunks: [parsePowerReviewsCsv(csvText)],
       }),
     importPowerReviewsXml: async (tenantId, xmlText) =>
@@ -925,32 +978,32 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     importYotpoCsv: async (tenantId, csvText) =>
       runImport(tenantId, {
         source: "import_yotpo",
-        fileHash: sha256Hex(`yotpo:${csvText}`),
+        fileHash: csvImportFileHash("yotpo_csv", csvText),
         chunks: [parseYotpoCsv(csvText)],
       }),
     // The expanded importers stream bounded chunks of parsed rows into the same pipeline.
     importLooxCsv: async (tenantId, csvText) =>
       runImport(tenantId, {
         source: "import_loox",
-        fileHash: sha256Hex(`loox:${csvText}`),
+        fileHash: csvImportFileHash("loox_csv", csvText),
         chunks: streamLooxCsv(csvText),
       }),
     importJunipCsv: async (tenantId, csvText) =>
       runImport(tenantId, {
         source: "import_junip",
-        fileHash: sha256Hex(`junip:${csvText}`),
+        fileHash: csvImportFileHash("junip_csv", csvText),
         chunks: streamJunipCsv(csvText),
       }),
     importKlaviyoCsv: async (tenantId, csvText) =>
       runImport(tenantId, {
         source: "import_klaviyo",
-        fileHash: sha256Hex(`klaviyo:${csvText}`),
+        fileHash: csvImportFileHash("klaviyo_csv", csvText),
         chunks: streamKlaviyoCsv(csvText),
       }),
     importReviewsIoCsv: async (tenantId, csvText) =>
       runImport(tenantId, {
         source: "import_reviewsio",
-        fileHash: sha256Hex(`reviewsio:${csvText}`),
+        fileHash: csvImportFileHash("reviewsio_csv", csvText),
         chunks: streamReviewsIoCsv(csvText),
       }),
     async importCsvStream(tenantId, input) {
@@ -976,7 +1029,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       }
       return runImport(tenantId, {
         source: format.source,
-        fileHash: sha256Hex(`${input.source}:${input.fileHash}`),
+        fileHash: input.fileHashIsBatchHash
+          ? input.fileHash
+          : sha256Hex(`${input.source}:${input.fileHash}`),
         chunks: batchByCountAndBytes(
           normalized(),
           batchSize,

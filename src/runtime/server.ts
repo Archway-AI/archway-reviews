@@ -192,7 +192,11 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
       duplex: "half",
     } as RequestInit);
   }
-  const maxBody = isLargeBodyRoute(path) ? MAX_BODY : MAX_JSON_BODY;
+  // The body is read before the request is authenticated. A request that presents no admin
+  // credential cannot pass authentication, so it gets the small cap on every route.
+  const presentsAdminCredential =
+    Boolean(headers.get("authorization")) || Boolean(headers.get("x-archway-admin-signature"));
+  const maxBody = isLargeBodyRoute(path) && presentsAdminCredential ? MAX_BODY : MAX_JSON_BODY;
   if (Number(headers.get("content-length")) > maxBody) return tooLarge();
   let size = 0;
   const chunks: Buffer[] = [];
@@ -760,6 +764,7 @@ export function composeReviewsApp(
   });
   const importer = createImportService({
     ...services,
+    retainedKeyIds: () => keyring.keyIds(),
     resolveProductId:
       adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
   });
@@ -1038,11 +1043,77 @@ export function composeReviewsApp(
   } satisfies ServerDeps;
 }
 
+/** A startup refusal whose message is safe to log: it names a role, a flag or a function only. */
+export class DatabaseRoleError extends Error {
+  override readonly name = "DatabaseRoleError";
+}
+
+const TENANT_LOOKUP_FUNCTIONS = [
+  "resolve_feed_token(text, text, timestamptz)",
+  "resolve_installed_commerce_tenant(text, uuid)",
+];
+const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";
+
+/**
+ * What is wrong with the role in `DATABASE_URL`, one sentence each. A role that is a superuser or
+ * has BYPASSRLS reads every tenant's rows. A role without `execute` on a tenant lookup cannot
+ * serve the route that calls it.
+ */
+export async function databaseRoleProblems(
+  db: Pick<pg.Pool, "query">,
+  options: { readonly video: boolean },
+): Promise<string[]> {
+  const lookups = [...TENANT_LOOKUP_FUNCTIONS, ...(options.video ? [VIDEO_LOOKUP_FUNCTION] : [])];
+  const { rows } = await db.query<{
+    role: string;
+    rolsuper: boolean;
+    rolbypassrls: boolean;
+    granted: (boolean | null)[];
+  }>(
+    `select current_user::text as role, r.rolsuper, r.rolbypassrls,
+       array(
+         select has_function_privilege(current_user, to_regprocedure('public.' || f.signature), 'execute')
+         from unnest($1::text[]) with ordinality as f(signature, position)
+         order by f.position
+       ) as granted
+     from pg_roles r where r.rolname = current_user`,
+    [lookups],
+  );
+  const row = rows[0];
+  if (!row) return ["The database role could not be read from pg_roles."];
+  const problems: string[] = [];
+  if (row.rolsuper) problems.push(`Database role ${row.role} has rolsuper.`);
+  if (row.rolbypassrls) problems.push(`Database role ${row.role} has rolbypassrls.`);
+  lookups.forEach((signature, index) => {
+    if (row.granted[index] !== true) {
+      problems.push(`Database role ${row.role} lacks execute on ${signature}.`);
+    }
+  });
+  return problems;
+}
+
+async function checkDatabaseRole(pool: pg.Pool, config: RuntimeConfig) {
+  let problems: string[];
+  try {
+    problems = await databaseRoleProblems(pool, { video: config.video !== undefined });
+  } catch {
+    problems = ["The database role check could not run."];
+  }
+  if (problems.length === 0) return;
+  if (config.requireStrictDbRole) {
+    throw new DatabaseRoleError(`REQUIRE_STRICT_DB_ROLE refused startup. ${problems.join(" ")}`);
+  }
+  for (const problem of problems) {
+    console.warn(`${problem} Set REQUIRE_STRICT_DB_ROLE=true to refuse startup on this.`);
+  }
+}
+
 export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = {}) {
   const config = parseRuntimeConfig(env);
   const pool = new pg.Pool({ connectionString: config.databaseUrl, connectionTimeoutMillis: 5000 });
   pool.on("error", () => console.error("Idle database connection failed"));
   try {
+    await checkDatabaseRole(pool, config);
     const deps = composeReviewsApp(pool, config, systemClock, adapters);
     const http = createNodeReviewsServer(deps);
     // Never acknowledge a production send via the service's capture-only fallback.
@@ -1097,7 +1168,8 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  startFromEnv(process.env).catch(() => {
+  startFromEnv(process.env).catch((error: unknown) => {
+    if (error instanceof DatabaseRoleError) console.error(error.message);
     console.error("Reviews startup failed. Check runtime configuration.");
     process.exitCode = 1;
   });

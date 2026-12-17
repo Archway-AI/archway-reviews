@@ -2,6 +2,7 @@ import type { SenderPort } from "@archwayai/sender-port";
 import type pg from "pg";
 import type { Actor } from "../domain/actor.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
 import { isUuid } from "../domain/uuid.ts";
@@ -109,6 +110,9 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       const body = checkReplyBody(input.body, actor, input.leadOverride);
       if (input.emailed && !input.recipientEmail) {
         throw new ReviewError("invalid_content", { field: "recipientEmail" });
+      }
+      if (input.emailed && !isSingleEmailAddress(input.recipientEmail!)) {
+        throw new ReviewError("invalid_content", { reason: "invalid_recipient_email" });
       }
       // An emailed reply is immutable once stored, so never store one that cannot be delivered.
       if (input.emailed && !sender) {

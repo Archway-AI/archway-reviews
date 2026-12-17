@@ -79,7 +79,7 @@ export interface HostWebhookBridgeDeps {
   readonly billingTestMode?: boolean;
   readonly fetchImpl?: typeof fetch;
   readonly apiVersion?: string;
-  readonly custody: Pick<TokenCustody, "get">;
+  readonly custody: Pick<TokenCustody, "get"> & Partial<Pick<TokenCustody, "delete">>;
   /** Optional resolver returning the canonical OAuth `TenantKey` persisted for this tenant. */
   readonly resolveTenantKey?: (tenantId: string, shop: ShopDomain) => Promise<TenantKey | null>;
   readonly clock: Clock;
@@ -212,9 +212,12 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
   const fetchImpl = deps.fetchImpl ?? fetch;
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
 
-  async function redactShopTenant(tenantId: string): Promise<void> {
+  async function redactShopTenant(tenantId: string, tenant: TenantKey): Promise<void> {
     const accepted = await deps.core.requestTenantRedaction(tenantId);
     if (!accepted) return;
+    // The shop is uninstalled and a reinstall is refused while it is redacted, so the stored
+    // host token belongs to the ended grant. Nothing in the redaction needs it.
+    await deps.custody.delete?.({ tenant, app: "reviews" });
     const { videoProcessing } = deps;
     await deps.core.processTenantRedaction(tenantId, {
       onReviewErased: async (reviewId) => {
@@ -333,6 +336,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
                  payload_json->>'customerId' = $2
                  or payload_json->>'reviewId' = any($3::text[])
                  or payload_json->>'orderId' = any($4::text[])
+                 or payload_json->>'order_id' = any($4::text[])
                )`,
             [tenantId, req.customerId, reviewIdList, [...orderIds]],
           );
@@ -387,7 +391,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           await deps.requests.handleAppUninstalled(tenantId);
         }
       } else if (event.topic === "shop/redact") {
-        await redactShopTenant(tenantId);
+        await redactShopTenant(tenantId, event.tenant);
       }
       await deps.onShopLifecycle?.(event);
     },

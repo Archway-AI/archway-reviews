@@ -1,4 +1,5 @@
 import { createHmac, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
   Secret,
   createFetchRouter,
@@ -7,7 +8,7 @@ import {
 } from "@archwayai/host-kit";
 import { CaptureMailProvider } from "@archwayai/sender-port";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAdminExperimentsHandler } from "../../src/api/checkout-blocks.ts";
 import { createCollectionHandler } from "../../src/api/collection.ts";
 import { createCustomerAccountReviewsHandler } from "../../src/api/customer-account.ts";
@@ -21,7 +22,11 @@ import { prepareOutboundPayload } from "../../src/domain/outbound-webhooks.ts";
 import { redactPiiForAi } from "../../src/domain/qa-and-ai.ts";
 import { validateHttpsMediaUrl } from "../../src/domain/ssrf.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
-import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
+import {
+  composeReviewsApp,
+  createNodeReviewsServer,
+  databaseRoleProblems,
+} from "../../src/runtime/server.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { createCollectionService } from "../../src/service/collection.ts";
 import { createGoogleFeedService } from "../../src/service/google-feed.ts";
@@ -305,6 +310,76 @@ describe("PR #16 security audit hardening suite", () => {
     }
   });
 
+  it("leaves no public table without ENABLE and FORCE row level security, except schema_migrations and tenant", async () => {
+    const unprotected = `select relname from pg_class
+      where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace
+        and relname not in ('schema_migrations', 'tenant')
+        and not (relrowsecurity and relforcerowsecurity)
+      order by relname`;
+    expect((await w.pool.query(unprotected)).rows).toEqual([]);
+
+    // The query does report a table that has ENABLE without FORCE.
+    const client = await w.pool.connect();
+    try {
+      await client.query("begin");
+      await client.query("create table rls_probe (id int)");
+      await client.query("alter table rls_probe enable row level security");
+      expect((await client.query(unprotected)).rows).toEqual([{ relname: "rls_probe" }]);
+    } finally {
+      await client.query("rollback");
+      client.release();
+    }
+  });
+
+  it("grants the app role every table and tenant lookup through scripts/grant-app-role.sql, without delete on the video cleanup queue", async () => {
+    const script = readFileSync(
+      new URL("../../scripts/grant-app-role.sql", import.meta.url),
+      "utf8",
+    );
+    await w.pool.query(`
+      do $$
+      begin
+        if not exists (select 1 from pg_roles where rolname = 'reviews_app') then
+          create role reviews_app nologin nosuperuser nocreatedb nocreaterole nobypassrls;
+        end if;
+      exception when duplicate_object or unique_violation then null;
+      end $$;`);
+    // A database set up from the earlier runbook has delete on every table.
+    await w.pool.query("grant delete on public.review_media_video_cleanup to reviews_app");
+    await w.pool.query(script);
+    await w.pool.query(script);
+
+    const { rows } = await w.pool.query<{ relname: string; usable: boolean; deletable: boolean }>(
+      `select relname,
+         has_table_privilege('reviews_app', oid, 'select')
+           and has_table_privilege('reviews_app', oid, 'insert')
+           and has_table_privilege('reviews_app', oid, 'update') as usable,
+         has_table_privilege('reviews_app', oid, 'delete') as deletable
+       from pg_class where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace`,
+    );
+    expect(rows.length).toBeGreaterThan(50);
+    expect(rows.filter((row) => !row.usable)).toEqual([]);
+    expect(rows.filter((row) => !row.deletable).map((row) => row.relname)).toEqual([
+      "review_media_video_cleanup",
+    ]);
+    const sequences = await w.pool.query(
+      `select sequencename from pg_sequences
+       where schemaname = 'public'
+         and not has_sequence_privilege('reviews_app', format('%I.%I', schemaname, sequencename), 'usage')`,
+    );
+    expect(sequences.rowCount).toBe(0);
+
+    // The startup check accepts the role, with video processing on.
+    const client = await w.pool.connect();
+    try {
+      await client.query("set role reviews_app");
+      expect(await databaseRoleProblems(client, { video: true })).toEqual([]);
+    } finally {
+      await client.query("reset role");
+      client.release();
+    }
+  });
+
   it("enforces append-only triggers (blocks column tampering under reviews.erasing=on, TRUNCATE, and policy mutation)", async () => {
     const { id: tenantId } = await w.tenant("sec-append-only.myshopify.com");
     const { reviewId } = await w.core.submitReview(
@@ -491,6 +566,12 @@ describe("PR #16 security audit hardening suite", () => {
       topic: "review.submitted",
       payload: { reviewId, customerId: "cust-gdpr-1", orderId: "ord-gdpr-1" },
     });
+    // The checkout conversion payload names the order `order_id`, and nothing else ties it to the buyer.
+    await webhooks.enqueueEvent(tenantId, {
+      eventId: "ev-gdpr-2",
+      topic: "review.submitted",
+      payload: { order_id: "ord-gdpr-1", order_total_cents: 2500 },
+    });
     await withTenantTransaction(w.pool, tenantId, async (db) => {
       await db.query(
         `insert into product_ai_summary
@@ -537,6 +618,9 @@ describe("PR #16 security audit hardening suite", () => {
       appOrigin: "https://reviews.example.com",
       router: createFetchRouter(),
     });
+    const custody = createMemoryTokenCustody();
+    const custodyGet = vi.spyOn(custody, "get");
+    const custodyDelete = vi.spyOn(custody, "delete");
     const bridge = createHostWebhookBridge({
       host,
       pool: w.pool,
@@ -545,7 +629,7 @@ describe("PR #16 security audit hardening suite", () => {
       cro,
       qaAndAi,
       incentives,
-      custody: createMemoryTokenCustody(),
+      custody,
       clock: w.clock,
     });
 
@@ -584,7 +668,10 @@ describe("PR #16 security audit hardening suite", () => {
     }>("select payload_json, status from outbound_webhook_delivery where tenant_id = $1", [
       tenantId,
     ]);
-    expect(whDelivery.rows[0]).toEqual({ payload_json: {}, status: "dead_letter" });
+    expect(whDelivery.rows).toEqual([
+      { payload_json: {}, status: "dead_letter" },
+      { payload_json: {}, status: "dead_letter" },
+    ]);
 
     const croAttr = await w.pool.query(
       "select 1 from checkout_cro_order_attribution where tenant_id = $1 and order_id = 'ord-gdpr-1'",
@@ -621,6 +708,8 @@ describe("PR #16 security audit hardening suite", () => {
       (await w.pool.query("select 1 from product_question where tenant_id = $1", [tenantId]))
         .rowCount,
     ).toBe(1);
+    // A refused redaction leaves the host token in custody.
+    expect(custodyDelete).not.toHaveBeenCalled();
 
     await requests.handleAppUninstalled(tenantId);
     const shopRedactAfter = signedShopifyWebhook({
@@ -634,6 +723,12 @@ describe("PR #16 security audit hardening suite", () => {
       (await w.pool.query("select 1 from product_question where tenant_id = $1", [tenantId]))
         .rowCount,
     ).toBe(0);
+    // The accepted redaction deletes the grant the receiver reads the host token from.
+    expect(custodyDelete).toHaveBeenCalledTimes(1);
+    expect(custodyDelete).toHaveBeenCalledWith({
+      tenant: custodyGet.mock.calls[0]![0].tenant,
+      app: "reviews",
+    });
     expect(
       (
         await w.pool.query("select 1 from outbound_webhook_endpoint where tenant_id = $1", [
@@ -696,6 +791,7 @@ describe("PR #16 security audit hardening suite", () => {
     let derivations = 0;
     const spyKeyring: Keyring = {
       currentKeyId: () => "k1",
+      keyIds: () => ["k1"],
       tenantKey() {
         derivations++;
         return new Uint8Array(32);

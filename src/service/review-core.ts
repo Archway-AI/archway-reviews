@@ -322,7 +322,10 @@ export interface ReviewCore {
     options?: IntegrityOptions,
   ): Promise<IntegrityReport>;
 
-  outbox(tenantId: string, options?: { open?: boolean }): Promise<OutboxJob[]>;
+  outbox(
+    tenantId: string,
+    options?: { open?: boolean; limit?: number; afterId?: string },
+  ): Promise<OutboxJob[]>;
   markOutboxDone(tenantId: string, ids: readonly string[]): Promise<void>;
 }
 
@@ -718,7 +721,9 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
         await setFeedState(db, { reviewId: review.id, state: next.to, now });
     }
   }
-  if (review.state === "published") {
+  // A review that was ever published may still have a copy on the host (the Shop App metafield),
+  // so the rewrite is queued whatever state the review is erased from.
+  if (review.publishedRevision !== null) {
     await enqueue(db, {
       tenantId: review.tenantId,
       reviewId: review.id,
@@ -727,6 +732,8 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
       decisionId: null,
       now,
     });
+  }
+  if (review.state === "published") {
     await syncStoreSummaryIncremental(db, {
       tenantId: review.tenantId,
       verified: review.verified === true,

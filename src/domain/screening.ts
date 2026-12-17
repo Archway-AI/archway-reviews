@@ -65,7 +65,8 @@ export interface ScreeningFinding {
 
 // A placeholder list; the policy will carry a tenant's own list later.
 const PROFANITY = /\b(?:shit\w*|fuck\w*|bitch\w*|asshole\w*|cunt\w*|bastard\w*)\b/gi;
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// Bounded quantifiers keep the scan linear in the text length.
+const EMAIL = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}/g;
 const PHONE = /\+?\d[\d\s().-]{7,}\d/g;
 const LINK = /\bhttps?:\/\/\S+|\bwww\.\S+/gi;
 

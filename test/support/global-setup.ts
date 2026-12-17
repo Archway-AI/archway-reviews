@@ -28,12 +28,12 @@ function findPgBin(): string {
   } catch {
     // not on PATH; fall through to the Homebrew locations
   }
-  candidates.push("/opt/homebrew/opt/postgresql@17/bin", "/usr/lib/postgresql/17/bin");
+  candidates.push("/opt/homebrew/opt/postgresql@18/bin", "/usr/lib/postgresql/18/bin");
   for (const dir of candidates) {
     if (existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl"))) return dir;
   }
   throw new Error(
-    "No Postgres binaries found. Install Postgres (brew install postgresql@17), set PG_BIN to its bin " +
+    "No Postgres binaries found. Install Postgres (brew install postgresql@18), set PG_BIN to its bin " +
       "directory, or set TEST_DATABASE_URL to a throwaway server.",
   );
 }

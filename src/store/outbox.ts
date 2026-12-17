@@ -121,16 +121,22 @@ export async function enqueue(db: Db, input: EnqueueOutboxInput): Promise<void> 
   await enqueueMany(db, [input]);
 }
 
+/** The page size of `listOutbox`. A reader pages with `afterId` to see more. */
+export const DEFAULT_OUTBOX_LIST_LIMIT = 500;
+
 export async function listOutbox(
   db: Pick<Db, "query">,
   tenantId: string,
-  options: { open?: boolean } = {},
+  options: { open?: boolean; limit?: number; afterId?: string } = {},
 ): Promise<OutboxJob[]> {
   const { rows } = await db.query<OutboxJob>(
     `select id::text, review_id as "reviewId", kind, product_id as "productId", cause, payload,
        created_at as "createdAt", done_at as "doneAt"
-     from outbox where tenant_id = $1 ${options.open ? "and done_at is null" : ""} order by outbox.id`,
-    [tenantId],
+     from outbox where tenant_id = $1 ${options.open ? "and done_at is null" : ""}
+       and ($3::bigint is null or outbox.id > $3::bigint)
+     order by outbox.id
+     limit $2`,
+    [tenantId, options.limit ?? DEFAULT_OUTBOX_LIST_LIMIT, options.afterId ?? null],
   );
   return rows;
 }

@@ -1,0 +1,26 @@
+-- Grants for the application role, reviews_app. Run as the owner after every `pnpm migrate`.
+-- Safe to repeat. Create the role before the first migration (docs/pilot-cutover-runbook.md).
+do $$
+declare
+  t text;
+begin
+  execute format('grant connect on database %I to reviews_app', current_database());
+  grant usage on schema public to reviews_app;
+  grant usage, select on all sequences in schema public to reviews_app;
+  grant select, insert, update on all tables in schema public to reviews_app;
+  -- The app queues provider video deletions in review_media_video_cleanup and must never drop
+  -- one, so it gets no delete there. The revoke repairs a database that had a blanket grant.
+  for t in
+    select tablename from pg_tables
+    where schemaname = 'public' and tablename <> 'review_media_video_cleanup'
+  loop
+    execute format('grant delete on public.%I to reviews_app', t);
+  end loop;
+  revoke delete on public.review_media_video_cleanup from reviews_app;
+  -- The tenant lookups that run before a tenant is known.
+  grant execute on function
+    public.resolve_feed_token(text, text, timestamptz),
+    public.resolve_installed_commerce_tenant(text, uuid),
+    public.resolve_video_asset_tenant(text, text)
+    to reviews_app;
+end $$;

@@ -265,7 +265,7 @@ export function createQaAndAiService({
         generatedAt: clock.now(),
       };
       return run(tenant, async (db) => {
-        if (hashSummaryInputs(await store.publishedReviews(db, tenant, product)) !== inputHash)
+        if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
           throw new ReviewError("stale_revision");
         await store.saveSummary(db, tenant, summary);
         return summary;
@@ -275,8 +275,9 @@ export function createQaAndAiService({
       return run(tenant, async (db) => {
         const summary = await store.findSummary(db, tenant, product);
         if (!summary) return null;
-        const current = await store.publishedReviews(db, tenant, product);
-        return hashSummaryInputs(current) === summary.inputHash ? summary : null;
+        // An unauthenticated route calls this, so it must not read review bodies.
+        const current = await store.publishedInputHash(db, tenant, product);
+        return current === summary.inputHash ? summary : null;
       });
     },
     async draftReplyForReview(tenant: string, id: string, provider: DraftProvider, actor: Actor) {
