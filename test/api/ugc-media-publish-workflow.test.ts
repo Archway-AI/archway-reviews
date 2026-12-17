@@ -85,6 +85,7 @@ async function createUgcHarness() {
   let flowDispatchAttempts = 0;
 
   const config = parseRuntimeConfig({
+    MEDIA_CACHE_MAX_AGE_SEC: "0",
     DATABASE_URL: w.pool.options.connectionString!,
     HOST: "127.0.0.1",
     PORT: "3000",
@@ -381,6 +382,26 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         `${h.baseUrl}/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`,
       );
       expect(pdpRes.status).toBe(200);
+      expect(pdpRes.headers.get("cache-tag")).toBe(`product:prod-storybook-1,review:${reviewId}`);
+      const group = await h.deps.productGroups.upsertGroup(tenant.id, {
+        groupKey: "books",
+        scope: "sku_family",
+        title: "Books",
+      });
+      await h.deps.productGroups.addMembers(tenant.id, "books", [
+        { productId: "prod-storybook-1" },
+      ]);
+      for (const view of ["group-rollup", "group-reviews", "qa"]) {
+        const res = await fetch(
+          `${h.baseUrl}/v1/public/${tenant.publicKey}/products/prod-storybook-1/${view}`,
+        );
+        const tags =
+          view === "qa"
+            ? ["product:prod-storybook-1"]
+            : ["product:prod-storybook-1", `group:${group.id}`];
+        expect(res.headers.get("surrogate-key")).toBe(tags.join(" "));
+        expect(res.headers.get("cache-tag")).toBe(tags.join(","));
+      }
       const pdp = (await pdpRes.json()) as {
         reviews: WidgetReviewItem[];
         summary: WidgetRatingSummary;
@@ -418,6 +439,10 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(mediaRes.headers.get("surrogate-key")).toBe(
         `media:${uploaded.mediaId} review:${reviewId}`,
       );
+      expect(mediaRes.headers.get("cache-tag")).toBe(
+        `media:${uploaded.mediaId},review:${reviewId}`,
+      );
+      expect(mediaRes.headers.get("cache-control")).toBe("public, max-age=0, s-maxage=3600");
       const servedBytes = Buffer.from(await mediaRes.arrayBuffer());
       expect(servedBytes.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
       expect(servedBytes.toString("latin1")).not.toContain("GPS_SECRET_COORD");
@@ -1385,7 +1410,21 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(
         (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${photoKeep.mediaId}`)).status,
       ).toBe(404);
-      expect((await h.deps.core.outbox(tenant.id)).length).toBeGreaterThan(outboxBefore);
+      const afterReject = await h.deps.core.outbox(tenant.id);
+      expect(afterReject.length).toBeGreaterThan(outboxBefore);
+      expect(afterReject).toContainEqual(
+        expect.objectContaining({
+          kind: "purge_cdn",
+          cause: "unpublish",
+          payload: expect.objectContaining({
+            surrogateKeys: [
+              `review:${reviewId}`,
+              "product:prod-storybook-1",
+              `media:${photoKeep.mediaId}`,
+            ],
+          }),
+        }),
+      );
 
       const restoreBody = JSON.stringify({ action: "restore" });
       const postRestoreRes = await fetch(`${h.baseUrl}${keepDecidePath}`, {

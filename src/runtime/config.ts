@@ -1,6 +1,8 @@
 import { parseDeployment } from "@archwayai/host-kit";
 import { isIP } from "node:net";
 import { derivedKeyring, MIN_MASTER_BYTES } from "../domain/keyring.ts";
+import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purge.ts";
+import { DEFAULT_ADMIN_API_VERSION } from "../service/host-rating-adapters.ts";
 
 function invalid(name: string): never {
   throw new Error(`Invalid or missing ${name}`);
@@ -42,10 +44,10 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     if (Buffer.byteLength(value) < 32 || PLACEHOLDER_SECRET.test(value)) invalid(name);
     return value;
   }
-  function number(name: string, fallback: number, max: number) {
+  function number(name: string, fallback: number, max: number, min = 1) {
     if (env[name] === undefined) return fallback;
     const value = required(name);
-    if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > max) invalid(name);
+    if (!/^\d+$/.test(value) || Number(value) < min || Number(value) > max) invalid(name);
     return Number(value);
   }
   function webUrl(name: string, originOnly = false) {
@@ -63,6 +65,37 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     )
       invalid(name);
     return originOnly ? url.origin : value;
+  }
+  function cdnConfig(): CdnPurgeConfig | undefined {
+    const token = (name: string) => {
+      const value = required(name);
+      if (PLACEHOLDER_SECRET.test(value)) invalid(name);
+      return value;
+    };
+    switch (env.CDN_PURGE_PROVIDER) {
+      case undefined:
+        return undefined;
+      case "cloudflare":
+        return {
+          provider: "cloudflare",
+          zoneId: token("CDN_CLOUDFLARE_ZONE_ID"),
+          apiToken: token("CDN_CLOUDFLARE_API_TOKEN"),
+          ...(env.CDN_CLOUDFLARE_ENDPOINT !== undefined
+            ? { endpoint: webUrl("CDN_CLOUDFLARE_ENDPOINT") }
+            : {}),
+        };
+      case "fastly":
+        return {
+          provider: "fastly",
+          serviceId: token("CDN_FASTLY_SERVICE_ID"),
+          apiKey: token("CDN_FASTLY_API_KEY"),
+          ...(env.CDN_FASTLY_ENDPOINT !== undefined
+            ? { endpoint: webUrl("CDN_FASTLY_ENDPOINT") }
+            : {}),
+        };
+      default:
+        invalid("CDN_PURGE_PROVIDER");
+    }
   }
   function mailConfig() {
     switch (env.MAIL_PROVIDER) {
@@ -130,6 +163,17 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     }
     return secrets;
   }
+  const cdnPurge = cdnConfig();
+  if (cdnPurge) validateCdnPurgeConfig(cdnPurge);
+  const storefrontRevalidate =
+    env.STOREFRONT_REVALIDATE_URL !== undefined || env.STOREFRONT_REVALIDATE_SECRET !== undefined
+      ? {
+          revalidateUrl: webUrl("STOREFRONT_REVALIDATE_URL"),
+          secret: secret("STOREFRONT_REVALIDATE_SECRET"),
+        }
+      : undefined;
+  const shopifyApiVersion = env.SHOPIFY_API_VERSION ?? DEFAULT_ADMIN_API_VERSION;
+  if (!/^\d{4}-\d{2}$/.test(shopifyApiVersion)) invalid("SHOPIFY_API_VERSION");
   const mail = mailConfig();
   const resendWebhookSecretsList = resendWebhookSecrets();
   const shopify =
@@ -188,6 +232,10 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     checkoutSigningSecret: secret("CHECKOUT_SIGNING_SECRET"),
     senderHmacSecret: secret("SENDER_HMAC_SECRET"),
     billingTestMode,
+    mediaCacheMaxAgeSec: number("MEDIA_CACHE_MAX_AGE_SEC", 300, 3600, 0),
+    shopifyApiVersion,
+    ...(cdnPurge ? { cdnPurge } : {}),
+    ...(storefrontRevalidate ? { storefrontRevalidate } : {}),
     ...(mail ? { mail } : {}),
     ...(resendWebhookSecretsList ? { resendWebhookSecrets: resendWebhookSecretsList } : {}),
     ...(env.SES_WEBHOOK_SECRET !== undefined

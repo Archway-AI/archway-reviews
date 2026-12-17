@@ -1715,6 +1715,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
               tenantId,
               reviewId: review.id,
               productId: review.productId,
+              mediaId: current.id,
               cause: nextStatus === "rejected" ? "unpublish" : "publish",
               decisionId: null,
               now: clock.now(),

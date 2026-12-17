@@ -59,11 +59,20 @@ export interface ProductGroupService {
   acceptShare(targetTenantId: string, shareId: string): Promise<ProductGroupShare>;
   revokeIncomingShare(targetTenantId: string, shareId: string): Promise<{ revoked: boolean }>;
   rollup(tenantId: string, productId: string): Promise<ProductGroupRatingRollup>;
+  rollupWithGroupIds(
+    tenantId: string,
+    productId: string,
+  ): ReturnType<typeof queryProductGroupRollup>;
   sharedReviews(
     tenantId: string,
     productId: string,
     options?: { readonly limit?: number; readonly offset?: number },
   ): Promise<readonly SharedProductReviewItem[]>;
+  sharedReviewPage(
+    tenantId: string,
+    productId: string,
+    options?: { readonly limit?: number; readonly offset?: number },
+  ): ReturnType<typeof querySharedProductReviews>;
 }
 
 function requireTenant(tenantId: string): void {
@@ -100,6 +109,30 @@ function parseShareTarget(ownerTenantId: string, target: ShareTarget): ShareTarg
 
 export function createProductGroupService(deps: ProductGroupServiceDeps): ProductGroupService {
   const { pool, clock } = deps;
+
+  const rollupWithGroupIds: ProductGroupService["rollupWithGroupIds"] = async (
+    tenantId,
+    productId,
+  ) => {
+    requireTenant(tenantId);
+    const product = parseProductId(productId);
+    return withTenantTransaction(pool, tenantId, (db) =>
+      queryProductGroupRollup(db, tenantId, product),
+    );
+  };
+
+  const sharedReviewPage: ProductGroupService["sharedReviewPage"] = async (
+    tenantId,
+    productId,
+    options = {},
+  ) => {
+    requireTenant(tenantId);
+    const product = parseProductId(productId);
+    const page = parsePage(options);
+    return withTenantTransaction(pool, tenantId, (db) =>
+      querySharedProductReviews(db, tenantId, product, page),
+    );
+  };
 
   return {
     async upsertGroup(tenantId, raw) {
@@ -187,20 +220,14 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
     },
 
     async rollup(tenantId, productId) {
-      requireTenant(tenantId);
-      const product = parseProductId(productId);
-      return withTenantTransaction(pool, tenantId, (db) =>
-        queryProductGroupRollup(db, tenantId, product),
-      );
+      return (await rollupWithGroupIds(tenantId, productId)).rollup;
     },
 
-    async sharedReviews(tenantId, productId, options = {}) {
-      requireTenant(tenantId);
-      const product = parseProductId(productId);
-      const page = parsePage(options);
-      return withTenantTransaction(pool, tenantId, (db) =>
-        querySharedProductReviews(db, tenantId, product, page),
-      );
+    async sharedReviews(tenantId, productId, options) {
+      return (await sharedReviewPage(tenantId, productId, options)).reviews;
     },
+
+    rollupWithGroupIds,
+    sharedReviewPage,
   };
 }

@@ -9,6 +9,7 @@ import { createCollectionService } from "../../src/service/collection.ts";
 import { createGoogleFeedService } from "../../src/service/google-feed.ts";
 import { createImportService } from "../../src/service/importers.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
+import { createRatingSyncService } from "../../src/service/rating-sync.ts";
 import { createReplyService } from "../../src/service/replies.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createSyndicationFeedService } from "../../src/service/syndication-feed.ts";
@@ -581,6 +582,98 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     expect(
       await (await call(`/v1/public/${sister.publicKey}/products/sister-book/group-rollup`)).json(),
     ).toMatchObject({ publishedCount: 0, includesCrossStoreShares: false });
+  });
+
+  it("purges a sibling's group reviews and rollup when a member review is unpublished", async () => {
+    const owner = await w.tenant();
+    const sister = await w.tenant();
+    const input = { groupKey: "cache-family", scope: "sku_family", title: "Cache family" };
+    const groups = services.productGroups;
+    const ownerGroup = await groups.upsertGroup(owner.id, input);
+    const sisterGroup = await groups.upsertGroup(sister.id, input);
+    await groups.addMembers(owner.id, input.groupKey, [
+      { productId: "cache-a" },
+      { productId: "cache-b" },
+    ]);
+    await groups.addMembers(sister.id, input.groupKey, [
+      { productId: "cache-a" },
+      { productId: "cache-target" },
+    ]);
+    const share = await groups.grantShare(owner.id, {
+      groupKey: input.groupKey,
+      targetTenantId: sister.id,
+      targetProductId: "cache-target",
+    });
+    await groups.acceptShare(sister.id, share.id);
+
+    const { reviewId } = await w.core.submitReview(
+      owner.id,
+      reviewInput({
+        subject: { kind: "product", productId: "cache-a" },
+        content: { body: "Review of cache-a", rating: 4 },
+      }),
+    );
+    await w.decide(owner.id, reviewId, { action: "publish" }, lead, "cache-publish");
+    const purgeCalls: (readonly string[])[] = [];
+    const sync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      purgeCdn: async (keys) => {
+        purgeCalls.push(keys);
+      },
+    });
+    await sync.drainOutbox(owner.id);
+    purgeCalls.length = 0;
+
+    const ownerTag = `group:${ownerGroup.id}`;
+    const sisterTag = `group:${sisterGroup.id}`;
+    const sibling = `/v1/public/${owner.publicKey}/products/cache-b`;
+    const target = `/v1/public/${sister.publicKey}/products/cache-target`;
+    for (const [path, tags] of [
+      [sibling, ["product:cache-b", ownerTag]],
+      [target, ["product:cache-target", ownerTag, sisterTag]],
+    ] as const) {
+      const page = await call(`${path}/group-reviews`);
+      expect(page.status).toBe(200);
+      expect(await page.json()).toMatchObject({ reviews: [{ id: reviewId }] });
+      const rollup = await call(`${path}/group-rollup`);
+      expect(rollup.status).toBe(200);
+      expect(await rollup.json()).toMatchObject({ groupKeys: [input.groupKey], publishedCount: 1 });
+      for (const response of [page, rollup]) {
+        expect(response.headers.get("surrogate-key")?.split(" ").toSorted()).toEqual(
+          tags.toSorted(),
+        );
+        expect(response.headers.get("cache-tag")?.split(",").toSorted()).toEqual(tags.toSorted());
+      }
+    }
+
+    const unpublish = await call(`/v1/admin/moderation/items/${reviewId}/decide`, {
+      as: "lead",
+      tenant: owner.id,
+      body: {
+        commandId: "cache-unpublish",
+        decision: {
+          action: "unpublish",
+          revision: 1,
+          reason: "unrelated",
+          evidence: { kind: "span", quote: "cache-a" },
+        },
+      },
+    });
+    expect(unpublish.status).toBe(200);
+    expect(await sync.drainOutbox(owner.id)).toBe(1);
+    expect(purgeCalls).toEqual([[`review:${reviewId}`, "product:cache-a", ownerTag]]);
+
+    expect(await (await call(`${sibling}/group-reviews`)).json()).toEqual({
+      productId: "cache-b",
+      limit: 20,
+      offset: 0,
+      reviews: [],
+    });
+    expect(await (await call(`${target}/group-rollup`)).json()).toMatchObject({
+      publishedCount: 0,
+    });
   });
 
   it("rotates per-channel feed tokens and serves each only on its own channel path", async () => {

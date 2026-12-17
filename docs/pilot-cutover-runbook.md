@@ -59,8 +59,9 @@ select has_function_privilege('reviews_app',
 -- expect true for both
 select relname from pg_class
 where relkind = 'r' and relnamespace = 'public'::regnamespace
-  and relrowsecurity and not relforcerowsecurity;
--- expect zero rows
+  and relname not in ('schema_migrations', 'tenant')
+  and not (relrowsecurity and relforcerowsecurity);
+-- expect 0 rows
 ```
 
 Also confirm the function owner (the migration role) can read `feed_token`
@@ -69,10 +70,11 @@ token lookups return nothing.
 
 ## 2. Configure Doppler and bring up the service
 
-1. Create Doppler configs `stg` and `prd` for the reviews project. Populate every key from
-   `.env.example`. Generate each secret marked `>=32 bytes` with `openssl rand -base64 48`.
-   `DATABASE_URL` in the runtime config uses `reviews_app`; a separate `MIGRATION_DATABASE_URL`
-   (owner role) is used only for migrations.
+1. Create Doppler configs `stg` and `prd` for the reviews project. Use `.env.example` for the required
+   keys and the optional integrations selected for this deployment. Generate each secret
+   marked `>=32 bytes` with `openssl rand -base64 48`.
+   Use the `reviews_app` role for `DATABASE_URL`. Reserve `MIGRATION_DATABASE_URL`
+   (owner role) for migrations.
 2. Launch only through the approved scoped Doppler launcher, never by exporting secrets into a
    shell profile.
 3. Apply migrations with the owner role:
@@ -82,14 +84,20 @@ token lookups return nothing.
    ```
 
 4. Start the service with the runtime config (`pnpm start`). Startup fails closed on any invalid
-   variable and logs only the variable name.
+   setting. Unless the deployment supplies its own rating sync service, `startFromEnv`
+   automatically connects the outbox worker to the configured integrations. Shopify credentials
+   enable rating and widget metafield writes. Set `CDN_PURGE_PROVIDER` to `cloudflare` or
+   `fastly` with the matching credentials from `.env.example`. Set both
+   `STOREFRONT_REVALIDATE_URL` and `STOREFRONT_REVALIDATE_SECRET` (at least 32 bytes)
+   for storefront revalidation. Purge and revalidation jobs stay pending until their respective
+   callbacks succeed.
 
 **Verify** (against the deployed origin):
 
 | Request                                     | Expect                                                     |
 | ------------------------------------------- | ---------------------------------------------------------- |
-| `GET /healthz`                              | `200`                                                      |
-| `GET /api/ready`                            | `200` (database reachable)                                 |
+| `GET /healthz` or `GET /api/health`         | `200`                                                      |
+| `GET /readyz` or `GET /api/ready`           | `200` (database reachable)                                 |
 | `GET /.well-known/oauth-protected-resource` | `200` JSON with `resource` = `APP_BASE_URL` and the issuer |
 
 Check the startup log: neither `Mail delivery unconfigured` nor `Media storage is in memory`
@@ -119,14 +127,27 @@ production.
 2. Expose the revalidation endpoint that accepts `POST {"tags": [...]}` (at most 20 tags per
    request) authenticated by the `x-revalidate-secret` header. Set
    `STOREFRONT_REVALIDATE_URL` / `STOREFRONT_REVALIDATE_SECRET` to match.
+   Check that the CDN indexes `Cache-Tag` (Cloudflare) or `Surrogate-Key` (Fastly).
+   `MEDIA_CACHE_MAX_AGE_SEC` controls browser caching of public media (default 300 seconds,
+   range 0–3600). A CDN purge cannot invalidate a browser's local copy.
 3. On Shopify, deploy the Theme App Extension (`shopify app deploy`, manifest
    `shopify.app.toml`) and enable the app blocks in the theme editor.
 
-### Checkout blocks (Archway Commerce)
+### Checkout blocks
 
-Register `POST /v1/checkout-blocks/render` as the checkout block provider, sending
-`x-archway-public-key` and signing each request with the tenant's secret derived from
-`CHECKOUT_SIGNING_SECRET`.
+- **Archway Commerce (`CHECKOUTBLOCKS1B-v1`)**. Register
+  `POST /v1/checkout-blocks/commerce-render`. Send `X-Archway-Client-Id` and
+  `X-Archway-Org-Id` for the installed app. Bind both values in the signed JSON body as
+  `clientId` and `orgId`, and send `subtotal` as a decimal string such as `"49.95"`.
+  Set `X-Archway-Timestamp` to Unix seconds within 300 seconds of server time. Set
+  `X-Archway-Signature` to `v1=<hex>` using HMAC-SHA256 over `<timestamp>.<raw body>`
+  with the configured Commerce client secret. Expect `200` with a single top-level content
+  block of at most 16 KiB, or `204` when no block applies.
+- **Direct multi-block clients**. Send `POST /v1/checkout-blocks/render` with
+  `X-Archway-Public-Key` and the same timestamp and signature headers. Sign with the tenant
+  secret derived from `CHECKOUT_SIGNING_SECRET`.
+- **Shopify Plus**. Have the Checkout UI Extension send
+  `POST /v1/checkout-blocks/shopify-render` with the Shopify session token as a bearer token.
 
 ### Admin UI (`archway-console`)
 
@@ -144,9 +165,22 @@ const client = createReviewsAdminClient({
 });
 ```
 
-**Verify:** a PDP shows the widget with server-rendered JSON-LD; a checkout render returns signed
-blocks; the console moderation queue loads through the BFF and a direct browser call to
-`/v1/admin/*` without the BFF signature is rejected.
+Route both moderation actions through the authenticated BFF. Wire `ReviewsAdminApp` as follows.
+
+- Point `getMediaPreviewUrl` or `onPreviewMedia` at the BFF preview route. Use
+  `fetchModerationMediaPreview(reviewId, mediaId)` for
+  `GET /v1/admin/moderation/items/:reviewId/media/:mediaId`. Return the binary preview
+  with its content type and `Cache-Control: no-store`.
+- Connect `onRejectMedia` and `onRestoreMedia` to the BFF decision route. Call
+  `moderateReviewMedia(reviewId, mediaId, action)` for
+  `POST /v1/admin/moderation/items/:reviewId/media/:mediaId/decide` with action
+  `reject` or `restore`, respectively. Refresh the queue after a successful decision.
+
+**Verify** the PDP shows the widget and server-rendered JSON-LD.
+`GET /v1/:publicKey/products/:productId/reviews` must return `Access-Control-Allow-Origin: *`.
+Check the expected checkout response for the selected host and preview media through the BFF.
+Expect `401` on unauthenticated `/v1/admin/*` requests and on an unbound
+`POST /v1/checkout-blocks/commerce-render`.
 
 ## 5. Migrate live reviews
 
@@ -154,8 +188,9 @@ blocks; the console moderation queue loads through the BFF and a direct browser 
    `expectedVersion` and `planHash`). Keep `requestPolicy.senderAdapter = "capture"` until mail
    is verified.
 2. Export reviews from the previous vendor and import via `/v1/admin/imports` (or the admin UI)
-   using the matching format: `okendo`, `judgeme`, `powerreviews_csv` / `powerreviews_xml`,
-   `yotpo` (and `trustpilot` for store reviews). Imports are idempotent: re-running the same file
+   using the matching format. Choose from `judgeme`, `okendo`, `powerreviews_csv`,
+   `powerreviews_xml`, `yotpo`, `loox`, `junip`, `klaviyo`, `reviewsio` and `trustpilot`
+   (store reviews). Imports are idempotent. Re-running the same file
    creates no duplicates, and erased reviews stay erased (tombstone guard). Remote photo URLs
    pass through the SSRF-guarded importer (HTTPS only, every redirect re-validated, 10 MiB cap,
    EXIF/GPS stripped).

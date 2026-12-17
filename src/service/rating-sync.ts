@@ -28,7 +28,9 @@ export interface RatingSyncServiceDeps {
     readonly tenantId: string;
     readonly productId: string;
   }) => Promise<void>;
-  readonly purgeCdn?: (surrogateKeys: readonly string[]) => Promise<void>;
+  readonly purgeCdn?: ((surrogateKeys: readonly string[]) => Promise<void>) & {
+    readonly maxTagsPerRequest?: number;
+  };
   readonly revalidateStorefront?: (tags: readonly string[]) => Promise<void>;
 }
 
@@ -223,6 +225,42 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
           failures.push(error);
         }
       }
+      async function runTagBatches(
+        group: readonly OutboxJob[],
+        tagsFor: (job: OutboxJob) => string[],
+        send: (tags: readonly string[]) => Promise<void>,
+        limit: number,
+      ) {
+        const confirmed = new Set<string>();
+        const batch = new Set<string>();
+        async function flush() {
+          await send([...batch]);
+          for (const tag of batch) confirmed.add(tag);
+          batch.clear();
+        }
+
+        try {
+          for (const job of group) {
+            const tags = [...new Set(tagsFor(job))].filter(
+              (tag) => !confirmed.has(tag) && !batch.has(tag),
+            );
+            // Keep each job in one request when it fits. Larger jobs must confirm every chunk.
+            if (batch.size && batch.size + tags.length > limit) await flush();
+            for (const tag of tags) {
+              batch.add(tag);
+              if (batch.size === limit) await flush();
+            }
+          }
+          if (batch.size) await flush();
+        } catch (error) {
+          failures.push(error);
+        }
+
+        for (const job of group) {
+          if (tagsFor(job).every((tag) => confirmed.has(tag))) doneIds.push(job.id);
+        }
+      }
+
       function byProduct(kind: OutboxJob["kind"]): Map<string, OutboxJob[]> {
         const map = new Map<string, OutboxJob[]>();
         for (const job of jobs) {
@@ -256,12 +294,20 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         }
       }
       if (purgeCdn) {
-        const group = ofKind("purge_cdn");
-        await runGroup(group, () => purgeCdn([...new Set(group.flatMap(purgeKeysFor))]));
+        await runTagBatches(
+          ofKind("purge_cdn"),
+          purgeKeysFor,
+          purgeCdn,
+          purgeCdn.maxTagsPerRequest ?? Infinity,
+        );
       }
       if (revalidateStorefront) {
-        const group = ofKind("revalidate_storefront");
-        await runGroup(group, () => revalidateTagsInChunks(group.flatMap(revalidateTagsFor)));
+        await runTagBatches(
+          ofKind("revalidate_storefront"),
+          revalidateTagsFor,
+          revalidateStorefront,
+          REVALIDATE_TAG_CHUNK_SIZE,
+        );
       }
 
       if (doneIds.length > 0) await core.markOutboxDone(tenantId, doneIds);

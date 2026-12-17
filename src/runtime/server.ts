@@ -25,11 +25,16 @@ import { MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import type { ProtectedResourceConfig } from "../domain/s2s-auth.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
 import { createHostWebhookBridge } from "../service/host-bridge.ts";
-import type { ResolveShopSession } from "../service/host-rating-adapters.ts";
+import {
+  createHostGraphqlRatingAdapter,
+  createStorefrontRevalidationAdapter,
+  type ResolveShopSession,
+} from "../service/host-rating-adapters.ts";
 import { createSesMailProvider, createResendMailProvider } from "../service/mail-providers.ts";
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
 import {
@@ -45,6 +50,8 @@ import {
   type DraftProvider,
   type SummarizeProvider,
 } from "../service/qa-and-ai.ts";
+import { createPublicReads } from "../service/public-reads.ts";
+import { createRatingSyncService } from "../service/rating-sync.ts";
 import { createReplyService } from "../service/replies.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
 import { createReviewCore } from "../service/review-core.ts";
@@ -94,6 +101,8 @@ function isSingleValueHeader(name: string): boolean {
 }
 
 interface ServerDeps extends ReviewsAppRouterDeps {
+  mediaCacheMaxAgeSec?: number;
+  ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
   host: string;
   port: number;
   protectedResource: ProtectedResourceConfig;
@@ -620,6 +629,44 @@ export function composeReviewsApp(
       }
     },
   });
+  function configuredRatingSync() {
+    const { cdnPurge, storefrontRevalidate, shopifyApiVersion } = config;
+    if (!shopify && !cdnPurge && !storefrontRevalidate) return undefined;
+    const reads = createPublicReads(pool);
+    const host = shopify
+      ? createHostGraphqlRatingAdapter({
+          resolveShopSession,
+          apiVersion: shopifyApiVersion,
+          async loadWidgetPayload({ tenantId, productId }) {
+            const { rows } = await pool.query<{ public_key: string }>(
+              "select public_key from tenant where id = $1",
+              [tenantId],
+            );
+            const publicKey = rows[0]?.public_key;
+            if (!publicKey) throw new Error("Missing tenant public key for widget");
+            return reads.productPage(tenantId, productId, {
+              mediaUrlFor: (id) =>
+                `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(id)}`,
+            });
+          },
+        })
+      : undefined;
+    // The environment provides one deployment-wide target shared by all tenants.
+    const storefront = storefrontRevalidate
+      ? createStorefrontRevalidationAdapter({
+          resolveTarget: async () => storefrontRevalidate,
+        })
+      : undefined;
+    return createRatingSyncService({
+      pool,
+      clock,
+      core,
+      ...host?.toRatingSyncDeps(),
+      ...(cdnPurge ? { purgeCdn: createCdnPurgeAdapter(cdnPurge).toPurgeCdnCallback() } : {}),
+      ...(storefront ? { revalidateStorefront: storefront.forTenant("deployment") } : {}),
+    });
+  }
+  const ratingSync = adapters.ratingSync ?? configuredRatingSync();
   const bridge = {
     pool,
     clock,
@@ -628,7 +675,7 @@ export function composeReviewsApp(
     cro,
     qaAndAi,
     incentives,
-    ...(adapters.ratingSync ? { ratingSync: adapters.ratingSync } : {}),
+    ...(ratingSync ? { ratingSync } : {}),
     billing,
     resolveShopSession,
     billingTestMode: config.billingTestMode,
@@ -747,6 +794,8 @@ export function composeReviewsApp(
     incentives,
     outboundWebhooks,
     billing,
+    ...(ratingSync ? { ratingSync } : {}),
+    mediaCacheMaxAgeSec: config.mediaCacheMaxAgeSec,
     getMediaBlob: storage.getMediaBlob,
     publicBaseUrl: appBaseUrl,
     ...(adapters.aiSummarizeProvider ? { aiSummarizeProvider: adapters.aiSummarizeProvider } : {}),
@@ -827,7 +876,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       requests: mailConfigured ? deps.requests : null,
       outboundWebhooks: deps.outboundWebhooks,
       incentives: deps.incentives,
-      ...(adapters.ratingSync ? { ratingSync: adapters.ratingSync } : {}),
+      ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),
       onError: ({ stage }) => console.error("Maintenance failed", stage),
     });
     const address = await http.start();

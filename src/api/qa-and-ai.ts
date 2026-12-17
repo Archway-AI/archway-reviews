@@ -38,7 +38,10 @@ function publicCacheJson(body: unknown, productId: string): Response {
     "cache-control": "public, max-age=60, s-maxage=300",
     "x-content-type-options": "nosniff",
   };
-  if (isSafeKey(productId)) headers["surrogate-key"] = `product:${productId}`;
+  if (isSafeKey(productId)) {
+    headers["surrogate-key"] = `product:${productId}`;
+    headers["cache-tag"] = headers["surrogate-key"];
+  }
   return new Response(JSON.stringify(body), { status: 200, headers });
 }
 

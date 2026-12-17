@@ -17,7 +17,7 @@ import {
   createSesMailProvider,
 } from "../../src/service/mail-providers.ts";
 import { createPgFeedbackDedupeStore } from "../../src/service/sender-stores.ts";
-import { createWorld, reviewInput, TestClock } from "../support/world.ts";
+import { createWorld, lead, reviewInput, TestClock } from "../support/world.ts";
 
 const apiKey = randomSecret();
 const ses = {
@@ -242,7 +242,128 @@ it("keeps production integrations optional and parses complete configurations", 
   });
 });
 
+it("validates optional cache settings, preserving a zero browser lifetime", () => {
+  expect(parseRuntimeConfig(base)).toMatchObject({
+    mediaCacheMaxAgeSec: 300,
+    shopifyApiVersion: "2026-10",
+  });
+  const config = parseRuntimeConfig({
+    ...base,
+    MEDIA_CACHE_MAX_AGE_SEC: "0",
+    CDN_PURGE_PROVIDER: "fastly",
+    CDN_FASTLY_SERVICE_ID: "service_1",
+    CDN_FASTLY_API_KEY: apiKey,
+    CDN_FASTLY_ENDPOINT: "http://localhost:1234/api",
+  });
+  expect(config.mediaCacheMaxAgeSec).toBe(0);
+  expect(config.cdnPurge).toEqual({
+    provider: "fastly",
+    serviceId: "service_1",
+    apiKey,
+    endpoint: "http://localhost:1234/api",
+  });
+});
+
+it("drains published reviews through configured host, CDN and storefront adapters unless overridden", async () => {
+  const world = await createWorld();
+  const send = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    Response.json({
+      success: true,
+      data: { metafieldsSet: { metafields: [], userErrors: [] } },
+    }),
+  );
+  try {
+    const { id } = await world.tenant();
+    const { reviewId } = await world.core.submitReview(
+      id,
+      reviewInput({ subject: { kind: "product", productId: "123" } }),
+    );
+    await world.decide(id, reviewId, { action: "publish" }, lead, "publish-for-cache");
+    const config = parseRuntimeConfig({
+      ...env,
+      SHOPIFY_API_VERSION: "2027-01",
+      CDN_PURGE_PROVIDER: "cloudflare",
+      CDN_CLOUDFLARE_ZONE_ID: "zone",
+      CDN_CLOUDFLARE_API_TOKEN: apiKey,
+      STOREFRONT_REVALIDATE_URL: "https://store.example.org/revalidate",
+      STOREFRONT_REVALIDATE_SECRET: randomSecret(),
+    });
+    const ratingSync = { drainOutbox: vi.fn(async () => 0) };
+    expect(composeReviewsApp(world.pool, config, world.clock, { ratingSync }).ratingSync).toBe(
+      ratingSync,
+    );
+    expect(
+      composeReviewsApp(world.pool, parseRuntimeConfig(base), world.clock).ratingSync,
+    ).toBeUndefined();
+    for (const options of [
+      {
+        SHOPIFY_CLIENT_ID: env.SHOPIFY_CLIENT_ID,
+        SHOPIFY_CLIENT_SECRET: env.SHOPIFY_CLIENT_SECRET,
+      },
+      {
+        CDN_PURGE_PROVIDER: "fastly",
+        CDN_FASTLY_SERVICE_ID: "service",
+        CDN_FASTLY_API_KEY: apiKey,
+      },
+      {
+        STOREFRONT_REVALIDATE_URL: "https://store.example.org/revalidate",
+        STOREFRONT_REVALIDATE_SECRET: randomSecret(),
+      },
+    ]) {
+      expect(
+        composeReviewsApp(world.pool, parseRuntimeConfig({ ...base, ...options }), world.clock)
+          .ratingSync,
+      ).toBeDefined();
+    }
+    const deps = composeReviewsApp(world.pool, config, world.clock, {
+      resolveShopSession: async () => ({
+        graphqlEndpoint: "https://shop.example.org/admin/api/{version}/graphql.json",
+        accessToken: randomSecret(),
+      }),
+    });
+    expect(await deps.ratingSync?.drainOutbox(id)).toBe(4);
+    const graphql = "https://shop.example.org/admin/api/2027-01/graphql.json";
+    expect(send.mock.calls.map(([url]) => String(url)).toSorted()).toEqual(
+      [
+        graphql,
+        graphql,
+        "https://api.cloudflare.com/client/v4/zones/zone/purge_cache",
+        "https://store.example.org/revalidate",
+      ].toSorted(),
+    );
+    const widget = send.mock.calls.find(([, init]) => String(init?.body).includes("widget_data"));
+    const value = JSON.parse(String(widget?.[1]?.body)).variables.metafields[0].value;
+    expect(JSON.parse(value)).toMatchObject({ summary: { count: 1 }, reviews: [{ id: reviewId }] });
+  } finally {
+    send.mockRestore();
+    await world.close();
+  }
+});
+
 it.each([
+  [{ CDN_PURGE_PROVIDER: "other" }, "CDN_PURGE_PROVIDER"],
+  [{ CDN_PURGE_PROVIDER: "fastly", CDN_FASTLY_SERVICE_ID: "service" }, "CDN_FASTLY_API_KEY"],
+  [
+    {
+      CDN_PURGE_PROVIDER: "cloudflare",
+      CDN_CLOUDFLARE_ZONE_ID: "../zone",
+      CDN_CLOUDFLARE_API_TOKEN: apiKey,
+    },
+    "CDN_CLOUDFLARE_ZONE_ID",
+  ],
+  [{ STOREFRONT_REVALIDATE_SECRET: randomSecret() }, "STOREFRONT_REVALIDATE_URL"],
+  [{ STOREFRONT_REVALIDATE_URL: "https://example.org" }, "STOREFRONT_REVALIDATE_SECRET"],
+  [
+    {
+      STOREFRONT_REVALIDATE_URL: "https://example.org",
+      STOREFRONT_REVALIDATE_SECRET: "CHANGE_ME_" + "x".repeat(32),
+    },
+    "STOREFRONT_REVALIDATE_SECRET",
+  ],
+  [{ SHOPIFY_API_VERSION: "latest" }, "SHOPIFY_API_VERSION"],
+  [{ MEDIA_CACHE_MAX_AGE_SEC: "-1" }, "MEDIA_CACHE_MAX_AGE_SEC"],
+  [{ MEDIA_CACHE_MAX_AGE_SEC: "3601" }, "MEDIA_CACHE_MAX_AGE_SEC"],
+  [{ MEDIA_CACHE_MAX_AGE_SEC: "1.5" }, "MEDIA_CACHE_MAX_AGE_SEC"],
   [{ MAIL_PROVIDER: "unknown" }, "MAIL_PROVIDER"],
   [{ MAIL_PROVIDER: "resend" }, "RESEND_API_KEY"],
   [

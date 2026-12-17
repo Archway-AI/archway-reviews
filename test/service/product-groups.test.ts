@@ -447,7 +447,10 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
         expect(await count("select * from product_review_group_member")).toBe(0);
         expect(await count("select * from product_review_group_share")).toBe(0);
         // Even naming B's target product directly from C finds no share.
-        expect((await queryProductGroupRollup(client, c, "target-1")).publishedCount).toBe(0);
+        expect(await queryProductGroupRollup(client, c, "target-1")).toMatchObject({
+          rollup: { publishedCount: 0 },
+          groupIds: [],
+        });
         expect(
           (await client.query("update product_review_group set title = 'pwned'")).rowCount,
         ).toBe(0);
@@ -478,14 +481,16 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
         );
         expect(members.rows.map((r) => r.product_id)).toEqual(["owner-shared"]);
 
-        const rollup = await queryProductGroupRollup(client, b, "target-1");
+        const { rollup, groupIds } = await queryProductGroupRollup(client, b, "target-1");
         expect(rollup).toMatchObject({
           publishedCount: 1,
           groupKeys: ["shared"],
           includesCrossStoreShares: true,
         });
-        const items = await querySharedProductReviews(client, b, "target-1");
-        expect(items.map((i) => [i.sourceProductId, i.isCrossStoreShare])).toEqual([
+        expect(groupIds).toHaveLength(1);
+        const page = await querySharedProductReviews(client, b, "target-1");
+        expect(page.groupIds).toEqual(groupIds);
+        expect(page.reviews.map((i) => [i.sourceProductId, i.isCrossStoreShare])).toEqual([
           ["owner-shared", true],
         ]);
 
