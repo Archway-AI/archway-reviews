@@ -1,0 +1,372 @@
+import { createHmac } from "node:crypto";
+import { queryObjects } from "node:v8";
+import { describe, expect, it } from "vitest";
+import { ReviewError } from "../../src/domain/errors.ts";
+import {
+  streamCsvRecordBatches,
+  streamCsvRecords,
+  type StreamingCsvOptions,
+} from "../../src/domain/streaming-import.ts";
+import {
+  MAX_VIDEO_DURATION_MS,
+  parseCloudflareStreamWebhook,
+  parseMuxWebhook,
+  signCloudflareStreamWebhook,
+  signMuxWebhook,
+  validateCloudflareStreamConfig,
+  validateMuxConfig,
+  verifyCloudflareStreamWebhookSignature,
+  verifyMuxWebhookSignature,
+} from "../../src/domain/video-processing.ts";
+
+const now = 1_766_000_000;
+const signingKey = "test-webhook-key";
+const rawBody = Buffer.from(' {"title":"Crème brûlée 🥄"}\n', "utf8");
+
+describe.each([
+  {
+    provider: "Cloudflare Stream",
+    sign: signCloudflareStreamWebhook,
+    verify: verifyCloudflareStreamWebhookSignature,
+    timestampKey: "time",
+    digestKey: "sig1",
+  },
+  {
+    provider: "Mux",
+    sign: signMuxWebhook,
+    verify: verifyMuxWebhookSignature,
+    timestampKey: "t",
+    digestKey: "v1",
+  },
+])("$provider signature", ({ sign, verify, timestampKey, digestKey }) => {
+  it("authenticates the original bytes within 300 seconds in either direction", () => {
+    const digest = createHmac("sha256", signingKey).update(`${now}.`).update(rawBody).digest("hex");
+    const signature = `${timestampKey}=${now},${digestKey}=${digest}`;
+    expect(sign(rawBody, signingKey, now)).toBe(signature);
+    expect(verify(rawBody, signature, signingKey, now)).toBe(true);
+    expect(verify(rawBody, signature, signingKey, now - 300)).toBe(true);
+    expect(verify(rawBody, signature, signingKey, now + 300)).toBe(true);
+    expect(verify(rawBody, signature, signingKey, now - 301)).toBe(false);
+    expect(verify(rawBody, signature, signingKey, now + 301)).toBe(false);
+  });
+
+  it("rejects changed bodies, bad digests, and malformed or ambiguous headers", () => {
+    const signed = sign(rawBody, signingKey, now);
+    expect(verify(rawBody.subarray(1), signed, signingKey, now)).toBe(false);
+    const changed = signed.slice(0, -1) + (signed.endsWith("0") ? "1" : "0");
+    expect(verify(rawBody, changed, signingKey, now)).toBe(false);
+    for (const invalid of [
+      null,
+      `${signed},${timestampKey}=${now}`,
+      `${timestampKey}=${now},${digestKey}=${"g".repeat(64)}`,
+      `${timestampKey}=${now}e0,${digestKey}=${"0".repeat(64)}`,
+      `${timestampKey}=${now},${digestKey}=aa`,
+      `${digestKey}=${"0".repeat(64)}`,
+    ]) {
+      expect(verify(rawBody, invalid, signingKey, now)).toBe(false);
+    }
+  });
+});
+
+const streamReady = {
+  uid: "asset_cf",
+  readyToStream: true,
+  status: { state: "ready" },
+  playback: { hls: "https://watch.example.com/video/manifest.m3u8" },
+  thumbnail: "https://images.example.com/video/thumbnail.jpg",
+  duration: 6.125,
+};
+
+describe("video webhooks and config", () => {
+  it("normalizes Cloudflare Stream ready, processing, and failed callbacks", () => {
+    expect(parseCloudflareStreamWebhook(streamReady)).toEqual({
+      provider: "cloudflare_stream",
+      externalAssetId: "asset_cf",
+      status: "ready",
+      playbackUrl: streamReady.playback.hls,
+      posterUrl: streamReady.thumbnail,
+      durationMs: 6125,
+      errorCode: null,
+    });
+    expect(
+      parseCloudflareStreamWebhook({
+        uid: "asset_cf",
+        status: { state: "inprogress" },
+        readyToStream: false,
+      }),
+    ).toMatchObject({ status: "processing", playbackUrl: null, durationMs: null });
+    expect(
+      parseCloudflareStreamWebhook({
+        uid: "asset_cf",
+        status: { state: "error", errorReasonCode: "ERR_MALFORMED_VIDEO" },
+      }),
+    ).toMatchObject({ status: "failed", errorCode: "ERR_MALFORMED_VIDEO" });
+  });
+
+  it("normalizes Mux calls using the public playback ID and bounds duration", () => {
+    const muxReady = {
+      type: "video.asset.ready",
+      data: {
+        id: "asset_mux",
+        duration: MAX_VIDEO_DURATION_MS / 1000,
+        playback_ids: [
+          { id: "signed_id", policy: "signed" },
+          { id: "playback_id", policy: "public" },
+        ],
+      },
+    };
+    expect(parseMuxWebhook(muxReady)).toEqual({
+      provider: "mux",
+      externalAssetId: "asset_mux",
+      status: "ready",
+      playbackUrl: "https://stream.mux.com/playback_id.m3u8",
+      posterUrl: "https://image.mux.com/playback_id/thumbnail.jpg",
+      durationMs: MAX_VIDEO_DURATION_MS,
+      errorCode: null,
+    });
+    expect(
+      parseMuxWebhook({ ...muxReady, data: { ...muxReady.data, duration: 600.001 } }),
+    ).toMatchObject({
+      status: "failed",
+      playbackUrl: null,
+      posterUrl: null,
+      errorCode: "duration_out_of_range",
+      durationMs: null,
+    });
+    expect(
+      parseMuxWebhook({ type: "video.asset.created", data: { id: "asset_mux" } }),
+    ).toMatchObject({ status: "processing" });
+    expect(
+      parseMuxWebhook({
+        type: "video.asset.errored",
+        data: { id: "asset_mux", errors: { type: "invalid_input" } },
+      }),
+    ).toMatchObject({ status: "failed", errorCode: "invalid_input" });
+    expect(
+      parseMuxWebhook({
+        ...muxReady,
+        data: { ...muxReady.data, playback_ids: [{ id: "../../private", policy: "public" }] },
+      }),
+    ).toBeNull();
+    expect(parseMuxWebhook({ type: "video.upload.created", data: { id: "upload" } })).toBeNull();
+  });
+
+  it.each([
+    "http://watch.example.com/video",
+    "https://10.1.2.3/video",
+    "https://192.168.0.1/video",
+    "https://172.31.0.1/video",
+    "https://169.254.169.254/latest",
+    "https://127.1/video",
+    "https://[::1]/video",
+    "https://metadata.google.internal/video",
+    "https://user@watch.example.com/video",
+    "https://@watch.example.com/video",
+    "https://watch.example.com/a b",
+    "https://watch.example.com/a\tb",
+  ])("rejects an unsafe URL in either Cloudflare Stream URL field (%s)", (url) => {
+    expect(parseCloudflareStreamWebhook({ ...streamReady, playback: { hls: url } })).toBeNull();
+    expect(parseCloudflareStreamWebhook({ ...streamReady, thumbnail: url })).toBeNull();
+  });
+
+  it("limits endpoint overrides and redacts invalid credential values", () => {
+    const cloudflare = { accountId: "a".repeat(32), apiToken: "synthetic-cf-token" };
+    const mux = {
+      tokenId: "281e7086-9425-42b7-87ab-d1717d383a90",
+      tokenSecret: "synthetic-mux-key",
+    };
+    expect(validateCloudflareStreamConfig(cloudflare)).toEqual(cloudflare);
+    expect(validateMuxConfig({ ...mux, endpoint: "http://127.0.0.1:4001/api" }).endpoint).toBe(
+      "http://127.0.0.1:4001/api",
+    );
+    expect(() => validateCloudflareStreamConfig({ ...cloudflare, accountId: "../" })).toThrow(
+      /^Invalid Cloudflare Stream credentials$/,
+    );
+    expect(() => validateMuxConfig({ ...mux, tokenSecret: "invalid token value" })).toThrow(
+      /^Invalid Mux credentials$/,
+    );
+    expect(() => validateMuxConfig({ ...mux, endpoint: "http://example.com/api" })).toThrow(
+      /^Invalid Mux endpoint$/,
+    );
+    expect(() =>
+      validateCloudflareStreamConfig({ ...cloudflare, endpoint: "https://192.168.1.2" }),
+    ).toThrow(/^Invalid Cloudflare Stream endpoint$/);
+  });
+});
+
+async function collect(
+  chunks: Parameters<typeof streamCsvRecords>[0],
+  options?: StreamingCsvOptions,
+) {
+  const rows = [];
+  for await (const row of streamCsvRecords(chunks, options)) rows.push(row);
+  return rows;
+}
+
+function retainedHeap() {
+  // queryObjects runs a full collection without requiring a Node startup flag.
+  queryObjects(ReviewError, { format: "count" });
+  return process.memoryUsage().heapUsed;
+}
+
+describe("streaming CSV", () => {
+  it("parses BOM, multiline/escaped values, and UTF-8 across 7-byte chunks", async () => {
+    const csv = Buffer.from(
+      '\uFEFF ID ,Body,Rating\r\n1,"A🥄 café\r\n""Nice, mug""",5\n\n2,雪,4\r3,Works',
+    );
+    const chunkSize = 7;
+    expect((csv.indexOf("🥄") % chunkSize) + Buffer.byteLength("🥄")).toBeGreaterThan(chunkSize);
+    async function* chunks() {
+      for (let offset = 0; offset < csv.length; offset += chunkSize) {
+        yield csv.subarray(offset, offset + chunkSize);
+      }
+    }
+    const rows = await collect(chunks());
+    expect(rows).toEqual([
+      {
+        headers: ["id", "body", "rating"],
+        rowIndex: 0,
+        record: { id: "1", body: 'A🥄 café\r\n"Nice, mug"', rating: "5" },
+      },
+      {
+        headers: ["id", "body", "rating"],
+        rowIndex: 1,
+        record: { id: "2", body: "雪", rating: "4" },
+      },
+      {
+        headers: ["id", "body", "rating"],
+        rowIndex: 2,
+        record: { id: "3", body: "Works", rating: "" },
+      },
+    ]);
+    expect(rows[0]?.headers).toBe(rows[2]?.headers);
+  });
+
+  it("handles quotes, CRLF, and UTF-16 surrogate pairs split across text chunks", async () => {
+    const text = 'id,body\r\n1,"😀 ""hello"""\r\n2,done';
+    const rows = await collect(text.split(""));
+    expect(rows.map(({ record }) => record.body)).toEqual(['😀 "hello"', "done"]);
+    const batches = [];
+    for await (const batch of streamCsvRecordBatches(text.split(""), 3)) batches.push(batch);
+    expect(batches).toEqual([rows]);
+    await expect(collect(['id,body\n1,"unterminated'])).rejects.toMatchObject({
+      detail: { reason: "csv_invalid_quotes" },
+    });
+  });
+
+  it("uses the same normalized header names without interpreting object keys", async () => {
+    const [row] = await collect(["__proto__,constructor\nx,y"]);
+    expect(Object.hasOwn(row!.record, "__proto__")).toBe(true);
+    expect(row!.record["__proto__"]).toBe("x");
+    expect(row!.record["constructor"]).toBe("y");
+  });
+
+  it("enforces the default column, field-byte, and row-byte caps", async () => {
+    const field = "é".repeat(64 * 1024);
+    const headers = Array.from({ length: 256 }, (_, index) => `h${index}`).join(",");
+    expect(await collect([headers, "\n1"])).toHaveLength(1);
+    await expect(collect([headers, ",extra\n1"])).rejects.toMatchObject({
+      detail: { reason: "csv_too_many_columns" },
+    });
+    expect((await collect(["h\n", field]))[0]?.record.h).toBe(field);
+    await expect(collect(["h\n", field, "x"])).rejects.toMatchObject({
+      detail: { reason: "csv_field_too_large" },
+    });
+    await expect(collect(["h\n", Array(8).fill(field).join(",")])).rejects.toMatchObject({
+      detail: { reason: "csv_row_too_large" },
+    });
+  });
+
+  it("enforces a total raw-byte budget with the BOM and separators included", async () => {
+    const input = Buffer.from("\uFEFFh\r\né\r\n");
+    expect(await collect([input], { maxTotalBytes: input.length })).toHaveLength(1);
+    await expect(collect([input], { maxTotalBytes: input.length - 1 })).rejects.toMatchObject({
+      detail: { reason: "csv_total_too_large" },
+    });
+  });
+
+  it("streams 100,000 reviews in 500-row batches with bounded heap growth", async () => {
+    const totalRows = 100_000;
+    const chunkSize = 16 * 1024;
+    const body = "I use this every weekday and the lid has held up after washing. ".repeat(4);
+    let inputBytes = 0;
+    let emittedInputRows = 0;
+
+    function* chunks() {
+      let chunk = Buffer.alloc(chunkSize);
+      const header = "id,product_id,rating,author,title,body\r\n";
+      let offset = chunk.write(header);
+      for (let row = 0; row < totalRows; row++) {
+        emittedInputRows++;
+        const encoded = Buffer.from(
+          `${row},product-${row % 100},5,Reviewer ${row},Everyday travel mug,"${body}"\r\n`,
+        );
+        const copied = encoded.copy(chunk, offset);
+        offset += copied;
+        if (offset === chunkSize) {
+          inputBytes += chunk.length;
+          yield chunk;
+          chunk = Buffer.alloc(chunkSize);
+          offset = encoded.copy(chunk, 0, copied);
+        }
+      }
+      if (offset > 0) {
+        inputBytes += offset;
+        yield chunk.subarray(0, offset);
+      }
+    }
+
+    let count = 0;
+    let batches = 0;
+    let badBatches = 0;
+    let badRows = 0;
+    let rowsReadAtFirstBatch = 0;
+    const heapBefore = retainedHeap();
+    let peakHeap = heapBefore;
+    let peakRetainedHeap = heapBefore;
+    let samplingMs = 0;
+    const started = performance.now();
+    for await (const batch of streamCsvRecordBatches(chunks(), 500)) {
+      if (batches++ === 0) rowsReadAtFirstBatch = emittedInputRows;
+      if (batch.length !== 500) badBatches++;
+      for (const { rowIndex, record } of batch) {
+        if (rowIndex !== count || Number(record.id) !== count || record.rating !== "5") badRows++;
+        count++;
+      }
+      peakHeap = Math.max(peakHeap, process.memoryUsage().heapUsed);
+      if (count % 25_000 === 0) {
+        const sampleStarted = performance.now();
+        peakRetainedHeap = Math.max(peakRetainedHeap, retainedHeap());
+        samplingMs += performance.now() - sampleStarted;
+      }
+    }
+    const elapsedMs = performance.now() - started - samplingMs;
+    const rowsPerSecond = Math.round((count * 1000) / elapsedMs);
+    const peakHeapDeltaBytes = peakHeap - heapBefore;
+    const peakRetainedHeapDeltaBytes = peakRetainedHeap - heapBefore;
+
+    console.info(
+      JSON.stringify({
+        count,
+        batches,
+        inputBytes,
+        elapsedMs,
+        rowsPerSecond,
+        heapBefore,
+        peakHeap,
+        peakHeapDeltaBytes,
+        peakRetainedHeap,
+        peakRetainedHeapDeltaBytes,
+      }),
+    );
+    expect(rowsReadAtFirstBatch).toBeLessThan(totalRows);
+    expect({ count, batches, badBatches, badRows }).toEqual({
+      count: totalRows,
+      batches: 200,
+      badBatches: 0,
+      badRows: 0,
+    });
+    expect(rowsPerSecond).toBeGreaterThan(10_000);
+    expect(peakRetainedHeapDeltaBytes).toBeLessThan(8 * 1024 * 1024);
+  }, 30_000);
+});
