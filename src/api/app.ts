@@ -27,6 +27,7 @@ import {
   type CustomerAccountReviewsHandlerDeps,
 } from "./customer-account.ts";
 import { createGoogleFeedHandler } from "./google-feed.ts";
+import type { createHostOAuthHandler } from "./host-oauth.ts";
 import { createAdminIncentivesHandler } from "./incentives.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
@@ -53,6 +54,7 @@ export interface ReviewsAppRouterDeps {
     request: Request,
   ) => Promise<CheckoutBlockTenantBinding | null>;
   readonly webhooks?: Omit<WebhooksHandlerDeps, "requests" | "clock">;
+  readonly hostOAuth?: ReturnType<typeof createHostOAuthHandler>;
   /** Enables `POST /v1/admin/reviews/:reviewId/replies`. */
   readonly replies?: ReplyService;
   /** Enables `POST /v1/admin/imports`. */
@@ -237,6 +239,7 @@ export function createReviewsAppHandler(
     ) {
       return jsonResponse(200, deps.protectedResourceMetadata());
     }
+    if (deps.hostOAuth && path.startsWith("/v1/auth/")) return deps.hostOAuth(request);
     if (path === "/v1/checkout-blocks/render") return checkoutBlocks(request);
     if (commerceCheckoutBlocks && path === "/v1/checkout-blocks/commerce-render") {
       return commerceCheckoutBlocks(request);

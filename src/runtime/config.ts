@@ -1,6 +1,7 @@
 import { parseDeployment } from "@archwayai/host-kit";
 import { isIP } from "node:net";
 import { derivedKeyring, MIN_MASTER_BYTES } from "../domain/keyring.ts";
+import type { AiProviderConfig, AiProviderName } from "../service/ai-providers.ts";
 import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purge.ts";
 import { DEFAULT_ADMIN_API_VERSION } from "../service/host-rating-adapters.ts";
 
@@ -123,6 +124,27 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
         invalid("MAIL_PROVIDER");
     }
   }
+  function aiConfig(): (AiProviderConfig & { readonly provider: AiProviderName }) | undefined {
+    const provider = env.AI_PROVIDER;
+    if (provider === undefined) {
+      if (Object.keys(env).some((name) => name.startsWith("AI_") && env[name] !== undefined)) {
+        invalid("AI_PROVIDER");
+      }
+      return undefined;
+    }
+    if (provider !== "anthropic" && provider !== "openai") invalid("AI_PROVIDER");
+    const apiKey = required("AI_API_KEY");
+    if (Buffer.byteLength(apiKey) < 8 || PLACEHOLDER_SECRET.test(apiKey)) invalid("AI_API_KEY");
+    const model = required("AI_MODEL");
+    if (!/^[\w.:/@-]{1,128}$/.test(model)) invalid("AI_MODEL");
+    return {
+      provider,
+      apiKey,
+      model,
+      timeoutMs: number("AI_TIMEOUT_MS", 20_000, 120_000, 1000),
+      ...(env.AI_BASE_URL !== undefined ? { baseUrl: webUrl("AI_BASE_URL") } : {}),
+    };
+  }
   function hostConfig(prefix: "SHOPIFY" | "COMMERCE") {
     const clientId = required(prefix + "_CLIENT_ID");
     const clientSecret = required(prefix + "_CLIENT_SECRET");
@@ -175,6 +197,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   const shopifyApiVersion = env.SHOPIFY_API_VERSION ?? DEFAULT_ADMIN_API_VERSION;
   if (!/^\d{4}-\d{2}$/.test(shopifyApiVersion)) invalid("SHOPIFY_API_VERSION");
   const mail = mailConfig();
+  const ai = aiConfig();
   const resendWebhookSecretsList = resendWebhookSecrets();
   const shopify =
     env.SHOPIFY_CLIENT_ID !== undefined || env.SHOPIFY_CLIENT_SECRET !== undefined
@@ -237,6 +260,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     ...(cdnPurge ? { cdnPurge } : {}),
     ...(storefrontRevalidate ? { storefrontRevalidate } : {}),
     ...(mail ? { mail } : {}),
+    ...(ai ? { ai } : {}),
     ...(resendWebhookSecretsList ? { resendWebhookSecrets: resendWebhookSecretsList } : {}),
     ...(env.SES_WEBHOOK_SECRET !== undefined
       ? { sesWebhookSecret: secret("SES_WEBHOOK_SECRET") }

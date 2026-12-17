@@ -1,0 +1,434 @@
+import {
+  SHOPIFY_DEPLOYMENT,
+  createMemoryTokenCustody,
+  parseDeployment,
+  parseShopDomain,
+  parseTenantKey,
+  type HostAdapter,
+  type HostId,
+  type OAuthStateRecord,
+} from "@archwayai/host-kit";
+import { createHmac } from "node:crypto";
+import pg from "pg";
+import { describe, expect, it, vi } from "vitest";
+import { createReviewsAppHandler } from "../../src/api/app.ts";
+import { createBoundedOAuthStateStore, createHostOAuthHandler } from "../../src/api/host-oauth.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { parseRuntimeConfig } from "../../src/runtime/config.ts";
+import { composeReviewsApp } from "../../src/runtime/server.ts";
+
+const appBaseUrl = "https://reviews.example.test";
+const shop = "test-shop.myshopify.com";
+const tenantId = "b7c44656-c2c4-4468-84da-68f8f0919bcc";
+const grantedAt = new Date("2026-12-17T12:00:00.000Z");
+const accessToken = "fake-access-token";
+const refreshToken = "fake-refresh-token";
+const stateCookie = "shopify_app_state=initial; Path=/; Secure; HttpOnly";
+const clearState = "shopify_app_state=; Path=/; Max-Age=0";
+const keyring = derivedKeyring({ test: Buffer.alloc(32, 1) }, "test");
+
+function fixture({
+  host = "shopify",
+  origin = appBaseUrl,
+  priorState,
+}: {
+  host?: HostId;
+  origin?: string;
+  priorState?: "installed" | "uninstalled";
+} = {}) {
+  const deployment = parseDeployment(
+    host,
+    host === "shopify" ? "shopify" : "commerce.example.test",
+  );
+  if (!deployment.ok) throw new Error("invalid test deployment");
+  const parsed = parseTenantKey({
+    host,
+    deployment: deployment.value,
+    ...(host === "shopify"
+      ? { kind: "shop", shopId: "123456789" }
+      : { kind: "stopgap", clientId: "test-commerce-client" }),
+  });
+  if (!parsed.ok) throw new Error("invalid test tenant key");
+  const tokenMode = host === "shopify" ? "expiring" : "non-expiring";
+  const expiresAt = new Date(grantedAt.getTime() + 3600_000);
+  const begin = vi.fn(async ({ callbackPath }: { callbackPath: string }) => {
+    const headers = new Headers({
+      location: `https://${shop}/admin/oauth/authorize?state=initial&redirect_uri=${origin}${callbackPath}`,
+    });
+    headers.append("set-cookie", stateCookie);
+    headers.append("set-cookie", "host-extra=1; Path=/");
+    return new Response(null, { status: 302, headers });
+  });
+  const callback = vi.fn(async () => ({
+    session: {
+      accessToken,
+      scope: "read_orders",
+      ...(tokenMode === "expiring"
+        ? { expires: expiresAt, refreshToken, refreshTokenExpires: expiresAt }
+        : {}),
+    },
+    headers: new Headers({ "set-cookie": clearState }),
+  }));
+  const graphql = vi.fn(async () => ({
+    data: {
+      shop: { id: "gid://shopify/Shop/123456789", myshopifyDomain: shop },
+      currentAppInstallation: { accessScopes: [{ handle: "read_orders" }] },
+    },
+  }));
+  const api = {
+    auth: { begin, callback },
+    clients: {
+      Graphql: class {
+        request = graphql;
+      },
+    },
+  } as unknown as NonNullable<ReturnType<HostAdapter["api"]>>;
+  const adapter: HostAdapter = {
+    id: host,
+    deployment: deployment.value,
+    tokenMode,
+    shopProof: "header_only",
+    scopes: ["read_orders"],
+    appOrigin: origin,
+    api: () => api,
+    withRoute: (fn) => fn(),
+    browserUrl: (libraryUrl) => libraryUrl,
+    tenantKey: () => parsed,
+  };
+
+  const queryTenant = vi.fn(async () => ({ rows: priorState ? [{ id: tenantId }] : [] }));
+  const query = vi.fn(async (sql: string) => ({
+    rowCount: 1,
+    rows: sql.includes("insert into tenant")
+      ? [{ id: tenantId, version: 1 }]
+      : sql.includes("from host_install")
+        ? priorState
+          ? [
+              {
+                install_state: priorState,
+                uninstalled_at: priorState === "uninstalled" ? grantedAt : null,
+              },
+            ]
+          : []
+        : [{ version: 1 }],
+  }));
+  const release = vi.fn();
+  const pool = Object.assign(new pg.Pool(), {
+    query: queryTenant,
+    connect: vi.fn(async () => ({ query, release })),
+  });
+  const custody = createMemoryTokenCustody();
+  const handler = createHostOAuthHandler({
+    pool,
+    keyring,
+    custody,
+    clock: { now: () => grantedAt },
+    appBaseUrl: origin,
+    hosts: { [host]: adapter },
+  });
+  const path = `${origin}/v1/auth/${host}`;
+  const install = (shopInput = shop) => handler(new Request(`${path}/install?shop=${shopInput}`));
+  const finish = (cookie?: string, extraParams = "", shopInput = shop) =>
+    handler(
+      new Request(`${path}/callback?state=initial&shop=${shopInput}&code=fake-code${extraParams}`, {
+        headers: cookie ? { cookie } : {},
+      }),
+    );
+  return {
+    install,
+    finish,
+    handler,
+    begin,
+    callback,
+    graphql,
+    query,
+    queryTenant,
+    release,
+    custody,
+    tenant: parsed.value,
+    tokenMode,
+    pool,
+  };
+}
+
+function cookieFor(response: Response): string {
+  const line = response.headers.getSetCookie().find((value) => value.includes("reviews_oauth"));
+  if (!line) throw new Error("missing session cookie");
+  return line.split(";", 1)[0]!;
+}
+
+describe("standalone host OAuth", () => {
+  it("redirects with a browser-accepted __Host- session cookie and forwards all host cookies", async () => {
+    const { install } = fixture();
+    const response = await install();
+    expect(response.status).toBe(302);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const location = new URL(response.headers.get("location")!);
+    expect(location.searchParams.get("redirect_uri")).toBe(
+      `${appBaseUrl}/v1/auth/shopify/callback`,
+    );
+    expect(response.headers.getSetCookie()).toEqual([
+      expect.stringMatching(
+        /^__Host-reviews_oauth_shopify=[\w-]{43}\.[\w-]{43}; Path=\/; HttpOnly; SameSite=Lax; Secure; Max-Age=600$/,
+      ),
+      stateCookie,
+      "host-extra=1; Path=/",
+    ]);
+  });
+
+  it("scopes the HTTP loopback cookie to the host auth routes", async () => {
+    const response = await fixture({ origin: "http://localhost:3000" }).install();
+    expect(response.headers.getSetCookie()[0]).toMatch(
+      /^reviews_oauth_shopify=.*; Path=\/v1\/auth\/shopify; HttpOnly; SameSite=Lax; Max-Age=600$/,
+    );
+  });
+
+  it("rejects missing and altered session cookies before reading install state", async () => {
+    const { install, finish, callback, queryTenant } = fixture();
+    const cookie = cookieFor(await install());
+    for (const invalid of [
+      undefined,
+      cookie.replace(/\.(.)/, (_, first) => `.${first === "A" ? "B" : "A"}`),
+    ]) {
+      const response = await finish(invalid);
+      expect(response.status).toBe(401);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual({ error: "invalid_session" });
+    }
+    expect(callback).not.toHaveBeenCalled();
+    expect(queryTenant).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { host: "shopify", priorState: undefined },
+    { host: "shopify", priorState: "uninstalled" },
+    { host: "commerce", priorState: "installed" },
+  ] as const)(
+    "stores a $host grant when prior state is $priorState",
+    async ({ host, priorState }) => {
+      const { install, finish, callback, query, custody, tenant, tokenMode } = fixture({
+        host,
+        ...(priorState ? { priorState } : {}),
+      });
+      const cookie = `${cookieFor(await install())}; shopify_app_state=initial`;
+      const result = await finish(cookie);
+      expect(result.status).toBe(200);
+      expect(result.headers.get("cache-control")).toBe("no-store");
+      expect(result.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(result.headers.getSetCookie()).toEqual([
+        expect.stringContaining(
+          `reviews_oauth_${host}=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0`,
+        ),
+        clearState,
+      ]);
+      const responseBody = await result.text();
+      expect(JSON.parse(responseBody)).toEqual({
+        ok: true,
+        host,
+        shop,
+        scopes: ["read_orders"],
+        tokenMode,
+        grantedAt: grantedAt.toISOString(),
+      });
+      expect(responseBody).not.toContain(accessToken);
+      expect(responseBody).not.toContain(refreshToken);
+      expect((await custody.get({ tenant, app: "reviews" }))?.accessToken.reveal()).toBe(
+        accessToken,
+      );
+
+      const installWrite = query.mock.calls.find(([sql]) =>
+        sql.includes("insert into host_install"),
+      );
+      expect(installWrite?.[0]).toContain("uninstalled_at = null");
+      expect(query.mock.calls.map(([sql]) => sql)).toEqual(
+        expect.arrayContaining([
+          "begin",
+          expect.stringContaining("set_config('app.tenant_id'"),
+          "commit",
+        ]),
+      );
+      expect(query.mock.calls.some(([sql]) => sql.includes("insert into publish_policy"))).toBe(
+        !priorState,
+      );
+      const replay = await finish(cookie);
+      expect(replay.status).toBe(401);
+      expect(await replay.json()).toEqual({ error: "unknown_state" });
+      expect(callback).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("uses safe error codes for invalid shops and failures in the host adapter", async () => {
+    const { install, begin, finish, callback } = fixture();
+    const invalid = await install("invalid.example.test");
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toEqual({ error: "invalid_shop" });
+
+    begin.mockRejectedValueOnce(new Error("private upstream response"));
+    const beginError = await install();
+    expect(beginError.status).toBe(502);
+    expect(beginError.headers.get("cache-control")).toBe("no-store");
+    expect(await beginError.json()).toEqual({ error: "begin_failed" });
+    expect(beginError.headers.getSetCookie()).toEqual([]);
+
+    callback.mockRejectedValueOnce(new Error("private upstream response"));
+    const callbackError = await finish(cookieFor(await install()));
+    expect(callbackError.status).toBe(502);
+    expect(callbackError.headers.get("cache-control")).toBe("no-store");
+    expect(await callbackError.json()).toEqual({ error: "callback_failed" });
+  });
+
+  it("rolls back tenant changes when the install write fails", async () => {
+    const { install, finish, query, release } = fixture();
+    const implementation = query.getMockImplementation()!;
+    query.mockImplementation(async (sql) => {
+      if (sql.includes("insert into host_install")) throw new Error("private database failure");
+      return implementation(sql);
+    });
+    const response = await finish(cookieFor(await install()));
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ error: "install_failed" });
+    expect(query.mock.calls.map(([sql]) => sql)).toContain("rollback");
+    expect(query.mock.calls.map(([sql]) => sql)).not.toContain("commit");
+    expect(release).toHaveBeenCalled();
+  });
+
+  it("does not mount OAuth for an unconfigured host", async () => {
+    const response = await fixture().handler(
+      new Request(`${appBaseUrl}/v1/auth/commerce/install?shop=${shop}`),
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it("rejects ambiguous callback query parameters without spending the state", async () => {
+    const { install, finish, callback } = fixture();
+    const cookie = cookieFor(await install());
+    const ambiguous = await finish(cookie, "&code=another");
+    expect(ambiguous.status).toBe(400);
+    expect(await ambiguous.json()).toEqual({ error: "invalid_query" });
+    expect(callback).not.toHaveBeenCalled();
+    expect((await finish(cookie)).status).toBe(200);
+  });
+
+  it("refuses to replace the Commerce registration grant with a different shop", async () => {
+    const { install, finish, custody, tenant, query } = fixture({ host: "commerce" });
+    expect((await finish(cookieFor(await install()))).status).toBe(200);
+    const grant = { tenant, app: "reviews" };
+    const firstRecord = await custody.get(grant);
+    const other = "different-shop.myshopify.com";
+    const response = await finish(cookieFor(await install(other)), "", other);
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ error: "custody_failed" });
+    expect((await custody.get(grant))?.grantId).toBe(firstRecord?.grantId);
+    expect(
+      query.mock.calls.filter(([sql]) => sql.includes("insert into host_install")),
+    ).toHaveLength(1);
+  });
+});
+
+it.each(["shopify", "commerce"] as const)(
+  "composes a working %s route with the configured host SDK and guarded transport",
+  async (host) => {
+    const { pool, custody } = fixture();
+    const prefix = host.toUpperCase();
+    const clientSecret = "test-app-credential-for-mocked-host";
+    const commerceOrigin = "https://commerce.example.test";
+    const config = parseRuntimeConfig({
+      DATABASE_URL: "postgresql://localhost/reviews",
+      APP_BASE_URL: appBaseUrl,
+      KEYRING_JSON: JSON.stringify({ primary: Buffer.alloc(32, 3).toString("base64") }),
+      KEYRING_PRIMARY_KEY_ID: "primary",
+      CHECKOUT_SIGNING_SECRET: "test-checkout-signing-key-only-unused",
+      SENDER_HMAC_SECRET: "test-sender-signing-key-only-unused",
+      [`${prefix}_CLIENT_ID`]: "test-client-id",
+      [`${prefix}_CLIENT_SECRET`]: clientSecret,
+      [`${prefix}_SCOPES`]: "read_orders",
+      ...(host === "commerce" ? { COMMERCE_API_ORIGIN: commerceOrigin } : {}),
+    });
+    const app = createReviewsAppHandler(composeReviewsApp(pool, config, undefined, { custody }));
+    const origin = host === "commerce" ? commerceOrigin : `https://${shop}`;
+    const fetchHost = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const outgoing = new Request(input, init);
+      const target = new URL(outgoing.url);
+      expect(target.origin).toBe(origin);
+      expect(outgoing.redirect).toBe("error");
+      if (target.pathname === "/admin/oauth/access_token") {
+        return Response.json({
+          access_token: accessToken,
+          scope: "read_orders",
+          ...(host === "shopify"
+            ? { expires_in: 3600, refresh_token: refreshToken, refresh_token_expires_in: 86400 }
+            : {}),
+        });
+      }
+      expect(target.pathname).toMatch(/^\/admin\/api\/[^/]+\/graphql\.json$/);
+      return Response.json({
+        data: {
+          shop: { id: "gid://shopify/Shop/123456789", myshopifyDomain: shop },
+          currentAppInstallation: { accessScopes: [{ handle: "read_orders" }] },
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetchHost);
+    try {
+      const authUrl = `${appBaseUrl}/v1/auth/${host}`;
+      const headers = {
+        "user-agent":
+          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+      };
+      const begin = await app(new Request(`${authUrl}/install?shop=${shop}`, { headers }));
+      expect(begin.status).toBe(302);
+      const location = new URL(begin.headers.get("location")!);
+      expect(location.origin).toBe(origin);
+      const state = location.searchParams.get("state");
+      expect(state).toBeTruthy();
+      const signedQuery = `code=test-code&shop=${shop}&state=${state}&timestamp=${Math.floor(Date.now() / 1000)}`;
+      const hmac = createHmac("sha256", clientSecret).update(signedQuery).digest("hex");
+      const cookie = begin.headers
+        .getSetCookie()
+        .map((line) => line.split(";", 1)[0])
+        .join("; ");
+      const callback = await app(
+        new Request(`${authUrl}/callback?${signedQuery}&hmac=${hmac}`, {
+          headers: { ...headers, cookie },
+        }),
+      );
+      expect(await callback.json()).toMatchObject({
+        ok: true,
+        host,
+        shop,
+        scopes: ["read_orders"],
+      });
+      expect(callback.status).toBe(200);
+      expect(fetchHost).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it("evicts expired and excess OAuth states and consumes each state only once", async () => {
+  let now = grantedAt.getTime();
+  const store = createBoundedOAuthStateStore({ now: () => new Date(now), capacity: 2 });
+  const domain = parseShopDomain(shop);
+  if (!domain.ok) throw new Error("invalid test shop");
+  const record = (state: string, expiresAt: number): OAuthStateRecord => ({
+    state,
+    expiresAt: new Date(expiresAt),
+    sessionId: "test-session",
+    host: "shopify",
+    deployment: SHOPIFY_DEPLOYMENT,
+    shop: domain.value,
+    app: "reviews",
+    tokenMode: "expiring",
+  });
+  await store.put(record("first", now + 100));
+  await store.put(record("second", now + 100));
+  await store.put(record("third", now + 10));
+  expect(await store.take("first")).toBeUndefined();
+  now += 10;
+  await store.put(record("fourth", now + 100));
+  expect(await store.take("third")).toBeUndefined();
+  expect((await store.take("second"))?.state).toBe("second");
+  expect(await store.take("second")).toBeUndefined();
+  expect((await store.take("fourth"))?.state).toBe("fourth");
+});

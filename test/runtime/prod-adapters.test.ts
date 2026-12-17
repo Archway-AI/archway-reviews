@@ -1,3 +1,4 @@
+import { createMemoryTokenCustody } from "@archwayai/host-kit";
 import { randomSecret, signedWebhook } from "@archwayai/host-kit/testing";
 import {
   ActiveDispatchInFlightError,
@@ -6,6 +7,7 @@ import {
   type MailProviderSendPayload,
 } from "@archwayai/sender-port";
 import { createHash, createHmac, randomBytes } from "node:crypto";
+import pg from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { signSesFeedback } from "../../src/api/webhooks.ts";
@@ -17,6 +19,7 @@ import {
   createSesMailProvider,
 } from "../../src/service/mail-providers.ts";
 import { createPgFeedbackDedupeStore } from "../../src/service/sender-stores.ts";
+import * as tokenCustody from "../../src/store/token-custody.ts";
 import { createWorld, lead, reviewInput, TestClock } from "../support/world.ts";
 
 const apiKey = randomSecret();
@@ -261,6 +264,142 @@ it("validates optional cache settings, preserving a zero browser lifetime", () =
     serviceId: "service_1",
     apiKey,
     endpoint: "http://localhost:1234/api",
+  });
+});
+
+describe("runtime AI and token custody", () => {
+  const aiEnv = {
+    AI_PROVIDER: "openai",
+    AI_API_KEY: apiKey,
+    AI_MODEL: "vendor/model:2026-12@1",
+  };
+
+  it("keeps AI optional", () => {
+    expect(parseRuntimeConfig(base).ai).toBeUndefined();
+  });
+
+  it.each(["anthropic", "openai"])("parses AI configuration for %s", (provider) => {
+    const ai = parseRuntimeConfig({ ...base, ...aiEnv, AI_PROVIDER: provider }).ai;
+    expect(ai).toMatchObject({
+      provider,
+      model: aiEnv.AI_MODEL,
+      timeoutMs: 20_000,
+    });
+    expect(ai?.apiKey === apiKey).toBe(true);
+  });
+
+  it.each([1_000, 120_000])("accepts timeout %i and an optional base URL", (timeoutMs) => {
+    const baseUrl = "https://ai.example.org/proxy";
+    expect(
+      parseRuntimeConfig({
+        ...base,
+        ...aiEnv,
+        AI_BASE_URL: baseUrl,
+        AI_TIMEOUT_MS: String(timeoutMs),
+      }).ai,
+    ).toMatchObject({ timeoutMs, baseUrl });
+  });
+
+  it.each([
+    [{ AI_PROVIDER: undefined, AI_API_KEY: apiKey }, "AI_PROVIDER"],
+    [
+      { AI_PROVIDER: undefined, AI_MODEL: undefined, AI_API_KEY: undefined, AI_TIMEOUT_MS: "" },
+      "AI_PROVIDER",
+    ],
+    [
+      {
+        AI_PROVIDER: undefined,
+        AI_MODEL: undefined,
+        AI_API_KEY: undefined,
+        AI_FUTURE_SETTING: "enabled",
+      },
+      "AI_PROVIDER",
+    ],
+    [{ AI_PROVIDER: "other" }, "AI_PROVIDER"],
+    [{ AI_PROVIDER: "" }, "AI_PROVIDER"],
+    [{ AI_API_KEY: undefined }, "AI_API_KEY"],
+    [{ AI_API_KEY: "" }, "AI_API_KEY"],
+    [{ AI_API_KEY: "short" }, "AI_API_KEY"],
+    [{ AI_API_KEY: "REPLACE_WITH_AI_API_KEY" }, "AI_API_KEY"],
+    [{ AI_API_KEY: "change_me_ai_api_key" }, "AI_API_KEY"],
+    [{ AI_MODEL: undefined }, "AI_MODEL"],
+    [{ AI_MODEL: "bad model" }, "AI_MODEL"],
+    [{ AI_MODEL: "a".repeat(129) }, "AI_MODEL"],
+    [{ AI_BASE_URL: "http://ai.example.org" }, "AI_BASE_URL"],
+    [{ AI_BASE_URL: "https://ai.example.org/?secret=fixture" }, "AI_BASE_URL"],
+    [{ AI_TIMEOUT_MS: "999" }, "AI_TIMEOUT_MS"],
+    [{ AI_TIMEOUT_MS: "120001" }, "AI_TIMEOUT_MS"],
+    [{ AI_TIMEOUT_MS: "1000.5" }, "AI_TIMEOUT_MS"],
+  ] as const)("rejects invalid AI configuration (%#)", (overrides, name) => {
+    expect(() => parseRuntimeConfig({ ...base, ...aiEnv, ...overrides })).toThrow(name);
+  });
+
+  it("uses PostgreSQL token custody unless an override is supplied", async () => {
+    const pool = new pg.Pool();
+    const clock = new TestClock();
+    const config = parseRuntimeConfig(base);
+    const createCustody = vi.spyOn(tokenCustody, "createPostgresTokenCustody");
+    try {
+      composeReviewsApp(pool, config, clock);
+      expect(createCustody).toHaveBeenCalledExactlyOnceWith({
+        pool,
+        clock,
+        keyring: config.keyring,
+      });
+
+      createCustody.mockClear();
+      composeReviewsApp(pool, config, clock, { custody: createMemoryTokenCustody() });
+      expect(createCustody).not.toHaveBeenCalled();
+    } finally {
+      createCustody.mockRestore();
+      await pool.end();
+    }
+  });
+
+  it("enables the configured AI providers for the app and MCP and keeps per-provider overrides", async () => {
+    const pool = new pg.Pool();
+    const config = parseRuntimeConfig({ ...base, ...aiEnv });
+    const summary = {
+      summaryText: "Buyers value the durable fabric.",
+      positiveThemes: ["Durable fabric"],
+      criticalThemes: [],
+    };
+    const draftBody = "Thank you for sharing your feedback.";
+    const send = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        Response.json({ choices: [{ message: { content: JSON.stringify(summary) } }] }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ choices: [{ message: { content: JSON.stringify({ draftBody }) } }] }),
+      );
+    try {
+      const deps = composeReviewsApp(pool, config);
+      expect(deps.mcp.listTools().map(({ name }) => name)).toEqual(
+        expect.arrayContaining(["reviews_ai_summary_generate", "reviews_ai_reply_draft"]),
+      );
+      const review = {
+        id: "review-1",
+        revision: 1,
+        rating: 5,
+        title: "Durable",
+        body: "Fabric holds up well.",
+      };
+      await expect(deps.aiSummarizeProvider?.([review])).resolves.toMatchObject(summary);
+      await expect(deps.aiDraftProvider?.(review)).resolves.toBe(draftBody);
+      expect(send.mock.calls.map(([url]) => url)).toEqual([
+        "https://api.openai.com/v1/chat/completions",
+        "https://api.openai.com/v1/chat/completions",
+      ]);
+
+      const aiDraftProvider = vi.fn(async () => "Injected draft.");
+      const overridden = composeReviewsApp(pool, config, undefined, { aiDraftProvider });
+      expect(overridden.aiDraftProvider).toBe(aiDraftProvider);
+      expect(overridden.aiSummarizeProvider).toBeTypeOf("function");
+    } finally {
+      send.mockRestore();
+      await pool.end();
+    }
   });
 });
 
