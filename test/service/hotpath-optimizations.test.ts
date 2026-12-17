@@ -586,6 +586,26 @@ describe("10x runtime hot-path optimizations", () => {
       );
       expect(wrongHost.rows).toHaveLength(0);
 
+      // A NOBYPASSRLS caller creating a pg_temp.host_install shadow table cannot bypass installation checks.
+      await rlsClient.query(`
+        create temp table host_install (
+          tenant_id uuid,
+          host text,
+          install_state text,
+          uninstalled_at timestamptz
+        ) on commit drop
+      `);
+      await rlsClient.query(
+        `insert into pg_temp.host_install (tenant_id, host, install_state, uninstalled_at)
+         values ($1, 'commerce', 'installed', null)`,
+        [uninstalledTenant.id],
+      );
+      const shadowed = await rlsClient.query<{ tenant_id: string }>(
+        "select tenant_id from resolve_installed_commerce_tenant($1, $2)",
+        ["uninstalled-org", uninstalledTenant.id],
+      );
+      expect(shadowed.rows).toHaveLength(0);
+
       await rlsClient.query("rollback");
     } finally {
       rlsClient.release();
@@ -681,5 +701,134 @@ describe("10x runtime hot-path optimizations", () => {
     } finally {
       process.off("warning", onWarning);
     }
+  });
+
+  it("keeps store_rating_summary consistent after a partial multi-chunk import failure, handles >4KiB author names, and serializes concurrent deltas with refreshes", async () => {
+    const tenant = await w.tenant("partial-import-and-lock.myshopify.com");
+    const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+    const importer = createImportService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      resolveProductId: ({ productId }) => productId,
+    });
+
+    // Seed an existing store_rating_summary with 1 published review first.
+    const { reviewId: seedId } = await w.core.submitReview(
+      tenant.id,
+      reviewInput({
+        subject: { kind: "product", productId: "prod-large-name" },
+        content: {
+          title: "Long name",
+          body: "Published with an oversized author display name.",
+          rating: 4,
+        },
+        // >4 KiB random-ish noncompressible string verifies B-tree index excludes unbounded display fields.
+        author: {
+          customerId: "cust-long",
+          displayName: Array.from({ length: 200 }, (_, i) => `${randomUUID()}-${i}`).join(" "),
+          email: "long@example.com",
+        },
+      }),
+    );
+    await w.decide(tenant.id, seedId, { action: "publish" }, lead, "long-name-pub");
+
+    // Stream chunk 1 (2 published reviews) then throw on chunk 2: summary must reflect all 3 committed reviews.
+    async function* failingChunks(): AsyncGenerator<readonly NormalizedImportRow[]> {
+      yield [
+        {
+          source: "import_judgeme",
+          sourceId: "chunk1-a",
+          subjectKind: "product",
+          productId: "prod-partial",
+          productHandle: null,
+          sku: null,
+          title: "Chunk 1 A",
+          body: "First committed review before later chunk fails.",
+          rating: 5,
+          submittedAt: new Date(Date.UTC(2026, 10, 10, 10, 0, 0)),
+          authorName: "First",
+          authorEmail: "first@example.com",
+          sourceStatus: "published",
+          replyBody: null,
+          replyDate: null,
+          replyIsPublic: true,
+          imageUrls: [],
+          vendorVerifiedClaim: false,
+        },
+        {
+          source: "import_judgeme",
+          sourceId: "chunk1-b",
+          subjectKind: "product",
+          productId: "prod-partial",
+          productHandle: null,
+          sku: null,
+          title: "Chunk 1 B",
+          body: "Second committed review before later chunk fails.",
+          rating: 3,
+          submittedAt: new Date(Date.UTC(2026, 10, 10, 10, 5, 0)),
+          authorName: "Second",
+          authorEmail: "second@example.com",
+          sourceStatus: "published",
+          replyBody: null,
+          replyDate: null,
+          replyIsPublic: true,
+          imageUrls: [],
+          vendorVerifiedClaim: false,
+        },
+      ];
+      throw new Error("simulated chunk 2 stream failure");
+    }
+
+    await expect(
+      importer.importNormalizedStream(tenant.id, {
+        source: "import_judgeme",
+        fileHash: `partial-fail-${randomUUID()}`,
+        chunks: failingChunks(),
+      }),
+    ).rejects.toThrow("simulated chunk 2 stream failure");
+
+    const afterPartial = await withTenantTransaction(w.pool, tenant.id, (db) =>
+      readStoreRatingSummary(db, tenant.id, w.clock.now()),
+    );
+    expect(afterPartial.publishedCount).toBe(3);
+    expect(afterPartial.averageRating).toBeCloseTo((4 + 5 + 3) / 3, 10);
+
+    // Interleave concurrent decides (applyStoreRatingSummaryDelta) with full refreshes.
+    const pendingIds: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      const { reviewId } = await w.core.submitReview(
+        tenant.id,
+        reviewInput({
+          subject: { kind: "product", productId: "prod-race" },
+          content: {
+            title: `Race ${i}`,
+            body: `Concurrent delta vs refresh body ${i}.`,
+            rating: 5,
+          },
+        }),
+      );
+      pendingIds.push(reviewId);
+    }
+    await Promise.all([
+      ...pendingIds.map((id, idx) =>
+        w.decide(tenant.id, id, { action: "publish" }, lead, `race-pub-${idx}`),
+      ),
+      ...Array.from({ length: 4 }, () =>
+        withTenantTransaction(w.pool, tenant.id, (db) =>
+          refreshStoreRatingSummary(db, tenant.id, w.clock.now()),
+        ),
+      ),
+    ]);
+
+    const live = await withTenantTransaction(w.pool, tenant.id, (db) =>
+      readStoreRatingSummary(db, tenant.id, w.clock.now()),
+    );
+    const recomputed = await withTenantTransaction(w.pool, tenant.id, (db) =>
+      refreshStoreRatingSummary(db, tenant.id, w.clock.now()),
+    );
+    expect(live.publishedCount).toBe(11);
+    expect(live).toEqual(recomputed);
   });
 });

@@ -32,7 +32,7 @@ import {
   type ScreeningState,
 } from "../domain/screening.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
-import { refreshStoreRatingSummary } from "../store/checkout-cro.ts";
+import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
 import { activePolicy } from "../store/tenants.ts";
@@ -688,6 +688,36 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               now,
             }));
             await enqueueMany(db, outboxItems);
+
+            // Keep `store_rating_summary` atomically consistent with every committed published
+            // chunk so a later chunk failure can never leave committed rows missing from the rollup.
+            let verifiedDelta = 0;
+            let ratingDelta = 0;
+            let verifiedRatingDelta = 0;
+            const histDelta: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+            for (const p of publishedPlans) {
+              const rating = p.publishedRating;
+              if (rating !== null && rating >= 1 && rating <= 5) {
+                ratingDelta += rating;
+                histDelta[rating - 1] = (histDelta[rating - 1] ?? 0) + 1;
+                if (p.prep.verifiedOrder) {
+                  verifiedDelta += 1;
+                  verifiedRatingDelta += rating;
+                }
+              }
+            }
+            const updated = await applyStoreRatingSummaryDelta(db, {
+              tenantId,
+              countDelta: publishedPlans.length,
+              verifiedDelta,
+              ratingDelta,
+              verifiedRatingDelta,
+              histDelta,
+              now,
+            });
+            if (!updated) {
+              await refreshStoreRatingSummary(db, tenantId, now);
+            }
           }
         }
 
@@ -766,7 +796,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       };
 
       await withTenantTransaction(pool, tenantId, async (db) => {
-        await refreshStoreRatingSummary(db, tenantId, clock.now());
         await db.query(
           `update import_batch
            set status = 'completed', counts = $2::jsonb, unmapped = $3::jsonb, finished_at = $4

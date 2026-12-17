@@ -76,22 +76,29 @@ export async function refreshStoreRatingSummary(
 }
 
 /**
- * Applies an O(1) incremental delta to `store_rating_summary` when a review enters, exits, or
- * updates its published rating. Returns `true` if the summary row was updated in-place, or `false`
- * if the row does not exist yet (or would underflow, signaling a full `refreshStoreRatingSummary`).
+ * Applies an O(1) incremental delta to `store_rating_summary` when one or more reviews enter,
+ * exit, or update their published rating. Serializes with `refreshStoreRatingSummary` via the same
+ * transaction-scoped advisory lock so concurrent refreshes cannot overwrite committed deltas.
+ * Returns `true` if the summary row was updated in-place, or `false` if the row does not exist yet
+ * (or would underflow, signaling a full `refreshStoreRatingSummary`).
  */
 export async function applyStoreRatingSummaryDelta(
   db: Pick<Db, "query">,
   input: {
     readonly tenantId: string;
-    readonly countDelta: -1 | 0 | 1;
-    readonly verifiedDelta: -1 | 0 | 1;
+    readonly countDelta: number;
+    readonly verifiedDelta: number;
     readonly ratingDelta: number;
     readonly verifiedRatingDelta: number;
     readonly histDelta: readonly [number, number, number, number, number];
     readonly now: Date;
   },
 ): Promise<boolean> {
+  // Separate lock statement guarantees a fresh MVCC snapshot if a concurrent refresh just inserted/updated the row.
+  await db.query(
+    "select pg_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0))",
+    [input.tenantId],
+  );
   const { rowCount } = await db.query(
     `update store_rating_summary
      set published_count = published_count + $2,

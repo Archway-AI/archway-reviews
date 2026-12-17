@@ -19,17 +19,10 @@ where r.state = 'published'
 
 -- 2. Covering partial index for public storefront PDP pagination and index-only product rating
 --    histograms (eliminates full `review_revision` seq scan on every PDP read).
+--    Includes only bounded fixed-size columns so unbounded display fields can never exceed B-tree tuple limits.
 create index if not exists review_public_product_order
   on review (tenant_id, product_id, submitted_at desc, id desc)
-  include (
-    published_revision,
-    published_rating,
-    author_display_name,
-    app_verification_status,
-    affiliation,
-    incentive,
-    language
-  )
+  include (published_revision, published_rating)
   where state = 'published' and subject_kind = 'product';
 
 -- 3. Partial B-tree indexes for Checkout CRO top published quote lookups: O(log N) seek per
@@ -77,6 +70,7 @@ create index if not exists checkout_cro_exposure_tenant_cart
 
 -- 7. Narrow SECURITY DEFINER lookup resolving an active, installed Commerce tenant in one query
 --    without weakening FORCE ROW LEVEL SECURITY on `host_install`.
+--    Places `pg_temp` last and schema-qualifies tables so callers cannot shadow `host_install`.
 create or replace function resolve_installed_commerce_tenant(
   p_org_key text,
   p_org_uuid uuid
@@ -84,10 +78,10 @@ create or replace function resolve_installed_commerce_tenant(
 returns table (tenant_id uuid)
 language sql
 security definer
-set search_path = public
+set search_path = pg_catalog, public, pg_temp
 as $$
   select t.id as tenant_id
-  from tenant t
+  from public.tenant t
   where t.host = 'commerce'
     and t.uninstalled_at is null
     and (
@@ -96,7 +90,7 @@ as $$
     )
     and exists (
       select 1
-      from host_install i
+      from public.host_install i
       where i.tenant_id = t.id
         and i.host = 'commerce'
         and i.install_state = 'installed'
