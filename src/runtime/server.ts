@@ -495,17 +495,17 @@ export function composeReviewsApp(
       );
       const tenantId = rows[0]?.id;
       if (!tenantId) return null;
-      const inactive = await withTenantTransaction(pool, tenantId, async (db) => {
+      const installed = await withTenantTransaction(pool, tenantId, async (db) => {
         const res = await db.query(
           `select 1 from host_install
            where tenant_id = $1 and host = 'commerce'
-             and (install_state <> 'installed' or uninstalled_at is not null)
+             and install_state = 'installed' and uninstalled_at is null
            limit 1`,
           [tenantId],
         );
         return (res.rowCount ?? 0) > 0;
       });
-      if (inactive) return null;
+      if (!installed) return null;
       return {
         tenantId,
         signingSecret: commerce ? commerce.clientSecret : tenantSecret(tenantId),

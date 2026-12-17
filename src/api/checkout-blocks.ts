@@ -202,18 +202,15 @@ export function createCommerceCheckoutBlocksHandler(
     }
     if (!isRecord(parsed)) return respond(400, { error: "invalid_json" });
 
-    // Refuse header/body tenant confusion before evaluating blocks.
+    // Bind the signed payload to the exact tenant & app headers so a signed body cannot be
+    // replayed across tenants even under a shared Commerce client secret.
     if (
-      parsed.orgId !== undefined &&
-      (typeof parsed.orgId !== "string" ||
-        parsed.orgId.trim().toLowerCase() !== headerOrgId.toLowerCase())
+      typeof parsed.orgId !== "string" ||
+      parsed.orgId.trim().toLowerCase() !== headerOrgId.toLowerCase()
     ) {
       return respond(401, { error: "unauthorized" });
     }
-    if (
-      parsed.clientId !== undefined &&
-      (typeof parsed.clientId !== "string" || parsed.clientId.trim() !== headerClientId)
-    ) {
+    if (typeof parsed.clientId !== "string" || parsed.clientId.trim() !== headerClientId) {
       return respond(401, { error: "unauthorized" });
     }
 

@@ -292,6 +292,13 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
     const tenant = await deps.core.createTenant({ host: "commerce", shopKey: orgId });
     tenantId = tenant.id;
     tenantPublicKey = tenant.publicKey;
+    await withTenantTransaction(w.pool, tenantId, (db) =>
+      db.query(
+        `insert into host_install (tenant_id, host, shop_domain, install_state, installed_at, updated_at)
+         values ($1, 'commerce', $2, 'installed', now(), now())`,
+        [tenantId, orgId],
+      ),
+    );
     checkoutSigningSecret = (await deps.resolveCheckoutTenant(
       new Request(baseEnv.APP_BASE_URL, { headers: { "x-archway-public-key": tenantPublicKey } }),
     ))!.signingSecret;
@@ -352,6 +359,33 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
     await deps.core.applyProfile(tenantId, profile, plan, lead);
     profile = (await deps.core.exportProfile(tenantId)).profile;
 
+    // Seed a HIGHER-rated (5-star) review on another product so matching product "101" (4-star)
+    // via `gid://shopify/Product/101` strictly proves GID-to-numeric matching rather than fallback.
+    const { reviewId: otherReviewId } = await deps.core.submitReview(
+      tenantId,
+      reviewInput({
+        subject: { kind: "product", productId: "999" },
+        content: {
+          title: "Unrelated five-star item",
+          body: "Unrelated store-wide top review that must not win when cart has product 101.",
+          rating: 5,
+        },
+        author: { displayName: "StoreFallback" },
+        verification: {
+          status: "verified_buyer",
+          method: "signed_link",
+          verifiedAt: w.clock.now(),
+        },
+      }),
+    );
+    await deps.core.decide(
+      tenantId,
+      otherReviewId,
+      { action: "publish", revision: 1 },
+      lead,
+      "pub-999",
+    );
+
     const { reviewId } = await deps.core.submitReview(
       tenantId,
       reviewInput({
@@ -359,7 +393,7 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
         content: {
           title: "Keepsake quality",
           body: "Our five-year-old asks to read this personalized book every night.",
-          rating: 5,
+          rating: 4,
         },
         author: { displayName: "Morgan" },
         verification: {
@@ -562,12 +596,33 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
       ).status,
     ).toBe(401);
 
+    // Missing orgId or clientId in signed payload (prevents cross-tenant replay under shared secret)
+    const { orgId: _dropOrg, ...withoutOrgId } = validPayload;
+    expect((await app(signedCommerceRequest(withoutOrgId))).status).toBe(401);
+    const { clientId: _dropClient, ...withoutClientId } = validPayload;
+    expect((await app(signedCommerceRequest(withoutClientId))).status).toBe(401);
+
+    // Provisioned commerce tenant without an installed host_install row is denied.
+    const uninstalledOrg = "00000000-0000-4000-8000-000000000002";
+    await w.core.createTenant({ host: "commerce", shopKey: uninstalledOrg });
+    expect(
+      (
+        await app(
+          signedCommerceRequest(
+            { ...validPayload, orgId: uninstalledOrg },
+            { orgId: uninstalledOrg },
+          ),
+        )
+      ).status,
+    ).toBe(401);
+
     // Uninstalled commerce host_install denies rendering.
     await withTenantTransaction(w.pool, tenantId, (db) =>
       db.query(
-        `insert into host_install (tenant_id, host, shop_domain, install_state, installed_at, updated_at, uninstalled_at)
-         values ($1, 'commerce', $2, 'uninstalled', now(), now(), now())`,
-        [tenantId, orgId],
+        `update host_install
+         set install_state = 'uninstalled', uninstalled_at = now(), updated_at = now()
+         where tenant_id = $1 and host = 'commerce'`,
+        [tenantId],
       ),
     );
     expect((await app(signedCommerceRequest(validPayload))).status).toBe(401);
