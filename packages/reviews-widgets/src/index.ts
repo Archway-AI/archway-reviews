@@ -19,6 +19,8 @@ export interface WidgetReviewItem {
   readonly media: readonly {
     readonly id: string;
     readonly kind: string;
+    readonly url?: string | null;
+    readonly posterUrl?: string | null;
     readonly width: number | null;
     readonly height: number | null;
   }[];
@@ -149,6 +151,22 @@ export function renderStarBadgeHtml(summary: {
   return `<div class="archway-reviews-badge" data-rating="${escapeHtml(avg)}" data-count="${summary.count}"><span aria-label="${escapeHtml(avg)} out of 5 stars">${stars}</span> <strong>${escapeHtml(avg)}</strong> <span>(${summary.count.toLocaleString("en-US")} reviews)</span></div>`;
 }
 
+function safeMediaUrl(url: string | null | undefined): string {
+  if (!url || /[\\\p{Cc}]/u.test(url)) return "";
+  if (url.startsWith("/") && !url.startsWith("//")) return escapeHtml(url);
+  if (!/^https:\/\/[^/\s]/i.test(url) || !URL.canParse(url)) return "";
+  return escapeHtml(url);
+}
+
+function renderMedia(item: WidgetReviewItem["media"][number]): string {
+  const src = safeMediaUrl(item.url);
+  if (!src) return "";
+  if (item.kind === "image") return `<img loading="lazy" src="${src}" alt="Customer review photo">`;
+  if (item.kind !== "video") return "";
+  const poster = safeMediaUrl(item.posterUrl);
+  return `<video controls preload="metadata" playsinline src="${src}"${poster ? ` poster="${poster}"` : ""}></video>`;
+}
+
 /**
  * Shared SSR HTML renderer for published reviews. Every user field is strictly HTML-escaped;
  * every review carries `#review-{id}` for Google Product Reviews `review_url` anchors (§8).
@@ -179,10 +197,105 @@ export function renderReviewListHtml(reviews: readonly WidgetReviewItem[]): stri
         )
         .join("");
       const stars = `${"★".repeat(r.rating)}${"☆".repeat(5 - r.rating)}`;
-      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${r.rating}"><header><span aria-label="${r.rating} out of 5 stars">${stars}</span> <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${replies}</article>`;
+      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${r.rating}"><header><span aria-label="${r.rating} out of 5 stars">${stars}</span> <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${r.media.map(renderMedia).join("")}${replies}</article>`;
     })
     .join("");
   return `<section class="archway-reviews-list">${items}</section>`;
+}
+
+export { renderReviewListHtml as renderReviewsListHtml };
+
+export interface WidgetAiSummary {
+  readonly summaryText: string;
+  readonly sourceReviewCount: number;
+  readonly minRatingSeen: number;
+  readonly maxRatingSeen: number;
+  readonly positiveThemes: readonly string[];
+  readonly criticalThemes: readonly string[];
+}
+
+function themePills(themes: readonly string[]): string {
+  return (
+    themes.map((theme) => `<span class="archway-theme">${escapeHtml(theme)}</span>`).join(" ") ||
+    "—"
+  );
+}
+
+export function renderAiSummaryHtml(summary: WidgetAiSummary): string {
+  const span = `${summary.minRatingSeen}–${summary.maxRatingSeen}★`;
+  return `<section class="archway-ai-summary">
+    <h3>AI review summary</h3>
+    <p class="tabular-nums">${safeCount(summary.sourceReviewCount)} reviews · ${escapeHtml(span)}</p>
+    <p>${escapeHtml(summary.summaryText)}</p>
+    <h4>Positive themes</h4>${themePills(summary.positiveThemes)}
+    <h4>Critical themes</h4>${themePills(summary.criticalThemes)}
+  </section>`;
+}
+
+export interface WidgetAttributeSummary {
+  readonly attributeKey: string;
+  readonly label: string;
+  readonly totalResponses: number;
+  readonly averageScale: number | null;
+  readonly valueCounts: readonly { readonly value: string; readonly count: number }[];
+}
+
+export function renderAttributeRollupsHtml(attributes: readonly WidgetAttributeSummary[]): string {
+  if (!attributes.length) return "";
+  const rows = attributes.map(
+    ({ attributeKey, label, totalResponses, averageScale, valueCounts }) => {
+      const scale =
+        averageScale !== null && averageScale >= 1 && averageScale <= 5
+          ? `<meter min="1" max="5" value="${averageScale}" aria-label="${escapeHtml(label)}"></meter> ${averageScale.toFixed(1)} / 5`
+          : "";
+      const values = valueCounts
+        .map(({ value, count }) => `<li>${escapeHtml(value)} · ${safeCount(count)}</li>`)
+        .join("");
+      return `<div data-attribute="${escapeHtml(attributeKey)}"><h4>${escapeHtml(label)} (${safeCount(totalResponses)})</h4>${scale}<ul>${values}</ul></div>`;
+    },
+  );
+  return `<section class="archway-attributes tabular-nums"><h3>Buyer attributes</h3>${rows.join("")}</section>`;
+}
+
+export interface WidgetQaItem {
+  readonly id: string;
+  readonly state: "published" | "pending" | "hidden" | "erased";
+  readonly body: string;
+  readonly authorDisplayName: string | null;
+  readonly answers: readonly {
+    readonly authorKind: "merchant" | "verified_buyer";
+    readonly authorDisplayName: string | null;
+    readonly body: string;
+  }[];
+}
+
+export function renderProductQaHtml(questions: readonly WidgetQaItem[]): string {
+  const published = questions.filter((q) => q.state === "published");
+  if (!published.length) return "";
+  const items = published.map((q) => {
+    const answers = q.answers
+      .map((a) => {
+        const badge = a.authorKind === "merchant" ? "Merchant" : "Verified Buyer";
+        return `<div class="archway-answer"><strong>${escapeHtml(a.authorDisplayName || "Anonymous")}</strong> <span class="archway-badge">${badge}</span><p>${escapeHtml(a.body)}</p></div>`;
+      })
+      .join("");
+    return `<article id="question-${escapeHtml(q.id)}"><h4>${escapeHtml(q.body)}</h4><p>${escapeHtml(q.authorDisplayName || "Anonymous")}</p>${answers}</article>`;
+  });
+  return `<section class="archway-qa"><h3>Questions and answers</h3>${items.join("")}</section>`;
+}
+
+/** Script-safe FAQPage JSON text. Omit the script when there are no published answers. */
+export function buildProductQaJsonLd(questions: readonly WidgetQaItem[]): string {
+  const mainEntity = questions
+    .filter((q) => q.state === "published" && q.answers.length > 0)
+    .map((q) => ({
+      "@type": "Question",
+      name: q.body,
+      acceptedAnswer: q.answers.map((a) => ({ "@type": "Answer", text: a.body })),
+    }));
+  return mainEntity.length
+    ? serializeSafeJsonLd({ "@context": "https://schema.org", "@type": "FAQPage", mainEntity })
+    : "";
 }
 
 export interface FetchProductReviewsOptions {

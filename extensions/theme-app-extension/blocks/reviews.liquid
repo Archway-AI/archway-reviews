@@ -6,6 +6,41 @@
 {% assign payload = product.metafields['$app:archway_reviews'].widget_data.value %}
 {% if payload %}
   <section class="archway-reviews-section" data-product-id="{{ product.id | escape }}">
+    {% if payload.aiSummary %}
+      <section class="archway-ai-summary">
+        <h3>AI review summary</h3>
+        <p class="tabular-nums">{{ payload.aiSummary.sourceReviewCount | escape }} reviews · {{ payload.aiSummary.minRatingSeen | escape }}–{{ payload.aiSummary.maxRatingSeen | escape }}★</p>
+        <p>{{ payload.aiSummary.summaryText | escape }}</p>
+        <h4>Positive themes</h4>
+        {% for theme in payload.aiSummary.positiveThemes %}
+          <span class="archway-theme">{{ theme | escape }}</span>
+        {% else %}—{% endfor %}
+        <h4>Critical themes</h4>
+        {% for theme in payload.aiSummary.criticalThemes %}
+          <span class="archway-theme">{{ theme | escape }}</span>
+        {% else %}—{% endfor %}
+      </section>
+    {% endif %}
+
+    {% if payload.attributes != blank %}
+      <section class="archway-attributes tabular-nums">
+        <h3>Buyer attributes</h3>
+        {% for attribute in payload.attributes %}
+          <h4>{{ attribute.label | escape }} ({{ attribute.totalResponses | escape }})</h4>
+          {% if attribute.averageScale >= 1 and attribute.averageScale <= 5 %}
+            <meter min="1" max="5" value="{{ attribute.averageScale | escape }}" aria-label="{{ attribute.label | escape }}"></meter>
+            {{ attribute.averageScale | round: 1 | escape }} / 5
+          {% endif %}
+          <ul>
+            {% for entry in attribute.valueCounts %}
+              <li>{{ entry.value | escape }} · {{ entry.count | escape }}</li>
+            {% endfor %}
+          </ul>
+        {% endfor %}
+      </section>
+    {% endif %}
+
+    {% assign media_fields = 'url,posterUrl' | split: ',' %}
     {% for rev in payload.reviews %}
       <article id="review-{{ rev.id | escape }}" class="archway-review-card">
         <header>
@@ -17,24 +52,79 @@
         </header>
         {% if rev.title %}<h3>{{ rev.title | escape }}</h3>{% endif %}
         <p>{{ rev.body | escape }}</p>
+        {% for media in rev.media %}
+          {% assign media_src = '' %}
+          {% assign poster = '' %}
+          {% for field in media_fields %}
+            {% assign candidate = media[field] %}
+            {% if candidate == blank %}{% continue %}{% endif %}
+            {% assign encoded = candidate | url_encode %}
+            {% if encoded contains '%5C' or encoded contains '%09' or encoded contains '%0A' or encoded contains '%0D' %}
+              {% continue %}
+            {% endif %}
+            {% assign scheme = candidate | slice: 0, 8 | downcase %}
+            {% assign first = candidate | slice: 0 %}
+            {% assign prefix = candidate | slice: 0, 2 %}
+            {% if scheme == 'https://' or first == '/' and prefix != '//' %}
+              {% if field == 'url' %}
+                {% assign media_src = candidate %}
+              {% else %}
+                {% assign poster = candidate %}
+              {% endif %}
+            {% endif %}
+          {% endfor %}
+          {% if media.kind == 'video' %}
+            <span class="archway-badge-video">Video</span>
+            {% if media_src != blank %}
+              <video controls preload="metadata" playsinline src="{{ media_src | escape }}"{% if poster != blank %} poster="{{ poster | escape }}"{% endif %}></video>
+            {% endif %}
+          {% elsif media.kind == 'image' and media_src != blank %}
+            <img loading="lazy" src="{{ media_src | escape }}" alt="Customer review photo">
+          {% endif %}
+        {% endfor %}
         {% for rep in rev.replies %}
           <div class="archway-reply"><p>{{ rep.body | escape }}</p></div>
         {% endfor %}
       </article>
     {% endfor %}
+
+    {% assign published_questions = payload.qa | where: 'state', 'published' %}
+    {% if published_questions != blank %}
+      <section class="archway-qa">
+        <h3>Questions and answers</h3>
+        {% for question in published_questions %}
+          <article id="question-{{ question.id | escape }}">
+            <h4>{{ question.body | escape }}</h4>
+            <p>{{ question.authorDisplayName | default: 'Anonymous' | escape }}</p>
+            {% for answer in question.answers %}
+              <div class="archway-answer">
+                <strong>{{ answer.authorDisplayName | default: 'Anonymous' | escape }}</strong>
+                {% if answer.authorKind == 'merchant' %}
+                  <span class="archway-badge">Merchant</span>
+                {% elsif answer.authorKind == 'verified_buyer' %}
+                  <span class="archway-badge">Verified Buyer</span>
+                {% endif %}
+                <p>{{ answer.body | escape }}</p>
+              </div>
+            {% endfor %}
+          </article>
+        {% endfor %}
+      </section>
+    {% endif %}
   </section>
 
   {% if payload.summary.count > 0 %}
+    {% capture json_lt %}\u003c{% endcapture %}
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
         "@type": "Product",
-        "name": {{ product.title | json }},
-        "url": {{ shop.url | append: product.url | json }},
+        "name": {{ product.title | json | replace: '<', json_lt }},
+        "url": {{ shop.url | append: product.url | json | replace: '<', json_lt }},
         "aggregateRating": {
           "@type": "AggregateRating",
-          "ratingValue": {{ payload.summary.average | json }},
-          "ratingCount": {{ payload.summary.count | json }},
+          "ratingValue": {{ payload.summary.average | json | replace: '<', json_lt }},
+          "ratingCount": {{ payload.summary.count | json | replace: '<', json_lt }},
           "bestRating": 5,
           "worstRating": 1
         }
