@@ -55,3 +55,52 @@ export async function tombstoneHits(
   }
   return { importKey: keyHit, refs };
 }
+
+export interface BatchTombstoneHits {
+  readonly importKeys: Set<string>;
+  readonly refs: Set<string>;
+}
+
+/**
+ * Batched erasure tombstone probe for chunked imports: resolves every candidate import key and
+ * vendor `(source, sourceId)` pair in one SQL round-trip against both partial unique indexes.
+ */
+export async function batchTombstoneHits(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  probe: {
+    readonly importKeys: readonly string[];
+    readonly refs: readonly { readonly source: string; readonly sourceId: string }[];
+  },
+): Promise<BatchTombstoneHits> {
+  const importKeys = new Set<string>();
+  const refs = new Set<string>();
+  if (probe.importKeys.length === 0 && probe.refs.length === 0) {
+    return { importKeys, refs };
+  }
+  const refSources = probe.refs.map((r) => r.source);
+  const refIds = probe.refs.map((r) => r.sourceId);
+  const { rows } = await db.query<{
+    import_key: string | null;
+    source: string | null;
+    source_id: string | null;
+  }>(
+    `select import_key, null::text as source, null::text as source_id
+       from erasure_tombstone
+       where tenant_id = $1 and import_key is not null and import_key = any($2::text[])
+     union all
+     select null::text as import_key, t.source, t.source_id
+       from erasure_tombstone t
+       join unnest($3::text[], $4::text[]) as q(source, source_id)
+         on t.source = q.source and t.source_id = q.source_id
+       where t.tenant_id = $1 and t.source is not null`,
+    [tenantId, probe.importKeys, refSources, refIds],
+  );
+  for (const row of rows) {
+    if (row.import_key !== null) importKeys.add(row.import_key);
+    if (row.source !== null && row.source_id !== null) {
+      refs.add(`${row.source}\0${row.source_id}`);
+    }
+  }
+  return { importKeys, refs };
+}

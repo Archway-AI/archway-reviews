@@ -12,7 +12,7 @@ import {
 } from "../domain/syndication-feed.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
-import { setFeedState } from "../store/reviews.ts";
+import { markFeedEntriesSent } from "../store/reviews.ts";
 
 const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
 const DEFAULT_PAGE_SIZE = 500;
@@ -242,10 +242,12 @@ export function createSyndicationFeedService(
         const rows = await loadReviewRows(db, tenantId, channel);
         if (channel === "google_v2_4") {
           // Machine 3 tracks what Google has received, so only the Google channel moves it.
-          for (const r of rows) {
-            if (r.feedState !== "not_sent") continue;
+          const notSentIds = rows.filter((r) => r.feedState === "not_sent").map((r) => r.reviewId);
+          if (notSentIds.length > 0) {
             const next = feedTransition("not_sent", "enter_feed");
-            if (next.ok) await setFeedState(db, { reviewId: r.reviewId, state: next.to, now });
+            if (next.ok && next.to === "sent") {
+              await markFeedEntriesSent(db, { tenantId, reviewIds: notSentIds, now });
+            }
           }
         }
         const reviews = rows.map((r) => toRecord(r, ctx));

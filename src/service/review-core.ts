@@ -55,7 +55,7 @@ import type {
   ModerationItem,
   PublishedContextView,
 } from "../domain/views.ts";
-import { refreshStoreRatingSummary } from "../store/checkout-cro.ts";
+import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { isPgError, withTenantTransaction, withTransaction, type Db } from "../store/db.ts";
 import {
   decisionByCommandId,
@@ -348,6 +348,54 @@ async function screenRevision(
   });
 }
 
+async function syncStoreSummaryIncremental(
+  db: Db,
+  input: {
+    readonly tenantId: string;
+    readonly verified: boolean;
+    readonly wasPublished: boolean;
+    readonly isPublished: boolean;
+    readonly oldRating: number | null;
+    readonly newRating: number | null;
+    readonly now: Date;
+  },
+): Promise<void> {
+  await db.query("select set_config('app.tenant_id', $1, true)", [input.tenantId]);
+  // Defensive fallback if an unexpected pre-migration row lacked a rating snapshot.
+  if (
+    (input.wasPublished && input.oldRating === null) ||
+    (input.isPublished && input.newRating === null)
+  ) {
+    await refreshStoreRatingSummary(db, input.tenantId, input.now);
+    return;
+  }
+
+  const countDelta = ((input.isPublished ? 1 : 0) - (input.wasPublished ? 1 : 0)) as -1 | 0 | 1;
+  const verifiedDelta = (input.verified ? countDelta : 0) as -1 | 0 | 1;
+  const ratingDelta = (input.newRating ?? 0) - (input.oldRating ?? 0);
+  const verifiedRatingDelta = input.verified ? ratingDelta : 0;
+  const histDelta: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+  if (input.oldRating !== null && input.oldRating >= 1 && input.oldRating <= 5) {
+    histDelta[input.oldRating - 1] = (histDelta[input.oldRating - 1] ?? 0) - 1;
+  }
+  if (input.newRating !== null && input.newRating >= 1 && input.newRating <= 5) {
+    histDelta[input.newRating - 1] = (histDelta[input.newRating - 1] ?? 0) + 1;
+  }
+
+  const updated = await applyStoreRatingSummaryDelta(db, {
+    tenantId: input.tenantId,
+    countDelta,
+    verifiedDelta,
+    ratingDelta,
+    verifiedRatingDelta,
+    histDelta,
+    now: input.now,
+  });
+  if (!updated) {
+    await refreshStoreRatingSummary(db, input.tenantId, input.now);
+  }
+}
+
 async function applyDecision(
   db: Db,
   review: ReviewRow,
@@ -441,10 +489,12 @@ async function applyDecision(
   }
 
   // Write the review row.
+  let newPublishedRating: number | null =
+    review.state === "published" ? (review.publishedRating ?? null) : null;
   switch (event) {
     case "publish":
     case "publish_revision":
-      await setReviewState(db, {
+      newPublishedRating = await setReviewState(db, {
         review,
         state: step.to,
         publishedRevision: review.currentRevision,
@@ -455,7 +505,7 @@ async function applyDecision(
     case "reject_revision":
       break;
     default:
-      await setReviewState(db, {
+      newPublishedRating = await setReviewState(db, {
         review,
         state: step.to,
         publishedRevision: review.publishedRevision,
@@ -511,8 +561,15 @@ async function applyDecision(
       decisionId: record.id,
       now,
     });
-    await db.query("select set_config('app.tenant_id', $1, true)", [review.tenantId]);
-    await refreshStoreRatingSummary(db, review.tenantId, now);
+    await syncStoreSummaryIncremental(db, {
+      tenantId: review.tenantId,
+      verified: review.verified === true,
+      wasPublished: review.state === "published",
+      isPublished: step.to === "published",
+      oldRating: review.state === "published" ? (review.publishedRating ?? null) : null,
+      newRating: step.to === "published" ? newPublishedRating : null,
+      now,
+    });
   }
   return record;
 }
@@ -605,8 +662,15 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
       decisionId: null,
       now,
     });
-    await db.query("select set_config('app.tenant_id', $1, true)", [review.tenantId]);
-    await refreshStoreRatingSummary(db, review.tenantId, now);
+    await syncStoreSummaryIncremental(db, {
+      tenantId: review.tenantId,
+      verified: review.verified === true,
+      wasPublished: true,
+      isPublished: false,
+      oldRating: review.publishedRating ?? null,
+      newRating: null,
+      now,
+    });
   }
 }
 
@@ -621,8 +685,7 @@ function toBlindRevision(row: QueueRow, flags: BlindRevisionView["flags"]): Blin
   };
 }
 
-async function itemFor(db: Db, row: QueueRow): Promise<ModerationItem> {
-  const flags = await flagsFor(db, row.id, row.revisionN);
+function toModerationItem(row: QueueRow): ModerationItem {
   const published: PublishedContextView | null =
     row.pubN !== null && row.pubBody !== null
       ? { n: row.pubN, title: row.pubTitle, body: row.pubBody }
@@ -635,7 +698,7 @@ async function itemFor(db: Db, row: QueueRow): Promise<ModerationItem> {
       authorDisplayName: row.authorDisplayName,
       state: row.state,
       submittedAt: row.submittedAt,
-      pending: toBlindRevision(row, flags),
+      pending: toBlindRevision(row, row.flags),
     },
     published,
   };
@@ -1225,25 +1288,15 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         : Promise.resolve({ importKey: false, refs: [] }),
 
     async moderationQueue(tenantId) {
-      const db = await pool.connect();
-      try {
-        const rows = await queueRows(db, tenantId);
-        return Promise.all(rows.map((row) => itemFor(db, row)));
-      } finally {
-        db.release();
-      }
+      const rows = await queueRows(pool, tenantId);
+      return rows.map(toModerationItem);
     },
 
     async moderationItem(tenantId, reviewId) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
-      const db = await pool.connect();
-      try {
-        const row = await queueRow(db, tenantId, reviewId);
-        if (!row) throw new ReviewError("not_found");
-        return await itemFor(db, row);
-      } finally {
-        db.release();
-      }
+      const row = await queueRow(pool, tenantId, reviewId);
+      if (!row) throw new ReviewError("not_found");
+      return toModerationItem(row);
     },
 
     async decidedReview(tenantId, reviewId) {

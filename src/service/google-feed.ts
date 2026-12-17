@@ -8,7 +8,7 @@ import {
 } from "../domain/google-feed.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
-import { setFeedState } from "../store/reviews.ts";
+import { markFeedEntriesSent } from "../store/reviews.ts";
 import type { ReviewCore } from "./review-core.ts";
 
 const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
@@ -128,14 +128,10 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
           [tenantId],
         );
 
+        const notSentIds: string[] = [];
         const items: GoogleFeedReviewItem[] = [];
         for (const r of rows) {
-          if (r.feedState === "not_sent") {
-            const next = feedTransition("not_sent", "enter_feed");
-            if (next.ok) {
-              await setFeedState(db, { reviewId: r.reviewId, state: next.to, now });
-            }
-          }
+          if (r.feedState === "not_sent") notSentIds.push(r.reviewId);
           items.push({
             reviewId: r.reviewId,
             reviewerName: r.authorName,
@@ -153,6 +149,12 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
             isIncentivized: r.incentive?.disclosed === true,
             isSpam: r.feedState === "sent_as_spam",
           });
+        }
+        if (notSentIds.length > 0) {
+          const next = feedTransition("not_sent", "enter_feed");
+          if (next.ok && next.to === "sent") {
+            await markFeedEntriesSent(db, { tenantId, reviewIds: notSentIds, now });
+          }
         }
 
         return renderGoogleProductReviewsFeedV24({

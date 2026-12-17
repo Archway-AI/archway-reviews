@@ -24,10 +24,10 @@ import type {
 import { isUuid } from "../domain/uuid.ts";
 import {
   findTopPublishedQuote,
+  lockCheckoutAssignment,
   readExperimentAggregates,
   readCheckoutAssignment,
-  lockCheckoutAssignment,
-  readStoreRatingSummary,
+  readRenderContext,
   recordCheckoutExposure,
   recordCheckoutOrderAttribution,
   refreshDailyRollupsSql,
@@ -89,9 +89,9 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       const now = clock.now();
 
       const outcome = await withTenantTransaction(pool, tenantId, async (db) => {
-        const rev = await activeProfileRevision(db, tenantId);
-        if (!rev) throw new ReviewError("not_found");
-        const { checkoutCro } = rev.profile;
+        const snapshot = await readRenderContext(db, tenantId, req.cartToken);
+        if (!snapshot) throw new ReviewError("not_found");
+        const { checkoutCro } = snapshot.profile;
 
         // Running experiment for this slot wins; concluded experiment serves winner; else static blocks.
         const runningExp = checkoutCro.experiments.find(
@@ -109,29 +109,31 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
           readonly order: number;
           readonly block: CheckoutCroBlockSpec;
         }> = [];
+        let newExposure = false;
 
-        let alreadyAssigned = false;
         if (runningExp) {
-          let existing = await readCheckoutAssignment(
-            db,
-            tenantId,
-            runningExp.experimentId,
-            req.cartToken,
-          );
-          alreadyAssigned = runningExp.variants.some((v) => v.variantKey === existing);
-          if (!alreadyAssigned) {
+          // Warm fast path: cart already holds a valid sticky variant from `readRenderContext`.
+          // Zero locks, zero writes, zero WAL flush, and no redundant bucketing calls.
+          const warmKey = snapshot.assignments[runningExp.experimentId];
+          let variant =
+            warmKey !== undefined
+              ? runningExp.variants.find((v) => v.variantKey === warmKey)
+              : undefined;
+          if (!variant) {
+            // Cold or stale-variant path: serialize first assignment per (tenant, experiment, cart).
             await lockCheckoutAssignment(db, tenantId, runningExp.experimentId, req.cartToken);
-            existing = await readCheckoutAssignment(
+            const assignedKey = await readCheckoutAssignment(
               db,
               tenantId,
               runningExp.experimentId,
               req.cartToken,
             );
-            alreadyAssigned = runningExp.variants.some((v) => v.variantKey === existing);
-          }
-          const variantKey = alreadyAssigned
-            ? existing
-            : assignExperimentVariant(
+            variant =
+              assignedKey !== null
+                ? runningExp.variants.find((v) => v.variantKey === assignedKey)
+                : undefined;
+            if (!variant) {
+              const candidateKey = assignExperimentVariant(
                 tenantSecret(tenantId),
                 tenantId,
                 runningExp.experimentId,
@@ -139,7 +141,23 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
                 runningExp.variants,
                 kernel,
               );
-          const variant = runningExp.variants.find((v) => v.variantKey === variantKey);
+              if (candidateKey) {
+                variant = runningExp.variants.find((v) => v.variantKey === candidateKey);
+                if (variant) {
+                  newExposure = await recordCheckoutExposure(db, {
+                    tenantId,
+                    experimentId: runningExp.experimentId,
+                    cartToken: req.cartToken,
+                    variantKey: variant.variantKey,
+                    slot: req.slot,
+                    currencyCode: req.currencyCode,
+                    subtotalCents: req.subtotal,
+                    exposedAt: now,
+                  });
+                }
+              }
+            }
+          }
           if (variant) {
             activeExperimentMeta = {
               experimentId: runningExp.experimentId,
@@ -162,7 +180,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
         const needsSummary = selectedSpecs.some((s) => s.block.type === "rating_banner");
         const quoteSpecs = selectedSpecs.filter((s) => s.block.type === "quote_card");
         const summary = needsSummary
-          ? await readStoreRatingSummary(db, tenantId, now)
+          ? (snapshot.summary ?? (await refreshStoreRatingSummary(db, tenantId, now)))
           : {
               publishedCount: 0,
               verifiedCount: 0,
@@ -206,20 +224,6 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
             ...(activeExperimentMeta ? { experiment: activeExperimentMeta } : {}),
           });
           if (rendered) blocks.push(rendered);
-        }
-
-        let newExposure = false;
-        if (activeExperimentMeta && !alreadyAssigned) {
-          newExposure = await recordCheckoutExposure(db, {
-            tenantId,
-            experimentId: activeExperimentMeta.experimentId,
-            cartToken: req.cartToken,
-            variantKey: activeExperimentMeta.variantKey,
-            slot: req.slot,
-            currencyCode: req.currencyCode,
-            subtotalCents: req.subtotal,
-            exposedAt: now,
-          });
         }
 
         return { blocks, activeExperimentMeta, newExposure };

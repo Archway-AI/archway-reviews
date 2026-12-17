@@ -66,13 +66,17 @@ export function deriveImportKey(
   keyring: Keyring,
   tenantId: string,
   input: ImportKeyInput,
-  options: { readonly keyId?: string; readonly dayOffset?: number } = {},
+  options: {
+    readonly keyId?: string;
+    readonly dayOffset?: number;
+    readonly bodySha256?: string;
+  } = {},
 ): { readonly importKey: string; readonly keyId: string } {
   const keyId = options.keyId ?? keyring.currentKeyId(tenantId);
   const key = keyring.tenantKey(tenantId, keyId, "import_key");
   const normalizedActor = input.emailOrName.trim().toLowerCase();
   const day = utcDayOffset(input.submittedAt, options.dayOffset ?? 0);
-  const hash = bodyHash(input.body);
+  const hash = options.bodySha256 ?? bodyHash(input.body);
   const payload = `${normalizedActor}\0${input.productMatchKey}\0${day}\0${hash}`;
   const importKey = createHmac("sha256", key).update(payload, "utf8").digest("hex");
   return { importKey, keyId };
@@ -87,15 +91,25 @@ export function importKeyWindow(
   tenantId: string,
   input: ImportKeyInput,
   retainedKeyIds?: readonly string[],
+  options: { readonly bodySha256?: string } = {},
 ): string[] {
   const keyIds =
     retainedKeyIds && retainedKeyIds.length > 0
       ? [...new Set(retainedKeyIds)]
       : [keyring.currentKeyId(tenantId)];
+  const normalizedActor = input.emailOrName.trim().toLowerCase();
+  const hash = options.bodySha256 ?? bodyHash(input.body);
+  const days = [
+    utcDayOffset(input.submittedAt, -1),
+    utcDayOffset(input.submittedAt, 0),
+    utcDayOffset(input.submittedAt, 1),
+  ];
   const out: string[] = [];
   for (const keyId of keyIds) {
-    for (const dayOffset of [-1, 0, 1]) {
-      out.push(deriveImportKey(keyring, tenantId, input, { keyId, dayOffset }).importKey);
+    const key = keyring.tenantKey(tenantId, keyId, "import_key");
+    for (const day of days) {
+      const payload = `${normalizedActor}\0${input.productMatchKey}\0${day}\0${hash}`;
+      out.push(createHmac("sha256", key).update(payload, "utf8").digest("hex"));
     }
   }
   return out;

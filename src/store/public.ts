@@ -27,6 +27,162 @@ const SELECT = `
   from review r join review_revision v on v.review_id = r.id and v.n = r.published_revision
   where r.tenant_id = $1 and r.state = 'published'`;
 
+export interface PublicRowWithExtras extends PublicRow {
+  readonly replies: readonly { readonly body: string; readonly postedAt: string }[];
+  readonly media: readonly {
+    readonly id: string;
+    readonly kind: string;
+    readonly width: number | null;
+    readonly height: number | null;
+  }[];
+}
+
+const LATERAL_EXTRAS = `
+  left join lateral (
+    select coalesce(
+      jsonb_agg(
+        jsonb_build_object('body', rp.body, 'postedAt', to_char(rp.posted_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+        order by rp.posted_at, rp.id
+      ),
+      '[]'::jsonb
+    ) as replies
+    from reply rp
+    where rp.review_id = r.id and rp.shown_on_site
+  ) rpl on true
+  left join lateral (
+    select coalesce(
+      jsonb_agg(
+        jsonb_build_object('id', m.id, 'kind', m.kind, 'width', m.width, 'height', m.height)
+        order by m.id
+      ),
+      '[]'::jsonb
+    ) as media
+    from review_media m
+    where m.review_id = r.id and m.status = 'published'
+  ) med on true`;
+
+export async function publishedReviewWithExtras(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  reviewId: string,
+): Promise<PublicRowWithExtras | undefined> {
+  const { rows } = await db.query<PublicRowWithExtras>(
+    `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", v.rating, v.title, v.body,
+       r.author_display_name as "authorName", (r.app_verification_status = 'verified_buyer') as verified,
+       r.affiliation, r.incentive, r.language, r.submitted_at as "submittedAt",
+       rpl.replies, med.media
+     from review r
+     join review_revision v on v.review_id = r.id and v.n = r.published_revision
+     ${LATERAL_EXTRAS}
+     where r.tenant_id = $1 and r.state = 'published' and r.id = $2`,
+    [tenantId, reviewId],
+  );
+  return rows[0];
+}
+
+/**
+ * Fetches one page of published product reviews (with inline LATERAL replies + media) AND the
+ * product's live rating summary/histogram in ONE SQL round-trip instead of 4 serial queries.
+ */
+export async function productPageBundle(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  productId: string,
+  page: { limit: number; after?: { submittedAt: Date; id: string } | undefined },
+): Promise<{ readonly rows: PublicRowWithExtras[]; readonly summary: RatingSummary }> {
+  const { rows } = await db.query<{
+    rows: (Omit<PublicRowWithExtras, "submittedAt"> & { submittedAt: string })[];
+    h1: number;
+    h2: number;
+    h3: number;
+    h4: number;
+    h5: number;
+  }>(
+    `with page_base as (
+       select r.id, r.subject_kind, r.product_id, v.rating, v.title, v.body,
+         r.author_display_name, (r.app_verification_status = 'verified_buyer') as verified,
+         r.affiliation, r.incentive, r.language, r.submitted_at
+       from review r
+       join review_revision v on v.review_id = r.id and v.n = r.published_revision
+       where r.tenant_id = $1
+         and r.state = 'published'
+         and r.subject_kind = 'product'
+         and r.product_id = $2
+         and ($3::timestamptz is null or (r.submitted_at, r.id) < ($3::timestamptz, $4::uuid))
+       order by r.submitted_at desc, r.id desc
+       limit $5
+     ),
+     page_enriched as (
+       select
+         r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
+         r.rating, r.title, r.body, r.author_display_name as "authorName",
+         r.verified, r.affiliation, r.incentive, r.language,
+         r.submitted_at as "submittedAt",
+         rpl.replies, med.media
+       from page_base r
+       ${LATERAL_EXTRAS}
+     ),
+     summary as (
+       select
+         count(*) filter (where r.published_rating = 1)::int as h1,
+         count(*) filter (where r.published_rating = 2)::int as h2,
+         count(*) filter (where r.published_rating = 3)::int as h3,
+         count(*) filter (where r.published_rating = 4)::int as h4,
+         count(*) filter (where r.published_rating = 5)::int as h5
+       from review r
+       where r.tenant_id = $1
+         and r.state = 'published'
+         and r.subject_kind = 'product'
+         and r.product_id = $2
+     )
+     select
+       coalesce(
+         (select jsonb_agg(
+            jsonb_build_object(
+              'id', p.id,
+              'subjectKind', p."subjectKind",
+              'productId', p."productId",
+              'rating', p.rating,
+              'title', p.title,
+              'body', p.body,
+              'authorName', p."authorName",
+              'verified', p.verified,
+              'affiliation', p.affiliation,
+              'incentive', p.incentive,
+              'language', p.language,
+              'submittedAt', to_char(p."submittedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+              'replies', p.replies,
+              'media', p.media
+            )
+            order by p."submittedAt" desc, p.id desc
+          ) from page_enriched p),
+         '[]'::jsonb
+       ) as rows,
+       s.h1, s.h2, s.h3, s.h4, s.h5
+     from summary s`,
+    [tenantId, productId, page.after?.submittedAt ?? null, page.after?.id ?? null, page.limit],
+  );
+  const res = rows[0];
+  const h1 = res?.h1 ?? 0;
+  const h2 = res?.h2 ?? 0;
+  const h3 = res?.h3 ?? 0;
+  const h4 = res?.h4 ?? 0;
+  const h5 = res?.h5 ?? 0;
+  const count = h1 + h2 + h3 + h4 + h5;
+  const total = h1 * 1 + h2 * 2 + h3 * 3 + h4 * 4 + h5 * 5;
+  return {
+    rows: (res?.rows ?? []).map((row) => ({
+      ...row,
+      submittedAt: new Date(row.submittedAt),
+    })),
+    summary: {
+      count,
+      average: count === 0 ? null : Math.round((total / count) * 100) / 100,
+      histogram: { "1": h1, "2": h2, "3": h3, "4": h4, "5": h5 },
+    },
+  };
+}
+
 export async function publishedReview(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -64,10 +220,11 @@ export async function productSummary(
   productId: string,
 ): Promise<RatingSummary> {
   const { rows } = await db.query<{ rating: number; n: string }>(
-    `select v.rating, count(*) as n
-     from review r join review_revision v on v.review_id = r.id and v.n = r.published_revision
-     where r.tenant_id = $1 and r.state = 'published' and r.subject_kind = 'product' and r.product_id = $2
-     group by v.rating`,
+    `select r.published_rating as rating, count(*) as n
+     from review r
+     where r.tenant_id = $1 and r.state = 'published' and r.subject_kind = 'product'
+       and r.product_id = $2 and r.published_rating is not null
+     group by r.published_rating`,
     [tenantId, productId],
   );
   const histogram = { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 };
@@ -90,17 +247,20 @@ export async function shownReplies(
   db: Pick<Db, "query">,
   reviewIds: readonly string[],
 ): Promise<Map<string, { body: string; postedAt: Date }[]>> {
+  const byReview = new Map<string, { body: string; postedAt: Date }[]>();
+  if (reviewIds.length === 0) return byReview;
   const { rows } = await db.query<{ reviewId: string; body: string; postedAt: Date }>(
     `select review_id as "reviewId", body, posted_at as "postedAt" from reply
      where review_id = any($1::uuid[]) and shown_on_site order by posted_at, id`,
     [reviewIds],
   );
-  const byReview = new Map<string, { body: string; postedAt: Date }[]>();
   for (const row of rows) {
-    byReview.set(row.reviewId, [
-      ...(byReview.get(row.reviewId) ?? []),
-      { body: row.body, postedAt: row.postedAt },
-    ]);
+    let list = byReview.get(row.reviewId);
+    if (!list) {
+      list = [];
+      byReview.set(row.reviewId, list);
+    }
+    list.push({ body: row.body, postedAt: row.postedAt });
   }
   return byReview;
 }
@@ -111,6 +271,11 @@ export async function publishedMedia(
 ): Promise<
   Map<string, { id: string; kind: string; width: number | null; height: number | null }[]>
 > {
+  const byReview = new Map<
+    string,
+    { id: string; kind: string; width: number | null; height: number | null }[]
+  >();
+  if (reviewIds.length === 0) return byReview;
   const { rows } = await db.query<{
     reviewId: string;
     id: string;
@@ -122,15 +287,13 @@ export async function publishedMedia(
      where review_id = any($1::uuid[]) and status = 'published' order by id`,
     [reviewIds],
   );
-  const byReview = new Map<
-    string,
-    { id: string; kind: string; width: number | null; height: number | null }[]
-  >();
   for (const row of rows) {
-    byReview.set(row.reviewId, [
-      ...(byReview.get(row.reviewId) ?? []),
-      { id: row.id, kind: row.kind, width: row.width, height: row.height },
-    ]);
+    let list = byReview.get(row.reviewId);
+    if (!list) {
+      list = [];
+      byReview.set(row.reviewId, list);
+    }
+    list.push({ id: row.id, kind: row.kind, width: row.width, height: row.height });
   }
   return byReview;
 }

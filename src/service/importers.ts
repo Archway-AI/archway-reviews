@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type pg from "pg";
-import { bodyHash, parseReviewContent } from "../domain/content.ts";
+import { bodyHash, parseReviewContent, type ReviewContent } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -24,23 +24,23 @@ import {
   streamReviewsIoCsv,
 } from "../domain/importers-expanded.ts";
 import type { Keyring } from "../domain/keyring.ts";
-import { publicationTransition } from "../domain/publication.ts";
-import { runScreening, screeningTransition } from "../domain/screening.ts";
+import { publicationTransition, type PublicationState } from "../domain/publication.ts";
+import {
+  runScreening,
+  screeningTransition,
+  type FlagCheck,
+  type ScreeningState,
+} from "../domain/screening.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { withTenantTransaction } from "../store/db.ts";
-import { insertDecision } from "../store/decisions.ts";
-import { enqueue } from "../store/outbox.ts";
-import {
-  duplicateExists,
-  insertFeedEntry,
-  insertReview,
-  insertRevision,
-  insertScreening,
-  setReviewState,
-} from "../store/reviews.ts";
+import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
 import { activePolicy } from "../store/tenants.ts";
+import { batchTombstoneHits } from "../store/tombstones.ts";
 import type { ReviewCore } from "./review-core.ts";
+
+const IMPORT_TX_CHUNK_SIZE = 500;
+const VERIFY_ORDER_CONCURRENCY = 16;
 
 export interface ImportReport {
   readonly batchId: string;
@@ -65,20 +65,20 @@ export interface ImportServiceDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly keyring: Keyring;
-  readonly core: ReviewCore;
-  /** Maps vendor productId / handle / sku to the host's canonical product ID, or null if unmatched. */
-  readonly resolveProductId: (lookup: {
+  readonly core: Pick<ReviewCore, "tombstoneHits">;
+  /** Resolves an imported product identifier / handle / SKU to the tenant's canonical `productId`, or `null` if unmapped. */
+  readonly resolveProductId: (row: {
     readonly productId: string | null;
     readonly handle: string | null;
     readonly sku: string | null;
   }) => string | null;
-  /** Re-verifies buyer purchase against host orders (EU Annex I 23b, DESIGN-reviews.md §7.2). */
-  readonly verifyOrderMatch?: (lookup: {
+  /** Optional host order lookup for re-verifying imported purchase claims (§7.2). */
+  readonly verifyOrderMatch?: (input: {
     readonly tenantId: string;
     readonly email: string;
     readonly productId: string;
   }) => Promise<boolean>;
-  /** Optional retained key IDs for post-rotation tombstone & dedup window lookups. */
+  /** Retained key IDs (for checking erasure tombstones & matches across key rotations). */
   readonly retainedKeyIds?: (tenantId: string) => readonly string[];
 }
 
@@ -102,8 +102,8 @@ export interface ImportService {
     },
   ): Promise<ImportReport>;
   /**
-   * Same pipeline as `importNormalizedRows`, consumed chunk by chunk, so a streaming parser or an
-   * out-of-process worker can feed very large exports without buffering every row.
+   * Streams bounded chunks of normalized rows through the same idempotent, tombstone-aware,
+   * rating-blind pipeline without requiring the full export to be materialized at once.
    */
   importNormalizedStream(
     tenantId: string,
@@ -115,12 +115,44 @@ export interface ImportService {
   ): Promise<ImportReport>;
 }
 
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function productHashKey(productId: string | null, hash: string): string {
+  return `${productId === null ? "\x01null" : `\x02${productId}`}\0${hash}`;
+}
+
+interface PreparedRow {
+  readonly row: NormalizedImportRow;
+  readonly parsedContent: ReviewContent;
+  readonly resolvedProductId: string | null;
+  readonly bodySha256: string;
+  readonly importKey: string;
+  readonly keyCandidates: readonly string[];
+  verifiedOrder: boolean;
+}
+
+interface MatchedReview {
+  readonly id: string;
+  readonly state: string;
+  readonly productId: string | null;
+}
+
+interface NewRowPlan {
+  readonly prep: PreparedRow;
+  readonly reviewId: string;
+  readonly state: PublicationState;
+  readonly publishedRevision: number | null;
+  readonly publishedRating: number | null;
+  readonly publishedAt: Date | null;
+  readonly submittedAt: Date;
+  readonly authorEmailHmac: string | null;
+  readonly authorEmailKeyId: string | null;
 }
 
 export function createImportService(deps: ImportServiceDeps): ImportService {
-  const { pool, clock, keyring, core, resolveProductId, verifyOrderMatch } = deps;
+  const { pool, clock, keyring, resolveProductId, verifyOrderMatch } = deps;
 
   async function runImport(
     tenantId: string,
@@ -131,6 +163,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     },
   ): Promise<ImportReport> {
     const now = clock.now();
+
     // 1. Guard duplicate completed or running batch for exact same file_hash (§7.2).
     const existingBatch = await pool.query<{ status: string }>(
       `select status from import_batch
@@ -163,297 +196,425 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     const rejectedMediaUrls: string[] = [];
 
     const retainedKeys = deps.retainedKeyIds?.(tenantId) ?? [keyring.currentKeyId(tenantId)];
+    const receivedStep = publicationTransition("none", "submit", "import");
+    if (!receivedStep.ok) throw new Error("import transition must be legal");
+    const pubStep = publicationTransition("received", "import_published", "import");
+    if (!pubStep.ok) throw new Error("import_published must be legal");
+    const pendStep = publicationTransition("received", "finish_screening", "system");
+    if (!pendStep.ok) throw new Error("finish_screening must be legal");
+    const publishedTargetState: PublicationState = pubStep.to;
+    const pendingTargetState: PublicationState = pendStep.to;
 
-    let total = 0;
-    try {
-      for await (const chunk of input.chunks) {
-        for (const row of chunk) {
-          const i = total++;
-          const parsedContent = parseReviewContent({
-            title: row.title,
-            body: row.body,
-            rating: row.rating,
+    async function processSlice(slice: readonly NormalizedImportRow[]): Promise<void> {
+      const prepared: PreparedRow[] = [];
+      const candidateKeySet = new Set<string>();
+      const refMap = new Map<string, { source: string; sourceId: string }>();
+
+      for (const row of slice) {
+        const i = total++;
+        const parsedContent = parseReviewContent({
+          title: row.title,
+          body: row.body,
+          rating: row.rating,
+        });
+        if (!parsedContent.ok) {
+          unmapped.push({ rowIndex: i, reason: "invalid_content" });
+          continue;
+        }
+
+        // SSRF validation on all media URLs (bad URLs reported & stripped, review still imports, §5.6).
+        for (const mediaUrl of row.imageUrls) {
+          const check = validateHttpsMediaUrl(mediaUrl);
+          if (!check.ok) {
+            rejectedMediaUrls.push(mediaUrl);
+          }
+        }
+
+        let resolvedProductId: string | null = null;
+        if (row.subjectKind === "product") {
+          resolvedProductId = resolveProductId({
+            productId: row.productId,
+            handle: row.productHandle,
+            sku: row.sku,
           });
-          if (!parsedContent.ok) {
-            unmapped.push({ rowIndex: i, reason: "invalid_content" });
+          if (!resolvedProductId) {
+            unmapped.push({ rowIndex: i, reason: "product_unmatched" });
             continue;
           }
+        }
 
-          // SSRF validation on all media URLs (bad URLs reported & stripped, review still imports, §5.6).
-          for (const mediaUrl of row.imageUrls) {
-            const check = validateHttpsMediaUrl(mediaUrl);
-            if (!check.ok) {
-              rejectedMediaUrls.push(mediaUrl);
-            }
-          }
+        const actorSeed = row.authorEmail?.trim() || row.authorName?.trim() || `anon-${i}`;
+        const productMatchKey = row.subjectKind === "product" ? resolvedProductId! : "store";
+        const bodySha256 = bodyHash(parsedContent.value.body);
+        const keyInput = {
+          emailOrName: actorSeed,
+          productMatchKey,
+          submittedAt: row.submittedAt,
+          body: parsedContent.value.body,
+        };
+        const { importKey } = deriveImportKey(keyring, tenantId, keyInput, { bodySha256 });
+        const keyCandidates = importKeyWindow(keyring, tenantId, keyInput, retainedKeys, {
+          bodySha256,
+        });
+        for (const key of keyCandidates) candidateKeySet.add(key);
+        if (row.sourceId) {
+          const rk = `${row.source}\0${row.sourceId}`;
+          if (!refMap.has(rk)) refMap.set(rk, { source: row.source, sourceId: row.sourceId });
+        }
+        prepared.push({
+          row,
+          parsedContent: parsedContent.value,
+          resolvedProductId,
+          bodySha256,
+          importKey,
+          keyCandidates,
+          verifiedOrder: false,
+        });
+      }
 
-          let resolvedProductId: string | null = null;
-          if (row.subjectKind === "product") {
-            resolvedProductId = resolveProductId({
-              productId: row.productId,
-              handle: row.productHandle,
-              sku: row.sku,
-            });
-            if (!resolvedProductId) {
-              unmapped.push({ rowIndex: i, reason: "product_unmatched" });
-              continue;
-            }
-          }
+      if (prepared.length === 0) return;
 
-          const actorSeed = row.authorEmail?.trim() || row.authorName?.trim() || `anon-${i}`;
-          const productMatchKey = row.subjectKind === "product" ? resolvedProductId! : "store";
-          const keyInput = {
-            emailOrName: actorSeed,
-            productMatchKey,
-            submittedAt: row.submittedAt,
-            body: parsedContent.value.body,
-          };
-          const { importKey } = deriveImportKey(keyring, tenantId, keyInput);
-          const keyCandidates = importKeyWindow(keyring, tenantId, keyInput, retainedKeys);
+      // Mandatory erasure tombstone probe across BOTH vendor refs AND +/-1 day import key windows
+      // executed in ONE batched SQL query for the entire chunk (§9).
+      const tombstones = await batchTombstoneHits(pool, tenantId, {
+        importKeys: [...candidateKeySet],
+        refs: [...refMap.values()],
+      });
 
-          // Mandatory erasure tombstone probe across BOTH vendor ref AND +/-1 day import key window!
-          let tombstoned = false;
-          for (const candidateKey of keyCandidates) {
-            const hit = await core.tombstoneHits(tenantId, {
-              importKey: candidateKey,
-              ...(row.sourceId ? { refs: [{ source: row.source, sourceId: row.sourceId }] } : {}),
-            });
-            if (hit.importKey || hit.refs.length > 0) {
-              tombstoned = true;
-              break;
-            }
-          }
-          if (tombstoned) {
-            tombstoneSkipped++;
-            continue;
-          }
+      const live: PreparedRow[] = [];
+      for (const item of prepared) {
+        const hitRef =
+          item.row.sourceId !== null &&
+          tombstones.refs.has(`${item.row.source}\0${item.row.sourceId}`);
+        const hitKey = !hitRef && item.keyCandidates.some((k) => tombstones.importKeys.has(k));
+        if (hitRef || hitKey) {
+          tombstoneSkipped++;
+          continue;
+        }
+        live.push(item);
+      }
 
-          // Re-verify purchase against host orders instead of trusting vendor claim (§7.2).
-          const verifiedOrder =
-            row.subjectKind === "product" && row.authorEmail && verifyOrderMatch
-              ? await verifyOrderMatch({
-                  tenantId,
-                  email: row.authorEmail.trim().toLowerCase(),
-                  productId: resolvedProductId!,
-                })
-              : false;
+      if (live.length === 0) return;
 
-          await withTenantTransaction(pool, tenantId, async (db) => {
-            // Serialize the match-then-insert below per tenant: two concurrent imports of the same
-            // review on neighbouring UTC days derive different keys, so no unique index catches them.
-            await db.query(
-              `select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`,
-              [tenantId],
-            );
-            // Match existing review first by (source, sourceId), then by +/- 1 UTC day import_key window.
-            let matchedReview: { id: string; state: string; productId: string | null } | undefined;
-            if (row.sourceId) {
-              const byRef = await db.query<{ id: string; state: string; productId: string | null }>(
-                `select r.id, r.state::text, r.product_id as "productId"
-               from review_external_ref ref
-               join review r on r.tenant_id = ref.tenant_id and r.id = ref.review_id
-               where ref.tenant_id = $1 and ref.source = $2 and ref.source_id = $3
-               limit 1`,
-                [tenantId, row.source, row.sourceId],
-              );
-              matchedReview = byRef.rows[0];
-            }
-            if (!matchedReview) {
-              const byKey = await db.query<{ id: string; state: string; productId: string | null }>(
-                `select id, state::text, product_id as "productId" from review
-               where tenant_id = $1 and import_key = any($2::text[])
-               limit 1`,
-                [tenantId, keyCandidates],
-              );
-              matchedReview = byKey.rows[0];
-            }
-
-            if (matchedReview) {
-              // Fill gaps only: attach any new external ref, attach missing reply, never overwrite existing fields/decisions!
-              if (row.sourceId) {
-                await db.query(
-                  `insert into review_external_ref (tenant_id, review_id, source, source_id)
-                 values ($1, $2, $3, $4)
-                 on conflict do nothing`,
-                  [tenantId, matchedReview.id, row.source, row.sourceId],
-                );
-              }
-              if (row.replyBody) {
-                const hasReply = await db.query(
-                  "select 1 from reply where tenant_id = $1 and review_id = $2 limit 1",
-                  [tenantId, matchedReview.id],
-                );
-                if ((hasReply.rowCount ?? 0) === 0) {
-                  await db.query(
-                    `insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at)
-                   values ($1, $2, $3, false, $4, 'import', $5)`,
-                    [
-                      tenantId,
-                      matchedReview.id,
-                      row.replyIsPublic,
-                      row.replyBody,
-                      row.replyDate ?? now,
-                    ],
-                  );
-                  // A public reply on a live review changes what shoppers see (§2.5).
-                  if (row.replyIsPublic && matchedReview.state === "published") {
-                    await enqueue(db, {
-                      tenantId,
-                      reviewId: matchedReview.id,
-                      productId: matchedReview.productId,
-                      cause: "publish_revision",
-                      decisionId: null,
-                      now,
-                    });
-                  }
-                }
-              }
-              // Source status drift -> open a remoderation_item without changing the in-app decision (§7.2).
-              const effectiveMatchesPublished = matchedReview.state === "published";
-              const sourceIsPublished = row.sourceStatus === "published";
-              if (effectiveMatchesPublished !== sourceIsPublished) {
-                await db.query(
-                  `insert into remoderation_item
-                   (tenant_id, review_id, import_batch_id, source_status_before, source_status_after, created_at)
-                 values ($1, $2, $3, $4, $5, $6)`,
-                  [tenantId, matchedReview.id, batchId, matchedReview.state, row.sourceStatus, now],
-                );
-                remoderationOpened++;
-              }
-              merged++;
-              return;
-            }
-
-            // Create new review!
-            const hashedEmail = row.authorEmail
-              ? emailHmac(keyring, tenantId, row.authorEmail)
-              : undefined;
-            const received = publicationTransition("none", "submit", "import");
-            if (!received.ok) throw new Error("import transition must be legal");
-
-            const reviewId = await insertReview(db, {
-              tenantId,
-              subjectKind: row.subjectKind,
-              productId: resolvedProductId,
-              variantId: null,
-              authorCustomerId: null,
-              authorDisplayName: row.authorName,
-              authorEmailHmac: hashedEmail?.hmac ?? null,
-              authorEmailKeyId: hashedEmail?.keyId ?? null,
-              orderId: null,
-              lineItemId: null,
-              language: null,
-              source: row.source,
-              collectionMethod: "unsolicited",
-              verificationStatus: verifiedOrder ? "verified_buyer" : "unverified",
-              verificationMethod: verifiedOrder ? "order_match" : "none",
-              verifiedAt: verifiedOrder ? now : null,
-              incentive: { kind: "none", disclosed: false },
-              affiliation: "none",
-              state: received.to,
-              now: row.submittedAt.getTime() > 0 ? row.submittedAt : now,
-            });
-            await db.query("update review set import_key = $2 where id = $1", [
-              reviewId,
-              importKey,
-            ]);
-            if (row.sourceId) {
-              await db.query(
-                `insert into review_external_ref (tenant_id, review_id, source, source_id)
-               values ($1, $2, $3, $4)
-               on conflict do nothing`,
-                [tenantId, reviewId, row.source, row.sourceId],
-              );
-            }
-
-            const hash = bodyHash(parsedContent.value.body);
-            await insertRevision(db, {
-              tenantId,
-              reviewId,
-              n: 1,
-              content: parsedContent.value,
-              hash,
-              now: row.submittedAt.getTime() > 0 ? row.submittedAt : now,
-            });
-            if (row.subjectKind === "product") {
-              await insertFeedEntry(db, { tenantId, reviewId, now });
-            }
-
-            if (row.replyBody) {
-              await db.query(
-                `insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at)
-               values ($1, $2, $3, false, $4, 'import', $5)`,
-                [tenantId, reviewId, row.replyIsPublic, row.replyBody, row.replyDate ?? now],
-              );
-            }
-
-            const reviewStub = {
-              id: reviewId,
-              tenantId,
-              subjectKind: row.subjectKind,
-              productId: resolvedProductId,
-              state: "received" as const,
-              currentRevision: 1,
-              publishedRevision: null,
-              submittedAt: row.submittedAt.getTime() > 0 ? row.submittedAt : now,
-            };
-
-            if (row.sourceStatus === "published") {
-              // Source-published rows go straight to published with actor = 'import' & screening = 'not_applicable' (§2.3).
-              const pubStep = publicationTransition("received", "import_published", "import");
-              if (!pubStep.ok) throw new Error("import_published must be legal");
-              await db.query(
-                `insert into screening_result (tenant_id, review_id, revision_n, state, at)
-               values ($1, $2, 1, 'not_applicable', $3)`,
-                [tenantId, reviewId, now],
-              );
-              await setReviewState(db, {
-                review: reviewStub,
-                state: pubStep.to,
-                publishedRevision: 1,
-                publishedAt: true,
-                now,
-              });
-              const decision = await insertDecision(db, tenantId, {
-                reviewId,
-                revisionN: 1,
-                scope: "review",
-                action: "publish",
-                reason: null,
-                evidence: null,
-                actor: { kind: "import", id: null, role: null, rule: null, policyVersion: null },
-                stateBefore: "received",
-                stateAfter: pubStep.to,
-                revertsDecisionId: null,
-                commandId: `import:${batchId}:${reviewId}`,
-                at: now,
-              });
-              // Same public-change jobs as an in-app publish: metafields, rating, CDN, storefront.
-              await enqueue(db, {
+      // Re-verify purchase against host orders instead of trusting vendor claim (§7.2).
+      if (verifyOrderMatch) {
+        const toVerify = live.filter(
+          (item) => item.row.subjectKind === "product" && Boolean(item.row.authorEmail),
+        );
+        let cursor = 0;
+        const workers = Array.from(
+          { length: Math.min(VERIFY_ORDER_CONCURRENCY, toVerify.length) },
+          async () => {
+            while (true) {
+              const idx = cursor++;
+              if (idx >= toVerify.length) break;
+              const item = toVerify[idx]!;
+              item.verifiedOrder = await verifyOrderMatch({
                 tenantId,
-                reviewId,
-                productId: resolvedProductId,
-                cause: "publish",
-                decisionId: decision.id,
-                now,
+                email: item.row.authorEmail!.trim().toLowerCase(),
+                productId: item.resolvedProductId!,
               });
+            }
+          },
+        );
+        await Promise.all(workers);
+      }
+
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        // Serialize chunk match-then-insert per tenant so concurrent neighbouring-day imports never
+        // duplicate a review.
+        await db.query(`select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`, [
+          tenantId,
+        ]);
+
+        const existingByRef = new Map<string, MatchedReview>();
+        const existingByKey = new Map<string, MatchedReview>();
+
+        const liveRefs: { source: string; sourceId: string }[] = [];
+        const liveRefSeen = new Set<string>();
+        const liveKeySet = new Set<string>();
+        for (const item of live) {
+          for (const key of item.keyCandidates) liveKeySet.add(key);
+          if (item.row.sourceId) {
+            const rk = `${item.row.source}\0${item.row.sourceId}`;
+            if (!liveRefSeen.has(rk)) {
+              liveRefSeen.add(rk);
+              liveRefs.push({ source: item.row.source, sourceId: item.row.sourceId });
+            }
+          }
+        }
+
+        if (liveRefs.length > 0) {
+          const byRef = await db.query<{
+            source: string;
+            sourceId: string;
+            id: string;
+            state: string;
+            productId: string | null;
+          }>(
+            `select ref.source, ref.source_id as "sourceId", r.id, r.state::text, r.product_id as "productId"
+             from review_external_ref ref
+             join unnest($2::text[], $3::text[]) as q(source, source_id)
+               on ref.source = q.source and ref.source_id = q.source_id
+             join review r on r.tenant_id = ref.tenant_id and r.id = ref.review_id
+             where ref.tenant_id = $1`,
+            [tenantId, liveRefs.map((r) => r.source), liveRefs.map((r) => r.sourceId)],
+          );
+          for (const row of byRef.rows) {
+            existingByRef.set(`${row.source}\0${row.sourceId}`, {
+              id: row.id,
+              state: row.state,
+              productId: row.productId,
+            });
+          }
+        }
+
+        const liveKeys = [...liveKeySet];
+        if (liveKeys.length > 0) {
+          const byKey = await db.query<{
+            importKey: string;
+            id: string;
+            state: string;
+            productId: string | null;
+          }>(
+            `select import_key as "importKey", id, state::text, product_id as "productId"
+             from review
+             where tenant_id = $1 and import_key = any($2::text[])`,
+            [tenantId, liveKeys],
+          );
+          for (const row of byKey.rows) {
+            existingByKey.set(row.importKey, {
+              id: row.id,
+              state: row.state,
+              productId: row.productId,
+            });
+          }
+        }
+
+        const newPlans: NewRowPlan[] = [];
+        const merges: { readonly prep: PreparedRow; readonly matched: MatchedReview }[] = [];
+
+        for (const item of live) {
+          let matched: MatchedReview | undefined;
+          if (item.row.sourceId) {
+            matched = existingByRef.get(`${item.row.source}\0${item.row.sourceId}`);
+          }
+          if (!matched) {
+            for (const candidate of item.keyCandidates) {
+              matched = existingByKey.get(candidate);
+              if (matched) break;
+            }
+          }
+          if (matched) {
+            if (item.row.sourceId) {
+              existingByRef.set(`${item.row.source}\0${item.row.sourceId}`, matched);
+            }
+            merges.push({ prep: item, matched });
+            continue;
+          }
+
+          const reviewId = randomUUID();
+          const isPublished = item.row.sourceStatus === "published";
+          const targetState: PublicationState = isPublished
+            ? publishedTargetState
+            : pendingTargetState;
+          const submittedAt = item.row.submittedAt.getTime() > 0 ? item.row.submittedAt : now;
+          const hashedEmail = item.row.authorEmail
+            ? emailHmac(keyring, tenantId, item.row.authorEmail)
+            : undefined;
+          const plan: NewRowPlan = {
+            prep: item,
+            reviewId,
+            state: targetState,
+            publishedRevision: isPublished ? 1 : null,
+            publishedRating: isPublished ? item.parsedContent.rating : null,
+            publishedAt: isPublished ? now : null,
+            submittedAt,
+            authorEmailHmac: hashedEmail?.hmac ?? null,
+            authorEmailKeyId: hashedEmail?.keyId ?? null,
+          };
+          newPlans.push(plan);
+
+          // Register the stored `import_key` (not +/-1 day window candidates) so in-chunk
+          // matches obey the exact +/-1 UTC day rule rather than widening to +/-2 days.
+          const newMatch: MatchedReview = {
+            id: reviewId,
+            state: targetState,
+            productId: item.resolvedProductId,
+          };
+          if (item.row.sourceId) {
+            existingByRef.set(`${item.row.source}\0${item.row.sourceId}`, newMatch);
+          }
+          existingByKey.set(item.importKey, newMatch);
+        }
+
+        if (newPlans.length > 0) {
+          const hasNonPublished = newPlans.some((p) => p.state !== "published");
+          let policyChecks: Readonly<Record<FlagCheck, boolean>> | null = null;
+          const existingProductHashes = new Set<string>();
+          if (hasNonPublished) {
+            const policy = await activePolicy(db, tenantId);
+            policyChecks = policy.config.checks;
+            const hashesToCheck = [...new Set(newPlans.map((p) => p.prep.bodySha256))];
+            const dupRows = await db.query<{ productId: string | null; hash: string }>(
+              `select distinct r.product_id as "productId", v.body_hash as hash
+               from review_revision v join review r on r.id = v.review_id
+               where r.tenant_id = $1 and r.state <> 'erased' and v.body_hash = any($2::text[])`,
+              [tenantId, hashesToCheck],
+            );
+            for (const d of dupRows.rows) {
+              existingProductHashes.add(productHashKey(d.productId, d.hash));
+            }
+          }
+
+          // 1. Bulk insert `review` rows in a single UNNEST statement.
+          await db.query(
+            `insert into review (
+               id, tenant_id, subject_kind, product_id, variant_id, author_customer_id,
+               author_display_name, author_email_hmac, author_email_key_id, order_id, line_item_id,
+               language, source, collection_method, app_verification_status, verification_method,
+               verified_at, incentive, affiliation, state, current_revision, published_revision,
+               published_rating, submitted_at, published_at, import_key, created_at, updated_at
+             )
+             select
+               u.id, $1::uuid, u.subject_kind::subject_kind, u.product_id, null, null,
+               u.author_display_name, u.author_email_hmac, u.author_email_key_id, null, null,
+               null, u.source::review_source, 'unsolicited'::collection_method,
+               u.verification_status::verification_status, u.verification_method::verification_method,
+               u.verified_at, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
+               u.state::publication_state, 1, u.published_revision, u.published_rating,
+               u.submitted_at, u.published_at, u.import_key, u.submitted_at, $2::timestamptz
+             from unnest(
+               $3::uuid[],
+               $4::text[],
+               $5::text[],
+               $6::text[],
+               $7::text[],
+               $8::text[],
+               $9::text[],
+               $10::text[],
+               $11::text[],
+               $12::timestamptz[],
+               $13::text[],
+               $14::int[],
+               $15::smallint[],
+               $16::timestamptz[],
+               $17::timestamptz[],
+               $18::text[]
+             ) as u(
+               id, subject_kind, product_id, author_display_name, author_email_hmac,
+               author_email_key_id, source, verification_status, verification_method, verified_at,
+               state, published_revision, published_rating, submitted_at, published_at, import_key
+             )`,
+            [
+              tenantId,
+              now,
+              newPlans.map((p) => p.reviewId),
+              newPlans.map((p) => p.prep.row.subjectKind),
+              newPlans.map((p) => p.prep.resolvedProductId),
+              newPlans.map((p) => p.prep.row.authorName),
+              newPlans.map((p) => p.authorEmailHmac),
+              newPlans.map((p) => p.authorEmailKeyId),
+              newPlans.map((p) => p.prep.row.source),
+              newPlans.map((p) => (p.prep.verifiedOrder ? "verified_buyer" : "unverified")),
+              newPlans.map((p) => (p.prep.verifiedOrder ? "order_match" : "none")),
+              newPlans.map((p) => (p.prep.verifiedOrder ? now : null)),
+              newPlans.map((p) => p.state),
+              newPlans.map((p) => p.publishedRevision),
+              newPlans.map((p) => p.publishedRating),
+              newPlans.map((p) => p.submittedAt),
+              newPlans.map((p) => p.publishedAt),
+              newPlans.map((p) => p.prep.importKey),
+            ],
+          );
+
+          // 2. Bulk insert `review_revision` rows.
+          await db.query(
+            `insert into review_revision (tenant_id, review_id, n, title, body, rating, body_hash, submitted_at)
+             select $1::uuid, u.review_id, 1, u.title, u.body, u.rating, u.body_hash, u.submitted_at
+             from unnest($2::uuid[], $3::text[], $4::text[], $5::smallint[], $6::text[], $7::timestamptz[])
+               as u(review_id, title, body, rating, body_hash, submitted_at)`,
+            [
+              tenantId,
+              newPlans.map((p) => p.reviewId),
+              newPlans.map((p) => p.prep.parsedContent.title),
+              newPlans.map((p) => p.prep.parsedContent.body),
+              newPlans.map((p) => p.prep.parsedContent.rating),
+              newPlans.map((p) => p.prep.bodySha256),
+              newPlans.map((p) => p.submittedAt),
+            ],
+          );
+
+          // 3. Bulk insert `review_external_ref` rows.
+          const withRef = newPlans.filter((p) => p.prep.row.sourceId !== null);
+          if (withRef.length > 0) {
+            await db.query(
+              `insert into review_external_ref (tenant_id, review_id, source, source_id)
+               select $1::uuid, u.review_id, u.source, u.source_id
+               from unnest($2::uuid[], $3::text[], $4::text[]) as u(review_id, source, source_id)
+               on conflict do nothing`,
+              [
+                tenantId,
+                withRef.map((p) => p.reviewId),
+                withRef.map((p) => p.prep.row.source),
+                withRef.map((p) => p.prep.row.sourceId!),
+              ],
+            );
+          }
+
+          // 4. Bulk insert `feed_entry` rows for product reviews.
+          const productPlans = newPlans.filter((p) => p.prep.row.subjectKind === "product");
+          if (productPlans.length > 0) {
+            await db.query(
+              `insert into feed_entry (review_id, tenant_id, updated_at)
+               select u.review_id, $1::uuid, $2::timestamptz
+               from unnest($3::uuid[]) as u(review_id)`,
+              [tenantId, now, productPlans.map((p) => p.reviewId)],
+            );
+          }
+
+          // 5. Bulk insert `reply` rows.
+          const withReply = newPlans.filter((p) => Boolean(p.prep.row.replyBody));
+          if (withReply.length > 0) {
+            await db.query(
+              `insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at)
+               select $1::uuid, u.review_id, u.shown_on_site, false, u.body, 'import', u.posted_at
+               from unnest($2::uuid[], $3::boolean[], $4::text[], $5::timestamptz[])
+                 as u(review_id, shown_on_site, body, posted_at)`,
+              [
+                tenantId,
+                withReply.map((p) => p.reviewId),
+                withReply.map((p) => p.prep.row.replyIsPublic),
+                withReply.map((p) => p.prep.row.replyBody!),
+                withReply.map((p) => p.prep.row.replyDate ?? now),
+              ],
+            );
+          }
+
+          // 6. Compute screening states & flags for all new rows, then bulk insert.
+          const screenReviewIds: string[] = [];
+          const screenStates: Exclude<ScreeningState, "not_run">[] = [];
+          const flagReviewIds: string[] = [];
+          const flagChecks: FlagCheck[] = [];
+          const flagSpans: (string | null)[] = [];
+          const publishedPlans: NewRowPlan[] = [];
+
+          for (const plan of newPlans) {
+            const hashKey = productHashKey(plan.prep.resolvedProductId, plan.prep.bodySha256);
+            if (plan.state === "published") {
+              screenReviewIds.push(plan.reviewId);
+              screenStates.push("not_applicable");
+              publishedPlans.push(plan);
               publishedOnImport++;
             } else {
-              // Hidden/archived/pending/rejected source rows land in blind moderation queue (D6)!
-              const policy = await activePolicy(db, tenantId);
-              const dup = await duplicateExists(db, {
-                tenantId,
-                productId: resolvedProductId,
-                hash,
-                excludeReviewId: reviewId,
-              });
+              const dup = existingProductHashes.has(hashKey);
               const findings = runScreening(
                 {
-                  title: parsedContent.value.title,
-                  body: parsedContent.value.body,
-                  authorName: row.authorName,
+                  title: plan.prep.parsedContent.title,
+                  body: plan.prep.parsedContent.body,
+                  authorName: plan.prep.row.authorName,
                 },
-                policy.config.checks,
+                policyChecks!,
                 { duplicate: dup },
               );
               const scCreated = screeningTransition("none", "create");
@@ -462,28 +623,133 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                 findings.length > 0 ? "finish_flagged" : "finish_clean",
               );
               if (scDone.ok && scDone.to !== "not_run" && scDone.to !== "not_applicable") {
-                await insertScreening(db, {
+                screenReviewIds.push(plan.reviewId);
+                screenStates.push(scDone.to);
+                for (const finding of findings) {
+                  flagReviewIds.push(plan.reviewId);
+                  flagChecks.push(finding.check);
+                  flagSpans.push(finding.span);
+                }
+              }
+              queuedForModeration++;
+            }
+            existingProductHashes.add(hashKey);
+            created++;
+          }
+
+          if (screenReviewIds.length > 0) {
+            await db.query(
+              `insert into screening_result (tenant_id, review_id, revision_n, state, at)
+               select $1::uuid, u.review_id, 1, u.state::screening_state, $2::timestamptz
+               from unnest($3::uuid[], $4::text[]) as u(review_id, state)`,
+              [tenantId, now, screenReviewIds, screenStates],
+            );
+          }
+
+          if (flagReviewIds.length > 0) {
+            await db.query(
+              `insert into screening_flag (tenant_id, review_id, revision_n, check_kind, span, created_at)
+               select $1::uuid, u.review_id, 1, u.check_kind::flag_check, u.span, $2::timestamptz
+               from unnest($3::uuid[], $4::text[], $5::text[]) as u(review_id, check_kind, span)`,
+              [tenantId, now, flagReviewIds, flagChecks, flagSpans],
+            );
+          }
+
+          // 7. Bulk insert `decision` rows + `outbox` jobs for all published-on-import rows.
+          if (publishedPlans.length > 0) {
+            const decRes = await db.query<{ id: string; reviewId: string }>(
+              `insert into decision (
+                 tenant_id, review_id, revision_n, scope, action, reason_code, evidence,
+                 actor_kind, actor_id, actor_role, rule, policy_version,
+                 state_before, state_after, reverts_decision_id, command_id, at
+               )
+               select
+                 $1::uuid, u.review_id, 1, 'review'::decision_scope, 'publish'::decision_action,
+                 null, null, 'import'::decision_actor_kind, null, null, null, null,
+                 'received'::publication_state, $2::publication_state, null, u.command_id, $3::timestamptz
+               from unnest($4::uuid[], $5::text[]) as u(review_id, command_id)
+               returning id, review_id as "reviewId"`,
+              [
+                tenantId,
+                publishedTargetState,
+                now,
+                publishedPlans.map((p) => p.reviewId),
+                publishedPlans.map((p) => `import:${batchId}:${p.reviewId}`),
+              ],
+            );
+            const decisionByReview = new Map<string, string>();
+            for (const d of decRes.rows) decisionByReview.set(d.reviewId, d.id);
+            const outboxItems: EnqueueOutboxInput[] = publishedPlans.map((p) => ({
+              tenantId,
+              reviewId: p.reviewId,
+              productId: p.prep.resolvedProductId,
+              cause: "publish",
+              decisionId: decisionByReview.get(p.reviewId) ?? null,
+              now,
+            }));
+            await enqueueMany(db, outboxItems);
+          }
+        }
+
+        // 8. Process merged rows inside the same chunk transaction (gap-fill only, §7.2).
+        for (const { prep, matched } of merges) {
+          const { row } = prep;
+          if (row.sourceId) {
+            await db.query(
+              `insert into review_external_ref (tenant_id, review_id, source, source_id)
+               values ($1, $2, $3, $4)
+               on conflict do nothing`,
+              [tenantId, matched.id, row.source, row.sourceId],
+            );
+          }
+          if (row.replyBody) {
+            const hasReply = await db.query(
+              "select 1 from reply where tenant_id = $1 and review_id = $2 limit 1",
+              [tenantId, matched.id],
+            );
+            if ((hasReply.rowCount ?? 0) === 0) {
+              await db.query(
+                `insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at)
+                 values ($1, $2, $3, false, $4, 'import', $5)`,
+                [tenantId, matched.id, row.replyIsPublic, row.replyBody, row.replyDate ?? now],
+              );
+              if (row.replyIsPublic && matched.state === "published") {
+                await enqueue(db, {
                   tenantId,
-                  reviewId,
-                  n: 1,
-                  state: scDone.to,
-                  findings,
+                  reviewId: matched.id,
+                  productId: matched.productId,
+                  cause: "publish_revision",
+                  decisionId: null,
                   now,
                 });
               }
-              const pendStep = publicationTransition("received", "finish_screening", "system");
-              if (!pendStep.ok) throw new Error("finish_screening must be legal");
-              await setReviewState(db, {
-                review: reviewStub,
-                state: pendStep.to,
-                publishedRevision: null,
-                publishedAt: false,
-                now,
-              });
-              queuedForModeration++;
             }
-            created++;
-          });
+          }
+          const effectiveMatchesPublished = matched.state === "published";
+          const sourceIsPublished = row.sourceStatus === "published";
+          if (effectiveMatchesPublished !== sourceIsPublished) {
+            await db.query(
+              `insert into remoderation_item
+                 (tenant_id, review_id, import_batch_id, source_status_before, source_status_after, created_at)
+               values ($1, $2, $3, $4, $5, $6)`,
+              [tenantId, matched.id, batchId, matched.state, row.sourceStatus, now],
+            );
+            remoderationOpened++;
+          }
+          merged++;
+        }
+      });
+    }
+
+    let total = 0;
+    try {
+      for await (const chunk of input.chunks) {
+        if (chunk.length <= IMPORT_TX_CHUNK_SIZE) {
+          await processSlice(chunk);
+        } else {
+          for (let offset = 0; offset < chunk.length; offset += IMPORT_TX_CHUNK_SIZE) {
+            await processSlice(chunk.slice(offset, offset + IMPORT_TX_CHUNK_SIZE));
+          }
         }
       }
 

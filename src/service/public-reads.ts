@@ -2,14 +2,12 @@ import type pg from "pg";
 import { withTenantTransaction } from "../store/db.ts";
 import { findTenantByPublicKey } from "../store/tenants.ts";
 import {
-  productSummary,
-  publishedForProduct,
-  publishedMedia,
+  productPageBundle,
   publishedMediaItem,
-  publishedReview,
-  shownReplies,
+  publishedReviewWithExtras,
   type PublishedMediaBlobRef,
   type PublicRow,
+  type PublicRowWithExtras,
   type RatingSummary,
 } from "../store/public.ts";
 import { isUuid } from "./review-core.ts";
@@ -94,63 +92,78 @@ export interface PublicReads {
   publishedMediaBlobRef(tenantId: string, mediaId: string): Promise<PublishedMediaBlobRef | null>;
 }
 
+const MAX_CACHED_PUBLIC_KEYS = 4096;
+
+function formatRow(
+  row: PublicRowWithExtras,
+  mediaUrlFor?: (mediaId: string) => string,
+): PublicReview {
+  return {
+    id: row.id,
+    subjectKind: row.subjectKind,
+    productId: row.productId,
+    rating: row.rating,
+    title: row.title,
+    body: row.body,
+    authorName: row.authorName,
+    verifiedBuyer: row.verified,
+    insiderLabel: row.affiliation === "none" ? null : INSIDER_LABEL[row.affiliation],
+    incentiveDisclosed: row.incentive.disclosed === true,
+    language: row.language,
+    submittedAt: row.submittedAt.toISOString(),
+    replies: row.replies.map((r) => ({ body: r.body, postedAt: r.postedAt })),
+    media: row.media.map((m) => ({
+      id: m.id,
+      kind: m.kind,
+      width: m.width,
+      height: m.height,
+      ...(mediaUrlFor ? { url: mediaUrlFor(m.id) } : {}),
+    })),
+  };
+}
+
 export function createPublicReads(pool: pg.Pool): PublicReads {
-  async function present(
-    rows: readonly PublicRow[],
-    mediaUrlFor?: (mediaId: string) => string,
-  ): Promise<PublicReview[]> {
-    const ids = rows.map((row) => row.id);
-    const [replies, media] = await Promise.all([
-      shownReplies(pool, ids),
-      publishedMedia(pool, ids),
-    ]);
-    return rows.map((row) => ({
-      id: row.id,
-      subjectKind: row.subjectKind,
-      productId: row.productId,
-      rating: row.rating,
-      title: row.title,
-      body: row.body,
-      authorName: row.authorName,
-      verifiedBuyer: row.verified,
-      insiderLabel: row.affiliation === "none" ? null : INSIDER_LABEL[row.affiliation],
-      incentiveDisclosed: row.incentive.disclosed === true,
-      language: row.language,
-      submittedAt: row.submittedAt.toISOString(),
-      replies: (replies.get(row.id) ?? []).map((r) => ({
-        body: r.body,
-        postedAt: r.postedAt.toISOString(),
-      })),
-      media: (media.get(row.id) ?? []).map((item) => ({
-        ...item,
-        ...(mediaUrlFor ? { url: mediaUrlFor(item.id) } : {}),
-      })),
-    }));
-  }
+  // `tenant.public_key -> tenant.id` is immutable once provisioned; caching positive hits avoids a
+  // redundant tenant lookup round-trip on every storefront page view without risking staleness.
+  const keyToTenant = new Map<string, string>();
 
   return {
     async tenantForKey(publicKey) {
-      return (await findTenantByPublicKey(pool, publicKey))?.id ?? null;
+      const cached = keyToTenant.get(publicKey);
+      if (cached !== undefined) {
+        keyToTenant.delete(publicKey);
+        keyToTenant.set(publicKey, cached);
+        return cached;
+      }
+      const found = (await findTenantByPublicKey(pool, publicKey))?.id ?? null;
+      if (found !== null) {
+        if (keyToTenant.size >= MAX_CACHED_PUBLIC_KEYS) {
+          const oldest = keyToTenant.keys().next().value;
+          if (oldest !== undefined) keyToTenant.delete(oldest);
+        }
+        keyToTenant.set(publicKey, found);
+      }
+      return found;
     },
 
     async review(tenantId, reviewId, mediaUrlFor) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) return null;
-      const row = await publishedReview(pool, tenantId, reviewId);
-      return row ? ((await present([row], mediaUrlFor))[0] ?? null) : null;
+      const row = await publishedReviewWithExtras(pool, tenantId, reviewId);
+      return row ? formatRow(row, mediaUrlFor) : null;
     },
 
     async productPage(tenantId, productId, options) {
       const limit = Math.min(Math.max(options.limit ?? DEFAULT_PAGE, 1), MAX_PAGE);
       const after = options.cursor === undefined ? undefined : decodeCursor(options.cursor);
-      const rows = await publishedForProduct(pool, tenantId, productId, {
+      const { rows, summary } = await productPageBundle(pool, tenantId, productId, {
         limit: limit + 1,
         after,
       });
       const page = rows.slice(0, limit);
       const last = page.at(-1);
       return {
-        reviews: await present(page, options.mediaUrlFor),
-        summary: await productSummary(pool, tenantId, productId),
+        reviews: page.map((row) => formatRow(row, options.mediaUrlFor)),
+        summary,
         nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
       };
     },
