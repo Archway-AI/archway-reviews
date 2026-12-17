@@ -40,6 +40,7 @@ import type { ReviewCore } from "./review-core.ts";
 export interface OrderAttributionInput {
   readonly orderId: string;
   readonly cartToken?: string | null;
+  readonly alternateCartTokens?: readonly (string | null | undefined)[];
   readonly totalCents: number;
   readonly currencyCode: string;
   readonly checkoutExperiments: Readonly<Record<string, string>>;
@@ -250,40 +251,55 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     async recordOrderAttribution(tenantId, input) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       const now = clock.now();
-      const cartToken = input.cartToken?.trim();
-      if (!cartToken) return { recorded: 0 };
+      const candidateTokens = Array.from(
+        new Set(
+          [input.cartToken, ...(input.alternateCartTokens ?? [])]
+            .map((token) => token?.trim() ?? "")
+            .filter((token) => token.length > 0),
+        ),
+      );
+      if (!candidateTokens.length) return { recorded: 0 };
       const experiments = Object.keys(input.checkoutExperiments).filter((id) => id.trim());
       if (!experiments.length) return { recorded: 0 };
 
       const newlyRecorded = await withTenantTransaction(pool, tenantId, async (db) => {
-        const added: Array<[string, string]> = [];
+        const added: Array<[string, string, string]> = [];
         for (const experimentId of experiments) {
-          const variantKey = await readCheckoutAssignment(db, tenantId, experimentId, cartToken);
-          if (!variantKey) continue;
+          let matchedToken: string | null = null;
+          let variantKey: string | null = null;
+          for (const token of candidateTokens) {
+            const assigned = await readCheckoutAssignment(db, tenantId, experimentId, token);
+            if (assigned) {
+              matchedToken = token;
+              variantKey = assigned;
+              break;
+            }
+          }
+          if (!variantKey || !matchedToken) continue;
           const inserted = await recordCheckoutOrderAttribution(db, {
             tenantId,
             experimentId,
             orderId: input.orderId,
             variantKey,
-            cartToken,
+            cartToken: matchedToken,
             currencyCode: input.currencyCode,
             orderTotalCents: input.totalCents,
             attributedAt: now,
           });
-          if (inserted) added.push([experimentId, variantKey]);
+          if (inserted) added.push([experimentId, variantKey, matchedToken]);
         }
         return added;
       });
 
       if (onEvent) {
-        for (const [experimentId, variantKey] of newlyRecorded) {
+        for (const [experimentId, variantKey, matchedToken] of newlyRecorded) {
           await onEvent(
             buildCheckoutExperimentConvertedEvent({
               tenantId,
               experimentId,
               variantKey,
               orderId: input.orderId,
-              cartToken,
+              cartToken: matchedToken,
               currencyCode: input.currencyCode,
               orderTotalCents: Math.round(input.totalCents),
               occurredAt: now,

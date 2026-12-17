@@ -24,9 +24,16 @@ function decodeJson(segment: string): unknown {
 }
 
 function shopHost(dest: string): string | null {
-  // Check the raw origin before URL parsing can erase credentials or normalize a path.
-  if (!/^https:\/\/[a-z0-9.-]+\/?$/i.test(dest)) return null;
-  const { hostname } = new URL(dest);
+  // Shopify Checkout UI Extension session tokens send either a bare shop hostname
+  // (`shop.myshopify.com`) or an HTTPS origin (`https://shop.myshopify.com`). Reject http://,
+  // credentials, paths, query strings, ports, IP literals, and single-label hosts before URL parse.
+  const raw = /^https:\/\/[a-z0-9.-]+\/?$/i.test(dest)
+    ? dest
+    : /^[a-z0-9.-]+$/i.test(dest)
+      ? `https://${dest}`
+      : null;
+  if (!raw) return null;
+  const { hostname } = new URL(raw);
   const labels = hostname.split(".");
   if (hostname.length > 253 || labels.length < 2 || !/[a-z]/i.test(labels.at(-1) ?? ""))
     return null;

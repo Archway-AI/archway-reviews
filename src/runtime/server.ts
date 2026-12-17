@@ -29,6 +29,11 @@ import { createSesMailProvider, createResendMailProvider } from "../service/mail
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
 import { createInMemoryMediaStorage, createS3MediaStorage } from "../service/media-storage.ts";
 import { createProductGroupService } from "../service/product-groups.ts";
+import {
+  createQaAndAiService,
+  type DraftProvider,
+  type SummarizeProvider,
+} from "../service/qa-and-ai.ts";
 import { createReplyService } from "../service/replies.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
 import { createReviewCore } from "../service/review-core.ts";
@@ -93,6 +98,10 @@ function isPublicStorefrontRead(path: string): boolean {
   return path.startsWith("/v1/public/") || /^\/v1\/[^/]+\/(?:reviews|summary)(?:\/|$)/.test(path);
 }
 
+function isPublicQuestionPost(path: string): boolean {
+  return /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path);
+}
+
 export function createNodeReviewsServer(deps: ServerDeps) {
   const app = createReviewsAppHandler(deps);
   const metadata = createProtectedResourceHandler(deps.protectedResource);
@@ -104,7 +113,9 @@ export function createNodeReviewsServer(deps: ServerDeps) {
         status: 204,
         headers: {
           "access-control-allow-origin": "*",
-          "access-control-allow-methods": "GET, OPTIONS",
+          "access-control-allow-methods": isPublicQuestionPost(path)
+            ? "POST, OPTIONS"
+            : "GET, OPTIONS",
           "access-control-allow-headers": "content-type",
           "access-control-max-age": "86400",
         },
@@ -123,7 +134,10 @@ export function createNodeReviewsServer(deps: ServerDeps) {
       }
     }
     const response = await app(request);
-    if (request.method === "GET" && isPublicStorefrontRead(path)) {
+    if (
+      (request.method === "GET" && isPublicStorefrontRead(path)) ||
+      (request.method === "POST" && isPublicQuestionPost(path))
+    ) {
       const headers = new Headers(response.headers);
       if (!headers.has("access-control-allow-origin")) {
         headers.set("access-control-allow-origin", "*");
@@ -171,6 +185,8 @@ interface Adapters {
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
   webhooks?: NonNullable<ReviewsAppRouterDeps["webhooks"]>;
   resolveProductId?: ImportServiceDeps["resolveProductId"];
+  aiSummarizeProvider?: SummarizeProvider;
+  aiDraftProvider?: DraftProvider;
 }
 
 function extractResendTenantHint(rawBody: Uint8Array): {
@@ -317,7 +333,8 @@ export function composeReviewsApp(
     appBaseUrl,
     ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider } : {}),
   });
-  const bridge = { pool, clock, core, requests, cro, custody: createMemoryTokenCustody() };
+  const qaAndAi = createQaAndAiService(common);
+  const bridge = { pool, clock, core, requests, cro, qaAndAi, custody: createMemoryTokenCustody() };
   const webhooks = {
     ...(shopify && !adapters.webhooks?.shopify
       ? {
@@ -405,6 +422,9 @@ export function composeReviewsApp(
     importer,
     productGroups,
     syndicationFeed,
+    qaAndAi,
+    ...(adapters.aiSummarizeProvider ? { aiSummarizeProvider: adapters.aiSummarizeProvider } : {}),
+    ...(adapters.aiDraftProvider ? { aiDraftProvider: adapters.aiDraftProvider } : {}),
   });
   return {
     pool,
@@ -418,6 +438,17 @@ export function composeReviewsApp(
     importer,
     productGroups,
     syndicationFeed,
+    qaAndAi,
+    ...(adapters.aiSummarizeProvider ? { aiSummarizeProvider: adapters.aiSummarizeProvider } : {}),
+    ...(adapters.aiDraftProvider ? { aiDraftProvider: adapters.aiDraftProvider } : {}),
+    ...(shopify
+      ? {
+          shopifyCheckout: {
+            clientId: shopify.clientId,
+            clientSecret: shopify.clientSecret,
+          },
+        }
+      : {}),
     mcp,
     ...(Object.keys(webhooks).length ? { webhooks } : {}),
     host: config.host,

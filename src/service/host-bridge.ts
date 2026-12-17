@@ -20,6 +20,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { isRecord } from "../domain/policy.ts";
 import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
+import type { QaAndAiService } from "./qa-and-ai.ts";
 import type { RequestService } from "./requests.ts";
 import type { ReviewCore } from "./review-core.ts";
 
@@ -29,6 +30,7 @@ export interface HostWebhookBridgeDeps {
   readonly core: ReviewCore;
   readonly requests: RequestService;
   readonly cro: CheckoutCroService;
+  readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail">;
   readonly custody: Pick<TokenCustody, "get">;
   readonly clock: Clock;
   readonly deliveries?: DeliveryLog;
@@ -189,6 +191,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         await deps.core.eraseReviewsForCustomer(tenantId, req.customerId);
         for (const email of targets.emails) {
           await deps.core.eraseReviewsForEmail(tenantId, email);
+          await deps.qaAndAi?.eraseQaForEmail(tenantId, email);
         }
         await deps.requests.handleCustomerRedact(
           tenantId,
@@ -253,9 +256,21 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
 
         const checkoutExperiments = extractCheckoutExperiments(body);
         if (Object.keys(checkoutExperiments).length > 0) {
+          const checkoutToken =
+            typeof body.checkout_token === "string" && body.checkout_token.length > 0
+              ? body.checkout_token
+              : null;
+          const cartToken =
+            typeof body.cart_token === "string" && body.cart_token.length > 0
+              ? body.cart_token
+              : null;
+          const primaryToken = cartToken ?? checkoutToken;
+          const alternateCartTokens =
+            cartToken && checkoutToken && cartToken !== checkoutToken ? [checkoutToken] : undefined;
           await deps.cro.recordOrderAttribution(tenantId, {
             orderId,
-            cartToken: typeof body.cart_token === "string" ? body.cart_token : null,
+            cartToken: primaryToken,
+            ...(alternateCartTokens ? { alternateCartTokens } : {}),
             totalCents: parseCents(body.total_price_cents ?? body.total_price),
             currencyCode:
               typeof body.currency === "string" && /^[A-Z]{3}$/.test(body.currency)

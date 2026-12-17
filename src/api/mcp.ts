@@ -5,6 +5,7 @@ import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import { isSyndicationChannel } from "../domain/syndication-feed.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
+import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
@@ -86,7 +87,7 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "reviews_import_csv",
     description:
-      "Run an idempotent import: { format, payload } for judgeme, okendo, trustpilot, powerreviews_csv, powerreviews_xml, yotpo (legacy { source, csv } still accepted).",
+      "Run an idempotent import: { format, payload } for judgeme, okendo, trustpilot, powerreviews_csv, powerreviews_xml, yotpo, loox, junip, klaviyo, reviewsio (legacy { source, csv } still accepted).",
     readOnly: false,
     personOnly: true,
   },
@@ -122,12 +123,65 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     readOnly: false,
     personOnly: true,
   },
+  {
+    name: "reviews_qa_list",
+    description: "List published Product Q&A questions and answers for a productId.",
+    readOnly: true,
+    personOnly: false,
+  },
+  {
+    name: "reviews_qa_moderate",
+    description: "Publish or hide a Product Q&A question (person-only).",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
+    name: "reviews_qa_answer",
+    description: "Post an FTC-linted merchant answer to a published Product Q&A question.",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
+    name: "reviews_attributes_summary",
+    description:
+      "Read SQL buyer attribute distribution rollups for published reviews of a product.",
+    readOnly: true,
+    personOnly: false,
+  },
+  {
+    name: "reviews_ai_summary_get",
+    description: "Read the current FTC-balanced AI review summary for a product (null if stale).",
+    readOnly: true,
+    personOnly: false,
+  },
+  {
+    name: "reviews_ai_summary_generate",
+    description:
+      "Generate and persist an FTC-balanced AI review summary across all published 1-5 star reviews.",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
+    name: "reviews_ai_reply_draft",
+    description:
+      "Generate an FTC-linted merchant reply draft (never auto-posted or emailed; human approval required).",
+    readOnly: true,
+    personOnly: true,
+  },
 ] as const;
 
 const PRODUCT_GROUP_TOOLS: ReadonlySet<string> = new Set([
   "reviews_product_groups_list",
   "reviews_product_group_upsert",
   "reviews_product_group_rollup",
+]);
+
+const QA_AND_AI_TOOLS: ReadonlySet<string> = new Set([
+  "reviews_qa_list",
+  "reviews_qa_moderate",
+  "reviews_qa_answer",
+  "reviews_attributes_summary",
+  "reviews_ai_summary_get",
 ]);
 
 export interface ReviewsMcpServerDeps {
@@ -138,6 +192,9 @@ export interface ReviewsMcpServerDeps {
   readonly importer: ImportService;
   readonly productGroups?: ProductGroupService;
   readonly syndicationFeed?: SyndicationFeedService;
+  readonly qaAndAi?: QaAndAiService;
+  readonly aiSummarizeProvider?: SummarizeProvider;
+  readonly aiDraftProvider?: DraftProvider;
 }
 
 export interface ReviewsMcpServer {
@@ -161,12 +218,21 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
     return deps.productGroups;
   };
 
+  const qaAndAi = (): QaAndAiService => {
+    if (!deps.qaAndAi) throw new ReviewError("not_found", { tool: "qa_and_ai" });
+    return deps.qaAndAi;
+  };
+
   return {
     listTools: () =>
       REVIEWS_MCP_TOOLS.filter(
         (tool) =>
           (deps.productGroups || !PRODUCT_GROUP_TOOLS.has(tool.name)) &&
-          (deps.syndicationFeed || tool.name !== "reviews_syndication_token_rotate"),
+          (deps.syndicationFeed || tool.name !== "reviews_syndication_token_rotate") &&
+          (deps.qaAndAi || !QA_AND_AI_TOOLS.has(tool.name)) &&
+          ((deps.qaAndAi && deps.aiSummarizeProvider) ||
+            tool.name !== "reviews_ai_summary_generate") &&
+          ((deps.qaAndAi && deps.aiDraftProvider) || tool.name !== "reviews_ai_reply_draft"),
       ),
 
     async callTool(auth, toolName, args) {
@@ -301,6 +367,99 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
             throw new ReviewError("invalid_command", { field: "channel" });
           }
           return deps.syndicationFeed.rotateChannelToken(auth.tenantId, args.channel);
+        }
+
+        case "reviews_qa_list": {
+          if (
+            typeof args.productId !== "string" ||
+            (args.limit !== undefined && typeof args.limit !== "number") ||
+            (args.offset !== undefined && typeof args.offset !== "number")
+          ) {
+            throw new ReviewError("invalid_command", { field: "productId|limit|offset" });
+          }
+          return qaAndAi().listPublishedQa(auth.tenantId, args.productId, {
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+          });
+        }
+
+        case "reviews_qa_moderate": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          if (
+            typeof args.questionId !== "string" ||
+            (args.state !== "published" && args.state !== "hidden")
+          ) {
+            throw new ReviewError("invalid_command", { field: "questionId|state" });
+          }
+          return qaAndAi().moderateQuestion(auth.tenantId, args.questionId, args.state, auth.actor);
+        }
+
+        case "reviews_qa_answer": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          if (
+            typeof args.questionId !== "string" ||
+            typeof args.body !== "string" ||
+            (args.authorDisplayName !== undefined && typeof args.authorDisplayName !== "string") ||
+            (args.leadOverride !== undefined && typeof args.leadOverride !== "boolean")
+          ) {
+            throw new ReviewError("invalid_command", {
+              field: "questionId|body|authorDisplayName|leadOverride",
+            });
+          }
+          return qaAndAi().answerQuestion(
+            auth.tenantId,
+            args.questionId,
+            {
+              body: args.body,
+              authorKind: "merchant",
+              ...(args.authorDisplayName !== undefined
+                ? { authorDisplayName: args.authorDisplayName }
+                : {}),
+              ...(args.leadOverride !== undefined ? { leadOverride: args.leadOverride } : {}),
+            },
+            auth.actor,
+          );
+        }
+
+        case "reviews_attributes_summary": {
+          if (typeof args.productId !== "string") {
+            throw new ReviewError("invalid_command", { field: "productId" });
+          }
+          return qaAndAi().getProductAttributeSummary(auth.tenantId, args.productId);
+        }
+
+        case "reviews_ai_summary_get": {
+          if (typeof args.productId !== "string") {
+            throw new ReviewError("invalid_command", { field: "productId" });
+          }
+          return qaAndAi().getProductAiSummary(auth.tenantId, args.productId);
+        }
+
+        case "reviews_ai_summary_generate": {
+          if (!deps.aiSummarizeProvider) throw new ReviewError("not_found", { tool: toolName });
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          if (typeof args.productId !== "string") {
+            throw new ReviewError("invalid_command", { field: "productId" });
+          }
+          return qaAndAi().generateProductSummary(
+            auth.tenantId,
+            args.productId,
+            deps.aiSummarizeProvider,
+          );
+        }
+
+        case "reviews_ai_reply_draft": {
+          if (!deps.aiDraftProvider) throw new ReviewError("not_found", { tool: toolName });
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          if (typeof args.reviewId !== "string") {
+            throw new ReviewError("invalid_command", { field: "reviewId" });
+          }
+          return qaAndAi().draftReplyForReview(
+            auth.tenantId,
+            args.reviewId,
+            deps.aiDraftProvider,
+            auth.actor,
+          );
         }
 
         default:

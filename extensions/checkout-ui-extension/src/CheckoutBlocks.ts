@@ -204,11 +204,26 @@ function renderNode(node: ViewNode): CheckoutElement {
   return card;
 }
 
+function parseObjectOrEmpty(raw: string | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 async function applyAssignment(assignment: string) {
   if (!shopify.instructions.value.attributes.canUpdateAttributes) return;
   const key = "checkout_experiments";
   const previous = shopify.attributes.value.find((attr) => attr.key === key)?.value;
-  const value = JSON.stringify({ ...JSON.parse(previous || "{}"), ...JSON.parse(assignment) });
+  const value = JSON.stringify({
+    ...parseObjectOrEmpty(previous),
+    ...parseObjectOrEmpty(assignment),
+  });
   if (value !== previous)
     await shopify.applyAttributeChange({ type: "updateAttribute", key, value });
 }
