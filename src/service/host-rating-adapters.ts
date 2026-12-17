@@ -1,0 +1,340 @@
+// Concrete host adapters for the rating-sync outbox (DESIGN-reviews.md §2.4): Shopify / Archway
+// Commerce Admin GraphQL metafield writes and chunked storefront revalidation. Every callback
+// fails closed: a missing session, a non-2xx response, top-level GraphQL `errors`, or any
+// `userErrors` rejects, so the outbox keeps the job pending instead of recording a false receipt.
+import type { HostMetafieldWritePayload, RatingSyncServiceDeps } from "./rating-sync.ts";
+
+export const DEFAULT_ADMIN_API_VERSION = "2026-10";
+export const DEFAULT_PRODUCT_GID_PREFIX = "gid://shopify/Product/";
+export const MAX_REVALIDATE_TAGS = 20;
+
+export const RATING_NAMESPACE = "reviews";
+export const WIDGET_NAMESPACE = "$app:reviews";
+export const WIDGET_KEY = "widget_payload";
+
+export interface HostShopSession {
+  /** Full Admin GraphQL endpoint; `{version}` is replaced with the configured API version. */
+  readonly graphqlEndpoint: string;
+  readonly accessToken: string;
+  readonly productGidPrefix?: string;
+}
+
+export type ResolveShopSession = (tenantId: string) => Promise<HostShopSession | null>;
+
+export class HostAdapterError extends Error {
+  readonly code: string;
+  readonly details: unknown;
+  constructor(code: string, message: string, details?: unknown) {
+    super(message);
+    this.name = "HostAdapterError";
+    this.code = code;
+    this.details = details;
+  }
+}
+
+interface GraphqlUserError {
+  readonly field?: readonly string[] | null;
+  readonly message: string;
+  readonly code?: string | null;
+}
+
+async function requireSession(
+  resolveShopSession: ResolveShopSession,
+  tenantId: string,
+): Promise<HostShopSession> {
+  const session = await resolveShopSession(tenantId);
+  if (!session) throw new HostAdapterError("no_session", "No host session for tenant");
+  return session;
+}
+
+/**
+ * POSTs one Admin GraphQL operation and returns `data`. Rejects on non-2xx, unparseable JSON,
+ * top-level `errors`, or a missing `data` object. The access token is never echoed in errors.
+ */
+export async function postAdminGraphql<T>(
+  fetchImpl: typeof fetch,
+  session: HostShopSession,
+  apiVersion: string,
+  query: string,
+  variables: Record<string, unknown>,
+): Promise<T> {
+  const endpoint = session.graphqlEndpoint.replaceAll("{version}", apiVersion);
+  const response = await fetchImpl(endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json",
+      "x-shopify-access-token": session.accessToken,
+    },
+    body: JSON.stringify({ query, variables }),
+  });
+  if (!response.ok) {
+    throw new HostAdapterError("http_error", `Admin GraphQL returned HTTP ${response.status}`, {
+      status: response.status,
+    });
+  }
+  let body: { data?: unknown; errors?: unknown };
+  try {
+    body = (await response.json()) as { data?: unknown; errors?: unknown };
+  } catch {
+    throw new HostAdapterError("invalid_response", "Admin GraphQL returned invalid JSON");
+  }
+  if (Array.isArray(body.errors) && body.errors.length > 0) {
+    throw new HostAdapterError("graphql_errors", "Admin GraphQL returned errors", body.errors);
+  }
+  if (!body.data || typeof body.data !== "object") {
+    throw new HostAdapterError("invalid_response", "Admin GraphQL response has no data");
+  }
+  return body.data as T;
+}
+
+function assertNoUserErrors(
+  operation: string,
+  result: { readonly userErrors?: readonly GraphqlUserError[] } | null | undefined,
+): void {
+  if (!result) {
+    throw new HostAdapterError("invalid_response", `${operation} returned no payload`);
+  }
+  if (result.userErrors && result.userErrors.length > 0) {
+    throw new HostAdapterError(
+      "user_errors",
+      `${operation} returned userErrors`,
+      result.userErrors,
+    );
+  }
+}
+
+export function toProductGid(productId: string, prefix = DEFAULT_PRODUCT_GID_PREFIX): string {
+  return productId.startsWith("gid://") ? productId : `${prefix}${productId}`;
+}
+
+export const METAFIELDS_SET_MUTATION = `mutation ReviewsMetafieldsSet($metafields: [MetafieldsSetInput!]!) {
+  metafieldsSet(metafields: $metafields) {
+    metafields { key namespace compareDigest }
+    userErrors { field message code }
+  }
+}`;
+
+export const METAFIELDS_DELETE_MUTATION = `mutation ReviewsMetafieldsDelete($metafields: [MetafieldIdentifierInput!]!) {
+  metafieldsDelete(metafields: $metafields) {
+    deletedMetafields { key namespace ownerId }
+    userErrors { field message }
+  }
+}`;
+
+interface MetafieldsSetData {
+  readonly metafieldsSet?: {
+    readonly metafields?: readonly {
+      readonly key: string;
+      readonly namespace: string;
+      readonly compareDigest?: string | null;
+    }[];
+    readonly userErrors?: readonly GraphqlUserError[];
+  } | null;
+}
+
+interface MetafieldsDeleteData {
+  readonly metafieldsDelete?: {
+    readonly userErrors?: readonly GraphqlUserError[];
+  } | null;
+}
+
+export interface HostMetafieldWriteInput extends HostMetafieldWritePayload {
+  /** Optimistic-concurrency digest of the current `reviews.rating` value, when known. */
+  readonly compareDigest?: string;
+}
+
+export interface WidgetMetafieldInput {
+  readonly tenantId: string;
+  readonly productId: string;
+  /** Widget payload to store; when omitted it is loaded through `loadWidgetPayload`. */
+  readonly payload?: unknown;
+}
+
+export interface HostGraphqlRatingAdapterDeps {
+  readonly resolveShopSession: ResolveShopSession;
+  readonly apiVersion?: string;
+  readonly fetchImpl?: typeof fetch;
+  /** Builds the widget payload for outbox jobs, which carry only (tenantId, productId). */
+  readonly loadWidgetPayload?: (input: {
+    readonly tenantId: string;
+    readonly productId: string;
+  }) => Promise<unknown>;
+}
+
+export interface HostGraphqlRatingAdapter {
+  writeHostMetafields(
+    payload: HostMetafieldWriteInput,
+  ): Promise<{ readonly compareDigest: string | null }>;
+  writeWidgetMetafield(input: WidgetMetafieldInput): Promise<void>;
+  /** The callbacks typed exactly as `createRatingSyncService` expects them. */
+  toRatingSyncDeps(): Required<
+    Pick<RatingSyncServiceDeps, "writeHostMetafields" | "writeWidgetMetafield">
+  >;
+}
+
+export function createHostGraphqlRatingAdapter(
+  deps: HostGraphqlRatingAdapterDeps,
+): HostGraphqlRatingAdapter {
+  const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+
+  async function metafieldsSet(
+    session: HostShopSession,
+    metafields: readonly Record<string, unknown>[],
+  ) {
+    const data = await postAdminGraphql<MetafieldsSetData>(
+      fetchImpl,
+      session,
+      apiVersion,
+      METAFIELDS_SET_MUTATION,
+      { metafields },
+    );
+    assertNoUserErrors("metafieldsSet", data.metafieldsSet);
+    return data.metafieldsSet?.metafields ?? [];
+  }
+
+  const adapter: Omit<HostGraphqlRatingAdapter, "toRatingSyncDeps"> = {
+    async writeHostMetafields(payload) {
+      if (!Number.isSafeInteger(payload.ratingCount) || payload.ratingCount < 0) {
+        throw new HostAdapterError("invalid_payload", "ratingCount must be a non-negative integer");
+      }
+      const session = await requireSession(deps.resolveShopSession, payload.tenantId);
+      const ownerId = toProductGid(payload.productId, session.productGidPrefix);
+
+      if (payload.ratingJson === null) {
+        // Zero published reviews: clear `reviews.rating` (a "0.0" rating is outside 1.0–5.0 and
+        // invalid) and publish an explicit zero count.
+        const data = await postAdminGraphql<MetafieldsDeleteData>(
+          fetchImpl,
+          session,
+          apiVersion,
+          METAFIELDS_DELETE_MUTATION,
+          { metafields: [{ ownerId, namespace: RATING_NAMESPACE, key: "rating" }] },
+        );
+        assertNoUserErrors("metafieldsDelete", data.metafieldsDelete);
+        await metafieldsSet(session, [
+          {
+            ownerId,
+            namespace: RATING_NAMESPACE,
+            key: "rating_count",
+            type: "number_integer",
+            value: "0",
+          },
+        ]);
+        return { compareDigest: null };
+      }
+
+      const written = await metafieldsSet(session, [
+        {
+          ownerId,
+          namespace: RATING_NAMESPACE,
+          key: "rating",
+          type: "rating",
+          value: payload.ratingJson,
+          ...(payload.compareDigest !== undefined ? { compareDigest: payload.compareDigest } : {}),
+        },
+        {
+          ownerId,
+          namespace: RATING_NAMESPACE,
+          key: "rating_count",
+          type: "number_integer",
+          value: String(payload.ratingCount),
+        },
+      ]);
+      const rating = written.find((m) => m.namespace === RATING_NAMESPACE && m.key === "rating");
+      return { compareDigest: rating?.compareDigest ?? null };
+    },
+
+    async writeWidgetMetafield(input) {
+      let value: unknown = input.payload;
+      if (value === undefined) {
+        if (!deps.loadWidgetPayload) {
+          throw new HostAdapterError("no_widget_payload", "No widget payload or loader configured");
+        }
+        value = await deps.loadWidgetPayload({
+          tenantId: input.tenantId,
+          productId: input.productId,
+        });
+      }
+      const serialized = JSON.stringify(value);
+      if (serialized === undefined) {
+        throw new HostAdapterError("invalid_payload", "Widget payload is not JSON-serializable");
+      }
+      const session = await requireSession(deps.resolveShopSession, input.tenantId);
+      await metafieldsSet(session, [
+        {
+          ownerId: toProductGid(input.productId, session.productGidPrefix),
+          namespace: WIDGET_NAMESPACE,
+          key: WIDGET_KEY,
+          type: "json",
+          value: serialized,
+        },
+      ]);
+    },
+  };
+
+  return {
+    ...adapter,
+    toRatingSyncDeps: () => ({
+      writeHostMetafields: async (payload) => {
+        await adapter.writeHostMetafields(payload);
+      },
+      writeWidgetMetafield: (input) => adapter.writeWidgetMetafield(input),
+    }),
+  };
+}
+
+export interface StorefrontRevalidationTarget {
+  readonly revalidateUrl: string;
+  readonly secret: string;
+}
+
+export interface StorefrontRevalidationAdapterDeps {
+  readonly resolveTarget: (tenantId: string) => Promise<StorefrontRevalidationTarget | null>;
+  readonly fetchImpl?: typeof fetch;
+}
+
+export interface StorefrontRevalidationAdapter {
+  /** POSTs `{ tags }` in batches of at most 20; returns the number of batches sent. */
+  revalidate(tenantId: string, tags: readonly string[]): Promise<number>;
+  /** Binds a tenant, yielding a `RatingSyncServiceDeps["revalidateStorefront"]` callback. */
+  forTenant(tenantId: string): NonNullable<RatingSyncServiceDeps["revalidateStorefront"]>;
+}
+
+export function createStorefrontRevalidationAdapter(
+  deps: StorefrontRevalidationAdapterDeps,
+): StorefrontRevalidationAdapter {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+
+  async function revalidate(tenantId: string, tags: readonly string[]): Promise<number> {
+    const unique = [...new Set(tags)];
+    if (unique.length === 0) return 0;
+    const target = await deps.resolveTarget(tenantId);
+    if (!target) throw new HostAdapterError("no_target", "No revalidation target for tenant");
+    let batches = 0;
+    for (let i = 0; i < unique.length; i += MAX_REVALIDATE_TAGS) {
+      const chunk = unique.slice(i, i + MAX_REVALIDATE_TAGS);
+      const response = await fetchImpl(target.revalidateUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-revalidate-secret": target.secret },
+        body: JSON.stringify({ tags: chunk }),
+      });
+      if (!response.ok) {
+        throw new HostAdapterError("http_error", `Revalidation returned HTTP ${response.status}`, {
+          status: response.status,
+          batch: batches,
+        });
+      }
+      batches++;
+    }
+    return batches;
+  }
+
+  return {
+    revalidate,
+    forTenant: (tenantId) => async (tags) => {
+      await revalidate(tenantId, tags);
+    },
+  };
+}
