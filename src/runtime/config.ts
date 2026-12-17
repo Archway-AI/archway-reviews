@@ -1,6 +1,7 @@
 import { parseDeployment } from "@archwayai/host-kit";
 import { isIP } from "node:net";
 import { derivedKeyring, MIN_MASTER_BYTES } from "../domain/keyring.ts";
+import { isUuid } from "../domain/uuid.ts";
 import type { AiProviderConfig, AiProviderName } from "../service/ai-providers.ts";
 import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purge.ts";
 import { DEFAULT_ADMIN_API_VERSION } from "../service/host-rating-adapters.ts";
@@ -203,13 +204,21 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     env.SHOPIFY_CLIENT_ID !== undefined || env.SHOPIFY_CLIENT_SECRET !== undefined
       ? hostConfig("SHOPIFY")
       : undefined;
-  const commerce = ["COMMERCE_CLIENT_ID", "COMMERCE_CLIENT_SECRET", "COMMERCE_API_ORIGIN"].some(
-    (name) => env[name] !== undefined,
-  )
-    ? { ...hostConfig("COMMERCE"), apiOrigin: webUrl("COMMERCE_API_ORIGIN", true) }
+  const commerce = [
+    "COMMERCE_CLIENT_ID",
+    "COMMERCE_CLIENT_SECRET",
+    "COMMERCE_API_ORIGIN",
+    "COMMERCE_ORG_ID",
+  ].some((name) => env[name] !== undefined)
+    ? {
+        ...hostConfig("COMMERCE"),
+        apiOrigin: webUrl("COMMERCE_API_ORIGIN", true),
+        ...(env.COMMERCE_ORG_ID !== undefined ? { orgId: required("COMMERCE_ORG_ID") } : {}),
+      }
     : undefined;
   if (commerce && !parseDeployment("commerce", new URL(commerce.apiOrigin).host).ok)
     invalid("COMMERCE_API_ORIGIN");
+  if (commerce?.orgId !== undefined && !isUuid(commerce.orgId)) invalid("COMMERCE_ORG_ID");
   const databaseUrl = required("DATABASE_URL");
   const db = URL.parse(databaseUrl);
   if (!db?.hostname || !["postgresql:", "postgres:"].includes(db.protocol)) invalid("DATABASE_URL");

@@ -1,5 +1,6 @@
 import {
   SHOPIFY_DEPLOYMENT,
+  Secret,
   createMemoryTokenCustody,
   parseDeployment,
   parseShopDomain,
@@ -8,6 +9,7 @@ import {
   type HostId,
   type OAuthStateRecord,
 } from "@archwayai/host-kit";
+import { signedWebhook } from "@archwayai/host-kit/testing";
 import { createHmac } from "node:crypto";
 import pg from "pg";
 import { describe, expect, it, vi } from "vitest";
@@ -20,6 +22,7 @@ import { composeReviewsApp } from "../../src/runtime/server.ts";
 const appBaseUrl = "https://reviews.example.test";
 const shop = "test-shop.myshopify.com";
 const tenantId = "b7c44656-c2c4-4468-84da-68f8f0919bcc";
+const commerceOrgId = "00000000-0000-4000-8000-000000000001";
 const grantedAt = new Date("2026-12-17T12:00:00.000Z");
 const accessToken = "fake-access-token";
 const refreshToken = "fake-refresh-token";
@@ -31,10 +34,14 @@ function fixture({
   host = "shopify",
   origin = appBaseUrl,
   priorState,
+  redactionState,
+  orgId = host === "commerce" ? tenantId : null,
 }: {
   host?: HostId;
   origin?: string;
   priorState?: "installed" | "uninstalled";
+  redactionState?: "in_progress" | "completed";
+  orgId?: string | null;
 } = {}) {
   const deployment = parseDeployment(
     host,
@@ -96,21 +103,33 @@ function fixture({
     tenantKey: () => parsed,
   };
 
-  const queryTenant = vi.fn(async () => ({ rows: priorState ? [{ id: tenantId }] : [] }));
-  const query = vi.fn(async (sql: string) => ({
+  const queryTenant = vi.fn(async (sql: string) => {
+    if (sql.includes("where host = 'commerce' and id = $1")) {
+      return { rows: priorState && orgId ? [{ id: orgId }] : [] };
+    }
+    return { rows: priorState ? [{ id: tenantId }] : [] };
+  });
+  const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => ({
     rowCount: 1,
-    rows: sql.includes("insert into tenant")
-      ? [{ id: tenantId, version: 1 }]
-      : sql.includes("from host_install")
-        ? priorState
-          ? [
-              {
-                install_state: priorState,
-                uninstalled_at: priorState === "uninstalled" ? grantedAt : null,
-              },
-            ]
-          : []
-        : [{ version: 1 }],
+    rows: sql.includes("select redact_requested_at, redacted_at from tenant")
+      ? [
+          {
+            redact_requested_at: redactionState ? grantedAt : null,
+            redacted_at: redactionState === "completed" ? grantedAt : null,
+          },
+        ]
+      : sql.includes("insert into tenant")
+        ? [{ id: tenantId, version: 1 }]
+        : sql.includes("from host_install")
+          ? priorState
+            ? [
+                {
+                  install_state: priorState,
+                  uninstalled_at: priorState === "uninstalled" ? grantedAt : null,
+                },
+              ]
+            : []
+          : [{ version: 1 }],
   }));
   const release = vi.fn();
   const pool = Object.assign(new pg.Pool(), {
@@ -125,6 +144,7 @@ function fixture({
     clock: { now: () => grantedAt },
     appBaseUrl: origin,
     hosts: { [host]: adapter },
+    ...(orgId ? { commerceOrgId: orgId } : {}),
   });
   const path = `${origin}/v1/auth/${host}`;
   const install = (shopInput = shop) => handler(new Request(`${path}/install?shop=${shopInput}`));
@@ -323,12 +343,49 @@ describe("standalone host OAuth", () => {
       query.mock.calls.filter(([sql]) => sql.includes("insert into host_install")),
     ).toHaveLength(1);
   });
+  it("resets redaction timestamps on reinstall after completed redaction and refuses reinstall while redaction is in progress", async () => {
+    const completed = fixture({ priorState: "uninstalled", redactionState: "completed" });
+    const okRes = await completed.finish(cookieFor(await completed.install()));
+    expect(okRes.status).toBe(200);
+    const tenantUpdate = completed.query.mock.calls.find(([sql]) => sql.includes("update tenant"));
+    expect(tenantUpdate?.[0]).toContain("redact_requested_at = null");
+    expect(tenantUpdate?.[0]).toContain("redacted_at = null");
+    expect(tenantUpdate?.[0]).toContain("uninstalled_at = null");
+
+    const inProgress = fixture({ priorState: "uninstalled", redactionState: "in_progress" });
+    const conflictRes = await inProgress.finish(cookieFor(await inProgress.install()));
+    expect(conflictRes.status).toBe(409);
+    expect(await conflictRes.json()).toEqual({ error: "redaction_in_progress" });
+  });
+
+  it("binds Commerce OAuth installs to the verified commerceOrgId and rejects unconfigured or conflicting orgs", async () => {
+    const unconfigured = fixture({ host: "commerce", orgId: null });
+    expect((await unconfigured.install()).status).toBe(404);
+
+    const fresh = fixture({ host: "commerce", orgId: commerceOrgId });
+    const freshRes = await fresh.finish(cookieFor(await fresh.install()));
+    expect(freshRes.status).toBe(200);
+    const tenantInsert = fresh.query.mock.calls.find(([sql]) => sql.includes("insert into tenant"));
+    expect(tenantInsert?.[1]?.[0]).toBe(commerceOrgId);
+
+    const conflicting = fixture({
+      host: "commerce",
+      priorState: "installed",
+      orgId: commerceOrgId,
+    });
+    const conflictRes = await conflicting.finish(cookieFor(await conflicting.install()));
+    expect(conflictRes.status).toBe(409);
+    expect(await conflictRes.json()).toEqual({ error: "org_shop_conflict" });
+  });
 });
 
 it.each(["shopify", "commerce"] as const)(
   "composes a working %s route with the configured host SDK and guarded transport",
   async (host) => {
-    const { pool, custody } = fixture();
+    const { pool, custody } = fixture({
+      host,
+      ...(host === "commerce" ? { orgId: commerceOrgId } : {}),
+    });
     const prefix = host.toUpperCase();
     const clientSecret = "test-app-credential-for-mocked-host";
     const commerceOrigin = "https://commerce.example.test";
@@ -342,7 +399,9 @@ it.each(["shopify", "commerce"] as const)(
       [`${prefix}_CLIENT_ID`]: "test-client-id",
       [`${prefix}_CLIENT_SECRET`]: clientSecret,
       [`${prefix}_SCOPES`]: "read_orders",
-      ...(host === "commerce" ? { COMMERCE_API_ORIGIN: commerceOrigin } : {}),
+      ...(host === "commerce"
+        ? { COMMERCE_API_ORIGIN: commerceOrigin, COMMERCE_ORG_ID: commerceOrgId }
+        : {}),
     });
     const app = createReviewsAppHandler(composeReviewsApp(pool, config, undefined, { custody }));
     const origin = host === "commerce" ? commerceOrigin : `https://${shop}`;
@@ -431,4 +490,139 @@ it("evicts expired and excess OAuth states and consumes each state only once", a
   expect((await store.take("second"))?.state).toBe("second");
   expect(await store.take("second")).toBeUndefined();
   expect((await store.take("fourth"))?.state).toBe("fourth");
+});
+
+it("refreshes expiring Shopify grants via custody CAS and shares the canonical OAuth grant key with webhooks", async () => {
+  const { custody } = fixture({ host: "shopify" });
+  const parsedShop = parseShopDomain(shop);
+  const parsedKey = parseTenantKey({
+    kind: "shop",
+    host: "shopify",
+    deployment: SHOPIFY_DEPLOYMENT,
+    shopId: "123456789",
+  });
+  if (!parsedShop.ok || !parsedKey.ok) throw new Error("invalid fixture");
+  const now = new Date("2026-12-17T12:00:00.000Z");
+  await custody.put(
+    { tenant: parsedKey.value, app: "reviews" },
+    {
+      mode: "expiring",
+      shop: parsedShop.value,
+      host: "shopify",
+      deployment: SHOPIFY_DEPLOYMENT,
+      accessToken: new Secret("expired-access-token"),
+      refreshToken: new Secret("live-refresh-token"),
+      expiresAt: new Date(now.getTime() - 60_000),
+      refreshTokenExpiresAt: new Date(now.getTime() + 86_400_000),
+      scopes: ["read_orders"],
+      obtainedAt: new Date(now.getTime() - 3_600_000),
+      grantId: "grant-1",
+    },
+  );
+
+  const clientQuery = vi.fn(async (sql: string) => {
+    if (sql.includes("from host_install")) {
+      return {
+        rowCount: 1,
+        rows: [{ shopDomain: shop, deployment: "123456789" }],
+      };
+    }
+    if (sql.includes("from outbox")) {
+      return {
+        rowCount: 1,
+        rows: [
+          {
+            id: "1",
+            reviewId: "00000000-0000-4000-8000-000000000099",
+            kind: "sync_rating",
+            productId: "prod-1",
+            cause: "publish",
+            payload: {},
+            createdAt: now,
+            doneAt: null,
+          },
+        ],
+      };
+    }
+    if (sql.includes("from tenant")) return { rowCount: 1, rows: [{ host: "shopify" }] };
+    if (sql.includes("from review")) return { rowCount: 0, rows: [] };
+    return { rowCount: 1, rows: [{ count: "0", average: null, histogram: [0, 0, 0, 0, 0] }] };
+  });
+  const pool = Object.assign(new pg.Pool(), {
+    query: vi.fn(async () => ({ rows: [{ id: tenantId }] })),
+    connect: vi.fn(async () => ({ query: clientQuery, release: vi.fn() })),
+  });
+  const clientSecret = "test-app-credential-for-mocked-host";
+  const config = parseRuntimeConfig({
+    DATABASE_URL: "postgresql://localhost/reviews",
+    APP_BASE_URL: appBaseUrl,
+    KEYRING_JSON: JSON.stringify({ primary: Buffer.alloc(32, 3).toString("base64") }),
+    KEYRING_PRIMARY_KEY_ID: "primary",
+    CHECKOUT_SIGNING_SECRET: "test-checkout-signing-key-only-unused",
+    SENDER_HMAC_SECRET: "test-sender-signing-key-only-unused",
+    SHOPIFY_CLIENT_ID: "test-client-id",
+    SHOPIFY_CLIENT_SECRET: clientSecret,
+    SHOPIFY_SCOPES: "read_orders",
+  });
+  const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    if (url.pathname === "/admin/oauth/access_token") {
+      return Response.json({
+        access_token: "rotated-fresh-access-token",
+        scope: "read_orders",
+        expires_in: 3600,
+        refresh_token: "rotated-refresh-token",
+        refresh_token_expires_in: 86400,
+      });
+    }
+    expect(req.headers.get("x-shopify-access-token")).toBe("rotated-fresh-access-token");
+    return Response.json({
+      data: {
+        metafieldsDelete: { deletedMetafields: [], userErrors: [] },
+        metafieldsSet: { metafields: [], userErrors: [] },
+        shop: { id: "gid://shopify/Shop/123456789", myshopifyDomain: shop },
+        currentAppInstallation: { accessScopes: [{ handle: "read_orders" }] },
+      },
+    });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    const composed = composeReviewsApp(pool, config, { now: () => now }, { custody });
+    const app = createReviewsAppHandler(composed);
+    // Trigger resolveShopSession through ratingSync.drainOutbox -> Shopify Admin GraphQL call.
+    await composed.ratingSync!.drainOutbox(tenantId);
+    const rotated = await custody.get({ tenant: parsedKey.value, app: "reviews" });
+    expect(rotated?.accessToken.reveal()).toBe("rotated-fresh-access-token");
+    expect(rotated?.grantId).toBe("grant-1");
+
+    // Verify webhooks resolve the canonical OAuth grant key (`shop:shopify:shopify:123456789`)
+    // and can retrieve the same custody token to check host install liveness on app/uninstalled.
+    const wh = signedWebhook({
+      secret: clientSecret,
+      shopDomain: shop,
+      topic: "app/uninstalled",
+      webhookId: "wh-canonical-grant-check",
+      triggeredAt: now,
+      body: { id: 123456789, domain: shop, myshopify_domain: shop },
+    });
+    const graphqlCallsBefore = fetchMock.mock.calls.filter(([input]) =>
+      new URL(new Request(input).url).pathname.endsWith("/graphql.json"),
+    ).length;
+    const whRes = await app(
+      new Request(`${appBaseUrl}/v1/webhooks/shopify`, {
+        method: "POST",
+        headers: wh.headers,
+        body: wh.body,
+      }),
+    );
+    expect(whRes.status).toBe(200);
+    // Host liveness probe ran using the rotated token stored under the canonical OAuth grant key.
+    const graphqlCallsAfter = fetchMock.mock.calls.filter(([input]) =>
+      new URL(new Request(input).url).pathname.endsWith("/graphql.json"),
+    ).length;
+    expect(graphqlCallsAfter).toBeGreaterThan(graphqlCallsBefore);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

@@ -8,6 +8,7 @@ import {
   type DeliveryLog,
   type HostAdapter,
   type ReplayLedger,
+  type ShopDomain,
   type ShopLifecycleEvent,
   type ShopLifecycleRefused,
   type TenantKey,
@@ -74,6 +75,8 @@ export interface HostWebhookBridgeDeps {
   readonly fetchImpl?: typeof fetch;
   readonly apiVersion?: string;
   readonly custody: Pick<TokenCustody, "get">;
+  /** Optional resolver returning the canonical OAuth `TenantKey` persisted for this tenant. */
+  readonly resolveTenantKey?: (tenantId: string, shop: ShopDomain) => Promise<TenantKey | null>;
   readonly clock: Clock;
   readonly deliveries?: DeliveryLog;
   readonly replays?: ReplayLedger;
@@ -237,7 +240,28 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     tenants: async ({ shop }) => {
       const tenantId = await findTenantIdByHostShop(deps.pool, hostKind, shop);
       if (!tenantId) return undefined;
-      const key = deriveHostTenantKey(deps.host, tenantId);
+      let key: TenantKey | null = deps.resolveTenantKey
+        ? await deps.resolveTenantKey(tenantId, shop)
+        : null;
+      if (!key && hostKind === "shopify") {
+        const deployment = await withTenantTransaction(deps.pool, tenantId, async (db) => {
+          const res = await db.query<{ deployment: string }>(
+            `select deployment from host_install where tenant_id = $1 and host = 'shopify' limit 1`,
+            [tenantId],
+          );
+          return res.rows[0]?.deployment ?? null;
+        });
+        if (deployment) {
+          const parsed = parseTenantKey({
+            kind: "shop",
+            host: "shopify",
+            deployment: SHOPIFY_DEPLOYMENT,
+            shopId: deployment,
+          });
+          if (parsed.ok) key = parsed.value;
+        }
+      }
+      key ??= deriveHostTenantKey(deps.host, tenantId);
       keyToTenantId.set(tenantKeyToString(key), tenantId);
       return key;
     },

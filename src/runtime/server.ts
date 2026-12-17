@@ -3,6 +3,8 @@ import {
   Secret,
   commerceHost,
   createFetchRouter,
+  createTokenRefresher,
+  parseShopDomain,
   parseTenantKey,
   shopifyHost,
   type TokenCustody,
@@ -443,6 +445,47 @@ export function composeReviewsApp(
     ...(aiSummarizeProvider ? { aiSummarizeProvider } : {}),
     ...(aiDraftProvider ? { aiDraftProvider } : {}),
   };
+  const commerceAdapter =
+    commerce &&
+    (() => {
+      const { clientId, scopes, apiOrigin } = commerce;
+      const clientSecret = new Secret(commerce.clientSecret);
+      const router = getHostFetchRouter();
+      const clientConfig = { appOrigin: appBaseUrl, scopes, router };
+      const host = commerceHost({
+        ...clientConfig,
+        origin: apiOrigin,
+        deployment: new URL(apiOrigin).host,
+        credentialsFor: () => ({ clientId, clientSecret }),
+      });
+      // This deployment has one credential pair. Use one SDK instance without registering
+      // arbitrary browser-supplied shop names in the kit's per-shop caches.
+      const client = shopifyHost({ ...clientConfig, clientId, clientSecret });
+      return {
+        ...host,
+        api: client.api,
+        withRoute: <T>(fn: () => Promise<T>) =>
+          commerceAdminOrigin.run(apiOrigin, () => client.withRoute(fn)),
+        // A shared deployment secret cannot prove the shop header.
+        shopProof: "header_only" as const,
+      };
+    })();
+  const hosts = {
+    ...(shopify
+      ? {
+          shopify: shopifyHost({
+            ...shopify,
+            appOrigin: appBaseUrl,
+            clientSecret: new Secret(shopify.clientSecret),
+            router: getHostFetchRouter(),
+          }),
+        }
+      : {}),
+    ...(commerceAdapter ? { commerce: commerceAdapter } : {}),
+  };
+  const shopifyRefresher = hosts.shopify
+    ? createTokenRefresher({ host: hosts.shopify, custody, now: () => clock.now() })
+    : null;
   const resolveShopSession: ResolveShopSession =
     adapters.resolveShopSession ??
     (async (tenantId) => {
@@ -464,8 +507,23 @@ export function composeReviewsApp(
         shopId: install.deployment,
       });
       if (!parsedKey.ok) return null;
-      const token = await custody.get({ tenant: parsedKey.value, app: "reviews" });
-      if (!token) return null;
+      const grant = { tenant: parsedKey.value, app: "reviews" } as const;
+      let token;
+      if (shopifyRefresher) {
+        const parsedShop = parseShopDomain(install.shopDomain);
+        if (!parsedShop.ok) return null;
+        const fresh = await shopifyRefresher.ensureFresh(grant, parsedShop.value);
+        if (!fresh.ok) return null;
+        token = fresh.value;
+      } else {
+        token = await custody.get(grant);
+        if (
+          !token ||
+          (token.mode === "expiring" && token.expiresAt.getTime() <= clock.now().getTime())
+        ) {
+          return null;
+        }
+      }
       return {
         graphqlEndpoint: `https://${install.shopDomain}/admin/api/{version}/graphql.json`,
         accessToken: token.accessToken.reveal(),
@@ -714,50 +772,34 @@ export function composeReviewsApp(
     billingTestMode: config.billingTestMode,
     custody,
   };
-  const commerceAdapter =
-    commerce &&
-    (() => {
-      const { clientId, scopes, apiOrigin } = commerce;
-      const clientSecret = new Secret(commerce.clientSecret);
-      const router = getHostFetchRouter();
-      const clientConfig = { appOrigin: appBaseUrl, scopes, router };
-      const host = commerceHost({
-        ...clientConfig,
-        origin: apiOrigin,
-        deployment: new URL(apiOrigin).host,
-        credentialsFor: () => ({ clientId, clientSecret }),
-      });
-      // This deployment has one credential pair. Use one SDK instance without registering
-      // arbitrary browser-supplied shop names in the kit's per-shop caches.
-      const client = shopifyHost({ ...clientConfig, clientId, clientSecret });
-      return {
-        ...host,
-        api: client.api,
-        withRoute: <T>(fn: () => Promise<T>) =>
-          commerceAdminOrigin.run(apiOrigin, () => client.withRoute(fn)),
-        // A shared deployment secret cannot prove the shop header.
-        shopProof: "header_only" as const,
-      };
-    })();
-  const hosts = {
-    ...(shopify
-      ? {
-          shopify: shopifyHost({
-            ...shopify,
-            appOrigin: appBaseUrl,
-            clientSecret: new Secret(shopify.clientSecret),
-            router: getHostFetchRouter(),
-          }),
-        }
-      : {}),
-    ...(commerceAdapter ? { commerce: commerceAdapter } : {}),
-  };
   const webhooks = {
     ...(hosts.shopify && !adapters.webhooks?.shopify
       ? { shopify: createHostWebhookBridge({ ...bridge, host: hosts.shopify }) }
       : {}),
     ...(hosts.commerce && !adapters.webhooks?.commerce
-      ? { commerce: createHostWebhookBridge({ ...bridge, host: hosts.commerce }) }
+      ? {
+          commerce: createHostWebhookBridge({
+            ...bridge,
+            host: hosts.commerce,
+            resolveTenantKey: async (tenantId) => {
+              const hasInstall = await withTenantTransaction(pool, tenantId, async (db) => {
+                const res = await db.query(
+                  `select 1 from host_install where tenant_id = $1 and host = 'commerce' limit 1`,
+                  [tenantId],
+                );
+                return res.rows.length > 0;
+              });
+              if (!hasInstall || !commerce) return null;
+              const parsed = parseTenantKey({
+                kind: "stopgap",
+                host: "commerce",
+                deployment: hosts.commerce!.deployment,
+                clientId: commerce.clientId,
+              });
+              return parsed.ok ? parsed.value : null;
+            },
+          }),
+        }
       : {}),
     ...(sesWebhookSecret || resendWebhookSecrets
       ? adapters.webhooks?.resolveMailWorkspaceId
@@ -772,9 +814,19 @@ export function composeReviewsApp(
       : {}),
     ...adapters.webhooks,
   };
+  const oauthHosts = {
+    ...(hosts.shopify ? { shopify: hosts.shopify } : {}),
+    ...(hosts.commerce && commerce?.orgId ? { commerce: hosts.commerce } : {}),
+  };
   const hostOAuth =
-    hosts.shopify || hosts.commerce
-      ? createHostOAuthHandler({ ...common, appBaseUrl, custody, hosts })
+    oauthHosts.shopify || oauthHosts.commerce
+      ? createHostOAuthHandler({
+          ...common,
+          appBaseUrl,
+          custody,
+          hosts: oauthHosts,
+          ...(commerce?.orgId ? { commerceOrgId: commerce.orgId } : {}),
+        })
       : undefined;
   const collection = createCollectionService({
     ...services,

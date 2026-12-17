@@ -16,6 +16,7 @@ import type { Clock } from "../domain/deadline.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { DEFAULT_PUBLISH_POLICY } from "../domain/policy.ts";
 import { DEFAULT_REQUEST_POLICY, DEFAULT_REVIEWS_PROFILE } from "../domain/reviews-profile.ts";
+import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { insertProfileRevision, insertRequestPolicy } from "../store/profiles.ts";
 import { findTenantIdByHostShop } from "../store/requests.ts";
@@ -81,6 +82,18 @@ interface HostOAuthDeps {
   readonly clock: Clock;
   readonly appBaseUrl: string;
   readonly hosts: Readonly<Partial<Record<HostId, HostAdapter>>>;
+  /** Verified Commerce organization UUID bound to this Commerce app deployment. */
+  readonly commerceOrgId?: string;
+}
+
+class HostOAuthError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string) {
+    super(code);
+    this.status = status;
+    this.code = code;
+  }
 }
 
 function responseHeaders(cookies: readonly string[] = []) {
@@ -131,24 +144,67 @@ async function readPriorState(pool: pg.Pool, tenantId: string | undefined, host:
   });
 }
 
-async function persistInstall(pool: pg.Pool, existingId: string | undefined, grant: InstallGrant) {
+async function resolveExistingTenantId(
+  pool: pg.Pool,
+  host: HostId,
+  shop: string,
+  commerceOrgId?: string,
+): Promise<string | undefined> {
+  const byShop = await findTenantIdByHostShop(pool, host, shop);
+  if (host !== "commerce" || !commerceOrgId) return byShop;
+  const byOrg = await pool.query<{ id: string }>(
+    "select id from tenant where host = 'commerce' and id = $1 limit 1",
+    [commerceOrgId],
+  );
+  const orgTenantId = byOrg.rows[0]?.id;
+  if (byShop && orgTenantId && byShop !== orgTenantId) {
+    throw new HostOAuthError(409, "org_shop_conflict");
+  }
+  if (byShop && !orgTenantId && byShop !== commerceOrgId) {
+    throw new HostOAuthError(409, "org_shop_conflict");
+  }
+  return orgTenantId ?? byShop;
+}
+
+async function persistInstall(
+  pool: pg.Pool,
+  existingId: string | undefined,
+  grant: InstallGrant,
+  commerceOrgId?: string,
+) {
   const { shop, tenant, scopes, grantedAt: now } = grant;
   const { host } = tenant;
   // The Shopify session resolver reads this column as the numeric shop ID.
   const deployment = tenant.host === "shopify" ? tenant.shopId : tenant.deployment;
+  const newTenantId = host === "commerce" && commerceOrgId ? commerceOrgId : undefined;
 
   async function save(knownId: string | undefined) {
-    const tenantId = knownId ?? randomUUID();
+    const tenantId = knownId ?? newTenantId ?? randomUUID();
     return withTenantTransaction(pool, tenantId, async (db) => {
       if (knownId) {
-        const updated = await db.query("update tenant set uninstalled_at = null where id = $1", [
+        const current = await db.query<{
+          redact_requested_at: Date | null;
+          redacted_at: Date | null;
+        }>("select redact_requested_at, redacted_at from tenant where id = $1 for update", [
           tenantId,
         ]);
-        if (!updated.rowCount) return false;
+        const row = current.rows[0];
+        if (!row) return false;
+        if (row.redact_requested_at !== null && row.redacted_at === null) {
+          throw new HostOAuthError(409, "redaction_in_progress");
+        }
+        // Reactivating a previously uninstalled or completed-redaction tenant starts a fresh
+        // redaction lifecycle so future `shop/redact` requests erase post-reinstall data.
+        await db.query(
+          `update tenant
+           set uninstalled_at = null, redact_requested_at = null, redacted_at = null
+           where id = $1`,
+          [tenantId],
+        );
       } else {
         const inserted = await db.query(
           `insert into tenant (id, host, shop_key, public_key, created_at)
-           values ($1, $2, $3, $4, $5) on conflict (host, shop_key) do nothing`,
+           values ($1, $2, $3, $4, $5) on conflict do nothing`,
           [tenantId, host, shop, `pk_${randomBytes(18).toString("base64url")}`, now],
         );
         if (!inserted.rowCount) return false;
@@ -179,12 +235,15 @@ async function persistInstall(pool: pg.Pool, existingId: string | undefined, gra
   }
 
   if (await save(existingId)) return;
-  const concurrentId = await findTenantIdByHostShop(pool, host, shop);
+  const concurrentId = await resolveExistingTenantId(pool, host, shop, commerceOrgId);
   if (!concurrentId || !(await save(concurrentId))) throw new Error("could not bind host install");
 }
 
 export function createHostOAuthHandler(deps: HostOAuthDeps) {
-  const { appBaseUrl, clock, custody, hosts, keyring, pool } = deps;
+  const { appBaseUrl, clock, custody, hosts, keyring, pool, commerceOrgId } = deps;
+  if (commerceOrgId !== undefined && !isUuid(commerceOrgId)) {
+    throw new Error("Invalid commerceOrgId");
+  }
   const secure = new URL(appBaseUrl).protocol === "https:";
   const now = () => clock.now();
   const states = createBoundedOAuthStateStore({ now });
@@ -216,6 +275,7 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
       return failure(404, "not_found");
     const host = hosts[hostId];
     if (!host) return failure(404, "not_found");
+    if (hostId === "commerce" && !commerceOrgId) return failure(404, "not_found");
 
     const authPath = `/v1/auth/${hostId}`;
     const name = `${secure ? "__Host-" : ""}reviews_oauth_${hostId}`;
@@ -275,17 +335,19 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
     let install;
     let existingId;
     try {
-      existingId = await findTenantIdByHostShop(pool, hostId, shop.value);
+      existingId = await resolveExistingTenantId(pool, hostId, shop.value, commerceOrgId);
       const priorState = await readPriorState(pool, existingId, hostId);
       install = await completeOAuth(oauth, { request, sessionId, app: APP, priorState });
-    } catch {
+    } catch (error) {
+      if (error instanceof HostOAuthError) return failure(error.status, error.code);
       return failure(502, "callback_failed");
     }
     if (!install.ok) return failure(callbackStatus(install.error.code), install.error.code);
     const grant = install.value;
     try {
-      await persistInstall(pool, existingId, grant);
-    } catch {
+      await persistInstall(pool, existingId, grant, commerceOrgId);
+    } catch (error) {
+      if (error instanceof HostOAuthError) return failure(error.status, error.code);
       return failure(502, "install_failed");
     }
     return Response.json(
