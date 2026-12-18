@@ -1,7 +1,3 @@
-// Production LLM adapters for the AI summary and AI reply-draft features. The service layer
-// (`qa-and-ai.ts`) redacts PII before calling them and re-validates what they return; these
-// adapters add a strict transport (HTTPS, timeout, no redirects, bounded body) and a strict JSON
-// contract, and fail closed on anything else.
 import { ReviewError } from "../domain/errors.ts";
 import type { SummaryOutput, SummaryReview } from "../domain/qa-and-ai.ts";
 import { isRecord } from "../domain/policy.ts";
@@ -165,13 +161,12 @@ async function postJson(
   }
   const text = await readBounded(response, opts.maxBytes);
   try {
-    return JSON.parse(text) as unknown;
+    return JSON.parse(text);
   } catch {
     throw new AiProviderError("malformed_response");
   }
 }
 
-/** The model's text must be exactly one JSON object, optionally inside a single ```json fence. */
 function parseModelJson(text: string): Record<string, unknown> {
   const trimmed = text.trim();
   const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n?```$/.exec(trimmed);
@@ -182,7 +177,7 @@ function parseModelJson(text: string): Record<string, unknown> {
   } catch {
     throw new AiProviderError("malformed_response");
   }
-  if (!isRecord(parsed) || Array.isArray(parsed)) throw new AiProviderError("schema_violation");
+  if (!isRecord(parsed)) throw new AiProviderError("schema_violation");
   return parsed;
 }
 
@@ -255,6 +250,21 @@ function modelIdFrom(payload: Record<string, unknown>, fallback: string): string
   return typeof model === "string" && /^[\w.:/@-]{1,256}$/.test(model) ? model : fallback;
 }
 
+function providersFor(
+  complete: (system: string, user: string) => Promise<{ text: string; modelId: string }>,
+): AiProviders {
+  return {
+    async summarizeProvider(reviews) {
+      const { text, modelId } = await complete(SUMMARY_SYSTEM_PROMPT, summaryUserMessage(reviews));
+      return summaryFromModel(text, modelId);
+    },
+    async draftProvider(review) {
+      const { text } = await complete(DRAFT_SYSTEM_PROMPT, draftUserMessage(review));
+      return draftFromModel(text);
+    },
+  };
+}
+
 export function createAnthropicAiProviders(config: AiProviderConfig): AiProviders {
   const opts = checkConfig(config);
   const url = resolveEndpoint(config.baseUrl ?? "https://api.anthropic.com", "/v1/messages");
@@ -282,23 +292,15 @@ export function createAnthropicAiProviders(config: AiProviderConfig): AiProvider
       (block): block is { type: "text"; text: string } =>
         isRecord(block) && block.type === "text" && typeof block.text === "string",
     );
-    if (texts.length !== 1) throw new AiProviderError("malformed_response");
+    const [block] = texts;
+    if (!block || texts.length !== 1) throw new AiProviderError("malformed_response");
     return {
-      text: (texts[0] as { text: string }).text,
+      text: block.text,
       modelId: modelIdFrom(payload, config.model),
     };
   }
 
-  return {
-    async summarizeProvider(reviews) {
-      const { text, modelId } = await complete(SUMMARY_SYSTEM_PROMPT, summaryUserMessage(reviews));
-      return summaryFromModel(text, modelId);
-    },
-    async draftProvider(review) {
-      const { text } = await complete(DRAFT_SYSTEM_PROMPT, draftUserMessage(review));
-      return draftFromModel(text);
-    },
-  };
+  return providersFor(complete);
 }
 
 export function createOpenAiAiProviders(config: AiProviderConfig): AiProviders {
@@ -321,7 +323,7 @@ export function createOpenAiAiProviders(config: AiProviderConfig): AiProviders {
       },
       opts,
     );
-    if (!isRecord(payload) || !Array.isArray(payload.choices) || payload.choices.length < 1) {
+    if (!isRecord(payload) || !Array.isArray(payload.choices)) {
       throw new AiProviderError("malformed_response");
     }
     const choice: unknown = payload.choices[0];
@@ -336,16 +338,7 @@ export function createOpenAiAiProviders(config: AiProviderConfig): AiProviders {
     return { text: content, modelId: modelIdFrom(payload, config.model) };
   }
 
-  return {
-    async summarizeProvider(reviews) {
-      const { text, modelId } = await complete(SUMMARY_SYSTEM_PROMPT, summaryUserMessage(reviews));
-      return summaryFromModel(text, modelId);
-    },
-    async draftProvider(review) {
-      const { text } = await complete(DRAFT_SYSTEM_PROMPT, draftUserMessage(review));
-      return draftFromModel(text);
-    },
-  };
+  return providersFor(complete);
 }
 
 export function createAiProviders(

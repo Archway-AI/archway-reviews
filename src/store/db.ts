@@ -2,6 +2,12 @@ import type pg from "pg";
 
 export type Db = pg.PoolClient;
 
+export function requiredRow<T>(rows: readonly T[]): T {
+  const row = rows[0];
+  if (row === undefined) throw new TypeError("Expected a database row");
+  return row;
+}
+
 /**
  * Runs `fn` in one transaction. `beforeCommit` is a seam for tests: a throw there is a crash just
  * before commit, and nothing that `fn` wrote may survive it.

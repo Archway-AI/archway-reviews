@@ -17,6 +17,7 @@ import {
 } from "../../src/domain/video-processing.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import type { CsvImportFormat } from "../../src/service/importers.ts";
 import type { SyndicationHttpRequest } from "../../src/service/retail-syndication-delivery.ts";
 import { SHOP_APP_SYNC_KEY } from "../../src/service/shop-app-sync.ts";
 import type { VideoProcessorAdapter } from "../../src/service/video-processing.ts";
@@ -57,7 +58,6 @@ const POWERREVIEWS_CSV = [
   "pr-3,PAGE-9,,4,Solid,Does the job,Kim,2026-11-28T10:00:00Z,approved",
 ].join("\n");
 
-/** Splits text into byte chunks that cut through rows, quoted fields and multibyte characters. */
 function byteChunks(text: string, size: number): Uint8Array[] {
   const bytes = new TextEncoder().encode(text);
   const chunks: Uint8Array[] = [];
@@ -109,7 +109,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
 
   beforeAll(async () => {
     w = await createWorld();
-    // Shop App writes and Shopify Flow triggers use the global fetch. Nothing leaves the process.
     fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as {
         query?: string;
@@ -415,7 +414,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     const notReady = media.find((m) => m.id === pending.mediaId)!;
     expect(Object.keys(notReady).toSorted()).toEqual(["height", "id", "kind", "url", "width"]);
 
-    // Erasure hides the review at once; finalization queues the remote delete for the worker.
     await deps.core.eraseReview(tenant.id, reviewId);
     expect((await publicMedia(tenant.publicKey, reviewId)).status).toBe(404);
     await deps.core.markOutboxDone(
@@ -445,7 +443,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     );
     expect(await tenantCount("review_media_video_asset", tenant.id)).toBe(0);
 
-    // Mux: the same route family, verified with the Mux signature scheme.
     const muxDelete = vi.fn<VideoProcessorAdapter["deleteAsset"]>(async () => {});
     const muxAssetId = randomUUID();
     const muxDeps = composeReviewsApp(w.pool, config, w.clock, {
@@ -528,7 +525,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       requests: null,
       retailSyndicationDelivery: deps.retailSyndicationDelivery,
       videoProcessing: deps.videoProcessing!,
-      // Stands in for the CDN and storefront callbacks, which this test does not configure.
       ratingSync: {
         async drainOutbox(tenantId) {
           const jobs = await deps.core.outbox(tenantId, { open: true });
@@ -613,7 +609,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
         fileHash,
       }),
     ).rejects.toMatchObject({ code: "command_conflict" });
-    // A different file: the hash covers exactly the bytes streamed.
     const rerunText = `${JUDGEME_CSV}\n`;
     const rerun = await deps.importer.importCsvStream(streamed.id, {
       source: "judgeme_csv",
@@ -635,10 +630,10 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       { source: "judgeme_csv", fileHash: "not-a-hash" },
       { source: "judgeme_csv", fileHash: sha256("x"), batchSize: 0 },
       { source: "judgeme_csv", fileHash: sha256("x"), batchSize: 501 },
-      { source: "toString", fileHash: sha256("x") },
+      { source: "toString" as CsvImportFormat, fileHash: sha256("x") },
     ] as const) {
       await expect(
-        deps.importer.importCsvStream(streamed.id, { ...input, chunks: [JUDGEME_CSV] } as never),
+        deps.importer.importCsvStream(streamed.id, { ...input, chunks: [JUDGEME_CSV] }),
       ).rejects.toMatchObject({ code: "invalid_command" });
     }
   });
@@ -665,7 +660,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       expect({ ...report, batchId: baseline.batchId }).toEqual(baseline);
       expect(report.counts.created).toBe(5);
 
-      // The stream stores the hash importJudgemeCsv stores, so either path refuses the other's file.
       for (const tenant of [viaRoute, whole]) {
         const again = await app(admin("POST", "/v1/admin/imports", tenant.id, body));
         expect(again.status).toBe(409);
@@ -714,7 +708,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     expect((await deps.importer.importJudgemeCsv(tenant.id, wholeFirst)).counts.merged).toBe(5);
     await expect(stream(wholeFirst)).rejects.toMatchObject(conflict);
 
-    // A whole-file batch stored before the two paths shared a hash still refuses the file.
     await withTenantTransaction(w.pool, tenant.id, (db) =>
       db.query(
         `insert into import_batch (tenant_id, source, file_hash, status, created_at)
@@ -765,7 +758,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     expect(await tenantCount("review", tenant.id)).toBe(0);
     expect(await tenantCount("import_batch", tenant.id)).toBe(0);
 
-    // The same 500 rows without the bad one import in full.
     const accepted = await app(
       admin(
         "POST",
@@ -783,7 +775,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       host: "shopify",
       shopKey: "pr26-rotation.myshopify.com",
     });
-    // No vendor id, so only the import key can tie a later import to the erased review.
     const csv = [
       "id,product_id,product_handle,rating,title,body,reviewer_name,review_date,status",
       ",101,mug,5,Erase me,Please forget this review,Rae,2026-11-01T10:00:00Z,published",
@@ -811,7 +802,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       }),
       w.clock,
     );
-    // A new file with the same row: the batch hash differs, the row's import key does not.
     const report = await rotated.importer.importJudgemeCsv(tenant.id, `${csv}\n`);
     expect(report.counts).toMatchObject({ total: 1, created: 0, tombstoneSkipped: 1 });
     expect(
@@ -856,7 +846,6 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     );
     expect(stored.rows).toEqual([{ id: expect.any(String), order_id: "555001" }]);
 
-    // customers/redact names orders by their numeric id and calls this with them.
     expect(await deps.core.eraseReviewsForOrders(tenant.id, ["555001"])).toEqual([
       stored.rows[0]!.id,
     ]);

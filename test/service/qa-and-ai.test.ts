@@ -225,7 +225,6 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
         new Request("https://reviews.example/v1/public/" + key + "/products/prod-1/summary-ai"),
       );
     expect((await get("unknown")).status).toBe(404);
-    // The public read compares a hash computed in SQL and never loads a review body.
     const bodies = vi.spyOn(qaStore, "publishedReviews");
     const response = await get(publicKey);
     expect(bodies).not.toHaveBeenCalled();
@@ -442,14 +441,12 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
       })),
     ).rejects.toMatchObject({ code: "invalid_content", detail: { reason: "phone_not_allowed" } });
 
-    // Date-stamped model IDs remain allowed even though summary text/themes block phone numbers.
     const saved = await qa.generateProductSummary(id, productId, async () => ({
       ...summary,
       modelId: "claude-sonnet-20261215",
     }));
     expect(saved.modelId).toBe("claude-sonnet-20261215");
 
-    // Finalizing review erasure must delete review_attribute rows even though the review tombstone remains.
     await w.core.eraseReview(id, r1);
     await w.core.markOutboxDone(
       id,

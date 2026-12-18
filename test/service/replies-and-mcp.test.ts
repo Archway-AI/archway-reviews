@@ -39,7 +39,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     const { reviewId } = await w.core.submitReview(tenantId, reviewInput());
     await w.decide(tenantId, reviewId, { action: "publish" }, lead, "pub-rep-1");
 
-    // Agent cannot post replies (draft only, §5.3)
     await expect(
       replies.postReply(
         tenantId,
@@ -49,7 +48,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       ),
     ).rejects.toMatchObject({ code: "actor_not_allowed" });
 
-    // Reply failing 16 CFR 465.7(a) lint refused for moderator
     await expect(
       replies.postReply(
         tenantId,
@@ -63,7 +61,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       ),
     ).rejects.toMatchObject({ code: "invalid_content" });
 
-    // Public reply succeeds and can be edited
     const pubReply = await replies.postReply(
       tenantId,
       reviewId,
@@ -79,7 +76,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       moderator,
     );
 
-    // Private emailed reply sends once and is immutable forever (J7, §2.2)
     const privReply = await replies.postReply(
       tenantId,
       reviewId,
@@ -141,7 +137,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       },
     });
 
-    // Submit a pending 1-star review and verify MCP moderation queue NEVER leaks `rating`!
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({ content: { title: "Bad", body: "Broken handle", rating: 1 } }),
@@ -158,7 +153,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     expect(queueText).toContain(reviewId);
     expect(queueText).not.toContain('"rating"');
 
-    // Agent cannot apply reviews-profile.json via MCP (403); person lead can export -> diff -> apply!
     const expRes = await http(
       new Request("https://reviews.invalid/v1/mcp", {
         method: "POST",
@@ -208,7 +202,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     expect((await w.core.activePolicy(tenantId)).config.deadline_days).toBe(10);
   });
 
-  /** Capture provider that also keeps each message's HTML body. */
   class HtmlCaptureMailProvider extends CaptureMailProvider {
     readonly htmls: string[] = [];
     override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
@@ -311,7 +304,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     );
     expect(escapeReplyHtml(`<>&"'`)).toBe("&lt;&gt;&amp;&quot;&#39;");
 
-    // A suppressed recipient refuses delivery: the immutable reply must not be committed.
     await requests.sender.recordSuppression({
       workspaceId: tenantId,
       email: "bounced@example.com",
@@ -349,7 +341,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       occurredAt: w.clock.now().toISOString(),
     });
     for (const recipientEmail of [
-      // A list would pass the suppression check, which hashes the whole string.
       "bounced@example.com,other@example.com",
       "bounced@example.com; other@example.com",
       "sam@example.com\r\nBcc: other@example.com",
@@ -475,7 +466,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     expect(list.result.tools.map((t) => t.name)).toEqual(mcp.listTools().map((t) => t.name));
     expect(list.result.tools[0]!.inputSchema).toMatchObject({ type: "object" });
 
-    // tools/call stays rating-blind on moderation reads.
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({ content: { title: "Meh", body: "Pages came loose", rating: 2 } }),
@@ -497,7 +487,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     expect(call.result.content[0]!.text).not.toContain('"rating"');
     expect(JSON.parse(call.result.content[0]!.text)).toEqual(call.result.structuredContent);
 
-    // Person-only tools refuse agents with a JSON-RPC error, not a result.
     const refused = (await (
       await rpc("agent", {
         jsonrpc: "2.0",
@@ -511,7 +500,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     ).json()) as { id: number; error: { code: number; message: string } };
     expect(refused).toMatchObject({ id: 8, error: { code: -32001, message: "actor_not_allowed" } });
 
-    // A ReviewError from the tool maps to a JSON-RPC error object.
     const badArgs = (await (
       await rpc("lead", {
         jsonrpc: "2.0",
@@ -536,7 +524,6 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       ).json(),
     ).toMatchObject({ id: 11, error: { code: -32602 } });
 
-    // Legacy endpoint is unchanged.
     const legacy = await rpc("agent", { tool: "reviews_moderation_queue", arguments: {} });
     expect(legacy.status).toBe(200);
     expect(await legacy.json()).toMatchObject({ ok: true });

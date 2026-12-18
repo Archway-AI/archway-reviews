@@ -1,11 +1,6 @@
 import { isSafeKey } from "./content.ts";
 import { ReviewError } from "./errors.ts";
-
-/**
- * Product review groups (R6). A group lets published reviews flow between products of one tenant
- * (variants, bundles), and a share grant lets a group flow to another tenant's product (regional
- * stores, sister storefronts). Rollups count every published rating, 1 to 5 (16 CFR 465).
- */
+import { isRecord } from "./policy.ts";
 
 export const PRODUCT_GROUP_SCOPES = [
   "sku_family",
@@ -99,13 +94,6 @@ export interface SharedProductReviewItem {
   readonly publishedAt: Date | null;
 }
 
-// Tabs, newlines, DEL and the C1 range. A title is shown on storefronts and in admin lists.
-// oxlint-disable-next-line no-control-regex
-const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 const isOneOf = <T extends string>(list: readonly T[], value: unknown): value is T =>
   typeof value === "string" && (list as readonly string[]).includes(value);
 
@@ -138,7 +126,7 @@ export function parseProductGroupInput(raw: unknown): ProductGroupInput {
   const title = raw.title.trim();
   if (title === "") invalid("title", "required");
   if (title.length > MAX_GROUP_TITLE_CHARS) invalid("title", "too_long");
-  if (CONTROL_CHARS.test(title)) invalid("title", "control_chars");
+  if (/\p{Cc}/u.test(title)) invalid("title", "control_chars");
   return { groupKey, scope: raw.scope, title };
 }
 
@@ -162,7 +150,6 @@ export function parseProductGroupMemberInput(raw: unknown): readonly ProductGrou
   });
 }
 
-/** Builds a rollup from deduplicated per-rating counts; averages come from the same counts. */
 export function rollupFromCounts(input: {
   readonly productId: string;
   readonly groupKeys: readonly string[];

@@ -1,10 +1,5 @@
 import type { Db } from "./db.ts";
 
-/**
- * The only queries the public API runs. Each one joins on `state = 'published'` and reads the
- * `published_revision`, so a pending edit and a rating nobody has decided on cannot appear. The
- * column list is the allowlist: nothing here selects an email key, an order id or a customer id.
- */
 export interface PublicRow {
   readonly id: string;
   readonly subjectKind: "product" | "store";
@@ -90,10 +85,6 @@ export async function publishedReviewWithExtras(
   return rows[0];
 }
 
-/**
- * Fetches one page of published product reviews (with inline LATERAL replies + media) AND the
- * product's live rating summary/histogram in ONE SQL round-trip instead of 4 serial queries.
- */
 export async function productPageBundle(
   db: Pick<Db, "query">,
   tenantId: string,

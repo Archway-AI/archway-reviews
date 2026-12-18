@@ -1,8 +1,3 @@
-// CSV importers for the Loox, Junip, Klaviyo Reviews and REVIEWS.io exports. Each vendor maps its
-// columns onto the shared `VendorFields` shape; row shaping, status mapping and the rating-blind
-// drop rule (only unparseable rows are dropped) come from `import-key.ts`.
-// A vendor "verified" flag becomes `vendorVerifiedClaim` only: the import service re-verifies it
-// against host orders before any review shows as a verified buyer (EU Annex I 23b).
 import {
   csvRecords,
   toNormalizedRow,
@@ -19,7 +14,6 @@ interface VendorRow {
   readonly isStoreReview: boolean;
 }
 
-/** The first non-empty value among `keys` (headers are already trimmed and lower-cased). */
 function pick(r: CsvRecord, ...keys: string[]): string {
   for (const key of keys) {
     const value = r[key];
@@ -48,10 +42,6 @@ function urlsFromJson(text: string): string[] | null {
   return urls.filter((u) => u.length > 0);
 }
 
-/**
- * Media URLs from one or more columns. A column holds one URL, a list split by commas, semicolons,
- * pipes or whitespace (including newlines), or a JSON array of URLs or `{ url }` objects.
- */
 function mediaUrls(r: CsvRecord, ...keys: string[]): string[] {
   const seen = new Set<string>();
   for (const key of keys) {

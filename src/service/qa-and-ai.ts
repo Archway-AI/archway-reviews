@@ -243,8 +243,6 @@ export function createQaAndAiService({
         maxRatingSeen = Math.max(maxRatingSeen, rating);
         if (rating <= 3) criticalCount++;
       }
-      // Derive all governance metadata before handing any data to the provider, and scrub PII
-      // before crossing any external LLM trust boundary.
       const scrubbedReviews: SummaryReview[] = reviews.map((review) => ({
         ...review,
         title: review.title === null ? null : redactPiiForAi(review.title),
@@ -275,7 +273,6 @@ export function createQaAndAiService({
       return run(tenant, async (db) => {
         const summary = await store.findSummary(db, tenant, product);
         if (!summary) return null;
-        // An unauthenticated route calls this, so it must not read review bodies.
         const current = await store.publishedInputHash(db, tenant, product);
         return current === summary.inputHash ? summary : null;
       });

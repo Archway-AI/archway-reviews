@@ -8,10 +8,6 @@ const HTML = /<\s*(?:\/?\s*[a-z]|!|\?)/i;
 const PHONE = /\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6}/u;
 const PHONE_GLOBAL = /\+?\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6,}/gu;
 
-/**
- * Linear-time O(N) check matching `[^\s@]+@[^\s@]+\.[^\s@]+` within a whitespace-free token
- * without regex backtracking on long inputs lacking `@` or whitespace.
- */
 function isEmailToken(token: string): boolean {
   let pos = token.indexOf("@");
   while (pos !== -1) {

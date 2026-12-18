@@ -64,7 +64,6 @@ export interface CollectionServiceDeps {
   }) => Promise<void>;
   /** Optional billing entitlement resolver gating paid media capabilities (e.g. video reviews). */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
-  /** Optional provider transcoding (Cloudflare Stream or Mux) for stored buyer videos. */
   readonly videoProcessing?: Pick<VideoProcessingService, "submitMediaForProcessing">;
 }
 
@@ -115,10 +114,6 @@ function utcDay(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
-/**
- * Reads the order behind a signed link and refuses it once `customers/redact` has revoked the
- * order's links, or if the order was cancelled or marked as a test order.
- */
 async function readLiveOrder(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -182,7 +177,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const claims = verifyToken(token);
       return withTenantTransaction(pool, claims.tenantId, async (db) => {
         const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
-        // Strictly returns product titles & images only: never address, price, or email (§5.6).
         return {
           orderId: order.orderId,
           items: order.items.map((item: OrderLineItemMeta) => ({
@@ -200,8 +194,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const now = clock.now();
 
       const context = await withTenantTransaction(pool, claims.tenantId, async (db) => {
-        // Serialize submissions per (tenant, order, product) so concurrent first submits observe
-        // each other's rate-counter increments and existing-review lookups.
         await db.query(
           "select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2 || ':' || $3, 0))",
           [claims.tenantId, claims.orderId, input.productId],
@@ -210,7 +202,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         const matchedItem = order.items.find((i) => i.productId === input.productId);
         if (!matchedItem) throw new ReviewError("invalid_subject", { field: "productId" });
 
-        // Enforce 3 submits/day per (link, product) (§5.6).
         const rate = await incrementCollectionSubmitRate(db, {
           tenantId: claims.tenantId,
           requestId: claims.requestId,
@@ -287,7 +278,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
             },
           })
           .catch(async (error: unknown) => {
-            // A concurrent first submit won the unique (order, product) index: become a revision.
             if (!isSignedLinkDuplicate(error)) throw error;
             const winner = await withTenantTransaction(pool, claims.tenantId, (db) =>
               findReviewByOrderAndProduct(db, claims.tenantId, claims.orderId, input.productId),
@@ -304,7 +294,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         }
       }
 
-      // Transition the request row from `sent` -> `submitted` (idempotent if already submitted).
       await withTenantTransaction(pool, claims.tenantId, async (db) => {
         const req = await findRequestById(db, claims.tenantId, claims.requestId);
         if (req && req.state === "sent") {
@@ -375,9 +364,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
 
       const saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
         await readLiveOrder(db, claims.tenantId, claims.orderId);
-        // Lock the owning review row so concurrent media uploads serialize against per-review caps.
-        // Refuse erased reviews as 404 (no existence leak) and non-pending reviews as 409 so
-        // rejected/unpublished/already-published reviews cannot accumulate unmoderated media.
         const owner = await db.query<{ id: string; state: string }>(
           `select id, state from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased' for update`,
           [claims.tenantId, reviewId, claims.orderId],
@@ -422,8 +408,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         return inserted;
       });
 
-      // After commit: the provider service locks the media row, and its failure must not lose
-      // the stored upload. A failed submission leaves the video unprocessed, never unsaved.
       let processing: "processing" | "failed" | undefined;
       if (kind === "video" && videoProcessing) {
         processing = await videoProcessing

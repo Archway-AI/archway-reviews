@@ -3,7 +3,6 @@ import { bodyHash } from "./content.ts";
 import { ReviewError } from "./errors.ts";
 import type { Keyring } from "./keyring.ts";
 
-/** Every `review_source` an importer may write. The database enum holds each one too. */
 export const IMPORT_SOURCES = [
   "import_judgeme",
   "import_okendo",
@@ -42,10 +41,6 @@ export interface NormalizedImportRow {
   readonly orderId?: string | null;
 }
 
-/**
- * Chunked row stream for `importNormalizedStream`. A streaming parser (or a later out-of-process
- * worker) yields bounded chunks so a 1M-row export never has to sit in memory at once.
- */
 export type ImportRowChunkStream =
   Iterable<readonly NormalizedImportRow[]> | AsyncIterable<readonly NormalizedImportRow[]>;
 
@@ -456,11 +451,6 @@ export function parseYotpoCsv(csvText: string): NormalizedImportRow[] {
   return parseCsv(csvText).map(normalizeYotpoRecord).filter(isRow);
 }
 
-// --- Minimal safe XML reader ---------------------------------------------------------------------
-// Zero-dependency and non-validating. It refuses any DTD (`<!DOCTYPE`, `<!ENTITY`), so external and
-// recursive entity expansion (XXE, billion laughs) cannot happen; only the five predefined entities
-// and numeric character references are decoded.
-
 interface XmlElement {
   readonly name: string;
   readonly attrs: Readonly<Record<string, string>>;
@@ -499,7 +489,6 @@ function decodeXmlEntities(raw: string): string {
       if (!allowed) throw xmlInvalid("xml_bad_char_ref");
       return String.fromCodePoint(code);
     }
-    // Own-property lookup only: `&toString;` / `&constructor;` must not resolve to prototype members.
     const named = Object.hasOwn(NAMED_ENTITIES, ref) ? NAMED_ENTITIES[ref] : undefined;
     if (typeof named !== "string") throw xmlInvalid(`xml_unknown_entity:${whole}`);
     return named;
@@ -513,24 +502,15 @@ const MAX_XML_ATTRS_PER_TAG = 32;
 const MAX_XML_TEXT_CHARS = 64 * 1024;
 
 function isXmlNameStart(code: number): boolean {
-  return (
-    (code >= 65 && code <= 90) || // A-Z
-    (code >= 97 && code <= 122) || // a-z
-    code === 95 // _
-  );
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
 }
 
 function isXmlNameChar(code: number): boolean {
   return (
-    isXmlNameStart(code) ||
-    (code >= 48 && code <= 57) || // 0-9
-    code === 45 || // -
-    code === 46 || // .
-    code === 58 // :
+    isXmlNameStart(code) || (code >= 48 && code <= 57) || code === 45 || code === 46 || code === 58
   );
 }
 
-/** Linear O(N) XML attribute scanner (immune to polynomial regex backtracking). */
 function parseXmlAttrs(raw: string): Record<string, string> {
   const attrs: Record<string, string> = Object.create(null);
   let i = 0;
@@ -540,7 +520,6 @@ function parseXmlAttrs(raw: string): Record<string, string> {
     while (i < len && raw.charCodeAt(i) <= 32) i++;
     if (i >= len) break;
     if (!isXmlNameStart(raw.charCodeAt(i))) {
-      // Skip non-attribute token linearly to prevent stalls on malformed input.
       while (i < len && raw.charCodeAt(i) > 32) i++;
       continue;
     }
@@ -566,7 +545,6 @@ function parseXmlAttrs(raw: string): Record<string, string> {
   return attrs;
 }
 
-/** Index of the `>` closing the tag opened at `lt`, ignoring `>` inside quoted attribute values. */
 function findTagEnd(xmlText: string, lt: number): number {
   let quote: string | null = null;
   for (let j = lt + 1; j < xmlText.length; j++) {
@@ -590,11 +568,6 @@ function appendBoundedText(el: XmlElement, chunk: string): void {
   el.text += chunk;
 }
 
-/**
- * Parses a document into an element tree with strict depth, node, and text bounds. Names are
- * lowercased; leaf/mixed-content element text includes CDATA and inline child text while
- * container elements (`#document`, `reviews`, `review`, `media`) avoid quadratic text bubbling.
- */
 const XML_CONTAINER_TAGS = new Set(["#document", "reviews", "review", "media"]);
 
 function parseXmlDocument(xmlText: string): XmlElement {
@@ -646,7 +619,6 @@ function parseXmlDocument(xmlText: string): XmlElement {
         const name = inner.slice(1).trim().toLowerCase();
         if (stack.length < 2 || top.name !== name) throw xmlInvalid("xml_mismatched_tag");
         stack.pop();
-        // Mixed content: `<comments>Arrived <b>late</b> yesterday</comments>` keeps "late".
         const parent = stack[stack.length - 1]!;
         if (!XML_CONTAINER_TAGS.has(parent.name)) {
           appendBoundedText(parent, top.text);
@@ -676,7 +648,6 @@ function parseXmlDocument(xmlText: string): XmlElement {
   return root;
 }
 
-/** Iterative pre-order traversal (immune to call-stack overflow on nested XML). */
 function* xmlDescendants(root: XmlElement, name: string): Generator<XmlElement> {
   const stack: XmlElement[] = [];
   for (let i = root.children.length - 1; i >= 0; i--) {

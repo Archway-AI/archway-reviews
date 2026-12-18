@@ -179,7 +179,6 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
         if (!share) throw new ReviewError("not_found");
         return share;
       } catch (error) {
-        // The target tenant does not exist.
         if (isPgError(error, "23503")) throw new ReviewError("invalid_reference");
         throw error;
       }

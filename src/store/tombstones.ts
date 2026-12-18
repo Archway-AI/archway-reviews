@@ -42,7 +42,6 @@ export interface TombstoneHits {
   readonly refs: { readonly source: string; readonly sourceId: string }[];
 }
 
-/** Which of a probe's key and references belong to an erased review in this tenant. */
 export async function tombstoneHits(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -73,10 +72,6 @@ export interface BatchTombstoneHits {
   readonly refs: Set<string>;
 }
 
-/**
- * Batched erasure tombstone probe for chunked imports: resolves every candidate import key and
- * vendor `(source, sourceId)` pair in one SQL round-trip against both partial unique indexes.
- */
 export async function batchTombstoneHits(
   db: Pick<Db, "query">,
   tenantId: string,

@@ -140,7 +140,6 @@ export function createCloudflareStreamAdapter(
 function muxUploadUrl(value: unknown, api: string): URL {
   const https = parseVideoHttpsUrl(value);
   if (https) return https;
-  // The only HTTP upload destination allowed is the configured loopback API origin.
   if (typeof value === "string" && /^http:\/\//i.test(value) && !/[\s\\\p{Cc}]/u.test(value)) {
     const url = URL.parse(value);
     if (url && url.origin === new URL(api).origin && !url.username && !url.password) return url;
@@ -333,7 +332,6 @@ async function lockSubmissionTarget(
   db: Db,
   { tenantId, reviewId, mediaId }: ProcessingTarget,
 ): Promise<ExistingVideoAsset | undefined> {
-  // A redaction requested mid-upload fails the commit, which queues the new asset for cleanup.
   await assertTenantActive(db, tenantId);
   const review = await lockParentReview(db, tenantId, reviewId);
   if (!review || review.state === "erased") throw new ReviewError("not_found");
@@ -495,7 +493,6 @@ export function createVideoProcessingService({
   ): Promise<void> {
     const provider = adapter.provider;
     await withTenantTransaction(pool, tenantId, async (db) => {
-      // Wait for a commit with an uncertain outcome before exposing cleanup to workers.
       await lockParentReview(db, tenantId, reviewId);
       const now = clock.now();
       if (refKind === "asset" && externalUploadId !== undefined) {
@@ -517,9 +514,7 @@ export function createVideoProcessingService({
     });
     try {
       await drainVideoCleanups(tenantId, 1, { provider, refKind, externalRefId });
-    } catch {
-      // The committed cleanup remains due after the lease expires, even if this drain fails.
-    }
+    } catch {}
   }
 
   return {
@@ -574,7 +569,6 @@ export function createVideoProcessingService({
             return undefined;
           }
           const externalAssetId = assetId(state.externalAssetId);
-          // An erased review keeps no new provider asset.
           if (!review || review.state === "erased") return externalAssetId;
           const { rowCount } = await db.query(
             `update public.review_media_video_asset
@@ -702,7 +696,7 @@ export function createVideoProcessingService({
 
       const owner = await resolveAssetOwner(pool, provider, event.externalAssetId);
       if (!owner) {
-        // A provider can deliver a ready event before the upload transaction commits.
+        // Cloudflare Stream and Mux can deliver a ready event before the upload transaction commits.
         return Response.json({ error: "asset_not_resolved" }, { status: 503 });
       }
 
@@ -799,7 +793,6 @@ export function createVideoProcessingService({
             deleted++;
             continue;
           }
-          // Retry the provider delete now, not only after finalization cascades the row away.
           await db.query(
             `insert into public.review_media_video_cleanup
                (id, tenant_id, provider, ref_kind, external_ref_id, next_attempt_at, created_at)

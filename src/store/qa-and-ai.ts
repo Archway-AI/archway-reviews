@@ -177,7 +177,6 @@ export async function replaceAttributes(
   attrs: ReviewAttribute[],
   now: Date,
 ) {
-  // Serialize replacements even when the old attribute set is empty.
   const review = await db.query(
     "select id from review where tenant_id=$1 and id=$2 and state <> 'erased' for update",
     [tenant, id],
@@ -244,7 +243,6 @@ export async function publishedInputHash(db: Db, tenant: string, product: string
   return rows[0]!.hash;
 }
 
-// Mirror ReviewCore.decidedReview. The current revision may still be awaiting moderation.
 export async function decidedReview(db: Db, tenant: string, id: string) {
   const { rows } = await db.query<SummaryReview & { readonly effectiveReason: string | null }>(
     `select r.id, v.n as revision, v.rating, v.title, v.body,

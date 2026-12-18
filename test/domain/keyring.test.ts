@@ -1,6 +1,3 @@
-// Review finding S8 (§5.6): a per-tenant key from the master with HKDF, a master that is long
-// enough, and a key id that can move one tenant at a time. The email HMAC itself is in
-// email-hmac.test.ts.
 import { createHmac, hkdfSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { emailHmac } from "../../src/domain/email.ts";
@@ -32,7 +29,6 @@ describe("derived keyring", () => {
     expect(emailHmac(ring, A, "sam@example.com").hmac).not.toBe(
       emailHmac(ring, B, "sam@example.com").hmac,
     );
-    // And the value is the HMAC of the normalized address under that key, by an independent route.
     const key = Buffer.from(ring.tenantKey(A, "k1", "email"));
     expect(emailHmac(ring, A, "  Sam@Example.com ").hmac).toBe(
       createHmac("sha256", key).update("sam@example.com").digest("hex"),
@@ -55,7 +51,6 @@ describe("derived keyring", () => {
     expect(ring.currentKeyId(B)).toBe("k2");
     expect(emailHmac(ring, B, "sam@example.com").keyId).toBe("k2");
     expect(emailHmac(ring, A, "sam@example.com").keyId).toBe("k1");
-    // A hash made under the old key is still computable for lookups.
     expect(emailHmac(ring, B, "sam@example.com", "k1").keyId).toBe("k1");
   });
 

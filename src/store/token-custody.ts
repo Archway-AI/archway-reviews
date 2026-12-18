@@ -57,7 +57,6 @@ interface CustodyRow {
   refresh_token_tag: Buffer | null;
 }
 
-/** A custody error never carries token material, only what failed. */
 export class TokenCustodyError extends Error {
   readonly code: string;
   constructor(code: string) {
@@ -121,10 +120,6 @@ function checkRecord(grant: GrantRef, record: TokenRecord) {
   }
 }
 
-/**
- * Durable, encrypted `TokenCustody` on PostgreSQL. Every statement runs in a transaction that sets
- * `app.token_custody_grant` locally, so the table's FORCE RLS policy scopes it to one grant.
- */
 export function createPostgresTokenCustody(deps: {
   pool: pg.Pool;
   keyring: Keyring;
@@ -132,7 +127,6 @@ export function createPostgresTokenCustody(deps: {
 }): TokenCustody {
   const { pool, keyring, clock = systemClock } = deps;
 
-  // Two independent subkeys (encryption, MAC) from the per-grant keyring key.
   function keys(tenantKey: string, keyId: string) {
     const base = keyring.tenantKey(`${KEYRING_NAMESPACE}${tenantKey}`, keyId, PURPOSE);
     const derive = (label: string) =>
@@ -201,7 +195,6 @@ export function createPostgresTokenCustody(deps: {
       );
       const row = held.rows[0];
       if (!row) return false;
-      // The held hash was made with the row's key, which may predate a rotation.
       const expectedHash = tokenHash(
         keys(g.tenantKey, row.key_id).mac,
         g,
@@ -343,7 +336,6 @@ export async function deletePreRedactionGrant(
   if (!requestedAt) return true;
   const held = await deps.custody.get(grant);
   if (!held || held.obtainedAt.getTime() > requestedAt.getTime()) return true;
-  // Scoped to the grant just read: a replacement written since then has another grant ID.
   await deps.custody.delete(grant, { grantId: held.grantId });
   return true;
 }

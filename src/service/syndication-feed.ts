@@ -5,6 +5,7 @@ import { ReviewError } from "../domain/errors.ts";
 import { feedTransition } from "../domain/feed.ts";
 import {
   DEFAULT_SYNDICATION_EXPORTERS,
+  insiderLabel,
   isSyndicationChannel,
   type SyndicationChannel,
   type SyndicationFeedExporter,
@@ -153,12 +154,6 @@ async function loadReviewRows(
     params,
   );
   return rows;
-}
-
-function insiderLabel(affiliation: ReviewRow["affiliation"]): string | null {
-  if (affiliation === "employee") return "Reviewer is an employee of the brand";
-  if (affiliation === "affiliated") return "Reviewer has a material connection to the brand";
-  return null;
 }
 
 function toRecord(r: ReviewRow, ctx: FeedContext): SyndicationReviewRecord {

@@ -169,20 +169,24 @@ export async function* streamCsvRecords(
         skipLineFeed = char === "\r";
         const row = finishRow();
         if (row) yield row;
-      } else if (char === ",") {
+        continue;
+      }
+      if (char === ",") {
         if (cells.length + 1 >= maxColumns) throw invalidCsv("csv_too_many_columns");
         finishField();
-      } else if (state === "quoted") {
-        state = "after_quote";
-      } else {
-        if (state === "after_quote") {
-          countFieldBytes(1);
-          field += '"';
-        } else if (fieldBytes > 0) {
-          throw invalidCsv("csv_invalid_quotes");
-        }
-        state = "quoted";
+        continue;
       }
+      if (state === "quoted") {
+        state = "after_quote";
+        continue;
+      }
+      if (state === "after_quote") {
+        countFieldBytes(1);
+        field += '"';
+      } else if (fieldBytes > 0) {
+        throw invalidCsv("csv_invalid_quotes");
+      }
+      state = "quoted";
     }
     field += text.slice(segmentStart);
   }

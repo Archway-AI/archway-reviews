@@ -749,7 +749,6 @@ it.each(["configured", "injected"])(
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ ok: true, kind: "delivery" });
 
-      // Resend Standard Webhooks feedback route is mounted by default when RESEND_WEBHOOK_SECRET is set.
       const resendBody = JSON.stringify({
         type: "email.delivered",
         created_at: world.clock.now().toISOString(),
@@ -796,7 +795,6 @@ it("enforces tenant requestPolicy.senderAdapter so capture-only tenants never se
       shopKey: "capture-guard.myshopify.com",
     });
 
-    // Enable review requests while keeping governed senderAdapter="capture".
     const exported = await deps.core.exportProfile(tenant.id);
     const captureProfile = {
       ...exported.profile,
@@ -834,7 +832,6 @@ it("enforces tenant requestPolicy.senderAdapter so capture-only tenants never se
     await deps.requests.processDueJobs("w-1", 10);
     expect(fetchSpy).toHaveBeenCalledTimes(0);
 
-    // Merchant replies must also refuse live email while tenant stays on capture.
     const { reviewId } = await deps.core.submitReview(tenant.id, reviewInput());
     await expect(
       deps.replies.postReply(
@@ -851,7 +848,6 @@ it("enforces tenant requestPolicy.senderAdapter so capture-only tenants never se
     ).rejects.toThrow();
     expect(fetchSpy).toHaveBeenCalledTimes(0);
 
-    // Switching governed senderAdapter to "resend" unlocks live delivery.
     const exported2 = await deps.core.exportProfile(tenant.id);
     const liveProfile = {
       ...exported2.profile,
@@ -934,7 +930,6 @@ it("serializes feedback deduplication across independent store instances via Pos
     });
 
     await firstStarted;
-    // Independent instance B must be blocked by Postgres ownership while A holds the lease.
     await expect(
       storeB.runOnce(dedupeKey, async () => {
         runs++;
@@ -946,7 +941,6 @@ it("serializes feedback deduplication across independent store instances via Pos
     expect(await opA).toEqual(sampleResult);
     expect(runs).toBe(1);
 
-    // Once completed and published, B returns the durable cached result without re-running.
     expect(
       await storeB.runOnce(dedupeKey, async () => {
         runs++;
@@ -997,14 +991,11 @@ it("persists send idempotency across app restarts under PG18 FORCE RLS for Resen
     });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-    // Simulate a fresh server/worker process sharing only Postgres: the same idempotencyKey must
-    // return the cached durable result without calling the live provider a second time.
     const secondApp = composeReviewsApp(world.pool, parseRuntimeConfig(sesEnv), world.clock);
     const replay = await secondApp.requests.sender.send(sendInput);
     expect(replay).toEqual(firstResult);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-    // Confirm FORCE ROW LEVEL SECURITY is enabled on both sender durability tables.
     const { rows } = await world.pool.query<{
       relname: string;
       relrowsecurity: boolean;
@@ -1027,7 +1018,6 @@ it("persists send idempotency across app restarts under PG18 FORCE RLS for Resen
 
 describe("request body caps before authentication", () => {
   it("allows a large import or MCP body only when the request presents an admin credential", async () => {
-    // The pool never connects: every request here is answered before a query.
     const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
     const http = createNodeReviewsServer({
       ...composeReviewsApp(pool, parseRuntimeConfig(base), new TestClock()),
@@ -1049,7 +1039,6 @@ describe("request body caps before authentication", () => {
         expect(await post(path, twoMiB)).toBe(413);
         expect(await post(path, twoMiB, { authorization: "" })).toBe(413);
       }
-      // A presented credential lifts the cap to 12 MiB; the handler then refuses the bad credential.
       expect(await post("/v1/mcp", twoMiB, { Authorization: "Bearer not-a-token" })).toBe(401);
       expect(
         await post("/v1/admin/imports", twoMiB, { "X-Archway-Admin-Signature": "not-a-signature" }),
@@ -1057,7 +1046,6 @@ describe("request body caps before authentication", () => {
       expect(
         await post("/v1/mcp", 12 * 1024 * 1024 + 1, { authorization: "Bearer not-a-token" }),
       ).toBe(413);
-      // Other routes keep the 1 MiB cap whatever they present.
       expect(
         await post("/v1/admin/moderation/queue", twoMiB, { authorization: "Bearer not-a-token" }),
       ).toBe(413);
@@ -1089,8 +1077,6 @@ describe("database role preflight", () => {
     const role = `reviews_preflight_${randomBytes(6).toString("hex")}`;
     const client = await world.pool.connect();
     try {
-      // The test server's own role owns the schema and bypasses row level security: as a
-      // superuser on a local server, or with BYPASSRLS alone as a Neon migration owner has.
       const owner = await databaseRoleProblems(world.pool, { video: true });
       expect(owner.some((problem) => /has (rolsuper|rolbypassrls)\.$/.test(problem))).toBe(true);
       expect(owner.some((problem) => problem.includes("lacks execute"))).toBe(false);
@@ -1108,14 +1094,12 @@ describe("database role preflight", () => {
            resolve_installed_commerce_tenant(text, uuid) to ${role}`,
       );
       await client.query(`set role ${role}`);
-      // The video lookup is required only when a video provider is configured.
       expect(await databaseRoleProblems(client, { video: false })).toEqual([]);
       expect(await databaseRoleProblems(client, { video: true })).toEqual([
         `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
       ]);
       await client.query("reset role");
 
-      // A tenant table that has ENABLE without FORCE is reported by name.
       await client.query("begin");
       await client.query("create table rls_probe (id int)");
       await client.query("alter table rls_probe enable row level security");
@@ -1136,7 +1120,6 @@ describe("database role preflight", () => {
         /REQUIRE_STRICT_DB_ROLE refused startup\. .*(rolsuper|rolbypassrls)/,
       );
 
-      // An injected video adapter needs the video lookup as much as a configured provider does.
       const password = randomBytes(12).toString("hex");
       await client.query(`alter role ${role} login password '${password}'`);
       const roleUrl = new URL(databaseUrl);
@@ -1176,10 +1159,8 @@ describe(".env.example and the runtime configuration name the same settings", ()
     [...source.matchAll(/"(_?[A-Z][A-Z0-9_]*)"/g)].map((match) => match[1]!),
   );
   const direct = new Set([...source.matchAll(/\benv\.([A-Z][A-Z0-9_]*)\b/g)].map((m) => m[1]!));
-  /** Documented for integrators or set by the platform; the runtime does not read them. */
   const notRead = new Set(["STOREFRONT_BASE_URL", "NODE_ENV"]);
 
-  /** config.ts builds some names from a prefix and a suffix, such as "MEDIA_S3_" + "BUCKET". */
   function builtFromLiterals(name: string): boolean {
     for (let cut = 1; cut < name.length; cut++) {
       if (literals.has(name.slice(0, cut)) && literals.has(name.slice(cut))) return true;
@@ -1201,7 +1182,6 @@ describe(".env.example and the runtime configuration name the same settings", ()
     const undocumented = [...new Set([...direct, ...literals])].filter(
       (name) =>
         !documented.has(name) &&
-        // A literal may be one half of a built name; `env.NAME` is always a whole name.
         (direct.has(name) ||
           !names.some((known) => known.startsWith(name) || known.endsWith(name))),
     );

@@ -174,7 +174,6 @@ async function persistInstall(
 ) {
   const { shop, tenant, scopes, grantedAt: now } = grant;
   const { host } = tenant;
-  // The Shopify session resolver reads this column as the numeric shop ID.
   const deployment = tenant.host === "shopify" ? tenant.shopId : tenant.deployment;
   const newTenantId = host === "commerce" && commerceOrgId ? commerceOrgId : undefined;
 
@@ -193,8 +192,6 @@ async function persistInstall(
         if (row.redact_requested_at !== null && row.redacted_at === null) {
           throw new HostOAuthError(409, "redaction_in_progress");
         }
-        // Reactivating a previously uninstalled or completed-redaction tenant starts a fresh
-        // redaction lifecycle so future `shop/redact` requests erase post-reinstall data.
         await db.query(
           `update tenant
            set uninstalled_at = null, redact_requested_at = null, redacted_at = null
@@ -251,7 +248,6 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
     get: (grant) => custody.get(grant),
     delete: (grant, expected) => custody.delete(grant, expected),
     put(grant, record, expected) {
-      // A Commerce client ID identifies one grant. A different shop cannot take it over.
       if (expected && expected !== "none" && expected.shop !== record.shop)
         return Promise.resolve(false);
       return custody.put(grant, record, expected);

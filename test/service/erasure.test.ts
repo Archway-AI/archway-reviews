@@ -1,6 +1,3 @@
-// §2.3 (`erased`), §2.5 and §9: erasure takes a review off the public at once, follows the removal
-// outbox, and deletes text, media and identity only when the jobs are done. The row that is left
-// is a tombstone.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPublicReads, type PublicReads } from "../../src/service/public-reads.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
@@ -37,7 +34,6 @@ describe("erasure", () => {
     const page = await reads.productPage(t.id, "p-erase", {});
     expect(page.summary).toMatchObject({ count: 1, average: 5 });
     expect(page.reviews.map((r) => r.id)).toEqual([keep]);
-    // Erasure is not a moderation decision: no reason code, no decision row.
     expect(
       Number(
         (
@@ -63,7 +59,6 @@ describe("erasure", () => {
         (await w.core.outbox(t.id)).map((job) => job.id),
       );
 
-    // Published, copied to the host, then unpublished: the host copy is still there.
     const unpublished = await published(t.id, { content: { body: "A mug review", rating: 4 } });
     await w.decide(
       t.id,
@@ -82,7 +77,6 @@ describe("erasure", () => {
     ]);
     await settle();
 
-    // Never published: nothing reached the host, so nothing is queued.
     const { reviewId: pending } = await w.core.submitReview(
       t.id,
       reviewInput({ subject: { kind: "product", productId: "p-erase" } }),
@@ -195,7 +189,6 @@ describe("erasure", () => {
     expect(
       (await w.pool.query("select 1 from review_media where review_id = $1", [id])).rowCount,
     ).toBe(0);
-    // The audit log stays, so the decision history is consistent.
     expect((await w.pool.query("select 1 from decision where review_id = $1", [id])).rowCount).toBe(
       1,
     );

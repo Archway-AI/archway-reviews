@@ -170,11 +170,7 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
   }
   headers.delete("cf-connecting-ip");
   headers.set("x-forwarded-for", req.socket.remoteAddress ?? "unknown");
-  // Discard remaining bytes without buffering. Let the client read the 413
-  // before the socket closes, including on a chunked upload.
   async function tooLarge() {
-    // Allow a short drain for clients still writing, without waiting on an
-    // unbounded request or allowing the connection to be reused.
     if (!req.readableEnded) {
       const ended = once(req, "end", { signal: AbortSignal.timeout(1000) });
       req.resume();
@@ -185,7 +181,6 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
   const method = req.method ?? "GET";
   if (isCollectMediaUpload(method, path)) {
     if (Number(headers.get("content-length")) > MAX_VIDEO_BYTES) return tooLarge();
-    // Stream media upload bodies lazily so collection token verification runs before buffering bytes.
     return new Request(origin + path, {
       method,
       headers,
@@ -193,9 +188,6 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
       duplex: "half",
     } as RequestInit);
   }
-  // The body is read before the request is authenticated. A request with no admin credential
-  // header cannot pass authentication, so it gets the small cap. The header's value is not
-  // checked here: a request with a false credential still gets the large cap.
   const presentsAdminCredential =
     Boolean(headers.get("authorization")) || Boolean(headers.get("x-archway-admin-signature"));
   const maxBody = isLargeBodyRoute(path) && presentsAdminCredential ? MAX_BODY : MAX_JSON_BODY;
@@ -386,8 +378,6 @@ function extractResendTenantHint(rawBody: Uint8Array): {
   return {};
 }
 
-// Both SES and Resend feedback tenant routing must come strictly from the verified signed JSON
-// payload (never from an unsigned header that could replay feedback across tenants).
 function mailFeedbackWebhooks(
   pool: pg.Pool,
   options: { sesWebhookSecret?: string; resendWebhookSecrets?: readonly string[] },
@@ -483,15 +473,12 @@ export function composeReviewsApp(
         deployment: new URL(apiOrigin).host,
         credentialsFor: () => ({ clientId, clientSecret }),
       });
-      // This deployment has one credential pair. Use one SDK instance without registering
-      // arbitrary browser-supplied shop names in the kit's per-shop caches.
       const client = shopifyHost({ ...clientConfig, clientId, clientSecret });
       return {
         ...host,
         api: client.api,
         withRoute: <T>(fn: () => Promise<T>) =>
           commerceAdminOrigin.run(apiOrigin, () => client.withRoute(fn)),
-        // A shared deployment secret cannot prove the shop header.
         shopProof: "header_only" as const,
       };
     })();
@@ -555,7 +542,6 @@ export function composeReviewsApp(
       };
     });
 
-  // The worker finishes a `shop/redact` the webhook could not, so it must end the grant too.
   async function deleteHostGrant(tenantId: string): Promise<boolean> {
     const install = await withTenantTransaction(pool, tenantId, async (db) => {
       const res = await db.query<{ host: string; deployment: string }>(
@@ -582,7 +568,6 @@ export function composeReviewsApp(
         shopId: install.deployment,
       });
     }
-    // Custody stores grants under valid tenant keys only, so no grant exists for an invalid one.
     if (!key.ok) return true;
     return deletePreRedactionGrant({ pool, custody }, tenantId, {
       tenant: key.value,
@@ -595,7 +580,6 @@ export function composeReviewsApp(
       ? createShopifyFlowDispatcher({ resolveShopSession })
       : null;
 
-  // Checkout signatures cover only the body. Bind each key to its tenant.
   const tenantSecret = (id: string) =>
     createHmac("sha256", config.checkoutSigningSecret).update(id).digest("hex");
   const billingProvider =
@@ -815,14 +799,11 @@ export function composeReviewsApp(
           apiVersion: config.shopifyApiVersion,
         })
       : undefined;
-  /** Rewrites the Shop App metafield so an erased review's content leaves Shopify. */
   async function rewriteShopAppAfterErasure(tenantId: string, productId: string) {
     if (!shopAppSync) return;
     try {
       await shopAppSync.syncProductReviewsToShopApp(tenantId, productId);
     } catch (error) {
-      // Nothing to rewrite for a shop with no Shopify session, a product id Shopify cannot own,
-      // or an inactive tenant, which gets no host writes.
       if (error instanceof HostAdapterError && error.code === "no_session") return;
       if (
         error instanceof ReviewError &&
@@ -855,7 +836,6 @@ export function composeReviewsApp(
           },
         })
       : undefined;
-    // The environment provides one deployment-wide target shared by all tenants.
     const storefront = storefrontRevalidate
       ? createStorefrontRevalidationAdapter({
           resolveTarget: async () => storefrontRevalidate,
@@ -891,11 +871,11 @@ export function composeReviewsApp(
     ...(hosts.shopify && !adapters.webhooks?.shopify
       ? { shopify: createHostWebhookBridge({ ...bridge, host: hosts.shopify }) }
       : {}),
-    ...(hosts.commerce && !adapters.webhooks?.commerce
+    ...(commerceAdapter && !adapters.webhooks?.commerce
       ? {
           commerce: createHostWebhookBridge({
             ...bridge,
-            host: hosts.commerce,
+            host: commerceAdapter,
             resolveTenantKey: async (tenantId) => {
               const hasInstall = await withTenantTransaction(pool, tenantId, async (db) => {
                 const res = await db.query(
@@ -908,7 +888,7 @@ export function composeReviewsApp(
               const parsed = parseTenantKey({
                 kind: "stopgap",
                 host: "commerce",
-                deployment: hosts.commerce!.deployment,
+                deployment: commerceAdapter.deployment,
                 clientId: commerce.clientId,
               });
               return parsed.ok ? parsed.value : null;
@@ -1081,7 +1061,6 @@ export function composeReviewsApp(
   } satisfies ServerDeps;
 }
 
-/** A startup refusal whose message is safe to log: it names a role, a flag or a function only. */
 export class DatabaseRoleError extends Error {
   override readonly name = "DatabaseRoleError";
 }
@@ -1144,7 +1123,6 @@ export async function databaseRoleProblems(
 async function checkDatabaseRole(pool: pg.Pool, config: RuntimeConfig, adapters: Adapters) {
   let problems: string[];
   try {
-    // An injected video adapter resolves provider webhooks through the same lookup function.
     problems = await databaseRoleProblems(pool, {
       video: Boolean(config.video || adapters.videoAdapter),
     });
@@ -1168,7 +1146,6 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
     await checkDatabaseRole(pool, config, adapters);
     const deps = composeReviewsApp(pool, config, systemClock, adapters);
     const http = createNodeReviewsServer(deps);
-    // Never acknowledge a production send via the service's capture-only fallback.
     const mailConfigured = adapters.mailProvider ?? config.mail;
     const worker = createReviewsWorkerRunner({
       pool,
