@@ -4,6 +4,7 @@ import { ReviewError } from "./errors.ts";
 import { isRecord } from "./policy.ts";
 import {
   CHECKOUT_BLOCK_SLOTS,
+  isRatingBannerLabel,
   type BuiltinTrustIcon,
   type CheckoutBlockSlot,
   type CheckoutCroBlockSpec,
@@ -380,23 +381,22 @@ export function renderCheckoutBlockSpec(params: {
       const useVerified = spec.verifiedOnly || summary.verifiedCount > 0;
       const activeCount = useVerified ? summary.verifiedCount : summary.publishedCount;
       const activeAvg = useVerified ? summary.verifiedAverageRating : summary.averageRating;
-      if ((spec.verifiedOnly || spec.scoreMode === "live") && activeCount < spec.minReviewsToShow)
+      if (
+        spec.scoreMode !== "live" ||
+        spec.minReviewsToShow < 1 ||
+        activeCount < spec.minReviewsToShow ||
+        activeAvg === null ||
+        !isRatingBannerLabel(spec.labelTemplate)
+      )
         return null;
-      const score =
-        spec.scoreMode === "fixed"
-          ? (spec.fallbackScore ?? (activeAvg !== null ? activeAvg.toFixed(1) : "5.0"))
-          : activeAvg !== null
-            ? activeAvg.toFixed(1)
-            : (spec.fallbackScore ?? "5.0");
+      const score = activeAvg.toFixed(1);
       const countLabel = formatReviewCount(activeCount, spec.countFormat, spec.countFloorStep);
       const template =
         !useVerified && /verified/i.test(spec.labelTemplate)
           ? "{count} Customer Reviews"
           : spec.labelTemplate;
-      const label = template
-        .replaceAll("{count}", countLabel)
-        .replaceAll("{score}", score)
-        .slice(0, 120);
+      const label = template.replaceAll("{count}", countLabel).replaceAll("{score}", score);
+      if (label.length > 120) return null;
       return {
         id,
         slot,

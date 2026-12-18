@@ -3,15 +3,31 @@ import { randomUUID } from "node:crypto";
 import { signAwsV4Request } from "../domain/aws-sigv4.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { isRecord } from "../domain/policy.ts";
+import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
+
+const RESERVED_HEADERS = new Set([
+  "from",
+  "to",
+  "cc",
+  "bcc",
+  "reply-to",
+  "subject",
+  "date",
+  "mime-version",
+  "content-type",
+  "content-transfer-encoding",
+]);
 
 function clean(value: string) {
-  return value.replace(/[\r\n]/g, "");
+  return value.replaceAll("\0", "").replace(/[\r\n]/g, "");
 }
 
 function customHeaders(payload: MailProviderSendPayload) {
   return Object.entries(payload.headers).map(([key, value]) => {
     const name = clean(key);
-    if (!/^[!-9;-~]+$/.test(name)) throw new Error("Invalid mail header");
+    if (!/^[!-9;-~]+$/.test(name) || RESERVED_HEADERS.has(name.toLowerCase())) {
+      throw new Error("Invalid mail header");
+    }
     return [name, clean(value)] as const;
   });
 }
@@ -54,11 +70,16 @@ export function createResendMailProvider(options: {
   fetchImpl?: typeof fetch;
 }): MailProviderDispatch {
   const { apiKey, apiOrigin = "https://api.resend.com", timeoutMs, fetchImpl = fetch } = options;
+  const checked = validateHttpsMediaUrl(apiOrigin);
+  if (!checked.ok || checked.url.href !== `${checked.url.origin}/`) {
+    throw new Error("Invalid Resend API origin");
+  }
+  const endpoint = `${checked.url.origin}/emails`;
   return {
     provider: "resend",
     async sendRaw(payload) {
       const body = JSON.stringify({
-        from: `${clean(payload.fromName)} <${clean(payload.fromEmail)}>`,
+        from: `${displayName(clean(payload.fromName))} <${clean(payload.fromEmail)}>`,
         to: [clean(payload.toEmail)],
         ...(payload.replyTo ? { reply_to: clean(payload.replyTo) } : {}),
         subject: clean(payload.subject),
@@ -69,7 +90,7 @@ export function createResendMailProvider(options: {
       });
       return dispatch(
         fetchImpl,
-        `${apiOrigin.replace(/\/$/, "")}/emails`,
+        endpoint,
         {
           authorization: `Bearer ${apiKey}`,
           "idempotency-key": clean(payload.idempotencyKey),

@@ -643,7 +643,7 @@ it("refreshes expiring Shopify grants via custody CAS and shares the canonical O
             id: "1",
             reviewId: "00000000-0000-4000-8000-000000000099",
             kind: "sync_rating",
-            productId: "prod-1",
+            productId: "123",
             cause: "publish",
             payload: {},
             createdAt: now,

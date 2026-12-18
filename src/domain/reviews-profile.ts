@@ -81,7 +81,7 @@ export interface WidgetsConfig {
 export interface RatingBannerBlockSpec {
   readonly type: "rating_banner";
   readonly verifiedOnly?: boolean;
-  readonly scoreMode: "live" | "fixed";
+  readonly scoreMode: "live";
   readonly fallbackScore?: string;
   readonly minReviewsToShow: number;
   readonly countFormat: "exact" | "rounded_floor_plus";
@@ -794,6 +794,10 @@ function parseWidgetsConfig(raw: unknown, base: WidgetsConfig, issues: string[])
   };
 }
 
+export function isRatingBannerLabel(template: string): boolean {
+  return template.includes("{count}") && !/\d/.test(template);
+}
+
 function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): CheckoutCroBlockSpec {
   if (!isRecord(raw) || typeof raw.type !== "string") {
     issues.push(`${prefix} must be a typed block object`);
@@ -830,9 +834,8 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
       if (raw.verifiedOnly !== undefined && typeof raw.verifiedOnly !== "boolean") {
         issues.push(`${prefix}.verifiedOnly must be boolean`);
       }
-      const scoreMode = raw.scoreMode ?? "live";
-      if (scoreMode !== "live" && scoreMode !== "fixed") {
-        issues.push(`${prefix}.scoreMode must be 'live' or 'fixed'`);
+      if (raw.scoreMode !== undefined && raw.scoreMode !== "live") {
+        issues.push(`${prefix}.scoreMode must be 'live'`);
       }
       const fallbackScore =
         raw.fallbackScore === undefined
@@ -841,7 +844,7 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
       const minReviewsToShow =
         raw.minReviewsToShow === undefined
           ? 1
-          : checkIntRange(raw.minReviewsToShow, 0, 100_000, `${prefix}.minReviewsToShow`, issues);
+          : checkIntRange(raw.minReviewsToShow, 1, 100_000, `${prefix}.minReviewsToShow`, issues);
       const countFormat = raw.countFormat ?? "exact";
       if (countFormat !== "exact" && countFormat !== "rounded_floor_plus") {
         issues.push(`${prefix}.countFormat must be 'exact' or 'rounded_floor_plus'`);
@@ -862,6 +865,9 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
         `${prefix}.labelTemplate`,
         issues,
       );
+      if (!isRatingBannerLabel(labelTemplate)) {
+        issues.push(`${prefix}.labelTemplate must contain {count} and no literal digits`);
+      }
       const backgroundColor = checkHex(raw.backgroundColor, `${prefix}.backgroundColor`, issues);
       const backgroundEndColor = checkOptionalHex(
         raw.backgroundEndColor,
@@ -873,7 +879,7 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
       return {
         type: "rating_banner",
         ...(typeof raw.verifiedOnly === "boolean" ? { verifiedOnly: raw.verifiedOnly } : {}),
-        scoreMode: scoreMode === "fixed" ? "fixed" : "live",
+        scoreMode: "live",
         ...(fallbackScore !== undefined ? { fallbackScore } : {}),
         minReviewsToShow,
         countFormat: countFormat === "rounded_floor_plus" ? "rounded_floor_plus" : "exact",

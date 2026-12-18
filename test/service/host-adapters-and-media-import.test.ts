@@ -1,8 +1,9 @@
+import { ok } from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import type { ClientRequest, IncomingMessage } from "node:http";
-import type { request as nodeHttpsRequest } from "node:https";
+import type { request as nodeHttpsRequest, RequestOptions } from "node:https";
 import { Readable } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createGraphqlCatalogResolver,
   createRemoteMediaImporter,
@@ -12,9 +13,12 @@ import {
   createHostGraphqlRatingAdapter,
   createStorefrontRevalidationAdapter,
   HostAdapterError,
+  postAdminGraphql,
+  toProductGid,
 } from "../../src/service/host-rating-adapters.ts";
 import { createInMemoryMediaStorage } from "../../src/service/media-storage.ts";
 import type { RatingSyncServiceDeps } from "../../src/service/rating-sync.ts";
+import { buildFlowTriggerPayload } from "../../src/service/shopify-flow.ts";
 
 const TENANT = "33333333-3333-4333-8333-333333333333";
 const SESSION = {
@@ -45,9 +49,68 @@ function recordingFetch(respond: (call: Call) => Response | Promise<Response>) {
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
 
-function metafieldsInput(call: Call): Record<string, unknown>[] {
+function metafieldsInput(call: Call | undefined): Record<string, unknown>[] {
+  ok(call);
   return call.body.variables?.metafields as Record<string, unknown>[];
 }
+
+describe("host resource IDs", () => {
+  it.each([
+    "gid://shopify/Order/123",
+    "gid://shopify/Product/",
+    "gid://shopify/Product/123/4",
+    "gid://shopify/Product/123?a",
+    "gid://commerce/Product/123",
+    "123456789012345678901",
+    "sku-9",
+    "",
+  ])("refuses an invalid Shopify product ID %s", (id) => {
+    expect(() => toProductGid(id)).toThrow(HostAdapterError);
+  });
+
+  it("accepts only the selected resource prefix and a single ID for commerce", () => {
+    const prefix = "gid://commerce/Product/";
+    expect(toProductGid(prefix + "sku-9", prefix)).toBe(prefix + "sku-9");
+    expect(() => toProductGid("123", "gid://shopify/Order/")).toThrow(HostAdapterError);
+    for (const id of ["gid://shopify/Product/3", "gid://commerce/Order/3", "../3", prefix]) {
+      expect(() => toProductGid(id, prefix)).toThrow(HostAdapterError);
+    }
+  });
+
+  it("validates each Flow resource, including already prefixed GIDs", () => {
+    const trigger = {
+      handle: "review-submitted",
+      productId: "gid://shopify/Product/123",
+      customerId: "42",
+      reviewId: "review-1",
+      verifiedBuyer: true,
+      incentiveDisclosed: false,
+    } as const;
+    expect(buildFlowTriggerPayload(trigger)).toMatchObject({
+      product_id: "gid://shopify/Product/123",
+      customer_id: "gid://shopify/Customer/42",
+    });
+    expect(
+      buildFlowTriggerPayload({ ...trigger, handle: "review-published", hasMedia: true }),
+    ).toMatchObject({ "Has media": true });
+    for (const customerId of [
+      "gid://shopify/Product/123",
+      "gid://shopify/Customer/",
+      "42/1",
+      " ",
+    ]) {
+      expect(() => buildFlowTriggerPayload({ ...trigger, customerId })).toThrow(HostAdapterError);
+    }
+  });
+
+  it("refuses malformed API versions before sending the request", async () => {
+    const { calls, fetchImpl } = recordingFetch(() => json({ data: {} }));
+    await expect(
+      postAdminGraphql(fetchImpl, SESSION, "2026-10/path", "query", {}),
+    ).rejects.toBeInstanceOf(HostAdapterError);
+    expect(calls).toHaveLength(0);
+  });
+});
 
 describe("createHostGraphqlRatingAdapter", () => {
   it("writes reviews.rating + rating_count via metafieldsSet with compareDigest", async () => {
@@ -78,7 +141,8 @@ describe("createHostGraphqlRatingAdapter", () => {
     });
     expect(out).toEqual({ compareDigest: "digest-2" });
     expect(calls).toHaveLength(1);
-    const call = calls[0]!;
+    const [call] = calls;
+    ok(call);
     expect(call.url).toBe("https://shop.example.com/admin/api/2026-10/graphql.json");
     expect(new Headers(call.init.headers).get("x-shopify-access-token")).toBe(SESSION.accessToken);
     expect(call.body.query).toContain("metafieldsSet");
@@ -119,12 +183,12 @@ describe("createHostGraphqlRatingAdapter", () => {
     });
     expect(out).toEqual({ compareDigest: null });
     expect(calls).toHaveLength(2);
-    expect(calls[0]!.body.query).toContain("metafieldsDelete");
-    expect(metafieldsInput(calls[0]!)).toEqual([
+    expect(calls[0]?.body.query).toContain("metafieldsDelete");
+    expect(metafieldsInput(calls[0])).toEqual([
       { ownerId: "gid://commerce/Product/sku-9", namespace: "reviews", key: "rating" },
     ]);
-    expect(calls[1]!.body.query).toContain("metafieldsSet");
-    expect(metafieldsInput(calls[1]!)).toEqual([
+    expect(calls[1]?.body.query).toContain("metafieldsSet");
+    expect(metafieldsInput(calls[1])).toEqual([
       {
         ownerId: "gid://commerce/Product/sku-9",
         namespace: "reviews",
@@ -156,7 +220,7 @@ describe("createHostGraphqlRatingAdapter", () => {
       adapter.toRatingSyncDeps().writeWidgetMetafield;
     await outboxCallback({ tenantId: TENANT, productId: "56" });
 
-    expect(metafieldsInput(calls[0]!)).toEqual([
+    expect(metafieldsInput(calls[0])).toEqual([
       {
         ownerId: "gid://shopify/Product/55",
         namespace: "$app:archway_reviews",
@@ -165,7 +229,7 @@ describe("createHostGraphqlRatingAdapter", () => {
         value: JSON.stringify({ average: 4.8, count: 12 }),
       },
     ]);
-    expect(metafieldsInput(calls[1]!)[0]).toMatchObject({
+    expect(metafieldsInput(calls[1])[0]).toMatchObject({
       ownerId: "gid://shopify/Product/56",
       value: JSON.stringify({ productId: "56", loaded: true }),
     });
@@ -221,7 +285,92 @@ describe("createHostGraphqlRatingAdapter", () => {
   });
 });
 
+function recordingHttps(
+  statusCode: number,
+  headers: IncomingMessage["headers"] = {},
+  bytes: Uint8Array = new Uint8Array(),
+) {
+  const response = Readable.from([bytes]) as unknown as IncomingMessage;
+  response.statusCode = statusCode;
+  response.headers = headers;
+  const requests: unknown[] = [];
+  const httpsRequestImpl = ((opts: RequestOptions, onResponse: (res: IncomingMessage) => void) => {
+    const req = new EventEmitter() as ClientRequest;
+    req.end = ((body?: string) => {
+      opts.lookup?.(opts.hostname ?? "", { all: true }, (_err, pinnedAddresses) => {
+        requests.push({
+          hostname: opts.hostname,
+          servername: opts.servername,
+          pinnedAddresses,
+          ...(body ? { body } : {}),
+        });
+      });
+      queueMicrotask(() => onResponse(response));
+      return req;
+    }) as ClientRequest["end"];
+    return req;
+  }) as typeof nodeHttpsRequest;
+  return { requests, response, httpsRequestImpl };
+}
+
 describe("createStorefrontRevalidationAdapter", () => {
+  it("pins a public address for the POST and refuses redirects", async () => {
+    const { requests, httpsRequestImpl } = recordingHttps(302);
+    const adapter = createStorefrontRevalidationAdapter({
+      resolveTarget: async () => ({
+        revalidateUrl: "https://store.example.org/revalidate",
+        secret: "test",
+      }),
+      resolveHostIps: publicDns,
+      httpsRequestImpl,
+    });
+    await expect(adapter.revalidate(TENANT, ["a"])).rejects.toMatchObject({
+      code: "http_error",
+      details: { status: 302 },
+    });
+    expect(requests).toEqual([
+      {
+        hostname: "store.example.org",
+        servername: "store.example.org",
+        pinnedAddresses: [{ address: "93.184.216.34", family: 4 }],
+        body: JSON.stringify({ tags: ["a"] }),
+      },
+    ]);
+  });
+
+  it("refuses loopback destinations and mixed DNS answers before connecting", async () => {
+    const { requests, httpsRequestImpl } = recordingHttps(204);
+    const resolveHostIps = vi.fn(async () => ["93.184.216.34", "10.0.0.1"]);
+    for (const revalidateUrl of [
+      "https://localhost/revalidate",
+      "https://store.example.org/revalidate",
+    ]) {
+      const adapter = createStorefrontRevalidationAdapter({
+        resolveTarget: async () => ({ revalidateUrl, secret: "test" }),
+        resolveHostIps,
+        httpsRequestImpl,
+      });
+      await expect(adapter.revalidate(TENANT, ["a"])).rejects.toMatchObject({
+        code: "invalid_endpoint",
+      });
+    }
+    expect(resolveHostIps).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(0);
+  });
+
+  it("allows a loopback test endpoint with an explicit fetch implementation", async () => {
+    const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 204 }));
+    const adapter = createStorefrontRevalidationAdapter({
+      resolveTarget: async () => ({
+        revalidateUrl: "http://127.0.0.1:3030/revalidate",
+        secret: "test",
+      }),
+      fetchImpl,
+    });
+    expect(await adapter.revalidate(TENANT, ["a"])).toBe(1);
+    expect(calls[0]?.init.redirect).toBe("error");
+  });
+
   it("splits 45 tags into batches of 20, 20, 5 with the secret header", async () => {
     const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 204 }));
     const adapter = createStorefrontRevalidationAdapter({
@@ -294,8 +443,8 @@ describe("createGraphqlCatalogResolver", () => {
     });
     const result = await resolver.resolveProducts(TENANT, ["1", "2", "3"]);
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.body.query).toContain("nodes(ids: $ids)");
-    expect(calls[0]!.body.variables?.ids).toEqual([
+    expect(calls[0]?.body.query).toContain("nodes(ids: $ids)");
+    expect(calls[0]?.body.variables?.ids).toEqual([
       "gid://shopify/Product/1",
       "gid://shopify/Product/2",
       "gid://shopify/Product/3",
@@ -336,11 +485,11 @@ describe("createGraphqlCatalogResolver", () => {
     clock += 2_000;
     await resolver.resolveProduct(TENANT, "1");
     expect(calls).toHaveLength(3);
-    expect(calls[2]!.body.variables?.ids).toEqual(["gid://shopify/Product/1"]);
+    expect(calls[2]?.body.variables?.ids).toEqual(["gid://shopify/Product/1"]);
   });
 
   it("resolves and caches both raw ID and normalized GID when both appear in one batch", async () => {
-    const { calls, fetchImpl } = recordingFetch(() => json({ data: { nodes: [nodes[0]!] } }));
+    const { calls, fetchImpl } = recordingFetch(() => json({ data: { nodes: nodes.slice(0, 1) } }));
     const resolver = createGraphqlCatalogResolver({
       resolveShopSession: async () => SESSION,
       storefrontBaseUrl: "https://store.example.com",
@@ -348,7 +497,7 @@ describe("createGraphqlCatalogResolver", () => {
     });
     const result = await resolver.resolveProducts(TENANT, ["1", "gid://shopify/Product/1"]);
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.body.variables?.ids).toEqual(["gid://shopify/Product/1"]);
+    expect(calls[0]?.body.variables?.ids).toEqual(["gid://shopify/Product/1"]);
     expect(result.get("1")?.sku).toBe("SKU-1");
     expect(result.get("gid://shopify/Product/1")?.sku).toBe("SKU-1");
     // Both IDs are cached as present (not missing).
@@ -374,6 +523,52 @@ const redirect = (location: string, status = 302) =>
 const publicDns = async () => ["93.184.216.34"];
 
 describe("createRemoteMediaImporter", () => {
+  it("refuses an invalid tenant before resolving the URL", async () => {
+    const resolveHostIps = vi.fn(publicDns);
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: createInMemoryMediaStorage().putMediaBlob,
+      resolveHostIps,
+      fetchImpl: async () => new Response(makeJpegWithExifGps()),
+    });
+    await expect(
+      importer.importFromUrl({ tenantId: "../tenant", rawUrl: "https://cdn.example.com/a.jpg" }),
+    ).rejects.toMatchObject({ code: "invalid_tenant" });
+    expect(resolveHostIps).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [103, "http_error"],
+    [600, "http_error"],
+    [205, "empty_file"],
+  ] as const)(
+    "handles a pinned HTTP %i without constructing an invalid response",
+    async (status, code) => {
+      const { httpsRequestImpl, response } = recordingHttps(status);
+      const importer = createRemoteMediaImporter({
+        putMediaBlob: createInMemoryMediaStorage().putMediaBlob,
+        resolveHostIps: publicDns,
+        httpsRequestImpl,
+      });
+      await expect(
+        importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
+      ).rejects.toMatchObject({ code });
+      expect(response.destroyed).toBe(true);
+    },
+  );
+
+  it("rejects malformed response headers and closes the stream", async () => {
+    const { httpsRequestImpl, response } = recordingHttps(200, { "invalid header": "value" });
+    const importer = createRemoteMediaImporter({
+      putMediaBlob: createInMemoryMediaStorage().putMediaBlob,
+      resolveHostIps: publicDns,
+      httpsRequestImpl,
+    });
+    await expect(
+      importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
+    ).rejects.toBeInstanceOf(TypeError);
+    expect(response.destroyed).toBe(true);
+  });
+
   it("rejects unsafe initial URLs without fetching", async () => {
     const storage = createInMemoryMediaStorage();
     const { calls, fetchImpl } = recordingFetch(() => new Response(makeJpegWithExifGps()));
@@ -412,7 +607,7 @@ describe("createRemoteMediaImporter", () => {
         importer.importFromUrl({ tenantId: TENANT, rawUrl: "https://cdn.example.com/a.jpg" }),
       ).rejects.toMatchObject({ code: "ssrf_rejected" });
       expect(calls.map((c) => c.url)).toEqual(["https://cdn.example.com/a.jpg"]);
-      expect(calls[0]!.init.redirect).toBe("manual");
+      expect(calls[0]?.init.redirect).toBe("manual");
       expect(storage.listKeys()).toEqual([]);
     },
   );
@@ -518,7 +713,8 @@ describe("createRemoteMediaImporter", () => {
     const stored = storage.get(out.storageKey);
     expect(stored).toMatchObject({ tenantId: TENANT, mimeType: "image/jpeg" });
     expect(stored?.bytes.byteLength).toBe(out.byteLength);
-    const text = Buffer.from(stored!.bytes).toString("utf8");
+    ok(stored);
+    const text = Buffer.from(stored.bytes).toString("utf8");
     expect(text).not.toContain("Exif");
     expect(text).not.toContain("GPSLatitude");
   });
@@ -580,35 +776,11 @@ describe("createRemoteMediaImporter", () => {
   it("pins default HTTPS transport sockets to the validated IP while preserving TLS SNI", async () => {
     const storage = createInMemoryMediaStorage();
     const jpeg = makeJpegWithExifGps();
-    let capturedServername: string | undefined;
-    let pinnedAddresses: unknown;
-    const httpsRequestImpl = ((
-      options: Parameters<typeof nodeHttpsRequest>[0],
-      onResponse?: (res: IncomingMessage) => void,
-    ) => {
-      const opts = options as {
-        servername?: string;
-        lookup?: (
-          host: string,
-          opts: { all?: boolean },
-          cb: (err: Error | null, addr: unknown, family?: number) => void,
-        ) => void;
-      };
-      capturedServername = opts.servername;
-      opts.lookup?.("cdn.example.com", { all: true }, (_err, addrs) => {
-        pinnedAddresses = addrs;
-      });
-      const req = new EventEmitter() as ClientRequest;
-      req.end = (() => {
-        const res = Readable.from([jpeg]) as unknown as IncomingMessage;
-        res.statusCode = 200;
-        res.headers = { "content-type": "image/jpeg" };
-        onResponse?.(res);
-        return req;
-      }) as ClientRequest["end"];
-      return req;
-    }) as typeof nodeHttpsRequest;
-
+    const { requests, httpsRequestImpl } = recordingHttps(
+      200,
+      { "content-type": "image/jpeg" },
+      jpeg,
+    );
     const importer = createRemoteMediaImporter({
       putMediaBlob: storage.putMediaBlob,
       resolveHostIps: async () => ["93.184.216.34"],
@@ -618,8 +790,13 @@ describe("createRemoteMediaImporter", () => {
       tenantId: TENANT,
       rawUrl: "https://cdn.example.com/pinned.jpg",
     });
-    expect(capturedServername).toBe("cdn.example.com");
-    expect(pinnedAddresses).toEqual([{ address: "93.184.216.34", family: 4 }]);
+    expect(requests).toEqual([
+      {
+        hostname: "cdn.example.com",
+        servername: "cdn.example.com",
+        pinnedAddresses: [{ address: "93.184.216.34", family: 4 }],
+      },
+    ]);
     expect(out.strippedMetadata).toBe(true);
     expect(storage.listKeys()).toEqual([out.storageKey]);
   });

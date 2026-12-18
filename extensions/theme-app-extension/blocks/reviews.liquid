@@ -40,7 +40,7 @@
       </section>
     {% endif %}
 
-    {% assign media_fields = 'url,posterUrl' | split: ',' %}
+    {% assign media_fields = 'url,playbackUrl,posterUrl' | split: ',' %}
     {% for rev in payload.reviews %}
       <article id="review-{{ rev.id | escape }}" class="archway-review-card">
         <header>
@@ -66,10 +66,10 @@
             {% assign first = candidate | slice: 0 %}
             {% assign prefix = candidate | slice: 0, 2 %}
             {% if scheme == 'https://' or first == '/' and prefix != '//' %}
-              {% if field == 'url' %}
-                {% assign media_src = candidate %}
-              {% else %}
+              {% if field == 'posterUrl' %}
                 {% assign poster = candidate %}
+              {% elsif field == 'url' or media.kind == 'video' %}
+                {% assign media_src = candidate %}
               {% endif %}
             {% endif %}
           {% endfor %}

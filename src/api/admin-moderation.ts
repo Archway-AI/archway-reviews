@@ -1,3 +1,4 @@
+import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
@@ -158,7 +159,9 @@ export interface AdminModerationHandlerDeps {
     | "moderateMedia"
     | "moderationMediaBlobRef"
     | "setReviewAffiliation"
-  >;
+  > &
+    Partial<Pick<ReviewCore, "integrityReport">>;
+  readonly clock?: Clock;
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies?: Pick<ReplyService, "postReply">;
   readonly importer?: ImportService;
@@ -247,6 +250,19 @@ export function createAdminModerationHandler(
 
     try {
       switch (route) {
+        case "GET integrity": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          if (!deps.core.integrityReport) break;
+          const now = (deps.clock ?? systemClock).now().getTime();
+          return jsonResponse(
+            200,
+            await deps.core.integrityReport(auth.tenantId, {
+              from: new Date(now - 30 * 86_400_000),
+              to: new Date(now + 1),
+            }),
+          );
+        }
+
         case "GET moderation/queue":
           return jsonResponse(200, await deps.core.moderationQueue(auth.tenantId));
 

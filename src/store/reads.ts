@@ -60,10 +60,15 @@ const AWAITING = `(r.state = 'pending' or (r.state = 'published'
     and not exists (select 1 from decision d where d.review_id = r.id
       and d.revision_n = r.current_revision and d.scope = 'revision' and d.action = 'reject')))`;
 
-export async function queueRows(db: Pick<Db, "query">, tenantId: string): Promise<QueueRow[]> {
+export async function queueRows(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  limit = 200,
+): Promise<QueueRow[]> {
+  const pageSize = Number.isSafeInteger(limit) ? Math.min(500, Math.max(1, limit)) : 200;
   const { rows } = await db.query<QueueRow>(
-    `${QUEUE_SELECT} where r.tenant_id = $1 and ${AWAITING} order by cur.submitted_at, r.id`,
-    [tenantId],
+    `${QUEUE_SELECT} where r.tenant_id = $1 and ${AWAITING} order by cur.submitted_at, r.id limit $2`,
+    [tenantId, pageSize],
   );
   return rows;
 }
@@ -125,7 +130,7 @@ export async function overdueCandidates(
      join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
      where r.tenant_id = $1 and ${AWAITING}
        and cur.submitted_at <= $2
-     order by r.id`,
+     order by cur.submitted_at, r.id limit 200`,
     [tenantId, cutoff],
   );
   return rows;
@@ -202,47 +207,28 @@ export async function erasedAt(
   return rows[0]?.erasedAt ?? null;
 }
 
-/**
- * Rating, first moderation decision and timing for the integrity check, one row per revision that
- * has a decision or is still waiting (review finding S3). A revision replaced before anyone decided
- * it is not a unit: it never had a moderation outcome. The rating is that revision's own, so a
- * merchant who rejects edits that lower a rating shows up in the low group. Imports are not
- * moderation, so a revision whose first decision is an import's has none.
- */
 export async function integrityRows(
   db: Pick<Db, "query">,
   tenantId: string,
   window: { from: Date; to: Date },
 ): Promise<IntegrityRow[]> {
-  const { rows } = await db.query<{
-    reviewId: string;
-    rating: number | null;
-    submittedAt: Date;
-    erased: boolean;
-    action: "publish" | "reject" | null;
-    by: "person" | "rule" | null;
-    at: Date | null;
-  }>(
-    `select r.id as "reviewId", v.rating, v.submitted_at as "submittedAt", (r.state = 'erased') as erased,
-       d.action, d.actor_kind as by, d.at
+  const { rows } = await db.query<IntegrityRow>(
+    `select r.id as "reviewId", coalesce(v.rating, 0) as rating, v.submitted_at as "submittedAt", (r.state = 'erased') as erased,
+       d.first_at as "firstDecisionAt",
+       case when d.action = 'publish' and not (r.state = 'unpublished' and v.n = r.published_revision)
+         then d.actor_kind end as "publishedBy"
      from review r
      join review_revision v on v.review_id = r.id
      left join lateral (
-       select action, actor_kind, at from decision
+       select action, actor_kind, first_value(at) over (order by seq) as first_at
+       from decision
        where review_id = r.id and revision_n = v.n and action in ('publish', 'reject')
          and actor_kind in ('person', 'rule')
-       order by seq limit 1
+       order by seq desc limit 1
      ) d on true
      where r.tenant_id = $1 and v.submitted_at >= $2 and v.submitted_at < $3 and r.state <> 'received'
-       and (d.at is not null or v.n = r.current_revision)`,
+       and (d.first_at is not null or v.n = r.current_revision)`,
     [tenantId, window.from, window.to],
   );
-  return rows.map((row) => ({
-    reviewId: row.reviewId,
-    rating: row.rating ?? 0,
-    submittedAt: row.submittedAt,
-    erased: row.erased,
-    firstDecision:
-      row.action && row.by && row.at ? { action: row.action, by: row.by, at: row.at } : null,
-  }));
+  return rows;
 }

@@ -139,6 +139,7 @@ export function createReviewsAppHandler(
   const googleFeed = createGoogleFeedHandler({ feed: deps.feed });
   const mcp = createMcpHttpHandler({ mcp: deps.mcp, authenticate: deps.authenticateAdmin });
   const adminModeration = createAdminModerationHandler({
+    clock: deps.clock,
     core: deps.core,
     requests: deps.requests,
     authenticate: deps.authenticateAdmin,
@@ -290,6 +291,7 @@ export function createReviewsAppHandler(
       return adminQaAndAi(request);
     }
     if (
+      path === "/v1/admin/integrity" ||
       path.startsWith("/v1/admin/moderation/") ||
       path.startsWith("/v1/admin/reviews/") ||
       path === "/v1/admin/requests/health" ||

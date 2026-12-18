@@ -1,7 +1,6 @@
 // Outbound webhook endpoints + signed, SSRF-guarded, retried delivery; and plan billing with
 // Shopify `appSubscriptionCreate` checkout and entitlement resolution.
-import { request as nodeHttpsRequest } from "node:https";
-import { isIP } from "node:net";
+import type { request as nodeHttpsRequest } from "node:https";
 import type pg from "pg";
 import type { Actor } from "../domain/actor.ts";
 import {
@@ -47,7 +46,12 @@ import {
   postAdminGraphql,
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
-import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
+import {
+  createPinnedHttpsTransport,
+  defaultResolveHostIps,
+  selectPinnedIp,
+  type PinnedHttpsTransport,
+} from "./pinned-https.ts";
 
 /** Key purpose for endpoint signing secrets stored encrypted at rest via tenant keyring. */
 export const OUTBOUND_WEBHOOK_SECRET_PURPOSE: KeyPurpose = "outbound_webhook_secret";
@@ -82,60 +86,11 @@ async function entitlementsIn(db: Db, tenantId: string): Promise<TenantEntitleme
 // Outbound webhook transport
 // ---------------------------------------------------------------------------------------------
 
-export interface WebhookTransportRequest {
-  readonly url: URL;
-  /** The validated public IP the socket must connect to (DNS-rebinding guard). */
-  readonly pinnedIp: string;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly body: string;
-  readonly timeoutMs: number;
-}
-/** Resolves with the HTTP status; rejects on network error or timeout. Never follows redirects. */
-export type WebhookTransport = (request: WebhookTransportRequest) => Promise<{ status: number }>;
-
-/**
- * POSTs over `node:https` with the TCP socket pinned to the validated IP while SNI, certificate
- * verification and the Host header stay bound to the URL hostname. Redirects are never followed:
- * a 3xx is returned as a failure status.
- */
-export function createPinnedHttpsTransport(
-  requestImpl: typeof nodeHttpsRequest = nodeHttpsRequest,
-): WebhookTransport {
-  return ({ url, pinnedIp, headers, body, timeoutMs }) => {
-    const hostname = url.hostname.replace(/^\[|\]$/g, "");
-    return new Promise((resolve, reject) => {
-      const req = requestImpl(
-        {
-          protocol: "https:",
-          hostname,
-          port: url.port ? Number(url.port) : 443,
-          path: `${url.pathname}${url.search}`,
-          method: "POST",
-          // SNI must be a DNS name; an IP-literal URL verifies against the certificate's IP SAN.
-          ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
-          headers: {
-            ...headers,
-            host: url.host,
-            "content-length": String(Buffer.byteLength(body, "utf8")),
-          },
-          agent: false,
-          timeout: timeoutMs,
-          signal: AbortSignal.timeout(timeoutMs),
-          lookup: pinnedLookup(pinnedIp),
-        },
-        (res) => {
-          const status = res.statusCode ?? 0;
-          if (typeof res.destroy === "function") res.destroy();
-          else res.resume();
-          resolve({ status });
-        },
-      );
-      req.on("timeout", () => req.destroy(new Error("timeout")));
-      req.on("error", reject);
-      req.end(body);
-    });
-  };
-}
+export {
+  createPinnedHttpsTransport,
+  type PinnedHttpsRequest as WebhookTransportRequest,
+  type PinnedHttpsTransport as WebhookTransport,
+} from "./pinned-https.ts";
 
 // ---------------------------------------------------------------------------------------------
 // Outbound webhook service
@@ -146,7 +101,7 @@ export interface OutboundWebhookServiceDeps {
   readonly keyring: Keyring;
   readonly clock: Clock;
   /** Test seam for the HTTP leg; DNS/SSRF checks still run before it is called. */
-  readonly transportImpl?: WebhookTransport;
+  readonly transportImpl?: PinnedHttpsTransport;
   readonly httpsRequestImpl?: typeof nodeHttpsRequest;
   readonly resolveHostIps?: (hostname: string) => Promise<readonly string[]>;
   readonly timeoutMs?: number;
@@ -367,9 +322,8 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
         const workerCount = Math.min(DISPATCH_CONCURRENCY, rows.length);
         const workers = Array.from({ length: workerCount }, async () => {
           while (true) {
-            const idx = cursor++;
-            if (idx >= rows.length) break;
-            const row = rows[idx]!;
+            const row = rows[cursor++];
+            if (!row) break;
             const now = clock.now();
             const outcome = row.enabled
               ? await attempt(tenantId, row, now)
@@ -441,7 +395,7 @@ export function planFromShopifySubscriptionName(
 ): { planTier: PlanTier; billingInterval: BillingInterval } | null {
   const match = /^Archway Reviews (\w+) \((monthly|annual)\)$/.exec(name.trim());
   if (!match) return null;
-  const tier = match[1]!.toLowerCase();
+  const tier = match[1]?.toLowerCase();
   return isPlanTier(tier) && isBillingInterval(match[2])
     ? { planTier: tier, billingInterval: match[2] }
     : null;

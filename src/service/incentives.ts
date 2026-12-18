@@ -316,6 +316,7 @@ function requirePerson(actor: Actor) {
 export type IncentiveService = ReturnType<typeof createIncentiveService>;
 
 const MAX_REVOCATION_ATTEMPTS = 10;
+const MAX_OFFSET = 10_000;
 
 function nextRevocationRetryAt(attemptsAfterFailure: number, now: Date): Date | null {
   if (attemptsAfterFailure >= MAX_REVOCATION_ATTEMPTS) return null;
@@ -407,7 +408,8 @@ export function createIncentiveService(deps: {
         limit < 1 ||
         limit > 200 ||
         !Number.isSafeInteger(offset) ||
-        offset < 0
+        offset < 0 ||
+        offset > MAX_OFFSET
       ) {
         throw new ReviewError("invalid_command", { reason: "invalid_pagination" });
       }

@@ -66,6 +66,43 @@ describe("integrity check over stored decisions", () => {
     expect(report.sampleRecommended).toBe(true);
   });
 
+  it("reflects a one-star unpublish and its reversal without double-counting decisions", async () => {
+    const { id } = await w.tenant();
+    const from = w.clock.now();
+    const low = await w.core.submitReview(
+      id,
+      reviewInput({ content: { rating: 1, body: "Poor finish" } }),
+    );
+    const high = await w.core.submitReview(
+      id,
+      reviewInput({ content: { rating: 5, body: "Lovely finish" } }),
+    );
+    w.clock.advance(HOUR);
+    await w.decide(id, low.reviewId, { action: "publish" }, lead, "low");
+    await w.decide(id, high.reviewId, { action: "publish" }, lead, "high");
+    const report = () => w.core.integrityReport(id, { from, to: w.clock.now() }, { minSample: 1 });
+    const before = await report();
+    expect(before.gaps.publishedShare).toBe(0);
+    w.clock.advance(HOUR);
+    const removal = await w.decide(
+      id,
+      low.reviewId,
+      {
+        action: "unpublish",
+        reason: "unrelated",
+        evidence: { kind: "span", quote: "Poor finish" },
+      },
+      lead,
+      "hide",
+    );
+    const after = await report();
+    expect(after.low).toMatchObject({ decided: 1, publishedShare: 0, medianDecisionMs: HOUR });
+    expect(after.gaps.publishedShare).toBe(1);
+    expect(after.reasons).toEqual(["published_share_gap"]);
+    await w.decide(id, low.reviewId, { action: "revert", decisionId: removal.id }, lead, "restore");
+    expect(await report()).toEqual(before);
+  });
+
   it("leaves another tenant's reviews and reviews outside the window out", async () => {
     const t = (await w.tenant()).id;
     const other = (await w.tenant()).id;

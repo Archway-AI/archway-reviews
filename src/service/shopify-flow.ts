@@ -4,6 +4,7 @@ import {
   DEFAULT_ADMIN_API_VERSION,
   HostAdapterError,
   postAdminGraphql,
+  toShopifyGid,
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 
@@ -54,50 +55,31 @@ interface FlowTriggerReceiveData {
   } | null;
 }
 
-function toShopifyGid(prefix: string, rawId: string | null | undefined): string | undefined {
-  if (!rawId) return undefined;
-  const trimmed = rawId.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith("gid://shopify/")) return trimmed;
-  return `${prefix}${trimmed}`;
-}
-
 export function buildFlowTriggerPayload(trigger: ShopifyFlowTrigger): Record<string, unknown> {
   switch (trigger.handle) {
     case "review-published":
-      return {
-        ...(trigger.productId
-          ? { product_id: toShopifyGid("gid://shopify/Product/", trigger.productId) }
-          : {}),
-        ...(trigger.customerId
-          ? { customer_id: toShopifyGid("gid://shopify/Customer/", trigger.customerId) }
-          : {}),
-        "Review ID": trigger.reviewId,
-        "Verified buyer": trigger.verifiedBuyer,
-        "Incentive disclosed": trigger.incentiveDisclosed,
-        "Has media": trigger.hasMedia,
-      };
     case "review-submitted":
       return {
-        ...(trigger.productId
-          ? { product_id: toShopifyGid("gid://shopify/Product/", trigger.productId) }
+        ...(trigger.productId !== null
+          ? { product_id: toShopifyGid("Product", trigger.productId.trim()) }
           : {}),
-        ...(trigger.customerId
-          ? { customer_id: toShopifyGid("gid://shopify/Customer/", trigger.customerId) }
+        ...(trigger.customerId !== null
+          ? { customer_id: toShopifyGid("Customer", trigger.customerId.trim()) }
           : {}),
         "Review ID": trigger.reviewId,
         "Verified buyer": trigger.verifiedBuyer,
         "Incentive disclosed": trigger.incentiveDisclosed,
+        ...(trigger.handle === "review-published" ? { "Has media": trigger.hasMedia } : {}),
       };
     case "question-submitted":
       return {
-        product_id: toShopifyGid("gid://shopify/Product/", trigger.productId),
+        product_id: toShopifyGid("Product", trigger.productId.trim()),
         "Question ID": trigger.questionId,
         "Question text": trigger.questionText,
       };
     case "checkout-experiment-converted":
       return {
-        order_id: toShopifyGid("gid://shopify/Order/", trigger.orderId),
+        order_id: toShopifyGid("Order", trigger.orderId.trim()),
         "Experiment key": trigger.experimentKey,
         "Variant key": trigger.variantKey,
         "Order subtotal": trigger.orderSubtotal,

@@ -30,6 +30,27 @@ const review: WidgetReviewItem = {
 };
 
 describe("review media", () => {
+  it("prefers safe transcoded video, falls back to the original, and ignores playback for images", () => {
+    const html = renderReviewListHtml([
+      {
+        ...review,
+        media: [
+          {
+            ...media,
+            playbackUrl: "https://video.example.com/ready.m3u8?a=1&b=2",
+            url: "/raw.mp4",
+          },
+          { ...media, playbackUrl: "javascript:alert(1)", url: "/fallback.mp4" },
+          { ...media, kind: "image", playbackUrl: "/ignore.mp4", url: "/original.jpg" },
+        ],
+      },
+    ]);
+    expect(html).toContain('src="https://video.example.com/ready.m3u8?a=1&amp;b=2"');
+    expect(html).toContain('src="/fallback.mp4"');
+    expect(html).toContain('src="/original.jpg"');
+    expect(html).not.toMatch(/raw\.mp4|ignore\.mp4|javascript:/);
+  });
+
   it("escapes video, poster and image URLs", () => {
     const html = renderReviewsListHtml([
       {

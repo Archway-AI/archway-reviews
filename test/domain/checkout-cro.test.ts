@@ -137,18 +137,31 @@ describe("Checkout review claims", () => {
     summary: { publishedCount: 5, verifiedCount: 0, averageRating: 4, verifiedAverageRating: null },
     quote: null,
   } as const;
+  const banner = {
+    type: "rating_banner",
+    scoreMode: "live",
+    minReviewsToShow: 2,
+    countFormat: "exact",
+    maxStars: 5,
+    starStyle: "stars",
+    starColor: "#FFFFFF",
+    backgroundColor: "#000000",
+    labelTemplate: "{count} Verified Reviews",
+  } as const;
+  it("omits banners without a live score or enough reviews, even with legacy fallbacks", () => {
+    const spec = { ...banner, fallbackScore: "4.9" };
+    for (const summary of [
+      { ...base.summary, publishedCount: 0, averageRating: null },
+      { ...base.summary, publishedCount: 1 },
+      { ...base.summary, averageRating: null },
+      { ...base.summary, verifiedCount: 3, verifiedAverageRating: null },
+    ]) {
+      expect(renderCheckoutBlockSpec({ ...base, summary, spec })).toBeNull();
+    }
+    expect(renderCheckoutBlockSpec({ ...base, spec })).toMatchObject({ score: "4.0" });
+  });
+
   it("uses neutral copy for unverified counts and respects verified thresholds", () => {
-    const banner = {
-      type: "rating_banner",
-      scoreMode: "live",
-      minReviewsToShow: 2,
-      countFormat: "exact",
-      maxStars: 5,
-      starStyle: "stars",
-      starColor: "#FFFFFF",
-      backgroundColor: "#000000",
-      labelTemplate: "{count} Verified Reviews",
-    } as const;
     expect(
       renderCheckoutBlockSpec({ ...base, spec: { ...banner, verifiedOnly: false } }),
     ).toMatchObject({ label: "5 Customer Reviews" });
@@ -159,7 +172,7 @@ describe("Checkout review claims", () => {
       renderCheckoutBlockSpec({
         ...base,
         summary: { ...base.summary, verifiedCount: 1, verifiedAverageRating: 5 },
-        spec: { ...banner, verifiedOnly: true, scoreMode: "fixed" },
+        spec: { ...banner, verifiedOnly: true },
       }),
     ).toBeNull();
   });

@@ -9,6 +9,15 @@ describe("screening checks", () => {
     expect(runScreening(base, on, { duplicate: false })).toEqual([]);
   });
 
+  it("counts digits rather than separators when flagging phones", () => {
+    const spaced = { ...base, body: `1${".".repeat(100_000)}2` };
+    const phone = { ...base, body: "12 34-56.78" };
+    expect(runScreening(spaced, on, { duplicate: false })).toEqual([]);
+    expect(runScreening(phone, on, { duplicate: false })).toEqual([
+      { check: "personal_info", span: "12 34-56.78" },
+    ]);
+  });
+
   it("flags another person's email address or phone number, with the span", () => {
     const flags = runScreening(
       { ...base, body: "Ask Jo at jo.smith@example.com or +1 (415) 555-0100 for one." },

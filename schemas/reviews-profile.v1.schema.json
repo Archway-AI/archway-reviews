@@ -214,15 +214,19 @@
           "properties": {
             "type": { "const": "rating_banner" },
             "verifiedOnly": { "type": "boolean" },
-            "scoreMode": { "type": "string", "enum": ["live", "fixed"] },
+            "scoreMode": { "const": "live" },
             "fallbackScore": { "type": "string", "minLength": 1, "maxLength": 10 },
-            "minReviewsToShow": { "type": "integer", "minimum": 0 },
+            "minReviewsToShow": { "type": "integer", "minimum": 1, "maximum": 100000 },
             "countFormat": { "type": "string", "enum": ["exact", "rounded_floor_plus"] },
             "countFloorStep": { "type": "integer", "minimum": 10 },
             "maxStars": { "const": 5 },
             "starStyle": { "type": "string", "enum": ["trustpilot", "stars"] },
             "starColor": { "$ref": "#/$defs/hexColor" },
-            "labelTemplate": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "labelTemplate": {
+              "type": "string",
+              "pattern": "^[^0-9]*[{]count[}][^0-9]*$",
+              "maxLength": 120
+            },
             "backgroundColor": { "$ref": "#/$defs/hexColor" },
             "backgroundEndColor": { "$ref": "#/$defs/hexColor" },
             "borderColor": { "$ref": "#/$defs/hexColor" },

@@ -163,8 +163,26 @@ describe("reviews-profile.json domain contract", () => {
     expect(() => withIcon(url)).toThrow("profile_invalid");
   });
 
+  it.each([
+    { scoreMode: "fixed", fallbackScore: "4.9" },
+    { minReviewsToShow: 0 },
+    { labelTemplate: "Verified Reviews" },
+    { labelTemplate: "50,000+ Verified Reviews" },
+    { labelTemplate: "{count} Reviews. Rated 5 stars" },
+  ])("rejects static rating banner claims %j", (override) => {
+    const { checkoutCro } = parseProfile(pilotFixture);
+    const blocks = checkoutCro.blocks.map((entry) =>
+      entry.block.type === "rating_banner"
+        ? { ...entry, block: { ...entry.block, ...override } }
+        : entry,
+    );
+    expect(() => parseProfile({ ...DEFAULT_REVIEWS_PROFILE, checkoutCro: { blocks } })).toThrow(
+      "profile_invalid",
+    );
+  });
+
   it("rejects email addresses embedded in checkout display text and templates", () => {
-    const copy = "Contact alice+shop@example.com for help";
+    const copy = "{count} Reviews. Contact alice+shop@example.com for help";
     expect(() => withIcon("https://cdn.example/icon", copy)).toThrow("profile_invalid");
     const base = parseProfile(pilotFixture);
     const blocks = base.checkoutCro.blocks.map((entry) =>
@@ -325,7 +343,7 @@ describe("reviews-profile.json domain contract", () => {
                 maxStars: 5,
                 starStyle: "trustpilot",
                 starColor: "red; background:url(javascript:alert(1))",
-                labelTemplate: "Average Rating",
+                labelTemplate: "{count} Reviews",
                 backgroundColor: "#162447",
               },
             },

@@ -15,12 +15,12 @@ import {
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pg from "pg";
-import { describe, expect, it, vi } from "vitest";
+import { assert, describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { signSesFeedback } from "../../src/api/webhooks.ts";
 import { signAwsV4Request } from "../../src/domain/aws-sigv4.ts";
 import { signCloudflareStreamWebhook } from "../../src/domain/video-processing.ts";
-import { parseRuntimeConfig } from "../../src/runtime/config.ts";
+import { parseRuntimeConfig, resolveClientIp } from "../../src/runtime/config.ts";
 import {
   composeReviewsApp,
   createNodeReviewsServer,
@@ -32,6 +32,7 @@ import {
   createResendMailProvider,
   createSesMailProvider,
 } from "../../src/service/mail-providers.ts";
+import * as pinnedHttps from "../../src/service/pinned-https.ts";
 import { createPgFeedbackDedupeStore } from "../../src/service/sender-stores.ts";
 import * as tokenCustody from "../../src/store/token-custody.ts";
 import { createWorld, lead, reviewInput, TestClock } from "../support/world.ts";
@@ -67,7 +68,9 @@ describe("production mail dispatch", () => {
     const provider = createResendMailProvider({ apiKey, fetchImpl });
     expect(provider.provider).toBe("resend");
     expect(await provider.sendRaw(payload)).toEqual({ providerMessageId: "msg-1" });
-    const req = new Request(...fetchImpl.mock.calls[0]!);
+    const [call] = fetchImpl.mock.calls;
+    assert.isDefined(call);
+    const req = new Request(...call);
     expect(req.url).toBe("https://api.resend.com/emails");
     expect(req.method).toBe("POST");
     expect(req.headers.get("authorization")).toBe(`Bearer ${apiKey}`);
@@ -95,7 +98,9 @@ describe("production mail dispatch", () => {
     expect(await provider.sendRaw({ ...payload, subject: subject + "\r\n" })).toEqual({
       providerMessageId: "ses-1",
     });
-    const req = new Request(...fetchImpl.mock.calls[0]!);
+    const [call] = fetchImpl.mock.calls;
+    assert.isDefined(call);
+    const req = new Request(...call);
     expect(req.url).toBe("https://email.us-east-1.amazonaws.com/v2/email/outbound-emails");
     expect(req.method).toBe("POST");
     expect(req.headers.get("authorization")).toMatch(
@@ -125,10 +130,13 @@ describe("production mail dispatch", () => {
       [1, "plain", payload.text],
       [2, "html", payload.html],
     ] as const) {
-      const [headers, encoded] = parts[index]!.split("\r\n\r\n");
+      const part = parts[index];
+      assert.isDefined(part);
+      const [headers, encoded] = part.split("\r\n\r\n");
+      assert.isDefined(encoded);
       expect(headers).toContain(`Content-Type: text/${type}`);
       expect(headers).toContain("Content-Transfer-Encoding: base64");
-      expect(Buffer.from(encoded!, "base64").toString()).toBe(value);
+      expect(Buffer.from(encoded, "base64").toString()).toBe(value);
     }
   });
 
@@ -213,13 +221,21 @@ const env = {
   MAIL_PROVIDER: "resend",
   RESEND_API_KEY: apiKey,
   RESEND_WEBHOOK_SECRET: resendWebhookSecret,
-  SES_WEBHOOK_SECRET: randomSecret(),
   SHOPIFY_CLIENT_ID: "shopify-client",
   SHOPIFY_CLIENT_SECRET: randomSecret(),
   COMMERCE_CLIENT_ID: "commerce-client",
   COMMERCE_CLIENT_SECRET: randomSecret(),
   COMMERCE_API_ORIGIN: "https://commerce.example.org",
   COMMERCE_SCOPES: "read_orders, read_customers",
+};
+
+const sesEnv = {
+  ...base,
+  MAIL_PROVIDER: "ses",
+  SES_REGION: ses.region,
+  SES_ACCESS_KEY_ID: ses.accessKeyId,
+  SES_SECRET_ACCESS_KEY: ses.secretAccessKey,
+  SES_WEBHOOK_SECRET: randomSecret(),
 };
 
 it("keeps production integrations optional and parses complete configurations", () => {
@@ -238,14 +254,11 @@ it("keeps production integrations optional and parses complete configurations", 
     "write_discounts",
   ]);
   expect(config.commerce?.scopes).toEqual(["read_orders", "read_customers"]);
-  expect(config.sesWebhookSecret).toBe(env.SES_WEBHOOK_SECRET);
+  expect(config.sesWebhookSecret).toBeUndefined();
+  expect(parseRuntimeConfig(sesEnv).sesWebhookSecret).toBe(sesEnv.SES_WEBHOOK_SECRET);
   expect(
     parseRuntimeConfig({
-      ...base,
-      MAIL_PROVIDER: "ses",
-      SES_REGION: ses.region,
-      SES_ACCESS_KEY_ID: ses.accessKeyId,
-      SES_SECRET_ACCESS_KEY: ses.secretAccessKey,
+      ...sesEnv,
       SES_ENDPOINT: "https://ses.example.org",
       SES_CONFIGURATION_SET: "receipts",
     }).mail,
@@ -278,6 +291,122 @@ it("validates optional cache settings, preserving a zero browser lifetime", () =
     serviceId: "service_1",
     apiKey,
     endpoint: "http://localhost:1234/api",
+  });
+});
+
+describe("runtime credentials and providers", () => {
+  const mediaEnv = {
+    MEDIA_S3_ENDPOINT: "https://storage.example.org",
+    MEDIA_S3_BUCKET: "reviews",
+    MEDIA_S3_REGION: "auto",
+    MEDIA_S3_ACCESS_KEY_ID: "example",
+    MEDIA_S3_SECRET_ACCESS_KEY: randomSecret(),
+  };
+  it.each([
+    [env, "SHOPIFY_CLIENT_ID"],
+    [env, "SHOPIFY_CLIENT_SECRET"],
+    [env, "COMMERCE_CLIENT_ID"],
+    [env, "COMMERCE_CLIENT_SECRET"],
+    [env, "RESEND_API_KEY"],
+    [sesEnv, "SES_ACCESS_KEY_ID"],
+    [sesEnv, "SES_SECRET_ACCESS_KEY"],
+    [mediaEnv, "MEDIA_S3_ACCESS_KEY_ID"],
+    [mediaEnv, "MEDIA_S3_SECRET_ACCESS_KEY"],
+    [{ AI_PROVIDER: "openai", AI_API_KEY: apiKey }, "AI_MODEL"],
+  ] as const)("rejects placeholder credentials in $1", (settings, name) => {
+    for (const value of ["REPLACE_WITH_filler", "change_me"]) {
+      expect(() => parseRuntimeConfig({ ...base, ...settings, [name]: value })).toThrow(name);
+    }
+  });
+
+  it.each([
+    "postgresql://change_me.example.org/reviews",
+    "postgres://app:REPLACE_WITH_filler@localhost/reviews",
+    "postgresql://app:%43HANGE_ME@localhost/reviews",
+    "postgres://app:%ZZ@localhost/reviews",
+    "postgresql://localhost/reviews?password=CHANGE_ME",
+    "postgresql://localhost/reviews?host=REPLACE_WITH_database",
+  ])("rejects placeholder or malformed database credentials (%#)", (databaseUrl) => {
+    expect(() => parseRuntimeConfig({ ...base, DATABASE_URL: databaseUrl })).toThrow(
+      /^Invalid or missing DATABASE_URL$/,
+    );
+  });
+
+  it.each([
+    ["MAIL_PROVIDER", "resend", "SES_REGION"],
+    ["MAIL_PROVIDER", "resend", "SES_ENDPOINT"],
+    ["MAIL_PROVIDER", "resend", "SES_ACCESS_KEY_ID"],
+    ["MAIL_PROVIDER", "resend", "SES_SECRET_ACCESS_KEY"],
+    ["MAIL_PROVIDER", "resend", "SES_CONFIGURATION_SET"],
+    ["MAIL_PROVIDER", "resend", "SES_WEBHOOK_SECRET"],
+    ["MAIL_PROVIDER", "ses", "RESEND_API_KEY"],
+    ["MAIL_PROVIDER", "ses", "RESEND_WEBHOOK_SECRET"],
+    ["CDN_PURGE_PROVIDER", "fastly", "CDN_CLOUDFLARE_ZONE_ID"],
+    ["CDN_PURGE_PROVIDER", "fastly", "CDN_CLOUDFLARE_API_TOKEN"],
+    ["CDN_PURGE_PROVIDER", "fastly", "CDN_CLOUDFLARE_ENDPOINT"],
+    ["CDN_PURGE_PROVIDER", "cloudflare", "CDN_FASTLY_API_KEY"],
+    ["CDN_PURGE_PROVIDER", "cloudflare", "CDN_FASTLY_SERVICE_ID"],
+    ["CDN_PURGE_PROVIDER", "cloudflare", "CDN_FASTLY_ENDPOINT"],
+  ] as const)("rejects orphaned $2 and its use with $1", (name, provider, key) => {
+    for (const selection of [undefined, provider]) {
+      expect(() => parseRuntimeConfig({ ...base, [name]: selection, [key]: "" })).toThrow(name);
+    }
+  });
+
+  it("ignores unrelated platform settings", () => {
+    const config = parseRuntimeConfig({
+      ...base,
+      SES_PLATFORM: "on",
+      RESEND_REGION: "us",
+      CDN_FASTLY_HOSTNAME: "platform",
+    });
+    expect(config.mail).toBeUndefined();
+    expect(config.cdnPurge).toBeUndefined();
+  });
+});
+
+describe("trusted proxy hops", () => {
+  const peer = "192.0.2.1";
+  it("ignores forwarded addresses by default", () => {
+    const { trustProxyHops } = parseRuntimeConfig(base);
+    expect(trustProxyHops).toBe(0);
+    expect(resolveClientIp(peer, "203.0.113.5", trustProxyHops)).toBe(peer);
+  });
+  it("counts trusted hops from the right, ignoring any untrusted prefix", () => {
+    const chain = "203.0.113.5, 2001:db8::1, 192.0.2.2";
+    expect(resolveClientIp(peer, chain, 1)).toBe("192.0.2.2");
+    expect(resolveClientIp(peer, chain, 2)).toBe("2001:db8::1");
+    expect(resolveClientIp(peer, chain, 3)).toBe("203.0.113.5");
+  });
+  it("falls back to the socket address on incomplete or invalid chains", () => {
+    for (const chain of [
+      undefined,
+      null,
+      "",
+      "192.0.2.2",
+      "unknown, 192.0.2.2",
+      "203.0.113.5, ",
+      "203.0.113.5, bad",
+    ]) {
+      expect(resolveClientIp(peer, chain, 2)).toBe(peer);
+    }
+    expect(resolveClientIp(undefined, "203.0.113.5", 1)).toBe("unknown");
+    expect(resolveClientIp("invalid", "203.0.113.5", 1)).toBe("unknown");
+    for (const hops of [-1, 1.5, 11]) {
+      expect(resolveClientIp(peer, "203.0.113.5", hops)).toBe(peer);
+    }
+  });
+  it("accepts only zero through ten trusted hops", () => {
+    for (const hops of ["0", "10"]) {
+      expect(parseRuntimeConfig({ ...base, TRUST_PROXY_HOPS: hops }).trustProxyHops).toBe(
+        Number(hops),
+      );
+    }
+    for (const hops of ["-1", "1.5", "11", "", "true"]) {
+      expect(() => parseRuntimeConfig({ ...base, TRUST_PROXY_HOPS: hops })).toThrow(
+        "TRUST_PROXY_HOPS",
+      );
+    }
   });
 });
 
@@ -576,6 +705,11 @@ describe("runtime video processing", () => {
 
 it("drains published reviews through configured host, CDN and storefront adapters unless overridden", async () => {
   const world = await createWorld();
+  const resolve = vi
+    .spyOn(pinnedHttps, "defaultResolveHostIps")
+    .mockResolvedValue(["93.184.216.34"]);
+  const revalidate = vi.fn<pinnedHttps.PinnedHttpsTransport>().mockResolvedValue({ status: 204 });
+  const transport = vi.spyOn(pinnedHttps, "createPinnedHttpsTransport").mockReturnValue(revalidate);
   const send = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
     Response.json({
       success: true,
@@ -634,18 +768,19 @@ it("drains published reviews through configured host, CDN and storefront adapter
     expect(await deps.ratingSync?.drainOutbox(id)).toBe(4);
     const graphql = "https://shop.example.org/admin/api/2027-01/graphql.json";
     expect(send.mock.calls.map(([url]) => String(url)).toSorted()).toEqual(
-      [
-        graphql,
-        graphql,
-        "https://api.cloudflare.com/client/v4/zones/zone/purge_cache",
-        "https://store.example.org/revalidate",
-      ].toSorted(),
+      [graphql, graphql, "https://api.cloudflare.com/client/v4/zones/zone/purge_cache"].toSorted(),
     );
+    expect(revalidate).toHaveBeenCalledTimes(1);
+    const [request] = revalidate.mock.calls[0] ?? [];
+    expect(request?.url.href).toBe("https://store.example.org/revalidate");
+    expect(request?.pinnedIp).toBe("93.184.216.34");
     const widget = send.mock.calls.find(([, init]) => String(init?.body).includes("widget_data"));
     const value = JSON.parse(String(widget?.[1]?.body)).variables.metafields[0].value;
     expect(JSON.parse(value)).toMatchObject({ summary: { count: 1 }, reviews: [{ id: reviewId }] });
   } finally {
     send.mockRestore();
+    transport.mockRestore();
+    resolve.mockRestore();
     await world.close();
   }
 });
@@ -769,8 +904,8 @@ it.each([
     { MAIL_PROVIDER: "ses", SES_REGION: "us-east-1", SES_ACCESS_KEY_ID: "example" },
     "SES_SECRET_ACCESS_KEY",
   ],
-  [{ SES_WEBHOOK_SECRET: "short" }, "SES_WEBHOOK_SECRET"],
-  [{ RESEND_WEBHOOK_SECRET: "whsec_c2hvcnQ=" }, "RESEND_WEBHOOK_SECRET"],
+  [{ ...sesEnv, SES_WEBHOOK_SECRET: "short" }, "SES_WEBHOOK_SECRET"],
+  [{ ...env, RESEND_WEBHOOK_SECRET: "whsec_c2hvcnQ=" }, "RESEND_WEBHOOK_SECRET"],
   [{ SHOPIFY_CLIENT_ID: "example" }, "SHOPIFY_CLIENT_SECRET"],
   [
     { COMMERCE_CLIENT_ID: "example", COMMERCE_CLIENT_SECRET: randomSecret() },
@@ -851,21 +986,29 @@ it.each(["configured", "injected"])(
         mail: { messageId: "ses-1", destination: [payload.toEmail] },
         delivery: { recipients: [payload.toEmail], timestamp: world.clock.now().toISOString() },
       });
+      const sesApp = createReviewsAppHandler(
+        composeReviewsApp(
+          world.pool,
+          parseRuntimeConfig(sesEnv),
+          world.clock,
+          injected ? { mailProvider: new CaptureMailProvider() } : {},
+        ),
+      );
       const post = (data: string, signature: string) =>
-        app(
+        sesApp(
           new Request(`${base.APP_BASE_URL}/v1/webhooks/mail/ses`, {
             method: "POST",
             headers: { "x-archway-ses-signature": signature },
             body: data,
           }),
         );
-      const signature = signSesFeedback(env.SES_WEBHOOK_SECRET, body);
+      const signature = signSesFeedback(sesEnv.SES_WEBHOOK_SECRET, body);
       expect(
         (await post(body.replace(shopify.publicKey, commerce.publicKey), signature)).status,
       ).toBe(401);
       const invalidJson = "{not-json";
       expect(
-        (await post(invalidJson, signSesFeedback(env.SES_WEBHOOK_SECRET, invalidJson))).status,
+        (await post(invalidJson, signSesFeedback(sesEnv.SES_WEBHOOK_SECRET, invalidJson))).status,
       ).toBe(401);
       const response = await post(body, signature);
       expect(response.status).toBe(200);
@@ -1081,13 +1224,6 @@ it("persists send idempotency across app restarts under PG18 FORCE RLS for Resen
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(Response.json({ MessageId: "ses-durable-1" }));
-    const sesEnv = {
-      ...base,
-      MAIL_PROVIDER: "ses",
-      SES_REGION: ses.region,
-      SES_ACCESS_KEY_ID: ses.accessKeyId,
-      SES_SECRET_ACCESS_KEY: ses.secretAccessKey,
-    };
     const firstApp = composeReviewsApp(world.pool, parseRuntimeConfig(sesEnv), world.clock);
     const tenant = await firstApp.core.createTenant({
       host: "shopify",
@@ -1179,7 +1315,13 @@ describe("request body caps before authentication", () => {
 });
 
 describe("database role preflight", () => {
-  it("parses REQUIRE_STRICT_DB_ROLE as an off-by-default switch", () => {
+  it("defaults REQUIRE_STRICT_DB_ROLE to true only in production and honors explicit overrides", () => {
+    const production = { ...base, NODE_ENV: "production" };
+    expect(parseRuntimeConfig(production).requireStrictDbRole).toBe(true);
+    expect(
+      parseRuntimeConfig({ ...production, REQUIRE_STRICT_DB_ROLE: "false" }).requireStrictDbRole,
+    ).toBe(false);
+    expect(parseRuntimeConfig({ ...base, NODE_ENV: "test" }).requireStrictDbRole).toBe(false);
     expect(parseRuntimeConfig(base).requireStrictDbRole).toBe(false);
     expect(
       parseRuntimeConfig({ ...base, REQUIRE_STRICT_DB_ROLE: "false" }).requireStrictDbRole,
@@ -1271,17 +1413,18 @@ describe("database role preflight", () => {
   });
 });
 
+function settingNames(text: string, pattern: RegExp) {
+  const names = Array.from(text.matchAll(pattern), (match) => match[1]);
+  return new Set(names.filter((name) => name !== undefined));
+}
+
 describe(".env.example and the runtime configuration name the same settings", () => {
   const example = readFileSync(new URL("../../.env.example", import.meta.url), "utf8");
   const source = readFileSync(new URL("../../src/runtime/config.ts", import.meta.url), "utf8");
-  const documented = new Set(
-    [...example.matchAll(/^(?:# ?)?([A-Z][A-Z0-9_]*)=/gm)].map((match) => match[1]!),
-  );
-  const literals = new Set(
-    [...source.matchAll(/"(_?[A-Z][A-Z0-9_]*)"/g)].map((match) => match[1]!),
-  );
-  const direct = new Set([...source.matchAll(/\benv\.([A-Z][A-Z0-9_]*)\b/g)].map((m) => m[1]!));
-  const notRead = new Set(["STOREFRONT_BASE_URL", "NODE_ENV"]);
+  const documented = settingNames(example, /^(?:# ?)?([A-Z][A-Z0-9_]*)=/gm);
+  const literals = settingNames(source, /"(_?[A-Z][A-Z0-9_]*)"/g);
+  const direct = settingNames(source, /\benv\.([A-Z][A-Z0-9_]*)\b/g);
+  const notRead = new Set(["STOREFRONT_BASE_URL"]);
 
   function builtFromLiterals(name: string): boolean {
     for (let cut = 1; cut < name.length; cut++) {

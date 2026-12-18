@@ -1,4 +1,5 @@
 import { lookup as dnsLookup } from "node:dns/promises";
+import { request as nodeHttpsRequest } from "node:https";
 import { isIP, type LookupFunction } from "node:net";
 import { allResolvedIpsArePublic } from "../domain/outbound-webhooks.ts";
 
@@ -17,5 +18,51 @@ export function pinnedLookup(pinnedIp: string): LookupFunction {
   return (_host, opts, cb) => {
     if (opts?.all) cb(null, [{ address: pinnedIp, family }]);
     else cb(null, pinnedIp, family);
+  };
+}
+
+export interface PinnedHttpsRequest {
+  readonly url: URL;
+  readonly pinnedIp: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string;
+  readonly timeoutMs: number;
+}
+export type PinnedHttpsTransport = (request: PinnedHttpsRequest) => Promise<{ status: number }>;
+
+export function createPinnedHttpsTransport(
+  requestImpl: typeof nodeHttpsRequest = nodeHttpsRequest,
+): PinnedHttpsTransport {
+  return ({ url, pinnedIp, headers, body, timeoutMs }) => {
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    return new Promise((resolve, reject) => {
+      const req = requestImpl(
+        {
+          protocol: "https:",
+          hostname,
+          port: url.port ? Number(url.port) : 443,
+          path: `${url.pathname}${url.search}`,
+          method: "POST",
+          ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
+          headers: {
+            ...headers,
+            host: url.host,
+            "content-length": String(Buffer.byteLength(body, "utf8")),
+          },
+          agent: false,
+          timeout: timeoutMs,
+          signal: AbortSignal.timeout(timeoutMs),
+          lookup: pinnedLookup(pinnedIp),
+        },
+        (res) => {
+          const status = res.statusCode ?? 0;
+          res.destroy();
+          resolve({ status });
+        },
+      );
+      req.on("timeout", () => req.destroy(new Error("timeout")));
+      req.on("error", reject);
+      req.end(body);
+    });
   };
 }

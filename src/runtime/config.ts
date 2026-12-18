@@ -12,6 +12,23 @@ import type { AiProviderConfig, AiProviderName } from "../service/ai-providers.t
 import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purge.ts";
 import { DEFAULT_ADMIN_API_VERSION } from "../service/host-rating-adapters.ts";
 
+const MAX_PROXY_HOPS = 10;
+const PLACEHOLDER_SECRET = /^(?:REPLACE_WITH_|CHANGE_ME)/i;
+const MAIL_ENV_KEYS = {
+  resend: ["RESEND_API_KEY", "RESEND_WEBHOOK_SECRET"],
+  ses: [
+    "SES_REGION",
+    "SES_ACCESS_KEY_ID",
+    "SES_SECRET_ACCESS_KEY",
+    "SES_ENDPOINT",
+    "SES_CONFIGURATION_SET",
+    "SES_WEBHOOK_SECRET",
+  ],
+} as const;
+const CDN_ENV_KEYS = {
+  cloudflare: ["CDN_CLOUDFLARE_ZONE_ID", "CDN_CLOUDFLARE_API_TOKEN", "CDN_CLOUDFLARE_ENDPOINT"],
+  fastly: ["CDN_FASTLY_SERVICE_ID", "CDN_FASTLY_API_KEY", "CDN_FASTLY_ENDPOINT"],
+} as const;
 const AI_ENV_KEYS = ["AI_API_KEY", "AI_MODEL", "AI_BASE_URL", "AI_TIMEOUT_MS"] as const;
 const VIDEO_ENV_KEYS = {
   cloudflare_stream: [
@@ -32,6 +49,28 @@ function invalid(name: string): never {
   throw new Error(`Invalid or missing ${name}`);
 }
 
+export function resolveClientIp(
+  remoteAddress: string | undefined,
+  xForwardedFor: string | null | undefined,
+  trustProxyHops = 0,
+): string {
+  if (!remoteAddress || !isIP(remoteAddress)) return "unknown";
+  if (
+    !xForwardedFor ||
+    !Number.isInteger(trustProxyHops) ||
+    trustProxyHops < 1 ||
+    trustProxyHops > MAX_PROXY_HOPS
+  )
+    return remoteAddress;
+  const addresses = xForwardedFor
+    .split(",")
+    .slice(-trustProxyHops)
+    .map((ip) => ip.trim());
+  if (addresses.length !== trustProxyHops || addresses.some((ip) => !isIP(ip)))
+    return remoteAddress;
+  return addresses[0] ?? remoteAddress;
+}
+
 function parseKeyring(json: string, primary: string) {
   let parsed: unknown;
   try {
@@ -42,7 +81,8 @@ function parseKeyring(json: string, primary: string) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) invalid("KEYRING_JSON");
   const masters: Record<string, Uint8Array> = Object.create(null);
   for (const [id, value] of Object.entries(parsed)) {
-    if (!/^[a-zA-Z0-9_-]+$/.test(id) || typeof value !== "string") invalid("KEYRING_JSON");
+    if (!/^[a-zA-Z0-9_-]+$/.test(id) || typeof value !== "string" || PLACEHOLDER_SECRET.test(value))
+      invalid("KEYRING_JSON");
     const bytes = Buffer.from(value, "base64");
     if (
       bytes.length < MIN_MASTER_BYTES ||
@@ -56,15 +96,14 @@ function parseKeyring(json: string, primary: string) {
 }
 
 export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
-  const PLACEHOLDER_SECRET = /^(?:REPLACE_WITH_|CHANGE_ME)/i;
   function required(name: string) {
     const value = env[name];
     if (!value || value.trim() !== value || /[\r\n]/.test(value)) invalid(name);
     return value;
   }
   function secret(name: string) {
-    const value = required(name);
-    if (Buffer.byteLength(value) < 32 || PLACEHOLDER_SECRET.test(value)) invalid(name);
+    const value = credential(name);
+    if (Buffer.byteLength(value) < 32) invalid(name);
     return value;
   }
   function credential(name: string) {
@@ -94,7 +133,13 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       invalid(name);
     return originOnly ? url.origin : value;
   }
+  function checkProviderKeys(name: string, keys: Record<string, readonly string[]>) {
+    for (const [owner, settings] of Object.entries(keys)) {
+      if (owner !== env[name] && settings.some((key) => env[key] !== undefined)) invalid(name);
+    }
+  }
   function cdnConfig(): CdnPurgeConfig | undefined {
+    checkProviderKeys("CDN_PURGE_PROVIDER", CDN_ENV_KEYS);
     switch (env.CDN_PURGE_PROVIDER) {
       case undefined:
         return undefined;
@@ -121,21 +166,22 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     }
   }
   function mailConfig() {
+    checkProviderKeys("MAIL_PROVIDER", MAIL_ENV_KEYS);
     switch (env.MAIL_PROVIDER) {
       case undefined:
         return undefined;
       case "resend":
-        return { provider: "resend" as const, apiKey: required("RESEND_API_KEY") };
+        return { provider: "resend" as const, apiKey: credential("RESEND_API_KEY") };
       case "ses": {
         const region = required("SES_REGION");
-        const accessKeyId = required("SES_ACCESS_KEY_ID");
+        const accessKeyId = credential("SES_ACCESS_KEY_ID");
         if (!/^[a-z0-9-]+$/.test(region)) invalid("SES_REGION");
         if (!/^[A-Za-z0-9_-]+$/.test(accessKeyId)) invalid("SES_ACCESS_KEY_ID");
         return {
           provider: "ses" as const,
           region,
           accessKeyId,
-          secretAccessKey: required("SES_SECRET_ACCESS_KEY"),
+          secretAccessKey: credential("SES_SECRET_ACCESS_KEY"),
           ...(env.SES_CONFIGURATION_SET !== undefined
             ? { configurationSetName: required("SES_CONFIGURATION_SET") }
             : {}),
@@ -153,9 +199,9 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       return undefined;
     }
     if (provider !== "anthropic" && provider !== "openai") invalid("AI_PROVIDER");
-    const apiKey = required("AI_API_KEY");
-    if (Buffer.byteLength(apiKey) < 8 || PLACEHOLDER_SECRET.test(apiKey)) invalid("AI_API_KEY");
-    const model = required("AI_MODEL");
+    const apiKey = credential("AI_API_KEY");
+    if (Buffer.byteLength(apiKey) < 8) invalid("AI_API_KEY");
+    const model = credential("AI_MODEL");
     if (!/^[\w.:/@-]{1,128}$/.test(model)) invalid("AI_MODEL");
     return {
       provider,
@@ -177,10 +223,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     if (provider !== undefined && provider !== "cloudflare_stream" && provider !== "mux") {
       invalid("VIDEO_PROVIDER");
     }
-    const foreignKeys = Object.entries(VIDEO_ENV_KEYS).flatMap(([owner, names]) =>
-      owner === provider ? [] : names,
-    );
-    if (foreignKeys.some((name) => env[name] !== undefined)) invalid("VIDEO_PROVIDER");
+    checkProviderKeys("VIDEO_PROVIDER", VIDEO_ENV_KEYS);
     if (provider === undefined) return undefined;
     const prefix = provider === "cloudflare_stream" ? "VIDEO_CLOUDFLARE_" : "VIDEO_MUX_";
     const optional = (name: string) => (env[name] !== undefined ? required(name) : undefined);
@@ -198,7 +241,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       return {
         provider,
         cloudflareStream: validateCloudflareStreamConfig({
-          accountId: required("VIDEO_CLOUDFLARE_ACCOUNT_ID"),
+          accountId: credential("VIDEO_CLOUDFLARE_ACCOUNT_ID"),
           apiToken: credential("VIDEO_CLOUDFLARE_API_TOKEN"),
           ...(endpoint !== undefined ? { endpoint } : {}),
         }),
@@ -208,7 +251,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     return {
       provider: "mux",
       mux: validateMuxConfig({
-        tokenId: required("VIDEO_MUX_TOKEN_ID"),
+        tokenId: credential("VIDEO_MUX_TOKEN_ID"),
         tokenSecret: credential("VIDEO_MUX_TOKEN_SECRET"),
         ...(endpoint !== undefined ? { endpoint } : {}),
       }),
@@ -216,8 +259,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     };
   }
   function hostConfig(prefix: "SHOPIFY" | "COMMERCE") {
-    const clientId = required(prefix + "_CLIENT_ID");
-    const clientSecret = required(prefix + "_CLIENT_SECRET");
+    const clientId = credential(prefix + "_CLIENT_ID");
+    const clientSecret = credential(prefix + "_CLIENT_SECRET");
     const name = prefix + "_SCOPES";
     const scopes =
       env[name] === undefined
@@ -246,6 +289,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
         const raw = item.startsWith("whsec_") ? item.slice(6).trim() : item;
         const decoded = Buffer.from(raw, "base64");
         return (
+          PLACEHOLDER_SECRET.test(raw) ||
           decoded.length < 16 ||
           (decoded.toString("base64") !== raw && decoded.toString("base64url") !== raw)
         );
@@ -292,6 +336,14 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   const databaseUrl = required("DATABASE_URL");
   const db = URL.parse(databaseUrl);
   if (!db?.hostname || !["postgresql:", "postgres:"].includes(db.protocol)) invalid("DATABASE_URL");
+  let dbParts: string[];
+  try {
+    dbParts = [decodeURIComponent(db.hostname), decodeURIComponent(db.password)];
+  } catch {
+    invalid("DATABASE_URL");
+  }
+  dbParts.push(...db.searchParams.getAll("host"), ...db.searchParams.getAll("password"));
+  if (dbParts.some((part) => PLACEHOLDER_SECRET.test(part))) invalid("DATABASE_URL");
   const host = env.HOST === undefined ? "0.0.0.0" : required("HOST");
   if (!isIP(host) && !/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*$/.test(host)) invalid("HOST");
   const oauth = ["OAUTH_ISSUER_URL", "OAUTH_JWKS_URL", "OAUTH_AUDIENCE"].some(
@@ -310,16 +362,17 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
         endpoint: webUrl("MEDIA_S3_ENDPOINT", true),
         bucket: required("MEDIA_S3_BUCKET"),
         region: required("MEDIA_S3_REGION"),
-        accessKeyId: required("MEDIA_S3_ACCESS_KEY_ID"),
-        secretAccessKey: required("MEDIA_S3_SECRET_ACCESS_KEY"),
+        accessKeyId: credential("MEDIA_S3_ACCESS_KEY_ID"),
+        secretAccessKey: credential("MEDIA_S3_SECRET_ACCESS_KEY"),
       }
     : undefined;
   if (media && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(media.bucket)) invalid("MEDIA_S3_BUCKET");
   if (media && !/^[a-z0-9-]+$/.test(media.region)) invalid("MEDIA_S3_REGION");
   if (media && !/^[A-Za-z0-9_-]+$/.test(media.accessKeyId)) invalid("MEDIA_S3_ACCESS_KEY_ID");
-  function flag(name: string) {
+  function flag(name: string, fallback = false) {
     const value = env[name];
-    if (value === undefined || value === "false") return false;
+    if (value === undefined) return fallback;
+    if (value === "false") return false;
     return value === "true" ? true : invalid(name);
   }
   return {
@@ -331,7 +384,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     checkoutSigningSecret: secret("CHECKOUT_SIGNING_SECRET"),
     senderHmacSecret: secret("SENDER_HMAC_SECRET"),
     billingTestMode: flag("SHOPIFY_BILLING_TEST_MODE"),
-    requireStrictDbRole: flag("REQUIRE_STRICT_DB_ROLE"),
+    requireStrictDbRole: flag("REQUIRE_STRICT_DB_ROLE", env.NODE_ENV === "production"),
+    trustProxyHops: number("TRUST_PROXY_HOPS", 0, MAX_PROXY_HOPS, 0),
     mediaCacheMaxAgeSec: number("MEDIA_CACHE_MAX_AGE_SEC", 300, 3600, 0),
     shopifyApiVersion,
     ...(cdnPurge ? { cdnPurge } : {}),
