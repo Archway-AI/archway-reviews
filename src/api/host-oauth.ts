@@ -8,7 +8,9 @@ import {
   type InstallGrant,
   type OAuthStateRecord,
   type OAuthStateStore,
+  type ShopDomain,
   type TokenCustody,
+  type TokenMode,
 } from "@archwayai/host-kit";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type pg from "pg";
@@ -25,7 +27,10 @@ import { insertPolicy } from "../store/tenants.ts";
 const APP = "reviews";
 const STATE_TTL_MS = 10 * 60_000;
 const SESSION_KEY = "reviews:host-oauth:session";
-const SESSION_VALUE = /^([\w-]{43})\.([\w-]{43})$/;
+const SEAL_LABEL = "reviews:host-oauth:state:v1:";
+const MAX_SEALED_PAYLOAD_CHARS = 3000;
+const SEALED_VALUE = new RegExp(`^([\\w-]{1,${MAX_SEALED_PAYLOAD_CHARS}})\\.([\\w-]{43})$`);
+const NONCE = /^[\w-]{43}$/;
 
 export function createBoundedOAuthStateStore({
   now,
@@ -73,6 +78,47 @@ export function createBoundedOAuthStateStore({
       return record;
     },
   };
+}
+
+interface SealedState {
+  readonly host: HostId;
+  readonly deployment: string;
+  readonly shop: ShopDomain;
+  readonly state: string;
+  readonly exp: number;
+  readonly nonce: string;
+  readonly tokenMode: TokenMode;
+}
+
+function parseSealedState(json: string): SealedState | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null) return undefined;
+  const { v, host, deployment, shop, state, exp, nonce, tokenMode } = value as Record<
+    string,
+    unknown
+  >;
+  const domain = parseShopDomain(typeof shop === "string" ? shop : null);
+  if (
+    v !== 1 ||
+    (host !== "shopify" && host !== "commerce") ||
+    typeof deployment !== "string" ||
+    deployment.length === 0 ||
+    !domain.ok ||
+    typeof state !== "string" ||
+    !state ||
+    typeof exp !== "number" ||
+    !Number.isSafeInteger(exp) ||
+    typeof nonce !== "string" ||
+    !NONCE.test(nonce) ||
+    (tokenMode !== "expiring" && tokenMode !== "non-expiring")
+  )
+    return undefined;
+  return { host, deployment, shop: domain.value, state, exp, nonce, tokenMode };
 }
 
 interface HostOAuthDeps {
@@ -243,7 +289,7 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
   }
   const secure = new URL(appBaseUrl).protocol === "https:";
   const now = () => clock.now();
-  const states = createBoundedOAuthStateStore({ now });
+  const consumed = createBoundedOAuthStateStore({ now });
   const commerceCustody: TokenCustody = {
     get: (grant) => custody.get(grant),
     delete: (grant, expected) => custody.delete(grant, expected),
@@ -253,14 +299,48 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
       return custody.put(grant, record, expected);
     },
   };
-  const signingKey = keyring.tenantKey(
-    SESSION_KEY,
-    keyring.currentKeyId(SESSION_KEY),
-    "host_token_custody",
-  );
 
-  function sign(host: HostId, sessionId: string) {
-    return createHmac("sha256", signingKey).update(`${host}:${sessionId}`).digest("base64url");
+  function mac(keyId: string, payload: string) {
+    return createHmac("sha256", keyring.tenantKey(SESSION_KEY, keyId, "host_token_custody"))
+      .update(SEAL_LABEL + payload)
+      .digest();
+  }
+
+  function seal(record: OAuthStateRecord): string | undefined {
+    const payload = Buffer.from(
+      JSON.stringify({
+        v: 1,
+        host: record.host,
+        deployment: record.deployment,
+        shop: record.shop,
+        state: record.state,
+        exp: record.expiresAt.getTime(),
+        nonce: record.sessionId,
+        tokenMode: record.tokenMode,
+      }),
+    ).toString("base64url");
+    if (payload.length > MAX_SEALED_PAYLOAD_CHARS) return undefined;
+    const signature = mac(keyring.currentKeyId(SESSION_KEY), payload).toString("base64url");
+    return `${payload}.${signature}`;
+  }
+
+  function unseal(value: string | undefined): SealedState | undefined {
+    const [, payload, signature] = SEALED_VALUE.exec(value ?? "") ?? [];
+    if (!payload || !signature) return undefined;
+    const given = Buffer.from(signature, "base64url");
+    const signed = keyring.keyIds().some((keyId) => timingSafeEqual(given, mac(keyId, payload)));
+    return signed ? parseSealedState(Buffer.from(payload, "base64url").toString()) : undefined;
+  }
+
+  function consumeOnce(record: OAuthStateRecord): OAuthStateStore {
+    return {
+      put: () => Promise.resolve(),
+      async take(state) {
+        if (state !== record.state || consumed.peek(record.sessionId)) return undefined;
+        await consumed.put({ ...record, state: record.sessionId });
+        return record;
+      },
+    };
   }
 
   return async (request: Request): Promise<Response> => {
@@ -281,7 +361,6 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
       `${name}=${value}; ${attributes}; Max-Age=${maxAge}`;
     const oauth = {
       host,
-      states,
       custody: hostId === "commerce" ? commerceCustody : custody,
       callbackPath: `${authPath}/callback`,
       now,
@@ -290,11 +369,26 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
     const shopInput = url.searchParams.get("shop");
     if (route?.[2] === "install") {
       try {
-        const sessionId = randomBytes(32).toString("base64url");
-        const result = await beginOAuth(oauth, { request, shop: shopInput, sessionId, app: APP });
+        const issued: OAuthStateRecord[] = [];
+        const states: OAuthStateStore = {
+          put: async (record) => void issued.push(record),
+          take: () => Promise.resolve(undefined),
+        };
+        const result = await beginOAuth(
+          { ...oauth, states },
+          {
+            request,
+            shop: shopInput,
+            sessionId: randomBytes(32).toString("base64url"),
+            app: APP,
+          },
+        );
         if (!result.ok) return failure(result.error === "begin_failed" ? 502 : 400, result.error);
+        const [record] = issued;
+        const sealed = record && seal(record);
+        if (!sealed) return failure(502, "begin_failed");
         const headers = responseHeaders([
-          cookie(`${sessionId}.${sign(hostId, sessionId)}`, STATE_TTL_MS / 1000),
+          cookie(sealed, STATE_TTL_MS / 1000),
           ...result.value.setCookie,
         ]);
         headers.set("location", result.value.redirectTo);
@@ -309,31 +403,40 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
       .map((value) => value.trim())
       .filter((value) => value.startsWith(`${name}=`));
     const value = cookies.length === 1 ? cookies[0]?.slice(name.length + 1) : undefined;
-    const [, sessionId, signature] = SESSION_VALUE.exec(value ?? "") ?? [];
-    if (
-      !sessionId ||
-      !signature ||
-      !timingSafeEqual(Buffer.from(signature), Buffer.from(sign(hostId, sessionId)))
-    )
-      return failure(401, "invalid_session");
+    const sealed = unseal(value);
+    if (!sealed) return failure(401, "invalid_session");
+    if (sealed.exp <= now().getTime()) return failure(401, "state_expired");
 
     const shop = parseShopDomain(shopInput);
     const state = url.searchParams.get("state");
     const queryNames = [...url.searchParams.keys()];
     if (!shop.ok || !state || new Set(queryNames).size !== queryNames.length)
       return failure(400, "invalid_query");
-    const record = states.peek(state);
-    if (!record) return failure(401, "unknown_state");
-    if (record.sessionId !== sessionId) return failure(401, "session_mismatch");
-    if (record.host !== hostId) return failure(401, "host_mismatch");
-    if (record.shop !== shop.value) return failure(401, "shop_mismatch");
+    if (sealed.host !== hostId) return failure(401, "host_mismatch");
+    if (sealed.deployment !== host.deployment) return failure(401, "deployment_mismatch");
+    if (sealed.shop !== shop.value) return failure(401, "shop_mismatch");
+    if (sealed.state !== state || consumed.peek(sealed.nonce)) return failure(401, "unknown_state");
+    const sessionId = sealed.nonce;
+    const states = consumeOnce({
+      state,
+      sessionId,
+      host: hostId,
+      deployment: host.deployment,
+      shop: sealed.shop,
+      app: APP,
+      tokenMode: sealed.tokenMode,
+      expiresAt: new Date(sealed.exp),
+    });
 
     let install;
     let existingId;
     try {
       existingId = await resolveExistingTenantId(pool, hostId, shop.value, commerceOrgId);
       const priorState = await readPriorState(pool, existingId, hostId);
-      install = await completeOAuth(oauth, { request, sessionId, app: APP, priorState });
+      install = await completeOAuth(
+        { ...oauth, states },
+        { request, sessionId, app: APP, priorState },
+      );
     } catch (error) {
       if (error instanceof HostOAuthError) return failure(error.status, error.code);
       return failure(502, "callback_failed");

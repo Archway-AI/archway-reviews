@@ -83,6 +83,40 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       code: "command_conflict",
     });
 
+    const uninstall = (id: string) =>
+      w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [id, w.clock.now()]);
+    const imported = async (id: string) => {
+      const { rows } = await w.pool.query<{ reviews: number; batches: string[] }>(
+        `select (select count(*)::int from review where tenant_id = $1) as reviews,
+           array(select status::text from import_batch where tenant_id = $1) as batches`,
+        [id],
+      );
+      return rows[0];
+    };
+    const { id: uninstalledId } = await w.tenant("importer-uninstalled.example.com");
+    await uninstall(uninstalledId);
+    await expect(importer.importJudgemeCsv(uninstalledId, csv)).rejects.toMatchObject({
+      code: "illegal_transition",
+    });
+    expect(await imported(uninstalledId)).toEqual({ reviews: 0, batches: [] });
+
+    const { id: leavingId } = await w.tenant("importer-leaving.example.com");
+    const midImport = createImportService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      resolveProductId: () => "prod-hero",
+      verifyOrderMatch: async () => {
+        await uninstall(leavingId);
+        return true;
+      },
+    });
+    await expect(midImport.importJudgemeCsv(leavingId, csv)).rejects.toMatchObject({
+      code: "illegal_transition",
+    });
+    expect(await imported(leavingId)).toEqual({ reviews: 0, batches: ["failed"] });
+
     const apiRun = await importer.importNormalizedRows(tenantId, {
       source: "import_judgeme",
       fileHash: "api-run-hash-1",

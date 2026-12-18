@@ -421,3 +421,44 @@ it("starts the production entrypoint and exits cleanly on SIGTERM", async () => 
     await w.close();
   }
 });
+
+it("counts the syndication deliveries claimed during a tenant redaction in the tick summary", async () => {
+  const w = await createWorld();
+  try {
+    const { id } = await w.tenant("worker-redact.myshopify.com");
+    await w.pool.query(
+      "update tenant set uninstalled_at = $2, redact_requested_at = $2 where id = $1",
+      [id, w.clock.now()],
+    );
+    const claims = [2, 3];
+    const stages: string[] = [];
+    const runner = createReviewsWorkerRunner({
+      pool: w.pool,
+      clock: w.clock,
+      core: {
+        sweepDeadlines: async () => [],
+        processTenantRedaction: async (redacting, options) => {
+          await options?.dispatchSyndicationRemovals?.();
+          return w.core.processTenantRedaction(redacting, { maxBatches: 0 });
+        },
+      },
+      cro: { refreshDailyRollups: async () => ({ upsertedRows: 0 }) },
+      requests: null,
+      retailSyndicationDelivery: {
+        dispatchDueDeliveries: async () => {
+          const claimed = claims.shift();
+          if (claimed === undefined) throw new Error("partner down");
+          return { claimed, delivered: claimed, retried: 0, deadLettered: 0 };
+        },
+      },
+      onError: ({ stage }) => stages.push(stage),
+    });
+
+    expect(await runner.runTick()).toMatchObject({ retailSyndicationClaimed: 5, errors: 0 });
+    await w.pool.query("update tenant set redacted_at = null where id = $1", [id]);
+    expect(await runner.runTick()).toMatchObject({ errors: 2 });
+    expect(stages).toEqual(["retailSyndication", "retailSyndication"]);
+  } finally {
+    await w.close();
+  }
+});

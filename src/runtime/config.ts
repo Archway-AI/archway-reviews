@@ -12,6 +12,22 @@ import type { AiProviderConfig, AiProviderName } from "../service/ai-providers.t
 import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purge.ts";
 import { DEFAULT_ADMIN_API_VERSION } from "../service/host-rating-adapters.ts";
 
+const AI_ENV_KEYS = ["AI_API_KEY", "AI_MODEL", "AI_BASE_URL", "AI_TIMEOUT_MS"] as const;
+const VIDEO_ENV_KEYS = {
+  cloudflare_stream: [
+    "VIDEO_CLOUDFLARE_ACCOUNT_ID",
+    "VIDEO_CLOUDFLARE_API_TOKEN",
+    "VIDEO_CLOUDFLARE_ENDPOINT",
+    "VIDEO_CLOUDFLARE_WEBHOOK_SECRET",
+  ],
+  mux: [
+    "VIDEO_MUX_TOKEN_ID",
+    "VIDEO_MUX_TOKEN_SECRET",
+    "VIDEO_MUX_ENDPOINT",
+    "VIDEO_MUX_WEBHOOK_SECRET",
+  ],
+} as const;
+
 function invalid(name: string): never {
   throw new Error(`Invalid or missing ${name}`);
 }
@@ -133,9 +149,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   function aiConfig(): (AiProviderConfig & { readonly provider: AiProviderName }) | undefined {
     const provider = env.AI_PROVIDER;
     if (provider === undefined) {
-      if (Object.keys(env).some((name) => name.startsWith("AI_") && env[name] !== undefined)) {
-        invalid("AI_PROVIDER");
-      }
+      if (AI_ENV_KEYS.some((name) => env[name] !== undefined)) invalid("AI_PROVIDER");
       return undefined;
     }
     if (provider !== "anthropic" && provider !== "openai") invalid("AI_PROVIDER");
@@ -160,24 +174,15 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     | { readonly provider: "mux"; readonly mux: MuxConfig; readonly webhookSecret?: string }
     | undefined {
     const provider = env.VIDEO_PROVIDER;
-    const prefix =
-      provider === "cloudflare_stream"
-        ? "VIDEO_CLOUDFLARE_"
-        : provider === "mux"
-          ? "VIDEO_MUX_"
-          : "";
-    const names =
-      provider === "cloudflare_stream"
-        ? ["ACCOUNT_ID", "API_TOKEN", "ENDPOINT", "WEBHOOK_SECRET"]
-        : ["TOKEN_ID", "TOKEN_SECRET", "ENDPOINT", "WEBHOOK_SECRET"];
-    const allowed = new Set(["VIDEO_PROVIDER", ...names.map((name) => prefix + name)]);
-    for (const name of Object.keys(env)) {
-      if (name.startsWith("VIDEO_") && env[name] !== undefined && !allowed.has(name)) {
-        invalid("VIDEO_PROVIDER");
-      }
+    if (provider !== undefined && provider !== "cloudflare_stream" && provider !== "mux") {
+      invalid("VIDEO_PROVIDER");
     }
+    const foreignKeys = Object.entries(VIDEO_ENV_KEYS).flatMap(([owner, names]) =>
+      owner === provider ? [] : names,
+    );
+    if (foreignKeys.some((name) => env[name] !== undefined)) invalid("VIDEO_PROVIDER");
     if (provider === undefined) return undefined;
-    if (!prefix) invalid("VIDEO_PROVIDER");
+    const prefix = provider === "cloudflare_stream" ? "VIDEO_CLOUDFLARE_" : "VIDEO_MUX_";
     const optional = (name: string) => (env[name] !== undefined ? required(name) : undefined);
     const webhookSecretName = prefix + "WEBHOOK_SECRET";
     const webhookSecret = optional(webhookSecretName);
