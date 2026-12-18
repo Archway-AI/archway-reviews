@@ -1,0 +1,18 @@
+{
+  "schema": "archway.mcp-wiring.v1",
+  "mcpServers": {
+    "archway-reviews": {
+      "transport": "stdio",
+      "command": "archway-reviews",
+      "args": ["mcp"],
+      "env": {
+        "REVIEWS_URL": "${REVIEWS_URL}",
+        "REVIEWS_ADMIN_TOKEN": "${REVIEWS_ADMIN_TOKEN}"
+      },
+      "httpDiscovery": {
+        "manifestPath": "/mcp/manifest",
+        "configSchemaPath": "/v1/config/schema.json"
+      }
+    }
+  }
+}

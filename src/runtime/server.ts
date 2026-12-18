@@ -34,6 +34,7 @@ import { createAiProviders } from "../service/ai-providers.ts";
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
+import { createReviewsConfigService } from "../service/config-v1.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
 import { createHostWebhookBridge } from "../service/host-bridge.ts";
 import {
@@ -213,7 +214,7 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
 function isPublicStorefrontRead(path: string): boolean {
   return (
     path.startsWith("/v1/public/") ||
-    /^\/v1\/(?!admin\/|collect\/|feeds\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
+    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
       path,
     )
   );
@@ -970,6 +971,7 @@ export function composeReviewsApp(
       ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }
       : {}),
   });
+  const configV1 = createReviewsConfigService({ pool, clock, keyring });
   const mcp = createReviewsMcpServer({
     core,
     cro,
@@ -982,6 +984,7 @@ export function composeReviewsApp(
     incentives,
     outboundWebhooks,
     billing,
+    configV1,
     ...aiProviders,
   });
   return {
@@ -1000,6 +1003,7 @@ export function composeReviewsApp(
     incentives,
     outboundWebhooks,
     billing,
+    configV1,
     retailSyndicationDelivery,
     deleteHostGrant,
     ...(shopAppSync ? { shopAppSync } : {}),

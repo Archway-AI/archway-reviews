@@ -14,6 +14,7 @@ const GRANT_SCRIPT = readFileSync(
 );
 
 const NO_DELETE = [
+  "config_apply_receipt",
   "decision",
   "erasure_tombstone",
   "publish_policy",
@@ -28,6 +29,7 @@ const NO_DELETE = [
   "tenant_profile_revision",
 ];
 const NO_UPDATE = [
+  "config_apply_receipt",
   "erasure_tombstone",
   "publish_policy",
   "request_policy",
@@ -61,7 +63,7 @@ async function refusals(
   }
 }
 
-describe("migration 0022 and scripts/grant-app-role.sql", () => {
+describe("migration 0023 and scripts/grant-app-role.sql", () => {
   let w: World;
   let restricted: pg.Pool;
   let core: ReviewCore;

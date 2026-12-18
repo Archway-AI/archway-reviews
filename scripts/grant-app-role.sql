@@ -18,6 +18,7 @@ begin
     select tablename from pg_tables
     where schemaname = 'public'
       and tablename not in (
+        'config_apply_receipt',
         'tenant',
         'review',
         'decision',
@@ -40,8 +41,8 @@ begin
     from reviews_app;
   -- Strictly append-only tables take inserts and reads only.
   revoke update, delete on
-    public.publish_policy, public.request_policy, public.tenant_profile_revision,
-    public.erasure_tombstone, public.review_affiliation_command
+    public.config_apply_receipt, public.publish_policy, public.request_policy,
+    public.tenant_profile_revision, public.erasure_tombstone, public.review_affiliation_command
     from reviews_app;
   -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.
   revoke insert, update, delete on public.schema_migrations from reviews_app;
