@@ -2,6 +2,7 @@ import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
+import type { ReviewsConfigService } from "../service/config-v1.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
@@ -25,6 +26,7 @@ import {
   type CheckoutBlockTenantBinding,
 } from "./checkout-blocks.ts";
 import { createCollectionHandler } from "./collection.ts";
+import { createConfigV1HttpHandler } from "./config-v1.ts";
 import {
   createCustomerAccountReviewsHandler,
   type CustomerAccountReviewsHandlerDeps,
@@ -51,6 +53,8 @@ export interface ReviewsAppRouterDeps {
   readonly collection: CollectionService;
   readonly feed: GoogleFeedService;
   readonly mcp: ReviewsMcpServer;
+  /** Enables canonical Estate Config-as-Code routes (`/v1/config/*`). */
+  readonly configV1?: ReviewsConfigService;
   readonly authenticateAdmin: (request: Request) => Promise<AdminAuthContext | null>;
   readonly resolveCheckoutTenant: (request: Request) => Promise<CheckoutBlockTenantBinding | null>;
   /** Enables `POST /v1/checkout-blocks/commerce-render` (`CHECKOUTBLOCKS1B-v1` single-block adapter). */
@@ -138,6 +142,11 @@ export function createReviewsAppHandler(
   });
   const googleFeed = createGoogleFeedHandler({ feed: deps.feed });
   const mcp = createMcpHttpHandler({ mcp: deps.mcp, authenticate: deps.authenticateAdmin });
+  const configV1Handler = createConfigV1HttpHandler({
+    ...(deps.configV1 ? { configV1: deps.configV1 } : {}),
+    authenticate: deps.authenticateAdmin,
+    listMcpTools: () => deps.mcp.listTools(),
+  });
   const adminModeration = createAdminModerationHandler({
     clock: deps.clock,
     core: deps.core,
@@ -263,6 +272,9 @@ export function createReviewsAppHandler(
       return customerAccountReviews(request);
     }
     if (path.startsWith("/v1/admin/profile")) return adminProfile(request);
+    if (path.startsWith("/v1/config/") || path === "/mcp/manifest") {
+      return configV1Handler(request);
+    }
     if (path.startsWith("/v1/admin/experiments")) return adminExperiments(request);
     if (path === "/v1/mcp" || path === "/v1/mcp/tools") return mcp(request);
     if (adminIncentives && path.startsWith("/v1/admin/incentives/")) {

@@ -1,0 +1,28 @@
+{
+  "schema": "archway.permissions.v1",
+  "service": "archway-reviews",
+  "defaultPolicy": "deny",
+  "allow": [
+    "reviews_config_export",
+    "reviews_config_validate",
+    "reviews_config_diff",
+    "reviews_config_apply",
+    "reviews_moderation_queue",
+    "reviews_moderation_item",
+    "reviews_cro_experiments_list",
+    "reviews_cro_experiment_report",
+    "reviews_requests_health",
+    "reviews_product_groups_list",
+    "reviews_product_group_rollup",
+    "reviews_incentive_program_get",
+    "reviews_billing_subscription_get"
+  ],
+  "requireApproval": {
+    "reviews_config_apply": true
+  },
+  "limits": {
+    "allowPruneWithoutExplicitFlag": false,
+    "forbidSelfApproval": true,
+    "requirePlanHashOnConfigApply": true
+  }
+}

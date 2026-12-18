@@ -392,8 +392,8 @@ describe("PR #16 security audit hardening suite", () => {
     await w.pool.query("grant delete on public.review_media_video_cleanup to reviews_app");
     await w.pool.query("grant insert, update, delete on public.schema_migrations to reviews_app");
     await w.pool.query(
-      `grant update, delete on public.review_affiliation_change, public.review_affiliation_command
-       to reviews_app`,
+      `grant update, delete on public.review_affiliation_change, public.review_affiliation_command,
+       public.config_apply_receipt to reviews_app`,
     );
     await w.pool.query(script);
     await w.pool.query(script);
@@ -412,17 +412,29 @@ describe("PR #16 security audit hardening suite", () => {
         .filter((row) => !row.usable)
         .map((row) => row.relname)
         .toSorted(),
-    ).toEqual(["review_affiliation_command", "schema_migrations"]);
+    ).toEqual(["config_apply_receipt", "review_affiliation_command", "schema_migrations"]);
     expect(
       rows
         .filter((row) => !row.deletable)
         .map((row) => row.relname)
         .toSorted(),
     ).toEqual([
+      "config_apply_receipt",
       "review_affiliation_change",
       "review_affiliation_command",
       "review_media_video_cleanup",
       "schema_migrations",
+    ]);
+    const configReceipts = await w.pool.query<{ privilege: string; held: boolean }>(
+      `select privilege,
+         has_table_privilege('reviews_app', 'public.config_apply_receipt', privilege) as held
+       from unnest(array['select', 'insert', 'update', 'delete']) as privilege`,
+    );
+    expect(configReceipts.rows).toEqual([
+      { privilege: "select", held: true },
+      { privilege: "insert", held: true },
+      { privilege: "update", held: false },
+      { privilege: "delete", held: false },
     ]);
     const receipts = await w.pool.query<{ privilege: string; held: boolean }>(
       `select privilege,
