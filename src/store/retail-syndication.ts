@@ -2,6 +2,7 @@ import {
   ERASE_BATCH_PREFIX,
   SHOP_REDACT_BATCH_PREFIX,
 } from "../domain/retail-syndication-delivery.ts";
+import { ReviewError } from "../domain/errors.ts";
 import type { Db } from "./db.ts";
 
 export const DEFAULT_REMOVAL_PAGE_SIZE = 5000;
@@ -31,11 +32,23 @@ export async function enqueueEraseRemoval(
   return rowCount ?? 0;
 }
 
-/** PowerReviews has no removal marker, so it gets one page that names no reviews. */
+/**
+ * PowerReviews has no removal marker, so it gets one page that names no reviews.
+ *
+ * Throws `illegal_transition` unless the tenant's redaction was requested: a page queued while
+ * the shop can still take reviews would stop redaction from naming the reviews that came later.
+ */
 export async function enqueueShopRedactionRemovals(
   db: Db,
   input: { readonly tenantId: string; readonly now: Date; readonly pageSize: number },
 ): Promise<number> {
+  const tenant = await db.query<{ redact_requested_at: Date | null }>(
+    "select redact_requested_at from tenant where id = $1 for update",
+    [input.tenantId],
+  );
+  if ((tenant.rows[0]?.redact_requested_at ?? null) === null) {
+    throw new ReviewError("illegal_transition");
+  }
   const { rowCount } = await db.query(
     `with ranked as (
        select r.id, r.subject_kind,

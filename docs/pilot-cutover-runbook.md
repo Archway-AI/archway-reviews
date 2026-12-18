@@ -40,10 +40,13 @@ from pg_roles where rolname = 'reviews_app';
 2. Set `REQUIRE_STRICT_DB_ROLE=true` in `prd`. Startup then refuses a role that bypasses row level
    security or lacks a lookup grant, and a table without `FORCE ROW LEVEL SECURITY`. Without it,
    startup only warns.
-3. Launch only through the approved scoped Doppler launcher. Never export secrets into a shell
+3. Rotate a keyring key in two steps: deploy the new key in `KEYRING_JSON` to every instance before
+   you change `KEYRING_PRIMARY_KEY_ID`, and keep a retired key in `KEYRING_JSON` while any command,
+   cookie or row may still match it.
+4. Launch only through the approved scoped Doppler launcher. Never export secrets into a shell
    profile.
-4. Run `pnpm start`.
-5. Point the video provider's webhook at `POST /v1/webhooks/video/cloudflare_stream` or
+5. Run `pnpm start`.
+6. Point the video provider's webhook at `POST /v1/webhooks/video/cloudflare_stream` or
    `POST /v1/webhooks/video/mux`.
 
 **Verify.** `GET /readyz` returns `200`. The startup log contains none of

@@ -1490,6 +1490,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       }
 
       await ttx(tenantId, async (db) => {
+        await enqueueShopRedactionRemovals(db, {
+          tenantId,
+          now: clock.now(),
+          pageSize: removalPageSize,
+        });
         await db.query(
           `update outbox
            set done_at = coalesce(done_at, $2)
@@ -1498,11 +1503,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              and kind in ('sync_rating', 'rewrite_widget_metafield')`,
           [tenantId, clock.now()],
         );
-        await enqueueShopRedactionRemovals(db, {
-          tenantId,
-          now: clock.now(),
-          pageSize: removalPageSize,
-        });
       });
       if (options.dispatchSyndicationRemovals) {
         await options.dispatchSyndicationRemovals().catch(() => {});

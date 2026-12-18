@@ -5,6 +5,7 @@ import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
 import {
   REMOVAL_WIRE_PREFIX,
   SYNDICATION_RETRY_DELAYS_MS,
+  isValidBatchKey,
   signSyndicationPayload,
 } from "../../src/domain/retail-syndication-delivery.ts";
 import { createImportService } from "../../src/service/importers.ts";
@@ -468,7 +469,7 @@ describe("retail syndication delivery", () => {
     expect(second.reviewCount).toBe(2);
     await w.core.eraseReview(tenantId, lowStar);
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
-    expect(rec.requests[1]?.headers["x-archway-batch-key"]).toBe(`removal:erase:${lowStar}`);
+    expect(rec.requests[1]?.headers["x-archway-batch-key"]).toBe(`removal#erase:${lowStar}`);
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
     expect(rec.requests[2]?.headers["x-archway-batch-key"]).toBe("2026-12-02");
     for (const request of rec.requests.slice(1)) {
@@ -820,7 +821,7 @@ describe("retail syndication erasure propagation", () => {
     await expect(
       svc.enqueueRemovalForTargets(tenantId, { batchKey: "2026-12-18" }),
     ).rejects.toMatchObject({ code: "invalid_command" });
-    for (const reserved of [`erase:${kept}`, `shop-redact:${tenantId}`, "removal:2026-12-18"]) {
+    for (const reserved of [`erase:${kept}`, `shop-redact:${tenantId}`, "removal#2026-12-18"]) {
       await expect(
         svc.enqueueDelivery(tenantId, target.id, { batchKey: reserved }),
       ).rejects.toMatchObject({ code: "invalid_command" });
@@ -862,7 +863,7 @@ describe("retail syndication erasure propagation", () => {
     await w.core.finalizeErasure(tenantId, erased);
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
     expect(rec.requests.map((request) => request.headers["x-archway-batch-key"])).toEqual([
-      `removal:erase:${erased}`,
+      `removal#erase:${erased}`,
     ]);
     expect(rec.requests[0]?.body).toContain(`<Review id="${erased}" removed="true" />`);
     expect(rec.requests[0]?.body).not.toContain(live);
@@ -975,15 +976,15 @@ describe("retail syndication erasure propagation", () => {
     expect(rec.requests).toHaveLength(3);
     const bazaarvoice = rec.requests.filter((request) => request.url.hostname === "bv.example.com");
     const pages = new Map(bazaarvoice.map((request) => [batchKeyOf(request), request.body]));
-    const pageZero = removedIds(pages.get(`removal:shop-redact:${tenantId}:0`) ?? "");
-    const pageOne = removedIds(pages.get(`removal:shop-redact:${tenantId}:1`) ?? "");
+    const pageZero = removedIds(pages.get(`removal#shop-redact:${tenantId}:0`) ?? "");
+    const pageOne = removedIds(pages.get(`removal#shop-redact:${tenantId}:1`) ?? "");
     expect(pageZero).toHaveLength(2);
     expect(pageOne).toHaveLength(1);
     expect([...pageZero, ...pageOne].toSorted()).toEqual(published.toSorted());
     const powerReviews = rec.requests.filter(
       (request) => request.url.hostname === "pr.example.com",
     );
-    expect(powerReviews.map(batchKeyOf)).toEqual([`removal:shop-redact:${tenantId}:0`]);
+    expect(powerReviews.map(batchKeyOf)).toEqual([`removal#shop-redact:${tenantId}:0`]);
     expect(powerReviews[0]?.body).not.toContain("<review id=");
     for (const request of rec.requests) {
       expect(request.body).not.toContain(draft);
@@ -1089,6 +1090,83 @@ describe("retail syndication erasure propagation", () => {
     expect(await deliveryRow(deliveryId)).toMatchObject({ status: "dead_letter" });
   });
 
+  it("refuses to requeue a removal that is already pending, and leaves its disabled target disabled", async () => {
+    const { id: tenantId } = await w.tenant("requeue-pending.myshopify.com");
+    const reviewId = await publishedProductReview(tenantId, "prod-rp", 4, "rp-4");
+    const svc = deliveryService(recorder());
+    const target = await bazaarvoiceTarget(svc, tenantId);
+    await w.core.eraseReview(tenantId, reviewId);
+    await svc.disableTarget(tenantId, target.id);
+    expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ deadLettered: 1 });
+    const [deadLetter] = await svc.listDeliveries(tenantId, { status: "dead_letter" });
+    const deliveryId = deadLetter?.id ?? "";
+
+    const repair = () =>
+      svc.requeueDeadLetterRemoval(tenantId, deliveryId, { enableTargetForRemoval: true });
+    const earlier = await w.pool.connect();
+    try {
+      await earlier.query("begin");
+      await earlier.query(
+        "update retail_syndication_delivery set status = 'pending', attempts = 0 where id = $1",
+        [deliveryId],
+      );
+      const racing = repair();
+      await expect
+        .poll(async () => {
+          const waiting = await w.pool.query(
+            `select 1 from pg_stat_activity
+             where datname = current_database() and wait_event_type = 'Lock'`,
+          );
+          return waiting.rowCount;
+        })
+        .toBe(1);
+      await earlier.query("commit");
+      expect(await racing).toBe(false);
+    } finally {
+      await earlier.query("rollback");
+      earlier.release();
+    }
+    expect(await repair()).toBe(false);
+    expect(await svc.listTargets(tenantId)).toMatchObject([{ id: target.id, enabled: false }]);
+    expect(await deliveryRow(deliveryId)).toMatchObject({ status: "pending", attempts: 0 });
+  });
+
+  it("refuses a shop-redact removal for a shop that is not being redacted, so redaction names every published review", async () => {
+    const { id: tenantId } = await w.tenant("redact-prequeue.myshopify.com");
+    const early = await publishedProductReview(tenantId, "prod-pq", 2, "pq-early");
+    const rec = recorder();
+    const svc = deliveryService(rec);
+    await bazaarvoiceTarget(svc, tenantId);
+    await w.core.eraseReview(tenantId, early);
+    const shopRedact = () =>
+      svc.enqueueRemovalForTargets(tenantId, { batchKey: `shop-redact:${tenantId}` });
+
+    await expect(shopRedact()).rejects.toMatchObject({ code: "illegal_transition" });
+    await uninstall(tenantId);
+    await expect(shopRedact()).rejects.toMatchObject({ code: "illegal_transition" });
+    expect(await batchKeys(tenantId)).toEqual([{ batchKey: `erase:${early}`, status: "pending" }]);
+
+    await w.pool.query("update tenant set uninstalled_at = null where id = $1", [tenantId]);
+    const late = await publishedProductReview(tenantId, "prod-pq", 5, "pq-late");
+    await uninstall(tenantId);
+    expect(await w.core.requestTenantRedaction(tenantId)).toBe(true);
+    const redact = () =>
+      w.core.processTenantRedaction(tenantId, {
+        drainCacheInvalidations: () => settleOutbox(tenantId),
+        dispatchSyndicationRemovals: () => svc.dispatchDueDeliveries(tenantId),
+      });
+
+    expect(await redact()).toMatchObject({ completed: false, remainingSyndicationRemovals: 1 });
+    expect(await targetCount(tenantId)).toBe(1);
+    expect(await redact()).toMatchObject({ completed: true, remainingSyndicationRemovals: 0 });
+    expect(rec.requests.map(batchKeyOf)).toEqual([
+      `removal#erase:${early}`,
+      `removal#shop-redact:${tenantId}:0`,
+    ]);
+    expect(removedIds(rec.requests[1]?.body ?? "").toSorted()).toEqual([early, late].toSorted());
+    expect(await targetCount(tenantId)).toBe(0);
+  });
+
   it("queues the shop-redact removal under the tenant lock when the last review is erased after the first check", async () => {
     const { id: tenantId } = await w.tenant("redact-race.myshopify.com");
     const reviewId = await publishedProductReview(tenantId, "prod-rc", 3, "rc-3");
@@ -1154,7 +1232,7 @@ describe("retail syndication erasure propagation", () => {
     expect(await first).toMatchObject({ claimed: 1, delivered: 1 });
     expect(await leasedTargets(tenantId)).toBe(0);
     expect(await other.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
-    expect(rec.requests.map(batchKeyOf)).toEqual(["2026-12-18", `removal:erase:${reviewId}`]);
+    expect(rec.requests.map(batchKeyOf)).toEqual(["2026-12-18", `removal#erase:${reviewId}`]);
     expect(rec.requests[0]?.body).toContain("Review body lo-4");
     expect(rec.requests[1]?.body).toContain(`<Review id="${reviewId}" removed="true" />`);
     expect(rec.requests[1]?.body).not.toContain("Review body lo-4");
@@ -1172,7 +1250,7 @@ describe("retail syndication erasure propagation", () => {
 
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
-    expect(rec.requests.map(batchKeyOf)).toEqual([`removal:erase:${reviewId}`, "2026-12-18"]);
+    expect(rec.requests.map(batchKeyOf)).toEqual([`removal#erase:${reviewId}`, "2026-12-18"]);
   });
 
   it("drops only the erased review from an uninstalled tenant's PowerReviews snapshot, and empties it on shop/redact", async () => {
@@ -1191,7 +1269,7 @@ describe("retail syndication erasure propagation", () => {
 
     await w.core.eraseReview(tenantId, erased);
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
-    expect(batchKeyOf(rec.requests[0])).toBe(`removal:erase:${erased}`);
+    expect(batchKeyOf(rec.requests[0])).toBe(`removal#erase:${erased}`);
     expect(rec.requests[0]?.body).toContain(`<review id="${kept}">`);
     expect(rec.requests[0]?.body).not.toContain(erased);
 
@@ -1202,7 +1280,7 @@ describe("retail syndication erasure propagation", () => {
         dispatchSyndicationRemovals: () => svc.dispatchDueDeliveries(tenantId),
       }),
     ).toMatchObject({ completed: true });
-    expect(batchKeyOf(rec.requests[1])).toBe(`removal:shop-redact:${tenantId}:0`);
+    expect(batchKeyOf(rec.requests[1])).toBe(`removal#shop-redact:${tenantId}:0`);
     expect(rec.requests[1]?.body).not.toContain("<review id=");
     expect(rec.requests).toHaveLength(2);
   });
@@ -1246,22 +1324,25 @@ describe("retail syndication erasure propagation", () => {
       transport: "sftp_manifest",
       endpointUrl: "https://walmart.example.com/manifest",
     });
-    const batchKey = `erase:${reviewId}`;
+    const legacyKey = `removal:erase:${reviewId}`;
+    const wireKey = `removal#erase:${reviewId}`;
+    expect(isValidBatchKey(legacyKey)).toBe(true);
+    expect(isValidBatchKey(wireKey)).toBe(false);
     await w.pool.query(
       `insert into retail_syndication_delivery (id, tenant_id, target_id, delivery_kind, batch_key,
          status, payload_sha256, next_attempt_at, created_at)
        values (gen_random_uuid(), $1, $2, 'snapshot', $3, 'pending',
          encode(sha256(''::bytea), 'hex'), $4, $4)`,
-      [tenantId, target.id, batchKey, w.clock.now()],
+      [tenantId, target.id, legacyKey, w.clock.now()],
     );
     await w.core.eraseReview(tenantId, reviewId);
 
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ delivered: 1 });
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ delivered: 1 });
-    expect(rec.requests.map(batchKeyOf)).toEqual([`removal:${batchKey}`, batchKey]);
+    expect(rec.requests.map(batchKeyOf)).toEqual([wireKey, legacyKey]);
     expect(rec.requests.map((request) => JSON.parse(request.body).batch_key)).toEqual([
-      `removal:${batchKey}`,
-      batchKey,
+      wireKey,
+      legacyKey,
     ]);
   });
 
@@ -1281,6 +1362,8 @@ describe("retail syndication erasure propagation", () => {
     expect(rec.requests[0]?.headers["x-archway-signature"]).toBeDefined();
     expect(removedIds(rec.requests[0]?.body ?? "")).toEqual([reviewId]);
 
+    await uninstall(tenantId);
+    await w.core.requestTenantRedaction(tenantId);
     expect(await svc.enqueueRemovalForTargets(upper, { batchKey: `shop-redact:${upper}` })).toBe(1);
     expect(await removalRows(tenantId)).toEqual([
       { partner: "bazaarvoice", batchKey: `erase:${reviewId}`, removed: [reviewId] },
@@ -1360,10 +1443,10 @@ describe("retail syndication erasure propagation", () => {
     expect(await redact(true)).toMatchObject({ remainingSyndicationRemovals: 1 });
     expect(await redact(true)).toMatchObject({ completed: true });
     const pages = new Map(rec.requests.map((request) => [batchKeyOf(request), request.body]));
-    expect(removedIds(pages.get(`removal:shop-redact:${tenantId}:0`) ?? "")).toEqual(
+    expect(removedIds(pages.get(`removal#shop-redact:${tenantId}:0`) ?? "")).toEqual(
       published.slice(0, 2),
     );
-    expect(removedIds(pages.get(`removal:shop-redact:${tenantId}:1`) ?? "")).toEqual(
+    expect(removedIds(pages.get(`removal#shop-redact:${tenantId}:1`) ?? "")).toEqual(
       published.slice(2),
     );
   });
@@ -1416,6 +1499,8 @@ describe("retail syndication erasure propagation", () => {
     ]);
 
     await w.pool.query("delete from retail_syndication_delivery where tenant_id = $1", [tenantId]);
+    await uninstall(tenantId);
+    await w.core.requestTenantRedaction(tenantId);
     const batchKey = `shop-redact:${tenantId}:0`;
     expect(
       await svc.enqueueRemovalForTargets(tenantId, { batchKey: `shop-redact:${tenantId}` }),
@@ -1522,6 +1607,44 @@ describe("retail syndication erasure propagation", () => {
       });
     }
     expect(rec.requests[0]?.timeoutMs).toBe(DEFAULT_SYNDICATION_TIMEOUT_MS);
+
+    rec.status = 200;
+    expect(await setup.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
+  });
+
+  it("does not record a result when its target lease runs out while it waits for a connection", async () => {
+    const { id: tenantId } = await w.tenant("lease-expired-connect.myshopify.com");
+    await publishedProductReview(tenantId, "prod-lc", 4, "lc-4");
+    const rec = recorder();
+    const setup = deliveryService(rec);
+    const target = await bazaarvoiceTarget(setup, tenantId);
+    const { deliveryId } = await setup.enqueueDelivery(tenantId, target.id, { batchKey: "lc" });
+    for (const status of [200, 503]) {
+      rec.status = status;
+      let sent = false;
+      const stale = deliveryService(rec, {
+        onSend: () => {
+          sent = true;
+        },
+        pool: hookedPool(async () => {
+          if (!sent) return;
+          sent = false;
+          w.clock.advance(SYNDICATION_DISPATCH_LEASE_MS);
+        }),
+      });
+      expect(await stale.dispatchDueDeliveries(tenantId)).toEqual({
+        claimed: 1,
+        delivered: 0,
+        retried: 0,
+        deadLettered: 0,
+      });
+      expect(await deliveryRow(deliveryId)).toMatchObject({
+        status: "pending",
+        attempts: 0,
+        lastHttpStatus: null,
+      });
+    }
+    expect(rec.requests).toHaveLength(2);
 
     rec.status = 200;
     expect(await setup.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });

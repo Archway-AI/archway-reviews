@@ -274,13 +274,14 @@ async function feedContext(db: Db, tenantId: string): Promise<FeedContext> {
   return { publisherName, storefrontBase, merchantDomain };
 }
 
-const RESERVED_BATCH_PREFIXES = [ERASE_BATCH_PREFIX, SHOP_REDACT_BATCH_PREFIX, REMOVAL_WIRE_PREFIX];
+const RESERVED_BATCH_PREFIXES = [ERASE_BATCH_PREFIX, SHOP_REDACT_BATCH_PREFIX];
 
 type RemovedReviewIds = readonly string[] | null;
 
 interface ClaimedDelivery {
   readonly id: string;
   readonly targetId: string;
+  readonly deliveryKind: "snapshot" | "removal";
   readonly batchKey: string;
   readonly removedReviewIds: RemovedReviewIds;
   readonly attempts: number;
@@ -863,9 +864,12 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
      * Puts a dead-lettered removal back in the queue with a fresh attempt budget. False when the
      * delivery is not a dead-lettered removal of this tenant.
      *
-     * `enableTargetForRemoval` re-enables the removal's target in the same statement. It is the
+     * `enableTargetForRemoval` re-enables the removal's target in the same transaction. It is the
      * only way to enable a target of an inactive tenant, and such a target sends removals only.
      * False, with nothing changed, while a dispatcher holds the target.
+     *
+     * The delivery row is locked before the target is read, so a second requeue of the same
+     * delivery waits, finds it pending and leaves the target alone.
      */
     async requeueDeadLetterRemoval(
       tenantId: string,
@@ -873,26 +877,41 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       options: { readonly enableTargetForRemoval?: boolean } = {},
     ): Promise<boolean> {
       if (!isUuid(deliveryId)) return false;
-      const { rowCount } = await run(tenantId, (db) =>
-        db.query(
-          `with enabled as (
-             update retail_syndication_target t set enabled = true, updated_at = $3
-             from retail_syndication_delivery d
-             where $4 and t.tenant_id = $1 and t.id = d.target_id
-               and d.tenant_id = $1 and d.id = $2 and d.delivery_kind = 'removal'
-               and d.status = 'dead_letter'
-               and (t.dispatch_lease_until is null or t.dispatch_lease_until <= $3)
-             returning t.id
-           )
-           update retail_syndication_delivery
+      return run(tenantId, async (db) => {
+        const deadLetter = await db.query<{ target_id: string }>(
+          `select target_id from retail_syndication_delivery
+           where tenant_id = $1 and id = $2 and delivery_kind = 'removal'
+             and status = 'dead_letter'
+           for update`,
+          [tenantId, deliveryId],
+        );
+        const targetId = deadLetter.rows[0]?.target_id;
+        if (targetId === undefined) return false;
+        const now = clock.now();
+        const free = await db.query(
+          `select 1 from retail_syndication_target
+           where tenant_id = $1 and id = $2
+             and (dispatch_lease_token is null or dispatch_lease_until <= $3)
+           for update`,
+          [tenantId, targetId, now],
+        );
+        if (free.rowCount !== 1) return false;
+        if (options.enableTargetForRemoval === true) {
+          await db.query(
+            `update retail_syndication_target set enabled = true, updated_at = $3
+             where tenant_id = $1 and id = $2`,
+            [tenantId, targetId, now],
+          );
+        }
+        await db.query(
+          `update retail_syndication_delivery
            set status = 'pending', attempts = 0, next_attempt_at = $3, last_error = null,
              last_http_status = null
-           where tenant_id = $1 and id = $2 and delivery_kind = 'removal'
-             and status = 'dead_letter' and (not $4 or exists (select 1 from enabled))`,
-          [tenantId, deliveryId, clock.now(), options.enableTargetForRemoval === true],
-        ),
-      );
-      return rowCount === 1;
+           where tenant_id = $1 and id = $2`,
+          [tenantId, deliveryId, now],
+        );
+        return true;
+      });
     },
 
     /**
@@ -947,7 +966,8 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
            )
            update retail_syndication_delivery d set next_attempt_at = $4
            from picked where d.tenant_id = $1 and d.id = picked.id
-           returning d.id, d.target_id as "targetId", d.batch_key as "batchKey",
+           returning d.id, d.target_id as "targetId", d.delivery_kind as "deliveryKind",
+             d.batch_key as "batchKey",
              d.removed_review_ids as "removedReviewIds", d.attempts`,
           [tenantId, claimedAt, limit, leaseUntil, lifecycle === "active", token],
         );
@@ -963,7 +983,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           if (!(await hold.renew())) return undefined;
           try {
             const target = await run(tenantId, (db) => readTarget(db, tenantId, row.targetId));
-            const removal = row.removedReviewIds !== null;
             if (!target || !target.enabled) {
               outcome = fail("target_disabled");
             } else if (target.partner !== "powerreviews" && row.removedReviewIds?.length === 0) {
@@ -974,7 +993,9 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
                 ? await attempt(
                     tenantId,
                     target,
-                    removal ? REMOVAL_WIRE_PREFIX + row.batchKey : row.batchKey,
+                    row.deliveryKind === "removal"
+                      ? REMOVAL_WIRE_PREFIX + row.batchKey
+                      : row.batchKey,
                     payload,
                     hold.claimForSend,
                   )
@@ -995,13 +1016,14 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         const finishedAt = clock.now();
         const attempts = row.attempts + 1;
         if (outcome.ok) {
-          const updated = await run(tenantId, (db) =>
-            db.query(
+          const updated = await run(tenantId, (db) => {
+            const checkedAt = clock.now();
+            return db.query(
               `update retail_syndication_delivery set status = 'delivered', attempts = $3,
                  last_http_status = $4, last_error = null, delivered_at = $5,
                  next_attempt_at = $5, review_count = $6, payload_sha256 = $7, payload_bytes = $8
                where tenant_id = $1 and id = $2 and next_attempt_at = $9
-                 and status in ('pending', 'failed') and ${TARGET_LEASE_HELD("$10", "$5")}`,
+                 and status in ('pending', 'failed') and ${TARGET_LEASE_HELD("$10", "$11")}`,
               [
                 tenantId,
                 row.id,
@@ -1013,17 +1035,19 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
                 outcome.payloadBytes,
                 lease,
                 token,
+                checkedAt,
               ],
-            ),
-          );
+            );
+          });
           return updated.rowCount ? "delivered" : undefined;
         }
         const nextAttemptAt =
           outcome.failure.error === "target_disabled"
             ? null
             : computeDeliveryNextAttempt(attempts, finishedAt);
-        const updated = await run(tenantId, (db) =>
-          db.query(
+        const updated = await run(tenantId, (db) => {
+          const checkedAt = clock.now();
+          return db.query(
             `update retail_syndication_delivery set status = $3, attempts = $4,
                last_http_status = $5, last_error = $6, next_attempt_at = $7
              where tenant_id = $1 and id = $2 and next_attempt_at = $8
@@ -1038,10 +1062,10 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
               nextAttemptAt ?? finishedAt,
               lease,
               token,
-              finishedAt,
+              checkedAt,
             ],
-          ),
-        );
+          );
+        });
         if (!updated.rowCount) return undefined;
         return nextAttemptAt === null ? "deadLettered" : "retried";
       }
