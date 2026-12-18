@@ -174,6 +174,10 @@ export function validateSyndicationTargetInput(
   });
 }
 
+export const ERASE_BATCH_PREFIX = "erase:";
+export const SHOP_REDACT_BATCH_PREFIX = "shop-redact:";
+export const REMOVAL_WIRE_PREFIX = "removal#";
+
 const BATCH_KEY = /^[A-Za-z0-9._:@/-]+$/;
 
 export function isValidBatchKey(value: unknown): value is string {
@@ -191,6 +195,8 @@ export interface PartnerPayloadInput {
   readonly merchantDomain?: string | null;
   readonly partnerAccountId?: string | null;
   readonly reviews: readonly SyndicationReviewRecord[];
+  /** Erased reviews the partner must drop. PowerReviews has no marker: its snapshot omits them. */
+  readonly removedReviewIds?: readonly string[];
 }
 
 export interface PartnerPayload {
@@ -221,6 +227,10 @@ function disclosures(r: SyndicationReviewRecord) {
 
 function exportable(reviews: readonly SyndicationReviewRecord[]): SyndicationReviewRecord[] {
   return reviews.filter((r) => !r.isSpam);
+}
+
+function removals(input: PartnerPayloadInput): { removedReviewIds?: readonly string[] } {
+  return input.removedReviewIds?.length ? { removedReviewIds: input.removedReviewIds } : {};
 }
 
 function retailJsonEnvelope(
@@ -259,6 +269,7 @@ function retailJsonEnvelope(
         brand: r.brand ?? null,
       },
     })),
+    ...removals(input),
   });
 }
 
@@ -306,6 +317,9 @@ function bazaarvoiceXml(
     `<Feed name="${escapeXml(input.publisherName)}"${input.partnerAccountId ? ` clientId="${escapeXml(input.partnerAccountId)}"` : ""}>`,
     "  <Reviews>",
     ...nodes,
+    ...(input.removedReviewIds ?? []).map(
+      (id) => `    <Review id="${escapeXml(id)}" removed="true" />`,
+    ),
     "  </Reviews>",
     "</Feed>",
   ].join("\n");
@@ -353,6 +367,7 @@ function googleSellerRatingsJson(
       collectionMethod: r.collectionMethod,
       disclosures: disclosures(r),
     })),
+    ...removals(input),
   });
 }
 

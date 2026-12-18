@@ -46,7 +46,7 @@ import { batchByCountAndBytes, streamCsvRecords } from "../domain/streaming-impo
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { requiredRow, withTenantTransaction } from "../store/db.ts";
 import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
-import { activePolicy } from "../store/tenants.ts";
+import { activePolicy, assertTenantActive } from "../store/tenants.ts";
 import {
   batchTombstoneHits,
   lockImportTombstones,
@@ -284,6 +284,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     const existingRefMode = input.existingRefMode ?? "remoderate";
 
     const batchId = await withTenantTransaction(pool, tenantId, async (db) => {
+      await assertTenantActive(db, tenantId);
       const existingBatch = await db.query<{ status: string }>(
         `select status from import_batch
          where tenant_id = $1 and file_hash = any($2::text[])
@@ -446,6 +447,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       }
 
       await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         await db.query(`select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`, [
           tenantId,
         ]);

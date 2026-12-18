@@ -101,6 +101,15 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       }
     }
 
+    async function dispatchSyndication(tenantId: string): Promise<void> {
+      const res = await attempt("retailSyndication", async () =>
+        deps.retailSyndicationDelivery?.dispatchDueDeliveries(tenantId),
+      );
+      if (res && res.claimed > 0) {
+        summary.retailSyndicationClaimed = (summary.retailSyndicationClaimed ?? 0) + res.claimed;
+      }
+    }
+
     const { requests } = deps;
     if (requests)
       summary.requestsProcessed =
@@ -164,15 +173,6 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
               (summary.outboundWebhooksAttempted ?? 0) + res.claimed;
           }
         }
-        if (retailSyndicationDelivery) {
-          const res = await attempt("retailSyndication", () =>
-            retailSyndicationDelivery.dispatchDueDeliveries(id),
-          );
-          if (res && res.claimed > 0) {
-            summary.retailSyndicationClaimed =
-              (summary.retailSyndicationClaimed ?? 0) + res.claimed;
-          }
-        }
         if (videoProcessing?.reconcileQueuedUploads) {
           await attempt("videoReconcile", () => videoProcessing.reconcileQueuedUploads!(id));
         }
@@ -192,6 +192,11 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
                 : {}),
               ...(videoProcessing
                 ? { drainVideoCleanups: () => videoProcessing.drainPendingVideoCleanups(id) }
+                : {}),
+              ...(retailSyndicationDelivery
+                ? {
+                    dispatchSyndicationRemovals: () => dispatchSyndication(id),
+                  }
                 : {}),
               ...(ratingSync
                 ? {
@@ -220,6 +225,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       if (deps.core.finalizePendingErasures) {
         await attempt("erasure", () => deps.core.finalizePendingErasures!(id));
       }
+      if (retailSyndicationDelivery) await dispatchSyndication(id);
       if (deps.core.drainPendingMediaDeletions) {
         await attempt("mediaDeletion", () => deps.core.drainPendingMediaDeletions!(id));
       }

@@ -7,6 +7,7 @@ import {
   parseShopDomain,
   parseTenantKey,
   shopifyHost,
+  type RefreshError,
   type TokenCustody,
 } from "@archwayai/host-kit";
 import type { SenderPort } from "@archwayai/sender-port";
@@ -94,6 +95,7 @@ import {
 import { createPostgresTokenCustody, deletePreRedactionGrant } from "../store/token-custody.ts";
 import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
 
+const GRANT_GONE: ReadonlySet<RefreshError> = new Set(["no_token", "refresh_token_expired"]);
 const MAX_BODY = 12 * 1024 * 1024;
 const MAX_JSON_BODY = 1024 * 1024;
 
@@ -525,7 +527,10 @@ export function composeReviewsApp(
         const parsedShop = parseShopDomain(install.shopDomain);
         if (!parsedShop.ok) return null;
         const fresh = await shopifyRefresher.ensureFresh(grant, parsedShop.value);
-        if (!fresh.ok) return null;
+        if (!fresh.ok) {
+          if (GRANT_GONE.has(fresh.error)) return null;
+          throw new HostAdapterError("refresh_failed", `Token refresh failed: ${fresh.error}`);
+        }
         token = fresh.value;
       } else {
         token = await custody.get(grant);
@@ -799,7 +804,7 @@ export function composeReviewsApp(
           apiVersion: config.shopifyApiVersion,
         })
       : undefined;
-  async function rewriteShopAppAfterErasure(tenantId: string, productId: string) {
+  async function rewriteShopAppForProduct(tenantId: string, productId: string) {
     if (!shopAppSync) return;
     try {
       await shopAppSync.syncProductReviewsToShopApp(tenantId, productId);
@@ -848,7 +853,7 @@ export function composeReviewsApp(
       ...host?.toRatingSyncDeps(),
       ...(cdnPurge ? { purgeCdn: createCdnPurgeAdapter(cdnPurge).toPurgeCdnCallback() } : {}),
       ...(storefront ? { revalidateStorefront: storefront.forTenant("deployment") } : {}),
-      ...(shopAppSync ? { onProductErased: rewriteShopAppAfterErasure } : {}),
+      ...(shopAppSync ? { onProductSynced: rewriteShopAppForProduct } : {}),
     });
   }
   const ratingSync = adapters.ratingSync ?? configuredRatingSync();

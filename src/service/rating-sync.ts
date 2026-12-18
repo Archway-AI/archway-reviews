@@ -34,10 +34,11 @@ export interface RatingSyncServiceDeps {
   };
   readonly revalidateStorefront?: (tags: readonly string[]) => Promise<void>;
   /**
-   * Rewrites host copies of a product's review content after an erasure. Runs with the product's
-   * `rewrite_widget_metafield` jobs, which stay open until it resolves.
+   * Rewrites host copies of a product's review content after an erasure or a change to a
+   * published review. Runs with the product's `rewrite_widget_metafield` jobs, which stay open
+   * until it resolves.
    */
-  readonly onProductErased?: (tenantId: string, productId: string) => Promise<void>;
+  readonly onProductSynced?: (tenantId: string, productId: string) => Promise<void>;
 }
 
 export interface RatingSyncService {
@@ -268,7 +269,7 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         const {
           writeHostMetafields,
           writeWidgetMetafield,
-          onProductErased,
+          onProductSynced,
           purgeCdn,
           revalidateStorefront,
         } = deps;
@@ -277,13 +278,15 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
             await runGroup(group, () => syncProductRating(tenantId, productId));
           }
         }
-        if (!options?.skipHostMetafields && (writeWidgetMetafield || onProductErased)) {
+        if (!options?.skipHostMetafields && (writeWidgetMetafield || onProductSynced)) {
           for (const [productId, all] of byProduct("rewrite_widget_metafield")) {
-            const erase = all.some((job) => job.cause === "erase") ? onProductErased : undefined;
-            const group = writeWidgetMetafield ? all : all.filter((job) => job.cause === "erase");
-            await runGroup(group, async () => {
+            const changed = all.filter(
+              (job) => job.cause === "erase" || job.cause === "publish_revision",
+            );
+            const synced = changed.length > 0 ? onProductSynced : undefined;
+            await runGroup(writeWidgetMetafield ? all : changed, async () => {
               await writeWidgetMetafield?.({ tenantId, productId });
-              await erase?.(tenantId, productId);
+              await synced?.(tenantId, productId);
             });
           }
         }

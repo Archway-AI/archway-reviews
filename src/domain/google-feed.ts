@@ -20,6 +20,7 @@ export interface GoogleFeedReviewItem {
   readonly transactionId?: string | null;
   readonly isIncentivized: boolean;
   readonly isSpam: boolean;
+  readonly insiderLabel?: string | null;
 }
 
 /**
@@ -81,7 +82,7 @@ export function renderGoogleProductReviewsFeedV24(input: {
         `      <reviewer>${tag("name", r.reviewerName?.trim() || "Anonymous")}</reviewer>`,
         `      ${tag("review_timestamp", r.timestampIso)}`,
         ...(r.title ? [`      ${tag("title", r.title)}`] : []),
-        `      ${tag("content", r.content)}`,
+        `      ${tag("content", r.insiderLabel ? `[Disclosure: ${r.insiderLabel}] ${r.content}` : r.content)}`,
         `      <review_url type="group">${escapeXml(reviewUrl(r))}</review_url>`,
         `      <ratings><overall min="1" max="5">${r.rating}</overall></ratings>`,
         "      <products>",
