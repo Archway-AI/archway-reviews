@@ -4,6 +4,7 @@ import {
   createFetchRouter,
   createMemoryTokenCustody,
   shopifyHost,
+  type TokenCustody,
 } from "@archwayai/host-kit";
 import { signedWebhook } from "@archwayai/host-kit/testing";
 import { CaptureMailProvider } from "@archwayai/sender-port";
@@ -16,6 +17,8 @@ import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
+import { createHostAdminStub, custodyHolding, heldToken } from "../support/host-probe.ts";
+import { webhookLedgers } from "../support/webhook-ledgers.ts";
 
 const SHOPIFY_SECRET = "shpss_test_webhook_secret_32bytes";
 
@@ -280,6 +283,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       cro,
       custody: createMemoryTokenCustody(),
       clock: w.clock,
+      ...webhookLedgers(w),
     });
 
     // Seed the checkout exposure for cart_wh_1 so server-truthful attribution reconciles against it.
@@ -383,6 +387,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       cro,
       custody: createMemoryTokenCustody(),
       clock: w.clock,
+      ...webhookLedgers(w),
     });
     const cmOrder = signedWebhook({
       secret: commerceSecret,
@@ -466,13 +471,18 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     });
   }
 
-  function bridgeFor(shop: string, requests: ReturnType<typeof createRequestService>) {
+  function bridgeFor(
+    shop: string,
+    requests: ReturnType<typeof createRequestService>,
+    custody: TokenCustody = createMemoryTokenCustody(),
+    router = createFetchRouter(),
+  ) {
     const host = shopifyHost({
       clientId: "client-id-1",
       clientSecret: new Secret(SHOPIFY_SECRET),
       scopes: ["read_orders", "read_customers", "read_fulfillments"],
       appOrigin: "https://reviews.example.com",
-      router: createFetchRouter(),
+      router,
     });
     const cro = createCheckoutCroService({
       pool: w.pool,
@@ -486,8 +496,9 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       core: w.core,
       requests,
       cro,
-      custody: createMemoryTokenCustody(),
+      custody,
       clock: w.clock,
+      ...webhookLedgers(w),
     });
   }
 
@@ -552,8 +563,26 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     await enableRequests(tenantId);
     const capture = new CaptureMailProvider();
     const requests = hardeningRequests(capture);
-    const bridge = bridgeFor(shop, requests);
+    const hostAdmin = createHostAdminStub();
+    const bridge = bridgeFor(
+      shop,
+      requests,
+      custodyHolding(heldToken(shop, w.clock.now())),
+      hostAdmin.router,
+    );
     await seedDelivered(requests, tenantId, "ord-uninst-1", "uninst@example.com");
+    const lateOrder = {
+      orderId: "ord-uninst-2",
+      customerId: null,
+      email: "uninst2@example.com",
+      displayName: "Buyer",
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [
+        { lineItemId: "li-uninst-2", productId: "prod-uninst-2", title: "Book", imageUrl: null },
+      ],
+    };
+    await requests.recordOrderCreated(tenantId, lateOrder);
 
     const uninstall = signedWebhook({
       secret: SHOPIFY_SECRET,
@@ -562,22 +591,49 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       webhookId: "wh-uninstall-1",
       body: { id: 42, domain: shop, myshopify_domain: shop },
     });
-    const res = await bridge.receive({ rawBody: uninstall.body, headers: uninstall.headers });
-    expect(res.status).toBe(200);
+    const deliver = () => bridge.receive({ rawBody: uninstall.body, headers: uninstall.headers });
+    const uninstalled = async () =>
+      (
+        await w.pool.query<{ uninstalled: boolean }>(
+          "select uninstalled_at is not null as uninstalled from tenant where id = $1",
+          [tenantId],
+        )
+      ).rows[0]?.uninstalled;
 
-    const tenantRow = await w.pool.query<{ uninstalled: boolean }>(
-      "select uninstalled_at is not null as uninstalled from tenant where id = $1",
-      [tenantId],
-    );
-    expect(tenantRow.rows[0]?.uninstalled).toBe(true);
+    hostAdmin.answer(503);
+    expect(await deliver()).toMatchObject({
+      status: 503,
+      outcome: "handler_failed",
+      detail: "host_status_unknown",
+    });
+    expect(await uninstalled()).toBe(false);
+    hostAdmin.answer(200);
+    expect(await deliver()).toMatchObject({ status: 200 });
+    expect(await uninstalled()).toBe(false);
+
+    const replay = signedWebhook({
+      secret: SHOPIFY_SECRET,
+      topic: "app/uninstalled",
+      shopDomain: shop,
+      webhookId: "wh-uninstall-2",
+      body: { id: 42, domain: shop, myshopify_domain: shop },
+    });
+    hostAdmin.answer(401);
+    const res = await bridge.receive({ rawBody: replay.body, headers: replay.headers });
+    expect(res.status).toBe(200);
+    expect(await uninstalled()).toBe(true);
     const req = await w.pool.query<{ state: string; exit_reason: string }>(
       "select state, exit_reason from request where tenant_id = $1",
       [tenantId],
     );
     expect(req.rows).toEqual([{ state: "not_requested", exit_reason: "paused" }]);
 
+    await expect(
+      requests.recordOrderCreated(tenantId, { ...lateOrder, orderId: "ord-uninst-3" }),
+    ).rejects.toMatchObject({ code: "illegal_transition", detail: { reason: "tenant_inactive" } });
+
     // A request that slipped into `scheduled` after the uninstall is still refused at dispatch.
-    await seedDelivered(requests, tenantId, "ord-uninst-2", "uninst2@example.com");
+    await requests.handleFulfillmentDelivered(tenantId, "ord-uninst-2");
     w.clock.advance(8 * DAY);
     await requests.processDueJobs("worker-uninstall");
     expect(capture.sent).toHaveLength(0);

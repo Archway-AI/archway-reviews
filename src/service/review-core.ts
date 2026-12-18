@@ -130,6 +130,7 @@ import {
 } from "../store/profiles.ts";
 import {
   activePolicy,
+  assertTenantActive,
   insertPolicy,
   insertTenant,
   lockTenant,
@@ -251,11 +252,21 @@ export interface ReviewCore {
   /** A new policy version. Only a person approves one (§5.3). */
   publishPolicy(tenantId: string, raw: unknown, actor: Actor): Promise<{ version: number }>;
 
-  submitReview(tenantId: string, input: SubmitReviewInput): Promise<{ reviewId: string }>;
+  /**
+   * `assertInTx` runs inside the write transaction of `submitReview` and `submitRevision`, after
+   * the tenant is share-locked and before anything is written, so a caller's precondition cannot
+   * go stale before the write.
+   */
+  submitReview(
+    tenantId: string,
+    input: SubmitReviewInput,
+    options?: { readonly assertInTx?: (db: Db) => Promise<void> },
+  ): Promise<{ reviewId: string }>;
   submitRevision(
     tenantId: string,
     reviewId: string,
     content: SubmitReviewInput["content"],
+    options?: { readonly assertInTx?: (db: Db) => Promise<void> },
   ): Promise<{ revision: number }>;
 
   decide(
@@ -318,6 +329,15 @@ export interface ReviewCore {
   eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
   eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
   eraseReviewsForOrders(tenantId: string, orderIds: readonly string[]): Promise<string[]>;
+  /**
+   * The order ids on every review by this customer or these emails that is not yet scrubbed, an
+   * erased one included, so a retried `customers/redact` still finds the orders to clean.
+   */
+  redactionOrderIds(
+    tenantId: string,
+    customerId: string,
+    emails: readonly string[],
+  ): Promise<string[]>;
   tombstoneHits(tenantId: string, probe: TombstoneProbe): Promise<TombstoneHits>;
 
   moderationQueue(tenantId: string): Promise<ModerationItem[]>;
@@ -710,7 +730,27 @@ async function applyChangeReason(
   );
 }
 
-async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
+class TenantNotRedactingError extends ReviewError {
+  constructor() {
+    super("illegal_transition", { reason: "tenant_not_redacting" });
+  }
+}
+
+async function erase(
+  db: Db,
+  review: ReviewRow,
+  now: Date,
+  options: { readonly requireRedacting?: boolean } = {},
+): Promise<void> {
+  if (options.requireRedacting) {
+    const redacting = await db.query(
+      `select 1 from tenant
+       where id = $1 and redact_requested_at is not null and redacted_at is null
+       for share`,
+      [review.tenantId],
+    );
+    if (redacting.rows.length === 0) throw new TenantNotRedactingError();
+  }
   const step = publicationTransition(review.state, "erase", "system");
   if (!step.ok) throw new ReviewError(step.error);
   await setReviewState(db, {
@@ -820,6 +860,18 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     if (!isUuid(tenantId)) throw new ReviewError("not_found");
     return withTenantTransaction(pool, tenantId, fn, deps.beforeCommit);
   };
+
+  /** A batch erasure meets reviews a concurrent run already erased. Those are done, not errors. */
+  async function eraseUnlessErased(
+    tenantId: string,
+    reviewId: string,
+    options: { readonly requireRedacting?: boolean } = {},
+  ): Promise<void> {
+    await ttx(tenantId, async (db) => {
+      const review = await lockOrThrow(db, tenantId, reviewId);
+      if (review.state !== "erased") await erase(db, review, clock.now(), options);
+    });
+  }
 
   async function savePolicy(
     tenantId: string,
@@ -1046,7 +1098,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       return { version };
     },
 
-    async submitReview(tenantId, input) {
+    async submitReview(tenantId, input, options = {}) {
       const content = parseContent(input.content);
       if (input.subject.kind === "product") {
         if (!isSafeKey(input.subject.productId))
@@ -1055,7 +1107,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           throw new ReviewError("invalid_subject", { field: "variantId" });
       }
       return ttx(tenantId, async (db) => {
-        if (!(await tenantExists(db, tenantId))) throw new ReviewError("not_found");
+        await assertTenantActive(db, tenantId);
+        await options.assertInTx?.(db);
         const now = clock.now();
         const email = input.author?.email
           ? emailHmac(keyring, tenantId, input.author.email)
@@ -1125,9 +1178,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       });
     },
 
-    async submitRevision(tenantId, reviewId, rawContent) {
+    async submitRevision(tenantId, reviewId, rawContent, options = {}) {
       const content = parseContent(rawContent);
       return ttx(tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        await options.assertInTx?.(db);
         const review = await lockOrThrow(db, tenantId, reviewId);
         const step = publicationTransition(review.state, "submit_revision", "reviewer");
         if (!step.ok) throw new ReviewError(step.error);
@@ -1329,7 +1384,16 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         await db.query("select set_config('reviews.erasing', 'off', true)");
         await db.query("update screening_flag set span = null where review_id = $1", [reviewId]);
-        await db.query("delete from reply where review_id = $1", [reviewId]);
+        const replies = await db.query<{ id: string }>(
+          "delete from reply where review_id = $1 returning id",
+          [reviewId],
+        );
+        if (replies.rows.length > 0) {
+          await db.query(
+            "delete from mail_send_idempotency where tenant_id = $1 and scoped_key = any($2::text[])",
+            [tenantId, replies.rows.map((reply) => `${tenantId}:reply:${reply.id}`)],
+          );
+        }
         await db.query("delete from review_media where review_id = $1", [reviewId]);
         await db.query("delete from review_attribute where tenant_id = $1 and review_id = $2", [
           tenantId,
@@ -1470,6 +1534,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       const hostGrantDeleted = options.deleteHostGrant
         ? await options.deleteHostGrant().catch(() => false)
         : true;
+      const hostGrantEnded = options.deleteHostGrant !== undefined && hostGrantDeleted;
 
       for (let pass = 0; pass < maxBatches; pass++) {
         const batch = await ttx(tenantId, async (db) => {
@@ -1484,7 +1549,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         });
         if (batch.length === 0) break;
         for (const reviewId of batch) {
-          await core.eraseReview(tenantId, reviewId);
+          try {
+            await eraseUnlessErased(tenantId, reviewId, { requireRedacting: true });
+          } catch (error) {
+            if (error instanceof TenantNotRedactingError) return idle;
+            throw error;
+          }
           await options.onReviewErased?.(reviewId);
         }
       }
@@ -1552,8 +1622,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from request where tenant_id = $1", [tenantId]);
         await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);
         await db.query(
-          "delete from incentive_issuance where tenant_id = $1 and not revocation_pending",
-          [tenantId],
+          "delete from incentive_issuance where tenant_id = $1 and (not revocation_pending or $2)",
+          [tenantId, hostGrantEnded],
         );
         await db.query("delete from incentive_program where tenant_id = $1", [tenantId]);
         await db.query("delete from review_attribute where tenant_id = $1", [tenantId]);
@@ -1562,6 +1632,20 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from product_rating_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from escalation where tenant_id = $1", [tenantId]);
+        await db.query("delete from workflow_runs where workspace_id = $1::text", [tenantId]);
+        await db.query("delete from product_review_group_share where owner_tenant_id = $1", [
+          tenantId,
+        ]);
+        await db.query(
+          `update product_review_group_share
+           set status = 'revoked', revoked_at = coalesce(revoked_at, $2)
+           where target_tenant_id = $1 and status <> 'revoked'`,
+          [tenantId, clock.now()],
+        );
+        await db.query("delete from product_review_group where tenant_id = $1", [tenantId]);
+        await db.query("delete from rating_sync_log where tenant_id = $1", [tenantId]);
+        await db.query("delete from syndication_export_log where tenant_id = $1", [tenantId]);
+        await db.query("delete from tenant_billing_subscription where tenant_id = $1", [tenantId]);
         const counts = await db.query<{
           remainingReviews: number;
           remainingCacheJobs: number;
@@ -1666,7 +1750,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         return res.rows;
       });
-      for (const { id } of rows) await core.eraseReview(tenantId, id);
+      for (const { id } of rows) await eraseUnlessErased(tenantId, id);
       return rows.map((row) => row.id);
     },
 
@@ -1690,7 +1774,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         }
         return ids;
       });
-      for (const id of matched) await core.eraseReview(tenantId, id);
+      for (const id of matched) await eraseUnlessErased(tenantId, id);
       return matched;
     },
 
@@ -1704,8 +1788,29 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         return res.rows;
       });
-      for (const { id } of rows) await core.eraseReview(tenantId, id);
+      for (const { id } of rows) await eraseUnlessErased(tenantId, id);
       return rows.map((row) => row.id);
+    },
+
+    async redactionOrderIds(tenantId, customerId, emails) {
+      if (!isUuid(tenantId)) return [];
+      return ttx(tenantId, async (db) => {
+        const { rows: keys } = await db.query<{ keyId: string }>(
+          `select distinct author_email_key_id as "keyId" from review
+           where tenant_id = $1 and author_email_key_id is not null`,
+          [tenantId],
+        );
+        const hmacs = emails.flatMap((email) =>
+          keys.map(({ keyId }) => emailHmac(keyring, tenantId, email, keyId).hmac),
+        );
+        const { rows } = await db.query<{ orderId: string }>(
+          `select distinct order_id as "orderId" from review
+           where tenant_id = $1 and order_id is not null
+             and (author_customer_id = $2 or author_email_hmac = any($3::text[]))`,
+          [tenantId, customerId, hmacs],
+        );
+        return rows.map((row) => row.orderId);
+      });
     },
 
     tombstoneHits: (tenantId, probe) =>

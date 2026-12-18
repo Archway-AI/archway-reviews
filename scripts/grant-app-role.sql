@@ -8,13 +8,25 @@ begin
   grant usage on schema public to reviews_app;
   grant usage, select on all sequences in schema public to reviews_app;
   grant select, insert, update on all tables in schema public to reviews_app;
-  -- The app queues provider video deletions in review_media_video_cleanup and must never drop
-  -- one, so it gets no delete there. The revokes repair a database that had a blanket grant.
+  -- Truncate skips row level security and row triggers. This repairs a blanket `grant all`.
+  revoke truncate, references, trigger on all tables in schema public from reviews_app;
+  -- Delete is withheld from every table the app must never drop a row from: the tenant, the review
+  -- and its append-only history, the versioned policies and profile, the erasure tombstones, the
+  -- provider video cleanup queue and the affiliation record. The revokes repair a database that
+  -- had a blanket grant.
   for t in
     select tablename from pg_tables
     where schemaname = 'public'
       and tablename not in (
         'config_apply_receipt',
+        'tenant',
+        'review',
+        'decision',
+        'review_revision',
+        'publish_policy',
+        'request_policy',
+        'tenant_profile_revision',
+        'erasure_tombstone',
         'review_media_video_cleanup',
         'review_affiliation_change',
         'review_affiliation_command',
@@ -23,10 +35,15 @@ begin
   loop
     execute format('grant delete on public.%I to reviews_app', t);
   end loop;
-  revoke delete on public.review_media_video_cleanup from reviews_app;
-  revoke delete on public.review_affiliation_change from reviews_app;
-  revoke update, delete on public.review_affiliation_command from reviews_app;
-  revoke update, delete on public.config_apply_receipt from reviews_app;
+  revoke delete on
+    public.tenant, public.review, public.decision, public.review_revision,
+    public.review_media_video_cleanup, public.review_affiliation_change
+    from reviews_app;
+  -- Strictly append-only tables take inserts and reads only.
+  revoke update, delete on
+    public.config_apply_receipt, public.publish_policy, public.request_policy,
+    public.tenant_profile_revision, public.erasure_tombstone, public.review_affiliation_command
+    from reviews_app;
   -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.
   revoke insert, update, delete on public.schema_migrations from reviews_app;
   -- The tenant lookups that run before a tenant is known.

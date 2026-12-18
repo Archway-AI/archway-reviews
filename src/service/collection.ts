@@ -26,7 +26,7 @@ import {
   type OrderLineItemMeta,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
-import { findTenantByPublicKey } from "../store/tenants.ts";
+import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
@@ -118,8 +118,9 @@ async function readLiveOrder(
   db: Pick<Db, "query">,
   tenantId: string,
   orderId: string,
+  lock?: "share",
 ): Promise<ReviewRequestOrderRow> {
-  const order = await readRequestOrder(db, tenantId, orderId);
+  const order = await readRequestOrder(db, tenantId, orderId, lock);
   if (!order || order.revokedAt !== null || order.cancelledAt !== null || order.isTestOrder) {
     throw new ReviewError("not_found");
   }
@@ -241,8 +242,19 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         body: input.body,
         rating: input.rating,
       };
+      const assertInTx = async (db: Db) => {
+        const order = await readLiveOrder(db, claims.tenantId, claims.orderId, "share");
+        const bound = order.items.some(
+          (item) =>
+            item.productId === input.productId &&
+            item.lineItemId === context.matchedItem.lineItemId,
+        );
+        if (!bound) throw new ReviewError("invalid_subject", { field: "productId" });
+      };
       const reviseExisting = async (existingId: string) => {
-        const rev = await core.submitRevision(claims.tenantId, existingId, content);
+        const rev = await core.submitRevision(claims.tenantId, existingId, content, {
+          assertInTx,
+        });
         reviewId = existingId;
         revision = rev.revision;
         created = false;
@@ -253,30 +265,34 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       } else {
         const displayName = input.authorDisplayName ?? context.order.authorDisplayName ?? undefined;
         const sub = await core
-          .submitReview(claims.tenantId, {
-            subject: { kind: "product", productId: input.productId },
-            content: {
-              ...(input.title !== undefined ? { title: input.title } : {}),
-              body: input.body,
-              rating: input.rating,
+          .submitReview(
+            claims.tenantId,
+            {
+              subject: { kind: "product", productId: input.productId },
+              content: {
+                ...(input.title !== undefined ? { title: input.title } : {}),
+                body: input.body,
+                rating: input.rating,
+              },
+              author: {
+                ...(context.order.customerId ? { customerId: context.order.customerId } : {}),
+                ...(displayName !== undefined ? { displayName } : {}),
+                ...(context.email ? { email: context.email } : {}),
+              },
+              order: {
+                orderId: context.order.orderId,
+                lineItemId: context.matchedItem.lineItemId,
+              },
+              source: "request_email",
+              collectionMethod: "post_fulfillment",
+              verification: {
+                status: "verified_buyer",
+                method: "signed_link",
+                verifiedAt: now,
+              },
             },
-            author: {
-              ...(context.order.customerId ? { customerId: context.order.customerId } : {}),
-              ...(displayName !== undefined ? { displayName } : {}),
-              ...(context.email ? { email: context.email } : {}),
-            },
-            order: {
-              orderId: context.order.orderId,
-              lineItemId: context.matchedItem.lineItemId,
-            },
-            source: "request_email",
-            collectionMethod: "post_fulfillment",
-            verification: {
-              status: "verified_buyer",
-              method: "signed_link",
-              verifiedAt: now,
-            },
-          })
+            { assertInTx },
+          )
           .catch(async (error: unknown) => {
             if (!isSignedLinkDuplicate(error)) throw error;
             const winner = await withTenantTransaction(pool, claims.tenantId, (db) =>
@@ -436,7 +452,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     },
 
     async submitOnsite(publicKey, input) {
-      const tenant = await findTenantByPublicKey(pool, publicKey);
+      const tenant = await findActiveTenantByPublicKey(pool, publicKey);
       if (!tenant) throw new ReviewError("not_found");
       return core.submitReview(tenant.id, {
         subject: { kind: "product", productId: input.productId },

@@ -7,6 +7,7 @@ import { ReviewError } from "../domain/errors.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 import { enqueue } from "../store/outbox.ts";
 
 export interface ReplyRecord {
@@ -115,6 +116,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       const now = clock.now();
 
       return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         const review = await lockLiveReview(db, tenantId, reviewId);
 
         const { rows } = await db.query<ReplyRecord>(

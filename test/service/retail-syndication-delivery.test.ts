@@ -1159,11 +1159,12 @@ describe("retail syndication erasure propagation", () => {
     expect(await redact()).toMatchObject({ completed: false, remainingSyndicationRemovals: 1 });
     expect(await targetCount(tenantId)).toBe(1);
     expect(await redact()).toMatchObject({ completed: true, remainingSyndicationRemovals: 0 });
-    expect(rec.requests.map(batchKeyOf)).toEqual([
-      `removal#erase:${early}`,
-      `removal#shop-redact:${tenantId}:0`,
-    ]);
-    expect(removedIds(rec.requests[1]?.body ?? "").toSorted()).toEqual([early, late].toSorted());
+    const shopRedactKey = `removal#shop-redact:${tenantId}:0`;
+    expect(rec.requests.map(batchKeyOf).toSorted()).toEqual(
+      [`removal#erase:${early}`, shopRedactKey].toSorted(),
+    );
+    const shopRedactReq = rec.requests.find((request) => batchKeyOf(request) === shopRedactKey);
+    expect(removedIds(shopRedactReq?.body ?? "").toSorted()).toEqual([early, late].toSorted());
     expect(await targetCount(tenantId)).toBe(0);
   });
 

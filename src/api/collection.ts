@@ -5,6 +5,7 @@ import { isRecord } from "../domain/policy.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
 import type { RequestService } from "../service/requests.ts";
+import { decodePathSegment } from "./admin-moderation.ts";
 
 export interface CollectionHandlerDeps {
   readonly collection: CollectionService;
@@ -136,6 +137,12 @@ function renderCollectionHtmlForm(
 </html>`;
 }
 
+function pathSegment(raw: string | undefined): string {
+  const decoded = decodePathSegment(raw ?? "");
+  if (decoded === null) throw new ReviewError("invalid_content", { reason: "malformed_path" });
+  return decoded;
+}
+
 function mapError(error: unknown): Response {
   if (error instanceof ReviewError) {
     if (error.code === "actor_not_allowed") {
@@ -257,7 +264,7 @@ export function createCollectionHandler(
         parts[0] === "v1" &&
         parts[1] === "collect"
       ) {
-        const token = decodeURIComponent(parts[2] ?? "");
+        const token = pathSegment(parts[2]);
         const view = await deps.collection.loadFormByToken(token);
         const accept = request.headers.get("accept") ?? "";
         if (/\btext\/html\b/i.test(accept) && !/^\s*application\/json\b/i.test(accept)) {
@@ -285,7 +292,7 @@ export function createCollectionHandler(
         parts[1] === "collect" &&
         parts[3] === "submit"
       ) {
-        const token = decodeURIComponent(parts[2] ?? "");
+        const token = pathSegment(parts[2]);
         const body = await readJson(request);
         if (
           !body ||
@@ -317,8 +324,8 @@ export function createCollectionHandler(
         parts[3] === "questions" &&
         parts[5] === "answers"
       ) {
-        const token = decodeURIComponent(parts[2] ?? "");
-        const questionId = decodeURIComponent(parts[4] ?? "");
+        const token = pathSegment(parts[2]);
+        const questionId = pathSegment(parts[4]);
         const buyer = await deps.collection.resolveVerifiedBuyerByToken(token);
         const body = await readJson(request);
         if (
@@ -354,9 +361,9 @@ export function createCollectionHandler(
         parts[0] === "v1" &&
         parts[1] === "collect"
       ) {
-        const token = decodeURIComponent(parts[2] ?? "");
+        const token = pathSegment(parts[2]);
         const reviewId = isNestedMedia
-          ? decodeURIComponent(parts[4] ?? "")
+          ? pathSegment(parts[4])
           : (url.searchParams.get("reviewId") ?? "");
         if (!reviewId) return respond(400, { error: "invalid_content" });
         // Refuse forged, expired, or revoked links before buffering any upload bytes.
@@ -377,9 +384,7 @@ export function createCollectionHandler(
         parts[1] === "unsubscribe"
       ) {
         const token =
-          parts[2] === "one-click"
-            ? (url.searchParams.get("token") ?? "")
-            : decodeURIComponent(parts[2] ?? "");
+          parts[2] === "one-click" ? (url.searchParams.get("token") ?? "") : pathSegment(parts[2]);
         const res = await deps.requests.handleOneClickUnsubscribe(token);
         return res.ok ? respond(200, { unsubscribed: true }) : respond(400, { error: res.error });
       }
@@ -391,7 +396,7 @@ export function createCollectionHandler(
         parts[0] === "v1" &&
         parts[2] === "reviews"
       ) {
-        const publicKey = decodeURIComponent(parts[1] ?? "");
+        const publicKey = pathSegment(parts[1]);
         const ip =
           request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
           request.headers.get("cf-connecting-ip")?.trim() ||

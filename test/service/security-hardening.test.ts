@@ -57,6 +57,7 @@ import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { deletePreRedactionGrant } from "../../src/store/token-custody.ts";
 import { agent, createWorld, lead, reviewInput, type World } from "../support/world.ts";
+import { webhookLedgers } from "../support/webhook-ledgers.ts";
 
 const SHOPIFY_SECRET = "shpss_security_hardening_test_secret";
 
@@ -412,7 +413,15 @@ describe("PR #16 security audit hardening suite", () => {
         .filter((row) => !row.usable)
         .map((row) => row.relname)
         .toSorted(),
-    ).toEqual(["config_apply_receipt", "review_affiliation_command", "schema_migrations"]);
+    ).toEqual([
+      "config_apply_receipt",
+      "erasure_tombstone",
+      "publish_policy",
+      "request_policy",
+      "review_affiliation_command",
+      "schema_migrations",
+      "tenant_profile_revision",
+    ]);
     expect(
       rows
         .filter((row) => !row.deletable)
@@ -420,10 +429,18 @@ describe("PR #16 security audit hardening suite", () => {
         .toSorted(),
     ).toEqual([
       "config_apply_receipt",
+      "decision",
+      "erasure_tombstone",
+      "publish_policy",
+      "request_policy",
+      "review",
       "review_affiliation_change",
       "review_affiliation_command",
       "review_media_video_cleanup",
+      "review_revision",
       "schema_migrations",
+      "tenant",
+      "tenant_profile_revision",
     ]);
     const configReceipts = await w.pool.query<{ privilege: string; held: boolean }>(
       `select privilege,
@@ -717,6 +734,7 @@ describe("PR #16 security audit hardening suite", () => {
       incentives,
       custody,
       clock: w.clock,
+      ...webhookLedgers(w),
     });
 
     const redactWh = signedShopifyWebhook({
@@ -923,6 +941,7 @@ describe("PR #16 security audit hardening suite", () => {
       cro,
       custody: createMemoryTokenCustody(),
       clock: w.clock,
+      ...webhookLedgers(w),
     });
     const redact = await bridge.receive(
       signedShopifyWebhook({
@@ -1169,6 +1188,7 @@ describe("PR #16 security audit hardening suite", () => {
       fetchImpl: graphqlFetch,
       custody: createMemoryTokenCustody(),
       clock: w.clock,
+      ...webhookLedgers(w),
     });
 
     await bridge.receive(
@@ -1767,6 +1787,7 @@ describe("PR #16 security audit hardening suite", () => {
       ratingSync,
       custody: createMemoryTokenCustody(),
       clock: w.clock,
+      ...webhookLedgers(w),
     });
 
     await bridge.receive(
@@ -1830,5 +1851,43 @@ describe("PR #16 security audit hardening suite", () => {
         )
       ).rows[0]?.done,
     ).not.toBeNull();
+  });
+
+  it("returns the canonical lower-case tenant id from admin S2S auth while the signature covers the id as sent", async () => {
+    const { parseAdminIdentity, signAdminS2SRequest, verifyAdminS2SRequest } =
+      await import("../../src/domain/s2s-auth.ts");
+    const tenantId = randomUUID();
+    const sent = tenantId.toUpperCase();
+    expect(parseAdminIdentity({ tenantId: sent, actorId: "lead-1", role: "lead" })?.tenantId).toBe(
+      tenantId,
+    );
+    const request = {
+      secret: "s2s-test-signing-input",
+      timestamp: 1_700_000_000,
+      method: "POST",
+      pathnameAndQuery: "/admin/reviews",
+      tenantId: sent,
+      actorId: "lead-1",
+      role: "lead" as const,
+      rawBody: "{}",
+    };
+    const signature = signAdminS2SRequest(request);
+    const identity = verifyAdminS2SRequest({
+      ...request,
+      signature,
+      now: new Date(1_700_000_000_000),
+    });
+    expect(identity).toEqual({
+      tenantId,
+      actor: { kind: "person", id: "lead-1", role: "lead" },
+    });
+    expect(
+      verifyAdminS2SRequest({
+        ...request,
+        tenantId,
+        signature,
+        now: new Date(1_700_000_000_000),
+      }),
+    ).toBeNull();
   });
 });

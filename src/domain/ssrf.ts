@@ -152,3 +152,10 @@ export function validateHttpsMediaUrl(
   }
   return { ok: true, url: parsed };
 }
+
+/** A stored endpoint URL safe to show: its query string, which may carry a credential, is hidden. */
+export function redactUrlQuery(raw: string): string {
+  const url = URL.parse(raw);
+  if (!url) return "";
+  return url.search ? `${url.origin}${url.pathname}?[redacted]` : url.href;
+}

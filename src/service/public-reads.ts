@@ -1,6 +1,6 @@
 import type pg from "pg";
 import { withTenantTransaction } from "../store/db.ts";
-import { findTenantByPublicKey } from "../store/tenants.ts";
+import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
   productPageBundle,
   publishedMediaItem,
@@ -130,24 +130,37 @@ function formatRow(
   };
 }
 
-export function createPublicReads(pool: pg.Pool): PublicReads {
-  const keyToTenant = new Map<string, string>();
+export const PUBLIC_KEY_CACHE_TTL_MS = 60_000;
+
+export function createPublicReads(
+  pool: pg.Pool,
+  cache: {
+    /** How long a resolved key is served from memory. `0` reads the tenant on every call. */
+    readonly cacheTtlMs?: number;
+    readonly now?: () => number;
+  } = {},
+): PublicReads {
+  const cacheTtlMs = cache.cacheTtlMs ?? PUBLIC_KEY_CACHE_TTL_MS;
+  const now = cache.now ?? Date.now;
+  const keyToTenant = new Map<string, { readonly tenantId: string; readonly expiresAt: number }>();
 
   return {
     async tenantForKey(publicKey) {
       const cached = keyToTenant.get(publicKey);
       if (cached !== undefined) {
         keyToTenant.delete(publicKey);
-        keyToTenant.set(publicKey, cached);
-        return cached;
+        if (now() < cached.expiresAt) {
+          keyToTenant.set(publicKey, cached);
+          return cached.tenantId;
+        }
       }
-      const found = (await findTenantByPublicKey(pool, publicKey))?.id ?? null;
-      if (found !== null) {
+      const found = (await findActiveTenantByPublicKey(pool, publicKey))?.id ?? null;
+      if (found !== null && cacheTtlMs > 0) {
         if (keyToTenant.size >= MAX_CACHED_PUBLIC_KEYS) {
           const oldest = keyToTenant.keys().next().value;
           if (oldest !== undefined) keyToTenant.delete(oldest);
         }
-        keyToTenant.set(publicKey, found);
+        keyToTenant.set(publicKey, { tenantId: found, expiresAt: now() + cacheTtlMs });
       }
       return found;
     },

@@ -87,6 +87,7 @@ export function createShopifyCheckoutBlocksHandler(deps: ShopifyCheckoutBlocksHa
       clientId: deps.shopifyClientId,
       clientSecret: deps.shopifyClientSecret,
       nowSec: Math.floor((deps.clock?.now().getTime() ?? Date.now()) / 1000),
+      rejectAdminIssuer: true,
     });
     if (!verified.ok) return unauthorized();
     try {

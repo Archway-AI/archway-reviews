@@ -1,6 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { Actor } from "./actor.ts";
-import { isUuid } from "./uuid.ts";
+import { canonicalUuid, isUuid } from "./uuid.ts";
 
 interface IdentityFields {
   readonly tenantId: unknown;
@@ -23,8 +23,10 @@ export function parseAdminIdentity({
     (role !== "moderator" && role !== "lead")
   )
     return null;
-  if (actorKind === "person") return { tenantId, actor: { kind: "person", id: actorId, role } };
-  if (actorKind === "agent") return { tenantId, actor: { kind: "agent", id: actorId } };
+  const tenant = canonicalUuid(tenantId);
+  if (actorKind === "person")
+    return { tenantId: tenant, actor: { kind: "person", id: actorId, role } };
+  if (actorKind === "agent") return { tenantId: tenant, actor: { kind: "agent", id: actorId } };
   return null;
 }
 

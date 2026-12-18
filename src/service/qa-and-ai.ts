@@ -18,6 +18,7 @@ import {
 } from "../domain/qa-and-ai.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 import * as store from "../store/qa-and-ai.ts";
 
 export type SummarizeProvider = (reviews: readonly SummaryReview[]) => Promise<SummaryOutput>;
@@ -86,9 +87,10 @@ export function createQaAndAiService({
       const body = validateQuestionBody(input.body);
       const name = displayName(input);
       const email = input.email === undefined ? null : emailHmac(keyring, tenant, input.email);
-      const created = await run(tenant, (db) =>
-        store.insertQuestion(db, tenant, product, name, email, body, clock.now()),
-      );
+      const created = await run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        return store.insertQuestion(db, tenant, product, name, email, body, clock.now());
+      });
       if (onQaEvent) {
         await Promise.resolve(
           onQaEvent({
@@ -137,9 +139,19 @@ export function createQaAndAiService({
       const body = validateAnswerBody(input.body, input.authorKind, actor, input);
       const name = displayName(input);
       const author = safeText(actor.id, 1, 512);
-      const created = await run(tenant, (db) =>
-        store.insertAnswer(db, tenant, id, input.authorKind, author, name, body, clock.now()),
-      );
+      const created = await run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        return store.insertAnswer(
+          db,
+          tenant,
+          id,
+          input.authorKind,
+          author,
+          name,
+          body,
+          clock.now(),
+        );
+      });
       if (onQaEvent) {
         await Promise.resolve(
           onQaEvent({

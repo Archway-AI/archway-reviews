@@ -466,6 +466,37 @@ describe("standalone host OAuth", () => {
     expect(await conflictRes.json()).toEqual({ error: "redaction_in_progress" });
   });
 
+  it("refuses a callback for a tenant under redaction before the code is exchanged", async () => {
+    const { install, finish, callback, custody } = fixture({
+      priorState: "uninstalled",
+      redactionState: "in_progress",
+    });
+    const response = await finish(cookieFor(await install()));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "redaction_in_progress" });
+    expect(callback).not.toHaveBeenCalled();
+    expect(custody.size()).toBe(0);
+  });
+
+  it("deletes the grant it just stored when redaction starts between the check and the install write", async () => {
+    const { install, finish, callback, custody, tenant, query } = fixture({
+      priorState: "uninstalled",
+    });
+    const base = query.getMockImplementation();
+    if (!base) throw new Error("missing query mock");
+    query.mockImplementation(async (sql, params) =>
+      sql.includes("from tenant where id = $1 for update")
+        ? { rowCount: 1, rows: [{ redact_requested_at: grantedAt, redacted_at: null }] }
+        : base(sql, params),
+    );
+    const response = await finish(cookieFor(await install()));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "redaction_in_progress" });
+    expect(callback).toHaveBeenCalledTimes(1);
+    expect(await custody.get({ tenant, app: "reviews" })).toBeUndefined();
+    expect(custody.size()).toBe(0);
+  });
+
   it("binds Commerce OAuth installs to the verified commerceOrgId and rejects unconfigured or conflicting orgs", async () => {
     const unconfigured = fixture({ host: "commerce", orgId: null });
     expect((await unconfigured.install()).status).toBe(404);
@@ -726,6 +757,83 @@ it("refreshes expiring Shopify grants via custody CAS and shares the canonical O
       new URL(new Request(input).url).pathname.endsWith("/graphql.json"),
     ).length;
     expect(graphqlCallsAfter).toBeGreaterThan(graphqlCallsBefore);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("refuses a stored Shopify install whose shop domain does not parse, before any refresh or Admin call", async () => {
+  const { custody } = fixture({ host: "shopify" });
+  const parsedShop = parseShopDomain(shop);
+  const parsedKey = parseTenantKey({
+    kind: "shop",
+    host: "shopify",
+    deployment: SHOPIFY_DEPLOYMENT,
+    shopId: "123456789",
+  });
+  if (!parsedShop.ok || !parsedKey.ok) throw new Error("invalid fixture");
+  const now = new Date("2026-12-17T12:00:00.000Z");
+  const grant = { tenant: parsedKey.value, app: "reviews" } as const;
+  await custody.put(grant, {
+    mode: "expiring",
+    shop: parsedShop.value,
+    host: "shopify",
+    deployment: SHOPIFY_DEPLOYMENT,
+    accessToken: new Secret("expired-access-token"),
+    refreshToken: new Secret("live-refresh-token"),
+    expiresAt: new Date(now.getTime() - 60_000),
+    refreshTokenExpiresAt: new Date(now.getTime() + 86_400_000),
+    scopes: ["read_orders"],
+    obtainedAt: new Date(now.getTime() - 3_600_000),
+    grantId: "grant-1",
+  });
+  const clientQuery = vi.fn(async (sql: string) => {
+    if (sql.includes("from host_install")) {
+      return { rowCount: 1, rows: [{ shopDomain: "attacker.example/x", deployment: "123456789" }] };
+    }
+    if (sql.includes("from outbox")) {
+      return {
+        rowCount: 1,
+        rows: [
+          {
+            id: "1",
+            reviewId: "00000000-0000-4000-8000-000000000099",
+            kind: "sync_rating",
+            productId: "prod-1",
+            cause: "publish",
+            payload: {},
+            createdAt: now,
+            doneAt: null,
+          },
+        ],
+      };
+    }
+    return { rowCount: 0, rows: [] };
+  });
+  const pool = Object.assign(new pg.Pool(), {
+    query: vi.fn(async () => ({ rows: [{ id: tenantId }] })),
+    connect: vi.fn(async () => ({ query: clientQuery, release: vi.fn() })),
+  });
+  const config = parseRuntimeConfig({
+    DATABASE_URL: "postgresql://localhost/reviews",
+    APP_BASE_URL: appBaseUrl,
+    KEYRING_JSON: JSON.stringify({ primary: Buffer.alloc(32, 3).toString("base64") }),
+    KEYRING_PRIMARY_KEY_ID: "primary",
+    CHECKOUT_SIGNING_SECRET: "test-checkout-signing-key-only-unused",
+    SENDER_HMAC_SECRET: "test-sender-signing-key-only-unused",
+    SHOPIFY_CLIENT_ID: "test-client-id",
+    SHOPIFY_CLIENT_SECRET: "test-app-credential-for-mocked-host",
+    SHOPIFY_SCOPES: "read_orders",
+  });
+  const fetchMock = vi.fn<typeof fetch>(async () => Response.json({}));
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    const composed = composeReviewsApp(pool, config, { now: () => now }, { custody });
+    const ratingSync = composed.ratingSync;
+    if (!ratingSync) throw new Error("rating sync not composed");
+    await expect(ratingSync.drainOutbox(tenantId)).rejects.toThrow("No host session for tenant");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect((await custody.get(grant))?.accessToken.reveal()).toBe("expired-access-token");
   } finally {
     vi.unstubAllGlobals();
   }

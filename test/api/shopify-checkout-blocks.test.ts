@@ -217,6 +217,14 @@ describe("Shopify checkout render bridge", () => {
     for (const authorization of invalid) expect((await post(authorization)).status).toBe(401);
   });
 
+  it("refuses an Admin-issued session token and accepts the same shop's checkout issuer", async () => {
+    expect((await post("Bearer " + token({ iss: "https://" + shop + "/admin" }))).status).toBe(401);
+    expect((await post("Bearer " + token({ iss: "https://" + shop + "/admin/apps" }))).status).toBe(
+      401,
+    );
+    expect((await post("Bearer " + token({ iss: "https://" + shop }))).status).toBe(200);
+  });
+
   it("denies a matching tenant both before installation and after removal", async () => {
     const shopKey = "removed.myshopify.com";
     const { id } = await w.core.createTenant({ host: "shopify", shopKey });

@@ -828,7 +828,7 @@ it.each(["configured", "injected"])(
           secret,
           shopDomain,
           topic: "orders/create",
-          body: { id: 42 },
+          body: { id: 42, line_items: [] },
         });
         const response = await app(
           new Request(`${base.APP_BASE_URL}/v1/webhooks/${host}`, {

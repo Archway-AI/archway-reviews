@@ -118,7 +118,8 @@ function bearerVerifier(config: OAuthOptions, clock: Clock) {
       iss !== config.issuer ||
       !config.audience ||
       !audience.every((value) => typeof value === "string") ||
-      !audience.includes(config.audience)
+      !audience.includes(config.audience) ||
+      (actor_kind !== "person" && actor_kind !== "agent")
     )
       return null;
     return parseAdminIdentity({ tenantId: tenant_id, actorId: sub, actorKind: actor_kind, role });

@@ -128,6 +128,29 @@ describe("outbound webhooks and billing", () => {
     ).toThrow();
   });
 
+  it("hides each listed endpoint's query string, which may carry a credential", async () => {
+    const { id } = await growthTenant();
+    await hooks.createEndpoint(
+      id,
+      {
+        url: "https://hooks.example.com/archway?token=listed-query-value",
+        topics: ["review.published"],
+      },
+      lead,
+    );
+    await hooks.createEndpoint(
+      id,
+      { url: "https://plain.example.com/archway", topics: ["review.published"] },
+      lead,
+    );
+    const listed = await hooks.listEndpoints(id, lead);
+    expect(listed.map((endpoint) => endpoint.url).toSorted()).toEqual([
+      "https://hooks.example.com/archway?[redacted]",
+      "https://plain.example.com/archway",
+    ]);
+    expect(JSON.stringify(listed)).not.toContain("listed-query-value");
+  });
+
   it("is person-only and validates input", async () => {
     const { id } = await growthTenant();
     const input = { url: "https://hooks.example.com", topics: ["review.published"] };
