@@ -1247,6 +1247,55 @@ function mcpToolResult(payload: unknown) {
   };
 }
 
+interface RemoteMcp {
+  readonly fetchImpl: typeof fetch;
+  readonly baseUrl: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}
+
+async function callRemoteMcpTool(
+  { fetchImpl, baseUrl, env }: RemoteMcp,
+  id: StdioMcpResponse["id"],
+  name: string,
+  args: Record<string, unknown>,
+  failure: string,
+): Promise<StdioMcpResponse> {
+  const res = await fetchJson(
+    fetchImpl,
+    `${baseUrl}/v1/mcp`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", ...authHeaders(env) },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    },
+    false,
+  );
+  if (!res.ok) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32000, message: failure, data: JSON.parse(res.result.stdout) },
+    };
+  }
+  const body = isPlainObject(res.body) ? res.body : {};
+  if (isPlainObject(body.result)) return { jsonrpc: "2.0", id, result: body.result };
+  const error = isPlainObject(body.error) ? body.error : {};
+  return {
+    jsonrpc: "2.0",
+    id,
+    error: {
+      code: typeof error.code === "number" ? error.code : -32000,
+      message: typeof error.message === "string" ? error.message : failure,
+      ...(error.data !== undefined ? { data: error.data } : {}),
+    },
+  };
+}
+
 function findUnknownArgKey(
   args: Record<string, unknown>,
   allowed: ReadonlySet<string>,
@@ -1290,6 +1339,7 @@ export async function handleStdioMcpRequest(
   const params = isPlainObject(rawReq.params) ? rawReq.params : {};
   const baseUrl = env.REVIEWS_URL?.trim() ? env.REVIEWS_URL.trim().replace(/\/+$/, "") : undefined;
   const statePath = env.REVIEWS_CONFIG_FILE?.trim() || undefined;
+  const remote = baseUrl ? { fetchImpl, baseUrl, env } : undefined;
 
   switch (rawReq.method) {
     case "initialize":
@@ -1381,25 +1431,8 @@ export async function handleStdioMcpRequest(
             error: { code: -32602, message: `Unknown argument "${unknown}"` },
           };
         }
-        if (baseUrl) {
-          const res = await fetchJson(
-            fetchImpl,
-            `${baseUrl}/v1/config/export`,
-            { method: "GET", headers: authHeaders(env) },
-            false,
-          );
-          if (!res.ok) {
-            return {
-              jsonrpc: "2.0",
-              id,
-              error: {
-                code: -32000,
-                message: "export_failed",
-                data: JSON.parse(res.result.stdout),
-              },
-            };
-          }
-          return { jsonrpc: "2.0", id, result: mcpToolResult(res.body) };
+        if (remote) {
+          return callRemoteMcpTool(remote, id, params.name, {}, "export_failed");
         }
         try {
           const doc = readLocalState(statePath);
@@ -1479,25 +1512,14 @@ export async function handleStdioMcpRequest(
         }
         const overlay = isPlainObject(args.overlay) ? args.overlay : null;
         const prune = args.prune === true;
-        if (baseUrl) {
-          const res = await fetchJson(
-            fetchImpl,
-            `${baseUrl}/v1/config/diff`,
-            {
-              method: "POST",
-              headers: { "content-type": "application/json", ...authHeaders(env) },
-              body: JSON.stringify({ config: args.config, ...(overlay ? { overlay } : {}), prune }),
-            },
-            false,
+        if (remote) {
+          return callRemoteMcpTool(
+            remote,
+            id,
+            params.name,
+            { config: args.config, ...(overlay ? { overlay } : {}), prune },
+            "diff_failed",
           );
-          if (!res.ok) {
-            return {
-              jsonrpc: "2.0",
-              id,
-              error: { code: -32000, message: "diff_failed", data: JSON.parse(res.result.stdout) },
-            };
-          }
-          return { jsonrpc: "2.0", id, result: mcpToolResult(res.body) };
         }
         try {
           const current = readLocalState(statePath);
@@ -1600,39 +1622,23 @@ export async function handleStdioMcpRequest(
         }
         const overlay = isPlainObject(args.overlay) ? args.overlay : null;
 
-        if (baseUrl) {
-          const headers: Record<string, string> = {
-            "content-type": "application/json",
-            ...authHeaders(env),
-          };
-          if (expectedRevision !== undefined) headers["if-match"] = `"${expectedRevision}"`;
-          if (idempotencyKey !== undefined) headers["idempotency-key"] = idempotencyKey;
-          const res = await fetchJson(
-            fetchImpl,
-            `${baseUrl}/v1/config/apply`,
+        if (remote) {
+          return callRemoteMcpTool(
+            remote,
+            id,
+            params.name,
             {
-              method: "POST",
-              headers,
-              body: JSON.stringify({
-                config: args.config,
-                ...(overlay ? { overlay } : {}),
-                dry_run: dryRun,
-                prune,
-                ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
-                ...(planHash !== undefined ? { plan_hash: planHash } : {}),
-                ...(idempotencyKey !== undefined ? { idempotency_key: idempotencyKey } : {}),
-              }),
+              config: args.config,
+              ...(overlay ? { overlay } : {}),
+              dry_run: dryRun,
+              confirm,
+              prune,
+              ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
+              ...(planHash !== undefined ? { plan_hash: planHash } : {}),
+              ...(idempotencyKey !== undefined ? { idempotency_key: idempotencyKey } : {}),
             },
-            false,
+            "apply_failed",
           );
-          if (!res.ok) {
-            return {
-              jsonrpc: "2.0",
-              id,
-              error: { code: -32000, message: "apply_failed", data: JSON.parse(res.result.stdout) },
-            };
-          }
-          return { jsonrpc: "2.0", id, result: mcpToolResult(res.body) };
         }
 
         if (!dryRun && statePath === undefined) {

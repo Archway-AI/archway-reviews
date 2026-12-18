@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
+import { allowsSyndicationChannel, type GetEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { feedTransition } from "../domain/feed.ts";
 import {
@@ -18,6 +19,7 @@ export interface GoogleFeedServiceDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly core: Pick<ReviewCore, "exportProfile">;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 export interface GoogleFeedService {
@@ -75,6 +77,8 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
       );
       const tenantId = tokenRow.rows[0]?.tenant_id;
       if (!tenantId) return null;
+      const entitlements = await deps.getEntitlements?.(tenantId);
+      if (entitlements && !allowsSyndicationChannel(entitlements, "google_v2_4")) return null;
 
       return withTenantTransaction(pool, tenantId, async (db) => {
         const prof = await activeProfileRevision(db, tenantId);

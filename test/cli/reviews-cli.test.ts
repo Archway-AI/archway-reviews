@@ -584,6 +584,123 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     expect(line.result.structuredContent.config.resources.publish_policy.deadline_days).toBe(6);
   });
 
+  it("routes remote stdio MCP config tools through POST /v1/mcp and keeps local files offline", async () => {
+    const calls: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
+    let reply: { status: number; body: unknown } = { status: 200, body: {} };
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(String(input), init);
+      calls.push({
+        url: request.url,
+        method: request.method,
+        auth: request.headers.get("authorization"),
+        body: await request.json(),
+      });
+      return Response.json(reply.body, { status: reply.status });
+    };
+    const env = { REVIEWS_URL: "https://reviews.example/", REVIEWS_ADMIN_TOKEN: "tok-stdio" };
+    const call = (id: number, name: string, args: Record<string, unknown>, remote = true) =>
+      handleStdioMcpRequest(
+        { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } },
+        remote ? { env, fetchImpl } : { env: { REVIEWS_CONFIG_FILE: statePath }, fetchImpl },
+      );
+    const dir = makeTempDir();
+    const statePath = join(dir, "offline-state.json");
+    writeFileSync(statePath, JSON.stringify(createDefaultReviewsConfigV1("shopify"), null, 2));
+    const patch = {
+      schema: REVIEWS_CONFIG_SCHEMA_ID,
+      schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+      resources: { publish_policy: { deadline_days: 6 } },
+    };
+    expect((await call(16, "reviews_config_export", {}, false))?.error).toBeUndefined();
+    const localDiff = await call(17, "reviews_config_diff", { config: patch }, false);
+    const plan = (
+      localDiff as { result: { structuredContent: { base_revision: string; plan_hash: string } } }
+    ).result.structuredContent;
+    const localApply = await call(
+      18,
+      "reviews_config_apply",
+      {
+        config: patch,
+        dry_run: false,
+        confirm: true,
+        expected_revision: plan.base_revision,
+        plan_hash: plan.plan_hash,
+      },
+      false,
+    );
+    expect(localApply?.result).toMatchObject({ structuredContent: { applied: true } });
+    expect(calls).toEqual([]);
+
+    const remoteResult = { content: [{ type: "text", text: "{}" }], structuredContent: { ok: 1 } };
+    reply = { status: 200, body: { jsonrpc: "2.0", id: 0, result: remoteResult } };
+
+    expect(await call(11, "reviews_config_export", {})).toEqual({
+      jsonrpc: "2.0",
+      id: 11,
+      result: remoteResult,
+    });
+    expect((await call(12, "reviews_config_diff", { config: patch, prune: true }))?.result).toEqual(
+      remoteResult,
+    );
+    const applyArgs = {
+      config: patch,
+      dry_run: false,
+      confirm: true,
+      expected_revision: plan.base_revision,
+      plan_hash: plan.plan_hash,
+      idempotency_key: "stdio-remote-apply",
+    };
+    expect((await call(13, "reviews_config_apply", applyArgs))?.result).toEqual(remoteResult);
+
+    expect(calls.map(({ url, method, auth }) => ({ url, method, auth }))).toEqual(
+      Array.from({ length: 3 }, () => ({
+        url: "https://reviews.example/v1/mcp",
+        method: "POST",
+        auth: "Bearer tok-stdio",
+      })),
+    );
+    expect(calls.map(({ body }) => body)).toEqual([
+      {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "reviews_config_export", arguments: {} },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "reviews_config_diff", arguments: { config: patch, prune: true } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 13,
+        method: "tools/call",
+        params: { name: "reviews_config_apply", arguments: { ...applyArgs, prune: false } },
+      },
+    ]);
+
+    const denied = {
+      code: -32000,
+      message: "plan_upgrade_required",
+      data: { detail: { capability: "mcpAccess" } },
+    };
+    reply = { status: 200, body: { jsonrpc: "2.0", id: 0, error: denied } };
+    for (const [name, args] of [
+      ["reviews_config_export", {}],
+      ["reviews_config_diff", { config: patch }],
+      ["reviews_config_apply", applyArgs],
+    ] as const) {
+      expect(await call(14, name, args)).toEqual({ jsonrpc: "2.0", id: 14, error: denied });
+    }
+
+    reply = { status: 401, body: { error: "unauthorized" } };
+    expect((await call(15, "reviews_config_export", {}))?.error).toMatchObject({
+      code: -32000,
+      message: "export_failed",
+    });
+  });
+
   it("enforces P0-1/P1-1/P1-8/P2-5 CLI & stdio MCP security hardening (flags, preconditions, log safety, atomic writes, missing --current)", async () => {
     const dir = makeTempDir();
     const statePath = join(dir, "state.json");

@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createGraphqlCatalogResolver,
   createRemoteMediaImporter,
+  MAX_CATALOG_CACHE_ENTRIES,
   MediaImportError,
 } from "../../src/service/catalog-and-media-import.ts";
 import {
@@ -44,6 +45,14 @@ function recordingFetch(respond: (call: Call) => Response | Promise<Response>) {
     return respond(call);
   }) as typeof fetch;
   return { calls, fetchImpl };
+}
+
+function deferred() {
+  const settle: { resolve?: () => void } = {};
+  const promise = new Promise<void>((done) => {
+    settle.resolve = done;
+  });
+  return { promise, resolve: () => settle.resolve?.() };
 }
 
 const json = (data: unknown, status = 200) =>
@@ -533,6 +542,115 @@ describe("createGraphqlCatalogResolver", () => {
     // Both IDs are cached as present (not missing).
     expect((await resolver.resolveProduct(TENANT, "1"))?.sku).toBe("SKU-1");
     expect(calls).toHaveLength(1);
+  });
+
+  it("drops an expired entry that finished fetching last before it evicts a live one", async () => {
+    let clock = 0;
+    const slowStarted = deferred();
+    const slowGate = deferred();
+    const { calls, fetchImpl } = recordingFetch(async (call) => {
+      const ids = call.body.variables?.ids as string[];
+      if (ids.includes("gid://shopify/Product/900001") && clock === 0) {
+        slowStarted.resolve();
+        await slowGate.promise;
+      }
+      return json({ data: { nodes: ids.map((id) => ({ id, title: id })) } });
+    });
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://store.example.com",
+      fetchImpl,
+      cacheTtlMs: 60_000,
+      now: () => clock,
+    });
+
+    const slow = resolver.resolveProduct(TENANT, "900001");
+    await slowStarted.promise;
+    clock = 50_000;
+    const ids = Array.from({ length: MAX_CATALOG_CACHE_ENTRIES - 1 }, (_, i) => String(i + 1));
+    await resolver.resolveProducts(TENANT, ids);
+    clock = 59_000;
+    slowGate.resolve();
+    await slow;
+
+    clock = 61_000;
+    await resolver.resolveProduct(TENANT, "900002");
+    const fetched = calls.length;
+    await resolver.resolveProducts(TENANT, ["1", "2", "900002"]);
+    expect(calls).toHaveLength(fetched);
+    await resolver.resolveProduct(TENANT, "900001");
+    expect(calls).toHaveLength(fetched + 1);
+  });
+
+  it("drops an entry that expired during the fetch that fills the cache", async () => {
+    let clock = 0;
+    const slowStarted = deferred();
+    const slowGate = deferred();
+    const { calls, fetchImpl } = recordingFetch(async (call) => {
+      const ids = call.body.variables?.ids as string[];
+      if (ids.includes("gid://shopify/Product/900001") && clock === 0) {
+        slowStarted.resolve();
+        await slowGate.promise;
+      }
+      if (ids.includes("gid://shopify/Product/900002")) clock = 61_000;
+      return json({ data: { nodes: ids.map((id) => ({ id, title: id })) } });
+    });
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://store.example.com",
+      fetchImpl,
+      cacheTtlMs: 60_000,
+      now: () => clock,
+    });
+
+    const slow = resolver.resolveProduct(TENANT, "900001");
+    await slowStarted.promise;
+    clock = 50_000;
+    const ids = Array.from({ length: MAX_CATALOG_CACHE_ENTRIES - 1 }, (_, i) => String(i + 1));
+    await resolver.resolveProducts(TENANT, ids);
+    clock = 59_000;
+    slowGate.resolve();
+    await slow;
+
+    await resolver.resolveProduct(TENANT, "900002");
+    expect(clock).toBe(61_000);
+    const fetched = calls.length;
+    await resolver.resolveProducts(TENANT, ["1", "2", "900002"]);
+    expect(calls).toHaveLength(fetched);
+    await resolver.resolveProduct(TENANT, "900001");
+    expect(calls).toHaveLength(fetched + 1);
+  });
+
+  it("keeps at most MAX_CATALOG_CACHE_ENTRIES products, evicting the oldest first", async () => {
+    const { calls, fetchImpl } = recordingFetch((call) => {
+      const ids = call.body.variables?.ids as string[];
+      return json({ data: { nodes: ids.map((id) => ({ id, title: id })) } });
+    });
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://store.example.com",
+      fetchImpl,
+    });
+    const other = "44444444-4444-4444-8444-444444444444";
+    await resolver.resolveProduct(other, "1");
+    const ids = Array.from({ length: MAX_CATALOG_CACHE_ENTRIES }, (_, i) => String(i + 1));
+    await resolver.resolveProducts(TENANT, ids);
+    const fetched = calls.length;
+
+    await resolver.resolveProducts(TENANT, ["2", String(MAX_CATALOG_CACHE_ENTRIES)]);
+    expect(calls).toHaveLength(fetched);
+    await resolver.resolveProduct(other, "1");
+    expect(calls).toHaveLength(fetched + 1);
+    await resolver.resolveProduct(TENANT, "3");
+    expect(calls).toHaveLength(fetched + 1);
+    await resolver.resolveProduct(TENANT, "1");
+    expect(calls).toHaveLength(fetched + 2);
+
+    resolver.clearCache(TENANT);
+    await resolver.resolveProduct(other, "1");
+    expect(calls).toHaveLength(fetched + 2);
+    await resolver.resolveProduct(TENANT, "3");
+    expect(calls).toHaveLength(fetched + 3);
   });
 });
 

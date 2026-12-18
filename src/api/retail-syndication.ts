@@ -1,6 +1,9 @@
+import { requireLead } from "../domain/actor.ts";
+import { requireSyndicationChannel, type GetEntitlements } from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
-import { isUuid } from "../domain/uuid.ts";
+import { isSyndicationChannel } from "../domain/syndication-feed.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { HostAdapterError } from "../service/host-rating-adapters.ts";
 import {
   isDeliveryStatus,
@@ -20,6 +23,7 @@ export interface RetailSyndicationHandlerDeps {
   readonly shopAppSync?: ShopAppSyncService;
   /** Host-supplied auth seam. Tenant and actor never come from the request body. */
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 export const MAX_ADMIN_JSON_BYTES = 1024 * 1024;
@@ -135,8 +139,13 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
           if (request.method === "GET") {
             return jsonResponse(200, { targets: await matched.service.listTargets(tenantId) });
           }
+          requireLead(actor);
+          if (typeof body.channel === "string" && isSyndicationChannel(body.channel)) {
+            requireSyndicationChannel(await deps.getEntitlements?.(tenantId), body.channel);
+          }
           return jsonResponse(200, { target: await matched.service.upsertTarget(tenantId, body) });
         case "disable":
+          requireLead(actor);
           if (!isUuid(matched.targetId)) throw new ReviewError("not_found");
           return jsonResponse(200, {
             target: await matched.service.disableTarget(tenantId, matched.targetId),
@@ -158,6 +167,13 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
           }
           if (typeof body.targetId !== "string" || typeof body.batchKey !== "string") {
             throw new ReviewError("invalid_command");
+          }
+          const targetId = canonicalUuid(body.targetId);
+          const target = (await matched.service.listTargets(tenantId)).find(
+            (t) => t.id === targetId,
+          );
+          if (target) {
+            requireSyndicationChannel(await deps.getEntitlements?.(tenantId), target.channel);
           }
           const queued = await matched.service.enqueueDelivery(tenantId, body.targetId, {
             batchKey: body.batchKey,
@@ -182,6 +198,7 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
             await matched.service.syncProductReviewsToShopApp(tenantId, body.productId),
           );
         case "shopAppIngest":
+          requireLead(actor);
           return jsonResponse(
             200,
             await matched.service.ingestShopAppReviews(tenantId, body.reviews),

@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type pg from "pg";
-import type { Actor } from "../domain/actor.ts";
+import { requireLead, type Actor } from "../domain/actor.ts";
 import { bodyHash, isSafeKey, parseReviewContent, type ReviewContent } from "../domain/content.ts";
 import { deadlineSince, isOverdue, type Clock } from "../domain/deadline.ts";
 import {
@@ -878,7 +878,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     actor: Actor,
     request: { policy: unknown } | { proposal: unknown; expected: ConfigApproval },
   ) {
-    if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+    requireLead(actor);
     const { id: approvedById, role: approvedByRole } = actor;
     const change = "policy" in request ? { config: checkedPolicy(request.policy) } : request;
     return ttx(tenantId, async (db) => {
@@ -1011,7 +1011,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async applyProfile(tenantId, proposal, expected, actor) {
-      if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+      requireLead(actor);
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       return withTenantTransaction(
         pool,
@@ -1905,6 +1905,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const review = await lockOrThrow(db, rawTenantId, reviewId);
         if (review.state === "erased") throw new ReviewError("illegal_transition");
         const { tenantId } = review;
+        if (affiliation === "none") {
+          const stored = await db.query<{ affiliation: ReviewAffiliation }>(
+            "select affiliation::text as affiliation from review where tenant_id = $1 and id = $2",
+            [tenantId, review.id],
+          );
+          if (stored.rows[0]?.affiliation !== "none") requireLead(actor);
+        }
         const commandHash = (keyId: string) =>
           createHmac("sha256", keyring.tenantKey(tenantId, keyId, "affiliation_command"))
             .update(commandId, "utf8")

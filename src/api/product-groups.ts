@@ -1,4 +1,6 @@
 import type pg from "pg";
+import { requireLead } from "../domain/actor.ts";
+import { requireCapability, type GetEntitlements } from "../domain/billing.ts";
 import { isSafeKey } from "../domain/content.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
@@ -21,6 +23,7 @@ export interface ProductGroupsHandlerDeps {
   readonly pool: pg.Pool;
   readonly productGroups: ProductGroupService;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 const NOT_FOUND = { error: "not_found" } as const;
@@ -68,7 +71,7 @@ async function findShareTarget(
 /**
  * Product review groups (SKU families, bundles, regional and sister stores).
  *
- * Admin, person-only for writes (`:groupId` is the tenant's stable `groupKey`):
+ * Admin, lead-only for writes (`:groupId` is the tenant's stable `groupKey`):
  *   GET    /v1/admin/product-groups
  *   POST   /v1/admin/product-groups                              { groupKey, scope, title, members? }
  *   POST   /v1/admin/product-groups/:groupId/members             { members }
@@ -141,7 +144,7 @@ export function createProductGroupsHandler(
       if (request.method === "GET" && groupKey === "incoming-shares" && parts.length === 4) {
         return jsonResponse(200, { shares: await productGroups.listIncomingShares(tenantId) });
       }
-      if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+      requireLead(actor);
 
       if (
         request.method === "POST" &&
@@ -150,6 +153,7 @@ export function createProductGroupsHandler(
         rawItem === "accept" &&
         parts.length === 6
       ) {
+        requireCapability(await deps.getEntitlements?.(tenantId), "productGroups");
         return jsonResponse(200, await productGroups.acceptShare(tenantId, sub));
       }
       if (
@@ -162,6 +166,7 @@ export function createProductGroupsHandler(
       }
 
       if (request.method === "POST" && parts.length === 3) {
+        requireCapability(await deps.getEntitlements?.(tenantId), "productGroups");
         const body = await readJsonBody(request);
         if (!body) throw new ReviewError("invalid_command", { field: "group" });
         const { members, ...group } = body;
@@ -176,6 +181,7 @@ export function createProductGroupsHandler(
       if (groupKey === undefined || groupKey === null) return jsonResponse(404, NOT_FOUND);
 
       if (request.method === "POST" && sub === "members" && parts.length === 5) {
+        requireCapability(await deps.getEntitlements?.(tenantId), "productGroups");
         const body = await readJsonBody(request);
         return jsonResponse(200, await productGroups.addMembers(tenantId, groupKey, body?.members));
       }
@@ -183,6 +189,7 @@ export function createProductGroupsHandler(
         return jsonResponse(200, await productGroups.removeMember(tenantId, groupKey, rawItem));
       }
       if (request.method === "POST" && sub === "shares" && parts.length === 5) {
+        requireCapability(await deps.getEntitlements?.(tenantId), "productGroups");
         const body = await readJsonBody(request);
         if (
           !body ||

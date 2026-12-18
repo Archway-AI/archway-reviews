@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { AdminAuthContext } from "../../src/api/admin-profile.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
@@ -14,6 +15,10 @@ import { createReplyService } from "../../src/service/replies.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createSyndicationFeedService } from "../../src/service/syndication-feed.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
+
+function sesHeaders(signature: string, timestamp: string) {
+  return { "x-archway-ses-signature": signature, "x-archway-ses-timestamp": timestamp };
+}
 
 describe("Unified Reviews App HTTP Router", () => {
   let w: World;
@@ -874,23 +879,35 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     expect(open.status).toBe(401);
 
     const signed = appWith({ resolveMailWorkspaceId, sesWebhookSecret: secret });
-    expect((await post(signed)).status).toBe(401);
-    expect(
-      (await post(signed, { "x-archway-ses-signature": signSesFeedback("wrong-secret", payload) }))
-        .status,
-    ).toBe(401);
-    const good = await post(signed, {
-      "x-archway-ses-signature": signSesFeedback(secret, payload),
-    });
+    const nowSec = Math.floor(w.clock.now().getTime() / 1000);
+    const signedAt = (timestampSec: number) =>
+      sesHeaders(signSesFeedback(secret, payload, timestampSec), String(timestampSec));
+    const untimestamped = `v1=${createHmac("sha256", secret).update(payload).digest("hex")}`;
+    for (const headers of [
+      {},
+      sesHeaders(signSesFeedback("wrong-secret", payload, nowSec), String(nowSec)),
+      { "x-archway-ses-signature": signSesFeedback(secret, payload, nowSec) },
+      sesHeaders(signSesFeedback(secret, payload, nowSec), "soon"),
+      sesHeaders(signSesFeedback(secret, payload, nowSec), `0${nowSec}`),
+      signedAt(nowSec - 301),
+      signedAt(nowSec + 301),
+      sesHeaders(untimestamped, String(nowSec)),
+    ]) {
+      expect((await post(signed, headers)).status).toBe(401);
+    }
+    const good = await post(signed, signedAt(nowSec));
     expect(good.status).toBe(200);
     expect(await good.json()).toEqual({ ok: true, kind: "delivery" });
+    expect((await post(signed, signedAt(nowSec - 300))).status).toBe(200);
+    expect((await post(signed, signedAt(nowSec + 300))).status).toBe(200);
 
     const seen: string[] = [];
     const hooked = appWith({
       resolveMailWorkspaceId,
       verifySesFeedback: async (_req, raw) => {
-        seen.push(raw);
-        return raw.includes("ses-msg-1");
+        const text = Buffer.from(raw).toString("utf8");
+        seen.push(text);
+        return text.includes("ses-msg-1");
       },
     });
     expect((await post(hooked)).status).toBe(200);

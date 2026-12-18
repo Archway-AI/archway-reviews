@@ -1094,6 +1094,15 @@ describe("PR #16 security audit hardening suite", () => {
     const wideCsv = Array.from({ length: 300 }, (_, i) => `c${i}`).join(",") + "\n";
     expect(() => [...csvRecords(wideCsv)]).toThrow(/csv_too_many_columns/);
 
+    const asciiCell = "x".repeat(100 * 1024);
+    const header = "a,b,c,d,e,f,g,h,i,j,k\n";
+    const asciiRow = Array.from({ length: 5 }, () => asciiCell).join(",");
+    expect([...csvRecords(header + `${asciiRow}\n`.repeat(4))]).toHaveLength(4);
+    const longRow = Array.from({ length: 11 }, () => asciiCell).join(",");
+    expect(() => [...csvRecords(header + longRow)]).toThrow(/csv_row_too_large/);
+    const wideCharRow = Array.from({ length: 4 }, () => "€".repeat(100 * 1024)).join(",");
+    expect(() => [...csvRecords(header + wideCharRow)]).toThrow(/csv_row_too_large/);
+
     const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xd9]);
     expect(inspectAndSanitizeImage(fakeJpeg).ok).toBe(false);
 

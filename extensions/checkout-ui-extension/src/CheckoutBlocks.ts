@@ -8,12 +8,27 @@ type RenderOptions = CheckoutBlockRenderRequest & {
   sessionToken: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  allowLocalhost?: boolean;
+  allowedOrigins?: readonly string[];
 };
 
 interface RenderResponse {
   ok: boolean;
   blocks: readonly RenderedCheckoutBlock[];
   cartAttributes: { checkout_experiments?: string };
+}
+
+function apiBaseUrlFor(
+  apiBaseUrl: string,
+  allowLocalhost: boolean,
+  allowedOrigins: readonly string[] | undefined,
+): URL | null {
+  const url = new URL(apiBaseUrl);
+  const local = allowLocalhost && url.protocol === "http:" && url.hostname === "localhost";
+  if ((!local && url.protocol !== "https:") || url.username || url.password) return null;
+  if (url.search || url.hash) return null;
+  if (allowedOrigins && !allowedOrigins.includes(url.origin)) return null;
+  return url;
 }
 
 export async function fetchShopifyCheckoutBlocks({
@@ -26,21 +41,13 @@ export async function fetchShopifyCheckoutBlocks({
   currencyCode,
   timeoutMs = 800,
   fetchImpl = fetch,
+  allowLocalhost = false,
+  allowedOrigins,
 }: RenderOptions): Promise<RenderResponse> {
   const empty: RenderResponse = { ok: false, blocks: [], cartAttributes: {} };
   try {
-    const url = new URL(apiBaseUrl);
-    const local = url.protocol === "http:" && url.hostname === "localhost";
-    if (
-      (!local && url.protocol !== "https:") ||
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      !sessionToken ||
-      timeoutMs <= 0
-    )
-      return empty;
+    const url = apiBaseUrlFor(apiBaseUrl, allowLocalhost, allowedOrigins);
+    if (!url || !sessionToken || timeoutMs <= 0) return empty;
     url.pathname = url.pathname.replace(/\/+$/, "") + "/v1/checkout-blocks/shopify-render";
     const signal = AbortSignal.timeout(Math.min(timeoutMs, 800));
     // Bound the entire response, including readers that ignore cancellation.

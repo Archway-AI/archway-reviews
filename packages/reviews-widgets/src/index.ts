@@ -188,9 +188,8 @@ function renderMedia(item: WidgetReviewItem["media"][number]): string {
   const playback = safeMediaUrl(item.playbackUrl);
   if (!playback && !src) return "";
   const sources =
-    playback && src
-      ? `<source src="${playback}" type="application/vnd.apple.mpegurl"><source src="${src}">`
-      : `<source src="${playback || src}">`;
+    (playback ? `<source src="${playback}" type="application/vnd.apple.mpegurl">` : "") +
+    (src && src !== playback ? `<source src="${src}">` : "");
   const poster = safeMediaUrl(item.posterUrl);
   return `<video controls preload="metadata" playsinline${poster ? ` poster="${poster}"` : ""}>${sources}</video>`;
 }

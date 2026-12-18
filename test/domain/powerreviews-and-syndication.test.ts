@@ -16,6 +16,11 @@ import {
   type SyndicationReviewRecord,
 } from "../../src/domain/syndication-feed.ts";
 
+const wrappedReview = (id: number, comments: string) =>
+  `<review><review_id>s-${id}</review_id><product_id>P-1</product_id><rating>5</rating><comments>${comments}</comments></review>`;
+const wrapExport = (reviews: string) => `<export>\n<reviews>${reviews}</reviews>\n</export>`;
+const deep = (inner: string) => `${"<p>".repeat(20)}${inner}${"</p>".repeat(20)}`;
+
 describe("PowerReviews & Yotpo parsers", () => {
   it("lists every import source", () => {
     expect(IMPORT_SOURCES).toEqual([
@@ -146,6 +151,47 @@ describe("PowerReviews & Yotpo parsers", () => {
       `<reviews><review><review_id>m-1</review_id><product_id>P-1</product_id><rating>3</rating><comments>Arrived <b>late</b> yesterday</comments><headline><i>So</i> so</headline></review></reviews>`,
     );
     expect(rows[0]).toMatchObject({ body: "Arrived late yesterday", title: "So so" });
+  });
+
+  it("binds nested text to the review field inside an outer wrapper element", () => {
+    const rows = parsePowerReviewsXml(
+      `<export generated="2026-12-01"><reviews><review><review_id>w-1</review_id><product_id>P-1</product_id><rating>4</rating><comments>Start mid <b>bold</b> &amp; <![CDATA[strong]]> end</comments><media><photo><url>https://cdn.example.com/w.jpg</url></photo></media></review></reviews></export>`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      sourceId: "w-1",
+      body: "Start mid bold & strong end",
+      imageUrls: ["https://cdn.example.com/w.jpg"],
+    });
+  });
+
+  it("parses 2,200 short wrapped reviews and still caps one field's text", () => {
+    const short = "Solid <b>mug</b>, keeps coffee hot all morning. ";
+    const rows = parsePowerReviewsXml(
+      wrapExport(Array.from({ length: 2_200 }, (_, id) => wrappedReview(id, short)).join("\n")),
+    );
+    expect(rows).toHaveLength(2_200);
+    expect(rows[2_199]).toMatchObject({
+      sourceId: "s-2199",
+      body: "Solid mug, keeps coffee hot all morning.",
+    });
+    const half = "x".repeat(40 * 1024);
+    expect(() =>
+      parsePowerReviewsXml(wrapExport(wrappedReview(0, `<p>${half}</p><p>${half}</p>`))),
+    ).toThrow(expect.objectContaining({ detail: { reason: "xml_text_too_large" } }));
+  });
+
+  it("reads deeply nested text and bounds a field's text across its descendants", () => {
+    const review = (comments: string) =>
+      `<reviews><review><review_id>d-1</review_id><product_id>P-1</product_id><rating>4</rating><comments>${comments}</comments><media><photo>${deep("<url>https://cdn.example.com/deep.jpg</url>")}</photo></media></review></reviews>`;
+    expect(parsePowerReviewsXml(review(deep("Deep <b>bold</b> text")))[0]).toMatchObject({
+      body: "Deep bold text",
+      imageUrls: ["https://cdn.example.com/deep.jpg"],
+    });
+    const half = "x".repeat(40 * 1024);
+    expect(() => parsePowerReviewsXml(review(`<p>${half}</p><p>${half}</p>`))).toThrow(
+      expect.objectContaining({ detail: { reason: "xml_text_too_large" } }),
+    );
   });
 
   it.each([

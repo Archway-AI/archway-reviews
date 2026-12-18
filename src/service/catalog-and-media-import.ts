@@ -34,6 +34,7 @@ export interface CatalogProductMeta {
 /** Admin GraphQL `nodes(ids:)` accepts at most 250 IDs; stay well under it. */
 export const CATALOG_BATCH_SIZE = 100;
 export const DEFAULT_CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+export const MAX_CATALOG_CACHE_ENTRIES = 2_000;
 
 export const CATALOG_NODES_QUERY = `query ReviewsCatalogProducts($ids: [ID!]!, $mpnNamespace: String!, $mpnKey: String!) {
   nodes(ids: $ids) {
@@ -107,17 +108,32 @@ function toMeta(productId: string, node: ProductNode, baseUrl: string): CatalogP
   };
 }
 
+function cacheKey(tenantId: string, productId: string): string {
+  return `${tenantId}\0${productId}`;
+}
+
 export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): CatalogResolver {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
   const ttlMs = deps.cacheTtlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS;
   const now = deps.now ?? Date.now;
   const mpnMetafield = deps.mpnMetafield ?? { namespace: "mm-google-shopping", key: "mpn" };
-  /** tenantId -> productId -> cached result (null = confirmed missing). */
-  const cache = new Map<
-    string,
-    Map<string, { value: CatalogProductMeta | null; expiresAt: number }>
-  >();
+  const cache = new Map<string, { value: CatalogProductMeta | null; expiresAt: number }>();
+
+  function remember(key: string, value: CatalogProductMeta | null, requestedAt: number): void {
+    const at = now();
+    cache.delete(key);
+    if (cache.size >= MAX_CATALOG_CACHE_ENTRIES) {
+      for (const [cached, entry] of cache) {
+        if (entry.expiresAt <= at) cache.delete(cached);
+      }
+      for (const oldest of cache.keys()) {
+        if (cache.size < MAX_CATALOG_CACHE_ENTRIES) break;
+        cache.delete(oldest);
+      }
+    }
+    cache.set(key, { value, expiresAt: requestedAt + ttlMs });
+  }
 
   async function baseUrlFor(tenantId: string): Promise<string> {
     const raw =
@@ -132,15 +148,10 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
     productIds: readonly string[],
   ): Promise<ReadonlyMap<string, CatalogProductMeta>> {
     const result = new Map<string, CatalogProductMeta>();
-    let tenantCache = cache.get(tenantId);
-    if (!tenantCache) {
-      tenantCache = new Map();
-      cache.set(tenantId, tenantCache);
-    }
     const at = now();
     const missing: string[] = [];
     for (const id of new Set(productIds)) {
-      const hit = tenantCache.get(id);
+      const hit = cache.get(cacheKey(tenantId, id));
       if (hit && hit.expiresAt > at) {
         if (hit.value) result.set(id, hit.value);
       } else {
@@ -182,12 +193,12 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
           const meta = toMeta(productId, node, baseUrl);
           found.add(productId);
           result.set(productId, meta);
-          tenantCache.set(productId, { value: meta, expiresAt: at + ttlMs });
+          remember(cacheKey(tenantId, productId), meta, at);
         }
       }
       for (const productId of batch) {
         if (!found.has(productId)) {
-          tenantCache.set(productId, { value: null, expiresAt: at + ttlMs });
+          remember(cacheKey(tenantId, productId), null, at);
         }
       }
     }
@@ -200,8 +211,13 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
       return (await resolveProducts(tenantId, [productId])).get(productId) ?? null;
     },
     clearCache(tenantId) {
-      if (tenantId === undefined) cache.clear();
-      else cache.delete(tenantId);
+      if (tenantId === undefined) {
+        cache.clear();
+        return;
+      }
+      for (const key of cache.keys()) {
+        if (key.startsWith(cacheKey(tenantId, ""))) cache.delete(key);
+      }
     },
   };
 }

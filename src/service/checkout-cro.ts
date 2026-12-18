@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import {
   assignExperimentVariant,
   buildCheckoutBlockViewedEvent,
@@ -64,6 +65,7 @@ export interface CheckoutCroServiceDeps {
   readonly tenantSecret: (tenantId: string) => string;
   /** Optional sink forwarding canonical `archway.event.v1` events to `archway-pixel` / `archway-attribution`. */
   readonly onEvent?: (event: CanonicalCroEvent) => void | Promise<void>;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 export interface CheckoutCroService {
@@ -82,12 +84,22 @@ export interface CheckoutCroService {
 }
 
 export function createCheckoutCroService(deps: CheckoutCroServiceDeps): CheckoutCroService {
-  const { pool, clock, tenantSecret, onEvent, kernel = defaultTsExperimentKernel } = deps;
+  const {
+    pool,
+    clock,
+    tenantSecret,
+    onEvent,
+    getEntitlements,
+    kernel = defaultTsExperimentKernel,
+  } = deps;
 
   return {
     async renderBlocks(tenantId, rawRequest) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       const req = parseCheckoutBlockRenderRequest(rawRequest);
+      if (!allowsCapability(await getEntitlements?.(tenantId), "checkoutCro")) {
+        return { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
+      }
       const started = performance.now();
       const now = clock.now();
 

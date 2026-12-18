@@ -1,3 +1,5 @@
+import { ReviewError } from "./errors.ts";
+
 /**
  * Who fires a transition. `reviewer` is the customer using the form, `import` is the importer,
  * `system` is the app itself. Only `person`, `rule` and `import` ever write a decision (§2.2).
@@ -16,3 +18,11 @@ export type Actor =
   | { readonly kind: "import"; readonly batchId?: string }
   | { readonly kind: "system" }
   | { readonly kind: "reviewer" };
+
+export function isLead(actor: Actor): actor is Extract<Actor, { kind: "person" }> {
+  return actor.kind === "person" && actor.role === "lead";
+}
+
+export function requireLead(actor: Actor): asserts actor is Extract<Actor, { kind: "person" }> {
+  if (!isLead(actor)) throw new ReviewError("actor_not_allowed");
+}

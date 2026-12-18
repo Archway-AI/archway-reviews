@@ -95,9 +95,36 @@ export interface PublicReads {
 
 const MAX_CACHED_PUBLIC_KEYS = 4096;
 
+function formatMedia(
+  media: PublicRowWithExtras["media"][number],
+  mediaUrlFor: ((mediaId: string) => string) | undefined,
+  videoProcessorConfigured: boolean,
+): PublicReview["media"] {
+  const privateVideo = videoProcessorConfigured && media.kind === "video";
+  if (privateVideo && media.playbackUrl === undefined) return [];
+  const url = privateVideo ? media.playbackUrl : mediaUrlFor?.(media.id);
+  return [
+    {
+      id: media.id,
+      kind: media.kind,
+      width: media.width,
+      height: media.height,
+      ...(url !== undefined ? { url } : {}),
+      ...(media.playbackUrl !== undefined && media.posterUrl !== undefined
+        ? {
+            playbackUrl: media.playbackUrl,
+            posterUrl: media.posterUrl,
+            ...(media.durationMs !== undefined ? { durationMs: media.durationMs } : {}),
+          }
+        : {}),
+    },
+  ];
+}
+
 function formatRow(
   row: PublicRowWithExtras,
-  mediaUrlFor?: (mediaId: string) => string,
+  mediaUrlFor: ((mediaId: string) => string) | undefined,
+  videoProcessorConfigured: boolean,
 ): PublicReview {
   return {
     id: row.id,
@@ -113,20 +140,7 @@ function formatRow(
     language: row.language,
     submittedAt: row.submittedAt.toISOString(),
     replies: row.replies.map((r) => ({ body: r.body, postedAt: r.postedAt })),
-    media: row.media.map((m) => ({
-      id: m.id,
-      kind: m.kind,
-      width: m.width,
-      height: m.height,
-      ...(mediaUrlFor ? { url: mediaUrlFor(m.id) } : {}),
-      ...(m.playbackUrl !== undefined && m.posterUrl !== undefined
-        ? {
-            playbackUrl: m.playbackUrl,
-            posterUrl: m.posterUrl,
-            ...(m.durationMs !== undefined ? { durationMs: m.durationMs } : {}),
-          }
-        : {}),
-    })),
+    media: row.media.flatMap((m) => formatMedia(m, mediaUrlFor, videoProcessorConfigured)),
   };
 }
 
@@ -134,14 +148,16 @@ export const PUBLIC_KEY_CACHE_TTL_MS = 60_000;
 
 export function createPublicReads(
   pool: pg.Pool,
-  cache: {
+  config: {
     /** How long a resolved key is served from memory. `0` reads the tenant on every call. */
     readonly cacheTtlMs?: number;
     readonly now?: () => number;
+    readonly videoProcessorConfigured?: boolean;
   } = {},
 ): PublicReads {
-  const cacheTtlMs = cache.cacheTtlMs ?? PUBLIC_KEY_CACHE_TTL_MS;
-  const now = cache.now ?? Date.now;
+  const cacheTtlMs = config.cacheTtlMs ?? PUBLIC_KEY_CACHE_TTL_MS;
+  const now = config.now ?? Date.now;
+  const videoProcessorConfigured = config.videoProcessorConfigured ?? false;
   const keyToTenant = new Map<string, { readonly tenantId: string; readonly expiresAt: number }>();
 
   return {
@@ -170,7 +186,7 @@ export function createPublicReads(
       const row = await withTenantTransaction(pool, tenantId, (db) =>
         publishedReviewWithExtras(db, tenantId, reviewId),
       );
-      return row ? formatRow(row, mediaUrlFor) : null;
+      return row ? formatRow(row, mediaUrlFor, videoProcessorConfigured) : null;
     },
 
     async productPage(tenantId, productId, options) {
@@ -185,7 +201,7 @@ export function createPublicReads(
       const page = rows.slice(0, limit);
       const last = page.at(-1);
       return {
-        reviews: page.map((row) => formatRow(row, options.mediaUrlFor)),
+        reviews: page.map((row) => formatRow(row, options.mediaUrlFor, videoProcessorConfigured)),
         summary,
         nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
       };

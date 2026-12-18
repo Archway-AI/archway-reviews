@@ -14,28 +14,39 @@ export interface WebhooksHandlerDeps {
     request: Request,
     rawBody?: Uint8Array,
   ) => Promise<string | null>;
-  /**
-   * Shared secret for `X-Archway-Ses-Signature: v1=<hex HMAC-SHA256(rawBody)>` on the SES feedback
-   * route (set by the SNS -> HTTPS relay). The SES route fails closed without this or a verifier.
-   */
   readonly sesWebhookSecret?: string;
   /** Caller-provided SES/SNS authenticity check (for example SNS message signature verification). */
-  readonly verifySesFeedback?: (request: Request, rawBody: string) => Promise<boolean>;
+  readonly verifySesFeedback?: (request: Request, rawBody: Uint8Array) => Promise<boolean>;
   /** Enables the signed Cloudflare Stream and Mux status webhooks. */
   readonly videoProcessing?: Pick<VideoProcessingService, "handleProviderWebhook">;
   readonly clock?: Clock;
 }
 
 export const SES_SIGNATURE_HEADER = "x-archway-ses-signature";
+export const SES_TIMESTAMP_HEADER = "x-archway-ses-timestamp";
+export const SES_REPLAY_SKEW_SECONDS = 300;
 
-/** Computes the `v1=<hex>` SES feedback signature for a raw body. */
-export function signSesFeedback(secret: string, rawBody: Uint8Array | string): string {
-  return `v1=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+export function signSesFeedback(
+  secret: string,
+  rawBody: Uint8Array | string,
+  timestampSec: number,
+): string {
+  return `v1=${createHmac("sha256", secret).update(`${timestampSec}.`).update(rawBody).digest("hex")}`;
 }
 
-function sesSignatureMatches(secret: string, rawBody: Uint8Array, header: string | null): boolean {
-  if (!header) return false;
-  const expected = Buffer.from(signSesFeedback(secret, rawBody), "utf8");
+export function sesFeedbackSignatureValid(
+  secret: string,
+  rawBody: Uint8Array | string,
+  headers: Headers,
+  now: Date,
+): boolean {
+  const timestamp = headers.get(SES_TIMESTAMP_HEADER);
+  const header = headers.get(SES_SIGNATURE_HEADER);
+  if (!timestamp || !header || !/^[1-9]\d{0,11}$/.test(timestamp)) return false;
+  const timestampSec = Number(timestamp);
+  if (Math.abs(Math.floor(now.getTime() / 1000) - timestampSec) > SES_REPLAY_SKEW_SECONDS)
+    return false;
+  const expected = Buffer.from(signSesFeedback(secret, rawBody, timestampSec), "utf8");
   return header
     .split(/[\s,]+/)
     .filter(Boolean)
@@ -52,12 +63,17 @@ async function sesFeedbackAuthentic(
 ): Promise<boolean> {
   if (
     deps.sesWebhookSecret &&
-    sesSignatureMatches(deps.sesWebhookSecret, rawBody, request.headers.get(SES_SIGNATURE_HEADER))
+    sesFeedbackSignatureValid(
+      deps.sesWebhookSecret,
+      rawBody,
+      request.headers,
+      deps.clock?.now() ?? new Date(),
+    )
   ) {
     return true;
   }
   if (deps.verifySesFeedback) {
-    return deps.verifySesFeedback(request, new TextDecoder().decode(rawBody)).catch(() => false);
+    return deps.verifySesFeedback(request, rawBody).catch(() => false);
   }
   return false;
 }

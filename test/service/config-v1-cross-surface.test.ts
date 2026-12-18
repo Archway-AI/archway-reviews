@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { createReviewsMcpServer } from "../../src/api/mcp.ts";
 import { verifyReviewsAgentPack } from "../../src/cli/agent-pack.ts";
-import { CLI_EXIT_CODES, runReviewsCli } from "../../src/cli/reviews-cli.ts";
+import { CLI_EXIT_CODES, handleStdioMcpRequest, runReviewsCli } from "../../src/cli/reviews-cli.ts";
 import {
   REVIEWS_CONFIG_RESOURCE_SECTIONS,
   type ReviewsConfigDocumentV1,
@@ -83,12 +83,14 @@ describe("Committed agent-pack/ verification and 4-surface Estate Config-as-Code
     const tHttp = await w.tenant("surface-http.myshopify.com");
     const tCli = await w.tenant("surface-cli.myshopify.com");
     const tMcp = await w.tenant("surface-mcp.myshopify.com");
+    const tStdio = await w.tenant("surface-stdio.myshopify.com");
     const tUntouched = await w.tenant("surface-untouched.myshopify.com");
 
     const tokenMap = new Map<string, string>([
       ["Bearer tok-http", tHttp.id],
       ["Bearer tok-cli", tCli.id],
       ["Bearer tok-mcp", tMcp.id],
+      ["Bearer tok-stdio", tStdio.id],
       ["Bearer tok-untouched", tUntouched.id],
     ]);
 
@@ -328,6 +330,60 @@ describe("Committed agent-pack/ verification and 4-surface Estate Config-as-Code
     );
     expect(mcpApplyRes.status).toBe(200);
     const mcpExport = await configV1.exportConfigV1(tMcp.id);
+
+    const stdio = { env: { ...cliEnv, REVIEWS_ADMIN_TOKEN: "tok-stdio" }, fetchImpl: appFetch };
+    const stdioDiff = await handleStdioMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "reviews_config_diff",
+          arguments: { config: configDoc, overlay: stagingOverlay },
+        },
+      },
+      stdio,
+    );
+    const stdioPlan = (
+      stdioDiff as { result: { structuredContent: { base_revision: string; plan_hash: string } } }
+    ).result.structuredContent;
+    const stdioApply = await handleStdioMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "reviews_config_apply",
+          arguments: {
+            config: configDoc,
+            overlay: stagingOverlay,
+            dry_run: false,
+            confirm: true,
+            expected_revision: stdioPlan.base_revision,
+            plan_hash: stdioPlan.plan_hash,
+            idempotency_key: "surface-stdio-apply",
+          },
+        },
+      },
+      stdio,
+    );
+    expect(stdioApply?.error).toBeUndefined();
+    const stdioExported = await handleStdioMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "reviews_config_export", arguments: {} },
+      },
+      stdio,
+    );
+    expect(stdioExported?.result).toMatchObject({
+      structuredContent: {
+        content_sha256: httpExport.content_sha256,
+        revision: httpExport.revision,
+      },
+    });
+    expect((await configV1.exportConfigV1(tStdio.id)).revision).toBe(httpExport.revision);
 
     // Identical content_sha256 & revision across HTTP, CLI, and MCP!
     expect(cliExport.content_sha256).toBe(httpExport.content_sha256);

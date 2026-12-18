@@ -168,7 +168,6 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       expect(submitRes.status).toBe(201);
       const { reviewId } = (await submitRes.json()) as { reviewId: string };
 
-      // Starter plan blocks video uploads (403 entitlement check) while keeping review submission open!
       const starterVideoRes = await app(
         new Request(
           `${baseEnv.APP_BASE_URL}/v1/collect/${encodeURIComponent(token)}/reviews/${reviewId}/media`,
@@ -179,7 +178,11 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
           },
         ),
       );
-      expect(starterVideoRes.status).toBe(403);
+      expect(starterVideoRes.status).toBe(402);
+      expect(await starterVideoRes.json()).toEqual({
+        error: "plan_upgrade_required",
+        capability: "videoReviews",
+      });
 
       // Starter also blocks outbound webhooks until upgraded to Growth via `app_subscriptions/update`.
       const webhookCreateBody = JSON.stringify({
@@ -201,7 +204,6 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       );
       expect(blockedRes.status).toBe(403);
 
-      // Upgrade tenant to Growth via signed Shopify `app_subscriptions/update` webhook!
       const subWh = signedWebhook({
         secret: shopifySecret,
         shopDomain,
@@ -210,7 +212,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         body: {
           app_subscription: {
             admin_graphql_api_id: "gid://shopify/AppSubscription/8811",
-            name: shopifySubscriptionName("growth", "monthly"),
+            name: shopifySubscriptionName("scale", "monthly"),
             status: "ACTIVE",
             current_period_end: "2027-01-15T00:00:00Z",
           },
@@ -237,7 +239,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
                 activeSubscriptions: [
                   {
                     id: "gid://shopify/AppSubscription/8811",
-                    name: shopifySubscriptionName("growth", "monthly"),
+                    name: shopifySubscriptionName("scale", "monthly"),
                     status: "ACTIVE",
                     test: false,
                     currentPeriodEnd: "2027-01-15T00:00:00Z",
@@ -254,7 +256,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         vi.unstubAllGlobals();
         billingSessionLive = false;
       }
-      expect((await deps.billing.getSubscription(tenant.id)).subscription.planTier).toBe("growth");
+      expect((await deps.billing.getSubscription(tenant.id)).subscription.planTier).toBe("scale");
 
       // Register outbound webhook endpoint BEFORE publishing / issuing coupon so automatic lifecycle events enqueue!
       const hookCreateRes = await app(
@@ -510,7 +512,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         },
       });
       const billingSnapshot = await adminClient.getBillingSubscription();
-      expect(billingSnapshot.subscription.planTier).toBe("growth");
+      expect(billingSnapshot.subscription.planTier).toBe("scale");
       expect(billingSnapshot.entitlements.capabilities.outboundWebhooks).toBe(true);
       const endpoints = await adminClient.listOutboundWebhooks();
       expect(endpoints).toHaveLength(1);

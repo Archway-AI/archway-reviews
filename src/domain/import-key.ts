@@ -115,6 +115,7 @@ export function importKeyWindow(
 
 const MAX_CSV_COLUMNS = 256;
 const MAX_CSV_FIELD_CHARS = 128 * 1024;
+const MAX_CSV_ROW_BYTES = 1_048_576;
 
 /**
  * Minimal RFC 4180 CSV reader handling quoted fields, embedded commas and newlines, escaped `""`
@@ -126,23 +127,27 @@ export function* csvRecords(csvText: string): Generator<Record<string, string>> 
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
+  let rowBytes = 0;
+
+  function countRowBytes(byteCount: number): void {
+    rowBytes += byteCount;
+    if (rowBytes > MAX_CSV_ROW_BYTES) {
+      throw new ReviewError("invalid_content", { reason: "csv_row_too_large" });
+    }
+  }
 
   function* flush(): Generator<Record<string, string>> {
     row.push(field);
     const cells = row;
     row = [];
     field = "";
+    rowBytes = 0;
     if (!cells.some((cell) => cell.trim() !== "")) return;
     if (!headers) {
       if (cells.length > MAX_CSV_COLUMNS) {
         throw new ReviewError("invalid_content", { reason: "csv_too_many_columns" });
       }
-      headers = cells.map((h) =>
-        h
-          .replace(/^\uFEFF/, "")
-          .trim()
-          .toLowerCase(),
-      );
+      headers = cells.map((h) => h.trim().toLowerCase());
       return;
     }
     const rec: Record<string, string> = {};
@@ -152,12 +157,18 @@ export function* csvRecords(csvText: string): Generator<Record<string, string>> 
     yield rec;
   }
 
-  for (let i = 0; i < csvText.length; i++) {
+  for (let i = csvText.charCodeAt(0) === 0xfeff ? 1 : 0; i < csvText.length; i++) {
     const ch = csvText[i]!;
+    const code = csvText.charCodeAt(i);
+    const rowEnd = !inQuotes && (ch === "\r" || ch === "\n");
+    if (!rowEnd) {
+      countRowBytes(code < 0x80 ? 1 : code < 0x800 || (code >= 0xd800 && code <= 0xdfff) ? 2 : 3);
+    }
     if (inQuotes) {
       if (ch === '"') {
         if (csvText[i + 1] === '"') {
           field += '"';
+          countRowBytes(1);
           i++;
         } else {
           inQuotes = false;
@@ -570,6 +581,13 @@ function appendBoundedText(el: XmlElement, chunk: string): void {
 
 const XML_CONTAINER_TAGS = new Set(["#document", "reviews", "review", "media"]);
 
+function appendXmlText(stack: readonly XmlElement[], top: XmlElement, chunk: string): void {
+  appendBoundedText(top, chunk);
+  const container = stack.findLastIndex((el) => XML_CONTAINER_TAGS.has(el.name));
+  const field = stack[container + 1];
+  if (field && field !== top) appendBoundedText(field, chunk);
+}
+
 function parseXmlDocument(xmlText: string): XmlElement {
   if (xmlText.length > MAX_XML_CHARS) {
     throw xmlInvalid("xml_too_large");
@@ -586,19 +604,19 @@ function parseXmlDocument(xmlText: string): XmlElement {
     const top = stack[stack.length - 1]!;
     if (lt === -1) {
       if (!XML_CONTAINER_TAGS.has(top.name)) {
-        appendBoundedText(top, decodeXmlEntities(xmlText.slice(i)));
+        appendXmlText(stack, top, decodeXmlEntities(xmlText.slice(i)));
       }
       break;
     }
     if (lt > i && !XML_CONTAINER_TAGS.has(top.name)) {
-      appendBoundedText(top, decodeXmlEntities(xmlText.slice(i, lt)));
+      appendXmlText(stack, top, decodeXmlEntities(xmlText.slice(i, lt)));
     }
 
     if (xmlText.startsWith("<![CDATA[", lt)) {
       const end = xmlText.indexOf("]]>", lt + 9);
       if (end === -1) throw xmlInvalid("xml_unterminated_cdata");
       if (!XML_CONTAINER_TAGS.has(top.name)) {
-        appendBoundedText(top, xmlText.slice(lt + 9, end));
+        appendXmlText(stack, top, xmlText.slice(lt + 9, end));
       }
       i = end + 3;
     } else if (xmlText.startsWith("<!--", lt)) {
@@ -619,10 +637,6 @@ function parseXmlDocument(xmlText: string): XmlElement {
         const name = inner.slice(1).trim().toLowerCase();
         if (stack.length < 2 || top.name !== name) throw xmlInvalid("xml_mismatched_tag");
         stack.pop();
-        const parent = stack[stack.length - 1]!;
-        if (!XML_CONTAINER_TAGS.has(parent.name)) {
-          appendBoundedText(parent, top.text);
-        }
       } else {
         const selfClosing = inner.endsWith("/");
         const body = selfClosing ? inner.slice(0, -1) : inner;

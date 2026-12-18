@@ -248,6 +248,7 @@ it("runs one bounded poll, publishes overdue reviews and upserts daily sessions 
         .id,
     ];
     for (const id of ids) {
+      await deps.billing.recordSubscriptionUpdate(id, { planTier: "growth", status: "active" });
       const plan = await deps.core.planProfile(id, profile);
       await deps.core.applyProfile(id, profile, plan, lead);
       await deps.core.submitReview(id, reviewInput());

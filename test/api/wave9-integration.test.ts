@@ -242,6 +242,7 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       host: "shopify",
       shopKey: "w9-synd.myshopify.com",
     });
+    await deps.billing.recordSubscriptionUpdate(tenant.id, { planTier: "scale", status: "active" });
     await publishedReview(tenant.id, "prod-synd", "synd-1");
     const targetsPath = "/v1/admin/syndication/targets";
 
@@ -393,9 +394,7 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       duration: 1.25,
     };
     expect((await app(videoWebhook("cloudflare_stream", readyPayload, false))).status).toBe(401);
-    expect((await publicMedia(tenant.publicKey, reviewId)).media).toSatisfy(
-      (media: Record<string, unknown>[]) => media.every((m) => !("playbackUrl" in m)),
-    );
+    expect((await publicMedia(tenant.publicKey, reviewId)).media).toEqual([]);
 
     expect((await app(videoWebhook("cloudflare_stream", readyPayload))).status).toBe(200);
     const failed = {
@@ -405,14 +404,18 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     expect((await app(videoWebhook("cloudflare_stream", failed))).status).toBe(200);
 
     const { media } = await publicMedia(tenant.publicKey, reviewId);
-    expect(media.find((m) => m.id === ready.mediaId)).toMatchObject({
-      kind: "video",
-      playbackUrl: "https://video.example.com/manifest.m3u8",
-      posterUrl: "https://video.example.com/poster.jpg",
-      durationMs: 1250,
-    });
-    const notReady = media.find((m) => m.id === pending.mediaId)!;
-    expect(Object.keys(notReady).toSorted()).toEqual(["height", "id", "kind", "url", "width"]);
+    expect(media).toEqual([
+      {
+        id: ready.mediaId,
+        kind: "video",
+        width: null,
+        height: null,
+        url: "https://video.example.com/manifest.m3u8",
+        playbackUrl: "https://video.example.com/manifest.m3u8",
+        posterUrl: "https://video.example.com/poster.jpg",
+        durationMs: 1250,
+      },
+    ]);
 
     await deps.core.eraseReview(tenant.id, reviewId);
     expect((await publicMedia(tenant.publicKey, reviewId)).status).toBe(404);
@@ -498,6 +501,7 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       host: "shopify",
       shopKey: "w9-gdpr.myshopify.com",
     });
+    await deps.billing.recordSubscriptionUpdate(tenant.id, { planTier: "scale", status: "active" });
     const reviewId = await publishedReview(tenant.id, "prod-gdpr", "gdpr-1");
     const { externalAssetId } = await publishedVideo(tenant.id, reviewId);
     const target = await deps.retailSyndicationDelivery.upsertTarget(tenant.id, {
@@ -871,6 +875,10 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       const tenant = await deps.core.createTenant({
         host: "shopify",
         shopKey: `w9-inactive-${label}.myshopify.com`,
+      });
+      await deps.billing.recordSubscriptionUpdate(tenant.id, {
+        planTier: "scale",
+        status: "active",
       });
       await publishedReview(tenant.id, "prod-inactive", `inactive-${label}`);
       const targetInput = {

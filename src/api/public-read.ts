@@ -51,13 +51,15 @@ export function createPublicReadHandler(deps: {
   mediaCacheMaxAgeSec?: number;
   getMediaBlob?: GetMediaBlob;
   publicBaseUrl?: string;
+  videoProcessorConfigured?: boolean;
 }): (request: Request) => Promise<Response> {
   const rawMaxAge = deps.mediaCacheMaxAgeSec;
   const mediaCacheMaxAgeSec =
     rawMaxAge !== undefined && Number.isInteger(rawMaxAge) && rawMaxAge >= 0 && rawMaxAge <= 3600
       ? rawMaxAge
       : 300;
-  const reads = createPublicReads(deps.pool);
+  const videoProcessorConfigured = deps.videoProcessorConfigured ?? false;
+  const reads = createPublicReads(deps.pool, { videoProcessorConfigured });
   const basePrefix = deps.publicBaseUrl ? deps.publicBaseUrl.replace(/\/+$/, "") : "";
 
   return async (request) => {
@@ -78,7 +80,7 @@ export function createPublicReadHandler(deps: {
       const mediaId = decode(parts[3]);
       if (mediaId === undefined || !deps.getMediaBlob) return notFound();
       const item = await reads.publishedMediaBlobRef(tenantId, mediaId);
-      if (!item) return notFound();
+      if (!item || (videoProcessorConfigured && item.kind === "video")) return notFound();
       const blob = await deps.getMediaBlob(item.storageKey);
       if (!blob) return notFound();
       const mimeType =

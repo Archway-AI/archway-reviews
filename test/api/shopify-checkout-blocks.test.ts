@@ -318,6 +318,35 @@ describe("Shopify checkout network budget", () => {
     expect(called).toBe(false);
     expect(response).toEqual(fallback);
   });
+  it("calls http://localhost only with allowLocalhost and enforces allowedOrigins", async () => {
+    const urls: string[] = [];
+    const run = (extra: Partial<Parameters<typeof fetchShopifyCheckoutBlocks>[0]>) =>
+      fetchShopifyCheckoutBlocks({
+        ...options,
+        fetchImpl: async (input) => {
+          urls.push(String(input));
+          return Response.json({ blocks: [], cartAttributes: {} });
+        },
+        ...extra,
+      });
+    expect(await run({ apiBaseUrl: "http://localhost:3000" })).toEqual(fallback);
+    expect(await run({ apiBaseUrl: "http://127.0.0.1:3000", allowLocalhost: true })).toEqual(
+      fallback,
+    );
+    expect((await run({ apiBaseUrl: "http://localhost:3000", allowLocalhost: true })).ok).toBe(
+      true,
+    );
+    expect(await run({ allowedOrigins: ["https://other.invalid"] })).toEqual(fallback);
+    const allowed = await run({
+      apiBaseUrl: "https://reviews.invalid/base/",
+      allowedOrigins: ["https://reviews.invalid"],
+    });
+    expect(allowed.ok).toBe(true);
+    expect(urls).toEqual([
+      "http://localhost:3000/v1/checkout-blocks/shopify-render",
+      "https://reviews.invalid/base/v1/checkout-blocks/shopify-render",
+    ]);
+  });
 });
 
 const signal = (value: unknown) => ({ value, subscribe: vi.fn() });

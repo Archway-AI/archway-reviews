@@ -1,4 +1,5 @@
 // Plan catalog, entitlement resolution and host subscription-status mapping. Pure.
+import { ReviewError } from "./errors.ts";
 import { isRecord } from "./policy.ts";
 import { err, ok, type Result } from "./result.ts";
 
@@ -181,6 +182,33 @@ export function allowsSyndicationChannel(
   channel: SyndicationChannel,
 ): boolean {
   return entitlements.active && entitlements.capabilities.syndicationChannels.includes(channel);
+}
+
+export type GetEntitlements = (tenantId: string) => Promise<TenantEntitlements>;
+
+export function allowsCapability(
+  entitlements: TenantEntitlements | undefined,
+  capability: BooleanCapability,
+): boolean {
+  return entitlements === undefined || hasCapability(entitlements, capability);
+}
+
+export function requireCapability(
+  entitlements: TenantEntitlements | undefined,
+  capability: BooleanCapability,
+): void {
+  if (!allowsCapability(entitlements, capability)) {
+    throw new ReviewError("plan_upgrade_required", { capability });
+  }
+}
+
+export function requireSyndicationChannel(
+  entitlements: TenantEntitlements | undefined,
+  channel: SyndicationChannel,
+): void {
+  if (entitlements !== undefined && !allowsSyndicationChannel(entitlements, channel)) {
+    throw new ReviewError("plan_upgrade_required", { capability: "syndicationChannels", channel });
+  }
 }
 
 /**

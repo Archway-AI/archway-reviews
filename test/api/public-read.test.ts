@@ -8,6 +8,11 @@ import { createWorld, lead, reviewInput, type World } from "../support/world.ts"
 
 const review = (key: string, id: string): string => `/v1/${key}/reviews/${id}`;
 
+const getMediaBlob = async (storageKey: string) => ({
+  mimeType: storageKey.startsWith("k-video") ? "video/mp4" : "image/jpeg",
+  bytes: new Uint8Array([1, 2, 3]),
+});
+
 describe("public read API", () => {
   let w: World;
   let handle: (request: Request) => Promise<Response>;
@@ -275,5 +280,70 @@ describe("public read API", () => {
     expect(r.insiderLabel).toBe("Employee of this brand");
     expect(r.incentiveDisclosed).toBe(true);
     expect(JSON.stringify(r)).not.toContain("k-pub");
+  });
+
+  it("serves video only through the provider playback URL when a video processor is configured", async () => {
+    const t = await w.tenant();
+    const { reviewId } = await w.core.submitReview(t.id, reviewInput());
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "v-1");
+    const { rows } = await w.pool.query<{ id: string; storage_key: string }>(
+      `insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height) values
+         ($1, $2, 'image', 'k-image', 'published', 10, 20),
+         ($1, $2, 'video', 'k-video-ready', 'published', null, null),
+         ($1, $2, 'video', 'k-video-raw', 'published', null, null)
+       returning id, storage_key`,
+      [t.id, reviewId],
+    );
+    const mediaId = (key: string) => rows.find((row) => row.storage_key === key)?.id ?? "";
+    const playbackUrl = "https://stream.example.com/ready/manifest.m3u8";
+    await w.pool.query(
+      `insert into review_media_video_asset
+         (tenant_id, review_id, media_id, provider, external_asset_id, status, playback_url, poster_url, created_at, updated_at)
+       values ($1, $2, $3, 'mux', 'asset-ready', 'ready', $4, 'https://stream.example.com/ready/poster.jpg', now(), now()),
+              ($1, $2, $5, 'mux', 'asset-raw', 'processing', null, null, now(), now())`,
+      [t.id, reviewId, mediaId("k-video-ready"), playbackUrl, mediaId("k-video-raw")],
+    );
+    const handlerFor = (videoProcessorConfigured: boolean) =>
+      createPublicReadHandler({ pool: w.pool, getMediaBlob, videoProcessorConfigured });
+    const blobUrl = (id: string) => `https://reviews.example/v1/${t.publicKey}/media/${id}`;
+    type Media = { id: string; kind: string; url?: string; playbackUrl?: string };
+    const read = async (handler: (request: Request) => Promise<Response>) => {
+      const one = await handler(
+        new Request(`https://reviews.example${review(t.publicKey, reviewId)}`),
+      );
+      const page = await handler(
+        new Request(`https://reviews.example/v1/${t.publicKey}/products/prod-1/reviews`),
+      );
+      const single = ((await one.json()) as { review: { media: Media[] } }).review.media;
+      const listed = ((await page.json()) as { reviews: { media: Media[] }[] }).reviews[0]?.media;
+      expect(listed).toEqual(single);
+      return single;
+    };
+    const fetchBlob = async (handler: (request: Request) => Promise<Response>, key: string) =>
+      (await handler(new Request(blobUrl(mediaId(key))))).status;
+
+    const open = handlerFor(false);
+    const openMedia = await read(open);
+    expect(Object.fromEntries(openMedia.map((m) => [m.id, m.url]))).toEqual(
+      Object.fromEntries(rows.map((row) => [row.id, blobUrl(row.id)])),
+    );
+    expect(await fetchBlob(open, "k-video-raw")).toBe(200);
+    expect(await fetchBlob(open, "k-image")).toBe(200);
+
+    const privateMode = handlerFor(true);
+    const shown = await read(privateMode);
+    expect(shown.map((m) => m.id).toSorted()).toEqual(
+      [mediaId("k-image"), mediaId("k-video-ready")].toSorted(),
+    );
+    expect(shown.find((m) => m.id === mediaId("k-image"))?.url).toBe(blobUrl(mediaId("k-image")));
+    expect(shown.find((m) => m.id === mediaId("k-video-ready"))).toMatchObject({
+      url: playbackUrl,
+      playbackUrl,
+    });
+    for (const key of ["k-video-ready", "k-video-raw"]) {
+      expect(JSON.stringify(shown)).not.toContain(`/media/${mediaId(key)}`);
+      expect(await fetchBlob(privateMode, key)).toBe(404);
+    }
+    expect(await fetchBlob(privateMode, "k-image")).toBe(200);
   });
 });

@@ -1,5 +1,5 @@
 import type pg from "pg";
-import type { Actor } from "../domain/actor.ts";
+import { requireLead, type Actor } from "../domain/actor.ts";
 import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -392,7 +392,7 @@ export function createIncentiveService(deps: {
       );
     },
     async upsertProgram(tenantId: string, rawInput: unknown, actor: Actor) {
-      requirePerson(actor);
+      requireLead(actor);
       const program = validateIncentiveProgramInput(rawInput);
       return withTenantTransaction(pool, tenantId, (db) =>
         store.upsertProgram(db, tenantId, program, clock.now()),

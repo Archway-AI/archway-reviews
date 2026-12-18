@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Actor } from "./actor.ts";
+import { isLead, type Actor } from "./actor.ts";
 import { ReviewError } from "./errors.ts";
 import { isRecord } from "./policy.ts";
 import { lintMerchantReply } from "./reply-lint.ts";
@@ -95,10 +95,7 @@ export function validateAnswerBody(
   if (authorKind === "verified_buyer") return body;
   if (authorKind !== "merchant") invalid("invalid_author_kind");
   const lint = lintMerchantReply(body);
-  if (
-    !lint.clean &&
-    !(actor.kind === "person" && actor.role === "lead" && options?.leadOverride === true)
-  ) {
+  if (!lint.clean && !(isLead(actor) && options?.leadOverride === true)) {
     throw new ReviewError("invalid_content", { reason: "reply_lint_blocked", hits: lint.hits });
   }
   return body;

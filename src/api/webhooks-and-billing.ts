@@ -1,3 +1,4 @@
+import { requireLead } from "../domain/actor.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
@@ -70,11 +71,13 @@ export function createAdminWebhooksAndBillingHandler(deps: AdminWebhooksAndBilli
               endpoints: await outboundWebhooks.listEndpoints(tenantId, actor),
             });
           }
+          requireLead(actor);
           const body = await readJsonBody(request);
           if (!body) throw new ReviewError("invalid_command");
           return jsonResponse(201, await outboundWebhooks.createEndpoint(tenantId, body, actor));
         }
         case "endpoint":
+          requireLead(actor);
           return jsonResponse(
             200,
             await outboundWebhooks.deleteEndpoint(tenantId, matched.id!, actor),
@@ -96,6 +99,7 @@ export function createAdminWebhooksAndBillingHandler(deps: AdminWebhooksAndBilli
         case "subscription":
           return jsonResponse(200, await billing.getSubscription(tenantId));
         case "subscribe": {
+          requireLead(actor);
           const body = await readJsonBody(request);
           if (!body) throw new ReviewError("invalid_command");
           return jsonResponse(

@@ -3,6 +3,7 @@ import { ReviewError } from "./errors.ts";
 const MAX_CSV_COLUMNS = 256;
 const MAX_CSV_FIELD_BYTES = 128 * 1024;
 const MAX_CSV_ROW_BYTES = 1024 * 1024;
+const DEFAULT_CSV_TOTAL_BYTES = 16 * 1024 * 1024;
 const DECODE_SLICE_SIZE = 16 * 1024;
 
 export interface StreamingCsvOptions {
@@ -95,7 +96,7 @@ export async function* streamCsvRecords(
   const maxFieldBytes = csvLimit(options.maxFieldBytes, MAX_CSV_FIELD_BYTES, "maxFieldBytes");
   const maxRowBytes = csvLimit(options.maxRowBytes, MAX_CSV_ROW_BYTES, "maxRowBytes");
   const maxTotalBytes = csvLimit(
-    options.maxTotalBytes,
+    options.maxTotalBytes ?? DEFAULT_CSV_TOTAL_BYTES,
     Number.MAX_SAFE_INTEGER,
     "maxTotalBytes",
     0,

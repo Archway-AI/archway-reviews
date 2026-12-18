@@ -1,6 +1,6 @@
 import type { SenderPort } from "@archwayai/sender-port";
 import type pg from "pg";
-import type { Actor } from "../domain/actor.ts";
+import { isLead, type Actor } from "../domain/actor.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -60,7 +60,7 @@ function checkReplyBody(body: string, actor: Actor, leadOverride?: boolean): str
     throw new ReviewError("invalid_content", { field: "body" });
   }
   const lint = lintMerchantReply(trimmed);
-  if (!lint.clean && !(actor.kind === "person" && actor.role === "lead" && leadOverride === true)) {
+  if (!lint.clean && !(isLead(actor) && leadOverride === true)) {
     throw new ReviewError("invalid_content", {
       reason: "reply_lint_blocked",
       hits: lint.hits,

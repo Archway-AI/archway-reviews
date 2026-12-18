@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { queryObjects } from "node:v8";
 import { describe, expect, it } from "vitest";
 import { ReviewError } from "../../src/domain/errors.ts";
+import { csvRecords } from "../../src/domain/import-key.ts";
 import {
   batchByCountAndBytes,
   streamCsvRecordBatches,
@@ -278,12 +279,87 @@ describe("streaming CSV", () => {
     });
   });
 
+  describe.each([
+    ["ASCII", "x,"],
+    ["escaped quotes", '"a""b",'],
+    ["2-byte UTF-8", "é,"],
+    ["3-byte UTF-8", "雪,"],
+    ["4-byte UTF-8", "😀,"],
+    ["quoted line break", '"a\r\nb",'],
+  ])("row-byte boundary with %s", (_label, lead) => {
+    const maxRowBytes = 1024 * 1024;
+    const columns = 16;
+    const header = Array.from({ length: columns }, (_, index) => `h${index}`).join(",");
+    const rowOf = (bytes: number) => {
+      const fill = bytes - Buffer.byteLength(lead) - (columns - 2);
+      const each = Math.floor(fill / (columns - 1));
+      const cells = Array.from({ length: columns - 1 }, (_, index) =>
+        "x".repeat(index === 0 ? fill - each * (columns - 2) : each),
+      );
+      const row = lead + cells.join(",");
+      expect(Buffer.byteLength(row)).toBe(bytes);
+      return row;
+    };
+
+    it.each([
+      ["LF", "\n"],
+      ["CRLF", "\r\n"],
+    ])("counts every row byte except the %s terminator in both parsers", async (_name, eol) => {
+      const exact = `${header}${eol}${rowOf(maxRowBytes)}${eol}${rowOf(maxRowBytes)}${eol}`;
+      expect([...csvRecords(exact)]).toHaveLength(2);
+      expect(await collect([exact])).toHaveLength(2);
+
+      const over = `${header}${eol}${rowOf(maxRowBytes + 1)}${eol}`;
+      expect(() => [...csvRecords(over)]).toThrow(
+        expect.objectContaining({ detail: { reason: "csv_row_too_large" } }),
+      );
+      await expect(collect([over])).rejects.toMatchObject({
+        detail: { reason: "csv_row_too_large" },
+      });
+    });
+  });
+
+  it("leaves a leading BOM out of the header row's bytes in both parsers", async () => {
+    const maxRowBytes = 1024 * 1024;
+    const columns = 16;
+    const headerOf = (bytes: number) => {
+      const each = Math.floor((bytes - columns) / (columns - 1));
+      const last = bytes - columns - each * (columns - 2);
+      return [
+        "a",
+        ...Array.from({ length: columns - 2 }, () => "h".repeat(each)),
+        "h".repeat(last),
+      ].join(",");
+    };
+    const exact = `\uFEFF${headerOf(maxRowBytes)}\n1,2\n`;
+    expect(Buffer.byteLength(exact)).toBe(3 + maxRowBytes + 5);
+    expect([...csvRecords(exact)].map((row) => row.a)).toEqual(["1"]);
+    expect((await collect([exact])).map((row) => row.record.a)).toEqual(["1"]);
+
+    const over = `\uFEFF${headerOf(maxRowBytes + 1)}\n1,2\n`;
+    expect(() => [...csvRecords(over)]).toThrow(
+      expect.objectContaining({ detail: { reason: "csv_row_too_large" } }),
+    );
+    await expect(collect([over])).rejects.toMatchObject({
+      detail: { reason: "csv_row_too_large" },
+    });
+  });
+
   it("enforces a total raw-byte budget with the BOM and separators included", async () => {
     const input = Buffer.from("\uFEFFh\r\né\r\n");
     expect(await collect([input], { maxTotalBytes: input.length })).toHaveLength(1);
     await expect(collect([input], { maxTotalBytes: input.length - 1 })).rejects.toMatchObject({
       detail: { reason: "csv_total_too_large" },
     });
+  });
+
+  it("caps the total at 16 MiB unless the caller raises it", async () => {
+    const row = `${"x".repeat(1023)}\n`;
+    const overDefault = ["h\n", ...Array.from({ length: 16 * 1024 }, () => row)];
+    await expect(collect(overDefault)).rejects.toMatchObject({
+      detail: { reason: "csv_total_too_large" },
+    });
+    expect(await collect(overDefault, { maxTotalBytes: 17 * 1024 * 1024 })).toHaveLength(16 * 1024);
   });
 
   it("streams 100,000 reviews in 500-row batches with bounded heap growth", async () => {
@@ -327,7 +403,9 @@ describe("streaming CSV", () => {
     let peakRetainedHeap = heapBefore;
     let samplingMs = 0;
     const started = performance.now();
-    for await (const batch of streamCsvRecordBatches(chunks(), 500)) {
+    for await (const batch of streamCsvRecordBatches(chunks(), 500, {
+      maxTotalBytes: 64 * 1024 * 1024,
+    })) {
       if (batches++ === 0) rowsReadAtFirstBatch = emittedInputRows;
       if (batch.length !== 500) badBatches++;
       for (const { rowIndex, record } of batch) {

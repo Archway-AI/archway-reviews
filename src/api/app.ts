@@ -1,4 +1,5 @@
 import type pg from "pg";
+import type { GetEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
@@ -84,6 +85,7 @@ export interface ReviewsAppRouterDeps {
   readonly incentives?: IncentiveService;
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
+  readonly getEntitlements?: GetEntitlements;
   /** Enables `/v1/admin/syndication/*` (retail partner targets, deliveries, GSR eligibility). */
   readonly retailSyndicationDelivery?: RetailSyndicationDeliveryService;
   /** Enables `/v1/admin/shop-app/sync` and `/v1/admin/shop-app/ingest`. */
@@ -98,6 +100,8 @@ export interface ReviewsAppRouterDeps {
   readonly getMediaBlob?: GetMediaBlob;
   readonly publicBaseUrl?: string;
   readonly mediaCacheMaxAgeSec?: number;
+  readonly videoProcessorConfigured?: boolean;
+  readonly canUploadVideo?: (tenantId: string) => Promise<boolean>;
   /** Readiness probe; defaults to `select 1` on `pool`. */
   readonly checkReady?: () => Promise<boolean>;
   /** RFC 9728 metadata served at `/.well-known/oauth-protected-resource` when set. */
@@ -107,6 +111,7 @@ export interface ReviewsAppRouterDeps {
 export function createReviewsAppHandler(
   deps: ReviewsAppRouterDeps,
 ): (request: Request) => Promise<Response> {
+  const entitled = deps.getEntitlements ? { getEntitlements: deps.getEntitlements } : {};
   const publicRead = createPublicReadHandler({
     pool: deps.pool,
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
@@ -114,6 +119,7 @@ export function createReviewsAppHandler(
     ...(deps.mediaCacheMaxAgeSec !== undefined
       ? { mediaCacheMaxAgeSec: deps.mediaCacheMaxAgeSec }
       : {}),
+    videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
   });
   const checkoutBlocks = createCheckoutBlocksHandler({
     cro: deps.cro,
@@ -134,11 +140,14 @@ export function createReviewsAppHandler(
   const adminExperiments = createAdminExperimentsHandler({
     cro: deps.cro,
     authenticate: deps.authenticateAdmin,
+    ...entitled,
   });
   const collection = createCollectionHandler({
     collection: deps.collection,
     requests: deps.requests,
     ...(deps.qaAndAi ? { qaAndAi: deps.qaAndAi } : {}),
+    ...(deps.canUploadVideo ? { canUploadVideo: deps.canUploadVideo } : {}),
+    ...entitled,
   });
   const googleFeed = createGoogleFeedHandler({ feed: deps.feed });
   const mcp = createMcpHttpHandler({ mcp: deps.mcp, authenticate: deps.authenticateAdmin });
@@ -161,12 +170,14 @@ export function createReviewsAppHandler(
         pool: deps.pool,
         productGroups: deps.productGroups,
         authenticate: deps.authenticateAdmin,
+        ...entitled,
       })
     : null;
   const syndicationFeed = deps.syndicationFeed
     ? createSyndicationFeedHandler({
         syndicationFeed: deps.syndicationFeed,
         authenticate: deps.authenticateAdmin,
+        ...entitled,
       })
     : null;
   const shopifyCheckoutBlocks = deps.shopifyCheckout
@@ -182,7 +193,12 @@ export function createReviewsAppHandler(
       })
     : null;
   const publicQaAndAi = deps.qaAndAi
-    ? createPublicQaAndAiHandler({ pool: deps.pool, qaAndAi: deps.qaAndAi, clock: deps.clock })
+    ? createPublicQaAndAiHandler({
+        pool: deps.pool,
+        qaAndAi: deps.qaAndAi,
+        clock: deps.clock,
+        ...entitled,
+      })
     : null;
   const adminQaAndAi = deps.qaAndAi
     ? createAdminQaAndAiHandler({
@@ -190,6 +206,7 @@ export function createReviewsAppHandler(
         authenticate: deps.authenticateAdmin,
         ...(deps.aiSummarizeProvider ? { summarizeProvider: deps.aiSummarizeProvider } : {}),
         ...(deps.aiDraftProvider ? { draftProvider: deps.aiDraftProvider } : {}),
+        ...entitled,
       })
     : null;
   const adminIncentives = deps.incentives
@@ -214,6 +231,7 @@ export function createReviewsAppHandler(
             ? { retailSyndicationDelivery: deps.retailSyndicationDelivery }
             : {}),
           ...(deps.shopAppSync ? { shopAppSync: deps.shopAppSync } : {}),
+          ...entitled,
         })
       : null;
   const customerAccountReviews = deps.customerAccount

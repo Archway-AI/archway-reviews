@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
-import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
+import { requireCapability, type TenantEntitlements } from "../domain/billing.ts";
 import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -72,7 +72,7 @@ export interface CollectionService {
    * Verifies a signed collection link (signature, expiry, and post-erasure revocation) without
    * touching any request body, so upload routes can refuse bad links before buffering bytes.
    */
-  assertLinkActive(token: string): Promise<void>;
+  assertLinkActive(token: string): Promise<{ readonly tenantId: string }>;
   /**
    * Resolves a verified-buyer identity from a signed collection link + unrevoked, non-cancelled,
    * non-test order so buyer-authenticated endpoints (e.g. Q&A answers) derive `customerId` from
@@ -156,6 +156,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       await withTenantTransaction(pool, claims.tenantId, (db) =>
         readLiveOrder(db, claims.tenantId, claims.orderId),
       );
+      return { tenantId: claims.tenantId };
     },
 
     async resolveVerifiedBuyerByToken(token) {
@@ -342,15 +343,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       let strippedMetadata = false;
 
       if (detected === "video") {
-        if (getEntitlements) {
-          const entitlements = await getEntitlements(claims.tenantId);
-          if (!hasCapability(entitlements, "videoReviews")) {
-            throw new ReviewError("actor_not_allowed", {
-              reason: "plan_entitlement_required",
-              capability: "videoReviews",
-            });
-          }
-        }
+        requireCapability(await getEntitlements?.(claims.tenantId), "videoReviews");
         const checked = inspectVideoUpload(bytes);
         if (!checked.ok) {
           throw new ReviewError("invalid_content", { reason: checked.error });

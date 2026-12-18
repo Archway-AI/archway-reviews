@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
-import { MAX_IMAGE_BYTES, MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
+import { MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, detectMediaKind } from "../domain/media-upload.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
@@ -14,6 +15,8 @@ export interface CollectionHandlerDeps {
   /** Max public on-site review posts per IP+shop per 60s window. Default 10. */
   readonly publicRateLimitPerMinute?: number;
   readonly onHoneypotHit?: (meta: { readonly publicKey: string; readonly ip: string }) => void;
+  readonly canUploadVideo?: (tenantId: string) => Promise<boolean>;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 const NO_REFERRER_HEADERS = {
@@ -145,12 +148,12 @@ function pathSegment(raw: string | undefined): string {
 
 function mapError(error: unknown): Response {
   if (error instanceof ReviewError) {
-    if (error.code === "actor_not_allowed") {
-      const detail = isRecord(error.detail) ? error.detail : undefined;
-      if (detail?.reason === "plan_entitlement_required") {
-        return respond(403, { error: "plan_entitlement_required", detail: error.detail });
-      }
-      return respond(401, { error: "invalid_token" });
+    if (error.code === "actor_not_allowed") return respond(401, { error: "invalid_token" });
+    if (error.code === "plan_upgrade_required") {
+      return respond(402, {
+        error: error.code,
+        ...(isRecord(error.detail) ? error.detail : {}),
+      });
     }
     if (error.code === "stale_revision") return respond(410, { error: "expired_token" });
     if (error.code === "not_found") return respond(404, { error: "not_found" });
@@ -175,30 +178,46 @@ function mapError(error: unknown): Response {
  * Reads at most `limit` bytes from the request body stream, cancelling the stream as soon as the
  * running total exceeds it. Returns `null` when the body is over the limit.
  */
-async function readBodyCapped(request: Request, limit: number): Promise<Uint8Array | null> {
-  const declared = Number(request.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > limit) {
-    await request.body?.cancel().catch(() => {});
-    return null;
+const MEDIA_UPLOAD_PATH = /^\/v1\/collect\/[^/]+\/(?:reviews\/[^/]+\/)?media\/?$/;
+const VIDEO_SNIFF_BYTES = 64 * 1024;
+
+export function isMediaUploadPath(pathname: string): boolean {
+  return MEDIA_UPLOAD_PATH.test(pathname);
+}
+
+interface PartialBody {
+  readonly reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  readonly chunks: Uint8Array[];
+  total: number;
+}
+
+async function readUntil(body: PartialBody, byteCount: number): Promise<void> {
+  while (body.reader && body.total < byteCount) {
+    const { done, value } = await body.reader.read();
+    if (done) return;
+    body.chunks.push(value);
+    body.total += value.byteLength;
   }
-  if (!request.body) return new Uint8Array(0);
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
+}
+
+async function sniffMediaKind(body: PartialBody): Promise<ReturnType<typeof detectMediaKind>> {
+  while (body.reader && body.total < VIDEO_SNIFF_BYTES) {
+    const { done, value } = await body.reader.read();
     if (done) break;
-    total += value.byteLength;
-    if (total > limit) {
-      await reader.cancel().catch(() => {});
-      return null;
-    }
-    chunks.push(value);
+    body.chunks.push(value);
+    body.total += value.byteLength;
+    const kind = detectMediaKind(joinChunks(body, VIDEO_SNIFF_BYTES));
+    if (kind !== "unknown") return kind;
   }
-  const out = new Uint8Array(total);
+  return detectMediaKind(joinChunks(body, VIDEO_SNIFF_BYTES));
+}
+
+function joinChunks(body: PartialBody, limit = body.total): Uint8Array {
+  const out = new Uint8Array(Math.min(body.total, limit));
   let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
+  for (const chunk of body.chunks) {
+    if (offset >= out.byteLength) break;
+    out.set(chunk.subarray(0, out.byteLength - offset), offset);
     offset += chunk.byteLength;
   }
   return out;
@@ -327,6 +346,9 @@ export function createCollectionHandler(
         const token = pathSegment(parts[2]);
         const questionId = pathSegment(parts[4]);
         const buyer = await deps.collection.resolveVerifiedBuyerByToken(token);
+        if (!allowsCapability(await deps.getEntitlements?.(buyer.tenantId), "qaAndAi")) {
+          return respond(404, { error: "not_found" });
+        }
         const body = await readJson(request);
         if (
           !body ||
@@ -358,8 +380,7 @@ export function createCollectionHandler(
       if (
         request.method === "POST" &&
         (isNestedMedia || isLegacyMedia) &&
-        parts[0] === "v1" &&
-        parts[1] === "collect"
+        isMediaUploadPath(url.pathname)
       ) {
         const token = pathSegment(parts[2]);
         const reviewId = isNestedMedia
@@ -367,11 +388,33 @@ export function createCollectionHandler(
           : (url.searchParams.get("reviewId") ?? "");
         if (!reviewId) return respond(400, { error: "invalid_content" });
         // Refuse forged, expired, or revoked links before buffering any upload bytes.
-        await deps.collection.assertLinkActive(token);
-        const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
-        const maxBytes = contentType.startsWith("video/") ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
-        const bytes = await readBodyCapped(request, maxBytes);
-        if (!bytes) return respond(413, { error: "file_too_large" });
+        const { tenantId } = await deps.collection.assertLinkActive(token);
+        const contentType =
+          request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
+        const declaredVideo = contentType.startsWith("video/");
+        const videoRefused = async () =>
+          deps.canUploadVideo !== undefined && !(await deps.canUploadVideo(tenantId));
+        const upgradeRequired = () =>
+          respond(402, { error: "plan_upgrade_required", capability: "videoReviews" });
+        if (declaredVideo && (await videoRefused())) return upgradeRequired();
+
+        const body: PartialBody = { reader: request.body?.getReader(), chunks: [], total: 0 };
+        const refuse = async (response: Response) => {
+          await body.reader?.cancel().catch(() => {});
+          return response;
+        };
+        let isVideo = declaredVideo;
+        if (contentType === "" || contentType === "application/octet-stream") {
+          isVideo = (await sniffMediaKind(body)) === "video";
+          if (isVideo && (await videoRefused())) return refuse(upgradeRequired());
+        }
+        const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+        if (Number(request.headers.get("content-length") ?? "") > maxBytes) {
+          return refuse(respond(413, { error: "file_too_large" }));
+        }
+        await readUntil(body, maxBytes + 1);
+        if (body.total > maxBytes) return refuse(respond(413, { error: "file_too_large" }));
+        const bytes = joinChunks(body);
         const saved = await deps.collection.uploadMediaByToken(token, reviewId, bytes);
         return respond(201, saved);
       }
