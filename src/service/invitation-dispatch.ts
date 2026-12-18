@@ -1,0 +1,96 @@
+import type {
+  MailProviderDispatch,
+  SendEmailResult,
+  SendIdempotencyStore,
+} from "@archwayai/sender-port";
+import type pg from "pg";
+import { withTenantTransaction } from "../store/db.ts";
+import {
+  isSuppressedInDb,
+  lockInvitationAddress,
+  type ReviewRequestOrderRow,
+} from "../store/requests.ts";
+
+/** One invitation attempt. Support replies and other simultaneous sends never share this decision. */
+export function invitationDispatch(
+  pool: pg.Pool,
+  order: ReviewRequestOrderRow,
+  requiresConsent: boolean,
+  senderHash: string,
+  provider: MailProviderDispatch,
+  store: SendIdempotencyStore,
+): { marketingProvider: MailProviderDispatch; idempotencyStore: SendIdempotencyStore } {
+  const { tenantId, orderId, customerId, emailHmac } = order;
+  let blocked: "missing_consent" | "unsubscribe" | undefined;
+  const withheld = new Error("Invitation withheld before provider dispatch");
+
+  return {
+    marketingProvider: {
+      provider: provider.provider,
+      async sendRaw(payload) {
+        const started = await withTenantTransaction(pool, tenantId, async (db) => {
+          // A consent change updates this order before the receiver acknowledges it.
+          // Read suppressions in a fresh statement after waiting for any earlier writer.
+          const { rows } = await db.query<{ consent: boolean }>(
+            `select has_marketing_consent as consent from review_request_order
+             where tenant_id=$1 and order_id=$2 and revoked_at is null
+               and customer_id is not distinct from $3 and email_hmac=$4
+             for update`,
+            [tenantId, orderId, customerId, emailHmac],
+          );
+          if (!rows[0]) return { reason: "unsubscribe" } as const;
+          if (requiresConsent && !rows[0].consent) return { reason: "missing_consent" } as const;
+          await lockInvitationAddress(db, tenantId, senderHash);
+          if (await isSuppressedInDb(db, tenantId, emailHmac, customerId, senderHash)) {
+            return { reason: "unsubscribe" } as const;
+          }
+          // Start delivery while holding the row, but release it before waiting for the network.
+          const delivery = provider.sendRaw(payload);
+          void delivery.catch(() => {}); // A fast rejection may precede COMMIT.
+          return { delivery };
+        });
+        if ("reason" in started) {
+          blocked = started.reason;
+          throw withheld;
+        }
+        return started.delivery;
+      },
+    },
+    idempotencyStore: {
+      runOnce(key, run) {
+        return store.runOnce(key, async (ctx) => {
+          let deliveryId: string | undefined;
+          try {
+            return await run({
+              ...ctx,
+              async markDispatchStarted(params) {
+                await ctx.markDispatchStarted(params);
+                deliveryId = params.deliveryId;
+              },
+              async markDispatchUnknown() {
+                // sender-port treats every provider exception as ambiguous. Only this local
+                // refusal is conclusive. Preserve its normal recovery for all other failures.
+                if (!blocked) await ctx.markDispatchUnknown();
+              },
+            });
+          } catch (error) {
+            if (error !== withheld || !blocked || !deliveryId) throw error;
+            const result: SendEmailResult = {
+              ok: false,
+              deliveryId,
+              provider: provider.provider,
+              status: "suppressed",
+              suppressReason: blocked,
+            };
+            await ctx.recordResult(result, {
+              countsForDeliverability: false,
+              sentRecorded: true,
+              eventPublished: true,
+            });
+            return result;
+          }
+        });
+      },
+    },
+  };
+}

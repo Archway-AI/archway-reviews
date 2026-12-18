@@ -58,23 +58,30 @@ export async function lockTenant(db: Db, tenantId: string): Promise<boolean> {
   return (rowCount ?? 0) > 0;
 }
 
-/**
- * Share-locks the tenant row and reports whether the tenant is live. An uninstalled tenant, or
- * one whose redaction was requested or finished, is "inactive". `undefined` means no tenant.
- */
-export async function lockTenantLifecycle(
+/** Lock the lifecycle through the write. A pending redaction takes precedence over uninstall. */
+export async function lockTenantState(
   db: Db,
   tenantId: string,
-): Promise<"active" | "inactive" | undefined> {
-  const { rows } = await db.query<{ inactive: boolean }>(
-    `select (uninstalled_at is not null or redact_requested_at is not null
-             or redacted_at is not null) as inactive
+): Promise<"active" | "uninstalled" | "redacting" | undefined> {
+  const { rows } = await db.query<{ uninstalled: boolean; redacting: boolean }>(
+    `select uninstalled_at is not null as uninstalled,
+            (redact_requested_at is not null or redacted_at is not null) as redacting
      from tenant where id = $1 for share`,
     [tenantId],
   );
   const row = rows[0];
   if (!row) return undefined;
-  return row.inactive ? "inactive" : "active";
+  if (row.redacting) return "redacting";
+  return row.uninstalled ? "uninstalled" : "active";
+}
+
+export async function lockTenantLifecycle(
+  db: Db,
+  tenantId: string,
+): Promise<"active" | "inactive" | undefined> {
+  const state = await lockTenantState(db, tenantId);
+  if (!state) return undefined;
+  return state === "active" ? "active" : "inactive";
 }
 
 /** Throws `not_found` for a missing tenant and `illegal_transition` for an inactive one. */

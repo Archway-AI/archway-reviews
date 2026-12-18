@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   Secret,
   commerceHost,
@@ -7,13 +8,16 @@ import {
   type TokenCustody,
 } from "@archwayai/host-kit";
 import { signedWebhook } from "@archwayai/host-kit/testing";
-import { CaptureMailProvider } from "@archwayai/sender-port";
+import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
+import { CaptureMailProvider, type SendIdempotencyStore } from "@archwayai/sender-port";
 import pg from "pg";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as requestStore from "../../src/store/requests.ts";
 import { verifyCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
+import { receiveEmailOptOut } from "../../src/service/email-opt-out.ts";
 import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
@@ -435,7 +439,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
   });
   afterEach(() => w.close());
 
-  async function enableRequests(tenantId: string) {
+  async function enableRequests(tenantId: string, consentMode = "subscribed_only") {
     const proposal = {
       schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
       requestPolicy: {
@@ -446,7 +450,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
         reminders: 1,
         reminderDelayDays: 7,
         dedupWindowDays: 7,
-        consentMode: "subscribed_only",
+        consentMode,
         senderName: "Test Store",
         senderDomain: "mail.test-store.example.com",
         postalAddress: "100 Main St, Austin, TX 78701",
@@ -459,11 +463,16 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
 
   const hardeningKeyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 
-  function hardeningRequests(capture: CaptureMailProvider, pool: pg.Pool = w.pool) {
+  function hardeningRequests(
+    capture: CaptureMailProvider,
+    pool: pg.Pool = w.pool,
+    idempotencyStore?: SendIdempotencyStore,
+  ) {
     return createRequestService({
       pool,
       clock: w.clock,
       keyring: hardeningKeyring,
+      ...(idempotencyStore ? { idempotencyStore } : {}),
       core: w.core,
       mailProvider: capture,
       senderHmacSecret: "sender-hmac-secret-32bytes-test!",
@@ -474,16 +483,41 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
   function bridgeFor(
     shop: string,
     requests: ReturnType<typeof createRequestService>,
-    custody: TokenCustody = createMemoryTokenCustody(),
-    router = createFetchRouter(),
+    overrides: Pick<
+      Parameters<typeof createHostWebhookBridge>[0],
+      "fetchImpl" | "resolveShopSession"
+    > & {
+      commerceSecret?: string;
+      custody?: TokenCustody;
+      router?: ReturnType<typeof createFetchRouter>;
+    } = {},
   ) {
-    const host = shopifyHost({
+    const {
+      commerceSecret,
+      custody = createMemoryTokenCustody(),
+      router = createFetchRouter(),
+      ...admin
+    } = overrides;
+    const shopify = shopifyHost({
       clientId: "client-id-1",
       clientSecret: new Secret(SHOPIFY_SECRET),
       scopes: ["read_orders", "read_customers", "read_fulfillments"],
       appOrigin: "https://reviews.example.com",
       router,
     });
+    const host = commerceSecret
+      ? commerceHost({
+          deployment: "api.commerce.example.com",
+          origin: "https://api.commerce.example.com",
+          appOrigin: "https://reviews.example.com",
+          scopes: ["read_orders", "read_customers"],
+          router: createFetchRouter(),
+          credentialsFor: (domain) =>
+            domain === shop
+              ? { clientId: "cm-client-1", clientSecret: new Secret(commerceSecret) }
+              : undefined,
+        })
+      : shopify;
     const cro = createCheckoutCroService({
       pool: w.pool,
       clock: w.clock,
@@ -491,6 +525,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       tenantSecret: () => "cro-secret-hardening",
     });
     return createHostWebhookBridge({
+      ...admin,
       host,
       pool: w.pool,
       core: w.core,
@@ -564,12 +599,10 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     const capture = new CaptureMailProvider();
     const requests = hardeningRequests(capture);
     const hostAdmin = createHostAdminStub();
-    const bridge = bridgeFor(
-      shop,
-      requests,
-      custodyHolding(heldToken(shop, w.clock.now())),
-      hostAdmin.router,
-    );
+    const bridge = bridgeFor(shop, requests, {
+      custody: custodyHolding(heldToken(shop, w.clock.now())),
+      router: hostAdmin.router,
+    });
     await seedDelivered(requests, tenantId, "ord-uninst-1", "uninst@example.com");
     const lateOrder = {
       orderId: "ord-uninst-2",
@@ -748,6 +781,352 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     expect(claims).toMatchObject({ ok: true, requestId: first.rows[0]!.id });
   });
 
+  it("orders one-click acknowledgement against the final reminder decision", async () => {
+    const { id: tenantId } = await w.tenant();
+    await enableRequests(tenantId);
+    const events: string[] = [];
+    class Recorder extends CaptureMailProvider {
+      override sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+        events.push("provider started");
+        return super.sendRaw(payload);
+      }
+    }
+    const capture = new Recorder();
+    const requests = hardeningRequests(capture);
+    await seedDelivered(requests, tenantId, "one", "one@example.com");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("first");
+    await requests.recordEngagement(tenantId, "one", "opened");
+    const url = capture.sent[0]!.headers["List-Unsubscribe"]!.slice(1, -1);
+    const token = new URL(url).searchParams.get("token")!;
+    events.length = 0;
+    w.clock.advance(7 * DAY);
+
+    // Pause after the real suppression query has returned, while the reminder still
+    // owns the dispatch claim. Observe either a committed withdrawal or its lock wait.
+    const check = requestStore.isSuppressedInDb;
+    let receipt: Promise<void> | undefined;
+    const spy = vi.spyOn(requestStore, "isSuppressedInDb").mockImplementation(async (...args) => {
+      const result = await check(...args);
+      const [db] = args;
+      if (
+        !receipt &&
+        args[4] &&
+        (
+          await db.query(
+            "select 1 from mail_send_idempotency where tenant_id=$1 and record->>'state'='dispatching'",
+            [tenantId],
+          )
+        ).rowCount
+      ) {
+        receipt = requests.handleOneClickUnsubscribe(token).then((reply) => {
+          if (reply.ok) events.push("withdrawal acknowledged");
+        });
+        const deadline = Date.now() + 3000;
+        while (!events.length) {
+          const waiting = await db.query(
+            "select 1 from pg_locks where not granted and pg_backend_pid()=any(pg_blocking_pids(pid)) limit 1",
+          );
+          if (waiting.rowCount) break;
+          if (Date.now() > deadline) throw new Error("No withdrawal or lock wait observed");
+        }
+      }
+      return result;
+    });
+    try {
+      await requests.processDueJobs("reminder");
+      await receipt;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(events).toEqual(["provider started", "withdrawal acknowledged"]);
+    await seedDelivered(requests, tenantId, "later", "one@example.com");
+    w.clock.advance(8 * DAY);
+    await requests.processDueJobs("after-unsubscribe");
+    expect(capture.sent).toHaveLength(2);
+  });
+
+  it("does not retarget a scheduled invitation to a replacement address", async () => {
+    const { id: tenantId } = await w.tenant();
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    await seedDelivered(requests, tenantId, "changed", "original@example.com", "buyer");
+    await requests.recordOrderCreated(tenantId, {
+      orderId: "changed",
+      email: "other@example.com",
+      customerId: "buyer",
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [],
+    });
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("changed-address");
+    expect(capture.sent).toHaveLength(0);
+    const result = await w.pool.query(
+      "select exit_reason,sent_at from request where tenant_id=$1",
+      [tenantId],
+    );
+    expect(result.rows).toEqual([{ exit_reason: "suppressed", sent_at: null }]);
+  });
+
+  it("keeps a complaint pause when preparing the next invitation", async () => {
+    const { id: tenantId } = await w.tenant();
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    for (let i = 0; i < 3; i++)
+      await seedDelivered(requests, tenantId, "sent-" + i, "buyer" + i + "@example.com");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("sent");
+    expect(capture.sent).toHaveLength(3);
+    for (const sent of capture.sent) {
+      await requests.sender.handleFeedback({
+        workspaceId: tenantId,
+        email: sent.toEmail,
+        kind: "complaint",
+        provider: "capture",
+        providerMessageId: sent.providerMessageId,
+        reputationPool: "marketing",
+      });
+    }
+    const status = await requests.sender.checkMailability({
+      workspaceId: tenantId,
+      email: "next@example.com",
+      stream: "reviews_request",
+      hasMarketingConsent: true,
+    });
+    expect(status).toEqual({ mailable: false, reason: "paused_deliverability" });
+    await seedDelivered(requests, tenantId, "next", "next@example.com");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("after-pause");
+    expect(capture.sent).toHaveLength(3);
+    const denied = await w.pool.query(
+      "select exit_reason,sent_at from request where tenant_id=$1 and order_id='next'",
+      [tenantId],
+    );
+    expect(denied.rows).toEqual([{ exit_reason: "paused", sent_at: null }]);
+  });
+
+  async function replayReceipt(tenantId: string, status: string) {
+    const { rows } = await w.pool.query(
+      "select scoped_key from mail_send_idempotency where tenant_id=$1",
+      [tenantId],
+    );
+    expect(rows).toHaveLength(1);
+    const restarted = createPgSendIdempotencyStore(w.pool, w.clock);
+    const replay = await restarted.runOnce(rows[0].scoped_key, async () => {
+      throw new Error("unexpected second dispatch");
+    });
+    expect(replay).toMatchObject({ ok: false, status });
+  }
+
+  it("releases the order before awaiting a provider and withholds later mail", async () => {
+    const { id: tenantId } = await w.tenant();
+    await enableRequests(tenantId);
+    const workspaceId = randomUUID();
+    const customerId = randomUUID();
+    let accepted = false;
+    class WaitingProvider extends CaptureMailProvider {
+      override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+        const sent = await super.sendRaw(payload);
+        const result = await receiveEmailOptOut(
+          w.pool,
+          { tenantId, workspaceId },
+          {
+            schema: "archway.email.opt_out.v1",
+            workspaceId,
+            customerId,
+            eventId: randomUUID(),
+          },
+          w.clock,
+        );
+        accepted = result === "applied";
+        return sent;
+      }
+    }
+    const capture = new WaitingProvider();
+    const requests = hardeningRequests(capture);
+    await seedDelivered(requests, tenantId, "started", "started@example.com", customerId);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("delivery");
+    expect(accepted).toBe(true);
+    await seedDelivered(requests, tenantId, "later", "started@example.com", customerId);
+    w.clock.advance(8 * DAY);
+    await requests.processDueJobs("after-withdrawal");
+    expect(capture.sent).toHaveLength(1);
+    const { rows } = await w.pool.query(
+      "select record->'result'->>'status' as status from mail_send_idempotency where tenant_id=$1",
+      [tenantId],
+    );
+    expect(rows).toEqual([{ status: "sent" }]);
+  });
+
+  it("keeps a real provider failure unknown without trying delivery a second time", async () => {
+    const { id: tenantId } = await w.tenant();
+    await enableRequests(tenantId);
+    class LostResponse extends CaptureMailProvider {
+      override async sendRaw(
+        payload: Parameters<CaptureMailProvider["sendRaw"]>[0],
+      ): Promise<never> {
+        await super.sendRaw(payload);
+        throw new Error("Provider response lost");
+      }
+    }
+    const capture = new LostResponse();
+    const requests = hardeningRequests(capture);
+    await seedDelivered(requests, tenantId, "unknown", "unknown@example.com", randomUUID());
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("lost-response");
+    w.clock.advance(DAY);
+    await requests.processDueJobs("retry");
+    expect(capture.sent).toHaveLength(1);
+    const { rows } = await w.pool.query(
+      "select record->>'state' as state from mail_send_idempotency where tenant_id=$1",
+      [tenantId],
+    );
+    expect(rows).toEqual([{ state: "unknown" }]);
+    await replayReceipt(tenantId, "unknown");
+  });
+
+  it.each(["existing_customer_optout", "subscribed_only"])(
+    "honors a withdrawal after the dispatch claim and before provider initiation (%s)",
+    async (mode) => {
+      const { id: tenantId } = await w.tenant();
+      await enableRequests(tenantId, mode);
+      const workspaceId = randomUUID();
+      const customerId = randomUUID();
+      const capture = new CaptureMailProvider();
+      const store = createPgSendIdempotencyStore(w.pool, w.clock);
+      let applied = false;
+      const requests = hardeningRequests(capture, w.pool, {
+        runOnce(key, run) {
+          return store.runOnce(key, (ctx) =>
+            run({
+              ...ctx,
+              async markDispatchStarted(params) {
+                await ctx.markDispatchStarted(params);
+                const result = await receiveEmailOptOut(
+                  w.pool,
+                  { tenantId, workspaceId },
+                  {
+                    schema: "archway.email.opt_out.v1",
+                    workspaceId,
+                    customerId,
+                    eventId: randomUUID(),
+                  },
+                  w.clock,
+                );
+                applied = result === "applied";
+              },
+            }),
+          );
+        },
+      });
+      await seedDelivered(requests, tenantId, "claim", "claim@example.com", customerId);
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("withdraw-at-claim");
+      expect(applied).toBe(true);
+      expect(capture.sent).toHaveLength(0);
+      const reason = mode === "subscribed_only" ? "no_consent" : "suppressed";
+      const { rows } = await w.pool.query(
+        "select state,exit_reason,sent_at from request where tenant_id=$1",
+        [tenantId],
+      );
+      expect(rows).toEqual([{ state: "not_requested", exit_reason: reason, sent_at: null }]);
+      const receipt = await w.pool.query(
+        "select record from mail_send_idempotency where tenant_id=$1",
+        [tenantId],
+      );
+      await replayReceipt(tenantId, "suppressed");
+      expect(receipt.rows).toEqual([
+        {
+          record: expect.objectContaining({
+            state: "completed",
+            countsForDeliverability: false,
+            result: expect.objectContaining({ ok: false, status: "suppressed" }),
+          }),
+        },
+      ]);
+      const run = await w.pool.query(
+        "select output_json from workflow_runs where workspace_id=$1",
+        [tenantId],
+      );
+      expect(run.rows).toEqual([{ output_json: { action: "exit", reason } }]);
+    },
+  );
+
+  it.each([
+    ["existing_customer_optout", false, "suppressed"],
+    ["existing_customer_optout", true, "suppressed"],
+    ["subscribed_only", false, "no_consent"],
+    ["subscribed_only", true, "suppressed"],
+  ] as const)(
+    "honors a relay opt-out on dispatch replay (%s, stale order update %s)",
+    async (consentMode, staleOrder, reason) => {
+      const { id: tenantId } = await w.tenant();
+      await enableRequests(tenantId, consentMode);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const customerId = randomUUID();
+      const workspaceId = randomUUID();
+      const email = "opt-out@example.com";
+      await seedDelivered(requests, tenantId, "before", email, customerId);
+      w.clock.advance(7 * DAY);
+
+      // Resume from the durable eligibility checkpoint, including the first-send dedup claim.
+      const checkpoint = await w.pool.query(
+        `insert into workflow_steps (run_id, step_id, status, output_json, completed_at)
+         select run_id, 'evaluate_eligibility', 'completed', '{"action":"send","itemCount":1}', $2
+         from workflow_runs where workspace_id = $1`,
+        [tenantId, w.clock.now()],
+      );
+      expect(checkpoint.rowCount).toBe(1);
+      await w.pool.query("update request set sent_at = $2 where tenant_id = $1", [
+        tenantId,
+        w.clock.now(),
+      ]);
+      const event = {
+        schema: "archway.email.opt_out.v1",
+        eventId: randomUUID(),
+        workspaceId,
+        customerId,
+      };
+      const receive = () => receiveEmailOptOut(w.pool, { tenantId, workspaceId }, event, w.clock);
+      expect(await receive()).toBe("applied");
+      if (staleOrder) {
+        await requests.recordOrderCreated(tenantId, {
+          orderId: "before",
+          customerId,
+          email,
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [],
+        });
+      }
+      await requests.processDueJobs("resume");
+      expect(capture.sent).toHaveLength(0);
+      const { rows } = await w.pool.query(
+        "select state, exit_reason, sent_at from request where tenant_id = $1",
+        [tenantId],
+      );
+      expect(rows).toEqual([{ state: "not_requested", exit_reason: reason, sent_at: null }]);
+      const run = await w.pool.query(
+        "select output_json from workflow_runs where workspace_id = $1",
+        [tenantId],
+      );
+      expect(run.rows).toEqual([{ output_json: { action: "exit", reason } }]);
+
+      w.clock.advance(1000);
+      await requests.handleCustomerConsentUpdate(tenantId, customerId, true, w.clock.now());
+      expect(await receive()).toBe("duplicate");
+      await seedDelivered(requests, tenantId, "after", email, customerId);
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("after-opt-in");
+      expect(capture.sent.map((message) => message.toEmail)).toEqual([email]);
+    },
+  );
+
   it("[5.20] marketing opt-back-in clears host_consent suppressions but keeps unsubscribe/bounce/complaint/erasure", async () => {
     const { id: tenantId } = await w.tenant("consent-optin.myshopify.com");
     const requests = hardeningRequests(new CaptureMailProvider());
@@ -759,7 +1138,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
         )
       ).rows.map((r) => r.reason);
 
-    await requests.handleCustomerConsentUpdate(tenantId, "c-optin", false);
+    await requests.handleCustomerConsentUpdate(tenantId, "c-optin", false, null);
     for (const reason of ["unsubscribe", "bounce", "complaint"]) {
       await w.pool.query(
         "insert into suppression (tenant_id, customer_id, reason, at) values ($1, $2, $3, $4)",
@@ -772,7 +1151,8 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       "host_consent",
       "unsubscribe",
     ]);
-    await requests.handleCustomerConsentUpdate(tenantId, "c-optin", true);
+    w.clock.advance(1000);
+    await requests.handleCustomerConsentUpdate(tenantId, "c-optin", true, w.clock.now());
     expect(await reasons("c-optin")).toEqual(["bounce", "complaint", "unsubscribe"]);
 
     // An erased (redacted) customer opting back in keeps the erasure suppression.
@@ -786,7 +1166,307 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     });
     await requests.recoverRedactionTargets(tenantId, "c-erased");
     await requests.handleCustomerRedact(tenantId, "c-erased", null);
-    await requests.handleCustomerConsentUpdate(tenantId, "c-erased", true);
+    w.clock.advance(1000);
+    await requests.handleCustomerConsentUpdate(tenantId, "c-erased", true, w.clock.now());
     expect(await reasons("c-erased")).toEqual(["host_consent"]);
+  });
+
+  it("honors a verified withdrawal before the first order without trusting the event for identity", async () => {
+    const { id: tenantId } = await w.tenant();
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    const customerId = randomUUID();
+    const binding = { tenantId, workspaceId: randomUUID(), customerId };
+    const event = {
+      schema: "archway.email.opt_out.v1",
+      eventId: randomUUID(),
+      workspaceId: binding.workspaceId,
+      customerId,
+    };
+    const receive = () => receiveEmailOptOut(w.pool, binding, event, w.clock);
+    await expect(
+      receiveEmailOptOut(w.pool, { ...binding, customerId: randomUUID() }, event, w.clock),
+    ).rejects.toMatchObject({ code: "invalid_reference" });
+    const upper = { ...event, customerId: customerId.toUpperCase() };
+    expect(await receiveEmailOptOut(w.pool, binding, upper, w.clock)).toBe("applied");
+    expect(await receive()).toBe("duplicate");
+    await seedDelivered(requests, tenantId, "first", "early@example.com", customerId);
+    await seedDelivered(requests, tenantId, "control", "control@example.com", randomUUID());
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("early-withdrawal");
+    expect(capture.sent.map((mail) => mail.toEmail)).toEqual(["control@example.com"]);
+    await w.pool.query("update tenant set uninstalled_at = now() where id=$1", [tenantId]);
+    await expect(
+      receiveEmailOptOut(w.pool, binding, { ...event, eventId: randomUUID() }, w.clock),
+    ).rejects.toMatchObject({ code: "not_found" });
+    expect(
+      (await w.pool.query("select 1 from email_opt_out_inbox where tenant_id=$1", [tenantId]))
+        .rowCount,
+    ).toBe(1);
+  });
+
+  it("accepts withdrawals after uninstall until shop redaction begins", async () => {
+    const shop = "withdraw-after-uninstall.myshopify.com";
+    const { id: tenantId } = await w.core.createTenant({ host: "commerce", shopKey: shop });
+    const requests = hardeningRequests(new CaptureMailProvider());
+    const secret = "cm_per_shop_secret_32bytes_test!";
+    const bridge = bridgeFor(shop, requests, { commerceSecret: secret });
+    await requests.handleAppUninstalled(tenantId);
+    async function withdraw() {
+      const customerId = randomUUID();
+      const delivery = signedWebhook({
+        secret,
+        topic: "customers_email_marketing_consent/update",
+        shopDomain: shop,
+        webhookId: randomUUID(),
+        triggeredAt: w.clock.now(),
+        body: { customer_id: customerId, email_marketing_consent: { state: "unsubscribed" } },
+      });
+      const response = await bridge.receive({ rawBody: delivery.body, headers: delivery.headers });
+      expect(response.status).toBe(200);
+      return (
+        await w.pool.query(
+          "select 1 from suppression where tenant_id=$1 and customer_id=$2 and reason='host_consent'",
+          [tenantId, customerId],
+        )
+      ).rowCount;
+    }
+    expect(await withdraw()).toBe(1);
+    await w.pool.query("update tenant set redact_requested_at = now() where id=$1", [tenantId]);
+    expect(await withdraw()).toBe(0);
+  });
+
+  it("keeps a pre-order withdrawal when a Commerce opt-in arrives after uninstall", async () => {
+    const shop = "consent-commerce.myshopify.com";
+    const { id: tenantId } = await w.core.createTenant({ host: "commerce", shopKey: shop });
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    const secret = "cm_per_shop_secret_32bytes_test!";
+    const bridge = bridgeFor(shop, requests, { commerceSecret: secret });
+    const customerId = randomUUID();
+    const workspaceId = randomUUID();
+    const event = {
+      schema: "archway.email.opt_out.v1",
+      eventId: randomUUID(),
+      workspaceId,
+      customerId,
+    };
+    await receiveEmailOptOut(w.pool, { tenantId, workspaceId, customerId }, event, w.clock);
+    await requests.handleAppUninstalled(tenantId);
+    w.clock.advance(1000);
+    const delivery = signedWebhook({
+      secret,
+      topic: "customers_email_marketing_consent/update",
+      shopDomain: shop,
+      triggeredAt: w.clock.now(),
+      body: {
+        customer_id: customerId,
+        email_marketing_consent: {
+          state: "subscribed",
+          consent_updated_at: w.clock.now().toISOString(),
+        },
+      },
+    });
+    const response = await bridge.receive({ rawBody: delivery.body, headers: delivery.headers });
+    expect(response.status).toBe(200);
+    const result = await w.pool.query(
+      "select 1 from suppression where tenant_id=$1 and customer_id=$2 and reason='host_consent'",
+      [tenantId, customerId],
+    );
+    expect(result.rowCount).toBe(1);
+  });
+
+  it("matches an uppercase Commerce withdrawal to the original customer before dispatch", async () => {
+    const shop = "consent-commerce.myshopify.com";
+    const { id: tenantId } = await w.core.createTenant({ host: "commerce", shopKey: shop });
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    const secret = "cm_per_shop_secret_32bytes_test!";
+    const bridge = bridgeFor(shop, requests, { commerceSecret: secret });
+    const customerId = "af2a31ad-ead1-4678-a80b-3e328f1c496a";
+    const email = "consent@example.com";
+    await seedDelivered(requests, tenantId, "withdrawn", email, customerId);
+    await seedDelivered(requests, tenantId, "other", "eligible@example.com", randomUUID());
+    const delivery = signedWebhook({
+      secret,
+      topic: "customers_email_marketing_consent/update",
+      shopDomain: shop,
+      triggeredAt: w.clock.now(),
+      body: {
+        customer_id: customerId.toUpperCase(),
+        email_marketing_consent: { state: "unsubscribed" },
+      },
+    });
+    const response = await bridge.receive({ rawBody: delivery.body, headers: delivery.headers });
+    expect(response.status).toBe(200);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("uppercase-withdrawal");
+    expect(capture.sent.map((mail) => mail.toEmail)).toEqual(["eligible@example.com"]);
+  });
+
+  it("keeps a relay withdrawal until Commerce proves a later opt-in", async () => {
+    const shop = "consent-commerce.myshopify.com";
+    const { id: tenantId } = await w.core.createTenant({ host: "commerce", shopKey: shop });
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    const secret = "cm_per_shop_secret_32bytes_test!";
+    const bridge = bridgeFor(shop, requests, { commerceSecret: secret });
+    const customerId = randomUUID();
+    const email = "consent@example.com";
+    await seedDelivered(requests, tenantId, "withdrawn", email, customerId);
+    const workspaceId = randomUUID();
+    const event = {
+      schema: "archway.email.opt_out.v1",
+      eventId: randomUUID(),
+      workspaceId,
+      customerId,
+    };
+    const withdraw = () => receiveEmailOptOut(w.pool, { tenantId, workspaceId }, event, w.clock);
+    const stale = w.clock.now();
+    w.clock.advance(1000);
+    expect(await withdraw()).toBe("applied");
+    const withdrawn = w.clock.now();
+    w.clock.advance(1000);
+    const state = async () =>
+      (
+        await w.pool.query(
+          `select has_marketing_consent as consent,
+             (select count(*)::int from suppression where tenant_id=$1 and customer_id=$2
+               and reason='host_consent') as suppressed
+           from review_request_order where tenant_id=$1 and customer_id=$2`,
+          [tenantId, customerId],
+        )
+      ).rows;
+    const blocked = [{ consent: false, suppressed: 1 }];
+    async function subscribe(consentUpdatedAt: string | null | undefined) {
+      const delivery = signedWebhook({
+        secret,
+        topic: "customers_email_marketing_consent/update",
+        shopDomain: shop,
+        triggeredAt: w.clock.now(),
+        body: {
+          customer_id: customerId,
+          email_marketing_consent: { state: "subscribed", consent_updated_at: consentUpdatedAt },
+        },
+      });
+      return bridge.receive({ rawBody: delivery.body, headers: delivery.headers });
+    }
+    for (const proof of [
+      stale.toISOString(),
+      withdrawn.toISOString(),
+      undefined,
+      null,
+      "invalid",
+      new Date(w.clock.now().getTime() + DAY).toISOString(),
+    ]) {
+      expect((await subscribe(proof)).status).toBe(200);
+      expect(await state()).toEqual(blocked);
+    }
+    for (const proof of [null, stale, withdrawn, new Date("invalid")]) {
+      await requests.handleCustomerConsentUpdate(tenantId, customerId, true, proof);
+      expect(await state()).toEqual(blocked);
+    }
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("withdrawn");
+    expect(capture.sent).toHaveLength(0);
+    expect((await subscribe(w.clock.now().toISOString())).status).toBe(200);
+    expect(await withdraw()).toBe("duplicate");
+    expect(await state()).toEqual([{ consent: true, suppressed: 0 }]);
+    await seedDelivered(requests, tenantId, "resubscribed", email, customerId);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("resubscribed");
+    expect(capture.sent.map((message) => message.toEmail)).toEqual([email]);
+  });
+
+  it("verifies Shopify opt-in against the exact customer in the tenant's Admin session", async () => {
+    const shop = "consent-proof.myshopify.com";
+    const { id: tenantId } = await w.tenant(shop);
+    const requests = hardeningRequests(new CaptureMailProvider());
+    const customerId = "9007199254740993";
+    const gid = `gid://shopify/Customer/${customerId}`;
+    await requests.handleCustomerConsentUpdate(tenantId, customerId, false, null);
+    const stale = w.clock.now().toISOString();
+    w.clock.advance(1000);
+    const fresh = w.clock.now().toISOString();
+    let marketingUpdatedAt: string | null = stale;
+    let marketingState = "SUBSCRIBED";
+    let sessionAvailable = true;
+    let id = gid;
+    let reads = 0;
+    const bridge = bridgeFor(shop, requests, {
+      resolveShopSession: async (tenant) =>
+        sessionAvailable && tenant === tenantId
+          ? {
+              graphqlEndpoint: `https://${shop}/admin/api/{version}/graphql.json`,
+              accessToken: "test",
+            }
+          : null,
+      fetchImpl: async (_, init) => {
+        const { query, variables } = JSON.parse(String(init?.body));
+        expect(variables.id).toBe(gid);
+        expect(query).toContain("marketingUpdatedAt");
+        reads++;
+        return Response.json({
+          data: { customer: { id, defaultEmailAddress: { marketingState, marketingUpdatedAt } } },
+        });
+      },
+    });
+    async function subscribe(customer: string | number = customerId) {
+      const delivery = signedWebhook({
+        secret: SHOPIFY_SECRET,
+        topic: "customers_email_marketing_consent/update",
+        shopDomain: shop,
+        triggeredAt: w.clock.now(),
+        body: { customer_id: customer, state: "subscribed", consent_updated_at: fresh },
+      });
+      const response = await bridge.receive({ rawBody: delivery.body, headers: delivery.headers });
+      expect(response.status).toBe(200);
+      const result = await w.pool.query(
+        "select 1 from suppression where tenant_id=$1 and customer_id=$2",
+        [tenantId, customerId],
+      );
+      return result.rowCount;
+    }
+    expect(await subscribe(Number(customerId))).toBe(1);
+    expect(reads).toBe(0);
+    expect(await subscribe()).toBe(1);
+    marketingUpdatedAt = null;
+    expect(await subscribe()).toBe(1);
+    marketingUpdatedAt = fresh;
+    id = "gid://shopify/Customer/99";
+    expect(await subscribe()).toBe(1);
+    id = gid;
+    marketingState = "UNSUBSCRIBED";
+    expect(await subscribe()).toBe(1);
+    marketingState = "SUBSCRIBED";
+    expect(await subscribe()).toBe(0);
+    expect(reads).toBe(5);
+
+    const optOut = signedWebhook({
+      secret: SHOPIFY_SECRET,
+      topic: "customers_email_marketing_consent/update",
+      shopDomain: shop,
+      body: { customer_id: customerId, email_marketing_consent: { state: "unsubscribed" } },
+    });
+    const deliver = () => bridge.receive({ rawBody: optOut.body, headers: optOut.headers });
+    marketingState = "UNSUBSCRIBED";
+    sessionAvailable = false;
+    expect((await deliver()).status).toBe(500);
+    sessionAvailable = true;
+    marketingState = "";
+    expect((await deliver()).status).toBe(500);
+    marketingState = "UNSUBSCRIBED";
+    expect((await deliver()).status).toBe(200);
+    expect((await deliver()).status).toBe(200);
+    expect(reads).toBe(7);
+    const suppressions = await w.pool.query(
+      "select reason from suppression where tenant_id=$1 and customer_id=$2",
+      [tenantId, customerId],
+    );
+    expect(suppressions.rows).toEqual([{ reason: "host_consent" }]);
   });
 });

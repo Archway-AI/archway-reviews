@@ -30,6 +30,7 @@ begin
         'review_media_video_cleanup',
         'review_affiliation_change',
         'review_affiliation_command',
+        'email_opt_out_inbox',
         'schema_migrations'
       )
   loop
@@ -41,7 +42,7 @@ begin
     from reviews_app;
   -- Strictly append-only tables take inserts and reads only.
   revoke update, delete on
-    public.config_apply_receipt, public.publish_policy, public.request_policy,
+    public.config_apply_receipt, public.email_opt_out_inbox, public.publish_policy, public.request_policy,
     public.tenant_profile_revision, public.erasure_tombstone, public.review_affiliation_command
     from reviews_app;
   -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.

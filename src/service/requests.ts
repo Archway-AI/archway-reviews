@@ -16,6 +16,7 @@ import {
 } from "@archwayai/sender-port";
 import { PostgresWorkflowRunner, type SqlClient } from "@archwayai/workflow-kit";
 import type pg from "pg";
+import { invitationDispatch } from "./invitation-dispatch.ts";
 import type { TenantEntitlements } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
@@ -30,7 +31,6 @@ import {
   cancelOpenRequestsForEmailOrCustomer,
   cancelOpenRequestsForTenant,
   claimRequestSend,
-  clearHostConsentSuppressions,
   distinctEmailKeyIdsForRequests,
   findRequestById,
   findRequestByOrderStep,
@@ -39,6 +39,7 @@ import {
   insertLegacySuppression,
   insertRequestRow,
   isSuppressedInDb,
+  lockInvitationAddress,
   isTenantUninstalled,
   markOrderTimestamp,
   markRequestEngagement,
@@ -49,12 +50,12 @@ import {
   revokeRequestOrdersForRedaction,
   scrubRequestOrdersForCustomer,
   scrubRequestsForRedaction,
-  updateCustomerConsentOnOrders,
+  applyCustomerConsentUpdate,
   updateRequestState,
   upsertRequestOrder,
   type OrderLineItemMeta,
 } from "../store/requests.ts";
-import { assertTenantActive } from "../store/tenants.ts";
+import { assertTenantActive, lockTenantState } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sender-stores.ts";
 
@@ -114,6 +115,7 @@ function createPgSuppressionStore(pool: pg.Pool): SuppressionStore {
       if (!isUuid(record.workspaceId)) return false;
       const severity = SUPPRESSION_SEVERITY[record.reason] ?? 1;
       return withTenantTransaction(pool, record.workspaceId, async (db) => {
+        await lockInvitationAddress(db, record.workspaceId, record.emailHmac);
         const { rowCount } = await db.query(
           `insert into mail_suppression_v2 (tenant_id, email_hmac, reason, severity, source, suppressed_at)
            values ($1, $2, $3, $4, $5, $6)
@@ -175,6 +177,7 @@ export interface RequestService {
     tenantId: string,
     customerId: string,
     subscribed: boolean,
+    consentAt: Date | null,
   ): Promise<void>;
   /**
    * Revokes every collection link for a redacted customer's orders (and any listed order) and
@@ -228,14 +231,30 @@ export interface RequestService {
   }>;
 }
 
+// Updating sender details must preserve delivery counts, pauses and feedback deduplication.
+class RequestDeliverability extends InMemoryTenantDeliverabilityStore {
+  private readonly addresses = new Map<string, string>();
+
+  setPostalAddress(tenantId: string, address: string | null | undefined) {
+    if (address?.trim()) this.addresses.set(tenantId, address.trim());
+    else this.addresses.delete(tenantId);
+  }
+
+  override async getStats(tenantId: string) {
+    const stats = await super.getStats(tenantId);
+    const address = this.addresses.get(tenantId);
+    return address ? { ...stats, physicalPostalAddress: address } : stats;
+  }
+}
+
 export function createRequestService(deps: RequestServiceDeps): RequestService {
   const { pool, clock, keyring, senderHmacSecret, appBaseUrl, getEntitlements } = deps;
   const mailProvider = deps.mailProvider ?? new CaptureMailProvider();
   const suppressions = createPgSuppressionStore(pool);
-  const deliverability = new InMemoryTenantDeliverabilityStore({
+  const deliverability = new RequestDeliverability({
     now: () => clock.now().getTime(),
   });
-  const sender = new UnifiedSenderService({
+  const senderOptions = {
     hmacSecret: senderHmacSecret,
     suppressions,
     deliverability,
@@ -245,7 +264,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     defaultUnsubscribeBaseUrl: `${appBaseUrl.replace(/\/+$/, "")}/v1/unsubscribe`,
     now: () => clock.now().getTime(),
     ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
-  });
+  };
+  const sender = new UnifiedSenderService(senderOptions);
 
   const workflowSql: SqlClient = {
     async query<R extends Record<string, unknown> = Record<string, unknown>>(
@@ -499,17 +519,22 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
-          if (await isTenantUninstalled(db, tenantId)) return "uninstalled" as const;
+          if (await isTenantUninstalled(db, tenantId)) return "paused" as const;
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
-          return {
-            order: await readRequestOrder(db, tenantId, orderId),
-            firstRequestId: firstReq?.id ?? requestId,
-          };
+          const order = await readRequestOrder(db, tenantId, orderId);
+          // A delayed order update can restore stale consent after a customer-keyed opt-out.
+          if (order && (await isSuppressedInDb(db, tenantId, order.emailHmac, order.customerId))) {
+            if (policy.consentMode === "subscribed_only" && !order.hasMarketingConsent) {
+              return "no_consent" as const;
+            }
+            return "suppressed" as const;
+          }
+          return { order, firstReq };
         });
-        if (loaded === "uninstalled") {
-          return { ok: false as const, reason: "paused" as RequestExitReason };
+        if (typeof loaded === "string") {
+          return { ok: false as const, reason: loaded };
         }
-        const { order, firstRequestId } = loaded;
+        const { order, firstReq } = loaded;
         if (
           !order ||
           order.revokedAt !== null ||
@@ -526,10 +551,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           order.recipientEmailEnc,
         );
 
-        deliverability.seed(tenantId, {
-          status: "active",
-          ...(policy.postalAddress ? { physicalPostalAddress: policy.postalAddress } : {}),
-        });
+        if (
+          !firstReq?.emailHmac ||
+          !firstReq.emailKeyId ||
+          emailHmac(keyring, tenantId, toEmail, firstReq.emailKeyId).hmac !== firstReq.emailHmac
+        ) {
+          return { ok: false as const, reason: "suppressed" as RequestExitReason };
+        }
+        const firstRequestId = firstReq.id;
+        deliverability.setPostalAddress(tenantId, policy.postalAddress);
 
         const nowSec = Math.floor(now.getTime() / 1000);
         const linkToken = mintCollectionLinkToken(
@@ -548,7 +578,18 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
         const fromName = policy.senderName ?? "Store Reviews";
-        const result = await sender.send({
+        const invitationSender = new UnifiedSenderService({
+          ...senderOptions,
+          ...invitationDispatch(
+            pool,
+            order,
+            policy.consentMode === "subscribed_only",
+            senderEmailHash,
+            mailProvider,
+            senderOptions.idempotencyStore,
+          ),
+        });
+        const result = await invitationSender.send({
           idempotencyKey: `reviews:${requestId}:${step}`,
           workspaceId: tenantId,
           tenantKey: tenantId,
@@ -576,6 +617,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             ok: true as const,
             providerMessageId: result.providerMessageId ?? result.deliveryId,
           };
+        }
+        if (result.status === "paused_deliverability") {
+          return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const mappedReason: RequestExitReason =
           result.suppressReason === "missing_consent"
@@ -646,6 +690,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         return null;
       });
     });
+
+    if (!sendOutcome.ok) return { action: "exit" as const, reason: sendOutcome.reason };
 
     if (reminderToSchedule) {
       await runner.start({
@@ -722,22 +768,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       });
     },
 
-    async handleCustomerConsentUpdate(tenantId, customerId, subscribed) {
+    async handleCustomerConsentUpdate(tenantId, customerId, subscribed, consentAt) {
       const now = clock.now();
       await withTenantTransaction(pool, tenantId, async (db) => {
-        await updateCustomerConsentOnOrders(db, tenantId, customerId, subscribed, now);
-        if (subscribed) {
-          await clearHostConsentSuppressions(db, tenantId, customerId);
-        } else {
-          await insertLegacySuppression(db, {
-            tenantId,
-            emailHmac: null,
-            emailKeyId: null,
-            customerId,
-            reason: "host_consent",
-            at: now,
-          });
-        }
+        const state = await lockTenantState(db, tenantId);
+        if (state !== "active" && !(state === "uninstalled" && !subscribed)) return;
+        await applyCustomerConsentUpdate(db, tenantId, customerId, subscribed, now, consentAt);
       });
     },
 

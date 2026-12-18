@@ -20,6 +20,7 @@ import { mapShopifySubscriptionStatus } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
 import { deletePreRedactionGrant } from "../store/token-custody.ts";
@@ -36,6 +37,23 @@ import type { RequestService } from "./requests.ts";
 import type { ReviewCore } from "./review-core.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 import { planFromShopifySubscriptionName, type BillingService } from "./webhooks-and-billing.ts";
+
+const CUSTOMER_CONSENT_QUERY = `query ArchwayCustomerConsent($id: ID!) {
+  customer(id: $id) {
+    id
+    defaultEmailAddress { marketingState marketingUpdatedAt }
+  }
+}`;
+
+interface CustomerConsentPayload {
+  readonly customer?: {
+    readonly id: string;
+    readonly defaultEmailAddress?: {
+      readonly marketingState?: string | null;
+      readonly marketingUpdatedAt?: string | null;
+    } | null;
+  } | null;
+}
 
 const ACTIVE_SUBSCRIPTIONS_QUERY = `query ArchwayVerifyActiveSubscriptions {
   currentAppInstallation {
@@ -161,6 +179,22 @@ function parseJsonObject(rawBody: string): Record<string, unknown> | null {
   }
 }
 
+function consentTimestamp(value: unknown): Date | null {
+  // Date.parse alone accepts local times and normalizes impossible dates.
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(
+      value,
+    )
+  ) {
+    return null;
+  }
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  const day = value.slice(0, 10);
+  return new Date(day).toISOString().startsWith(day) ? date : null;
+}
+
 const EXPERIMENT_ATTR_PREFIX = "archway_exp_";
 
 function extractCheckoutExperiments(order: Record<string, unknown>): Record<string, string> {
@@ -263,6 +297,10 @@ function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
  */
 export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookReceiver {
   const hostKind = deps.host.id === "commerce" ? "commerce" : "shopify";
+  function hostCustomerId(id: string): string {
+    return hostKind === "commerce" && isUuid(id) ? canonicalUuid(id) : id;
+  }
+
   const deliveryScope = new AsyncLocalStorage<DeliveryScope>();
   const fetchImpl: typeof fetch = deps.fetchImpl ?? ((input, init) => fetch(input, init));
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
@@ -362,11 +400,12 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       return key;
     },
     erase: async (req) => {
+      const customerId = hostCustomerId(req.customerId);
       const tenantId = resolveReviewsTenantId(req.tenant);
       if (req.kind === "customer_redact") {
         const targets = await deps.requests.recoverRedactionTargets(
           tenantId,
-          req.customerId,
+          customerId,
           req.ordersToRedact,
         );
         const orderIds = [...new Set([...(req.ordersToRedact ?? []), ...targets.orderIds])];
@@ -391,7 +430,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
                  or payload_json->>'orderId' = any($4::text[])
                  or payload_json->>'order_id' = any($4::text[])
                )`,
-            [tenantId, req.customerId, [...reviewIds], [...redactedOrderIds]],
+            [tenantId, customerId, [...reviewIds], [...redactedOrderIds]],
           );
           if (redactedOrderIds.length === 0) return;
           const delAttr = await db.query<{ cartToken: string | null }>(
@@ -415,7 +454,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
 
         const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
           tenantId,
-          req.customerId,
+          customerId,
           [...emails],
           orderIds,
           { onOrdersScrubbed: scrubOrderRecords },
@@ -424,15 +463,15 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           ...new Set([
             ...orderIds,
             ...scrubbedOrderIds,
-            ...(await deps.core.redactionOrderIds(tenantId, req.customerId, [...emails])),
+            ...(await deps.core.redactionOrderIds(tenantId, customerId, [...emails])),
           ]),
         ];
 
         const erasedReviewIds = new Set<string>();
-        for (const id of await deps.core.eraseReviewsForCustomer(tenantId, req.customerId)) {
+        for (const id of await deps.core.eraseReviewsForCustomer(tenantId, customerId)) {
           erasedReviewIds.add(id);
         }
-        await deps.qaAndAi?.eraseQaForCustomer(tenantId, req.customerId);
+        await deps.qaAndAi?.eraseQaForCustomer(tenantId, customerId);
         for (const email of emails) {
           for (const id of await deps.core.eraseReviewsForEmail(tenantId, email)) {
             erasedReviewIds.add(id);
@@ -462,13 +501,13 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
             `select id, product_id as "productId", state, submitted_at as "submittedAt"
              from review
              where tenant_id = $1 and author_customer_id = $2`,
-            [tenantId, req.customerId],
+            [tenantId, customerId],
           );
           return res.rows;
         });
         await deps.onDataRequest?.({
           tenantId,
-          customerId: req.customerId,
+          customerId,
           ...(req.dataRequestId ? { dataRequestId: req.dataRequestId } : {}),
           reviews: rows,
         });
@@ -502,7 +541,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const customer = isRecord(body.customer) ? body.customer : null;
         const customerId =
           customer && customer.id !== undefined && customer.id !== null
-            ? String(customer.id)
+            ? hostCustomerId(String(customer.id))
             : null;
         const email =
           typeof body.email === "string"
@@ -597,18 +636,46 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
         if (!body) return;
-        const customerId =
-          body.customer_id !== undefined && body.customer_id !== null
-            ? String(body.customer_id)
-            : "";
+        const rawId = body.customer_id;
+        if (typeof rawId !== "string" && !Number.isSafeInteger(rawId)) return;
+        const customerId = hostCustomerId(String(rawId));
         if (!customerId) return;
         const consent = isRecord(body.email_marketing_consent)
-          ? body.email_marketing_consent.state
-          : body.state;
+          ? body.email_marketing_consent
+          : body;
+        if (typeof consent.state !== "string") return;
+        const subscribed = consent.state === "subscribed";
+        let updatedAt = consent.consent_updated_at;
+        // Shopify signs the body but not the shop header. Treat it only as
+        // a request to verify this exact customer through the tenant's session.
+        if (hostKind === "shopify") {
+          if (!/^[1-9]\d*$/.test(customerId)) return;
+          const session = await deps.resolveShopSession?.(tenantId);
+          if (!session) throw new Error("Customer consent verification unavailable");
+          const id = `gid://shopify/Customer/${customerId}`;
+          const { customer } = await postAdminGraphql<CustomerConsentPayload>(
+            fetchImpl,
+            session,
+            apiVersion,
+            CUSTOMER_CONSENT_QUERY,
+            { id },
+          );
+          const email = customer?.defaultEmailAddress;
+          if (customer?.id !== id) return;
+          if (!email?.marketingState) {
+            if (!subscribed) throw new Error("Customer withdrawal verification unavailable");
+            return;
+          }
+          if ((email.marketingState === "SUBSCRIBED") !== subscribed) return;
+          updatedAt = email.marketingUpdatedAt;
+        } else if (event.claimed.proof !== "signature") {
+          return;
+        }
         await deps.requests.handleCustomerConsentUpdate(
           tenantId,
           customerId,
-          consent === "subscribed",
+          subscribed,
+          consentTimestamp(updatedAt),
         );
       },
 

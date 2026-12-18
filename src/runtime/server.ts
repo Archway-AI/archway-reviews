@@ -283,6 +283,20 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     }
     const cookies = response.headers.getSetCookie();
     if (cookies.length) res.setHeader("set-cookie", cookies);
+    if (
+      unreadStream &&
+      response.status >= 400 &&
+      input instanceof Request &&
+      input.body &&
+      !input.body.locked &&
+      Number(req.headers["content-length"]) <= MAX_VIDEO_BYTES
+    ) {
+      // Send the rejection now, then discard in-flight upload bytes before closing the socket.
+      res.flushHeaders();
+      await input.body
+        .pipeTo(new WritableStream(), { signal: AbortSignal.timeout(1000), preventCancel: true })
+        .catch(() => undefined);
+    }
     if (response.body) await pipeline(Readable.fromWeb(response.body), res);
     else res.end();
     if (unreadStream && !req.destroyed) req.destroy();

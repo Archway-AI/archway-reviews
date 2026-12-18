@@ -377,7 +377,7 @@ describe("PR #16 security audit hardening suite", () => {
     }
   });
 
-  it("grants the app role every table and tenant lookup through scripts/grant-app-role.sql, without delete on the video cleanup queue or writes to schema_migrations", async () => {
+  it("reapplying app grants preserves tenant lookups and repairs excess queue, ledger and opt-out privileges", async () => {
     const script = readFileSync(
       new URL("../../scripts/grant-app-role.sql", import.meta.url),
       "utf8",
@@ -392,6 +392,7 @@ describe("PR #16 security audit hardening suite", () => {
       end $$;`);
     await w.pool.query("grant delete on public.review_media_video_cleanup to reviews_app");
     await w.pool.query("grant insert, update, delete on public.schema_migrations to reviews_app");
+    await w.pool.query("grant update, delete on public.email_opt_out_inbox to reviews_app");
     await w.pool.query(
       `grant update, delete on public.review_affiliation_change, public.review_affiliation_command,
        public.config_apply_receipt to reviews_app`,
@@ -399,22 +400,27 @@ describe("PR #16 security audit hardening suite", () => {
     await w.pool.query(script);
     await w.pool.query(script);
 
-    const { rows } = await w.pool.query<{ relname: string; usable: boolean; deletable: boolean }>(
+    const { rows } = await w.pool.query<{
+      relname: string;
+      readable: boolean;
+      insertable: boolean;
+      updatable: boolean;
+      deletable: boolean;
+    }>(
       `select relname,
-         has_table_privilege('reviews_app', oid, 'select')
-           and has_table_privilege('reviews_app', oid, 'insert')
-           and has_table_privilege('reviews_app', oid, 'update') as usable,
+         has_table_privilege('reviews_app', oid, 'select') as readable,
+         has_table_privilege('reviews_app', oid, 'insert') as insertable,
+         has_table_privilege('reviews_app', oid, 'update') as updatable,
          has_table_privilege('reviews_app', oid, 'delete') as deletable
-       from pg_class where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace`,
+       from pg_class where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace
+       order by relname collate "C"`,
     );
     expect(rows.length).toBeGreaterThan(50);
-    expect(
-      rows
-        .filter((row) => !row.usable)
-        .map((row) => row.relname)
-        .toSorted(),
-    ).toEqual([
+    expect(rows.filter((r) => !r.readable)).toEqual([]);
+    expect(rows.filter((r) => !r.insertable).map((r) => r.relname)).toEqual(["schema_migrations"]);
+    expect(rows.filter((r) => !r.updatable).map((r) => r.relname)).toEqual([
       "config_apply_receipt",
+      "email_opt_out_inbox",
       "erasure_tombstone",
       "publish_policy",
       "request_policy",
@@ -422,14 +428,10 @@ describe("PR #16 security audit hardening suite", () => {
       "schema_migrations",
       "tenant_profile_revision",
     ]);
-    expect(
-      rows
-        .filter((row) => !row.deletable)
-        .map((row) => row.relname)
-        .toSorted(),
-    ).toEqual([
+    expect(rows.filter((r) => !r.deletable).map((r) => r.relname)).toEqual([
       "config_apply_receipt",
       "decision",
+      "email_opt_out_inbox",
       "erasure_tombstone",
       "publish_policy",
       "request_policy",
@@ -450,27 +452,6 @@ describe("PR #16 security audit hardening suite", () => {
     expect(configReceipts.rows).toEqual([
       { privilege: "select", held: true },
       { privilege: "insert", held: true },
-      { privilege: "update", held: false },
-      { privilege: "delete", held: false },
-    ]);
-    const receipts = await w.pool.query<{ privilege: string; held: boolean }>(
-      `select privilege,
-         has_table_privilege('reviews_app', 'public.review_affiliation_command', privilege) as held
-       from unnest(array['select', 'insert', 'update', 'delete']) as privilege`,
-    );
-    expect(receipts.rows).toEqual([
-      { privilege: "select", held: true },
-      { privilege: "insert", held: true },
-      { privilege: "update", held: false },
-      { privilege: "delete", held: false },
-    ]);
-    const ledger = await w.pool.query<{ privilege: string; held: boolean }>(
-      `select privilege, has_table_privilege('reviews_app', 'public.schema_migrations', privilege) as held
-       from unnest(array['select', 'insert', 'update', 'delete']) as privilege`,
-    );
-    expect(ledger.rows).toEqual([
-      { privilege: "select", held: true },
-      { privilege: "insert", held: false },
       { privilege: "update", held: false },
       { privilege: "delete", held: false },
     ]);

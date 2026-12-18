@@ -3,6 +3,7 @@
 // review only for moderation (spam), never for its rating (16 CFR 465).
 import {
   escapeXml,
+  reviewUrl,
   renderGoogleProductReviewsFeedV24,
   type GoogleFeedReviewItem,
 } from "./google-feed.ts";
@@ -58,10 +59,6 @@ export function insiderLabel(affiliation: "none" | "employee" | "affiliated"): s
   if (affiliation === "employee") return "Reviewer is an employee of the brand";
   if (affiliation === "affiliated") return "Reviewer has a material connection to the brand";
   return null;
-}
-
-function reviewUrl(r: SyndicationReviewRecord): string {
-  return `${r.productUrl}#review-${encodeURIComponent(r.reviewId)}`;
 }
 
 function reviewerName(r: SyndicationReviewRecord): string {
