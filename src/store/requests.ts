@@ -656,6 +656,14 @@ export async function insertLegacySuppression(
   );
 }
 
+/** An address can be unsubscribed before it has a suppression row to lock. */
+export async function lockInvitationAddress(db: Db, tenantId: string, senderHash: string) {
+  await db.query(
+    "select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':invitation-address:' || $2, 0))",
+    [tenantId, senderHash],
+  );
+}
+
 /**
  * Checks both suppression stores on the caller's own connection (never a second pool client):
  * the legacy `suppression` table by keyring email HMAC or customer, and `mail_suppression_v2` by

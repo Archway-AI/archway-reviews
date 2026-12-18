@@ -10,7 +10,8 @@ import { signedWebhook } from "@archwayai/host-kit/testing";
 import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
 import { CaptureMailProvider, type SendIdempotencyStore } from "@archwayai/sender-port";
 import pg from "pg";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as requestStore from "../../src/store/requests.ts";
 import { verifyCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
@@ -722,6 +723,71 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     expect(claims).toMatchObject({ ok: true, requestId: first.rows[0]!.id });
   });
 
+  it("orders one-click acknowledgement against the final reminder decision", async () => {
+    const { id: tenantId } = await w.tenant();
+    await enableRequests(tenantId);
+    const events: string[] = [];
+    class Recorder extends CaptureMailProvider {
+      override sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+        events.push("provider started");
+        return super.sendRaw(payload);
+      }
+    }
+    const capture = new Recorder();
+    const requests = hardeningRequests(capture);
+    await seedDelivered(requests, tenantId, "one", "one@example.com");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("first");
+    await requests.recordEngagement(tenantId, "one", "opened");
+    const url = capture.sent[0]!.headers["List-Unsubscribe"]!.slice(1, -1);
+    const token = new URL(url).searchParams.get("token")!;
+    events.length = 0;
+    w.clock.advance(7 * DAY);
+
+    // Pause after the real suppression query has returned, while the reminder still
+    // owns the dispatch claim. Observe either a committed withdrawal or its lock wait.
+    const check = requestStore.isSuppressedInDb;
+    let receipt: Promise<void> | undefined;
+    const spy = vi.spyOn(requestStore, "isSuppressedInDb").mockImplementation(async (...args) => {
+      const result = await check(...args);
+      const [db] = args;
+      if (
+        !receipt &&
+        args[4] &&
+        (
+          await db.query(
+            "select 1 from mail_send_idempotency where tenant_id=$1 and record->>'state'='dispatching'",
+            [tenantId],
+          )
+        ).rowCount
+      ) {
+        receipt = requests.handleOneClickUnsubscribe(token).then((reply) => {
+          if (reply.ok) events.push("withdrawal acknowledged");
+        });
+        const deadline = Date.now() + 3000;
+        while (!events.length) {
+          const waiting = await db.query(
+            "select 1 from pg_locks where not granted and pg_backend_pid()=any(pg_blocking_pids(pid)) limit 1",
+          );
+          if (waiting.rowCount) break;
+          if (Date.now() > deadline) throw new Error("No withdrawal or lock wait observed");
+        }
+      }
+      return result;
+    });
+    try {
+      await requests.processDueJobs("reminder");
+      await receipt;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(events).toEqual(["provider started", "withdrawal acknowledged"]);
+    await seedDelivered(requests, tenantId, "later", "one@example.com");
+    w.clock.advance(8 * DAY);
+    await requests.processDueJobs("after-unsubscribe");
+    expect(capture.sent).toHaveLength(2);
+  });
+
   it("does not retarget a scheduled invitation to a replacement address", async () => {
     const { id: tenantId } = await w.tenant();
     await enableRequests(tenantId);
@@ -1197,9 +1263,12 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     sessionAvailable = false;
     expect((await deliver()).status).toBe(500);
     sessionAvailable = true;
+    marketingState = "";
+    expect((await deliver()).status).toBe(500);
+    marketingState = "UNSUBSCRIBED";
     expect((await deliver()).status).toBe(200);
     expect((await deliver()).status).toBe(200);
-    expect(reads).toBe(6);
+    expect(reads).toBe(7);
     const suppressions = await w.pool.query(
       "select reason from suppression where tenant_id=$1 and customer_id=$2",
       [tenantId, customerId],

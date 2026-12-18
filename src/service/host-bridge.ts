@@ -555,7 +555,11 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
             { id },
           );
           const email = customer?.defaultEmailAddress;
-          if (customer?.id !== id || !email?.marketingState) return;
+          if (customer?.id !== id) return;
+          if (!email?.marketingState) {
+            if (!subscribed) throw new Error("Customer withdrawal verification unavailable");
+            return;
+          }
           if ((email.marketingState === "SUBSCRIBED") !== subscribed) return;
           updatedAt = email.marketingUpdatedAt;
         } else if (event.claimed.proof !== "signature") {

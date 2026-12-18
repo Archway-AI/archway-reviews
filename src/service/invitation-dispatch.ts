@@ -5,7 +5,11 @@ import type {
 } from "@archwayai/sender-port";
 import type pg from "pg";
 import { withTenantTransaction } from "../store/db.ts";
-import { isSuppressedInDb, type ReviewRequestOrderRow } from "../store/requests.ts";
+import {
+  isSuppressedInDb,
+  lockInvitationAddress,
+  type ReviewRequestOrderRow,
+} from "../store/requests.ts";
 
 /** One invitation attempt. Support replies and other simultaneous sends never share this decision. */
 export function invitationDispatch(
@@ -36,6 +40,7 @@ export function invitationDispatch(
           );
           if (!rows[0]) return { reason: "unsubscribe" } as const;
           if (requiresConsent && !rows[0].consent) return { reason: "missing_consent" } as const;
+          await lockInvitationAddress(db, tenantId, senderHash);
           if (await isSuppressedInDb(db, tenantId, emailHmac, customerId, senderHash)) {
             return { reason: "unsubscribe" } as const;
           }

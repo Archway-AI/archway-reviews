@@ -39,6 +39,7 @@ import {
   insertLegacySuppression,
   insertRequestRow,
   isSuppressedInDb,
+  lockInvitationAddress,
   isTenantUninstalled,
   markOrderTimestamp,
   markRequestEngagement,
@@ -113,6 +114,7 @@ function createPgSuppressionStore(pool: pg.Pool): SuppressionStore {
       if (!isUuid(record.workspaceId)) return false;
       const severity = SUPPRESSION_SEVERITY[record.reason] ?? 1;
       return withTenantTransaction(pool, record.workspaceId, async (db) => {
+        await lockInvitationAddress(db, record.workspaceId, record.emailHmac);
         const { rowCount } = await db.query(
           `insert into mail_suppression_v2 (tenant_id, email_hmac, reason, severity, source, suppressed_at)
            values ($1, $2, $3, $4, $5, $6)
