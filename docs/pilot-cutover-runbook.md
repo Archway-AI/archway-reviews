@@ -20,11 +20,12 @@ tokens into tickets, chat or this file. Stop at the first failed Verify.
 3. Run `DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm migrate`.
 4. As the owner, run `scripts/grant-app-role.sql`. Run it again after every later migration.
 
-**Verify.** This returns `f, f, f, t, t, t`.
+**Verify.** This returns `f, f, f, f, t, t, t`. The app can record and read opt-out receipts but cannot change or delete them.
 
 ```sql
 select rolsuper, rolbypassrls,
   has_table_privilege(rolname, 'review_media_video_cleanup', 'delete'),
+  has_table_privilege(rolname, 'email_opt_out_inbox', 'update, delete'),
   has_function_privilege(rolname, 'resolve_feed_token(text, text, timestamptz)', 'execute'),
   has_function_privilege(rolname, 'resolve_installed_commerce_tenant(text, uuid)', 'execute'),
   has_function_privilege(rolname, 'resolve_video_asset_tenant(text, text)', 'execute')
@@ -123,3 +124,12 @@ Rollback deletes nothing. Do not drop the database or delete imported reviews.
 7. Keep the service stopped. A restarted worker drains the open rating jobs and overwrites the
    restored metafields. Leave the database and Doppler configs in place for diagnosis. Record what
    ran, what was verified, the blocker and the remaining owner actions in the cutover ticket.
+
+### Email withdrawals before a first order
+
+The trusted relay must resolve the customer from a host-owned association in the
+authorized workspace. Pass that ID in the separate customerId binding to
+receiveEmailOptOut. Never copy the ID from the event into the binding. A missing
+association still requires a matching order. On an unknown or mismatched recipient,
+pause invitations until the host reconciles the binding and replays the same event.
+Acknowledge only a committed result of applied or duplicate.

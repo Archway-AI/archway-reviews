@@ -16,6 +16,7 @@ const GRANT_SCRIPT = readFileSync(
 const NO_DELETE = [
   "config_apply_receipt",
   "decision",
+  "email_opt_out_inbox",
   "erasure_tombstone",
   "publish_policy",
   "request_policy",
@@ -30,6 +31,7 @@ const NO_DELETE = [
 ];
 const NO_UPDATE = [
   "config_apply_receipt",
+  "email_opt_out_inbox",
   "erasure_tombstone",
   "publish_policy",
   "request_policy",
