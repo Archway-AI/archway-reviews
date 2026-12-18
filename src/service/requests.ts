@@ -490,17 +490,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           if (await isTenantUninstalled(db, tenantId)) return "paused" as const;
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
           const order = await readRequestOrder(db, tenantId, orderId);
-          // Eligibility can replay from a checkpoint older than a customer-keyed opt-out.
-          if (
-            policy.consentMode === "existing_customer_optout" &&
-            order &&
-            (await isSuppressedInDb(db, tenantId, order.emailHmac, order.customerId))
-          ) {
+          // A delayed order update can restore stale consent after a customer-keyed opt-out.
+          if (order && (await isSuppressedInDb(db, tenantId, order.emailHmac, order.customerId))) {
+            if (policy.consentMode === "subscribed_only" && !order.hasMarketingConsent) {
+              return "no_consent" as const;
+            }
             return "suppressed" as const;
           }
           return { order, firstRequestId: firstReq?.id ?? requestId };
         });
-        if (loaded === "paused" || loaded === "suppressed") {
+        if (typeof loaded === "string") {
           return { ok: false as const, reason: loaded };
         }
         const { order, firstRequestId } = loaded;
@@ -640,6 +639,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         return null;
       });
     });
+
+    if (!sendOutcome.ok) return { action: "exit" as const, reason: sendOutcome.reason };
 
     if (reminderToSchedule) {
       await runner.start({
