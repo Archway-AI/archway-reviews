@@ -694,52 +694,75 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     expect(claims).toMatchObject({ ok: true, requestId: first.rows[0]!.id });
   });
 
-  it("honors a relay opt-out committed after eligibility when dispatch resumes", async () => {
-    const { id: tenantId } = await w.tenant();
-    await enableRequests(tenantId, "existing_customer_optout");
-    const capture = new CaptureMailProvider();
-    const requests = hardeningRequests(capture);
-    const customerId = randomUUID();
-    const workspaceId = randomUUID();
-    const email = "opt-out@example.com";
-    await seedDelivered(requests, tenantId, "before", email, customerId);
-    w.clock.advance(7 * DAY);
+  it.each([
+    ["existing_customer_optout", false, "suppressed"],
+    ["existing_customer_optout", true, "suppressed"],
+    ["subscribed_only", false, "no_consent"],
+    ["subscribed_only", true, "suppressed"],
+  ] as const)(
+    "honors a relay opt-out on dispatch replay (%s, stale order update %s)",
+    async (consentMode, staleOrder, reason) => {
+      const { id: tenantId } = await w.tenant();
+      await enableRequests(tenantId, consentMode);
+      const capture = new CaptureMailProvider();
+      const requests = hardeningRequests(capture);
+      const customerId = randomUUID();
+      const workspaceId = randomUUID();
+      const email = "opt-out@example.com";
+      await seedDelivered(requests, tenantId, "before", email, customerId);
+      w.clock.advance(7 * DAY);
 
-    // Resume from the durable eligibility checkpoint, including the first-send dedup claim.
-    const checkpoint = await w.pool.query(
-      `insert into workflow_steps (run_id, step_id, status, output_json, completed_at)
-       select run_id, 'evaluate_eligibility', 'completed', '{"action":"send","itemCount":1}', $2
-       from workflow_runs where workspace_id = $1`,
-      [tenantId, w.clock.now()],
-    );
-    expect(checkpoint.rowCount).toBe(1);
-    await w.pool.query("update request set sent_at = $2 where tenant_id = $1", [
-      tenantId,
-      w.clock.now(),
-    ]);
-    const event = {
-      schema: "archway.email.opt_out.v1",
-      eventId: randomUUID(),
-      workspaceId,
-      customerId,
-    };
-    const receive = () => receiveEmailOptOut(w.pool, { tenantId, workspaceId }, event);
-    expect(await receive()).toBe("applied");
-    await requests.processDueJobs("resume");
-    expect(capture.sent).toHaveLength(0);
-    const { rows } = await w.pool.query(
-      "select state, exit_reason, sent_at from request where tenant_id = $1",
-      [tenantId],
-    );
-    expect(rows).toEqual([{ state: "not_requested", exit_reason: "suppressed", sent_at: null }]);
+      // Resume from the durable eligibility checkpoint, including the first-send dedup claim.
+      const checkpoint = await w.pool.query(
+        `insert into workflow_steps (run_id, step_id, status, output_json, completed_at)
+         select run_id, 'evaluate_eligibility', 'completed', '{"action":"send","itemCount":1}', $2
+         from workflow_runs where workspace_id = $1`,
+        [tenantId, w.clock.now()],
+      );
+      expect(checkpoint.rowCount).toBe(1);
+      await w.pool.query("update request set sent_at = $2 where tenant_id = $1", [
+        tenantId,
+        w.clock.now(),
+      ]);
+      const event = {
+        schema: "archway.email.opt_out.v1",
+        eventId: randomUUID(),
+        workspaceId,
+        customerId,
+      };
+      const receive = () => receiveEmailOptOut(w.pool, { tenantId, workspaceId }, event);
+      expect(await receive()).toBe("applied");
+      if (staleOrder) {
+        await requests.recordOrderCreated(tenantId, {
+          orderId: "before",
+          customerId,
+          email,
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [],
+        });
+      }
+      await requests.processDueJobs("resume");
+      expect(capture.sent).toHaveLength(0);
+      const { rows } = await w.pool.query(
+        "select state, exit_reason, sent_at from request where tenant_id = $1",
+        [tenantId],
+      );
+      expect(rows).toEqual([{ state: "not_requested", exit_reason: reason, sent_at: null }]);
+      const run = await w.pool.query(
+        "select output_json from workflow_runs where workspace_id = $1",
+        [tenantId],
+      );
+      expect(run.rows).toEqual([{ output_json: { action: "exit", reason } }]);
 
-    await requests.handleCustomerConsentUpdate(tenantId, customerId, true);
-    expect(await receive()).toBe("duplicate");
-    await seedDelivered(requests, tenantId, "after", email, customerId);
-    w.clock.advance(7 * DAY);
-    await requests.processDueJobs("after-opt-in");
-    expect(capture.sent.map((message) => message.toEmail)).toEqual([email]);
-  });
+      await requests.handleCustomerConsentUpdate(tenantId, customerId, true);
+      expect(await receive()).toBe("duplicate");
+      await seedDelivered(requests, tenantId, "after", email, customerId);
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("after-opt-in");
+      expect(capture.sent.map((message) => message.toEmail)).toEqual([email]);
+    },
+  );
 
   it("[5.20] marketing opt-back-in clears host_consent suppressions but keeps unsubscribe/bounce/complaint/erasure", async () => {
     const { id: tenantId } = await w.tenant("consent-optin.myshopify.com");
