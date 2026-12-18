@@ -93,8 +93,6 @@ describe("Postgres video processing", () => {
         drop table public.review_media_video_cleanup;
         drop index public.review_media_video_asset_parent;
       `);
-      // The template can be migrated before reviews_app exists. Replay 0019 in this test's
-      // empty clone so the migration itself grants the new table and function privileges.
       await db.query(migration);
       await db.query(`
         grant usage on schema public to reviews_app;
@@ -783,7 +781,6 @@ describe("Postgres video processing", () => {
       deleted: 0,
       pending: 1,
     });
-    // The erasure's cache jobs are still open, so finalization (and its cascade) cannot run yet.
     const open = await withTenantTransaction(app, tenantId, (db) =>
       listOutbox(db, tenantId, { open: true }),
     );
@@ -901,7 +898,6 @@ describe("Postgres video processing", () => {
       completedAt: expect.any(Date),
     });
 
-    // Settled rows are not reconciled twice.
     expect(await video.reconcileQueuedUploads(tenantId)).toBe(0);
   });
 });

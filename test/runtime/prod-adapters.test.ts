@@ -7,6 +7,7 @@ import {
   type MailProviderSendPayload,
 } from "@archwayai/sender-port";
 import { createHash, createHmac, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import pg from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
@@ -14,7 +15,13 @@ import { signSesFeedback } from "../../src/api/webhooks.ts";
 import { signAwsV4Request } from "../../src/domain/aws-sigv4.ts";
 import { signCloudflareStreamWebhook } from "../../src/domain/video-processing.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
-import { composeReviewsApp } from "../../src/runtime/server.ts";
+import {
+  composeReviewsApp,
+  createNodeReviewsServer,
+  DatabaseRoleError,
+  databaseRoleProblems,
+  startFromEnv,
+} from "../../src/runtime/server.ts";
 import {
   createResendMailProvider,
   createSesMailProvider,
@@ -742,7 +749,6 @@ it.each(["configured", "injected"])(
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ ok: true, kind: "delivery" });
 
-      // Resend Standard Webhooks feedback route is mounted by default when RESEND_WEBHOOK_SECRET is set.
       const resendBody = JSON.stringify({
         type: "email.delivered",
         created_at: world.clock.now().toISOString(),
@@ -789,7 +795,6 @@ it("enforces tenant requestPolicy.senderAdapter so capture-only tenants never se
       shopKey: "capture-guard.myshopify.com",
     });
 
-    // Enable review requests while keeping governed senderAdapter="capture".
     const exported = await deps.core.exportProfile(tenant.id);
     const captureProfile = {
       ...exported.profile,
@@ -827,7 +832,6 @@ it("enforces tenant requestPolicy.senderAdapter so capture-only tenants never se
     await deps.requests.processDueJobs("w-1", 10);
     expect(fetchSpy).toHaveBeenCalledTimes(0);
 
-    // Merchant replies must also refuse live email while tenant stays on capture.
     const { reviewId } = await deps.core.submitReview(tenant.id, reviewInput());
     await expect(
       deps.replies.postReply(
@@ -844,7 +848,6 @@ it("enforces tenant requestPolicy.senderAdapter so capture-only tenants never se
     ).rejects.toThrow();
     expect(fetchSpy).toHaveBeenCalledTimes(0);
 
-    // Switching governed senderAdapter to "resend" unlocks live delivery.
     const exported2 = await deps.core.exportProfile(tenant.id);
     const liveProfile = {
       ...exported2.profile,
@@ -927,7 +930,6 @@ it("serializes feedback deduplication across independent store instances via Pos
     });
 
     await firstStarted;
-    // Independent instance B must be blocked by Postgres ownership while A holds the lease.
     await expect(
       storeB.runOnce(dedupeKey, async () => {
         runs++;
@@ -939,7 +941,6 @@ it("serializes feedback deduplication across independent store instances via Pos
     expect(await opA).toEqual(sampleResult);
     expect(runs).toBe(1);
 
-    // Once completed and published, B returns the durable cached result without re-running.
     expect(
       await storeB.runOnce(dedupeKey, async () => {
         runs++;
@@ -990,14 +991,11 @@ it("persists send idempotency across app restarts under PG18 FORCE RLS for Resen
     });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-    // Simulate a fresh server/worker process sharing only Postgres: the same idempotencyKey must
-    // return the cached durable result without calling the live provider a second time.
     const secondApp = composeReviewsApp(world.pool, parseRuntimeConfig(sesEnv), world.clock);
     const replay = await secondApp.requests.sender.send(sendInput);
     expect(replay).toEqual(firstResult);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
 
-    // Confirm FORCE ROW LEVEL SECURITY is enabled on both sender durability tables.
     const { rows } = await world.pool.query<{
       relname: string;
       relrowsecurity: boolean;
@@ -1016,4 +1014,177 @@ it("persists send idempotency across app restarts under PG18 FORCE RLS for Resen
     vi.restoreAllMocks();
     await world.close();
   }
+});
+
+describe("request body caps before authentication", () => {
+  it("allows a large import or MCP body only when the request presents an admin credential", async () => {
+    const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
+    const http = createNodeReviewsServer({
+      ...composeReviewsApp(pool, parseRuntimeConfig(base), new TestClock()),
+      port: 0,
+      host: "127.0.0.1",
+    });
+    try {
+      const { port } = await http.start();
+      const post = async (path: string, bytes: number, headers: Record<string, string> = {}) =>
+        (
+          await fetch(`http://127.0.0.1:${port}${path}`, {
+            method: "POST",
+            body: Buffer.alloc(bytes, "x"),
+            headers: { connection: "close", ...headers },
+          })
+        ).status;
+      const twoMiB = 2 * 1024 * 1024;
+      for (const path of ["/v1/mcp", "/v1/admin/imports", "/v1/admin/import-anything"]) {
+        expect(await post(path, twoMiB)).toBe(413);
+        expect(await post(path, twoMiB, { authorization: "" })).toBe(413);
+      }
+      expect(await post("/v1/mcp", twoMiB, { Authorization: "Bearer not-a-token" })).toBe(401);
+      expect(
+        await post("/v1/admin/imports", twoMiB, { "X-Archway-Admin-Signature": "not-a-signature" }),
+      ).toBe(401);
+      expect(
+        await post("/v1/mcp", 12 * 1024 * 1024 + 1, { authorization: "Bearer not-a-token" }),
+      ).toBe(413);
+      expect(
+        await post("/v1/admin/moderation/queue", twoMiB, { authorization: "Bearer not-a-token" }),
+      ).toBe(413);
+    } finally {
+      await http.close();
+      await pool.end();
+    }
+  });
+});
+
+describe("database role preflight", () => {
+  it("parses REQUIRE_STRICT_DB_ROLE as an off-by-default switch", () => {
+    expect(parseRuntimeConfig(base).requireStrictDbRole).toBe(false);
+    expect(
+      parseRuntimeConfig({ ...base, REQUIRE_STRICT_DB_ROLE: "false" }).requireStrictDbRole,
+    ).toBe(false);
+    expect(
+      parseRuntimeConfig({ ...base, REQUIRE_STRICT_DB_ROLE: "true" }).requireStrictDbRole,
+    ).toBe(true);
+    for (const value of ["", "1", "TRUE", "yes"]) {
+      expect(() => parseRuntimeConfig({ ...base, REQUIRE_STRICT_DB_ROLE: value })).toThrow(
+        "Invalid or missing REQUIRE_STRICT_DB_ROLE",
+      );
+    }
+  });
+
+  it("names a bypassing role and each missing lookup grant, and refuses to start when strict", async () => {
+    const world = await createWorld();
+    const role = `reviews_preflight_${randomBytes(6).toString("hex")}`;
+    const client = await world.pool.connect();
+    try {
+      const owner = await databaseRoleProblems(world.pool, { video: true });
+      expect(owner.some((problem) => /has (rolsuper|rolbypassrls)\.$/.test(problem))).toBe(true);
+      expect(owner.some((problem) => problem.includes("lacks execute"))).toBe(false);
+
+      await client.query(`create role ${role} nosuperuser nocreatedb nocreaterole nobypassrls`);
+      await client.query(`set role ${role}`);
+      expect(await databaseRoleProblems(client, { video: true })).toEqual([
+        `Database role ${role} lacks execute on resolve_feed_token(text, text, timestamptz).`,
+        `Database role ${role} lacks execute on resolve_installed_commerce_tenant(text, uuid).`,
+        `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
+      ]);
+      await client.query("reset role");
+      await client.query(
+        `grant execute on function resolve_feed_token(text, text, timestamptz),
+           resolve_installed_commerce_tenant(text, uuid) to ${role}`,
+      );
+      await client.query(`set role ${role}`);
+      expect(await databaseRoleProblems(client, { video: false })).toEqual([]);
+      expect(await databaseRoleProblems(client, { video: true })).toEqual([
+        `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
+      ]);
+      await client.query("reset role");
+
+      await client.query("begin");
+      await client.query("create table rls_probe (id int)");
+      await client.query("alter table rls_probe enable row level security");
+      expect(await databaseRoleProblems(client, { video: false })).toContain(
+        "Database role check: table rls_probe lacks FORCE ROW LEVEL SECURITY.",
+      );
+      await client.query("rollback");
+
+      const databaseUrl = (world.pool as unknown as { options: { connectionString: string } })
+        .options.connectionString;
+      const started = startFromEnv({
+        ...base,
+        DATABASE_URL: databaseUrl,
+        REQUIRE_STRICT_DB_ROLE: "true",
+      });
+      await expect(started).rejects.toBeInstanceOf(DatabaseRoleError);
+      await expect(started).rejects.toThrow(
+        /REQUIRE_STRICT_DB_ROLE refused startup\. .*(rolsuper|rolbypassrls)/,
+      );
+
+      const password = randomBytes(12).toString("hex");
+      await client.query(`alter role ${role} login password '${password}'`);
+      const roleUrl = new URL(databaseUrl);
+      roleUrl.username = role;
+      roleUrl.password = password;
+      const withAdapter = startFromEnv(
+        { ...base, DATABASE_URL: roleUrl.href, REQUIRE_STRICT_DB_ROLE: "true" },
+        {
+          videoAdapter: {
+            provider: "mux",
+            submitUpload: async () => ({ externalAssetId: "unused" }),
+            deleteAsset: async () => {},
+          },
+        },
+      );
+      await expect(withAdapter).rejects.toBeInstanceOf(DatabaseRoleError);
+      await expect(withAdapter).rejects.toThrow(
+        `REQUIRE_STRICT_DB_ROLE refused startup. Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
+      );
+    } finally {
+      await client.query("reset role").catch(() => undefined);
+      await client.query(`drop owned by ${role}`).catch(() => undefined);
+      await client.query(`drop role if exists ${role}`).catch(() => undefined);
+      client.release();
+      await world.close();
+    }
+  });
+});
+
+describe(".env.example and the runtime configuration name the same settings", () => {
+  const example = readFileSync(new URL("../../.env.example", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../../src/runtime/config.ts", import.meta.url), "utf8");
+  const documented = new Set(
+    [...example.matchAll(/^(?:# ?)?([A-Z][A-Z0-9_]*)=/gm)].map((match) => match[1]!),
+  );
+  const literals = new Set(
+    [...source.matchAll(/"(_?[A-Z][A-Z0-9_]*)"/g)].map((match) => match[1]!),
+  );
+  const direct = new Set([...source.matchAll(/\benv\.([A-Z][A-Z0-9_]*)\b/g)].map((m) => m[1]!));
+  const notRead = new Set(["STOREFRONT_BASE_URL", "NODE_ENV"]);
+
+  function builtFromLiterals(name: string): boolean {
+    for (let cut = 1; cut < name.length; cut++) {
+      if (literals.has(name.slice(0, cut)) && literals.has(name.slice(cut))) return true;
+    }
+    return false;
+  }
+
+  it("reads every setting that .env.example documents", () => {
+    expect(documented.size).toBeGreaterThan(40);
+    const unread = [...documented].filter(
+      (name) =>
+        !notRead.has(name) && !direct.has(name) && !literals.has(name) && !builtFromLiterals(name),
+    );
+    expect(unread).toEqual([]);
+  });
+
+  it("documents every setting that config.ts reads", () => {
+    const names = [...documented];
+    const undocumented = [...new Set([...direct, ...literals])].filter(
+      (name) =>
+        !documented.has(name) &&
+        (direct.has(name) ||
+          !names.some((known) => known.startsWith(name) || known.endsWith(name))),
+    );
+    expect(undocumented).toEqual([]);
+  });
 });

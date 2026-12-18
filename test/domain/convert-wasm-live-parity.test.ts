@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { assert, describe, expect, it } from "vitest";
 import {
   CONVERT_WASM_MAX_RESPONSE_BYTES,
   ConvertWasmError,
@@ -10,16 +10,17 @@ import {
   toConvertLiftInput,
   type ConvertWasmInstance,
 } from "../../src/domain/convert-wasm-adapter.ts";
-import type { ExperimentLiftReport, VariantAggregateInput } from "../../src/domain/cro-stats.ts";
+import type {
+  ExperimentLiftReport,
+  VariantAggregateInput,
+  VariantLiftComparison,
+} from "../../src/domain/cro-stats.ts";
 import {
   createWasmExperimentKernel,
   defaultTsExperimentKernel as ts,
   type CheckoutExperimentKernel,
 } from "../../src/domain/experiment-kernel.ts";
 import { ReviewError } from "../../src/domain/errors.ts";
-
-// ---------------------------------------------------------------------------------------------
-// Shared helpers
 
 interface MemoryLike {
   readonly buffer: ArrayBuffer;
@@ -35,9 +36,6 @@ function unexpected(): never {
   throw new Error("Unexpected binding call");
 }
 
-/**
- * Check that the original JSON bindings accept the projected report without changing it.
- */
 function legacyValidated(
   kernel: CheckoutExperimentKernel,
   experimentId: string,
@@ -54,7 +52,6 @@ function legacyValidated(
   return report;
 }
 
-/** Arm aggregates with a deterministic spread of order values, including their exact squared sum. */
 function arm(
   variantKey: string,
   sessions: number,
@@ -71,9 +68,6 @@ function arm(
   }
   return { variantKey, sessions, orders: conversions, revenueCents, revenueSqSumCents };
 }
-
-// ---------------------------------------------------------------------------------------------
-// 1. Fake guest harness: always runs, needs no compiled binary
 
 type Handler = (input: unknown) => string | { raw: bigint };
 
@@ -123,7 +117,6 @@ class FakeGuest {
     };
   }
 
-  /** Write raw bytes as a guest-owned response, for invalid UTF-8 cases. */
   rawResponse(bytes: Uint8Array): bigint {
     const ptr = this.alloc(bytes.byteLength);
     new Uint8Array(this.memory.buffer, ptr, bytes.byteLength).set(bytes);
@@ -146,7 +139,6 @@ class FakeGuest {
   }
 }
 
-// Recorded verbatim from convert_kernel.wasm (`compute_lift_json`) for the 100-vs-100 fixture.
 const recordedConvertLift = {
   control: {
     aovCents: 100.0,
@@ -202,7 +194,6 @@ function bucketResponse(overrides: Record<string, unknown> = {}): Handler {
     });
 }
 
-/** Hand-assembled module whose only export is `kernel_version() -> i64` returning 2. */
 const versionTwoModule = new Uint8Array([
   0x00,
   0x61,
@@ -440,7 +431,6 @@ describe("Convert WASM host bridge (fake guest)", () => {
       aovDeltaCents: 20,
       completionZScore: 3.6514837167011076,
       completionPValue: 0.0002607296328553168,
-      // Rule D: host-derived Welch statistic. Convert's p-value is kept as emitted.
       rpsZScore: expect.closeTo(4.7064514160359545, 12),
       rpsPValue: 5.009630334133987e-6,
       bayesianProbToBeatControl: 0.9998713017266925,
@@ -592,14 +582,10 @@ describe("Convert WASM host bridge (fake guest)", () => {
   });
 });
 
-// ---------------------------------------------------------------------------------------------
-// 2. Live compiled convert_kernel.wasm parity
-
 const DEFAULT_WASM =
   "/tmp/convert-kernel-wasm-target/wasm32-unknown-unknown/release/convert_kernel.wasm";
 const explicitWasm = process.env.CONVERT_WASM_PATH;
 const wasmPath = explicitWasm ?? (existsSync(DEFAULT_WASM) ? DEFAULT_WASM : undefined);
-// An explicit path that does not exist is a misconfiguration: fail instead of skipping.
 if (explicitWasm && !existsSync(explicitWasm))
   throw new Error(`CONVERT_WASM_PATH=${explicitWasm} does not exist`);
 const reportPath = process.env.CONVERT_WASM_REPORT_PATH;
@@ -638,7 +624,6 @@ interface LiftScenario {
   name: string;
   control: string | null;
   aggregates: VariantAggregateInput[];
-  /** Rule D divergence: TS has an RPS test where Convert's Welch test is undefined. */
   rpsNullOnlyInConvert?: boolean;
 }
 
@@ -754,7 +739,6 @@ const liftScenarios: LiftScenario[] = [
     ],
   },
   {
-    // Every control session converts at one order value, so its zero-filled RPS variance is 0.
     name: "one-sided zero variance (constant 100% control)",
     control: "control",
     aggregates: [arm("control", 40, 40, 5000, 0), arm("v1", 40, 30)],
@@ -785,6 +769,32 @@ const invalidScenarios: [string, VariantAggregateInput[]][] = [
   ["duplicate variant key", [arm("control", 100, 10), arm("v1", 100, 12), arm("v1", 100, 13)]],
   ["blank treatment key", [arm("control", 100, 10), arm("   ", 100, 12)]],
 ];
+
+function expectRpsParity(
+  lift: VariantLiftComparison,
+  refLift: VariantLiftComparison,
+  scenario: LiftScenario,
+  sessions: number,
+  controlSessions: number | undefined,
+) {
+  if (scenario.rpsNullOnlyInConvert) {
+    expect(lift.rpsZScore).toBeNull();
+    expect(refLift.rpsZScore).not.toBeNull();
+    return;
+  }
+  if (refLift.rpsZScore === null) {
+    expect(lift.rpsZScore).toBeNull();
+    return;
+  }
+  expect(lift.rpsZScore).toBeCloseTo(refLift.rpsZScore, 9);
+  assert.isNotNull(lift.rpsPValue);
+  assert.isNotNull(refLift.rpsPValue);
+  expect(lift.rpsPValue).toBeGreaterThanOrEqual(refLift.rpsPValue - 2e-7);
+  assert.isDefined(controlSessions);
+  if (Math.min(sessions, controlSessions) >= 10_000) {
+    expect(Math.abs(lift.rpsPValue - refLift.rpsPValue)).toBeLessThan(1e-3);
+  }
+}
 
 interface ParityRow {
   scenario: string;
@@ -823,7 +833,6 @@ describe.skipIf(!wasmPath)(`Convert WASM live parity (${wasmPath ?? "skipped"})`
       expect(wasm.computeExposureHash(...args)).toBe(ts.computeExposureHash(...args));
       buckets.add(bucket);
     }
-    // 520 draws should cover nearly every one of the 100 buckets.
     expect(buckets.size).toBeGreaterThan(95);
     expect(wasm.computeBucket("fixture", "t", "e", "s")).toBe(82);
     results.bucketVectors = vectors.length;
@@ -858,11 +867,9 @@ describe.skipIf(!wasmPath)(`Convert WASM live parity (${wasmPath ?? "skipped"})`
       expect(() => wasm.computeBucket("k", blank, "e", "s")).toThrow(ReviewError);
       expect(() => ts.computeBucket("k", blank, "e", "s")).toThrow(ReviewError);
     }
-    // U+0085 is not blank in either runtime.
     expect(wasm.computeBucket("k", "\u0085", "e", "s")).toBe(
       ts.computeBucket("k", "\u0085", "e", "s"),
     );
-    // The host's assertion runs first. Convert's own guard rejects the same inputs.
     const instance = await instantiateConvertWasm(bytes);
     expect(() =>
       instance.callJson("assign_bucket_json", {
@@ -905,7 +912,6 @@ describe.skipIf(!wasmPath)(`Convert WASM live parity (${wasmPath ?? "skipped"})`
         }
         realDealloc(ptr, len);
       },
-      // Track the guest-allocated output buffers too.
       compute_lift_json: (ptr: number, len: number) => {
         const packed = BigInt.asUintN(
           64,
@@ -934,7 +940,6 @@ describe.skipIf(!wasmPath)(`Convert WASM live parity (${wasmPath ?? "skipped"})`
     }
     expect(live.size).toBe(0);
     expect(memory.buffer.byteLength).toBe(warmBytes);
-    // Error envelopes free their buffers as well.
     for (let i = 0; i < 100; i++)
       expect(() => wasm.computeLift("exp", "control", invalidScenarios[0]![1])).toThrow(
         ConvertWasmError,
@@ -956,17 +961,16 @@ describe.skipIf(!wasmPath)(`Convert WASM live parity (${wasmPath ?? "skipped"})`
     expect(actual.variants.map((v) => v.variantKey)).toStrictEqual(
       expected.variants.map((v) => v.variantKey),
     );
+    const controlSessions = actual.variants.find((v) => v.liftVsControl === null)?.sessions;
     actual.variants.forEach((row, i) => {
       const ref = expected.variants[i]!;
       const { liftVsControl: lift, ...metrics } = row;
       const { liftVsControl: refLift, ...refMetrics } = ref;
-      // Descriptive metrics are bit-identical.
       expect(metrics).toStrictEqual(refMetrics);
       if (!lift || !refLift) {
         expect(lift).toBe(refLift);
         return;
       }
-      // Bit-identical deltas and completion Z.
       for (const key of [
         "completionRateAbsolute",
         "completionRateRelative",
@@ -978,26 +982,9 @@ describe.skipIf(!wasmPath)(`Convert WASM live parity (${wasmPath ?? "skipped"})`
         "isStatisticallySignificant",
       ] as const)
         expect([key, lift[key]]).toStrictEqual([key, refLift[key]]);
-      // erfc: libm vs Abramowitz–Stegun 7.1.26.
       if (refLift.completionPValue === null) expect(lift.completionPValue).toBeNull();
       else expect(Math.abs(lift.completionPValue! - refLift.completionPValue)).toBeLessThan(2e-7);
-      // RPS: same statistic, Student-t (Convert) vs normal (TS) tail.
-      if (scenario.rpsNullOnlyInConvert) {
-        expect(lift.rpsZScore).toBeNull();
-        expect(refLift.rpsZScore).not.toBeNull();
-      } else if (refLift.rpsZScore === null) {
-        expect(lift.rpsZScore).toBeNull();
-      } else {
-        expect(lift.rpsZScore).toBeCloseTo(refLift.rpsZScore, 9);
-        // A Student-t tail is never lighter than the normal tail.
-        expect(lift.rpsPValue!).toBeGreaterThanOrEqual(refLift.rpsPValue! - 2e-7);
-        if (
-          Math.min(row.sessions, actual.variants.find((v) => v.liftVsControl === null)!.sessions) >=
-          10_000
-        )
-          expect(Math.abs(lift.rpsPValue! - refLift.rpsPValue!)).toBeLessThan(1e-3);
-      }
-      // Bayesian: exact quadrature (Convert) vs normal approximation (TS).
+      expectRpsParity(lift, refLift, scenario, row.sessions, controlSessions);
       expect(
         Math.abs(lift.bayesianProbToBeatControl - refLift.bayesianProbToBeatControl),
       ).toBeLessThan(0.01);

@@ -360,7 +360,6 @@ describe("syndication feed exporters", () => {
     expect(xml).not.toContain("\ufffe");
     expect(xml).not.toContain("\uffff");
     expect(xml).not.toContain("rev-spam");
-    // The injected payload must not add elements: only the expected structural tags appear.
     expect(xml.match(/<review /g)).toHaveLength(1);
   });
 });

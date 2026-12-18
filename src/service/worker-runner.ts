@@ -51,6 +51,11 @@ export interface ReviewsWorkerDeps {
   readonly cro: Pick<CheckoutCroService, "refreshDailyRollups">;
   readonly requests: Pick<RequestService, "processDueJobs"> | null;
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
+  /**
+   * Deletes the host grant of a tenant waiting for `shop/redact`. True once no pre-redaction
+   * grant remains. The redaction is not marked complete until it returns true.
+   */
+  readonly deleteHostGrant?: (tenantId: string) => Promise<boolean>;
   readonly outboundWebhooks?: Pick<OutboundWebhookService, "dispatchDueDeliveries">;
   readonly incentives?: Pick<IncentiveService, "retryPendingRevocations"> &
     Partial<Pick<IncentiveService, "eraseForReview">>;
@@ -91,15 +96,11 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         summary.errors++;
         try {
           deps.onError?.({ stage, at: deps.clock.now() });
-        } catch {
-          // A broken observer must not interrupt other tenants' work.
-        }
+        } catch {}
         return undefined;
       }
     }
 
-    // Workflow claims are global. Multiplying this budget by the tenant count
-    // would let a backlog of reminders starve the deadline sweep.
     const { requests } = deps;
     if (requests)
       summary.requestsProcessed =
@@ -127,8 +128,6 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
     cursor = page.rows.length > TENANTS_PER_TICK ? (tenants.at(-1)?.id ?? null) : null;
 
     for (const { id, tenantUninstalled, redactPending } of tenants) {
-      // Only host_install has per-install uninstalled_at. Read under its tenant RLS policy
-      // and include tenants provisioned without a host install.
       const hostActive = await attempt("install", () =>
         withTenantTransaction(deps.pool, id, async (db) => {
           const result = await db.query(
@@ -146,6 +145,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         incentives,
         retailSyndicationDelivery,
         videoProcessing,
+        deleteHostGrant,
       } = deps;
 
       if (active) {
@@ -177,13 +177,11 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
           await attempt("videoReconcile", () => videoProcessing.reconcileQueuedUploads!(id));
         }
       } else {
-        // Privacy & erasure cleanup MUST still run for uninstalled tenants! Host-side metafield
-        // writes cannot run post-uninstall, but CDN purges, erasure finalization, durable media
-        // blob deletions, incentive revocations, and resumable `shop/redact` must finish cleanly.
         if (redactPending && deps.core.processTenantRedaction) {
           await attempt("tenantRedaction", () =>
             deps.core.processTenantRedaction!(id, {
               maxBatches: 10,
+              ...(deleteHostGrant ? { deleteHostGrant: () => deleteHostGrant(id) } : {}),
               ...(incentives?.eraseForReview || videoProcessing
                 ? {
                     onReviewErased: async (reviewId) => {
@@ -219,8 +217,6 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         }
       }
 
-      // Run pending erasure finalization, durable media blob and provider video deletions, and
-      // coupon revocations for BOTH active and uninstalled tenants.
       if (deps.core.finalizePendingErasures) {
         await attempt("erasure", () => deps.core.finalizePendingErasures!(id));
       }

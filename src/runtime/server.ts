@@ -91,7 +91,7 @@ import {
   findTenantByPublicKey,
   tenantExists,
 } from "../store/tenants.ts";
-import { createPostgresTokenCustody } from "../store/token-custody.ts";
+import { createPostgresTokenCustody, deletePreRedactionGrant } from "../store/token-custody.ts";
 import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
 
 const MAX_BODY = 12 * 1024 * 1024;
@@ -145,6 +145,7 @@ function isSingleValueHeader(name: string): boolean {
 interface ServerDeps extends ReviewsAppRouterDeps {
   mediaCacheMaxAgeSec?: number;
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
+  deleteHostGrant?: NonNullable<ReviewsWorkerDeps["deleteHostGrant"]>;
   host: string;
   port: number;
   protectedResource: ProtectedResourceConfig;
@@ -169,11 +170,7 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
   }
   headers.delete("cf-connecting-ip");
   headers.set("x-forwarded-for", req.socket.remoteAddress ?? "unknown");
-  // Discard remaining bytes without buffering. Let the client read the 413
-  // before the socket closes, including on a chunked upload.
   async function tooLarge() {
-    // Allow a short drain for clients still writing, without waiting on an
-    // unbounded request or allowing the connection to be reused.
     if (!req.readableEnded) {
       const ended = once(req, "end", { signal: AbortSignal.timeout(1000) });
       req.resume();
@@ -184,7 +181,6 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
   const method = req.method ?? "GET";
   if (isCollectMediaUpload(method, path)) {
     if (Number(headers.get("content-length")) > MAX_VIDEO_BYTES) return tooLarge();
-    // Stream media upload bodies lazily so collection token verification runs before buffering bytes.
     return new Request(origin + path, {
       method,
       headers,
@@ -192,7 +188,9 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
       duplex: "half",
     } as RequestInit);
   }
-  const maxBody = isLargeBodyRoute(path) ? MAX_BODY : MAX_JSON_BODY;
+  const presentsAdminCredential =
+    Boolean(headers.get("authorization")) || Boolean(headers.get("x-archway-admin-signature"));
+  const maxBody = isLargeBodyRoute(path) && presentsAdminCredential ? MAX_BODY : MAX_JSON_BODY;
   if (Number(headers.get("content-length")) > maxBody) return tooLarge();
   let size = 0;
   const chunks: Buffer[] = [];
@@ -380,8 +378,6 @@ function extractResendTenantHint(rawBody: Uint8Array): {
   return {};
 }
 
-// Both SES and Resend feedback tenant routing must come strictly from the verified signed JSON
-// payload (never from an unsigned header that could replay feedback across tenants).
 function mailFeedbackWebhooks(
   pool: pg.Pool,
   options: { sesWebhookSecret?: string; resendWebhookSecrets?: readonly string[] },
@@ -477,15 +473,12 @@ export function composeReviewsApp(
         deployment: new URL(apiOrigin).host,
         credentialsFor: () => ({ clientId, clientSecret }),
       });
-      // This deployment has one credential pair. Use one SDK instance without registering
-      // arbitrary browser-supplied shop names in the kit's per-shop caches.
       const client = shopifyHost({ ...clientConfig, clientId, clientSecret });
       return {
         ...host,
         api: client.api,
         withRoute: <T>(fn: () => Promise<T>) =>
           commerceAdminOrigin.run(apiOrigin, () => client.withRoute(fn)),
-        // A shared deployment secret cannot prove the shop header.
         shopProof: "header_only" as const,
       };
     })();
@@ -549,12 +542,44 @@ export function composeReviewsApp(
       };
     });
 
+  async function deleteHostGrant(tenantId: string): Promise<boolean> {
+    const install = await withTenantTransaction(pool, tenantId, async (db) => {
+      const res = await db.query<{ host: string; deployment: string }>(
+        "select host, deployment from host_install where tenant_id = $1 limit 1",
+        [tenantId],
+      );
+      return res.rows[0] ?? null;
+    });
+    if (!install) return true;
+    let key;
+    if (install.host === "commerce") {
+      if (!commerce || !hosts.commerce) return true;
+      key = parseTenantKey({
+        kind: "stopgap",
+        host: "commerce",
+        deployment: hosts.commerce.deployment,
+        clientId: commerce.clientId,
+      });
+    } else {
+      key = parseTenantKey({
+        kind: "shop",
+        host: "shopify",
+        deployment: SHOPIFY_DEPLOYMENT,
+        shopId: install.deployment,
+      });
+    }
+    if (!key.ok) return true;
+    return deletePreRedactionGrant({ pool, custody }, tenantId, {
+      tenant: key.value,
+      app: "reviews",
+    });
+  }
+
   const shopifyFlow =
     shopify || adapters.resolveShopSession
       ? createShopifyFlowDispatcher({ resolveShopSession })
       : null;
 
-  // Checkout signatures cover only the body. Bind each key to its tenant.
   const tenantSecret = (id: string) =>
     createHmac("sha256", config.checkoutSigningSecret).update(id).digest("hex");
   const billingProvider =
@@ -760,6 +785,7 @@ export function composeReviewsApp(
   });
   const importer = createImportService({
     ...services,
+    retainedKeyIds: () => keyring.keyIds(),
     resolveProductId:
       adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
   });
@@ -773,14 +799,11 @@ export function composeReviewsApp(
           apiVersion: config.shopifyApiVersion,
         })
       : undefined;
-  /** Rewrites the Shop App metafield so an erased review's content leaves Shopify. */
   async function rewriteShopAppAfterErasure(tenantId: string, productId: string) {
     if (!shopAppSync) return;
     try {
       await shopAppSync.syncProductReviewsToShopApp(tenantId, productId);
     } catch (error) {
-      // Nothing to rewrite for a shop with no Shopify session, a product id Shopify cannot own,
-      // or an inactive tenant, which gets no host writes.
       if (error instanceof HostAdapterError && error.code === "no_session") return;
       if (
         error instanceof ReviewError &&
@@ -813,7 +836,6 @@ export function composeReviewsApp(
           },
         })
       : undefined;
-    // The environment provides one deployment-wide target shared by all tenants.
     const storefront = storefrontRevalidate
       ? createStorefrontRevalidationAdapter({
           resolveTarget: async () => storefrontRevalidate,
@@ -849,11 +871,11 @@ export function composeReviewsApp(
     ...(hosts.shopify && !adapters.webhooks?.shopify
       ? { shopify: createHostWebhookBridge({ ...bridge, host: hosts.shopify }) }
       : {}),
-    ...(hosts.commerce && !adapters.webhooks?.commerce
+    ...(commerceAdapter && !adapters.webhooks?.commerce
       ? {
           commerce: createHostWebhookBridge({
             ...bridge,
-            host: hosts.commerce,
+            host: commerceAdapter,
             resolveTenantKey: async (tenantId) => {
               const hasInstall = await withTenantTransaction(pool, tenantId, async (db) => {
                 const res = await db.query(
@@ -866,7 +888,7 @@ export function composeReviewsApp(
               const parsed = parseTenantKey({
                 kind: "stopgap",
                 host: "commerce",
-                deployment: hosts.commerce!.deployment,
+                deployment: commerceAdapter.deployment,
                 clientId: commerce.clientId,
               });
               return parsed.ok ? parsed.value : null;
@@ -971,6 +993,7 @@ export function composeReviewsApp(
     outboundWebhooks,
     billing,
     retailSyndicationDelivery,
+    deleteHostGrant,
     ...(shopAppSync ? { shopAppSync } : {}),
     ...(videoProcessing ? { videoProcessing } : {}),
     ...(ratingSync ? { ratingSync } : {}),
@@ -1038,14 +1061,91 @@ export function composeReviewsApp(
   } satisfies ServerDeps;
 }
 
+export class DatabaseRoleError extends Error {
+  override readonly name = "DatabaseRoleError";
+}
+
+const TENANT_LOOKUP_FUNCTIONS = [
+  "resolve_feed_token(text, text, timestamptz)",
+  "resolve_installed_commerce_tenant(text, uuid)",
+];
+const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";
+
+/**
+ * What is wrong with the role in `DATABASE_URL`, one sentence each. A role that is a superuser or
+ * has BYPASSRLS reads every tenant's rows. A role without `execute` on a tenant lookup cannot
+ * serve the route that calls it. A tenant table without FORCE row level security is open to its
+ * owner.
+ */
+export async function databaseRoleProblems(
+  db: Pick<pg.Pool, "query">,
+  options: { readonly video: boolean },
+): Promise<string[]> {
+  const lookups = [...TENANT_LOOKUP_FUNCTIONS, ...(options.video ? [VIDEO_LOOKUP_FUNCTION] : [])];
+  const { rows } = await db.query<{
+    role: string;
+    rolsuper: boolean;
+    rolbypassrls: boolean;
+    granted: (boolean | null)[];
+  }>(
+    `select current_user::text as role, r.rolsuper, r.rolbypassrls,
+       array(
+         select has_function_privilege(current_user, to_regprocedure('public.' || f.signature), 'execute')
+         from unnest($1::text[]) with ordinality as f(signature, position)
+         order by f.position
+       ) as granted
+     from pg_roles r where r.rolname = current_user`,
+    [lookups],
+  );
+  const row = rows[0];
+  if (!row) return ["The database role could not be read from pg_roles."];
+  const problems: string[] = [];
+  if (row.rolsuper) problems.push(`Database role ${row.role} has rolsuper.`);
+  if (row.rolbypassrls) problems.push(`Database role ${row.role} has rolbypassrls.`);
+  lookups.forEach((signature, index) => {
+    if (row.granted[index] !== true) {
+      problems.push(`Database role ${row.role} lacks execute on ${signature}.`);
+    }
+  });
+  const unforced = await db.query<{ relname: string }>(
+    `select relname from pg_class
+     where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace
+       and relname not in ('schema_migrations', 'tenant')
+       and not (relrowsecurity and relforcerowsecurity)
+     order by relname`,
+  );
+  for (const { relname } of unforced.rows) {
+    problems.push(`Database role check: table ${relname} lacks FORCE ROW LEVEL SECURITY.`);
+  }
+  return problems;
+}
+
+async function checkDatabaseRole(pool: pg.Pool, config: RuntimeConfig, adapters: Adapters) {
+  let problems: string[];
+  try {
+    problems = await databaseRoleProblems(pool, {
+      video: Boolean(config.video || adapters.videoAdapter),
+    });
+  } catch {
+    problems = ["The database role check could not run."];
+  }
+  if (problems.length === 0) return;
+  if (config.requireStrictDbRole) {
+    throw new DatabaseRoleError(`REQUIRE_STRICT_DB_ROLE refused startup. ${problems.join(" ")}`);
+  }
+  for (const problem of problems) {
+    console.warn(`${problem} Set REQUIRE_STRICT_DB_ROLE=true to refuse startup on this.`);
+  }
+}
+
 export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = {}) {
   const config = parseRuntimeConfig(env);
   const pool = new pg.Pool({ connectionString: config.databaseUrl, connectionTimeoutMillis: 5000 });
   pool.on("error", () => console.error("Idle database connection failed"));
   try {
+    await checkDatabaseRole(pool, config, adapters);
     const deps = composeReviewsApp(pool, config, systemClock, adapters);
     const http = createNodeReviewsServer(deps);
-    // Never acknowledge a production send via the service's capture-only fallback.
     const mailConfigured = adapters.mailProvider ?? config.mail;
     const worker = createReviewsWorkerRunner({
       pool,
@@ -1058,6 +1158,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       retailSyndicationDelivery: deps.retailSyndicationDelivery,
       ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
       ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),
+      deleteHostGrant: deps.deleteHostGrant,
       onError: ({ stage }) => console.error("Maintenance failed", stage),
     });
     const address = await http.start();
@@ -1097,7 +1198,8 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  startFromEnv(process.env).catch(() => {
+  startFromEnv(process.env).catch((error: unknown) => {
+    if (error instanceof DatabaseRoleError) console.error(error.message);
     console.error("Reviews startup failed. Check runtime configuration.");
     process.exitCode = 1;
   });

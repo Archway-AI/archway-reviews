@@ -2,12 +2,17 @@ import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { HostAdapterError } from "../service/host-rating-adapters.ts";
-import type {
-  RetailSyndicationDeliveryService,
-  SyndicationDeliveryStatus,
+import {
+  isDeliveryStatus,
+  type RetailSyndicationDeliveryService,
 } from "../service/retail-syndication-delivery.ts";
 import type { ShopAppSyncService } from "../service/shop-app-sync.ts";
-import { decodePathSegment, jsonResponse, reviewErrorResponse } from "./admin-moderation.ts";
+import {
+  decodePathSegment,
+  intParam,
+  jsonResponse,
+  reviewErrorResponse,
+} from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 
 export interface RetailSyndicationHandlerDeps {
@@ -17,39 +22,45 @@ export interface RetailSyndicationHandlerDeps {
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
 }
 
-/** Matches the Node server's JSON body cap, so the handler fails closed on its own too. */
 export const MAX_ADMIN_JSON_BYTES = 1024 * 1024;
 
 type Route =
-  | { readonly route: "targets" }
-  | { readonly route: "disable"; readonly targetId: string }
-  | { readonly route: "deliveries" }
-  | { readonly route: "dispatch" }
-  | { readonly route: "gsr" }
-  | { readonly route: "shopAppSync" }
-  | { readonly route: "shopAppIngest" };
+  | {
+      route: "targets" | "deliveries" | "dispatch" | "gsr";
+      service: RetailSyndicationDeliveryService;
+    }
+  | { route: "disable"; targetId: string; service: RetailSyndicationDeliveryService }
+  | { route: "shopAppSync" | "shopAppIngest"; service: ShopAppSyncService };
 
-function route(method: string, path: string): Route | null {
+function route(
+  method: string,
+  path: string,
+  delivery: RetailSyndicationDeliveryService | undefined,
+  shopAppSync: ShopAppSyncService | undefined,
+): Route | null {
+  if (method === "POST" && shopAppSync) {
+    if (path === "/v1/admin/shop-app/sync") return { route: "shopAppSync", service: shopAppSync };
+    if (path === "/v1/admin/shop-app/ingest")
+      return { route: "shopAppIngest", service: shopAppSync };
+  }
+  if (!delivery) return null;
   switch (path) {
     case "/v1/admin/syndication/targets":
-      return method === "GET" || method === "PUT" ? { route: "targets" } : null;
+      return method === "GET" || method === "PUT" ? { route: "targets", service: delivery } : null;
     case "/v1/admin/syndication/deliveries":
-      return method === "GET" || method === "POST" ? { route: "deliveries" } : null;
+      return method === "GET" || method === "POST"
+        ? { route: "deliveries", service: delivery }
+        : null;
     case "/v1/admin/syndication/deliveries/dispatch":
-      return method === "POST" ? { route: "dispatch" } : null;
+      return method === "POST" ? { route: "dispatch", service: delivery } : null;
     case "/v1/admin/syndication/gsr-eligibility":
-      return method === "GET" ? { route: "gsr" } : null;
-    case "/v1/admin/shop-app/sync":
-      return method === "POST" ? { route: "shopAppSync" } : null;
-    case "/v1/admin/shop-app/ingest":
-      return method === "POST" ? { route: "shopAppIngest" } : null;
+      return method === "GET" ? { route: "gsr", service: delivery } : null;
   }
   const match = /^\/v1\/admin\/syndication\/targets\/([^/]+)\/disable$/.exec(path);
   const targetId = match ? decodePathSegment(match[1] ?? "") : null;
-  return method === "POST" && targetId ? { route: "disable", targetId } : null;
+  return method === "POST" && targetId ? { route: "disable", targetId, service: delivery } : null;
 }
 
-/** A JSON object body of at most `MAX_ADMIN_JSON_BYTES`. An empty body reads as `{}`. */
 async function readBoundedJson(
   request: Request,
 ): Promise<Record<string, unknown> | "too_large" | "invalid"> {
@@ -73,14 +84,7 @@ async function readBoundedJson(
   }
 }
 
-function intParam(value: string | null): number | undefined {
-  if (value === null) return undefined;
-  if (!/^\d{1,6}$/.test(value)) throw new ReviewError("invalid_command");
-  return Number(value);
-}
-
 function errorResponse(error: unknown): Response {
-  // The host session is missing or the host refused the write: the sync did not happen.
   if (error instanceof HostAdapterError) {
     return jsonResponse(502, { error: "host_request_failed", code: error.code });
   }
@@ -105,12 +109,10 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    const matched = route(request.method, url.pathname.replace(/\/+$/, ""));
-    const shopAppRoute = matched?.route === "shopAppSync" || matched?.route === "shopAppIngest";
-    if (!matched || (shopAppRoute ? !shopAppSync : !delivery)) {
+    const matched = route(request.method, url.pathname.replace(/\/+$/, ""), delivery, shopAppSync);
+    if (!matched) {
       return jsonResponse(404, { error: "not_found" });
     }
-    // Refuse a declared oversize body before the authenticator buffers a copy to verify it.
     if (Number(request.headers.get("content-length")) > MAX_ADMIN_JSON_BYTES) {
       return jsonResponse(413, { error: "payload_too_large" });
     }
@@ -131,23 +133,25 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
       switch (matched.route) {
         case "targets":
           if (request.method === "GET") {
-            return jsonResponse(200, { targets: await delivery!.listTargets(tenantId) });
+            return jsonResponse(200, { targets: await matched.service.listTargets(tenantId) });
           }
-          return jsonResponse(200, { target: await delivery!.upsertTarget(tenantId, body) });
+          return jsonResponse(200, { target: await matched.service.upsertTarget(tenantId, body) });
         case "disable":
           if (!isUuid(matched.targetId)) throw new ReviewError("not_found");
           return jsonResponse(200, {
-            target: await delivery!.disableTarget(tenantId, matched.targetId),
+            target: await matched.service.disableTarget(tenantId, matched.targetId),
           });
         case "deliveries": {
           if (request.method === "GET") {
             const targetId = url.searchParams.get("targetId");
             const status = url.searchParams.get("status");
             const limit = intParam(url.searchParams.get("limit"));
+            if (status !== null && !isDeliveryStatus(status))
+              throw new ReviewError("invalid_command");
             return jsonResponse(200, {
-              deliveries: await delivery!.listDeliveries(tenantId, {
+              deliveries: await matched.service.listDeliveries(tenantId, {
                 ...(targetId !== null ? { targetId } : {}),
-                ...(status !== null ? { status: status as SyndicationDeliveryStatus } : {}),
+                ...(status !== null ? { status } : {}),
                 ...(limit !== undefined ? { limit } : {}),
               }),
             });
@@ -155,7 +159,7 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
           if (typeof body.targetId !== "string" || typeof body.batchKey !== "string") {
             throw new ReviewError("invalid_command");
           }
-          const queued = await delivery!.enqueueDelivery(tenantId, body.targetId, {
+          const queued = await matched.service.enqueueDelivery(tenantId, body.targetId, {
             batchKey: body.batchKey,
           });
           return jsonResponse(queued.duplicate ? 200 : 201, queued);
@@ -164,18 +168,24 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
           if (body.limit !== undefined && typeof body.limit !== "number") {
             throw new ReviewError("invalid_command");
           }
-          return jsonResponse(200, await delivery!.dispatchDueDeliveries(tenantId, body.limit));
+          return jsonResponse(
+            200,
+            await matched.service.dispatchDueDeliveries(tenantId, body.limit),
+          );
         }
         case "gsr":
-          return jsonResponse(200, await delivery!.evaluateGoogleSellerRatings(tenantId));
+          return jsonResponse(200, await matched.service.evaluateGoogleSellerRatings(tenantId));
         case "shopAppSync":
           if (typeof body.productId !== "string") throw new ReviewError("invalid_command");
           return jsonResponse(
             200,
-            await shopAppSync!.syncProductReviewsToShopApp(tenantId, body.productId),
+            await matched.service.syncProductReviewsToShopApp(tenantId, body.productId),
           );
         case "shopAppIngest":
-          return jsonResponse(200, await shopAppSync!.ingestShopAppReviews(tenantId, body.reviews));
+          return jsonResponse(
+            200,
+            await matched.service.ingestShopAppReviews(tenantId, body.reviews),
+          );
       }
     } catch (error) {
       return errorResponse(error);

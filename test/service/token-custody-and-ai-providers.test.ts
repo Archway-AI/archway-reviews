@@ -9,7 +9,7 @@ import {
   type TenantKey,
 } from "@archwayai/host-kit";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, assert, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import type { SummaryReview } from "../../src/domain/qa-and-ai.ts";
 import {
@@ -17,6 +17,7 @@ import {
   createAiProviders,
   createAnthropicAiProviders,
   createOpenAiAiProviders,
+  type AiProviderErrorCode,
   type AiProviders,
 } from "../../src/service/ai-providers.ts";
 import { createPostgresTokenCustody } from "../../src/store/token-custody.ts";
@@ -158,14 +159,12 @@ describe("createPostgresTokenCustody", () => {
     const v2 = expiring("acc-v2", "ref-v2");
     expect(await custody.put(grant, v2, v1)).toBe(true);
 
-    // A second refresher still holding v1 loses and leaves v2 intact.
     expect(await custody.put(grant, expiring("acc-stale", "ref-stale"), v1)).toBe(false);
     const held = await custody.get(grant);
     expect(held?.accessToken.reveal()).toBe("acc-v2");
 
     expect(await custody.put(grant, expiring("acc-v3", "ref-v3"), held)).toBe(true);
     expect((await custody.get(grant))?.accessToken.reveal()).toBe("acc-v3");
-    // No row means nothing to compare against.
     expect(await custody.put(grantFor("1005-missing"), v1, v1)).toBe(false);
   });
 
@@ -197,7 +196,6 @@ describe("createPostgresTokenCustody", () => {
     expect(got.accessToken.reveal()).toBe("acc-k1");
     expect(got.refreshToken.reveal()).toBe("ref-k1");
 
-    // A CAS refresh after rotation compares against the k1 hash and rewrites under k2.
     expect(await after.put(grant, expiring("acc-k2", "ref-k2"), got)).toBe(true);
     const { rows } = await db.pool.query(
       "select key_id from host_token_custody where tenant_key = $1",
@@ -206,7 +204,6 @@ describe("createPostgresTokenCustody", () => {
     expect(rows[0].key_id).toBe("k2");
     expect((await after.get(grant))?.accessToken.reveal()).toBe("acc-k2");
 
-    // k2-only keyring cannot read k1 rows; k1-only cannot read k2 rows.
     await expect(before.get(grant)).rejects.toThrow();
   });
 
@@ -235,7 +232,6 @@ describe("createPostgresTokenCustody", () => {
     await expect(custody.get(grant)).rejects.toThrow(/decrypt_failed/);
     await flip("refresh_token_ciphertext");
 
-    // AAD binds grant id: rewriting grant_id makes the ciphertext unreadable.
     await db.pool.query("update host_token_custody set grant_id = 'forged' where tenant_key = $1", [
       key,
     ]);
@@ -245,7 +241,6 @@ describe("createPostgresTokenCustody", () => {
       [key],
     );
 
-    // AAD binds field: swapping access and refresh ciphertext fails.
     await db.pool.query(
       `update host_token_custody set
          access_token_ciphertext = refresh_token_ciphertext, access_token_iv = refresh_token_iv,
@@ -257,7 +252,6 @@ describe("createPostgresTokenCustody", () => {
     );
     await expect(custody.get(grant)).rejects.toThrow(/decrypt_failed/);
 
-    // AAD binds tenant/app: transplanting another grant's ciphertext fails.
     const other = grantFor("1009");
     await custody.put(other, nonExpiring("acc-1009"));
     await db.pool.query(
@@ -366,7 +360,6 @@ describe("createPostgresTokenCustody", () => {
           "select tenant_key from public.host_token_custody",
         );
         expect(one).toEqual([{ tenant_key: "shop:shopify:shopify:3001" }]);
-        // Moving the visible row to another grant under this grant's GUC fails WITH CHECK.
         await client.query("savepoint s");
         await expect(
           client.query(
@@ -375,7 +368,6 @@ describe("createPostgresTokenCustody", () => {
         ).rejects.toMatchObject({ code: "42501" });
         await client.query("rollback to savepoint s");
         await client.query("commit");
-        // The setting is transaction-local.
         const { rows: after } = await client.query(
           "select count(*)::int as n from public.host_token_custody",
         );
@@ -384,7 +376,6 @@ describe("createPostgresTokenCustody", () => {
         client.release();
       }
 
-      // The store itself runs cleanly under NOBYPASSRLS.
       const appCustody = createPostgresTokenCustody({
         pool: restricted,
         keyring: derivedKeyring({ k1: masterK1 }, "k1"),
@@ -402,8 +393,6 @@ describe("createPostgresTokenCustody", () => {
   });
 });
 
-// ---------------------------------------------------------------------------------------------
-
 const API_KEY = "sk-test-SECRET-KEY-do-not-leak-123456";
 
 interface Captured {
@@ -413,22 +402,22 @@ interface Captured {
 
 function fakeFetch(respond: (c: Captured) => Response | Promise<Response>) {
   const calls: Captured[] = [];
-  const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+  const impl: typeof fetch = async (input, init) => {
     const c = { url: String(input), init: init ?? {} };
     calls.push(c);
     return respond(c);
-  }) as typeof fetch;
+  };
   return { impl, calls };
 }
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
-const reviews: SummaryReview[] = [
+const reviews = [
   { id: "r1", revision: 1, rating: 5, title: "Great", body: "Fits well and looks great." },
   { id: "r2", revision: 1, rating: 4, title: "Good", body: "Nice fabric." },
   { id: "r3", revision: 1, rating: 2, title: "Shrank", body: "Shrank after one wash." },
-];
+] satisfies [SummaryReview, SummaryReview, SummaryReview];
 
 const goodSummary = {
   summaryText: "Buyers praise the fit and fabric, though some report shrinkage after washing.",
@@ -452,17 +441,21 @@ const openAiBody = (content: string, extra: Record<string, unknown> = {}) => ({
   choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop", ...extra }],
 });
 
-async function expectSafeFailure(promise: Promise<unknown>, code: string) {
+function expectProviderError(error: unknown, code: AiProviderErrorCode, context?: string) {
+  assert.instanceOf(error, AiProviderError, context);
+  expect(error.code).toBe(code);
+  const shown = `${String(error)} ${error.stack ?? ""} ${JSON.stringify(error)}`;
+  expect(shown).not.toContain(API_KEY);
+}
+
+async function expectSafeFailure(promise: Promise<unknown>, code: AiProviderErrorCode) {
   const error = await promise.then(
     () => {
       throw new Error("expected failure");
     },
     (e: unknown) => e,
   );
-  expect(error).toBeInstanceOf(AiProviderError);
-  expect((error as AiProviderError).code).toBe(code);
-  const shown = `${String(error)} ${(error as Error).stack ?? ""} ${JSON.stringify(error)}`;
-  expect(shown).not.toContain(API_KEY);
+  expectProviderError(error, code);
 }
 
 describe("createAnthropicAiProviders", () => {
@@ -505,9 +498,7 @@ describe("createAnthropicAiProviders", () => {
       json(anthropicBody(JSON.stringify({ draftBody: "Thanks for the honest feedback." }))),
     );
     const p = createAnthropicAiProviders({ apiKey: API_KEY, model: "m-1", fetchImpl: impl });
-    expect(await p.draftProvider(reviews[2] as SummaryReview)).toBe(
-      "Thanks for the honest feedback.",
-    );
+    expect(await p.draftProvider(reviews[2])).toBe("Thanks for the honest feedback.");
     const body = JSON.parse(String(calls[0]?.init.body));
     expect(body.system).toMatch(/incentive/i);
     expect(body.system).toMatch(/refund/i);
@@ -558,7 +549,7 @@ describe("createAnthropicAiProviders", () => {
     await expectSafeFailure(
       make(() =>
         json(anthropicBody(JSON.stringify({ draftBody: "x".repeat(5001) }))),
-      ).draftProvider(reviews[0] as SummaryReview),
+      ).draftProvider(reviews[0]),
       "schema_violation",
     );
     await expectSafeFailure(
@@ -573,7 +564,6 @@ describe("createAnthropicAiProviders", () => {
       }).summarizeProvider(reviews),
       "response_too_large",
     );
-    // Streamed body with no content-length still hits the cap.
     await expectSafeFailure(
       make(
         () =>
@@ -593,9 +583,9 @@ describe("createAnthropicAiProviders", () => {
       createAnthropicAiProviders({
         apiKey: API_KEY,
         model: "m-1",
-        fetchImpl: (async () => {
+        fetchImpl: async () => {
           throw new Error(`connect failed with ${API_KEY}`);
-        }) as typeof fetch,
+        },
       }).summarizeProvider(reviews),
       "transport_failed",
     );
@@ -618,9 +608,7 @@ describe("createAnthropicAiProviders", () => {
       } catch (e) {
         caught = e;
       }
-      expect(caught, baseUrl).toBeInstanceOf(AiProviderError);
-      expect((caught as AiProviderError).code).toBe("invalid_config");
-      expect(String(caught)).not.toContain(API_KEY);
+      expectProviderError(caught, "invalid_config", baseUrl);
     }
     for (const baseUrl of ["http://localhost:8080", "http://127.0.0.1:9", "http://[::1]:9/"]) {
       expect(() =>
@@ -656,9 +644,7 @@ describe("createOpenAiAiProviders", () => {
       fetchImpl: impl,
     });
     expect(await p.summarizeProvider(reviews)).toEqual({ ...goodSummary, modelId: "gpt-test" });
-    expect(await p.draftProvider(reviews[0] as SummaryReview)).toBe(
-      "We appreciate you sharing this.",
-    );
+    expect(await p.draftProvider(reviews[0])).toBe("We appreciate you sharing this.");
     const call = calls[0] as Captured;
     expect(call.url).toBe("http://localhost:4010/proxy/v1/chat/completions");
     expect(call.init.redirect).toBe("error");
@@ -713,12 +699,12 @@ describe("createOpenAiAiProviders", () => {
           model: "gpt-test",
           choices: [{ message: { content: null, refusal: "I can't" }, finish_reason: "stop" }],
         }),
-      ).draftProvider(reviews[0] as SummaryReview),
+      ).draftProvider(reviews[0]),
       "refused",
     );
     await expectSafeFailure(
       makeOpenAi(() => json(openAiBody(JSON.stringify({ draftBody: "   " })))).draftProvider(
-        reviews[0] as SummaryReview,
+        reviews[0],
       ),
       "schema_violation",
     );
@@ -796,8 +782,8 @@ describe("createAiProviders", () => {
       model: "m-1",
       fetchImpl: openai.impl,
     });
-    await a.draftProvider(reviews[0] as SummaryReview);
-    await o.draftProvider(reviews[0] as SummaryReview);
+    await a.draftProvider(reviews[0]);
+    await o.draftProvider(reviews[0]);
     expect(anthropic.calls[0]?.url).toContain("api.anthropic.com/v1/messages");
     expect(openai.calls[0]?.url).toContain("api.openai.com/v1/chat/completions");
     expect(() =>

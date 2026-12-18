@@ -77,6 +77,22 @@ function adminHeaders(
   };
 }
 
+function renderWidgetForPdp(pdp: {
+  readonly reviews: readonly WidgetReviewItem[];
+  readonly summary: WidgetRatingSummary;
+}): string {
+  return renderReviewsWidgetSectionHtml({
+    subjectKind: "product",
+    summary: pdp.summary,
+    reviews: pdp.reviews,
+    jsonLd: {
+      productName: "Bedtime Storybook",
+      productUrl: "https://ugc-workflow.myshopify.com/products/prod-storybook-1",
+      productId: "prod-storybook-1",
+    },
+  });
+}
+
 async function createUgcHarness() {
   const w = await createWorld();
   const adminSecret = randomSecret();
@@ -124,7 +140,6 @@ async function createUgcHarness() {
   }) {
     const tenant = await deps.core.createTenant({ host: "shopify", shopKey: opts.shopDomain });
 
-    // Configure post-fulfillment requests via normal Admin Config-as-Code HTTP routes.
     const exportRes = await fetch(`${baseUrl}/v1/admin/profile`, {
       headers: adminHeaders(
         adminSecret,
@@ -188,7 +203,6 @@ async function createUgcHarness() {
 
     const { token: feedToken } = await deps.feed.rotateToken(tenant.id);
 
-    // Deliver signed Shopify order + delivery webhooks through POST /v1/webhooks/shopify.
     const orderWh = signedWebhook({
       secret: shopifySecret,
       shopDomain: opts.shopDomain,
@@ -230,7 +244,6 @@ async function createUgcHarness() {
       ).status,
     ).toBe(200);
 
-    // Process due request workflow -> extract signed collection token from dispatched email.
     const emailIdx = sentEmails.length;
     expect(await deps.requests.processDueJobs("ugc-worker", 10)).toBeGreaterThanOrEqual(1);
     expect(sentEmails.length).toBe(emailIdx + 1);
@@ -238,7 +251,6 @@ async function createUgcHarness() {
     expect(tokenMatch?.[1]).toBeTruthy();
     const linkToken = tokenMatch![1]!;
 
-    // Buyer loads 1-tap form, submits verified review, and uploads an EXIF-bearing photo.
     const formRes = await fetch(`${baseUrl}/v1/collect/${encodeURIComponent(linkToken)}`);
     expect(formRes.status).toBe(200);
 
@@ -281,22 +293,6 @@ async function createUgcHarness() {
     return { tenant, linkToken, reviewId, uploaded, feedToken };
   }
 
-  function renderWidgetForPdp(pdp: {
-    readonly reviews: readonly WidgetReviewItem[];
-    readonly summary: WidgetRatingSummary;
-  }): string {
-    return renderReviewsWidgetSectionHtml({
-      subjectKind: "product",
-      summary: pdp.summary,
-      reviews: pdp.reviews,
-      jsonLd: {
-        productName: "Bedtime Storybook",
-        productUrl: "https://ugc-workflow.myshopify.com/products/prod-storybook-1",
-        productId: "prod-storybook-1",
-      },
-    });
-  }
-
   return {
     w,
     deps,
@@ -324,7 +320,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         webhookPrefix: "wh-ugc-1",
       });
 
-      // Before moderation publish, neither review nor uploaded photo leaks publicly.
       const prePageRes = await fetch(
         `${h.baseUrl}/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`,
       );
@@ -340,7 +335,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${uploaded.mediaId}`)).status,
       ).toBe(404);
 
-      // Merchant moderator inspects the blind top-level queue array and publishes the review.
       const queueRes = await fetch(`${h.baseUrl}/v1/admin/moderation/queue`, {
         headers: adminHeaders(
           h.adminSecret,
@@ -377,7 +371,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       });
       expect(decideRes.status).toBe(200);
 
-      // Storefront PDP, widget SSR, single-review API, and media endpoint expose published photo.
       const pdpRes = await fetch(
         `${h.baseUrl}/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`,
       );
@@ -467,7 +460,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         decision: { action: "publish", revision: 1 },
       });
 
-      // Agents may read the queue (200) but cannot decide (403).
       const agentQueue = await fetch(`${h.baseUrl}/v1/admin/moderation/queue`, {
         headers: adminHeaders(
           h.adminSecret,
@@ -497,7 +489,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       });
       expect(agentDecide.status).toBe(403);
 
-      // Person (moderator) publishes -> 200, fires Flow once, creates 1 decision and 4 outbox jobs.
       const flowBeforePublish = h.getFlowDispatchAttempts();
       const firstPub = await fetch(`${h.baseUrl}${decidePath}`, {
         method: "POST",
@@ -516,7 +507,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       const firstDecision = (await firstPub.json()) as { id: string };
       expect(h.getFlowDispatchAttempts()).toBe(flowBeforePublish + 1);
 
-      // Duplicate approval with SAME commandId -> 200 idempotent replay, ZERO duplicate Flow fires or DB writes.
       const replaySame = await fetch(`${h.baseUrl}${decidePath}`, {
         method: "POST",
         headers: adminHeaders(
@@ -541,7 +531,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(decCount.rows[0]!.n).toBe(1);
       expect((await h.deps.core.outbox(tenant.id)).length).toBe(4);
 
-      // Duplicate approval with NEW commandId -> 409 no_pending_revision.
       const newPubBody = JSON.stringify({
         commandId: "cmd-dup-pub-2",
         decision: { action: "publish", revision: 1 },
@@ -561,7 +550,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(replayNew.status).toBe(409);
       expect(await replayNew.json()).toMatchObject({ error: "no_pending_revision" });
 
-      // Same commandId reused with conflicting action -> 409 command_conflict.
       const conflictBody = JSON.stringify({
         commandId: "cmd-dup-pub-1",
         decision: {
@@ -586,7 +574,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(conflictRes.status).toBe(409);
       expect(await conflictRes.json()).toMatchObject({ error: "command_conflict" });
 
-      // Google v2.4 feed exports the published review without leaking media IDs.
       const feedRes = await fetch(`${h.baseUrl}/v1/feeds/google/${feedToken}`);
       expect(feedRes.status).toBe(200);
       const feedXml = await feedRes.text();
@@ -601,7 +588,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
   it("refuses late publish, buyer revision, and media uploads after rejection or unpublish, keeping widget and feed empty", async () => {
     const h = await createUgcHarness();
     try {
-      // Case A: Rejected review.
       const rej = await h.setupDeliveredOrderWithPhoto({
         shopDomain: "ugc-rej.myshopify.com",
         orderNum: 7003,
@@ -635,7 +621,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         ).status,
       ).toBe(200);
 
-      // Public reads, widget HTML, and Google feed remain empty.
       const rejPdpRes = await fetch(
         `${h.baseUrl}/v1/${rej.tenant.publicKey}/products/prod-storybook-1/reviews`,
       );
@@ -658,7 +643,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         await (await fetch(`${h.baseUrl}/v1/feeds/google/${rej.feedToken}`)).text(),
       ).not.toContain(rej.reviewId);
 
-      // Late publish, late buyer revision, and late media upload are all refused with 409.
       const latePubBody = JSON.stringify({
         commandId: "cmd-rej-late-pub",
         decision: { action: "publish", revision: 1 },
@@ -710,7 +694,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       );
       expect(mediaCount.rows[0]!.n).toBe(1);
 
-      // Case B: Unpublished review also refuses late media uploads and hides media publicly.
       const unp = await h.setupDeliveredOrderWithPhoto({
         shopDomain: "ugc-unp.myshopify.com",
         orderNum: 7004,
@@ -738,7 +721,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
           })
         ).status,
       ).toBe(200);
-      // Already-published reviews also refuse unmoderated late media uploads.
       const lateMediaPub = await fetch(
         `${h.baseUrl}/v1/collect/${encodeURIComponent(unp.linkToken)}/reviews/${unp.reviewId}/media`,
         {
@@ -828,7 +810,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         ).status,
       ).toBe(200);
 
-      // Export feed once (`not_sent` -> `sent`), complete initial outbox, then run stage-1 erasure.
       expect(await (await fetch(`${h.baseUrl}/v1/feeds/google/${feedToken}`)).text()).toContain(
         reviewId,
       );
@@ -838,7 +819,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       );
       await h.deps.core.eraseReview(tenant.id, reviewId);
 
-      // Stage-1 erasure immediately hides public review, media, widget, and feed.
       const stage1Pdp = (await (
         await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`)
       ).json()) as { reviews: WidgetReviewItem[]; summary: WidgetRatingSummary };
@@ -851,7 +831,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         reviewId,
       );
 
-      // Complete erase outbox and run stage-2 finalizeErasure -> media rows & blobs scrubbed.
       const eraseOutbox = await h.deps.core.outbox(tenant.id, { open: true });
       expect(eraseOutbox).toHaveLength(4);
       await h.deps.core.markOutboxDone(
@@ -873,7 +852,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
 
       const flowBeforeReplay = h.getFlowDispatchAttempts();
 
-      // Late publish with NEW commandId -> 409 illegal_transition.
       const lateNewBody = JSON.stringify({
         commandId: "cmd-erase-pub-new",
         decision: { action: "publish", revision: 1 },
@@ -893,7 +871,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(lateNew.status).toBe(409);
       expect(await lateNew.json()).toMatchObject({ error: "illegal_transition" });
 
-      // Late replay of OLD pre-erasure commandId MUST ALSO fail closed with 409 and fire zero events.
       const lateOld = await fetch(`${h.baseUrl}${decidePath}`, {
         method: "POST",
         headers: adminHeaders(
@@ -910,7 +887,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(await lateOld.json()).toMatchObject({ error: "illegal_transition" });
       expect(h.getFlowDispatchAttempts()).toBe(flowBeforeReplay);
 
-      // Late buyer media upload against erased review -> 404.
       const lateMedia = await fetch(
         `${h.baseUrl}/v1/collect/${encodeURIComponent(linkToken)}/reviews/${reviewId}/media`,
         {
@@ -921,7 +897,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       );
       expect(lateMedia.status).toBe(404);
 
-      // Shopify customers/redact revokes the order link so late buyer submits also fail with 404.
       const redactWh = signedWebhook({
         secret: h.shopifySecret,
         shopDomain: "ugc-erase.myshopify.com",
@@ -970,7 +945,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         webhookPrefix: "wh-ugc-cors",
       });
 
-      // Public product reviews GET + OPTIONS preflight allow cross-origin widget hydration.
       const pdpPath = `/v1/${tenant.publicKey}/products/prod-storybook-1/reviews`;
       const preflight = await fetch(`${h.baseUrl}${pdpPath}`, {
         method: "OPTIONS",
@@ -985,7 +959,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(pdpGet.status).toBe(200);
       expect(pdpGet.headers.get("access-control-allow-origin")).toBe("*");
 
-      // Admin queue and rotating feed must NOT emit wildcard CORS.
       const adminQueue = await fetch(`${h.baseUrl}/v1/admin/moderation/queue`, {
         headers: {
           ...adminHeaders(
@@ -1007,7 +980,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(feedGet.status).toBe(200);
       expect(feedGet.headers.get("access-control-allow-origin")).toBeNull();
 
-      // Deadline rule sweep promotes pending review media alongside automatic publication.
       h.w.clock.advance(14 * DAY);
       const swept = await h.deps.core.sweepDeadlines(tenant.id);
       expect(swept).toHaveLength(1);
@@ -1034,7 +1006,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
   it("reports review.published hasMedia=true only for published media and false when all media are rejected", async () => {
     const h = await createUgcHarness();
     try {
-      // Case 1: Published media -> review.published webhook payload reports hasMedia: true.
       const pubCase = await h.setupDeliveredOrderWithPhoto({
         shopDomain: "ugc-hasmedia-pub.myshopify.com",
         orderNum: 7007,
@@ -1100,8 +1071,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(pubDeliveries.rows).toHaveLength(1);
       expect(pubDeliveries.rows[0]!.payload.hasMedia).toBe(true);
 
-      // Case 2: Only rejected media -> review.published webhook payload reports hasMedia: false
-      // and storefront omits the rejected photo.
       const rejCase = await h.setupDeliveredOrderWithPhoto({
         shopDomain: "ugc-hasmedia-rej.myshopify.com",
         orderNum: 7008,
@@ -1200,7 +1169,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         webhookPrefix: "wh-ugc-admin-media",
       });
 
-      // Upload a second photo to the same pending review so we can reject one and keep the other.
       const secondUploadRes = await fetch(
         `${h.baseUrl}/v1/collect/${encodeURIComponent(linkToken)}/reviews/${reviewId}/media`,
         {
@@ -1212,8 +1180,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(secondUploadRes.status).toBe(201);
       const photoReject = (await secondUploadRes.json()) as { mediaId: string };
 
-      // 1. Admin queue & single item views expose both pending photos, strictly rating-blind and
-      //    without leaking internal storage keys.
       const queueRes = await fetch(`${h.baseUrl}/v1/admin/moderation/queue`, {
         headers: adminHeaders(
           h.adminSecret,
@@ -1263,8 +1229,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         [photoKeep.mediaId, photoReject.mediaId].toSorted(),
       );
 
-      // 2. Authenticated admin preview serves sanitized pending bytes with no-store + sandbox CSP,
-      //    while unauthenticated and public media endpoints fail closed.
       const previewPath = `/v1/admin/moderation/items/${reviewId}/media/${photoReject.mediaId}`;
       expect((await fetch(`${h.baseUrl}${previewPath}`)).status).toBe(401);
       expect(
@@ -1289,7 +1253,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       expect(previewBytes.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
       expect(previewBytes.toString("latin1")).not.toContain("GPS_SECRET_COORD");
 
-      // 3. Per-media moderation is person-only and refuses rating fields (FTC 16 CFR 465).
       const mediaDecidePath = `/v1/admin/moderation/items/${reviewId}/media/${photoReject.mediaId}/decide`;
       const rejectBody = JSON.stringify({ action: "reject" });
       expect(
@@ -1349,7 +1312,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         height: 18,
       });
 
-      // 4. Publish the review -> keeps photoReject rejected, promotes photoKeep to published.
       const decidePath = `/v1/admin/moderation/items/${reviewId}/decide`;
       const pubBody = JSON.stringify({
         commandId: "cmd-admin-media-pub-1",
@@ -1385,8 +1347,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${photoReject.mediaId}`)).status,
       ).toBe(404);
 
-      // 5. Post-publish reject & restore on photoKeep immediately update storefront visibility
-      //    and enqueue cache invalidation jobs.
       const keepDecidePath = `/v1/admin/moderation/items/${reviewId}/media/${photoKeep.mediaId}/decide`;
       const outboxBefore = (await h.deps.core.outbox(tenant.id)).length;
       const postRejectRes = await fetch(`${h.baseUrl}${keepDecidePath}`, {
@@ -1449,7 +1409,6 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         (await fetch(`${h.baseUrl}/v1/${tenant.publicKey}/media/${photoKeep.mediaId}`)).status,
       ).toBe(200);
 
-      // 6. After erasure, admin preview returns 404 and per-media decide fails closed with 409.
       await h.deps.core.eraseReview(tenant.id, reviewId);
       expect(
         (

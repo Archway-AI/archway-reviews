@@ -22,10 +22,6 @@ export interface OutboxJob {
   readonly doneAt: Date | null;
 }
 
-/**
- * The jobs a removal or a change to the public view needs (§2.5). Written in the same transaction
- * as the change. R6 consumes them; R1 only records them.
- */
 export function jobsFor(
   input: Omit<EnqueueOutboxInput, "tenantId" | "now">,
 ): { kind: OutboxKind; payload: Record<string, unknown> }[] {
@@ -78,7 +74,6 @@ export async function enqueueMany(db: Db, items: readonly EnqueueOutboxInput[]):
     }
   }
   if (tenantIds.length === 0) return;
-  // A product's reviews flow out through its own memberships, including to targets of shares of those groups.
   await db.query(
     `with jobs as (
        select * from unnest(
@@ -121,18 +116,40 @@ export async function enqueue(db: Db, input: EnqueueOutboxInput): Promise<void> 
   await enqueueMany(db, [input]);
 }
 
+/** The page size of `listOutbox`. A reader pages with `afterId` to see more. */
+export const DEFAULT_OUTBOX_LIST_LIMIT = 500;
+
 export async function listOutbox(
   db: Pick<Db, "query">,
   tenantId: string,
-  options: { open?: boolean } = {},
+  options: { open?: boolean; limit?: number; afterId?: string; throughId?: string } = {},
 ): Promise<OutboxJob[]> {
   const { rows } = await db.query<OutboxJob>(
     `select id::text, review_id as "reviewId", kind, product_id as "productId", cause, payload,
        created_at as "createdAt", done_at as "doneAt"
-     from outbox where tenant_id = $1 ${options.open ? "and done_at is null" : ""} order by outbox.id`,
-    [tenantId],
+     from outbox where tenant_id = $1 ${options.open ? "and done_at is null" : ""}
+       and ($3::bigint is null or outbox.id > $3::bigint)
+       and ($4::bigint is null or outbox.id <= $4::bigint)
+     order by outbox.id
+     limit $2`,
+    [
+      tenantId,
+      options.limit ?? DEFAULT_OUTBOX_LIST_LIMIT,
+      options.afterId ?? null,
+      options.throughId ?? null,
+    ],
   );
   return rows;
+}
+
+/** The newest open job's id, or "0" when none is open. A drain pages no further than this. */
+export async function maxOpenOutboxId(db: Pick<Db, "query">, tenantId: string): Promise<string> {
+  const { rows } = await db.query<{ maxId: string }>(
+    `select coalesce(max(id), 0)::text as "maxId" from outbox
+     where tenant_id = $1 and done_at is null`,
+    [tenantId],
+  );
+  return rows[0]!.maxId;
 }
 
 export async function markDone(

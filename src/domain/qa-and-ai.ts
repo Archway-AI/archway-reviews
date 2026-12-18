@@ -8,10 +8,6 @@ const HTML = /<\s*(?:\/?\s*[a-z]|!|\?)/i;
 const PHONE = /\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6}/u;
 const PHONE_GLOBAL = /\+?\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6,}/gu;
 
-/**
- * Linear-time O(N) check matching `[^\s@]+@[^\s@]+\.[^\s@]+` within a whitespace-free token
- * without regex backtracking on long inputs lacking `@` or whitespace.
- */
 function isEmailToken(token: string): boolean {
   let pos = token.indexOf("@");
   while (pos !== -1) {
@@ -147,11 +143,19 @@ export interface SummaryReview {
   readonly body: string | null;
 }
 
-export function hashSummaryInputs(reviews: readonly SummaryReview[]): string {
+/**
+ * Identifies the set of published revisions a summary was written from. A revision's text never
+ * changes while it is published, so the review ids and revision numbers are enough, and the store
+ * can compute the same value without reading a review body (`publishedInputHash`).
+ */
+export function hashSummaryInputs(
+  reviews: readonly Pick<SummaryReview, "id" | "revision">[],
+): string {
   const canonical = reviews
-    .map(({ id, revision, rating, title, body }) => ({ id, revision, rating, title, body }))
-    .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : a.revision - b.revision));
-  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+    .map(({ id, revision }) => `${id}:${revision}`)
+    .toSorted()
+    .join(",");
+  return createHash("sha256").update(canonical).digest("hex");
 }
 
 export interface SummaryOutput {

@@ -21,6 +21,20 @@ describe("screening checks", () => {
     ]);
   });
 
+  it("scans a long hostile body for email addresses in linear time", () => {
+    for (const body of ["a".repeat(100_000), "a.".repeat(50_000), "a@".repeat(50_000)]) {
+      const started = performance.now();
+      expect(runScreening({ ...base, body }, on, { duplicate: false })).toEqual([]);
+      expect(performance.now() - started).toBeLessThan(1_000);
+    }
+    const flags = runScreening(
+      { ...base, body: `${"x".repeat(200)}@example.com wrote to me` },
+      on,
+      { duplicate: false },
+    );
+    expect(flags.map((f) => f.check)).toEqual(["personal_info"]);
+  });
+
   it("flags links, profanity and a duplicate", () => {
     const flags = runScreening(
       { ...base, body: "this is shit, see https://deals.example/x or www.more.example" },

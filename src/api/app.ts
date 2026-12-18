@@ -77,9 +77,7 @@ export interface ReviewsAppRouterDeps {
   readonly qaAndAi?: QaAndAiService;
   readonly aiSummarizeProvider?: SummarizeProvider;
   readonly aiDraftProvider?: DraftProvider;
-  /** Enables FTC-safe non-conditional incentive coupon endpoints (`/v1/admin/incentives/*`). */
   readonly incentives?: IncentiveService;
-  /** Enables outbound webhook and billing entitlement endpoints (`/v1/admin/outbound-webhooks*`, `/v1/admin/billing/*`). */
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
   /** Enables `/v1/admin/syndication/*` (retail partner targets, deliveries, GSR eligibility). */
@@ -93,7 +91,6 @@ export interface ReviewsAppRouterDeps {
     CustomerAccountReviewsHandlerDeps,
     "pool" | "clock" | "incentives"
   >;
-  /** Optional blob reader + public base URL + media browser cache TTL so public reviews expose safe published-media URLs. */
   readonly getMediaBlob?: GetMediaBlob;
   readonly publicBaseUrl?: string;
   readonly mediaCacheMaxAgeSec?: number;
@@ -103,13 +100,6 @@ export interface ReviewsAppRouterDeps {
   readonly protectedResourceMetadata?: () => unknown;
 }
 
-/**
- * Unified web-standard HTTP entrypoint for `archway-reviews`.
- * Routes health/readiness, public reads, signed Checkout CRO blocks, 1-tap collection forms,
- * dual-host webhooks, rotating Google v2.4 and multi-channel syndication feeds, Admin
- * Config-as-Code / Experiments / Moderation / Replies / Imports / Product Groups, and governed MCP
- * calls. R6 routes mount only when their optional service is supplied.
- */
 export function createReviewsAppHandler(
   deps: ReviewsAppRouterDeps,
 ): (request: Request) => Promise<Response> {

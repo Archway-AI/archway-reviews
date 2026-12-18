@@ -12,7 +12,6 @@ import {
 } from "../store/public.ts";
 import { isUuid } from "./review-core.ts";
 
-/** What a shopper may see. Built field by field from an allowlist (§3.3, §5.5, §5.6). */
 export interface PublicReview {
   readonly id: string;
   readonly subjectKind: "product" | "store";
@@ -73,9 +72,7 @@ function decodeCursor(cursor: string): { submittedAt: Date; id: string } {
       const submittedAt = new Date(parsed.t);
       if (!Number.isNaN(submittedAt.getTime())) return { submittedAt, id: parsed.id };
     }
-  } catch {
-    // fall through
-  }
+  } catch {}
   throw new BadCursor();
 }
 
@@ -134,8 +131,6 @@ function formatRow(
 }
 
 export function createPublicReads(pool: pg.Pool): PublicReads {
-  // `tenant.public_key -> tenant.id` is immutable once provisioned; caching positive hits avoids a
-  // redundant tenant lookup round-trip on every storefront page view without risking staleness.
   const keyToTenant = new Map<string, string>();
 
   return {

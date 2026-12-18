@@ -1,15 +1,12 @@
-// Retail syndication delivery (Wave 9b): partner targets, partner payload envelopes, the Google
-// Seller Ratings eligibility check, retry backoff and payload signing. Pure: no I/O.
-//
-// FTC 16 CFR Part 465: a payload drops a review only for moderation (spam), never for its rating,
-// and every incentive and material-connection disclosure travels with the review it belongs to.
 import { createHmac } from "node:crypto";
 import { escapeXml } from "./google-feed.ts";
+import { isRecord } from "./policy.ts";
 import { err, ok, type Result } from "./result.ts";
 import { validateHttpsMediaUrl } from "./ssrf.ts";
 import {
   isSyndicationChannel,
   retailSyndicationExporter,
+  safeJson,
   type SyndicationChannel,
   type SyndicationReviewRecord,
 } from "./syndication-feed.ts";
@@ -43,7 +40,6 @@ const MAX_PARTNER_ACCOUNT_ID_LENGTH = 200;
 const MAX_ENDPOINT_URL_LENGTH = 2048;
 const MAX_CREDENTIAL_LENGTH = 4096;
 const AUTH_HEADER_NAME = /^[a-z0-9-]{1,64}$/;
-/** Headers the dispatcher sets itself; a target may not override them with its credential. */
 const RESERVED_HEADERS = new Set([
   "host",
   "content-length",
@@ -75,7 +71,7 @@ export interface SyndicationTargetInput {
   readonly endpointUrl: string;
   readonly authHeaderName: string;
   readonly partnerAccountId: string | null;
-  /** Plaintext partner credential; `undefined` keeps the stored one, `null` removes it. */
+  /** Omit to keep the stored credential on the same origin and header. Pass `null` to clear it. */
   readonly credential: string | null | undefined;
   readonly enabled: boolean;
 }
@@ -100,10 +96,6 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-/**
- * True when the value can travel as an HTTP header field value: printable US-ASCII only, with no
- * leading or trailing space. Node's client throws ERR_INVALID_CHAR on anything else.
- */
 function isHeaderValueSafe(value: string): boolean {
   if (value.length === 0 || value.trim() !== value) return false;
   for (let i = 0; i < value.length; i++) {
@@ -113,78 +105,75 @@ function isHeaderValueSafe(value: string): boolean {
   return true;
 }
 
-/** Parses an untrusted target definition. The endpoint passes the shared SSRF guard. */
 export function validateSyndicationTargetInput(
   raw: unknown,
 ): Result<SyndicationTargetInput, SyndicationTargetInputError> {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return err("invalid_input");
-  const r = raw as Record<string, unknown>;
-  if (!isRetailSyndicationPartner(r.partner)) return err("invalid_partner");
-  if (typeof r.channel !== "string" || !isSyndicationChannel(r.channel)) {
+  if (!isRecord(raw)) return err("invalid_input");
+  if (!isRetailSyndicationPartner(raw.partner)) return err("invalid_partner");
+  if (typeof raw.channel !== "string" || !isSyndicationChannel(raw.channel)) {
     return err("invalid_channel");
   }
-  if (!isSyndicationTransport(r.transport)) return err("invalid_transport");
+  if (!isSyndicationTransport(raw.transport)) return err("invalid_transport");
   if (
-    typeof r.endpointUrl !== "string" ||
-    r.endpointUrl.length === 0 ||
-    r.endpointUrl.length > MAX_ENDPOINT_URL_LENGTH
+    typeof raw.endpointUrl !== "string" ||
+    raw.endpointUrl.length === 0 ||
+    raw.endpointUrl.length > MAX_ENDPOINT_URL_LENGTH
   ) {
     return err("invalid_endpoint_url");
   }
-  const checked = validateHttpsMediaUrl(r.endpointUrl);
+  const checked = validateHttpsMediaUrl(raw.endpointUrl);
   if (!checked.ok) return err(`endpoint_${checked.reason}` as const);
   if (checked.url.hash) return err("endpoint_fragment_not_allowed");
 
   let authHeaderName = "authorization";
-  if (r.authHeaderName !== undefined) {
-    if (typeof r.authHeaderName !== "string") return err("invalid_auth_header_name");
-    authHeaderName = r.authHeaderName.toLowerCase();
+  if (raw.authHeaderName !== undefined) {
+    if (typeof raw.authHeaderName !== "string") return err("invalid_auth_header_name");
+    authHeaderName = raw.authHeaderName.toLowerCase();
     if (!AUTH_HEADER_NAME.test(authHeaderName) || RESERVED_HEADERS.has(authHeaderName)) {
       return err("invalid_auth_header_name");
     }
   }
 
   let partnerAccountId: string | null = null;
-  if (r.partnerAccountId !== undefined && r.partnerAccountId !== null) {
+  if (raw.partnerAccountId !== undefined && raw.partnerAccountId !== null) {
     if (
-      typeof r.partnerAccountId !== "string" ||
-      r.partnerAccountId.trim().length === 0 ||
-      r.partnerAccountId.length > MAX_PARTNER_ACCOUNT_ID_LENGTH ||
-      hasControlChars(r.partnerAccountId)
+      typeof raw.partnerAccountId !== "string" ||
+      raw.partnerAccountId.trim().length === 0 ||
+      raw.partnerAccountId.length > MAX_PARTNER_ACCOUNT_ID_LENGTH ||
+      hasControlChars(raw.partnerAccountId)
     ) {
       return err("invalid_partner_account_id");
     }
-    partnerAccountId = r.partnerAccountId.trim();
+    partnerAccountId = raw.partnerAccountId.trim();
   }
 
   let credential: string | null | undefined;
-  if (r.credential === null) credential = null;
-  else if (r.credential !== undefined) {
+  if (raw.credential === null) credential = null;
+  else if (raw.credential !== undefined) {
     if (
-      typeof r.credential !== "string" ||
-      r.credential.length > MAX_CREDENTIAL_LENGTH ||
-      !isHeaderValueSafe(r.credential)
+      typeof raw.credential !== "string" ||
+      raw.credential.length > MAX_CREDENTIAL_LENGTH ||
+      !isHeaderValueSafe(raw.credential)
     ) {
       return err("invalid_credential");
     }
-    credential = r.credential;
+    credential = raw.credential;
   }
 
-  if (r.enabled !== undefined && typeof r.enabled !== "boolean") return err("invalid_enabled");
+  if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") return err("invalid_enabled");
 
   return ok({
-    partner: r.partner,
-    channel: r.channel,
-    transport: r.transport,
+    partner: raw.partner,
+    channel: raw.channel,
+    transport: raw.transport,
     endpointUrl: checked.url.href,
     authHeaderName,
     partnerAccountId,
     credential,
-    enabled: r.enabled ?? true,
+    enabled: raw.enabled ?? true,
   });
 }
 
-/** Batch keys travel in an HTTP header, so they are printable ASCII without spaces. */
 const BATCH_KEY = /^[A-Za-z0-9._:@/-]+$/;
 
 export function isValidBatchKey(value: unknown): value is string {
@@ -195,10 +184,6 @@ export function isValidBatchKey(value: unknown): value is string {
     BATCH_KEY.test(value)
   );
 }
-
-// ---------------------------------------------------------------------------------------------
-// Partner payloads
-// ---------------------------------------------------------------------------------------------
 
 export interface PartnerPayloadInput {
   readonly partner: RetailSyndicationPartner;
@@ -218,14 +203,6 @@ export interface PartnerPayload {
 const XML_CONTENT_TYPE = "application/xml; charset=utf-8";
 const JSON_CONTENT_TYPE = "application/json; charset=utf-8";
 
-/** JSON that stays inert if a consumer ever inlines it into HTML. */
-function safeJson(value: unknown): string {
-  return JSON.stringify(value, null, 2).replace(
-    /[<>&\u2028\u2029]/g,
-    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
-}
-
 function xmlTag(name: string, content: string): string {
   return `<${name}>${escapeXml(content)}</${name}>`;
 }
@@ -242,7 +219,6 @@ function disclosures(r: SyndicationReviewRecord) {
   };
 }
 
-/** The one exclusion the FTC rule allows: moderation (spam). Never a rating filter. */
 function exportable(reviews: readonly SyndicationReviewRecord[]): SyndicationReviewRecord[] {
   return reviews.filter((r) => !r.isSpam);
 }
@@ -423,10 +399,6 @@ export function renderPartnerSyndicationPayload(input: PartnerPayloadInput): Par
   }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Google Seller Ratings eligibility
-// ---------------------------------------------------------------------------------------------
-
 export interface StoreReviewForEligibility {
   readonly reviewId: string;
   readonly rating: number | null;
@@ -440,11 +412,6 @@ export interface GoogleSellerRatingsEligibility {
   readonly issues: readonly string[];
 }
 
-/**
- * Checks the Google Seller Ratings minimums over the trailing 365 days: at least 100 unique
- * published store reviews, an average of at least 3.5 (reported as it is, low ratings included),
- * valid timestamps, a merchant domain, and no review without a rating.
- */
 export function evaluateGoogleSellerRatingsEligibility(input: {
   readonly merchantDomain: string | null;
   readonly now: Date;
@@ -477,7 +444,6 @@ export function evaluateGoogleSellerRatingsEligibility(input: {
   }
 
   const reviewCount12m = seen.size;
-  // Google applies the minimum to the true average; rounding first would let 3.499 pass as 3.50.
   const rawAverage = rated === 0 ? null : sum / rated;
   const averageRating = rawAverage === null ? null : Math.round(rawAverage * 100) / 100;
   if (!input.merchantDomain?.trim()) issues.push("missing_merchant_domain");
@@ -487,16 +453,11 @@ export function evaluateGoogleSellerRatingsEligibility(input: {
     issues.push(`insufficient_reviews:${reviewCount12m}<${GOOGLE_SELLER_RATINGS_MIN_REVIEWS}`);
   }
   if (rawAverage === null || rawAverage < GOOGLE_SELLER_RATINGS_MIN_AVERAGE) {
-    // Truncated, not rounded, so the reported value never reads as meeting the minimum.
     const shown = rawAverage === null ? "none" : Math.floor(rawAverage * 1000) / 1000;
     issues.push(`average_rating_below_minimum:${shown}<${GOOGLE_SELLER_RATINGS_MIN_AVERAGE}`);
   }
   return { eligible: issues.length === 0, reviewCount12m, averageRating, issues };
 }
-
-// ---------------------------------------------------------------------------------------------
-// Retry backoff and signing
-// ---------------------------------------------------------------------------------------------
 
 /**
  * When to try again after `attempts` failed attempts, or `null` when the delivery has used all

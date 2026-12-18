@@ -16,7 +16,6 @@ function invalid(name: string): never {
   throw new Error(`Invalid or missing ${name}`);
 }
 
-// KEYRING_JSON maps rotation IDs to base64-encoded master keys.
 function parseKeyring(json: string, primary: string) {
   let parsed: unknown;
   try {
@@ -52,7 +51,6 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     if (Buffer.byteLength(value) < 32 || PLACEHOLDER_SECRET.test(value)) invalid(name);
     return value;
   }
-  /** A provider credential: any length, but never an example placeholder. */
   function credential(name: string) {
     const value = required(name);
     if (PLACEHOLDER_SECRET.test(value)) invalid(name);
@@ -173,7 +171,6 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
         ? ["ACCOUNT_ID", "API_TOKEN", "ENDPOINT", "WEBHOOK_SECRET"]
         : ["TOKEN_ID", "TOKEN_SECRET", "ENDPOINT", "WEBHOOK_SECRET"];
     const allowed = new Set(["VIDEO_PROVIDER", ...names.map((name) => prefix + name)]);
-    // Fail closed on a dangling or mistyped VIDEO_* variable, including the other provider's.
     for (const name of Object.keys(env)) {
       if (name.startsWith("VIDEO_") && env[name] !== undefined && !allowed.has(name)) {
         invalid("VIDEO_PROVIDER");
@@ -315,14 +312,11 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   if (media && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(media.bucket)) invalid("MEDIA_S3_BUCKET");
   if (media && !/^[a-z0-9-]+$/.test(media.region)) invalid("MEDIA_S3_REGION");
   if (media && !/^[A-Za-z0-9_-]+$/.test(media.accessKeyId)) invalid("MEDIA_S3_ACCESS_KEY_ID");
-  const billingTestMode =
-    env.SHOPIFY_BILLING_TEST_MODE === undefined
-      ? false
-      : env.SHOPIFY_BILLING_TEST_MODE === "true"
-        ? true
-        : env.SHOPIFY_BILLING_TEST_MODE === "false"
-          ? false
-          : invalid("SHOPIFY_BILLING_TEST_MODE");
+  function flag(name: string) {
+    const value = env[name];
+    if (value === undefined || value === "false") return false;
+    return value === "true" ? true : invalid(name);
+  }
   return {
     databaseUrl,
     host,
@@ -331,7 +325,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     keyring: parseKeyring(required("KEYRING_JSON"), required("KEYRING_PRIMARY_KEY_ID")),
     checkoutSigningSecret: secret("CHECKOUT_SIGNING_SECRET"),
     senderHmacSecret: secret("SENDER_HMAC_SECRET"),
-    billingTestMode,
+    billingTestMode: flag("SHOPIFY_BILLING_TEST_MODE"),
+    requireStrictDbRole: flag("REQUIRE_STRICT_DB_ROLE"),
     mediaCacheMaxAgeSec: number("MEDIA_CACHE_MAX_AGE_SEC", 300, 3600, 0),
     shopifyApiVersion,
     ...(cdnPurge ? { cdnPurge } : {}),

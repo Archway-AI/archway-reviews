@@ -141,7 +141,6 @@ function buildServices(w: World) {
 
 const ACTORS = { lead, moderator, agent } as const;
 
-/** `x-test-auth: lead|moderator|agent` plus `x-test-tenant: <uuid>`; anything else is a 401. */
 async function testAuth(req: Request): Promise<AdminAuthContext | null> {
   const who = req.headers.get("x-test-auth");
   const tenantId = req.headers.get("x-test-tenant");
@@ -237,7 +236,6 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     const down = await notReady(new Request("https://reviews.example.com/readyz"));
     expect(down.status).toBe(503);
     expect(await down.json()).toEqual({ ok: false, db: "unavailable" });
-    // Without the optional R6 deps, their routes are not mounted.
     expect(
       (
         await notReady(
@@ -524,7 +522,6 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     };
     expect(shareStatus).toBe("pending");
 
-    // Pending shares must not leak into the target store until the target explicitly accepts.
     expect(
       await (await call(`/v1/public/${sister.publicKey}/products/sister-book/group-rollup`)).json(),
     ).toMatchObject({ publishedCount: 0, includesCrossStoreShares: false });
@@ -569,7 +566,6 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
       404,
     );
 
-    // The sister store cannot revoke the owner's share, and an unknown share id is a 404.
     const sharePath = `/v1/admin/product-groups/book-family/shares/${shareId}`;
     expect(
       (await call(sharePath, { method: "DELETE", as: "lead", tenant: sister.id })).status,
@@ -702,7 +698,6 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     expect(xml).toContain('<syndication_feed version="1.0">');
     expect(xml).toContain('<rating min="1" max="5">1</rating>');
 
-    // Wrong-channel path must return 404 WITHOUT rendering or writing an export log entry.
     const countExportLogs = async () =>
       Number(
         (
@@ -723,7 +718,6 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     expect(metaRes.status).toBe(200);
     expect(metaRes.headers.get("content-type")).toBe("application/json; charset=utf-8");
 
-    // The legacy Google route still serves a google_v2_4 token, from either rotation path.
     const google = (await (await rotate("google_v2_4")).json()) as { token: string; path: string };
     for (const legacyOrNew of [`/v1/feeds/google/${google.token}`, google.path]) {
       const res = await call(legacyOrNew);
@@ -797,7 +791,6 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     )) as { token: string };
     expect((await call(`/v1/feeds/tiktok_shop/${rotated.token}`)).status).toBe(200);
 
-    // Legacy { source, csv } and new { format, payload } shapes both reach the importer.
     const legacy = (await mcp.callTool({ tenantId, actor: lead }, "reviews_import_csv", {
       source: "okendo",
       csv: "reviewid,productid,body,rating,datecreated,status\nmcp-1,mcp-a,Nice,5,2026-11-01T00:00:00Z,approved",
@@ -813,7 +806,6 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
       mcp.callTool({ tenantId, actor: lead }, "reviews_import_csv", { format: "csv", payload: "" }),
     ).rejects.toMatchObject({ code: "invalid_command" });
 
-    // Through HTTP: a person-only MCP call by an agent is a 403.
     const viaHttp = await call("/v1/mcp", {
       as: "agent",
       tenant: tenantId,
@@ -859,7 +851,6 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
       );
     const resolveMailWorkspaceId = async () => tenantId;
 
-    // Neither secret nor verifier configured: fail closed.
     const open = await post(appWith({ resolveMailWorkspaceId }));
     expect(open.status).toBe(401);
 
@@ -875,7 +866,6 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     expect(good.status).toBe(200);
     expect(await good.json()).toEqual({ ok: true, kind: "delivery" });
 
-    // A caller-provided verifier (for example SNS signature checks) receives the raw body.
     const seen: string[] = [];
     const hooked = appWith({
       resolveMailWorkspaceId,

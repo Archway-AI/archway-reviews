@@ -1,6 +1,3 @@
-// §2.3 (`erased`), §2.5 and §9: erasure takes a review off the public at once, follows the removal
-// outbox, and deletes text, media and identity only when the jobs are done. The row that is left
-// is a tombstone.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPublicReads, type PublicReads } from "../../src/service/public-reads.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
@@ -37,7 +34,6 @@ describe("erasure", () => {
     const page = await reads.productPage(t.id, "p-erase", {});
     expect(page.summary).toMatchObject({ count: 1, average: 5 });
     expect(page.reviews.map((r) => r.id)).toEqual([keep]);
-    // Erasure is not a moderation decision: no reason code, no decision row.
     expect(
       Number(
         (
@@ -48,6 +44,45 @@ describe("erasure", () => {
         ).rows[0].n,
       ),
     ).toBe(0);
+  });
+
+  it("queues the host rewrite for a review that was published once, whatever state it is erased from", async () => {
+    const t = await w.tenant();
+    const eraseJobKinds = async () =>
+      (await w.core.outbox(t.id, { open: true }))
+        .filter((job) => job.cause === "erase")
+        .map((job) => job.kind)
+        .toSorted();
+    const settle = async () =>
+      w.core.markOutboxDone(
+        t.id,
+        (await w.core.outbox(t.id)).map((job) => job.id),
+      );
+
+    const unpublished = await published(t.id, { content: { body: "A mug review", rating: 4 } });
+    await w.decide(
+      t.id,
+      unpublished,
+      { action: "unpublish", reason: "confidential", evidence: { kind: "span", quote: "mug" } },
+      lead,
+      `u-${unpublished}`,
+    );
+    await settle();
+    await w.core.eraseReview(t.id, unpublished);
+    expect(await eraseJobKinds()).toEqual([
+      "purge_cdn",
+      "revalidate_storefront",
+      "rewrite_widget_metafield",
+      "sync_rating",
+    ]);
+    await settle();
+
+    const { reviewId: pending } = await w.core.submitReview(
+      t.id,
+      reviewInput({ subject: { kind: "product", productId: "p-erase" } }),
+    );
+    await w.core.eraseReview(t.id, pending);
+    expect(await eraseJobKinds()).toEqual([]);
   });
 
   it("is terminal: nothing moves an erased review", async () => {
@@ -154,7 +189,6 @@ describe("erasure", () => {
     expect(
       (await w.pool.query("select 1 from review_media where review_id = $1", [id])).rowCount,
     ).toBe(0);
-    // The audit log stays, so the decision history is consistent.
     expect((await w.pool.query("select 1 from decision where review_id = $1", [id])).rowCount).toBe(
       1,
     );

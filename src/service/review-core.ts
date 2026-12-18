@@ -108,6 +108,7 @@ import {
   type ReviewRow,
 } from "../store/reviews.ts";
 import {
+  lockImportTombstones,
   tombstoneHits,
   writeTombstones,
   type TombstoneHits,
@@ -209,10 +210,8 @@ export interface DecidedReviewView {
   readonly decision: DecisionRecord;
 }
 
-/** Who may call `decide`. A rule is not on the list: callers cannot forge the deadline rule. */
 export type DecideActor = Exclude<Actor, { readonly kind: "rule" }>;
 
-/** The commands `applyDecision` runs. A change of reason is built from two of them. */
 type StepCommand = Exclude<DecisionCommand, { readonly action: "change_reason" }>;
 
 export interface ReviewCore {
@@ -244,10 +243,6 @@ export interface ReviewCore {
     content: SubmitReviewInput["content"],
   ): Promise<{ revision: number }>;
 
-  /**
-   * A person's moderation decision. A rule actor is refused: rule decisions come only from
-   * `sweepDeadlines` here, and from R7b's runner later (§5.3).
-   */
   decide(
     tenantId: string,
     reviewId: string,
@@ -269,9 +264,9 @@ export interface ReviewCore {
   /** Marks an uninstalled tenant as pending full GDPR `shop/redact` cleanup. */
   requestTenantRedaction(tenantId: string): Promise<boolean>;
   /**
-   * Executes resumable, chunked `shop/redact` erasure (no review-count cap) and marks
-   * `tenant.redacted_at` ONLY once zero unscrubbed reviews, zero open cache-invalidation jobs,
-   * zero pending media deletions, and zero undeleted provider video assets remain.
+   * Executes resumable `shop/redact` cleanup and sets `tenant.redacted_at` only once
+   * `deleteHostGrant` returns `true` (if supplied; `false` or a throw retries next tick) and zero
+   * unscrubbed reviews, cache jobs, media deletions, and video cleanups remain.
    */
   processTenantRedaction(
     tenantId: string,
@@ -281,9 +276,11 @@ export interface ReviewCore {
       readonly onReviewErased?: (reviewId: string) => Promise<void>;
       readonly drainCacheInvalidations?: () => Promise<void>;
       readonly drainVideoCleanups?: () => Promise<unknown>;
+      readonly deleteHostGrant?: () => Promise<boolean>;
     },
   ): Promise<{
     readonly completed: boolean;
+    readonly remainingHostGrants: number;
     readonly remainingReviews: number;
     readonly remainingCacheJobs: number;
     readonly remainingMediaDeletes: number;
@@ -292,10 +289,6 @@ export interface ReviewCore {
   eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
   eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
   eraseReviewsForOrders(tenantId: string, orderIds: readonly string[]): Promise<string[]>;
-  /**
-   * For the importer (R10): which of an import key and vendor references belong to an erased
-   * review. R10 must call this before it creates a review, and report each hit (README gates).
-   */
   tombstoneHits(tenantId: string, probe: TombstoneProbe): Promise<TombstoneHits>;
 
   moderationQueue(tenantId: string): Promise<ModerationItem[]>;
@@ -308,7 +301,6 @@ export interface ReviewCore {
     command: unknown,
     actor: DecideActor,
   ): Promise<ModerationMediaView>;
-  /** Authenticated admin lookup for previewing sanitized media bytes on non-erased reviews. */
   moderationMediaBlobRef(
     tenantId: string,
     reviewId: string,
@@ -322,7 +314,10 @@ export interface ReviewCore {
     options?: IntegrityOptions,
   ): Promise<IntegrityReport>;
 
-  outbox(tenantId: string, options?: { open?: boolean }): Promise<OutboxJob[]>;
+  outbox(
+    tenantId: string,
+    options?: { open?: boolean; limit?: number; afterId?: string; throughId?: string },
+  ): Promise<OutboxJob[]>;
   markOutboxDone(tenantId: string, ids: readonly string[]): Promise<void>;
 }
 
@@ -373,7 +368,6 @@ async function screenRevision(
     hash: bodyHash(content.body),
     excludeReviewId: review.id,
   });
-  // The checks read text only: the rating is never passed in (§5.3).
   const findings = runScreening(
     { title: content.title, body: content.body, authorName },
     policy.config.checks,
@@ -410,7 +404,6 @@ async function syncStoreSummaryIncremental(
   },
 ): Promise<void> {
   await db.query("select set_config('app.tenant_id', $1, true)", [input.tenantId]);
-  // Defensive fallback if an unexpected pre-migration row lacked a rating snapshot.
   if (
     (input.wasPublished && input.oldRating === null) ||
     (input.isPublished && input.newRating === null)
@@ -453,7 +446,6 @@ async function applyDecision(
   commandId: string,
   now: Date,
 ): Promise<{ readonly record: DecisionRecord; readonly replayed: boolean }> {
-  // Erasure is terminal: even a late replay of a pre-erasure commandId must fail closed.
   if (review.state === "erased") throw new ReviewError("illegal_transition");
   const replay = await decisionByCommandId(db, review.tenantId, commandId);
   if (replay) {
@@ -497,7 +489,6 @@ async function applyDecision(
     if (!pending) throw new ReviewError("no_pending_revision");
   }
 
-  // The decision covers the revision the person read, or it does not happen (finding B1).
   if (command.action !== "revert") {
     const covered =
       command.action === "unpublish" ? review.publishedRevision : review.currentRevision;
@@ -539,7 +530,6 @@ async function applyDecision(
     if (!verdict.ok) throw new ReviewError(verdict.error);
   }
 
-  // Write the review row.
   let newPublishedRating: number | null =
     review.state === "published" ? (review.publishedRating ?? null) : null;
   switch (event) {
@@ -565,7 +555,6 @@ async function applyDecision(
       });
   }
 
-  // Promote pending buyer-uploaded media alongside review publication (preserving any rejected media).
   if (
     event === "publish" ||
     event === "publish_revision" ||
@@ -593,7 +582,6 @@ async function applyDecision(
     at: now,
   });
 
-  // Feed inclusion moves in the same transaction as the decision (machine 3).
   if (review.subjectKind === "product") {
     let feedEvent: FeedEvent | undefined;
     if (reason !== null && event !== "reject_revision") feedEvent = feedEventForRemoval(reason);
@@ -609,7 +597,6 @@ async function applyDecision(
     }
   }
 
-  // A change to what the public sees is written to the outbox with it (§2.5).
   const cause: OutboxCause | undefined =
     event === "publish" || event === "publish_revision" || event === "unpublish"
       ? event
@@ -638,12 +625,6 @@ async function applyDecision(
   return { record, replayed: false };
 }
 
-/**
- * A revert and a new reject or unpublish in one transaction, so the review is never visible in the
- * state before the first decision (finding S6). The log keeps three rows: the first decision, the
- * revert, and the new decision, which is the one this returns. The revert logs under
- * `<commandId>:revert`; the new decision under `<commandId>`, so a replay finds it.
- */
 async function applyChangeReason(
   db: Db,
   review: ReviewRow,
@@ -718,7 +699,7 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
         await setFeedState(db, { reviewId: review.id, state: next.to, now });
     }
   }
-  if (review.state === "published") {
+  if (review.publishedRevision !== null) {
     await enqueue(db, {
       tenantId: review.tenantId,
       reviewId: review.id,
@@ -727,6 +708,8 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
       decisionId: null,
       now,
     });
+  }
+  if (review.state === "published") {
     await syncStoreSummaryIncremental(db, {
       tenantId: review.tenantId,
       verified: review.verified === true,
@@ -779,8 +762,6 @@ async function profileState(db: Db, tenantId: string, lock: boolean) {
   );
   if (!tenant) throw new ReviewError("not_found");
   const revision = await activeProfileRevision(db, tenantId);
-  // Pre-0003 tenants have live policies but no profile history. Export and apply
-  // must use the same baseline so the approved plan hash survives the upgrade.
   const profile = revision?.profile ?? {
     ...DEFAULT_REVIEWS_PROFILE,
     host: { ...DEFAULT_REVIEWS_PROFILE.host, kind: tenant.host },
@@ -821,7 +802,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const current = exportConfig(tenantId, row.version, row.config);
         const plan = diffConfig(current, proposal);
         if (expected.base_revision !== row.version) {
-          // A retry succeeds only when the previous version and the approved result both match.
           if (row.version < 2 || expected.base_revision !== row.version - 1 || plan.changes.length)
             throw new ReviewError("stale_revision");
           const prior = await readPolicyVersion(db, tenantId, expected.base_revision);
@@ -848,7 +828,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         approvedByRole,
         now: clock.now(),
       });
-      // Keep canonical reviews-profile.json in sync with direct publishPolicy / applyConfig writes.
       await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
       const existingProfile = await activeProfileRevision(db, tenantId);
       if (existingProfile) {
@@ -954,7 +933,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           const plan = diffProfile(current, proposal);
           if (plan.desired.host.kind !== host) throw new ReviewError("invalid_command");
           if (expected.baseVersion !== current.version) {
-            // Idempotent retry succeeds only when the previous version and approved result both match.
             if (
               current.version < 2 ||
               expected.baseVersion !== current.version - 1 ||
@@ -1034,7 +1012,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     async submitReview(tenantId, input) {
       const content = parseContent(input.content);
       if (input.subject.kind === "product") {
-        // These ids reach a public header (finding S7), so they are checked when they are written.
         if (!isSafeKey(input.subject.productId))
           throw new ReviewError("invalid_subject", { field: "productId" });
         if (input.subject.variantId !== undefined && !isSafeKey(input.subject.variantId))
@@ -1081,7 +1058,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if (input.subject.kind === "product")
           await insertFeedEntry(db, { tenantId, reviewId, now });
 
-        // Screening runs first, so the queue shows flags. A review is never observable as `received`.
         const review = (await lockReview(db, tenantId, reviewId)) as ReviewRow;
         await screenRevision(db, review, 1, content, now, input.author?.displayName ?? null);
         const screened = publicationTransition(review.state, "finish_screening", "system");
@@ -1132,7 +1108,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           "select author_display_name as name from review where id = $1",
           [reviewId],
         );
-        // A new revision starts at not_run and is screened before it can wait for a decision.
         await screenRevision(
           db,
           { ...review, currentRevision: n },
@@ -1148,7 +1123,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     async decide(tenantId, reviewId, rawCommand, actor, commandId) {
       const parsed = parseDecisionCommand(rawCommand);
       if (!parsed.ok) throw new ReviewError(parsed.error.code, parsed.error);
-      // The type already refuses a rule. This is for callers that cast, or are not TypeScript.
       if ((actor as Actor).kind === "rule") throw new ReviewError("actor_not_allowed");
       if (commandId.trim() === "" || commandId.length > 200)
         throw new ReviewError("invalid_command_id");
@@ -1225,8 +1199,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     async resolveFlag(tenantId, flagId, event, actor) {
       if (!isUuid(tenantId) || !isUuid(flagId)) throw new ReviewError("not_found");
       await ttx(tenantId, async (db) => {
-        // Lock the review before the flag, as `decide` does. A reject that cites this flag then
-        // either finished before this runs, or waits for it (finding S9).
         const owner = await flagOwner(db, tenantId, flagId);
         if (!owner) throw new ReviewError("not_found");
         await lockOrThrow(db, tenantId, owner);
@@ -1262,7 +1234,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const record = await ttx(tenantId, async (db) => {
           const review = await lockReview(db, tenantId, id);
           if (!review) return undefined;
-          // Read again under the lock: a person may have decided since the candidate list.
           const row = await queueRow(db, tenantId, id);
           if (!row) return undefined;
           if (!isOverdue(deadlineSince(row), now, days)) return undefined;
@@ -1290,13 +1261,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async finalizeErasure(tenantId, reviewId) {
       await ttx(tenantId, async (db) => {
+        await lockImportTombstones(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
         if ((await openJobsForReview(db, reviewId)) > 0)
           throw new ReviewError("erasure_jobs_pending");
         const now = clock.now();
-        // Durably queue object-storage deletion BEFORE removing `review_media` rows so transient
-        // S3/R2 errors are always retried and storage keys are never lost.
         await db.query(
           `insert into media_deletion_outbox (tenant_id, storage_key, created_at, next_attempt_at)
            select tenant_id, storage_key, $3, $3
@@ -1345,8 +1315,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
            where tenant_id = $1 and payload_json->>'reviewId' = $2`,
           [tenantId, reviewId],
         );
-        // Keep the import key and vendor references before they are freed, so a re-import of the
-        // same vendor export cannot bring the review back (finding S4).
         await writeTombstones(db, reviewId, now);
         await db.query("delete from review_external_ref where review_id = $1", [reviewId]);
         await db.query(
@@ -1417,14 +1385,16 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async processTenantRedaction(tenantId, options = {}) {
+      const idle = {
+        completed: false,
+        remainingHostGrants: 0,
+        remainingReviews: 0,
+        remainingCacheJobs: 0,
+        remainingMediaDeletes: 0,
+        remainingVideoCleanups: 0,
+      };
       if (!isUuid(tenantId)) {
-        return {
-          completed: false,
-          remainingReviews: 0,
-          remainingCacheJobs: 0,
-          remainingMediaDeletes: 0,
-          remainingVideoCleanups: 0,
-        };
+        return idle;
       }
       const batchSize = options.batchSize ?? 500;
       const maxBatches = options.maxBatches ?? Number.POSITIVE_INFINITY;
@@ -1444,26 +1414,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         return rows[0];
       });
-      if (!state || !state.uninstalled || !state.redactRequested) {
-        return {
-          completed: false,
-          remainingReviews: 0,
-          remainingCacheJobs: 0,
-          remainingMediaDeletes: 0,
-          remainingVideoCleanups: 0,
-        };
-      }
-      if (state.redacted) {
-        return {
-          completed: true,
-          remainingReviews: 0,
-          remainingCacheJobs: 0,
-          remainingMediaDeletes: 0,
-          remainingVideoCleanups: 0,
-        };
-      }
+      if (!state || !state.uninstalled || !state.redactRequested) return idle;
+      if (state.redacted) return { ...idle, completed: true };
 
-      // 1. Erase non-erased reviews in bounded chunks (no hardcoded 50k cap).
+      const hostGrantDeleted = options.deleteHostGrant
+        ? await options.deleteHostGrant().catch(() => false)
+        : true;
+
       for (let pass = 0; pass < maxBatches; pass++) {
         const batch = await ttx(tenantId, async (db) => {
           const { rows } = await db.query<{ id: string }>(
@@ -1482,9 +1439,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         }
       }
 
-      // 2. Host metafield writes cannot run after app/uninstalled, so acknowledge ONLY host-only
-      //    outbox jobs; cache-invalidation jobs (`purge_cdn`, `revalidate_storefront`) MUST be
-      //    executed and confirmed via `drainCacheInvalidations` before being acknowledged.
       await ttx(tenantId, async (db) => {
         await db.query(
           `update outbox
@@ -1499,7 +1453,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await options.drainCacheInvalidations().catch(() => {});
       }
 
-      // 3. Finalize eligible pending erasures & drain durable media-blob deletions.
       for (let pass = 0; pass < maxBatches; pass++) {
         const finalized = await core.finalizePendingErasures(tenantId, batchSize);
         if (finalized.length === 0) break;
@@ -1508,14 +1461,20 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const drained = await core.drainPendingMediaDeletions(tenantId, batchSize);
         if (drained === 0) break;
       }
-      // Finalization deletes `review_media`, which queues each live provider video for cleanup.
       if (options.drainVideoCleanups) {
         await options.drainVideoCleanups().catch(() => {});
       }
 
-      // 4. Scrub operational tables and mark `redacted_at` ONLY when every review, cache purge,
-      //    and object-storage blob deletion has completed.
       return ttx(tenantId, async (db) => {
+        const pending = await db.query<{ redacted: boolean }>(
+          `select redacted_at is not null as redacted from tenant
+           where id = $1 and uninstalled_at is not null and redact_requested_at is not null
+           for update`,
+          [tenantId],
+        );
+        if (!pending.rows[0]) return idle;
+        if (pending.rows[0].redacted) return { ...idle, completed: true };
+
         await db.query("delete from product_answer where tenant_id = $1", [tenantId]);
         await db.query("delete from product_question where tenant_id = $1", [tenantId]);
         await db.query("delete from product_ai_summary where tenant_id = $1", [tenantId]);
@@ -1575,6 +1534,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         };
         const mediaDone = !deps.deleteMediaBlob || remaining.remainingMediaDeletes === 0;
         const completed =
+          hostGrantDeleted &&
           remaining.remainingReviews === 0 &&
           remaining.remainingCacheJobs === 0 &&
           mediaDone &&
@@ -1587,6 +1547,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         }
         return {
           completed,
+          remainingHostGrants: hostGrantDeleted ? 0 : 1,
           remainingReviews: remaining.remainingReviews,
           remainingCacheJobs: remaining.remainingCacheJobs,
           remainingMediaDeletes: deps.deleteMediaBlob ? remaining.remainingMediaDeletes : 0,

@@ -243,8 +243,6 @@ export function createQaAndAiService({
         maxRatingSeen = Math.max(maxRatingSeen, rating);
         if (rating <= 3) criticalCount++;
       }
-      // Derive all governance metadata before handing any data to the provider, and scrub PII
-      // before crossing any external LLM trust boundary.
       const scrubbedReviews: SummaryReview[] = reviews.map((review) => ({
         ...review,
         title: review.title === null ? null : redactPiiForAi(review.title),
@@ -265,7 +263,7 @@ export function createQaAndAiService({
         generatedAt: clock.now(),
       };
       return run(tenant, async (db) => {
-        if (hashSummaryInputs(await store.publishedReviews(db, tenant, product)) !== inputHash)
+        if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
           throw new ReviewError("stale_revision");
         await store.saveSummary(db, tenant, summary);
         return summary;
@@ -275,8 +273,8 @@ export function createQaAndAiService({
       return run(tenant, async (db) => {
         const summary = await store.findSummary(db, tenant, product);
         if (!summary) return null;
-        const current = await store.publishedReviews(db, tenant, product);
-        return hashSummaryInputs(current) === summary.inputHash ? summary : null;
+        const current = await store.publishedInputHash(db, tenant, product);
+        return current === summary.inputHash ? summary : null;
       });
     },
     async draftReplyForReview(tenant: string, id: string, provider: DraftProvider, actor: Actor) {

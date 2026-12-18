@@ -52,7 +52,6 @@ export async function tenantExists(db: Pick<Db, "query">, tenantId: string): Pro
   return (rowCount ?? 0) > 0;
 }
 
-/** Locks the tenant row, so two policy saves cannot take the same version number. */
 export async function lockTenant(db: Db, tenantId: string): Promise<boolean> {
   const { rowCount } = await db.query("select 1 from tenant where id = $1 for update", [tenantId]);
   return (rowCount ?? 0) > 0;

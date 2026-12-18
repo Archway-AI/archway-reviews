@@ -1,6 +1,12 @@
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
-import type { ImportReport, ImportService } from "../service/importers.ts";
+import { streamCsvRecords } from "../domain/streaming-import.ts";
+import {
+  csvImportHashes,
+  type CsvImportFormat,
+  type ImportReport,
+  type ImportService,
+} from "../service/importers.ts";
 import type { GetMediaBlob } from "../service/media-storage.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
@@ -33,6 +39,12 @@ export async function readJsonBody(request: Request): Promise<Record<string, unk
   } catch {
     return null;
   }
+}
+
+export function intParam(value: string | null): number | undefined {
+  if (value === null) return undefined;
+  if (!/^\d{1,6}$/.test(value)) throw new ReviewError("invalid_command");
+  return Number(value);
 }
 
 /** A malformed escape is a path nobody has: null, so callers answer 404 rather than 500. */
@@ -99,35 +111,38 @@ export function isImportFormat(value: unknown): value is ImportFormat {
   return typeof value === "string" && (IMPORT_FORMATS as readonly string[]).includes(value);
 }
 
-/** One table from format to importer, shared by the HTTP route and the MCP tools. */
-export function runImport(
+const CSV_STREAM_FORMATS = {
+  judgeme: "judgeme_csv",
+  okendo: "okendo_csv",
+  trustpilot: "trustpilot_csv",
+  powerreviews_csv: "powerreviews_csv",
+  yotpo: "yotpo_csv",
+  loox: "loox_csv",
+  junip: "junip_csv",
+  klaviyo: "klaviyo_csv",
+  reviewsio: "reviewsio_csv",
+} as const satisfies Record<Exclude<ImportFormat, "powerreviews_xml">, CsvImportFormat>;
+
+async function assertCsvParses(csv: string): Promise<void> {
+  for await (const _ of streamCsvRecords([csv])) {
+    void _;
+  }
+}
+
+export async function runImport(
   importer: ImportService,
   tenantId: string,
   format: ImportFormat,
   payload: string,
 ): Promise<ImportReport> {
-  switch (format) {
-    case "judgeme":
-      return importer.importJudgemeCsv(tenantId, payload);
-    case "okendo":
-      return importer.importOkendoCsv(tenantId, payload);
-    case "trustpilot":
-      return importer.importTrustpilotCsv(tenantId, payload);
-    case "powerreviews_csv":
-      return importer.importPowerReviewsCsv(tenantId, payload);
-    case "powerreviews_xml":
-      return importer.importPowerReviewsXml(tenantId, payload);
-    case "yotpo":
-      return importer.importYotpoCsv(tenantId, payload);
-    case "loox":
-      return importer.importLooxCsv(tenantId, payload);
-    case "junip":
-      return importer.importJunipCsv(tenantId, payload);
-    case "klaviyo":
-      return importer.importKlaviyoCsv(tenantId, payload);
-    case "reviewsio":
-      return importer.importReviewsIoCsv(tenantId, payload);
-  }
+  if (format === "powerreviews_xml") return importer.importPowerReviewsXml(tenantId, payload);
+  const source = CSV_STREAM_FORMATS[format];
+  await assertCsvParses(payload);
+  return importer.importCsvStream(tenantId, {
+    source,
+    chunks: [payload],
+    ...csvImportHashes(source, payload),
+  });
 }
 
 export interface AdminModerationHandlerDeps {

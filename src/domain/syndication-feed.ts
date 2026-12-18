@@ -48,11 +48,17 @@ function xmlTag(name: string, content: string): string {
 }
 
 /** JSON that stays inert if a consumer ever inlines it into HTML. */
-function safeJson(value: unknown): string {
+export function safeJson(value: unknown): string {
   return JSON.stringify(value, null, 2).replace(
     /[<>&\u2028\u2029]/g,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
+}
+
+export function insiderLabel(affiliation: "none" | "employee" | "affiliated"): string | null {
+  if (affiliation === "employee") return "Reviewer is an employee of the brand";
+  if (affiliation === "affiliated") return "Reviewer has a material connection to the brand";
+  return null;
 }
 
 function reviewerName(r: SyndicationReviewRecord): string {

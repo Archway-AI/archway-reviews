@@ -46,7 +46,6 @@ function parseIntParam(value: string | null): number | undefined {
   return /^\d{1,6}$/.test(value) ? Number(value) : Number.NaN;
 }
 
-/** The share's target, read under the owner's RLS context, so a share id from another tenant is a 404. */
 async function findShareTarget(
   pool: pg.Pool,
   ownerTenantId: string,
@@ -114,7 +113,6 @@ export function createProductGroupsHandler(
         limit,
         offset,
       });
-      // Another store's tenant id is an internal handle, not storefront data.
       const shown = reviews.map(({ sourceTenantId: _hidden, ...review }) => review);
       return publicJson({ productId, limit, offset, reviews: shown }, productId, groupIds);
     } catch (error) {
@@ -167,7 +165,6 @@ export function createProductGroupsHandler(
         const body = await readJsonBody(request);
         if (!body) throw new ReviewError("invalid_command", { field: "group" });
         const { members, ...group } = body;
-        // Validate optional members BEFORE upserting so invalid `members: []` never partially mutates.
         const parsedMembers =
           members !== undefined ? parseProductGroupMemberInput(members) : undefined;
         let saved = await productGroups.upsertGroup(tenantId, group);

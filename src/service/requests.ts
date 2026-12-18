@@ -177,13 +177,18 @@ export interface RequestService {
   /**
    * Revokes every collection link for a redacted customer's orders (and any listed order) and
    * recovers the recipient emails before `handleCustomerRedact` scrubs them, so email-only reviews
-   * can be erased and the addresses tombstoned.
+   * can be erased and the addresses tombstoned. `orderIds` are the orders of every revoked row:
+   * the customer's stored orders as well as the listed ones.
    */
   recoverRedactionTargets(
     tenantId: string,
     customerId: string,
     orderIds?: readonly string[],
-  ): Promise<{ readonly emails: readonly string[]; readonly emailHmacs: readonly string[] }>;
+  ): Promise<{
+    readonly emails: readonly string[];
+    readonly emailHmacs: readonly string[];
+    readonly orderIds: readonly string[];
+  }>;
   handleCustomerRedact(
     tenantId: string,
     customerId: string,
@@ -230,8 +235,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
   });
 
-  // Sets `app.workflow_worker = 'true'` per transaction so `PostgresWorkflowRunner` works under
-  // least-privilege `NOBYPASSRLS` application roles with `FORCE ROW LEVEL SECURITY`.
   const workflowSql: SqlClient = {
     async query<R extends Record<string, unknown> = Record<string, unknown>>(
       sql: string,
@@ -251,8 +254,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     leaseRenewalIntervalMs: 0,
   });
 
-  // Process-local bounded cache of first-step request ids for the synchronous `mintLinkForOrder`
-  // helper only; mail dispatch always resolves the first request id from Postgres.
   const orderFirstRequestId = new Map<string, string>();
   function cacheOrderFirstRequestId(key: string, value: string): void {
     if (orderFirstRequestId.has(key)) orderFirstRequestId.delete(key);
@@ -318,12 +319,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       }
       cacheOrderFirstRequestId(`${tenantId}:${orderId}`, req.id);
 
-      // Already scheduled: re-enqueue idempotently with the stored send time, healing a crash
-      // between this row's commit and the workflow enqueue on the host's webhook retry.
       if (req.state === "scheduled" && req.scheduledAt !== null) {
         return { requestId: req.id, sendAt: req.scheduledAt };
       }
-      // Idempotent on repeat trigger webhooks once terminal.
       if (req.state !== "waiting_for_trigger") return null;
 
       const step = requestTransition(req.state, "trigger_seen");
@@ -339,7 +337,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     });
 
     if (!scheduled) return;
-    // Start IDs-only durable workflow (zero PII in workflow_runs!).
     await runner.start({
       workspaceId: tenantId,
       workflowName: WORKFLOW_SEND_REVIEW_REQUEST,
@@ -386,7 +383,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return { action: "exit" as const, reason };
         };
 
-        // Strictly rating/refund/ticket-blind eligibility checks (§4.2, §4.4).
         if (await isTenantUninstalled(db, tenantId)) return failWith("paused");
         if (order.isTestOrder) return failWith("test_order");
         if (!policy.enabled) return failWith("paused");
@@ -406,7 +402,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
           }
         }
-        // Never dispatch live mail for a tenant still governed as capture-only (or another adapter).
         if (policy.senderAdapter !== mailProvider.provider) return failWith("paused");
         if (order.cancelledAt !== null) return failWith("order_cancelled");
         if (!order.recipientEmailEnc || !order.recipientEmailEncKeyId || !order.emailHmac) {
@@ -442,7 +437,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         );
         if (suppressed) return failWith("suppressed");
 
-        // Already reviewed any eligible product on this order?
         const alreadyReviewed = await hasExistingReviewForProducts(
           db,
           tenantId,
@@ -453,8 +447,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (alreadyReviewed) return failWith("already_reviewed");
 
         if (step === "first") {
-          // Serialize per buyer so two workers for different orders of the same buyer cannot
-          // both pass the dedup window; the winner claims it before releasing the lock.
           await db.query(
             "select pg_advisory_xact_lock(hashtextextended($1::text || ':buyer:' || $2, 0))",
             [tenantId, order.emailHmac],
@@ -470,7 +462,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           if (recent) return failWith("recent_request");
           await claimRequestSend(db, tenantId, requestId, now);
         } else {
-          // Reminder step checks the first request: stop if submitted, bounced, complained, or no engagement!
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
           if (!firstReq || firstReq.state === "submitted") {
             return failWith("already_reviewed");
@@ -500,8 +491,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
           return {
             order: await readRequestOrder(db, tenantId, orderId),
-            // Resolved from Postgres so reminders survive restarts and share the first request's
-            // signed link, daily submission counter, and request row.
             firstRequestId: firstReq?.id ?? requestId,
           };
         });
@@ -525,7 +514,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           order.recipientEmailEnc,
         );
 
-        // Seed deliverability physical postal address from tenant's approved requestPolicy.
         deliverability.seed(tenantId, {
           status: "active",
           ...(policy.postalAddress ? { physicalPostalAddress: policy.postalAddress } : {}),
@@ -593,7 +581,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     const reminderToSchedule = await ctx.step("record_send_result", async () => {
       return withTenantTransaction(pool, tenantId, async (db) => {
-        // A refused first send must not keep holding the buyer's dedup window.
         if (!sendOutcome.ok && step === "first") {
           await releaseRequestSendClaim(db, tenantId, requestId);
         }
@@ -625,7 +612,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           });
         }
 
-        // Schedule reminder row when first step reaches `sent` and policy has reminders >= 1 (§4.4).
         if (step === "first" && policy.reminders >= 1) {
           const remStart = requestTransition("none", "create_reminder");
           if (remStart.ok) {
@@ -753,7 +739,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           );
         }
       }
-      return { emails: [...emails], emailHmacs: [...emailHmacs] };
+      return {
+        emails: [...emails],
+        emailHmacs: [...emailHmacs],
+        orderIds: [...new Set(rows.map((row) => row.orderId))],
+      };
     },
 
     async handleCustomerRedact(tenantId, customerId, email, orderIds = []) {
@@ -782,7 +772,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         }
         const allHmacs = hashes.map((h) => h.hmac);
 
-        // Cancel open requests BEFORE scrubbing `customer_id`/`email_hmac` from orders & requests.
         await cancelOpenRequestsForEmailOrCustomer(db, tenantId, null, customerId, "suppressed");
         for (const hashed of hashes) {
           await cancelOpenRequestsForEmailOrCustomer(db, tenantId, hashed.hmac, null, "suppressed");
@@ -873,7 +862,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     },
 
     async handleOneClickUnsubscribe(token) {
-      // Decode workspace id from token claims before verifying under workspace-derived HMAC key.
       const parts = token.split(".");
       if (parts.length !== 2 || !parts[0]) return { ok: false, error: "malformed_token" };
       let workspaceId: string;

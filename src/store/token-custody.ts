@@ -20,7 +20,7 @@ import {
 import type pg from "pg";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import type { KeyPurpose, Keyring } from "../domain/keyring.ts";
-import { withTransaction, type Db } from "./db.ts";
+import { withTenantTransaction, withTransaction, type Db } from "./db.ts";
 
 const PURPOSE: KeyPurpose = "host_token_custody";
 const KEYRING_NAMESPACE = "host-token-custody:";
@@ -57,7 +57,6 @@ interface CustodyRow {
   refresh_token_tag: Buffer | null;
 }
 
-/** A custody error never carries token material, only what failed. */
 export class TokenCustodyError extends Error {
   readonly code: string;
   constructor(code: string) {
@@ -121,10 +120,6 @@ function checkRecord(grant: GrantRef, record: TokenRecord) {
   }
 }
 
-/**
- * Durable, encrypted `TokenCustody` on PostgreSQL. Every statement runs in a transaction that sets
- * `app.token_custody_grant` locally, so the table's FORCE RLS policy scopes it to one grant.
- */
 export function createPostgresTokenCustody(deps: {
   pool: pg.Pool;
   keyring: Keyring;
@@ -132,7 +127,6 @@ export function createPostgresTokenCustody(deps: {
 }): TokenCustody {
   const { pool, keyring, clock = systemClock } = deps;
 
-  // Two independent subkeys (encryption, MAC) from the per-grant keyring key.
   function keys(tenantKey: string, keyId: string) {
     const base = keyring.tenantKey(`${KEYRING_NAMESPACE}${tenantKey}`, keyId, PURPOSE);
     const derive = (label: string) =>
@@ -201,7 +195,6 @@ export function createPostgresTokenCustody(deps: {
       );
       const row = held.rows[0];
       if (!row) return false;
-      // The held hash was made with the row's key, which may predate a rotation.
       const expectedHash = tokenHash(
         keys(g.tenantKey, row.key_id).mac,
         g,
@@ -320,4 +313,29 @@ export function createPostgresTokenCustody(deps: {
       return (result.rowCount ?? 0) > 0;
     },
   };
+}
+
+/**
+ * Deletes the host grant a `shop/redact` ends. It deletes only while the tenant is still waiting
+ * for redaction, and only a grant obtained no later than the redaction request, so a grant a
+ * reinstall stored afterwards always stays. True once no pre-redaction grant remains.
+ */
+export async function deletePreRedactionGrant(
+  deps: { readonly pool: pg.Pool; readonly custody: Pick<TokenCustody, "get" | "delete"> },
+  tenantId: string,
+  grant: GrantRef,
+): Promise<boolean> {
+  const requestedAt = await withTenantTransaction(deps.pool, tenantId, async (db) => {
+    const { rows } = await db.query<{ redact_requested_at: Date }>(
+      `select redact_requested_at from tenant
+       where id = $1 and redact_requested_at is not null and redacted_at is null`,
+      [tenantId],
+    );
+    return rows[0]?.redact_requested_at;
+  });
+  if (!requestedAt) return true;
+  const held = await deps.custody.get(grant);
+  if (!held || held.obtainedAt.getTime() > requestedAt.getTime()) return true;
+  await deps.custody.delete(grant, { grantId: held.grantId });
+  return true;
 }

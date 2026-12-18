@@ -48,9 +48,10 @@ function deliveryService(
     readonly keyring?: Keyring;
     readonly pool?: pg.Pool;
     readonly ips?: Readonly<Record<string, readonly string[]>>;
-    /** Runs at the start of each render and each DNS lookup, to simulate slow preparation. */
     readonly onRender?: () => Promise<void>;
     readonly onResolve?: () => Promise<void>;
+    readonly onSend?: () => void;
+    readonly maxTickMs?: number;
   } = {},
 ) {
   const pool = options.pool ?? w.pool;
@@ -69,8 +70,10 @@ function deliveryService(
       await options.onResolve?.();
       return options.ips?.[host] ?? [PUBLIC_IP];
     },
+    ...(options.maxTickMs === undefined ? {} : { maxTickMs: options.maxTickMs }),
     transportImpl: async (request) => {
       rec.requests.push(request);
+      options.onSend?.();
       if (rec.throwError) throw rec.throwError;
       return { status: rec.status };
     },
@@ -129,6 +132,54 @@ async function deliveryRow(id: string) {
 }
 
 describe("retail syndication targets", () => {
+  it("refuses to carry a stored credential to another origin or auth header", async () => {
+    const { id: tenantId } = await w.tenant("credential-move.myshopify.com");
+    const svc = deliveryService(recorder());
+    const kept = {
+      partner: "walmart",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://walmart.example.com/reviews",
+      authHeaderName: "x-api-key",
+    };
+    await svc.upsertTarget(tenantId, { ...kept, credential: SECRET });
+
+    expect(
+      await svc.upsertTarget(tenantId, {
+        ...kept,
+        endpointUrl: "https://walmart.example.com/v2/reviews",
+      }),
+    ).toMatchObject({ hasCredential: true });
+
+    for (const change of [
+      { endpointUrl: "https://collector.example.net/reviews" },
+      { authHeaderName: "x-forwarded-key" },
+    ]) {
+      await expect(svc.upsertTarget(tenantId, { ...kept, ...change })).rejects.toMatchObject({
+        code: "invalid_content",
+        detail: { reason: "credential_required_on_endpoint_change" },
+      });
+    }
+    const { rows } = await w.pool.query(
+      `select endpoint_url, auth_header_name from retail_syndication_target where tenant_id = $1`,
+      [tenantId],
+    );
+    expect(rows).toEqual([
+      { endpoint_url: "https://walmart.example.com/v2/reviews", auth_header_name: "x-api-key" },
+    ]);
+
+    const moved = { ...kept, endpointUrl: "https://collector.example.net/reviews" };
+    expect(await svc.upsertTarget(tenantId, { ...moved, credential: null })).toMatchObject({
+      hasCredential: false,
+    });
+    expect(
+      await svc.upsertTarget(tenantId, { ...moved, authHeaderName: "x-forwarded-key" }),
+    ).toMatchObject({ hasCredential: false, authHeaderName: "x-forwarded-key" });
+    expect(
+      await svc.upsertTarget(tenantId, { ...kept, credential: "a-new-partner-credential-1" }),
+    ).toMatchObject({ hasCredential: true });
+  });
+
   it("seals credentials, redacts views, rotates keys and fails closed on AAD tampering", async () => {
     const { id: tenantId } = await w.tenant("targets.myshopify.com");
     const rec = recorder();
@@ -162,7 +213,6 @@ describe("retail syndication targets", () => {
     expect(raw[0].credential_tag).toHaveLength(16);
     expect(Buffer.from(raw[0].credential_ciphertext).includes(Buffer.from(SECRET))).toBe(false);
 
-    // Omitting the credential keeps it; the id is stable per (tenant, partner).
     const again = await svc.upsertTarget(tenantId, {
       partner: "walmart",
       channel: "retail_syndication",
@@ -184,7 +234,6 @@ describe("retail syndication targets", () => {
       svc.upsertTarget(tenantId, { partner: "amazon", channel: "x", transport: "y" }),
     ).rejects.toMatchObject({ code: "invalid_content" });
 
-    // Key rotation: a k2-current keyring still opens k1 rows; a new credential is sealed with k2.
     await publishedProductReview(tenantId, "prod-rot", 2, "rot-1");
     const rotated = derivedKeyring({ k1, k2 }, "k2");
     const rotatedSvc = deliveryService(rec, { keyring: rotated });
@@ -210,7 +259,6 @@ describe("retail syndication targets", () => {
     await rotatedSvc.dispatchDueDeliveries(tenantId);
     expect(rec.requests.at(-1)!.headers.authorization).toBe(`${SECRET}-v2`);
 
-    // AAD binds the ciphertext to (tenant, target, partner): a copied credential does not open.
     const other = await svc.upsertTarget(tenantId, {
       partner: "target",
       channel: "retail_syndication",
@@ -234,7 +282,6 @@ describe("retail syndication targets", () => {
       lastError: "credential_unavailable",
     });
 
-    // Disabling stops new batches.
     expect(await svc.disableTarget(tenantId, other.id)).toMatchObject({ enabled: false });
     await expect(
       svc.enqueueDelivery(tenantId, other.id, { batchKey: "after-disable" }),
@@ -336,7 +383,6 @@ describe("retail syndication targets", () => {
         client.release();
       }
 
-      // The service itself runs under NOBYPASSRLS and sees only its tenant.
       const appSvc = createRetailSyndicationDeliveryService({
         pool: restricted,
         keyring: keyringK1,
@@ -403,7 +449,6 @@ describe("retail syndication delivery", () => {
     });
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 0 });
 
-    // An erased review is gone from the next attempt even though it was there at enqueue.
     const second = await svc.enqueueDelivery(tenantId, target.id, { batchKey: "2026-12-02" });
     expect(second.reviewCount).toBe(2);
     await w.core.eraseReview(tenantId, lowStar);
@@ -418,6 +463,52 @@ describe("retail syndication delivery", () => {
     expect(
       (await svc.listDeliveries(tenantId, { targetId: target.id })).map((d) => d.batchKey),
     ).toEqual(expect.arrayContaining(["2026-12-01", "2026-12-02"]));
+  });
+
+  it("stops starting deliveries once the tenant's tick budget is spent and hands the rest back at once", async () => {
+    const { id: tenantId } = await w.tenant("budget.myshopify.com");
+    await publishedProductReview(tenantId, "prod-b", 4, "b-4");
+    const rec = recorder();
+    let slowSends = 1;
+    const svc = deliveryService(rec, {
+      maxTickMs: 5_000,
+      onSend: () => {
+        if (slowSends-- > 0) w.clock.advance(6_000);
+      },
+    });
+    const target = await svc.upsertTarget(tenantId, {
+      partner: "powerreviews",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://pr.example.com/ingest",
+    });
+    const ids: string[] = [];
+    for (const batchKey of ["budget-1", "budget-2", "budget-3"]) {
+      ids.push((await svc.enqueueDelivery(tenantId, target.id, { batchKey })).deliveryId);
+    }
+
+    expect(await svc.dispatchDueDeliveries(tenantId)).toEqual({
+      claimed: 3,
+      delivered: 1,
+      retried: 0,
+      deadLettered: 0,
+    });
+    expect(rec.requests).toHaveLength(1);
+    const rows = await Promise.all(ids.map(deliveryRow));
+    const waiting = rows.filter((row) => row.status === "pending");
+    expect(waiting).toHaveLength(2);
+    for (const row of waiting) {
+      expect(row.attempts).toBe(0);
+      expect(row.nextAttemptAt).toEqual(w.clock.now());
+    }
+
+    expect(await svc.dispatchDueDeliveries(tenantId)).toEqual({
+      claimed: 2,
+      delivered: 2,
+      retried: 0,
+      deadLettered: 0,
+    });
+    expect(rec.requests).toHaveLength(3);
   });
 
   it("backs off on the schedule, dead-letters after six attempts and never stores the credential", async () => {
@@ -447,7 +538,6 @@ describe("retail syndication delivery", () => {
       expect(row.nextAttemptAt.getTime()).toBe(
         started.getTime() + SYNDICATION_RETRY_DELAYS_MS[attempt - 1]!,
       );
-      // Not due yet.
       expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 0 });
       w.clock.advance(SYNDICATION_RETRY_DELAYS_MS[attempt - 1]!);
     }
@@ -459,11 +549,9 @@ describe("retail syndication delivery", () => {
     w.clock.advance(DAY);
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 0 });
 
-    // The manifest wraps the partner payload and its digest.
     const manifest = JSON.parse(rec.requests[0]!.body) as Record<string, unknown>;
     expect(manifest).toMatchObject({ partner: "target", batch_key: "retry", review_count: 1 });
 
-    // A transport error that echoes the secret is reduced to a fixed code.
     rec.throwError = new Error(`connect failed for ${SECRET}`);
     const leaky = await svc.enqueueDelivery(tenantId, target.id, { batchKey: "leaky" });
     await svc.dispatchDueDeliveries(tenantId);
@@ -502,39 +590,37 @@ describe("retail syndication delivery", () => {
       const { id: tenantId } = await w.tenant(`lease-${stage}.myshopify.com`);
       await publishedProductReview(tenantId, "prod-l", 4, `l-${stage}`);
       const rec = recorder();
-      let deliveryId = "";
-      const stolenUntil = new Date(w.clock.now().getTime() + 7 * DAY);
-      // The other dispatcher reclaims the row after this one's lease ran out mid-preparation.
-      const steal = async () => {
-        if (!deliveryId) return; // enqueue renders too, before the row exists
-        await w.pool.query(
-          `update retail_syndication_delivery set next_attempt_at = $2 where id = $1`,
-          [deliveryId, stolenUntil],
-        );
-      };
-      const svc = deliveryService(
-        rec,
-        stage === "render" ? { onRender: steal } : { onResolve: steal },
-      );
-      const target = await svc.upsertTarget(tenantId, {
+      const setup = deliveryService(rec);
+      const target = await setup.upsertTarget(tenantId, {
         partner: "powerreviews",
         channel: "retail_syndication",
         transport: "https_push",
         endpointUrl: "https://pr.example.com/ingest",
         credential: SECRET,
       });
-      ({ deliveryId } = await svc.enqueueDelivery(tenantId, target.id, {
+      const { deliveryId } = await setup.enqueueDelivery(tenantId, target.id, {
         batchKey: `lease-${stage}`,
-      }));
+      });
 
-      expect(await svc.dispatchDueDeliveries(tenantId)).toEqual({
+      const stolenUntil = new Date(w.clock.now().getTime() + 7 * DAY);
+      const steal = async () => {
+        await w.pool.query(
+          `update retail_syndication_delivery set next_attempt_at = $2 where id = $1`,
+          [deliveryId, stolenUntil],
+        );
+      };
+      const dispatcher = deliveryService(
+        rec,
+        stage === "render" ? { onRender: steal } : { onResolve: steal },
+      );
+
+      expect(await dispatcher.dispatchDueDeliveries(tenantId)).toEqual({
         claimed: 1,
         delivered: 0,
         retried: 0,
         deadLettered: 0,
       });
       expect(rec.requests).toHaveLength(0);
-      // The new owner's lease and status stand untouched.
       expect(await deliveryRow(deliveryId)).toMatchObject({
         status: "pending",
         attempts: 0,
@@ -618,7 +704,8 @@ describe("Shop App sync", () => {
       clock: w.clock,
       importer,
       resolveShopSession: async () => (withSession ? session : null),
-      fetchImpl: (async (_url: string, init: { body: string }) => {
+      fetchImpl: async (_url, init) => {
+        if (typeof init?.body !== "string") throw new Error("expected a JSON request body");
         const body = JSON.parse(init.body) as {
           query: string;
           variables: Record<string, unknown>;
@@ -628,7 +715,7 @@ describe("Shop App sync", () => {
           status: 200,
           headers: { "content-type": "application/json" },
         });
-      }) as unknown as typeof fetch,
+      },
     });
   }
 
@@ -745,7 +832,6 @@ describe("Shop App sync", () => {
       invalid: 0,
     });
 
-    // Erase one; a resend of it is refused by its tombstone.
     const { rows: erased } = await w.pool.query<{ id: string }>(
       `select review_id as id from review_external_ref
        where tenant_id = $1 and source = 'shop_app' and source_id = 'sa-review-1'`,
@@ -788,7 +874,6 @@ describe("Shop App sync", () => {
     const { id: tenantId } = await w.tenant("shopapp-race.myshopify.com");
     const reviewId = await publishedProductReview(tenantId, "424242", 4, "race-4");
 
-    // Two service instances stand in for two processes: only the database lock is shared.
     let releaseFirst!: () => void;
     const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
     let inFlight = 0;
@@ -804,7 +889,6 @@ describe("Shop App sync", () => {
     const a = shopApp(respond, calls);
     const b = shopApp(respond, calls);
 
-    // A has read the published review and is mid-write when the review is erased.
     const first = a.syncProductReviewsToShopApp(tenantId, "424242");
     await expect.poll(() => calls.length).toBe(1);
     await w.core.eraseReview(tenantId, reviewId);
@@ -828,7 +912,6 @@ describe("Shop App sync", () => {
     expect(calls.map((c) => writtenValue(c).summary.reviewCount)).toEqual([1, 0]);
     expect(writtenValue(calls[1]!).reviews).toEqual([]);
 
-    // Same process: calls queue in memory before they reach the database.
     const sameProcess = await Promise.all([
       a.syncProductReviewsToShopApp(tenantId, "424242"),
       a.syncProductReviewsToShopApp(tenantId, "gid://shopify/Product/424242"),
@@ -887,7 +970,6 @@ describe("Shop App sync", () => {
       ratingHistogram: { "1": 21, "2": 21, "3": 21, "4": 21, "5": 21 },
     });
     expect(value.reviews).toHaveLength(SHOP_APP_SYNC_MAX_REVIEWS);
-    // Newest first; the five oldest are the ones left out.
     expect(value.reviews[0]!.submittedAt).toBe(new Date(base + (total - 1) * DAY).toISOString());
     expect(value.reviews.at(-1)!.submittedAt).toBe(new Date(base + 5 * DAY).toISOString());
   });
@@ -897,7 +979,6 @@ describe("Shop App sync", () => {
     const svc = shopApp(() => ({}), []);
     const rows = [shopAppRow("sa-ms-1", "888"), shopAppRow("sa-ms-2", "888")];
     expect(await svc.ingestShopAppReviews(tenantId, rows)).toMatchObject({ imported: 2 });
-    // The test clock has not moved: both calls see the same `clock.now()`.
     expect(await svc.ingestShopAppReviews(tenantId, rows)).toEqual({
       imported: 0,
       skippedTombstoned: 0,
@@ -922,7 +1003,6 @@ describe("Shop App sync", () => {
     const idOf = (sourceId: string) => refs.rows.find((r) => r.sourceId === sourceId)!.reviewId;
     await w.decide(tenantId, idOf(kept.id), { action: "publish" }, lead, "pub-sa-replay");
 
-    // Same clock timestamp as the first delivery.
     expect(await svc.ingestShopAppReviews(tenantId, [kept])).toEqual({
       imported: 0,
       skippedTombstoned: 0,

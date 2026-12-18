@@ -1,7 +1,6 @@
 import type { ActorKind } from "./actor.ts";
 import { type Row, transition, type TransitionResult } from "./machine.ts";
 
-/** Machine 2 (§2.3). The state belongs to a revision: a new revision starts at `not_run`. */
 export const SCREENING_STATES = ["not_run", "clean", "flagged", "not_applicable"] as const;
 export type ScreeningState = (typeof SCREENING_STATES)[number];
 export type ScreeningFrom = ScreeningState | "none";
@@ -16,7 +15,6 @@ export type ScreeningEvent = (typeof SCREENING_EVENTS)[number];
 
 const SCREENING_ROWS: readonly Row<ScreeningFrom, ScreeningEvent, ActorKind>[] = [
   { from: ["none"], event: "create", to: "not_run" },
-  // Imported rows published at the source are not re-screened.
   { from: ["none"], event: "create_not_applicable", to: "not_applicable" },
   { from: ["not_run"], event: "finish_clean", to: "clean" },
   { from: ["not_run"], event: "finish_flagged", to: "flagged" },
@@ -50,7 +48,6 @@ export function flagTransition(
   return transition(FLAG_ROWS, from, event, actor);
 }
 
-/** What the checks may read: text only. There is no rating and no sentiment field (§5.3). */
 export interface ScreeningInput {
   readonly title: string | null;
   readonly body: string;
@@ -63,13 +60,11 @@ export interface ScreeningFinding {
   readonly span: string | null;
 }
 
-// A placeholder list; the policy will carry a tenant's own list later.
 const PROFANITY = /\b(?:shit\w*|fuck\w*|bitch\w*|asshole\w*|cunt\w*|bastard\w*)\b/gi;
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const EMAIL = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}/g;
 const PHONE = /\+?\d[\d\s().-]{7,}\d/g;
 const LINK = /\bhttps?:\/\/\S+|\bwww\.\S+/gi;
 
-/** Runs the enabled checks over the revision's text. Pure: the caller supplies the duplicate fact. */
 export function runScreening(
   input: ScreeningInput,
   enabled: Readonly<Record<FlagCheck, boolean>>,

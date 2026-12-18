@@ -161,7 +161,6 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
 
     const items = await groups.sharedReviews(t, "tee-red");
     expect(items).toHaveLength(3);
-    // Newest published first.
     expect(items.map((i) => i.sourceProductId)).toEqual(["tee-blue", "tee-red", "tee-red"]);
     expect(items[0]).toMatchObject({
       isSharedFromSibling: true,
@@ -213,7 +212,6 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     await groups.addMembers(t, "kit", [
       { productId: "prod-a", role: "bundle_component" },
       { productId: "prod-c", role: "bundle_component" },
-      // prod-b again, so prod-b reaches prod-a through two groups.
       { productId: "prod-b", role: "bundle_component" },
     ]);
 
@@ -223,7 +221,6 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     expect(rollup.histogram).toEqual({ 1: 1, 2: 0, 3: 1, 4: 0, 5: 1 });
     expect(rollup.averageRating).toBe(3);
 
-    // From prod-c, prod-a's review is reachable only through the bundle; still once.
     const fromC = await groups.rollup(t, "prod-c");
     expect(fromC.groupKeys).toEqual(["kit"]);
     expect(fromC.publishedCount).toBe(3);
@@ -232,7 +229,6 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     expect(items.filter((i) => i.id === onA)).toHaveLength(1);
     expect(new Set(items.map((i) => i.id)).size).toBe(items.length);
 
-    // Re-adding a member changes its role, never duplicates it.
     const again = await groups.addMembers(t, "fam", [{ productId: "prod-a", role: "primary" }]);
     expect(again.productIds).toEqual(["prod-a", "prod-b"]);
     await expect(groups.addMembers(t, "missing", [{ productId: "x" }])).rejects.toMatchObject({
@@ -245,7 +241,7 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     const { id: b } = await w.tenant("brand-uk.myshopify.com");
     await seedReview(a, "product-us-1", 5);
     await seedReview(a, "product-us-1-xl", 4);
-    await seedReview(a, "product-us-other", 1); // not in the shared group
+    await seedReview(a, "product-us-other", 1);
     await seedReview(b, "product-uk-1", 3);
 
     await groups.upsertGroup(a, { groupKey: "hero", scope: "sister_storefront", title: "Hero" });
@@ -267,11 +263,9 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
       targetProductId: "product-uk-1",
       status: "pending",
     });
-    // Pending share does NOT inject reviews into B until B explicitly accepts (two-party consent).
     expect((await groups.rollup(b, "product-uk-1")).publishedCount).toBe(1);
     const accepted = await groups.acceptShare(b, share.id);
     expect(accepted.status).toBe("accepted");
-    // Idempotent.
     const again = await groups.grantShare(a, {
       groupKey: "hero",
       targetTenantId: b,
@@ -292,11 +286,9 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     expect(items.filter((i) => i.isCrossStoreShare).map((i) => i.sourceTenantId)).toEqual([a, a]);
     expect(items.some((i) => i.sourceProductId === "product-us-other")).toBe(false);
 
-    // The owner's own rollup is unaffected by the share; another UK product sees nothing.
     expect((await groups.rollup(a, "product-us-1")).includesCrossStoreShares).toBe(false);
     expect((await groups.rollup(b, "product-uk-2")).publishedCount).toBe(0);
 
-    // The target cannot revoke the owner's share: it runs under its own tenant as owner.
     expect(
       await groups.revokeShare(b, {
         groupKey: "hero",
@@ -441,12 +433,10 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
       }
       const count = async (sql: string) => Number((await client.query(sql)).rows.length);
 
-      // Tenant C: no grant, so zero rows anywhere, and the rollup sees none of A's reviews.
       await asTenant(c, async () => {
         expect(await count("select * from product_review_group")).toBe(0);
         expect(await count("select * from product_review_group_member")).toBe(0);
         expect(await count("select * from product_review_group_share")).toBe(0);
-        // Even naming B's target product directly from C finds no share.
         expect(await queryProductGroupRollup(client, c, "target-1")).toMatchObject({
           rollup: { publishedCount: 0 },
           groupIds: [],
@@ -466,7 +456,6 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
         ).resolves.toMatchObject({ rowCount: 0 });
       });
 
-      // Tenant B: reads only its authorized share, the shared group and its members.
       await asTenant(b, async () => {
         const shares = await client.query<{ target_tenant_id: string }>(
           "select * from product_review_group_share",
@@ -494,7 +483,6 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
           ["owner-shared", true],
         ]);
 
-        // Reads, never writes: updates and deletes touch nothing.
         expect(
           (await client.query("update product_review_group set title = 'pwned'")).rowCount,
         ).toBe(0);
@@ -503,13 +491,11 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
         ).toBe(0);
         expect((await client.query("delete from product_review_group_member")).rowCount).toBe(0);
         expect((await client.query("delete from product_review_group_share")).rowCount).toBe(0);
-        // Target may only update share consent status, never tamper with target_product_id.
         await expect(
           client.query("update product_review_group_share set target_product_id = 'other'"),
         ).rejects.toMatchObject({ code: "42501" });
       });
 
-      // B cannot forge a share owned by A, nor add members to A's group.
       await asTenant(b, async () => {
         await expect(
           client.query(
@@ -541,7 +527,6 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
       client.release();
     }
 
-    // Nothing above stuck.
     const owner = await groups.listGroups(a);
     expect(owner.map((g) => [g.groupKey, g.title, g.productIds])).toEqual([
       ["private", "Private", ["owner-private"]],
@@ -556,7 +541,7 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     await groups.addMembers(t, "perf", members);
     for (let i = 0; i < 10; i++) await seedReview(t, `perf-${i % 25}`, (i % 5) + 1);
 
-    await groups.rollup(t, "perf-0"); // warm
+    await groups.rollup(t, "perf-0");
     let best = Number.POSITIVE_INFINITY;
     for (let i = 0; i < 5; i++) {
       const started = performance.now();

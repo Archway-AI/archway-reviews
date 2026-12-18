@@ -2,6 +2,7 @@ import type { SenderPort } from "@archwayai/sender-port";
 import type pg from "pg";
 import type { Actor } from "../domain/actor.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
 import { isUuid } from "../domain/uuid.ts";
@@ -75,15 +76,10 @@ const HTML_ESCAPES: Readonly<Record<string, string>> = {
   "'": "&#39;",
 };
 
-/** Escapes reply text for the email HTML part so markup can neither inject nor dodge the lint. */
 export function escapeReplyHtml(text: string): string {
   return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch);
 }
 
-/**
- * Locks the parent review row for the rest of the transaction so a reply can never land on (or be
- * edited onto) a review that a concurrent erasure is removing.
- */
 async function lockLiveReview(
   db: Db,
   tenantId: string,
@@ -110,7 +106,9 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       if (input.emailed && !input.recipientEmail) {
         throw new ReviewError("invalid_content", { field: "recipientEmail" });
       }
-      // An emailed reply is immutable once stored, so never store one that cannot be delivered.
+      if (input.emailed && !isSingleEmailAddress(input.recipientEmail!)) {
+        throw new ReviewError("invalid_content", { reason: "invalid_recipient_email" });
+      }
       if (input.emailed && !sender) {
         throw new ReviewError("invalid_command", { reason: "sender_unconfigured" });
       }
@@ -140,8 +138,6 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           });
         }
 
-        // Deliver inside the transaction: a throw, refusal, or suppression rolls the reply back
-        // instead of committing a permanently immutable reply that was never sent.
         if (input.emailed && input.recipientEmail && sender) {
           const result = await sender.send({
             idempotencyKey: `reply:${reply.id}`,
@@ -175,7 +171,6 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       const now = clock.now();
 
       return withTenantTransaction(pool, tenantId, async (db) => {
-        // Lock the parent review before the reply row (same order as erasure) to avoid deadlocks.
         const parent = await db.query<{ reviewId: string }>(
           `select review_id as "reviewId" from reply where tenant_id = $1 and id = $2`,
           [tenantId, replyId],
@@ -193,7 +188,6 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
         );
         const row = existing.rows[0];
         if (!row) throw new ReviewError("not_found");
-        // Private emailed replies are immutable once sent (DESIGN-reviews.md §2.2, J7).
         if (row.emailed) {
           throw new ReviewError("command_conflict", { reason: "reply_emailed_immutable" });
         }
@@ -205,7 +199,6 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
              author_id as "authorId", posted_at as "postedAt", edited_at as "editedAt"`,
           [tenantId, replyId, body, now],
         );
-        // An edited public reply changes the public view: refresh CDN, widgets, and storefront.
         if (row.shownOnSite) {
           await enqueue(db, {
             tenantId,
