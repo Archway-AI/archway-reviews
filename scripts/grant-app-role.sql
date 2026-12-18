@@ -13,11 +13,12 @@ begin
   for t in
     select tablename from pg_tables
     where schemaname = 'public'
-      and tablename not in ('review_media_video_cleanup', 'schema_migrations')
+      and tablename not in ('review_media_video_cleanup', 'schema_migrations', 'email_opt_out_inbox')
   loop
     execute format('grant delete on public.%I to reviews_app', t);
   end loop;
   revoke delete on public.review_media_video_cleanup from reviews_app;
+  revoke update, delete on public.email_opt_out_inbox from reviews_app;
   -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.
   revoke insert, update, delete on public.schema_migrations from reviews_app;
   -- The tenant lookups that run before a tenant is known.
