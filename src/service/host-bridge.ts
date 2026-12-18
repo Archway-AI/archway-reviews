@@ -38,6 +38,23 @@ import type { ReviewCore } from "./review-core.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 import { planFromShopifySubscriptionName, type BillingService } from "./webhooks-and-billing.ts";
 
+const CUSTOMER_CONSENT_QUERY = `query ArchwayCustomerConsent($id: ID!) {
+  customer(id: $id) {
+    id
+    defaultEmailAddress { marketingState marketingUpdatedAt }
+  }
+}`;
+
+interface CustomerConsentPayload {
+  readonly customer?: {
+    readonly id: string;
+    readonly defaultEmailAddress?: {
+      readonly marketingState?: string | null;
+      readonly marketingUpdatedAt?: string | null;
+    } | null;
+  } | null;
+}
+
 const ACTIVE_SUBSCRIPTIONS_QUERY = `query ArchwayVerifyActiveSubscriptions {
   currentAppInstallation {
     activeSubscriptions {
@@ -103,6 +120,22 @@ function parseJsonObject(rawBody: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+function consentTimestamp(value: unknown): Date | null {
+  // Date.parse alone accepts local times and normalizes impossible dates.
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(
+      value,
+    )
+  ) {
+    return null;
+  }
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  const day = value.slice(0, 10);
+  return new Date(day).toISOString().startsWith(day) ? date : null;
 }
 
 const EXPERIMENT_ATTR_PREFIX = "archway_exp_";
@@ -497,18 +530,42 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
         if (!body) return;
-        const customerId =
-          body.customer_id !== undefined && body.customer_id !== null
-            ? String(body.customer_id)
-            : "";
+        const rawId = body.customer_id;
+        if (typeof rawId !== "string" && !Number.isSafeInteger(rawId)) return;
+        const customerId = String(rawId);
         if (!customerId) return;
         const consent = isRecord(body.email_marketing_consent)
-          ? body.email_marketing_consent.state
-          : body.state;
+          ? body.email_marketing_consent
+          : body;
+        if (typeof consent.state !== "string") return;
+        const subscribed = consent.state === "subscribed";
+        let updatedAt = consent.consent_updated_at;
+        // Shopify signs the body but not the shop header. Treat it only as
+        // a request to verify this exact customer through the tenant's session.
+        if (hostKind === "shopify") {
+          if (!/^[1-9]\d*$/.test(customerId)) return;
+          const session = await deps.resolveShopSession?.(tenantId);
+          if (!session) throw new Error("Customer consent verification unavailable");
+          const id = `gid://shopify/Customer/${customerId}`;
+          const { customer } = await postAdminGraphql<CustomerConsentPayload>(
+            fetchImpl,
+            session,
+            apiVersion,
+            CUSTOMER_CONSENT_QUERY,
+            { id },
+          );
+          const email = customer?.defaultEmailAddress;
+          if (customer?.id !== id || !email?.marketingState) return;
+          if ((email.marketingState === "SUBSCRIBED") !== subscribed) return;
+          updatedAt = email.marketingUpdatedAt;
+        } else if (event.claimed.proof !== "signature") {
+          return;
+        }
         await deps.requests.handleCustomerConsentUpdate(
           tenantId,
           customerId,
-          consent === "subscribed",
+          subscribed,
+          consentTimestamp(updatedAt),
         );
       },
 

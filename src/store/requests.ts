@@ -1,3 +1,4 @@
+import { ReviewError } from "../domain/errors.ts";
 import type { RequestExitReason, RequestState } from "../domain/request.ts";
 import type { Db } from "./db.ts";
 
@@ -160,18 +161,49 @@ export async function markOrderTimestamp(
   }
 }
 
+async function lockCustomerOrders(db: Db, tenantId: string, customerId: string) {
+  const { rows } = await db.query<{ revoked: boolean; installed: boolean }>(
+    `select o.revoked_at is not null as revoked, t.uninstalled_at is null as installed
+     from review_request_order o join tenant t on t.id=o.tenant_id
+     where o.tenant_id=$1 and o.customer_id=$2
+     order by o.order_id for update of o`,
+    [tenantId, customerId],
+  );
+  return rows;
+}
+
 export async function applyCustomerConsentUpdate(
   db: Db,
   tenantId: string,
   customerId: string,
   subscribed: boolean,
   now: Date,
+  consentAt: Date | null,
+  source: "host" | "relay" = "host",
 ): Promise<void> {
-  await updateCustomerConsentOnOrders(db, tenantId, customerId, subscribed, now);
+  // Take the same locks for both sources before reading withdrawals. A separate
+  // statement after the wait sees the winning transaction's committed suppression.
+  const orders = await lockCustomerOrders(db, tenantId, customerId);
+  if (source === "relay" && !orders.some((order) => order.installed && !order.revoked)) {
+    throw new ReviewError("not_found");
+  }
   if (subscribed) {
-    // Opt-back-in lifts only the host-consent opt-out; explicit unsubscribes, bounces,
-    // complaints, and erasure suppressions stay in force.
-    await clearHostConsentSuppressions(db, tenantId, customerId);
+    if (
+      !consentAt ||
+      !Number.isFinite(consentAt.getTime()) ||
+      consentAt > now ||
+      orders.some((order) => order.revoked || !order.installed)
+    ) {
+      return;
+    }
+    const blocked = await db.query(
+      `select 1 from suppression
+       where tenant_id=$1 and customer_id=$2 and reason='host_consent'
+         and (erasure_locked or at >= $3) limit 1`,
+      [tenantId, customerId, consentAt],
+    );
+    if (blocked.rowCount) return;
+    await clearHostConsentSuppressions(db, tenantId, customerId, consentAt);
   } else {
     await insertLegacySuppression(db, {
       tenantId,
@@ -182,9 +214,10 @@ export async function applyCustomerConsentUpdate(
       at: now,
     });
   }
+  await updateCustomerConsentOnOrders(db, tenantId, customerId, subscribed, now);
 }
 
-export async function updateCustomerConsentOnOrders(
+async function updateCustomerConsentOnOrders(
   db: Pick<Db, "query">,
   tenantId: string,
   customerId: string,
@@ -303,23 +336,25 @@ export async function scrubRequestsForRedaction(
  * no email hash), so a buyer can opt back in. Never touches `unsubscribe`, `bounce`, or `complaint`
  * rows, the `mail_suppression_v2` store, or the redact-written rows of an erased customer.
  */
-export async function clearHostConsentSuppressions(
+async function clearHostConsentSuppressions(
   db: Pick<Db, "query">,
   tenantId: string,
   customerId: string,
+  consentAt: Date,
 ): Promise<number> {
   const { rowCount } = await db.query(
     `delete from suppression s
      where s.tenant_id = $1
        and s.customer_id = $2
        and s.reason = 'host_consent'
+       and s.at < $3
        and s.email_hmac is null
        and not s.erasure_locked
        and not exists (
          select 1 from review_request_order o
          where o.tenant_id = s.tenant_id and o.customer_id = s.customer_id and o.revoked_at is not null
        )`,
-    [tenantId, customerId],
+    [tenantId, customerId, consentAt],
   );
   return rowCount ?? 0;
 }

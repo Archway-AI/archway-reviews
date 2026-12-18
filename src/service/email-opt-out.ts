@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type pg from "pg";
+import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isUuid } from "../domain/uuid.ts";
@@ -11,6 +12,7 @@ export async function receiveEmailOptOut(
   pool: pg.Pool,
   binding: { tenantId: string; workspaceId: string },
   event: unknown,
+  clock: Clock = systemClock,
 ): Promise<"applied" | "duplicate"> {
   const { tenantId, workspaceId } = binding;
   if (
@@ -47,14 +49,7 @@ export async function receiveEmailOptOut(
       if (!prior.rowCount) throw new ReviewError("command_conflict");
       return "duplicate";
     }
-    const customer = await db.query(
-      `select 1 from review_request_order o join tenant t on t.id=o.tenant_id
-       where o.tenant_id=$1 and o.customer_id=$2 and o.revoked_at is null and t.uninstalled_at is null
-       limit 1 for update of o`,
-      [tenantId, customerId],
-    );
-    if (!customer.rowCount) throw new ReviewError("not_found");
-    await applyCustomerConsentUpdate(db, tenantId, customerId, false, new Date());
+    await applyCustomerConsentUpdate(db, tenantId, customerId, false, clock.now(), null, "relay");
     return "applied";
   });
 }

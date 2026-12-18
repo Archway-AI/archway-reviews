@@ -38,7 +38,7 @@ it("applies only one opt-out per tenant and event across concurrent delivery and
         );
         return rows[0];
       });
-    const receive = (payload: unknown) => receiveEmailOptOut(w.pool, first, payload);
+    const receive = (payload: unknown) => receiveEmailOptOut(w.pool, first, payload, w.clock);
     await expect(receiveEmailOptOut(w.pool, second, event)).rejects.toMatchObject({
       code: "invalid_reference",
     });
@@ -65,8 +65,16 @@ it("applies only one opt-out per tenant and event across concurrent delivery and
     expect(await state(second.tenantId)).toEqual(optedOut);
 
     // A retry of the old event must not undo a later host opt-in.
+    w.clock.advance(1000);
     await withTenantTransaction(w.pool, first.tenantId, (db) =>
-      applyCustomerConsentUpdate(db, first.tenantId, customerId, true, w.clock.now()),
+      applyCustomerConsentUpdate(
+        db,
+        first.tenantId,
+        customerId,
+        true,
+        w.clock.now(),
+        w.clock.now(),
+      ),
     );
     await expect(receive(event)).resolves.toBe("duplicate");
     expect(await state(first.tenantId)).toEqual({ ...empty, receipts: 1 });
