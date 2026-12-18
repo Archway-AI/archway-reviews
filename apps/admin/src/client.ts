@@ -318,7 +318,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
   ): Promise<T> {
     const extra = config.getHeaders ? await config.getHeaders() : {};
     const headers: Record<string, string> = { accept: "application/json", ...extra };
-    const init: RequestInit = { method, headers };
+    const init: RequestInit = { method, headers, redirect: "error" };
     if (body !== undefined) {
       headers["content-type"] = "application/json";
       init.body = JSON.stringify(body);
@@ -365,7 +365,11 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     async fetchModerationMediaPreview(reviewId, mediaId) {
       const path = `/v1/admin/moderation/items/${seg(reviewId)}/media/${seg(mediaId)}`;
       const extra = config.getHeaders ? await config.getHeaders() : {};
-      const res = await doFetch(`${base}${path}`, { method: "GET", headers: extra });
+      const res = await doFetch(`${base}${path}`, {
+        method: "GET",
+        headers: extra,
+        redirect: "error",
+      });
       if (!res.ok) {
         let code = "http_error";
         let detail: unknown;

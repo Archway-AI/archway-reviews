@@ -8,18 +8,13 @@ export interface IntegrityRow {
   readonly rating: number;
   readonly submittedAt: Date;
   readonly erased: boolean;
-  /** The first moderation decision. Imports are not moderation and never appear here. */
-  readonly firstDecision: {
-    readonly action: "publish" | "reject";
-    readonly by: "person" | "rule";
-    readonly at: Date;
-  } | null;
+  readonly firstDecisionAt: Date | null;
+  readonly publishedBy: "person" | "rule" | null;
 }
 
 export interface GroupStats {
   readonly total: number;
   readonly decided: number;
-  /** Share of decided reviews whose first decision was a publish. */
   readonly publishedShare: number | null;
   /** Share of those publishes that a rule made. */
   readonly autoPublishShare: number | null;
@@ -63,19 +58,22 @@ function median(values: readonly number[]): number | null {
 }
 
 function stats(rows: readonly IntegrityRow[]): GroupStats {
-  const decided = rows.filter((row) => row.firstDecision !== null);
-  const published = decided.filter((row) => row.firstDecision?.action === "publish");
-  const byRule = published.filter((row) => row.firstDecision?.by === "rule");
+  const decisionTimes: number[] = [];
+  let published = 0;
+  let byRule = 0;
+  for (const row of rows) {
+    if (row.firstDecisionAt === null) continue;
+    decisionTimes.push(row.firstDecisionAt.getTime() - row.submittedAt.getTime());
+    if (row.publishedBy !== null) published++;
+    if (row.publishedBy === "rule") byRule++;
+  }
+  const decided = decisionTimes.length;
   return {
     total: rows.length,
-    decided: decided.length,
-    publishedShare: decided.length === 0 ? null : published.length / decided.length,
-    autoPublishShare: published.length === 0 ? null : byRule.length / published.length,
-    medianDecisionMs: median(
-      decided.map(
-        (row) => (row.firstDecision as { at: Date }).at.getTime() - row.submittedAt.getTime(),
-      ),
-    ),
+    decided,
+    publishedShare: decided === 0 ? null : published / decided,
+    autoPublishShare: published === 0 ? null : byRule / published,
+    medianDecisionMs: median(decisionTimes),
   };
 }
 

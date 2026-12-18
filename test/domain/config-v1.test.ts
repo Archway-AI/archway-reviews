@@ -83,7 +83,6 @@ function fullFixtureInput() {
             block: {
               type: "rating_banner" as const,
               scoreMode: "live" as const,
-              fallbackScore: "4.8",
               minReviewsToShow: 10,
               countFormat: "rounded_floor_plus" as const,
               countFloorStep: 100,

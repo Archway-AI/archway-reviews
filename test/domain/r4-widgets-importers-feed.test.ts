@@ -81,6 +81,7 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     });
     // Store review filtered out of Product JSON-LD!
     expect(doc.review).toHaveLength(1);
+    expect(doc.review?.[0]?.reviewBody).toBe(`[Disclosure: Employee of this brand] ${xssBody}`);
 
     const serialized = serializeSafeJsonLd(doc);
     expect(serialized).not.toContain("</script>");
@@ -148,11 +149,33 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
       ],
     };
     expect(widgets.buildProductReviewsJsonLd(params)).toEqual(buildProductReviewsJsonLd(params));
+    expect(buildProductReviewsJsonLd(params).review?.[0]?.reviewBody).toBe(
+      `[Disclosure: Affiliated with this brand] [Incentivized review] ${review.body}`,
+    );
     expect(widgets.serializeSafeJsonLd(widgets.buildProductReviewsJsonLd(params))).toBe(
       serializeSafeJsonLd(buildProductReviewsJsonLd(params)),
     );
     expect(widgets.renderReviewListHtml([review])).toBe(renderReviewListHtml([review]));
     expect(widgets.renderReviewListHtml([])).toBe(renderReviewListHtml([]));
+    for (const [rating, expected] of [
+      [-1, 1],
+      [3.6, 4],
+      [11, 5],
+      [NaN, 1],
+    ] as const) {
+      const reviews = [{ ...review, rating }];
+      const html = renderReviewListHtml(reviews);
+      expect(html).toContain(`data-rating="${expected}"`);
+      expect(widgets.renderReviewListHtml(reviews)).toBe(html);
+      const doc = buildProductReviewsJsonLd({ ...params, reviews });
+      expect(doc.review?.[0]?.reviewRating.ratingValue).toBe(expected);
+      expect(widgets.buildProductReviewsJsonLd({ ...params, reviews })).toEqual(doc);
+    }
+    const invalidCount = { count: 5, average: 4 };
+    Reflect.set(invalidCount, "count", "<script>");
+    expect(renderStarBadgeHtml(invalidCount)).toContain('data-count="0"');
+    expect(widgets.renderStarBadgeHtml(invalidCount)).toBe(renderStarBadgeHtml(invalidCount));
+    expect(renderStarBadgeHtml({ count: 4.8, average: 4 })).toContain('data-count="4"');
     for (const summary of [
       { average: 4.26, count: 1234 },
       { average: null, count: 0 },
@@ -391,6 +414,11 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     );
     expect(reviews).toContain("rev.verifiedBuyer");
     expect(reviews).toContain("rev.insiderLabel");
+    expect(reviews).toContain("playbackUrl");
+    expect(reviews.replace(/\s+/g, " ")).toContain(
+      '<source src="{{ playback | escape }}" type="application/vnd.apple.mpegurl"> <source src="{{ media_src | escape }}">',
+    );
+    expect(reviews).not.toMatch(/<video[^>]* src=/);
 
     const stars = read("blocks", "star-rating.liquid");
     expect(stars).not.toContain("rating_obj.value");

@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { parseProfile } from "../../src/domain/reviews-profile.ts";
 import { defaultTsExperimentKernel } from "../../src/domain/experiment-kernel.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
-import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+import { createWorld, DAY, lead, reviewInput, TestClock, type World } from "../support/world.ts";
 
 const pilotProfile = JSON.parse(
   readFileSync(
@@ -357,6 +357,48 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
     expect((await cro.renderBlocks(tenantId, reload)).meta.experiment?.variantKey).toBe("control");
     computeBucket.mockReturnValue(99);
     expect((await cro.renderBlocks(tenantId, reload)).meta.experiment?.variantKey).toBe("control");
+  });
+
+  it("refreshes whole UTC days in the rolling window and backfills older days on request", async () => {
+    const { id } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "cro-window.example.com",
+    });
+    const clock = new TestClock("2026-12-01T00:01:00Z");
+    const cro = createCheckoutCroService({
+      pool: w.pool,
+      clock,
+      core: w.core,
+      tenantSecret: () => "test",
+    });
+    const plan = await w.core.planProfile(id, pilotProfile);
+    await w.core.applyProfile(id, pilotProfile, plan, lead);
+    const cartToken = "rollup-window";
+    const rendered = await cro.renderBlocks(id, {
+      slot: "before_express_checkout",
+      cartToken,
+      cartLines: [],
+      subtotal: 5000,
+      currencyCode: "USD",
+    });
+    const experiment = rendered.meta.experiment;
+    if (!experiment) throw new Error("Expected pilot experiment");
+    await cro.recordOrderAttribution(id, {
+      orderId: "window-order",
+      cartToken,
+      totalCents: 5000,
+      currencyCode: "USD",
+      checkoutExperiments: { [experiment.experimentId]: experiment.variantKey },
+    });
+    clock.advance(14 * DAY + DAY / 2);
+    expect(await cro.refreshDailyRollups(id)).toEqual({ upsertedRows: 1 });
+    clock.advance(DAY);
+    expect(await cro.refreshDailyRollups(id)).toEqual({ upsertedRows: 0 });
+    expect(await cro.refreshDailyRollups(id, { fullBackfill: true })).toEqual({ upsertedRows: 1 });
+    const report = await cro.experimentLiftReport(id, experiment.experimentId);
+    expect(report.variants).toContainEqual(
+      expect.objectContaining({ variantKey: experiment.variantKey, sessions: 1, orders: 1 }),
+    );
   });
 
   it("attributes orders/create idempotently, computes daily lift rollups, and enforces PG18 FORCE RLS", async () => {

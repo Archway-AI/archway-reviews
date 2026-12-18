@@ -2,6 +2,17 @@ import { describe, expect, it } from "vitest";
 import { lintMerchantReply } from "../../src/domain/reply-lint.ts";
 
 describe("FTC 16 CFR 465.7(a) reply lint", () => {
+  it("recognizes full-width letters and invisible format characters across all rules", () => {
+    const result = lintMerchantReply(
+      "Ｃｈａｎｇｅ your re\u200bview or our la\u2060wyer will call you a ｌｉａｒ.",
+    );
+    expect(result.hits.map((hit) => hit.rule)).toEqual([
+      "legal_threat",
+      "public_accusation",
+      "conditional_incentive",
+    ]);
+  });
+
   it("accepts constructive merchant replies", () => {
     expect(
       lintMerchantReply(

@@ -3,6 +3,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEADLINE_CLOCK } from "../../src/domain/deadline.ts";
 import { createPublicReads, type PublicReads } from "../../src/service/public-reads.ts";
+import { overdueCandidates, queueRows } from "../../src/store/reads.ts";
 import { createWorld, DAY, lead, MINUTE, reviewInput, type World } from "../support/world.ts";
 
 describe("decision deadline", () => {
@@ -17,6 +18,30 @@ describe("decision deadline", () => {
   const stateOf = async (id: string) =>
     (await w.pool.query<{ state: string }>("select state from review where id = $1", [id])).rows[0]
       ?.state;
+
+  it("bounds the queue and deadline scan with the oldest submissions first", async () => {
+    const { id } = await w.tenant();
+    await w.pool.query(
+      `with pending as (
+         insert into review (tenant_id, subject_kind, source, collection_method, app_verification_status,
+           verification_method, state, current_revision, submitted_at, created_at, updated_at)
+         select $1, 'store', 'onsite', 'unsolicited', 'unverified', 'none', 'pending', 1,
+           $2::timestamptz - n * interval '1 minute', $2, $2 from generate_series(1, 501) n
+         returning tenant_id, id, submitted_at
+       )
+       insert into review_revision (tenant_id, review_id, n, body, body_hash, rating, submitted_at)
+       select tenant_id, id, 1, 'Waiting', 'hash', 1, submitted_at from pending`,
+      [id, w.clock.now()],
+    );
+    const queue = await queueRows(w.pool, id);
+    expect(queue).toHaveLength(200);
+    expect(queue[0]?.submittedAt.getTime()).toBe(w.clock.now().getTime() - 501 * MINUTE);
+    expect(await queueRows(w.pool, id, 2)).toEqual(queue.slice(0, 2));
+    expect(await queueRows(w.pool, id, 501)).toHaveLength(500);
+    expect(await overdueCandidates(w.pool, id, w.clock.now())).toEqual(
+      queue.map((row) => ({ id: row.id })),
+    );
+  });
 
   it("leaves a review pending at 13 days 23 hours 59 minutes, and publishes it at day 14", async () => {
     const t = await w.tenant();

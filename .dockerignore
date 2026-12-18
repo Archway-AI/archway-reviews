@@ -6,8 +6,10 @@ node_modules
 test
 docs
 examples
-apps
-packages
+apps/**
+!apps/admin/package.json
+packages/**
+!packages/reviews-widgets/package.json
 extensions
 **/.DS_Store
 *.log

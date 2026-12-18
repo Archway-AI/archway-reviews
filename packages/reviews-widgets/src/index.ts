@@ -20,6 +20,7 @@ export interface WidgetReviewItem {
     readonly id: string;
     readonly kind: string;
     readonly url?: string | null;
+    readonly playbackUrl?: string | null;
     readonly posterUrl?: string | null;
     readonly width: number | null;
     readonly height: number | null;
@@ -83,6 +84,28 @@ export function serializeSafeJsonLd(doc: unknown): string {
     .replaceAll("\u2029", "\\u2029");
 }
 
+function safeCount(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+function ratingSummary(summary: Pick<WidgetRatingSummary, "count" | "average">) {
+  const count = safeCount(Number(summary.count));
+  const average = summary.average;
+  if (!count || average === null || !Number.isFinite(average) || average < 1 || average > 5)
+    return null;
+  return { count, average };
+}
+
+function starRating(value: number): number {
+  return Math.min(5, Math.max(1, Math.round(value) || 1));
+}
+
+function disclosedReviewBody(review: WidgetReviewItem): string {
+  const insider = review.insiderLabel ? `[Disclosure: ${review.insiderLabel}] ` : "";
+  const incentive = review.incentiveDisclosed ? "[Incentivized review] " : "";
+  return insider + incentive + review.body;
+}
+
 /**
  * Builds schema.org `Product` JSON-LD with `aggregateRating` and up to 10 `review` nodes.
  * Strictly filters to `subjectKind === "product"` reviews — store reviews NEVER emit star markup (§3.4).
@@ -96,6 +119,7 @@ export function buildProductReviewsJsonLd(params: {
   readonly summary: WidgetRatingSummary;
   readonly reviews: readonly WidgetReviewItem[];
 }): ProductJsonLdDocument {
+  const summary = ratingSummary(params.summary);
   const productReviews = params.reviews
     .filter((r) => r.subjectKind === "product" && r.productId === params.productId)
     .slice(0, 10);
@@ -107,12 +131,12 @@ export function buildProductReviewsJsonLd(params: {
     name: params.productName,
     url: params.productUrl,
     ...(params.sku ? { sku: params.sku } : {}),
-    ...(params.summary.count > 0 && params.summary.average !== null
+    ...(summary
       ? {
           aggregateRating: {
             "@type": "AggregateRating",
-            ratingValue: params.summary.average.toFixed(1),
-            ratingCount: params.summary.count,
+            ratingValue: summary.average.toFixed(1),
+            ratingCount: summary.count,
             bestRating: 5,
             worstRating: 1,
           },
@@ -125,10 +149,10 @@ export function buildProductReviewsJsonLd(params: {
             author: { "@type": "Person" as const, name: r.authorName?.trim() || "Anonymous" },
             datePublished: r.submittedAt.slice(0, 10),
             ...(r.title ? { name: r.title } : {}),
-            reviewBody: r.body,
+            reviewBody: disclosedReviewBody(r),
             reviewRating: {
               "@type": "Rating" as const,
-              ratingValue: r.rating,
+              ratingValue: starRating(r.rating),
               bestRating: 5 as const,
               worstRating: 1 as const,
             },
@@ -138,16 +162,14 @@ export function buildProductReviewsJsonLd(params: {
   };
 }
 
-export function renderStarBadgeHtml(summary: {
-  readonly average: number | null;
-  readonly count: number;
-}): string {
-  if (summary.count <= 0 || summary.average === null) {
+export function renderStarBadgeHtml(input: Pick<WidgetRatingSummary, "count" | "average">): string {
+  const summary = ratingSummary(input);
+  if (!summary) {
     return `<div class="archway-reviews-badge" data-count="0"><span>No reviews yet</span></div>`;
   }
   const avg = summary.average.toFixed(1);
   const full = Math.round(summary.average);
-  const stars = `${"★".repeat(Math.min(5, Math.max(0, full)))}${"☆".repeat(Math.max(0, 5 - full))}`;
+  const stars = `${"★".repeat(full)}${"☆".repeat(5 - full)}`;
   return `<div class="archway-reviews-badge" data-rating="${escapeHtml(avg)}" data-count="${summary.count}"><span aria-label="${escapeHtml(avg)} out of 5 stars">${stars}</span> <strong>${escapeHtml(avg)}</strong> <span>(${summary.count.toLocaleString("en-US")} reviews)</span></div>`;
 }
 
@@ -160,11 +182,17 @@ function safeMediaUrl(url: string | null | undefined): string {
 
 function renderMedia(item: WidgetReviewItem["media"][number]): string {
   const src = safeMediaUrl(item.url);
-  if (!src) return "";
-  if (item.kind === "image") return `<img loading="lazy" src="${src}" alt="Customer review photo">`;
+  if (item.kind === "image" && src)
+    return `<img loading="lazy" src="${src}" alt="Customer review photo">`;
   if (item.kind !== "video") return "";
+  const playback = safeMediaUrl(item.playbackUrl);
+  if (!playback && !src) return "";
+  const sources =
+    playback && src
+      ? `<source src="${playback}" type="application/vnd.apple.mpegurl"><source src="${src}">`
+      : `<source src="${playback || src}">`;
   const poster = safeMediaUrl(item.posterUrl);
-  return `<video controls preload="metadata" playsinline src="${src}"${poster ? ` poster="${poster}"` : ""}></video>`;
+  return `<video controls preload="metadata" playsinline${poster ? ` poster="${poster}"` : ""}>${sources}</video>`;
 }
 
 /**
@@ -196,8 +224,9 @@ export function renderReviewListHtml(reviews: readonly WidgetReviewItem[]): stri
             `<div class="archway-review-reply"><p>${escapeHtml(rep.body)}</p><time datetime="${escapeHtml(rep.postedAt)}">${escapeHtml(rep.postedAt.slice(0, 10))}</time></div>`,
         )
         .join("");
-      const stars = `${"★".repeat(r.rating)}${"☆".repeat(5 - r.rating)}`;
-      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${r.rating}"><header><span aria-label="${r.rating} out of 5 stars">${stars}</span> <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${r.media.map(renderMedia).join("")}${replies}</article>`;
+      const rating = starRating(r.rating);
+      const stars = `${"★".repeat(rating)}${"☆".repeat(5 - rating)}`;
+      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header><span aria-label="${rating} out of 5 stars">${stars}</span> <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${r.media.map(renderMedia).join("")}${replies}</article>`;
     })
     .join("");
   return `<section class="archway-reviews-list">${items}</section>`;
@@ -307,12 +336,71 @@ export interface FetchProductReviewsOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
-/** Fetches a published product review page from Archway Reviews' public read API. */
-export async function fetchProductReviews(options: FetchProductReviewsOptions): Promise<{
+interface ProductReviewPage {
   readonly reviews: readonly WidgetReviewItem[];
   readonly summary: WidgetRatingSummary;
   readonly nextCursor: string | null;
-}> {
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isReview(value: unknown): value is WidgetReviewItem {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    value.subjectKind === "product" &&
+    typeof value.productId === "string" &&
+    Number.isFinite(value.rating) &&
+    typeof value.body === "string" &&
+    typeof value.submittedAt === "string" &&
+    typeof value.verifiedBuyer === "boolean" &&
+    typeof value.incentiveDisclosed === "boolean" &&
+    [value.title, value.authorName, value.insiderLabel, value.language].every(
+      (field) => field === null || typeof field === "string",
+    ) &&
+    Array.isArray(value.replies) &&
+    value.replies.every(
+      (reply: unknown) =>
+        isRecord(reply) && typeof reply.body === "string" && typeof reply.postedAt === "string",
+    ) &&
+    Array.isArray(value.media) &&
+    value.media.every(
+      (item: unknown) =>
+        isRecord(item) &&
+        typeof item.id === "string" &&
+        typeof item.kind === "string" &&
+        [item.url, item.playbackUrl, item.posterUrl].every(
+          (url) => url == null || typeof url === "string",
+        ) &&
+        [item.width, item.height].every((size) => size === null || Number.isFinite(size)),
+    )
+  );
+}
+
+function isRatingSummary(value: unknown): value is WidgetRatingSummary {
+  if (!isRecord(value)) return false;
+  const { count, average, histogram } = value;
+  return (
+    typeof count === "number" &&
+    Number.isSafeInteger(count) &&
+    count >= 0 &&
+    (average === null || Number.isFinite(average)) &&
+    isRecord(histogram) &&
+    [1, 2, 3, 4, 5].every((key) => Number.isSafeInteger(histogram[key]))
+  );
+}
+
+/** Fetches a published product review page from Archway Reviews' public read API. */
+export async function fetchProductReviews(
+  options: FetchProductReviewsOptions,
+): Promise<ProductReviewPage> {
+  for (const key of [options.publicKey, options.productId]) {
+    if (!key || key.split("/").some((part) => part === "." || part === "..")) {
+      throw new Error("Invalid Archway Reviews path");
+    }
+  }
   const origin = options.apiOrigin.replace(/\/+$/, "");
   const params = new URLSearchParams();
   if (options.limit !== undefined) params.set("limit", String(options.limit));
@@ -325,11 +413,17 @@ export async function fetchProductReviews(options: FetchProductReviewsOptions): 
   if (!res.ok) {
     throw new Error(`Archway Reviews public API responded ${res.status}`);
   }
-  return (await res.json()) as {
-    readonly reviews: readonly WidgetReviewItem[];
-    readonly summary: WidgetRatingSummary;
-    readonly nextCursor: string | null;
-  };
+  const page: unknown = await res.json();
+  if (
+    !isRecord(page) ||
+    !Array.isArray(page.reviews) ||
+    !page.reviews.every(isReview) ||
+    !isRatingSummary(page.summary) ||
+    !(page.nextCursor === null || typeof page.nextCursor === "string")
+  ) {
+    throw new Error("Invalid Archway Reviews response");
+  }
+  return { reviews: page.reviews, summary: page.summary, nextCursor: page.nextCursor };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -352,10 +446,6 @@ export function renderStarSummaryHtml(summary: {
 
 function formatRating(value: number): string {
   return Math.min(5, Math.max(0, value)).toFixed(1);
-}
-
-function safeCount(value: number): number {
-  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
 export interface ProductGroupBadgeInput {
@@ -489,6 +579,7 @@ export interface ReviewsWidgetSectionInput {
  * and FTC material-connection disclosures, and at most one XSS-safe Product JSON-LD block.
  */
 export function renderReviewsWidgetSectionHtml(input: ReviewsWidgetSectionInput): string {
+  if (input.subjectKind !== "product" && input.subjectKind !== "store") return "";
   const configAttr = input.config
     ? ` data-archway-reviews-config="${serializeWidgetConfigAttr(input.config)}"`
     : "";

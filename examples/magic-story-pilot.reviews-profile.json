@@ -57,7 +57,6 @@
         "block": {
           "type": "rating_banner",
           "scoreMode": "live",
-          "fallbackScore": "4.9",
           "minReviewsToShow": 1,
           "countFormat": "rounded_floor_plus",
           "countFloorStep": 1000,
@@ -135,7 +134,6 @@
                 "block": {
                   "type": "rating_banner",
                   "scoreMode": "live",
-                  "fallbackScore": "4.9",
                   "minReviewsToShow": 1,
                   "countFormat": "rounded_floor_plus",
                   "countFloorStep": 1000,
@@ -176,7 +174,6 @@
                 "block": {
                   "type": "rating_banner",
                   "scoreMode": "live",
-                  "fallbackScore": "4.9",
                   "minReviewsToShow": 1,
                   "countFormat": "rounded_floor_plus",
                   "countFloorStep": 1000,
@@ -202,7 +199,6 @@
                 "block": {
                   "type": "rating_banner",
                   "scoreMode": "live",
-                  "fallbackScore": "4.9",
                   "minReviewsToShow": 1,
                   "countFormat": "rounded_floor_plus",
                   "countFloorStep": 1000,

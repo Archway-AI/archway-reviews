@@ -20,11 +20,8 @@ function row(
     rating,
     submittedAt: t0,
     erased: false,
-    firstDecision: first && {
-      action: first.action,
-      by: first.by,
-      at: hours(first.afterHours),
-    },
+    firstDecisionAt: first && hours(first.afterHours),
+    publishedBy: first?.action === "publish" ? first.by : null,
     ...extra,
   };
 }
@@ -53,11 +50,24 @@ describe("integrity check", () => {
     expect(report.high.total).toBe(5);
   });
 
-  it("computes the published share from the first decision", () => {
+  it("computes the net published share among decided reviews", () => {
     expect(report.low.decided).toBe(4);
     expect(report.low.publishedShare).toBeCloseTo(2 / 4);
     expect(report.high.decided).toBe(5);
     expect(report.high.publishedShare).toBeCloseTo(5 / 5);
+  });
+
+  it("keeps the original timing when a rule publication is withdrawn", () => {
+    const hidden = row(1, { action: "publish", by: "rule", afterHours: 5 }, { publishedBy: null });
+    const visible = row(5, { action: "publish", by: "rule", afterHours: 5 });
+    const result = computeIntegrity([hidden, visible], { minSample: 1 });
+    expect(result.low).toMatchObject({
+      decided: 1,
+      publishedShare: 0,
+      autoPublishShare: null,
+      medianDecisionMs: 5 * HOUR,
+    });
+    expect(result.reasons).toEqual(["published_share_gap"]);
   });
 
   it("computes the share of publishes that a rule made", () => {

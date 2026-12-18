@@ -1,19 +1,20 @@
 // Catalog product resolver (canonical URL + GTIN/MPN/SKU/brand for the Google v2.4 and Retail
 // Syndication feeds) and the SSRF-guarded remote media importer used by review importers.
 import { randomUUID } from "node:crypto";
-import { lookup as dnsLookup } from "node:dns/promises";
 import { request as nodeHttpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { Readable } from "node:stream";
 import { inspectAndSanitizeImage, MAX_IMAGE_BYTES } from "../domain/media-upload.ts";
 import type { AllowedImageMime } from "../domain/media-upload.ts";
-import { isPrivateOrReservedIp, validateHttpsMediaUrl } from "../domain/ssrf.ts";
+import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
+import { isUuid } from "../domain/uuid.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
   postAdminGraphql,
   toProductGid,
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
+import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
 
 // ---------------------------------------------------------------------------------------------
 // Catalog product resolver
@@ -214,6 +215,7 @@ export const DEFAULT_MEDIA_FETCH_TIMEOUT_MS = 15_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export type MediaImportErrorCode =
+  | "invalid_tenant"
   | "ssrf_rejected"
   | "too_many_redirects"
   | "redirect_without_location"
@@ -322,11 +324,6 @@ async function readCapped(response: Response, maxBytes: number): Promise<Uint8Ar
   return out;
 }
 
-async function defaultResolveHostIps(hostname: string): Promise<readonly string[]> {
-  const entries = await dnsLookup(hostname, { all: true, verbatim: true });
-  return entries.map((entry) => entry.address);
-}
-
 /**
  * Fetches an HTTPS URL by pinning the TCP connection strictly to a previously validated IP while
  * keeping TLS SNI, certificate hostname verification, and the HTTP Host header bound to
@@ -338,7 +335,6 @@ function fetchPinnedHttps(
   pinnedIp: string,
   signal: AbortSignal,
 ): Promise<Response> {
-  const family = pinnedIp.includes(":") ? 6 : 4;
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
   return new Promise<Response>((resolve, reject) => {
     const req = requestImpl(
@@ -355,32 +351,34 @@ function fetchPinnedHttps(
           accept: "image/jpeg, image/png, image/webp",
         },
         signal,
-        lookup(_host, opts, cb) {
-          if (opts && typeof opts === "object" && opts.all) {
-            cb(null, [{ address: pinnedIp, family }]);
-          } else {
-            cb(null, pinnedIp, family);
-          }
-        },
+        lookup: pinnedLookup(pinnedIp),
       },
       (res) => {
-        const status = res.statusCode ?? 502;
-        const headers = new Headers();
-        for (const [key, value] of Object.entries(res.headers)) {
-          if (Array.isArray(value)) {
-            for (const v of value) headers.append(key, v);
-          } else if (value !== undefined) {
-            headers.set(key, value);
+        try {
+          const status = res.statusCode ?? 0;
+          if (status < 200 || status > 599) {
+            throw new MediaImportError("http_error", "Invalid remote HTTP status");
           }
-        }
-        if (status === 204 || status === 304 || REDIRECT_STATUSES.has(status)) {
+          const headers = new Headers();
+          for (const [key, value] of Object.entries(res.headers)) {
+            if (Array.isArray(value)) {
+              for (const v of value) headers.append(key, v);
+            } else if (value !== undefined) {
+              headers.set(key, value);
+            }
+          }
+          if (status === 204 || status === 205 || status === 304 || REDIRECT_STATUSES.has(status)) {
+            res.destroy();
+            resolve(new Response(null, { status, headers }));
+            return;
+          }
+          resolve(
+            new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers }),
+          );
+        } catch (err) {
           res.destroy();
-          resolve(new Response(null, { status, headers }));
-          return;
+          reject(err);
         }
-        resolve(
-          new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers }),
-        );
       },
     );
     req.on("error", reject);
@@ -409,14 +407,15 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
     } catch {
       throw new MediaImportError("ssrf_rejected", "Media hostname lookup failed", "dns_error");
     }
-    if (ips.length === 0 || ips.some((ip) => isPrivateOrReservedIp(ip))) {
+    const pinnedIp = selectPinnedIp(ips);
+    if (!pinnedIp) {
       throw new MediaImportError(
         "ssrf_rejected",
         "Media URL resolved to a private or reserved IP",
         "private_ip",
       );
     }
-    return { url, pinnedIp: ips[0]! };
+    return { url, pinnedIp };
   }
 
   async function fetchFollowingSafeRedirects(rawUrl: string): Promise<Response> {
@@ -450,6 +449,7 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
 
   return {
     async importFromUrl({ tenantId, rawUrl }) {
+      if (!isUuid(tenantId)) throw new MediaImportError("invalid_tenant", "Invalid tenant ID");
       const response = await fetchFollowingSafeRedirects(rawUrl);
       if (!response.ok) {
         await discardBody(response);

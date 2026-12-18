@@ -72,7 +72,10 @@ export interface CheckoutCroService {
     tenantId: string,
     input: OrderAttributionInput,
   ): Promise<{ recorded: number }>;
-  refreshDailyRollups(tenantId: string): Promise<{ upsertedRows: number }>;
+  refreshDailyRollups(
+    tenantId: string,
+    options?: { fullBackfill?: boolean },
+  ): Promise<{ upsertedRows: number }>;
   experimentLiftReport(tenantId: string, experimentId: string): Promise<ExperimentLiftReport>;
   listExperiments(tenantId: string): Promise<readonly CheckoutCroExperimentConfig[]>;
   refreshStoreSummary(tenantId: string): Promise<void>;
@@ -322,10 +325,10 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       return { recorded: newlyRecorded.length };
     },
 
-    async refreshDailyRollups(tenantId) {
+    async refreshDailyRollups(tenantId, options) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       const upsertedRows = await withTenantTransaction(pool, tenantId, (db) =>
-        refreshDailyRollupsSql(db, tenantId, clock.now()),
+        refreshDailyRollupsSql(db, tenantId, clock.now(), options),
       );
       return { upsertedRows };
     },

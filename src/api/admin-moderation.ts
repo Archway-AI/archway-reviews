@@ -1,3 +1,4 @@
+import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
@@ -49,6 +50,21 @@ export function intParam(value: string | null): number | undefined {
   if (value === null) return undefined;
   if (!/^\d{1,6}$/.test(value)) throw new ReviewError("invalid_command");
   return Number(value);
+}
+
+const DAY_MS = 86_400_000;
+
+function isoParam(value: string | null): number | undefined {
+  if (value === null) return undefined;
+  const ms = Date.parse(value);
+  const day = value.slice(0, 10);
+  if (
+    !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value) ||
+    !Number.isFinite(ms) ||
+    new Date(day).toISOString().slice(0, 10) !== day
+  )
+    throw new ReviewError("invalid_command");
+  return ms;
 }
 
 /** A malformed escape is a path nobody has: null, so callers answer 404 rather than 500. */
@@ -158,7 +174,9 @@ export interface AdminModerationHandlerDeps {
     | "moderateMedia"
     | "moderationMediaBlobRef"
     | "setReviewAffiliation"
-  >;
+  > &
+    Partial<Pick<ReviewCore, "integrityReport">>;
+  readonly clock?: Clock;
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies?: Pick<ReplyService, "postReply">;
   readonly importer?: ImportService;
@@ -189,7 +207,8 @@ export function createAdminModerationHandler(
     const auth = await deps.authenticate(request);
     if (!auth) return jsonResponse(401, { error: "unauthorized" });
 
-    const rest = new URL(request.url).pathname.replace(/\/+$/, "").replace(/^\/v1\/admin\//, "");
+    const url = new URL(request.url);
+    const rest = url.pathname.replace(/\/+$/, "").replace(/^\/v1\/admin\//, "");
     const mediaRoute = /^moderation\/items\/([^/]+)\/media\/([^/]+)(\/decide)?$/.exec(rest);
     if (mediaRoute) {
       const reviewId = decodePathSegment(mediaRoute[1] ?? "");
@@ -247,6 +266,23 @@ export function createAdminModerationHandler(
 
     try {
       switch (route) {
+        case "GET integrity": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          if (!deps.core.integrityReport) break;
+          const now = (deps.clock ?? systemClock).now().getTime();
+          const until = isoParam(url.searchParams.get("to"));
+          const from = isoParam(url.searchParams.get("from")) ?? (until ?? now) - 30 * DAY_MS;
+          const to = until ?? now + 1;
+          if (from >= to || to - from > 90 * DAY_MS) throw new ReviewError("invalid_command");
+          return jsonResponse(
+            200,
+            await deps.core.integrityReport(auth.tenantId, {
+              from: new Date(from),
+              to: new Date(to),
+            }),
+          );
+        }
+
         case "GET moderation/queue":
           return jsonResponse(200, await deps.core.moderationQueue(auth.tenantId));
 

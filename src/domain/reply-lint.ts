@@ -29,9 +29,10 @@ const RULES: readonly { readonly rule: ReplyLintRule; readonly re: RegExp }[] = 
 ];
 
 export function lintMerchantReply(body: string): ReplyLintResult {
+  const normalized = body.normalize("NFKC").replace(/\p{Cf}/gu, "");
   const hits: ReplyLintHit[] = [];
   for (const { rule, re } of RULES) {
-    const m = re.exec(body);
+    const m = re.exec(normalized);
     if (m?.[0]) hits.push({ rule, match: m[0] });
   }
   return { clean: hits.length === 0, hits };
