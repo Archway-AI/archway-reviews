@@ -1,5 +1,6 @@
 import { randomSecret, signedWebhook } from "@archwayai/host-kit/testing";
 import { randomBytes } from "node:crypto";
+import { request } from "node:http";
 import { describe, expect, it } from "vitest";
 import {
   renderReviewsWidgetSectionHtml,
@@ -1176,6 +1177,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         Buffer.alloc(2 * 1024 * 1024, 0xab),
       );
       expect(forged.status).toBe(401);
+      expect(await forged.json()).toEqual({ error: "invalid_token" });
 
       for (const path of [
         `/v1/collect/${token}/reviews/${reviewId}/media/`,
@@ -1184,6 +1186,29 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         const res = await upload(path, Buffer.from(makeExifPng()));
         expect([path, res.status]).toEqual([path, 201]);
       }
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("finishes the rejection even when an upload stops after its first byte", async () => {
+    const h = await createUgcHarness();
+    try {
+      const status = await new Promise<number | undefined>((resolve, reject) => {
+        const upload = request(`${h.baseUrl}/v1/collect/invalid/reviews/1/media/`, {
+          method: "POST",
+          headers: { "content-length": 1024, "content-type": "image/png" },
+          signal: AbortSignal.timeout(4000),
+        });
+        upload.on("error", reject);
+        upload.on("response", (res) => {
+          res.on("error", reject);
+          res.on("end", () => resolve(res.statusCode));
+          res.resume();
+        });
+        upload.write("x");
+      });
+      expect(status).toBe(401);
     } finally {
       await h.close();
     }
