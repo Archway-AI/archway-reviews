@@ -44,6 +44,10 @@ import {
 } from "../domain/publication.ts";
 import { checkEvidence, feedEventForRemoval } from "../domain/reasons.ts";
 import {
+  ERASE_BATCH_PREFIX,
+  SHOP_REDACT_BATCH_PREFIX,
+} from "../domain/retail-syndication-delivery.ts";
+import {
   flagTransition,
   runScreening,
   screeningTransition,
@@ -89,6 +93,7 @@ import {
   type AdminMediaBlobRef,
   type QueueRow,
 } from "../store/reads.ts";
+import { enqueueRemovalDeliveries, openRemovalDeliveries } from "../store/retail-syndication.ts";
 import {
   duplicateExists,
   feedState,
@@ -190,11 +195,18 @@ export interface SubmitReviewInput {
     readonly method: "order_match" | "signed_link" | "email_confirm" | "none";
     readonly verifiedAt?: Date;
   };
-  readonly affiliation?: "none" | "employee" | "affiliated";
+  readonly affiliation?: ReviewAffiliation;
   readonly incentive?: {
     readonly kind: "none" | "coupon" | "points" | "product";
     readonly disclosed: boolean;
   };
+}
+
+export const REVIEW_AFFILIATIONS = ["none", "employee", "affiliated"] as const;
+export type ReviewAffiliation = (typeof REVIEW_AFFILIATIONS)[number];
+
+export function isReviewAffiliation(value: unknown): value is ReviewAffiliation {
+  return (REVIEW_AFFILIATIONS as readonly unknown[]).includes(value);
 }
 
 export type AuditEntry =
@@ -251,6 +263,16 @@ export interface ReviewCore {
     commandId: string,
   ): Promise<DecisionRecord>;
   resolveFlag(tenantId: string, flagId: string, event: FlagEvent, actor: Actor): Promise<void>;
+  setReviewAffiliation(
+    tenantId: string,
+    reviewId: string,
+    input: {
+      readonly affiliation: ReviewAffiliation;
+      readonly reason: string;
+      readonly actor: Actor;
+      readonly commandId: string;
+    },
+  ): Promise<{ readonly reviewId: string; readonly affiliation: ReviewAffiliation }>;
   /** D8: publishes every pending review and revision that has waited out the deadline. */
   sweepDeadlines(tenantId: string): Promise<DecisionRecord[]>;
 
@@ -266,7 +288,8 @@ export interface ReviewCore {
   /**
    * Executes resumable `shop/redact` cleanup and sets `tenant.redacted_at` only once
    * `deleteHostGrant` returns `true` (if supplied; `false` or a throw retries next tick) and zero
-   * unscrubbed reviews, cache jobs, media deletions, and video cleanups remain.
+   * unscrubbed reviews, cache jobs, media deletions, video cleanups, and partner removal
+   * deliveries remain. The syndication targets are kept until those deliveries settle.
    */
   processTenantRedaction(
     tenantId: string,
@@ -276,6 +299,7 @@ export interface ReviewCore {
       readonly onReviewErased?: (reviewId: string) => Promise<void>;
       readonly drainCacheInvalidations?: () => Promise<void>;
       readonly drainVideoCleanups?: () => Promise<unknown>;
+      readonly dispatchSyndicationRemovals?: () => Promise<unknown>;
       readonly deleteHostGrant?: () => Promise<boolean>;
     },
   ): Promise<{
@@ -285,6 +309,7 @@ export interface ReviewCore {
     readonly remainingCacheJobs: number;
     readonly remainingMediaDeletes: number;
     readonly remainingVideoCleanups: number;
+    readonly remainingSyndicationRemovals: number;
   }>;
   eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
   eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
@@ -1287,6 +1312,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         await db.query("select set_config('reviews.erasing', 'off', true)");
         await db.query("update screening_flag set span = null where review_id = $1", [reviewId]);
+        await db.query(
+          `update review_affiliation_change set reason = '[erased]'
+           where tenant_id = $1 and review_id = $2`,
+          [tenantId, reviewId],
+        );
         await db.query("delete from reply where review_id = $1", [reviewId]);
         await db.query("delete from review_media where review_id = $1", [reviewId]);
         await db.query("delete from review_attribute where tenant_id = $1 and review_id = $2", [
@@ -1316,6 +1346,17 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           [tenantId, reviewId],
         );
         await writeTombstones(db, reviewId, now);
+        const tenant = await db.query<{ redacting: boolean }>(
+          `select redact_requested_at is not null as redacting from tenant where id = $1`,
+          [tenantId],
+        );
+        if (review.publishedRevision !== null && tenant.rows[0]?.redacting === false) {
+          await enqueueRemovalDeliveries(db, {
+            tenantId,
+            batchKey: ERASE_BATCH_PREFIX + reviewId,
+            now,
+          });
+        }
         await db.query("delete from review_external_ref where review_id = $1", [reviewId]);
         await db.query(
           `update review set author_customer_id = null, author_display_name = null,
@@ -1392,6 +1433,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         remainingCacheJobs: 0,
         remainingMediaDeletes: 0,
         remainingVideoCleanups: 0,
+        remainingSyndicationRemovals: 0,
       };
       if (!isUuid(tenantId)) {
         return idle;
@@ -1448,7 +1490,21 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              and kind in ('sync_rating', 'rewrite_widget_metafield')`,
           [tenantId, clock.now()],
         );
+        const live = await db.query(
+          "select 1 from review where tenant_id = $1 and state <> 'erased' limit 1",
+          [tenantId],
+        );
+        if (live.rowCount === 0) {
+          await enqueueRemovalDeliveries(db, {
+            tenantId,
+            batchKey: SHOP_REDACT_BATCH_PREFIX + tenantId,
+            now: clock.now(),
+          });
+        }
       });
+      if (options.dispatchSyndicationRemovals) {
+        await options.dispatchSyndicationRemovals().catch(() => {});
+      }
       if (options.drainCacheInvalidations) {
         await options.drainCacheInvalidations().catch(() => {});
       }
@@ -1504,8 +1560,17 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from product_rating_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from escalation where tenant_id = $1", [tenantId]);
-        await db.query("delete from retail_syndication_delivery where tenant_id = $1", [tenantId]);
-        await db.query("delete from retail_syndication_target where tenant_id = $1", [tenantId]);
+        const remainingSyndicationRemovals = await openRemovalDeliveries(db, tenantId);
+        const live = await db.query(
+          "select 1 from review where tenant_id = $1 and state <> 'erased' limit 1",
+          [tenantId],
+        );
+        if (live.rowCount === 0 && remainingSyndicationRemovals === 0) {
+          await db.query("delete from retail_syndication_delivery where tenant_id = $1", [
+            tenantId,
+          ]);
+          await db.query("delete from retail_syndication_target where tenant_id = $1", [tenantId]);
+        }
 
         const counts = await db.query<{
           remainingReviews: number;
@@ -1538,7 +1603,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remaining.remainingReviews === 0 &&
           remaining.remainingCacheJobs === 0 &&
           mediaDone &&
-          remaining.remainingVideoCleanups === 0;
+          remaining.remainingVideoCleanups === 0 &&
+          remainingSyndicationRemovals === 0;
         if (completed) {
           await db.query(
             "update tenant set redacted_at = coalesce(redacted_at, $2) where id = $1",
@@ -1552,6 +1618,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingCacheJobs: remaining.remainingCacheJobs,
           remainingMediaDeletes: deps.deleteMediaBlob ? remaining.remainingMediaDeletes : 0,
           remainingVideoCleanups: remaining.remainingVideoCleanups,
+          remainingSyndicationRemovals,
         };
       });
     },
@@ -1711,6 +1778,65 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           width: current.width,
           height: current.height,
         };
+      });
+    },
+
+    async setReviewAffiliation(tenantId, reviewId, input) {
+      const { actor, affiliation, commandId } = input;
+      if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+      const reason = input.reason.trim();
+      if (!isReviewAffiliation(affiliation)) {
+        throw new ReviewError("invalid_command", { field: "affiliation" });
+      }
+      if (reason === "" || reason.length > 500) {
+        throw new ReviewError("invalid_command", { field: "reason" });
+      }
+      if (commandId.trim() === "" || commandId.length > 200)
+        throw new ReviewError("invalid_command_id");
+      return ttx(tenantId, async (db) => {
+        const review = await lockOrThrow(db, tenantId, reviewId);
+        if (review.state === "erased") throw new ReviewError("illegal_transition");
+        const replay = await db.query<{ reviewId: string; affiliation: ReviewAffiliation }>(
+          `select review_id as "reviewId", affiliation_after::text as affiliation
+           from review_affiliation_change where tenant_id = $1 and command_id = $2`,
+          [tenantId, commandId],
+        );
+        const replayed = replay.rows[0];
+        if (replayed) {
+          if (replayed.reviewId !== review.id || replayed.affiliation !== affiliation) {
+            throw new ReviewError("command_conflict");
+          }
+          return { reviewId: review.id, affiliation };
+        }
+        const now = clock.now();
+        const changed = await db.query(
+          `with previous as (
+             select affiliation from review where tenant_id = $1 and id = $2
+           ), updated as (
+             update review set affiliation = $3::affiliation_kind, updated_at = $4
+             where tenant_id = $1 and id = $2 and affiliation <> $3::affiliation_kind
+             returning id
+           )
+           insert into review_affiliation_change
+             (tenant_id, review_id, affiliation_before, affiliation_after, reason, actor_id,
+              actor_role, command_id, at)
+           select $1, updated.id, previous.affiliation, $3::affiliation_kind, $5, $6, $7, $8, $4
+           from updated, previous`,
+          [tenantId, review.id, affiliation, now, reason, actor.id, actor.role, commandId],
+        );
+        if (changed.rowCount && review.state === "published") {
+          await enqueue(db, {
+            tenantId,
+            reviewId: review.id,
+            productId: review.productId,
+            cause: "publish_revision",
+            decisionId: null,
+            now,
+          });
+        }
+        return { reviewId: review.id, affiliation };
+      }).catch((error: unknown) => {
+        throw isPgError(error, "23505") ? new ReviewError("command_conflict") : error;
       });
     },
 

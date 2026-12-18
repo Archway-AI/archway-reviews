@@ -15,7 +15,7 @@ import pg from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { createBoundedOAuthStateStore, createHostOAuthHandler } from "../../src/api/host-oauth.ts";
-import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
 
@@ -36,12 +36,16 @@ function fixture({
   priorState,
   redactionState,
   orgId = host === "commerce" ? tenantId : null,
+  ring = keyring,
+  now = () => grantedAt,
 }: {
   host?: HostId;
   origin?: string;
   priorState?: "installed" | "uninstalled";
   redactionState?: "in_progress" | "completed";
   orgId?: string | null;
+  ring?: Keyring;
+  now?: () => Date;
 } = {}) {
   const deployment = parseDeployment(
     host,
@@ -142,9 +146,9 @@ function fixture({
   const custody = createMemoryTokenCustody();
   const handler = createHostOAuthHandler({
     pool,
-    keyring,
+    keyring: ring,
     custody,
-    clock: { now: () => grantedAt },
+    clock: { now },
     appBaseUrl: origin,
     hosts: { [host]: adapter },
     ...(orgId ? { commerceOrgId: orgId } : {}),
@@ -192,7 +196,7 @@ describe("standalone host OAuth", () => {
     );
     expect(response.headers.getSetCookie()).toEqual([
       expect.stringMatching(
-        /^__Host-reviews_oauth_shopify=[\w-]{43}\.[\w-]{43}; Path=\/; HttpOnly; SameSite=Lax; Secure; Max-Age=600$/,
+        /^__Host-reviews_oauth_shopify=[\w-]+\.[\w-]{43}; Path=\/; HttpOnly; SameSite=Lax; Secure; Max-Age=600$/,
       ),
       stateCookie,
       "host-extra=1; Path=/",
@@ -279,6 +283,81 @@ describe("standalone host OAuth", () => {
       expect(callback).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("keeps a pending install alive through 10,000 anonymous install requests", async () => {
+    const { install, finish } = fixture();
+    const victim = cookieFor(await install());
+    for (let flood = 0; flood < 10_001; flood++) {
+      expect((await install()).status).toBe(302);
+    }
+    expect((await finish(victim)).status).toBe(200);
+  });
+
+  it("completes the callback on a second instance that shares the keyring, once per instance", async () => {
+    const first = fixture();
+    const second = fixture();
+    const cookie = cookieFor(await first.install());
+    expect((await second.finish(cookie)).status).toBe(200);
+    const replay = await second.finish(cookie);
+    expect(replay.status).toBe(401);
+    expect(await replay.json()).toEqual({ error: "unknown_state" });
+    expect(second.callback).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts a cookie sealed under a retired key and refuses one whose key is gone", async () => {
+    const masters = { old: Buffer.alloc(32, 2), next: Buffer.alloc(32, 3) };
+    const before = fixture({ ring: derivedKeyring({ old: masters.old }, "old") });
+    const rotated = fixture({ ring: derivedKeyring(masters, "next") });
+    const dropped = fixture({ ring: derivedKeyring({ next: masters.next }, "next") });
+    const cookie = cookieFor(await before.install());
+    const refused = await dropped.finish(cookie);
+    expect(refused.status).toBe(401);
+    expect(await refused.json()).toEqual({ error: "invalid_session" });
+    expect((await rotated.finish(cookie)).status).toBe(200);
+  });
+
+  it("refuses a sealed state that is forged, expired, or bound to another shop or state", async () => {
+    let time = grantedAt.getTime();
+    const { install, finish, handler, callback, queryTenant } = fixture({
+      now: () => new Date(time),
+    });
+    const cookie = cookieFor(await install());
+    const [name, sealed = ""] = cookie.split("=");
+    const [payload = "", signature] = sealed.split(".");
+    const claims = JSON.parse(Buffer.from(payload, "base64url").toString());
+    expect(claims).toEqual({
+      v: 1,
+      host: "shopify",
+      shop,
+      state: "initial",
+      exp: grantedAt.getTime() + 600_000,
+      nonce: expect.stringMatching(/^[\w-]{43}$/),
+      tokenMode: "expiring",
+    });
+    const forged = Buffer.from(
+      JSON.stringify({ ...claims, shop: "other-shop.myshopify.com" }),
+    ).toString("base64url");
+    const other = "other-shop.myshopify.com";
+    const cases = [
+      [await finish(`${name}=${forged}.${signature}`, "", other), "invalid_session"],
+      [await finish(cookie, "", other), "shop_mismatch"],
+      [
+        await handler(
+          new Request(`${appBaseUrl}/v1/auth/shopify/callback?state=other&shop=${shop}&code=c`, {
+            headers: { cookie },
+          }),
+        ),
+        "unknown_state",
+      ],
+    ] as const;
+    time += 600_000;
+    for (const [response, error] of [...cases, [await finish(cookie), "state_expired"] as const]) {
+      expect(response.status).toBe(401);
+      expect(await response.json()).toEqual({ error });
+    }
+    expect(callback).not.toHaveBeenCalled();
+    expect(queryTenant).not.toHaveBeenCalled();
+  });
 
   it("uses safe error codes for invalid shops and failures in the host adapter", async () => {
     const { install, begin, finish, callback } = fixture();

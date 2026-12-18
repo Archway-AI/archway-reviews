@@ -176,6 +176,30 @@ describe("renderPartnerSyndicationPayload (FTC 16 CFR 465)", () => {
     },
   );
 
+  it.each(partners)("%s tells the partner which erased reviews to drop", (partner) => {
+    const input = { partner, publisherName: "Acme", reviews };
+    const live = renderPartnerSyndicationPayload(input);
+    expect(renderPartnerSyndicationPayload({ ...input, removedReviewIds: [] })).toEqual(live);
+
+    const removed = renderPartnerSyndicationPayload({
+      ...input,
+      removedReviewIds: ["gone-1", 'gone-"2"'],
+    });
+    expect(removed.reviewCount).toBe(live.reviewCount);
+    if (partner === "powerreviews") {
+      expect(removed).toEqual(live);
+    } else if (partner === "bazaarvoice") {
+      expect(removed.body).toContain('<Review id="gone-1" removed="true" />');
+      expect(removed.body).toContain('<Review id="gone-&quot;2&quot;" removed="true" />');
+      expect(removed.body).toContain('<Review id="one-star" removed="false">');
+    } else {
+      expect(JSON.parse(removed.body)).toEqual({
+        ...JSON.parse(live.body),
+        removedReviewIds: ["gone-1", 'gone-"2"'],
+      });
+    }
+  });
+
   it("walmart carries GTIN and UPC", () => {
     const body = JSON.parse(
       renderPartnerSyndicationPayload({ partner: "walmart", publisherName: "Acme", reviews }).body,

@@ -10,7 +10,11 @@ import {
 import type { GetMediaBlob } from "../service/media-storage.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
-import type { ReviewCore } from "../service/review-core.ts";
+import {
+  REVIEW_AFFILIATIONS,
+  isReviewAffiliation,
+  type ReviewCore,
+} from "../service/review-core.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 
 const SAFE_ADMIN_MEDIA_MIMES = new Set([
@@ -148,7 +152,12 @@ export async function runImport(
 export interface AdminModerationHandlerDeps {
   readonly core: Pick<
     ReviewCore,
-    "moderationQueue" | "moderationItem" | "decide" | "moderateMedia" | "moderationMediaBlobRef"
+    | "moderationQueue"
+    | "moderationItem"
+    | "decide"
+    | "moderateMedia"
+    | "moderationMediaBlobRef"
+    | "setReviewAffiliation"
   >;
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies?: Pick<ReplyService, "postReply">;
@@ -165,6 +174,7 @@ export interface AdminModerationHandlerDeps {
  *   POST /v1/admin/moderation/items/:reviewId/media/:mediaId/decide   { action: "reject" | "restore" }
  *   POST /v1/admin/moderation/items/:reviewId/decide                  { decision, commandId }
  *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed }
+ *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
  *   GET  /v1/admin/requests/health
  *   POST /v1/admin/imports                                            { format, payload }
  *
@@ -290,6 +300,32 @@ export function createAdminModerationHandler(
             auth.actor,
           );
           return jsonResponse(201, reply);
+        }
+
+        case "POST reviews/:id/affiliation": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          const body = await readJsonBody(request);
+          const commandId = request.headers.get("idempotency-key") ?? body?.commandId;
+          if (
+            !body ||
+            !isReviewAffiliation(body.affiliation) ||
+            typeof body.reason !== "string" ||
+            typeof commandId !== "string"
+          ) {
+            throw new ReviewError("invalid_command", {
+              expected: "{ affiliation, reason, commandId } or an Idempotency-Key header",
+              affiliations: REVIEW_AFFILIATIONS,
+            });
+          }
+          return jsonResponse(
+            200,
+            await deps.core.setReviewAffiliation(auth.tenantId, id, {
+              affiliation: body.affiliation,
+              reason: body.reason,
+              actor: auth.actor,
+              commandId,
+            }),
+          );
         }
 
         case "GET requests/health":

@@ -13,7 +13,9 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import {
+  ERASE_BATCH_PREFIX,
   GOOGLE_SELLER_RATINGS_WINDOW_MS,
+  SHOP_REDACT_BATCH_PREFIX,
   computeDeliveryNextAttempt,
   evaluateGoogleSellerRatingsEligibility,
   isValidBatchKey,
@@ -34,6 +36,7 @@ import {
 import { isUuid } from "../domain/uuid.ts";
 import { requiredRow, withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
+import { enqueueRemovalDeliveries, removalBatchSql } from "../store/retail-syndication.ts";
 import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
 import type { SyndicationFeedService } from "./syndication-feed.ts";
@@ -266,6 +269,33 @@ async function feedContext(db: Db, tenantId: string): Promise<FeedContext> {
   return { publisherName, storefrontBase, merchantDomain };
 }
 
+const MAX_REMOVED_REVIEW_IDS = 5000;
+
+function isRemovalBatchKey(batchKey: string): boolean {
+  return (
+    isValidBatchKey(batchKey) &&
+    (batchKey.startsWith(ERASE_BATCH_PREFIX) || batchKey.startsWith(SHOP_REDACT_BATCH_PREFIX))
+  );
+}
+
+async function loadRemovedReviewIds(db: Db, tenantId: string, batchKey: string): Promise<string[]> {
+  let erasedId: string | null = null;
+  if (batchKey.startsWith(ERASE_BATCH_PREFIX)) {
+    erasedId = batchKey.slice(ERASE_BATCH_PREFIX.length);
+    if (!isUuid(erasedId)) return [];
+  } else if (!batchKey.startsWith(SHOP_REDACT_BATCH_PREFIX)) {
+    return [];
+  }
+  const { rows } = await db.query<{ id: string }>(
+    `select id from review
+     where tenant_id = $1 and state = 'erased' and ($2::uuid is null or id = $2::uuid)
+     order by id
+     limit $3`,
+    [tenantId, erasedId, MAX_REMOVED_REVIEW_IDS],
+  );
+  return rows.map((row) => row.id);
+}
+
 interface StoreReviewRow {
   reviewId: string;
   rating: number | null;
@@ -358,10 +388,16 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     return withTenantTransaction(pool, tenantId, fn);
   }
 
-  async function renderFor(tenantId: string, target: TargetRow): Promise<PartnerPayload> {
+  async function renderFor(
+    tenantId: string,
+    target: TargetRow,
+    batchKey: string,
+  ): Promise<PartnerPayload> {
     const now = clock.now();
-    const { ctx, storeRows } = await run(tenantId, async (db) => ({
+    const { active, ctx, storeRows, removedReviewIds } = await run(tenantId, async (db) => ({
+      active: (await lockTenantLifecycle(db, tenantId)) === "active",
       ctx: await feedContext(db, tenantId),
+      removedReviewIds: await loadRemovedReviewIds(db, tenantId, batchKey),
       storeRows:
         target.partner === "google_seller_ratings"
           ? await loadStoreReviews(
@@ -373,7 +409,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           : [],
     }));
     const reviews: SyndicationReviewRecord[] = [];
-    if (target.partner === "google_seller_ratings") {
+    if (active && target.partner === "google_seller_ratings") {
       for (const r of storeRows) {
         if (r.rating === null || r.body === null) continue;
         reviews.push({
@@ -392,7 +428,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           insiderLabel: insiderLabel(r.affiliation),
         });
       }
-    } else {
+    } else if (active) {
       for await (const r of syndicationFeed.streamPublishedReviews(tenantId, target.channel)) {
         reviews.push(r);
       }
@@ -403,6 +439,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       merchantDomain: ctx.merchantDomain,
       partnerAccountId: target.partnerAccountId,
       reviews,
+      removedReviewIds,
     });
   }
 
@@ -693,7 +730,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       readonly payloadSha256: string;
     }> {
       if (!isUuid(targetId)) throw new ReviewError("not_found");
-      if (!isValidBatchKey(options.batchKey)) {
+      if (!isValidBatchKey(options.batchKey) || isRemovalBatchKey(options.batchKey)) {
         throw new ReviewError("invalid_command", { reason: "invalid_batch_key" });
       }
       const target = await run(tenantId, (db) => readTarget(db, tenantId, targetId));
@@ -701,7 +738,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       if (!target.enabled) {
         throw new ReviewError("invalid_command", { reason: "target_disabled" });
       }
-      const payload = await renderFor(tenantId, target);
+      const payload = await renderFor(tenantId, target, options.batchKey);
       const { payloadSha256, payloadBytes } = digest(payload);
       const now = clock.now();
       return run(tenantId, async (db) => {
@@ -751,6 +788,26 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       });
     },
 
+    /**
+     * Queues `batchKey` for every enabled target so each partner drops the reviews the key names:
+     * `erase:<reviewId>` or `shop-redact:<tenantId>`. Returns the deliveries newly queued.
+     */
+    async enqueueRemovalForTargets(
+      tenantId: string,
+      options: { readonly batchKey: string },
+    ): Promise<number> {
+      if (!isRemovalBatchKey(options.batchKey)) {
+        throw new ReviewError("invalid_command", { reason: "invalid_batch_key" });
+      }
+      return run(tenantId, (db) =>
+        enqueueRemovalDeliveries(db, { tenantId, batchKey: options.batchKey, now: clock.now() }),
+      );
+    },
+
+    /**
+     * An inactive tenant's removal batches still go out, carrying no live reviews. Its other
+     * batches wait.
+     */
     async dispatchDueDeliveries(
       tenantId: string,
       limit = DEFAULT_SYNDICATION_DISPATCH_LIMIT,
@@ -763,7 +820,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const claimed = await run(tenantId, async (db) => {
         const lifecycle = await lockTenantLifecycle(db, tenantId);
         if (!lifecycle) throw new ReviewError("not_found");
-        if (lifecycle === "inactive") return [];
         const { rows } = await db.query<{
           id: string;
           targetId: string;
@@ -774,6 +830,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
              select d.id from retail_syndication_delivery d
              where d.tenant_id = $1 and d.status in ('pending', 'failed')
                and d.next_attempt_at <= $2
+               and ($5 or ${removalBatchSql("d.batch_key")})
              order by d.next_attempt_at, d.id
              limit $3
              for update skip locked
@@ -781,7 +838,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
            update retail_syndication_delivery d set next_attempt_at = $4
            from due where d.tenant_id = $1 and d.id = due.id
            returning d.id, d.target_id as "targetId", d.batch_key as "batchKey", d.attempts`,
-          [tenantId, claimedAt, limit, leaseUntil],
+          [tenantId, claimedAt, limit, leaseUntil, lifecycle === "active"],
         );
         return rows;
       });
@@ -811,7 +868,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             if (!target || !target.enabled) {
               outcome = fail("target_disabled");
             } else {
-              const payload = await renderFor(tenantId, target);
+              const payload = await renderFor(tenantId, target, row.batchKey);
               outcome = await attempt(tenantId, target, row.batchKey, payload, hold.claimForSend);
             }
           } catch {

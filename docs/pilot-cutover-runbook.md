@@ -64,10 +64,10 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
 
 - **Install.** Register `/v1/auth/shopify/callback` or `/v1/auth/commerce/callback` on
   `APP_BASE_URL` at the host. Open `/v1/auth/<host>/install?shop=<domain>` in the merchant's
-  browser. The callback returns `200`. One process holds the OAuth state in memory for 10 minutes,
-  so run one instance or route the callback to the instance that served the install. It keeps
-  10,000 states and drops the oldest. Rate-limit `/v1/auth/*/install` at the edge, or anonymous
-  requests can push out a merchant's install.
+  browser. The callback returns `200`. The OAuth state travels in a signed cookie that lasts 10
+  minutes, so any instance that holds the keyring can serve the callback. Anonymous install
+  requests cannot push out a merchant's install. Rate-limit `/v1/auth/*/install` at the edge if
+  you want to cap that traffic.
 - **Storefront.** Mount `@archwayai/reviews-widgets` on product pages. Expose the revalidation
   endpoint named by `STOREFRONT_REVALIDATE_URL`. Confirm the CDN indexes `Cache-Tag` on Cloudflare
   or `Surrogate-Key` on Fastly. A CDN purge cannot clear a browser's copy of public media. On

@@ -286,6 +286,17 @@ describe("runtime AI and token custody", () => {
     expect(parseRuntimeConfig(base).ai).toBeUndefined();
   });
 
+  it("ignores AI_ variables that belong to the host platform", () => {
+    const platformEnv = { AI_AGENT: "1", AI_GATEWAY_API_KEY: "abc" };
+    expect(parseRuntimeConfig({ ...base, ...platformEnv }).ai).toBeUndefined();
+    expect(parseRuntimeConfig({ ...base, ...aiEnv, ...platformEnv }).ai).toMatchObject({
+      provider: "openai",
+    });
+    expect(() => parseRuntimeConfig({ ...base, ...platformEnv, AI_API_KEY: apiKey })).toThrow(
+      "AI_PROVIDER",
+    );
+  });
+
   it.each(["anthropic", "openai"])("parses AI configuration for %s", (provider) => {
     const ai = parseRuntimeConfig({ ...base, ...aiEnv, AI_PROVIDER: provider }).ai;
     expect(ai).toMatchObject({
@@ -312,15 +323,6 @@ describe("runtime AI and token custody", () => {
     [{ AI_PROVIDER: undefined, AI_API_KEY: apiKey }, "AI_PROVIDER"],
     [
       { AI_PROVIDER: undefined, AI_MODEL: undefined, AI_API_KEY: undefined, AI_TIMEOUT_MS: "" },
-      "AI_PROVIDER",
-    ],
-    [
-      {
-        AI_PROVIDER: undefined,
-        AI_MODEL: undefined,
-        AI_API_KEY: undefined,
-        AI_FUTURE_SETTING: "enabled",
-      },
       "AI_PROVIDER",
     ],
     [{ AI_PROVIDER: "other" }, "AI_PROVIDER"],
@@ -429,6 +431,32 @@ describe("runtime video processing", () => {
     expect(parseRuntimeConfig(base).video).toBeUndefined();
   });
 
+  it("ignores VIDEO_ variables that belong to the host platform", () => {
+    const platformEnv = { VIDEO_CODEC: "h264", VIDEO_DEVICE: "/dev/video0" };
+    expect(parseRuntimeConfig({ ...base, ...platformEnv }).video).toBeUndefined();
+    expect(parseRuntimeConfig({ ...base, ...cloudflareEnv, ...platformEnv }).video).toMatchObject({
+      provider: "cloudflare_stream",
+    });
+    expect(parseRuntimeConfig({ ...base, ...muxEnv, ...platformEnv }).video).toMatchObject({
+      provider: "mux",
+    });
+    expect(() =>
+      parseRuntimeConfig({
+        ...base,
+        ...cloudflareEnv,
+        ...platformEnv,
+        VIDEO_MUX_TOKEN_ID: muxEnv.VIDEO_MUX_TOKEN_ID,
+      }),
+    ).toThrow("VIDEO_PROVIDER");
+    expect(() =>
+      parseRuntimeConfig({
+        ...base,
+        ...platformEnv,
+        VIDEO_MUX_TOKEN_ID: muxEnv.VIDEO_MUX_TOKEN_ID,
+      }),
+    ).toThrow("VIDEO_PROVIDER");
+  });
+
   it("parses Cloudflare Stream and Mux configurations", () => {
     expect(
       parseRuntimeConfig({
@@ -459,7 +487,6 @@ describe("runtime video processing", () => {
     [{ ...cloudflareEnv, VIDEO_PROVIDER: "youtube" }, "VIDEO_PROVIDER"],
     [{ ...cloudflareEnv, VIDEO_PROVIDER: "" }, "VIDEO_PROVIDER"],
     [{ ...cloudflareEnv, VIDEO_MUX_TOKEN_ID: muxEnv.VIDEO_MUX_TOKEN_ID }, "VIDEO_PROVIDER"],
-    [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_WEBHOOK_SECRT: "typo-secret-12345" }, "VIDEO_PROVIDER"],
     [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_API_TOKEN: undefined }, "VIDEO_CLOUDFLARE_API_TOKEN"],
     [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_ACCOUNT_ID: undefined }, "VIDEO_CLOUDFLARE_ACCOUNT_ID"],
     [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_ACCOUNT_ID: "not-hex" }, "Cloudflare Stream"],

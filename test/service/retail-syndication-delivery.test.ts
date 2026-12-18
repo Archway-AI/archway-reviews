@@ -678,6 +678,163 @@ function shopAppRow(id: string, productId: string) {
   };
 }
 
+async function bazaarvoiceTarget(svc: ReturnType<typeof deliveryService>, tenantId: string) {
+  return svc.upsertTarget(tenantId, {
+    partner: "bazaarvoice",
+    channel: "retail_syndication",
+    transport: "https_push",
+    endpointUrl: "https://bv.example.com/ingest",
+    credential: SECRET,
+  });
+}
+
+async function settleOutbox(tenantId: string) {
+  const open = await w.core.outbox(tenantId, { open: true });
+  await w.core.markOutboxDone(
+    tenantId,
+    open.map((job) => job.id),
+  );
+}
+
+async function batchKeys(tenantId: string) {
+  const { rows } = await w.pool.query<{ batchKey: string; status: string }>(
+    `select batch_key as "batchKey", status from retail_syndication_delivery
+     where tenant_id = $1 order by batch_key`,
+    [tenantId],
+  );
+  return rows;
+}
+
+describe("retail syndication erasure propagation", () => {
+  it('queues erase:<reviewId> for every enabled target and sends removed="true" without the review\'s content', async () => {
+    const { id: tenantId } = await w.tenant("erase-sync.myshopify.com");
+    const erased = await publishedProductReview(tenantId, "prod-e", 2, "e-gone");
+    const kept = await publishedProductReview(tenantId, "prod-e", 5, "e-kept");
+    const { reviewId: neverPublished } = await w.core.submitReview(
+      tenantId,
+      reviewInput({ author: { customerId: "cust-e-draft" }, order: { orderId: "order-e-draft" } }),
+    );
+    const rec = recorder();
+    const svc = deliveryService(rec);
+    const target = await bazaarvoiceTarget(svc, tenantId);
+    const disabled = await svc.upsertTarget(tenantId, {
+      partner: "walmart",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://walmart.example.com/ingest",
+      enabled: false,
+    });
+
+    await w.core.eraseReview(tenantId, neverPublished);
+    await w.core.eraseReview(tenantId, erased);
+    expect(await batchKeys(tenantId)).toEqual([]);
+    await settleOutbox(tenantId);
+    expect((await w.core.finalizePendingErasures(tenantId)).toSorted()).toEqual(
+      [erased, neverPublished].toSorted(),
+    );
+
+    const batchKey = `erase:${erased}`;
+    expect(await batchKeys(tenantId)).toEqual([{ batchKey, status: "pending" }]);
+    expect(await svc.enqueueRemovalForTargets(tenantId, { batchKey })).toBe(0);
+    await expect(
+      svc.enqueueRemovalForTargets(tenantId, { batchKey: "2026-12-18" }),
+    ).rejects.toMatchObject({ code: "invalid_command" });
+    for (const reserved of [`erase:${kept}`, `shop-redact:${tenantId}`]) {
+      await expect(
+        svc.enqueueDelivery(tenantId, target.id, { batchKey: reserved }),
+      ).rejects.toMatchObject({ code: "invalid_command" });
+    }
+
+    expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
+    const [request] = rec.requests;
+    expect(request?.headers["x-archway-batch-key"]).toBe(batchKey);
+    expect(request?.body).toContain(`<Review id="${erased}" removed="true" />`);
+    expect(request?.body).toContain(`<Review id="${kept}" removed="false">`);
+    expect(request?.body).not.toContain(neverPublished);
+    expect(request?.body).not.toContain("Review body e-gone");
+    expect(request?.body).not.toContain("Buyer e-gone");
+    expect(await batchKeys(tenantId)).toEqual([{ batchKey, status: "delivered" }]);
+    expect(await svc.listDeliveries(tenantId, { targetId: disabled.id })).toEqual([]);
+  });
+
+  it("still sends an uninstalled tenant's removal batches, and holds its other batches", async () => {
+    const { id: tenantId } = await w.tenant("erase-uninstalled.myshopify.com");
+    const erased = await publishedProductReview(tenantId, "prod-u", 4, "u-gone");
+    const live = await publishedProductReview(tenantId, "prod-u", 5, "u-live");
+    const rec = recorder();
+    const svc = deliveryService(rec);
+    const target = await bazaarvoiceTarget(svc, tenantId);
+    await svc.enqueueDelivery(tenantId, target.id, { batchKey: "2026-12-18" });
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+      tenantId,
+      w.clock.now(),
+    ]);
+
+    await w.core.eraseReview(tenantId, erased);
+    await settleOutbox(tenantId);
+    await w.core.finalizeErasure(tenantId, erased);
+    expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ claimed: 1, delivered: 1 });
+    expect(rec.requests.map((request) => request.headers["x-archway-batch-key"])).toEqual([
+      `erase:${erased}`,
+    ]);
+    expect(rec.requests[0]?.body).toContain(`<Review id="${erased}" removed="true" />`);
+    expect(rec.requests[0]?.body).not.toContain(live);
+    expect(rec.requests[0]?.body).not.toContain("Buyer u-live");
+    expect(await batchKeys(tenantId)).toEqual([
+      { batchKey: "2026-12-18", status: "pending" },
+      { batchKey: `erase:${erased}`, status: "delivered" },
+    ]);
+  });
+
+  it("sends one shop-redact batch naming every erased review before shop/redact deletes the targets", async () => {
+    const { id: tenantId } = await w.tenant("redact-sync.myshopify.com");
+    const first = await publishedProductReview(tenantId, "prod-r", 1, "r-1");
+    const second = await publishedProductReview(tenantId, "prod-r", 5, "r-2");
+    const rec = recorder(503);
+    const svc = deliveryService(rec);
+    await bazaarvoiceTarget(svc, tenantId);
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+      tenantId,
+      w.clock.now(),
+    ]);
+    expect(await w.core.requestTenantRedaction(tenantId)).toBe(true);
+    const redact = (batches?: { maxBatches: number; batchSize: number }) =>
+      w.core.processTenantRedaction(tenantId, {
+        ...batches,
+        drainCacheInvalidations: () => settleOutbox(tenantId),
+        dispatchSyndicationRemovals: () => svc.dispatchDueDeliveries(tenantId),
+      });
+
+    expect(await redact({ maxBatches: 1, batchSize: 1 })).toMatchObject({ completed: false });
+    expect(rec.requests).toEqual([]);
+    const kept = await w.pool.query(
+      "select 1 from retail_syndication_target where tenant_id = $1",
+      [tenantId],
+    );
+    expect(kept.rowCount).toBe(1);
+
+    expect(await redact()).toMatchObject({ completed: false, remainingSyndicationRemovals: 1 });
+    const batchKey = `shop-redact:${tenantId}`;
+    expect(await batchKeys(tenantId)).toEqual([{ batchKey, status: "failed" }]);
+    expect(rec.requests).toHaveLength(1);
+
+    rec.status = 200;
+    w.clock.advance(SYNDICATION_RETRY_DELAYS_MS[0] ?? 0);
+    expect(await redact()).toMatchObject({ completed: true, remainingSyndicationRemovals: 0 });
+    const body = rec.requests[1]?.body ?? "";
+    expect(body).toContain(`<Review id="${first}" removed="true" />`);
+    expect(body).toContain(`<Review id="${second}" removed="true" />`);
+    expect(body).not.toContain('removed="false"');
+    expect(body).not.toContain("Review body r-1");
+    expect(await batchKeys(tenantId)).toEqual([]);
+    const targets = await w.pool.query(
+      "select 1 from retail_syndication_target where tenant_id = $1",
+      [tenantId],
+    );
+    expect(targets.rowCount).toBe(0);
+  });
+});
+
 describe("Shop App sync", () => {
   const session = {
     graphqlEndpoint: "https://shopapp.myshopify.com/admin/api/{version}/graphql.json",
