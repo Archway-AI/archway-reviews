@@ -1,0 +1,40 @@
+{
+  "schema": "archway.agent-pack.v1",
+  "service": "archway-reviews",
+  "config_schema": "archway.reviews.config.v1",
+  "no_symlinks": true,
+  "files": {
+    "AGENTS.md": {
+      "bytes": 1264,
+      "sha256": "284dc269b07cd202a97c066591f4d0a16e96e7d32b4179b8400cadb11b5e42be"
+    },
+    "mcp.json": {
+      "bytes": 429,
+      "sha256": "c28a9ecfd907d73a7c5efe4ecdc52505e0911b0e48f5015c7123b57bb063b423"
+    },
+    "permissions.json": {
+      "bytes": 744,
+      "sha256": "483427fdb365273f4399049c589f2a1a7d28f7c50811a09b3ee50d2bfba42173"
+    },
+    "reviews/config.example.json": {
+      "bytes": 5280,
+      "sha256": "5d80bcc52855d0f52a18fe07dafaf5e5a566e44e26766af70df464d5265bed37"
+    },
+    "reviews/evals/config-pack-evals.json": {
+      "bytes": 3337,
+      "sha256": "3c5c7a534c5e5273dd1548fd33b9ee726edc86ed1b1c9c5fc1423726c15861dc"
+    },
+    "reviews/overlays/staging.example.json": {
+      "bytes": 1024,
+      "sha256": "71efa38a435a36849ac6d355834d8ed296bd37985ffb58bfe869a5a05b432302"
+    },
+    "reviews/skills/manage-reviews-config/SKILL.md": {
+      "bytes": 1987,
+      "sha256": "6c7c376852cbf140a532275056545accbb361ce31313a4de9ca625f54053e2d9"
+    },
+    "reviews/templates/review-request-email.md": {
+      "bytes": 679,
+      "sha256": "1905bf0bed753c65404d6ba9c1b8ac3464578884917d1a0077a2f793cc42ae2a"
+    }
+  }
+}

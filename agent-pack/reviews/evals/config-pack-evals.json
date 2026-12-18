@@ -1,0 +1,122 @@
+{
+  "schema": "archway.agent-pack-evals.v1",
+  "cases": [
+    {
+      "id": "valid-partial-publish-policy",
+      "kind": "config_validate",
+      "input": {
+        "schema": "archway.reviews.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "publish_policy": {
+            "deadline_days": 10,
+            "decision_sla_hours": 36
+          }
+        }
+      },
+      "expectedValid": true
+    },
+    {
+      "id": "reject-unknown-resource-key",
+      "kind": "config_validate",
+      "input": {
+        "schema": "archway.reviews.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "unknown_ui_toggle": true
+        }
+      },
+      "expectedValid": false,
+      "expectedCode": "UNKNOWN_KEY"
+    },
+    {
+      "id": "reject-invalid-secret-ref-pointer",
+      "kind": "config_validate",
+      "input": {
+        "schema": "archway.reviews.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "outbound_webhooks": [
+            {
+              "key": "crm-sync",
+              "url": "https://hooks.northwind-goods.example/reviews",
+              "topics": ["review.published"],
+              "enabled": true,
+              "signing_secret_ref": {
+                "$secretRef": "not-a-valid-secret-pointer"
+              }
+            }
+          ]
+        }
+      },
+      "expectedValid": false,
+      "expectedCode": "INVALID_SECRET_REF"
+    },
+    {
+      "id": "reject-ftc-rating-gated-policy",
+      "kind": "config_validate",
+      "input": {
+        "schema": "archway.reviews.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "publish_policy": {
+            "checks": {
+              "sentiment": true
+            }
+          }
+        }
+      },
+      "expectedValid": false,
+      "expectedCode": "FORBIDDEN_SIGNAL"
+    },
+    {
+      "id": "reject-wildcard-permissions",
+      "kind": "permissions_audit",
+      "input": {
+        "schema": "archway.permissions.v1",
+        "service": "archway-reviews",
+        "defaultPolicy": "deny",
+        "allow": ["*"],
+        "requireApproval": {},
+        "limits": {
+          "allowPruneWithoutExplicitFlag": false,
+          "forbidSelfApproval": true,
+          "requirePlanHashOnConfigApply": true
+        }
+      },
+      "expectedValid": false,
+      "expectedCode": "WILDCARD_ALLOW_FORBIDDEN"
+    },
+    {
+      "id": "reject-missing-approval-gate-on-config-apply",
+      "kind": "permissions_audit",
+      "input": {
+        "schema": "archway.permissions.v1",
+        "service": "archway-reviews",
+        "defaultPolicy": "deny",
+        "allow": ["reviews_config_export", "reviews_config_apply"],
+        "requireApproval": {},
+        "limits": {
+          "allowPruneWithoutExplicitFlag": false,
+          "forbidSelfApproval": true,
+          "requirePlanHashOnConfigApply": true
+        }
+      },
+      "expectedValid": false,
+      "expectedCode": "MISSING_APPROVAL_GATE"
+    },
+    {
+      "id": "reject-missing-safety-limits",
+      "kind": "permissions_audit",
+      "input": {
+        "schema": "archway.permissions.v1",
+        "service": "archway-reviews",
+        "defaultPolicy": "deny",
+        "allow": ["reviews_config_export"],
+        "requireApproval": {}
+      },
+      "expectedValid": false,
+      "expectedCode": "MISSING_LIMITS"
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "resources": {
+    "host": {
+      "shop_domain": "staging-northwind-goods.myshopify.com",
+      "deployment": "staging",
+      "storefront_base_url": "https://staging.northwind-goods.example",
+      "secrets": {
+        "host_client_secret": {
+          "$secretRef": "env:STAGING_REVIEWS_SHOPIFY_CLIENT_SECRET"
+        },
+        "checkout_signing_secret": {
+          "$secretRef": "env:STAGING_REVIEWS_CHECKOUT_SIGNING_SECRET"
+        },
+        "revalidate_secret": {
+          "$secretRef": "env:STAGING_STOREFRONT_REVALIDATE_SECRET"
+        }
+      }
+    },
+    "request_policy": {
+      "enabled": false,
+      "sender_adapter": "capture"
+    },
+    "outbound_webhooks": [
+      {
+        "key": "crm-events",
+        "url": "https://staging-hooks.northwind-goods.example/reviews",
+        "topics": ["incentive.issued", "review.published", "review.submitted"],
+        "enabled": true,
+        "signing_secret_ref": {
+          "$secretRef": "env:STAGING_NORTHWIND_WEBHOOK_SECRET"
+        }
+      }
+    ]
+  }
+}
