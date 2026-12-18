@@ -1188,7 +1188,8 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     await expect(
       receiveEmailOptOut(w.pool, { ...binding, customerId: randomUUID() }, event, w.clock),
     ).rejects.toMatchObject({ code: "invalid_reference" });
-    expect(await receive()).toBe("applied");
+    const upper = { ...event, customerId: customerId.toUpperCase() };
+    expect(await receiveEmailOptOut(w.pool, binding, upper, w.clock)).toBe("applied");
     expect(await receive()).toBe("duplicate");
     await seedDelivered(requests, tenantId, "first", "early@example.com", customerId);
     await seedDelivered(requests, tenantId, "control", "control@example.com", randomUUID());
@@ -1203,6 +1204,37 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       (await w.pool.query("select 1 from email_opt_out_inbox where tenant_id=$1", [tenantId]))
         .rowCount,
     ).toBe(1);
+  });
+
+  it("accepts withdrawals after uninstall until shop redaction begins", async () => {
+    const shop = "withdraw-after-uninstall.myshopify.com";
+    const { id: tenantId } = await w.core.createTenant({ host: "commerce", shopKey: shop });
+    const requests = hardeningRequests(new CaptureMailProvider());
+    const secret = "cm_per_shop_secret_32bytes_test!";
+    const bridge = bridgeFor(shop, requests, { commerceSecret: secret });
+    await requests.handleAppUninstalled(tenantId);
+    async function withdraw() {
+      const customerId = randomUUID();
+      const delivery = signedWebhook({
+        secret,
+        topic: "customers_email_marketing_consent/update",
+        shopDomain: shop,
+        webhookId: randomUUID(),
+        triggeredAt: w.clock.now(),
+        body: { customer_id: customerId, email_marketing_consent: { state: "unsubscribed" } },
+      });
+      const response = await bridge.receive({ rawBody: delivery.body, headers: delivery.headers });
+      expect(response.status).toBe(200);
+      return (
+        await w.pool.query(
+          "select 1 from suppression where tenant_id=$1 and customer_id=$2 and reason='host_consent'",
+          [tenantId, customerId],
+        )
+      ).rowCount;
+    }
+    expect(await withdraw()).toBe(1);
+    await w.pool.query("update tenant set redact_requested_at = now() where id=$1", [tenantId]);
+    expect(await withdraw()).toBe(0);
   });
 
   it("keeps a pre-order withdrawal when a Commerce opt-in arrives after uninstall", async () => {

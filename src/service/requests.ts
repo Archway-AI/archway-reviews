@@ -55,7 +55,7 @@ import {
   upsertRequestOrder,
   type OrderLineItemMeta,
 } from "../store/requests.ts";
-import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
+import { assertTenantActive, lockTenantState } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sender-stores.ts";
 
@@ -771,7 +771,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     async handleCustomerConsentUpdate(tenantId, customerId, subscribed, consentAt) {
       const now = clock.now();
       await withTenantTransaction(pool, tenantId, async (db) => {
-        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return;
+        const state = await lockTenantState(db, tenantId);
+        if (state !== "active" && !(state === "uninstalled" && !subscribed)) return;
         await applyCustomerConsentUpdate(db, tenantId, customerId, subscribed, now, consentAt);
       });
     },

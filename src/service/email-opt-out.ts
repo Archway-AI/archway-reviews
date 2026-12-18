@@ -3,7 +3,7 @@ import type pg from "pg";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
-import { isUuid } from "../domain/uuid.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { lockTenantLifecycle } from "../store/tenants.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { applyCustomerConsentUpdate } from "../store/requests.ts";
@@ -15,25 +15,30 @@ export async function receiveEmailOptOut(
   event: unknown,
   clock: Clock = systemClock,
 ): Promise<"applied" | "duplicate"> {
-  const { tenantId, workspaceId } = binding;
   if (
-    !isUuid(tenantId) ||
-    !isUuid(workspaceId) ||
+    !isUuid(binding.tenantId) ||
+    !isUuid(binding.workspaceId) ||
     !isRecord(event) ||
     Object.keys(event).length !== 4 ||
     event.schema !== "archway.email.opt_out.v1" ||
-    event.workspaceId !== workspaceId ||
+    typeof event.workspaceId !== "string" ||
+    canonicalUuid(event.workspaceId) !== canonicalUuid(binding.workspaceId) ||
     typeof event.eventId !== "string" ||
     !isUuid(event.eventId) ||
     typeof event.customerId !== "string" ||
     !isUuid(event.customerId) ||
-    (binding.customerId !== undefined && binding.customerId !== event.customerId)
+    (binding.customerId !== undefined &&
+      (typeof binding.customerId !== "string" ||
+        canonicalUuid(binding.customerId) !== canonicalUuid(event.customerId)))
   ) {
     throw new ReviewError("invalid_reference");
   }
-  const { eventId, customerId } = event;
+  const tenantId = canonicalUuid(binding.tenantId);
+  const workspaceId = canonicalUuid(binding.workspaceId);
+  const eventId = canonicalUuid(event.eventId);
+  const customerId = canonicalUuid(event.customerId);
   const digest = createHash("sha256")
-    .update(JSON.stringify([tenantId, workspaceId, eventId.toLowerCase(), customerId]))
+    .update(JSON.stringify([tenantId, workspaceId, eventId, customerId]))
     .digest();
   return withTenantTransaction(pool, tenantId, async (db) => {
     if ((await lockTenantLifecycle(db, tenantId)) !== "active") throw new ReviewError("not_found");
