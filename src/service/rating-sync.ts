@@ -48,7 +48,10 @@ export interface RatingSyncService {
    * is recorded as synced.
    */
   syncProductRating(tenantId: string, productId: string): Promise<HostMetafieldWritePayload>;
-  /** Attempts open jobs oldest first, through the newest job open when the drain started. */
+  /**
+   * Attempts open jobs oldest first through the newest job open at drain start; marks only
+   * succeeded groups done and rethrows the first failure so retries resume cleanly.
+   */
   drainOutbox(
     tenantId: string,
     options?: { readonly skipHostMetafields?: boolean },

@@ -696,6 +696,7 @@ export function createVideoProcessingService({
 
       const owner = await resolveAssetOwner(pool, provider, event.externalAssetId);
       if (!owner) {
+        // Cloudflare Stream and Mux can deliver a ready event before the upload transaction commits.
         return Response.json({ error: "asset_not_resolved" }, { status: 503 });
       }
 

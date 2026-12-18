@@ -123,6 +123,12 @@ const CSV_STREAM_FORMATS = {
   reviewsio: "reviewsio_csv",
 } as const satisfies Record<Exclude<ImportFormat, "powerreviews_xml">, CsvImportFormat>;
 
+async function assertCsvParses(csv: string): Promise<void> {
+  for await (const _ of streamCsvRecords([csv])) {
+    void _;
+  }
+}
+
 export async function runImport(
   importer: ImportService,
   tenantId: string,
@@ -131,8 +137,7 @@ export async function runImport(
 ): Promise<ImportReport> {
   if (format === "powerreviews_xml") return importer.importPowerReviewsXml(tenantId, payload);
   const source = CSV_STREAM_FORMATS[format];
-  for await (const _ of streamCsvRecords([payload])) {
-  }
+  await assertCsvParses(payload);
   return importer.importCsvStream(tenantId, {
     source,
     chunks: [payload],

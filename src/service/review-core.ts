@@ -263,6 +263,11 @@ export interface ReviewCore {
   drainPendingMediaDeletions(tenantId: string, limit?: number): Promise<number>;
   /** Marks an uninstalled tenant as pending full GDPR `shop/redact` cleanup. */
   requestTenantRedaction(tenantId: string): Promise<boolean>;
+  /**
+   * Executes resumable `shop/redact` cleanup and sets `tenant.redacted_at` only once
+   * `deleteHostGrant` returns `true` (if supplied; `false` or a throw retries next tick) and zero
+   * unscrubbed reviews, cache jobs, media deletions, and video cleanups remain.
+   */
   processTenantRedaction(
     tenantId: string,
     options?: {
