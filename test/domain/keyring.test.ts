@@ -1,7 +1,12 @@
 import { createHmac, hkdfSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { emailHmac } from "../../src/domain/email.ts";
-import { derivedKeyring, MIN_MASTER_BYTES } from "../../src/domain/keyring.ts";
+import {
+  decryptTenantText,
+  derivedKeyring,
+  encryptTenantText,
+  MIN_MASTER_BYTES,
+} from "../../src/domain/keyring.ts";
 
 const master = (fill: number, length = 32) => new Uint8Array(length).fill(fill);
 const A = "5b0f6a2e-0d7e-4f0e-9a43-3a1d6b1f5c11";
@@ -59,5 +64,86 @@ describe("derived keyring", () => {
       /k9/,
     );
     expect(() => derivedKeyring({ k1: master(7) }, "k2")).toThrow(/k2/);
+  });
+
+  it("derives the same key for a UUID tenant id in either case", () => {
+    const ring = derivedKeyring({ k1: master(7) }, "k1");
+    expect(ring.tenantKey(A.toUpperCase(), "k1", "email")).toEqual(
+      ring.tenantKey(A, "k1", "email"),
+    );
+    expect(emailHmac(ring, A.toUpperCase(), "sam@example.com").hmac).toBe(
+      emailHmac(ring, A, "sam@example.com").hmac,
+    );
+  });
+
+  it("honors a tenant key id override given in either case", () => {
+    const upperOverride = derivedKeyring({ k1: master(7), k2: master(8) }, "k1", {
+      tenantKeyIds: { [B.toUpperCase()]: "k2" },
+    });
+    expect(upperOverride.currentKeyId(B)).toBe("k2");
+    expect(upperOverride.currentKeyId(B.toUpperCase())).toBe("k2");
+    const lowerOverride = derivedKeyring({ k1: master(7), k2: master(8) }, "k1", {
+      tenantKeyIds: { [B]: "k2" },
+    });
+    expect(lowerOverride.currentKeyId(B.toUpperCase())).toBe("k2");
+    expect(encryptTenantText(lowerOverride, B.toUpperCase(), "order_pii", "x").keyId).toBe("k2");
+  });
+
+  it("refuses two override keys for one UUID that differ only by case and name different key ids", () => {
+    expect(() =>
+      derivedKeyring({ k1: master(7), k2: master(8) }, "k1", {
+        tenantKeyIds: { [B]: "k1", [B.toUpperCase()]: "k2" },
+      }),
+    ).toThrow(/conflicting key ids/);
+    expect(() =>
+      derivedKeyring({ k1: master(7), k2: master(8) }, "k1", {
+        tenantKeyIds: { [B]: "k2", [B.toUpperCase()]: "k2" },
+      }),
+    ).not.toThrow();
+  });
+
+  it("decrypts text made under the upper-case UUID with the lower-case UUID, and the reverse", () => {
+    const ring = derivedKeyring({ k1: master(7) }, "k1");
+    const upper = encryptTenantText(ring, A.toUpperCase(), "order_pii", "sam@example.com");
+    expect(decryptTenantText(ring, A, "order_pii", upper.keyId, upper.ciphertext)).toBe(
+      "sam@example.com",
+    );
+    const lower = encryptTenantText(ring, A, "order_pii", "sam@example.com");
+    expect(
+      decryptTenantText(ring, A.toUpperCase(), "order_pii", lower.keyId, lower.ciphertext),
+    ).toBe("sam@example.com");
+  });
+
+  it("keeps a non-UUID tenant id byte for byte, so its case still separates keys", () => {
+    const ring = derivedKeyring({ k1: master(7), k2: master(8) }, "k1", {
+      tenantKeyIds: { "Reviews:Host-OAuth:Session": "k2" },
+    });
+    const id = "reviews:host-oauth:session";
+    expect(ring.tenantKey(id, "k1", "host_token_custody")).toEqual(
+      new Uint8Array(
+        hkdfSync(
+          "sha256",
+          master(7),
+          Buffer.from(id, "utf8"),
+          `archway-reviews:v1:host_token_custody:${id}`,
+          32,
+        ),
+      ),
+    );
+    expect(ring.tenantKey(id.toUpperCase(), "k1", "host_token_custody")).not.toEqual(
+      ring.tenantKey(id, "k1", "host_token_custody"),
+    );
+    expect(ring.currentKeyId(id)).toBe("k1");
+    expect(ring.currentKeyId("Reviews:Host-OAuth:Session")).toBe("k2");
+    const sealed = encryptTenantText(ring, id, "host_token_custody", "grant");
+    expect(() =>
+      decryptTenantText(
+        ring,
+        id.toUpperCase(),
+        "host_token_custody",
+        sealed.keyId,
+        sealed.ciphertext,
+      ),
+    ).toThrow();
   });
 });

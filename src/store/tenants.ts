@@ -41,7 +41,8 @@ export async function findActiveTenantByPublicKey(
   const { rows } = await db.query<TenantRow>(
     `select id, host, shop_key as "shopKey", public_key as "publicKey"
      from tenant
-     where public_key = $1 and uninstalled_at is null`,
+     where public_key = $1
+       and uninstalled_at is null and redact_requested_at is null and redacted_at is null`,
     [publicKey],
   );
   return rows[0];

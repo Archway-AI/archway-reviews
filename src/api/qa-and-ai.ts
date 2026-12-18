@@ -4,7 +4,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
-import { findTenantByPublicKey } from "../store/tenants.ts";
+import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
   decodePathSegment,
   jsonResponse,
@@ -126,7 +126,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         ) {
           throw new ReviewError("invalid_command");
         }
-        const tenant = await findTenantByPublicKey(pool, publicKey);
+        const tenant = await findActiveTenantByPublicKey(pool, publicKey);
         if (!tenant) return notFound();
         return jsonResponse(
           201,
@@ -141,7 +141,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         );
       }
 
-      const tenant = await findTenantByPublicKey(pool, publicKey);
+      const tenant = await findActiveTenantByPublicKey(pool, publicKey);
       if (!tenant) return notFound();
       switch (match[3]) {
         case "qa":

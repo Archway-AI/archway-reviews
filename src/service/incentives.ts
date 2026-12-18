@@ -14,6 +14,7 @@ import {
 import { isRecord } from "../domain/policy.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction } from "../store/db.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 import * as store from "../store/incentives.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -444,6 +445,7 @@ export function createIncentiveService(deps: {
               };
             }
         >(pool, tenantId, async (db) => {
+          await assertTenantActive(db, tenantId);
           const review = await store.lockReview(db, tenantId, reviewId);
           if (!review || review.state === "erased") throw new ReviewError("not_found");
           const program = await store.getProgram(db, tenantId);

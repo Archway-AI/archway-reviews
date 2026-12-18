@@ -8,7 +8,7 @@ import {
 import { isUuid } from "../domain/uuid.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
 import { withTenantTransaction } from "../store/db.ts";
-import { findTenantByPublicKey } from "../store/tenants.ts";
+import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
   decodePathSegment,
   jsonResponse,
@@ -98,7 +98,7 @@ export function createProductGroupsHandler(
     const publicKey = decodePathSegment(rawKey ?? "");
     const productId = decodePathSegment(rawProduct ?? "");
     if (!publicKey || !productId) return jsonResponse(404, NOT_FOUND);
-    const tenant = await findTenantByPublicKey(pool, publicKey);
+    const tenant = await findActiveTenantByPublicKey(pool, publicKey);
     if (!tenant) return jsonResponse(404, NOT_FOUND);
 
     try {

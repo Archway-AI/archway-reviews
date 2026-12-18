@@ -54,6 +54,7 @@ import {
   upsertRequestOrder,
   type OrderLineItemMeta,
 } from "../store/requests.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sender-stores.ts";
 
@@ -195,7 +196,10 @@ export interface RequestService {
     customerId: string,
     email?: string | readonly string[] | null,
     orderIds?: readonly string[],
-  ): Promise<void>;
+  ): Promise<{
+    /** Every order scrubbed: the listed ones, the customer's, and guest orders matched by email. */
+    readonly scrubbedOrderIds: readonly string[];
+  }>;
   /** Persists `app/uninstalled` and cancels every pending or scheduled request for the tenant. */
   handleAppUninstalled(tenantId: string): Promise<void>;
   recordEngagement(
@@ -666,6 +670,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         : undefined;
 
       await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         await upsertRequestOrder(db, {
           tenantId,
           orderId: input.orderId,
@@ -769,7 +774,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const senderEmailHashes = emails.map((e) =>
         deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, e),
       );
-      await withTenantTransaction(pool, tenantId, async (db) => {
+      const scrubbed = await withTenantTransaction(pool, tenantId, async (db) => {
         const storedKeys = await distinctEmailKeyIdsForRequests(db, tenantId);
         const keyIds = [...new Set([keyring.currentKeyId(tenantId), ...storedKeys])];
         const hashes: { readonly hmac: string; readonly keyId: string }[] = [];
@@ -812,6 +817,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           orderIds: allOrderIds,
           emailHmacs: allHmacs,
         });
+        if (allOrderIds.length > 0) {
+          await db.query(
+            `delete from workflow_runs
+             where workspace_id = $1::text and input_json->>'orderId' = any($2::text[])`,
+            [tenantId, allOrderIds],
+          );
+        }
         if (senderEmailHashes.length > 0 || customerId) {
           await db.query(
             `delete from mail_send_idempotency
@@ -820,6 +832,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                  record->>'recipientEmailHmac' = any($2::text[])
                  or record->'eventTemplate'->>'recipientEmailHmac' = any($2::text[])
                  or ($3::text is not null and record->'eventTemplate'->>'recipientProfileId' = $3)
+                 or ($3::text is not null and record->'pendingEvent'->'identity'->>'user_id' = $3)
+               )`,
+            [tenantId, senderEmailHashes, customerId || null],
+          );
+          await db.query(
+            `delete from mail_feedback_dedupe
+             where tenant_id = $1
+               and (
+                 case when dedupe_key is json array then dedupe_key::jsonb->>5 end = any($2::text[])
+                 or ($3::text is not null
+                     and record->'result'->'event'->'identity'->>'user_id' = $3)
                )`,
             [tenantId, senderEmailHashes, customerId || null],
           );
@@ -847,6 +870,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             erasureLocked: true,
           });
         }
+        return allOrderIds;
       });
       for (const address of emails) {
         await sender.recordSuppression({
@@ -858,6 +882,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           occurredAt: now.toISOString(),
         });
       }
+      return { scrubbedOrderIds: scrubbed };
     },
 
     async handleAppUninstalled(tenantId) {

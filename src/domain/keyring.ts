@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
+import { canonicalUuid, isUuid } from "./uuid.ts";
 
 export type KeyPurpose =
   | "email"
@@ -23,6 +24,9 @@ export const MIN_MASTER_BYTES = 32;
 
 const MAX_CACHED_KEYS = 2048;
 
+const keyringTenant = (tenantId: string): string =>
+  isUuid(tenantId) ? canonicalUuid(tenantId) : tenantId;
+
 export function derivedKeyring(
   masters: Readonly<Record<string, Uint8Array>>,
   currentKeyId: string,
@@ -35,19 +39,25 @@ export function derivedKeyring(
     }
     immutableMasters[keyId] = new Uint8Array(master);
   }
-  const overrides: Record<string, string> = Object.assign(
-    Object.create(null),
-    options.tenantKeyIds ?? {},
-  );
+  const overrides: Record<string, string> = Object.create(null);
+  for (const [rawTenant, keyId] of Object.entries(options.tenantKeyIds ?? {})) {
+    const tenant = keyringTenant(rawTenant);
+    const existing = overrides[tenant];
+    if (existing !== undefined && existing !== keyId) {
+      throw new Error(`conflicting key ids for tenant ${tenant}`);
+    }
+    overrides[tenant] = keyId;
+  }
   for (const keyId of [currentKeyId, ...Object.values(overrides)]) {
     if (!(keyId in immutableMasters)) throw new Error(`unknown key id: ${keyId}`);
   }
   const derivedCache = new Map<string, Uint8Array>();
   const heldKeyIds = Object.freeze(Object.keys(immutableMasters));
   return {
-    currentKeyId: (tenantId) => overrides[tenantId] ?? currentKeyId,
+    currentKeyId: (tenantId) => overrides[keyringTenant(tenantId)] ?? currentKeyId,
     keyIds: () => heldKeyIds,
-    tenantKey(tenantId, keyId, purpose) {
+    tenantKey(rawTenantId, keyId, purpose) {
+      const tenantId = keyringTenant(rawTenantId);
       const master = immutableMasters[keyId];
       if (!master) throw new Error(`unknown key id: ${keyId}`);
       const cacheKey = `${keyId}\0${purpose}\0${tenantId}`;
@@ -80,10 +90,11 @@ export function derivedKeyring(
 
 export function encryptTenantText(
   keyring: Keyring,
-  tenantId: string,
+  rawTenantId: string,
   purpose: KeyPurpose,
   plaintext: string,
 ): { readonly keyId: string; readonly ciphertext: string } {
+  const tenantId = keyringTenant(rawTenantId);
   const keyId = keyring.currentKeyId(tenantId);
   const key = keyring.tenantKey(tenantId, keyId, purpose);
   const iv = randomBytes(12);
@@ -99,11 +110,12 @@ export function encryptTenantText(
 
 export function decryptTenantText(
   keyring: Keyring,
-  tenantId: string,
+  rawTenantId: string,
   purpose: KeyPurpose,
   keyId: string,
   ciphertext: string,
 ): string {
+  const tenantId = keyringTenant(rawTenantId);
   const key = keyring.tenantKey(tenantId, keyId, purpose);
   const raw = Buffer.from(ciphertext, "base64url");
   if (raw.byteLength < 28) throw new Error("malformed ciphertext");

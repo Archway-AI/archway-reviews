@@ -283,6 +283,10 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
     });
   }
 
+  function appFor(env: Record<string, string>) {
+    return createReviewsAppHandler(composeReviewsApp(w.pool, parseRuntimeConfig(env), w.clock));
+  }
+
   beforeAll(async () => {
     w = await createWorld();
     const config = parseRuntimeConfig(baseEnv);
@@ -535,6 +539,42 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
       id: "quote-card",
       slot: "before_express_checkout",
     });
+  });
+
+  it("mounts the Commerce route only with Commerce config and binds it to COMMERCE_ORG_ID in either case", async () => {
+    const payload = {
+      orgId,
+      clientId: commerceClientId,
+      slot: "before_express_checkout",
+      cartToken: "pub_org_binding",
+      cartLines: [],
+      subtotal: "19.99",
+      currencyCode: "USD",
+    };
+    const {
+      COMMERCE_API_ORIGIN: _origin,
+      COMMERCE_CLIENT_ID: _clientId,
+      COMMERCE_CLIENT_SECRET: _clientSecret,
+      ...withoutCommerce
+    } = baseEnv;
+    expect((await appFor(withoutCommerce)(signedCommerceRequest(payload))).status).toBe(404);
+    expect(
+      (
+        await appFor(withoutCommerce)(
+          signedCommerceRequest(payload, { secret: withoutCommerce.CHECKOUT_SIGNING_SECRET }),
+        )
+      ).status,
+    ).toBe(404);
+
+    const otherOrg = appFor({
+      ...baseEnv,
+      COMMERCE_ORG_ID: "00000000-0000-4000-8000-0000000000aa",
+    });
+    expect((await otherOrg(signedCommerceRequest(payload))).status).toBe(401);
+
+    const boundOrg = appFor({ ...baseEnv, COMMERCE_ORG_ID: tenantId.toUpperCase() });
+    expect((await boundOrg(signedCommerceRequest(payload))).status).toBe(200);
+    expect((await app(signedCommerceRequest(payload))).status).toBe(200);
   });
 
   it("enforces headers, replay window, HMAC signature, header/body tenant agreement, and install state", async () => {

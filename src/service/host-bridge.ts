@@ -1,10 +1,8 @@
 import {
   SHOPIFY_DEPLOYMENT,
-  createMemoryDeliveryLog,
-  createMemoryReplayLedger,
   createWebhookReceiver,
   parseTenantKey,
-  tenantKeyToString,
+  sameTenant,
   type DeliveryLog,
   type HostAdapter,
   type ReplayLedger,
@@ -20,6 +18,7 @@ import { createHash } from "node:crypto";
 import type pg from "pg";
 import { mapShopifySubscriptionStatus } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
@@ -84,8 +83,9 @@ export interface HostWebhookBridgeDeps {
   /** Optional resolver returning the canonical OAuth `TenantKey` persisted for this tenant. */
   readonly resolveTenantKey?: (tenantId: string, shop: ShopDomain) => Promise<TenantKey | null>;
   readonly clock: Clock;
-  readonly deliveries?: DeliveryLog;
-  readonly replays?: ReplayLedger;
+  /** Durable in production (`src/store/webhook-ledger.ts`). The kit's memory adapters are for tests. */
+  readonly deliveries: DeliveryLog;
+  readonly replays: ReplayLedger;
   readonly onShopLifecycle?: (event: ShopLifecycleEvent) => Promise<void>;
   readonly onLifecycleRefused?: (refused: ShopLifecycleRefused) => Promise<void>;
   readonly onDataRequest?: (payload: {
@@ -94,6 +94,62 @@ export interface HostWebhookBridgeDeps {
     readonly dataRequestId?: string;
     readonly reviews: readonly unknown[];
   }) => Promise<void>;
+}
+
+/**
+ * A delivery the bridge cannot act on yet. The receiver answers 503 with `code` as the detail, so
+ * the host sends it again later.
+ */
+export class RetryableWebhookError extends Error {
+  override readonly name = "RetryableWebhookError";
+  readonly code: RetryableWebhookCode;
+  constructor(code: RetryableWebhookCode) {
+    super(code);
+    this.code = code;
+  }
+}
+
+const RETRYABLE_WEBHOOK_CODES = [
+  "host_status_unknown",
+  "tenant_not_uninstalled",
+  "billing_session_unavailable",
+] as const;
+type RetryableWebhookCode = (typeof RETRYABLE_WEBHOOK_CODES)[number];
+
+const isRetryableWebhookCode = (detail: string | undefined) =>
+  RETRYABLE_WEBHOOK_CODES.some((code) => code === detail);
+
+const isTenantInactive = (error: unknown) =>
+  error instanceof ReviewError &&
+  error.code === "illegal_transition" &&
+  isRecord(error.detail) &&
+  error.detail.reason === "tenant_inactive";
+
+function ignoringInactiveTenant<E>(handler: (event: E) => Promise<void>) {
+  return async (event: E) => {
+    try {
+      await handler(event);
+    } catch (error) {
+      if (!isTenantInactive(error)) throw error;
+    }
+  };
+}
+
+/** An order payload carries line items or an order number. A shop or customer payload has neither. */
+const isOrderPayload = (body: Record<string, unknown>) =>
+  body.id !== undefined &&
+  body.id !== null &&
+  (Array.isArray(body.line_items) || typeof body.order_number === "number");
+
+interface DeliveryScope {
+  readonly payloadEmail: string | null;
+  tenant?: {
+    readonly id: string;
+    /** Names this tenant alone in the delivery log and the replay ledger. */
+    readonly key: TenantKey;
+    /** The key token custody holds the tenant's OAuth grant under. */
+    readonly custodyKey: TenantKey;
+  };
 }
 
 function parseJsonObject(rawBody: string): Record<string, unknown> | null {
@@ -200,19 +256,20 @@ function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
  * - `customers/redact` (revokes links, erases customer + order-email reviews, scrubs order PII,
  *   writes tombstone suppressions)
  * - `customers/data_request` (compiles reviews export)
- * - `app/uninstalled` (persists the uninstall and cancels queued requests) & `shop/redact`
- *   (both then delegate to the host lifecycle handler)
+ * - `app/uninstalled` (persists the uninstall and cancels queued requests, only when the host
+ *   answers `not_live` for the held token) & `shop/redact` (never for a `live` shop). An `unknown`
+ *   host answer for a tenant not yet recorded as uninstalled is answered 503, so the host retries.
+ *   Both then delegate to the host lifecycle handler.
  */
 export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookReceiver {
   const hostKind = deps.host.id === "commerce" ? "commerce" : "shopify";
-  const keyToTenantId = new Map<string, string>();
-  const verifiedPayloadEmail = new AsyncLocalStorage<string | null>();
-  const fetchImpl = deps.fetchImpl ?? fetch;
+  const deliveryScope = new AsyncLocalStorage<DeliveryScope>();
+  const fetchImpl: typeof fetch = deps.fetchImpl ?? ((input, init) => fetch(input, init));
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
 
   async function redactShopTenant(tenantId: string, tenant: TenantKey): Promise<void> {
     const accepted = await deps.core.requestTenantRedaction(tenantId);
-    if (!accepted) return;
+    if (!accepted) throw new RetryableWebhookError("tenant_not_uninstalled");
     const { videoProcessing, custody, ratingSync } = deps;
     const deleteGrant = custody.delete?.bind(custody);
     await deps.core.processTenantRedaction(tenantId, {
@@ -243,10 +300,24 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     });
   }
 
-  function resolveReviewsTenantId(tenantKey: TenantKey): string {
-    const mapped = keyToTenantId.get(tenantKeyToString(tenantKey));
-    if (!mapped) throw new Error("unmapped host tenant key");
-    return mapped;
+  function resolvedTenant(tenantKey: TenantKey) {
+    const resolved = deliveryScope.getStore()?.tenant;
+    if (!resolved || !sameTenant(resolved.key, tenantKey)) {
+      throw new Error("unmapped host tenant key");
+    }
+    return resolved;
+  }
+
+  const resolveReviewsTenantId = (tenantKey: TenantKey) => resolvedTenant(tenantKey).id;
+
+  async function tenantIsUninstalled(tenantId: string): Promise<boolean> {
+    return withTenantTransaction(deps.pool, tenantId, async (db) => {
+      const { rows } = await db.query<{ uninstalled: boolean }>(
+        "select uninstalled_at is not null as uninstalled from tenant where id = $1",
+        [tenantId],
+      );
+      return rows[0]?.uninstalled === true;
+    });
   }
 
   async function shopifyTenantKey(tenantId: string): Promise<TenantKey | null> {
@@ -270,18 +341,24 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
   const receiver = createWebhookReceiver({
     host: deps.host,
     app: "reviews",
-    custody: deps.custody,
-    deliveries: deps.deliveries ?? createMemoryDeliveryLog(),
-    replays: deps.replays ?? createMemoryReplayLedger(),
+    custody: {
+      get: (grant) =>
+        deps.custody.get({ ...grant, tenant: resolvedTenant(grant.tenant).custodyKey }),
+    },
+    deliveries: deps.deliveries,
+    replays: deps.replays,
     now: () => deps.clock.now(),
     tenants: async ({ shop }) => {
+      const scope = deliveryScope.getStore();
+      if (!scope) throw new Error("webhook delivery scope is missing");
       const tenantId = await findTenantIdByHostShop(deps.pool, hostKind, shop);
       if (!tenantId) return undefined;
-      const key =
+      const oauthKey =
         (await deps.resolveTenantKey?.(tenantId, shop)) ??
-        (hostKind === "shopify" ? await shopifyTenantKey(tenantId) : null) ??
-        deriveHostTenantKey(deps.host, tenantId);
-      keyToTenantId.set(tenantKeyToString(key), tenantId);
+        (hostKind === "shopify" ? await shopifyTenantKey(tenantId) : null);
+      const derivedKey = deriveHostTenantKey(deps.host, tenantId);
+      const key = hostKind === "commerce" ? derivedKey : (oauthKey ?? derivedKey);
+      scope.tenant = { id: tenantId, key, custodyKey: oauthKey ?? key };
       return key;
     },
     erase: async (req) => {
@@ -294,7 +371,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         );
         const orderIds = [...new Set([...(req.ordersToRedact ?? []), ...targets.orderIds])];
         const emails = new Set(targets.emails.map((email) => email.trim().toLowerCase()));
-        const payloadEmail = verifiedPayloadEmail.getStore()?.trim().toLowerCase();
+        const payloadEmail = deliveryScope.getStore()?.payloadEmail?.trim().toLowerCase();
         if (payloadEmail) emails.add(payloadEmail);
 
         const erasedReviewIds = new Set<string>();
@@ -320,7 +397,13 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (erasedReviewIds.size > 0) {
           await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
         }
-        await deps.requests.handleCustomerRedact(tenantId, req.customerId, [...emails], orderIds);
+        const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
+          tenantId,
+          req.customerId,
+          [...emails],
+          orderIds,
+        );
+        const redactedOrderIds = [...new Set([...orderIds, ...scrubbedOrderIds])];
 
         const reviewIdList = [...erasedReviewIds];
         const deletedCro = await withTenantTransaction(deps.pool, tenantId, async (db) => {
@@ -335,14 +418,14 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
                  or payload_json->>'orderId' = any($4::text[])
                  or payload_json->>'order_id' = any($4::text[])
                )`,
-            [tenantId, req.customerId, reviewIdList, orderIds],
+            [tenantId, req.customerId, reviewIdList, redactedOrderIds],
           );
-          if (orderIds.length === 0) return false;
+          if (redactedOrderIds.length === 0) return false;
           const delAttr = await db.query<{ cartToken: string | null }>(
             `delete from checkout_cro_order_attribution
              where tenant_id = $1 and order_id = any($2::text[])
              returning cart_token as "cartToken"`,
-            [tenantId, orderIds],
+            [tenantId, redactedOrderIds],
           );
           const cartTokens = [
             ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
@@ -379,25 +462,29 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       }
     },
     onShopLifecycle: async (event) => {
-      const tenantId = resolveReviewsTenantId(event.tenant);
-      if (event.topic === "app/uninstalled") {
-        const hostStatus = (event as { hostAnswer?: { status?: string } }).hostAnswer?.status;
-        if (hostStatus !== "live") {
-          await deps.requests.handleAppUninstalled(tenantId);
-        }
-      } else if (event.topic === "shop/redact") {
-        await redactShopTenant(tenantId, event.tenant);
+      const { id: tenantId, custodyKey } = resolvedTenant(event.tenant);
+      const hostStatus = event.hostAnswer.status;
+      if (hostStatus === "unknown" && !(await tenantIsUninstalled(tenantId))) {
+        throw new RetryableWebhookError("host_status_unknown");
       }
-      await deps.onShopLifecycle?.(event);
+      if (event.topic === "app/uninstalled") {
+        if (hostStatus === "not_live") await deps.requests.handleAppUninstalled(tenantId);
+      } else if (hostStatus !== "live") {
+        await redactShopTenant(tenantId, custodyKey);
+      }
+      await deps.onShopLifecycle?.({ ...event, tenant: custodyKey });
     },
     onLifecycleRefused: async (refused) => {
-      await deps.onLifecycleRefused?.(refused);
+      await deps.onLifecycleRefused?.({
+        ...refused,
+        tenant: resolvedTenant(refused.tenant).custodyKey,
+      });
     },
     topics: {
-      "orders/create": async (event) => {
+      "orders/create": ignoringInactiveTenant(async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
-        if (!body || body.id === undefined || body.id === null) return;
+        if (!body || !isOrderPayload(body)) return;
         const orderId = String(body.id);
         const customer = isRecord(body.customer) ? body.customer : null;
         const customerId =
@@ -448,7 +535,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
             checkoutExperiments,
           });
         }
-      },
+      }),
 
       "orders/fulfilled": async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
@@ -534,47 +621,43 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
             ? new Date(sub.current_period_end)
             : null;
 
-        // Shopify does not sign `X-Shopify-Shop-Domain`; when an authoritative OAuth session exists
-        // for the resolved tenant, verify subscription truth directly against Shopify Admin GraphQL.
-        if (hostKind === "shopify" && deps.resolveShopSession) {
+        if (status === "pending") return;
+        if (hostKind === "commerce") {
+          if (event.claimed.proof !== "signature") return;
+        } else {
+          if (!deps.resolveShopSession) return;
           const session = await deps.resolveShopSession(tenantId);
-          if (session) {
-            const data = await postAdminGraphql<ActiveSubscriptionsPayload>(
-              fetchImpl,
-              session,
-              apiVersion,
-              ACTIVE_SUBSCRIPTIONS_QUERY,
-              {},
-            );
-            const activeSubs = data.currentAppInstallation?.activeSubscriptions ?? [];
-            const matched = activeSubs.find(
-              (entry) =>
-                (externalSubscriptionId !== null && entry.id === externalSubscriptionId) ||
-                (externalSubscriptionId === null && entry.name === sub.name),
-            );
-            if (status === "active" || status === "trial") {
-              if (!matched) return;
-              if (matched.test === true && deps.billingTestMode !== true) return;
-              const verifiedPlan = matched.name
-                ? planFromShopifySubscriptionName(matched.name)
+          if (!session) throw new RetryableWebhookError("billing_session_unavailable");
+          const data = await postAdminGraphql<ActiveSubscriptionsPayload>(
+            fetchImpl,
+            session,
+            apiVersion,
+            ACTIVE_SUBSCRIPTIONS_QUERY,
+            {},
+          );
+          const activeSubs = data.currentAppInstallation?.activeSubscriptions ?? [];
+          const claimedId = externalSubscriptionId;
+          const matched = activeSubs.find((entry) =>
+            claimedId === null ? entry.name === sub.name : entry.id === claimedId,
+          );
+          if (matched) {
+            if (matched.test === true && deps.billingTestMode !== true) return;
+            const verifiedPlan = matched.name
+              ? planFromShopifySubscriptionName(matched.name)
+              : null;
+            if (!verifiedPlan || typeof matched.id !== "string" || !matched.status) return;
+            planTier = verifiedPlan.planTier;
+            billingInterval = verifiedPlan.billingInterval;
+            status = mapShopifySubscriptionStatus(matched.status);
+            externalSubscriptionId = matched.id;
+            currentPeriodEnd =
+              typeof matched.currentPeriodEnd === "string" &&
+              !Number.isNaN(Date.parse(matched.currentPeriodEnd))
+                ? new Date(matched.currentPeriodEnd)
                 : null;
-              if (!verifiedPlan) return;
-              planTier = verifiedPlan.planTier;
-              billingInterval = verifiedPlan.billingInterval;
-              status = mapShopifySubscriptionStatus(matched.status ?? sub.status);
-              externalSubscriptionId = matched.id ?? externalSubscriptionId;
-              currentPeriodEnd =
-                typeof matched.currentPeriodEnd === "string" &&
-                !Number.isNaN(Date.parse(matched.currentPeriodEnd))
-                  ? new Date(matched.currentPeriodEnd)
-                  : currentPeriodEnd;
-            } else if (
-              (status === "cancelled" || status === "frozen") &&
-              matched &&
-              mapShopifySubscriptionStatus(matched.status ?? "") === "active"
-            ) {
-              return;
-            }
+            if (status === "pending") return;
+          } else if ((status !== "cancelled" && status !== "frozen") || claimedId === null) {
+            return;
           }
         }
 
@@ -591,7 +674,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
   });
 
   return {
-    receive(input) {
+    async receive(input) {
       const rawText =
         typeof input.rawBody === "string"
           ? input.rawBody
@@ -602,7 +685,12 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         typeof customer?.email === "string" && customer.email.trim().length > 0
           ? customer.email.trim()
           : null;
-      return verifiedPayloadEmail.run(email, () => receiver.receive(input));
+      const response = await deliveryScope.run({ payloadEmail: email }, () =>
+        receiver.receive(input),
+      );
+      return response.outcome === "handler_failed" && isRetryableWebhookCode(response.detail)
+        ? { ...response, status: 503 }
+        : response;
     },
   };
 }

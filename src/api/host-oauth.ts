@@ -190,6 +190,17 @@ async function readPriorState(pool: pg.Pool, tenantId: string | undefined, host:
   });
 }
 
+async function redactionInProgress(pool: pg.Pool, tenantId: string): Promise<boolean> {
+  return withTenantTransaction(pool, tenantId, async (db) => {
+    const { rows } = await db.query<{
+      redact_requested_at: Date | null;
+      redacted_at: Date | null;
+    }>("select redact_requested_at, redacted_at from tenant where id = $1", [tenantId]);
+    const row = rows[0];
+    return row !== undefined && row.redact_requested_at !== null && row.redacted_at === null;
+  });
+}
+
 async function resolveExistingTenantId(
   pool: pg.Pool,
   host: HostId,
@@ -428,13 +439,25 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
       expiresAt: new Date(sealed.exp),
     });
 
+    let storedGrantId: string | undefined;
+    const recordingCustody: TokenCustody = {
+      get: (grant) => oauth.custody.get(grant),
+      delete: (grant, expected) => oauth.custody.delete(grant, expected),
+      async put(grant, record, expected) {
+        const written = await oauth.custody.put(grant, record, expected);
+        if (written) storedGrantId = record.grantId;
+        return written;
+      },
+    };
     let install;
     let existingId;
     try {
       existingId = await resolveExistingTenantId(pool, hostId, shop.value, commerceOrgId);
+      if (existingId && (await redactionInProgress(pool, existingId)))
+        return failure(409, "redaction_in_progress");
       const priorState = await readPriorState(pool, existingId, hostId);
       install = await completeOAuth(
-        { ...oauth, states },
+        { ...oauth, custody: recordingCustody, states },
         { request, sessionId, app: APP, priorState },
       );
     } catch (error) {
@@ -446,8 +469,18 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
     try {
       await persistInstall(pool, existingId, grant, commerceOrgId);
     } catch (error) {
-      if (error instanceof HostOAuthError) return failure(error.status, error.code);
-      return failure(502, "install_failed");
+      if (!(error instanceof HostOAuthError)) return failure(502, "install_failed");
+      if (error.code === "redaction_in_progress" && storedGrantId) {
+        try {
+          await oauth.custody.delete(
+            { tenant: grant.tenant, app: grant.app },
+            { grantId: storedGrantId },
+          );
+        } catch {
+          return failure(502, "install_failed");
+        }
+      }
+      return failure(error.status, error.code);
     }
     return Response.json(
       {
