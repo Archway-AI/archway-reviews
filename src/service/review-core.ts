@@ -253,8 +253,9 @@ export interface ReviewCore {
   publishPolicy(tenantId: string, raw: unknown, actor: Actor): Promise<{ version: number }>;
 
   /**
-   * `assertInTx` runs inside the insert transaction, after the tenant is share-locked and before
-   * the review is written, so a caller's precondition cannot go stale before the write.
+   * `assertInTx` runs inside the write transaction of `submitReview` and `submitRevision`, after
+   * the tenant is share-locked and before anything is written, so a caller's precondition cannot
+   * go stale before the write.
    */
   submitReview(
     tenantId: string,
@@ -265,6 +266,7 @@ export interface ReviewCore {
     tenantId: string,
     reviewId: string,
     content: SubmitReviewInput["content"],
+    options?: { readonly assertInTx?: (db: Db) => Promise<void> },
   ): Promise<{ revision: number }>;
 
   decide(
@@ -327,6 +329,15 @@ export interface ReviewCore {
   eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
   eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
   eraseReviewsForOrders(tenantId: string, orderIds: readonly string[]): Promise<string[]>;
+  /**
+   * The order ids on every review by this customer or these emails that is not yet scrubbed, an
+   * erased one included, so a retried `customers/redact` still finds the orders to clean.
+   */
+  redactionOrderIds(
+    tenantId: string,
+    customerId: string,
+    emails: readonly string[],
+  ): Promise<string[]>;
   tombstoneHits(tenantId: string, probe: TombstoneProbe): Promise<TombstoneHits>;
 
   moderationQueue(tenantId: string): Promise<ModerationItem[]>;
@@ -719,7 +730,27 @@ async function applyChangeReason(
   );
 }
 
-async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
+class TenantNotRedactingError extends ReviewError {
+  constructor() {
+    super("illegal_transition", { reason: "tenant_not_redacting" });
+  }
+}
+
+async function erase(
+  db: Db,
+  review: ReviewRow,
+  now: Date,
+  options: { readonly requireRedacting?: boolean } = {},
+): Promise<void> {
+  if (options.requireRedacting) {
+    const redacting = await db.query(
+      `select 1 from tenant
+       where id = $1 and redact_requested_at is not null and redacted_at is null
+       for share`,
+      [review.tenantId],
+    );
+    if (redacting.rows.length === 0) throw new TenantNotRedactingError();
+  }
   const step = publicationTransition(review.state, "erase", "system");
   if (!step.ok) throw new ReviewError(step.error);
   await setReviewState(db, {
@@ -831,10 +862,14 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
   };
 
   /** A batch erasure meets reviews a concurrent run already erased. Those are done, not errors. */
-  async function eraseUnlessErased(tenantId: string, reviewId: string): Promise<void> {
+  async function eraseUnlessErased(
+    tenantId: string,
+    reviewId: string,
+    options: { readonly requireRedacting?: boolean } = {},
+  ): Promise<void> {
     await ttx(tenantId, async (db) => {
       const review = await lockOrThrow(db, tenantId, reviewId);
-      if (review.state !== "erased") await erase(db, review, clock.now());
+      if (review.state !== "erased") await erase(db, review, clock.now(), options);
     });
   }
 
@@ -1143,10 +1178,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       });
     },
 
-    async submitRevision(tenantId, reviewId, rawContent) {
+    async submitRevision(tenantId, reviewId, rawContent, options = {}) {
       const content = parseContent(rawContent);
       return ttx(tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
+        await options.assertInTx?.(db);
         const review = await lockOrThrow(db, tenantId, reviewId);
         const step = publicationTransition(review.state, "submit_revision", "reviewer");
         if (!step.ok) throw new ReviewError(step.error);
@@ -1513,7 +1549,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         });
         if (batch.length === 0) break;
         for (const reviewId of batch) {
-          await eraseUnlessErased(tenantId, reviewId);
+          try {
+            await eraseUnlessErased(tenantId, reviewId, { requireRedacting: true });
+          } catch (error) {
+            if (error instanceof TenantNotRedactingError) return idle;
+            throw error;
+          }
           await options.onReviewErased?.(reviewId);
         }
       }
@@ -1749,6 +1790,27 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       });
       for (const { id } of rows) await eraseUnlessErased(tenantId, id);
       return rows.map((row) => row.id);
+    },
+
+    async redactionOrderIds(tenantId, customerId, emails) {
+      if (!isUuid(tenantId)) return [];
+      return ttx(tenantId, async (db) => {
+        const { rows: keys } = await db.query<{ keyId: string }>(
+          `select distinct author_email_key_id as "keyId" from review
+           where tenant_id = $1 and author_email_key_id is not null`,
+          [tenantId],
+        );
+        const hmacs = emails.flatMap((email) =>
+          keys.map(({ keyId }) => emailHmac(keyring, tenantId, email, keyId).hmac),
+        );
+        const { rows } = await db.query<{ orderId: string }>(
+          `select distinct order_id as "orderId" from review
+           where tenant_id = $1 and order_id is not null
+             and (author_customer_id = $2 or author_email_hmac = any($3::text[]))`,
+          [tenantId, customerId, hmacs],
+        );
+        return rows.map((row) => row.orderId);
+      });
     },
 
     tombstoneHits: (tenantId, probe) =>

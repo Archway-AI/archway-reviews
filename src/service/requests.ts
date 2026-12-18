@@ -24,7 +24,7 @@ import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/ke
 import { requestTransition, type RequestExitReason } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction, withTransaction } from "../store/db.ts";
+import { withTenantTransaction, withTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   cancelOpenRequestsForEmailOrCustomer,
@@ -191,11 +191,18 @@ export interface RequestService {
     readonly emailHmacs: readonly string[];
     readonly orderIds: readonly string[];
   }>;
+  /**
+   * `onOrdersScrubbed` runs inside the scrub transaction with every scrubbed order id. Cleanup
+   * keyed by those ids commits with the scrub or not at all, so a retry never loses them.
+   */
   handleCustomerRedact(
     tenantId: string,
     customerId: string,
     email?: string | readonly string[] | null,
     orderIds?: readonly string[],
+    options?: {
+      readonly onOrdersScrubbed?: (db: Db, orderIds: readonly string[]) => Promise<void>;
+    },
   ): Promise<{
     /** Every order scrubbed: the listed ones, the customer's, and guest orders matched by email. */
     readonly scrubbedOrderIds: readonly string[];
@@ -764,7 +771,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       };
     },
 
-    async handleCustomerRedact(tenantId, customerId, email, orderIds = []) {
+    async handleCustomerRedact(tenantId, customerId, email, orderIds = [], options = {}) {
       const now = clock.now();
       const raw: readonly (string | null | undefined)[] =
         typeof email === "string" || email === null || email === undefined ? [email] : email;
@@ -870,6 +877,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             erasureLocked: true,
           });
         }
+        await options.onOrdersScrubbed?.(db, allOrderIds);
         return allOrderIds;
       });
       for (const address of emails) {

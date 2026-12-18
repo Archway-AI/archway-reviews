@@ -242,8 +242,19 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         body: input.body,
         rating: input.rating,
       };
+      const assertInTx = async (db: Db) => {
+        const order = await readLiveOrder(db, claims.tenantId, claims.orderId, "share");
+        const bound = order.items.some(
+          (item) =>
+            item.productId === input.productId &&
+            item.lineItemId === context.matchedItem.lineItemId,
+        );
+        if (!bound) throw new ReviewError("invalid_subject", { field: "productId" });
+      };
       const reviseExisting = async (existingId: string) => {
-        const rev = await core.submitRevision(claims.tenantId, existingId, content);
+        const rev = await core.submitRevision(claims.tenantId, existingId, content, {
+          assertInTx,
+        });
         reviewId = existingId;
         revision = rev.revision;
         created = false;
@@ -280,11 +291,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 verifiedAt: now,
               },
             },
-            {
-              assertInTx: async (db) => {
-                await readLiveOrder(db, claims.tenantId, claims.orderId, "share");
-              },
-            },
+            { assertInTx },
           )
           .catch(async (error: unknown) => {
             if (!isSignedLinkDuplicate(error)) throw error;

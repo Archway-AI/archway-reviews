@@ -20,7 +20,7 @@ import { mapShopifySubscriptionStatus } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
 import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
 import { deletePreRedactionGrant } from "../store/token-custody.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
@@ -374,39 +374,12 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const payloadEmail = deliveryScope.getStore()?.payloadEmail?.trim().toLowerCase();
         if (payloadEmail) emails.add(payloadEmail);
 
-        const erasedReviewIds = new Set<string>();
-        for (const id of await deps.core.eraseReviewsForCustomer(tenantId, req.customerId)) {
-          erasedReviewIds.add(id);
-        }
-        if (orderIds.length > 0) {
-          for (const id of await deps.core.eraseReviewsForOrders(tenantId, orderIds)) {
-            erasedReviewIds.add(id);
-          }
-        }
-        await deps.qaAndAi?.eraseQaForCustomer(tenantId, req.customerId);
-        for (const email of emails) {
-          for (const id of await deps.core.eraseReviewsForEmail(tenantId, email)) {
-            erasedReviewIds.add(id);
-          }
-          await deps.qaAndAi?.eraseQaForEmail(tenantId, email);
-        }
-        for (const reviewId of erasedReviewIds) {
-          await deps.incentives?.eraseForReview(tenantId, reviewId);
-          await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
-        }
-        if (erasedReviewIds.size > 0) {
-          await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
-        }
-        const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
-          tenantId,
-          req.customerId,
-          [...emails],
-          orderIds,
-        );
-        const redactedOrderIds = [...new Set([...orderIds, ...scrubbedOrderIds])];
-
-        const reviewIdList = [...erasedReviewIds];
-        const deletedCro = await withTenantTransaction(deps.pool, tenantId, async (db) => {
+        let deletedCro = false;
+        const scrubOrderRecords = async (
+          db: Db,
+          redactedOrderIds: readonly string[],
+          reviewIds: readonly string[] = [],
+        ) => {
           await db.query(
             `update outbound_webhook_delivery
              set payload_json = '{}'::jsonb,
@@ -418,14 +391,14 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
                  or payload_json->>'orderId' = any($4::text[])
                  or payload_json->>'order_id' = any($4::text[])
                )`,
-            [tenantId, req.customerId, reviewIdList, redactedOrderIds],
+            [tenantId, req.customerId, [...reviewIds], [...redactedOrderIds]],
           );
-          if (redactedOrderIds.length === 0) return false;
+          if (redactedOrderIds.length === 0) return;
           const delAttr = await db.query<{ cartToken: string | null }>(
             `delete from checkout_cro_order_attribution
              where tenant_id = $1 and order_id = any($2::text[])
              returning cart_token as "cartToken"`,
-            [tenantId, redactedOrderIds],
+            [tenantId, [...redactedOrderIds]],
           );
           const cartTokens = [
             ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
@@ -437,8 +410,48 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
               [tenantId, cartTokens],
             );
           }
-          return (delAttr.rowCount ?? 0) > 0;
-        });
+          deletedCro ||= (delAttr.rowCount ?? 0) > 0;
+        };
+
+        const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
+          tenantId,
+          req.customerId,
+          [...emails],
+          orderIds,
+          { onOrdersScrubbed: scrubOrderRecords },
+        );
+        const redactedOrderIds = [
+          ...new Set([
+            ...orderIds,
+            ...scrubbedOrderIds,
+            ...(await deps.core.redactionOrderIds(tenantId, req.customerId, [...emails])),
+          ]),
+        ];
+
+        const erasedReviewIds = new Set<string>();
+        for (const id of await deps.core.eraseReviewsForCustomer(tenantId, req.customerId)) {
+          erasedReviewIds.add(id);
+        }
+        await deps.qaAndAi?.eraseQaForCustomer(tenantId, req.customerId);
+        for (const email of emails) {
+          for (const id of await deps.core.eraseReviewsForEmail(tenantId, email)) {
+            erasedReviewIds.add(id);
+          }
+          await deps.qaAndAi?.eraseQaForEmail(tenantId, email);
+        }
+        for (const id of await deps.core.eraseReviewsForOrders(tenantId, redactedOrderIds)) {
+          erasedReviewIds.add(id);
+        }
+        for (const reviewId of erasedReviewIds) {
+          await deps.incentives?.eraseForReview(tenantId, reviewId);
+          await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
+        }
+        if (erasedReviewIds.size > 0) {
+          await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
+        }
+        await withTenantTransaction(deps.pool, tenantId, (db) =>
+          scrubOrderRecords(db, redactedOrderIds, [...erasedReviewIds]),
+        );
         if (deletedCro) {
           await deps.cro.refreshDailyRollups(tenantId);
         }
