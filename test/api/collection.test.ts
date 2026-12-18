@@ -468,40 +468,49 @@ describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/re
       ["mp4", makeMinimalMp4()],
       ["webm", makeMinimalWebm()],
     ] as const) {
-      for (const contentType of [
-        undefined,
-        "application/octet-stream",
-        "Application/Octet-Stream",
-      ]) {
-        let pulled = 0;
-        let cancelled = false;
-        const chunk = new Uint8Array(48 * 1024);
-        const first = chunk.slice();
-        first.set(signature);
-        const endless = new ReadableStream<Uint8Array>(
-          {
-            pull(controller) {
-              controller.enqueue(pulled === 0 ? first : chunk);
-              pulled += chunk.byteLength;
+      const paddedFirst = new Uint8Array(48 * 1024);
+      paddedFirst.set(signature);
+      for (const [shape, first] of [
+        ["padded", paddedFirst],
+        ["unpadded", signature],
+      ] as const) {
+        for (const contentType of [
+          undefined,
+          "application/octet-stream",
+          "Application/Octet-Stream",
+        ]) {
+          let pulls = 0;
+          let pulled = 0;
+          let cancelled = false;
+          const tail = new Uint8Array(48 * 1024);
+          const endless = new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                const next = pulls === 0 ? first : tail;
+                controller.enqueue(next);
+                pulls += 1;
+                pulled += next.byteLength;
+              },
+              cancel() {
+                cancelled = true;
+              },
             },
-            cancel() {
-              cancelled = true;
-            },
-          },
-          { highWaterMark: 0 },
-        );
-        const res = await handler(
-          new Request(mediaUrl, {
-            method: "POST",
-            ...(contentType ? { headers: { "content-type": contentType } } : {}),
-            body: endless,
-            duplex: "half",
-          } as RequestInit),
-        );
-        expect([label, contentType, res.status]).toEqual([label, contentType, 402]);
-        expect(await res.json()).toEqual(upgrade);
-        expect(cancelled).toBe(true);
-        expect(pulled).toBe(chunk.byteLength);
+            { highWaterMark: 0 },
+          );
+          const res = await handler(
+            new Request(mediaUrl, {
+              method: "POST",
+              ...(contentType ? { headers: { "content-type": contentType } } : {}),
+              body: endless,
+              duplex: "half",
+            } as RequestInit),
+          );
+          expect([label, shape, contentType, res.status]).toEqual([label, shape, contentType, 402]);
+          expect(await res.json()).toEqual(upgrade);
+          expect(cancelled).toBe(true);
+          expect(pulls).toBe(1);
+          expect(pulled).toBe(first.byteLength);
+        }
       }
     }
 
