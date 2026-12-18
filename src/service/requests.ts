@@ -487,15 +487,21 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
-          if (await isTenantUninstalled(db, tenantId)) return "uninstalled" as const;
+          if (await isTenantUninstalled(db, tenantId)) return "paused" as const;
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
-          return {
-            order: await readRequestOrder(db, tenantId, orderId),
-            firstRequestId: firstReq?.id ?? requestId,
-          };
+          const order = await readRequestOrder(db, tenantId, orderId);
+          // Eligibility can replay from a checkpoint older than a customer-keyed opt-out.
+          if (
+            policy.consentMode === "existing_customer_optout" &&
+            order &&
+            (await isSuppressedInDb(db, tenantId, order.emailHmac, order.customerId))
+          ) {
+            return "suppressed" as const;
+          }
+          return { order, firstRequestId: firstReq?.id ?? requestId };
         });
-        if (loaded === "uninstalled") {
-          return { ok: false as const, reason: "paused" as RequestExitReason };
+        if (loaded === "paused" || loaded === "suppressed") {
+          return { ok: false as const, reason: loaded };
         }
         const { order, firstRequestId } = loaded;
         if (

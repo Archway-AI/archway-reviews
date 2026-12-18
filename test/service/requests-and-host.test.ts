@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   Secret,
   commerceHost,
@@ -13,6 +14,7 @@ import { verifyCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
+import { receiveEmailOptOut } from "../../src/service/email-opt-out.ts";
 import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
@@ -430,7 +432,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
   });
   afterEach(() => w.close());
 
-  async function enableRequests(tenantId: string) {
+  async function enableRequests(tenantId: string, consentMode = "subscribed_only") {
     const proposal = {
       schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
       requestPolicy: {
@@ -441,7 +443,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
         reminders: 1,
         reminderDelayDays: 7,
         dedupWindowDays: 7,
-        consentMode: "subscribed_only",
+        consentMode,
         senderName: "Test Store",
         senderDomain: "mail.test-store.example.com",
         postalAddress: "100 Main St, Austin, TX 78701",
@@ -690,6 +692,53 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       Math.floor(w.clock.now().getTime() / 1000),
     );
     expect(claims).toMatchObject({ ok: true, requestId: first.rows[0]!.id });
+  });
+
+  it("honors a relay opt-out committed after eligibility when dispatch resumes", async () => {
+    const { id: tenantId } = await w.tenant();
+    await enableRequests(tenantId, "existing_customer_optout");
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    const customerId = randomUUID();
+    const workspaceId = randomUUID();
+    const email = "opt-out@example.com";
+    await seedDelivered(requests, tenantId, "before", email, customerId);
+    w.clock.advance(7 * DAY);
+
+    // Resume from the durable eligibility checkpoint, including the first-send dedup claim.
+    const checkpoint = await w.pool.query(
+      `insert into workflow_steps (run_id, step_id, status, output_json, completed_at)
+       select run_id, 'evaluate_eligibility', 'completed', '{"action":"send","itemCount":1}', $2
+       from workflow_runs where workspace_id = $1`,
+      [tenantId, w.clock.now()],
+    );
+    expect(checkpoint.rowCount).toBe(1);
+    await w.pool.query("update request set sent_at = $2 where tenant_id = $1", [
+      tenantId,
+      w.clock.now(),
+    ]);
+    const event = {
+      schema: "archway.email.opt_out.v1",
+      eventId: randomUUID(),
+      workspaceId,
+      customerId,
+    };
+    const receive = () => receiveEmailOptOut(w.pool, { tenantId, workspaceId }, event);
+    expect(await receive()).toBe("applied");
+    await requests.processDueJobs("resume");
+    expect(capture.sent).toHaveLength(0);
+    const { rows } = await w.pool.query(
+      "select state, exit_reason, sent_at from request where tenant_id = $1",
+      [tenantId],
+    );
+    expect(rows).toEqual([{ state: "not_requested", exit_reason: "suppressed", sent_at: null }]);
+
+    await requests.handleCustomerConsentUpdate(tenantId, customerId, true);
+    expect(await receive()).toBe("duplicate");
+    await seedDelivered(requests, tenantId, "after", email, customerId);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("after-opt-in");
+    expect(capture.sent.map((message) => message.toEmail)).toEqual([email]);
   });
 
   it("[5.20] marketing opt-back-in clears host_consent suppressions but keeps unsubscribe/bounce/complaint/erasure", async () => {
