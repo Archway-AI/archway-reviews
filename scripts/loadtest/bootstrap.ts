@@ -18,6 +18,7 @@ import type { SyndicationHttpRequest } from "../../src/service/retail-syndicatio
 import { createMemoryBillingProvider } from "../../src/service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { migrate } from "../../src/store/migrate.ts";
+import type { CleanupStack } from "./cleanup.ts";
 
 const APP_ROLE = "reviews_app";
 const PUBLIC_PARTNER_IP = "93.184.216.34";
@@ -54,13 +55,14 @@ export interface OutboundLog {
 
 export interface Database {
   readonly name: string;
+  readonly appRole: string;
   readonly ownerUrl: string;
   readonly appUrl: string;
   readonly owner: pg.Pool;
+  readonly poolErrors: readonly string[];
   readonly migrationsApplied: number;
   readonly migrationFiles: number;
   readonly serverVersion: string;
-  drop(): Promise<void>;
 }
 
 export interface Environment {
@@ -75,7 +77,7 @@ export interface Environment {
   readonly port: number;
   readonly roleProblems: readonly string[];
   readonly poolMax: number;
-  close(): Promise<void>;
+  readonly cleanup: CleanupStack;
 }
 
 async function freePort(): Promise<number> {
@@ -92,93 +94,122 @@ async function freePort(): Promise<number> {
 function withDatabase(url: string, database: string, user?: string, password?: string): string {
   const next = new URL(url);
   next.pathname = `/${database}`;
-  if (user !== undefined) {
+  if (user !== undefined && password !== undefined) {
     next.username = user;
-    next.password = password ?? "";
+    next.password = password;
   }
   return next.toString();
 }
 
-async function ensureAppRole(admin: pg.Client): Promise<{ password: string; undo: string | null }> {
-  const { rows } = await admin.query<{
-    rolcanlogin: boolean;
-    rolsuper: boolean;
-    rolbypassrls: boolean;
-  }>("select rolcanlogin, rolsuper, rolbypassrls from pg_roles where rolname = $1", [APP_ROLE]);
-  const existing = rows[0];
-  if (!existing) {
-    const password = randomBytes(24).toString("hex");
-    await admin.query(
-      `create role ${APP_ROLE} login password '${password}'
-         nosuperuser nocreatedb nocreaterole noinherit nobypassrls`,
-    );
-    return { password, undo: `drop role if exists ${APP_ROLE}` };
-  }
-  if (existing.rolsuper || existing.rolbypassrls) {
-    throw new Error(`Role ${APP_ROLE} exists with rolsuper or rolbypassrls. Refusing to use it.`);
-  }
-  const password = process.env.LOADTEST_APP_ROLE_PASSWORD ?? "";
-  if (existing.rolcanlogin) return { password, undo: null };
-  await admin.query(`alter role ${APP_ROLE} login`);
-  return { password, undo: `alter role ${APP_ROLE} nologin` };
+export interface AdminConnection {
+  query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+  end(): Promise<void>;
 }
 
-export async function createThrowawayDatabase(bootstrapUrl: string): Promise<Database> {
-  const name = `reviews_loadtest_${process.pid}_${Date.now()}`;
-  const admin = new pg.Client({ connectionString: bootstrapUrl });
-  await admin.connect();
-  let role: { password: string; undo: string | null };
+export type AdminConnect = () => Promise<AdminConnection>;
+
+export interface ThrowawayNames {
+  readonly database: string;
+  readonly role: string;
+  readonly password: string;
+}
+
+const leaveConnectionLossToTheRejectedQuery = () => {};
+
+async function connectAdmin(bootstrapUrl: string): Promise<AdminConnection> {
+  const client = new pg.Client({ connectionString: bootstrapUrl });
+  client.on("error", leaveConnectionLossToTheRejectedQuery);
+  await client.connect();
+  return { query: (text, values) => client.query(text, values), end: () => client.end() };
+}
+
+async function withAdmin<T>(
+  connect: AdminConnect,
+  work: (admin: AdminConnection) => Promise<T>,
+): Promise<T> {
+  const admin = await connect();
   try {
-    const { rows } = await admin.query<{ rolsuper: boolean }>(
-      "select rolsuper from pg_roles where rolname = current_user",
-    );
-    if (!rows[0]?.rolsuper) throw new Error("--database-url must connect as a superuser");
-    role = await ensureAppRole(admin);
-    await admin.query(`create database ${name}`);
+    return await work(admin);
   } finally {
     await admin.end();
   }
-  const ownerUrl = withDatabase(bootstrapUrl, name);
-  const owner = new pg.Pool({ connectionString: ownerUrl, max: 6 });
-  let dropped = false;
-  owner.on("error", (error: Error & { code?: string }) => {
-    if (dropped && error.code === "57P01") return;
-    throw error;
-  });
-  async function drop() {
-    if (dropped) return;
-    dropped = true;
-    await owner.end().catch(() => {});
-    const cleanup = new pg.Client({ connectionString: bootstrapUrl });
-    await cleanup.connect();
-    try {
-      await cleanup.query(`drop database if exists ${name} with (force)`);
-      if (role.undo) await cleanup.query(role.undo).catch(() => {});
-    } finally {
-      await cleanup.end();
+}
+
+export async function provisionCluster(
+  connect: AdminConnect,
+  names: ThrowawayNames,
+  cleanup: CleanupStack,
+): Promise<void> {
+  const asAdmin = (statement: string) => () =>
+    withAdmin(connect, (admin) => admin.query(statement));
+  await withAdmin(connect, async (admin) => {
+    const self = await admin.query("select rolsuper from pg_roles where rolname = current_user");
+    if (self.rows[0]?.rolsuper !== true) {
+      throw new Error("--database-url must connect as a superuser");
     }
-  }
-  try {
-    const migrationFiles = readdirSync(MIGRATIONS_DIR).filter((file) => file.endsWith(".sql"));
-    const migrated = await migrate(owner, MIGRATIONS_DIR);
-    await owner.query(readFileSync(GRANT_SCRIPT, "utf8"));
-    const version = await owner.query<{ version: string }>(
-      "select current_setting('server_version') as version",
+    const app = await admin.query(
+      "select rolsuper, rolbypassrls from pg_roles where rolname = $1",
+      [APP_ROLE],
     );
-    return {
-      name,
-      ownerUrl,
-      appUrl: withDatabase(bootstrapUrl, name, APP_ROLE, role.password),
-      owner,
-      migrationsApplied: migrated.applied.length,
-      migrationFiles: migrationFiles.length,
-      serverVersion: version.rows[0]?.version ?? "unknown",
-      drop,
-    };
-  } catch (error) {
-    await drop();
-    throw error;
-  }
+    const existing = app.rows[0];
+    if (existing && (existing.rolsuper !== false || existing.rolbypassrls !== false)) {
+      throw new Error(`Role ${APP_ROLE} exists with rolsuper or rolbypassrls. Refusing to use it.`);
+    }
+    if (!existing) {
+      cleanup.defer(`role ${APP_ROLE}`, asAdmin(`drop role if exists ${APP_ROLE}`));
+      await admin.query(
+        `create role ${APP_ROLE} nologin nosuperuser nocreatedb nocreaterole noinherit nobypassrls`,
+      );
+    }
+    cleanup.defer(`role ${names.role}`, asAdmin(`drop role if exists ${names.role}`));
+    await admin.query(
+      `create role ${names.role} login nosuperuser nocreatedb nocreaterole nobypassrls inherit
+         password '${names.password}'`,
+    );
+    await admin.query(`grant ${APP_ROLE} to ${names.role}`);
+    cleanup.defer(
+      `database ${names.database}`,
+      asAdmin(`drop database if exists ${names.database} with (force)`),
+    );
+    await admin.query(`create database ${names.database}`);
+  });
+}
+
+export async function createThrowawayDatabase(
+  bootstrapUrl: string,
+  cleanup: CleanupStack,
+): Promise<Database> {
+  const run = `${process.pid}_${Date.now()}`;
+  const names: ThrowawayNames = {
+    database: `reviews_loadtest_${run}`,
+    role: `reviews_lt_${run}`,
+    password: randomBytes(24).toString("hex"),
+  };
+  await provisionCluster(() => connectAdmin(bootstrapUrl), names, cleanup);
+  const ownerUrl = withDatabase(bootstrapUrl, names.database);
+  const owner = new pg.Pool({ connectionString: ownerUrl, max: 6 });
+  const poolErrors: string[] = [];
+  owner.on("error", (error: Error & { code?: string }) => {
+    poolErrors.push(`owner pool idle connection failed: ${error.code ?? error.message}`);
+  });
+  cleanup.defer("owner pool", () => owner.end());
+  const migrationFiles = readdirSync(MIGRATIONS_DIR).filter((file) => file.endsWith(".sql"));
+  const migrated = await migrate(owner, MIGRATIONS_DIR);
+  await owner.query(readFileSync(GRANT_SCRIPT, "utf8"));
+  const version = await owner.query<{ version: string }>(
+    "select current_setting('server_version') as version",
+  );
+  return {
+    name: names.database,
+    appRole: names.role,
+    ownerUrl,
+    appUrl: withDatabase(bootstrapUrl, names.database, names.role, names.password),
+    owner,
+    poolErrors,
+    migrationsApplied: migrated.applied.length,
+    migrationFiles: migrationFiles.length,
+    serverVersion: version.rows[0]?.version ?? "unknown",
+  };
 }
 
 function installOutboundGuard(blocked: string[]): () => void {
@@ -195,29 +226,44 @@ function installOutboundGuard(blocked: string[]): () => void {
   };
 }
 
-async function serveJwks(keys: readonly object[]) {
+async function serveJwks(keys: readonly object[], cleanup: CleanupStack): Promise<string> {
   const server = createHttpServer((_req, res) => {
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ keys }));
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
+  cleanup.defer(
+    "JWKS listener",
+    () =>
+      new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      ),
+  );
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("JWKS listener has no port");
-  return {
-    url: `http://127.0.0.1:${address.port}/jwks.json`,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
-  };
+  return `http://127.0.0.1:${address.port}/jwks.json`;
 }
 
 const randomSecret = () => randomBytes(32).toString("base64url");
 
-export async function bootEnvironment(database: Database): Promise<Environment> {
+export async function bootEnvironment(
+  database: Database,
+  cleanup: CleanupStack,
+): Promise<Environment> {
   const port = await freePort();
   const oauthKeys = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const oauthKeyId = "loadtest-rs256";
-  const jwks = await serveJwks([
-    { ...oauthKeys.publicKey.export({ format: "jwk" }), kid: oauthKeyId, alg: "RS256", use: "sig" },
-  ]);
+  const jwksUrl = await serveJwks(
+    [
+      {
+        ...oauthKeys.publicKey.export({ format: "jwk" }),
+        kid: oauthKeyId,
+        alg: "RS256",
+        use: "sig",
+      },
+    ],
+    cleanup,
+  );
   const secrets: LoadtestSecrets = {
     adminHmac: randomSecret(),
     shopifyClientId: "loadtest-shopify-app",
@@ -241,7 +287,7 @@ export async function bootEnvironment(database: Database): Promise<Environment> 
     SENDER_HMAC_SECRET: randomSecret(),
     ADMIN_HMAC_SECRET: secrets.adminHmac,
     OAUTH_ISSUER_URL: secrets.oauthIssuer,
-    OAUTH_JWKS_URL: jwks.url,
+    OAUTH_JWKS_URL: jwksUrl,
     OAUTH_AUDIENCE: secrets.oauthAudience,
     SHOPIFY_CLIENT_ID: secrets.shopifyClientId,
     SHOPIFY_CLIENT_SECRET: secrets.shopifyClientSecret,
@@ -268,95 +314,85 @@ export async function bootEnvironment(database: Database): Promise<Environment> 
     blockedFetches: [],
     workerErrors: [],
   };
-  const restoreFetch = installOutboundGuard(outbound.blockedFetches);
+  cleanup.defer("outbound fetch guard", installOutboundGuard(outbound.blockedFetches));
   const appPool = new pg.Pool({
     connectionString: config.databaseUrl,
     connectionTimeoutMillis: 5000,
   });
-  let closing = false;
   appPool.on("error", () => {
-    if (!closing) outbound.workerErrors.push("idle database connection failed");
+    outbound.workerErrors.push("idle database connection failed");
   });
-  try {
-    const roleProblems = await databaseRoleProblems(appPool, { video: false });
-    if (config.requireStrictDbRole && roleProblems.length > 0) {
-      throw new Error(`REQUIRE_STRICT_DB_ROLE refused startup. ${roleProblems.join(" ")}`);
-    }
-    let ratingSync: RatingSyncService | undefined;
-    const drainOutbox: RatingSyncService["drainOutbox"] = (tenantId, options) => {
-      if (!ratingSync) throw new Error("Rating sync is not composed yet");
-      return ratingSync.drainOutbox(tenantId, options);
-    };
-    const deps = composeReviewsApp(appPool, config, systemClock, {
-      mailProvider: new CaptureMailProvider(),
-      billingProvider: createMemoryBillingProvider(),
-      ratingSync: { drainOutbox },
-      outboundWebhookResolveHostIps: async () => [PUBLIC_PARTNER_IP],
-      outboundWebhookTransport: async () => {
-        outbound.outboundWebhooks += 1;
-        return { status: 200 };
-      },
-      retailSyndicationResolveHostIps: async () => [PUBLIC_PARTNER_IP],
-      retailSyndicationTransport: async (request) => {
-        outbound.syndication.push(request);
-        return { status: 200 };
-      },
-    });
-    ratingSync = createRatingSyncService({
-      pool: appPool,
-      clock: deps.clock,
-      core: deps.core,
-      writeHostMetafields: async () => {
-        outbound.hostMetafieldWrites += 1;
-      },
-      writeWidgetMetafield: async () => {
-        outbound.widgetMetafieldWrites += 1;
-      },
-      purgeCdn: async () => {
-        outbound.cdnPurges += 1;
-      },
-      revalidateStorefront: async () => {
-        outbound.storefrontRevalidations += 1;
-      },
-    });
-    const http = createNodeReviewsServer(deps);
-    const worker = createReviewsWorkerRunner({
-      pool: appPool,
-      clock: deps.clock,
-      core: deps.core,
-      cro: deps.cro,
-      requests: deps.requests,
-      outboundWebhooks: deps.outboundWebhooks,
-      incentives: deps.incentives,
-      retailSyndicationDelivery: deps.retailSyndicationDelivery,
-      ratingSync: { drainOutbox },
-      deleteHostGrant: deps.deleteHostGrant,
-      onError: ({ stage }) => outbound.workerErrors.push(stage),
-    });
-    await http.start();
-    return {
-      database,
-      env,
-      config,
-      secrets,
-      appPool,
-      deps,
-      worker,
-      outbound,
-      port,
-      roleProblems,
-      poolMax: appPool.options.max ?? 10,
-      async close() {
-        closing = true;
-        await Promise.allSettled([worker.stop(), http.close(), jwks.close()]);
-        await appPool.end().catch(() => {});
-        restoreFetch();
-      },
-    };
-  } catch (error) {
-    await appPool.end().catch(() => {});
-    await jwks.close();
-    restoreFetch();
-    throw error;
+  cleanup.defer("application pool", () => appPool.end());
+  const roleProblems = await databaseRoleProblems(appPool, { video: false });
+  if (config.requireStrictDbRole && roleProblems.length > 0) {
+    throw new Error(`REQUIRE_STRICT_DB_ROLE refused startup. ${roleProblems.join(" ")}`);
   }
+  let ratingSync: RatingSyncService | undefined;
+  const drainOutbox: RatingSyncService["drainOutbox"] = (tenantId, options) => {
+    if (!ratingSync) throw new Error("Rating sync is not composed yet");
+    return ratingSync.drainOutbox(tenantId, options);
+  };
+  const deps = composeReviewsApp(appPool, config, systemClock, {
+    mailProvider: new CaptureMailProvider(),
+    billingProvider: createMemoryBillingProvider(),
+    ratingSync: { drainOutbox },
+    outboundWebhookResolveHostIps: async () => [PUBLIC_PARTNER_IP],
+    outboundWebhookTransport: async () => {
+      outbound.outboundWebhooks += 1;
+      return { status: 200 };
+    },
+    retailSyndicationResolveHostIps: async () => [PUBLIC_PARTNER_IP],
+    retailSyndicationTransport: async (request) => {
+      outbound.syndication.push(request);
+      return { status: 200 };
+    },
+  });
+  ratingSync = createRatingSyncService({
+    pool: appPool,
+    clock: deps.clock,
+    core: deps.core,
+    writeHostMetafields: async () => {
+      outbound.hostMetafieldWrites += 1;
+    },
+    writeWidgetMetafield: async () => {
+      outbound.widgetMetafieldWrites += 1;
+    },
+    purgeCdn: async () => {
+      outbound.cdnPurges += 1;
+    },
+    revalidateStorefront: async () => {
+      outbound.storefrontRevalidations += 1;
+    },
+  });
+  const http = createNodeReviewsServer(deps);
+  const worker = createReviewsWorkerRunner({
+    pool: appPool,
+    clock: deps.clock,
+    core: deps.core,
+    cro: deps.cro,
+    requests: deps.requests,
+    outboundWebhooks: deps.outboundWebhooks,
+    incentives: deps.incentives,
+    retailSyndicationDelivery: deps.retailSyndicationDelivery,
+    ratingSync: { drainOutbox },
+    deleteHostGrant: deps.deleteHostGrant,
+    onError: ({ stage }) => outbound.workerErrors.push(stage),
+  });
+  cleanup.defer("worker runner", () => worker.stop());
+  await http.start();
+  cleanup.defer("HTTP server", () => http.close());
+  return {
+    database,
+    env,
+    config,
+    secrets,
+    appPool,
+    deps,
+    worker,
+    outbound,
+    port,
+    roleProblems,
+    poolMax: appPool.options.max ?? 10,
+    cleanup,
+  };
 }

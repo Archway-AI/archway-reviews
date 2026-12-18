@@ -12,6 +12,7 @@ export interface LoadtestReport {
   readonly databaseRole: string;
   readonly poolMax: number;
   readonly checks: { readonly passed: number; readonly failed: number };
+  readonly harnessErrors: readonly string[];
   readonly suites: readonly SuiteResult[];
 }
 
@@ -30,7 +31,7 @@ function soakLines(suite: SuiteResult): string[] {
   );
   const explain = field(metrics, "explain");
   if (Array.isArray(explain)) {
-    lines.push("  EXPLAIN (ANALYZE, BUFFERS) as reviews_app:");
+    lines.push("  EXPLAIN (ANALYZE, BUFFERS) under SET ROLE reviews_app:");
     for (const query of explain) {
       lines.push(
         `    ${String(field(query, "name")).padEnd(58)} exec ${String(field(query, "executionMs")).padStart(8)} ms  plan ${String(field(query, "planningMs")).padStart(7)} ms  hit ${String(field(query, "sharedHitBlocks")).padStart(6)}  read ${String(field(query, "sharedReadBlocks")).padStart(4)}  seq scans ${JSON.stringify(field(query, "executedSeqScans"))}`,
@@ -82,6 +83,7 @@ export function renderSummary(report: LoadtestReport): string {
     `PostgreSQL ${report.postgres}, Node ${report.node}, ${report.migrationsApplied} migrations, server role ${report.databaseRole}, pool max ${report.poolMax}`,
     `Checks: ${report.checks.passed} passed, ${report.checks.failed} failed`,
   ];
+  for (const error of report.harnessErrors) lines.push(`  FAIL ${error}`);
   for (const suite of report.suites) {
     const failed = suite.checks.filter((check) => !check.ok);
     lines.push(

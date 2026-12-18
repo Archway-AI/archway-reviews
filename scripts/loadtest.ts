@@ -2,8 +2,10 @@ import { writeFileSync } from "node:fs";
 import {
   bootEnvironment,
   createThrowawayDatabase,
+  type Database,
   type Environment,
 } from "./loadtest/bootstrap.ts";
+import { CleanupStack, type CleanupFailure } from "./loadtest/cleanup.ts";
 import { renderSummary, type LoadtestReport } from "./loadtest/report.ts";
 import { seedDataset, type Dataset } from "./loadtest/seed.ts";
 import { runBlackboxSuite } from "./loadtest/suite-blackbox.ts";
@@ -46,63 +48,77 @@ function runSuite(
   }
 }
 
+interface SuiteRun {
+  readonly database: Database;
+  readonly poolMax: number;
+  readonly suites: readonly SuiteResult[];
+}
+
+async function runSuites(options: CliOptions, cleanup: CleanupStack): Promise<SuiteRun> {
+  const database = await createThrowawayDatabase(options.databaseUrl, cleanup);
+  const environment = await bootEnvironment(database, cleanup);
+  const dataset = await seedDataset(environment, options.mode);
+  const suites: SuiteResult[] = [];
+  for (const id of options.suites) {
+    const suiteStarted = performance.now();
+    try {
+      suites.push(await runSuite(id, environment, dataset, options));
+    } catch (error) {
+      suites.push({
+        id,
+        title: SUITE_TITLES[id],
+        durationMs: Math.round(performance.now() - suiteStarted),
+        metrics: {},
+        checks: [
+          {
+            name: "Suite ran to completion",
+            ok: false,
+            detail: error instanceof Error ? (error.stack ?? error.message) : String(error),
+          },
+        ],
+      });
+    }
+  }
+  return { database, poolMax: environment.poolMax, suites };
+}
+
+const describeCleanupFailure = (failure: CleanupFailure) =>
+  `Cleanup failed for ${failure.resource}: ${failure.message}`;
+
 async function main(): Promise<number> {
   const options = parseCliOptions(process.argv.slice(2), process.env);
   const startedAt = new Date();
-  const database = await createThrowawayDatabase(options.databaseUrl);
-  let environment: Environment | undefined;
-  let cleaned: Promise<void> | undefined;
-  const cleanup = () =>
-    (cleaned ??= (async () => {
-      await environment?.close();
-      await database.drop();
-    })());
-  const interrupted = () => {
-    void cleanup().finally(() => process.exit(130));
+  const cleanup = new CleanupStack();
+  const interrupted = (signal: NodeJS.Signals) => {
+    void cleanup.unwind().then((failures) => {
+      for (const failure of failures) console.error(describeCleanupFailure(failure));
+      process.exit(signal === "SIGINT" ? 130 : 143);
+    });
   };
   process.once("SIGINT", interrupted);
   process.once("SIGTERM", interrupted);
 
-  const suites: SuiteResult[] = [];
-  let poolMax = 0;
+  let run: SuiteRun | undefined;
+  let cleanupFailures: readonly CleanupFailure[] = [];
   try {
-    environment = await bootEnvironment(database);
-    poolMax = environment.poolMax;
-    const dataset = await seedDataset(environment, options.mode);
-    for (const id of options.suites) {
-      const suiteStarted = performance.now();
-      try {
-        suites.push(await runSuite(id, environment, dataset, options));
-      } catch (error) {
-        suites.push({
-          id,
-          title: SUITE_TITLES[id],
-          durationMs: Math.round(performance.now() - suiteStarted),
-          metrics: {},
-          checks: [
-            {
-              name: "Suite ran to completion",
-              ok: false,
-              detail: error instanceof Error ? (error.stack ?? error.message) : String(error),
-            },
-          ],
-        });
-      }
-    }
+    run = await runSuites(options, cleanup);
   } finally {
-    await cleanup();
+    cleanupFailures = await cleanup.unwind();
     process.off("SIGINT", interrupted);
     process.off("SIGTERM", interrupted);
+    if (!run) for (const failure of cleanupFailures) console.error(describeCleanupFailure(failure));
   }
 
+  const { database, poolMax, suites } = run;
   const failed = suites.reduce(
     (sum, suite) => sum + suite.checks.filter((check) => !check.ok).length,
     0,
   );
   const total = suites.reduce((sum, suite) => sum + suite.checks.length, 0);
+  const harnessErrors = [...cleanupFailures.map(describeCleanupFailure), ...database.poolErrors];
   const finishedAt = new Date();
   const report: LoadtestReport = {
-    ok: failed === 0,
+    ok: total > 0 && failed === 0 && harnessErrors.length === 0,
     mode: options.mode,
     startedAt: startedAt.toISOString(),
     finishedAt: finishedAt.toISOString(),
@@ -110,9 +126,10 @@ async function main(): Promise<number> {
     node: process.version,
     postgres: database.serverVersion,
     migrationsApplied: database.migrationsApplied,
-    databaseRole: "reviews_app (NOSUPERUSER, NOBYPASSRLS, REQUIRE_STRICT_DB_ROLE=true)",
+    databaseRole: `${database.appRole} (throwaway LOGIN member of reviews_app, NOSUPERUSER, NOBYPASSRLS, REQUIRE_STRICT_DB_ROLE=true)`,
     poolMax,
     checks: { passed: total - failed, failed },
+    harnessErrors,
     suites,
   };
   if (options.jsonOut) writeFileSync(options.jsonOut, `${JSON.stringify(report, null, 2)}\n`);

@@ -16,16 +16,12 @@ export interface CliOptions {
   readonly soakSeconds: number | null;
 }
 
-const SUITE_ALIASES: Readonly<Record<string, SuiteId>> = {
-  "1": "soak",
-  "2": "isolation",
-  "3": "blackbox",
-  "4": "production",
-  soak: "soak",
-  isolation: "isolation",
-  blackbox: "blackbox",
-  production: "production",
-};
+const SUITE_ALIASES: ReadonlyMap<string, SuiteId> = new Map(
+  SUITE_IDS.flatMap((suite, index) => [
+    [String(index + 1), suite],
+    [suite, suite],
+  ]),
+);
 
 export class UsageError extends Error {
   override readonly name = "UsageError";
@@ -49,9 +45,14 @@ export function parseCliOptions(argv: readonly string[], env: NodeJS.ProcessEnv)
   if (!parsedUrl || !["postgres:", "postgresql:"].includes(parsedUrl.protocol)) {
     throw new UsageError("--database-url must be a postgres:// superuser bootstrap URL");
   }
-  const suites = (flags.get("suites") ?? "1,2,3,4").split(",").map((raw) => {
-    const suite = SUITE_ALIASES[raw.trim()];
-    if (!suite) throw new UsageError(`Unknown suite ${raw}`);
+  const suiteNames = (flags.get("suites") ?? "1,2,3,4")
+    .split(",")
+    .map((raw) => raw.trim())
+    .filter((name) => name !== "");
+  if (suiteNames.length === 0) throw new UsageError("--suites must name at least one suite");
+  const suites = suiteNames.map((name) => {
+    const suite = SUITE_ALIASES.get(name);
+    if (!suite) throw new UsageError(`Unknown suite ${name}`);
     return suite;
   });
   const soakRaw = flags.get("soak-seconds");

@@ -9,10 +9,21 @@ The checks CI runs are in `.github/workflows/ci.yml`.
 
 `pnpm loadtest --database-url=postgres://<superuser>@<host>:<port>/postgres` runs four suites
 against a throwaway database on a disposable PostgreSQL 18 server: a mixed-traffic soak, tenant
-isolation and race checks, black-box security checks, and production boot and shutdown checks. It
-creates the database, runs the server as `reviews_app`, and drops the database on exit. Add
-`--mode=quick` for a one-minute smoke run and `--json-out=<path>` for the full metrics. Never point
-it at a server that holds real data.
+isolation and race checks, black-box security checks, and production boot and shutdown checks.
+
+Each run creates its own database and its own login role, and drops both on exit. The login role
+is a member of `reviews_app`, so the server runs with the `reviews_app` grants. The run never
+changes an existing `reviews_app` role. It creates `reviews_app` as `NOLOGIN` only when the role is
+missing, and then drops it on exit.
+
+Suite 4 runs `pnpm audit` against the npm registry, so it needs network access. To run without
+network access, leave it out with `--suites=1,2,3`.
+
+The default `--mode=full` seeds 100,000 reviews and soaks for three minutes. Seeding, the other
+three suites and the audit add to that. `--mode=quick` seeds a small dataset and soaks for ten
+seconds. A quick run of all four suites took 45 to 50 seconds on an 8-CPU host. Both times depend on
+the host and on the registry. Add `--json-out=<path>` for the full metrics. Never point the test at
+a server that holds real data.
 
 ## Open gaps
 

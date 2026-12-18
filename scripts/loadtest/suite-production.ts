@@ -3,9 +3,11 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { Agent, request } from "node:http";
 import { createServer } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import type { Environment } from "./bootstrap.ts";
+import type { CleanupStack } from "./cleanup.ts";
 import type { Dataset } from "./seed.ts";
 import { adminCall, Checks, sleep, type HttpCall, type SuiteResult } from "./support.ts";
 
@@ -14,6 +16,80 @@ const SERVER_ENTRY = "src/runtime/server.ts";
 const DRAIN_REQUESTS = 20;
 const DRAIN_EXIT_LIMIT_MS = 5_000;
 const DRAIN_SETTLE_MS = 150;
+const BOOT_LIMIT_MS = 15_000;
+const READY_PROBE_TIMEOUT_MS = 1_000;
+const REQUEST_TIMEOUT_MS = 5_000;
+const HELD_REQUEST_TIMEOUT_MS = 15_000;
+const SECRET_VALUE_MIN_LENGTH = 24;
+const SECRET_PASSWORD_MIN_LENGTH = 12;
+const SAFE_CONFIG_REFUSAL = /^Invalid or missing [A-Z0-9_* ().=a-z]+$/;
+
+type Env = Readonly<Record<string, string>>;
+
+export function echoesSecret(text: string, env: Env): boolean {
+  return Object.values(env).some((value) => {
+    const password = URL.parse(value)?.password ?? "";
+    return (
+      (value.length >= SECRET_VALUE_MIN_LENGTH && text.includes(value)) ||
+      (password.length >= SECRET_PASSWORD_MIN_LENGTH && text.includes(password))
+    );
+  });
+}
+
+export interface RefusalRule {
+  readonly id: string;
+  readonly pattern: RegExp;
+  readonly message: string;
+}
+
+export const SUPERUSER_REFUSAL: RefusalRule = {
+  id: "strict-db-role-rolsuper",
+  pattern: /REQUIRE_STRICT_DB_ROLE refused startup\. Database role \S+ has rolsuper\./,
+  message: "REQUIRE_STRICT_DB_ROLE refused startup. The database role has rolsuper.",
+};
+
+export const CONFIG_REFUSAL: RefusalRule = {
+  id: "runtime-configuration",
+  pattern: /Reviews startup failed\. Check runtime configuration\./,
+  message: "Reviews startup failed. Check runtime configuration.",
+};
+
+export interface BootRefusal {
+  readonly exitCode: number | null;
+  readonly matchedRule: string | null;
+  readonly secretEchoed: boolean;
+  readonly message: string;
+}
+
+export function summarizeBootRefusal(
+  exitCode: number | null,
+  stderr: string,
+  env: Env,
+  rule: RefusalRule,
+): BootRefusal {
+  const matched = rule.pattern.test(stderr);
+  return {
+    exitCode,
+    matchedRule: matched ? rule.id : null,
+    secretEchoed: echoesSecret(stderr, env),
+    message: matched
+      ? rule.message
+      : `No expected refusal message. ${Buffer.byteLength(stderr)} bytes of stderr withheld.`,
+  };
+}
+
+function configOutcome(env: Env): { result: string; strict: boolean | null } {
+  try {
+    return { result: "accepted", strict: parseRuntimeConfig(env).requireStrictDbRole };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    const safe = SAFE_CONFIG_REFUSAL.test(message) && !echoesSecret(message, env);
+    return {
+      result: safe ? message : "Refused with an unexpected message (withheld).",
+      strict: null,
+    };
+  }
+}
 
 const secret = () => randomBytes(32).toString("base64url");
 
@@ -134,21 +210,9 @@ function configRefusals(environment: Environment, checks: Checks) {
   ];
   const outcomes: Record<string, string> = {};
   for (const [name, env] of refused) {
-    let message = "accepted";
-    try {
-      parseRuntimeConfig(env);
-    } catch (error) {
-      message = error instanceof Error ? error.message : "threw";
-    }
-    outcomes[name] = message;
-    const echoed = Object.values(env).some(
-      (value) => value.length >= 24 && message.includes(value),
-    );
-    checks.expect(
-      `Production config refuses ${name}`,
-      /^Invalid or missing [A-Z0-9_* ().=a-z]+$/.test(message) && !echoed,
-      message,
-    );
+    const { result } = configOutcome(env);
+    outcomes[name] = result;
+    checks.expect(`Production config refuses ${name}`, SAFE_CONFIG_REFUSAL.test(result), result);
   }
   const accepted: readonly (readonly [string, Record<string, string>])[] = [
     ["loopback database and S3 media", base],
@@ -160,16 +224,9 @@ function configRefusals(environment: Environment, checks: Checks) {
     ],
   ];
   for (const [name, env] of accepted) {
-    let result = "accepted";
-    let strict: boolean | undefined;
-    try {
-      strict = parseRuntimeConfig(env).requireStrictDbRole;
-    } catch (error) {
-      result = error instanceof Error ? error.message : "threw";
-    }
     checks.equal(
       `Production config accepts ${name} and defaults REQUIRE_STRICT_DB_ROLE to true`,
-      { result, strict },
+      configOutcome(env),
       { result: "accepted", strict: true },
     );
   }
@@ -187,14 +244,21 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
+interface ChildExit {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly spawnError: string | null;
+}
+
 interface ServerProcess {
   readonly child: ChildProcess;
   readonly port: number;
   readonly stderr: () => string;
-  readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  readonly exited: Promise<ChildExit>;
+  stop(): Promise<void>;
 }
 
-function spawnServer(env: Record<string, string>, port: number): ServerProcess {
+function spawnServer(env: Env, port: number, cleanup: CleanupStack): ServerProcess {
   const child = spawn(process.execPath, [SERVER_ENTRY], {
     cwd: REPO_ROOT,
     env: { PATH: process.env.PATH ?? "", ...env },
@@ -204,13 +268,31 @@ function spawnServer(env: Record<string, string>, port: number): ServerProcess {
   child.stderr?.on("data", (chunk: Buffer) => {
     stderr += chunk.toString("utf8");
   });
-  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
-    child.once("exit", (code, signal) => resolve({ code, signal })),
-  );
-  return { child, port, stderr: () => stderr, exited };
+  const exited = new Promise<ChildExit>((resolve) => {
+    child.on("error", (error: Error & { code?: string }) =>
+      resolve({ code: null, signal: null, spawnError: error.code ?? error.message }),
+    );
+    child.once("exit", (code, signal) => resolve({ code, signal, spawnError: null }));
+  });
+  const stop = cleanup.defer(`production server child on port ${port}`, async () => {
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+    await exited;
+  });
+  return { child, port, stderr: () => stderr, exited, stop };
 }
 
-function get(port: number, call: HttpCall, agent?: Agent) {
+async function exitWithin(server: ServerProcess, limitMs: number): Promise<ChildExit | null> {
+  const limit = new AbortController();
+  try {
+    return await Promise.race([server.exited, delay(limitMs, null, { signal: limit.signal })]);
+  } finally {
+    limit.abort();
+  }
+}
+
+function get(port: number, call: HttpCall, agent?: Agent, timeoutMs = REQUEST_TIMEOUT_MS) {
   return new Promise<{ status: number; error: string | null }>((resolve) => {
     const req = request(
       {
@@ -220,6 +302,7 @@ function get(port: number, call: HttpCall, agent?: Agent) {
         path: call.path,
         headers: call.headers,
         agent,
+        signal: AbortSignal.timeout(timeoutMs),
       },
       (res) => {
         res.resume();
@@ -239,10 +322,16 @@ function get(port: number, call: HttpCall, agent?: Agent) {
 async function waitUntilReady(server: ServerProcess, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (server.child.exitCode !== null) return false;
-    const result = await get(server.port, { method: "GET", path: "/readyz" });
+    if (server.child.exitCode !== null || server.child.signalCode !== null) return false;
+    const result = await get(
+      server.port,
+      { method: "GET", path: "/readyz" },
+      undefined,
+      READY_PROBE_TIMEOUT_MS,
+    );
     if (result.status === 200) return true;
-    await sleep(50);
+    const stopped = await exitWithin(server, 50);
+    if (stopped) return false;
   }
   return false;
 }
@@ -250,53 +339,60 @@ async function waitUntilReady(server: ServerProcess, timeoutMs: number): Promise
 async function expectBootRefusal(
   name: string,
   env: Record<string, string>,
-  pattern: RegExp,
+  rule: RefusalRule,
   checks: Checks,
-): Promise<string> {
-  const server = spawnServer(env, Number(env.PORT));
-  const timer = setTimeout(() => server.child.kill("SIGKILL"), 15_000);
-  const { code } = await server.exited;
-  clearTimeout(timer);
-  const stderr = server.stderr().trim();
-  const echoed = Object.values(env).some((value) => value.length >= 24 && stderr.includes(value));
-  checks.expect(
-    `Production boot (real subprocess) refuses ${name} with exit code 1`,
-    code === 1 && pattern.test(stderr) && !echoed,
-    { code, stderr: stderr.slice(0, 200), echoedSecret: echoed },
-  );
-  return stderr;
+  cleanup: CleanupStack,
+): Promise<BootRefusal> {
+  const server = spawnServer(env, Number(env.PORT), cleanup);
+  try {
+    const exit = await exitWithin(server, BOOT_LIMIT_MS);
+    const refusal = summarizeBootRefusal(exit?.code ?? null, server.stderr(), env, rule);
+    checks.expect(
+      `Production boot (real subprocess) refuses ${name} with exit code 1`,
+      refusal.exitCode === 1 && refusal.matchedRule !== null && !refusal.secretEchoed,
+      refusal,
+    );
+    return refusal;
+  } finally {
+    await server.stop();
+  }
 }
 
 async function bootChecks(environment: Environment, checks: Checks) {
   const port = await freePort();
   const base = productionEnv(environment, port);
-  const stderr: Record<string, string> = {};
-  stderr.superuser = await expectBootRefusal(
-    "a superuser DATABASE_URL (REQUIRE_STRICT_DB_ROLE defaults to true)",
-    { ...base, DATABASE_URL: environment.database.ownerUrl },
-    /REQUIRE_STRICT_DB_ROLE refused startup\. Database role \S+ has rolsuper\./,
-    checks,
-  );
-  stderr.placeholder = await expectBootRefusal(
-    "a REPLACE_WITH_* placeholder secret",
-    { ...base, SENDER_HMAC_SECRET: "REPLACE_WITH_32_PLUS_BYTE_SECRET_VALUE_HERE" },
-    /Reviews startup failed\. Check runtime configuration\./,
-    checks,
-  );
-  stderr.http = await expectBootRefusal(
-    "an http://localhost APP_BASE_URL",
-    { ...base, APP_BASE_URL: `http://localhost:${port}` },
-    /Reviews startup failed\. Check runtime configuration\./,
-    checks,
-  );
   const { MEDIA_S3_ENDPOINT: _endpoint, ...withoutEndpoint } = base;
-  stderr.media = await expectBootRefusal(
-    "a partial MEDIA_S3_* configuration",
-    withoutEndpoint,
-    /Reviews startup failed\. Check runtime configuration\./,
-    checks,
-  );
-  return stderr;
+  const { cleanup } = environment;
+  return {
+    superuser: await expectBootRefusal(
+      "a superuser DATABASE_URL (REQUIRE_STRICT_DB_ROLE defaults to true)",
+      { ...base, DATABASE_URL: environment.database.ownerUrl },
+      SUPERUSER_REFUSAL,
+      checks,
+      cleanup,
+    ),
+    placeholder: await expectBootRefusal(
+      "a REPLACE_WITH_* placeholder secret",
+      { ...base, SENDER_HMAC_SECRET: "REPLACE_WITH_32_PLUS_BYTE_SECRET_VALUE_HERE" },
+      CONFIG_REFUSAL,
+      checks,
+      cleanup,
+    ),
+    http: await expectBootRefusal(
+      "an http://localhost APP_BASE_URL",
+      { ...base, APP_BASE_URL: `http://localhost:${port}` },
+      CONFIG_REFUSAL,
+      checks,
+      cleanup,
+    ),
+    media: await expectBootRefusal(
+      "a partial MEDIA_S3_* configuration",
+      withoutEndpoint,
+      CONFIG_REFUSAL,
+      checks,
+      cleanup,
+    ),
+  };
 }
 
 interface HeldRequest {
@@ -315,6 +411,7 @@ function holdRequestOpen(port: number, call: HttpCall, agent: Agent): HeldReques
     path: call.path,
     agent,
     headers: { ...call.headers, "content-length": String(body.length) },
+    signal: AbortSignal.timeout(HELD_REQUEST_TIMEOUT_MS),
   });
   const response = new Promise<{ status: number; error: string | null }>((resolve) => {
     req.on("response", (res) => {
@@ -337,131 +434,135 @@ function holdRequestOpen(port: number, call: HttpCall, agent: Agent): HeldReques
 
 async function drainCheck(environment: Environment, dataset: Dataset, checks: Checks) {
   const port = await freePort();
-  const server = spawnServer(productionEnv(environment, port), port);
-  const ready = await waitUntilReady(server, 15_000);
-  checks.expect(
-    "Production boot (real subprocess) succeeds as reviews_app with a valid production config",
-    ready,
-    ready ? "readyz 200" : server.stderr().slice(0, 300),
-  );
-  if (!ready) {
-    server.child.kill("SIGKILL");
-    return { ready };
-  }
-  const health = await get(port, { method: "GET", path: "/healthz" });
-  const exported = await environment.deps.core.exportProfile(dataset.pilot.id);
+  const env = productionEnv(environment, port);
+  const server = spawnServer(env, port, environment.cleanup);
   const agent = new Agent({ keepAlive: false, maxSockets: DRAIN_REQUESTS });
-  const held = Array.from({ length: DRAIN_REQUESTS }, () =>
-    holdRequestOpen(
-      port,
-      adminCall({
-        secret: environment.secrets.adminHmac,
-        method: "POST",
-        path: "/v1/admin/profile/diff",
-        tenantId: dataset.pilot.id,
-        body: { proposal: exported.profile },
-      }),
-      agent,
-    ),
-  );
-  await Promise.all(held.map((entry) => entry.firstHalfSent));
-  await sleep(DRAIN_SETTLE_MS);
-  const signalledAt = performance.now();
-  server.child.kill("SIGTERM");
-  await sleep(DRAIN_SETTLE_MS);
-  const duringDrain = await get(port, { method: "GET", path: "/healthz" });
-  const stillRunning = server.child.exitCode === null;
-  for (const entry of held) entry.finish();
-  const responses = await Promise.all(held.map((entry) => entry.response));
-  const answeredMs = Math.round(performance.now() - signalledAt);
-  const exit = await Promise.race([
-    server.exited,
-    sleep(DRAIN_EXIT_LIMIT_MS + 5_000).then(() => ({ code: null, signal: null })),
-  ]);
-  const exitMs = Math.round(performance.now() - signalledAt);
-  if (exit.code === null) server.child.kill("SIGKILL");
-  agent.destroy();
-  const ok = responses.filter((entry) => entry.status === 200).length;
-  const errors = responses.flatMap((entry) => (entry.error ? [entry.error] : []));
-  checks.equal("SIGTERM drain: the server answered /healthz before the signal", health.status, 200);
-  checks.expect(
-    "SIGTERM drain: the process stays alive while requests are in flight and refuses new connections",
-    stillRunning && duringDrain.status === 0,
-    { stillRunning, newConnection: duringDrain.error ?? duringDrain.status },
-  );
-  checks.equal(
-    `SIGTERM drain: ${DRAIN_REQUESTS}/${DRAIN_REQUESTS} in-flight requests complete with HTTP 200`,
-    { ok, errors },
-    { ok: DRAIN_REQUESTS, errors: [] },
-  );
-  checks.expect(
-    `SIGTERM drain: the process exits with code 0 within ${DRAIN_EXIT_LIMIT_MS} ms`,
-    exit.code === 0 && exitMs <= DRAIN_EXIT_LIMIT_MS,
-    { code: exit.code, signal: exit.signal, exitMs },
-  );
-  return {
-    ready,
-    inFlight: DRAIN_REQUESTS,
-    ok,
-    errors,
-    lastResponseAfterSignalMs: answeredMs,
-    exitAfterSignalMs: exitMs,
-    exitCode: exit.code,
-    statuses: [...new Set(responses.map((entry) => entry.status))],
-    stderr: server.stderr().trim().slice(0, 300),
-    unreadRequests: await unreadRequestProbe(environment, dataset),
-  };
+  try {
+    const ready = await waitUntilReady(server, BOOT_LIMIT_MS);
+    checks.expect(
+      "Production boot (real subprocess) succeeds as a non-superuser member of reviews_app with a valid production config",
+      ready,
+      ready
+        ? "readyz 200"
+        : `No /readyz 200 within ${BOOT_LIMIT_MS} ms. ${Buffer.byteLength(server.stderr())} bytes of stderr withheld.`,
+    );
+    if (!ready) return { ready };
+    const health = await get(port, { method: "GET", path: "/healthz" });
+    const exported = await environment.deps.core.exportProfile(dataset.pilot.id);
+    const held = Array.from({ length: DRAIN_REQUESTS }, () =>
+      holdRequestOpen(
+        port,
+        adminCall({
+          secret: environment.secrets.adminHmac,
+          method: "POST",
+          path: "/v1/admin/profile/diff",
+          tenantId: dataset.pilot.id,
+          body: { proposal: exported.profile },
+        }),
+        agent,
+      ),
+    );
+    await Promise.all(held.map((entry) => entry.firstHalfSent));
+    await sleep(DRAIN_SETTLE_MS);
+    const signalledAt = performance.now();
+    server.child.kill("SIGTERM");
+    await sleep(DRAIN_SETTLE_MS);
+    const duringDrain = await get(port, { method: "GET", path: "/healthz" });
+    const stillRunning = server.child.exitCode === null;
+    for (const entry of held) entry.finish();
+    const responses = await Promise.all(held.map((entry) => entry.response));
+    const answeredMs = Math.round(performance.now() - signalledAt);
+    const exit = await exitWithin(server, DRAIN_EXIT_LIMIT_MS + 5_000);
+    const exitMs = Math.round(performance.now() - signalledAt);
+    const exitCode = exit?.code ?? null;
+    const ok = responses.filter((entry) => entry.status === 200).length;
+    const errors = responses.flatMap((entry) => (entry.error ? [entry.error] : []));
+    checks.equal(
+      "SIGTERM drain: the server answered /healthz before the signal",
+      health.status,
+      200,
+    );
+    checks.expect(
+      "SIGTERM drain: the process stays alive while requests are in flight and refuses new connections",
+      stillRunning && duringDrain.status === 0,
+      { stillRunning, newConnection: duringDrain.error ?? duringDrain.status },
+    );
+    checks.equal(
+      `SIGTERM drain: ${DRAIN_REQUESTS}/${DRAIN_REQUESTS} in-flight requests complete with HTTP 200`,
+      { ok, errors },
+      { ok: DRAIN_REQUESTS, errors: [] },
+    );
+    checks.expect(
+      `SIGTERM drain: the process exits with code 0 within ${DRAIN_EXIT_LIMIT_MS} ms`,
+      exitCode === 0 && exitMs <= DRAIN_EXIT_LIMIT_MS,
+      { code: exitCode, signal: exit?.signal ?? null, exitMs },
+    );
+    return {
+      ready,
+      inFlight: DRAIN_REQUESTS,
+      ok,
+      errors,
+      lastResponseAfterSignalMs: answeredMs,
+      exitAfterSignalMs: exitMs,
+      exitCode,
+      statuses: [...new Set(responses.map((entry) => entry.status))],
+      stderrBytes: Buffer.byteLength(server.stderr()),
+      secretEchoed: echoesSecret(server.stderr(), env),
+      unreadRequests: await unreadRequestProbe(environment, dataset),
+    };
+  } finally {
+    agent.destroy();
+    await server.stop();
+  }
 }
 
 async function unreadRequestProbe(environment: Environment, dataset: Dataset) {
   const port = await freePort();
-  const server = spawnServer(productionEnv(environment, port), port);
-  if (!(await waitUntilReady(server, 15_000))) {
-    server.child.kill("SIGKILL");
-    return { ran: false };
-  }
+  const server = spawnServer(productionEnv(environment, port), port, environment.cleanup);
   const agent = new Agent({ keepAlive: false, maxSockets: DRAIN_REQUESTS });
-  const sent = Array.from({ length: DRAIN_REQUESTS }, () =>
-    get(
-      port,
-      adminCall({
-        secret: environment.secrets.adminHmac,
-        method: "GET",
-        path: "/v1/admin/profile",
-        tenantId: dataset.pilot.id,
-      }),
-      agent,
-    ),
-  );
-  server.child.kill("SIGTERM");
-  const responses = await Promise.all(sent);
-  const exit = await Promise.race([
-    server.exited,
-    sleep(DRAIN_EXIT_LIMIT_MS).then(() => ({ code: null, signal: null })),
-  ]);
-  if (exit.code === null) server.child.kill("SIGKILL");
-  agent.destroy();
-  return {
-    ran: true,
-    sentWithSignal: DRAIN_REQUESTS,
-    answered200: responses.filter((entry) => entry.status === 200).length,
-    reset: responses.filter((entry) => entry.error !== null).length,
-    exitCode: exit.code,
-  };
+  try {
+    if (!(await waitUntilReady(server, BOOT_LIMIT_MS))) return { ran: false };
+    const sent = Array.from({ length: DRAIN_REQUESTS }, () =>
+      get(
+        port,
+        adminCall({
+          secret: environment.secrets.adminHmac,
+          method: "GET",
+          path: "/v1/admin/profile",
+          tenantId: dataset.pilot.id,
+        }),
+        agent,
+      ),
+    );
+    server.child.kill("SIGTERM");
+    const responses = await Promise.all(sent);
+    const exit = await exitWithin(server, DRAIN_EXIT_LIMIT_MS);
+    return {
+      ran: true,
+      sentWithSignal: DRAIN_REQUESTS,
+      answered200: responses.filter((entry) => entry.status === 200).length,
+      reset: responses.filter((entry) => entry.error !== null).length,
+      exitCode: exit?.code ?? null,
+    };
+  } finally {
+    agent.destroy();
+    await server.stop();
+  }
 }
 
-function pnpmAudit(args: readonly string[]) {
+function pnpmAudit(args: readonly string[], cleanup: CleanupStack) {
   return new Promise<{
     ran: boolean;
     vulnerabilities: Record<string, number>;
     dependencies: number;
     detail: string;
   }>((resolve) => {
-    execFile(
+    const child = execFile(
       "pnpm",
       ["audit", ...args, "--json"],
       { cwd: REPO_ROOT, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 },
       (_error, stdout) => {
+        void reap();
         try {
           const parsed = JSON.parse(stdout) as {
             metadata?: { vulnerabilities?: Record<string, number>; totalDependencies?: number };
@@ -484,16 +585,17 @@ function pnpmAudit(args: readonly string[]) {
         }
       },
     );
+    const reap = cleanup.defer("pnpm audit child", () => child.kill("SIGKILL"));
   });
 }
 
-async function auditChecks(checks: Checks) {
+async function auditChecks(checks: Checks, cleanup: CleanupStack) {
   const results: Record<string, Awaited<ReturnType<typeof pnpmAudit>>> = {};
   for (const [name, args] of [
     ["pnpm audit --prod", ["--prod"]],
     ["pnpm audit", []],
   ] as const) {
-    const result = await pnpmAudit(args);
+    const result = await pnpmAudit(args, cleanup);
     results[name] = result;
     checks.expect(
       `Supply chain: ${name} ran and returned counts`,
@@ -530,7 +632,7 @@ export async function runProductionSuite(
   await run("configRefusals", () => configRefusals(environment, checks));
   await run("bootRefusals", () => bootChecks(environment, checks));
   await run("sigtermDrain", () => drainCheck(environment, dataset, checks));
-  await run("audit", () => auditChecks(checks));
+  await run("audit", () => auditChecks(checks, environment.cleanup));
   return {
     id: "production",
     title: "Suite 4: production fail-closed boot, graceful SIGTERM drain and supply-chain audit",

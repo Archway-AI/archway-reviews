@@ -1,9 +1,23 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { summarizePlan } from "../../scripts/loadtest/explain.ts";
 import { integrityRows } from "../../src/store/reads.ts";
 import { createWorld, DAY, lead, reviewInput, type World } from "../support/world.ts";
 
 const BULK_REVIEWS = 30_000;
+
+interface PlanNode {
+  readonly "Node Type": string;
+  readonly "Index Name"?: string;
+  readonly "Relation Name"?: string;
+  readonly "Index Cond"?: string;
+  readonly "Actual Rows": number;
+  readonly "Actual Loops": number;
+  readonly Plans?: readonly PlanNode[];
+}
+
+function executedNodes(node: PlanNode | undefined): PlanNode[] {
+  if (!node || node["Actual Loops"] === 0) return [];
+  return [node, ...(node.Plans ?? []).flatMap(executedNodes)];
+}
 
 describe("integrity report indexes over PostgreSQL (migration 0024)", () => {
   let w: World;
@@ -61,37 +75,44 @@ describe("integrity report indexes over PostgreSQL (migration 0024)", () => {
     ]);
   });
 
-  it("reads a 7-day window of revisions and decisions by index range, with no Seq Scan on decision", async () => {
+  it("reads a 7-day window of revisions and decisions by tenant and time range on both indexes", async () => {
     const window = { from: new Date(w.clock.now().getTime() - 7 * DAY), to: w.clock.now() };
-    const client = await w.pool.connect();
-    let plan: ReturnType<typeof summarizePlan> | undefined;
-    try {
-      await integrityRows(
-        {
-          async query(text: string, values?: unknown[]) {
-            const explained = await client.query<{ "QUERY PLAN": unknown }>(
-              `explain (analyze, buffers, format json) ${text}`,
-              values,
-            );
-            plan = summarizePlan(explained.rows[0]?.["QUERY PLAN"], ["decision"]);
-            return { rows: [] };
-          },
-        } as unknown as Parameters<typeof integrityRows>[0],
-        tenantId,
-        window,
-      );
-    } finally {
-      client.release();
+    let root: PlanNode | undefined;
+    await integrityRows(
+      {
+        async query(text: string, values?: unknown[]) {
+          const explained = await w.pool.query<{ "QUERY PLAN": [{ Plan: PlanNode }] }>(
+            `explain (analyze, format json) ${text}`,
+            values,
+          );
+          root = explained.rows[0]?.["QUERY PLAN"][0].Plan;
+          return { rows: [] };
+        },
+      } as unknown as Parameters<typeof integrityRows>[0],
+      tenantId,
+      window,
+    );
+    const executed = executedNodes(root);
+    for (const [index, column] of [
+      ["review_revision_tenant_submitted", "submitted_at"],
+      ["decision_tenant_at", "at"],
+    ] as const) {
+      const scans = executed.filter((node) => node["Index Name"] === index);
+      expect(scans.map((node) => node["Node Type"])).toEqual([
+        expect.stringMatching(/^(Index Scan|Bitmap Index Scan)$/),
+      ]);
+      const condition = scans[0]?.["Index Cond"] ?? "";
+      expect(condition).toContain("(tenant_id = ");
+      expect(condition).toContain(`(${column} >= `);
+      expect(condition).toContain(`(${column} < `);
     }
-    expect(plan?.executedSeqScans).not.toContain("decision");
-    expect(plan?.indexesUsed).toEqual(
-      expect.arrayContaining(["review_revision_tenant_submitted", "decision_tenant_at"]),
-    );
-    expect(plan?.text).toMatch(
-      /Index Scan using review_revision_tenant_submitted on review_revision \(rows=168 /,
-    );
-    expect(plan?.text).toMatch(/Index Scan using decision_tenant_at on decision \(rows=168 /);
-    expect(plan?.rootRows).toBe(7 * 24);
+    expect(
+      executed.filter(
+        (node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "decision",
+      ),
+    ).toEqual([]);
+    expect(root?.["Actual Rows"]).toBe(7 * 24);
+    expect(root?.["Actual Loops"]).toBe(1);
   });
 
   it("returns the same report rows as before: one per revision in the window, for this tenant only", async () => {

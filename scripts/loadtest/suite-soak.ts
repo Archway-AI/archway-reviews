@@ -1,5 +1,6 @@
 import { availableParallelism, loadavg } from "node:os";
 import { monitorEventLoopDelay } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import type { Db } from "../../src/store/db.ts";
 import { findTopPublishedQuote, readRenderContext } from "../../src/store/checkout-cro.ts";
@@ -19,7 +20,6 @@ import {
   parseJson,
   runConcurrently,
   shopifyRenderCall,
-  sleep,
   summarizeLatency,
   type HttpCall,
   type HttpClient,
@@ -38,6 +38,7 @@ const PDP_IMPORT_P99_LIMIT_MS = 800;
 const VIRTUAL_CLIENTS = 32;
 const LOAD_THREADS = 4;
 const WORKER_TICK_MS = 2_000;
+const TICK_GAP_ALLOWANCE = 1.5;
 const RSS_GROWTH_LIMIT = 1.35;
 
 interface SoakShape {
@@ -485,15 +486,19 @@ function statusBreakdown(traffic: MergedTraffic) {
   };
 }
 
-function spawnLoadThread(input: SoakWorkerInput): Promise<SoakWorkerOutput> {
+function spawnLoadThread(input: SoakWorkerInput, cancel?: AbortSignal): Promise<SoakWorkerOutput> {
   return new Promise((resolve, reject) => {
     const thread = new Worker(new URL("./soak-worker.ts", import.meta.url), { workerData: input });
+    const terminate = () => void thread.terminate();
+    cancel?.addEventListener("abort", terminate, { once: true });
+    if (cancel?.aborted) terminate();
     let output: SoakWorkerOutput | undefined;
     thread.once("message", (message: SoakWorkerOutput) => {
       output = message;
     });
     thread.once("error", reject);
     thread.once("exit", (code) => {
+      cancel?.removeEventListener("abort", terminate);
       if (output) resolve(output);
       else reject(new Error(`Load thread ${input.workerIndex} exited with code ${code}`));
     });
@@ -512,6 +517,7 @@ export async function runSoakSuite(
   const soakSeconds = soakSecondsOverride ?? shape.soakSeconds;
   const durationMs = soakSeconds * 1000;
   const http = createHttpClient(environment.port, 16);
+  const closeHttp = environment.cleanup.defer("soak HTTP client", () => http.close());
 
   checks.equal(
     "Dataset: published reviews meet the mode's floor",
@@ -593,7 +599,8 @@ export async function runSoakSuite(
               count(*) filter (where wait_event_type = 'Lock')::int as waiting,
               count(*)::int as total
        from pg_stat_activity
-       where datname = current_database() and usename = 'reviews_app'`,
+       where datname = current_database() and usename = $1`,
+      [environment.database.appRole],
     );
     const row = rows[0];
     if (!row) return;
@@ -607,59 +614,94 @@ export async function runSoakSuite(
     pool.maxTotal = Math.max(pool.maxTotal, environment.appPool.totalCount);
     pool.maxIdle = Math.max(pool.maxIdle, environment.appPool.idleCount);
   };
-  const runTick = async () => {
-    const tickStarted = performance.now();
-    const summary = await environment.worker.runTick();
-    ticks.push({
-      ms: performance.now() - tickStarted,
-      errors: summary.errors,
-      tenants: summary.tenantsProcessed,
-    });
+  const abort = new AbortController();
+  const cancel = (error: unknown) => abort.abort(error);
+  const inFlight: Promise<unknown>[] = [];
+  const watch = <T>(work: Promise<T>): Promise<T> => {
+    inFlight.push(work);
+    work.catch(cancel);
+    return work;
   };
+  let tickInFlight: Promise<void> | undefined;
+  const runTick = () => {
+    tickInFlight ??= (async () => {
+      const tickStarted = performance.now();
+      try {
+        const summary = await environment.worker.runTick();
+        ticks.push({
+          ms: performance.now() - tickStarted,
+          errors: summary.errors,
+          tenants: summary.tenantsProcessed,
+        });
+      } finally {
+        tickInFlight = undefined;
+      }
+    })();
+    return tickInFlight;
+  };
+  const timers: NodeJS.Timeout[] = [];
+  let outputs: SoakWorkerOutput[];
+  let imports: ImportOutcome[];
+  let loadAverageAtStart: number[];
+  let serverLoopUtilization: number;
+  try {
+    const threads = Array.from({ length: LOAD_THREADS }, (_, workerIndex) =>
+      watch(
+        spawnLoadThread(
+          loadInput(workerIndex, VIRTUAL_CLIENTS / LOAD_THREADS, startAtEpochMs, durationMs),
+          abort.signal,
+        ),
+      ),
+    );
 
-  const threads = Array.from({ length: LOAD_THREADS }, (_, workerIndex) =>
-    spawnLoadThread(
-      loadInput(workerIndex, VIRTUAL_CLIENTS / LOAD_THREADS, startAtEpochMs, durationMs),
-    ),
-  );
+    await delay(Math.max(0, startAtEpochMs - Date.now()), undefined, { signal: abort.signal });
+    loadAverageAtStart = loadavg();
+    const loopUtilization = performance.eventLoopUtilization();
+    loopDelay.enable();
+    sampleMemory();
+    timers.push(
+      setInterval(sampleMemory, shape.memorySampleMs),
+      setInterval(() => void samplePg().catch(() => {}), 1_000),
+      setInterval(samplePool, 20),
+      setInterval(() => void runTick().catch(cancel), WORKER_TICK_MS),
+    );
+    void runTick().catch(cancel);
 
-  await sleep(Math.max(0, startAtEpochMs - Date.now()));
-  const loadAverageAtStart = loadavg();
-  const loopUtilization = performance.eventLoopUtilization();
-  loopDelay.enable();
-  sampleMemory();
-  const timers = [
-    setInterval(sampleMemory, shape.memorySampleMs),
-    setInterval(() => void samplePg().catch(() => {}), 1_000),
-    setInterval(samplePool, 20),
-    setInterval(() => void runTick().catch(() => {}), WORKER_TICK_MS),
-  ];
-  void runTick().catch(() => {});
-
-  const csv = okendoCsv(shape.csvRows);
-  const xml = powerReviewsXml(shape.xmlRows);
-  await sleep(durationMs * 0.25);
-  const imports = await Promise.all([
-    runImport(http, environment, dataset.pilot, "okendo", shape.csvRows, csv, startAtEpochMs),
-    runImport(
-      http,
-      environment,
-      dataset.pilot,
-      "powerreviews_xml",
-      shape.xmlRows,
-      xml,
-      startAtEpochMs,
-    ),
-  ]);
-
-  const outputs = await Promise.all(threads);
-  for (const timer of timers) clearInterval(timer);
-  sampleMemory();
-  loopDelay.disable();
-  const serverLoopUtilization =
-    Math.round(performance.eventLoopUtilization(loopUtilization).utilization * 1000) / 1000;
-  await environment.worker.runTick();
-  http.close();
+    const csv = okendoCsv(shape.csvRows);
+    const xml = powerReviewsXml(shape.xmlRows);
+    await delay(durationMs * 0.25, undefined, { signal: abort.signal });
+    const importing = watch(
+      Promise.all([
+        runImport(http, environment, dataset.pilot, "okendo", shape.csvRows, csv, startAtEpochMs),
+        runImport(
+          http,
+          environment,
+          dataset.pilot,
+          "powerreviews_xml",
+          shape.xmlRows,
+          xml,
+          startAtEpochMs,
+        ),
+      ]),
+    );
+    [outputs, imports] = await Promise.all([Promise.all(threads), importing]);
+    serverLoopUtilization =
+      Math.round(performance.eventLoopUtilization(loopUtilization).utilization * 1000) / 1000;
+    for (const timer of timers) clearInterval(timer);
+    sampleMemory();
+    loopDelay.disable();
+    await tickInFlight;
+    await environment.worker.runTick();
+  } catch (error) {
+    cancel(error);
+    throw abort.signal.reason;
+  } finally {
+    abort.abort();
+    for (const timer of timers) clearInterval(timer);
+    loopDelay.disable();
+    await closeHttp();
+    await Promise.allSettled([...inFlight, tickInFlight]);
+  }
 
   const traffic = mergeTraffic(outputs);
   const breakdown = statusBreakdown(traffic);
@@ -769,10 +811,15 @@ export async function runSoakSuite(
     rssLate <= rssEarly * RSS_GROWTH_LIMIT,
     `first third ${rssEarly.toFixed(1)} MB, last third ${rssLate.toFixed(1)} MB`,
   );
+  const meanTickMs = mean(ticks.map((tick) => tick.ms));
+  const expectedTicks = Math.max(
+    1,
+    Math.floor(durationMs / (meanTickMs + WORKER_TICK_MS * TICK_GAP_ALLOWANCE)),
+  );
   checks.expect(
-    "Worker: ticked through the soak",
-    ticks.length >= Math.floor(soakSeconds / 4),
-    `${ticks.length} ticks`,
+    "Worker: ticked through the soak without skipping an interval",
+    ticks.length >= expectedTicks,
+    `${ticks.length} ticks, mean ${Math.round(meanTickMs)} ms, expected at least ${expectedTicks}`,
   );
   checks.equal(
     "Worker: zero stage errors",
@@ -780,7 +827,7 @@ export async function runSoakSuite(
     { tickErrors: 0, stages: [] },
   );
   checks.expect(
-    "PostgreSQL: active reviews_app connections stay within the pool",
+    "PostgreSQL: active application-role connections stay within the pool",
     pgActivity.maxConnections <= environment.poolMax,
     `max ${pgActivity.maxConnections} connections, pool max ${environment.poolMax}`,
   );

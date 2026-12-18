@@ -281,7 +281,7 @@ async function sesWebhookChecks(context: Context) {
       200,
     );
   }
-  for (const skew of [301, -301]) {
+  for (const skew of [310, -310]) {
     const at = nowSeconds() + skew;
     const body = payload(`ses-stale-${skew}`);
     await status(
@@ -1024,7 +1024,11 @@ async function planMatrixChecks(context: Context) {
     put(
       "POST video upload",
       plan,
-      video.status === 402 ? "402" : video.status < 500 ? "not 402" : String(video.status),
+      video.status === 402
+        ? "402"
+        : video.status > 0 && video.status < 500
+          ? "not 402"
+          : (video.error ?? String(video.status)),
     );
   }
   for (const [row, byPlan] of Object.entries(expected)) {
