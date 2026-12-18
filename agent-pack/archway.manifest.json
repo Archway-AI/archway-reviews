@@ -17,8 +17,8 @@
       "sha256": "483427fdb365273f4399049c589f2a1a7d28f7c50811a09b3ee50d2bfba42173"
     },
     "reviews/config.example.json": {
-      "bytes": 5280,
-      "sha256": "5d80bcc52855d0f52a18fe07dafaf5e5a566e44e26766af70df464d5265bed37"
+      "bytes": 5244,
+      "sha256": "92696bea6217779368ce789a80f04a881f9374d0e1cda7cfcdfaf2b542c04b50"
     },
     "reviews/evals/config-pack-evals.json": {
       "bytes": 3337,

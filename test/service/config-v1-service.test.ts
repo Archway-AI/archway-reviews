@@ -90,7 +90,6 @@ function buildFullConfigFixture(shopDomain: string) {
             block: {
               type: "rating_banner" as const,
               scoreMode: "live" as const,
-              fallbackScore: "4.9",
               minReviewsToShow: 5,
               countFormat: "rounded_floor_plus" as const,
               countFloorStep: 100,
