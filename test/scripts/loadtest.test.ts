@@ -278,19 +278,52 @@ describe("loadtest cluster provisioning", () => {
     expect(writes(cluster.statements)).toEqual([]);
   });
 
-  it("drops the throwaway role when database creation fails", async () => {
+  it("drops only the throwaway role when database creation fails", async () => {
     const cluster = fakeCluster({ appRole: NOLOGIN_APP_ROLE, refuse: /^create database/ });
     const cleanup = new CleanupStack();
     await expect(provisionCluster(cluster.connect, names, cleanup)).rejects.toThrow(
       "refused by the fake cluster",
     );
     expect(await cleanup.unwind()).toEqual([]);
-    expect(writes(cluster.statements).slice(-2)).toEqual([
-      "drop database if exists reviews_loadtest_t with (force)",
-      "drop role if exists reviews_lt_t",
-    ]);
+    const written = writes(cluster.statements);
+    expect(written.some((statement) => /^drop database/i.test(statement))).toBe(false);
+    expect(written.at(-1)).toBe("drop role if exists reviews_lt_t");
     expect(cluster.statements.some((statement) => /alter role/i.test(statement))).toBe(false);
     expect(cluster.openConnections()).toBe(0);
+  });
+
+  it("waits for an in-flight acquisition during unwind and drops only resources that succeeded", async () => {
+    const cleanup = new CleanupStack();
+    const events: string[] = [];
+    let resolvePending: ((value: string) => void) | undefined;
+    const pending = new Promise<string>((resolve) => {
+      resolvePending = resolve;
+    });
+    const acquiring = cleanup.acquire(
+      "slow resource",
+      () => pending,
+      (value) => {
+        events.push(`released:${value}`);
+      },
+    );
+    const unwinding = cleanup.unwind();
+    expect(cleanup.isUnwinding).toBe(true);
+    await expect(
+      cleanup.acquire(
+        "late resource",
+        async () => {
+          events.push("should-not-create");
+          return "late";
+        },
+        () => {
+          events.push("should-not-release");
+        },
+      ),
+    ).rejects.toThrow("Refusing to acquire late resource");
+    resolvePending?.("ok");
+    await expect(acquiring).rejects.toThrow("Cleanup interrupted acquisition of slow resource");
+    expect(await unwinding).toEqual([]);
+    expect(events).toEqual(["released:ok"]);
   });
 
   it("reports a failed database drop and still drops the throwaway role", async () => {

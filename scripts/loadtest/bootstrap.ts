@@ -156,22 +156,30 @@ export async function provisionCluster(
       throw new Error(`Role ${APP_ROLE} exists with rolsuper or rolbypassrls. Refusing to use it.`);
     }
     if (!existing) {
-      cleanup.defer(`role ${APP_ROLE}`, asAdmin(`drop role if exists ${APP_ROLE}`));
-      await admin.query(
-        `create role ${APP_ROLE} nologin nosuperuser nocreatedb nocreaterole noinherit nobypassrls`,
+      await cleanup.acquire(
+        `role ${APP_ROLE}`,
+        () =>
+          admin.query(
+            `create role ${APP_ROLE} nologin nosuperuser nocreatedb nocreaterole noinherit nobypassrls`,
+          ),
+        asAdmin(`drop role if exists ${APP_ROLE}`),
       );
     }
-    cleanup.defer(`role ${names.role}`, asAdmin(`drop role if exists ${names.role}`));
-    await admin.query(
-      `create role ${names.role} login nosuperuser nocreatedb nocreaterole nobypassrls inherit
+    await cleanup.acquire(
+      `role ${names.role}`,
+      () =>
+        admin.query(
+          `create role ${names.role} login nosuperuser nocreatedb nocreaterole nobypassrls inherit
          password '${names.password}'`,
+        ),
+      asAdmin(`drop role if exists ${names.role}`),
     );
     await admin.query(`grant ${APP_ROLE} to ${names.role}`);
-    cleanup.defer(
+    await cleanup.acquire(
       `database ${names.database}`,
+      () => admin.query(`create database ${names.database}`),
       asAdmin(`drop database if exists ${names.database} with (force)`),
     );
-    await admin.query(`create database ${names.database}`);
   });
 }
 

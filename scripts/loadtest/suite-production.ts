@@ -259,6 +259,9 @@ interface ServerProcess {
 }
 
 function spawnServer(env: Env, port: number, cleanup: CleanupStack): ServerProcess {
+  if (cleanup.isUnwinding) {
+    throw new Error(`Cleanup already ran. Refusing to spawn production server on port ${port}.`);
+  }
   const child = spawn(process.execPath, [SERVER_ENTRY], {
     cwd: REPO_ROOT,
     env: { PATH: process.env.PATH ?? "", ...env },
@@ -274,12 +277,19 @@ function spawnServer(env: Env, port: number, cleanup: CleanupStack): ServerProce
     );
     child.once("exit", (code, signal) => resolve({ code, signal, spawnError: null }));
   });
-  const stop = cleanup.defer(`production server child on port ${port}`, async () => {
+  const terminate = async () => {
     if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
       child.kill("SIGKILL");
     }
     await exited;
-  });
+  };
+  let stop: () => Promise<void>;
+  try {
+    stop = cleanup.defer(`production server child on port ${port}`, terminate);
+  } catch (error) {
+    void terminate();
+    throw error;
+  }
   return { child, port, stderr: () => stderr, exited, stop };
 }
 
@@ -551,18 +561,27 @@ async function unreadRequestProbe(environment: Environment, dataset: Dataset) {
 }
 
 function pnpmAudit(args: readonly string[], cleanup: CleanupStack) {
+  if (cleanup.isUnwinding) {
+    return Promise.resolve({
+      ran: false,
+      vulnerabilities: {} as Record<string, number>,
+      dependencies: 0,
+      detail: "interrupted before audit spawn",
+    });
+  }
   return new Promise<{
     ran: boolean;
     vulnerabilities: Record<string, number>;
     dependencies: number;
     detail: string;
   }>((resolve) => {
+    let reap: (() => Promise<void>) | undefined;
     const child = execFile(
       "pnpm",
       ["audit", ...args, "--json"],
       { cwd: REPO_ROOT, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 },
-      (_error, stdout) => {
-        void reap();
+      (error, stdout, stderr) => {
+        if (reap) void reap();
         try {
           const parsed = JSON.parse(stdout) as {
             metadata?: { vulnerabilities?: Record<string, number>; totalDependencies?: number };
@@ -576,16 +595,36 @@ function pnpmAudit(args: readonly string[], cleanup: CleanupStack) {
             detail: "",
           });
         } catch {
+          const code =
+            error &&
+            "code" in error &&
+            (typeof error.code === "number" || typeof error.code === "string")
+              ? String(error.code)
+              : "none";
           resolve({
             ran: false,
             vulnerabilities: {},
             dependencies: 0,
-            detail: stdout.slice(0, 200),
+            detail: `audit output invalid (code=${code}, stdoutBytes=${Buffer.byteLength(stdout, "utf8")}, stderrBytes=${Buffer.byteLength(stderr, "utf8")})`,
           });
         }
       },
     );
-    const reap = cleanup.defer("pnpm audit child", () => child.kill("SIGKILL"));
+    const exited = new Promise<void>((done) => {
+      child.once("error", () => done());
+      child.once("exit", () => done());
+    });
+    const terminate = async () => {
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+      await exited;
+    };
+    try {
+      reap = cleanup.defer("pnpm audit child", terminate);
+    } catch {
+      void terminate();
+    }
   });
 }
 

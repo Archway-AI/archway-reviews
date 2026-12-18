@@ -10,7 +10,12 @@ interface Step {
 
 export class CleanupStack {
   readonly #steps: Step[] = [];
+  readonly #pending = new Set<Promise<void>>();
   #unwound: Promise<readonly CleanupFailure[]> | undefined;
+
+  get isUnwinding(): boolean {
+    return this.#unwound !== undefined;
+  }
 
   defer(resource: string, release: () => unknown): () => Promise<void> {
     if (this.#unwound) throw new Error(`Cleanup already ran. Refusing to track ${resource}.`);
@@ -30,8 +35,43 @@ export class CleanupStack {
     };
   }
 
+  async acquire<T>(
+    resource: string,
+    create: () => Promise<T>,
+    release: (value: T) => unknown,
+  ): Promise<T> {
+    if (this.#unwound) throw new Error(`Cleanup already ran. Refusing to acquire ${resource}.`);
+    const work = (async () => {
+      const value = await create();
+      const step: Step = {
+        resource,
+        run: async () => {
+          await release(value);
+        },
+      };
+      this.#steps.push(step);
+      if (this.#unwound) {
+        throw new Error(`Cleanup interrupted acquisition of ${resource}.`);
+      }
+      return value;
+    })();
+    const settled = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#pending.add(settled);
+    try {
+      return await work;
+    } finally {
+      this.#pending.delete(settled);
+    }
+  }
+
   unwind(): Promise<readonly CleanupFailure[]> {
     this.#unwound ??= (async () => {
+      while (this.#pending.size > 0) {
+        await Promise.all(this.#pending);
+      }
       const failures: CleanupFailure[] = [];
       for (let step = this.#steps.pop(); step; step = this.#steps.pop()) {
         try {
