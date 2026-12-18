@@ -129,10 +129,11 @@ export function normalizeShopAppReview(raw: unknown, now: Date): NormalizedImpor
   if (!Number.isFinite(submittedMs) || submittedMs > now.getTime()) return null;
   if (typeof r.verifiedPurchase !== "boolean") return null;
   // A verified purchase must name the order it maps to.
-  if (r.verifiedPurchase) {
-    if (typeof r.orderId !== "string" || !ORDER_ID.test(r.orderId)) return null;
-  } else if (r.orderId !== undefined && r.orderId !== null) {
-    if (typeof r.orderId !== "string" || !ORDER_ID.test(r.orderId)) return null;
+  let orderId: string | null = null;
+  if (r.verifiedPurchase || (r.orderId !== undefined && r.orderId !== null)) {
+    const order = typeof r.orderId === "string" ? ORDER_ID.exec(r.orderId) : null;
+    if (!order) return null;
+    orderId = order[1]!;
   }
   return {
     source: SHOP_APP_SOURCE,
@@ -154,6 +155,7 @@ export function normalizeShopAppReview(raw: unknown, now: Date): NormalizedImpor
     replyIsPublic: false,
     imageUrls: [],
     vendorVerifiedClaim: r.verifiedPurchase,
+    orderId,
   };
 }
 

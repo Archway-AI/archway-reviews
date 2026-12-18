@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createPublicQaAndAiHandler, createAdminQaAndAiHandler } from "../../src/api/qa-and-ai.ts";
 import { emailHmac } from "../../src/domain/email.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -8,6 +8,8 @@ import {
   validateReviewAttributes,
 } from "../../src/domain/qa-and-ai.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import * as qaStore from "../../src/store/qa-and-ai.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
 const post = (url: string, input: unknown) =>
@@ -223,7 +225,17 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
         new Request("https://reviews.example/v1/public/" + key + "/products/prod-1/summary-ai"),
       );
     expect((await get("unknown")).status).toBe(404);
+    // The public read compares a hash computed in SQL and never loads a review body.
+    const bodies = vi.spyOn(qaStore, "publishedReviews");
     const response = await get(publicKey);
+    expect(bodies).not.toHaveBeenCalled();
+    bodies.mockRestore();
+    const { fromSql, fromRows } = await withTenantTransaction(w.pool, id, async (db) => ({
+      fromSql: await qaStore.publishedInputHash(db, id, productId),
+      fromRows: hashSummaryInputs(await qaStore.publishedReviews(db, id, productId)),
+    }));
+    expect(fromSql).toBe(fromRows);
+    expect((await qa.getProductAiSummary(id, productId))?.inputHash).toBe(fromSql);
     expect(response.status).toBe(200);
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(await response.json()).toMatchObject({

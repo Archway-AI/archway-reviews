@@ -1,7 +1,7 @@
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import type { OutboxJob } from "../store/outbox.ts";
+import { DEFAULT_OUTBOX_LIST_LIMIT, maxOpenOutboxId, type OutboxJob } from "../store/outbox.ts";
 import { productSummary } from "../store/public.ts";
 import type { ReviewCore } from "./review-core.ts";
 
@@ -213,123 +213,149 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
     syncProductRating,
     revalidateTagsInChunks,
 
+    /**
+     * Reads the open jobs one bounded page at a time, oldest first, so a large backlog is never
+     * held in memory at once. Every page is attempted on every drain, so a job that keeps failing
+     * cannot hold back the jobs behind it. A drain stops at the newest job that was open when it
+     * started, so a tenant whose jobs keep arriving cannot hold the shared worker.
+     */
     async drainOutbox(tenantId, options) {
-      const jobs = await core.outbox(tenantId, { open: true });
-      if (jobs.length === 0) return 0;
-
-      const doneIds: string[] = [];
       const failures: unknown[] = [];
 
-      /** Runs `fn` once for a group of jobs; acks the group only if it resolves. */
-      async function runGroup(group: readonly OutboxJob[], fn: () => Promise<unknown>) {
-        if (group.length === 0) return;
-        try {
-          await fn();
-          for (const job of group) doneIds.push(job.id);
-        } catch (error) {
-          failures.push(error);
-        }
-      }
-      async function runTagBatches(
-        group: readonly OutboxJob[],
-        tagsFor: (job: OutboxJob) => string[],
-        send: (tags: readonly string[]) => Promise<void>,
-        limit: number,
-      ) {
-        const confirmed = new Set<string>();
-        const batch = new Set<string>();
-        async function flush() {
-          await send([...batch]);
-          for (const tag of batch) confirmed.add(tag);
-          batch.clear();
-        }
+      async function drainPage(jobs: readonly OutboxJob[]): Promise<number> {
+        const doneIds: string[] = [];
 
-        try {
-          for (const job of group) {
-            const tags = [...new Set(tagsFor(job))].filter(
-              (tag) => !confirmed.has(tag) && !batch.has(tag),
-            );
-            // Keep each job in one request when it fits. Larger jobs must confirm every chunk.
-            if (batch.size && batch.size + tags.length > limit) await flush();
-            for (const tag of tags) {
-              batch.add(tag);
-              if (batch.size === limit) await flush();
-            }
+        /** Runs `fn` once for a group of jobs; acks the group only if it resolves. */
+        async function runGroup(group: readonly OutboxJob[], fn: () => Promise<unknown>) {
+          if (group.length === 0) return;
+          try {
+            await fn();
+            for (const job of group) doneIds.push(job.id);
+          } catch (error) {
+            failures.push(error);
           }
-          if (batch.size) await flush();
-        } catch (error) {
-          failures.push(error);
+        }
+        async function runTagBatches(
+          group: readonly OutboxJob[],
+          tagsFor: (job: OutboxJob) => string[],
+          send: (tags: readonly string[]) => Promise<void>,
+          limit: number,
+        ) {
+          const confirmed = new Set<string>();
+          const batch = new Set<string>();
+          async function flush() {
+            await send([...batch]);
+            for (const tag of batch) confirmed.add(tag);
+            batch.clear();
+          }
+
+          try {
+            for (const job of group) {
+              const tags = [...new Set(tagsFor(job))].filter(
+                (tag) => !confirmed.has(tag) && !batch.has(tag),
+              );
+              // Keep each job in one request when it fits. Larger jobs must confirm every chunk.
+              if (batch.size && batch.size + tags.length > limit) await flush();
+              for (const tag of tags) {
+                batch.add(tag);
+                if (batch.size === limit) await flush();
+              }
+            }
+            if (batch.size) await flush();
+          } catch (error) {
+            failures.push(error);
+          }
+
+          for (const job of group) {
+            if (tagsFor(job).every((tag) => confirmed.has(tag))) doneIds.push(job.id);
+          }
         }
 
-        for (const job of group) {
-          if (tagsFor(job).every((tag) => confirmed.has(tag))) doneIds.push(job.id);
+        function byProduct(kind: OutboxJob["kind"]): Map<string, OutboxJob[]> {
+          const map = new Map<string, OutboxJob[]>();
+          for (const job of jobs) {
+            if (job.kind !== kind || job.productId === null) continue;
+            const group = map.get(job.productId);
+            if (group) group.push(job);
+            else map.set(job.productId, [job]);
+          }
+          return map;
         }
-      }
+        const ofKind = (kind: OutboxJob["kind"]) => jobs.filter((j) => j.kind === kind);
 
-      function byProduct(kind: OutboxJob["kind"]): Map<string, OutboxJob[]> {
-        const map = new Map<string, OutboxJob[]>();
+        // Product-less rating/widget jobs have no external effect to wait for.
+        // When a tenant is uninstalled (`skipHostMetafields`), host-side metafield writes can no
+        // longer authenticate against the uninstalled store, so acknowledge ONLY those host-only
+        // jobs while still executing & confirming CDN purges and storefront revalidation.
         for (const job of jobs) {
-          if (job.kind !== kind || job.productId === null) continue;
-          map.set(job.productId, [...(map.get(job.productId) ?? []), job]);
+          const productScoped =
+            job.kind === "sync_rating" || job.kind === "rewrite_widget_metafield";
+          if (productScoped && (job.productId === null || options?.skipHostMetafields)) {
+            doneIds.push(job.id);
+          }
         }
-        return map;
-      }
-      const ofKind = (kind: OutboxJob["kind"]) => jobs.filter((j) => j.kind === kind);
 
-      // Product-less rating/widget jobs have no external effect to wait for.
-      // When a tenant is uninstalled (`skipHostMetafields`), host-side metafield writes can no
-      // longer authenticate against the uninstalled store, so acknowledge ONLY those host-only
-      // jobs while still executing & confirming CDN purges and storefront revalidation.
-      for (const job of jobs) {
-        const productScoped = job.kind === "sync_rating" || job.kind === "rewrite_widget_metafield";
-        if (productScoped && (job.productId === null || options?.skipHostMetafields)) {
-          doneIds.push(job.id);
-        }
-      }
-
-      const {
-        writeHostMetafields,
-        writeWidgetMetafield,
-        onProductErased,
-        purgeCdn,
-        revalidateStorefront,
-      } = deps;
-      if (!options?.skipHostMetafields && writeHostMetafields) {
-        for (const [productId, group] of byProduct("sync_rating")) {
-          await runGroup(group, () => syncProductRating(tenantId, productId));
-        }
-      }
-      if (!options?.skipHostMetafields && (writeWidgetMetafield || onProductErased)) {
-        for (const [productId, all] of byProduct("rewrite_widget_metafield")) {
-          const erase = all.some((job) => job.cause === "erase") ? onProductErased : undefined;
-          // Without a widget writer, only the erase jobs have work to confirm.
-          const group = writeWidgetMetafield ? all : all.filter((job) => job.cause === "erase");
-          await runGroup(group, async () => {
-            await writeWidgetMetafield?.({ tenantId, productId });
-            await erase?.(tenantId, productId);
-          });
-        }
-      }
-      if (purgeCdn) {
-        await runTagBatches(
-          ofKind("purge_cdn"),
-          purgeKeysFor,
+        const {
+          writeHostMetafields,
+          writeWidgetMetafield,
+          onProductErased,
           purgeCdn,
-          purgeCdn.maxTagsPerRequest ?? Infinity,
-        );
-      }
-      if (revalidateStorefront) {
-        await runTagBatches(
-          ofKind("revalidate_storefront"),
-          revalidateTagsFor,
           revalidateStorefront,
-          REVALIDATE_TAG_CHUNK_SIZE,
-        );
+        } = deps;
+        if (!options?.skipHostMetafields && writeHostMetafields) {
+          for (const [productId, group] of byProduct("sync_rating")) {
+            await runGroup(group, () => syncProductRating(tenantId, productId));
+          }
+        }
+        if (!options?.skipHostMetafields && (writeWidgetMetafield || onProductErased)) {
+          for (const [productId, all] of byProduct("rewrite_widget_metafield")) {
+            const erase = all.some((job) => job.cause === "erase") ? onProductErased : undefined;
+            // Without a widget writer, only the erase jobs have work to confirm.
+            const group = writeWidgetMetafield ? all : all.filter((job) => job.cause === "erase");
+            await runGroup(group, async () => {
+              await writeWidgetMetafield?.({ tenantId, productId });
+              await erase?.(tenantId, productId);
+            });
+          }
+        }
+        if (purgeCdn) {
+          await runTagBatches(
+            ofKind("purge_cdn"),
+            purgeKeysFor,
+            purgeCdn,
+            purgeCdn.maxTagsPerRequest ?? Infinity,
+          );
+        }
+        if (revalidateStorefront) {
+          await runTagBatches(
+            ofKind("revalidate_storefront"),
+            revalidateTagsFor,
+            revalidateStorefront,
+            REVALIDATE_TAG_CHUNK_SIZE,
+          );
+        }
+
+        if (doneIds.length > 0) await core.markOutboxDone(tenantId, doneIds);
+        return doneIds.length;
       }
 
-      if (doneIds.length > 0) await core.markOutboxDone(tenantId, doneIds);
+      const throughId = await withTenantTransaction(pool, tenantId, (db) =>
+        maxOpenOutboxId(db, tenantId),
+      );
+      let done = 0;
+      let afterId: string | undefined;
+      for (;;) {
+        const jobs = await core.outbox(tenantId, {
+          open: true,
+          throughId,
+          ...(afterId === undefined ? {} : { afterId }),
+        });
+        if (jobs.length > 0) done += await drainPage(jobs);
+        if (jobs.length < DEFAULT_OUTBOX_LIST_LIMIT) break;
+        afterId = jobs.at(-1)!.id;
+      }
       if (failures.length > 0) throw failures[0];
-      return doneIds.length;
+      return done;
     },
   };
 }

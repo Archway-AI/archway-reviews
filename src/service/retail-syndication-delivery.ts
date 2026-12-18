@@ -46,6 +46,8 @@ export const DEFAULT_SYNDICATION_DISPATCH_LIMIT = 10;
 const MAX_SYNDICATION_DISPATCH_LIMIT = 100;
 /** A claimed delivery is hidden from other dispatchers this long; must exceed the HTTP timeout. */
 export const SYNDICATION_DISPATCH_LEASE_MS = 120_000;
+/** One worker serves every tenant in turn, so a tenant with a slow partner gets a bounded share. */
+export const DEFAULT_SYNDICATION_MAX_TICK_MS = 20_000;
 
 // ---------------------------------------------------------------------------------------------
 // Transport
@@ -362,6 +364,8 @@ export interface RetailSyndicationDeliveryDeps {
   readonly httpsRequestImpl?: typeof nodeHttpsRequest;
   readonly resolveHostIps?: (hostname: string) => Promise<readonly string[]>;
   readonly timeoutMs?: number;
+  /** How long one `dispatchDueDeliveries` call may keep starting deliveries for its tenant. */
+  readonly maxTickMs?: number;
 }
 
 export type RetailSyndicationDeliveryService = ReturnType<
@@ -372,6 +376,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
   const { pool, keyring, clock, syndicationFeed } = deps;
   const transport = deps.transportImpl ?? createPinnedSyndicationTransport(deps.httpsRequestImpl);
   const resolveHostIps = deps.resolveHostIps ?? defaultResolveHostIps;
+  const maxTickMs = deps.maxTickMs ?? DEFAULT_SYNDICATION_MAX_TICK_MS;
   const timeoutMs = Math.min(
     deps.timeoutMs ?? DEFAULT_SYNDICATION_TIMEOUT_MS,
     SYNDICATION_DISPATCH_LEASE_MS / 2,
@@ -587,12 +592,31 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           `select pg_advisory_xact_lock(hashtextextended($1::text || ':retail_target:' || $2, 0))`,
           [tenantId, input.partner],
         );
-        const existing = await db.query<{ id: string }>(
-          `select id from retail_syndication_target
+        const existing = await db.query<{
+          id: string;
+          endpointUrl: string;
+          authHeaderName: string;
+          hasCredential: boolean;
+        }>(
+          `select id, endpoint_url as "endpointUrl", auth_header_name as "authHeaderName",
+             credential_ciphertext is not null as "hasCredential"
+           from retail_syndication_target
            where tenant_id = $1 and partner = $2 for update`,
           [tenantId, input.partner],
         );
-        const targetId = existing.rows[0]?.id ?? randomUUID();
+        const stored = existing.rows[0];
+        // A kept credential must never follow the target to another host or header.
+        if (
+          stored?.hasCredential &&
+          input.credential === undefined &&
+          (new URL(stored.endpointUrl).origin !== new URL(input.endpointUrl).origin ||
+            stored.authHeaderName !== input.authHeaderName)
+        ) {
+          throw new ReviewError("invalid_content", {
+            reason: "credential_required_on_endpoint_change",
+          });
+        }
+        const targetId = stored?.id ?? randomUUID();
         const sealed =
           typeof input.credential === "string"
             ? sealCredential(keyring, tenantId, targetId, input.partner, input.credential)
@@ -813,7 +837,21 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       let delivered = 0;
       let retried = 0;
       let deadLettered = 0;
-      for (const row of claimed) {
+      for (const [index, row] of claimed.entries()) {
+        if (clock.now().getTime() - claimedAt.getTime() >= maxTickMs) {
+          // Out of time. Hand the rows not started back, so the next tick takes them at once
+          // and they do not wait out the lease.
+          const unstarted = claimed.slice(index).map((r) => r.id);
+          await run(tenantId, (db) =>
+            db.query(
+              `update retail_syndication_delivery set next_attempt_at = $4
+               where tenant_id = $1 and id = any($2::uuid[]) and next_attempt_at = $3
+                 and status in ('pending', 'failed')`,
+              [tenantId, unstarted, leaseUntil, clock.now()],
+            ),
+          );
+          break;
+        }
         // Rows run one at a time, so renew this row's lease before its attempt. If another
         // dispatcher took it after the batch lease ran out, leave it to that dispatcher.
         const hold = holdLease(tenantId, row.id, leaseUntil);

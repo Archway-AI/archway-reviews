@@ -1,6 +1,8 @@
 // §2.5: a decision and its propagation jobs are written in one transaction. R6 consumes the
 // outbox; R1 only records it. Machine 3 (feed) moves with the same decision.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createRatingSyncService } from "../../src/service/rating-sync.ts";
+import { DEFAULT_OUTBOX_LIST_LIMIT } from "../../src/store/outbox.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
 const input = (productId = "p-1") =>
@@ -202,5 +204,83 @@ describe("outbox and feed state", () => {
       open.map((j) => j.id),
     );
     expect(await w.core.outbox(t.id, { open: true })).toEqual([]);
+  });
+
+  it("reads the outbox in bounded pages and still drains a backlog larger than one page", async () => {
+    const t = await w.tenant();
+    const { reviewId } = await w.core.submitReview(t.id, input("p-backlog"));
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "b-1");
+    await w.pool.query(
+      `insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
+       select $1, $2, 'purge_cdn', 'p-backlog', 'publish',
+         jsonb_build_object('surrogateKeys', jsonb_build_array('review:' || n)), $3
+       from generate_series(1, 700) n`,
+      [t.id, reviewId, w.clock.now()],
+    );
+
+    const firstPage = await w.core.outbox(t.id, { open: true });
+    expect(firstPage).toHaveLength(DEFAULT_OUTBOX_LIST_LIMIT);
+    const two = await w.core.outbox(t.id, { open: true, limit: 2 });
+    expect(two.map((job) => job.id)).toEqual(firstPage.slice(0, 2).map((job) => job.id));
+    const rest = await w.core.outbox(t.id, { open: true, afterId: firstPage.at(-1)!.id });
+    expect(rest).toHaveLength(704 - DEFAULT_OUTBOX_LIST_LIMIT);
+    expect(BigInt(rest[0]!.id)).toBeGreaterThan(BigInt(firstPage.at(-1)!.id));
+
+    // Only the CDN is configured, so the host and storefront jobs stay open on every drain.
+    // The drain still reaches every purge behind them, on both pages, in one call.
+    const purged: string[] = [];
+    const sync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      purgeCdn: async (keys) => {
+        purged.push(...keys);
+      },
+    });
+    expect(await sync.drainOutbox(t.id)).toBe(701);
+    expect(new Set(purged).size).toBeGreaterThanOrEqual(700);
+    expect((await w.core.outbox(t.id, { open: true })).map((job) => job.kind).toSorted()).toEqual([
+      "revalidate_storefront",
+      "rewrite_widget_metafield",
+      "sync_rating",
+    ]);
+  });
+
+  it("stops a drain at the newest job that was open when it started", async () => {
+    const t = await w.tenant();
+    const { reviewId } = await w.core.submitReview(t.id, input("p-arrivals"));
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "a-1");
+    const arrive = (from: number) =>
+      w.pool.query(
+        `insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
+         select $1, $2, 'purge_cdn', 'p-arrivals', 'publish',
+           jsonb_build_object('surrogateKeys', jsonb_build_array('arrival:' || n)), $3
+         from generate_series($4::int, $4::int + $5::int - 1) n`,
+        [t.id, reviewId, w.clock.now(), from, DEFAULT_OUTBOX_LIST_LIMIT],
+      );
+    await arrive(0);
+    const openAtStart = await w.core.outbox(t.id, { open: true, limit: 1000 });
+    const maxIdAtStart = BigInt(openAtStart.at(-1)!.id);
+
+    // Every purge is followed by a full page of new jobs, so an uncapped drain never ends.
+    let purges = 0;
+    const sync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      purgeCdn: async () => {
+        purges += 1;
+        if (purges > 10) throw new Error("the drain ran past the jobs open at its start");
+        await arrive(purges * DEFAULT_OUTBOX_LIST_LIMIT);
+      },
+    });
+    // The 500 seeded purges and the publish's own purge. The other publish jobs have no adapter.
+    expect(await sync.drainOutbox(t.id)).toBe(DEFAULT_OUTBOX_LIST_LIMIT + 1);
+    expect(purges).toBe(2);
+
+    const left = await w.core.outbox(t.id, { open: true, limit: 5000 });
+    const arrived = left.filter((job) => BigInt(job.id) > maxIdAtStart);
+    expect(arrived).toHaveLength(2 * DEFAULT_OUTBOX_LIST_LIMIT);
+    expect(left.length - arrived.length).toBe(3);
   });
 });

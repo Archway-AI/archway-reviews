@@ -1,19 +1,28 @@
 import { createHmac, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
+  SHOPIFY_DEPLOYMENT,
   Secret,
   createFetchRouter,
   createMemoryTokenCustody,
+  parseTenantKey,
   shopifyHost,
+  type ShopDomain,
+  type TokenRecord,
 } from "@archwayai/host-kit";
 import { CaptureMailProvider } from "@archwayai/sender-port";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createAdminExperimentsHandler } from "../../src/api/checkout-blocks.ts";
 import { createCollectionHandler } from "../../src/api/collection.ts";
 import { createCustomerAccountReviewsHandler } from "../../src/api/customer-account.ts";
 import { createPublicReadHandler } from "../../src/api/public-read.ts";
 import { verifyCollectionLinkToken } from "../../src/domain/collection-link.ts";
-import { csvRecords, parsePowerReviewsXml } from "../../src/domain/import-key.ts";
+import {
+  csvRecords,
+  parsePowerReviewsXml,
+  type NormalizedImportRow,
+} from "../../src/domain/import-key.ts";
 import { validateIncentiveProgramInput } from "../../src/domain/incentives.ts";
 import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
 import { inspectAndSanitizeImage, inspectVideoUpload } from "../../src/domain/media-upload.ts";
@@ -21,11 +30,16 @@ import { prepareOutboundPayload } from "../../src/domain/outbound-webhooks.ts";
 import { redactPiiForAi } from "../../src/domain/qa-and-ai.ts";
 import { validateHttpsMediaUrl } from "../../src/domain/ssrf.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
-import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
+import {
+  composeReviewsApp,
+  createNodeReviewsServer,
+  databaseRoleProblems,
+} from "../../src/runtime/server.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { createCollectionService } from "../../src/service/collection.ts";
 import { createGoogleFeedService } from "../../src/service/google-feed.ts";
 import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
+import { createImportService } from "../../src/service/importers.ts";
 import { createIncentiveService } from "../../src/service/incentives.ts";
 import { createInMemoryMediaStorage } from "../../src/service/media-storage.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
@@ -41,6 +55,7 @@ import {
 } from "../../src/service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
+import { deletePreRedactionGrant } from "../../src/store/token-custody.ts";
 import { agent, createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
 const SHOPIFY_SECRET = "shpss_security_hardening_test_secret";
@@ -62,6 +77,43 @@ function signedShopifyWebhook(params: {
       "x-shopify-webhook-id": params.webhookId,
       "x-shopify-api-version": "2026-10",
     },
+  };
+}
+
+function hostToken(grantId: string, obtainedAt: Date): TokenRecord {
+  return {
+    mode: "non-expiring",
+    shop: "sec-grant.myshopify.com" as ShopDomain,
+    host: "shopify",
+    deployment: SHOPIFY_DEPLOYMENT,
+    accessToken: new Secret(`shpat_${grantId}`),
+    scopes: ["read_orders"],
+    obtainedAt,
+    grantId,
+  };
+}
+
+function shopAppRow(orderId: string | null): NormalizedImportRow {
+  return {
+    source: "shop_app",
+    sourceId: "sa-redact-1",
+    subjectKind: "product",
+    productId: "prod-sa",
+    productHandle: null,
+    sku: null,
+    title: null,
+    body: "Bought it in the Shop app.",
+    rating: 4,
+    submittedAt: new Date("2026-11-21T10:00:00.000Z"),
+    authorName: "Noor",
+    authorEmail: null,
+    sourceStatus: "pending",
+    replyBody: null,
+    replyDate: null,
+    replyIsPublic: true,
+    imageUrls: [],
+    vendorVerifiedClaim: false,
+    orderId,
   };
 }
 
@@ -305,6 +357,93 @@ describe("PR #16 security audit hardening suite", () => {
     }
   });
 
+  it("leaves no public table without ENABLE and FORCE row level security, except schema_migrations and tenant", async () => {
+    const unprotected = `select relname from pg_class
+      where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace
+        and relname not in ('schema_migrations', 'tenant')
+        and not (relrowsecurity and relforcerowsecurity)
+      order by relname`;
+    expect((await w.pool.query(unprotected)).rows).toEqual([]);
+
+    // The query does report a table that has ENABLE without FORCE.
+    const client = await w.pool.connect();
+    try {
+      await client.query("begin");
+      await client.query("create table rls_probe (id int)");
+      await client.query("alter table rls_probe enable row level security");
+      expect((await client.query(unprotected)).rows).toEqual([{ relname: "rls_probe" }]);
+    } finally {
+      await client.query("rollback");
+      client.release();
+    }
+  });
+
+  it("grants the app role every table and tenant lookup through scripts/grant-app-role.sql, without delete on the video cleanup queue or writes to schema_migrations", async () => {
+    const script = readFileSync(
+      new URL("../../scripts/grant-app-role.sql", import.meta.url),
+      "utf8",
+    );
+    await w.pool.query(`
+      do $$
+      begin
+        if not exists (select 1 from pg_roles where rolname = 'reviews_app') then
+          create role reviews_app nologin nosuperuser nocreatedb nocreaterole nobypassrls;
+        end if;
+      exception when duplicate_object or unique_violation then null;
+      end $$;`);
+    // A database set up from the earlier runbook has delete on every table.
+    await w.pool.query("grant delete on public.review_media_video_cleanup to reviews_app");
+    await w.pool.query("grant insert, update, delete on public.schema_migrations to reviews_app");
+    await w.pool.query(script);
+    await w.pool.query(script);
+
+    const { rows } = await w.pool.query<{ relname: string; usable: boolean; deletable: boolean }>(
+      `select relname,
+         has_table_privilege('reviews_app', oid, 'select')
+           and has_table_privilege('reviews_app', oid, 'insert')
+           and has_table_privilege('reviews_app', oid, 'update') as usable,
+         has_table_privilege('reviews_app', oid, 'delete') as deletable
+       from pg_class where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace`,
+    );
+    expect(rows.length).toBeGreaterThan(50);
+    expect(rows.filter((row) => !row.usable).map((row) => row.relname)).toEqual([
+      "schema_migrations",
+    ]);
+    expect(
+      rows
+        .filter((row) => !row.deletable)
+        .map((row) => row.relname)
+        .toSorted(),
+    ).toEqual(["review_media_video_cleanup", "schema_migrations"]);
+    // The app reads the migration ledger and has no way to rewrite it.
+    const ledger = await w.pool.query<{ privilege: string; held: boolean }>(
+      `select privilege, has_table_privilege('reviews_app', 'public.schema_migrations', privilege) as held
+       from unnest(array['select', 'insert', 'update', 'delete']) as privilege`,
+    );
+    expect(ledger.rows).toEqual([
+      { privilege: "select", held: true },
+      { privilege: "insert", held: false },
+      { privilege: "update", held: false },
+      { privilege: "delete", held: false },
+    ]);
+    const sequences = await w.pool.query(
+      `select sequencename from pg_sequences
+       where schemaname = 'public'
+         and not has_sequence_privilege('reviews_app', format('%I.%I', schemaname, sequencename), 'usage')`,
+    );
+    expect(sequences.rowCount).toBe(0);
+
+    // The startup check accepts the role, with video processing on.
+    const client = await w.pool.connect();
+    try {
+      await client.query("set role reviews_app");
+      expect(await databaseRoleProblems(client, { video: true })).toEqual([]);
+    } finally {
+      await client.query("reset role");
+      client.release();
+    }
+  });
+
   it("enforces append-only triggers (blocks column tampering under reviews.erasing=on, TRUNCATE, and policy mutation)", async () => {
     const { id: tenantId } = await w.tenant("sec-append-only.myshopify.com");
     const { reviewId } = await w.core.submitReview(
@@ -491,6 +630,12 @@ describe("PR #16 security audit hardening suite", () => {
       topic: "review.submitted",
       payload: { reviewId, customerId: "cust-gdpr-1", orderId: "ord-gdpr-1" },
     });
+    // The checkout conversion payload names the order `order_id`, and nothing else ties it to the buyer.
+    await webhooks.enqueueEvent(tenantId, {
+      eventId: "ev-gdpr-2",
+      topic: "review.submitted",
+      payload: { order_id: "ord-gdpr-1", order_total_cents: 2500 },
+    });
     await withTenantTransaction(w.pool, tenantId, async (db) => {
       await db.query(
         `insert into product_ai_summary
@@ -537,6 +682,9 @@ describe("PR #16 security audit hardening suite", () => {
       appOrigin: "https://reviews.example.com",
       router: createFetchRouter(),
     });
+    const custody = createMemoryTokenCustody();
+    const custodyGet = vi.spyOn(custody, "get");
+    const custodyDelete = vi.spyOn(custody, "delete");
     const bridge = createHostWebhookBridge({
       host,
       pool: w.pool,
@@ -545,7 +693,7 @@ describe("PR #16 security audit hardening suite", () => {
       cro,
       qaAndAi,
       incentives,
-      custody: createMemoryTokenCustody(),
+      custody,
       clock: w.clock,
     });
 
@@ -584,7 +732,10 @@ describe("PR #16 security audit hardening suite", () => {
     }>("select payload_json, status from outbound_webhook_delivery where tenant_id = $1", [
       tenantId,
     ]);
-    expect(whDelivery.rows[0]).toEqual({ payload_json: {}, status: "dead_letter" });
+    expect(whDelivery.rows).toEqual([
+      { payload_json: {}, status: "dead_letter" },
+      { payload_json: {}, status: "dead_letter" },
+    ]);
 
     const croAttr = await w.pool.query(
       "select 1 from checkout_cro_order_attribution where tenant_id = $1 and order_id = 'ord-gdpr-1'",
@@ -621,8 +772,12 @@ describe("PR #16 security audit hardening suite", () => {
       (await w.pool.query("select 1 from product_question where tenant_id = $1", [tenantId]))
         .rowCount,
     ).toBe(1);
+    // A refused redaction leaves the host token in custody.
+    expect(custodyDelete).not.toHaveBeenCalled();
 
     await requests.handleAppUninstalled(tenantId);
+    const grant = { tenant: custodyGet.mock.calls[0]![0].tenant, app: "reviews" };
+    await custody.put(grant, hostToken("grant-gdpr", w.clock.now()));
     const shopRedactAfter = signedShopifyWebhook({
       topic: "shop/redact",
       shopDomain: shop,
@@ -634,6 +789,10 @@ describe("PR #16 security audit hardening suite", () => {
       (await w.pool.query("select 1 from product_question where tenant_id = $1", [tenantId]))
         .rowCount,
     ).toBe(0);
+    // The accepted redaction deletes the grant the receiver reads the host token from.
+    expect(custodyDelete).toHaveBeenCalledTimes(1);
+    expect(custodyDelete).toHaveBeenCalledWith(grant, { grantId: "grant-gdpr" });
+    expect(await custody.get(grant)).toBeUndefined();
     expect(
       (
         await w.pool.query("select 1 from outbound_webhook_endpoint where tenant_id = $1", [
@@ -641,6 +800,244 @@ describe("PR #16 security audit hardening suite", () => {
         ])
       ).rowCount,
     ).toBe(0);
+  });
+
+  it("fills a replayed Shop App review's order id, and customers/redact with no listed orders erases the customer's stored orders", async () => {
+    const shop = "sec-redact-orders.myshopify.com";
+    const { id: tenantId } = await w.tenant(shop);
+    const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(5) }, "k1");
+    const core = createReviewCore({ pool: w.pool, clock: w.clock, keyring });
+    const cro = createCheckoutCroService({
+      pool: w.pool,
+      clock: w.clock,
+      core,
+      tenantSecret: () => "cro-redact-orders-secret",
+    });
+    const requests = createRequestService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core,
+      mailProvider: new CaptureMailProvider(),
+      senderHmacSecret: "sender-redact-orders-32bytes!!!!",
+      appBaseUrl: "https://reviews.example.com",
+    });
+    const importer = createImportService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core,
+      resolveProductId: ({ productId }) => productId,
+    });
+    await requests.recordOrderCreated(tenantId, {
+      orderId: "7001",
+      customerId: "cust-sa-1",
+      email: "shop-app-buyer@example.com",
+      displayName: "Noor",
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [{ lineItemId: "li-sa-1", productId: "prod-sa", title: "Lamp", imageUrl: null }],
+    });
+
+    // Shop sends the review first without its order, then replays it with the order.
+    const first = await importer.importNormalizedRows(tenantId, {
+      source: "shop_app",
+      fileHash: "shop-app-redact-1",
+      rows: [shopAppRow(null)],
+      existingRefMode: "noop",
+    });
+    expect(first.counts).toMatchObject({ created: 1, merged: 0 });
+    const replay = await importer.importNormalizedRows(tenantId, {
+      source: "shop_app",
+      fileHash: "shop-app-redact-2",
+      rows: [shopAppRow("7001")],
+      existingRefMode: "noop",
+    });
+    expect(replay.counts).toMatchObject({ created: 0, merged: 1, remoderationOpened: 0 });
+    const review = async () =>
+      (
+        await w.pool.query<{ state: string; order_id: string | null }>(
+          "select state::text as state, order_id from review where tenant_id = $1",
+          [tenantId],
+        )
+      ).rows;
+    expect(await review()).toEqual([{ state: "pending", order_id: "7001" }]);
+    const remoderation = await w.pool.query(
+      "select 1 from remoderation_item where tenant_id = $1",
+      [tenantId],
+    );
+    expect(remoderation.rowCount).toBe(0);
+
+    const billing = createBillingService({ pool: w.pool, clock: w.clock });
+    await billing.recordSubscriptionUpdate(tenantId, {
+      planTier: "growth",
+      status: "ACTIVE",
+      externalSubscriptionId: "sub-redact-orders",
+    });
+    const webhooks = createOutboundWebhookService({ pool: w.pool, keyring, clock: w.clock });
+    await webhooks.createEndpoint(
+      tenantId,
+      { url: "https://hooks.merchant.example/orders", topics: ["review.submitted"] },
+      lead,
+    );
+    // The checkout conversion payload names the order and nothing else ties it to the buyer.
+    await webhooks.enqueueEvent(tenantId, {
+      eventId: "ev-redact-orders-1",
+      topic: "review.submitted",
+      payload: { order_id: "7001", order_total_cents: 4200 },
+    });
+    await withTenantTransaction(w.pool, tenantId, (db) =>
+      db.query(
+        `insert into checkout_cro_order_attribution
+           (tenant_id, order_id, cart_token, experiment_id, variant_key, order_total_cents, currency_code, attributed_at)
+         values ($1, '7001', 'cart-sa-1', 'exp_checkout_reviews_banner_v1', 'rating_plus_trust_grid', 4200, 'USD', $2)`,
+        [tenantId, w.clock.now()],
+      ),
+    );
+
+    const bridge = createHostWebhookBridge({
+      host: shopifyHost({
+        clientId: "cid-redact-orders",
+        clientSecret: new Secret(SHOPIFY_SECRET),
+        scopes: ["read_orders"],
+        appOrigin: "https://reviews.example.com",
+        router: createFetchRouter(),
+      }),
+      pool: w.pool,
+      core,
+      requests,
+      cro,
+      custody: createMemoryTokenCustody(),
+      clock: w.clock,
+    });
+    const redact = await bridge.receive(
+      signedShopifyWebhook({
+        topic: "customers/redact",
+        shopDomain: shop,
+        webhookId: "wh-redact-orders-1",
+        body: {
+          shop_id: 1,
+          shop_domain: shop,
+          customer: { id: "cust-sa-1" },
+          orders_to_redact: [],
+        },
+      }),
+    );
+    expect(redact.status).toBe(200);
+
+    expect(await review()).toEqual([{ state: "erased", order_id: null }]);
+    const delivery = await w.pool.query<{ payload_json: Record<string, unknown>; status: string }>(
+      "select payload_json, status from outbound_webhook_delivery where tenant_id = $1",
+      [tenantId],
+    );
+    expect(delivery.rows).toEqual([{ payload_json: {}, status: "dead_letter" }]);
+    const attribution = await w.pool.query(
+      "select 1 from checkout_cro_order_attribution where tenant_id = $1",
+      [tenantId],
+    );
+    expect(attribution.rowCount).toBe(0);
+  });
+
+  it("keeps shop/redact open until the host grant is deleted and never deletes a reinstall's grant", async () => {
+    const shop = "sec-grant-redact.myshopify.com";
+    const { id: tenantId } = await w.tenant(shop);
+    const core = createReviewCore({
+      pool: w.pool,
+      clock: w.clock,
+      keyring: derivedKeyring({ k1: new Uint8Array(32).fill(9) }, "k1"),
+    });
+    const cro = createCheckoutCroService({
+      pool: w.pool,
+      clock: w.clock,
+      core,
+      tenantSecret: () => "cro-grant-redact-secret",
+    });
+    const parsed = parseTenantKey({
+      kind: "shop",
+      host: "shopify",
+      deployment: SHOPIFY_DEPLOYMENT,
+      shopId: "424242",
+    });
+    if (!parsed.ok) throw new Error("bad tenant key");
+    const grant = { tenant: parsed.value, app: "reviews" };
+    const custody = createMemoryTokenCustody();
+    await custody.put(grant, hostToken("grant-before-uninstall", w.clock.now()));
+
+    let failDelete = true;
+    const failingCustody = {
+      get: (g: typeof grant) => custody.get(g),
+      delete: (g: typeof grant, expected?: { readonly grantId: string }) =>
+        failDelete ? Promise.reject(new Error("custody unavailable")) : custody.delete(g, expected),
+    };
+    const deleteHostGrant = (id: string) =>
+      deletePreRedactionGrant({ pool: w.pool, custody: failingCustody }, id, grant);
+    const worker = createReviewsWorkerRunner({
+      pool: w.pool,
+      clock: w.clock,
+      core,
+      cro,
+      requests: null,
+      deleteHostGrant,
+    });
+    const lifecycle = async () =>
+      (
+        await w.pool.query<{ requested: Date | null; redacted: Date | null }>(
+          "select redact_requested_at as requested, redacted_at as redacted from tenant where id = $1",
+          [tenantId],
+        )
+      ).rows[0]!;
+
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+      tenantId,
+      w.clock.now(),
+    ]);
+    w.clock.set(new Date(w.clock.now().getTime() + 60_000).toISOString());
+    expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+
+    // A failed delete keeps the redaction open, and the grant is still in custody.
+    await worker.runTick();
+    expect((await lifecycle()).redacted).toBeNull();
+    expect((await custody.get(grant))?.grantId).toBe("grant-before-uninstall");
+    expect(
+      await core.processTenantRedaction(tenantId, {
+        deleteHostGrant: () => deleteHostGrant(tenantId),
+      }),
+    ).toMatchObject({
+      completed: false,
+      remainingHostGrants: 1,
+    });
+    expect((await lifecycle()).redacted).toBeNull();
+
+    // The next tick retries the delete and only then completes the redaction.
+    failDelete = false;
+    await worker.runTick();
+    expect(await custody.get(grant)).toBeUndefined();
+    expect((await lifecycle()).redacted).not.toBeNull();
+
+    // A reinstall reopens the tenant and stores a new grant. A delete that runs late, for the
+    // finished redaction, leaves it alone.
+    w.clock.set(new Date(w.clock.now().getTime() + 60_000).toISOString());
+    await w.pool.query(
+      "update tenant set uninstalled_at = null, redact_requested_at = null, redacted_at = null where id = $1",
+      [tenantId],
+    );
+    await custody.put(grant, hostToken("grant-reinstall", w.clock.now()));
+    expect(await deleteHostGrant(tenantId)).toBe(true);
+    expect((await custody.get(grant))?.grantId).toBe("grant-reinstall");
+
+    // A second uninstall and redaction request older than a newer grant also leaves that grant.
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+      tenantId,
+      w.clock.now(),
+    ]);
+    expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+    await custody.put(
+      grant,
+      hostToken("grant-after-request", new Date(w.clock.now().getTime() + 1_000)),
+    );
+    await worker.runTick();
+    expect((await custody.get(grant))?.grantId).toBe("grant-after-request");
+    expect((await lifecycle()).redacted).not.toBeNull();
   });
 
   it("hardens SSRF, XML/CSV DoS, media polyglots, and collection-link token CPU bounds", () => {
@@ -696,6 +1093,7 @@ describe("PR #16 security audit hardening suite", () => {
     let derivations = 0;
     const spyKeyring: Keyring = {
       currentKeyId: () => "k1",
+      keyIds: () => ["k1"],
       tenantKey() {
         derivations++;
         return new Uint8Array(32);

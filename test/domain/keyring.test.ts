@@ -19,6 +19,13 @@ describe("derived keyring", () => {
     expect(ring.tenantKey(A, "k1", "email")).toEqual(expected);
   });
 
+  it("lists every key id it holds, current and retired, and the list cannot be changed", () => {
+    const ring = derivedKeyring({ k1: master(7), k2: master(9) }, "k2");
+    expect(ring.keyIds()).toEqual(["k1", "k2"]);
+    expect(Object.isFrozen(ring.keyIds())).toBe(true);
+    expect(() => (ring.keyIds() as string[]).push("k3")).toThrow(TypeError);
+  });
+
   it("gives two tenants different keys and different email hashes for the same address", () => {
     const ring = derivedKeyring({ k1: master(7) }, "k1");
     expect(ring.tenantKey(A, "k1", "email")).not.toEqual(ring.tenantKey(B, "k1", "email"));

@@ -51,6 +51,11 @@ export interface ReviewsWorkerDeps {
   readonly cro: Pick<CheckoutCroService, "refreshDailyRollups">;
   readonly requests: Pick<RequestService, "processDueJobs"> | null;
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
+  /**
+   * Deletes the host grant of a tenant waiting for `shop/redact`. True once no pre-redaction
+   * grant remains. The redaction is not marked complete until it returns true.
+   */
+  readonly deleteHostGrant?: (tenantId: string) => Promise<boolean>;
   readonly outboundWebhooks?: Pick<OutboundWebhookService, "dispatchDueDeliveries">;
   readonly incentives?: Pick<IncentiveService, "retryPendingRevocations"> &
     Partial<Pick<IncentiveService, "eraseForReview">>;
@@ -146,6 +151,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         incentives,
         retailSyndicationDelivery,
         videoProcessing,
+        deleteHostGrant,
       } = deps;
 
       if (active) {
@@ -184,6 +190,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
           await attempt("tenantRedaction", () =>
             deps.core.processTenantRedaction!(id, {
               maxBatches: 10,
+              ...(deleteHostGrant ? { deleteHostGrant: () => deleteHostGrant(id) } : {}),
               ...(incentives?.eraseForReview || videoProcessing
                 ? {
                     onReviewErased: async (reviewId) => {

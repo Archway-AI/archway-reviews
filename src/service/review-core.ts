@@ -108,6 +108,7 @@ import {
   type ReviewRow,
 } from "../store/reviews.ts";
 import {
+  lockImportTombstones,
   tombstoneHits,
   writeTombstones,
   type TombstoneHits,
@@ -271,7 +272,10 @@ export interface ReviewCore {
   /**
    * Executes resumable, chunked `shop/redact` erasure (no review-count cap) and marks
    * `tenant.redacted_at` ONLY once zero unscrubbed reviews, zero open cache-invalidation jobs,
-   * zero pending media deletions, and zero undeleted provider video assets remain.
+   * zero pending media deletions, and zero undeleted provider video assets remain. When
+   * `deleteHostGrant` is supplied, `redacted_at` also waits until it returns `true`: it returns
+   * `true` once no pre-redaction host grant remains, and `false` (or throws) when the deletion
+   * failed, so the next call retries it.
    */
   processTenantRedaction(
     tenantId: string,
@@ -281,9 +285,11 @@ export interface ReviewCore {
       readonly onReviewErased?: (reviewId: string) => Promise<void>;
       readonly drainCacheInvalidations?: () => Promise<void>;
       readonly drainVideoCleanups?: () => Promise<unknown>;
+      readonly deleteHostGrant?: () => Promise<boolean>;
     },
   ): Promise<{
     readonly completed: boolean;
+    readonly remainingHostGrants: number;
     readonly remainingReviews: number;
     readonly remainingCacheJobs: number;
     readonly remainingMediaDeletes: number;
@@ -322,7 +328,10 @@ export interface ReviewCore {
     options?: IntegrityOptions,
   ): Promise<IntegrityReport>;
 
-  outbox(tenantId: string, options?: { open?: boolean }): Promise<OutboxJob[]>;
+  outbox(
+    tenantId: string,
+    options?: { open?: boolean; limit?: number; afterId?: string; throughId?: string },
+  ): Promise<OutboxJob[]>;
   markOutboxDone(tenantId: string, ids: readonly string[]): Promise<void>;
 }
 
@@ -718,7 +727,9 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
         await setFeedState(db, { reviewId: review.id, state: next.to, now });
     }
   }
-  if (review.state === "published") {
+  // A review that was ever published may still have a copy on the host (the Shop App metafield),
+  // so the rewrite is queued whatever state the review is erased from.
+  if (review.publishedRevision !== null) {
     await enqueue(db, {
       tenantId: review.tenantId,
       reviewId: review.id,
@@ -727,6 +738,8 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
       decisionId: null,
       now,
     });
+  }
+  if (review.state === "published") {
     await syncStoreSummaryIncremental(db, {
       tenantId: review.tenantId,
       verified: review.verified === true,
@@ -1290,6 +1303,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async finalizeErasure(tenantId, reviewId) {
       await ttx(tenantId, async (db) => {
+        // Taken before the review row lock, the order an import takes the two in.
+        await lockImportTombstones(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
         if ((await openJobsForReview(db, reviewId)) > 0)
@@ -1417,14 +1432,16 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async processTenantRedaction(tenantId, options = {}) {
+      const idle = {
+        completed: false,
+        remainingHostGrants: 0,
+        remainingReviews: 0,
+        remainingCacheJobs: 0,
+        remainingMediaDeletes: 0,
+        remainingVideoCleanups: 0,
+      };
       if (!isUuid(tenantId)) {
-        return {
-          completed: false,
-          remainingReviews: 0,
-          remainingCacheJobs: 0,
-          remainingMediaDeletes: 0,
-          remainingVideoCleanups: 0,
-        };
+        return idle;
       }
       const batchSize = options.batchSize ?? 500;
       const maxBatches = options.maxBatches ?? Number.POSITIVE_INFINITY;
@@ -1444,24 +1461,14 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         return rows[0];
       });
-      if (!state || !state.uninstalled || !state.redactRequested) {
-        return {
-          completed: false,
-          remainingReviews: 0,
-          remainingCacheJobs: 0,
-          remainingMediaDeletes: 0,
-          remainingVideoCleanups: 0,
-        };
-      }
-      if (state.redacted) {
-        return {
-          completed: true,
-          remainingReviews: 0,
-          remainingCacheJobs: 0,
-          remainingMediaDeletes: 0,
-          remainingVideoCleanups: 0,
-        };
-      }
+      if (!state || !state.uninstalled || !state.redactRequested) return idle;
+      if (state.redacted) return { ...idle, completed: true };
+
+      // The redaction needs no host token, so the ended grant goes first. A failed delete leaves
+      // `redacted_at` unset and the next call retries it.
+      const hostGrantDeleted = options.deleteHostGrant
+        ? await options.deleteHostGrant().catch(() => false)
+        : true;
 
       // 1. Erase non-erased reviews in bounded chunks (no hardcoded 50k cap).
       for (let pass = 0; pass < maxBatches; pass++) {
@@ -1516,6 +1523,17 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       // 4. Scrub operational tables and mark `redacted_at` ONLY when every review, cache purge,
       //    and object-storage blob deletion has completed.
       return ttx(tenantId, async (db) => {
+        // A concurrent run may have finished this redaction and a reinstall may have reopened the
+        // tenant since. The row lock also holds a reinstall back until this transaction ends.
+        const pending = await db.query<{ redacted: boolean }>(
+          `select redacted_at is not null as redacted from tenant
+           where id = $1 and uninstalled_at is not null and redact_requested_at is not null
+           for update`,
+          [tenantId],
+        );
+        if (!pending.rows[0]) return idle;
+        if (pending.rows[0].redacted) return { ...idle, completed: true };
+
         await db.query("delete from product_answer where tenant_id = $1", [tenantId]);
         await db.query("delete from product_question where tenant_id = $1", [tenantId]);
         await db.query("delete from product_ai_summary where tenant_id = $1", [tenantId]);
@@ -1575,6 +1593,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         };
         const mediaDone = !deps.deleteMediaBlob || remaining.remainingMediaDeletes === 0;
         const completed =
+          hostGrantDeleted &&
           remaining.remainingReviews === 0 &&
           remaining.remainingCacheJobs === 0 &&
           mediaDone &&
@@ -1587,6 +1606,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         }
         return {
           completed,
+          remainingHostGrants: hostGrantDeleted ? 0 : 1,
           remainingReviews: remaining.remainingReviews,
           remainingCacheJobs: remaining.remainingCacheJobs,
           remainingMediaDeletes: deps.deleteMediaBlob ? remaining.remainingMediaDeletes : 0,

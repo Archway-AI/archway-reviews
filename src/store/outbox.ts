@@ -121,18 +121,40 @@ export async function enqueue(db: Db, input: EnqueueOutboxInput): Promise<void> 
   await enqueueMany(db, [input]);
 }
 
+/** The page size of `listOutbox`. A reader pages with `afterId` to see more. */
+export const DEFAULT_OUTBOX_LIST_LIMIT = 500;
+
 export async function listOutbox(
   db: Pick<Db, "query">,
   tenantId: string,
-  options: { open?: boolean } = {},
+  options: { open?: boolean; limit?: number; afterId?: string; throughId?: string } = {},
 ): Promise<OutboxJob[]> {
   const { rows } = await db.query<OutboxJob>(
     `select id::text, review_id as "reviewId", kind, product_id as "productId", cause, payload,
        created_at as "createdAt", done_at as "doneAt"
-     from outbox where tenant_id = $1 ${options.open ? "and done_at is null" : ""} order by outbox.id`,
-    [tenantId],
+     from outbox where tenant_id = $1 ${options.open ? "and done_at is null" : ""}
+       and ($3::bigint is null or outbox.id > $3::bigint)
+       and ($4::bigint is null or outbox.id <= $4::bigint)
+     order by outbox.id
+     limit $2`,
+    [
+      tenantId,
+      options.limit ?? DEFAULT_OUTBOX_LIST_LIMIT,
+      options.afterId ?? null,
+      options.throughId ?? null,
+    ],
   );
   return rows;
+}
+
+/** The newest open job's id, or "0" when none is open. A drain pages no further than this. */
+export async function maxOpenOutboxId(db: Pick<Db, "query">, tenantId: string): Promise<string> {
+  const { rows } = await db.query<{ maxId: string }>(
+    `select coalesce(max(id), 0)::text as "maxId" from outbox
+     where tenant_id = $1 and done_at is null`,
+    [tenantId],
+  );
+  return rows[0]!.maxId;
 }
 
 export async function markDone(

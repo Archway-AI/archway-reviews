@@ -50,6 +50,47 @@ describe("erasure", () => {
     ).toBe(0);
   });
 
+  it("queues the host rewrite for a review that was published once, whatever state it is erased from", async () => {
+    const t = await w.tenant();
+    const eraseJobKinds = async () =>
+      (await w.core.outbox(t.id, { open: true }))
+        .filter((job) => job.cause === "erase")
+        .map((job) => job.kind)
+        .toSorted();
+    const settle = async () =>
+      w.core.markOutboxDone(
+        t.id,
+        (await w.core.outbox(t.id)).map((job) => job.id),
+      );
+
+    // Published, copied to the host, then unpublished: the host copy is still there.
+    const unpublished = await published(t.id, { content: { body: "A mug review", rating: 4 } });
+    await w.decide(
+      t.id,
+      unpublished,
+      { action: "unpublish", reason: "confidential", evidence: { kind: "span", quote: "mug" } },
+      lead,
+      `u-${unpublished}`,
+    );
+    await settle();
+    await w.core.eraseReview(t.id, unpublished);
+    expect(await eraseJobKinds()).toEqual([
+      "purge_cdn",
+      "revalidate_storefront",
+      "rewrite_widget_metafield",
+      "sync_rating",
+    ]);
+    await settle();
+
+    // Never published: nothing reached the host, so nothing is queued.
+    const { reviewId: pending } = await w.core.submitReview(
+      t.id,
+      reviewInput({ subject: { kind: "product", productId: "p-erase" } }),
+    );
+    await w.core.eraseReview(t.id, pending);
+    expect(await eraseJobKinds()).toEqual([]);
+  });
+
   it("is terminal: nothing moves an erased review", async () => {
     const t = await w.tenant();
     const id = await published(t.id);

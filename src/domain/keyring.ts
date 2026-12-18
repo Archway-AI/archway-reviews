@@ -19,6 +19,8 @@ export interface Keyring {
   currentKeyId(tenantId: string): string;
   /** Throws when the key id is not held. */
   tenantKey(tenantId: string, keyId: string, purpose: KeyPurpose): Uint8Array;
+  /** Every key id held, current and retired, so a value made under an old key can still be matched. */
+  readonly keyIds: () => readonly string[];
 }
 
 /** A master shorter than this is a guessable secret, not a key. */
@@ -61,8 +63,10 @@ export function derivedKeyring(
   // HKDF-SHA256(master, tenantId, info) is deterministic and immutable for a keyring instance.
   // Caching derived 32-byte keys in a bounded LRU avoids repeating OpenSSL HKDF on hot paths.
   const derivedCache = new Map<string, Uint8Array>();
+  const heldKeyIds = Object.freeze(Object.keys(immutableMasters));
   return {
     currentKeyId: (tenantId) => overrides[tenantId] ?? currentKeyId,
+    keyIds: () => heldKeyIds,
     tenantKey(tenantId, keyId, purpose) {
       const master = immutableMasters[keyId];
       if (!master) throw new Error(`unknown key id: ${keyId}`);

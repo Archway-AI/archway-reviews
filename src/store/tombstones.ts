@@ -20,6 +20,18 @@ export async function writeTombstones(db: Db, reviewId: string, now: Date): Prom
   );
 }
 
+/**
+ * Serializes an erasure finalization against an import's tombstone probe and insert for one
+ * tenant, until the transaction ends. Without it an import can probe before the finalization
+ * commits and insert after it, which brings the erased review back.
+ */
+export async function lockImportTombstones(db: Pick<Db, "query">, tenantId: string): Promise<void> {
+  await db.query(
+    "select pg_advisory_xact_lock(hashtextextended($1::text || ':import_tombstone', 0))",
+    [tenantId],
+  );
+}
+
 export interface TombstoneProbe {
   readonly importKey?: string;
   readonly refs?: readonly { readonly source: string; readonly sourceId: string }[];

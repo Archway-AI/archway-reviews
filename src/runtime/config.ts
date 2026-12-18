@@ -315,14 +315,12 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   if (media && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(media.bucket)) invalid("MEDIA_S3_BUCKET");
   if (media && !/^[a-z0-9-]+$/.test(media.region)) invalid("MEDIA_S3_REGION");
   if (media && !/^[A-Za-z0-9_-]+$/.test(media.accessKeyId)) invalid("MEDIA_S3_ACCESS_KEY_ID");
-  const billingTestMode =
-    env.SHOPIFY_BILLING_TEST_MODE === undefined
-      ? false
-      : env.SHOPIFY_BILLING_TEST_MODE === "true"
-        ? true
-        : env.SHOPIFY_BILLING_TEST_MODE === "false"
-          ? false
-          : invalid("SHOPIFY_BILLING_TEST_MODE");
+  /** A switch that is off unless set to exactly `true`. Any value but `true` or `false` is refused. */
+  function flag(name: string) {
+    const value = env[name];
+    if (value === undefined || value === "false") return false;
+    return value === "true" ? true : invalid(name);
+  }
   return {
     databaseUrl,
     host,
@@ -331,7 +329,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     keyring: parseKeyring(required("KEYRING_JSON"), required("KEYRING_PRIMARY_KEY_ID")),
     checkoutSigningSecret: secret("CHECKOUT_SIGNING_SECRET"),
     senderHmacSecret: secret("SENDER_HMAC_SECRET"),
-    billingTestMode,
+    billingTestMode: flag("SHOPIFY_BILLING_TEST_MODE"),
+    requireStrictDbRole: flag("REQUIRE_STRICT_DB_ROLE"),
     mediaCacheMaxAgeSec: number("MEDIA_CACHE_MAX_AGE_SEC", 300, 3600, 0),
     shopifyApiVersion,
     ...(cdnPurge ? { cdnPurge } : {}),

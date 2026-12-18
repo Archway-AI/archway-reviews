@@ -643,6 +643,236 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     }
   });
 
+  it("routes POST /v1/admin/imports CSV through importCsvStream and refuses a file already imported whole", async () => {
+    const viaRoute = await deps.core.createTenant({
+      host: "shopify",
+      shopKey: "pr26-import-route.myshopify.com",
+    });
+    const whole = await deps.core.createTenant({
+      host: "shopify",
+      shopKey: "pr26-import-whole.myshopify.com",
+    });
+    const stream = vi.spyOn(deps.importer, "importCsvStream");
+    const body = JSON.stringify({ format: "judgeme", payload: JUDGEME_CSV });
+    try {
+      const baseline = await deps.importer.importJudgemeCsv(whole.id, JUDGEME_CSV);
+      expect(stream).not.toHaveBeenCalled();
+
+      const response = await app(admin("POST", "/v1/admin/imports", viaRoute.id, body));
+      expect(response.status).toBe(200);
+      expect(stream).toHaveBeenCalledTimes(1);
+      const report = (await response.json()) as typeof baseline;
+      expect({ ...report, batchId: baseline.batchId }).toEqual(baseline);
+      expect(report.counts.created).toBe(5);
+
+      // The stream stores the hash importJudgemeCsv stores, so either path refuses the other's file.
+      for (const tenant of [viaRoute, whole]) {
+        const again = await app(admin("POST", "/v1/admin/imports", tenant.id, body));
+        expect(again.status).toBe(409);
+        expect(await again.json()).toEqual({
+          error: "command_conflict",
+          detail: { reason: "import_batch_already_completed" },
+        });
+      }
+      await expect(deps.importer.importJudgemeCsv(viaRoute.id, JUDGEME_CSV)).rejects.toMatchObject({
+        code: "command_conflict",
+      });
+
+      const malformed = JSON.stringify({ format: "judgeme", payload: 'id,body\n1,"open' });
+      const refused = await app(admin("POST", "/v1/admin/imports", viaRoute.id, malformed));
+      expect(refused.status).toBe(422);
+      expect(await refused.json()).toEqual({
+        error: "invalid_content",
+        detail: { reason: "csv_invalid_quotes" },
+      });
+    } finally {
+      stream.mockRestore();
+    }
+  });
+
+  it("refuses one CSV file a second time whether it went in whole or as a stream, in both orders", async () => {
+    const tenant = await deps.core.createTenant({
+      host: "shopify",
+      shopKey: "pr27-import-hash.myshopify.com",
+    });
+    const streamedFirst = JUDGEME_CSV;
+    const wholeFirst = `${JUDGEME_CSV}\r\n`;
+    const legacy = `${JUDGEME_CSV}\r\n\r\n`;
+    const stream = (text: string) =>
+      deps.importer.importCsvStream(tenant.id, {
+        source: "judgeme_csv",
+        chunks: byteChunks(text, 64),
+        fileHash: sha256(text),
+      });
+    const conflict = { code: "command_conflict" };
+
+    expect((await stream(streamedFirst)).counts.created).toBe(5);
+    await expect(deps.importer.importJudgemeCsv(tenant.id, streamedFirst)).rejects.toMatchObject(
+      conflict,
+    );
+
+    expect((await deps.importer.importJudgemeCsv(tenant.id, wholeFirst)).counts.merged).toBe(5);
+    await expect(stream(wholeFirst)).rejects.toMatchObject(conflict);
+
+    // A whole-file batch stored before the two paths shared a hash still refuses the file.
+    await withTenantTransaction(w.pool, tenant.id, (db) =>
+      db.query(
+        `insert into import_batch (tenant_id, source, file_hash, status, created_at)
+         values ($1, 'import_judgeme', $2, 'completed', $3)`,
+        [tenant.id, sha256(`judgeme:${legacy}`), w.clock.now()],
+      ),
+    );
+    await expect(deps.importer.importJudgemeCsv(tenant.id, legacy)).rejects.toMatchObject(conflict);
+    const viaRoute = await app(
+      admin(
+        "POST",
+        "/v1/admin/imports",
+        tenant.id,
+        JSON.stringify({ format: "judgeme", payload: legacy }),
+      ),
+    );
+    expect(viaRoute.status).toBe(409);
+
+    const completed = await w.pool.query<{ n: number }>(
+      "select count(*)::int as n from import_batch where tenant_id = $1 and status = 'completed'",
+      [tenant.id],
+    );
+    expect(completed.rows[0]!.n).toBe(3);
+  });
+
+  it("imports nothing from POST /v1/admin/imports when row 501 of a CSV is oversized", async () => {
+    const tenant = await deps.core.createTenant({
+      host: "shopify",
+      shopKey: "pr27-import-atomic.myshopify.com",
+    });
+    const header =
+      "id,product_id,product_handle,rating,title,body,reviewer_name,review_date,status";
+    const valid = Array.from(
+      { length: 500 },
+      (_, i) => `at-${i},101,mug,5,Fine,Review number ${i},Ana,2026-11-01T10:00:00Z,published`,
+    );
+    const oversized = `at-500,101,mug,5,Fine,${"x".repeat(128 * 1024 + 1)},Ana,2026-11-01T10:00:00Z,published`;
+    const refused = await app(
+      admin(
+        "POST",
+        "/v1/admin/imports",
+        tenant.id,
+        JSON.stringify({ format: "judgeme", payload: [header, ...valid, oversized].join("\n") }),
+      ),
+    );
+    expect(refused.status).toBe(422);
+    expect(await refused.json()).toMatchObject({ error: "invalid_content" });
+    expect(await tenantCount("review", tenant.id)).toBe(0);
+    expect(await tenantCount("import_batch", tenant.id)).toBe(0);
+
+    // The same 500 rows without the bad one import in full.
+    const accepted = await app(
+      admin(
+        "POST",
+        "/v1/admin/imports",
+        tenant.id,
+        JSON.stringify({ format: "judgeme", payload: [header, ...valid].join("\n") }),
+      ),
+    );
+    expect(accepted.status).toBe(200);
+    expect(await tenantCount("review", tenant.id)).toBe(500);
+  });
+
+  it("still refuses an erased import after KEYRING_PRIMARY_KEY_ID moves to a new key", async () => {
+    const tenant = await deps.core.createTenant({
+      host: "shopify",
+      shopKey: "pr26-rotation.myshopify.com",
+    });
+    // No vendor id, so only the import key can tie a later import to the erased review.
+    const csv = [
+      "id,product_id,product_handle,rating,title,body,reviewer_name,review_date,status",
+      ",101,mug,5,Erase me,Please forget this review,Rae,2026-11-01T10:00:00Z,published",
+    ].join("\n");
+    expect((await deps.importer.importJudgemeCsv(tenant.id, csv)).counts.created).toBe(1);
+    const { rows } = await w.pool.query<{ id: string }>(
+      "select id from review where tenant_id = $1",
+      [tenant.id],
+    );
+    const reviewId = rows[0]!.id;
+    await deps.core.eraseReview(tenant.id, reviewId);
+    await deps.core.markOutboxDone(
+      tenant.id,
+      (await deps.core.outbox(tenant.id)).map((job) => job.id),
+    );
+    await deps.core.finalizeErasure(tenant.id, reviewId);
+
+    const masters = JSON.parse(env.KEYRING_JSON) as Record<string, string>;
+    const rotated = composeReviewsApp(
+      w.pool,
+      parseRuntimeConfig({
+        ...env,
+        KEYRING_JSON: JSON.stringify({ ...masters, next: randomBytes(32).toString("base64") }),
+        KEYRING_PRIMARY_KEY_ID: "next",
+      }),
+      w.clock,
+    );
+    // A new file with the same row: the batch hash differs, the row's import key does not.
+    const report = await rotated.importer.importJudgemeCsv(tenant.id, `${csv}\n`);
+    expect(report.counts).toMatchObject({ total: 1, created: 0, tombstoneSkipped: 1 });
+    expect(
+      (
+        await w.pool.query("select 1 from review where tenant_id = $1 and state <> 'erased'", [
+          tenant.id,
+        ])
+      ).rowCount,
+    ).toBe(0);
+  });
+
+  it("keeps the order id of an ingested Shop App review, so an order redaction erases it", async () => {
+    const tenant = await deps.core.createTenant({
+      host: "shopify",
+      shopKey: "pr26-shopapp-order.myshopify.com",
+    });
+    const ingested = await app(
+      admin(
+        "POST",
+        "/v1/admin/shop-app/ingest",
+        tenant.id,
+        JSON.stringify({
+          reviews: [
+            {
+              id: "sa-order-1",
+              productId: "gid://shopify/Product/987001",
+              rating: 4,
+              body: "Bought it in the Shop app.",
+              authorName: "Noor",
+              createdAt: "2026-11-21T10:00:00.000Z",
+              verifiedPurchase: true,
+              orderId: "gid://shopify/Order/555001",
+            },
+          ],
+        }),
+      ),
+    );
+    expect(await ingested.json()).toMatchObject({ imported: 1, invalid: 0 });
+    const stored = await w.pool.query<{ id: string; order_id: string | null }>(
+      "select id, order_id from review where tenant_id = $1",
+      [tenant.id],
+    );
+    expect(stored.rows).toEqual([{ id: expect.any(String), order_id: "555001" }]);
+
+    // customers/redact names orders by their numeric id and calls this with them.
+    expect(await deps.core.eraseReviewsForOrders(tenant.id, ["555001"])).toEqual([
+      stored.rows[0]!.id,
+    ]);
+    await deps.core.finalizePendingErasures(tenant.id);
+    const erased = await w.pool.query<{
+      state: string;
+      order_id: string | null;
+      body: string | null;
+    }>(
+      `select r.state::text as state, r.order_id, v.body
+       from review r join review_revision v on v.review_id = r.id where r.tenant_id = $1`,
+      [tenant.id],
+    );
+    expect(erased.rows).toEqual([{ state: "erased", order_id: null, body: null }]);
+  });
+
   it.each([
     ["uninstalled", "uninstalled_at = $2"],
     ["redacted", "redact_requested_at = $2, redacted_at = $2"],

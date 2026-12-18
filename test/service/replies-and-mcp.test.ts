@@ -337,6 +337,44 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     expect(capture.sent).toHaveLength(1);
   });
 
+  it("refuses an emailed reply whose recipient is not one bare address", async () => {
+    const { tenantId, reviewId, capture, requests, replies, replyCount } = await replyWorld(
+      "reply-recipient.example.com",
+    );
+    await requests.sender.recordSuppression({
+      workspaceId: tenantId,
+      email: "bounced@example.com",
+      reason: "hard_bounce",
+      source: "test",
+      occurredAt: w.clock.now().toISOString(),
+    });
+    for (const recipientEmail of [
+      // A list would pass the suppression check, which hashes the whole string.
+      "bounced@example.com,other@example.com",
+      "bounced@example.com; other@example.com",
+      "sam@example.com\r\nBcc: other@example.com",
+      "sam@example.com other@example.com",
+      " sam@example.com",
+      "Sam <sam@example.com>",
+      "sam@example",
+      "sam.example.com",
+    ]) {
+      await expect(
+        replies.postReply(
+          tenantId,
+          reviewId,
+          { body: "We sent a replacement.", shownOnSite: false, emailed: true, recipientEmail },
+          moderator,
+        ),
+      ).rejects.toMatchObject({
+        code: "invalid_content",
+        detail: { reason: "invalid_recipient_email" },
+      });
+    }
+    expect(await replyCount()).toBe(0);
+    expect(capture.sent).toHaveLength(0);
+  });
+
   it("[7.7] editing a public reply enqueues public-change outbox jobs", async () => {
     const { tenantId, reviewId, replies } = await replyWorld("reply-edit-outbox.example.com");
     const reply = await replies.postReply(

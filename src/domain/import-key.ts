@@ -38,6 +38,8 @@ export interface NormalizedImportRow {
   readonly imageUrls: readonly string[];
   /** Kept as import claim ONLY — never displayed until host order re-verification (§7.2). */
   readonly vendorVerifiedClaim: boolean;
+  /** The host's order id, in the form `customers/redact` names it, so the review can be erased by order. */
+  readonly orderId?: string | null;
 }
 
 /**
