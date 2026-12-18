@@ -80,6 +80,10 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
           [tenant.id, shopDomain],
         ),
       );
+      await deps.billing.recordSubscriptionUpdate(tenant.id, {
+        planTier: "scale",
+        status: "active",
+      });
 
       // Apply pilot profile for Shopify host.
       const baseProfile = parseProfile(

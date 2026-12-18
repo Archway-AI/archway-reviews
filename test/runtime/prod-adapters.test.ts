@@ -14,6 +14,7 @@ import {
 } from "@archwayai/sender-port";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import pg from "pg";
 import { assert, describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
@@ -1011,21 +1012,32 @@ it.each(["configured", "injected"])(
           injected ? { mailProvider: new CaptureMailProvider() } : {},
         ),
       );
-      const post = (data: string, signature: string) =>
+      const nowSec = Math.floor(world.clock.now().getTime() / 1000);
+      const post = (data: string, signature: string, timestamp: string | null = String(nowSec)) =>
         sesApp(
           new Request(`${base.APP_BASE_URL}/v1/webhooks/mail/ses`, {
             method: "POST",
-            headers: { "x-archway-ses-signature": signature },
+            headers: {
+              "x-archway-ses-signature": signature,
+              ...(timestamp === null ? {} : { "x-archway-ses-timestamp": timestamp }),
+            },
             body: data,
           }),
         );
-      const signature = signSesFeedback(sesEnv.SES_WEBHOOK_SECRET, body);
+      const signature = signSesFeedback(sesEnv.SES_WEBHOOK_SECRET, body, nowSec);
       expect(
         (await post(body.replace(shopify.publicKey, commerce.publicKey), signature)).status,
       ).toBe(401);
       const invalidJson = "{not-json";
       expect(
-        (await post(invalidJson, signSesFeedback(sesEnv.SES_WEBHOOK_SECRET, invalidJson))).status,
+        (await post(invalidJson, signSesFeedback(sesEnv.SES_WEBHOOK_SECRET, invalidJson, nowSec)))
+          .status,
+      ).toBe(401);
+      expect((await post(body, signature, null)).status).toBe(401);
+      const stale = nowSec - 301;
+      expect(
+        (await post(body, signSesFeedback(sesEnv.SES_WEBHOOK_SECRET, body, stale), String(stale)))
+          .status,
       ).toBe(401);
       const response = await post(body, signature);
       expect(response.status).toBe(200);
@@ -1331,9 +1343,134 @@ describe("request body caps before authentication", () => {
   });
 });
 
+function postStatus(port: number, forwardedFor: string | string[]) {
+  return new Promise<number>((resolve, reject) => {
+    httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/v1/pk_proxy_test/reviews",
+        method: "POST",
+        headers: { connection: "close", "x-forwarded-for": forwardedFor },
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      },
+    )
+      .on("error", reject)
+      .end();
+  });
+}
+
+async function withServer(trustProxyHops: string, run: (port: number) => Promise<void>) {
+  const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
+  const http = createNodeReviewsServer({
+    ...composeReviewsApp(
+      pool,
+      parseRuntimeConfig({ ...base, TRUST_PROXY_HOPS: trustProxyHops }),
+      new TestClock(),
+    ),
+    port: 0,
+    host: "127.0.0.1",
+  });
+  try {
+    await run((await http.start()).port);
+  } finally {
+    await http.close();
+    await pool.end();
+  }
+}
+
+describe("client address behind trusted proxies", () => {
+  it("rate limits public posts by the client address that the trusted proxy appended", async () => {
+    await withServer("1", async (port) => {
+      for (let i = 0; i < 10; i++) {
+        expect(await postStatus(port, ["198.51.100.66", "198.51.100.7"])).toBe(400);
+      }
+      expect(await postStatus(port, ["203.0.113.1", "198.51.100.7"])).toBe(429);
+      expect(await postStatus(port, "203.0.113.9")).toBe(400);
+    });
+  });
+
+  it("ignores a spoofed X-Forwarded-For and uses the socket address when no proxy is trusted", async () => {
+    await withServer("0", async (port) => {
+      for (let i = 0; i < 10; i++) expect(await postStatus(port, "198.51.100.7")).toBe(400);
+      expect(await postStatus(port, "203.0.113.9")).toBe(429);
+    });
+  });
+});
+
+describe("production configuration fails closed", () => {
+  const production = { ...base, NODE_ENV: "production", ALLOW_IN_MEMORY_MEDIA: "true" };
+  const media = {
+    MEDIA_S3_ENDPOINT: "https://s3.example.org",
+    MEDIA_S3_BUCKET: "reviews-media",
+    MEDIA_S3_REGION: "auto",
+    MEDIA_S3_ACCESS_KEY_ID: "AKIDEXAMPLE",
+    MEDIA_S3_SECRET_ACCESS_KEY: randomSecret(),
+  };
+
+  it("requires sslmode require, verify-ca or verify-full for a remote DATABASE_URL", () => {
+    for (const url of [
+      "postgresql://db.example.org/reviews",
+      "postgresql://db.example.org/reviews?sslmode=prefer",
+      "postgresql://db.example.org/reviews?sslmode=disable",
+      "postgresql://db.example.org/reviews?sslmode=require&sslmode=disable",
+      "postgresql://localhost/reviews?host=db.example.org",
+    ]) {
+      expect(() => parseRuntimeConfig({ ...production, DATABASE_URL: url })).toThrow(
+        "DATABASE_URL",
+      );
+      expect(parseRuntimeConfig({ ...base, DATABASE_URL: url }).databaseUrl).toBe(url);
+    }
+    for (const url of [
+      "postgresql://db.example.org/reviews?sslmode=require",
+      "postgresql://db.example.org/reviews?sslmode=verify-ca",
+      "postgresql://db.example.org:5432/reviews?sslmode=verify-full",
+      "postgresql://localhost/reviews",
+      "postgresql://127.0.0.1:5432/reviews",
+      "postgresql://[::1]/reviews",
+      "postgresql://%2Fvar%2Frun%2Fpostgresql/reviews",
+      "postgresql://localhost/reviews?host=/var/run/postgresql",
+    ]) {
+      expect(parseRuntimeConfig({ ...production, DATABASE_URL: url }).databaseUrl).toBe(url);
+    }
+  });
+
+  it("rejects http URLs, including localhost", () => {
+    expect(parseRuntimeConfig(production).appBaseUrl).toBe("https://reviews.example.org");
+    expect(() =>
+      parseRuntimeConfig({ ...production, APP_BASE_URL: "http://localhost:3000" }),
+    ).toThrow("APP_BASE_URL");
+    expect(parseRuntimeConfig({ ...base, APP_BASE_URL: "http://localhost:3000" }).appBaseUrl).toBe(
+      "http://localhost:3000",
+    );
+    expect(() =>
+      parseRuntimeConfig({ ...production, ...media, MEDIA_S3_ENDPOINT: "http://127.0.0.1:9000" }),
+    ).toThrow("MEDIA_S3_ENDPOINT");
+  });
+
+  it("requires S3 media storage unless ALLOW_IN_MEMORY_MEDIA is true", () => {
+    const strict = { ...base, NODE_ENV: "production" };
+    expect(() => parseRuntimeConfig(strict)).toThrow("MEDIA_S3_");
+    expect(() => parseRuntimeConfig({ ...strict, ALLOW_IN_MEMORY_MEDIA: "false" })).toThrow(
+      "MEDIA_S3_",
+    );
+    expect(() => parseRuntimeConfig({ ...strict, ALLOW_IN_MEMORY_MEDIA: "yes" })).toThrow(
+      "ALLOW_IN_MEMORY_MEDIA",
+    );
+    expect(parseRuntimeConfig({ ...strict, ALLOW_IN_MEMORY_MEDIA: "true" }).media).toBeUndefined();
+    expect(parseRuntimeConfig({ ...strict, ...media }).media).toMatchObject({
+      bucket: "reviews-media",
+    });
+    expect(parseRuntimeConfig(base).media).toBeUndefined();
+  });
+});
+
 describe("database role preflight", () => {
   it("defaults REQUIRE_STRICT_DB_ROLE to true only in production and honors explicit overrides", () => {
-    const production = { ...base, NODE_ENV: "production" };
+    const production = { ...base, NODE_ENV: "production", ALLOW_IN_MEMORY_MEDIA: "true" };
     expect(parseRuntimeConfig(production).requireStrictDbRole).toBe(true);
     expect(
       parseRuntimeConfig({ ...production, REQUIRE_STRICT_DB_ROLE: "false" }).requireStrictDbRole,

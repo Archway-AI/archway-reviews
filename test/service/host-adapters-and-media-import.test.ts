@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createGraphqlCatalogResolver,
   createRemoteMediaImporter,
+  MAX_CATALOG_CACHE_ENTRIES,
   MediaImportError,
 } from "../../src/service/catalog-and-media-import.ts";
 import {
@@ -533,6 +534,38 @@ describe("createGraphqlCatalogResolver", () => {
     // Both IDs are cached as present (not missing).
     expect((await resolver.resolveProduct(TENANT, "1"))?.sku).toBe("SKU-1");
     expect(calls).toHaveLength(1);
+  });
+
+  it("keeps at most MAX_CATALOG_CACHE_ENTRIES products, evicting the oldest first", async () => {
+    const { calls, fetchImpl } = recordingFetch((call) => {
+      const ids = call.body.variables?.ids as string[];
+      return json({ data: { nodes: ids.map((id) => ({ id, title: id })) } });
+    });
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://store.example.com",
+      fetchImpl,
+    });
+    const other = "44444444-4444-4444-8444-444444444444";
+    await resolver.resolveProduct(other, "1");
+    const ids = Array.from({ length: MAX_CATALOG_CACHE_ENTRIES }, (_, i) => String(i + 1));
+    await resolver.resolveProducts(TENANT, ids);
+    const fetched = calls.length;
+
+    await resolver.resolveProducts(TENANT, ["2", String(MAX_CATALOG_CACHE_ENTRIES)]);
+    expect(calls).toHaveLength(fetched);
+    await resolver.resolveProduct(other, "1");
+    expect(calls).toHaveLength(fetched + 1);
+    await resolver.resolveProduct(TENANT, "3");
+    expect(calls).toHaveLength(fetched + 1);
+    await resolver.resolveProduct(TENANT, "1");
+    expect(calls).toHaveLength(fetched + 2);
+
+    resolver.clearCache(TENANT);
+    await resolver.resolveProduct(other, "1");
+    expect(calls).toHaveLength(fetched + 2);
+    await resolver.resolveProduct(TENANT, "3");
+    expect(calls).toHaveLength(fetched + 3);
   });
 });
 

@@ -16,6 +16,8 @@ import {
   type SyndicationReviewRecord,
 } from "../../src/domain/syndication-feed.ts";
 
+const deep = (inner: string) => `${"<p>".repeat(20)}${inner}${"</p>".repeat(20)}`;
+
 describe("PowerReviews & Yotpo parsers", () => {
   it("lists every import source", () => {
     expect(IMPORT_SOURCES).toEqual([
@@ -146,6 +148,19 @@ describe("PowerReviews & Yotpo parsers", () => {
       `<reviews><review><review_id>m-1</review_id><product_id>P-1</product_id><rating>3</rating><comments>Arrived <b>late</b> yesterday</comments><headline><i>So</i> so</headline></review></reviews>`,
     );
     expect(rows[0]).toMatchObject({ body: "Arrived late yesterday", title: "So so" });
+  });
+
+  it("reads deeply nested text and bounds a field's text across its descendants", () => {
+    const review = (comments: string) =>
+      `<reviews><review><review_id>d-1</review_id><product_id>P-1</product_id><rating>4</rating><comments>${comments}</comments><media><photo>${deep("<url>https://cdn.example.com/deep.jpg</url>")}</photo></media></review></reviews>`;
+    expect(parsePowerReviewsXml(review(deep("Deep <b>bold</b> text")))[0]).toMatchObject({
+      body: "Deep bold text",
+      imageUrls: ["https://cdn.example.com/deep.jpg"],
+    });
+    const half = "x".repeat(40 * 1024);
+    expect(() => parsePowerReviewsXml(review(`<p>${half}</p><p>${half}</p>`))).toThrow(
+      expect.objectContaining({ detail: { reason: "xml_text_too_large" } }),
+    );
   });
 
   it.each([

@@ -4,10 +4,12 @@ import {
   toCommerceProviderBlock,
   verifyCheckoutBlockSignature,
 } from "../domain/checkout-cro.ts";
+import { requireCapability, type GetEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
+import { reviewErrorResponse } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 
 export interface CheckoutBlockTenantBinding {
@@ -251,6 +253,7 @@ export function createCommerceCheckoutBlocksHandler(
 export function createAdminExperimentsHandler(deps: {
   readonly cro: CheckoutCroService;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
+  readonly getEntitlements?: GetEntitlements;
 }): (request: Request) => Promise<Response> {
   return async (request) => {
     const auth = await deps.authenticate(request);
@@ -296,18 +299,13 @@ export function createAdminExperimentsHandler(deps: {
         parts[3] === "rollup"
       ) {
         if (auth.actor.kind !== "person") return respond(403, { error: "actor_not_allowed" });
+        requireCapability(await deps.getEntitlements?.(auth.tenantId), "checkoutCro");
         const result = await deps.cro.refreshDailyRollups(auth.tenantId);
         return respond(200, result);
       }
       return respond(404, { error: "not_found" });
     } catch (error) {
-      if (error instanceof ReviewError) {
-        return respond(error.code === "not_found" ? 404 : 400, {
-          error: error.code,
-          detail: error.detail,
-        });
-      }
-      return respond(500, { error: "internal_error" });
+      return reviewErrorResponse(error);
     }
   };
 }

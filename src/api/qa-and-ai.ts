@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { allowsCapability, requireCapability, type GetEntitlements } from "../domain/billing.ts";
 import { isSafeKey } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -20,6 +21,7 @@ interface PublicQaAndAiHandlerDeps {
   /** Max public question submissions per IP+shop per 60s window. Default 10. */
   readonly publicRateLimitPerMinute?: number;
   readonly onHoneypotHit?: (meta: { readonly publicKey: string; readonly ip: string }) => void;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 interface AdminQaAndAiHandlerDeps {
@@ -27,6 +29,7 @@ interface AdminQaAndAiHandlerDeps {
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
   readonly summarizeProvider?: SummarizeProvider;
   readonly draftProvider?: DraftProvider;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 const notFound = () => jsonResponse(404, { error: "not_found" });
@@ -156,6 +159,9 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
             productId,
           );
         case "summary-ai": {
+          if (!allowsCapability(await deps.getEntitlements?.(tenant.id), "qaAndAi")) {
+            return notFound();
+          }
           const summary = await qaAndAi.getProductAiSummary(tenant.id, productId);
           return summary ? publicCacheJson(summary, productId) : notFound();
         }
@@ -219,11 +225,13 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
       if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
       switch (request.method + " " + match[1] + "/" + match[3]) {
         case "POST qa/questions/moderate": {
+          requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
           const state = (await readJsonBody(request))?.state;
           if (state !== "published" && state !== "hidden") throw new ReviewError("invalid_command");
           return jsonResponse(200, await qaAndAi.moderateQuestion(tenantId, id, state, actor));
         }
         case "POST qa/questions/answers": {
+          requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
           const { text, input } = await readAuthoredText(request);
           if (
             (input.authorKind !== undefined && input.authorKind !== "merchant") ||
@@ -255,12 +263,14 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
         }
         case "POST ai/products/summary":
           if (!summarizeProvider) return notFound();
+          requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
           return jsonResponse(
             200,
             await qaAndAi.generateProductSummary(tenantId, id, summarizeProvider),
           );
         case "POST ai/reviews/draft-reply":
           if (!draftProvider) return notFound();
+          requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
           return jsonResponse(
             200,
             await qaAndAi.draftReplyForReview(tenantId, id, draftProvider, actor),

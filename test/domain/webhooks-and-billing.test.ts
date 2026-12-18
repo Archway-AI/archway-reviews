@@ -443,10 +443,15 @@ describe("Shopify extensions", () => {
             productId: "1",
             title: "Mug",
             status: "not_reviewed",
-            reviewUrl: "https://r.example/w/1",
+            reviewUrl: "https://reviews.example/v1/collect/tok-1?productId=1",
             rating: 5,
           },
-          { productId: "2", title: "Cup", status: "published", reviewUrl: "https://r.example/w/2" },
+          {
+            productId: "2",
+            title: "Cup",
+            status: "published",
+            reviewUrl: "https://reviews.example/v1/collect/tok-2",
+          },
           {
             productId: "3",
             title: "Bad",
@@ -455,6 +460,18 @@ describe("Shopify extensions", () => {
           },
           { productId: "", title: "x", status: "published" },
           { productId: "4", title: "x", status: "hidden" },
+          ...[
+            "https://evil.example/v1/collect/tok-5",
+            "https://reviews.example/phish/v1/collect/tok-5",
+            "http://reviews.example/v1/collect/tok-5",
+            "https://reviews.example:8443/v1/collect/tok-5",
+            "https://user@reviews.example/v1/collect/tok-5",
+          ].map((reviewUrl) => ({
+            productId: "5",
+            title: "Off",
+            status: "not_reviewed",
+            reviewUrl,
+          })),
         ],
       });
     }) as typeof fetch;
@@ -479,12 +496,80 @@ describe("Shopify extensions", () => {
           productId: "1",
           title: "Mug",
           status: "not_reviewed",
-          reviewUrl: "https://r.example/w/1",
+          reviewUrl: "https://reviews.example/v1/collect/tok-1?productId=1",
         },
         { productId: "2", title: "Cup", status: "published" },
         { productId: "3", title: "Bad", status: "not_reviewed" },
+        ...Array.from({ length: 5 }, () => ({
+          productId: "5",
+          title: "Off",
+          status: "not_reviewed",
+        })),
       ],
     });
+  });
+
+  it("calls http://localhost only with allowLocalhost and enforces allowedOrigins", async () => {
+    const urls: string[] = [];
+    const fetchImpl = (async (url: string) => {
+      urls.push(url);
+      return okResponse({
+        items: [
+          {
+            productId: "1",
+            title: "Mug",
+            status: "not_reviewed",
+            reviewUrl: "http://localhost:3000/v1/collect/tok-1",
+          },
+        ],
+      });
+    }) as typeof fetch;
+    const base = { sessionToken: "t", orderId: "1", fetchImpl };
+    const empty = { ok: false, items: [], incentiveOffered: false };
+    expect(
+      await fetchCustomerOrderReviewStatus({ ...base, apiBaseUrl: "http://localhost:3000" }),
+    ).toEqual(empty);
+    expect(
+      await fetchCustomerOrderReviewStatus({
+        ...base,
+        apiBaseUrl: "http://127.0.0.1:3000",
+        allowLocalhost: true,
+      }),
+    ).toEqual(empty);
+    const local = await fetchCustomerOrderReviewStatus({
+      ...base,
+      apiBaseUrl: "http://localhost:3000",
+      allowLocalhost: true,
+    });
+    expect(local.items).toEqual([
+      {
+        productId: "1",
+        title: "Mug",
+        status: "not_reviewed",
+        reviewUrl: "http://localhost:3000/v1/collect/tok-1",
+      },
+    ]);
+    expect(
+      await fetchCustomerOrderReviewStatus({
+        ...base,
+        apiBaseUrl: "https://reviews.example",
+        allowedOrigins: ["https://other.example"],
+      }),
+    ).toEqual(empty);
+    const allowed = await fetchCustomerOrderReviewStatus({
+      ...base,
+      apiBaseUrl: "https://reviews.example/api/",
+      allowedOrigins: ["https://reviews.example"],
+    });
+    expect(allowed).toMatchObject({
+      ok: true,
+      items: [{ productId: "1", status: "not_reviewed" }],
+    });
+    expect(allowed.items[0]?.reviewUrl).toBeUndefined();
+    expect(urls).toEqual([
+      "http://localhost:3000/v1/customer-account/orders/1/reviews",
+      "https://reviews.example/api/v1/customer-account/orders/1/reviews",
+    ]);
   });
 
   it("fails open on bad config, errors, non-2xx and the 800ms budget", async () => {

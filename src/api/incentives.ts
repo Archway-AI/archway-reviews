@@ -1,3 +1,4 @@
+import { requireLead } from "../domain/actor.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { IncentiveService } from "../service/incentives.ts";
@@ -23,6 +24,7 @@ export function createAdminIncentivesHandler(deps: {
       }
       if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
       if (pathname === "/v1/admin/incentives/program" && request.method === "PUT") {
+        requireLead(actor);
         const body = await readJsonBody(request);
         if (!body) throw new ReviewError("invalid_command");
         return jsonResponse(200, await incentives.upsertProgram(tenantId, body, actor));

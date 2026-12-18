@@ -1,4 +1,4 @@
-import type { Actor } from "../domain/actor.ts";
+import { requireLead, type Actor } from "../domain/actor.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { ReviewCore } from "../service/review-core.ts";
@@ -59,7 +59,7 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown> |
  * Governed Admin HTTP handler for `reviews-profile.json` Config-as-Code:
  *   GET  /v1/admin/profile        -> export deterministic canonical profile
  *   POST /v1/admin/profile/diff   -> dry-run plan/diff without mutation
- *   POST /v1/admin/profile/apply  -> person-only idempotent apply with optimistic concurrency
+ *   POST /v1/admin/profile/apply  -> lead-only idempotent apply with optimistic concurrency
  */
 export function createAdminProfileHandler(
   deps: AdminProfileHandlerDeps,
@@ -90,6 +90,7 @@ export function createAdminProfileHandler(
       }
 
       if (request.method === "POST" && path === "/v1/admin/profile/apply") {
+        requireLead(auth.actor);
         const body = await readJsonBody(request);
         if (
           !body ||

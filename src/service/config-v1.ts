@@ -1,6 +1,6 @@
 import { createCipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import type pg from "pg";
-import type { Actor } from "../domain/actor.ts";
+import { isLead, type Actor } from "../domain/actor.ts";
 import {
   DEFAULT_INCENTIVE_PROGRAM_V1,
   REVIEWS_CONFIG_SCHEMA_ID,
@@ -407,10 +407,10 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
       const dryRun = options.dryRun !== false;
       const prune = options.prune === true;
 
-      if (!dryRun && actor.kind !== "person") {
+      if (!dryRun && !isLead(actor)) {
         throw new ConfigV1Error(
           "ACTOR_NOT_ALLOWED",
-          "Live config apply requires an authenticated person actor",
+          "Live config apply requires an authenticated lead",
           403,
         );
       }

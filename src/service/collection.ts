@@ -72,7 +72,7 @@ export interface CollectionService {
    * Verifies a signed collection link (signature, expiry, and post-erasure revocation) without
    * touching any request body, so upload routes can refuse bad links before buffering bytes.
    */
-  assertLinkActive(token: string): Promise<void>;
+  assertLinkActive(token: string): Promise<{ readonly tenantId: string }>;
   /**
    * Resolves a verified-buyer identity from a signed collection link + unrevoked, non-cancelled,
    * non-test order so buyer-authenticated endpoints (e.g. Q&A answers) derive `customerId` from
@@ -156,6 +156,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       await withTenantTransaction(pool, claims.tenantId, (db) =>
         readLiveOrder(db, claims.tenantId, claims.orderId),
       );
+      return { tenantId: claims.tenantId };
     },
 
     async resolveVerifiedBuyerByToken(token) {

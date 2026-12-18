@@ -1,4 +1,10 @@
-import type { Actor } from "../domain/actor.ts";
+import { requireLead, type Actor } from "../domain/actor.ts";
+import {
+  requireCapability,
+  requireSyndicationChannel,
+  type BooleanCapability,
+  type GetEntitlements,
+} from "../domain/billing.ts";
 import {
   getReviewsConfigJsonSchema,
   isPlainObject,
@@ -6,7 +12,7 @@ import {
   parseIdempotencyKeyValue,
   parsePlanHashValue,
 } from "../domain/config-v1.ts";
-import { ReviewError } from "../domain/errors.ts";
+import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isSyndicationChannel } from "../domain/syndication-feed.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
@@ -212,7 +218,7 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "reviews_incentive_program_set",
     description:
-      "Configure the tenant's FTC-safe non-conditional incentive coupon program (person-only; rejects any rating or sentiment gate).",
+      "Configure the tenant's FTC-safe non-conditional incentive coupon program (lead-only; rejects any rating or sentiment gate).",
     readOnly: false,
     personOnly: true,
   },
@@ -280,7 +286,7 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "reviews_config_apply",
     description:
-      "Preview (dry_run: true) or transactionally apply (person-only, approval-gated) a reviewed archway.reviews.config.v1 plan. Defaults to dry_run: true and prune: false; live apply requires a person actor, dry_run: false, confirm: true, expected_revision, and matching plan_hash.",
+      "Preview (dry_run: true) or transactionally apply (lead-only, approval-gated) a reviewed archway.reviews.config.v1 plan. Defaults to dry_run: true and prune: false; live apply requires a lead, dry_run: false, confirm: true, expected_revision, and matching plan_hash.",
     readOnly: false,
     personOnly: false,
     inputSchema: {
@@ -355,6 +361,26 @@ const INCENTIVE_TOOLS: ReadonlySet<string> = new Set([
   "reviews_incentive_issue",
 ]);
 
+const LEAD_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  "reviews_profile_apply",
+  "reviews_import_csv",
+  "reviews_import_batch",
+  "reviews_product_group_upsert",
+  "reviews_syndication_token_rotate",
+  "reviews_incentive_program_set",
+]);
+
+const TOOL_CAPABILITIES: ReadonlyMap<string, BooleanCapability> = new Map<
+  string,
+  BooleanCapability
+>([
+  ["reviews_product_group_upsert", "productGroups"],
+  ["reviews_qa_moderate", "qaAndAi"],
+  ["reviews_qa_answer", "qaAndAi"],
+  ["reviews_ai_summary_generate", "qaAndAi"],
+  ["reviews_ai_reply_draft", "qaAndAi"],
+]);
+
 export interface ReviewsMcpServerDeps {
   readonly core: ReviewCore;
   readonly cro: CheckoutCroService;
@@ -370,6 +396,7 @@ export interface ReviewsMcpServerDeps {
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
   readonly configV1?: ReviewsConfigService;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 export interface ReviewsMcpServer {
@@ -445,6 +472,11 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
       : {}),
 
     async callTool(auth, toolName, args) {
+      if (LEAD_ONLY_TOOLS.has(toolName)) requireLead(auth.actor);
+      const entitlements = await deps.getEntitlements?.(auth.tenantId);
+      requireCapability(entitlements, "mcpAccess");
+      const capability = TOOL_CAPABILITIES.get(toolName);
+      if (capability) requireCapability(entitlements, capability);
       switch (toolName) {
         case "reviews_moderation_queue":
           return deps.core.moderationQueue(auth.tenantId);
@@ -552,7 +584,6 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
 
         case "reviews_import_csv":
         case "reviews_import_batch": {
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
           const format = args.format ?? args.source;
           const payload = args.payload ?? args.csv;
           if (!isImportFormat(format)) {
@@ -569,7 +600,6 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
 
         case "reviews_product_group_upsert": {
           const groups = productGroups();
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
           const { members, ...group } = args;
           const saved = await groups.upsertGroup(auth.tenantId, group);
           return members === undefined
@@ -586,10 +616,10 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
 
         case "reviews_syndication_token_rotate": {
           if (!deps.syndicationFeed) throw new ReviewError("not_found", { tool: toolName });
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
           if (typeof args.channel !== "string" || !isSyndicationChannel(args.channel)) {
             throw new ReviewError("invalid_command", { field: "channel" });
           }
+          requireSyndicationChannel(entitlements, args.channel);
           return deps.syndicationFeed.rotateChannelToken(auth.tenantId, args.channel);
         }
 
@@ -714,10 +744,8 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
         case "reviews_incentive_program_get":
           return incentives().getProgram(auth.tenantId);
 
-        case "reviews_incentive_program_set": {
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+        case "reviews_incentive_program_set":
           return incentives().upsertProgram(auth.tenantId, args, auth.actor);
-        }
 
         case "reviews_incentive_issue": {
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
@@ -796,9 +824,7 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
             throw new ReviewError("invalid_command", { field: "prune" });
           }
           const dryRun = args.dry_run !== false;
-          if (!dryRun && auth.actor.kind !== "person") {
-            throw new ReviewError("actor_not_allowed");
-          }
+          if (!dryRun) requireLead(auth.actor);
           const confirm = args.confirm === true;
 
           let expectedRevision: string | undefined;
@@ -1031,6 +1057,14 @@ async function handleJsonRpc(
   }
 }
 
+const LEGACY_STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
+  plan_upgrade_required: 402,
+  actor_not_allowed: 403,
+  not_found: 404,
+  stale_revision: 409,
+  command_conflict: 409,
+};
+
 export function createMcpHttpHandler(deps: {
   readonly mcp: ReviewsMcpServer;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
@@ -1074,15 +1108,11 @@ export function createMcpHttpHandler(deps: {
       return respond(200, { ok: true, result });
     } catch (error) {
       if (error instanceof ReviewError) {
-        const status =
-          error.code === "actor_not_allowed"
-            ? 403
-            : error.code === "not_found"
-              ? 404
-              : error.code === "stale_revision" || error.code === "command_conflict"
-                ? 409
-                : 400;
-        return respond(status, { ok: false, error: error.code, detail: error.detail });
+        return respond(LEGACY_STATUS_BY_CODE[error.code] ?? 400, {
+          ok: false,
+          error: error.code,
+          detail: error.detail,
+        });
       }
       if (error instanceof ConfigV1Error) {
         return respond(error.status, {

@@ -350,6 +350,74 @@ describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/re
     expect(ok.status).toBe(201);
   });
 
+  it("refuses a video upload with 402 before reading the body when the plan lacks videoReviews", async () => {
+    const { tenantId, requests, collection } = await hardeningSetup("video-gate.example.com");
+    const asked: string[] = [];
+    const handlerFor = (allowed: boolean) =>
+      createCollectionHandler({
+        collection,
+        requests,
+        canUploadVideo: async (id) => {
+          asked.push(id);
+          return allowed;
+        },
+      });
+    const handler = handlerFor(false);
+    const token = await seedOrderLink(requests, tenantId, "ord-video-gate", "cust-video-gate");
+    const created = await handler(submit(token, "A sturdy, beautiful book."));
+    const { reviewId } = (await created.json()) as { reviewId: string };
+
+    let pulled = 0;
+    const upload = (linkToken: string, contentType: string) =>
+      new Request(`https://reviews.example.com/v1/collect/${linkToken}/reviews/${reviewId}/media`, {
+        method: "POST",
+        headers: { "content-type": contentType },
+        body: new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              pulled++;
+              controller.enqueue(new Uint8Array(1024));
+              controller.close();
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        duplex: "half",
+      } as RequestInit);
+
+    const refused = upload(token, "video/mp4");
+    const response = await handler(refused);
+    expect(response.status).toBe(402);
+    expect(await response.json()).toEqual({
+      error: "plan_upgrade_required",
+      capability: "videoReviews",
+    });
+    expect(asked).toEqual([tenantId]);
+    expect(pulled).toBe(0);
+    expect(refused.bodyUsed).toBe(false);
+
+    const forged = upload(`${token}x`, "video/mp4");
+    expect((await handler(forged)).status).toBe(401);
+    expect(asked).toEqual([tenantId]);
+    expect(pulled).toBe(0);
+    expect(forged.bodyUsed).toBe(false);
+
+    const image = await handler(
+      new Request(`https://reviews.example.com/v1/collect/${token}/reviews/${reviewId}/media`, {
+        method: "POST",
+        headers: { "content-type": "image/jpeg" },
+        body: makeMinimalJpeg(),
+      }),
+    );
+    expect(image.status).toBe(201);
+    expect(asked).toEqual([tenantId]);
+
+    const entitled = upload(token, "video/mp4");
+    expect((await handlerFor(true)(entitled)).status).not.toBe(402);
+    expect(pulled).toBe(1);
+    expect(entitled.bodyUsed).toBe(true);
+  });
+
   it("[5.5] a still-unexpired link is dead after customers/redact revokes its order", async () => {
     const { tenantId, requests, handler } = await hardeningSetup("revoked-link.example.com");
     const token = await seedOrderLink(requests, tenantId, "ord-revoke-h", "cust-revoke-h");

@@ -13,6 +13,8 @@ import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purg
 import { DEFAULT_ADMIN_API_VERSION, parseWebEndpoint } from "../service/host-rating-adapters.ts";
 
 const MAX_PROXY_HOPS = 10;
+const LOOPBACK_DB_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
+const TLS_SSL_MODES = ["require", "verify-ca", "verify-full"];
 const PLACEHOLDER_SECRET = /^(?:REPLACE_WITH_|CHANGE_ME)/i;
 const MAIL_ENV_KEYS = {
   resend: ["RESEND_API_KEY", "RESEND_WEBHOOK_SECRET"],
@@ -96,6 +98,7 @@ function parseKeyring(json: string, primary: string) {
 }
 
 export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
+  const production = env.NODE_ENV === "production";
   function required(name: string) {
     const value = env[name];
     if (!value || value.trim() !== value || /[\r\n]/.test(value)) invalid(name);
@@ -120,7 +123,13 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   function webUrl(name: string, originOnly = false) {
     const value = required(name);
     const url = parseWebEndpoint(value, name === "STOREFRONT_REVALIDATE_URL");
-    if (!url || url.search || (originOnly && url.pathname !== "/")) invalid(name);
+    if (
+      !url ||
+      url.search ||
+      (originOnly && url.pathname !== "/") ||
+      (production && url.protocol !== "https:")
+    )
+      invalid(name);
     return originOnly ? url.origin : value;
   }
   function checkProviderKeys(name: string, keys: Record<string, readonly string[]>) {
@@ -337,6 +346,16 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   }
   dbParts.push(...db.searchParams.getAll("host"), ...db.searchParams.getAll("password"));
   if (dbParts.some((part) => PLACEHOLDER_SECRET.test(part))) invalid("DATABASE_URL");
+  const localDb = [decodeURIComponent(db.hostname), ...db.searchParams.getAll("host")].every(
+    (dbHost) => dbHost.startsWith("/") || LOOPBACK_DB_HOSTS.includes(dbHost.toLowerCase()),
+  );
+  const sslModes = db.searchParams.getAll("sslmode");
+  if (
+    production &&
+    !localDb &&
+    (sslModes.length === 0 || sslModes.some((mode) => !TLS_SSL_MODES.includes(mode)))
+  )
+    invalid("DATABASE_URL (sslmode)");
   const host = env.HOST === undefined ? "0.0.0.0" : required("HOST");
   if (!isIP(host) && !/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*$/.test(host)) invalid("HOST");
   const oauth = ["OAUTH_ISSUER_URL", "OAUTH_JWKS_URL", "OAUTH_AUDIENCE"].some(
@@ -368,6 +387,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     if (value === "false") return false;
     return value === "true" ? true : invalid(name);
   }
+  if (!flag("ALLOW_IN_MEMORY_MEDIA") && !media && production)
+    invalid("MEDIA_S3_* (or ALLOW_IN_MEMORY_MEDIA=true)");
   return {
     databaseUrl,
     host,

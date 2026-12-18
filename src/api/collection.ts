@@ -14,6 +14,7 @@ export interface CollectionHandlerDeps {
   /** Max public on-site review posts per IP+shop per 60s window. Default 10. */
   readonly publicRateLimitPerMinute?: number;
   readonly onHoneypotHit?: (meta: { readonly publicKey: string; readonly ip: string }) => void;
+  readonly canUploadVideo?: (tenantId: string) => Promise<boolean>;
 }
 
 const NO_REFERRER_HEADERS = {
@@ -367,9 +368,13 @@ export function createCollectionHandler(
           : (url.searchParams.get("reviewId") ?? "");
         if (!reviewId) return respond(400, { error: "invalid_content" });
         // Refuse forged, expired, or revoked links before buffering any upload bytes.
-        await deps.collection.assertLinkActive(token);
+        const { tenantId } = await deps.collection.assertLinkActive(token);
         const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
-        const maxBytes = contentType.startsWith("video/") ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+        const isVideo = contentType.startsWith("video/");
+        if (isVideo && deps.canUploadVideo && !(await deps.canUploadVideo(tenantId))) {
+          return respond(402, { error: "plan_upgrade_required", capability: "videoReviews" });
+        }
+        const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
         const bytes = await readBodyCapped(request, maxBytes);
         if (!bytes) return respond(413, { error: "file_too_large" });
         const saved = await deps.collection.uploadMediaByToken(token, reviewId, bytes);

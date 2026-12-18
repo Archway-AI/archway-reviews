@@ -286,6 +286,15 @@ describe("streaming CSV", () => {
     });
   });
 
+  it("caps the total at 16 MiB unless the caller raises it", async () => {
+    const row = `${"x".repeat(1023)}\n`;
+    const overDefault = ["h\n", ...Array.from({ length: 16 * 1024 }, () => row)];
+    await expect(collect(overDefault)).rejects.toMatchObject({
+      detail: { reason: "csv_total_too_large" },
+    });
+    expect(await collect(overDefault, { maxTotalBytes: 17 * 1024 * 1024 })).toHaveLength(16 * 1024);
+  });
+
   it("streams 100,000 reviews in 500-row batches with bounded heap growth", async () => {
     const totalRows = 100_000;
     const chunkSize = 16 * 1024;
@@ -327,7 +336,9 @@ describe("streaming CSV", () => {
     let peakRetainedHeap = heapBefore;
     let samplingMs = 0;
     const started = performance.now();
-    for await (const batch of streamCsvRecordBatches(chunks(), 500)) {
+    for await (const batch of streamCsvRecordBatches(chunks(), 500, {
+      maxTotalBytes: 64 * 1024 * 1024,
+    })) {
       if (batches++ === 0) rowsReadAtFirstBatch = emittedInputRows;
       if (batch.length !== 500) badBatches++;
       for (const { rowIndex, record } of batch) {

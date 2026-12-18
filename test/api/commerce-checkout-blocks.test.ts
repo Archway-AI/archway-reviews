@@ -1,5 +1,5 @@
 import { randomSecret } from "@archwayai/host-kit/testing";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
@@ -247,6 +247,7 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
   let tenantPublicKey: string;
   let profile: ReviewsProfileV1;
   let checkoutSigningSecret: string;
+  let croBucketingSecret: string;
 
   function signedCommerceRequest(
     bodyObj: Record<string, unknown>,
@@ -296,6 +297,7 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
     const tenant = await deps.core.createTenant({ host: "commerce", shopKey: orgId });
     tenantId = tenant.id;
     tenantPublicKey = tenant.publicKey;
+    await deps.billing.recordSubscriptionUpdate(tenantId, { planTier: "growth", status: "active" });
     await withTenantTransaction(w.pool, tenantId, (db) =>
       db.query(
         `insert into host_install (tenant_id, host, shop_domain, install_state, installed_at, updated_at)
@@ -303,9 +305,12 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
         [tenantId, orgId],
       ),
     );
-    checkoutSigningSecret = (await deps.resolveCheckoutTenant(
-      new Request(baseEnv.APP_BASE_URL, { headers: { "x-archway-public-key": tenantPublicKey } }),
-    ))!.signingSecret;
+    checkoutSigningSecret = createHmac("sha256", baseEnv.CHECKOUT_SIGNING_SECRET)
+      .update(tenantId)
+      .digest("hex");
+    croBucketingSecret = createHmac("sha256", baseEnv.CHECKOUT_SIGNING_SECRET)
+      .update(`cro-bucketing:${tenantId}`)
+      .digest("hex");
 
     const baseProfile = parseProfile(
       JSON.parse(
@@ -414,25 +419,17 @@ describe("POST /v1/checkout-blocks/commerce-render HTTP adapter", () => {
 
   it("returns Commerce's exact single top-level block for quote_card and control_holdout and keeps /render untouched", async () => {
     const exp = profile.checkoutCro.experiments[0]!;
+    const bucket = (secret: string, token: string) =>
+      assignExperimentVariant(secret, tenantId, exp.experimentId, token, exp.variants);
     const quoteCartToken = Array.from({ length: 256 }, (_, i) => `pub_quote_${i}`).find(
       (token) =>
-        assignExperimentVariant(
-          checkoutSigningSecret,
-          tenantId,
-          exp.experimentId,
-          token,
-          exp.variants,
-        ) === "quote_only",
+        bucket(croBucketingSecret, token) === "quote_only" &&
+        bucket(checkoutSigningSecret, token) === "control",
     )!;
     const controlCartToken = Array.from({ length: 256 }, (_, i) => `pub_ctrl_${i}`).find(
       (token) =>
-        assignExperimentVariant(
-          checkoutSigningSecret,
-          tenantId,
-          exp.experimentId,
-          token,
-          exp.variants,
-        ) === "control",
+        bucket(croBucketingSecret, token) === "control" &&
+        bucket(checkoutSigningSecret, token) === "quote_only",
     )!;
 
     // GID productId matches numeric stored review product_id "101"!

@@ -1,3 +1,5 @@
+import { requireLead } from "../domain/actor.ts";
+import { requireSyndicationChannel, type GetEntitlements } from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isSyndicationChannel } from "../domain/syndication-feed.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
@@ -7,6 +9,7 @@ import type { AdminAuthContext } from "./admin-profile.ts";
 export interface SyndicationFeedHandlerDeps {
   readonly syndicationFeed: SyndicationFeedService;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 function feedNotFound(): Response {
@@ -16,7 +19,7 @@ function feedNotFound(): Response {
 /**
  * Multi-channel syndication feeds at rotating, unguessable path tokens (never query strings, so
  * tokens stay out of access logs):
- *   POST /v1/admin/feeds/:channel/rotate   person-only; returns the new token once
+ *   POST /v1/admin/feeds/:channel/rotate   lead-only; returns the new token once
  *   GET  /v1/feeds/:channel/:token         the token must belong to `:channel`, else 404
  *
  * Channels: `google_v2_4`, `meta_commerce`, `tiktok_shop`, `retail_syndication`. The legacy
@@ -42,10 +45,11 @@ export function createSyndicationFeedHandler(
         return jsonResponse(404, { error: "not_found" });
       }
       try {
-        if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+        requireLead(auth.actor);
         if (!isSyndicationChannel(channel)) {
           throw new ReviewError("invalid_command", { field: "channel", problem: "unknown" });
         }
+        requireSyndicationChannel(await deps.getEntitlements?.(auth.tenantId), channel);
         const { token } = await deps.syndicationFeed.rotateChannelToken(auth.tenantId, channel);
         return jsonResponse(200, { channel, token, path: `/v1/feeds/${channel}/${token}` });
       } catch (error) {

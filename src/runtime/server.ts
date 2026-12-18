@@ -23,7 +23,8 @@ import { createReviewsAppHandler, type ReviewsAppRouterDeps } from "../api/app.t
 import { createAdminAuthenticator, createProtectedResourceHandler } from "../api/auth.ts";
 import { createHostOAuthHandler } from "../api/host-oauth.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
-import { SES_SIGNATURE_HEADER, signSesFeedback } from "../api/webhooks.ts";
+import { sesFeedbackSignatureValid } from "../api/webhooks.ts";
+import { hasCapability } from "../domain/billing.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
@@ -95,7 +96,7 @@ import {
 } from "../store/tenants.ts";
 import { createPostgresTokenCustody, deletePreRedactionGrant } from "../store/token-custody.ts";
 import { createPostgresDeliveryLog, createPostgresReplayLedger } from "../store/webhook-ledger.ts";
-import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
+import { parseRuntimeConfig, resolveClientIp, type RuntimeConfig } from "./config.ts";
 
 const GRANT_GONE: ReadonlySet<RefreshError> = new Set(["no_token", "refresh_token_expired"]);
 const MAX_BODY = 12 * 1024 * 1024;
@@ -153,9 +154,14 @@ interface ServerDeps extends ReviewsAppRouterDeps {
   host: string;
   port: number;
   protectedResource: ProtectedResourceConfig;
+  trustProxyHops?: number;
 }
 
-async function toRequest(req: IncomingMessage, origin: string): Promise<Request | Response> {
+async function toRequest(
+  req: IncomingMessage,
+  origin: string,
+  trustProxyHops = 0,
+): Promise<Request | Response> {
   const path = req.url ?? "/";
   const pathname = path.split("?")[0] ?? "/";
   if (
@@ -173,7 +179,10 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
     for (const value of values) headers.append(name, value);
   }
   headers.delete("cf-connecting-ip");
-  headers.set("x-forwarded-for", req.socket.remoteAddress ?? "unknown");
+  headers.set(
+    "x-forwarded-for",
+    resolveClientIp(req.socket.remoteAddress, headers.get("x-forwarded-for"), trustProxyHops),
+  );
   async function tooLarge() {
     if (!req.readableEnded) {
       const ended = once(req, "end", { signal: AbortSignal.timeout(1000) });
@@ -269,7 +278,7 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     return response;
   }
   async function handle(req: IncomingMessage, res: ServerResponse) {
-    const input = await toRequest(req, origin);
+    const input = await toRequest(req, origin, deps.trustProxyHops);
     const response = input instanceof Response ? input : await route(input);
     const unreadStream = !req.readableEnded;
     res.statusCode = response.status;
@@ -384,6 +393,7 @@ function extractResendTenantHint(rawBody: Uint8Array): {
 
 function mailFeedbackWebhooks(
   pool: pg.Pool,
+  clock: Clock,
   options: { sesWebhookSecret?: string; resendWebhookSecrets?: readonly string[] },
 ): NonNullable<Adapters["webhooks"]> {
   const sesPublicKeys = new WeakMap<Request, string>();
@@ -393,14 +403,7 @@ function mailFeedbackWebhooks(
     ...(sesWebhookSecret
       ? {
           async verifySesFeedback(request, rawBody) {
-            const expected = Buffer.from(signSesFeedback(sesWebhookSecret, rawBody));
-            const header = request.headers.get(SES_SIGNATURE_HEADER);
-            if (
-              !header?.split(/[\s,]+/).some((value) => {
-                const given = Buffer.from(value);
-                return given.length === expected.length && timingSafeEqual(given, expected);
-              })
-            )
+            if (!sesFeedbackSignatureValid(sesWebhookSecret, rawBody, request.headers, clock.now()))
               return false;
             let body: unknown;
             try {
@@ -589,6 +592,8 @@ export function composeReviewsApp(
 
   const tenantSecret = (id: string) =>
     createHmac("sha256", config.checkoutSigningSecret).update(id).digest("hex");
+  const croBucketingSecret = (id: string) =>
+    createHmac("sha256", config.checkoutSigningSecret).update(`cro-bucketing:${id}`).digest("hex");
   const billingProvider =
     adapters.billingProvider ??
     (shopify ? createShopifyBillingProvider({ resolveShopSession }) : undefined);
@@ -682,7 +687,8 @@ export function composeReviewsApp(
   const services = { ...common, core };
   const cro = createCheckoutCroService({
     ...services,
-    tenantSecret,
+    tenantSecret: croBucketingSecret,
+    getEntitlements,
     onEvent: async (event) => {
       if (event.event_name === "checkout_experiment_converted") {
         await outboundWebhooks
@@ -824,7 +830,7 @@ export function composeReviewsApp(
   function configuredRatingSync() {
     const { cdnPurge, storefrontRevalidate, shopifyApiVersion } = config;
     if (!shopify && !cdnPurge && !storefrontRevalidate) return undefined;
-    const reads = createPublicReads(pool);
+    const reads = createPublicReads(pool, { videoProcessorConfigured: Boolean(videoProcessing) });
     const host = shopify
       ? createHostGraphqlRatingAdapter({
           resolveShopSession,
@@ -911,7 +917,7 @@ export function composeReviewsApp(
             ...(sesWebhookSecret ? { sesWebhookSecret } : {}),
             ...(resendWebhookSecrets ? { resendSecrets: resendWebhookSecrets } : {}),
           }
-        : mailFeedbackWebhooks(pool, {
+        : mailFeedbackWebhooks(pool, clock, {
             ...(sesWebhookSecret ? { sesWebhookSecret } : {}),
             ...(resendWebhookSecrets ? { resendWebhookSecrets } : {}),
           })
@@ -985,6 +991,7 @@ export function composeReviewsApp(
     outboundWebhooks,
     billing,
     configV1,
+    getEntitlements,
     ...aiProviders,
   });
   return {
@@ -1003,6 +1010,7 @@ export function composeReviewsApp(
     incentives,
     outboundWebhooks,
     billing,
+    getEntitlements,
     configV1,
     retailSyndicationDelivery,
     deleteHostGrant,
@@ -1010,6 +1018,10 @@ export function composeReviewsApp(
     ...(videoProcessing ? { videoProcessing } : {}),
     ...(ratingSync ? { ratingSync } : {}),
     mediaCacheMaxAgeSec: config.mediaCacheMaxAgeSec,
+    videoProcessorConfigured: Boolean(videoProcessing),
+    canUploadVideo: async (tenantId: string) =>
+      hasCapability(await getEntitlements(tenantId), "videoReviews"),
+    trustProxyHops: config.trustProxyHops,
     getMediaBlob: storage.getMediaBlob,
     publicBaseUrl: appBaseUrl,
     ...aiProviders,

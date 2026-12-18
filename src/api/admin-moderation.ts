@@ -1,3 +1,4 @@
+import { requireLead } from "../domain/actor.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
@@ -77,6 +78,7 @@ export function decodePathSegment(segment: string): string | null {
 }
 
 const STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
+  plan_upgrade_required: 402,
   actor_not_allowed: 403,
   not_found: 404,
   decision_not_found: 404,
@@ -101,7 +103,7 @@ const STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
   note_too_short: 422,
 };
 
-/** `ReviewError` → `{ error: code, detail? }` with 400/403/404/409/422; anything else is a 500. */
+/** `ReviewError` → `{ error: code, detail? }` with 400/402/403/404/409/422; anything else is a 500. */
 export function reviewErrorResponse(error: unknown): Response {
   if (!(error instanceof ReviewError)) return jsonResponse(500, { error: "internal_error" });
   const status = STATUS_BY_CODE[error.code] ?? 400;
@@ -369,7 +371,7 @@ export function createAdminModerationHandler(
 
         case "POST imports": {
           if (!deps.importer) break;
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          requireLead(auth.actor);
           const body = await readJsonBody(request);
           if (!body || !isImportFormat(body.format) || typeof body.payload !== "string") {
             throw new ReviewError("invalid_command", {

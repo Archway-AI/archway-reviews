@@ -1454,6 +1454,10 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
         customerNum: 810,
         webhookPrefix: "wh-ugc-mcp-media",
       });
+      await h.deps.billing.recordSubscriptionUpdate(tenant.id, {
+        planTier: "scale",
+        status: "active",
+      });
 
       const mcpCall = (body: unknown, caller: AdminCaller) => {
         const raw = JSON.stringify(body);

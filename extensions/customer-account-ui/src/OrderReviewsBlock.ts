@@ -29,6 +29,8 @@ export interface FetchOrderReviewStatusOptions {
   readonly orderId: string;
   readonly timeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
+  readonly allowLocalhost?: boolean;
+  readonly allowedOrigins?: readonly string[];
 }
 
 export const ORDER_REVIEWS_BUDGET_MS = 800;
@@ -39,22 +41,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function safeHttpsUrl(raw: unknown): string | undefined {
+function apiBaseUrlFor(
+  apiBaseUrl: string,
+  allowLocalhost: boolean,
+  allowedOrigins: readonly string[] | undefined,
+): URL | null {
+  const url = new URL(apiBaseUrl);
+  const local = allowLocalhost && url.protocol === "http:" && url.hostname === "localhost";
+  if ((!local && url.protocol !== "https:") || url.username || url.password) return null;
+  if (url.search || url.hash) return null;
+  if (allowedOrigins && !allowedOrigins.includes(url.origin)) return null;
+  return url;
+}
+
+function reviewUrlFor(raw: unknown, apiOrigin: string): string | undefined {
   if (typeof raw !== "string") return undefined;
   try {
     const url = new URL(raw);
-    return url.protocol === "https:" && !url.username && !url.password ? url.href : undefined;
+    return url.origin === apiOrigin &&
+      url.pathname.startsWith("/v1/collect/") &&
+      !url.username &&
+      !url.password
+      ? url.href
+      : undefined;
   } catch {
     return undefined;
   }
 }
 
-function parseItem(raw: unknown): OrderReviewItem | null {
+function parseItem(raw: unknown, apiOrigin: string): OrderReviewItem | null {
   if (!isRecord(raw)) return null;
   const { productId, title, status } = raw;
   if (typeof productId !== "string" || !productId || typeof title !== "string") return null;
   if (status !== "not_reviewed" && status !== "submitted" && status !== "published") return null;
-  const reviewUrl = status === "not_reviewed" ? safeHttpsUrl(raw.reviewUrl) : undefined;
+  const reviewUrl = status === "not_reviewed" ? reviewUrlFor(raw.reviewUrl, apiOrigin) : undefined;
   return { productId, title, status, ...(reviewUrl ? { reviewUrl } : {}) };
 }
 
@@ -69,21 +89,13 @@ export async function fetchCustomerOrderReviewStatus({
   orderId,
   timeoutMs = ORDER_REVIEWS_BUDGET_MS,
   fetchImpl = fetch,
+  allowLocalhost = false,
+  allowedOrigins,
 }: FetchOrderReviewStatusOptions): Promise<OrderReviewStatusResponse> {
   try {
-    const url = new URL(apiBaseUrl);
-    const local = url.protocol === "http:" && url.hostname === "localhost";
-    if (
-      (!local && url.protocol !== "https:") ||
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      !sessionToken ||
-      !orderId ||
-      timeoutMs <= 0
-    )
-      return EMPTY;
+    const url = apiBaseUrlFor(apiBaseUrl, allowLocalhost, allowedOrigins);
+    if (!url || !sessionToken || !orderId || timeoutMs <= 0) return EMPTY;
+    const apiOrigin = url.origin;
     url.pathname =
       url.pathname.replace(/\/+$/, "") +
       `/v1/customer-account/orders/${encodeURIComponent(orderId)}/reviews`;
@@ -102,7 +114,7 @@ export async function fetchCustomerOrderReviewStatus({
       if (!isRecord(data) || !Array.isArray(data.items)) return EMPTY;
       const items = data.items
         .slice(0, MAX_ITEMS)
-        .map(parseItem)
+        .map((item) => parseItem(item, apiOrigin))
         .filter((item): item is OrderReviewItem => item !== null);
       return { ok: true, items, incentiveOffered: data.incentiveOffered === true };
     });
