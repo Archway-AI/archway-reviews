@@ -475,12 +475,14 @@ describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/re
       ]) {
         let pulled = 0;
         let cancelled = false;
-        const chunk = new Uint8Array(16 * 1024);
+        const chunk = new Uint8Array(48 * 1024);
+        const first = chunk.slice();
+        first.set(signature);
         const endless = new ReadableStream<Uint8Array>(
           {
             pull(controller) {
-              controller.enqueue(pulled === 0 ? signature : chunk);
-              pulled += pulled === 0 ? signature.byteLength : chunk.byteLength;
+              controller.enqueue(pulled === 0 ? first : chunk);
+              pulled += chunk.byteLength;
             },
             cancel() {
               cancelled = true;
@@ -499,7 +501,7 @@ describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/re
         expect([label, contentType, res.status]).toEqual([label, contentType, 402]);
         expect(await res.json()).toEqual(upgrade);
         expect(cancelled).toBe(true);
-        expect(pulled).toBeLessThanOrEqual(64 * 1024 + chunk.byteLength);
+        expect(pulled).toBe(chunk.byteLength);
       }
     }
 

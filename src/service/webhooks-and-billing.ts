@@ -556,6 +556,16 @@ export function createBillingService(deps: {
     },
 
     /**
+     * The plan as the caller's open transaction sees it. The subscription row stays locked until
+     * that transaction ends, so a downgrade cannot land between the check and the commit.
+     */
+    async entitlementsInTx(db: Db, tenantId: string): Promise<TenantEntitlements> {
+      return resolveEntitlements(
+        (await store.lockSubscription(db, tenantId)) ?? DEFAULT_SUBSCRIPTION,
+      );
+    },
+
+    /**
      * Applies an authoritative status from the host (Shopify `app_subscriptions/update` webhook or
      * an admin sync). `status` accepts our values or Shopify's `AppSubscriptionStatus` enum.
      *

@@ -966,6 +966,7 @@ export function composeReviewsApp(
     ...common,
     syndicationFeed,
     getEntitlements,
+    onEntitlementsError: () => console.error("Syndication plan lookup failed"),
     ...(adapters.retailSyndicationTransport
       ? { transportImpl: adapters.retailSyndicationTransport }
       : {}),
@@ -973,7 +974,12 @@ export function composeReviewsApp(
       ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }
       : {}),
   });
-  const configV1 = createReviewsConfigService({ pool, clock, keyring, getEntitlements });
+  const configV1 = createReviewsConfigService({
+    pool,
+    clock,
+    keyring,
+    getEntitlements: (tenantId, db) => billing.entitlementsInTx(db, tenantId),
+  });
   const mcp = createReviewsMcpServer({
     core,
     cro,

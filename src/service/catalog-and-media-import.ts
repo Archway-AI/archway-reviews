@@ -120,7 +120,8 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
   const mpnMetafield = deps.mpnMetafield ?? { namespace: "mm-google-shopping", key: "mpn" };
   const cache = new Map<string, { value: CatalogProductMeta | null; expiresAt: number }>();
 
-  function remember(key: string, value: CatalogProductMeta | null, at: number): void {
+  function remember(key: string, value: CatalogProductMeta | null, requestedAt: number): void {
+    const at = now();
     cache.delete(key);
     if (cache.size >= MAX_CATALOG_CACHE_ENTRIES) {
       for (const [cached, entry] of cache) {
@@ -131,7 +132,7 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
         cache.delete(oldest);
       }
     }
-    cache.set(key, { value, expiresAt: at + ttlMs });
+    cache.set(key, { value, expiresAt: requestedAt + ttlMs });
   }
 
   async function baseUrlFor(tenantId: string): Promise<string> {

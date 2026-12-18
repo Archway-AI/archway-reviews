@@ -1,7 +1,8 @@
 import { randomSecret } from "@archwayai/host-kit/testing";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { handleStdioMcpRequest } from "../../src/cli/reviews-cli.ts";
 import type { SubscriptionStatus } from "../../src/domain/billing.ts";
@@ -11,8 +12,12 @@ import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { createReviewsConfigService } from "../../src/service/config-v1.ts";
 import type { SummarizeProvider } from "../../src/service/qa-and-ai.ts";
-import type { SyndicationHttpRequest } from "../../src/service/retail-syndication-delivery.ts";
+import {
+  createRetailSyndicationDeliveryService,
+  type SyndicationHttpRequest,
+} from "../../src/service/retail-syndication-delivery.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
@@ -45,14 +50,22 @@ const summarize: SummarizeProvider = async (reviews) => ({
   positiveThemes: ["Sturdy build"],
   criticalThemes: ["Slow shipping"],
 });
-const TRUST_GRID = (
+const PILOT_CRO = (
   JSON.parse(
     readFileSync(
       new URL("../../examples/magic-story-pilot.reviews-profile.json", import.meta.url),
       "utf8",
     ),
-  ) as { checkoutCro: { blocks: { id: string }[] } }
-).checkoutCro.blocks.find((block) => block.id === "pilot-trust-highlights");
+  ) as {
+    checkoutCro: {
+      blocks: { id: string }[];
+      experiments: { variants: { variantKey: string }[] }[];
+    };
+  }
+).checkoutCro;
+const TRUST_GRID = PILOT_CRO.blocks.find((block) => block.id === "pilot-trust-highlights");
+const EXPERIMENT = PILOT_CRO.experiments[0];
+const WINNER = EXPERIMENT?.variants[0]?.variantKey ?? null;
 const TARGET = {
   partner: "walmart",
   channel: "retail_syndication",
@@ -105,7 +118,13 @@ function harness() {
     return { id: created.id, publicKey: created.publicKey, shopKey };
   }
 
-  function admin(method: string, path: string, tenantId: string, body?: unknown) {
+  function admin(
+    method: string,
+    path: string,
+    tenantId: string,
+    body?: unknown,
+    handler: (request: Request) => Promise<Response> = app,
+  ) {
     const raw = body === undefined ? "" : JSON.stringify(body);
     const timestamp = Math.floor(w.clock.now().getTime() / 1000);
     const signature = signAdminS2SRequest({
@@ -119,7 +138,7 @@ function harness() {
       actorKind: "person",
       role: "lead",
     });
-    return app(
+    return handler(
       new Request(APP + path, {
         method,
         headers: {
@@ -657,6 +676,9 @@ const targetSection = (enabled: boolean) => ({
 const croSection = (enabled: boolean) => ({
   checkout_cro: { blocks: [{ ...TRUST_GRID, enabled }], experiments: [] },
 });
+const experiments = (status: string, winnerVariantKey: string | null) => ({
+  checkout_cro: { blocks: [], experiments: [{ ...EXPERIMENT, status, winnerVariantKey }] },
+});
 const EVERYTHING = {
   ...GROUPS,
   ...webhookSection(true),
@@ -686,11 +708,18 @@ describe("PR33 Config-as-Code v1 live apply checks billing", () => {
     };
   }
 
-  async function apply(tenantId: string, resources: Resources, options: { prune?: boolean } = {}) {
-    return h.admin("POST", "/v1/config/apply", tenantId, {
-      ...(await applyBody(tenantId, resources, options.prune)),
-      dry_run: false,
-    });
+  async function apply(
+    tenantId: string,
+    resources: Resources,
+    options: { prune?: boolean; handler?: (request: Request) => Promise<Response> } = {},
+  ) {
+    return h.admin(
+      "POST",
+      "/v1/config/apply",
+      tenantId,
+      { ...(await applyBody(tenantId, resources, options.prune)), dry_run: false },
+      options.handler,
+    );
   }
 
   async function gatedResources(tenantId: string) {
@@ -799,6 +828,116 @@ describe("PR33 Config-as-Code v1 live apply checks billing", () => {
       retail_syndication_targets: [],
       checkout_cro: { blocks: [], experiments: [] },
     });
+  });
+
+  it("checks the plan on the apply transaction's own connection", async () => {
+    const t = await h.tenantOn("growth");
+    const pool = new pg.Pool({ ...h.w.pool.options, max: 1 });
+    try {
+      const single = composeReviewsApp(pool, config, h.w.clock);
+      const body = await applyBody(t.id, GROUPS);
+      const connect = vi.spyOn(pool, "connect");
+      const receipt = await single.configV1.applyConfigV1(t.id, lead, body.config, {
+        dryRun: false,
+        expectedRevision: body.expected_revision,
+        planHash: body.plan_hash,
+      });
+      expect(receipt.applied).toBe(true);
+      expect(connect).toHaveBeenCalledTimes(1);
+      connect.mockRestore();
+
+      const refused = await apply(t.id, EVERYTHING, { handler: createReviewsAppHandler(single) });
+      expect(refused.status).toBe(402);
+      expect(await refused.json()).toEqual({
+        error: "plan_upgrade_required",
+        capability: "syndicationChannels",
+        channel: "retail_syndication",
+      });
+      expect(await h.deps.retailSyndicationDelivery.listTargets(t.id)).toEqual([]);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("holds a billing downgrade back until a live apply that checked the plan commits", async () => {
+    const t = await h.tenantOn("scale");
+    let downgrade: Promise<unknown> | undefined;
+    let downgraded = false;
+    const guarded = composeReviewsApp(h.w.pool, config, h.w.clock);
+    const configV1 = createReviewsConfigService({
+      pool: h.w.pool,
+      clock: h.w.clock,
+      keyring: config.keyring,
+      getEntitlements: (tenantId, db) => guarded.billing.entitlementsInTx(db, tenantId),
+      beforeCommit: async () => {
+        downgrade = guarded.billing
+          .recordSubscriptionUpdate(t.id, { planTier: "scale", status: "cancelled" })
+          .then(() => (downgraded = true));
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(downgraded).toBe(false);
+      },
+    });
+    const body = await applyBody(t.id, GROUPS);
+    const receipt = await configV1.applyConfigV1(t.id, lead, body.config, {
+      dryRun: false,
+      expectedRevision: body.expected_revision,
+      planHash: body.plan_hash,
+    });
+    expect(receipt.applied).toBe(true);
+    await downgrade;
+    expect(downgraded).toBe(true);
+    expect((await h.deps.billing.getSubscription(t.id)).entitlements.active).toBe(false);
+  });
+
+  it("lets a cancelled tenant remove a group member and refuses adding one or editing the group", async () => {
+    const t = await h.tenantOn("scale");
+    const [group] = GROUPS.product_review_groups;
+    const variant = { product_id: "mug-sage", role: "member" };
+    const two = { ...group, members: [...(group?.members ?? []), variant] };
+    expect((await apply(t.id, { product_review_groups: [two] })).status).toBe(200);
+    await h.setPlan(t.id, "cancelled");
+
+    for (const changed of [
+      { ...two, members: [...two.members, { product_id: "mug-rust", role: "member" }] },
+      { ...two, title: "Mugs" },
+      { ...two, members: [{ product_id: "mug-clay", role: "member" }] },
+      { ...two, members: [{ product_id: "mug-rust", role: "primary" }] },
+    ]) {
+      const refused = await apply(t.id, { product_review_groups: [changed] });
+      expect(refused.status).toBe(402);
+      expect(await refused.json()).toEqual({
+        error: "plan_upgrade_required",
+        capability: "productGroups",
+      });
+    }
+
+    expect((await apply(t.id, GROUPS)).status).toBe(200);
+    expect((await gatedResources(t.id)).product_review_groups).toEqual(
+      GROUPS.product_review_groups,
+    );
+  });
+
+  it("refuses a cancelled tenant concluding an experiment with a winner", async () => {
+    const t = await h.tenantOn("scale");
+    expect(WINNER).not.toBeNull();
+    expect((await apply(t.id, experiments("draft", null))).status).toBe(200);
+    await h.setPlan(t.id, "cancelled");
+
+    for (const resources of [experiments("concluded", WINNER), experiments("running", null)]) {
+      const refused = await apply(t.id, resources);
+      expect(refused.status).toBe(402);
+      expect(await refused.json()).toEqual({
+        error: "plan_upgrade_required",
+        capability: "checkoutCro",
+      });
+    }
+    expect((await apply(t.id, experiments("paused", null))).status).toBe(200);
+
+    await h.setPlan(t.id, "scale");
+    expect((await apply(t.id, experiments("concluded", WINNER))).status).toBe(200);
+    await h.setPlan(t.id, "cancelled");
+    expect((await apply(t.id, experiments("concluded", WINNER))).status).toBe(200);
+    expect((await apply(t.id, experiments("paused", null))).status).toBe(200);
   });
 });
 
@@ -933,5 +1072,81 @@ describe("PR33 GDPR syndication removals ignore billing", () => {
     await runner.runTick();
     await runner.stop();
     expect(sentKeys()).toEqual([`removal#erase:${first}`, `removal#erase:${second}`]);
+  });
+
+  it("sends and requeues removals while the billing lookup fails, and holds snapshots", async () => {
+    const t = await h.tenantOn("scale");
+    const first = await h.publishedReview(t.id, "outage-1");
+    const second = await h.publishedReview(t.id, "outage-2");
+    await h.publishedReview(t.id, "outage-3");
+    const healthy = h.deps.retailSyndicationDelivery;
+    const walmart = await healthy.upsertTarget(t.id, TARGET);
+    await healthy.upsertTarget(t.id, {
+      partner: "powerreviews",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpointUrl: "https://powerreviews.example.com/ingest",
+    });
+    const queued = await healthy.enqueueDelivery(t.id, walmart.id, { batchKey: "nightly-1" });
+    const snapshot = async () =>
+      (await healthy.listDeliveries(t.id)).find((d) => d.id === queued.deliveryId);
+
+    const lookupErrors: unknown[] = [];
+    const outage = createRetailSyndicationDeliveryService({
+      pool: h.w.pool,
+      clock: h.w.clock,
+      keyring: config.keyring,
+      syndicationFeed: h.deps.syndicationFeed,
+      resolveHostIps: async () => [PUBLIC_IP],
+      transportImpl: async (request) => {
+        h.partnerRequests.push(request);
+        return { status: 200 };
+      },
+      getEntitlements: async () => {
+        throw new Error("billing_unavailable");
+      },
+      onEntitlementsError: (error) => lookupErrors.push(error),
+    });
+    const sent = () =>
+      h.partnerRequests
+        .map((r) => `${new URL(r.url).hostname} ${r.headers["x-archway-batch-key"]}`)
+        .toSorted();
+    h.partnerRequests.length = 0;
+
+    expect(await outage.dispatchDueDeliveries(t.id)).toMatchObject({ claimed: 0 });
+    expect(lookupErrors).toEqual([new Error("billing_unavailable")]);
+
+    await h.deps.core.eraseReview(t.id, first);
+    expect(await outage.dispatchDueDeliveries(t.id)).toMatchObject({ claimed: 2, delivered: 2 });
+    expect(sent()).toEqual([
+      `powerreviews.example.com removal#erase:${first}`,
+      `walmart.example.com removal#erase:${first}`,
+    ]);
+
+    await h.deps.core.eraseReview(t.id, second);
+    await healthy.disableTarget(t.id, walmart.id);
+    expect(await outage.dispatchDueDeliveries(t.id)).toMatchObject({ deadLettered: 1 });
+    const [deadLetter] = await healthy.listDeliveries(t.id, { status: "dead_letter" });
+    expect(deadLetter?.batchKey).toBe(`erase:${second}`);
+    expect(
+      await outage.requeueDeadLetterRemoval(t.id, deadLetter?.id ?? "", {
+        enableTargetForRemoval: true,
+      }),
+    ).toBe(true);
+    expect(await outage.dispatchDueDeliveries(t.id)).toMatchObject({ claimed: 1, delivered: 1 });
+    expect(sent()).toEqual(
+      [
+        `powerreviews.example.com removal#erase:${first}`,
+        `powerreviews.example.com removal#erase:${second}`,
+        `walmart.example.com removal#erase:${first}`,
+        `walmart.example.com removal#erase:${second}`,
+      ].toSorted(),
+    );
+    expect(await outage.dispatchDueDeliveries(t.id)).toMatchObject({ claimed: 0 });
+    expect(await snapshot()).toMatchObject({ status: "pending", attempts: 0, lastError: null });
+
+    expect(await healthy.dispatchDueDeliveries(t.id)).toMatchObject({ claimed: 1, delivered: 1 });
+    expect(sent()).toContain("walmart.example.com nightly-1");
+    expect(await snapshot()).toMatchObject({ status: "delivered" });
   });
 });

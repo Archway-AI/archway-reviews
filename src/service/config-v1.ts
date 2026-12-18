@@ -37,7 +37,7 @@ import {
   requireCapability,
   requireSyndicationChannel,
   type BooleanCapability,
-  type GetEntitlements,
+  type TenantEntitlements,
   type SyndicationChannel,
 } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
@@ -113,7 +113,8 @@ export interface ReviewsConfigServiceDeps {
   readonly keyring: Keyring;
   readonly resolveSecret?: (ref: SecretRef) => string | undefined;
   readonly beforeCommit?: () => void | Promise<void>;
-  readonly getEntitlements?: GetEntitlements;
+  /** Called with the apply transaction's client, so the plan check needs no second connection. */
+  readonly getEntitlements?: (tenantId: string, db: Db) => Promise<TenantEntitlements>;
 }
 
 export interface ReviewsConfigService {
@@ -337,13 +338,25 @@ function addedOrLiveChanged<T>(
   current: readonly T[],
   target: readonly T[],
   keyOf: (item: T) => string,
-  isLive: (item: T) => boolean,
+  isLive: (item: T, prev: T) => boolean,
 ): T[] {
   const currentByKey = new Map(current.map((item) => [keyOf(item), item]));
   return target.filter((item) => {
     const prev = currentByKey.get(keyOf(item));
-    return !prev || (isLive(item) && canonicalJson(prev) !== canonicalJson(item));
+    return !prev || (canonicalJson(prev) !== canonicalJson(item) && isLive(item, prev));
   });
+}
+
+function onlyRemovesMembers(
+  group: ProductReviewGroupConfigV1,
+  prev: ProductReviewGroupConfigV1,
+): boolean {
+  const prevRoles = new Map(prev.members.map((member) => [member.product_id, member.role]));
+  return (
+    group.scope === prev.scope &&
+    group.title === prev.title &&
+    group.members.every((member) => prevRoles.get(member.product_id) === member.role)
+  );
 }
 
 function planRequirementsForApply(
@@ -358,7 +371,7 @@ function planRequirementsForApply(
       current.product_review_groups,
       target.product_review_groups,
       (group) => group.group_key,
-      () => true,
+      (group, prev) => !onlyRemovesMembers(group, prev),
     ).length > 0
   ) {
     requirements.push({ capability: "productGroups" });
@@ -395,7 +408,11 @@ function planRequirementsForApply(
       current.checkout_cro.experiments,
       target.checkout_cro.experiments,
       (experiment) => experiment.experimentId,
-      (experiment) => experiment.status === "running",
+      (experiment, prev) =>
+        experiment.status === "running" ||
+        (experiment.winnerVariantKey !== null &&
+          (experiment.winnerVariantKey !== prev.winnerVariantKey ||
+            (experiment.status === "concluded" && prev.status !== "concluded"))),
     ).length > 0
   ) {
     requirements.push({ capability: "checkoutCro" });
@@ -683,7 +700,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             specified,
           );
           if (getEntitlements && requirements.length > 0) {
-            const entitlements = await getEntitlements(tenantId);
+            const entitlements = await getEntitlements(tenantId, db);
             for (const requirement of requirements) {
               if ("channel" in requirement) {
                 requireSyndicationChannel(entitlements, requirement.channel);

@@ -319,6 +319,32 @@ describe("streaming CSV", () => {
     });
   });
 
+  it("leaves a leading BOM out of the header row's bytes in both parsers", async () => {
+    const maxRowBytes = 1024 * 1024;
+    const columns = 16;
+    const headerOf = (bytes: number) => {
+      const each = Math.floor((bytes - columns) / (columns - 1));
+      const last = bytes - columns - each * (columns - 2);
+      return [
+        "a",
+        ...Array.from({ length: columns - 2 }, () => "h".repeat(each)),
+        "h".repeat(last),
+      ].join(",");
+    };
+    const exact = `\uFEFF${headerOf(maxRowBytes)}\n1,2\n`;
+    expect(Buffer.byteLength(exact)).toBe(3 + maxRowBytes + 5);
+    expect([...csvRecords(exact)].map((row) => row.a)).toEqual(["1"]);
+    expect((await collect([exact])).map((row) => row.record.a)).toEqual(["1"]);
+
+    const over = `\uFEFF${headerOf(maxRowBytes + 1)}\n1,2\n`;
+    expect(() => [...csvRecords(over)]).toThrow(
+      expect.objectContaining({ detail: { reason: "csv_row_too_large" } }),
+    );
+    await expect(collect([over])).rejects.toMatchObject({
+      detail: { reason: "csv_row_too_large" },
+    });
+  });
+
   it("enforces a total raw-byte budget with the BOM and separators included", async () => {
     const input = Buffer.from("\uFEFFh\r\né\r\n");
     expect(await collect([input], { maxTotalBytes: input.length })).toHaveLength(1);

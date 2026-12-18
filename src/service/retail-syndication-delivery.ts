@@ -367,6 +367,8 @@ export interface RetailSyndicationDeliveryDeps {
   readonly maxTickMs?: number;
   readonly removalPageSize?: number;
   readonly getEntitlements?: GetEntitlements;
+  /** Told when the plan lookup fails; that tick still sends removals and holds every snapshot. */
+  readonly onEntitlementsError?: (error: unknown) => void;
 }
 
 export type RetailSyndicationDeliveryService = ReturnType<
@@ -378,6 +380,19 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
   const transport = deps.transportImpl ?? createPinnedSyndicationTransport(deps.httpsRequestImpl);
   const resolveHostIps = deps.resolveHostIps ?? defaultResolveHostIps;
   const maxTickMs = deps.maxTickMs ?? DEFAULT_SYNDICATION_MAX_TICK_MS;
+
+  async function entitledChannelsFor(tenantId: string): Promise<readonly SyndicationChannel[]> {
+    if (!deps.getEntitlements) return SYNDICATION_CHANNELS;
+    try {
+      const entitlements = await deps.getEntitlements(tenantId);
+      return SYNDICATION_CHANNELS.filter((channel) =>
+        allowsSyndicationChannel(entitlements, channel),
+      );
+    } catch (error) {
+      deps.onEntitlementsError?.(error);
+      return [];
+    }
+  }
   const removalPageSize = deps.removalPageSize ?? DEFAULT_REMOVAL_PAGE_SIZE;
   const timeoutMs = Math.min(
     deps.timeoutMs ?? DEFAULT_SYNDICATION_TIMEOUT_MS,
@@ -920,7 +935,8 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
      * Claims at most one due delivery per target, and only for a target no other worker holds, so
      * one target's payloads are rendered and sent strictly one after another. A target's removals
      * go before its snapshots. An inactive tenant's removals still go out; its snapshots wait.
-     * So do the snapshots of a channel the tenant's plan no longer includes.
+     * So do the snapshots of a channel the tenant's plan no longer includes, and every snapshot
+     * while the plan cannot be read.
      */
     async dispatchDueDeliveries(
       rawTenantId: string,
@@ -933,10 +949,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const claimedAt = clock.now();
       const leaseUntil = new Date(claimedAt.getTime() + SYNDICATION_DISPATCH_LEASE_MS);
       const token = randomUUID();
-      const entitlements = await deps.getEntitlements?.(tenantId);
-      const entitledChannels = SYNDICATION_CHANNELS.filter(
-        (channel) => !entitlements || allowsSyndicationChannel(entitlements, channel),
-      );
+      const entitledChannels = await entitledChannelsFor(tenantId);
       const claimed = await run(tenantId, async (db) => {
         const lifecycle = await lockTenantLifecycle(db, tenantId);
         if (!lifecycle) throw new ReviewError("not_found");

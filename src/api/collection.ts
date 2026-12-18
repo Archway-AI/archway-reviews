@@ -180,6 +180,7 @@ function mapError(error: unknown): Response {
  */
 const MEDIA_UPLOAD_PATH = /^\/v1\/collect\/[^/]+\/(?:reviews\/[^/]+\/)?media\/?$/;
 const VIDEO_SNIFF_BYTES = 64 * 1024;
+const VIDEO_SNIFF_MIN_BYTES = 64;
 
 export function isMediaUploadPath(pathname: string): boolean {
   return MEDIA_UPLOAD_PATH.test(pathname);
@@ -197,6 +198,15 @@ async function readUntil(body: PartialBody, byteCount: number): Promise<void> {
     if (done) return;
     body.chunks.push(value);
     body.total += value.byteLength;
+  }
+}
+
+async function sniffMediaKind(body: PartialBody): Promise<ReturnType<typeof detectMediaKind>> {
+  for (let want = VIDEO_SNIFF_MIN_BYTES; ; want = Math.max(want, body.total) * 2) {
+    const target = Math.min(want, VIDEO_SNIFF_BYTES);
+    await readUntil(body, target);
+    const kind = detectMediaKind(joinChunks(body, VIDEO_SNIFF_BYTES));
+    if (kind !== "unknown" || body.total < target || target === VIDEO_SNIFF_BYTES) return kind;
   }
 }
 
@@ -393,8 +403,7 @@ export function createCollectionHandler(
         };
         let isVideo = declaredVideo;
         if (contentType === "" || contentType === "application/octet-stream") {
-          await readUntil(body, VIDEO_SNIFF_BYTES);
-          isVideo = detectMediaKind(joinChunks(body, VIDEO_SNIFF_BYTES)) === "video";
+          isVideo = (await sniffMediaKind(body)) === "video";
           if (isVideo && (await videoRefused())) return refuse(upgradeRequired());
         }
         const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;

@@ -147,12 +147,7 @@ export function* csvRecords(csvText: string): Generator<Record<string, string>> 
       if (cells.length > MAX_CSV_COLUMNS) {
         throw new ReviewError("invalid_content", { reason: "csv_too_many_columns" });
       }
-      headers = cells.map((h) =>
-        h
-          .replace(/^\uFEFF/, "")
-          .trim()
-          .toLowerCase(),
-      );
+      headers = cells.map((h) => h.trim().toLowerCase());
       return;
     }
     const rec: Record<string, string> = {};
@@ -162,7 +157,7 @@ export function* csvRecords(csvText: string): Generator<Record<string, string>> 
     yield rec;
   }
 
-  for (let i = 0; i < csvText.length; i++) {
+  for (let i = csvText.charCodeAt(0) === 0xfeff ? 1 : 0; i < csvText.length; i++) {
     const ch = csvText[i]!;
     const code = csvText.charCodeAt(i);
     const rowEnd = !inQuotes && (ch === "\r" || ch === "\n");
