@@ -20,6 +20,7 @@ import { mapShopifySubscriptionStatus } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
 import { deletePreRedactionGrant } from "../store/token-custody.ts";
@@ -296,6 +297,10 @@ function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
  */
 export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookReceiver {
   const hostKind = deps.host.id === "commerce" ? "commerce" : "shopify";
+  function hostCustomerId(id: string): string {
+    return hostKind === "commerce" && isUuid(id) ? canonicalUuid(id) : id;
+  }
+
   const deliveryScope = new AsyncLocalStorage<DeliveryScope>();
   const fetchImpl: typeof fetch = deps.fetchImpl ?? ((input, init) => fetch(input, init));
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
@@ -395,11 +400,12 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       return key;
     },
     erase: async (req) => {
+      const customerId = hostCustomerId(req.customerId);
       const tenantId = resolveReviewsTenantId(req.tenant);
       if (req.kind === "customer_redact") {
         const targets = await deps.requests.recoverRedactionTargets(
           tenantId,
-          req.customerId,
+          customerId,
           req.ordersToRedact,
         );
         const orderIds = [...new Set([...(req.ordersToRedact ?? []), ...targets.orderIds])];
@@ -424,7 +430,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
                  or payload_json->>'orderId' = any($4::text[])
                  or payload_json->>'order_id' = any($4::text[])
                )`,
-            [tenantId, req.customerId, [...reviewIds], [...redactedOrderIds]],
+            [tenantId, customerId, [...reviewIds], [...redactedOrderIds]],
           );
           if (redactedOrderIds.length === 0) return;
           const delAttr = await db.query<{ cartToken: string | null }>(
@@ -448,7 +454,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
 
         const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
           tenantId,
-          req.customerId,
+          customerId,
           [...emails],
           orderIds,
           { onOrdersScrubbed: scrubOrderRecords },
@@ -457,15 +463,15 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           ...new Set([
             ...orderIds,
             ...scrubbedOrderIds,
-            ...(await deps.core.redactionOrderIds(tenantId, req.customerId, [...emails])),
+            ...(await deps.core.redactionOrderIds(tenantId, customerId, [...emails])),
           ]),
         ];
 
         const erasedReviewIds = new Set<string>();
-        for (const id of await deps.core.eraseReviewsForCustomer(tenantId, req.customerId)) {
+        for (const id of await deps.core.eraseReviewsForCustomer(tenantId, customerId)) {
           erasedReviewIds.add(id);
         }
-        await deps.qaAndAi?.eraseQaForCustomer(tenantId, req.customerId);
+        await deps.qaAndAi?.eraseQaForCustomer(tenantId, customerId);
         for (const email of emails) {
           for (const id of await deps.core.eraseReviewsForEmail(tenantId, email)) {
             erasedReviewIds.add(id);
@@ -495,13 +501,13 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
             `select id, product_id as "productId", state, submitted_at as "submittedAt"
              from review
              where tenant_id = $1 and author_customer_id = $2`,
-            [tenantId, req.customerId],
+            [tenantId, customerId],
           );
           return res.rows;
         });
         await deps.onDataRequest?.({
           tenantId,
-          customerId: req.customerId,
+          customerId,
           ...(req.dataRequestId ? { dataRequestId: req.dataRequestId } : {}),
           reviews: rows,
         });
@@ -535,7 +541,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const customer = isRecord(body.customer) ? body.customer : null;
         const customerId =
           customer && customer.id !== undefined && customer.id !== null
-            ? String(customer.id)
+            ? hostCustomerId(String(customer.id))
             : null;
         const email =
           typeof body.email === "string"
@@ -632,7 +638,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (!body) return;
         const rawId = body.customer_id;
         if (typeof rawId !== "string" && !Number.isSafeInteger(rawId)) return;
-        const customerId = String(rawId);
+        const customerId = hostCustomerId(String(rawId));
         if (!customerId) return;
         const consent = isRecord(body.email_marketing_consent)
           ? body.email_marketing_consent

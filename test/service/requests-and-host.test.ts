@@ -1278,6 +1278,35 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     expect(result.rowCount).toBe(1);
   });
 
+  it("matches an uppercase Commerce withdrawal to the original customer before dispatch", async () => {
+    const shop = "consent-commerce.myshopify.com";
+    const { id: tenantId } = await w.core.createTenant({ host: "commerce", shopKey: shop });
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    const secret = "cm_per_shop_secret_32bytes_test!";
+    const bridge = bridgeFor(shop, requests, { commerceSecret: secret });
+    const customerId = "af2a31ad-ead1-4678-a80b-3e328f1c496a";
+    const email = "consent@example.com";
+    await seedDelivered(requests, tenantId, "withdrawn", email, customerId);
+    await seedDelivered(requests, tenantId, "other", "eligible@example.com", randomUUID());
+    const delivery = signedWebhook({
+      secret,
+      topic: "customers_email_marketing_consent/update",
+      shopDomain: shop,
+      triggeredAt: w.clock.now(),
+      body: {
+        customer_id: customerId.toUpperCase(),
+        email_marketing_consent: { state: "unsubscribed" },
+      },
+    });
+    const response = await bridge.receive({ rawBody: delivery.body, headers: delivery.headers });
+    expect(response.status).toBe(200);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("uppercase-withdrawal");
+    expect(capture.sent.map((mail) => mail.toEmail)).toEqual(["eligible@example.com"]);
+  });
+
   it("keeps a relay withdrawal until Commerce proves a later opt-in", async () => {
     const shop = "consent-commerce.myshopify.com";
     const { id: tenantId } = await w.core.createTenant({ host: "commerce", shopKey: shop });
