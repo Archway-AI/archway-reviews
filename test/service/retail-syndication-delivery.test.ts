@@ -1159,11 +1159,15 @@ describe("retail syndication erasure propagation", () => {
     expect(await redact()).toMatchObject({ completed: false, remainingSyndicationRemovals: 1 });
     expect(await targetCount(tenantId)).toBe(1);
     expect(await redact()).toMatchObject({ completed: true, remainingSyndicationRemovals: 0 });
-    expect(rec.requests.map(batchKeyOf)).toEqual([
-      `removal#erase:${early}`,
-      `removal#shop-redact:${tenantId}:0`,
-    ]);
-    expect(removedIds(rec.requests[1]?.body ?? "").toSorted()).toEqual([early, late].toSorted());
+    // Both removals are due at the same clock tick. The queue breaks ties by delivery UUID.
+    expect(rec.requests).toHaveLength(2);
+    const batches = new Map(
+      rec.requests.map((request) => [batchKeyOf(request), removedIds(request.body)]),
+    );
+    expect(batches.get(`removal#erase:${early}`)).toEqual([early]);
+    expect(batches.get(`removal#shop-redact:${tenantId}:0`)?.toSorted()).toEqual(
+      [early, late].toSorted(),
+    );
     expect(await targetCount(tenantId)).toBe(0);
   });
 
