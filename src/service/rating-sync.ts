@@ -1,7 +1,7 @@
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { DEFAULT_OUTBOX_LIST_LIMIT, type OutboxJob } from "../store/outbox.ts";
+import { DEFAULT_OUTBOX_LIST_LIMIT, maxOpenOutboxId, type OutboxJob } from "../store/outbox.ts";
 import { productSummary } from "../store/public.ts";
 import type { ReviewCore } from "./review-core.ts";
 
@@ -216,7 +216,8 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
     /**
      * Reads the open jobs one bounded page at a time, oldest first, so a large backlog is never
      * held in memory at once. Every page is attempted on every drain, so a job that keeps failing
-     * cannot hold back the jobs behind it.
+     * cannot hold back the jobs behind it. A drain stops at the newest job that was open when it
+     * started, so a tenant whose jobs keep arriving cannot hold the shared worker.
      */
     async drainOutbox(tenantId, options) {
       const failures: unknown[] = [];
@@ -338,11 +339,15 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         return doneIds.length;
       }
 
+      const throughId = await withTenantTransaction(pool, tenantId, (db) =>
+        maxOpenOutboxId(db, tenantId),
+      );
       let done = 0;
       let afterId: string | undefined;
       for (;;) {
         const jobs = await core.outbox(tenantId, {
           open: true,
+          throughId,
           ...(afterId === undefined ? {} : { afterId }),
         });
         if (jobs.length > 0) done += await drainPage(jobs);

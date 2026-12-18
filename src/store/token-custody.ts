@@ -20,7 +20,7 @@ import {
 import type pg from "pg";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import type { KeyPurpose, Keyring } from "../domain/keyring.ts";
-import { withTransaction, type Db } from "./db.ts";
+import { withTenantTransaction, withTransaction, type Db } from "./db.ts";
 
 const PURPOSE: KeyPurpose = "host_token_custody";
 const KEYRING_NAMESPACE = "host-token-custody:";
@@ -320,4 +320,30 @@ export function createPostgresTokenCustody(deps: {
       return (result.rowCount ?? 0) > 0;
     },
   };
+}
+
+/**
+ * Deletes the host grant a `shop/redact` ends. It deletes only while the tenant is still waiting
+ * for redaction, and only a grant obtained no later than the redaction request, so a grant a
+ * reinstall stored afterwards always stays. True once no pre-redaction grant remains.
+ */
+export async function deletePreRedactionGrant(
+  deps: { readonly pool: pg.Pool; readonly custody: Pick<TokenCustody, "get" | "delete"> },
+  tenantId: string,
+  grant: GrantRef,
+): Promise<boolean> {
+  const requestedAt = await withTenantTransaction(deps.pool, tenantId, async (db) => {
+    const { rows } = await db.query<{ redact_requested_at: Date }>(
+      `select redact_requested_at from tenant
+       where id = $1 and redact_requested_at is not null and redacted_at is null`,
+      [tenantId],
+    );
+    return rows[0]?.redact_requested_at;
+  });
+  if (!requestedAt) return true;
+  const held = await deps.custody.get(grant);
+  if (!held || held.obtainedAt.getTime() > requestedAt.getTime()) return true;
+  // Scoped to the grant just read: a replacement written since then has another grant ID.
+  await deps.custody.delete(grant, { grantId: held.grantId });
+  return true;
 }

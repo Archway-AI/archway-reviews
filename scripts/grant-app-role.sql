@@ -12,11 +12,14 @@ begin
   -- one, so it gets no delete there. The revoke repairs a database that had a blanket grant.
   for t in
     select tablename from pg_tables
-    where schemaname = 'public' and tablename <> 'review_media_video_cleanup'
+    where schemaname = 'public'
+      and tablename not in ('review_media_video_cleanup', 'schema_migrations')
   loop
     execute format('grant delete on public.%I to reviews_app', t);
   end loop;
   revoke delete on public.review_media_video_cleanup from reviews_app;
+  -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.
+  revoke insert, update, delete on public.schema_migrations from reviews_app;
   -- The tenant lookups that run before a tenant is known.
   grant execute on function
     public.resolve_feed_token(text, text, timestamptz),

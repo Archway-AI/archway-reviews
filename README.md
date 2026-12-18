@@ -10,7 +10,9 @@ The checks CI runs are in `.github/workflows/ci.yml`.
 - The public read handler has no rate limit. Put one at the host or the edge before public traffic.
 - Nothing sends the decision SLA alert or the day 3 and day 10 alerts for flagged reviews. The
   service only stores `decision_sla_hours`.
-- `erasure_tombstone` holds a keyed hash of vendor data. That is pseudonymous personal data. Keep
-  the table on the counsel list.
+- `erasure_tombstone` keeps three things about an erased review: its review ID, the keyed hash
+  that is its import key, and each vendor reference as the raw vendor source and source ID. A
+  vendor source ID is not hashed. All of it is pseudonymous personal data. Keep the table on the
+  counsel list.
 - Never remove a key id from `KEYRING_JSON`. An erased import is matched under the key that hashed
   it.

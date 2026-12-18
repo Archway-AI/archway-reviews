@@ -91,7 +91,7 @@ import {
   findTenantByPublicKey,
   tenantExists,
 } from "../store/tenants.ts";
-import { createPostgresTokenCustody } from "../store/token-custody.ts";
+import { createPostgresTokenCustody, deletePreRedactionGrant } from "../store/token-custody.ts";
 import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
 
 const MAX_BODY = 12 * 1024 * 1024;
@@ -145,6 +145,7 @@ function isSingleValueHeader(name: string): boolean {
 interface ServerDeps extends ReviewsAppRouterDeps {
   mediaCacheMaxAgeSec?: number;
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
+  deleteHostGrant?: NonNullable<ReviewsWorkerDeps["deleteHostGrant"]>;
   host: string;
   port: number;
   protectedResource: ProtectedResourceConfig;
@@ -192,8 +193,9 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
       duplex: "half",
     } as RequestInit);
   }
-  // The body is read before the request is authenticated. A request that presents no admin
-  // credential cannot pass authentication, so it gets the small cap on every route.
+  // The body is read before the request is authenticated. A request with no admin credential
+  // header cannot pass authentication, so it gets the small cap. The header's value is not
+  // checked here: a request with a false credential still gets the large cap.
   const presentsAdminCredential =
     Boolean(headers.get("authorization")) || Boolean(headers.get("x-archway-admin-signature"));
   const maxBody = isLargeBodyRoute(path) && presentsAdminCredential ? MAX_BODY : MAX_JSON_BODY;
@@ -552,6 +554,41 @@ export function composeReviewsApp(
         accessToken: token.accessToken.reveal(),
       };
     });
+
+  // The worker finishes a `shop/redact` the webhook could not, so it must end the grant too.
+  async function deleteHostGrant(tenantId: string): Promise<boolean> {
+    const install = await withTenantTransaction(pool, tenantId, async (db) => {
+      const res = await db.query<{ host: string; deployment: string }>(
+        "select host, deployment from host_install where tenant_id = $1 limit 1",
+        [tenantId],
+      );
+      return res.rows[0] ?? null;
+    });
+    if (!install) return true;
+    let key;
+    if (install.host === "commerce") {
+      if (!commerce || !hosts.commerce) return true;
+      key = parseTenantKey({
+        kind: "stopgap",
+        host: "commerce",
+        deployment: hosts.commerce.deployment,
+        clientId: commerce.clientId,
+      });
+    } else {
+      key = parseTenantKey({
+        kind: "shop",
+        host: "shopify",
+        deployment: SHOPIFY_DEPLOYMENT,
+        shopId: install.deployment,
+      });
+    }
+    // Custody stores grants under valid tenant keys only, so no grant exists for an invalid one.
+    if (!key.ok) return true;
+    return deletePreRedactionGrant({ pool, custody }, tenantId, {
+      tenant: key.value,
+      app: "reviews",
+    });
+  }
 
   const shopifyFlow =
     shopify || adapters.resolveShopSession
@@ -976,6 +1013,7 @@ export function composeReviewsApp(
     outboundWebhooks,
     billing,
     retailSyndicationDelivery,
+    deleteHostGrant,
     ...(shopAppSync ? { shopAppSync } : {}),
     ...(videoProcessing ? { videoProcessing } : {}),
     ...(ratingSync ? { ratingSync } : {}),
@@ -1057,7 +1095,8 @@ const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";
 /**
  * What is wrong with the role in `DATABASE_URL`, one sentence each. A role that is a superuser or
  * has BYPASSRLS reads every tenant's rows. A role without `execute` on a tenant lookup cannot
- * serve the route that calls it.
+ * serve the route that calls it. A tenant table without FORCE row level security is open to its
+ * owner.
  */
 export async function databaseRoleProblems(
   db: Pick<pg.Pool, "query">,
@@ -1089,13 +1128,26 @@ export async function databaseRoleProblems(
       problems.push(`Database role ${row.role} lacks execute on ${signature}.`);
     }
   });
+  const unforced = await db.query<{ relname: string }>(
+    `select relname from pg_class
+     where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace
+       and relname not in ('schema_migrations', 'tenant')
+       and not (relrowsecurity and relforcerowsecurity)
+     order by relname`,
+  );
+  for (const { relname } of unforced.rows) {
+    problems.push(`Database role check: table ${relname} lacks FORCE ROW LEVEL SECURITY.`);
+  }
   return problems;
 }
 
-async function checkDatabaseRole(pool: pg.Pool, config: RuntimeConfig) {
+async function checkDatabaseRole(pool: pg.Pool, config: RuntimeConfig, adapters: Adapters) {
   let problems: string[];
   try {
-    problems = await databaseRoleProblems(pool, { video: config.video !== undefined });
+    // An injected video adapter resolves provider webhooks through the same lookup function.
+    problems = await databaseRoleProblems(pool, {
+      video: Boolean(config.video || adapters.videoAdapter),
+    });
   } catch {
     problems = ["The database role check could not run."];
   }
@@ -1113,7 +1165,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
   const pool = new pg.Pool({ connectionString: config.databaseUrl, connectionTimeoutMillis: 5000 });
   pool.on("error", () => console.error("Idle database connection failed"));
   try {
-    await checkDatabaseRole(pool, config);
+    await checkDatabaseRole(pool, config, adapters);
     const deps = composeReviewsApp(pool, config, systemClock, adapters);
     const http = createNodeReviewsServer(deps);
     // Never acknowledge a production send via the service's capture-only fallback.
@@ -1129,6 +1181,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       retailSyndicationDelivery: deps.retailSyndicationDelivery,
       ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
       ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),
+      deleteHostGrant: deps.deleteHostGrant,
       onError: ({ stage }) => console.error("Maintenance failed", stage),
     });
     const address = await http.start();

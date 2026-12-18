@@ -178,13 +178,18 @@ export interface RequestService {
   /**
    * Revokes every collection link for a redacted customer's orders (and any listed order) and
    * recovers the recipient emails before `handleCustomerRedact` scrubs them, so email-only reviews
-   * can be erased and the addresses tombstoned.
+   * can be erased and the addresses tombstoned. `orderIds` are the orders of every revoked row:
+   * the customer's stored orders as well as the listed ones.
    */
   recoverRedactionTargets(
     tenantId: string,
     customerId: string,
     orderIds?: readonly string[],
-  ): Promise<{ readonly emails: readonly string[]; readonly emailHmacs: readonly string[] }>;
+  ): Promise<{
+    readonly emails: readonly string[];
+    readonly emailHmacs: readonly string[];
+    readonly orderIds: readonly string[];
+  }>;
   handleCustomerRedact(
     tenantId: string,
     customerId: string,
@@ -768,7 +773,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           );
         }
       }
-      return { emails: [...emails], emailHmacs: [...emailHmacs] };
+      return {
+        emails: [...emails],
+        emailHmacs: [...emailHmacs],
+        orderIds: [...new Set(rows.map((row) => row.orderId))],
+      };
     },
 
     async handleCustomerRedact(tenantId, customerId, email, orderIds = []) {

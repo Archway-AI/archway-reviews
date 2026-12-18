@@ -47,7 +47,11 @@ import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../stor
 import { withTenantTransaction } from "../store/db.ts";
 import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
 import { activePolicy } from "../store/tenants.ts";
-import { batchTombstoneHits } from "../store/tombstones.ts";
+import {
+  batchTombstoneHits,
+  lockImportTombstones,
+  type BatchTombstoneHits,
+} from "../store/tombstones.ts";
 import type { ReviewCore } from "./review-core.ts";
 
 const IMPORT_TX_CHUNK_SIZE = 500;
@@ -113,21 +117,36 @@ const CSV_IMPORT_FORMATS = {
 >;
 export type CsvImportFormat = keyof typeof CSV_IMPORT_FORMATS;
 
+/** The batch hash stored for a CSV export, from the SHA-256 of its bytes. */
+function csvBatchHash(format: CsvImportFormat, fileSha256: string): string {
+  return sha256Hex(`${format}:${fileSha256}`);
+}
+
 /**
- * The batch hash of a CSV export held as text. One file is refused a second time whether it is
- * sent whole or as a stream, because both paths store this value.
+ * The hashes of a CSV export held as text, in the shape `importCsvStream` takes. `fileHash` is the
+ * SHA-256 of the text. `legacyFileHashes` holds the batch hash that whole-file imports stored
+ * before they shared one hash with the stream, so a file imported then is still refused.
  */
-export function csvImportFileHash(format: CsvImportFormat, csvText: string): string {
-  return sha256Hex(`${CSV_IMPORT_FORMATS[format].hashScope}:${csvText}`);
+export function csvImportHashes(
+  format: CsvImportFormat,
+  csvText: string,
+): { readonly fileHash: string; readonly legacyFileHashes: readonly string[] } {
+  return {
+    fileHash: sha256Hex(csvText),
+    legacyFileHashes: [sha256Hex(`${CSV_IMPORT_FORMATS[format].hashScope}:${csvText}`)],
+  };
 }
 
 export interface CsvStreamImportInput {
   readonly source: CsvImportFormat;
   readonly chunks: AsyncIterable<Uint8Array | string> | Iterable<Uint8Array | string>;
-  /** Hex SHA-256 of the whole export, computed by the caller. Re-sending it is refused. */
+  /**
+   * Hex SHA-256 of the whole export, computed by the caller. Re-sending it is refused, whether
+   * the file went in before as a stream or whole.
+   */
   readonly fileHash: string;
-  /** True when `fileHash` is already the batch hash from `csvImportFileHash`. */
-  readonly fileHashIsBatchHash?: boolean;
+  /** Earlier batch hashes of the same export, from `csvImportHashes`. Each is refused too. */
+  readonly legacyFileHashes?: readonly string[];
   /** Records parsed per batch, 1 to 500. Only one batch of records is held at a time. */
   readonly batchSize?: number;
 }
@@ -260,6 +279,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     input: {
       readonly source: ImportSource;
       readonly fileHash: string;
+      readonly legacyFileHashes?: readonly string[];
       readonly chunks: ImportRowChunkStream;
       readonly existingRefMode?: ExistingRefMode;
     },
@@ -271,9 +291,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     const batchId = await withTenantTransaction(pool, tenantId, async (db) => {
       const existingBatch = await db.query<{ status: string }>(
         `select status from import_batch
-         where tenant_id = $1 and file_hash = $2 and status in ('completed', 'running')
+         where tenant_id = $1 and file_hash = any($2::text[])
+           and status in ('completed', 'running')
          limit 1`,
-        [tenantId, input.fileHash],
+        [tenantId, [input.fileHash, ...(input.legacyFileHashes ?? [])]],
       );
       if (existingBatch.rows[0]) {
         throw new ReviewError("command_conflict", {
@@ -388,31 +409,31 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
       // Mandatory erasure tombstone probe across BOTH vendor refs AND +/-1 day import key windows
       // executed in ONE batched SQL query for the entire chunk (§9).
-      const tombstones = await withTenantTransaction(pool, tenantId, (db) =>
-        batchTombstoneHits(db, tenantId, {
-          importKeys: [...candidateKeySet],
-          refs: [...refMap.values()],
-        }),
+      const tombstoneProbe = { importKeys: [...candidateKeySet], refs: [...refMap.values()] };
+      function dropTombstoned(rows: readonly PreparedRow[], hits: BatchTombstoneHits) {
+        return rows.filter((item) => {
+          const hit =
+            (item.row.sourceId !== null &&
+              hits.refs.has(`${item.row.source}\0${item.row.sourceId}`)) ||
+            item.keyCandidates.some((k) => hits.importKeys.has(k));
+          if (hit) tombstoneSkipped++;
+          return !hit;
+        });
+      }
+      // This first probe only spares erased rows the order verification below. The probe that
+      // decides runs again under the tombstone lock, inside the insert transaction.
+      const probed = dropTombstoned(
+        prepared,
+        await withTenantTransaction(pool, tenantId, (db) =>
+          batchTombstoneHits(db, tenantId, tombstoneProbe),
+        ),
       );
 
-      const live: PreparedRow[] = [];
-      for (const item of prepared) {
-        const hitRef =
-          item.row.sourceId !== null &&
-          tombstones.refs.has(`${item.row.source}\0${item.row.sourceId}`);
-        const hitKey = !hitRef && item.keyCandidates.some((k) => tombstones.importKeys.has(k));
-        if (hitRef || hitKey) {
-          tombstoneSkipped++;
-          continue;
-        }
-        live.push(item);
-      }
-
-      if (live.length === 0) return;
+      if (probed.length === 0) return;
 
       // Re-verify purchase against host orders instead of trusting vendor claim (§7.2).
       if (verifyOrderMatch) {
-        const toVerify = live.filter(
+        const toVerify = probed.filter(
           (item) => item.row.subjectKind === "product" && Boolean(item.row.authorEmail),
         );
         let cursor = 0;
@@ -440,6 +461,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         await db.query(`select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`, [
           tenantId,
         ]);
+
+        // An erasure finalized since the first probe has freed its import key and vendor
+        // references. It holds this lock while it does, so from here each erased review is
+        // found either by its tombstone or, still unfinalized, by the match below.
+        await lockImportTombstones(db, tenantId);
+        const live = dropTombstoned(probed, await batchTombstoneHits(db, tenantId, tombstoneProbe));
+        if (live.length === 0) return;
 
         const existingByRef = new Map<string, MatchedReview>();
         const existingByKey = new Map<string, MatchedReview>();
@@ -850,6 +878,15 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             );
           }
           if (existingRefMode === "noop") {
+            // A replay may be the first delivery that names the order. Storing it lets a later
+            // `customers/redact` for that order reach the review.
+            if (row.orderId) {
+              await db.query(
+                `update review set order_id = coalesce(order_id, $3)
+                 where tenant_id = $1 and id = $2 and state <> 'erased' and order_id is null`,
+                [tenantId, matched.id, row.orderId],
+              );
+            }
             merged++;
             continue;
           }
@@ -944,31 +981,31 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     }
   }
 
+  // A whole file and a stream of it store one batch hash, so either refuses the other.
+  function importWholeCsv(
+    tenantId: string,
+    format: CsvImportFormat,
+    csvText: string,
+    chunks: ImportRowChunkStream,
+  ): Promise<ImportReport> {
+    const { fileHash, legacyFileHashes } = csvImportHashes(format, csvText);
+    return runImport(tenantId, {
+      source: CSV_IMPORT_FORMATS[format].source,
+      fileHash: csvBatchHash(format, fileHash),
+      legacyFileHashes,
+      chunks,
+    });
+  }
+
   return {
     importJudgemeCsv: (tenantId, csvText) =>
-      runImport(tenantId, {
-        source: "import_judgeme",
-        fileHash: csvImportFileHash("judgeme_csv", csvText),
-        chunks: [parseJudgemeCsv(csvText)],
-      }),
+      importWholeCsv(tenantId, "judgeme_csv", csvText, [parseJudgemeCsv(csvText)]),
     importOkendoCsv: (tenantId, csvText) =>
-      runImport(tenantId, {
-        source: "import_okendo",
-        fileHash: csvImportFileHash("okendo_csv", csvText),
-        chunks: [parseOkendoCsv(csvText)],
-      }),
+      importWholeCsv(tenantId, "okendo_csv", csvText, [parseOkendoCsv(csvText)]),
     importTrustpilotCsv: (tenantId, csvText) =>
-      runImport(tenantId, {
-        source: "import_trustpilot",
-        fileHash: csvImportFileHash("trustpilot_csv", csvText),
-        chunks: [parseTrustpilotCsv(csvText)],
-      }),
+      importWholeCsv(tenantId, "trustpilot_csv", csvText, [parseTrustpilotCsv(csvText)]),
     importPowerReviewsCsv: async (tenantId, csvText) =>
-      runImport(tenantId, {
-        source: "import_powerreviews",
-        fileHash: csvImportFileHash("powerreviews_csv", csvText),
-        chunks: [parsePowerReviewsCsv(csvText)],
-      }),
+      importWholeCsv(tenantId, "powerreviews_csv", csvText, [parsePowerReviewsCsv(csvText)]),
     importPowerReviewsXml: async (tenantId, xmlText) =>
       runImport(tenantId, {
         source: "import_powerreviews",
@@ -976,36 +1013,16 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         chunks: [parsePowerReviewsXml(xmlText)],
       }),
     importYotpoCsv: async (tenantId, csvText) =>
-      runImport(tenantId, {
-        source: "import_yotpo",
-        fileHash: csvImportFileHash("yotpo_csv", csvText),
-        chunks: [parseYotpoCsv(csvText)],
-      }),
+      importWholeCsv(tenantId, "yotpo_csv", csvText, [parseYotpoCsv(csvText)]),
     // The expanded importers stream bounded chunks of parsed rows into the same pipeline.
     importLooxCsv: async (tenantId, csvText) =>
-      runImport(tenantId, {
-        source: "import_loox",
-        fileHash: csvImportFileHash("loox_csv", csvText),
-        chunks: streamLooxCsv(csvText),
-      }),
+      importWholeCsv(tenantId, "loox_csv", csvText, streamLooxCsv(csvText)),
     importJunipCsv: async (tenantId, csvText) =>
-      runImport(tenantId, {
-        source: "import_junip",
-        fileHash: csvImportFileHash("junip_csv", csvText),
-        chunks: streamJunipCsv(csvText),
-      }),
+      importWholeCsv(tenantId, "junip_csv", csvText, streamJunipCsv(csvText)),
     importKlaviyoCsv: async (tenantId, csvText) =>
-      runImport(tenantId, {
-        source: "import_klaviyo",
-        fileHash: csvImportFileHash("klaviyo_csv", csvText),
-        chunks: streamKlaviyoCsv(csvText),
-      }),
+      importWholeCsv(tenantId, "klaviyo_csv", csvText, streamKlaviyoCsv(csvText)),
     importReviewsIoCsv: async (tenantId, csvText) =>
-      runImport(tenantId, {
-        source: "import_reviewsio",
-        fileHash: csvImportFileHash("reviewsio_csv", csvText),
-        chunks: streamReviewsIoCsv(csvText),
-      }),
+      importWholeCsv(tenantId, "reviewsio_csv", csvText, streamReviewsIoCsv(csvText)),
     async importCsvStream(tenantId, input) {
       const format = Object.hasOwn(CSV_IMPORT_FORMATS, input.source)
         ? CSV_IMPORT_FORMATS[input.source]
@@ -1029,9 +1046,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       }
       return runImport(tenantId, {
         source: format.source,
-        fileHash: input.fileHashIsBatchHash
-          ? input.fileHash
-          : sha256Hex(`${input.source}:${input.fileHash}`),
+        fileHash: csvBatchHash(input.source, input.fileHash),
+        ...(input.legacyFileHashes ? { legacyFileHashes: input.legacyFileHashes } : {}),
         chunks: batchByCountAndBytes(
           normalized(),
           batchSize,

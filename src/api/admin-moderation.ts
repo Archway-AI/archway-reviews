@@ -1,7 +1,8 @@
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
+import { streamCsvRecords } from "../domain/streaming-import.ts";
 import {
-  csvImportFileHash,
+  csvImportHashes,
   type CsvImportFormat,
   type ImportReport,
   type ImportService,
@@ -121,7 +122,7 @@ const CSV_STREAM_FORMATS = {
  * One table from format to importer, shared by the HTTP route and the MCP tools. A CSV export goes
  * through the bounded streaming parser, so its rows are never all held at once.
  */
-export function runImport(
+export async function runImport(
   importer: ImportService,
   tenantId: string,
   format: ImportFormat,
@@ -129,11 +130,15 @@ export function runImport(
 ): Promise<ImportReport> {
   if (format === "powerreviews_xml") return importer.importPowerReviewsXml(tenantId, payload);
   const source = CSV_STREAM_FORMATS[format];
+  // Batches commit as they are read, so a malformed or oversized row late in the file would
+  // otherwise leave the rows before it imported. Parse the whole export first.
+  for await (const _ of streamCsvRecords([payload])) {
+    // syntax and size limits only
+  }
   return importer.importCsvStream(tenantId, {
     source,
     chunks: [payload],
-    fileHash: csvImportFileHash(source, payload),
-    fileHashIsBatchHash: true,
+    ...csvImportHashes(source, payload),
   });
 }
 

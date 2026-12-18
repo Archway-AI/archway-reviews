@@ -35,6 +35,12 @@ const raceRow = (
   ...extra,
 });
 
+const settled = (work: Promise<unknown>) =>
+  Promise.race([
+    work.then(() => "done"),
+    new Promise((resolve) => setTimeout(() => resolve("blocked"), 300)),
+  ]);
+
 describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync outbox & rotating Google feed", () => {
   let w: World;
   beforeAll(async () => {
@@ -221,6 +227,95 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(replyJobs.every((j) => j.cause === "publish_revision" && j.reviewId === reviewId)).toBe(
       true,
     );
+  });
+
+  it("never re-creates a review whose erasure is finalized while an import runs, across a key rotation", async () => {
+    const { id: tenantId } = await w.tenant("importer-erase-race.example.com");
+    const k1 = new Uint8Array(32).fill(7);
+    const k2 = new Uint8Array(32).fill(8);
+    const base = {
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      resolveProductId: () => "prod-erase-race",
+    };
+    const importer = createImportService({ ...base, keyring: derivedKeyring({ k1 }, "k1") });
+    const rows = [
+      raceRow("2026-12-01T12:00:00.000Z"),
+      raceRow("2026-12-10T12:00:00.000Z", { body: "A second review to erase" }),
+    ];
+    await importer.importNormalizedRows(tenantId, {
+      source: "import_okendo",
+      fileHash: "erase-race-a",
+      rows,
+    });
+    const imported = await w.pool.query<{ id: string }>(
+      "select id from review where tenant_id = $1 order by submitted_at",
+      [tenantId],
+    );
+    const [firstId, secondId] = imported.rows.map((row) => row.id) as [string, string];
+    await w.core.eraseReview(tenantId, firstId);
+    await w.core.eraseReview(tenantId, secondId);
+    const jobs = await w.core.outbox(tenantId, { open: true });
+    await w.core.markOutboxDone(
+      tenantId,
+      jobs.map((job) => job.id),
+    );
+
+    // The order check runs after the importer's first tombstone probe and before its insert.
+    let finalized = false;
+    const rotated = createImportService({
+      ...base,
+      keyring: derivedKeyring({ k1, k2 }, "k2"),
+      retainedKeyIds: () => ["k2", "k1"],
+      verifyOrderMatch: async () => {
+        if (!finalized) {
+          finalized = true;
+          await w.core.finalizeErasure(tenantId, firstId);
+        }
+        return false;
+      },
+    });
+    const rerun = await rotated.importNormalizedRows(tenantId, {
+      source: "import_okendo",
+      fileHash: "erase-race-b",
+      rows: [rows[0]!],
+    });
+    expect(finalized).toBe(true);
+    expect(rerun.counts).toMatchObject({ created: 0, merged: 0, tombstoneSkipped: 1 });
+
+    // Finalization and an import's insert wait on the one tenant lock.
+    const holder = await w.pool.connect();
+    let finalizing: Promise<unknown>;
+    let importing: Promise<unknown>;
+    try {
+      await holder.query("begin");
+      await holder.query(
+        "select pg_advisory_xact_lock(hashtextextended($1::text || ':import_tombstone', 0))",
+        [tenantId],
+      );
+      finalizing = w.core.finalizeErasure(tenantId, secondId);
+      importing = importer.importNormalizedRows(tenantId, {
+        source: "import_okendo",
+        fileHash: "erase-race-c",
+        rows: [raceRow("2026-12-20T12:00:00.000Z", { body: "A third, unrelated review" })],
+      });
+      expect(await settled(finalizing)).toBe("blocked");
+      expect(await settled(importing)).toBe("blocked");
+      await holder.query("commit");
+    } finally {
+      holder.release();
+    }
+    await finalizing;
+    await importing;
+
+    const live = await w.pool.query<{ body: string }>(
+      `select rr.body from review r
+       join review_revision rr on rr.review_id = r.id
+       where r.tenant_id = $1 and r.state <> 'erased'`,
+      [tenantId],
+    );
+    expect(live.rows).toEqual([{ body: "A third, unrelated review" }]);
   });
 
   it("drains outbox to sync Shopify-format reviews.rating metafields and chunks storefront revalidation in batches of 20", async () => {

@@ -34,9 +34,12 @@ from pg_roles where rolname = 'reviews_app';
 ## 2. Secrets and service
 
 1. Create Doppler configs `stg` and `prd` from `.env.example`. `DATABASE_URL` is the `reviews_app`
-   role. `MIGRATION_DATABASE_URL` is the owner role.
+   role. `MIGRATION_DATABASE_URL` is the owner role. Set `MAIL_PROVIDER` and its credentials now,
+   before the first start. Setting it sends nothing: a tenant sends mail only after its
+   `requestPolicy.senderAdapter` leaves `capture` (section 5).
 2. Set `REQUIRE_STRICT_DB_ROLE=true` in `prd`. Startup then refuses a role that bypasses row level
-   security or lacks a lookup grant. Without it, startup only warns.
+   security or lacks a lookup grant, and a table without `FORCE ROW LEVEL SECURITY`. Without it,
+   startup only warns.
 3. Launch only through the approved scoped Doppler launcher. Never export secrets into a shell
    profile.
 4. Run `pnpm start`.
@@ -45,6 +48,10 @@ from pg_roles where rolname = 'reviews_app';
 
 **Verify.** `GET /readyz` returns `200`. The startup log contains none of
 `REQUIRE_STRICT_DB_ROLE`, `Mail delivery unconfigured` and `Media storage is in memory`.
+
+An upgrade from a release that hashed review text into the AI summary freshness check stops
+serving each stored AI summary until it is regenerated with
+`POST /v1/admin/ai/products/<product id>/summary`.
 
 ## 3. Smoke on staging
 
@@ -86,11 +93,15 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
 - The import report's `counts.total` equals the vendor export's row count. Investigate any
   `unmapped` or `conflicts`.
 - On 10 products, the average and count match the previous vendor within rounding.
-- `product_rating_summary.synced_value` is set for every product with reviews, and the host admin
-  shows the same metafields.
+- On Shopify, `product_rating_summary.synced_value` is set for every product with a published
+  review, and the host admin shows the same `reviews.rating` metafields. Skip this check on Archway
+  Commerce. It has no rating writer, so `synced_value` stays empty there.
+- On Shopify, a product whose last published review was removed has `synced_at` set and
+  `synced_value` empty, and the host admin shows no `reviews.rating` metafield for it.
 - The Google and syndication feeds validate.
-- A test send to an internal address succeeds and `/v1/webhooks/mail/*` records the delivery. Only
-  then set `MAIL_PROVIDER` and switch `requestPolicy.senderAdapter` from `capture`.
+- On a staging tenant, switch `requestPolicy.senderAdapter` from `capture` and send a request to
+  an internal address. The send succeeds and `/v1/webhooks/mail/*` records the delivery. Only then
+  switch the pilot tenant's `requestPolicy.senderAdapter` from `capture`.
 
 ## Rollback
 
@@ -100,8 +111,12 @@ Rollback deletes nothing. Do not drop the database or delete imported reviews.
 2. Unregister the checkout block provider in Archway Commerce, or set every block to
    `control_holdout` in the profile.
 3. Set `requestPolicy.enabled = false` and `senderAdapter = "capture"` in the profile.
-4. Restore the previous vendor's `reviews.rating` metafields with its sync. Confirm a product page
+4. Stop the Archway service with `SIGTERM` and wait for the process to exit. The worker writes
+   the `reviews.rating` metafields, and no setting pauses those writes. Shutdown waits for the
+   rating sync that is in flight.
+5. Restore the previous vendor's `reviews.rating` metafields with its sync. Confirm a product page
    shows the previous values.
-5. Point Google Merchant Center and the syndication partners back at the previous vendor.
-6. Leave the service, database and Doppler configs running for diagnosis. Record what ran, what
-   was verified, the blocker and the remaining owner actions in the cutover ticket.
+6. Point Google Merchant Center and the syndication partners back at the previous vendor.
+7. Keep the service stopped. A restarted worker drains the open rating jobs and overwrites the
+   restored metafields. Leave the database and Doppler configs in place for diagnosis. Record what
+   ran, what was verified, the blocker and the remaining owner actions in the cutover ticket.

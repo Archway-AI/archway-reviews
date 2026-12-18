@@ -1089,9 +1089,10 @@ describe("database role preflight", () => {
     const role = `reviews_preflight_${randomBytes(6).toString("hex")}`;
     const client = await world.pool.connect();
     try {
-      // The test server's own role owns the schema and bypasses row level security.
+      // The test server's own role owns the schema and bypasses row level security: as a
+      // superuser on a local server, or with BYPASSRLS alone as a Neon migration owner has.
       const owner = await databaseRoleProblems(world.pool, { video: true });
-      expect(owner.some((problem) => problem.endsWith("has rolsuper."))).toBe(true);
+      expect(owner.some((problem) => /has (rolsuper|rolbypassrls)\.$/.test(problem))).toBe(true);
       expect(owner.some((problem) => problem.includes("lacks execute"))).toBe(false);
 
       await client.query(`create role ${role} nosuperuser nocreatedb nocreaterole nobypassrls`);
@@ -1114,6 +1115,15 @@ describe("database role preflight", () => {
       ]);
       await client.query("reset role");
 
+      // A tenant table that has ENABLE without FORCE is reported by name.
+      await client.query("begin");
+      await client.query("create table rls_probe (id int)");
+      await client.query("alter table rls_probe enable row level security");
+      expect(await databaseRoleProblems(client, { video: false })).toContain(
+        "Database role check: table rls_probe lacks FORCE ROW LEVEL SECURITY.",
+      );
+      await client.query("rollback");
+
       const databaseUrl = (world.pool as unknown as { options: { connectionString: string } })
         .options.connectionString;
       const started = startFromEnv({
@@ -1122,7 +1132,30 @@ describe("database role preflight", () => {
         REQUIRE_STRICT_DB_ROLE: "true",
       });
       await expect(started).rejects.toBeInstanceOf(DatabaseRoleError);
-      await expect(started).rejects.toThrow(/REQUIRE_STRICT_DB_ROLE refused startup\. .*rolsuper/);
+      await expect(started).rejects.toThrow(
+        /REQUIRE_STRICT_DB_ROLE refused startup\. .*(rolsuper|rolbypassrls)/,
+      );
+
+      // An injected video adapter needs the video lookup as much as a configured provider does.
+      const password = randomBytes(12).toString("hex");
+      await client.query(`alter role ${role} login password '${password}'`);
+      const roleUrl = new URL(databaseUrl);
+      roleUrl.username = role;
+      roleUrl.password = password;
+      const withAdapter = startFromEnv(
+        { ...base, DATABASE_URL: roleUrl.href, REQUIRE_STRICT_DB_ROLE: "true" },
+        {
+          videoAdapter: {
+            provider: "mux",
+            submitUpload: async () => ({ externalAssetId: "unused" }),
+            deleteAsset: async () => {},
+          },
+        },
+      );
+      await expect(withAdapter).rejects.toBeInstanceOf(DatabaseRoleError);
+      await expect(withAdapter).rejects.toThrow(
+        `REQUIRE_STRICT_DB_ROLE refused startup. Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
+      );
     } finally {
       await client.query("reset role").catch(() => undefined);
       await client.query(`drop owned by ${role}`).catch(() => undefined);

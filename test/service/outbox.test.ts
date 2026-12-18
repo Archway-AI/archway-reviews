@@ -245,4 +245,42 @@ describe("outbox and feed state", () => {
       "sync_rating",
     ]);
   });
+
+  it("stops a drain at the newest job that was open when it started", async () => {
+    const t = await w.tenant();
+    const { reviewId } = await w.core.submitReview(t.id, input("p-arrivals"));
+    await w.decide(t.id, reviewId, { action: "publish" }, lead, "a-1");
+    const arrive = (from: number) =>
+      w.pool.query(
+        `insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
+         select $1, $2, 'purge_cdn', 'p-arrivals', 'publish',
+           jsonb_build_object('surrogateKeys', jsonb_build_array('arrival:' || n)), $3
+         from generate_series($4::int, $4::int + $5::int - 1) n`,
+        [t.id, reviewId, w.clock.now(), from, DEFAULT_OUTBOX_LIST_LIMIT],
+      );
+    await arrive(0);
+    const openAtStart = await w.core.outbox(t.id, { open: true, limit: 1000 });
+    const maxIdAtStart = BigInt(openAtStart.at(-1)!.id);
+
+    // Every purge is followed by a full page of new jobs, so an uncapped drain never ends.
+    let purges = 0;
+    const sync = createRatingSyncService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      purgeCdn: async () => {
+        purges += 1;
+        if (purges > 10) throw new Error("the drain ran past the jobs open at its start");
+        await arrive(purges * DEFAULT_OUTBOX_LIST_LIMIT);
+      },
+    });
+    // The 500 seeded purges and the publish's own purge. The other publish jobs have no adapter.
+    expect(await sync.drainOutbox(t.id)).toBe(DEFAULT_OUTBOX_LIST_LIMIT + 1);
+    expect(purges).toBe(2);
+
+    const left = await w.core.outbox(t.id, { open: true, limit: 5000 });
+    const arrived = left.filter((job) => BigInt(job.id) > maxIdAtStart);
+    expect(arrived).toHaveLength(2 * DEFAULT_OUTBOX_LIST_LIMIT);
+    expect(left.length - arrived.length).toBe(3);
+  });
 });

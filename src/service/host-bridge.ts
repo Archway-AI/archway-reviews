@@ -23,6 +23,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { isRecord } from "../domain/policy.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
+import { deletePreRedactionGrant } from "../store/token-custody.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -215,11 +216,20 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
   async function redactShopTenant(tenantId: string, tenant: TenantKey): Promise<void> {
     const accepted = await deps.core.requestTenantRedaction(tenantId);
     if (!accepted) return;
-    // The shop is uninstalled and a reinstall is refused while it is redacted, so the stored
-    // host token belongs to the ended grant. Nothing in the redaction needs it.
-    await deps.custody.delete?.({ tenant, app: "reviews" });
     const { videoProcessing } = deps;
+    const { custody } = deps;
+    const deleteGrant = custody.delete?.bind(custody);
     await deps.core.processTenantRedaction(tenantId, {
+      ...(deleteGrant
+        ? {
+            deleteHostGrant: () =>
+              deletePreRedactionGrant(
+                { pool: deps.pool, custody: { get: (g) => custody.get(g), delete: deleteGrant } },
+                tenantId,
+                { tenant, app: "reviews" },
+              ),
+          }
+        : {}),
       onReviewErased: async (reviewId) => {
         await deps.incentives?.eraseForReview(tenantId, reviewId);
         await videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
@@ -289,6 +299,9 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           req.customerId,
           req.ordersToRedact,
         );
+        // The webhook lists at most the orders Shopify chose to send. The customer's stored
+        // orders are redacted with them.
+        const orderIds = [...new Set([...(req.ordersToRedact ?? []), ...targets.orderIds])];
         const emails = new Set(targets.emails.map((email) => email.trim().toLowerCase()));
         const payloadEmail = verifiedPayloadEmail.getStore()?.trim().toLowerCase();
         if (payloadEmail) emails.add(payloadEmail);
@@ -297,8 +310,8 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         for (const id of await deps.core.eraseReviewsForCustomer(tenantId, req.customerId)) {
           erasedReviewIds.add(id);
         }
-        if (req.ordersToRedact && req.ordersToRedact.length > 0) {
-          for (const id of await deps.core.eraseReviewsForOrders(tenantId, req.ordersToRedact)) {
+        if (orderIds.length > 0) {
+          for (const id of await deps.core.eraseReviewsForOrders(tenantId, orderIds)) {
             erasedReviewIds.add(id);
           }
         }
@@ -317,14 +330,8 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           // A failed provider delete stays queued for the worker; the erasure itself stands.
           await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
         }
-        await deps.requests.handleCustomerRedact(
-          tenantId,
-          req.customerId,
-          [...emails],
-          req.ordersToRedact,
-        );
+        await deps.requests.handleCustomerRedact(tenantId, req.customerId, [...emails], orderIds);
 
-        const orderIds = req.ordersToRedact ?? [];
         const reviewIdList = [...erasedReviewIds];
         const deletedCro = await withTenantTransaction(deps.pool, tenantId, async (db) => {
           await db.query(
@@ -338,14 +345,14 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
                  or payload_json->>'orderId' = any($4::text[])
                  or payload_json->>'order_id' = any($4::text[])
                )`,
-            [tenantId, req.customerId, reviewIdList, [...orderIds]],
+            [tenantId, req.customerId, reviewIdList, orderIds],
           );
           if (orderIds.length === 0) return false;
           const delAttr = await db.query<{ cartToken: string | null }>(
             `delete from checkout_cro_order_attribution
              where tenant_id = $1 and order_id = any($2::text[])
              returning cart_token as "cartToken"`,
-            [tenantId, [...orderIds]],
+            [tenantId, orderIds],
           );
           const cartTokens = [
             ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
