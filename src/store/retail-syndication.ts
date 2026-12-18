@@ -2,90 +2,69 @@ import {
   ERASE_BATCH_PREFIX,
   SHOP_REDACT_BATCH_PREFIX,
 } from "../domain/retail-syndication-delivery.ts";
-import { isUuid } from "../domain/uuid.ts";
 import type { Db } from "./db.ts";
 
 export const DEFAULT_REMOVAL_PAGE_SIZE = 5000;
 
-const PUBLISHED_ERASED = "state = 'erased' and published_revision is not null";
-const PAGE = /^(0|[1-9][0-9]*)$/;
+const PUBLISHED_ERASED = "r.state = 'erased' and r.published_revision is not null";
+const SAME_SUBJECT = "(t.partner = 'google_seller_ratings') = (r.subject_kind = 'store')";
+const REMOVAL_COLUMNS = `(id, tenant_id, target_id, delivery_kind, batch_key, status,
+  review_count, payload_sha256, payload_bytes, attempts, next_attempt_at, created_at,
+  removed_review_ids)`;
 
+/** Google Seller Ratings carries store reviews only; every other partner carries product reviews. */
 export async function enqueueEraseRemoval(
   db: Db,
   input: { readonly tenantId: string; readonly reviewId: string; readonly now: Date },
 ): Promise<number> {
   const { rowCount } = await db.query(
-    `insert into retail_syndication_delivery (id, tenant_id, target_id, delivery_kind, batch_key,
-       status, review_count, payload_sha256, payload_bytes, attempts, next_attempt_at, created_at)
-     select gen_random_uuid(), t.tenant_id, t.id, 'removal', $2, 'pending', 0,
-       encode(sha256(''::bytea), 'hex'), 0, 0, $3, $3
-     from retail_syndication_target t
-     where t.tenant_id = $1 and t.enabled
+    `insert into retail_syndication_delivery ${REMOVAL_COLUMNS}
+     select gen_random_uuid(), t.tenant_id, t.id, 'removal', $3 || r.id::text, 'pending', 0,
+       encode(sha256(''::bytea), 'hex'), 0, 0, $4, $4, array[r.id]
+     from review r
+     join retail_syndication_target t on t.tenant_id = r.tenant_id
+     where r.tenant_id = $1 and r.id = $2::uuid and ${PUBLISHED_ERASED}
+       and t.enabled and ${SAME_SUBJECT}
      on conflict (tenant_id, target_id, delivery_kind, batch_key) do nothing`,
-    [input.tenantId, ERASE_BATCH_PREFIX + input.reviewId, input.now],
+    [input.tenantId, input.reviewId, ERASE_BATCH_PREFIX, input.now],
   );
   return rowCount ?? 0;
 }
 
+/** PowerReviews has no removal marker, so it gets one page that names no reviews. */
 export async function enqueueShopRedactionRemovals(
   db: Db,
   input: { readonly tenantId: string; readonly now: Date; readonly pageSize: number },
 ): Promise<number> {
-  const { rows } = await db.query<{ live: number; published: number }>(
-    `select count(*) filter (where state <> 'erased')::int as live,
-       count(*) filter (where ${PUBLISHED_ERASED})::int as published
-     from review where tenant_id = $1`,
-    [input.tenantId],
-  );
-  const { live = 0, published = 0 } = rows[0] ?? {};
-  const pages = live > 0 ? 0 : Math.ceil(published / input.pageSize);
-  if (pages === 0) return 0;
   const { rowCount } = await db.query(
-    `insert into retail_syndication_delivery (id, tenant_id, target_id, delivery_kind, batch_key,
-       status, review_count, payload_sha256, payload_bytes, attempts, next_attempt_at, created_at)
-     select gen_random_uuid(), t.tenant_id, t.id, 'removal', $2 || page::text, 'pending', 0,
-       encode(sha256(''::bytea), 'hex'), 0, 0, $3, $3
+    `with ranked as (
+       select r.id, r.subject_kind,
+         (row_number() over (partition by r.subject_kind order by r.id) - 1) / $4::int as page
+       from review r
+       where r.tenant_id = $1 and ${PUBLISHED_ERASED}
+         and not exists (select 1 from review live
+                         where live.tenant_id = $1 and live.state <> 'erased')
+     ), paged as (
+       select subject_kind, page, array_agg(id order by id) as ids
+       from ranked group by subject_kind, page
+     )
+     insert into retail_syndication_delivery ${REMOVAL_COLUMNS}
+     select gen_random_uuid(), t.tenant_id, t.id, 'removal',
+       $2 || t.tenant_id::text || ':' || r.page::text, 'pending', 0,
+       encode(sha256(''::bytea), 'hex'), 0, 0, $3, $3,
+       case when t.partner = 'powerreviews' then '{}'::uuid[] else r.ids end
      from retail_syndication_target t
-     cross join generate_series(0, $4::int - 1) as page
-     where t.tenant_id = $1 and t.enabled and (page = 0 or t.partner <> 'powerreviews')
+     join paged r on ${SAME_SUBJECT}
+     where t.tenant_id = $1 and t.enabled and (r.page = 0 or t.partner <> 'powerreviews')
+       and not exists (
+         select 1 from retail_syndication_delivery queued
+         where queued.tenant_id = t.tenant_id and queued.target_id = t.id
+           and queued.delivery_kind = 'removal'
+           and starts_with(queued.batch_key, $2 || t.tenant_id::text || ':'))
      on conflict (tenant_id, target_id, delivery_kind, batch_key) do nothing`,
-    [input.tenantId, `${SHOP_REDACT_BATCH_PREFIX}${input.tenantId}:`, input.now, pages],
+    [input.tenantId, SHOP_REDACT_BATCH_PREFIX, input.now, input.pageSize],
   );
   return rowCount ?? 0;
-}
-
-export function isShopRedactBatchKey(batchKey: string): boolean {
-  return batchKey.startsWith(SHOP_REDACT_BATCH_PREFIX);
-}
-
-export async function loadRemovedReviewIds(
-  db: Db,
-  tenantId: string,
-  batchKey: string,
-  pageSize: number,
-): Promise<string[]> {
-  if (batchKey.startsWith(ERASE_BATCH_PREFIX)) {
-    const reviewId = batchKey.slice(ERASE_BATCH_PREFIX.length);
-    if (!isUuid(reviewId)) return [];
-    const { rows } = await db.query<{ id: string }>(
-      `select id from review where tenant_id = $1 and id = $2::uuid and ${PUBLISHED_ERASED}`,
-      [tenantId, reviewId],
-    );
-    return rows.map((row) => row.id);
-  }
-  if (!isShopRedactBatchKey(batchKey)) return [];
-  const [keyTenantId, pageText, ...rest] = batchKey
-    .slice(SHOP_REDACT_BATCH_PREFIX.length)
-    .split(":");
-  if (keyTenantId !== tenantId || pageText === undefined || rest.length > 0) return [];
-  const page = PAGE.test(pageText) ? Number(pageText) : Number.NaN;
-  if (!Number.isSafeInteger(page) || !Number.isSafeInteger(page * pageSize)) return [];
-  const { rows } = await db.query<{ id: string }>(
-    `select id from review where tenant_id = $1 and ${PUBLISHED_ERASED}
-     order by id limit $2 offset $3`,
-    [tenantId, pageSize, page * pageSize],
-  );
-  return rows.map((row) => row.id);
 }
 
 export async function openRemovalDeliveries(db: Db, tenantId: string): Promise<number> {

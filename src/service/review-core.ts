@@ -1783,7 +1783,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       });
     },
 
-    async setReviewAffiliation(tenantId, reviewId, input) {
+    async setReviewAffiliation(rawTenantId, reviewId, input) {
       const { actor, affiliation, commandId } = input;
       if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
       const reason = input.reason.trim();
@@ -1796,13 +1796,18 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       if (commandId.trim() === "" || commandId.length > 200 || commandId.includes("\0")) {
         throw new ReviewError("invalid_command_id");
       }
-      const commandHash = (keyId: string) =>
-        createHmac("sha256", keyring.tenantKey(tenantId, keyId, "affiliation_command"))
-          .update(commandId, "utf8")
-          .digest("hex");
-      return ttx(tenantId, async (db) => {
-        const review = await lockOrThrow(db, tenantId, reviewId);
+      return ttx(rawTenantId, async (db) => {
+        const review = await lockOrThrow(db, rawTenantId, reviewId);
         if (review.state === "erased") throw new ReviewError("illegal_transition");
+        const { tenantId } = review;
+        const commandHash = (keyId: string) =>
+          createHmac("sha256", keyring.tenantKey(tenantId, keyId, "affiliation_command"))
+            .update(commandId, "utf8")
+            .digest("hex");
+        await db.query(
+          `select pg_advisory_xact_lock(hashtextextended($1::text || ':affiliation_cmd:' || $2, 0))`,
+          [tenantId, commandId],
+        );
         const replay = await db.query<{ reviewId: string; affiliation: ReviewAffiliation }>(
           `select review_id as "reviewId", affiliation::text as affiliation
            from review_affiliation_command

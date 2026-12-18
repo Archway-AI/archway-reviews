@@ -176,6 +176,7 @@ export function validateSyndicationTargetInput(
 
 export const ERASE_BATCH_PREFIX = "erase:";
 export const SHOP_REDACT_BATCH_PREFIX = "shop-redact:";
+export const REMOVAL_WIRE_PREFIX = "removal:";
 
 const BATCH_KEY = /^[A-Za-z0-9._:@/-]+$/;
 

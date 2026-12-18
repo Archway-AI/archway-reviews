@@ -23,6 +23,7 @@ describe("POST /v1/admin/reviews/:reviewId/affiliation", () => {
   let w: World;
   let tenant: { id: string; publicKey: string };
   let actor: AdminAuthContext["actor"] = lead;
+  let upperCaseTenant = false;
   let admin: (request: Request) => Promise<Response>;
 
   beforeAll(async () => {
@@ -31,7 +32,10 @@ describe("POST /v1/admin/reviews/:reviewId/affiliation", () => {
     admin = createAdminModerationHandler({
       core: w.core,
       requests: { healthCard: () => Promise.reject(new Error("not used")) },
-      authenticate: async () => ({ tenantId: tenant.id, actor }),
+      authenticate: async () => ({
+        tenantId: upperCaseTenant ? tenant.id.toUpperCase() : tenant.id,
+        actor,
+      }),
     });
   });
   afterAll(async () => {
@@ -294,6 +298,35 @@ describe("POST /v1/admin/reviews/:reviewId/affiliation", () => {
     expect(reused.status).toBe(409);
     expect(await reused.json()).toEqual({ error: "command_conflict" });
     expect(await affiliationOf(reviewId)).toBe("employee");
+  });
+
+  it("replays a no-op command sent again under an upper-case tenant id", async () => {
+    const reviewId = await review("noop-upper");
+    const first = { affiliation: "none", reason: "Checked, no connection", commandId: "cmd-up-A" };
+    expect((await setAffiliation(reviewId, first)).status).toBe(200);
+    expect(
+      (
+        await setAffiliation(reviewId, {
+          affiliation: "employee",
+          reason: "Joined the company",
+          commandId: "cmd-up-B",
+        })
+      ).status,
+    ).toBe(200);
+
+    upperCaseTenant = true;
+    const retried = await setAffiliation(reviewId, first).finally(() => {
+      upperCaseTenant = false;
+    });
+    expect(retried.status).toBe(200);
+    expect(await retried.json()).toEqual({ reviewId, affiliation: "none" });
+    expect(await affiliationOf(reviewId)).toBe("employee");
+    expect((await changes(reviewId)).map((change) => change.after)).toEqual(["employee"]);
+    const receipts = await w.pool.query(
+      "select 1 from review_affiliation_command where review_id = $1",
+      [reviewId],
+    );
+    expect(receipts.rowCount).toBe(2);
   });
 
   it("recognizes a recorded command after the tenant key rotates", async () => {

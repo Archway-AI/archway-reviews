@@ -1,4 +1,10 @@
-import { createMemoryTokenCustody } from "@archwayai/host-kit";
+import {
+  SHOPIFY_DEPLOYMENT,
+  Secret,
+  createMemoryTokenCustody,
+  parseShopDomain,
+  parseTenantKey,
+} from "@archwayai/host-kit";
 import { randomSecret, signedWebhook } from "@archwayai/host-kit/testing";
 import {
   ActiveDispatchInFlightError,
@@ -638,6 +644,95 @@ it("drains published reviews through configured host, CDN and storefront adapter
     const widget = send.mock.calls.find(([, init]) => String(init?.body).includes("widget_data"));
     const value = JSON.parse(String(widget?.[1]?.body)).variables.metafields[0].value;
     expect(JSON.parse(value)).toMatchObject({ summary: { count: 1 }, reviews: [{ id: reviewId }] });
+  } finally {
+    send.mockRestore();
+    await world.close();
+  }
+});
+
+it("keeps the Shop App rewrite job open when the token refresh fails for a reason that may pass", async () => {
+  const world = await createWorld();
+  const shopDomain = "refresh-outage.myshopify.com";
+  const parsedShop = parseShopDomain(shopDomain);
+  const parsedKey = parseTenantKey({
+    kind: "shop",
+    host: "shopify",
+    deployment: SHOPIFY_DEPLOYMENT,
+    shopId: "424242",
+  });
+  if (!parsedShop.ok || !parsedKey.ok) throw new Error("invalid fixture");
+  const tokenEndpoint = { status: 503 };
+  const send = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    if (new URL(request.url).pathname === "/admin/oauth/access_token") {
+      if (tokenEndpoint.status !== 200) {
+        return Response.json({ error: "unavailable" }, { status: tokenEndpoint.status });
+      }
+      return Response.json({
+        access_token: randomSecret(),
+        scope: "read_orders",
+        expires_in: 3600,
+        refresh_token: randomSecret(),
+        refresh_token_expires_in: 86400,
+      });
+    }
+    if ((await request.text()).includes("widget_data")) world.clock.advance(10 * 60_000);
+    return Response.json({ data: { metafieldsSet: { metafields: [], userErrors: [] } } });
+  });
+  try {
+    const { id } = await world.tenant(shopDomain);
+    await world.pool.query(
+      `insert into host_install (tenant_id, host, deployment, shop_domain, installed_at, updated_at)
+       values ($1, 'shopify', '424242', $2, $3, $3)`,
+      [id, shopDomain, world.clock.now()],
+    );
+    const custody = createMemoryTokenCustody();
+    const now = world.clock.now().getTime();
+    await custody.put(
+      { tenant: parsedKey.value, app: "reviews" },
+      {
+        mode: "expiring",
+        shop: parsedShop.value,
+        host: "shopify",
+        deployment: SHOPIFY_DEPLOYMENT,
+        accessToken: new Secret(randomSecret()),
+        refreshToken: new Secret(randomSecret()),
+        expiresAt: new Date(now + 40 * 60_000),
+        refreshTokenExpiresAt: new Date(now + 86_400_000),
+        scopes: ["read_orders"],
+        obtainedAt: new Date(now),
+        grantId: "grant-1",
+      },
+    );
+    const { reviewId } = await world.core.submitReview(
+      id,
+      reviewInput({ subject: { kind: "product", productId: "123" } }),
+    );
+    await world.decide(id, reviewId, { action: "publish" }, lead, "publish-for-refresh");
+    await world.core.setReviewAffiliation(id, reviewId, {
+      actor: lead,
+      affiliation: "employee",
+      reason: "Works here",
+      commandId: "affiliation-for-refresh",
+    });
+    const deps = composeReviewsApp(
+      world.pool,
+      parseRuntimeConfig({ ...env, SHOPIFY_API_VERSION: "2027-01" }),
+      world.clock,
+      { custody },
+    );
+    const openKinds = async () =>
+      (await world.core.outbox(id, { open: true })).map((job) => job.kind);
+
+    await expect(deps.ratingSync?.drainOutbox(id)).rejects.toMatchObject({
+      code: "refresh_failed",
+    });
+    expect(await openKinds()).toContain("rewrite_widget_metafield");
+    expect(await openKinds()).not.toContain("sync_rating");
+
+    tokenEndpoint.status = 200;
+    await deps.ratingSync?.drainOutbox(id);
+    expect(await openKinds()).not.toContain("rewrite_widget_metafield");
   } finally {
     send.mockRestore();
     await world.close();
