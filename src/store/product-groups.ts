@@ -11,12 +11,6 @@ import type { Db } from "./db.ts";
 
 type Query = Pick<Db, "query">;
 
-/**
- * Every query filters on tenant ids explicitly as well as running under `FORCE ROW LEVEL
- * SECURITY`, so a connection that bypasses RLS still reads one tenant's groups and only the shares
- * granted to it. `review` itself is filtered by the `sources` set: the tenant's own product, its
- * same-group siblings, and members of groups another tenant shared to this exact product.
- */
 const SOURCES_CTE = `
   own_groups as (
     select m.tenant_id, m.group_id

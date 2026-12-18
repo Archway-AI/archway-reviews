@@ -1,5 +1,3 @@
-// §2.5: a decision and its propagation jobs are written in one transaction. R6 consumes the
-// outbox; R1 only records it. Machine 3 (feed) moves with the same decision.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createRatingSyncService } from "../../src/service/rating-sync.ts";
 import { DEFAULT_OUTBOX_LIST_LIMIT } from "../../src/store/outbox.ts";
@@ -131,7 +129,6 @@ describe("outbox and feed state", () => {
     expect(await feed(reviewId)).toBe("sent");
     expect(await w.core.outbox(t.id)).toHaveLength(jobsBefore);
 
-    // The same command id then succeeds, once.
     await w.decide(
       t.id,
       reviewId,
@@ -226,8 +223,6 @@ describe("outbox and feed state", () => {
     expect(rest).toHaveLength(704 - DEFAULT_OUTBOX_LIST_LIMIT);
     expect(BigInt(rest[0]!.id)).toBeGreaterThan(BigInt(firstPage.at(-1)!.id));
 
-    // Only the CDN is configured, so the host and storefront jobs stay open on every drain.
-    // The drain still reaches every purge behind them, on both pages, in one call.
     const purged: string[] = [];
     const sync = createRatingSyncService({
       pool: w.pool,
@@ -262,7 +257,6 @@ describe("outbox and feed state", () => {
     const openAtStart = await w.core.outbox(t.id, { open: true, limit: 1000 });
     const maxIdAtStart = BigInt(openAtStart.at(-1)!.id);
 
-    // Every purge is followed by a full page of new jobs, so an uncapped drain never ends.
     let purges = 0;
     const sync = createRatingSyncService({
       pool: w.pool,
@@ -274,7 +268,6 @@ describe("outbox and feed state", () => {
         await arrive(purges * DEFAULT_OUTBOX_LIST_LIMIT);
       },
     });
-    // The 500 seeded purges and the publish's own purge. The other publish jobs have no adapter.
     expect(await sync.drainOutbox(t.id)).toBe(DEFAULT_OUTBOX_LIST_LIMIT + 1);
     expect(purges).toBe(2);
 

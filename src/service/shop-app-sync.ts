@@ -1,20 +1,12 @@
-// Shop App two-way sync (Wave 9b).
-//
-// Outbound: a product's published reviews, every rating 1–5 and every FTC disclosure, written to
-// the Shop Channel sync metafield (`$app:archway_reviews` / `shop_app_sync`). Fails closed on a
-// missing session, GraphQL `errors` or `userErrors`, so a caller never records a false receipt.
-//
-// Inbound: Shop App buyer reviews are validated, cleaned of control characters and handed to the
-// importer as `shop_app` rows, which brings its idempotency (by Shop App review id), its
-// erasure-tombstone refusal, its moderation queue, and its rule that a vendor's "verified" flag
-// is a claim only.
 import { createHash, randomUUID } from "node:crypto";
 import type pg from "pg";
 import { MAX_BODY_CHARS, MAX_TITLE_CHARS } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { ImportSource, NormalizedImportRow } from "../domain/import-key.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { isRecord } from "../domain/policy.ts";
+import { insiderLabel } from "../domain/syndication-feed.ts";
+import { requiredRow, withTenantTransaction } from "../store/db.ts";
 import { assertTenantActive } from "../store/tenants.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -26,6 +18,7 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import type { ImportService } from "./importers.ts";
+import { createProductQueue } from "./product-queue.ts";
 
 export const SHOP_APP_SYNC_NAMESPACE = WIDGET_NAMESPACE;
 export const SHOP_APP_SYNC_KEY = "shop_app_sync";
@@ -68,12 +61,6 @@ interface PublishedReviewRow {
   submittedAt: Date;
 }
 
-function insiderLabel(affiliation: PublishedReviewRow["affiliation"]): string | null {
-  if (affiliation === "employee") return "Reviewer is an employee of the brand";
-  if (affiliation === "affiliated") return "Reviewer has a material connection to the brand";
-  return null;
-}
-
 /** Drops C0/C1 controls (keeping tab, newline, carriage return), DEL and lone surrogates. */
 export function stripUnsafeControlChars(value: string): string {
   let out = "";
@@ -87,7 +74,7 @@ export function stripUnsafeControlChars(value: string): string {
     if (c >= 0xd800 && c <= 0xdbff) {
       const next = value.charCodeAt(i + 1);
       if (next >= 0xdc00 && next <= 0xdfff) {
-        out += value[i]! + value[i + 1]!;
+        out += value.slice(i, i + 2);
         i++;
       }
       continue;
@@ -107,54 +94,57 @@ function optionalText(value: unknown, max: number): string | null | false {
   return clean === "" ? null : clean;
 }
 
+function shopifyProductId(value: unknown): string | undefined {
+  return typeof value === "string" ? SHOPIFY_PRODUCT_ID.exec(value)?.[1] : undefined;
+}
+
 /** One Shop App review as Shop sends it, parsed into an importer row, or `null` if invalid. */
-export function normalizeShopAppReview(raw: unknown, now: Date): NormalizedImportRow | null {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  if (typeof r.id !== "string" || !SHOP_APP_REVIEW_ID.test(r.id)) return null;
-  if (typeof r.productId !== "string") return null;
-  const product = SHOPIFY_PRODUCT_ID.exec(r.productId);
-  if (!product) return null;
-  if (typeof r.rating !== "number" || !Number.isInteger(r.rating)) return null;
-  if (r.rating < 1 || r.rating > 5) return null;
-  if (typeof r.body !== "string") return null;
-  const body = stripUnsafeControlChars(r.body).trim();
+export function normalizeShopAppReview(
+  raw: unknown,
+  now: Date,
+): (NormalizedImportRow & { readonly sourceId: string }) | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.id !== "string" || !SHOP_APP_REVIEW_ID.test(raw.id)) return null;
+  const productId = shopifyProductId(raw.productId);
+  if (!productId) return null;
+  if (typeof raw.rating !== "number" || !Number.isInteger(raw.rating)) return null;
+  if (raw.rating < 1 || raw.rating > 5) return null;
+  if (typeof raw.body !== "string") return null;
+  const body = stripUnsafeControlChars(raw.body).trim();
   if (body === "" || body.length > MAX_BODY_CHARS) return null;
-  const title = optionalText(r.title, MAX_TITLE_CHARS);
+  const title = optionalText(raw.title, MAX_TITLE_CHARS);
   if (title === false) return null;
-  const authorName = optionalText(r.authorName, MAX_AUTHOR_CHARS);
+  const authorName = optionalText(raw.authorName, MAX_AUTHOR_CHARS);
   if (authorName === false) return null;
-  if (typeof r.createdAt !== "string") return null;
-  const submittedMs = Date.parse(r.createdAt);
+  if (typeof raw.createdAt !== "string") return null;
+  const submittedMs = Date.parse(raw.createdAt);
   if (!Number.isFinite(submittedMs) || submittedMs > now.getTime()) return null;
-  if (typeof r.verifiedPurchase !== "boolean") return null;
-  // A verified purchase must name the order it maps to.
+  if (typeof raw.verifiedPurchase !== "boolean") return null;
   let orderId: string | null = null;
-  if (r.verifiedPurchase || (r.orderId !== undefined && r.orderId !== null)) {
-    const order = typeof r.orderId === "string" ? ORDER_ID.exec(r.orderId) : null;
-    if (!order) return null;
-    orderId = order[1]!;
+  if (raw.verifiedPurchase || (raw.orderId !== undefined && raw.orderId !== null)) {
+    const id = typeof raw.orderId === "string" ? ORDER_ID.exec(raw.orderId)?.[1] : undefined;
+    if (!id) return null;
+    orderId = id;
   }
   return {
     source: SHOP_APP_SOURCE,
-    sourceId: r.id,
+    sourceId: raw.id,
     subjectKind: "product",
-    productId: product[1]!,
+    productId,
     productHandle: null,
     sku: null,
     title,
     body,
-    rating: r.rating,
+    rating: raw.rating,
     submittedAt: new Date(submittedMs),
     authorName,
     authorEmail: null,
-    // Shop App reviews go through this tenant's own moderation before anything is published.
     sourceStatus: "pending",
     replyBody: null,
     replyDate: null,
     replyIsPublic: false,
     imageUrls: [],
-    vendorVerifiedClaim: r.verifiedPurchase,
+    vendorVerifiedClaim: raw.verifiedPurchase,
     orderId,
   };
 }
@@ -166,19 +156,7 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
   const fetchImpl = deps.fetchImpl ?? fetch;
 
-  /** In-process tail per (tenant, product); the DB advisory lock covers other processes. */
-  const productQueues = new Map<string, Promise<unknown>>();
-
-  function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const previous = productQueues.get(key) ?? Promise.resolve();
-    const run = previous.then(fn, fn);
-    const tail = run.catch(() => {});
-    productQueues.set(key, tail);
-    void tail.then(() => {
-      if (productQueues.get(key) === tail) productQueues.delete(key);
-    });
-    return run;
-  }
+  const serialized = createProductQueue();
 
   return {
     /** Writes the product's Shop App sync metafield. Rejects rather than report a false write. */
@@ -186,24 +164,19 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
       tenantId: string,
       productId: string,
     ): Promise<{ readonly productId: string; readonly reviewCount: number }> {
-      if (typeof productId !== "string" || !SHOPIFY_PRODUCT_ID.test(productId)) {
+      const canonicalId = shopifyProductId(productId);
+      if (!canonicalId) {
         return Promise.reject(new ReviewError("invalid_command", { reason: "invalid_product_id" }));
       }
-      const canonicalId = SHOPIFY_PRODUCT_ID.exec(productId)![1]!;
-      return serialized(`${tenantId}\0${canonicalId}`, async () => {
-        // Resolved before the transaction: the resolver takes its own pool connection, and
-        // waiting for it while holding one can starve the pool.
+      return serialized(tenantId, canonicalId, async () => {
         const session = await deps.resolveShopSession(tenantId);
         if (!session) throw new HostAdapterError("no_session", "No host session for tenant");
-        // The transaction (and its advisory lock) spans the read and the host write, so a sync
-        // that read before an erasure cannot land its stale snapshot after a newer sync's write.
         return withTenantTransaction(pool, tenantId, async (db) => {
           await db.query(
             `select pg_advisory_xact_lock(hashtextextended($1::text || ':shop_app_sync:' || $2, 0))`,
             [tenantId, canonicalId],
           );
           await assertTenantActive(db, tenantId);
-          // The summary covers every published review; only the newest bodies are loaded.
           const summary = await db.query<{
             reviewCount: number;
             ratingSum: string | null;
@@ -238,9 +211,8 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
              limit $3`,
             [tenantId, canonicalId, SHOP_APP_SYNC_MAX_REVIEWS],
           );
-          const { reviewCount, ratingSum, r1, r2, r3, r4, r5 } = summary.rows[0]!;
+          const { reviewCount, ratingSum, r1, r2, r3, r4, r5 } = requiredRow(summary.rows);
 
-          // No rating filter: the histogram and the entries carry 1–3★ beside 4–5★.
           const value = JSON.stringify({
             version: 1,
             productId: canonicalId,
@@ -320,18 +292,16 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
           invalid += 1;
           continue;
         }
-        if (seen.has(row.sourceId!)) {
+        if (seen.has(row.sourceId)) {
           skippedDuplicate += 1;
           continue;
         }
-        seen.add(row.sourceId!);
+        seen.add(row.sourceId);
         rows.push(row);
       }
       if (rows.length === 0) {
         return { imported: 0, skippedTombstoned: 0, skippedDuplicate, invalid };
       }
-      // Each delivery is its own batch, even two identical ones in the same millisecond; row-level
-      // matching by Shop App id is what makes a replay idempotent.
       const fileHash = createHash("sha256")
         .update(`shop_app:${now.toISOString()}:${randomUUID()}:${JSON.stringify(rows)}`, "utf8")
         .digest("hex");
@@ -339,7 +309,6 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
         source: SHOP_APP_SOURCE,
         fileHash,
         rows,
-        // A replayed Shop App review carries no moderation decision, so it must not reopen one.
         existingRefMode: "noop",
       });
       return {

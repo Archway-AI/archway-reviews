@@ -1,74 +1,3 @@
-/**
- * Zero-dependency host bridge from Reviews' {@link CheckoutExperimentKernel} to the real
- * `archway-convert` `convert_kernel.wasm` binary (`crates/convert-kernel/src/wasm.rs`, ABI v1).
- *
- * The module stays pure domain: it takes wasm bytes (never a path) and uses only the
- * `WebAssembly` global that Node provides. Loading the bytes from disk is a caller concern.
- *
- * ## Parity audit against Convert `experiments.rs` (pinned at the time of writing)
- *
- * Bucketing and exposure hash: bit-for-bit identical. Both runtimes key HMAC-SHA256 with the
- * UTF-8 tenant secret and MAC the framed message `purpose \0 tenantId \0 experimentId \0
- * subjectToken`. Convert feeds `update(purpose)` then `update([0]); update(part)` per part, which
- * is the same byte stream. Both take the first 8 digest bytes as a big-endian u64 mod 100, and both
- * print the whole digest as lowercase hex. Blank checks agree as well: Rust's `blank` is
- * `White_Space` minus U+0085 plus U+FEFF, which is exactly the set that ECMAScript `trim()` strips.
- * This host runs `assertCheckoutExperimentInputs` first, so invalid input raises the same
- * `ReviewError` that the TS kernel raises.
- *
- * Lift: Convert's `compute_experiment_lift` is a different statistical engine. The adapter keeps
- * every value Convert emits and states each difference below instead of hiding it.
- *
- * | Reviews field | Convert source | Delta vs `cro-stats.ts` |
- * | --- | --- | --- |
- * | completionRate, revenuePerSessionCents | checkoutCompletionRate, rpsCents | bit-identical (same f64 division) |
- * | aovCents | aovCents | bit-identical when `convertedSessions === orders`; see rule A |
- * | completionRateAbsolute/Relative, rpsDeltaCents, aovDeltaCents | conversionLiftAbs/Rel, rpsLiftCents, aovLiftCents | bit-identical |
- * | rpsRelative, aovRelative | derived: Convert lift / Convert control metric | Convert omits them (rule B) |
- * | completionZScore | zScore | identical when defined. Convert emits z=0, p=1 where TS emits null (rule C) |
- * | completionPValue | pValue (`libm::erfc`, ~1 ulp) | TS uses A&S 7.1.26 erfc (abs err < 1.5e-7). Observed |Δp| ≤ ~1e-7 |
- * | rpsPValue | rpsLiftPValue | Convert: Welch t-test, Student-t tail with Welch–Satterthwaite df. TS: normal z tail. Material for small n (e.g. n=100: 5.0e-6 vs 2.5e-6) and converges as df→∞ |
- * | rpsZScore | derived Welch statistic (rule D) | Convert computes but does not emit it |
- * | bayesianProbToBeatControl | bayesianWinProbability | Convert: exact Beta posterior by Gauss–Legendre quadrature (err < 1e-11). TS: normal approximation (err ~1e-4 at n=100, larger for tiny or extreme samples) |
- * | isStatisticallySignificant | isStatisticallySignificant + Reviews sample floor (rule E) | Convert: `pValue < 0.05`. Reviews also requires ≥30 sessions per arm |
- *
- * Adapter rules. These are the only places where host code fills or reshapes a value.
- * - A. Convert's `orders` is a conversion count and must be ≤ exposures, so the adapter sends
- *   Reviews' `convertedSessions ?? orders`, clamped to `[0, sessions]` as in `variantRates`. When a
- *   variant has repeat orders (`orders !== convertedSessions`), Convert's AOV divides by converted
- *   sessions rather than orders. For those rows only, aovCents and aovDeltaCents come from the
- *   host's `variantRates`.
- * - B. Relative RPS and AOV lifts are Convert's absolute lift divided by Convert's control metric.
- *   The result is null when that metric is 0, matching TS.
- * - C. When either arm has 0 sessions, or the pooled conversion rate is 0 or 1, the standard error
- *   is 0. Convert then reports `zScore: 0, pValue: 1` and TS reports `null, null`. The adapter
- *   projects these cases to null.
- * - D. Convert's RPS standard error, √(s²_t/n_t + s²_c/n_c) built from the same zero-filled
- *   Σx² − (Σx)²/n, is the same quantity as TS `rpsVariance`. The adapter recomputes the statistic
- *   from inputs only when Convert returned an rpsLiftPValue, so z and p are null together. Convert
- *   returns null when either arm has fewer than 2 sessions or zero per-session variance. Because
- *   non-converting sessions count as zeros, that happens only at 0% conversion or at 100%
- *   conversion with a constant order value. TS returns non-null when exactly one arm is in that
- *   state, for example a control that never converted. That divergence is kept, not hidden.
- * - E. `isStatisticallySignificant` applies Reviews' policy, `isCompletionSignificant` (p < 0.05
- *   and ≥30 sessions per arm), to Convert's p-value. The adapter asserts that this never claims
- *   significance where Convert did not.
- * - F. `revenueSqSumCents` goes to Convert as `sumSquaredRevenueCents` only when it is a safe
- *   integer inside Convert's Cauchy–Schwarz bounds (`R²/k ≤ S ≤ R²`). Otherwise it is omitted,
- *   and the RPS test is then null rather than an error.
- * - G. Without a resolvable control or at least one treatment, Convert's lift endpoint is
- *   undefined (it requires both). Such reports carry no comparisons. Their descriptive rates come
- *   from `variantRates`, which uses the same formulas.
- * - H. Reviews validates counts before replacing orders with converted sessions. Convert rejects
- *   negative or fractional revenue, revenue with zero conversions and blank or duplicate keys
- *   when computing a comparison. The adapter throws on these errors.
- *
- * Minimal additive Convert change needed for full field parity (no behaviour change): emit
- * `rpsLiftTStat` and `rpsLiftDf` next to `rpsLiftPValue`, and `conversionLiftDefined`
- * (`se > 0`). Rule D's host recomputation and rule C's null projection could then be removed.
- * Matching TS's numeric p-values or Bayesian probability would mean replacing TS's
- * approximations with Convert's exact ones. That is a Reviews-side change, not a Convert one.
- */
 import { assertCheckoutExperimentInputs } from "./checkout-cro.ts";
 import {
   isCompletionSignificant,
@@ -80,17 +9,15 @@ import {
   type VariantLiftMetrics,
 } from "./cro-stats.ts";
 import { validReport, type CheckoutExperimentKernel } from "./experiment-kernel.ts";
+import { isRecord } from "./policy.ts";
 
 export const CONVERT_WASM_KERNEL_VERSION = 1n;
-/** Largest JSON response the host will copy out of linear memory. */
 export const CONVERT_WASM_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-/** Largest JSON request the host will copy into linear memory. */
 export const CONVERT_WASM_MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 
 export type ConvertJsonExport = "assign_bucket_json" | "compute_lift_json";
 export type WasmBytes = Uint8Array | ArrayBuffer | ArrayBufferView;
 
-/** Minimal structural view of Node's `WebAssembly` global (absent from `@types/node`). */
 interface WasmMemoryLike {
   readonly buffer: ArrayBuffer;
 }
@@ -107,7 +34,6 @@ function wasmGlobal(): WasmGlobal {
   return runtime;
 }
 
-/** The raw ABI surface of `convert_kernel.wasm` that this bridge uses. */
 export interface ConvertWasmExports {
   readonly memory: WasmMemoryLike;
   kernel_version(): bigint;
@@ -119,10 +45,6 @@ export interface ConvertWasmExports {
 
 export interface ConvertWasmInstance {
   readonly kernelVersion: bigint;
-  /**
-   * Encode `input` as UTF-8 JSON, call `exportName`, and return the parsed response. Both the
-   * input and the output buffers are always freed. Throws on an `{"error": ...}` envelope.
-   */
   callJson(exportName: ConvertJsonExport, input: unknown): unknown;
 }
 
@@ -141,10 +63,6 @@ const REQUIRED_FUNCTIONS = [
   "compute_lift_json",
 ] as const;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function validateExports(exports: Record<string, unknown>): ConvertWasmExports {
   const missing: string[] = REQUIRED_FUNCTIONS.filter(
     (name) => typeof exports[name] !== "function",
@@ -156,10 +74,6 @@ function validateExports(exports: Record<string, unknown>): ConvertWasmExports {
   return exports as unknown as ConvertWasmExports;
 }
 
-/**
- * Wrap an already-instantiated export object. `instantiateConvertWasm` uses this; tests use it
- * to inject counting or fake exports.
- */
 export function createConvertWasmInstance(exports: Record<string, unknown>): ConvertWasmInstance {
   const abi = validateExports(exports);
   const kernelVersion = abi.kernel_version();
@@ -170,8 +84,6 @@ export function createConvertWasmInstance(exports: Record<string, unknown>): Con
 
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8", { fatal: true });
-  // A trap such as a Rust panic → `unreachable` can leave the guest allocator inconsistent.
-  // Refuse further calls rather than risk silent corruption.
   let poisoned: unknown = null;
 
   function guestRange(ptr: number, len: number): Uint8Array {
@@ -212,7 +124,6 @@ export function createConvertWasmInstance(exports: Record<string, unknown>): Con
       const word = BigInt.asUintN(64, packed);
       const resultPtr = Number(word >> 32n);
       outLen = Number(word & 0xffff_ffffn);
-      // Only register a distinct, valid result for deallocation. The Rust ABI owns two boxes.
       const view = guestRange(resultPtr, outLen);
       if (resultPtr < inPtr + bytes.byteLength && inPtr < resultPtr + outLen) {
         poisoned = new ConvertWasmError("WASM input and output buffers overlap");
@@ -229,10 +140,9 @@ export function createConvertWasmInstance(exports: Record<string, unknown>): Con
         throw new ConvertWasmError(`${exportName} returned invalid UTF-8`, { cause: error });
       }
     } catch (error) {
-      if (!(error instanceof ConvertWasmError)) poisoned = error;
-      throw error instanceof ConvertWasmError
-        ? error
-        : new ConvertWasmError(`${exportName} trapped`, { cause: error });
+      if (error instanceof ConvertWasmError) throw error;
+      poisoned = error;
+      throw new ConvertWasmError(`${exportName} trapped`, { cause: error });
     } finally {
       for (const [ptr, len] of [
         [outPtr, outLen],
@@ -270,9 +180,6 @@ export async function instantiateConvertWasm(wasmBytes: WasmBytes): Promise<Conv
   return createConvertWasmInstance(instance.exports);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Bucket / exposure hash
-
 const HEX64 = /^[0-9a-f]{64}$/;
 
 function assignSubject(
@@ -283,8 +190,6 @@ function assignSubject(
   subjectToken: string,
 ): { bucket: number; exposureHash: string } {
   assertCheckoutExperimentInputs(tenantSecret, tenantId, experimentId, subjectToken);
-  // A single 100-weight running variant makes Convert return the raw HMAC bucket. Variant
-  // selection stays with the Reviews caller (`assignExperimentVariant`).
   const result = instance.callJson("assign_bucket_json", {
     tenantSecret,
     tenantId,
@@ -310,9 +215,6 @@ function assignSubject(
   return { bucket: result.bucket, exposureHash: result.exposureHash };
 }
 
-// ---------------------------------------------------------------------------------------------
-// Lift
-
 interface ConvertArmInput {
   variantKey: string;
   exposures: number;
@@ -322,7 +224,6 @@ interface ConvertArmInput {
   sumSquaredRevenueCents?: number;
 }
 
-/** Rule F: forward the squared sum only inside Convert's Cauchy–Schwarz bounds. */
 function squaredSum(input: VariantAggregateInput, conversions: number): number | undefined {
   const squares = input.revenueSqSumCents;
   if (!Number.isSafeInteger(squares) || squares < 0 || !Number.isSafeInteger(input.revenueCents))
@@ -364,7 +265,6 @@ function probabilityField(value: unknown, field: string): number {
   return p;
 }
 
-/** Zero-filled per-session RPS variance of the mean, s²/n, the quantity Convert and TS share. */
 function rpsVarianceOfMean({
   sessions: n,
   revenueCents,
@@ -373,7 +273,6 @@ function rpsVarianceOfMean({
   return Math.max(0, revenueSqSumCents - (revenueCents * revenueCents) / n) / (n * (n - 1));
 }
 
-/** Rule D: Welch statistic, Δ / √(s²_t/n_t + s²_c/n_c). */
 function welchStatistic(
   delta: number,
   treatment: VariantAggregateInput,
@@ -424,7 +323,6 @@ function project(
       ? aovCents - controlAov
       : finite(arm.aovLiftCents, "aovLiftCents");
 
-  // Rule C: Convert's z=0/p=1 placeholder for a zero standard error becomes null, as in TS.
   const conversions = variantRates(control).convertedSessions + hostRates.convertedSessions;
   const exposures = control.sessions + input.sessions;
   const conversionTestDefined =
@@ -459,7 +357,6 @@ function project(
       aovDeltaCents,
       completionZScore,
       completionPValue,
-      // A zero Welch SE yields null z. Keep z and p null together.
       rpsZScore,
       rpsPValue: rpsZScore === null ? null : rpsPValue,
       bayesianProbToBeatControl: probabilityField(
@@ -474,7 +371,6 @@ function project(
   };
 }
 
-/** Project Convert's `compute_lift_json` output into Reviews' {@link ExperimentLiftReport}. */
 export function projectConvertLift(
   experimentId: string,
   controlVariantKey: string | null,
@@ -521,7 +417,7 @@ export function projectConvertLift(
   return report;
 }
 
-/** Build the `compute_lift_json` request, or null when Convert's lift is undefined (rule G). */
+/** Build the `compute_lift_json` request, or null when Convert's lift is undefined. */
 export function toConvertLiftInput(
   controlVariantKey: string | null,
   aggregates: readonly VariantAggregateInput[],

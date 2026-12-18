@@ -128,7 +128,7 @@ function pngChunk(type: string, data: Buffer): Buffer {
   const len = Buffer.alloc(4);
   len.writeUInt32BE(data.byteLength, 0);
   const typeBuf = Buffer.from(type, "ascii");
-  const crc = Buffer.alloc(4); // inspectAndSanitizeImage validates structure & rewrites chunks cleanly
+  const crc = Buffer.alloc(4);
   return Buffer.concat([len, typeBuf, data, crc]);
 }
 
@@ -146,6 +146,12 @@ function minimalPng(): Uint8Array {
   const iend = pngChunk("IEND", Buffer.alloc(0));
   return new Uint8Array(Buffer.concat([sig, pngChunk("IHDR", ihdr), idat, iend]));
 }
+
+const graphqlFetch: typeof fetch = async () =>
+  new Response(JSON.stringify({ data: { currentAppInstallation: { activeSubscriptions: [] } } }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
 
 describe("PR #16 security audit hardening suite", () => {
   let w: World;
@@ -179,7 +185,6 @@ describe("PR #16 security audit hardening suite", () => {
         `grant execute on function public.resolve_feed_token(text, text, timestamptz) to ${execRole}`,
       );
 
-      // Role without explicit grant is refused execute on both SECURITY DEFINER functions.
       await admin.query("begin");
       await admin.query(`set local role ${noExecRole}`);
       await expect(
@@ -194,7 +199,6 @@ describe("PR #16 security audit hardening suite", () => {
       ).rejects.toMatchObject({ code: "42501" });
       await admin.query("rollback");
 
-      // Shadowing public.feed_token via pg_temp.feed_token cannot hijack resolve_feed_token.
       await admin.query("begin");
       await admin.query(`set local role ${execRole}`);
       await admin.query(`
@@ -218,7 +222,6 @@ describe("PR #16 security audit hardening suite", () => {
       admin.release();
     }
 
-    // Uninstalled tenants must immediately lose feed token resolution.
     expect(await feed.generateFeedForToken(token)).not.toBeNull();
     await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
       tenantId,
@@ -252,7 +255,6 @@ describe("PR #16 security audit hardening suite", () => {
         `grant execute on function public.resolve_feed_token(text, text, timestamptz) to ${role}`,
       );
 
-      // Verify all 18 previously un-RLSed tables return 0 rows when app.tenant_id is unset.
       await admin.query("begin");
       await admin.query(`set local role ${role}`);
       const tables = [
@@ -284,7 +286,6 @@ describe("PR #16 security audit hardening suite", () => {
       admin.release();
     }
 
-    // Exercise ReviewCore AND PostgresWorkflowRunner on a dedicated NOBYPASSRLS pool.
     const restrictedPool = new pg.Pool({
       connectionString: w.pool.options.connectionString,
       options: `-c role=${role}`,
@@ -321,7 +322,6 @@ describe("PR #16 security audit hardening suite", () => {
         "cmd-rls-pub-a",
       );
 
-      // Tenant A cannot read Tenant B's review via ReviewCore under FORCE RLS.
       await expect(restrictedCore.moderationItem(tenantA, subB.reviewId)).rejects.toMatchObject({
         code: "not_found",
       });
@@ -330,7 +330,6 @@ describe("PR #16 security audit hardening suite", () => {
         0,
       );
 
-      // PostgresWorkflowRunner inside RequestService runs cleanly under NOBYPASSRLS.
       const requests = createRequestService({
         pool: restrictedPool,
         clock: w.clock,
@@ -365,7 +364,6 @@ describe("PR #16 security audit hardening suite", () => {
       order by relname`;
     expect((await w.pool.query(unprotected)).rows).toEqual([]);
 
-    // The query does report a table that has ENABLE without FORCE.
     const client = await w.pool.connect();
     try {
       await client.query("begin");
@@ -391,7 +389,6 @@ describe("PR #16 security audit hardening suite", () => {
         end if;
       exception when duplicate_object or unique_violation then null;
       end $$;`);
-    // A database set up from the earlier runbook has delete on every table.
     await w.pool.query("grant delete on public.review_media_video_cleanup to reviews_app");
     await w.pool.query("grant insert, update, delete on public.schema_migrations to reviews_app");
     await w.pool.query(script);
@@ -415,7 +412,6 @@ describe("PR #16 security audit hardening suite", () => {
         .map((row) => row.relname)
         .toSorted(),
     ).toEqual(["review_media_video_cleanup", "schema_migrations"]);
-    // The app reads the migration ledger and has no way to rewrite it.
     const ledger = await w.pool.query<{ privilege: string; held: boolean }>(
       `select privilege, has_table_privilege('reviews_app', 'public.schema_migrations', privilege) as held
        from unnest(array['select', 'insert', 'update', 'delete']) as privilege`,
@@ -433,7 +429,6 @@ describe("PR #16 security audit hardening suite", () => {
     );
     expect(sequences.rowCount).toBe(0);
 
-    // The startup check accepts the role, with video processing on.
     const client = await w.pool.connect();
     try {
       await client.query("set role reviews_app");
@@ -456,7 +451,6 @@ describe("PR #16 security audit hardening suite", () => {
     await w.decide(tenantId, reviewId, { action: "publish" }, lead, "ao-pub");
     await w.core.eraseReview(tenantId, reviewId);
 
-    // Even with reviews.erasing = 'on' on an erased review, tampering with decision.action or actor_id fails!
     await expect(
       withTenantTransaction(w.pool, tenantId, async (db) => {
         await db.query("select set_config('reviews.erasing', 'on', true)");
@@ -464,7 +458,6 @@ describe("PR #16 security audit hardening suite", () => {
       }),
     ).rejects.toMatchObject({ code: "55000" });
 
-    // Even with reviews.erasing = 'on', tampering with review_revision.review_id fails!
     await expect(
       withTenantTransaction(w.pool, tenantId, async (db) => {
         await db.query("select set_config('reviews.erasing', 'on', true)");
@@ -472,7 +465,6 @@ describe("PR #16 security audit hardening suite", () => {
       }),
     ).rejects.toMatchObject({ code: "55000" });
 
-    // Policy tables are strictly append-only (no UPDATE, DELETE, or TRUNCATE).
     await expect(
       withTenantTransaction(w.pool, tenantId, (db) =>
         db.query("update publish_policy set config = '{}'::jsonb where tenant_id = $1", [tenantId]),
@@ -511,7 +503,6 @@ describe("PR #16 security audit hardening suite", () => {
     expect(share.status).toBe("pending");
     expect((await groups.rollup(target, "target-sku")).publishedCount).toBe(0);
 
-    // Owner cannot self-accept its own share at the database layer.
     await expect(
       withTenantTransaction(w.pool, owner, (db) =>
         db.query("update product_review_group_share set status = 'accepted' where id = $1", [
@@ -520,7 +511,6 @@ describe("PR #16 security audit hardening suite", () => {
       ),
     ).rejects.toMatchObject({ code: "42501" });
 
-    // Target accepts -> owner cannot retarget the accepted share to another product or tenant!
     await groups.acceptShare(target, share.id);
     await expect(
       withTenantTransaction(w.pool, owner, (db) =>
@@ -604,7 +594,6 @@ describe("PR #16 security audit hardening suite", () => {
       lead,
     );
 
-    // Seed order + review + media + incentive + AI summary + outbound webhook + CRO attribution.
     await requests.recordOrderCreated(tenantId, {
       orderId: "ord-gdpr-1",
       customerId: "cust-gdpr-1",
@@ -630,7 +619,6 @@ describe("PR #16 security audit hardening suite", () => {
       topic: "review.submitted",
       payload: { reviewId, customerId: "cust-gdpr-1", orderId: "ord-gdpr-1" },
     });
-    // The checkout conversion payload names the order `order_id`, and nothing else ties it to the buyer.
     await webhooks.enqueueEvent(tenantId, {
       eventId: "ev-gdpr-2",
       topic: "review.submitted",
@@ -658,7 +646,6 @@ describe("PR #16 security audit hardening suite", () => {
       );
     });
 
-    // Trigger customers/redact via HostWebhookBridge using a rotated keyring (k2 primary, k1 retained).
     const rotatedKeyring = derivedKeyring(
       {
         k1: new Uint8Array(32).fill(1),
@@ -710,7 +697,6 @@ describe("PR #16 security audit hardening suite", () => {
     });
     expect((await bridge.receive(redactWh)).status).toBe(200);
 
-    // Non-published review was immediately finalized: text scrubbed & object storage blob deleted!
     const revRow = await w.pool.query<{ body: string | null }>(
       "select body from review_revision where review_id = $1",
       [reviewId],
@@ -718,8 +704,6 @@ describe("PR #16 security audit hardening suite", () => {
     expect(revRow.rows[0]?.body).toBeNull();
     expect(storage.listKeys()).not.toContain(uploaded.storageKey);
 
-    // Stale AI summary deleted, outbound webhook delivery scrubbed, CRO order & exposure removed,
-    // and request/order rows scrubbed of customer_id & email_hmac!
     const aiRows = await w.pool.query(
       "select 1 from product_ai_summary where tenant_id = $1 and product_id = 'prod-gdpr'",
       [tenantId],
@@ -755,7 +739,6 @@ describe("PR #16 security audit hardening suite", () => {
     );
     expect(reqRow.rows[0]).toEqual({ email_hmac: null, state: "not_requested" });
 
-    // Now test shop/redact: ignored before uninstall, wipes tenant operational data after uninstall!
     await qaAndAi.submitQuestion(tenantId, {
       productId: "prod-gdpr",
       body: "Does this come in hardcover?",
@@ -772,7 +755,6 @@ describe("PR #16 security audit hardening suite", () => {
       (await w.pool.query("select 1 from product_question where tenant_id = $1", [tenantId]))
         .rowCount,
     ).toBe(1);
-    // A refused redaction leaves the host token in custody.
     expect(custodyDelete).not.toHaveBeenCalled();
 
     await requests.handleAppUninstalled(tenantId);
@@ -789,7 +771,6 @@ describe("PR #16 security audit hardening suite", () => {
       (await w.pool.query("select 1 from product_question where tenant_id = $1", [tenantId]))
         .rowCount,
     ).toBe(0);
-    // The accepted redaction deletes the grant the receiver reads the host token from.
     expect(custodyDelete).toHaveBeenCalledTimes(1);
     expect(custodyDelete).toHaveBeenCalledWith(grant, { grantId: "grant-gdpr" });
     expect(await custody.get(grant)).toBeUndefined();
@@ -839,7 +820,6 @@ describe("PR #16 security audit hardening suite", () => {
       items: [{ lineItemId: "li-sa-1", productId: "prod-sa", title: "Lamp", imageUrl: null }],
     });
 
-    // Shop sends the review first without its order, then replays it with the order.
     const first = await importer.importNormalizedRows(tenantId, {
       source: "shop_app",
       fileHash: "shop-app-redact-1",
@@ -880,7 +860,6 @@ describe("PR #16 security audit hardening suite", () => {
       { url: "https://hooks.merchant.example/orders", topics: ["review.submitted"] },
       lead,
     );
-    // The checkout conversion payload names the order and nothing else ties it to the buyer.
     await webhooks.enqueueEvent(tenantId, {
       eventId: "ev-redact-orders-1",
       topic: "review.submitted",
@@ -994,7 +973,6 @@ describe("PR #16 security audit hardening suite", () => {
     w.clock.set(new Date(w.clock.now().getTime() + 60_000).toISOString());
     expect(await core.requestTenantRedaction(tenantId)).toBe(true);
 
-    // A failed delete keeps the redaction open, and the grant is still in custody.
     await worker.runTick();
     expect((await lifecycle()).redacted).toBeNull();
     expect((await custody.get(grant))?.grantId).toBe("grant-before-uninstall");
@@ -1008,14 +986,11 @@ describe("PR #16 security audit hardening suite", () => {
     });
     expect((await lifecycle()).redacted).toBeNull();
 
-    // The next tick retries the delete and only then completes the redaction.
     failDelete = false;
     await worker.runTick();
     expect(await custody.get(grant)).toBeUndefined();
     expect((await lifecycle()).redacted).not.toBeNull();
 
-    // A reinstall reopens the tenant and stores a new grant. A delete that runs late, for the
-    // finished redaction, leaves it alone.
     w.clock.set(new Date(w.clock.now().getTime() + 60_000).toISOString());
     await w.pool.query(
       "update tenant set uninstalled_at = null, redact_requested_at = null, redacted_at = null where id = $1",
@@ -1025,7 +1000,6 @@ describe("PR #16 security audit hardening suite", () => {
     expect(await deleteHostGrant(tenantId)).toBe(true);
     expect((await custody.get(grant))?.grantId).toBe("grant-reinstall");
 
-    // A second uninstall and redaction request older than a newer grant also leaves that grant.
     await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
       tenantId,
       w.clock.now(),
@@ -1041,7 +1015,6 @@ describe("PR #16 security audit hardening suite", () => {
   });
 
   it("hardens SSRF, XML/CSV DoS, media polyglots, and collection-link token CPU bounds", () => {
-    // SSRF: trailing dot, single-label, metadata.goog, IPv4-translated/6to4/Teredo/benchmark/TEST-NET
     for (const bad of [
       "https://localhost./img.png",
       "https://metadata.google.internal./computeMetadata/v1/",
@@ -1056,7 +1029,6 @@ describe("PR #16 security audit hardening suite", () => {
       expect(validateHttpsMediaUrl(bad).ok, bad).toBe(false);
     }
 
-    // XML ReDoS resistance (linear time on pathological attribute-like text) & depth cap.
     const redosXml = `<reviews><review ${"a=b ".repeat(5000)}a="${"x".repeat(5000)}" /></reviews>`;
     const t0 = performance.now();
     expect(() => parsePowerReviewsXml(redosXml)).not.toThrow();
@@ -1065,11 +1037,9 @@ describe("PR #16 security audit hardening suite", () => {
     const deepXml = `${"<a>".repeat(40)}hi${"</a>".repeat(40)}`;
     expect(() => parsePowerReviewsXml(deepXml)).toThrow(/xml_depth_exceeded/);
 
-    // CSV column cap (> 256 columns rejected).
     const wideCsv = Array.from({ length: 300 }, (_, i) => `c${i}`).join(",") + "\n";
     expect(() => [...csvRecords(wideCsv)]).toThrow(/csv_too_many_columns/);
 
-    // Media polyglot hardening: fake JPEG without SOF/SOS, WebP with unknown FourCC, video with <style>.
     const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xd9]);
     expect(inspectAndSanitizeImage(fakeJpeg).ok).toBe(false);
 
@@ -1089,7 +1059,6 @@ describe("PR #16 security audit hardening suite", () => {
     ]);
     expect(inspectVideoUpload(polyglotMp4).ok).toBe(false);
 
-    // Unauthenticated collection token with oversized payload or non-UUID tenant never calls tenantKey.
     let derivations = 0;
     const spyKeyring: Keyring = {
       currentKeyId: () => "k1",
@@ -1143,13 +1112,6 @@ describe("PR #16 security audit hardening suite", () => {
       items: [{ lineItemId: "li-r1", productId: "prod-r1", title: "Item", imageUrl: null }],
     });
 
-    // Mock Shopify Admin GraphQL returning empty activeSubscriptions (refuting spoofed ACTIVE upgrade).
-    const graphqlFetch: typeof fetch = async () =>
-      new Response(
-        JSON.stringify({ data: { currentAppInstallation: { activeSubscriptions: [] } } }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-
     const host = shopifyHost({
       clientId: "cid-wb",
       clientSecret: new Secret(SHOPIFY_SECRET),
@@ -1174,7 +1136,6 @@ describe("PR #16 security audit hardening suite", () => {
       clock: w.clock,
     });
 
-    // Cross-topic replay of orders/create body onto orders/cancelled must be ignored (no cancelled_at).
     await bridge.receive(
       signedShopifyWebhook({
         topic: "orders/cancelled",
@@ -1189,7 +1150,6 @@ describe("PR #16 security audit hardening suite", () => {
     );
     expect(ordAfterReplay.rows[0]?.cancelled_at).toBeNull();
 
-    // Test subscription webhook rejected when billingTestMode is false.
     await bridge.receive(
       signedShopifyWebhook({
         topic: "app_subscriptions/update",
@@ -1207,7 +1167,6 @@ describe("PR #16 security audit hardening suite", () => {
     );
     expect((await billing.getSubscription(tenantId)).subscription.planTier).toBe("starter");
 
-    // Non-test spoofed ACTIVE webhook is refuted by Shopify Admin GraphQL activeSubscriptions=[].
     await bridge.receive(
       signedShopifyWebhook({
         topic: "app_subscriptions/update",
@@ -1225,8 +1184,6 @@ describe("PR #16 security audit hardening suite", () => {
     );
     expect((await billing.getSubscription(tenantId)).subscription.planTier).toBe("starter");
 
-    // Trial subscription ID is NOT overwritten by a second createSubscriptionCheckout, so
-    // cancelling the original trial subscription still properly cancels the tenant.
     await billing.recordSubscriptionUpdate(tenantId, {
       planTier: "growth",
       status: "TRIAL",
@@ -1251,7 +1208,6 @@ describe("PR #16 security audit hardening suite", () => {
     const tenant = await w.tenant(shop);
     const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(8) }, "k1");
 
-    // 1. Customer Account rejects Admin `/admin` issuer AND bare numeric `sub`.
     const caHandler = createCustomerAccountReviewsHandler({
       pool: w.pool,
       keyring,
@@ -1302,7 +1258,6 @@ describe("PR #16 security audit hardening suite", () => {
       ).status,
     ).toBe(401);
 
-    // 2. Outbound webhooks strip snake_case / compound rating keys on unpublished topics.
     const shaped = prepareOutboundPayload("review.submitted", {
       reviewId: "r-1",
       star_rating: 1,
@@ -1315,7 +1270,6 @@ describe("PR #16 security audit hardening suite", () => {
       expect(shaped.value).toEqual({ reviewId: "r-1", nested: { safe: "ok" } });
     }
 
-    // 3. Incentive program rejects unknown keys and conditional 5-star disclosure text.
     expect(() =>
       validateIncentiveProgramInput({
         enabled: true,
@@ -1340,7 +1294,6 @@ describe("PR #16 security audit hardening suite", () => {
       }),
     ).toThrow();
 
-    // 4. AI draft refuses reviews rejected for personal_info & redacts PII before calling provider.
     const qaAndAi = createQaAndAiService({ pool: w.pool, keyring, clock: w.clock });
     const { reviewId: piiReview } = await w.core.submitReview(
       tenant.id,
@@ -1381,7 +1334,6 @@ describe("PR #16 security audit hardening suite", () => {
     ).rejects.toMatchObject({ detail: { reason: "personal_info_redacted" } });
     expect(providerCalled).toBe(false);
 
-    // For a published review containing an accidental phone number, AI draft receives redacted text.
     const { reviewId: pubWithPhone } = await w.core.submitReview(
       tenant.id,
       reviewInput({
@@ -1407,7 +1359,6 @@ describe("PR #16 security audit hardening suite", () => {
     expect(seenBody).not.toContain("555-867-5309");
     expect(seenBody).toContain("[redacted]");
 
-    // 5. Public media response includes sandbox CSP, CORP, and review surrogate-key.
     const storage = createInMemoryMediaStorage();
     const requests = createRequestService({
       pool: w.pool,
@@ -1459,8 +1410,6 @@ describe("PR #16 security audit hardening suite", () => {
       `media:${media.mediaId} review:${mediaRevId}`,
     );
 
-    // 6. Collection HTML form uses SHA-256 CSP (no unsafe-inline) + X-Frame-Options: DENY;
-    //    and readLiveOrder refuses cancelled orders.
     const collectApi = createCollectionHandler({ collection, requests });
     const htmlRes = await collectApi(
       new Request(`https://reviews.example.com/v1/collect/${token}`, {
@@ -1477,7 +1426,6 @@ describe("PR #16 security audit hardening suite", () => {
     await requests.handleOrderCancelled(tenant.id, "ord-media-hdr");
     await expect(collection.loadFormByToken(token)).rejects.toMatchObject({ code: "not_found" });
 
-    // 7. POST /v1/admin/experiments/rollup rejects agent actors with 403.
     const cro = createCheckoutCroService({
       pool: w.pool,
       clock: w.clock,
@@ -1498,8 +1446,6 @@ describe("PR #16 security audit hardening suite", () => {
       ).status,
     ).toBe(403);
 
-    // 8. Node HTTP server: admin routes never get wildcard CORS, `..` path traversal & duplicate
-    //    Shopify headers return 400, and config rejects REPLACE_WITH_ placeholder secrets.
     const masterB64 = Buffer.alloc(32, 9).toString("base64");
     expect(() =>
       parseRuntimeConfig({
@@ -1543,7 +1489,6 @@ describe("PR #16 security audit hardening suite", () => {
       );
       expect(adminPreflight.headers.get("access-control-allow-origin")).toBeNull();
 
-      // Valid public storefront read still gets wildcard CORS.
       const pubRes = await fetch(
         `http://127.0.0.1:${addr.port}/v1/${tenant.publicKey}/reviews/${mediaRevId}`,
       );
@@ -1558,7 +1503,6 @@ describe("PR #16 security audit hardening suite", () => {
     const tenant = await w.tenant("sec-mail-inc.myshopify.com");
     const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(4) }, "k1");
 
-    // 1. Apply profile with HTML characters in postalAddress -> escaped in outgoing HTML email.
     const current = await w.core.exportProfile(tenant.id);
     const desired = {
       ...current.profile,
@@ -1610,7 +1554,6 @@ describe("PR #16 security audit hardening suite", () => {
     expect(sentHtml[0]!).not.toContain("<script>");
     expect(sentHtml[0]!).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
 
-    // 2. Incentive service enforces `incentiveCoupons` entitlement and backs off poison-pill revocations.
     const billing = createBillingService({ pool: w.pool, clock: w.clock });
     await billing.recordSubscriptionUpdate(tenant.id, {
       planTier: "starter",
@@ -1656,14 +1599,11 @@ describe("PR #16 security audit hardening suite", () => {
       }),
     );
 
-    // Cancelled subscription blocks coupon issuance.
     await expect(incentives.issueForReview(tenant.id, reviewId)).rejects.toMatchObject({
       code: "actor_not_allowed",
       detail: { reason: "plan_entitlement_required", capability: "incentiveCoupons" },
     });
 
-    // Reactivate -> issue -> erase -> failing revocation enters exponential backoff so immediate
-    // second retry does NOT hammer the failing provider.
     await billing.recordSubscriptionUpdate(tenant.id, {
       planTier: "starter",
       status: "ACTIVE",
@@ -1675,13 +1615,11 @@ describe("PR #16 security audit hardening suite", () => {
     expect(revokeCalls).toBe(1);
     expect(await incentives.retryPendingRevocations(tenant.id)).toBe(0);
     expect(revokeCalls).toBe(2);
-    // Second immediate call skips row because `revocation_next_attempt_at` is in the future!
     expect(await incentives.retryPendingRevocations(tenant.id)).toBe(0);
     expect(revokeCalls).toBe(2);
   });
 
   it("handles linear-time email redaction, durable media deletion retries, and resumable post-uninstall shop/redact with confirmed CDN purges", async () => {
-    // 1. Linear-time email redaction (no quadratic backtracking on 100k chars without whitespace/@).
     const longNoAt = "a".repeat(100_000);
     const t0 = performance.now();
     expect(redactPiiForAi(longNoAt)).toBe(longNoAt);
@@ -1690,9 +1628,6 @@ describe("PR #16 security audit hardening suite", () => {
       "Contact ([redacted]) or [redacted].",
     );
 
-    // 2. Durable media_deletion_outbox retries failed S3 deletes, and shop/redact + worker-runner
-    //    never mark purge_cdn/revalidate_storefront done without executing them and resume cleanly
-    //    on uninstalled tenants.
     const shop = "sec-durable-redact.myshopify.com";
     const { id: tenantId } = await w.tenant(shop);
     const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(6) }, "k1");
@@ -1771,14 +1706,12 @@ describe("PR #16 security audit hardening suite", () => {
     });
     const media = await collection.uploadMediaByToken(token, reviewId, minimalPng());
     await core.decide(tenantId, reviewId, { action: "publish", revision: 1 }, lead, "pub-dur-1");
-    // Drain publish outbox while tenant is still active.
     failCdnPurge = false;
     await ratingSync.drainOutbox(tenantId);
     purgedKeys.length = 0;
     revalidatedTags.length = 0;
     hostMetafieldCalls = 0;
 
-    // Now uninstall the tenant and simulate transient CDN + S3 failures during shop/redact.
     await requests.handleAppUninstalled(tenantId);
     failCdnPurge = true;
     failBlobDelete = true;
@@ -1810,8 +1743,6 @@ describe("PR #16 security audit hardening suite", () => {
       }),
     );
 
-    // CDN purge failed -> purge_cdn job stayed OPEN, host metafields were NOT called, and
-    // tenant.redacted_at stays NULL while redact_requested_at is durably persisted!
     expect(hostMetafieldCalls).toBe(0);
     const tenantAfterFail = await w.pool.query<{ req: Date | null; done: Date | null }>(
       "select redact_requested_at as req, redacted_at as done from tenant where id = $1",
@@ -1825,8 +1756,6 @@ describe("PR #16 security audit hardening suite", () => {
     );
     expect(openPurge.rowCount).toBe(1);
 
-    // Recover CDN purge first (S3 still failing) -> worker runs for uninstalled tenant, confirms
-    // CDN purge, scrubs review, queues media_deletion_outbox (still open), keeps redacted_at NULL.
     failCdnPurge = false;
     const worker = createReviewsWorkerRunner({
       pool: w.pool,
@@ -1854,8 +1783,6 @@ describe("PR #16 security audit hardening suite", () => {
       ).rows[0]?.done,
     ).toBeNull();
 
-    // Recover S3 & advance clock past backoff -> next worker tick deletes the blob and marks
-    // tenant.redacted_at complete!
     failBlobDelete = false;
     w.clock.advance(5 * 60_000);
     await worker.runTick();

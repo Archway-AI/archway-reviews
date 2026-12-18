@@ -41,6 +41,12 @@ export async function readJsonBody(request: Request): Promise<Record<string, unk
   }
 }
 
+export function intParam(value: string | null): number | undefined {
+  if (value === null) return undefined;
+  if (!/^\d{1,6}$/.test(value)) throw new ReviewError("invalid_command");
+  return Number(value);
+}
+
 /** A malformed escape is a path nobody has: null, so callers answer 404 rather than 500. */
 export function decodePathSegment(segment: string): string | null {
   try {
@@ -105,7 +111,6 @@ export function isImportFormat(value: unknown): value is ImportFormat {
   return typeof value === "string" && (IMPORT_FORMATS as readonly string[]).includes(value);
 }
 
-/** The streaming parser's name for each CSV format. PowerReviews XML has no streaming parser. */
 const CSV_STREAM_FORMATS = {
   judgeme: "judgeme_csv",
   okendo: "okendo_csv",
@@ -118,10 +123,6 @@ const CSV_STREAM_FORMATS = {
   reviewsio: "reviewsio_csv",
 } as const satisfies Record<Exclude<ImportFormat, "powerreviews_xml">, CsvImportFormat>;
 
-/**
- * One table from format to importer, shared by the HTTP route and the MCP tools. A CSV export goes
- * through the bounded streaming parser, so its rows are never all held at once.
- */
 export async function runImport(
   importer: ImportService,
   tenantId: string,
@@ -130,10 +131,7 @@ export async function runImport(
 ): Promise<ImportReport> {
   if (format === "powerreviews_xml") return importer.importPowerReviewsXml(tenantId, payload);
   const source = CSV_STREAM_FORMATS[format];
-  // Batches commit as they are read, so a malformed or oversized row late in the file would
-  // otherwise leave the rows before it imported. Parse the whole export first.
   for await (const _ of streamCsvRecords([payload])) {
-    // syntax and size limits only
   }
   return importer.importCsvStream(tenantId, {
     source,

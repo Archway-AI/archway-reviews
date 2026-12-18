@@ -79,12 +79,10 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(firstRun.unmapped).toHaveLength(1);
     expect(firstRun.rejectedMediaUrls).toEqual(["http://169.254.169.254/latest/meta-data/"]);
 
-    // Exact same CSV file uploaded again -> refused whole because earlier batch is completed (§7.2)!
     await expect(importer.importJudgemeCsv(tenantId, csv)).rejects.toMatchObject({
       code: "command_conflict",
     });
 
-    // API import on neighbouring UTC day (2026-12-02T00:05Z) merges with Alice's row without creating duplicates or blanking reply!
     const apiRun = await importer.importNormalizedRows(tenantId, {
       source: "import_judgeme",
       fileHash: "api-run-hash-1",
@@ -102,7 +100,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
           submittedAt: new Date("2026-12-02T00:05:00.000Z"),
           authorName: "Alice",
           authorEmail: "alice@example.com",
-          sourceStatus: "hidden", // Source moved published -> hidden: opens remoderation_item, keeps in-app decision!
+          sourceStatus: "hidden",
           replyBody: null,
           replyDate: null,
           replyIsPublic: true,
@@ -115,19 +113,16 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(apiRun.counts.merged).toBe(1);
     expect(apiRun.counts.remoderationOpened).toBe(1);
 
-    // Reply from CSV was preserved (not blanked by API import)!
     const replies = await w.pool.query<{ body: string }>(
       "select body from reply where tenant_id = $1",
       [tenantId],
     );
     expect(replies.rows).toEqual([{ body: "Thank you Alice!" }]);
 
-    // Alice's row is verified_buyer via host order match; Bob's hidden row is pending blind!
     const queue = await w.core.moderationQueue(tenantId);
     expect(queue).toHaveLength(1);
     expect(queue[0]?.review.authorDisplayName).toBe("Bob");
 
-    // Erase Alice's review, finalize erasure (writes erasure_tombstone), then re-import -> skipped as tombstone hit!
     const aliceRow = await w.pool.query<{ id: string }>(
       "select id from review where tenant_id = $1 and state = 'published' limit 1",
       [tenantId],
@@ -202,7 +197,6 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(reviews.rows).toHaveLength(1);
     const reviewId = reviews.rows[0]!.id;
 
-    // Published-on-import writes the same jobs as an in-app publish, in the same transaction.
     const jobs = await w.core.outbox(tenantId, { open: true });
     expect(
       jobs
@@ -216,7 +210,6 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       jobs.map((j) => j.id),
     );
 
-    // A later import that adds a public reply to the live review refreshes storefronts too.
     await importer.importNormalizedRows(tenantId, {
       source: "import_okendo",
       fileHash: "race-reply",
@@ -262,7 +255,6 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       jobs.map((job) => job.id),
     );
 
-    // The order check runs after the importer's first tombstone probe and before its insert.
     let finalized = false;
     const rotated = createImportService({
       ...base,
@@ -284,7 +276,6 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(finalized).toBe(true);
     expect(rerun.counts).toMatchObject({ created: 0, merged: 0, tombstoneSkipped: 1 });
 
-    // Finalization and an import's insert wait on the one tenant lock.
     const holder = await w.pool.connect();
     let finalizing: Promise<unknown>;
     let importing: Promise<unknown>;
@@ -359,7 +350,6 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(purgedKeys.length).toBeGreaterThan(0);
     expect(await w.core.outbox(tenantId, { open: true })).toEqual([]);
 
-    // Verify 25 tags revalidate in chunks of 20 + 5 (§2.5)
     revalidatedChunks.length = 0;
     await sync.revalidateTagsInChunks(Array.from({ length: 25 }, (_, i) => `product:p-${i}`));
     expect(revalidatedChunks.map((c) => c.length)).toEqual([20, 5]);
@@ -659,7 +649,6 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(xml1).toContain('<overall min="1" max="5">1</overall>');
     expect(xml1).toContain(`#review-${reviewId}`);
 
-    // Unpublish as spam -> feed now includes it with <is_spam>true</is_spam> (Machine 3!)
     await w.decide(
       tenantId,
       reviewId,
@@ -676,7 +665,6 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     );
     expect(await resSpam.text()).toContain("<is_spam>true</is_spam>");
 
-    // Rotate token: old token works for 7 days, refused after day 7 (§5.6)!
     const { token: token2 } = await feedService.rotateToken(tenantId);
     w.clock.advance(6 * DAY);
     expect(
@@ -776,10 +764,8 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
         "select current_user, rolbypassrls from pg_roles where rolname = current_user",
       );
       expect(who.rows[0]).toEqual({ current_user: role, rolbypassrls: false });
-      // Without tenant context FORCE RLS hides every token row from a direct read...
       expect((await restricted.query("select * from feed_token")).rows).toEqual([]);
 
-      // ...yet the feed service resolves the token through the SECURITY DEFINER function.
       const feed = createGoogleFeedService({ pool: restricted, clock: w.clock, core: w.core });
       const xml = await feed.generateFeedForToken(token);
       expect(xml).toContain(`#review-${reviewId}`);

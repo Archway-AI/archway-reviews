@@ -36,7 +36,6 @@ export function signSesFeedback(secret: string, rawBody: Uint8Array | string): s
 function sesSignatureMatches(secret: string, rawBody: Uint8Array, header: string | null): boolean {
   if (!header) return false;
   const expected = Buffer.from(signSesFeedback(secret, rawBody), "utf8");
-  // Accept a comma/space separated list so the relay can rotate secrets.
   return header
     .split(/[\s,]+/)
     .filter(Boolean)
@@ -137,7 +136,6 @@ export function createWebhooksHandler(
     }
 
     if (path === "/v1/webhooks/mail/ses" && deps.resolveMailWorkspaceId) {
-      // Fail closed: unauthenticated feedback could suppress (or un-suppress) any recipient.
       if (!deps.sesWebhookSecret && !deps.verifySesFeedback) {
         return respond(401, { error: "ses_feedback_unauthenticated" });
       }

@@ -48,7 +48,6 @@ export function createCdnPurgeAdapter(config: CdnPurgeAdapterDeps) {
   const limit = cf ? 30 : 256;
 
   async function purge(keys: readonly string[]): Promise<number> {
-    // Permit full-length product IDs plus prefixes. Commas and whitespace delimit cache tags.
     const unique = [...new Set(keys.filter((key) => /^[!-~]+$/.test(key) && !key.includes(",")))];
     let batches = 0;
     for (let i = 0; i < unique.length; i += limit) {

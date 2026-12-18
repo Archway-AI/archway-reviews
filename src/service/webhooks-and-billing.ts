@@ -1,6 +1,5 @@
 // Outbound webhook endpoints + signed, SSRF-guarded, retried delivery; and plan billing with
 // Shopify `appSubscriptionCreate` checkout and entitlement resolution.
-import { lookup as dnsLookup } from "node:dns/promises";
 import { request as nodeHttpsRequest } from "node:https";
 import { isIP } from "node:net";
 import type pg from "pg";
@@ -29,7 +28,6 @@ import {
 } from "../domain/keyring.ts";
 import {
   MAX_WEBHOOK_ENDPOINTS_PER_TENANT,
-  allResolvedIpsArePublic,
   buildOutboundEnvelope,
   generateWebhookSigningSecret,
   isOutboundWebhookTopic,
@@ -49,6 +47,7 @@ import {
   postAdminGraphql,
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
+import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
 
 /** Key purpose for endpoint signing secrets stored encrypted at rest via tenant keyring. */
 export const OUTBOUND_WEBHOOK_SECRET_PURPOSE: KeyPurpose = "outbound_webhook_secret";
@@ -103,7 +102,6 @@ export function createPinnedHttpsTransport(
   requestImpl: typeof nodeHttpsRequest = nodeHttpsRequest,
 ): WebhookTransport {
   return ({ url, pinnedIp, headers, body, timeoutMs }) => {
-    const family = pinnedIp.includes(":") ? 6 : 4;
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     return new Promise((resolve, reject) => {
       const req = requestImpl(
@@ -123,13 +121,7 @@ export function createPinnedHttpsTransport(
           agent: false,
           timeout: timeoutMs,
           signal: AbortSignal.timeout(timeoutMs),
-          lookup(_host, opts, cb) {
-            if (opts && typeof opts === "object" && opts.all) {
-              cb(null, [{ address: pinnedIp, family }]);
-            } else {
-              cb(null, pinnedIp, family);
-            }
-          },
+          lookup: pinnedLookup(pinnedIp),
         },
         (res) => {
           const status = res.statusCode ?? 0;
@@ -143,12 +135,6 @@ export function createPinnedHttpsTransport(
       req.end(body);
     });
   };
-}
-
-async function defaultResolveHostIps(hostname: string): Promise<readonly string[]> {
-  if (isIP(hostname) !== 0) return [hostname];
-  const entries = await dnsLookup(hostname, { all: true, verbatim: true });
-  return entries.map((entry) => entry.address);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -207,7 +193,8 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     } catch {
       return fail("ssrf_rejected:dns_error");
     }
-    if (!allResolvedIpsArePublic(ips)) return fail("ssrf_rejected:private_ip");
+    const pinnedIp = selectPinnedIp(ips);
+    if (!pinnedIp) return fail("ssrf_rejected:private_ip");
 
     let secret: string;
     try {
@@ -246,7 +233,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     try {
       const { status } = await transport({
         url: checked.url,
-        pinnedIp: ips[0]!,
+        pinnedIp,
         headers,
         body,
         timeoutMs,

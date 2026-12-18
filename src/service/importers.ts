@@ -44,7 +44,7 @@ import {
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { batchByCountAndBytes, streamCsvRecords } from "../domain/streaming-import.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { requiredRow, withTenantTransaction } from "../store/db.ts";
 import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
 import { activePolicy } from "../store/tenants.ts";
 import {
@@ -55,12 +55,10 @@ import {
 import type { ReviewCore } from "./review-core.ts";
 
 const IMPORT_TX_CHUNK_SIZE = 500;
-/** A streamed chunk also closes once its normalized rows reach about this many bytes. */
 const IMPORT_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const VERIFY_ORDER_CONCURRENCY = 16;
 const MAX_IMPORT_REPORT_DETAILS = 500;
 
-/** Every CSV export the importer reads, with the review source and row normalizer it maps to. */
 const CSV_IMPORT_FORMATS = {
   judgeme_csv: {
     source: "import_judgeme",
@@ -117,7 +115,6 @@ const CSV_IMPORT_FORMATS = {
 >;
 export type CsvImportFormat = keyof typeof CSV_IMPORT_FORMATS;
 
-/** The batch hash stored for a CSV export, from the SHA-256 of its bytes. */
 function csvBatchHash(format: CsvImportFormat, fileSha256: string): string {
   return sha256Hex(`${format}:${fileSha256}`);
 }
@@ -202,7 +199,7 @@ export interface ImportService {
   importJunipCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importKlaviyoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importReviewsIoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
-  /** Parses a CSV export incrementally from `chunks`, so the file is never held in memory. */
+  /** Parses a CSV export incrementally from `chunks`. */
   importCsvStream(tenantId: string, input: CsvStreamImportInput): Promise<ImportReport>;
   importNormalizedRows(
     tenantId: string,
@@ -229,9 +226,8 @@ export interface ImportService {
 }
 
 /**
- * What a row that matches an existing review does. `remoderate` (the default) gap-fills its reply
- * and opens a remoderation item when the source status disagrees with ours. `noop` only records
- * the match: for sources, such as Shop App, whose rows never carry a moderation decision.
+ * The default, `remoderate`, fills a missing reply and opens a moderation item if the
+ * publication states disagree. `noop` skips both steps but can fill a missing order ID.
  */
 export type ExistingRefMode = "remoderate" | "noop";
 
@@ -287,7 +283,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     const now = clock.now();
     const existingRefMode = input.existingRefMode ?? "remoderate";
 
-    // 1. Guard duplicate completed or running batch for exact same file_hash (§7.2).
     const batchId = await withTenantTransaction(pool, tenantId, async (db) => {
       const existingBatch = await db.query<{ status: string }>(
         `select status from import_batch
@@ -308,7 +303,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
          returning id`,
         [tenantId, input.source, input.fileHash, now],
       );
-      return batchInsert.rows[0]!.id;
+      return requiredRow(batchInsert.rows).id;
     });
 
     let created = 0;
@@ -352,7 +347,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           continue;
         }
 
-        // SSRF validation on all media URLs (bad URLs reported & stripped, review still imports, §5.6).
         for (const mediaUrl of row.imageUrls) {
           const check = validateHttpsMediaUrl(mediaUrl);
           if (!check.ok && rejectedMediaUrls.length < MAX_IMPORT_REPORT_DETAILS) {
@@ -377,7 +371,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         }
 
         const actorSeed = row.authorEmail?.trim() || row.authorName?.trim() || `anon-${i}`;
-        const productMatchKey = row.subjectKind === "product" ? resolvedProductId! : "store";
+        const productMatchKey = resolvedProductId ?? "store";
         const bodySha256 = bodyHash(parsedContent.value.body);
         const keyInput = {
           emailOrName: actorSeed,
@@ -407,8 +401,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
       if (prepared.length === 0) return;
 
-      // Mandatory erasure tombstone probe across BOTH vendor refs AND +/-1 day import key windows
-      // executed in ONE batched SQL query for the entire chunk (§9).
       const tombstoneProbe = { importKeys: [...candidateKeySet], refs: [...refMap.values()] };
       function dropTombstoned(rows: readonly PreparedRow[], hits: BatchTombstoneHits) {
         return rows.filter((item) => {
@@ -420,8 +412,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           return !hit;
         });
       }
-      // This first probe only spares erased rows the order verification below. The probe that
-      // decides runs again under the tombstone lock, inside the insert transaction.
       const probed = dropTombstoned(
         prepared,
         await withTenantTransaction(pool, tenantId, (db) =>
@@ -431,23 +421,23 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
       if (probed.length === 0) return;
 
-      // Re-verify purchase against host orders instead of trusting vendor claim (§7.2).
       if (verifyOrderMatch) {
-        const toVerify = probed.filter(
-          (item) => item.row.subjectKind === "product" && Boolean(item.row.authorEmail),
-        );
+        const toVerify = probed.flatMap((item) => {
+          const { resolvedProductId: productId, row } = item;
+          const { authorEmail } = row;
+          return productId && authorEmail ? [{ item, productId, authorEmail }] : [];
+        });
         let cursor = 0;
         const workers = Array.from(
           { length: Math.min(VERIFY_ORDER_CONCURRENCY, toVerify.length) },
           async () => {
             while (true) {
-              const idx = cursor++;
-              if (idx >= toVerify.length) break;
-              const item = toVerify[idx]!;
-              item.verifiedOrder = await verifyOrderMatch({
+              const job = toVerify[cursor++];
+              if (!job) break;
+              job.item.verifiedOrder = await verifyOrderMatch({
                 tenantId,
-                email: item.row.authorEmail!.trim().toLowerCase(),
-                productId: item.resolvedProductId!,
+                email: job.authorEmail.trim().toLowerCase(),
+                productId: job.productId,
               });
             }
           },
@@ -456,15 +446,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       }
 
       await withTenantTransaction(pool, tenantId, async (db) => {
-        // Serialize chunk match-then-insert per tenant so concurrent neighbouring-day imports never
-        // duplicate a review.
         await db.query(`select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`, [
           tenantId,
         ]);
 
-        // An erasure finalized since the first probe has freed its import key and vendor
-        // references. It holds this lock while it does, so from here each erased review is
-        // found either by its tombstone or, still unfinalized, by the match below.
         await lockImportTombstones(db, tenantId);
         const live = dropTombstoned(probed, await batchTombstoneHits(db, tenantId, tombstoneProbe));
         if (live.length === 0) return;
@@ -577,8 +562,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           };
           newPlans.push(plan);
 
-          // Register the stored `import_key` (not +/-1 day window candidates) so in-chunk
-          // matches obey the exact +/-1 UTC day rule rather than widening to +/-2 days.
           const newMatch: MatchedReview = {
             id: reviewId,
             state: targetState,
@@ -591,12 +574,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         }
 
         if (newPlans.length > 0) {
-          const hasNonPublished = newPlans.some((p) => p.state !== "published");
-          let policyChecks: Readonly<Record<FlagCheck, boolean>> | null = null;
+          const policy = newPlans.some((p) => p.state !== "published")
+            ? await activePolicy(db, tenantId)
+            : null;
           const existingProductHashes = new Set<string>();
-          if (hasNonPublished) {
-            const policy = await activePolicy(db, tenantId);
-            policyChecks = policy.config.checks;
+          if (policy) {
             const hashesToCheck = [...new Set(newPlans.map((p) => p.prep.bodySha256))];
             const dupRows = await db.query<{ productId: string | null; hash: string }>(
               `select distinct r.product_id as "productId", v.body_hash as hash
@@ -609,7 +591,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             }
           }
 
-          // 1. Bulk insert `review` rows in a single UNNEST statement.
           await db.query(
             `insert into review (
                id, tenant_id, subject_kind, product_id, variant_id, author_customer_id,
@@ -673,7 +654,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             ],
           );
 
-          // 2. Bulk insert `review_revision` rows.
           await db.query(
             `insert into review_revision (tenant_id, review_id, n, title, body, rating, body_hash, submitted_at)
              select $1::uuid, u.review_id, 1, u.title, u.body, u.rating, u.body_hash, u.submitted_at
@@ -690,7 +670,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             ],
           );
 
-          // 3. Bulk insert `review_external_ref` rows.
           const withRef = newPlans.filter((p) => p.prep.row.sourceId !== null);
           if (withRef.length > 0) {
             await db.query(
@@ -702,12 +681,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                 tenantId,
                 withRef.map((p) => p.reviewId),
                 withRef.map((p) => p.prep.row.source),
-                withRef.map((p) => p.prep.row.sourceId!),
+                withRef.map((p) => p.prep.row.sourceId),
               ],
             );
           }
 
-          // 4. Bulk insert `feed_entry` rows for product reviews.
           const productPlans = newPlans.filter((p) => p.prep.row.subjectKind === "product");
           if (productPlans.length > 0) {
             await db.query(
@@ -718,7 +696,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             );
           }
 
-          // 5. Bulk insert `reply` rows.
           const withReply = newPlans.filter((p) => Boolean(p.prep.row.replyBody));
           if (withReply.length > 0) {
             await db.query(
@@ -730,13 +707,12 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                 tenantId,
                 withReply.map((p) => p.reviewId),
                 withReply.map((p) => p.prep.row.replyIsPublic),
-                withReply.map((p) => p.prep.row.replyBody!),
+                withReply.map((p) => p.prep.row.replyBody),
                 withReply.map((p) => p.prep.row.replyDate ?? now),
               ],
             );
           }
 
-          // 6. Compute screening states & flags for all new rows, then bulk insert.
           const screenReviewIds: string[] = [];
           const screenStates: Exclude<ScreeningState, "not_run">[] = [];
           const flagReviewIds: string[] = [];
@@ -752,6 +728,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               publishedPlans.push(plan);
               publishedOnImport++;
             } else {
+              if (!policy) throw new Error("Missing screening policy for pending import");
               const dup = existingProductHashes.has(hashKey);
               const findings = runScreening(
                 {
@@ -759,7 +736,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                   body: plan.prep.parsedContent.body,
                   authorName: plan.prep.row.authorName,
                 },
-                policyChecks!,
+                policy.config.checks,
                 { duplicate: dup },
               );
               const scCreated = screeningTransition("none", "create");
@@ -800,7 +777,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             );
           }
 
-          // 7. Bulk insert `decision` rows + `outbox` jobs for all published-on-import rows.
           if (publishedPlans.length > 0) {
             const decRes = await db.query<{ id: string; reviewId: string }>(
               `insert into decision (
@@ -834,8 +810,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             }));
             await enqueueMany(db, outboxItems);
 
-            // Keep `store_rating_summary` atomically consistent with every committed published
-            // chunk so a later chunk failure can never leave committed rows missing from the rollup.
             let verifiedDelta = 0;
             let ratingDelta = 0;
             let verifiedRatingDelta = 0;
@@ -866,7 +840,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           }
         }
 
-        // 8. Process merged rows inside the same chunk transaction (gap-fill only, §7.2).
         for (const { prep, matched } of merges) {
           const { row } = prep;
           if (row.sourceId) {
@@ -878,8 +851,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
             );
           }
           if (existingRefMode === "noop") {
-            // A replay may be the first delivery that names the order. Storing it lets a later
-            // `customers/redact` for that order reach the review.
             if (row.orderId) {
               await db.query(
                 `update review set order_id = coalesce(order_id, $3)
@@ -981,7 +952,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     }
   }
 
-  // A whole file and a stream of it store one batch hash, so either refuses the other.
   function importWholeCsv(
     tenantId: string,
     format: CsvImportFormat,
@@ -1014,7 +984,6 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       }),
     importYotpoCsv: async (tenantId, csvText) =>
       importWholeCsv(tenantId, "yotpo_csv", csvText, [parseYotpoCsv(csvText)]),
-    // The expanded importers stream bounded chunks of parsed rows into the same pipeline.
     importLooxCsv: async (tenantId, csvText) =>
       importWholeCsv(tenantId, "loox_csv", csvText, streamLooxCsv(csvText)),
     importJunipCsv: async (tenantId, csvText) =>
@@ -1037,10 +1006,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       ) {
         throw new ReviewError("invalid_command");
       }
-      // Normalize each record as it is parsed, so unused vendor columns are never batched.
+      const { normalize } = format;
       async function* normalized(): AsyncGenerator<NormalizedImportRow> {
         for await (const { record } of streamCsvRecords(input.chunks)) {
-          const row = format!.normalize(record);
+          const row = normalize(record);
           if (row) yield row;
         }
       }

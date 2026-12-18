@@ -3,14 +3,6 @@ import { isSafeKey } from "../domain/content.ts";
 import type { GetMediaBlob } from "../service/media-storage.ts";
 import { BadCursor, createPublicReads } from "../service/public-reads.ts";
 
-// A web-standard handler, `(Request) => Promise<Response>`, so R0's two hosts can mount it as
-// they like and tests can call it without a server. It has no authentication path to a review that
-// is not published: a token, a header or a key changes nothing about what a hidden id returns.
-//
-//   GET /v1/:publicKey/reviews/:reviewId
-//   GET /v1/:publicKey/products/:productId/reviews?limit=&cursor=
-
-/** A malformed escape is a path nobody has, so it is a 404 like any other, not a 500. */
 function decode(part: string | undefined): string | undefined {
   try {
     return decodeURIComponent(part ?? "");
@@ -19,13 +11,8 @@ function decode(part: string | undefined): string | undefined {
   }
 }
 
-/**
- * A product id goes into the `surrogate-key` header, where a space splits the key and a newline
- * makes the response throw. Shopify ids and handles fit this set.
- */
 const NOT_FOUND = JSON.stringify({ error: "not_found" });
 
-/** One response for every kind of "no": missing, hidden, another tenant's, malformed, wrong method. */
 function notFound(): Response {
   return new Response(NOT_FOUND, {
     status: 404,
@@ -118,7 +105,6 @@ export function createPublicReadHandler(deps: {
       const review =
         reviewId === undefined ? null : await reads.review(tenantId, reviewId, mediaUrlFor);
       if (!review) return notFound();
-      // A stored id that cannot go in a header is left out. The review still answers 200.
       return json({ review }, [
         `review:${review.id}`,
         ...(review.productId && isSafeKey(review.productId) ? [`product:${review.productId}`] : []),

@@ -127,9 +127,7 @@ function extractCheckoutExperiments(order: Record<string, unknown>): Record<stri
               if (typeof v === "string" && v.length > 0) out[k] = v;
             }
           }
-        } catch {
-          // Ignore malformed legacy attribute JSON so independently keyed attributes still decode.
-        }
+        } catch {}
       } else if (attr.name.startsWith(EXPERIMENT_ATTR_PREFIX)) {
         const expId = attr.name.slice(EXPERIMENT_ATTR_PREFIX.length);
         if (expId.length > 0 && attr.value.length > 0) out[expId] = attr.value;
@@ -178,7 +176,6 @@ function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
     if (!res.ok) throw new Error(`invalid commerce tenant key: ${res.error}`);
     return res.value;
   }
-  // Numeric deterministic shop id derived from tenant UUID for host-kit TenantKey compatibility.
   const digest = createHash("sha256").update(tenantId, "utf8").digest();
   const numericId = String((digest.readBigUInt64BE(0) % 9_000_000_000_000_000n) + 1_000_000n);
   const res = parseTenantKey({
@@ -216,8 +213,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
   async function redactShopTenant(tenantId: string, tenant: TenantKey): Promise<void> {
     const accepted = await deps.core.requestTenantRedaction(tenantId);
     if (!accepted) return;
-    const { videoProcessing } = deps;
-    const { custody } = deps;
+    const { videoProcessing, custody, ratingSync } = deps;
     const deleteGrant = custody.delete?.bind(custody);
     await deps.core.processTenantRedaction(tenantId, {
       ...(deleteGrant
@@ -237,10 +233,10 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       ...(videoProcessing
         ? { drainVideoCleanups: () => videoProcessing.drainPendingVideoCleanups(tenantId) }
         : {}),
-      ...(deps.ratingSync
+      ...(ratingSync
         ? {
             drainCacheInvalidations: async () => {
-              await deps.ratingSync!.drainOutbox(tenantId, { skipHostMetafields: true });
+              await ratingSync.drainOutbox(tenantId, { skipHostMetafields: true });
             },
           }
         : {}),
@@ -253,6 +249,24 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     return mapped;
   }
 
+  async function shopifyTenantKey(tenantId: string): Promise<TenantKey | null> {
+    const deployment = await withTenantTransaction(deps.pool, tenantId, async (db) => {
+      const { rows } = await db.query<{ deployment: string }>(
+        `select deployment from host_install where tenant_id = $1 and host = 'shopify' limit 1`,
+        [tenantId],
+      );
+      return rows[0]?.deployment;
+    });
+    if (!deployment) return null;
+    const parsed = parseTenantKey({
+      kind: "shop",
+      host: "shopify",
+      deployment: SHOPIFY_DEPLOYMENT,
+      shopId: deployment,
+    });
+    return parsed.ok ? parsed.value : null;
+  }
+
   const receiver = createWebhookReceiver({
     host: deps.host,
     app: "reviews",
@@ -263,44 +277,21 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     tenants: async ({ shop }) => {
       const tenantId = await findTenantIdByHostShop(deps.pool, hostKind, shop);
       if (!tenantId) return undefined;
-      let key: TenantKey | null = deps.resolveTenantKey
-        ? await deps.resolveTenantKey(tenantId, shop)
-        : null;
-      if (!key && hostKind === "shopify") {
-        const deployment = await withTenantTransaction(deps.pool, tenantId, async (db) => {
-          const res = await db.query<{ deployment: string }>(
-            `select deployment from host_install where tenant_id = $1 and host = 'shopify' limit 1`,
-            [tenantId],
-          );
-          return res.rows[0]?.deployment ?? null;
-        });
-        if (deployment) {
-          const parsed = parseTenantKey({
-            kind: "shop",
-            host: "shopify",
-            deployment: SHOPIFY_DEPLOYMENT,
-            shopId: deployment,
-          });
-          if (parsed.ok) key = parsed.value;
-        }
-      }
-      key ??= deriveHostTenantKey(deps.host, tenantId);
+      const key =
+        (await deps.resolveTenantKey?.(tenantId, shop)) ??
+        (hostKind === "shopify" ? await shopifyTenantKey(tenantId) : null) ??
+        deriveHostTenantKey(deps.host, tenantId);
       keyToTenantId.set(tenantKeyToString(key), tenantId);
       return key;
     },
     erase: async (req) => {
       const tenantId = resolveReviewsTenantId(req.tenant);
       if (req.kind === "customer_redact") {
-        // Recover stored order emails BEFORE scrubbing, AND merge any email carried on the
-        // host-verified customers/redact payload so email-only reviews/questions without an order
-        // row are still erased.
         const targets = await deps.requests.recoverRedactionTargets(
           tenantId,
           req.customerId,
           req.ordersToRedact,
         );
-        // The webhook lists at most the orders Shopify chose to send. The customer's stored
-        // orders are redacted with them.
         const orderIds = [...new Set([...(req.ordersToRedact ?? []), ...targets.orderIds])];
         const emails = new Set(targets.emails.map((email) => email.trim().toLowerCase()));
         const payloadEmail = verifiedPayloadEmail.getStore()?.trim().toLowerCase();
@@ -327,7 +318,6 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
         }
         if (erasedReviewIds.size > 0) {
-          // A failed provider delete stays queued for the worker; the erasure itself stands.
           await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
         }
         await deps.requests.handleCustomerRedact(tenantId, req.customerId, [...emails], orderIds);
@@ -369,7 +359,6 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (deletedCro) {
           await deps.cro.refreshDailyRollups(tenantId);
         }
-        // Finalize any erased reviews that have zero open outbox jobs right away.
         await deps.core.finalizePendingErasures(tenantId);
       } else {
         const rows = await withTenantTransaction(deps.pool, tenantId, async (db) => {
@@ -392,7 +381,6 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     onShopLifecycle: async (event) => {
       const tenantId = resolveReviewsTenantId(event.tenant);
       if (event.topic === "app/uninstalled") {
-        // Ignore a spoofed/stale uninstall event if host-kit confirmed the install is still live.
         const hostStatus = (event as { hostAnswer?: { status?: string } }).hostAnswer?.status;
         if (hostStatus !== "live") {
           await deps.requests.handleAppUninstalled(tenantId);
@@ -585,7 +573,6 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
               matched &&
               mapShopifySubscriptionStatus(matched.status ?? "") === "active"
             ) {
-              // Refute spoofed cancellation/freeze when Shopify reports the subscription still active.
               return;
             }
           }

@@ -22,10 +22,6 @@ export interface OutboxJob {
   readonly doneAt: Date | null;
 }
 
-/**
- * The jobs a removal or a change to the public view needs (§2.5). Written in the same transaction
- * as the change. R6 consumes them; R1 only records them.
- */
 export function jobsFor(
   input: Omit<EnqueueOutboxInput, "tenantId" | "now">,
 ): { kind: OutboxKind; payload: Record<string, unknown> }[] {
@@ -78,7 +74,6 @@ export async function enqueueMany(db: Db, items: readonly EnqueueOutboxInput[]):
     }
   }
   if (tenantIds.length === 0) return;
-  // A product's reviews flow out through its own memberships, including to targets of shares of those groups.
   await db.query(
     `with jobs as (
        select * from unnest(

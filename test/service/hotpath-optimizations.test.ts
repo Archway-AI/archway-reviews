@@ -14,6 +14,52 @@ import {
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
+async function* failingChunks(): AsyncGenerator<readonly NormalizedImportRow[]> {
+  yield [
+    {
+      source: "import_judgeme",
+      sourceId: "chunk1-a",
+      subjectKind: "product",
+      productId: "prod-partial",
+      productHandle: null,
+      sku: null,
+      title: "Chunk 1 A",
+      body: "First committed review before later chunk fails.",
+      rating: 5,
+      submittedAt: new Date(Date.UTC(2026, 10, 10, 10, 0, 0)),
+      authorName: "First",
+      authorEmail: "first@example.com",
+      sourceStatus: "published",
+      replyBody: null,
+      replyDate: null,
+      replyIsPublic: true,
+      imageUrls: [],
+      vendorVerifiedClaim: false,
+    },
+    {
+      source: "import_judgeme",
+      sourceId: "chunk1-b",
+      subjectKind: "product",
+      productId: "prod-partial",
+      productHandle: null,
+      sku: null,
+      title: "Chunk 1 B",
+      body: "Second committed review before later chunk fails.",
+      rating: 3,
+      submittedAt: new Date(Date.UTC(2026, 10, 10, 10, 5, 0)),
+      authorName: "Second",
+      authorEmail: "second@example.com",
+      sourceStatus: "published",
+      replyBody: null,
+      replyDate: null,
+      replyIsPublic: true,
+      imageUrls: [],
+      vendorVerifiedClaim: false,
+    },
+  ];
+  throw new Error("simulated chunk 2 stream failure");
+}
+
 describe("10x runtime hot-path optimizations", () => {
   let w: World;
   beforeAll(async () => {
@@ -735,52 +781,6 @@ describe("10x runtime hot-path optimizations", () => {
     await w.decide(tenant.id, seedId, { action: "publish" }, lead, "long-name-pub");
 
     // Stream chunk 1 (2 published reviews) then throw on chunk 2: summary must reflect all 3 committed reviews.
-    async function* failingChunks(): AsyncGenerator<readonly NormalizedImportRow[]> {
-      yield [
-        {
-          source: "import_judgeme",
-          sourceId: "chunk1-a",
-          subjectKind: "product",
-          productId: "prod-partial",
-          productHandle: null,
-          sku: null,
-          title: "Chunk 1 A",
-          body: "First committed review before later chunk fails.",
-          rating: 5,
-          submittedAt: new Date(Date.UTC(2026, 10, 10, 10, 0, 0)),
-          authorName: "First",
-          authorEmail: "first@example.com",
-          sourceStatus: "published",
-          replyBody: null,
-          replyDate: null,
-          replyIsPublic: true,
-          imageUrls: [],
-          vendorVerifiedClaim: false,
-        },
-        {
-          source: "import_judgeme",
-          sourceId: "chunk1-b",
-          subjectKind: "product",
-          productId: "prod-partial",
-          productHandle: null,
-          sku: null,
-          title: "Chunk 1 B",
-          body: "Second committed review before later chunk fails.",
-          rating: 3,
-          submittedAt: new Date(Date.UTC(2026, 10, 10, 10, 5, 0)),
-          authorName: "Second",
-          authorEmail: "second@example.com",
-          sourceStatus: "published",
-          replyBody: null,
-          replyDate: null,
-          replyIsPublic: true,
-          imageUrls: [],
-          vendorVerifiedClaim: false,
-        },
-      ];
-      throw new Error("simulated chunk 2 stream failure");
-    }
-
     await expect(
       importer.importNormalizedStream(tenant.id, {
         source: "import_judgeme",

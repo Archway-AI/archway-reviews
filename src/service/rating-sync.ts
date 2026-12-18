@@ -3,6 +3,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { DEFAULT_OUTBOX_LIST_LIMIT, maxOpenOutboxId, type OutboxJob } from "../store/outbox.ts";
 import { productSummary } from "../store/public.ts";
+import { createProductQueue } from "./product-queue.ts";
 import type { ReviewCore } from "./review-core.ts";
 
 export const REVALIDATE_TAG_CHUNK_SIZE = 20;
@@ -47,12 +48,7 @@ export interface RatingSyncService {
    * is recorded as synced.
    */
   syncProductRating(tenantId: string, productId: string): Promise<HostMetafieldWritePayload>;
-  /**
-   * Runs open outbox jobs and acknowledges only those whose external callback actually ran and
-   * resolved. Jobs whose callback is not configured, or whose callback failed, stay pending.
-   * Returns the number of jobs acknowledged; rethrows the first callback failure after acking the
-   * jobs that did succeed.
-   */
+  /** Attempts open jobs oldest first, through the newest job open when the drain started. */
   drainOutbox(
     tenantId: string,
     options?: { readonly skipHostMetafields?: boolean },
@@ -71,7 +67,6 @@ function stringArray(value: unknown): string[] | null {
   return out.length > 0 ? out : null;
 }
 
-/** Surrogate keys from the job (`store` for store reviews), falling back to derived keys. */
 function purgeKeysFor(job: OutboxJob): string[] {
   return (
     stringArray(job.payload.surrogateKeys) ?? [
@@ -130,7 +125,6 @@ async function recordSyncReceipt(
       payload.tenantId,
       payload.productId,
       hostRow.rows[0]?.host ?? "shopify",
-      // The log column is NOT NULL; an empty string records "metafield cleared".
       payload.ratingJson ?? "",
       payload.ratingCount,
       now,
@@ -140,28 +134,13 @@ async function recordSyncReceipt(
 
 export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSyncService {
   const { pool, clock, core } = deps;
-  /** In-process tail per (tenant, product); the DB advisory lock covers other processes. */
-  const productQueues = new Map<string, Promise<unknown>>();
-
-  function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const previous = productQueues.get(key) ?? Promise.resolve();
-    const run = previous.then(fn, fn);
-    const tail = run.catch(() => {});
-    productQueues.set(key, tail);
-    void tail.then(() => {
-      if (productQueues.get(key) === tail) productQueues.delete(key);
-    });
-    return run;
-  }
+  const serialized = createProductQueue();
 
   function syncProductRating(
     tenantId: string,
     productId: string,
   ): Promise<HostMetafieldWritePayload> {
-    return serialized(`${tenantId}\0${productId}`, () =>
-      // The transaction (and its advisory lock) spans the summary read, the host write and the
-      // receipt, so a concurrent sync of the same product cannot interleave. A rejected host
-      // write rolls everything back: no receipt, no `synced_value`.
+    return serialized(tenantId, productId, () =>
       withTenantTransaction(pool, tenantId, async (db) => {
         await db.query(
           `select pg_advisory_xact_lock(hashtextextended($1::text || ':rating_sync:' || $2, 0))`,
@@ -213,19 +192,12 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
     syncProductRating,
     revalidateTagsInChunks,
 
-    /**
-     * Reads the open jobs one bounded page at a time, oldest first, so a large backlog is never
-     * held in memory at once. Every page is attempted on every drain, so a job that keeps failing
-     * cannot hold back the jobs behind it. A drain stops at the newest job that was open when it
-     * started, so a tenant whose jobs keep arriving cannot hold the shared worker.
-     */
     async drainOutbox(tenantId, options) {
       const failures: unknown[] = [];
 
       async function drainPage(jobs: readonly OutboxJob[]): Promise<number> {
         const doneIds: string[] = [];
 
-        /** Runs `fn` once for a group of jobs; acks the group only if it resolves. */
         async function runGroup(group: readonly OutboxJob[], fn: () => Promise<unknown>) {
           if (group.length === 0) return;
           try {
@@ -254,7 +226,6 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
               const tags = [...new Set(tagsFor(job))].filter(
                 (tag) => !confirmed.has(tag) && !batch.has(tag),
               );
-              // Keep each job in one request when it fits. Larger jobs must confirm every chunk.
               if (batch.size && batch.size + tags.length > limit) await flush();
               for (const tag of tags) {
                 batch.add(tag);
@@ -283,10 +254,6 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         }
         const ofKind = (kind: OutboxJob["kind"]) => jobs.filter((j) => j.kind === kind);
 
-        // Product-less rating/widget jobs have no external effect to wait for.
-        // When a tenant is uninstalled (`skipHostMetafields`), host-side metafield writes can no
-        // longer authenticate against the uninstalled store, so acknowledge ONLY those host-only
-        // jobs while still executing & confirming CDN purges and storefront revalidation.
         for (const job of jobs) {
           const productScoped =
             job.kind === "sync_rating" || job.kind === "rewrite_widget_metafield";
@@ -310,7 +277,6 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         if (!options?.skipHostMetafields && (writeWidgetMetafield || onProductErased)) {
           for (const [productId, all] of byProduct("rewrite_widget_metafield")) {
             const erase = all.some((job) => job.cause === "erase") ? onProductErased : undefined;
-            // Without a widget writer, only the erase jobs have work to confirm.
             const group = writeWidgetMetafield ? all : all.filter((job) => job.cause === "erase");
             await runGroup(group, async () => {
               await writeWidgetMetafield?.({ tenantId, productId });

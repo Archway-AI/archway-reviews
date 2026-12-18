@@ -1,5 +1,3 @@
-// §5.6 "Email identity": a keyed HMAC per tenant, not a plain hash. R1 test: two tenants get
-// different values for the same address.
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
@@ -59,7 +57,6 @@ describe("email HMAC", () => {
     expect(before.keyId).toBe("k1");
     expect(after.keyId).toBe("k2");
     expect(after.hmac).not.toEqual(before.hmac);
-    // The old key id stays readable, so a lookup can still match old rows until a re-key job ends.
     expect(emailHmac(rotated, "tenant-a", "buyer@example.com", "k1")).toEqual(before);
   });
 

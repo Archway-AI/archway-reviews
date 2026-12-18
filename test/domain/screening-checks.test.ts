@@ -22,7 +22,6 @@ describe("screening checks", () => {
   });
 
   it("scans a long hostile body for email addresses in linear time", () => {
-    // Each of these made the unbounded pattern retry from every position.
     for (const body of ["a".repeat(100_000), "a.".repeat(50_000), "a@".repeat(50_000)]) {
       const started = performance.now();
       expect(runScreening({ ...base, body }, on, { duplicate: false })).toEqual([]);

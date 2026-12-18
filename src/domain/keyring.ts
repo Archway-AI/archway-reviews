@@ -1,10 +1,5 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 
-/**
- * The secret-store port. A key is per tenant and per purpose, and carries a key id so keys can
- * rotate (§5.6). Rotating changes every value computed with the key, so a row stores the id of
- * the key that made it and the old key stays readable until a re-key job ends (§7.2).
- */
 export type KeyPurpose =
   | "email"
   | "collection_link"
@@ -23,21 +18,8 @@ export interface Keyring {
   readonly keyIds: () => readonly string[];
 }
 
-/** A master shorter than this is a guessable secret, not a key. */
 export const MIN_MASTER_BYTES = 32;
 
-/**
- * A keyring that derives each tenant's key from one master secret per key id: HKDF-SHA256 with the
- * tenant id as salt, and the tenant id and purpose in `info`. So the key is per tenant and per
- * purpose, and a hash made for one tenant means nothing for another.
- *
- * Decision (S8, to confirm with Mike): the secret is one master per key id, not a stored secret
- * per tenant. A leaked master opens every tenant's email hashes to a dictionary attack. The
- * alternative, a random secret per tenant in the secret store, removes that at the cost of a
- * store lookup. Where the masters come from is the host's concern. What this code does hold: a
- * master under 32 bytes is refused, and `tenantKeyIds` rotates one tenant without the others.
- */
-/** Maximum number of derived 32-byte per-(keyId, purpose, tenant) keys retained in memory. */
 const MAX_CACHED_KEYS = 2048;
 
 export function derivedKeyring(
@@ -50,7 +32,6 @@ export function derivedKeyring(
     if (master.byteLength < MIN_MASTER_BYTES) {
       throw new Error(`master key ${keyId} must be at least ${MIN_MASTER_BYTES} bytes`);
     }
-    // Defensive copy ensures callers cannot mutate master material after construction.
     immutableMasters[keyId] = new Uint8Array(master);
   }
   const overrides: Record<string, string> = Object.assign(
@@ -60,8 +41,6 @@ export function derivedKeyring(
   for (const keyId of [currentKeyId, ...Object.values(overrides)]) {
     if (!(keyId in immutableMasters)) throw new Error(`unknown key id: ${keyId}`);
   }
-  // HKDF-SHA256(master, tenantId, info) is deterministic and immutable for a keyring instance.
-  // Caching derived 32-byte keys in a bounded LRU avoids repeating OpenSSL HKDF on hot paths.
   const derivedCache = new Map<string, Uint8Array>();
   const heldKeyIds = Object.freeze(Object.keys(immutableMasters));
   return {
@@ -98,7 +77,6 @@ export function derivedKeyring(
   };
 }
 
-/** Encrypts short per-tenant secrets/PII with AES-256-GCM using a purpose-bound HKDF key. */
 export function encryptTenantText(
   keyring: Keyring,
   tenantId: string,

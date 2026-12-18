@@ -109,27 +109,30 @@ function fixture({
     }
     return { rows: priorState ? [{ id: tenantId }] : [] };
   });
+  function rowsFor(sql: string) {
+    if (sql.includes("select redact_requested_at, redacted_at from tenant")) {
+      return [
+        {
+          redact_requested_at: redactionState ? grantedAt : null,
+          redacted_at: redactionState === "completed" ? grantedAt : null,
+        },
+      ];
+    }
+    if (sql.includes("insert into tenant")) return [{ id: tenantId, version: 1 }];
+    if (sql.includes("from host_install")) {
+      if (!priorState) return [];
+      return [
+        {
+          install_state: priorState,
+          uninstalled_at: priorState === "uninstalled" ? grantedAt : null,
+        },
+      ];
+    }
+    return [{ version: 1 }];
+  }
   const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => ({
     rowCount: 1,
-    rows: sql.includes("select redact_requested_at, redacted_at from tenant")
-      ? [
-          {
-            redact_requested_at: redactionState ? grantedAt : null,
-            redacted_at: redactionState === "completed" ? grantedAt : null,
-          },
-        ]
-      : sql.includes("insert into tenant")
-        ? [{ id: tenantId, version: 1 }]
-        : sql.includes("from host_install")
-          ? priorState
-            ? [
-                {
-                  install_state: priorState,
-                  uninstalled_at: priorState === "uninstalled" ? grantedAt : null,
-                },
-              ]
-            : []
-          : [{ version: 1 }],
+    rows: rowsFor(sql),
   }));
   const release = vi.fn();
   const pool = Object.assign(new pg.Pool(), {
@@ -590,14 +593,11 @@ it("refreshes expiring Shopify grants via custody CAS and shares the canonical O
   try {
     const composed = composeReviewsApp(pool, config, { now: () => now }, { custody });
     const app = createReviewsAppHandler(composed);
-    // Trigger resolveShopSession through ratingSync.drainOutbox -> Shopify Admin GraphQL call.
     await composed.ratingSync!.drainOutbox(tenantId);
     const rotated = await custody.get({ tenant: parsedKey.value, app: "reviews" });
     expect(rotated?.accessToken.reveal()).toBe("rotated-fresh-access-token");
     expect(rotated?.grantId).toBe("grant-1");
 
-    // Verify webhooks resolve the canonical OAuth grant key (`shop:shopify:shopify:123456789`)
-    // and can retrieve the same custody token to check host install liveness on app/uninstalled.
     const wh = signedWebhook({
       secret: clientSecret,
       shopDomain: shop,
@@ -617,7 +617,6 @@ it("refreshes expiring Shopify grants via custody CAS and shares the canonical O
       }),
     );
     expect(whRes.status).toBe(200);
-    // Host liveness probe ran using the rotated token stored under the canonical OAuth grant key.
     const graphqlCallsAfter = fetchMock.mock.calls.filter(([input]) =>
       new URL(new Request(input).url).pathname.endsWith("/graphql.json"),
     ).length;

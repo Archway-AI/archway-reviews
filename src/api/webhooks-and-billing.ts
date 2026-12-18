@@ -3,6 +3,7 @@ import { isUuid } from "../domain/uuid.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
 import {
   decodePathSegment,
+  intParam,
   jsonResponse,
   readJsonBody,
   reviewErrorResponse,
@@ -17,12 +18,6 @@ export interface AdminWebhooksAndBillingHandlerDeps {
 }
 
 const notFound = () => jsonResponse(404, { error: "not_found" });
-
-function intParam(value: string | null): number | undefined {
-  if (value === null) return undefined;
-  if (!/^\d{1,6}$/.test(value)) throw new ReviewError("invalid_command");
-  return Number(value);
-}
 
 type Route = "endpoints" | "deliveries" | "endpoint" | "subscription" | "subscribe";
 function route(method: string, pathname: string): { route: Route; id?: string } | null {

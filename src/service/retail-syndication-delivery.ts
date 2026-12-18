@@ -1,7 +1,3 @@
-// Durable retail syndication delivery (Wave 9b). A target says where one partner receives a
-// tenant's reviews; a delivery is one idempotent batch for that target. The dispatcher re-renders
-// every attempt from the live feed, so a review erased or unpublished after enqueue never ships,
-// re-checks the endpoint against SSRF with a DNS-pinned socket, and backs off to `dead_letter`.
 import {
   createCipheriv,
   createDecipheriv,
@@ -10,14 +6,12 @@ import {
   randomBytes,
   randomUUID,
 } from "node:crypto";
-import { lookup as dnsLookup } from "node:dns/promises";
 import { request as nodeHttpsRequest } from "node:https";
 import { isIP } from "node:net";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
-import { allResolvedIpsArePublic } from "../domain/outbound-webhooks.ts";
 import {
   GOOGLE_SELLER_RATINGS_WINDOW_MS,
   computeDeliveryNextAttempt,
@@ -32,26 +26,24 @@ import {
   type SyndicationTransport,
 } from "../domain/retail-syndication-delivery.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
-import type { SyndicationChannel, SyndicationReviewRecord } from "../domain/syndication-feed.ts";
+import {
+  insiderLabel,
+  type SyndicationChannel,
+  type SyndicationReviewRecord,
+} from "../domain/syndication-feed.ts";
 import { isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction, type Db } from "../store/db.ts";
+import { requiredRow, withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
+import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
 import type { SyndicationFeedService } from "./syndication-feed.ts";
 
-/** HKDF `info` that separates the credential subkey from every other `feed_token` use. */
 export const RETAIL_SYNDICATION_CREDENTIAL_INFO = "archway-reviews:v1:retail-syndication-cred";
 export const DEFAULT_SYNDICATION_TIMEOUT_MS = 15_000;
 export const DEFAULT_SYNDICATION_DISPATCH_LIMIT = 10;
 const MAX_SYNDICATION_DISPATCH_LIMIT = 100;
-/** A claimed delivery is hidden from other dispatchers this long; must exceed the HTTP timeout. */
 export const SYNDICATION_DISPATCH_LEASE_MS = 120_000;
-/** One worker serves every tenant in turn, so a tenant with a slow partner gets a bounded share. */
 export const DEFAULT_SYNDICATION_MAX_TICK_MS = 20_000;
-
-// ---------------------------------------------------------------------------------------------
-// Transport
-// ---------------------------------------------------------------------------------------------
 
 export interface SyndicationHttpRequest {
   readonly url: URL;
@@ -76,7 +68,6 @@ export function createPinnedSyndicationTransport(
   requestImpl: typeof nodeHttpsRequest = nodeHttpsRequest,
 ): SyndicationHttpTransport {
   return ({ url, pinnedIp, method, headers, body, timeoutMs }) => {
-    const family = pinnedIp.includes(":") ? 6 : 4;
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     return new Promise((resolve, reject) => {
       const req = requestImpl(
@@ -95,13 +86,7 @@ export function createPinnedSyndicationTransport(
           agent: false,
           timeout: timeoutMs,
           signal: AbortSignal.timeout(timeoutMs),
-          lookup(_host, opts, cb) {
-            if (opts && typeof opts === "object" && opts.all) {
-              cb(null, [{ address: pinnedIp, family }]);
-            } else {
-              cb(null, pinnedIp, family);
-            }
-          },
+          lookup: pinnedLookup(pinnedIp),
         },
         (res) => {
           const status = res.statusCode ?? 0;
@@ -115,16 +100,6 @@ export function createPinnedSyndicationTransport(
     });
   };
 }
-
-async function defaultResolveHostIps(hostname: string): Promise<readonly string[]> {
-  if (isIP(hostname) !== 0) return [hostname];
-  const entries = await dnsLookup(hostname, { all: true, verbatim: true });
-  return entries.map((entry) => entry.address);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Credential sealing
-// ---------------------------------------------------------------------------------------------
 
 interface SealedCredential {
   readonly keyId: string;
@@ -175,10 +150,6 @@ function openCredential(
   decipher.setAuthTag(sealed.tag);
   return Buffer.concat([decipher.update(sealed.ciphertext), decipher.final()]).toString("utf8");
 }
-
-// ---------------------------------------------------------------------------------------------
-// Rows and views
-// ---------------------------------------------------------------------------------------------
 
 interface TargetRow {
   readonly id: string;
@@ -240,7 +211,12 @@ function toView(row: TargetRow): SyndicationTargetView {
   };
 }
 
-export type SyndicationDeliveryStatus = "pending" | "delivered" | "failed" | "dead_letter";
+const DELIVERY_STATUSES = ["pending", "delivered", "failed", "dead_letter"] as const;
+export type SyndicationDeliveryStatus = (typeof DELIVERY_STATUSES)[number];
+
+export function isDeliveryStatus(value: string): value is SyndicationDeliveryStatus {
+  return DELIVERY_STATUSES.some((status) => status === value);
+}
 
 export interface SyndicationDeliveryView {
   readonly id: string;
@@ -303,7 +279,6 @@ interface StoreReviewRow {
   submittedAt: Date;
 }
 
-/** Published store reviews submitted in [from, to]. No rating filter, ever. */
 async function loadStoreReviews(
   db: Db,
   tenantId: string,
@@ -326,13 +301,10 @@ async function loadStoreReviews(
   return rows;
 }
 
-function insiderLabel(affiliation: StoreReviewRow["affiliation"]): string | null {
-  if (affiliation === "employee") return "Reviewer is an employee of the brand";
-  if (affiliation === "affiliated") return "Reviewer has a material connection to the brand";
-  return null;
-}
-
-type Failure = { readonly statusCode: number | null; readonly error: string };
+type DeliveryOutcome =
+  | { ok: true; status: number; reviewCount: number; payloadSha256: string; payloadBytes: number }
+  | ReturnType<typeof fail>
+  | null;
 
 async function readTarget(db: Db, tenantId: string, targetId: string) {
   const { rows } = await db.query<TargetRow>(
@@ -386,7 +358,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     return withTenantTransaction(pool, tenantId, fn);
   }
 
-  /** Renders the target's payload from what is published right now. */
   async function renderFor(tenantId: string, target: TargetRow): Promise<PartnerPayload> {
     const now = clock.now();
     const { ctx, storeRows } = await run(tenantId, async (db) => ({
@@ -403,7 +374,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     }));
     const reviews: SyndicationReviewRecord[] = [];
     if (target.partner === "google_seller_ratings") {
-      // Seller ratings are store reviews. A row whose revision was erased has no content.
       for (const r of storeRows) {
         if (r.rating === null || r.body === null) continue;
         reviews.push({
@@ -436,12 +406,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     });
   }
 
-  /**
-   * Holds one claimed row's lease while this dispatcher works on it. A heartbeat renews it during
-   * preparation; `claimForSend` stops the heartbeat and renews once more, so the send and the
-   * final status write both run under one lease that outlives the HTTP timeout. Once a renewal
-   * fails, the lease stays lost and the row is left to whichever dispatcher now holds it.
-   */
   function holdLease(tenantId: string, deliveryId: string, claimedUntil: Date) {
     let current = claimedUntil;
     let lost = false;
@@ -462,13 +426,10 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           current = next;
           return true;
         }
-      } catch {
-        // Ownership is unknown; treat it as lost rather than risk a duplicate send.
-      }
+      } catch {}
       lost = true;
       return false;
     }
-    // Renewals run one after another, so each compares against the lease the last one wrote.
     const renew = () => (chain = chain.then(renewOnce));
     const heartbeat = setInterval(() => void renew(), SYNDICATION_DISPATCH_LEASE_MS / 3);
     heartbeat.unref();
@@ -481,7 +442,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         clearInterval(heartbeat);
         return renew();
       },
-      /** Stops the heartbeat and waits for a renewal in flight, so `lease` is final. */
       async release(): Promise<void> {
         clearInterval(heartbeat);
         await chain;
@@ -489,18 +449,14 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     };
   }
 
-  /**
-   * One attempt. Errors are a fixed vocabulary: never a credential or a response body. Returns
-   * null, unsent, when `claimForSend` reports the row's lease was lost during preparation.
-   */
   async function attempt(
     tenantId: string,
     target: TargetRow,
     batchKey: string,
     payload: PartnerPayload,
-    payloadSha256: string,
     claimForSend: () => Promise<boolean>,
-  ): Promise<{ ok: true; status: number } | { ok: false; failure: Failure } | null> {
+  ): Promise<DeliveryOutcome> {
+    const { payloadSha256, payloadBytes } = digest(payload);
     const checked = validateHttpsMediaUrl(target.endpointUrl);
     if (!checked.ok) return fail(`ssrf_rejected:${checked.reason}`);
     const hostname = checked.url.hostname.replace(/^\[|\]$/g, "");
@@ -510,7 +466,8 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     } catch {
       return fail("ssrf_rejected:dns_error");
     }
-    if (!allResolvedIpsArePublic(ips)) return fail("ssrf_rejected:private_ip");
+    const pinnedIp = selectPinnedIp(ips);
+    if (!pinnedIp) return fail("ssrf_rejected:private_ip");
 
     let credential: string | null = null;
     if (
@@ -540,7 +497,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             batch_key: batchKey,
             content_type: payload.contentType,
             payload_sha256: payloadSha256,
-            payload_bytes: Buffer.byteLength(payload.body, "utf8"),
+            payload_bytes: payloadBytes,
             review_count: payload.reviewCount,
             payload: payload.body,
           })
@@ -564,13 +521,15 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     try {
       const { status } = await transport({
         url: checked.url,
-        pinnedIp: ips[0]!,
+        pinnedIp,
         method: target.transport === "signed_put" ? "PUT" : "POST",
         headers,
         body,
         timeoutMs,
       });
-      if (status >= 200 && status < 300) return { ok: true, status };
+      if (status >= 200 && status < 300) {
+        return { ok: true, status, reviewCount: payload.reviewCount, payloadSha256, payloadBytes };
+      }
       return fail(status >= 300 && status < 400 ? "redirect_refused" : `http_${status}`, status);
     } catch (error) {
       const name = error instanceof Error ? error.name : "";
@@ -587,7 +546,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const now = clock.now();
       return run(tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
-        // Serialize upserts per (tenant, partner): the credential is sealed to the row's id.
         await db.query(
           `select pg_advisory_xact_lock(hashtextextended($1::text || ':retail_target:' || $2, 0))`,
           [tenantId, input.partner],
@@ -605,7 +563,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           [tenantId, input.partner],
         );
         const stored = existing.rows[0];
-        // A kept credential must never follow the target to another host or header.
         if (
           stored?.hasCredential &&
           input.credential === undefined &&
@@ -621,7 +578,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           typeof input.credential === "string"
             ? sealCredential(keyring, tenantId, targetId, input.partner, input.credential)
             : null;
-        // `undefined` keeps the stored credential; `null` clears it; a string replaces it.
         const keepCredential = input.credential === undefined;
         const { rows } = await db.query<TargetRow>(
           `insert into retail_syndication_target (id, tenant_id, partner, channel, transport,
@@ -663,7 +619,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             keepCredential,
           ],
         );
-        return toView(rows[0]!);
+        return toView(requiredRow(rows));
       });
     },
 
@@ -708,10 +664,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       if (options.targetId !== undefined && !isUuid(options.targetId)) {
         throw new ReviewError("invalid_command");
       }
-      if (
-        options.status !== undefined &&
-        !["pending", "delivered", "failed", "dead_letter"].includes(options.status)
-      ) {
+      if (options.status !== undefined && !isDeliveryStatus(options.status)) {
         throw new ReviewError("invalid_command");
       }
       return run(tenantId, async (db) => {
@@ -788,7 +741,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
            where tenant_id = $1 and target_id = $2 and batch_key = $3`,
           [tenantId, targetId, options.batchKey],
         );
-        const row = rows[0]!;
+        const row = requiredRow(rows);
         return {
           deliveryId: row.id,
           duplicate: true,
@@ -810,7 +763,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const claimed = await run(tenantId, async (db) => {
         const lifecycle = await lockTenantLifecycle(db, tenantId);
         if (!lifecycle) throw new ReviewError("not_found");
-        // Never send for an uninstalled or redacting tenant.
         if (lifecycle === "inactive") return [];
         const { rows } = await db.query<{
           id: string;
@@ -839,8 +791,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       let deadLettered = 0;
       for (const [index, row] of claimed.entries()) {
         if (clock.now().getTime() - claimedAt.getTime() >= maxTickMs) {
-          // Out of time. Hand the rows not started back, so the next tick takes them at once
-          // and they do not wait out the lease.
           const unstarted = claimed.slice(index).map((r) => r.id);
           await run(tenantId, (db) =>
             db.query(
@@ -852,12 +802,8 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           );
           break;
         }
-        // Rows run one at a time, so renew this row's lease before its attempt. If another
-        // dispatcher took it after the batch lease ran out, leave it to that dispatcher.
         const hold = holdLease(tenantId, row.id, leaseUntil);
-        let outcome: { ok: true; status: number } | { ok: false; failure: Failure } | null;
-        let fresh: { reviewCount: number; payloadSha256: string; payloadBytes: number } | null =
-          null;
+        let outcome: DeliveryOutcome;
         try {
           if (!(await hold.renew())) continue;
           try {
@@ -865,27 +811,15 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             if (!target || !target.enabled) {
               outcome = fail("target_disabled");
             } else {
-              // Re-render, so a review erased or unpublished since enqueue is not sent.
               const payload = await renderFor(tenantId, target);
-              const d = digest(payload);
-              fresh = { reviewCount: payload.reviewCount, ...d };
-              outcome = await attempt(
-                tenantId,
-                target,
-                row.batchKey,
-                payload,
-                d.payloadSha256,
-                hold.claimForSend,
-              );
+              outcome = await attempt(tenantId, target, row.batchKey, payload, hold.claimForSend);
             }
           } catch {
-            // A failure before the send still counts as an attempt, so the row backs off.
             outcome = fail("render_failed");
           }
         } finally {
           await hold.release();
         }
-        // Another dispatcher owns the row now; it sends and records the outcome, not us.
         if (outcome === null) continue;
         const lease = hold.lease;
         const finishedAt = clock.now();
@@ -904,9 +838,9 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
                 attempts,
                 outcome.status,
                 finishedAt,
-                fresh!.reviewCount,
-                fresh!.payloadSha256,
-                fresh!.payloadBytes,
+                outcome.reviewCount,
+                outcome.payloadSha256,
+                outcome.payloadBytes,
                 lease,
               ],
             ),
@@ -914,7 +848,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           if (updated.rowCount) delivered += 1;
           continue;
         }
-        // A disabled target never recovers on its own; anything else backs off.
         const nextAttemptAt =
           outcome.failure.error === "target_disabled"
             ? null
@@ -945,7 +878,6 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       return { claimed: claimed.length, delivered, retried, deadLettered };
     },
 
-    /** Google Seller Ratings readiness over the tenant's published store reviews. */
     async evaluateGoogleSellerRatings(tenantId: string): Promise<GoogleSellerRatingsEligibility> {
       const now = clock.now();
       const { ctx, rows } = await run(tenantId, async (db) => ({
