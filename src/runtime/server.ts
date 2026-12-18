@@ -22,6 +22,7 @@ import pg from "pg";
 import { createReviewsAppHandler, type ReviewsAppRouterDeps } from "../api/app.ts";
 import { createAdminAuthenticator, createProtectedResourceHandler } from "../api/auth.ts";
 import { createHostOAuthHandler } from "../api/host-oauth.ts";
+import { isMediaUploadPath } from "../api/collection.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { sesFeedbackSignatureValid } from "../api/webhooks.ts";
 import { hasCapability } from "../domain/billing.ts";
@@ -125,12 +126,6 @@ function getHostFetchRouter() {
   return hostFetchRouter;
 }
 
-function isCollectMediaUpload(method: string, path: string): boolean {
-  return (
-    method === "POST" && /^\/v1\/collect\/[^/]+\/(?:reviews\/[^/]+\/)?media(?:\?|$)/.test(path)
-  );
-}
-
 function isLargeBodyRoute(path: string): boolean {
   const pathname = path.split("?")[0] ?? "/";
   return pathname === "/v1/mcp" || pathname.startsWith("/v1/admin/import");
@@ -192,7 +187,7 @@ async function toRequest(
     return new Response(null, { status: 413, headers: { connection: "close" } });
   }
   const method = req.method ?? "GET";
-  if (isCollectMediaUpload(method, path)) {
+  if (method === "POST" && isMediaUploadPath(pathname)) {
     if (Number(headers.get("content-length")) > MAX_VIDEO_BYTES) return tooLarge();
     return new Request(origin + path, {
       method,
@@ -407,7 +402,7 @@ function mailFeedbackWebhooks(
               return false;
             let body: unknown;
             try {
-              body = JSON.parse(rawBody);
+              body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBody));
             } catch {
               return false;
             }
@@ -944,7 +939,7 @@ export function composeReviewsApp(
     getEntitlements,
     ...(videoProcessing ? { videoProcessing } : {}),
   });
-  const feed = createGoogleFeedService(services);
+  const feed = createGoogleFeedService({ ...services, getEntitlements });
   const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
     ? {
         async send(req) {
@@ -966,10 +961,11 @@ export function composeReviewsApp(
     ...(guardedReplySender ? { sender: guardedReplySender } : {}),
   });
   const productGroups = createProductGroupService({ pool, clock });
-  const syndicationFeed = createSyndicationFeedService({ pool, clock });
+  const syndicationFeed = createSyndicationFeedService({ pool, clock, getEntitlements });
   const retailSyndicationDelivery = createRetailSyndicationDeliveryService({
     ...common,
     syndicationFeed,
+    getEntitlements,
     ...(adapters.retailSyndicationTransport
       ? { transportImpl: adapters.retailSyndicationTransport }
       : {}),
@@ -977,7 +973,7 @@ export function composeReviewsApp(
       ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }
       : {}),
   });
-  const configV1 = createReviewsConfigService({ pool, clock, keyring });
+  const configV1 = createReviewsConfigService({ pool, clock, keyring, getEntitlements });
   const mcp = createReviewsMcpServer({
     core,
     cro,

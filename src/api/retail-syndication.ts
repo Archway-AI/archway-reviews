@@ -198,6 +198,7 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
             await matched.service.syncProductReviewsToShopApp(tenantId, body.productId),
           );
         case "shopAppIngest":
+          requireLead(actor);
           return jsonResponse(
             200,
             await matched.service.ingestShopAppReviews(tenantId, body.reviews),

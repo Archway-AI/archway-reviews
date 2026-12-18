@@ -129,6 +129,9 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         }
         const tenant = await findActiveTenantByPublicKey(pool, publicKey);
         if (!tenant) return notFound();
+        if (!allowsCapability(await deps.getEntitlements?.(tenant.id), "qaAndAi")) {
+          return notFound();
+        }
         return jsonResponse(
           201,
           await qaAndAi.submitQuestion(tenant.id, {

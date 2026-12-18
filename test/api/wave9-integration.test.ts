@@ -501,6 +501,7 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       host: "shopify",
       shopKey: "w9-gdpr.myshopify.com",
     });
+    await deps.billing.recordSubscriptionUpdate(tenant.id, { planTier: "scale", status: "active" });
     const reviewId = await publishedReview(tenant.id, "prod-gdpr", "gdpr-1");
     const { externalAssetId } = await publishedVideo(tenant.id, reviewId);
     const target = await deps.retailSyndicationDelivery.upsertTarget(tenant.id, {

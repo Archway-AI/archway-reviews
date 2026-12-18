@@ -640,7 +640,11 @@ describe("runtime video processing", () => {
     [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_API_TOKEN: undefined }, "VIDEO_CLOUDFLARE_API_TOKEN"],
     [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_ACCOUNT_ID: undefined }, "VIDEO_CLOUDFLARE_ACCOUNT_ID"],
     [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_ACCOUNT_ID: "not-hex" }, "Cloudflare Stream"],
-    [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_ENDPOINT: "http://stream.example.org" }, "Cloudflare"],
+    [
+      { ...cloudflareEnv, VIDEO_CLOUDFLARE_ENDPOINT: "http://stream.example.org" },
+      "VIDEO_CLOUDFLARE_ENDPOINT",
+    ],
+    [{ ...muxEnv, VIDEO_MUX_ENDPOINT: "http://mux.example.org/video/v1" }, "VIDEO_MUX_ENDPOINT"],
     [{ ...cloudflareEnv, VIDEO_CLOUDFLARE_WEBHOOK_SECRET: "short" }, "WEBHOOK_SECRET"],
     [
       { ...cloudflareEnv, VIDEO_CLOUDFLARE_WEBHOOK_SECRET: "REPLACE_WITH_WEBHOOK_SECRET" },
@@ -1013,7 +1017,11 @@ it.each(["configured", "injected"])(
         ),
       );
       const nowSec = Math.floor(world.clock.now().getTime() / 1000);
-      const post = (data: string, signature: string, timestamp: string | null = String(nowSec)) =>
+      const post = (
+        data: string | Uint8Array,
+        signature: string,
+        timestamp: string | null = String(nowSec),
+      ) =>
         sesApp(
           new Request(`${base.APP_BASE_URL}/v1/webhooks/mail/ses`, {
             method: "POST",
@@ -1042,6 +1050,10 @@ it.each(["configured", "injected"])(
       const response = await post(body, signature);
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ ok: true, kind: "delivery" });
+      const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(body)]);
+      const bomSignature = signSesFeedback(sesEnv.SES_WEBHOOK_SECRET, withBom, nowSec);
+      expect((await post(withBom, signature)).status).toBe(401);
+      expect((await post(withBom, bomSignature)).status).toBe(200);
 
       const resendBody = JSON.stringify({
         type: "email.delivered",
@@ -1449,6 +1461,38 @@ describe("production configuration fails closed", () => {
     expect(() =>
       parseRuntimeConfig({ ...production, ...media, MEDIA_S3_ENDPOINT: "http://127.0.0.1:9000" }),
     ).toThrow("MEDIA_S3_ENDPOINT");
+  });
+
+  it.each([
+    [
+      "VIDEO_CLOUDFLARE_ENDPOINT",
+      "/client/v4",
+      {
+        VIDEO_PROVIDER: "cloudflare_stream",
+        VIDEO_CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+        VIDEO_CLOUDFLARE_API_TOKEN: "cf-stream-token_1",
+      },
+    ],
+    [
+      "VIDEO_MUX_ENDPOINT",
+      "/video/v1",
+      {
+        VIDEO_PROVIDER: "mux",
+        VIDEO_MUX_TOKEN_ID: "01234567-89ab-4cde-8f01-23456789abcd",
+        VIDEO_MUX_TOKEN_SECRET: "mux-token-secret",
+      },
+    ],
+  ])("refuses an http %s, loopback included", (name, path, video) => {
+    for (const origin of ["http://localhost:8787", "http://127.0.0.1:8787", "http://[::1]:8787"]) {
+      expect(() => parseRuntimeConfig({ ...production, ...video, [name]: origin + path })).toThrow(
+        name,
+      );
+      expect(parseRuntimeConfig({ ...base, ...video, [name]: origin + path }).video).toBeDefined();
+    }
+    expect(
+      parseRuntimeConfig({ ...production, ...video, [name]: `https://video.example.org${path}` })
+        .video,
+    ).toBeDefined();
   });
 
   it("requires S3 media storage unless ALLOW_IN_MEMORY_MEDIA is true", () => {

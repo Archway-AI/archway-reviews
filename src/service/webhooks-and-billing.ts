@@ -2,7 +2,7 @@
 // Shopify `appSubscriptionCreate` checkout and entitlement resolution.
 import type { request as nodeHttpsRequest } from "node:https";
 import type pg from "pg";
-import type { Actor } from "../domain/actor.ts";
+import { requireLead, type Actor } from "../domain/actor.ts";
 import {
   DEFAULT_SUBSCRIPTION,
   PLAN_CATALOG,
@@ -211,7 +211,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
 
     /** Returns the plaintext signing secret exactly once; only ciphertext is stored. */
     async createEndpoint(tenantId: string, rawInput: unknown, actor: Actor) {
-      person(actor);
+      requireLead(actor);
       const parsed = validateOutboundWebhookInput(rawInput);
       if (!parsed.ok) throw new ReviewError("invalid_content", { reason: parsed.error });
       const input = parsed.value;
@@ -253,7 +253,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     },
 
     async deleteEndpoint(tenantId: string, endpointId: string, actor: Actor) {
-      person(actor);
+      requireLead(actor);
       if (!isUuid(endpointId)) throw new ReviewError("not_found");
       const deleted = await run(tenantId, (db) => store.deleteEndpoint(db, tenantId, endpointId));
       if (!deleted) throw new ReviewError("not_found");
@@ -608,7 +608,7 @@ export function createBillingService(deps: {
       },
       actor: Actor,
     ) {
-      person(actor);
+      requireLead(actor);
       if (!provider) {
         throw new ReviewError("invalid_command", { reason: "billing_provider_unavailable" });
       }

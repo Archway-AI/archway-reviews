@@ -80,11 +80,11 @@
             <span class="archway-badge-video">Video</span>
             {% if playback != blank or media_src != blank %}
               <video controls preload="metadata" playsinline{% if poster != blank %} poster="{{ poster | escape }}"{% endif %}>
-                {% if playback != blank and media_src != blank %}
+                {% if playback != blank %}
                   <source src="{{ playback | escape }}" type="application/vnd.apple.mpegurl">
+                {% endif %}
+                {% if media_src != blank and media_src != playback %}
                   <source src="{{ media_src | escape }}">
-                {% else %}
-                  <source src="{{ playback | default: media_src | escape }}">
                 {% endif %}
               </video>
             {% endif %}

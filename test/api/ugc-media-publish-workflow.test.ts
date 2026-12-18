@@ -1154,6 +1154,41 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
     }
   });
 
+  it("checks the link before the body size on a media upload URL with a trailing slash", async () => {
+    const h = await createUgcHarness();
+    try {
+      const { linkToken, reviewId } = await h.setupDeliveredOrderWithPhoto({
+        shopDomain: "ugc-trailing-slash.myshopify.com",
+        orderNum: 7011,
+        customerNum: 811,
+        webhookPrefix: "wh-ugc-trailing-slash",
+      });
+      const upload = (path: string, body: Buffer) =>
+        fetch(`${h.baseUrl}${path}`, {
+          method: "POST",
+          headers: { "content-type": "image/png" },
+          body,
+        });
+      const token = encodeURIComponent(linkToken);
+
+      const forged = await upload(
+        `/v1/collect/${token}x/reviews/${reviewId}/media/`,
+        Buffer.alloc(2 * 1024 * 1024, 0xab),
+      );
+      expect(forged.status).toBe(401);
+
+      for (const path of [
+        `/v1/collect/${token}/reviews/${reviewId}/media/`,
+        `/v1/collect/${token}/media/?reviewId=${reviewId}`,
+      ]) {
+        const res = await upload(path, Buffer.from(makeExifPng()));
+        expect([path, res.status]).toEqual([path, 201]);
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
   it("exposes pending media in admin moderation queue/item, serves authenticated admin preview, and lets a person reject or restore individual media without rejecting the review", async () => {
     const h = await createUgcHarness();
     try {

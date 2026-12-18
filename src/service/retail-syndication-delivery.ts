@@ -9,6 +9,12 @@ import {
 import { request as nodeHttpsRequest } from "node:https";
 import { isIP } from "node:net";
 import type pg from "pg";
+import {
+  SYNDICATION_CHANNELS,
+  allowsSyndicationChannel,
+  requireSyndicationChannel,
+  type GetEntitlements,
+} from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
@@ -360,6 +366,7 @@ export interface RetailSyndicationDeliveryDeps {
   /** How long one `dispatchDueDeliveries` call may keep starting deliveries for its tenant. */
   readonly maxTickMs?: number;
   readonly removalPageSize?: number;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 export type RetailSyndicationDeliveryService = ReturnType<
@@ -776,6 +783,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       if (!target.enabled) {
         throw new ReviewError("invalid_command", { reason: "target_disabled" });
       }
+      requireSyndicationChannel(await deps.getEntitlements?.(tenantId), target.channel);
       const payload = await renderFor(tenantId, target, null);
       if (!payload) throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
       const { payloadSha256, payloadBytes } = digest(payload);
@@ -912,6 +920,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
      * Claims at most one due delivery per target, and only for a target no other worker holds, so
      * one target's payloads are rendered and sent strictly one after another. A target's removals
      * go before its snapshots. An inactive tenant's removals still go out; its snapshots wait.
+     * So do the snapshots of a channel the tenant's plan no longer includes.
      */
     async dispatchDueDeliveries(
       rawTenantId: string,
@@ -924,6 +933,10 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const claimedAt = clock.now();
       const leaseUntil = new Date(claimedAt.getTime() + SYNDICATION_DISPATCH_LEASE_MS);
       const token = randomUUID();
+      const entitlements = await deps.getEntitlements?.(tenantId);
+      const entitledChannels = SYNDICATION_CHANNELS.filter(
+        (channel) => !entitlements || allowsSyndicationChannel(entitlements, channel),
+      );
       const claimed = await run(tenantId, async (db) => {
         const lifecycle = await lockTenantLifecycle(db, tenantId);
         if (!lifecycle) throw new ReviewError("not_found");
@@ -931,11 +944,13 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           `with due as (
              select d.target_id, min(d.next_attempt_at) as first_due
              from retail_syndication_delivery d
+             join retail_syndication_target t on t.tenant_id = d.tenant_id and t.id = d.target_id
              where d.tenant_id = $1 and d.status in ('pending', 'failed')
-               and d.next_attempt_at <= $2 and ($5 or d.delivery_kind = 'removal')
+               and d.next_attempt_at <= $2
+               and (d.delivery_kind = 'removal' or t.channel = any($5::text[]))
              group by d.target_id
            ), free as (
-             select t.id from retail_syndication_target t
+             select t.id, t.channel from retail_syndication_target t
              join due on due.target_id = t.id
              where t.tenant_id = $1
                and (t.dispatch_lease_until is null or t.dispatch_lease_until <= $2)
@@ -948,7 +963,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
                select d.id from retail_syndication_delivery d
                where d.tenant_id = $1 and d.target_id = free.id
                  and d.status in ('pending', 'failed') and d.next_attempt_at <= $2
-                 and ($5 or d.delivery_kind = 'removal')
+                 and (d.delivery_kind = 'removal' or free.channel = any($5::text[]))
                order by (d.delivery_kind = 'removal') desc, d.next_attempt_at, d.id
                limit 1
                for update of d skip locked
@@ -963,7 +978,14 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
            returning d.id, d.target_id as "targetId", d.delivery_kind as "deliveryKind",
              d.batch_key as "batchKey",
              d.removed_review_ids as "removedReviewIds", d.attempts`,
-          [tenantId, claimedAt, limit, leaseUntil, lifecycle === "active", token],
+          [
+            tenantId,
+            claimedAt,
+            limit,
+            leaseUntil,
+            lifecycle === "active" ? entitledChannels : [],
+            token,
+          ],
         );
         return rows;
       });

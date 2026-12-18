@@ -878,7 +878,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     actor: Actor,
     request: { policy: unknown } | { proposal: unknown; expected: ConfigApproval },
   ) {
-    if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+    requireLead(actor);
     const { id: approvedById, role: approvedByRole } = actor;
     const change = "policy" in request ? { config: checkedPolicy(request.policy) } : request;
     return ttx(tenantId, async (db) => {
@@ -1011,7 +1011,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async applyProfile(tenantId, proposal, expected, actor) {
-      if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+      requireLead(actor);
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       return withTenantTransaction(
         pool,

@@ -27,6 +27,24 @@ const ctl = (code: number): string => String.fromCharCode(code);
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(42) }, "k1");
 const TENANT_ID = "33333333-3333-4333-8333-333333333333";
 
+function renderLiquidVideo(template: string, vars: Readonly<Record<string, string>>): string {
+  const value = (name: string) => (name === "blank" ? "" : (vars[name] ?? ""));
+  return template
+    .replace(
+      /\{% if (.+?) %\}([\s\S]*?)\{% endif %\}/g,
+      (_match, condition: string, body: string) =>
+        condition.split(" and ").every((clause) => {
+          const [left = "", right = ""] = clause.split(" != ");
+          return value(left.trim()) !== value(right.trim());
+        })
+          ? body
+          : "",
+    )
+    .replace(/\{\{ (\w+) \| escape \}\}/g, (_match, name: string) => value(name))
+    .replace(/\s+/g, " ")
+    .replace(/ >/g, ">");
+}
+
 describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers, SSRF & Google v2.4 XML", () => {
   it("builds Product JSON-LD with escaped </script> XSS payload and never emits star markup for store reviews", () => {
     const xssBody = 'Great book! </script><script>alert("xss")</script>';
@@ -415,8 +433,17 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     expect(reviews).toContain("rev.verifiedBuyer");
     expect(reviews).toContain("rev.insiderLabel");
     expect(reviews).toContain("playbackUrl");
-    expect(reviews.replace(/\s+/g, " ")).toContain(
-      '<source src="{{ playback | escape }}" type="application/vnd.apple.mpegurl"> <source src="{{ media_src | escape }}">',
+    const videoTemplate = /<video[\s\S]*?<\/video>/.exec(reviews)?.[0] ?? "";
+    const hls = "https://video.example.com/ready.m3u8";
+    const hlsSource = `<source src="${hls}" type="application/vnd.apple.mpegurl">`;
+    expect(renderLiquidVideo(videoTemplate, { playback: hls, media_src: hls })).toBe(
+      `<video controls preload="metadata" playsinline> ${hlsSource} </video>`,
+    );
+    expect(renderLiquidVideo(videoTemplate, { playback: hls, media_src: "/raw.mp4" })).toBe(
+      `<video controls preload="metadata" playsinline> ${hlsSource} <source src="/raw.mp4"> </video>`,
+    );
+    expect(renderLiquidVideo(videoTemplate, { media_src: "/raw.mp4", poster: "/p.jpg" })).toBe(
+      '<video controls preload="metadata" playsinline poster="/p.jpg"> <source src="/raw.mp4"> </video>',
     );
     expect(reviews).not.toMatch(/<video[^>]* src=/);
 

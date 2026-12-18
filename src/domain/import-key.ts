@@ -129,6 +129,13 @@ export function* csvRecords(csvText: string): Generator<Record<string, string>> 
   let inQuotes = false;
   let rowBytes = 0;
 
+  function countRowBytes(byteCount: number): void {
+    rowBytes += byteCount;
+    if (rowBytes > MAX_CSV_ROW_BYTES) {
+      throw new ReviewError("invalid_content", { reason: "csv_row_too_large" });
+    }
+  }
+
   function* flush(): Generator<Record<string, string>> {
     row.push(field);
     const cells = row;
@@ -158,14 +165,15 @@ export function* csvRecords(csvText: string): Generator<Record<string, string>> 
   for (let i = 0; i < csvText.length; i++) {
     const ch = csvText[i]!;
     const code = csvText.charCodeAt(i);
-    rowBytes += code < 0x80 ? 1 : code < 0x800 || (code >= 0xd800 && code <= 0xdfff) ? 2 : 3;
-    if (rowBytes > MAX_CSV_ROW_BYTES) {
-      throw new ReviewError("invalid_content", { reason: "csv_row_too_large" });
+    const rowEnd = !inQuotes && (ch === "\r" || ch === "\n");
+    if (!rowEnd) {
+      countRowBytes(code < 0x80 ? 1 : code < 0x800 || (code >= 0xd800 && code <= 0xdfff) ? 2 : 3);
     }
     if (inQuotes) {
       if (ch === '"') {
         if (csvText[i + 1] === '"') {
           field += '"';
+          countRowBytes(1);
           i++;
         } else {
           inQuotes = false;
@@ -580,7 +588,8 @@ const XML_CONTAINER_TAGS = new Set(["#document", "reviews", "review", "media"]);
 
 function appendXmlText(stack: readonly XmlElement[], top: XmlElement, chunk: string): void {
   appendBoundedText(top, chunk);
-  const field = stack.find((el) => !XML_CONTAINER_TAGS.has(el.name));
+  const container = stack.findLastIndex((el) => XML_CONTAINER_TAGS.has(el.name));
+  const field = stack[container + 1];
   if (field && field !== top) appendBoundedText(field, chunk);
 }
 

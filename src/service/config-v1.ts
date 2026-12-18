@@ -29,9 +29,17 @@ import {
   type RetailSyndicationTargetConfigV1,
   type ReviewsConfigDiffPlan,
   type ReviewsConfigDocumentV1,
+  type ReviewsConfigResourcesV1,
   type ReviewsConfigValidationResult,
   type SecretRef,
 } from "../domain/config-v1.ts";
+import {
+  requireCapability,
+  requireSyndicationChannel,
+  type BooleanCapability,
+  type GetEntitlements,
+  type SyndicationChannel,
+} from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { encryptTenantText, type Keyring } from "../domain/keyring.ts";
@@ -105,6 +113,7 @@ export interface ReviewsConfigServiceDeps {
   readonly keyring: Keyring;
   readonly resolveSecret?: (ref: SecretRef) => string | undefined;
   readonly beforeCommit?: () => void | Promise<void>;
+  readonly getEntitlements?: GetEntitlements;
 }
 
 export interface ReviewsConfigService {
@@ -321,6 +330,79 @@ function mapValidationThrow(error: unknown): never {
   throw error;
 }
 
+type PlanRequirement =
+  { readonly capability: BooleanCapability } | { readonly channel: SyndicationChannel };
+
+function addedOrLiveChanged<T>(
+  current: readonly T[],
+  target: readonly T[],
+  keyOf: (item: T) => string,
+  isLive: (item: T) => boolean,
+): T[] {
+  const currentByKey = new Map(current.map((item) => [keyOf(item), item]));
+  return target.filter((item) => {
+    const prev = currentByKey.get(keyOf(item));
+    return !prev || (isLive(item) && canonicalJson(prev) !== canonicalJson(item));
+  });
+}
+
+function planRequirementsForApply(
+  current: ReviewsConfigResourcesV1,
+  target: ReviewsConfigResourcesV1,
+  specified: ReadonlySet<string>,
+): PlanRequirement[] {
+  const requirements: PlanRequirement[] = [];
+  if (
+    specified.has("product_review_groups") &&
+    addedOrLiveChanged(
+      current.product_review_groups,
+      target.product_review_groups,
+      (group) => group.group_key,
+      () => true,
+    ).length > 0
+  ) {
+    requirements.push({ capability: "productGroups" });
+  }
+  if (
+    specified.has("outbound_webhooks") &&
+    addedOrLiveChanged(
+      current.outbound_webhooks,
+      target.outbound_webhooks,
+      (webhook) => webhook.key,
+      (webhook) => webhook.enabled,
+    ).length > 0
+  ) {
+    requirements.push({ capability: "outboundWebhooks" });
+  }
+  if (specified.has("retail_syndication_targets")) {
+    for (const { channel } of addedOrLiveChanged(
+      current.retail_syndication_targets,
+      target.retail_syndication_targets,
+      (syndicationTarget) => syndicationTarget.partner,
+      (syndicationTarget) => syndicationTarget.enabled,
+    )) {
+      requirements.push({ channel });
+    }
+  }
+  if (
+    addedOrLiveChanged(
+      current.checkout_cro.blocks,
+      target.checkout_cro.blocks,
+      (block) => block.id,
+      (block) => block.enabled,
+    ).length > 0 ||
+    addedOrLiveChanged(
+      current.checkout_cro.experiments,
+      target.checkout_cro.experiments,
+      (experiment) => experiment.experimentId,
+      (experiment) => experiment.status === "running",
+    ).length > 0
+  ) {
+    requirements.push({ capability: "checkoutCro" });
+  }
+  return requirements;
+}
+
 function normalizeTenantIdOrThrow(rawTenantId: string): string {
   if (!isUuid(rawTenantId)) {
     throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
@@ -329,7 +411,7 @@ function normalizeTenantIdOrThrow(rawTenantId: string): string {
 }
 
 export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): ReviewsConfigService {
-  const { pool, clock, keyring, resolveSecret, beforeCommit } = deps;
+  const { pool, clock, keyring, resolveSecret, beforeCommit, getEntitlements } = deps;
 
   return {
     async exportConfigV1(rawTenantId, actor) {
@@ -594,6 +676,22 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           const now = clock.now();
           const target = plan.effective_desired;
           const specified = new Set(plan.specified_sections);
+
+          const requirements = planRequirementsForApply(
+            current.resources,
+            target.resources,
+            specified,
+          );
+          if (getEntitlements && requirements.length > 0) {
+            const entitlements = await getEntitlements(tenantId);
+            for (const requirement of requirements) {
+              if ("channel" in requirement) {
+                requireSyndicationChannel(entitlements, requirement.channel);
+              } else {
+                requireCapability(entitlements, requirement.capability);
+              }
+            }
+          }
 
           // Skip all DB writes on a no-op live apply so timestamps/revisions remain untouched.
           if (plan.has_changes) {

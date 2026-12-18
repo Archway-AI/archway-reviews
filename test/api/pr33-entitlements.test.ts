@@ -3,8 +3,10 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
+import { handleStdioMcpRequest } from "../../src/cli/reviews-cli.ts";
 import type { SubscriptionStatus } from "../../src/domain/billing.ts";
 import { signCheckoutBlockPayload } from "../../src/domain/checkout-cro.ts";
+import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -227,6 +229,46 @@ describe("PR33 billing capability entitlements over PostgreSQL", () => {
       },
     );
 
+    it("holds remote stdio MCP config tools to the same mcpAccess check", async () => {
+      const stdio = (tenantId: string, name: string, args: Record<string, unknown>) =>
+        handleStdioMcpRequest(
+          { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: args } },
+          {
+            env: { REVIEWS_URL: APP },
+            fetchImpl: async (input, init) => {
+              const url = new URL(String(input));
+              return h.admin("POST", url.pathname, tenantId, JSON.parse(String(init?.body)));
+            },
+          },
+        );
+      const emptyDoc = { schema: "archway.reviews.config.v1", schema_version: "1", resources: {} };
+      const denied = {
+        code: -32000,
+        message: "plan_upgrade_required",
+        data: { detail: { capability: "mcpAccess" } },
+      };
+
+      const growth = await h.tenantOn("growth");
+      for (const [name, args] of [
+        ["reviews_config_export", {}],
+        ["reviews_config_diff", { config: emptyDoc }],
+        ["reviews_config_apply", { config: emptyDoc }],
+      ] as const) {
+        expect(await stdio(growth.id, name, args)).toEqual({
+          jsonrpc: "2.0",
+          id: 7,
+          error: denied,
+        });
+      }
+
+      const scale = await h.tenantOn("scale");
+      const exported = await stdio(scale.id, "reviews_config_export", {});
+      expect(exported?.error).toBeUndefined();
+      expect(exported?.result).toMatchObject({
+        structuredContent: { config: { schema: "archway.reviews.config.v1" } },
+      });
+    });
+
     it("a scale tenant calls tools", async () => {
       const t = await h.tenantOn("scale");
       const call = { name: "reviews_moderation_queue", arguments: {} };
@@ -241,15 +283,10 @@ describe("PR33 billing capability entitlements over PostgreSQL", () => {
     for (const [index, rating] of [5, 4, 2].entries()) {
       reviewIds.push(await h.publishedReview(t.id, `${t.id}-${index}`, rating));
     }
-    const asked = await h.app(
-      new Request(`${APP}/v1/public/${t.publicKey}/products/prod-1/questions`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ body: "Does it fit a standard cup holder?" }),
-      }),
-    );
-    expect(asked.status).toBe(201);
-    const { id: questionId } = (await asked.json()) as { id: string };
+    const { id: questionId } = await h.deps.qaAndAi.submitQuestion(t.id, {
+      productId: "prod-1",
+      body: "Does it fit a standard cup holder?",
+    });
     return [
       [`/v1/admin/qa/questions/${questionId}/moderate`, { state: "published" }, 200],
       [`/v1/admin/qa/questions/${questionId}/answers`, { body: "Yes, it fits most." }, 201],
@@ -277,6 +314,64 @@ describe("PR33 billing capability entitlements over PostgreSQL", () => {
       for (const [path, body, status] of await fixture(t)) {
         expect([path, (await h.admin("POST", path, t.id, body)).status]).toEqual([path, status]);
       }
+    });
+
+    it("answers 404 to public questions and buyer answers while the plan lacks Q&A", async () => {
+      const t = await h.tenantOn("starter");
+      const ask = () =>
+        h.app(
+          new Request(`${APP}/v1/public/${t.publicKey}/products/prod-1/questions`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ body: "Is the lid dishwasher safe?" }),
+          }),
+        );
+      const published = await h.deps.qaAndAi.submitQuestion(t.id, {
+        productId: "prod-1",
+        body: "Does it fit a standard cup holder?",
+      });
+      await h.deps.qaAndAi.moderateQuestion(t.id, published.id, "published", lead);
+      await h.deps.requests.recordOrderCreated(t.id, {
+        orderId: "qa-order-1",
+        customerId: "qa-buyer-1",
+        displayName: "Pat",
+        hasMarketingConsent: false,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-1", productId: "prod-1", title: "Mug", imageUrl: null }],
+      });
+      const token = mintCollectionLinkToken(
+        config.keyring,
+        { tenantId: t.id, orderId: "qa-order-1", requestId: randomUUID() },
+        Math.floor(h.w.clock.now().getTime() / 1000),
+      );
+      const answer = () =>
+        h.app(
+          new Request(
+            `${APP}/v1/collect/${encodeURIComponent(token)}/questions/${published.id}/answers`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ body: "Mine fits fine in a sedan cup holder." }),
+            },
+          ),
+        );
+      const publicQa = async () => {
+        const res = await h.app(new Request(`${APP}/v1/public/${t.publicKey}/products/prod-1/qa`));
+        expect(res.status).toBe(200);
+        return (await res.json()) as { answers: unknown[] }[];
+      };
+
+      for (const refused of [await ask(), await answer()]) {
+        expect(refused.status).toBe(404);
+        expect(await refused.json()).toEqual({ error: "not_found" });
+      }
+      expect(await h.deps.qaAndAi.listAdminQuestions(t.id, { state: "pending" }, lead)).toEqual([]);
+      expect(await publicQa()).toMatchObject([{ answers: [] }]);
+
+      await h.setPlan(t.id, "growth");
+      expect((await ask()).status).toBe(201);
+      expect((await answer()).status).toBe(201);
+      expect((await publicQa())[0]?.answers).toHaveLength(1);
     });
 
     it("omits the public AI summary while the plan lacks it and never refuses public reads", async () => {
@@ -520,6 +615,276 @@ describe("PR33 billing capability entitlements over PostgreSQL", () => {
       expect(disabled.status).toBe(200);
       expect(await h.deps.retailSyndicationDelivery.listDeliveries(t.id)).toEqual([]);
     });
+  });
+});
+
+type Resources = Record<string, unknown>;
+const GROUPS = {
+  product_review_groups: [
+    {
+      group_key: "mug-family",
+      scope: "sku_family",
+      title: "Ceramic Mug Colorways",
+      members: [{ product_id: "mug-clay", role: "primary" }],
+    },
+  ],
+};
+const webhookSection = (enabled: boolean) => ({
+  outbound_webhooks: [
+    {
+      key: "crm-events",
+      url: "https://hooks.example.com/reviews",
+      topics: ["review.published"],
+      enabled,
+      signing_secret_ref: { $secretRef: "env:CRM_WEBHOOK_SECRET" },
+    },
+  ],
+});
+const targetSection = (enabled: boolean) => ({
+  retail_syndication_targets: [
+    {
+      partner: "walmart",
+      channel: "retail_syndication",
+      transport: "https_push",
+      endpoint_url: "https://walmart.example.com/reviews",
+      partner_account_id: null,
+      auth_header_name: "x-api-key",
+      auth_secret_ref: null,
+      enabled,
+    },
+  ],
+});
+const croSection = (enabled: boolean) => ({
+  checkout_cro: { blocks: [{ ...TRUST_GRID, enabled }], experiments: [] },
+});
+const EVERYTHING = {
+  ...GROUPS,
+  ...webhookSection(true),
+  ...targetSection(true),
+  ...croSection(true),
+};
+
+const doc = (resources: Resources) => ({
+  schema: "archway.reviews.config.v1",
+  schema_version: "1",
+  resources,
+});
+
+describe("PR33 Config-as-Code v1 live apply checks billing", () => {
+  const h = harness();
+
+  async function applyBody(tenantId: string, resources: Resources, prune = false) {
+    const plan = await h.deps.configV1.diffConfigV1(tenantId, doc(resources), {
+      actor: lead,
+      prune,
+    });
+    return {
+      config: doc(resources),
+      prune,
+      expected_revision: plan.base_revision,
+      plan_hash: plan.plan_hash,
+    };
+  }
+
+  async function apply(tenantId: string, resources: Resources, options: { prune?: boolean } = {}) {
+    return h.admin("POST", "/v1/config/apply", tenantId, {
+      ...(await applyBody(tenantId, resources, options.prune)),
+      dry_run: false,
+    });
+  }
+
+  async function gatedResources(tenantId: string) {
+    const { resources } = (await h.deps.configV1.exportConfigV1(tenantId, lead)).config;
+    return {
+      product_review_groups: resources.product_review_groups,
+      outbound_webhooks: resources.outbound_webhooks,
+      retail_syndication_targets: resources.retail_syndication_targets,
+      checkout_cro: resources.checkout_cro,
+    };
+  }
+
+  it.each([
+    ["product_review_groups", GROUPS, { capability: "productGroups" }],
+    ["outbound_webhooks", webhookSection(true), { capability: "outboundWebhooks" }],
+    ["a disabled outbound webhook", webhookSection(false), { capability: "outboundWebhooks" }],
+    [
+      "retail_syndication_targets",
+      targetSection(true),
+      { capability: "syndicationChannels", channel: "retail_syndication" },
+    ],
+    ["checkout_cro blocks", croSection(true), { capability: "checkoutCro" }],
+  ])("refuses a starter tenant adding %s with 402 and still previews it", async (_n, res, body) => {
+    const t = await h.tenantOn("starter");
+    const before = await h.deps.configV1.exportConfigV1(t.id, lead);
+
+    const refused = await apply(t.id, res);
+    expect(refused.status).toBe(402);
+    expect(await refused.json()).toEqual({ error: "plan_upgrade_required", ...body });
+    expect((await h.deps.configV1.exportConfigV1(t.id, lead)).revision).toBe(before.revision);
+
+    const preview = await h.admin("POST", "/v1/config/apply", t.id, {
+      ...(await applyBody(t.id, res)),
+      dry_run: true,
+    });
+    expect(preview.status).toBe(200);
+    expect(await preview.json()).toMatchObject({ dry_run: true, applied: false });
+  });
+
+  it("refuses a mixed apply whole when one section is outside the plan", async () => {
+    const t = await h.tenantOn("growth");
+    const before = await gatedResources(t.id);
+
+    const refused = await apply(t.id, EVERYTHING);
+    expect(refused.status).toBe(402);
+    expect(await refused.json()).toEqual({
+      error: "plan_upgrade_required",
+      capability: "syndicationChannels",
+      channel: "retail_syndication",
+    });
+    expect(await gatedResources(t.id)).toEqual(before);
+    expect(await h.deps.productGroups.listGroups(t.id)).toEqual([]);
+    expect(await h.deps.outboundWebhooks.listEndpoints(t.id, lead)).toEqual([]);
+    expect(await h.deps.retailSyndicationDelivery.listTargets(t.id)).toEqual([]);
+
+    const allowed = await apply(t.id, { ...GROUPS, ...webhookSection(true), ...croSection(true) });
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toMatchObject({ dry_run: false, applied: true });
+    expect(await h.deps.productGroups.listGroups(t.id)).toHaveLength(1);
+  });
+
+  it("lets a cancelled tenant re-apply, disable and prune, and refuses re-enabling", async () => {
+    const t = await h.tenantOn("scale");
+    expect((await apply(t.id, EVERYTHING)).status).toBe(200);
+    await h.setPlan(t.id, "cancelled");
+
+    const noop = await apply(t.id, EVERYTHING);
+    expect(noop.status).toBe(200);
+
+    const disabled = { ...webhookSection(false), ...targetSection(false), ...croSection(false) };
+    expect((await apply(t.id, disabled)).status).toBe(200);
+    expect(await gatedResources(t.id)).toMatchObject({
+      outbound_webhooks: [{ key: "crm-events", enabled: false }],
+      retail_syndication_targets: [{ partner: "walmart", enabled: false }],
+      checkout_cro: { blocks: [{ enabled: false }] },
+    });
+
+    for (const [resources, capability] of [
+      [webhookSection(true), "outboundWebhooks"],
+      [targetSection(true), "syndicationChannels"],
+      [croSection(true), "checkoutCro"],
+      [
+        { product_review_groups: [{ ...GROUPS.product_review_groups[0], title: "Mugs" }] },
+        "productGroups",
+      ],
+    ] as const) {
+      const refused = await apply(t.id, resources);
+      expect(refused.status).toBe(402);
+      expect(await refused.json()).toMatchObject({ error: "plan_upgrade_required", capability });
+    }
+
+    const pruned = await apply(
+      t.id,
+      {
+        product_review_groups: [],
+        outbound_webhooks: [],
+        retail_syndication_targets: [],
+        checkout_cro: { blocks: [], experiments: [] },
+      },
+      { prune: true },
+    );
+    expect(pruned.status).toBe(200);
+    expect(await gatedResources(t.id)).toEqual({
+      product_review_groups: [],
+      outbound_webhooks: [],
+      retail_syndication_targets: [],
+      checkout_cro: { blocks: [], experiments: [] },
+    });
+  });
+});
+
+describe("PR33 plan downgrade stops existing feeds and queued snapshots", () => {
+  const h = harness();
+  const POWERREVIEWS = {
+    partner: "powerreviews",
+    channel: "retail_syndication",
+    transport: "https_push",
+    endpointUrl: "https://powerreviews.example.com/ingest",
+  };
+  const sentKeys = () => h.partnerRequests.map((r) => r.headers["x-archway-batch-key"]);
+
+  it("answers 404 on a public feed whose channel the plan no longer includes", async () => {
+    const t = await h.tenantOn("scale");
+    await h.publishedReview(t.id, "feed-1");
+    const rotated = async (channel: string) => {
+      const res = await h.admin("POST", `/v1/admin/feeds/${channel}/rotate`, t.id);
+      return ((await res.json()) as { path: string }).path;
+    };
+    const metaPath = await rotated("meta_commerce");
+    const googlePath = await rotated("google_v2_4");
+    const legacyGooglePath = `/v1/feeds/google/${(await h.deps.feed.rotateToken(t.id)).token}`;
+    const statuses = async () =>
+      Promise.all(
+        [metaPath, googlePath, legacyGooglePath].map(
+          async (path) => (await h.app(new Request(APP + path))).status,
+        ),
+      );
+    expect(await statuses()).toEqual([200, 200, 200]);
+
+    await h.deps.billing.recordSubscriptionUpdate(t.id, { planTier: "starter", status: "active" });
+    expect(await statuses()).toEqual([404, 200, 200]);
+
+    await h.setPlan(t.id, "cancelled");
+    expect(await statuses()).toEqual([404, 404, 404]);
+    const refused = await h.app(new Request(APP + googlePath));
+    expect(await refused.text()).toBe("Not Found");
+
+    await h.setPlan(t.id, "scale");
+    expect(await statuses()).toEqual([200, 200, 200]);
+  });
+
+  it("holds queued snapshots unsent while removals, PowerReviews snapshots included, go out", async () => {
+    const t = await h.tenantOn("scale");
+    const erased = await h.publishedReview(t.id, "hold-1");
+    await h.publishedReview(t.id, "hold-2");
+    const delivery = h.deps.retailSyndicationDelivery;
+    const walmart = await delivery.upsertTarget(t.id, TARGET);
+    await delivery.upsertTarget(t.id, POWERREVIEWS);
+    const queued = await delivery.enqueueDelivery(t.id, walmart.id, { batchKey: "nightly-1" });
+    const snapshot = async () =>
+      (await delivery.listDeliveries(t.id)).find((d) => d.id === queued.deliveryId);
+
+    await h.setPlan(t.id, "cancelled");
+    await expect(
+      delivery.enqueueDelivery(t.id, walmart.id, { batchKey: "nightly-2" }),
+    ).rejects.toMatchObject({
+      code: "plan_upgrade_required",
+      detail: { capability: "syndicationChannels", channel: "retail_syndication" },
+    });
+
+    const runner = createReviewsWorkerRunner({
+      ...h.deps,
+      ratingSync: { drainOutbox: async () => 0 },
+    });
+    h.partnerRequests.length = 0;
+    await runner.runTick();
+    await runner.runTick();
+    expect(sentKeys()).toEqual([]);
+    expect(await snapshot()).toMatchObject({ status: "pending", attempts: 0, lastError: null });
+
+    await h.deps.core.eraseReview(t.id, erased);
+    await runner.runTick();
+    expect(sentKeys()).toEqual([`removal#erase:${erased}`, `removal#erase:${erased}`]);
+    expect(h.partnerRequests.map((r) => new URL(r.url).hostname).toSorted()).toEqual([
+      "powerreviews.example.com",
+      "walmart.example.com",
+    ]);
+    expect(await snapshot()).toMatchObject({ status: "pending", attempts: 0 });
+
+    await h.setPlan(t.id, "scale");
+    await runner.runTick();
+    await runner.stop();
+    expect(sentKeys().at(-1)).toBe("nightly-1");
+    expect(await snapshot()).toMatchObject({ status: "delivered" });
   });
 });
 

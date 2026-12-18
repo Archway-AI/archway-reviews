@@ -236,7 +236,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     ) {
       invalid(webhookSecretName);
     }
-    const endpoint = optional(prefix + "ENDPOINT");
+    const endpointName = prefix + "ENDPOINT";
+    const endpoint = env[endpointName] !== undefined ? webUrl(endpointName) : undefined;
     const withSecret = webhookSecret !== undefined ? { webhookSecret } : {};
     if (provider === "cloudflare_stream") {
       return {

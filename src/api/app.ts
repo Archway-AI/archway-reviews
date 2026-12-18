@@ -147,6 +147,7 @@ export function createReviewsAppHandler(
     requests: deps.requests,
     ...(deps.qaAndAi ? { qaAndAi: deps.qaAndAi } : {}),
     ...(deps.canUploadVideo ? { canUploadVideo: deps.canUploadVideo } : {}),
+    ...entitled,
   });
   const googleFeed = createGoogleFeedHandler({ feed: deps.feed });
   const mcp = createMcpHttpHandler({ mcp: deps.mcp, authenticate: deps.authenticateAdmin });

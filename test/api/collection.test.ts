@@ -1,11 +1,30 @@
 import { CaptureMailProvider } from "@archwayai/sender-port";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createCollectionHandler } from "../../src/api/collection.ts";
+import { resolveEntitlements } from "../../src/domain/billing.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createCollectionService } from "../../src/service/collection.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
+
+function makeMinimalMp4(): Uint8Array {
+  const bytes = Buffer.alloc(32);
+  bytes.writeUInt32BE(20, 0);
+  bytes.write("ftypisom", 4, "latin1");
+  bytes.writeUInt32BE(0x200, 12);
+  bytes.write("isom", 16, "latin1");
+  bytes.writeUInt32BE(12, 20);
+  bytes.write("free", 24, "latin1");
+  return new Uint8Array(bytes);
+}
+
+function makeMinimalWebm(): Uint8Array {
+  const bytes = Buffer.alloc(40);
+  bytes.writeUInt32BE(0x1a45dfa3, 0);
+  bytes.write("webm", 24, "latin1");
+  return new Uint8Array(bytes);
+}
 
 function makeMinimalJpeg(): Uint8Array {
   return new Uint8Array([
@@ -266,7 +285,7 @@ describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/re
     expect(onsiteRateLimited.status).toBe(429);
   });
 
-  async function hardeningSetup(shop: string) {
+  async function hardeningSetup(shop: string, options: { videoReviews?: boolean } = {}) {
     const { id: tenantId } = await w.tenant(shop);
     const plan = await w.core.planProfile(tenantId, {
       schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
@@ -288,6 +307,12 @@ describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/re
       clock: w.clock,
       keyring,
       core: w.core,
+      ...(options.videoReviews === false
+        ? {
+            getEntitlements: async () =>
+              resolveEntitlements({ planTier: "starter", status: "active" }),
+          }
+        : {}),
     });
     const handler = createCollectionHandler({ collection, requests });
     return { tenantId, requests, collection, handler };
@@ -416,6 +441,105 @@ describe("Collection form HTTP endpoints (/v1/collect/:token & /v1/:publicKey/re
     expect((await handlerFor(true)(entitled)).status).not.toBe(402);
     expect(pulled).toBe(1);
     expect(entitled.bodyUsed).toBe(true);
+  });
+
+  it("refuses an unentitled video with 402 whatever its Content-Type says, after at most 64 KiB", async () => {
+    const { tenantId, requests, collection } = await hardeningSetup("video-sniff.example.com");
+    const handlerFor = (allowed: boolean) =>
+      createCollectionHandler({ collection, requests, canUploadVideo: async () => allowed });
+    const handler = handlerFor(false);
+    const token = await seedOrderLink(requests, tenantId, "ord-video-sniff", "cust-video-sniff");
+    const created = await handler(submit(token, "A sturdy, beautiful book."));
+    const { reviewId } = (await created.json()) as { reviewId: string };
+    const mediaUrl = `https://reviews.example.com/v1/collect/${token}/reviews/${reviewId}/media`;
+    const upgrade = { error: "plan_upgrade_required", capability: "videoReviews" };
+
+    const declared = new Request(mediaUrl, {
+      method: "POST",
+      headers: { "content-type": "Video/MP4; codecs=avc1" },
+      body: makeMinimalMp4(),
+    });
+    const refusedDeclared = await handler(declared);
+    expect(refusedDeclared.status).toBe(402);
+    expect(await refusedDeclared.json()).toEqual(upgrade);
+    expect(declared.bodyUsed).toBe(false);
+
+    for (const [label, signature] of [
+      ["mp4", makeMinimalMp4()],
+      ["webm", makeMinimalWebm()],
+    ] as const) {
+      for (const contentType of [
+        undefined,
+        "application/octet-stream",
+        "Application/Octet-Stream",
+      ]) {
+        let pulled = 0;
+        let cancelled = false;
+        const chunk = new Uint8Array(16 * 1024);
+        const endless = new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              controller.enqueue(pulled === 0 ? signature : chunk);
+              pulled += pulled === 0 ? signature.byteLength : chunk.byteLength;
+            },
+            cancel() {
+              cancelled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        const res = await handler(
+          new Request(mediaUrl, {
+            method: "POST",
+            ...(contentType ? { headers: { "content-type": contentType } } : {}),
+            body: endless,
+            duplex: "half",
+          } as RequestInit),
+        );
+        expect([label, contentType, res.status]).toEqual([label, contentType, 402]);
+        expect(await res.json()).toEqual(upgrade);
+        expect(cancelled).toBe(true);
+        expect(pulled).toBeLessThanOrEqual(64 * 1024 + chunk.byteLength);
+      }
+    }
+
+    for (const contentType of [undefined, "application/octet-stream"]) {
+      const image = await handler(
+        new Request(`${mediaUrl}/`, {
+          method: "POST",
+          ...(contentType ? { headers: { "content-type": contentType } } : {}),
+          body: makeMinimalJpeg(),
+        }),
+      );
+      expect([contentType, image.status]).toEqual([contentType, 201]);
+    }
+
+    const entitled = await handlerFor(true)(
+      new Request(mediaUrl, { method: "POST", body: makeMinimalMp4() }),
+    );
+    expect(entitled.status).toBe(201);
+    expect(await entitled.json()).toMatchObject({ kind: "video" });
+  });
+
+  it("answers the same 402 from the service when an unentitled video reaches it", async () => {
+    const { tenantId, requests, handler } = await hardeningSetup("video-service.example.com", {
+      videoReviews: false,
+    });
+    const token = await seedOrderLink(requests, tenantId, "ord-video-svc", "cust-video-svc");
+    const created = await handler(submit(token, "A sturdy, beautiful book."));
+    const { reviewId } = (await created.json()) as { reviewId: string };
+
+    const res = await handler(
+      new Request(`https://reviews.example.com/v1/collect/${token}/reviews/${reviewId}/media`, {
+        method: "POST",
+        body: makeMinimalMp4(),
+      }),
+    );
+    expect(res.status).toBe(402);
+    expect(await res.json()).toEqual({
+      error: "plan_upgrade_required",
+      capability: "videoReviews",
+    });
   });
 
   it("[5.5] a still-unexpired link is dead after customers/redact revokes its order", async () => {

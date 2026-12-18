@@ -905,8 +905,9 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     const hooked = appWith({
       resolveMailWorkspaceId,
       verifySesFeedback: async (_req, raw) => {
-        seen.push(raw);
-        return raw.includes("ses-msg-1");
+        const text = Buffer.from(raw).toString("utf8");
+        seen.push(text);
+        return text.includes("ses-msg-1");
       },
     });
     expect((await post(hooked)).status).toBe(200);

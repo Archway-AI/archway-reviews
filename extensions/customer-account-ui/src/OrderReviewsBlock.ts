@@ -59,7 +59,7 @@ function reviewUrlFor(raw: unknown, apiOrigin: string): string | undefined {
   try {
     const url = new URL(raw);
     return url.origin === apiOrigin &&
-      url.pathname.startsWith("/v1/collect/") &&
+      /^\/v1\/collect\/[^/]+\/?$/.test(url.pathname) &&
       !url.username &&
       !url.password
       ? url.href

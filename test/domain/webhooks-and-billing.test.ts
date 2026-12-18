@@ -2,6 +2,12 @@ import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  SES_SIGNATURE_HEADER,
+  SES_TIMESTAMP_HEADER,
+  sesFeedbackSignatureValid,
+  signSesFeedback,
+} from "../../src/api/webhooks.ts";
+import {
   INCENTIVE_DISCLOSURE,
   buildOrderReviewsViewModel,
   fetchCustomerOrderReviewStatus,
@@ -509,6 +515,44 @@ describe("Shopify extensions", () => {
     });
   });
 
+  it("keeps a review link only when its path is /v1/collect/ plus one token segment", async () => {
+    const origin = "https://reviews.example";
+    const kept = [
+      "/v1/collect/tok-1",
+      "/v1/collect/tok-1/",
+      "/v1/collect/tok-1?productId=1",
+      "/v1/collect/tok-1/?productId=1#form",
+    ];
+    const dropped = [
+      "/v1/collect/",
+      "/v1/collect",
+      "/v1/collect//",
+      "/v1/collect/?token=tok-1",
+      "/v1/collect/tok-1/submit",
+      "/v1/collect/tok-1/reviews/r-1/media",
+      "/v1/collect/tok-1//",
+    ];
+    const result = await fetchCustomerOrderReviewStatus({
+      apiBaseUrl: origin,
+      sessionToken: "tok",
+      orderId: "123",
+      fetchImpl: (async () =>
+        okResponse({
+          incentiveOffered: false,
+          items: [...kept, ...dropped].map((path) => ({
+            productId: path,
+            title: "Mug",
+            status: "not_reviewed",
+            reviewUrl: origin + path,
+          })),
+        })) as typeof fetch,
+    });
+    expect(result.ok && result.items.map((item) => [item.productId, item.reviewUrl])).toEqual([
+      ...kept.map((path) => [path, origin + path]),
+      ...dropped.map((path) => [path, undefined]),
+    ]);
+  });
+
   it("calls http://localhost only with allowLocalhost and enforces allowedOrigins", async () => {
     const urls: string[] = [];
     const fetchImpl = (async (url: string) => {
@@ -678,5 +722,44 @@ describe("Shopify extensions", () => {
     expect(buildOrderReviewsViewModel({ ok: true, items: [], incentiveOffered: false })).toEqual(
       [],
     );
+  });
+});
+
+describe("SES feedback signature", () => {
+  const secret = "ses-webhook-secret-with-32-bytes-min";
+  const now = new Date("2026-12-18T12:00:00Z");
+  const timestampSec = Math.floor(now.getTime() / 1000);
+  const json = JSON.stringify({ publicKey: "pk_1", eventType: "Delivery", note: "Crème brûlée" });
+  const rawWithBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(json, "utf8")]);
+  const headersFor = (signature: string) =>
+    new Headers({
+      [SES_SIGNATURE_HEADER]: signature,
+      [SES_TIMESTAMP_HEADER]: String(timestampSec),
+    });
+
+  it("verifies a UTF-8 body with a BOM against the raw bytes, not the decoded text", () => {
+    const signature = signSesFeedback(secret, rawWithBom, timestampSec);
+    const hmac = createHmac("sha256", secret)
+      .update(`${timestampSec}.`)
+      .update(rawWithBom)
+      .digest("hex");
+    expect(signature).toBe(`v1=${hmac}`);
+    expect(signSesFeedback(secret, `\uFEFF${json}`, timestampSec)).toBe(signature);
+
+    const decoded = new TextDecoder().decode(rawWithBom);
+    expect(decoded).toBe(json);
+    expect(sesFeedbackSignatureValid(secret, rawWithBom, headersFor(signature), now)).toBe(true);
+    expect(
+      sesFeedbackSignatureValid(secret, new Uint8Array(rawWithBom), headersFor(signature), now),
+    ).toBe(true);
+    expect(sesFeedbackSignatureValid(secret, decoded, headersFor(signature), now)).toBe(false);
+    expect(
+      sesFeedbackSignatureValid(
+        secret,
+        rawWithBom,
+        headersFor(signSesFeedback(secret, json, timestampSec)),
+        now,
+      ),
+    ).toBe(false);
   });
 });

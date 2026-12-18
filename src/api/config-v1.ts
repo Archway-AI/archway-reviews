@@ -6,6 +6,7 @@ import {
   parseIdempotencyKeyValue,
   parsePlanHashValue,
 } from "../domain/config-v1.ts";
+import { ReviewError } from "../domain/errors.ts";
 import { ConfigV1Error, type ReviewsConfigService } from "../service/config-v1.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 import type { McpToolDefinition } from "./mcp.ts";
@@ -361,6 +362,12 @@ export function createConfigV1HttpHandler(
     } catch (error) {
       if (error instanceof ConfigV1Error) {
         return errorResponse(error.status, error.code, error.message, error.detail);
+      }
+      if (error instanceof ReviewError && error.code === "plan_upgrade_required") {
+        return jsonResponse(402, {
+          error: error.code,
+          ...(isPlainObject(error.detail) ? error.detail : {}),
+        });
       }
       return errorResponse(500, "INTERNAL_ERROR", "Internal error");
     }

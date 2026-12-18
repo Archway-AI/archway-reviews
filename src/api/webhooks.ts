@@ -16,7 +16,7 @@ export interface WebhooksHandlerDeps {
   ) => Promise<string | null>;
   readonly sesWebhookSecret?: string;
   /** Caller-provided SES/SNS authenticity check (for example SNS message signature verification). */
-  readonly verifySesFeedback?: (request: Request, rawBody: string) => Promise<boolean>;
+  readonly verifySesFeedback?: (request: Request, rawBody: Uint8Array) => Promise<boolean>;
   /** Enables the signed Cloudflare Stream and Mux status webhooks. */
   readonly videoProcessing?: Pick<VideoProcessingService, "handleProviderWebhook">;
   readonly clock?: Clock;
@@ -73,7 +73,7 @@ async function sesFeedbackAuthentic(
     return true;
   }
   if (deps.verifySesFeedback) {
-    return deps.verifySesFeedback(request, new TextDecoder().decode(rawBody)).catch(() => false);
+    return deps.verifySesFeedback(request, rawBody).catch(() => false);
   }
   return false;
 }

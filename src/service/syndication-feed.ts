@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
+import { allowsSyndicationChannel, type GetEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { feedTransition } from "../domain/feed.ts";
@@ -23,6 +24,7 @@ export interface SyndicationFeedServiceDeps {
   readonly clock: Clock;
   /** Replaces the built-in exporters; one exporter per channel. */
   readonly exporters?: readonly SyndicationFeedExporter[];
+  readonly getEntitlements?: GetEntitlements;
 }
 
 export interface SyndicationFeedService {
@@ -231,6 +233,8 @@ export function createSyndicationFeedService(
       const { tenant_id: tenantId, channel } = found;
       const exporter = exporters.get(channel);
       if (!exporter) return null;
+      const entitlements = await deps.getEntitlements?.(tenantId);
+      if (entitlements && !allowsSyndicationChannel(entitlements, channel)) return null;
 
       return withTenantTransaction(pool, tenantId, async (db) => {
         const ctx = await feedContext(db, tenantId);

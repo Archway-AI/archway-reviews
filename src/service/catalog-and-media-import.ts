@@ -122,9 +122,14 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
 
   function remember(key: string, value: CatalogProductMeta | null, at: number): void {
     cache.delete(key);
-    for (const [oldest, entry] of cache) {
-      if (entry.expiresAt > at && cache.size < MAX_CATALOG_CACHE_ENTRIES) break;
-      cache.delete(oldest);
+    if (cache.size >= MAX_CATALOG_CACHE_ENTRIES) {
+      for (const [cached, entry] of cache) {
+        if (entry.expiresAt <= at) cache.delete(cached);
+      }
+      for (const oldest of cache.keys()) {
+        if (cache.size < MAX_CATALOG_CACHE_ENTRIES) break;
+        cache.delete(oldest);
+      }
     }
     cache.set(key, { value, expiresAt: at + ttlMs });
   }

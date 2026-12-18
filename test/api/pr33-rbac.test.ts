@@ -6,7 +6,7 @@ import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
 import { createMemoryBillingProvider } from "../../src/service/webhooks-and-billing.ts";
-import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
+import { createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
 const APP = "https://reviews.example.org";
 const PUBLIC_IP = "93.184.216.34";
@@ -55,6 +55,10 @@ describe("PR33 lead-only RBAC on privileged tenant mutations over PostgreSQL", (
     w = await createWorld();
     deps = composeReviewsApp(w.pool, config, w.clock, {
       billingProvider: createMemoryBillingProvider(),
+      resolveShopSession: async () => ({
+        graphqlEndpoint: "https://rbac-shop.myshopify.com/admin/api/{version}/graphql.json",
+        accessToken: "shpat_rbac_fixture",
+      }),
       outboundWebhookResolveHostIps: async () => [PUBLIC_IP],
       retailSyndicationResolveHostIps: async () => [PUBLIC_IP],
       retailSyndicationTransport: async () => ({ status: 200 }),
@@ -238,6 +242,26 @@ describe("PR33 lead-only RBAC on privileged tenant mutations over PostgreSQL", (
       setup: async () => ({
         path: "/v1/admin/imports",
         body: { format: "judgeme", payload: JUDGEME_CSV },
+      }),
+    },
+    {
+      route: "POST /v1/admin/shop-app/ingest",
+      method: "POST",
+      leadStatus: 200,
+      setup: async () => ({
+        path: "/v1/admin/shop-app/ingest",
+        body: {
+          reviews: [
+            {
+              id: "sa-rbac-1",
+              productId: "gid://shopify/Product/123456",
+              rating: 4,
+              body: "Solid mug, keeps tea warm.",
+              createdAt: "2026-11-20T10:00:00.000Z",
+              verifiedPurchase: false,
+            },
+          ],
+        },
       }),
     },
     {
@@ -509,6 +533,81 @@ describe("PR33 lead-only RBAC on privileged tenant mutations over PostgreSQL", (
       commandId,
     });
   }
+
+  describe("service layer", () => {
+    const SERVICE_WRITES: ReadonlyArray<{
+      readonly name: string;
+      readonly call: (tenantId: string) => Promise<unknown>;
+    }> = [
+      {
+        name: "core.publishPolicy",
+        call: async (id) =>
+          deps.core.publishPolicy(id, (await deps.core.exportConfig(id)).config, moderator),
+      },
+      {
+        name: "core.applyConfig",
+        call: async (id) => {
+          const { config: current } = await deps.core.exportConfig(id);
+          return deps.core.applyConfig(
+            id,
+            current,
+            await deps.core.planConfig(id, current),
+            moderator,
+          );
+        },
+      },
+      {
+        name: "core.applyProfile",
+        call: async (id) => {
+          const { profile } = await deps.core.exportProfile(id);
+          return deps.core.applyProfile(
+            id,
+            profile,
+            await deps.core.planProfile(id, profile),
+            moderator,
+          );
+        },
+      },
+      {
+        name: "incentives.upsertProgram",
+        call: (id) => deps.incentives.upsertProgram(id, PROGRAM, moderator),
+      },
+      {
+        name: "outboundWebhooks.createEndpoint",
+        call: (id) =>
+          deps.outboundWebhooks.createEndpoint(
+            id,
+            { url: "https://hooks.example.com/reviews", events: ["review.published"] },
+            moderator,
+          ),
+      },
+      {
+        name: "outboundWebhooks.deleteEndpoint",
+        call: (id) => deps.outboundWebhooks.deleteEndpoint(id, randomUUID(), moderator),
+      },
+      {
+        name: "billing.createSubscriptionCheckout",
+        call: (id) =>
+          deps.billing.createSubscriptionCheckout(
+            id,
+            { planTier: "growth", returnUrl: `${APP}/billing/return` },
+            moderator,
+          ),
+      },
+    ];
+
+    it.each(SERVICE_WRITES)("$name throws actor_not_allowed for a moderator", async ({ call }) => {
+      const { id } = await tenant();
+      await expect(call(id)).rejects.toMatchObject({ code: "actor_not_allowed" });
+    });
+
+    it("keeps the service reads beside those writes open to a moderator", async () => {
+      const { id } = await tenant();
+      expect(await deps.outboundWebhooks.listEndpoints(id, moderator)).toEqual([]);
+      expect(await deps.outboundWebhooks.listDeliveries(id, {}, moderator)).toEqual([]);
+      expect(await deps.incentives.listIssuances(id, {}, moderator)).toBeDefined();
+    });
+  });
 
   describe("review affiliation", () => {
     it("lets a moderator flag an insider but only a lead clear the flag back to none", async () => {

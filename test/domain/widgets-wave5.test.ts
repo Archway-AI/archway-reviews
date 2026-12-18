@@ -50,9 +50,22 @@ describe("review media", () => {
       '<video controls preload="metadata" playsinline><source src="https://video.example.com/ready.m3u8?a=1&amp;b=2" type="application/vnd.apple.mpegurl"><source src="/raw.mp4?a=3&amp;b=4"></video>',
     );
     expect(html).toContain('playsinline><source src="/fallback.mp4"></video>');
-    expect(html).toContain('playsinline><source src="/only.m3u8"></video>');
+    expect(html).toContain(
+      'playsinline><source src="/only.m3u8" type="application/vnd.apple.mpegurl"></video>',
+    );
     expect(html).toContain('src="/original.jpg"');
     expect(html).not.toMatch(/unsafe\.example|ignore\.mp4|javascript:/);
+  });
+
+  it("emits one HLS source when the processed video's url is its playback URL", () => {
+    const hls = "https://video.example.com/ready.m3u8";
+    const html = renderReviewListHtml([
+      { ...review, media: [{ ...media, playbackUrl: hls, url: hls }] },
+    ]);
+    expect(html).toContain(
+      `<video controls preload="metadata" playsinline><source src="${hls}" type="application/vnd.apple.mpegurl"></video>`,
+    );
+    expect(html.match(/<source /g)).toHaveLength(1);
   });
 
   it("escapes video, poster and image URLs", () => {

@@ -47,6 +47,14 @@ function recordingFetch(respond: (call: Call) => Response | Promise<Response>) {
   return { calls, fetchImpl };
 }
 
+function deferred() {
+  const settle: { resolve?: () => void } = {};
+  const promise = new Promise<void>((done) => {
+    settle.resolve = done;
+  });
+  return { promise, resolve: () => settle.resolve?.() };
+}
+
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
 
@@ -534,6 +542,44 @@ describe("createGraphqlCatalogResolver", () => {
     // Both IDs are cached as present (not missing).
     expect((await resolver.resolveProduct(TENANT, "1"))?.sku).toBe("SKU-1");
     expect(calls).toHaveLength(1);
+  });
+
+  it("drops an expired entry that finished fetching last before it evicts a live one", async () => {
+    let clock = 0;
+    const slowStarted = deferred();
+    const slowGate = deferred();
+    const { calls, fetchImpl } = recordingFetch(async (call) => {
+      const ids = call.body.variables?.ids as string[];
+      if (ids.includes("gid://shopify/Product/900001") && clock === 0) {
+        slowStarted.resolve();
+        await slowGate.promise;
+      }
+      return json({ data: { nodes: ids.map((id) => ({ id, title: id })) } });
+    });
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://store.example.com",
+      fetchImpl,
+      cacheTtlMs: 60_000,
+      now: () => clock,
+    });
+
+    const slow = resolver.resolveProduct(TENANT, "900001");
+    await slowStarted.promise;
+    clock = 50_000;
+    const ids = Array.from({ length: MAX_CATALOG_CACHE_ENTRIES - 1 }, (_, i) => String(i + 1));
+    await resolver.resolveProducts(TENANT, ids);
+    clock = 59_000;
+    slowGate.resolve();
+    await slow;
+
+    clock = 61_000;
+    await resolver.resolveProduct(TENANT, "900002");
+    const fetched = calls.length;
+    await resolver.resolveProducts(TENANT, ["1", "2", "900002"]);
+    expect(calls).toHaveLength(fetched);
+    await resolver.resolveProduct(TENANT, "900001");
+    expect(calls).toHaveLength(fetched + 1);
   });
 
   it("keeps at most MAX_CATALOG_CACHE_ENTRIES products, evicting the oldest first", async () => {
