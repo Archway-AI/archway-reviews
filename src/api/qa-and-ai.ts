@@ -4,7 +4,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
-import { findTenantByPublicKey } from "../store/tenants.ts";
+import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
   decodePathSegment,
   jsonResponse,
@@ -38,10 +38,8 @@ function publicCacheJson(body: unknown, productId: string): Response {
     "cache-control": "public, max-age=60, s-maxage=300",
     "x-content-type-options": "nosniff",
   };
-  if (isSafeKey(productId)) {
-    headers["surrogate-key"] = `product:${productId}`;
-    headers["cache-tag"] = headers["surrogate-key"];
-  }
+  headers["surrogate-key"] = `product:${productId}`;
+  headers["cache-tag"] = headers["surrogate-key"];
   return new Response(JSON.stringify(body), { status: 200, headers });
 }
 
@@ -101,8 +99,8 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
     if (!match || request.method !== (match[3] === "questions" ? "POST" : "GET")) return notFound();
     const publicKey = decodePathSegment(match[1] ?? "");
     const productId = decodePathSegment(match[2] ?? "");
-    if (!publicKey || !productId || publicKey.includes("\0") || productId.includes("\0"))
-      return notFound();
+    if (!publicKey || publicKey.includes("\0")) return notFound();
+    if (!productId || !isSafeKey(productId)) return jsonResponse(400, { error: "invalid_command" });
 
     try {
       if (match[3] === "questions") {
@@ -126,7 +124,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         ) {
           throw new ReviewError("invalid_command");
         }
-        const tenant = await findTenantByPublicKey(pool, publicKey);
+        const tenant = await findActiveTenantByPublicKey(pool, publicKey);
         if (!tenant) return notFound();
         return jsonResponse(
           201,
@@ -141,7 +139,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         );
       }
 
-      const tenant = await findTenantByPublicKey(pool, publicKey);
+      const tenant = await findActiveTenantByPublicKey(pool, publicKey);
       if (!tenant) return notFound();
       switch (match[3]) {
         case "qa":

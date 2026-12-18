@@ -60,6 +60,7 @@ function bearer(changes: Record<string, unknown> = {}, useEd = false, kid = useE
     sub: lead.id,
     tenant_id: tenantId,
     role: lead.role,
+    actor_kind: "person",
     exp: timestamp + 600,
     ...changes,
   });
@@ -141,6 +142,8 @@ describe("admin authentication", () => {
       { sub: "" },
       { role: "owner" },
       { actor_kind: "rule" },
+      { actor_kind: undefined },
+      { actor_kind: null },
     ]) {
       expect(await authenticate(request(bearer(claims)))).toBeNull();
     }
@@ -341,6 +344,9 @@ it("serves health, readiness, discovery and both admin credentials on a real lis
       ).status,
     ).toBe(200);
     expect((await get(path, { authorization: bearer({ tenant_id: id }) })).status).toBe(200);
+    expect(
+      (await get(path, { authorization: bearer({ tenant_id: id, actor_kind: undefined }) })).status,
+    ).toBe(401);
     const oversized = await fetch(`http://127.0.0.1:${port}/v1/mcp`, {
       method: "POST",
       body: Buffer.alloc(12 * 1024 * 1024 + 1),

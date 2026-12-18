@@ -1,6 +1,6 @@
 import { randomSecret, signedWebhook } from "@archwayai/host-kit/testing";
 import { randomBytes } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createReviewsAdminClient } from "../../apps/admin/src/client.ts";
 import { fetchCustomerOrderReviewStatus } from "../../extensions/customer-account-ui/src/OrderReviewsBlock.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
@@ -84,8 +84,16 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
         body: string;
         headers: Record<string, string>;
       }> = [];
+      let billingSessionLive = false;
       const deps = composeReviewsApp(w.pool, config, w.clock, {
         couponProvider,
+        resolveShopSession: async () =>
+          billingSessionLive
+            ? {
+                graphqlEndpoint: "https://w5-pilot.myshopify.com/admin/api/{version}/graphql.json",
+                accessToken: "w5-billing-token",
+              }
+            : null,
         outboundWebhookResolveHostIps: async () => ["93.184.216.34"],
         outboundWebhookTransport: async (req) => {
           deliveredWebhooks.push({
@@ -208,17 +216,45 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
           },
         },
       });
-      expect(
-        (
-          await app(
-            new Request(`${baseEnv.APP_BASE_URL}/v1/webhooks/shopify`, {
-              method: "POST",
-              headers: subWh.headers,
-              body: subWh.body,
-            }),
-          )
-        ).status,
-      ).toBe(200);
+      const deliverSubscriptionUpdate = () =>
+        app(
+          new Request(`${baseEnv.APP_BASE_URL}/v1/webhooks/shopify`, {
+            method: "POST",
+            headers: subWh.headers,
+            body: subWh.body,
+          }),
+        );
+      expect((await deliverSubscriptionUpdate()).status).toBe(503);
+      expect((await deps.billing.getSubscription(tenant.id)).subscription.planTier).toBe("starter");
+
+      billingSessionLive = true;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          Response.json({
+            data: {
+              currentAppInstallation: {
+                activeSubscriptions: [
+                  {
+                    id: "gid://shopify/AppSubscription/8811",
+                    name: shopifySubscriptionName("growth", "monthly"),
+                    status: "ACTIVE",
+                    test: false,
+                    currentPeriodEnd: "2027-01-15T00:00:00Z",
+                  },
+                ],
+              },
+            },
+          }),
+        ),
+      );
+      try {
+        expect((await deliverSubscriptionUpdate()).status).toBe(200);
+      } finally {
+        vi.unstubAllGlobals();
+        billingSessionLive = false;
+      }
+      expect((await deps.billing.getSubscription(tenant.id)).subscription.planTier).toBe("growth");
 
       // Register outbound webhook endpoint BEFORE publishing / issuing coupon so automatic lifecycle events enqueue!
       const hookCreateRes = await app(

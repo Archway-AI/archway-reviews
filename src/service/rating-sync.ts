@@ -7,6 +7,7 @@ import { createProductQueue } from "./product-queue.ts";
 import type { ReviewCore } from "./review-core.ts";
 
 export const REVALIDATE_TAG_CHUNK_SIZE = 20;
+const MAX_DRAIN_PAGES = 5;
 
 export interface HostMetafieldWritePayload {
   readonly tenantId: string;
@@ -139,6 +140,7 @@ async function recordSyncReceipt(
 export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSyncService {
   const { pool, clock, core } = deps;
   const serialized = createProductQueue();
+  const pendingDrains = new Map<string, { afterId: string; throughId: string }>();
 
   function syncProductRating(
     tenantId: string,
@@ -311,20 +313,25 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         return doneIds.length;
       }
 
-      const throughId = await withTenantTransaction(pool, tenantId, (db) =>
-        maxOpenOutboxId(db, tenantId),
-      );
+      const pending = pendingDrains.get(tenantId);
+      const throughId =
+        pending?.throughId ??
+        (await withTenantTransaction(pool, tenantId, (db) => maxOpenOutboxId(db, tenantId)));
       let done = 0;
-      let afterId: string | undefined;
-      for (;;) {
+      let afterId = pending?.afterId;
+      for (let page = 0; page < MAX_DRAIN_PAGES; page++) {
         const jobs = await core.outbox(tenantId, {
           open: true,
           throughId,
           ...(afterId === undefined ? {} : { afterId }),
         });
         if (jobs.length > 0) done += await drainPage(jobs);
-        if (jobs.length < DEFAULT_OUTBOX_LIST_LIMIT) break;
-        afterId = jobs.at(-1)!.id;
+        afterId = jobs.at(-1)?.id;
+        if (!afterId || afterId === throughId || jobs.length < DEFAULT_OUTBOX_LIST_LIMIT) {
+          pendingDrains.delete(tenantId);
+          break;
+        }
+        pendingDrains.set(tenantId, { afterId, throughId });
       }
       if (failures.length > 0) throw failures[0];
       return done;

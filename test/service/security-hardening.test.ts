@@ -57,6 +57,7 @@ import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { deletePreRedactionGrant } from "../../src/store/token-custody.ts";
 import { agent, createWorld, lead, reviewInput, type World } from "../support/world.ts";
+import { webhookLedgers } from "../support/webhook-ledgers.ts";
 
 const SHOPIFY_SECRET = "shpss_security_hardening_test_secret";
 
@@ -393,8 +394,8 @@ describe("PR #16 security audit hardening suite", () => {
     await w.pool.query("grant insert, update, delete on public.schema_migrations to reviews_app");
     await w.pool.query("grant update, delete on public.email_opt_out_inbox to reviews_app");
     await w.pool.query(
-      `grant update, delete on public.review_affiliation_change, public.review_affiliation_command
-       to reviews_app`,
+      `grant update, delete on public.review_affiliation_change, public.review_affiliation_command,
+       public.config_apply_receipt to reviews_app`,
     );
     await w.pool.query(script);
     await w.pool.query(script);
@@ -412,22 +413,47 @@ describe("PR #16 security audit hardening suite", () => {
          has_table_privilege('reviews_app', oid, 'update') as updatable,
          has_table_privilege('reviews_app', oid, 'delete') as deletable
        from pg_class where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace
-       order by relname`,
+       order by relname collate "C"`,
     );
     expect(rows.length).toBeGreaterThan(50);
     expect(rows.filter((r) => !r.readable)).toEqual([]);
     expect(rows.filter((r) => !r.insertable).map((r) => r.relname)).toEqual(["schema_migrations"]);
     expect(rows.filter((r) => !r.updatable).map((r) => r.relname)).toEqual([
+      "config_apply_receipt",
       "email_opt_out_inbox",
+      "erasure_tombstone",
+      "publish_policy",
+      "request_policy",
       "review_affiliation_command",
       "schema_migrations",
+      "tenant_profile_revision",
     ]);
     expect(rows.filter((r) => !r.deletable).map((r) => r.relname)).toEqual([
+      "config_apply_receipt",
+      "decision",
       "email_opt_out_inbox",
+      "erasure_tombstone",
+      "publish_policy",
+      "request_policy",
+      "review",
       "review_affiliation_change",
       "review_affiliation_command",
       "review_media_video_cleanup",
+      "review_revision",
       "schema_migrations",
+      "tenant",
+      "tenant_profile_revision",
+    ]);
+    const configReceipts = await w.pool.query<{ privilege: string; held: boolean }>(
+      `select privilege,
+         has_table_privilege('reviews_app', 'public.config_apply_receipt', privilege) as held
+       from unnest(array['select', 'insert', 'update', 'delete']) as privilege`,
+    );
+    expect(configReceipts.rows).toEqual([
+      { privilege: "select", held: true },
+      { privilege: "insert", held: true },
+      { privilege: "update", held: false },
+      { privilege: "delete", held: false },
     ]);
     const sequences = await w.pool.query(
       `select sequencename from pg_sequences
@@ -689,6 +715,7 @@ describe("PR #16 security audit hardening suite", () => {
       incentives,
       custody,
       clock: w.clock,
+      ...webhookLedgers(w),
     });
 
     const redactWh = signedShopifyWebhook({
@@ -895,6 +922,7 @@ describe("PR #16 security audit hardening suite", () => {
       cro,
       custody: createMemoryTokenCustody(),
       clock: w.clock,
+      ...webhookLedgers(w),
     });
     const redact = await bridge.receive(
       signedShopifyWebhook({
@@ -1141,6 +1169,7 @@ describe("PR #16 security audit hardening suite", () => {
       fetchImpl: graphqlFetch,
       custody: createMemoryTokenCustody(),
       clock: w.clock,
+      ...webhookLedgers(w),
     });
 
     await bridge.receive(
@@ -1739,6 +1768,7 @@ describe("PR #16 security audit hardening suite", () => {
       ratingSync,
       custody: createMemoryTokenCustody(),
       clock: w.clock,
+      ...webhookLedgers(w),
     });
 
     await bridge.receive(
@@ -1802,5 +1832,43 @@ describe("PR #16 security audit hardening suite", () => {
         )
       ).rows[0]?.done,
     ).not.toBeNull();
+  });
+
+  it("returns the canonical lower-case tenant id from admin S2S auth while the signature covers the id as sent", async () => {
+    const { parseAdminIdentity, signAdminS2SRequest, verifyAdminS2SRequest } =
+      await import("../../src/domain/s2s-auth.ts");
+    const tenantId = randomUUID();
+    const sent = tenantId.toUpperCase();
+    expect(parseAdminIdentity({ tenantId: sent, actorId: "lead-1", role: "lead" })?.tenantId).toBe(
+      tenantId,
+    );
+    const request = {
+      secret: "s2s-test-signing-input",
+      timestamp: 1_700_000_000,
+      method: "POST",
+      pathnameAndQuery: "/admin/reviews",
+      tenantId: sent,
+      actorId: "lead-1",
+      role: "lead" as const,
+      rawBody: "{}",
+    };
+    const signature = signAdminS2SRequest(request);
+    const identity = verifyAdminS2SRequest({
+      ...request,
+      signature,
+      now: new Date(1_700_000_000_000),
+    });
+    expect(identity).toEqual({
+      tenantId,
+      actor: { kind: "person", id: "lead-1", role: "lead" },
+    });
+    expect(
+      verifyAdminS2SRequest({
+        ...request,
+        tenantId,
+        signature,
+        now: new Date(1_700_000_000_000),
+      }),
+    ).toBeNull();
   });
 });

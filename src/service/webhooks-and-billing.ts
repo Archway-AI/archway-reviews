@@ -1,7 +1,6 @@
 // Outbound webhook endpoints + signed, SSRF-guarded, retried delivery; and plan billing with
 // Shopify `appSubscriptionCreate` checkout and entitlement resolution.
-import { request as nodeHttpsRequest } from "node:https";
-import { isIP } from "node:net";
+import type { request as nodeHttpsRequest } from "node:https";
 import type pg from "pg";
 import type { Actor } from "../domain/actor.ts";
 import {
@@ -37,9 +36,10 @@ import {
   signOutboundWebhookPayload,
   validateOutboundWebhookInput,
 } from "../domain/outbound-webhooks.ts";
-import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
+import { redactUrlQuery, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 import * as store from "../store/webhooks-and-billing.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -47,7 +47,12 @@ import {
   postAdminGraphql,
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
-import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
+import {
+  createPinnedHttpsTransport,
+  defaultResolveHostIps,
+  selectPinnedIp,
+  type PinnedHttpsTransport,
+} from "./pinned-https.ts";
 
 /** Key purpose for endpoint signing secrets stored encrypted at rest via tenant keyring. */
 export const OUTBOUND_WEBHOOK_SECRET_PURPOSE: KeyPurpose = "outbound_webhook_secret";
@@ -82,60 +87,11 @@ async function entitlementsIn(db: Db, tenantId: string): Promise<TenantEntitleme
 // Outbound webhook transport
 // ---------------------------------------------------------------------------------------------
 
-export interface WebhookTransportRequest {
-  readonly url: URL;
-  /** The validated public IP the socket must connect to (DNS-rebinding guard). */
-  readonly pinnedIp: string;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly body: string;
-  readonly timeoutMs: number;
-}
-/** Resolves with the HTTP status; rejects on network error or timeout. Never follows redirects. */
-export type WebhookTransport = (request: WebhookTransportRequest) => Promise<{ status: number }>;
-
-/**
- * POSTs over `node:https` with the TCP socket pinned to the validated IP while SNI, certificate
- * verification and the Host header stay bound to the URL hostname. Redirects are never followed:
- * a 3xx is returned as a failure status.
- */
-export function createPinnedHttpsTransport(
-  requestImpl: typeof nodeHttpsRequest = nodeHttpsRequest,
-): WebhookTransport {
-  return ({ url, pinnedIp, headers, body, timeoutMs }) => {
-    const hostname = url.hostname.replace(/^\[|\]$/g, "");
-    return new Promise((resolve, reject) => {
-      const req = requestImpl(
-        {
-          protocol: "https:",
-          hostname,
-          port: url.port ? Number(url.port) : 443,
-          path: `${url.pathname}${url.search}`,
-          method: "POST",
-          // SNI must be a DNS name; an IP-literal URL verifies against the certificate's IP SAN.
-          ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
-          headers: {
-            ...headers,
-            host: url.host,
-            "content-length": String(Buffer.byteLength(body, "utf8")),
-          },
-          agent: false,
-          timeout: timeoutMs,
-          signal: AbortSignal.timeout(timeoutMs),
-          lookup: pinnedLookup(pinnedIp),
-        },
-        (res) => {
-          const status = res.statusCode ?? 0;
-          if (typeof res.destroy === "function") res.destroy();
-          else res.resume();
-          resolve({ status });
-        },
-      );
-      req.on("timeout", () => req.destroy(new Error("timeout")));
-      req.on("error", reject);
-      req.end(body);
-    });
-  };
-}
+export {
+  createPinnedHttpsTransport,
+  type PinnedHttpsRequest as WebhookTransportRequest,
+  type PinnedHttpsTransport as WebhookTransport,
+} from "./pinned-https.ts";
 
 // ---------------------------------------------------------------------------------------------
 // Outbound webhook service
@@ -146,7 +102,7 @@ export interface OutboundWebhookServiceDeps {
   readonly keyring: Keyring;
   readonly clock: Clock;
   /** Test seam for the HTTP leg; DNS/SSRF checks still run before it is called. */
-  readonly transportImpl?: WebhookTransport;
+  readonly transportImpl?: PinnedHttpsTransport;
   readonly httpsRequestImpl?: typeof nodeHttpsRequest;
   readonly resolveHostIps?: (hostname: string) => Promise<readonly string[]>;
   readonly timeoutMs?: number;
@@ -249,7 +205,8 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
   return {
     async listEndpoints(tenantId: string, actor: Actor) {
       person(actor);
-      return run(tenantId, (db) => store.listEndpoints(db, tenantId));
+      const endpoints = await run(tenantId, (db) => store.listEndpoints(db, tenantId));
+      return endpoints.map((endpoint) => ({ ...endpoint, url: redactUrlQuery(endpoint.url) }));
     },
 
     /** Returns the plaintext signing secret exactly once; only ciphertext is stored. */
@@ -330,6 +287,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
       const shaped = prepareOutboundPayload(topic, event.payload);
       if (!shaped.ok) throw new ReviewError("invalid_content", { reason: shaped.error });
       const enqueued = await run(tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         if (!hasCapability(await entitlementsIn(db, tenantId), "outboundWebhooks")) return 0;
         return store.enqueueDeliveries(
           db,
@@ -367,9 +325,8 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
         const workerCount = Math.min(DISPATCH_CONCURRENCY, rows.length);
         const workers = Array.from({ length: workerCount }, async () => {
           while (true) {
-            const idx = cursor++;
-            if (idx >= rows.length) break;
-            const row = rows[idx]!;
+            const row = rows[cursor++];
+            if (!row) break;
             const now = clock.now();
             const outcome = row.enabled
               ? await attempt(tenantId, row, now)
@@ -441,7 +398,7 @@ export function planFromShopifySubscriptionName(
 ): { planTier: PlanTier; billingInterval: BillingInterval } | null {
   const match = /^Archway Reviews (\w+) \((monthly|annual)\)$/.exec(name.trim());
   if (!match) return null;
-  const tier = match[1]!.toLowerCase();
+  const tier = match[1]?.toLowerCase();
   return isPlanTier(tier) && isBillingInterval(match[2])
     ? { planTier: tier, billingInterval: match[2] }
     : null;
@@ -604,7 +561,9 @@ export function createBillingService(deps: {
      *
      * Guards against two billing hazards:
      * 1. Unapproved `pending` notifications never unlock the requested tier or overwrite current entitlements.
-     * 2. Obsolete terminal notifications from a replaced `externalSubscriptionId` never downgrade an active replacement.
+     * 2. A `cancelled` or `frozen` notification that names an external subscription only applies to
+     *    the subscription held under that same id. It never downgrades a replacement, and never the
+     *    default trial, which has no external id.
      */
     async recordSubscriptionUpdate(tenantId: string, input: unknown) {
       const parsed = parseSubscriptionUpdate(input);
@@ -612,23 +571,14 @@ export function createBillingService(deps: {
       const update = parsed.value;
       const row = await run(tenantId, async (db) => {
         const current = await store.lockSubscription(db, tenantId);
-        // Never grant or overwrite effective entitlements on an unapproved PENDING subscription.
         if (update.status === "pending") {
           return current;
         }
-        // Ignore stale terminal notifications belonging to an older/replaced subscription ID.
-        const currentIsLive =
-          current !== null &&
-          (current.status === "active" ||
-            current.status === "past_due" ||
-            (current.status === "trial" && current.externalSubscriptionId !== null));
         const incomingIsNonActive = update.status === "cancelled" || update.status === "frozen";
         if (
-          currentIsLive &&
           incomingIsNonActive &&
-          current.externalSubscriptionId !== null &&
           update.externalSubscriptionId !== null &&
-          current.externalSubscriptionId !== update.externalSubscriptionId
+          current?.externalSubscriptionId !== update.externalSubscriptionId
         ) {
           return current;
         }
@@ -639,7 +589,6 @@ export function createBillingService(deps: {
           clock.now(),
         );
       });
-      if (!row && update.status !== "pending") throw new ReviewError("not_found");
       return view(row);
     },
 

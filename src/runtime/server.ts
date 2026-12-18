@@ -29,11 +29,12 @@ import { ReviewError } from "../domain/errors.ts";
 import { MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import type { ProtectedResourceConfig } from "../domain/s2s-auth.ts";
-import { isUuid } from "../domain/uuid.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { createAiProviders } from "../service/ai-providers.ts";
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
+import { createReviewsConfigService } from "../service/config-v1.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
 import { createHostWebhookBridge } from "../service/host-bridge.ts";
 import {
@@ -93,6 +94,7 @@ import {
   tenantExists,
 } from "../store/tenants.ts";
 import { createPostgresTokenCustody, deletePreRedactionGrant } from "../store/token-custody.ts";
+import { createPostgresDeliveryLog, createPostgresReplayLedger } from "../store/webhook-ledger.ts";
 import { parseRuntimeConfig, type RuntimeConfig } from "./config.ts";
 
 const GRANT_GONE: ReadonlySet<RefreshError> = new Set(["no_token", "refresh_token_expired"]);
@@ -212,7 +214,7 @@ async function toRequest(req: IncomingMessage, origin: string): Promise<Request 
 function isPublicStorefrontRead(path: string): boolean {
   return (
     path.startsWith("/v1/public/") ||
-    /^\/v1\/(?!admin\/|collect\/|feeds\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
+    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
       path,
     )
   );
@@ -521,11 +523,11 @@ export function composeReviewsApp(
         shopId: install.deployment,
       });
       if (!parsedKey.ok) return null;
+      const parsedShop = parseShopDomain(install.shopDomain);
+      if (!parsedShop.ok) return null;
       const grant = { tenant: parsedKey.value, app: "reviews" } as const;
       let token;
       if (shopifyRefresher) {
-        const parsedShop = parseShopDomain(install.shopDomain);
-        if (!parsedShop.ok) return null;
         const fresh = await shopifyRefresher.ensureFresh(grant, parsedShop.value);
         if (!fresh.ok) {
           if (GRANT_GONE.has(fresh.error)) return null;
@@ -542,7 +544,7 @@ export function composeReviewsApp(
         }
       }
       return {
-        graphqlEndpoint: `https://${install.shopDomain}/admin/api/{version}/graphql.json`,
+        graphqlEndpoint: `https://${parsedShop.value}/admin/api/{version}/graphql.json`,
         accessToken: token.accessToken.reveal(),
       };
     });
@@ -871,6 +873,8 @@ export function composeReviewsApp(
     resolveShopSession,
     billingTestMode: config.billingTestMode,
     custody,
+    deliveries: createPostgresDeliveryLog({ pool, clock }),
+    replays: createPostgresReplayLedger({ pool, clock }),
   };
   const webhooks = {
     ...(hosts.shopify && !adapters.webhooks?.shopify
@@ -967,6 +971,7 @@ export function composeReviewsApp(
       ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }
       : {}),
   });
+  const configV1 = createReviewsConfigService({ pool, clock, keyring });
   const mcp = createReviewsMcpServer({
     core,
     cro,
@@ -979,6 +984,7 @@ export function composeReviewsApp(
     incentives,
     outboundWebhooks,
     billing,
+    configV1,
     ...aiProviders,
   });
   return {
@@ -997,6 +1003,7 @@ export function composeReviewsApp(
     incentives,
     outboundWebhooks,
     billing,
+    configV1,
     retailSyndicationDelivery,
     deleteHostGrant,
     ...(shopAppSync ? { shopAppSync } : {}),
@@ -1040,29 +1047,31 @@ export function composeReviewsApp(
       const tenant = key && (await findActiveTenantByPublicKey(pool, key));
       return tenant ? { tenantId: tenant.id, signingSecret: tenantSecret(tenant.id) } : null;
     },
-    async resolveCommerceCheckoutTenant(request: Request) {
-      const clientId = request.headers.get("x-archway-client-id")?.trim();
-      const orgId = request.headers.get("x-archway-org-id")?.trim();
-      if (!clientId || !orgId) return null;
-      if (commerce) {
-        const expected = Buffer.from(commerce.clientId, "utf8");
-        const provided = Buffer.from(clientId, "utf8");
-        if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) {
-          return null;
+    ...(commerce
+      ? {
+          async resolveCommerceCheckoutTenant(request: Request) {
+            const clientId = request.headers.get("x-archway-client-id")?.trim();
+            const orgId = request.headers.get("x-archway-org-id")?.trim();
+            if (!clientId || !orgId) return null;
+            const expected = Buffer.from(commerce.clientId, "utf8");
+            const provided = Buffer.from(clientId, "utf8");
+            if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) {
+              return null;
+            }
+            const orgUuid = isUuid(orgId) ? orgId : null;
+            const { rows } = await pool.query<{ tenant_id: string }>(
+              `select tenant_id from resolve_installed_commerce_tenant($1, $2)`,
+              [orgId, orgUuid],
+            );
+            const tenantId = rows[0]?.tenant_id;
+            if (!tenantId) return null;
+            if (commerce.orgId && canonicalUuid(tenantId) !== canonicalUuid(commerce.orgId)) {
+              return null;
+            }
+            return { tenantId, signingSecret: commerce.clientSecret };
+          },
         }
-      }
-      const orgUuid = isUuid(orgId) ? orgId : null;
-      const { rows } = await pool.query<{ tenant_id: string }>(
-        `select tenant_id from resolve_installed_commerce_tenant($1, $2)`,
-        [orgId, orgUuid],
-      );
-      const tenantId = rows[0]?.tenant_id;
-      if (!tenantId) return null;
-      return {
-        tenantId,
-        signingSecret: commerce ? commerce.clientSecret : tenantSecret(tenantId),
-      };
-    },
+      : {}),
   } satisfies ServerDeps;
 }
 

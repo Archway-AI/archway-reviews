@@ -92,7 +92,8 @@ export async function upsertRequestOrder(
        has_marketing_consent = excluded.has_marketing_consent,
        is_test_order = excluded.is_test_order,
        items = case when jsonb_array_length(excluded.items) > 0 then excluded.items else review_request_order.items end,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at
+     where review_request_order.revoked_at is null`,
     [
       input.tenantId,
       input.orderId,
@@ -114,6 +115,7 @@ export async function readRequestOrder(
   db: Pick<Db, "query">,
   tenantId: string,
   orderId: string,
+  lock?: "share",
 ): Promise<ReviewRequestOrderRow | undefined> {
   const { rows } = await db.query<ReviewRequestOrderRow>(
     `select
@@ -133,7 +135,7 @@ export async function readRequestOrder(
        revoked_at as "revokedAt",
        items
      from review_request_order
-     where tenant_id = $1 and order_id = $2`,
+     where tenant_id = $1 and order_id = $2${lock ? " for share" : ""}`,
     [tenantId, orderId],
   );
   return rows[0];

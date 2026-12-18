@@ -5,8 +5,13 @@ import { isRecord } from "./policy.ts";
 import { lintMerchantReply } from "./reply-lint.ts";
 
 const HTML = /<\s*(?:\/?\s*[a-z]|!|\?)/i;
+const LINK = /(?:https?:\/\/|www\.|\[[^\]]+\]\([^)]+\))/i;
 const PHONE = /\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6}/u;
 const PHONE_GLOBAL = /\+?\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6,}/gu;
+
+function normalizeForChecks(text: string): string {
+  return text.normalize("NFKC").replace(/\p{Cf}/gu, "");
+}
 
 function isEmailToken(token: string): boolean {
   let pos = token.indexOf("@");
@@ -26,9 +31,9 @@ function isEmailToken(token: string): boolean {
 function containsEmail(text: string): boolean {
   let i = 0;
   while (i < text.length) {
-    while (i < text.length && /\s/.test(text[i]!)) i++;
+    while (i < text.length && /\s/.test(text.charAt(i))) i++;
     const start = i;
-    while (i < text.length && !/\s/.test(text[i]!)) i++;
+    while (i < text.length && !/\s/.test(text.charAt(i))) i++;
     if (i > start && isEmailToken(text.slice(start, i))) return true;
   }
   return false;
@@ -39,10 +44,10 @@ function redactEmailsLinear(text: string): string {
   let i = 0;
   while (i < text.length) {
     const wsStart = i;
-    while (i < text.length && /\s/.test(text[i]!)) i++;
+    while (i < text.length && /\s/.test(text.charAt(i))) i++;
     if (i > wsStart) out += text.slice(wsStart, i);
     const tokStart = i;
-    while (i < text.length && !/\s/.test(text[i]!)) i++;
+    while (i < text.length && !/\s/.test(text.charAt(i))) i++;
     if (i > tokStart) {
       const token = text.slice(tokStart, i);
       if (!isEmailToken(token)) {
@@ -67,13 +72,13 @@ export function safeText(raw: unknown, min: number, max: number, multiline = fal
     invalid("invalid_text");
   const text = raw.trim();
   if (text.length < min || text.length > max) invalid("text_length");
-  if (containsEmail(text.normalize("NFKC"))) invalid("email_not_allowed");
+  if (containsEmail(normalizeForChecks(text))) invalid("email_not_allowed");
   return text;
 }
 
 /** Strips emails and phone-like digit sequences before sending review text to an external AI model. */
 export function redactPiiForAi(text: string): string {
-  return redactEmailsLinear(text.normalize("NFKC")).replace(PHONE_GLOBAL, "[redacted]");
+  return redactEmailsLinear(normalizeForChecks(text)).replace(PHONE_GLOBAL, "[redacted]");
 }
 
 export function validateQuestionBody(raw: unknown): string {
@@ -135,6 +140,8 @@ export function validateReviewAttributes(attrs: unknown): ReviewAttribute[] {
   });
 }
 
+export const MAX_SUMMARY_REVIEWS = 200;
+
 export interface SummaryReview {
   readonly id: string;
   readonly revision: number;
@@ -165,11 +172,17 @@ export interface SummaryOutput {
   readonly modelId: string;
 }
 
-function aiText(raw: unknown, min: number, max: number, allowPhone = false): string {
-  const text = safeText(raw, min, max);
-  const normalized = text.normalize("NFKC");
+function aiText(
+  raw: unknown,
+  min: number,
+  max: number,
+  kind: "summary" | "draft" | "model" = "summary",
+): string {
+  const text = safeText(raw, min, max, kind === "draft");
+  const normalized = normalizeForChecks(text);
   if (HTML.test(normalized)) invalid("html_not_allowed");
-  if (!allowPhone && PHONE.test(normalized)) invalid("phone_not_allowed");
+  if (LINK.test(normalized)) invalid("url_not_allowed");
+  if (kind !== "model" && PHONE.test(normalized)) invalid("phone_not_allowed");
   return text;
 }
 
@@ -202,14 +215,11 @@ export function validateBalancedAiSummary(
     summaryText: aiText(output.summaryText, 20, 800),
     positiveThemes: validateThemes(output.positiveThemes, positiveCount),
     criticalThemes: validateThemes(output.criticalThemes, criticalCount),
-    modelId: aiText(output.modelId, 1, 256, true),
+    modelId: aiText(output.modelId, 1, 256, "model"),
   };
 }
 
 export function validateAiDraftReply(raw: unknown) {
-  const draftBody = safeText(raw, 1, 5000, true);
-  const normalized = draftBody.normalize("NFKC");
-  if (HTML.test(normalized)) invalid("html_not_allowed");
-  if (PHONE.test(normalized)) invalid("phone_not_allowed");
+  const draftBody = aiText(raw, 1, 5000, "draft");
   return { draftBody, lint: lintMerchantReply(draftBody), requiresHumanApproval: true as const };
 }

@@ -62,7 +62,7 @@ export interface ScreeningFinding {
 
 const PROFANITY = /\b(?:shit\w*|fuck\w*|bitch\w*|asshole\w*|cunt\w*|bastard\w*)\b/gi;
 const EMAIL = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}/g;
-const PHONE = /\+?\d[\d\s().-]{7,}\d/g;
+const PHONE = /\+?\d(?:[\s().-]*\d){7,}/g;
 const LINK = /\bhttps?:\/\/\S+|\bwww\.\S+/gi;
 
 export function runScreening(

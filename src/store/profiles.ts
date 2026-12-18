@@ -1,18 +1,24 @@
 import type { RequestPolicyConfig, ReviewsProfileV1 } from "../domain/reviews-profile.ts";
-import { profileSha256 } from "../domain/reviews-profile.ts";
+import { normalizeStoredProfile, profileSha256 } from "../domain/reviews-profile.ts";
 import type { Db } from "./db.ts";
 
-export interface ProfileRevisionRow {
+export interface ProfileRevisionRow<Profile = ReviewsProfileV1> {
   readonly version: number;
-  readonly profile: ReviewsProfileV1;
+  readonly profile: Profile;
   readonly profileSha256: string;
+}
+
+function normalizeRevision(
+  row: ProfileRevisionRow<unknown> | undefined,
+): ProfileRevisionRow | undefined {
+  return row && { ...row, profile: normalizeStoredProfile(row.profile) };
 }
 
 export async function activeProfileRevision(
   db: Pick<Db, "query">,
   tenantId: string,
 ): Promise<ProfileRevisionRow | undefined> {
-  const { rows } = await db.query<ProfileRevisionRow>(
+  const { rows } = await db.query<ProfileRevisionRow<unknown>>(
     `select version, profile, profile_sha256 as "profileSha256"
      from tenant_profile_revision
      where tenant_id = $1
@@ -20,7 +26,7 @@ export async function activeProfileRevision(
      limit 1`,
     [tenantId],
   );
-  return rows[0];
+  return normalizeRevision(rows[0]);
 }
 
 export async function readProfileRevision(
@@ -28,13 +34,13 @@ export async function readProfileRevision(
   tenantId: string,
   version: number,
 ): Promise<ProfileRevisionRow | undefined> {
-  const { rows } = await db.query<ProfileRevisionRow>(
+  const { rows } = await db.query<ProfileRevisionRow<unknown>>(
     `select version, profile, profile_sha256 as "profileSha256"
      from tenant_profile_revision
      where tenant_id = $1 and version = $2`,
     [tenantId, version],
   );
-  return rows[0];
+  return normalizeRevision(rows[0]);
 }
 
 export async function insertProfileRevision(

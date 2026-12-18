@@ -503,7 +503,10 @@ export async function refreshDailyRollupsSql(
   db: Pick<Db, "query">,
   tenantId: string,
   now: Date,
+  { fullBackfill = false }: { fullBackfill?: boolean } = {},
 ): Promise<number> {
+  const since = new Date(now.getTime() - 14 * 86_400_000);
+  since.setUTCHours(0, 0, 0, 0);
   const { rowCount } = await db.query(
     `with exp_days as (
        select
@@ -513,7 +516,7 @@ export async function refreshDailyRollupsSql(
          max(currency_code) as currency_code,
          count(*)::int as sessions
        from checkout_cro_exposure
-       where tenant_id = $1
+       where tenant_id = $1 and exposed_at >= $3
        group by experiment_id, variant_key, (exposed_at at time zone 'UTC')::date
      ),
      ord_days as (
@@ -526,7 +529,7 @@ export async function refreshDailyRollupsSql(
          coalesce(sum(order_total_cents), 0)::bigint as revenue_cents,
          coalesce(sum(order_total_cents::numeric * order_total_cents::numeric), 0) as revenue_sq_sum
        from checkout_cro_order_attribution
-       where tenant_id = $1
+       where tenant_id = $1 and attributed_at >= $3
        group by experiment_id, variant_key, (attributed_at at time zone 'UTC')::date
      ),
      merged as (
@@ -556,7 +559,7 @@ export async function refreshDailyRollupsSql(
        revenue_cents = excluded.revenue_cents,
        revenue_sq_sum = excluded.revenue_sq_sum,
        updated_at = excluded.updated_at`,
-    [tenantId, now],
+    [tenantId, now, fullBackfill ? "-infinity" : since],
   );
   return rowCount ?? 0;
 }

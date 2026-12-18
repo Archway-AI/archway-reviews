@@ -44,14 +44,15 @@ const queueItem = {
 
 const buttons = (html: string): { label: string; disabled: boolean }[] =>
   [...html.matchAll(/<button([^>]*)>([\s\S]*?)<\/button>/g)].map((m) => ({
-    label: m[2]!.replaceAll("<!-- -->", ""),
-    disabled: /\sdisabled(=|\s|$)/.test(m[1]!),
+    label: (m[2] ?? "").replaceAll("<!-- -->", ""),
+    disabled: /\sdisabled(=|\s|$)/.test(m[1] ?? ""),
   }));
 
 interface RecordedCall {
   readonly url: string;
   readonly method: string;
   readonly headers: Record<string, string>;
+  readonly redirect: RequestRedirect | undefined;
   readonly body: unknown;
 }
 
@@ -63,6 +64,7 @@ function mockFetch(responses: readonly { status: number; body: unknown }[]) {
       url,
       method: init.method ?? "GET",
       headers: init.headers as Record<string, string>,
+      redirect: init.redirect,
       body: typeof init.body === "string" ? JSON.parse(init.body) : undefined,
     });
     const r = responses[Math.min(i, responses.length - 1)] ?? { status: 200, body: {} };
@@ -272,13 +274,13 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
       changes: [{ op: "change" as const, path: "/x", before: 1, after: 2 }],
     };
     const applyButton = (html: string) =>
-      buttons(html).find((b) => b.label.includes("Apply Profile"))!;
-    expect(applyButton(renderToStaticMarkup(<ProfileConfigDiffPanel {...plan} />)).disabled).toBe(
+      buttons(html).find((b) => b.label.includes("Apply Profile"));
+    expect(applyButton(renderToStaticMarkup(<ProfileConfigDiffPanel {...plan} />))?.disabled).toBe(
       true,
     );
     expect(
       applyButton(renderToStaticMarkup(<ProfileConfigDiffPanel {...plan} onApply={() => {}} />))
-        .disabled,
+        ?.disabled,
     ).toBe(false);
 
     // ReviewsAdminApp forwards onPublish / onReject / onApplyProfile to the panels.
@@ -946,12 +948,17 @@ describe("Embedded admin transport", () => {
     });
     expect(calls[0]).toMatchObject({
       method: "POST",
+      redirect: "error",
       url: "https://example.com/v1/admin/moderation/items/rev%2F1/media/med%2F1/decide",
       body: { action: "reject" },
     });
 
     // Authenticated binary preview helper sends auth headers to the admin preview route.
-    const binaryCalls: Array<{ url: string; auth: string | undefined }> = [];
+    const binaryCalls: Array<{
+      url: string;
+      auth: string | undefined;
+      redirect: RequestRedirect | undefined;
+    }> = [];
     const binaryClient = createReviewsAdminClient({
       baseUrl: "https://example.com",
       getHeaders: async () => ({ authorization: "Bearer preview-tok" }),
@@ -959,6 +966,7 @@ describe("Embedded admin transport", () => {
         binaryCalls.push({
           url,
           auth: (init?.headers as Record<string, string> | undefined)?.authorization,
+          redirect: init?.redirect,
         });
         return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
           status: 200,
@@ -973,6 +981,7 @@ describe("Embedded admin transport", () => {
       {
         url: "https://example.com/v1/admin/moderation/items/rev%2F1/media/med%2F1",
         auth: "Bearer preview-tok",
+        redirect: "error",
       },
     ]);
   });

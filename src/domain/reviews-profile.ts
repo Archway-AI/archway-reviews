@@ -81,8 +81,7 @@ export interface WidgetsConfig {
 export interface RatingBannerBlockSpec {
   readonly type: "rating_banner";
   readonly verifiedOnly?: boolean;
-  readonly scoreMode: "live" | "fixed";
-  readonly fallbackScore?: string;
+  readonly scoreMode: "live";
   readonly minReviewsToShow: number;
   readonly countFormat: "exact" | "rounded_floor_plus";
   readonly countFloorStep?: number;
@@ -794,6 +793,12 @@ function parseWidgetsConfig(raw: unknown, base: WidgetsConfig, issues: string[])
   };
 }
 
+export function isRatingBannerLabel(template: string): boolean {
+  if (!template.includes("{count}")) return false;
+  const literal = template.replace(/\{(?:count|score)\}/g, "");
+  return !/\p{N}/u.test(literal) && !/\p{N}/u.test(literal.normalize("NFKC"));
+}
+
 function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): CheckoutCroBlockSpec {
   if (!isRecord(raw) || typeof raw.type !== "string") {
     issues.push(`${prefix} must be a typed block object`);
@@ -811,7 +816,6 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
           "type",
           "verifiedOnly",
           "scoreMode",
-          "fallbackScore",
           "minReviewsToShow",
           "countFormat",
           "countFloorStep",
@@ -830,18 +834,13 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
       if (raw.verifiedOnly !== undefined && typeof raw.verifiedOnly !== "boolean") {
         issues.push(`${prefix}.verifiedOnly must be boolean`);
       }
-      const scoreMode = raw.scoreMode ?? "live";
-      if (scoreMode !== "live" && scoreMode !== "fixed") {
-        issues.push(`${prefix}.scoreMode must be 'live' or 'fixed'`);
+      if (raw.scoreMode !== undefined && raw.scoreMode !== "live") {
+        issues.push(`${prefix}.scoreMode must be 'live'`);
       }
-      const fallbackScore =
-        raw.fallbackScore === undefined
-          ? undefined
-          : checkPlainText(raw.fallbackScore, 1, 10, `${prefix}.fallbackScore`, issues);
       const minReviewsToShow =
         raw.minReviewsToShow === undefined
           ? 1
-          : checkIntRange(raw.minReviewsToShow, 0, 100_000, `${prefix}.minReviewsToShow`, issues);
+          : checkIntRange(raw.minReviewsToShow, 1, 100_000, `${prefix}.minReviewsToShow`, issues);
       const countFormat = raw.countFormat ?? "exact";
       if (countFormat !== "exact" && countFormat !== "rounded_floor_plus") {
         issues.push(`${prefix}.countFormat must be 'exact' or 'rounded_floor_plus'`);
@@ -862,6 +861,9 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
         `${prefix}.labelTemplate`,
         issues,
       );
+      if (!isRatingBannerLabel(labelTemplate)) {
+        issues.push(`${prefix}.labelTemplate must contain {count} and no literal numerals`);
+      }
       const backgroundColor = checkHex(raw.backgroundColor, `${prefix}.backgroundColor`, issues);
       const backgroundEndColor = checkOptionalHex(
         raw.backgroundEndColor,
@@ -873,8 +875,7 @@ function parseBlockSpec(raw: unknown, prefix: string, issues: string[]): Checkou
       return {
         type: "rating_banner",
         ...(typeof raw.verifiedOnly === "boolean" ? { verifiedOnly: raw.verifiedOnly } : {}),
-        scoreMode: scoreMode === "fixed" ? "fixed" : "live",
-        ...(fallbackScore !== undefined ? { fallbackScore } : {}),
+        scoreMode: "live",
         minReviewsToShow,
         countFormat: countFormat === "rounded_floor_plus" ? "rounded_floor_plus" : "exact",
         ...(countFloorStep !== undefined ? { countFloorStep } : {}),
@@ -1024,6 +1025,7 @@ function parseCheckoutCro(
   raw: unknown,
   base: CheckoutCroConfig,
   issues: string[],
+  parseBlock: typeof parseBlockSpec,
 ): CheckoutCroConfig {
   if (raw === undefined) return base;
   if (!isRecord(raw)) {
@@ -1063,7 +1065,7 @@ function parseCheckoutCro(
         const slot = parseSlot(entry.slot, `${p}.slot`, issues);
         const order = checkIntRange(entry.order, 1, 100, `${p}.order`, issues);
         if (typeof entry.enabled !== "boolean") issues.push(`${p}.enabled must be boolean`);
-        const block = parseBlockSpec(entry.block, `${p}.block`, issues);
+        const block = parseBlock(entry.block, `${p}.block`, issues);
         return { id, slot, order, enabled: Boolean(entry.enabled), block };
       });
     }
@@ -1179,7 +1181,7 @@ function parseCheckoutCro(
                   if (seenVBlockIds.has(id)) issues.push(`${bp}.id '${id}' is duplicated`);
                   seenVBlockIds.add(id);
                   const order = checkIntRange(b.order, 1, 100, `${bp}.order`, issues);
-                  const block = parseBlockSpec(b.block, `${bp}.block`, issues);
+                  const block = parseBlock(b.block, `${bp}.block`, issues);
                   return { id, order, block };
                 })
                 .toSorted((a, b) => a.order - b.order || compareCodeUnits(a.id, b.id));
@@ -1231,9 +1233,10 @@ function parseCheckoutCro(
   return { blocks, experiments };
 }
 
-export function parseProfile(
+function parseProfileWithBlocks(
   raw: unknown,
-  base: ReviewsProfileV1 = DEFAULT_REVIEWS_PROFILE,
+  base: ReviewsProfileV1,
+  parseBlock: typeof parseBlockSpec,
 ): ReviewsProfileV1 {
   const secretFindings = scanSecretsAndPii(raw);
   if (secretFindings.length > 0) {
@@ -1273,7 +1276,7 @@ export function parseProfile(
   const requestPolicy = parseRequestPolicy(raw.requestPolicy, base.requestPolicy);
   const host = parseHostBinding(raw.host, base.host, issues);
   const widgets = parseWidgetsConfig(raw.widgets, base.widgets, issues);
-  const checkoutCro = parseCheckoutCro(raw.checkoutCro, base.checkoutCro, issues);
+  const checkoutCro = parseCheckoutCro(raw.checkoutCro, base.checkoutCro, issues, parseBlock);
 
   if (issues.length > 0) failInvalid(issues);
 
@@ -1285,6 +1288,31 @@ export function parseProfile(
     widgets,
     checkoutCro,
   };
+}
+
+export function parseProfile(
+  raw: unknown,
+  base: ReviewsProfileV1 = DEFAULT_REVIEWS_PROFILE,
+): ReviewsProfileV1 {
+  return parseProfileWithBlocks(raw, base, parseBlockSpec);
+}
+
+export function normalizeStoredProfile(raw: unknown): ReviewsProfileV1 {
+  return parseProfileWithBlocks(raw, DEFAULT_REVIEWS_PROFILE, (block, prefix, issues) => {
+    if (!isRecord(block) || block.type !== "rating_banner") {
+      return parseBlockSpec(block, prefix, issues);
+    }
+    const banner = { ...block };
+    delete banner.fallbackScore;
+    if (banner.scoreMode === "fixed") banner.scoreMode = "live";
+    if (typeof banner.minReviewsToShow === "number" && banner.minReviewsToShow < 1) {
+      banner.minReviewsToShow = 1;
+    }
+    if (typeof banner.labelTemplate !== "string" || !isRatingBannerLabel(banner.labelTemplate)) {
+      banner.labelTemplate = "{count} reviews";
+    }
+    return parseBlockSpec(banner, prefix, issues);
+  });
 }
 
 export function validateProfile(raw: unknown): ReviewsProfileV1 {

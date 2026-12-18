@@ -7,12 +7,16 @@ import {
   canonicalJson,
   diffProfile,
   exportProfile,
+  normalizeStoredProfile,
   parseProfile,
   validateProfile,
   type ReviewsProfileV1,
 } from "../../src/domain/reviews-profile.ts";
 
 const TENANT_ID = "11111111-1111-4111-8111-111111111111";
+const schema = JSON.parse(
+  readFileSync(join(import.meta.dirname, "../../schemas/reviews-profile.v1.schema.json"), "utf8"),
+);
 
 const pilotFixture = JSON.parse(
   readFileSync(
@@ -163,8 +167,79 @@ describe("reviews-profile.json domain contract", () => {
     expect(() => withIcon(url)).toThrow("profile_invalid");
   });
 
+  it.each([
+    { scoreMode: "fixed" },
+    { fallbackScore: "4.9" },
+    { minReviewsToShow: 0 },
+    { labelTemplate: "Verified Reviews" },
+    { labelTemplate: "50,000+ Verified Reviews" },
+    { labelTemplate: "{count} Reviews. Rated 5 stars" },
+    ...["４.９", "٤٫٩", "⁵", "①", "Ⅴ", "㋀"].map((value) => ({
+      labelTemplate: `{count} Reviews. Rated ${value} stars`,
+    })),
+  ])("rejects static rating banner claims %j", (override) => {
+    const { checkoutCro } = parseProfile(pilotFixture);
+    const blocks = checkoutCro.blocks.map((entry) =>
+      entry.block.type === "rating_banner"
+        ? { ...entry, block: { ...entry.block, ...override } }
+        : entry,
+    );
+    expect(() => parseProfile({ ...DEFAULT_REVIEWS_PROFILE, checkoutCro: { blocks } })).toThrow(
+      "profile_invalid",
+    );
+  });
+
+  it("upgrades stored experiment banners without changing the original proposal", () => {
+    const banner = parseProfile(pilotFixture).checkoutCro.blocks[0]?.block;
+    const block = {
+      ...banner,
+      scoreMode: "fixed",
+      fallbackScore: "4.9",
+      minReviewsToShow: 0,
+      labelTemplate: "{count} reviews · Ⅴ stars",
+    };
+    const variant = {
+      variantKey: "treatment",
+      weight: 100,
+      blocks: [{ id: "rating", order: 1, block }],
+    };
+    const experiment = {
+      experimentId: "test",
+      name: "Test",
+      slot: "before_pay_button",
+      status: "draft",
+      variants: [variant],
+    };
+    const legacy = {
+      schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+      checkoutCro: { experiments: [experiment] },
+    };
+    const { experiments } = normalizeStoredProfile(legacy).checkoutCro;
+    expect(experiments[0]?.variants[0]?.blocks[0]?.block).toEqual({
+      ...banner,
+      labelTemplate: "{count} reviews",
+    });
+    expect(() => parseProfile(legacy)).toThrow("profile_invalid");
+  });
+
+  it("requires a count placeholder and rejects literal numerals in the published schema", () => {
+    const banner = schema.$defs.checkoutBlockSpec.oneOf[1];
+    const { pattern } = banner.properties.labelTemplate;
+    expect(banner.properties).not.toHaveProperty("fallbackScore");
+    for (const flags of ["", "u"]) {
+      const regex = new RegExp(pattern, flags);
+      expect("{count} Reviews · {score} stars").toMatch(regex);
+      expect("Reviews").not.toMatch(regex);
+      expect("4.9 stars · {count} Reviews").not.toMatch(regex);
+    }
+    const unicode = new RegExp(pattern, "u");
+    for (const numeral of ["４.９", "٤٫٩", "⁵", "①", "Ⅴ"]) {
+      expect(`${numeral} stars · {count} Reviews`).not.toMatch(unicode);
+    }
+  });
+
   it("rejects email addresses embedded in checkout display text and templates", () => {
-    const copy = "Contact alice+shop@example.com for help";
+    const copy = "{count} Reviews. Contact alice+shop@example.com for help";
     expect(() => withIcon("https://cdn.example/icon", copy)).toThrow("profile_invalid");
     const base = parseProfile(pilotFixture);
     const blocks = base.checkoutCro.blocks.map((entry) =>
@@ -176,12 +251,6 @@ describe("reviews-profile.json domain contract", () => {
   });
 
   it("requires a non-null winner only for concluded experiments in the published schema", () => {
-    const schema = JSON.parse(
-      readFileSync(
-        join(import.meta.dirname, "../../schemas/reviews-profile.v1.schema.json"),
-        "utf8",
-      ),
-    );
     const experiment = schema.properties.checkoutCro.properties.experiments.items;
     expect(experiment.required).not.toContain("winnerVariantKey");
     expect(experiment.properties.winnerVariantKey.type).toContain("null");
@@ -325,7 +394,7 @@ describe("reviews-profile.json domain contract", () => {
                 maxStars: 5,
                 starStyle: "trustpilot",
                 starColor: "red; background:url(javascript:alert(1))",
-                labelTemplate: "Average Rating",
+                labelTemplate: "{count} Reviews",
                 backgroundColor: "#162447",
               },
             },

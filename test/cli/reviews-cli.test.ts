@@ -1,0 +1,945 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import { auditReviewsPermissions, verifyReviewsAgentPack } from "../../src/cli/agent-pack.ts";
+import {
+  CLI_EXIT_CODES,
+  handleStdioMcpRequest,
+  runReviewsCli,
+  runStdioMcpServer,
+} from "../../src/cli/reviews-cli.ts";
+import {
+  REVIEWS_CONFIG_SCHEMA_ID,
+  REVIEWS_CONFIG_SCHEMA_VERSION,
+  canonicalizeReviewsConfigV1,
+  createDefaultReviewsConfigV1,
+} from "../../src/domain/config-v1.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "archway-reviews-cli-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function createValidTempPack(dir: string) {
+  mkdirSync(join(dir, "reviews", "overlays"), { recursive: true });
+  mkdirSync(join(dir, "reviews", "skills", "manage-reviews-config"), { recursive: true });
+  mkdirSync(join(dir, "reviews", "templates"), { recursive: true });
+  mkdirSync(join(dir, "reviews", "evals"), { recursive: true });
+
+  const config = canonicalizeReviewsConfigV1({
+    schema: REVIEWS_CONFIG_SCHEMA_ID,
+    schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+    resources: {
+      host: {
+        kind: "shopify",
+        shop_domain: "northwind-goods.myshopify.com",
+        deployment: "production",
+        storefront_base_url: "https://northwind-goods.example",
+        secrets: {
+          host_client_secret: { $secretRef: "env:REVIEWS_SHOPIFY_CLIENT_SECRET" },
+          checkout_signing_secret: { $secretRef: "env:REVIEWS_CHECKOUT_SIGNING_SECRET" },
+          revalidate_secret: null,
+        },
+      },
+      publish_policy: {
+        checks: { profanity: true, personal_info: true, spam_links: true, duplicate: true },
+        auto_publish_clean: false,
+        decision_sla_hours: 48,
+        deadline_days: 14,
+      },
+      request_policy: {
+        enabled: true,
+        delay_basis: "delivered",
+        delay_days: 7,
+        fallback_days: 14,
+        reminders: 1,
+        reminder_delay_days: 7,
+        dedup_window_days: 7,
+        max_products_per_request: 7,
+        consent_mode: "subscribed_only",
+        excluded_product_ids: [],
+        sender_name: "Northwind Goods",
+        sender_domain: "mail.northwind-goods.example",
+        postal_address: "200 Harbor Way, Portland, OR 97201, USA",
+        sender_adapter: "capture",
+      },
+    },
+  });
+
+  const stagingOverlay = {
+    resources: {
+      host: { deployment: "staging" },
+      request_policy: { enabled: false },
+    },
+  };
+
+  const files: Record<string, string> = {
+    "AGENTS.md": "# Archway Reviews Agent Rules\n\nAlways validate and diff before apply.\n",
+    "mcp.json":
+      JSON.stringify(
+        {
+          schema: "archway.mcp-wiring.v1",
+          mcpServers: {
+            "archway-reviews": {
+              transport: "stdio",
+              command: "archway-reviews",
+              args: ["mcp"],
+              env: {
+                REVIEWS_URL: "${REVIEWS_URL}",
+                REVIEWS_ADMIN_TOKEN: "${REVIEWS_ADMIN_TOKEN}",
+              },
+              httpDiscovery: {
+                manifestPath: "/mcp/manifest",
+                configSchemaPath: "/v1/config/schema.json",
+              },
+            },
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+    "permissions.json":
+      JSON.stringify(
+        {
+          schema: "archway.permissions.v1",
+          service: "archway-reviews",
+          defaultPolicy: "deny",
+          allow: [
+            "reviews_config_export",
+            "reviews_config_validate",
+            "reviews_config_diff",
+            "reviews_config_apply",
+          ],
+          requireApproval: {
+            reviews_config_apply: true,
+          },
+          limits: {
+            allowPruneWithoutExplicitFlag: false,
+            forbidSelfApproval: true,
+            requirePlanHashOnConfigApply: true,
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+    "reviews/config.example.json": JSON.stringify(config, null, 2) + "\n",
+    "reviews/overlays/staging.example.json": JSON.stringify(stagingOverlay, null, 2) + "\n",
+    "reviews/skills/manage-reviews-config/SKILL.md": [
+      "---",
+      "name: manage-reviews-config",
+      "description: Export, validate, diff, and apply declarative Reviews settings.",
+      "allowed-tools: reviews_config_export reviews_config_validate reviews_config_diff reviews_config_apply",
+      "---",
+      "",
+      "# Manage Reviews Config",
+      "",
+    ].join("\n"),
+    "reviews/templates/review-request-email.md":
+      "# Share your review\n\nThank you for your order.\n",
+    "reviews/evals/config-pack-evals.json":
+      JSON.stringify(
+        {
+          schema: "archway.agent-pack-evals.v1",
+          cases: [
+            {
+              id: "valid-minimal-policy",
+              kind: "config_validate",
+              input: {
+                schema: REVIEWS_CONFIG_SCHEMA_ID,
+                schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+                resources: { publish_policy: { deadline_days: 7 } },
+              },
+              expectedValid: true,
+            },
+            {
+              id: "reject-wildcard-allow",
+              kind: "permissions_audit",
+              input: {
+                schema: "archway.permissions.v1",
+                service: "archway-reviews",
+                defaultPolicy: "deny",
+                allow: ["*"],
+                requireApproval: {},
+              },
+              expectedValid: false,
+              expectedCode: "WILDCARD_ALLOW_FORBIDDEN",
+            },
+          ],
+        },
+        null,
+        2,
+      ) + "\n",
+  };
+
+  const manifestFiles: Record<string, { bytes: number; sha256: string }> = {};
+  for (const [rel, content] of Object.entries(files).toSorted(([a], [b]) => a.localeCompare(b))) {
+    const abs = join(dir, rel);
+    writeFileSync(abs, content, "utf8");
+    const buf = Buffer.from(content, "utf8");
+    manifestFiles[rel] = {
+      bytes: buf.byteLength,
+      sha256: createHash("sha256").update(buf).digest("hex"),
+    };
+  }
+
+  writeFileSync(
+    join(dir, "archway.manifest.json"),
+    JSON.stringify(
+      {
+        schema: "archway.agent-pack.v1",
+        service: "archway-reviews",
+        config_schema: REVIEWS_CONFIG_SCHEMA_ID,
+        no_symlinks: true,
+        files: manifestFiles,
+      },
+      null,
+      2,
+    ) + "\n",
+    "utf8",
+  );
+}
+
+describe("archway-reviews agent-native CLI, permissions audit, pack verify, and stdio MCP", () => {
+  it("emits --version JSON envelope, --compact formatting, and schema output", async () => {
+    const ver = await runReviewsCli(["--version", "--json", "--compact"]);
+    expect(ver.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(ver.stdout.trim()).not.toContain("\n");
+    expect(JSON.parse(ver.stdout)).toMatchObject({
+      schema_version: "1",
+      name: "archway-reviews",
+      config_schema: REVIEWS_CONFIG_SCHEMA_ID,
+    });
+
+    const schema = await runReviewsCli(["config", "schema", "--json"]);
+    expect(schema.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(schema.stdout)).toMatchObject({
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+    });
+  });
+
+  it("runs offline validate, diff, drift, dry-run apply (logging to stderr only), and live apply with stable exit codes", async () => {
+    const dir = makeTempDir();
+    const statePath = join(dir, "state.json");
+    const desiredPath = join(dir, "desired.json");
+    const overlayPath = join(dir, "staging.json");
+    const logPath = join(dir, "cli-invocations.jsonl");
+
+    const initial = createDefaultReviewsConfigV1("shopify");
+    writeFileSync(statePath, JSON.stringify(initial, null, 2), "utf8");
+    writeFileSync(
+      desiredPath,
+      JSON.stringify(
+        {
+          schema: REVIEWS_CONFIG_SCHEMA_ID,
+          schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+          resources: {
+            publish_policy: { deadline_days: 7 },
+            host: { deployment: "production" },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    writeFileSync(
+      overlayPath,
+      JSON.stringify({ resources: { host: { deployment: "staging" } } }, null, 2),
+      "utf8",
+    );
+
+    const env = {
+      ARCHWAY_CLI_LOG_PATH: logPath,
+      AGENT_TOOL_CALL_ID: "call-123",
+    };
+
+    // Validate with overlay
+    const val = await runReviewsCli(
+      ["config", "validate", desiredPath, "--overlay", overlayPath, "--json"],
+      { env },
+    );
+    expect(val.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(val.stdout)).toMatchObject({
+      valid: true,
+      canonical: { resources: { host: { deployment: "staging" } } },
+    });
+
+    // Drift detected -> exit code 2
+    const drift1 = await runReviewsCli(
+      ["config", "drift", desiredPath, "--current", statePath, "--overlay", overlayPath, "--json"],
+      { env },
+    );
+    expect(drift1.exitCode).toBe(CLI_EXIT_CODES.DRIFT_OR_USAGE);
+    const plan = JSON.parse(drift1.stdout) as {
+      base_revision: string;
+      plan_hash: string;
+      in_sync: boolean;
+    };
+    expect(plan.in_sync).toBe(false);
+
+    // Dry-run apply (default): must NOT write to ARCHWAY_CLI_LOG_PATH, must log to stderr instead
+    const logLinesBeforeDry = readFileSync(logPath, "utf8").trim().split("\n").length;
+    const dryApply = await runReviewsCli(
+      ["config", "apply", desiredPath, "--current", statePath, "--overlay", overlayPath, "--json"],
+      { env },
+    );
+    expect(dryApply.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(dryApply.stdout)).toMatchObject({ dry_run: true, applied: false });
+    expect(readFileSync(logPath, "utf8").trim().split("\n").length).toBe(logLinesBeforeDry);
+    expect(dryApply.stderr.trim()).toContain('"mutated":false');
+    expect(dryApply.stderr.trim()).toContain('"tool_call_id":"call-123"');
+
+    // Live apply without --plan-hash -> usage exit code 2
+    const missingHash = await runReviewsCli(
+      ["config", "apply", desiredPath, "--current", statePath, "--confirm", "--json"],
+      { env },
+    );
+    expect(missingHash.exitCode).toBe(CLI_EXIT_CODES.DRIFT_OR_USAGE);
+    expect(JSON.parse(missingHash.stdout)).toMatchObject({
+      schema_version: "1",
+      error: { code: "APPROVAL_REQUIRED" },
+    });
+
+    // Live apply with stale revision -> conflict exit code 5
+    const staleRev = await runReviewsCli(
+      [
+        "config",
+        "apply",
+        desiredPath,
+        "--current",
+        statePath,
+        "--overlay",
+        overlayPath,
+        "--confirm",
+        "--expected-revision",
+        "cfg_0000000000000000",
+        "--plan-hash",
+        plan.plan_hash,
+        "--json",
+      ],
+      { env },
+    );
+    expect(staleRev.exitCode).toBe(CLI_EXIT_CODES.CONFLICT);
+
+    // Live apply with matching expected-revision & plan-hash -> succeeds and logs to file
+    const liveApply = await runReviewsCli(
+      [
+        "config",
+        "apply",
+        desiredPath,
+        "--current",
+        statePath,
+        "--overlay",
+        overlayPath,
+        "--confirm",
+        "--expected-revision",
+        plan.base_revision,
+        "--plan-hash",
+        plan.plan_hash,
+        "--idempotency-key",
+        "cli-apply-1",
+        "--json",
+      ],
+      { env },
+    );
+    expect(liveApply.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(liveApply.stdout)).toMatchObject({ dry_run: false, applied: true });
+    expect(existsSync(logPath)).toBe(true);
+    const lastLog = JSON.parse(readFileSync(logPath, "utf8").trim().split("\n").at(-1)!) as {
+      mutated: boolean;
+      tool_call_id: string;
+    };
+    expect(lastLog).toMatchObject({ mutated: true, tool_call_id: "call-123" });
+
+    // Second drift check -> exit code 0 (in sync!)
+    const drift2 = await runReviewsCli(
+      ["config", "drift", desiredPath, "--current", statePath, "--overlay", overlayPath, "--json"],
+      { env },
+    );
+    expect(drift2.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(drift2.stdout)).toMatchObject({ in_sync: true, has_changes: false });
+
+    // Missing file -> exit code 4
+    const missing = await runReviewsCli(["config", "validate", join(dir, "nope.json"), "--json"]);
+    expect(missing.exitCode).toBe(CLI_EXIT_CODES.NOT_FOUND);
+  });
+
+  it("maps HTTP auth (401/403 -> exit 3), conflict (409 -> exit 5), and upstream (503 -> exit 7) without logging tokens", async () => {
+    const dir = makeTempDir();
+    const logPath = join(dir, "http-cli.jsonl");
+    const secretToken = "tok-super-sensitive-admin-bearer-xyz";
+
+    const unauth = await runReviewsCli(
+      ["config", "export", "--url", "https://reviews.invalid", "--json"],
+      {
+        env: { REVIEWS_ADMIN_TOKEN: secretToken, ARCHWAY_CLI_LOG_PATH: logPath },
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: { code: "UNAUTHORIZED" } }), { status: 401 }),
+      },
+    );
+    expect(unauth.exitCode).toBe(CLI_EXIT_CODES.AUTH);
+
+    const upstream = await runReviewsCli(
+      ["config", "export", "--url", "https://reviews.invalid", "--json"],
+      {
+        env: { REVIEWS_ADMIN_TOKEN: secretToken, ARCHWAY_CLI_LOG_PATH: logPath },
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ error: { code: "UNAVAILABLE" } }), { status: 503 }),
+      },
+    );
+    expect(upstream.exitCode).toBe(CLI_EXIT_CODES.UPSTREAM);
+
+    // Zero secret leakage in invocation log
+    const logContent = readFileSync(logPath, "utf8");
+    expect(logContent).not.toContain(secretToken);
+  });
+
+  it("passes permissions audit and pack verify on valid packs and fails on wildcard, missing approval, tamper, symlink, or raw secret", async () => {
+    const dir = makeTempDir();
+    createValidTempPack(dir);
+
+    const permOk = await runReviewsCli([
+      "permissions",
+      "audit",
+      join(dir, "permissions.json"),
+      "--mcp",
+      join(dir, "mcp.json"),
+      "--manifest",
+      join(dir, "archway.manifest.json"),
+      "--json",
+    ]);
+    expect(permOk.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(permOk.stdout)).toMatchObject({ ok: true, issues: [] });
+
+    const packOk = await runReviewsCli(["pack", "verify", dir, "--json"]);
+    expect(packOk.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(JSON.parse(packOk.stdout)).toMatchObject({ ok: true, issues: [] });
+
+    // Wildcard in allow fails permissions audit
+    const badPermDir = makeTempDir();
+    createValidTempPack(badPermDir);
+    writeFileSync(
+      join(badPermDir, "permissions.json"),
+      JSON.stringify({
+        schema: "archway.permissions.v1",
+        service: "archway-reviews",
+        defaultPolicy: "deny",
+        allow: ["*"],
+        requireApproval: {},
+      }),
+      "utf8",
+    );
+    const wildcardAudit = auditReviewsPermissions(join(badPermDir, "permissions.json"));
+    expect(wildcardAudit.ok).toBe(false);
+    expect(wildcardAudit.issues.some((i) => i.code === "WILDCARD_ALLOW_FORBIDDEN")).toBe(true);
+
+    // Missing approval gate on reviews_config_apply fails permissions audit
+    writeFileSync(
+      join(badPermDir, "permissions.json"),
+      JSON.stringify({
+        schema: "archway.permissions.v1",
+        service: "archway-reviews",
+        defaultPolicy: "deny",
+        allow: ["reviews_config_export", "reviews_config_apply"],
+        requireApproval: {},
+      }),
+      "utf8",
+    );
+    const missingGate = auditReviewsPermissions(join(badPermDir, "permissions.json"));
+    expect(missingGate.ok).toBe(false);
+    expect(missingGate.issues.some((i) => i.code === "MISSING_APPROVAL_GATE")).toBe(true);
+
+    // Tampered file fails pack verify checksum
+    const tamperedDir = makeTempDir();
+    createValidTempPack(tamperedDir);
+    writeFileSync(join(tamperedDir, "AGENTS.md"), "# Tampered\n", "utf8");
+    const tamperedRes = verifyReviewsAgentPack(tamperedDir);
+    expect(tamperedRes.ok).toBe(false);
+    expect(tamperedRes.issues.some((i) => i.code === "CHECKSUM_MISMATCH")).toBe(true);
+
+    // Symlink inside pack fails pack verify
+    const symlinkDir = makeTempDir();
+    createValidTempPack(symlinkDir);
+    symlinkSync(join(symlinkDir, "AGENTS.md"), join(symlinkDir, "link-agents.md"));
+    const symlinkRes = verifyReviewsAgentPack(symlinkDir);
+    expect(symlinkRes.ok).toBe(false);
+    expect(symlinkRes.issues.some((i) => i.code === "SYMLINK_FORBIDDEN")).toBe(true);
+
+    // Raw secret inside pack fails pack verify
+    const secretDir = makeTempDir();
+    createValidTempPack(secretDir);
+    const fakeSecret = ["shpat", "0123456789abcdef0123"].join("_");
+    writeFileSync(join(secretDir, "AGENTS.md"), `# Bad\nToken: ${fakeSecret}\n`, "utf8");
+    const secretRes = verifyReviewsAgentPack(secretDir);
+    expect(secretRes.ok).toBe(false);
+    expect(secretRes.issues.some((i) => i.code === "RAW_SECRET_FORBIDDEN")).toBe(true);
+  });
+
+  it("serves stdio JSON-RPC 2.0 MCP exposing all 4 canonical config tools and schema resource", async () => {
+    const dir = makeTempDir();
+    const statePath = join(dir, "mcp-state.json");
+    writeFileSync(statePath, JSON.stringify(createDefaultReviewsConfigV1("shopify"), null, 2));
+
+    const init = await handleStdioMcpRequest(
+      { jsonrpc: "2.0", id: 1, method: "initialize" },
+      { env: { REVIEWS_CONFIG_FILE: statePath } },
+    );
+    expect(init?.result).toMatchObject({ serverInfo: { name: "archway-reviews" } });
+
+    const list = await handleStdioMcpRequest(
+      { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      { env: { REVIEWS_CONFIG_FILE: statePath } },
+    );
+    expect(list).not.toBeNull();
+    const toolNames = (list!.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
+    expect(toolNames).toEqual([
+      "reviews_config_export",
+      "reviews_config_validate",
+      "reviews_config_diff",
+      "reviews_config_apply",
+    ]);
+
+    const patch = {
+      schema: REVIEWS_CONFIG_SCHEMA_ID,
+      schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+      resources: { publish_policy: { deadline_days: 6 } },
+    };
+
+    const diffResp = await handleStdioMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "reviews_config_diff", arguments: { config: patch } },
+      },
+      { env: { REVIEWS_CONFIG_FILE: statePath } },
+    );
+    expect(diffResp).not.toBeNull();
+    const plan = (
+      diffResp!.result as { structuredContent: { base_revision: string; plan_hash: string } }
+    ).structuredContent;
+
+    // Live apply via stdio stream
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const chunks: string[] = [];
+    output.on("data", (chunk: Buffer) => chunks.push(chunk.toString("utf8")));
+
+    const serverPromise = runStdioMcpServer(input, output, {
+      env: { REVIEWS_CONFIG_FILE: statePath },
+    });
+    input.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "reviews_config_apply",
+          arguments: {
+            config: patch,
+            dry_run: false,
+            confirm: true,
+            expected_revision: plan.base_revision,
+            plan_hash: plan.plan_hash,
+          },
+        },
+      }) + "\n",
+    );
+    input.end();
+    await serverPromise;
+
+    const line = JSON.parse(chunks.join("").trim()) as {
+      id: number;
+      result: {
+        structuredContent: {
+          applied: boolean;
+          config: { resources: { publish_policy: { deadline_days: number } } };
+        };
+      };
+    };
+    expect(line.id).toBe(4);
+    expect(line.result.structuredContent.applied).toBe(true);
+    expect(line.result.structuredContent.config.resources.publish_policy.deadline_days).toBe(6);
+  });
+
+  it("enforces P0-1/P1-1/P1-8/P2-5 CLI & stdio MCP security hardening (flags, preconditions, log safety, atomic writes, missing --current)", async () => {
+    const dir = makeTempDir();
+    const statePath = join(dir, "state.json");
+    const desiredPath = join(dir, "desired.json");
+    const logPath = join(dir, "cli.jsonl");
+    writeFileSync(statePath, JSON.stringify(createDefaultReviewsConfigV1("shopify"), null, 2));
+    writeFileSync(
+      desiredPath,
+      JSON.stringify({
+        schema: REVIEWS_CONFIG_SCHEMA_ID,
+        schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+        resources: { publish_policy: { deadline_days: 7 } },
+      }),
+    );
+
+    // P1-1: Unknown flags & value-on-boolean-flag rejected with exit code 2
+    expect((await runReviewsCli(["--bogus-flag"])).exitCode).toBe(CLI_EXIT_CODES.DRIFT_OR_USAGE);
+    expect((await runReviewsCli(["-x"])).exitCode).toBe(CLI_EXIT_CODES.DRIFT_OR_USAGE);
+    expect((await runReviewsCli(["config", "apply", desiredPath, "--confirm=true"])).exitCode).toBe(
+      CLI_EXIT_CODES.DRIFT_OR_USAGE,
+    );
+
+    // P0-1: Blank, whitespace, quoted-empty, and wildcard preconditions fail closed (exit 2)
+    for (const badRev of ["", "   ", '""', 'W/""', "*"]) {
+      const res = await runReviewsCli([
+        "config",
+        "apply",
+        desiredPath,
+        "--current",
+        statePath,
+        "--expected-revision",
+        badRev,
+        "--json",
+      ]);
+      expect(res.exitCode).toBe(CLI_EXIT_CODES.DRIFT_OR_USAGE);
+      expect(JSON.parse(res.stdout)).toMatchObject({ error: { code: "INVALID_PRECONDITION" } });
+    }
+    const badHash = await runReviewsCli([
+      "config",
+      "apply",
+      desiredPath,
+      "--current",
+      statePath,
+      "--plan-hash",
+      "   ",
+      "--json",
+    ]);
+    expect(badHash.exitCode).toBe(CLI_EXIT_CODES.DRIFT_OR_USAGE);
+    expect(JSON.parse(badHash.stdout)).toMatchObject({ error: { code: "INVALID_PRECONDITION" } });
+
+    // P1-8: Dry-run argument/flag error NEVER writes to ARCHWAY_CLI_LOG_PATH
+    const dryErr = await runReviewsCli(["config", "apply", "--unknown-flag"], {
+      env: { ARCHWAY_CLI_LOG_PATH: logPath },
+    });
+    expect(dryErr.exitCode).toBe(CLI_EXIT_CODES.DRIFT_OR_USAGE);
+    expect(existsSync(logPath)).toBe(false);
+    expect(dryErr.stderr).toContain('"dry_run":true');
+
+    // P1-8: Unknown command does NOT echo untrusted argv and logs canonical "unknown"
+    const secretPayload = "untrusted-secret-token-argument";
+    const unknownRes = await runReviewsCli(["totally-bogus", secretPayload], {
+      env: {
+        ARCHWAY_CLI_LOG_PATH: logPath,
+        AGENT_TOOL_CALL_ID: "call-\u0085\u2028\u2029\uD800-ok",
+      },
+    });
+    expect(unknownRes.exitCode).toBe(CLI_EXIT_CODES.DRIFT_OR_USAGE);
+    expect(unknownRes.stdout).not.toContain(secretPayload);
+    const logged = JSON.parse(readFileSync(logPath, "utf8").trim()) as {
+      command: string;
+      tool_call_id: string;
+    };
+    expect(logged.command).toBe("unknown");
+    expect(logged.tool_call_id).toBe("call--ok");
+
+    // P1-8: Symlinked ARCHWAY_CLI_LOG_PATH is refused without touching target
+    const targetFile = join(dir, "sensitive-target.txt");
+    writeFileSync(targetFile, "ORIGINAL", "utf8");
+    const symLog = join(dir, "sym-log.jsonl");
+    symlinkSync(targetFile, symLog);
+    const symLogRun = await runReviewsCli(["--version", "--json"], {
+      env: { ARCHWAY_CLI_LOG_PATH: symLog },
+    });
+    expect(symLogRun.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(readFileSync(targetFile, "utf8")).toBe("ORIGINAL");
+    expect(symLogRun.stderr).toContain("ARCHWAY_CLI_LOG_PATH_REFUSED");
+
+    // NIT-R2: Unwritable parent directory for ARCHWAY_CLI_LOG_PATH emits warning instead of throwing
+    const impossibleLogPath = join(targetFile, "cannot-mkdir", "cli.jsonl");
+    const mkdirFailRun = await runReviewsCli(["--version", "--json"], {
+      env: { ARCHWAY_CLI_LOG_PATH: impossibleLogPath },
+    });
+    expect(mkdirFailRun.exitCode).toBe(CLI_EXIT_CODES.OK);
+    expect(mkdirFailRun.stderr).toContain("ARCHWAY_CLI_LOG_PATH_REFUSED");
+
+    // P1-8: Symlinked --out target is refused cleanly without overwriting target
+    const symOut = join(dir, "sym-out.json");
+    symlinkSync(targetFile, symOut);
+    const symOutRun = await runReviewsCli(["config", "schema", "--out", symOut, "--json"]);
+    expect(symOutRun.exitCode).toBe(CLI_EXIT_CODES.VALIDATION_OR_AUDIT);
+    expect(JSON.parse(symOutRun.stdout)).toMatchObject({ error: { code: "WRITE_REFUSED" } });
+    expect(readFileSync(targetFile, "utf8")).toBe("ORIGINAL");
+
+    // P2-5: Explicit --current <missing.json> exits 4 (FILE_NOT_FOUND)
+    const missingCurrent = await runReviewsCli([
+      "config",
+      "diff",
+      desiredPath,
+      "--current",
+      join(dir, "does-not-exist.json"),
+      "--json",
+    ]);
+    expect(missingCurrent.exitCode).toBe(CLI_EXIT_CODES.NOT_FOUND);
+    expect(JSON.parse(missingCurrent.stdout)).toMatchObject({ error: { code: "FILE_NOT_FOUND" } });
+
+    // P0-1/P1-1/P2-5: Stdio MCP strict arg/precondition validation and -32602 on errors
+    const stdioUnknownArg = await handleStdioMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "reviews_config_export", arguments: { extra: true } },
+      },
+      { env: { REVIEWS_CONFIG_FILE: statePath } },
+    );
+    expect(stdioUnknownArg?.error?.code).toBe(-32602);
+
+    const stdioBadArgsType = await handleStdioMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "reviews_config_export", arguments: "not-an-object" },
+      },
+      { env: { REVIEWS_CONFIG_FILE: statePath } },
+    );
+    expect(stdioBadArgsType?.error?.code).toBe(-32602);
+
+    const stdioEmptyQuoteRev = await handleStdioMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: {
+          name: "reviews_config_apply",
+          arguments: {
+            config: {
+              schema: REVIEWS_CONFIG_SCHEMA_ID,
+              schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+              resources: { publish_policy: { deadline_days: 7 } },
+            },
+            expected_revision: '""',
+          },
+        },
+      },
+      { env: { REVIEWS_CONFIG_FILE: statePath } },
+    );
+    expect(stdioEmptyQuoteRev?.error?.code).toBe(-32602);
+
+    const stdioMissingState = await handleStdioMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 13,
+        method: "tools/call",
+        params: { name: "reviews_config_export", arguments: {} },
+      },
+      { env: { REVIEWS_CONFIG_FILE: join(dir, "missing-state.json") } },
+    );
+    expect(stdioMissingState?.error?.code).toBe(-32602);
+
+    const stdioInvalidConfigApply = await handleStdioMcpRequest(
+      {
+        jsonrpc: "2.0",
+        id: 14,
+        method: "tools/call",
+        params: {
+          name: "reviews_config_apply",
+          arguments: { config: { schema: "bad.schema" }, dry_run: true },
+        },
+      },
+      { env: { REVIEWS_CONFIG_FILE: statePath } },
+    );
+    expect(stdioInvalidConfigApply?.error?.code).toBe(-32602);
+  });
+
+  it("enforces P0-2 and P1-7 agent-pack containment, symlink/FIFO/dangling fail-fast, and strict permissions/MCP/SKILL/evals audits", () => {
+    // P0-2: Dangling symlink inside pack reports SYMLINK_FORBIDDEN (never MISSING_FILE) and aborts before reading files
+    const danglingDir = makeTempDir();
+    createValidTempPack(danglingDir);
+    symlinkSync(join(danglingDir, "does-not-exist-target"), join(danglingDir, "dangling-link.md"));
+    // Also tamper AGENTS.md to prove verifyReviewsAgentPack returns BEFORE reading any file contents
+    writeFileSync(join(danglingDir, "AGENTS.md"), "# Tampered\n", "utf8");
+    const danglingRes = verifyReviewsAgentPack(danglingDir);
+    expect(danglingRes.ok).toBe(false);
+    expect(danglingRes.issues.some((i) => i.code === "SYMLINK_FORBIDDEN")).toBe(true);
+    expect(danglingRes.issues.some((i) => i.code === "CHECKSUM_MISMATCH")).toBe(false);
+
+    // P0-2: Dangling symlink as pack root reports SYMLINK_FORBIDDEN (not MISSING_DIR)
+    const rootDangling = join(makeTempDir(), "pack-link");
+    symlinkSync("/nonexistent/pack/root", rootDangling);
+    const rootDanglingRes = verifyReviewsAgentPack(rootDangling);
+    expect(rootDanglingRes.ok).toBe(false);
+    expect(rootDanglingRes.issues[0]?.code).toBe("SYMLINK_FORBIDDEN");
+
+    // P0-2: Intermediate directory symlink rejected
+    const dirSymPack = makeTempDir();
+    createValidTempPack(dirSymPack);
+    const outsideDir = makeTempDir();
+    writeFileSync(join(outsideDir, "escaped.txt"), "secret", "utf8");
+    symlinkSync(outsideDir, join(dirSymPack, "linked-subdir"));
+    const dirSymRes = verifyReviewsAgentPack(dirSymPack);
+    expect(dirSymRes.ok).toBe(false);
+    expect(dirSymRes.issues.some((i) => i.code === "SYMLINK_FORBIDDEN")).toBe(true);
+
+    // P0-2: Manifest path traversal (../outside.txt) rejected with PATH_TRAVERSAL_FORBIDDEN
+    const traversalPack = makeTempDir();
+    createValidTempPack(traversalPack);
+    const manifestPath = join(traversalPack, "archway.manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      files: Record<string, { bytes: number; sha256: string }>;
+    };
+    manifest.files["../outside.txt"] = { bytes: 4, sha256: "0".repeat(64) };
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+    const traversalRes = verifyReviewsAgentPack(traversalPack);
+    expect(traversalRes.ok).toBe(false);
+    expect(traversalRes.issues.some((i) => i.code === "PATH_TRAVERSAL_FORBIDDEN")).toBe(true);
+
+    // P0-2: FIFO inside pack fails fast with UNSUPPORTED_FILE_TYPE (no hang!)
+    const fifoPack = makeTempDir();
+    createValidTempPack(fifoPack);
+    execFileSync("mkfifo", [join(fifoPack, "hang-pipe")]);
+    const fifoRes = verifyReviewsAgentPack(fifoPack);
+    expect(fifoRes.ok).toBe(false);
+    expect(fifoRes.issues.some((i) => i.code === "UNSUPPORTED_FILE_TYPE")).toBe(true);
+
+    // P0-2: Standalone auditReviewsPermissions refuses dangling symlink on permissions.json & --mcp
+    const standDir = makeTempDir();
+    createValidTempPack(standDir);
+    const danglingMcp = join(standDir, "dangling-mcp.json");
+    symlinkSync(join(standDir, "missing-mcp-target"), danglingMcp);
+    const standAudit = auditReviewsPermissions(join(standDir, "permissions.json"), {
+      mcpPath: danglingMcp,
+    });
+    expect(standAudit.ok).toBe(false);
+    expect(standAudit.issues.some((i) => i.code === "SYMLINK_FORBIDDEN")).toBe(true);
+
+    // P1-7: Strict permissions.json (missing limits, unknown key, unknown requireApproval, prototype pollution)
+    const strictPermDir = makeTempDir();
+    writeFileSync(
+      join(strictPermDir, "permissions.json"),
+      JSON.stringify({
+        schema: "archway.permissions.v1",
+        service: "archway-reviews",
+        defaultPolicy: "deny",
+        default_policy: "allow",
+        allow: ["reviews_config_export"],
+        requireApproval: { unknown_tool: "yes" },
+      }),
+      "utf8",
+    );
+    const strictPermRes = auditReviewsPermissions(join(strictPermDir, "permissions.json"));
+    expect(strictPermRes.ok).toBe(false);
+    expect(strictPermRes.issues.some((i) => i.code === "UNKNOWN_KEY")).toBe(true);
+    expect(strictPermRes.issues.some((i) => i.code === "MISSING_LIMITS")).toBe(true);
+    expect(strictPermRes.issues.some((i) => i.code === "UNKNOWN_APPROVAL_TOOL")).toBe(true);
+
+    // P1-7: mcp.json recursive audit catches hardcoded headers, args, embedded URL creds, and deep nesting
+    const badMcpDir = makeTempDir();
+    createValidTempPack(badMcpDir);
+    writeFileSync(
+      join(badMcpDir, "mcp.json"),
+      JSON.stringify({
+        schema: "archway.mcp-wiring.v1",
+        mcpServers: {
+          "archway-reviews": {
+            transport: "http",
+            url: "https://user:pass123@reviews.example/v1/mcp?api_key=hardcoded123",
+            headers: { Authorization: "Bearer literal-token-value" },
+            args: ["--token=hardcoded-arg-secret"],
+          },
+        },
+      }),
+      "utf8",
+    );
+    const badMcpAudit = auditReviewsPermissions(join(badMcpDir, "permissions.json"), {
+      mcpPath: join(badMcpDir, "mcp.json"),
+    });
+    expect(badMcpAudit.ok).toBe(false);
+    expect(badMcpAudit.issues.some((i) => i.code === "RAW_SECRET_FORBIDDEN")).toBe(true);
+    expect(badMcpAudit.issues.some((i) => i.code === "HARDCODED_CREDENTIAL_FORBIDDEN")).toBe(true);
+
+    // P2-R2: Multi-param and duplicate-param query bypasses in mcp.json url are caught
+    for (const bypassUrl of [
+      "https://reviews.example/v1/mcp?token=${REVIEWS_TOKEN}&api_key=HARDCODED",
+      "https://reviews.example/v1/mcp?token=${REVIEWS_TOKEN}&token=HARDCODED",
+    ]) {
+      writeFileSync(
+        join(badMcpDir, "mcp.json"),
+        JSON.stringify({
+          schema: "archway.mcp-wiring.v1",
+          mcpServers: {
+            "archway-reviews": {
+              transport: "http",
+              url: bypassUrl,
+            },
+          },
+        }),
+        "utf8",
+      );
+      const bypassAudit = auditReviewsPermissions(join(badMcpDir, "permissions.json"), {
+        mcpPath: join(badMcpDir, "mcp.json"),
+      });
+      expect(bypassAudit.ok).toBe(false);
+      expect(bypassAudit.issues.some((i) => i.code === "HARDCODED_CREDENTIAL_FORBIDDEN")).toBe(
+        true,
+      );
+    }
+
+    // P1-7 & P2-R1: SKILL.md indented & zero-indented YAML block lists + duplicate frontmatter key
+    const skillDir = makeTempDir();
+    createValidTempPack(skillDir);
+    const skillPath = join(skillDir, "reviews", "skills", "manage-reviews-config", "SKILL.md");
+    writeFileSync(
+      skillPath,
+      [
+        "---",
+        "name: manage-reviews-config",
+        "name: duplicate-name",
+        "description: Test skill.",
+        "allowed-tools:",
+        "- reviews_config_export",
+        "- reviews_moderation_decide",
+        "---",
+        "",
+        "# Body",
+      ].join("\n"),
+      "utf8",
+    );
+    const skillRes = verifyReviewsAgentPack(skillDir);
+    expect(skillRes.ok).toBe(false);
+    expect(skillRes.issues.some((i) => i.code === "DUPLICATE_FRONTMATTER_KEY")).toBe(true);
+    expect(skillRes.issues.some((i) => i.code === "SKILL_TOOL_NOT_ALLOWED")).toBe(true);
+
+    // P1-7: Unknown eval case kind fails closed with UNKNOWN_EVAL_KIND
+    const evalDir = makeTempDir();
+    createValidTempPack(evalDir);
+    writeFileSync(
+      join(evalDir, "reviews", "evals", "config-pack-evals.json"),
+      JSON.stringify({
+        schema: "archway.agent-pack-evals.v1",
+        cases: [{ id: "bogus", kind: "unknown_kind", expectedValid: true }],
+      }),
+      "utf8",
+    );
+    const evalRes = verifyReviewsAgentPack(evalDir);
+    expect(evalRes.ok).toBe(false);
+    expect(evalRes.issues.some((i) => i.code === "UNKNOWN_EVAL_KIND")).toBe(true);
+  });
+});

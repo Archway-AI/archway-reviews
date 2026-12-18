@@ -14,6 +14,7 @@ import {
 import { isRecord } from "../domain/policy.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction } from "../store/db.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 import * as store from "../store/incentives.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -316,6 +317,7 @@ function requirePerson(actor: Actor) {
 export type IncentiveService = ReturnType<typeof createIncentiveService>;
 
 const MAX_REVOCATION_ATTEMPTS = 10;
+const MAX_OFFSET = 10_000;
 
 function nextRevocationRetryAt(attemptsAfterFailure: number, now: Date): Date | null {
   if (attemptsAfterFailure >= MAX_REVOCATION_ATTEMPTS) return null;
@@ -407,7 +409,8 @@ export function createIncentiveService(deps: {
         limit < 1 ||
         limit > 200 ||
         !Number.isSafeInteger(offset) ||
-        offset < 0
+        offset < 0 ||
+        offset > MAX_OFFSET
       ) {
         throw new ReviewError("invalid_command", { reason: "invalid_pagination" });
       }
@@ -444,6 +447,7 @@ export function createIncentiveService(deps: {
               };
             }
         >(pool, tenantId, async (db) => {
+          await assertTenantActive(db, tenantId);
           const review = await store.lockReview(db, tenantId, reviewId);
           if (!review || review.state === "erased") throw new ReviewError("not_found");
           const program = await store.getProgram(db, tenantId);

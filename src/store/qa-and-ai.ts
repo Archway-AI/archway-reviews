@@ -1,7 +1,12 @@
 import type { EmailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
-import type { ReviewAttribute, SummaryReview, SummaryOutput } from "../domain/qa-and-ai.ts";
-import type { Db } from "./db.ts";
+import {
+  MAX_SUMMARY_REVIEWS,
+  type ReviewAttribute,
+  type SummaryReview,
+  type SummaryOutput,
+} from "../domain/qa-and-ai.ts";
+import { requiredRow, type Db } from "./db.ts";
 
 interface Question {
   id: string;
@@ -217,30 +222,45 @@ export async function attributeSummary(db: Db, tenant: string, product: string) 
   ).rows;
 }
 
-const reviewFields = `r.id, v.n as revision, v.rating, v.title, v.body from review r
-     join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id`;
+const publishedInputs = `select id, published_revision, published_rating
+  from review where tenant_id = $1 and product_id = $2 and state = 'published'`;
+
+const inputHash = `encode(sha256(convert_to(coalesce(
+  string_agg(id::text || ':' || published_revision, ',' order by id::text collate "C"),
+  ''), 'UTF8')), 'hex')`;
 
 export async function publishedReviews(db: Db, tenant: string, product: string) {
-  return (
-    await db.query<SummaryReview>(
-      `select ${reviewFields} and v.n = r.published_revision
-       where r.tenant_id = $1 and r.product_id = $2 and r.state = 'published' order by r.id`,
-      [tenant, product],
-    )
-  ).rows;
+  const { rows } = await db.query<{ reviews: SummaryReview[]; inputHash: string }>(
+    `with published as (${publishedInputs}),
+     ranked as (
+       select id, published_revision,
+         row_number() over (partition by published_rating order by id) as position_in_rating,
+         count(*) over (partition by published_rating) as rating_count
+       from published
+     ), sample as (
+       select id, published_revision from ranked
+       order by case when position_in_rating = 1 then 0
+         else (position_in_rating - 0.5)::float8 / rating_count end, id
+       limit $3
+     ), reviews as (
+       select s.id, v.n as revision, v.rating, v.title, v.body
+       from sample s join review_revision v on v.review_id = s.id and v.n = s.published_revision
+       where v.tenant_id = $1
+     )
+     select ${inputHash} as "inputHash",
+       (select coalesce(json_agg(reviews order by id), '[]') from reviews) as reviews
+     from published`,
+    [tenant, product, MAX_SUMMARY_REVIEWS],
+  );
+  return requiredRow(rows);
 }
 
-/** `hashSummaryInputs` of the product's published reviews, computed without reading a body. */
 export async function publishedInputHash(db: Db, tenant: string, product: string) {
   const { rows } = await db.query<{ hash: string }>(
-    `select encode(sha256(convert_to(coalesce(
-       string_agg(r.id::text || ':' || r.published_revision, ',' order by r.id::text collate "C"),
-       ''), 'UTF8')), 'hex') as hash
-     from review r
-     where r.tenant_id = $1 and r.product_id = $2 and r.state = 'published'`,
+    `select ${inputHash} as hash from (${publishedInputs}) published`,
     [tenant, product],
   );
-  return rows[0]!.hash;
+  return requiredRow(rows).hash;
 }
 
 export async function decidedReview(db: Db, tenant: string, id: string) {

@@ -1,5 +1,9 @@
 import { ReviewError } from "../domain/errors.ts";
-import type { SummaryOutput, SummaryReview } from "../domain/qa-and-ai.ts";
+import {
+  MAX_SUMMARY_REVIEWS,
+  type SummaryOutput,
+  type SummaryReview,
+} from "../domain/qa-and-ai.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { DraftProvider, SummarizeProvider } from "./qa-and-ai.ts";
 
@@ -46,7 +50,6 @@ export class AiProviderError extends Error {
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 256 * 1024;
 const DEFAULT_MAX_OUTPUT_TOKENS = 1024;
-const MAX_INPUT_REVIEWS = 200;
 const MAX_INPUT_FIELD_CHARS = 2000;
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
@@ -220,10 +223,10 @@ const clip = (value: string | null) =>
   value === null ? null : value.slice(0, MAX_INPUT_FIELD_CHARS);
 
 function summaryUserMessage(reviews: readonly SummaryReview[]): string {
-  if (reviews.length > MAX_INPUT_REVIEWS) {
+  if (reviews.length > MAX_SUMMARY_REVIEWS) {
     throw new ReviewError("invalid_content", {
       reason: "too_many_reviews",
-      limit: MAX_INPUT_REVIEWS,
+      limit: MAX_SUMMARY_REVIEWS,
     });
   }
   const critical = reviews.filter((r) => r.rating <= 3).length;

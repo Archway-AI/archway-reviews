@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   escapeWidgetHtml,
+  fetchProductReviews,
   hydrateReviewsWidgets,
   parseWidgetConfigAttr,
   renderCheckoutCroPreviewBadgeHtml,
@@ -60,6 +61,49 @@ function makeHost(config: string | null): HydratableWidgetElement {
 }
 
 describe("Wave 2 storefront widgets", () => {
+  it("omits a widget with an invalid subject kind", () => {
+    const input = { subjectKind: "product" as const, summary, reviews: [review()] };
+    Reflect.set(input, "subjectKind", XSS);
+    expect(renderReviewsWidgetSectionHtml(input)).toBe("");
+  });
+
+  it.each([".", "..", "part/../other"])(
+    "rejects dot segments in either widget key: %s",
+    async (key) => {
+      const opts = {
+        apiOrigin: "https://reviews.example.com",
+        publicKey: "pk",
+        productId: "p1",
+        fetchImpl: async () => Response.json({ summary, reviews: [], nextCursor: null }),
+      };
+      await expect(fetchProductReviews({ ...opts, publicKey: key })).rejects.toThrow();
+      await expect(fetchProductReviews({ ...opts, productId: key })).rejects.toThrow();
+    },
+  );
+
+  it("rejects malformed public review pages before hydration", async () => {
+    const page = { summary, reviews: [review()], nextCursor: null };
+    for (const body of [
+      null,
+      { ...page, summary: { ...summary, average: "4" } },
+      { ...page, summary: { ...summary, count: "invalid" } },
+      { ...page, reviews: {} },
+      { ...page, reviews: [null] },
+      { ...page, reviews: [{ ...review(), media: null }] },
+      { ...page, reviews: [{ ...review(), replies: [{ body: 1, postedAt: null }] }] },
+      { ...page, nextCursor: 3 },
+    ]) {
+      await expect(
+        fetchProductReviews({
+          apiOrigin: "https://reviews.example.com",
+          publicKey: "pk",
+          productId: "p1",
+          fetchImpl: async () => Response.json(body),
+        }),
+      ).rejects.toThrow("Invalid Archway Reviews response");
+    }
+  });
+
   it("keeps the existing renderers and aliases compatible", () => {
     expect(renderStarSummaryHtml({ average: 4.5, count: 10 })).toBe(
       renderStarBadgeHtml({ average: 4.5, count: 10 }),

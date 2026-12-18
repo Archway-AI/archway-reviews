@@ -1,0 +1,178 @@
+{
+  "schema": "archway.reviews.config.v1",
+  "schema_version": "1",
+  "content_sha256": "0a00df49c78b8a8612169b0f01ec98c441b06ba3a922b3155a39a2a868f85aac",
+  "resources": {
+    "host": {
+      "kind": "shopify",
+      "shop_domain": "northwind-goods.myshopify.com",
+      "deployment": "production",
+      "storefront_base_url": "https://northwind-goods.example",
+      "secrets": {
+        "host_client_secret": {
+          "$secretRef": "env:REVIEWS_SHOPIFY_CLIENT_SECRET"
+        },
+        "checkout_signing_secret": {
+          "$secretRef": "env:REVIEWS_CHECKOUT_SIGNING_SECRET"
+        },
+        "revalidate_secret": {
+          "$secretRef": "custody:reviews/storefront-revalidate"
+        }
+      }
+    },
+    "publish_policy": {
+      "checks": {
+        "profanity": true,
+        "personal_info": true,
+        "spam_links": true,
+        "duplicate": true
+      },
+      "auto_publish_clean": false,
+      "decision_sla_hours": 36,
+      "deadline_days": 10
+    },
+    "request_policy": {
+      "enabled": true,
+      "delay_basis": "delivered",
+      "delay_days": 7,
+      "fallback_days": 14,
+      "reminders": 1,
+      "reminder_delay_days": 7,
+      "dedup_window_days": 14,
+      "max_products_per_request": 5,
+      "consent_mode": "subscribed_only",
+      "excluded_product_ids": ["sku-gift-card", "sku-sample-kit"],
+      "sender_name": "Northwind Goods",
+      "sender_domain": "mail.northwind-goods.example",
+      "postal_address": "200 Harbor Way, Suite 400, Portland, OR 97201, USA",
+      "sender_adapter": "capture"
+    },
+    "widgets": {
+      "default_sort": "most_recent",
+      "page_size": 10,
+      "show_verified_badge": true,
+      "show_photos": true,
+      "rich_snippets_product_json_ld": true,
+      "rich_snippets_store_reviews_json_ld": false,
+      "metafield_sync_enabled": true
+    },
+    "checkout_cro": {
+      "blocks": [
+        {
+          "id": "checkout-rating-banner",
+          "slot": "before_express_checkout",
+          "order": 1,
+          "enabled": true,
+          "block": {
+            "type": "rating_banner",
+            "scoreMode": "live",
+            "minReviewsToShow": 10,
+            "countFormat": "rounded_floor_plus",
+            "countFloorStep": 100,
+            "maxStars": 5,
+            "starStyle": "stars",
+            "starColor": "#00B67A",
+            "labelTemplate": "{score} from {count} verified reviews",
+            "backgroundColor": "#14213D",
+            "textColor": "#FFFFFF"
+          }
+        },
+        {
+          "id": "checkout-trust-grid",
+          "slot": "before_express_checkout",
+          "order": 2,
+          "enabled": true,
+          "block": {
+            "type": "trust_grid",
+            "columns": 2,
+            "items": [
+              {
+                "icon": "shield-check",
+                "title": "Verified Buyers",
+                "subtitle": "Every badge links to a fulfilled order"
+              },
+              {
+                "icon": "truck",
+                "title": "Fast Fulfillment",
+                "subtitle": "Tracked shipping on every order"
+              }
+            ]
+          }
+        }
+      ],
+      "experiments": []
+    },
+    "incentive_program": {
+      "enabled": true,
+      "reward_type": "percentage_off",
+      "reward_value": 10,
+      "currency_code": null,
+      "min_order_cents": 5000,
+      "code_prefix": "NORTH10",
+      "expires_in_days": 30,
+      "require_media": false,
+      "disclosure_text": "Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings)."
+    },
+    "product_review_groups": [
+      {
+        "group_key": "ceramic-mug-family",
+        "scope": "sku_family",
+        "title": "Stoneware Ceramic Mug Colorways",
+        "members": [
+          {
+            "product_id": "mug-clay",
+            "role": "primary"
+          },
+          {
+            "product_id": "mug-sage",
+            "role": "variant"
+          },
+          {
+            "product_id": "mug-slate",
+            "role": "variant"
+          }
+        ]
+      },
+      {
+        "group_key": "morning-ritual-bundle",
+        "scope": "bundle",
+        "title": "Morning Ritual Gift Bundle",
+        "members": [
+          {
+            "product_id": "bundle-morning",
+            "role": "primary"
+          },
+          {
+            "product_id": "mug-clay",
+            "role": "bundle_component"
+          }
+        ]
+      }
+    ],
+    "outbound_webhooks": [
+      {
+        "key": "crm-events",
+        "url": "https://hooks.northwind-goods.example/reviews",
+        "topics": ["incentive.issued", "review.published", "review.submitted"],
+        "enabled": true,
+        "signing_secret_ref": {
+          "$secretRef": "env:NORTHWIND_WEBHOOK_SECRET"
+        }
+      }
+    ],
+    "retail_syndication_targets": [
+      {
+        "partner": "walmart",
+        "channel": "retail_syndication",
+        "transport": "https_push",
+        "endpoint_url": "https://syndication.walmart-partner.example/v1/reviews",
+        "partner_account_id": "nw-retail-01",
+        "auth_header_name": "x-api-key",
+        "auth_secret_ref": {
+          "$secretRef": "env:WALMART_SYNDICATION_TOKEN"
+        },
+        "enabled": true
+      }
+    ]
+  }
+}

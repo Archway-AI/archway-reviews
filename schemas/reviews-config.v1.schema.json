@@ -1,0 +1,742 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.archwayai.com/config/archway.reviews.config.v1.json",
+  "title": "Archway Reviews Declarative Config (v1)",
+  "description": "Canonical Estate Config-as-Code document for Archway Reviews (archway.reviews.config.v1). Portable across environments with zero raw secrets, zero customer PII, and zero internal database UUIDs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "resources"],
+  "properties": {
+    "schema": {
+      "const": "archway.reviews.config.v1"
+    },
+    "schema_version": {
+      "const": "1"
+    },
+    "content_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["shopify", "commerce"]
+            },
+            "shop_domain": {
+              "type": ["string", "null"]
+            },
+            "deployment": {
+              "type": ["string", "null"],
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+            },
+            "storefront_base_url": {
+              "type": ["string", "null"],
+              "format": "uri"
+            },
+            "secrets": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "host_client_secret": {
+                  "$ref": "#/$defs/NullableSecretRef"
+                },
+                "checkout_signing_secret": {
+                  "$ref": "#/$defs/NullableSecretRef"
+                },
+                "revalidate_secret": {
+                  "$ref": "#/$defs/NullableSecretRef"
+                }
+              }
+            }
+          }
+        },
+        "publish_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "checks": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "profanity": {
+                  "type": "boolean"
+                },
+                "personal_info": {
+                  "type": "boolean"
+                },
+                "spam_links": {
+                  "type": "boolean"
+                },
+                "duplicate": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "auto_publish_clean": {
+              "type": "boolean"
+            },
+            "decision_sla_hours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 336
+            },
+            "deadline_days": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 14
+            }
+          }
+        },
+        "request_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "delay_basis": {
+              "type": "string",
+              "enum": ["delivered", "fulfilled"]
+            },
+            "delay_days": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 365
+            },
+            "fallback_days": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 365
+            },
+            "reminders": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2
+            },
+            "reminder_delay_days": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 90
+            },
+            "dedup_window_days": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 90
+            },
+            "max_products_per_request": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 7
+            },
+            "consent_mode": {
+              "type": "string",
+              "enum": ["subscribed_only", "existing_customer_optout"]
+            },
+            "excluded_product_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "sender_name": {
+              "type": ["string", "null"],
+              "minLength": 1,
+              "maxLength": 100
+            },
+            "sender_domain": {
+              "type": ["string", "null"]
+            },
+            "postal_address": {
+              "type": ["string", "null"],
+              "minLength": 5,
+              "maxLength": 240
+            },
+            "sender_adapter": {
+              "type": "string",
+              "enum": ["capture", "ses_tenant", "resend", "klaviyo_event"]
+            }
+          }
+        },
+        "widgets": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "default_sort": {
+              "const": "most_recent"
+            },
+            "page_size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            },
+            "show_verified_badge": {
+              "type": "boolean"
+            },
+            "show_photos": {
+              "type": "boolean"
+            },
+            "rich_snippets_product_json_ld": {
+              "type": "boolean"
+            },
+            "rich_snippets_store_reviews_json_ld": {
+              "const": false
+            },
+            "metafield_sync_enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "checkout_cro": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "blocks": {
+              "type": "array",
+              "maxItems": 10,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "slot", "order", "enabled", "block"],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                  },
+                  "slot": {
+                    "type": "string",
+                    "enum": [
+                      "before_express_checkout",
+                      "after_order_summary",
+                      "before_pay_button",
+                      "thank_you_after_details",
+                      "order_status_after_details"
+                    ]
+                  },
+                  "order": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "block": {
+                    "$ref": "#/$defs/CheckoutBlockSpec"
+                  }
+                }
+              }
+            },
+            "experiments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["experimentId", "name", "slot", "status", "variants"],
+                "properties": {
+                  "experimentId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "slot": {
+                    "type": "string",
+                    "enum": [
+                      "before_express_checkout",
+                      "after_order_summary",
+                      "before_pay_button",
+                      "thank_you_after_details",
+                      "order_status_after_details"
+                    ]
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": ["draft", "running", "paused", "concluded"]
+                  },
+                  "winnerVariantKey": {
+                    "type": ["string", "null"]
+                  },
+                  "variants": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 6,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["variantKey", "weight", "blocks"],
+                      "properties": {
+                        "variantKey": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                        },
+                        "isHoldout": {
+                          "type": "boolean"
+                        },
+                        "weight": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 100
+                        },
+                        "blocks": {
+                          "type": "array",
+                          "minItems": 1,
+                          "maxItems": 4,
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["id", "order", "block"],
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                              },
+                              "order": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 100
+                              },
+                              "block": {
+                                "$ref": "#/$defs/CheckoutBlockSpec"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "incentive_program": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "reward_type": {
+              "type": "string",
+              "enum": ["percentage_off", "fixed_amount_off", "free_shipping"]
+            },
+            "reward_value": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000000
+            },
+            "currency_code": {
+              "type": ["string", "null"],
+              "pattern": "^[A-Z]{3}$"
+            },
+            "min_order_cents": {
+              "type": ["integer", "null"],
+              "minimum": 0
+            },
+            "code_prefix": {
+              "type": "string",
+              "pattern": "^[A-Z0-9]{2,12}$"
+            },
+            "expires_in_days": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365
+            },
+            "require_media": {
+              "type": "boolean"
+            },
+            "disclosure_text": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 240
+            }
+          }
+        },
+        "product_review_groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["group_key", "scope", "title"],
+            "properties": {
+              "group_key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "scope": {
+                "type": "string",
+                "enum": ["sku_family", "bundle", "regional_store", "sister_storefront"]
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "members": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["product_id"],
+                  "properties": {
+                    "product_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "role": {
+                      "type": "string",
+                      "enum": ["primary", "member", "variant", "bundle_component"]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "outbound_webhooks": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "url", "topics", "signing_secret_ref"],
+            "properties": {
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              "url": {
+                "type": "string",
+                "format": "uri",
+                "maxLength": 2048
+              },
+              "topics": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "review.submitted",
+                    "review.published",
+                    "review.rejected",
+                    "question.submitted",
+                    "question.published",
+                    "answer.published",
+                    "checkout.experiment_converted",
+                    "incentive.issued"
+                  ]
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "signing_secret_ref": {
+                "$ref": "#/$defs/SecretRef"
+              }
+            }
+          }
+        },
+        "retail_syndication_targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["partner", "channel", "transport", "endpoint_url"],
+            "properties": {
+              "partner": {
+                "type": "string",
+                "enum": [
+                  "walmart",
+                  "target",
+                  "bazaarvoice",
+                  "powerreviews",
+                  "google_seller_ratings",
+                  "shop_app"
+                ]
+              },
+              "channel": {
+                "type": "string",
+                "enum": ["google_v2_4", "meta_commerce", "tiktok_shop", "retail_syndication"]
+              },
+              "transport": {
+                "type": "string",
+                "enum": ["https_push", "signed_put", "sftp_manifest"]
+              },
+              "endpoint_url": {
+                "type": "string",
+                "format": "uri",
+                "maxLength": 2048
+              },
+              "partner_account_id": {
+                "type": ["string", "null"],
+                "maxLength": 200
+              },
+              "auth_header_name": {
+                "type": "string",
+                "pattern": "^[a-z0-9-]{1,64}$"
+              },
+              "auth_secret_ref": {
+                "$ref": "#/$defs/NullableSecretRef"
+              },
+              "enabled": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "SecretRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["$secretRef"],
+      "properties": {
+        "$secretRef": {
+          "type": "string",
+          "pattern": "^(?:env:[A-Za-z0-9_-]{1,128}|(?:custody|vault|doppler|connect):[A-Za-z0-9_./:-]{1,128})$"
+        }
+      }
+    },
+    "NullableSecretRef": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/SecretRef"
+        }
+      ]
+    },
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$"
+    },
+    "CheckoutBlockSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": {
+              "const": "control_holdout"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "maxStars",
+            "starStyle",
+            "starColor",
+            "labelTemplate",
+            "backgroundColor"
+          ],
+          "properties": {
+            "type": {
+              "const": "rating_banner"
+            },
+            "verifiedOnly": {
+              "type": "boolean"
+            },
+            "scoreMode": {
+              "const": "live"
+            },
+            "minReviewsToShow": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100000
+            },
+            "countFormat": {
+              "type": "string",
+              "enum": ["exact", "rounded_floor_plus"]
+            },
+            "countFloorStep": {
+              "type": "integer",
+              "minimum": 10
+            },
+            "maxStars": {
+              "const": 5
+            },
+            "starStyle": {
+              "type": "string",
+              "enum": ["trustpilot", "stars"]
+            },
+            "starColor": {
+              "$ref": "#/$defs/HexColor"
+            },
+            "labelTemplate": {
+              "type": "string",
+              "pattern": "^(?![\\s\\S]*\\p{N})[^0-9]*[{]count[}][^0-9]*$",
+              "maxLength": 120
+            },
+            "backgroundColor": {
+              "$ref": "#/$defs/HexColor"
+            },
+            "backgroundEndColor": {
+              "$ref": "#/$defs/HexColor"
+            },
+            "borderColor": {
+              "$ref": "#/$defs/HexColor"
+            },
+            "textColor": {
+              "$ref": "#/$defs/HexColor"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "columns", "items"],
+          "properties": {
+            "type": {
+              "const": "trust_grid"
+            },
+            "columns": {
+              "type": "integer",
+              "enum": [1, 2]
+            },
+            "items": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 6,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["icon", "title", "subtitle"],
+                "properties": {
+                  "icon": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "book",
+                          "shield-check",
+                          "truck",
+                          "sparkles",
+                          "star",
+                          "lock",
+                          "gift",
+                          "heart"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["url", "alt"],
+                        "properties": {
+                          "url": {
+                            "type": "string",
+                            "format": "uri"
+                          },
+                          "alt": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 60
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 60
+                  },
+                  "subtitle": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": {
+              "const": "quote_card"
+            },
+            "heading": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "matchMode": {
+              "type": "string",
+              "enum": ["cart_product_first", "store_top"]
+            },
+            "verifiedOnly": {
+              "type": "boolean"
+            },
+            "minRating": {
+              "type": "integer",
+              "enum": [4, 5]
+            },
+            "maxBodyChars": {
+              "type": "integer",
+              "minimum": 40,
+              "maximum": 280
+            },
+            "backgroundColor": {
+              "$ref": "#/$defs/HexColor"
+            },
+            "borderColor": {
+              "$ref": "#/$defs/HexColor"
+            },
+            "textColor": {
+              "$ref": "#/$defs/HexColor"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "tone", "title", "body"],
+          "properties": {
+            "type": {
+              "const": "callout_banner"
+            },
+            "tone": {
+              "type": "string",
+              "enum": ["info", "success", "warning", "neutral"]
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "body": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 240
+            }
+          }
+        }
+      ]
+    }
+  }
+}

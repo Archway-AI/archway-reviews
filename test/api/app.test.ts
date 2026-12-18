@@ -208,6 +208,25 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     );
   }
 
+  it("serves tenant integrity metrics only to authenticated people without caching", async () => {
+    const { id: tenant } = await w.tenant();
+    const { reviewId } = await w.core.submitReview(
+      tenant,
+      reviewInput({ content: { body: "Bad fit", rating: 1 } }),
+    );
+    await w.decide(tenant, reviewId, { action: "publish" }, lead, "integrity");
+    const path = "/v1/admin/integrity";
+    expect((await call(path)).status).toBe(401);
+    expect((await call(path, { tenant, as: "agent" })).status).toBe(403);
+    const response = await call(path, { tenant, as: "moderator" });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toMatchObject({
+      low: { total: 1, publishedShare: 1 },
+      high: { total: 0 },
+    });
+  });
+
   it("serves /readyz, /api/ready and RFC 9728 protected-resource metadata", async () => {
     for (const path of ["/readyz", "/api/ready"]) {
       const res = await call(path);

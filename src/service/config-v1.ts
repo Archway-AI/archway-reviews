@@ -1,0 +1,936 @@
+import { createCipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import type pg from "pg";
+import type { Actor } from "../domain/actor.ts";
+import {
+  DEFAULT_INCENTIVE_PROGRAM_V1,
+  REVIEWS_CONFIG_SCHEMA_ID,
+  REVIEWS_CONFIG_SCHEMA_VERSION,
+  assertSafeJsonStructure,
+  buildReviewsConfigDocument,
+  deriveWebhookConfigKey,
+  diffReviewsConfigV1,
+  hostConfigFromProfile,
+  incentiveProgramFromDomain,
+  incentiveProgramToDomain,
+  isPlainObject,
+  parseExpectedRevisionValue,
+  parseIdempotencyKeyValue,
+  parsePlanHashValue,
+  requestPolicyFromProfile,
+  revisionForConfigDocument,
+  sha256Hex,
+  stripUrlQueryAndFragment,
+  toReviewsProfileV1,
+  validateReviewsConfigV1,
+  widgetsFromProfile,
+  type HostSecretsConfigV1,
+  type OutboundWebhookConfigV1,
+  type ProductReviewGroupConfigV1,
+  type RetailSyndicationTargetConfigV1,
+  type ReviewsConfigDiffPlan,
+  type ReviewsConfigDocumentV1,
+  type ReviewsConfigValidationResult,
+  type SecretRef,
+} from "../domain/config-v1.ts";
+import type { Clock } from "../domain/deadline.ts";
+import { ReviewError } from "../domain/errors.ts";
+import { encryptTenantText, type Keyring } from "../domain/keyring.ts";
+import {
+  MAX_WEBHOOK_ENDPOINTS_PER_TENANT,
+  generateWebhookSigningSecret,
+} from "../domain/outbound-webhooks.ts";
+import {
+  DEFAULT_REQUEST_POLICY,
+  DEFAULT_REVIEWS_PROFILE,
+  canonicalJson,
+} from "../domain/reviews-profile.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
+import * as configStore from "../store/config-v1.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
+import * as incentiveStore from "../store/incentives.ts";
+import { activeRequestPolicy, insertRequestPolicy } from "../store/profiles.ts";
+import { activePolicy, assertTenantActive, insertPolicy } from "../store/tenants.ts";
+import { RETAIL_SYNDICATION_CREDENTIAL_INFO } from "./retail-syndication-delivery.ts";
+import { OUTBOUND_WEBHOOK_SECRET_PURPOSE } from "./webhooks-and-billing.ts";
+
+export class ConfigV1Error extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly detail: unknown;
+
+  constructor(code: string, message: string, status: number, detail?: unknown) {
+    super(message);
+    this.name = "ConfigV1Error";
+    this.code = code;
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export interface ReviewsConfigExportResult {
+  readonly revision: string;
+  readonly content_sha256: string;
+  readonly config: ReviewsConfigDocumentV1;
+  readonly redacted_sections?: readonly ("outbound_webhooks" | "retail_syndication_targets")[];
+}
+
+export interface ReviewsConfigApplyOptions {
+  readonly overlay?: Record<string, unknown> | null;
+  readonly dryRun?: boolean;
+  readonly prune?: boolean;
+  readonly expectedRevision?: unknown;
+  readonly planHash?: unknown;
+  readonly idempotencyKey?: unknown;
+}
+
+export interface ReviewsConfigApplyReceipt {
+  readonly schema: typeof REVIEWS_CONFIG_SCHEMA_ID;
+  readonly schema_version: typeof REVIEWS_CONFIG_SCHEMA_VERSION;
+  readonly adapted_from: string | null;
+  readonly dry_run: boolean;
+  readonly applied: boolean;
+  readonly idempotent_replay: boolean;
+  readonly revision: string;
+  readonly before_revision: string;
+  readonly after_revision: string;
+  readonly content_sha256: string;
+  readonly plan: ReviewsConfigDiffPlan;
+  readonly config: ReviewsConfigDocumentV1;
+  readonly rollback_snapshot: ReviewsConfigDocumentV1;
+}
+
+export interface ReviewsConfigServiceDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+  readonly keyring: Keyring;
+  readonly resolveSecret?: (ref: SecretRef) => string | undefined;
+  readonly beforeCommit?: () => void | Promise<void>;
+}
+
+export interface ReviewsConfigService {
+  exportConfigV1(tenantId: string, actor?: Actor): Promise<ReviewsConfigExportResult>;
+  validateConfigV1(
+    raw: unknown,
+    options?: { readonly overlay?: Record<string, unknown> | null },
+  ): ReviewsConfigValidationResult;
+  diffConfigV1(
+    tenantId: string,
+    raw: unknown,
+    options?: {
+      readonly overlay?: Record<string, unknown> | null;
+      readonly prune?: boolean;
+      readonly actor?: Actor;
+    },
+  ): Promise<ReviewsConfigDiffPlan>;
+  applyConfigV1(
+    tenantId: string,
+    actor: Actor,
+    raw: unknown,
+    options?: ReviewsConfigApplyOptions,
+  ): Promise<ReviewsConfigApplyReceipt>;
+}
+
+const PERSON_ONLY_SECTIONS = ["outbound_webhooks", "retail_syndication_targets"] as const;
+const MAX_SYNDICATION_CREDENTIAL_LENGTH = 4096;
+
+function isHeaderValueSafe(value: string): boolean {
+  if (value.length === 0 || value.length > MAX_SYNDICATION_CREDENTIAL_LENGTH) return false;
+  if (value.trim() !== value) return false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c > 0x7e) return false;
+  }
+  return true;
+}
+
+function redactPersonOnlySections(doc: ReviewsConfigDocumentV1): ReviewsConfigDocumentV1 {
+  return buildReviewsConfigDocument({
+    ...doc.resources,
+    outbound_webhooks: [],
+    retail_syndication_targets: [],
+  });
+}
+
+function objectTouchesPersonOnlySection(obj: unknown): boolean {
+  if (!isPlainObject(obj) || !isPlainObject(obj.resources)) return false;
+  return (
+    (Object.hasOwn(obj.resources, "outbound_webhooks") &&
+      obj.resources.outbound_webhooks !== undefined) ||
+    (Object.hasOwn(obj.resources, "retail_syndication_targets") &&
+      obj.resources.retail_syndication_targets !== undefined)
+  );
+}
+
+function rawTouchesPersonOnlySection(
+  raw: unknown,
+  overlay?: Record<string, unknown> | null,
+): boolean {
+  return objectTouchesPersonOnlySection(raw) || objectTouchesPersonOnlySection(overlay);
+}
+
+function sealSyndicationCredential(
+  keyring: Keyring,
+  tenantId: string,
+  targetId: string,
+  partner: string,
+  plaintext: string,
+) {
+  const keyId = keyring.currentKeyId(tenantId);
+  const tenantKey = keyring.tenantKey(tenantId, keyId, "feed_token");
+  const key = Buffer.from(
+    hkdfSync("sha256", tenantKey, Buffer.alloc(0), RETAIL_SYNDICATION_CREDENTIAL_INFO, 32),
+  );
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(`${tenantId}\0${targetId}\0${partner}`, "utf8"));
+  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  return { keyId, ciphertext, iv, tag: cipher.getAuthTag() };
+}
+
+function mapStoredWebhooksWithEffectiveKeys(
+  rows: readonly configStore.StoredOutboundWebhookRow[],
+): Array<{
+  readonly row: configStore.StoredOutboundWebhookRow;
+  readonly effectiveKey: string;
+  readonly config: OutboundWebhookConfigV1;
+}> {
+  const usedKeys = new Set<string>();
+  for (const row of rows) {
+    if (row.configKey) usedKeys.add(row.configKey);
+  }
+  return rows.map((row) => {
+    const cleanUrl = stripUrlQueryAndFragment(row.url);
+    const effectiveKey = row.configKey ?? deriveWebhookConfigKey(cleanUrl, usedKeys);
+    const signingSecretRef = row.signingSecretRef ?? `custody:outbound_webhook/${effectiveKey}`;
+    return {
+      row,
+      effectiveKey,
+      config: {
+        key: effectiveKey,
+        url: cleanUrl,
+        topics: row.topics,
+        enabled: row.enabled,
+        signing_secret_ref: { $secretRef: signingSecretRef },
+      },
+    };
+  });
+}
+
+async function readCurrentConfigInTx(
+  db: Db,
+  tenantId: string,
+  tenantHost: "shopify" | "commerce",
+): Promise<{
+  readonly doc: ReviewsConfigDocumentV1;
+  readonly hasProfileRevision: boolean;
+  readonly storedWebhooks: ReturnType<typeof mapStoredWebhooksWithEffectiveKeys>;
+  readonly storedSyndicationTargets: readonly configStore.StoredRetailSyndicationTargetRow[];
+}> {
+  const profileRev = await configStore.activeProfileRevisionWithRefs(db, tenantId);
+  const profile = profileRev?.profile ?? {
+    ...DEFAULT_REVIEWS_PROFILE,
+    host: { ...DEFAULT_REVIEWS_PROFILE.host, kind: tenantHost },
+    publishPolicy: (await activePolicy(db, tenantId)).config,
+    requestPolicy: (await activeRequestPolicy(db, tenantId))?.config ?? DEFAULT_REQUEST_POLICY,
+  };
+
+  const incentiveRow = await incentiveStore.getProgram(db, tenantId);
+  const incentiveConfig = incentiveRow
+    ? incentiveProgramFromDomain(incentiveRow)
+    : DEFAULT_INCENTIVE_PROGRAM_V1;
+
+  const storedGroups = await configStore.listProductGroupsWithMembers(db, tenantId);
+  const productGroups: ProductReviewGroupConfigV1[] = storedGroups.map((g) => ({
+    group_key: g.groupKey,
+    scope: g.scope,
+    title: g.title,
+    members: g.members,
+  }));
+
+  const rawWebhooks = await configStore.listOutboundWebhooksForConfig(db, tenantId);
+  const storedWebhooks = mapStoredWebhooksWithEffectiveKeys(rawWebhooks);
+
+  const storedTargets = await configStore.listRetailSyndicationTargetsForConfig(db, tenantId);
+  const retailTargets: RetailSyndicationTargetConfigV1[] = storedTargets.map((t) => {
+    const refStr =
+      t.credentialSecretRef ?? (t.hasCredential ? `custody:retail_syndication/${t.partner}` : null);
+    return {
+      partner: t.partner,
+      channel: t.channel,
+      transport: t.transport,
+      // Always strip query strings on export so presigned S3/GCS tokens never leak.
+      endpoint_url: stripUrlQueryAndFragment(t.endpointUrl),
+      partner_account_id: t.partnerAccountId,
+      auth_header_name: t.authHeaderName,
+      auth_secret_ref: refStr ? { $secretRef: refStr } : null,
+      enabled: t.enabled,
+    };
+  });
+
+  const doc = buildReviewsConfigDocument({
+    host: hostConfigFromProfile(profile.host, profileRev?.hostSecretRefs),
+    publish_policy: profile.publishPolicy,
+    request_policy: requestPolicyFromProfile(profile.requestPolicy),
+    widgets: widgetsFromProfile(profile.widgets),
+    checkout_cro: profile.checkoutCro,
+    incentive_program: incentiveConfig,
+    product_review_groups: productGroups,
+    outbound_webhooks: storedWebhooks.map((w) => w.config),
+    retail_syndication_targets: retailTargets,
+  });
+
+  return {
+    doc,
+    hasProfileRevision: Boolean(profileRev),
+    storedWebhooks,
+    storedSyndicationTargets: storedTargets,
+  };
+}
+
+function hostSecretRefsRecord(
+  secrets: HostSecretsConfigV1,
+): Record<keyof HostSecretsConfigV1, string | null> {
+  return {
+    host_client_secret: secrets.host_client_secret?.$secretRef ?? null,
+    checkout_signing_secret: secrets.checkout_signing_secret?.$secretRef ?? null,
+    revalidate_secret: secrets.revalidate_secret?.$secretRef ?? null,
+  };
+}
+
+function mapValidationThrow(error: unknown): never {
+  if (error instanceof ConfigV1Error) throw error;
+  if (error instanceof ReviewError) {
+    if (error.code === "profile_contains_secret") {
+      throw new ConfigV1Error(
+        "RAW_SECRET_FORBIDDEN",
+        "Raw secret material is forbidden in declarative config JSON",
+        400,
+        error.detail,
+      );
+    }
+    if (error.code === "policy_names_forbidden_signal") {
+      throw new ConfigV1Error(
+        "FORBIDDEN_SIGNAL",
+        "FTC 16 CFR 465 forbids rating- or sentiment-gated moderation/request/incentive rules",
+        400,
+        error.detail,
+      );
+    }
+    throw new ConfigV1Error("CONFIG_INVALID", error.message, 400, error.detail);
+  }
+  throw error;
+}
+
+function normalizeTenantIdOrThrow(rawTenantId: string): string {
+  if (!isUuid(rawTenantId)) {
+    throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
+  }
+  return canonicalUuid(rawTenantId);
+}
+
+export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): ReviewsConfigService {
+  const { pool, clock, keyring, resolveSecret, beforeCommit } = deps;
+
+  return {
+    async exportConfigV1(rawTenantId, actor) {
+      const tenantId = normalizeTenantIdOrThrow(rawTenantId);
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const tenantHost = await configStore.readTenantHost(db, tenantId);
+        if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
+        const { doc } = await readCurrentConfigInTx(db, tenantId, tenantHost);
+        if (actor && actor.kind !== "person") {
+          const redacted = redactPersonOnlySections(doc);
+          return {
+            revision: revisionForConfigDocument(redacted),
+            content_sha256: redacted.content_sha256,
+            config: redacted,
+            redacted_sections: PERSON_ONLY_SECTIONS,
+          };
+        }
+        return {
+          revision: revisionForConfigDocument(doc),
+          content_sha256: doc.content_sha256,
+          config: doc,
+        };
+      });
+    },
+
+    validateConfigV1(raw, options = {}) {
+      return validateReviewsConfigV1(
+        raw,
+        options.overlay !== undefined ? { overlay: options.overlay } : {},
+      );
+    },
+
+    async diffConfigV1(rawTenantId, raw, options = {}) {
+      const tenantId = normalizeTenantIdOrThrow(rawTenantId);
+      const rawSafe = assertSafeJsonStructure(raw);
+      if (!rawSafe.ok) {
+        throw new ConfigV1Error("CONFIG_INVALID", rawSafe.issue.message, 400, {
+          issues: [rawSafe.issue],
+        });
+      }
+      if (options.overlay !== undefined && options.overlay !== null) {
+        const overlaySafe = assertSafeJsonStructure(options.overlay);
+        if (!overlaySafe.ok) {
+          throw new ConfigV1Error("CONFIG_INVALID", overlaySafe.issue.message, 400, {
+            issues: [overlaySafe.issue],
+          });
+        }
+      }
+      const isNonPerson = Boolean(options.actor && options.actor.kind !== "person");
+      if (isNonPerson && rawTouchesPersonOnlySection(raw, options.overlay)) {
+        throw new ConfigV1Error(
+          "ACTOR_NOT_ALLOWED",
+          "Outbound webhooks and retail syndication targets require a person actor",
+          403,
+        );
+      }
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const tenantHost = await configStore.readTenantHost(db, tenantId);
+        if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
+        const { doc } = await readCurrentConfigInTx(db, tenantId, tenantHost);
+        const baseDoc = isNonPerson ? redactPersonOnlySections(doc) : doc;
+        try {
+          return diffReviewsConfigV1(baseDoc, raw, {
+            prune: options.prune === true,
+            ...(options.overlay !== undefined ? { overlay: options.overlay } : {}),
+          });
+        } catch (error) {
+          mapValidationThrow(error);
+        }
+      });
+    },
+
+    async applyConfigV1(rawTenantId, actor, raw, options = {}) {
+      const tenantId = normalizeTenantIdOrThrow(rawTenantId);
+      const dryRun = options.dryRun !== false;
+      const prune = options.prune === true;
+
+      if (!dryRun && actor.kind !== "person") {
+        throw new ConfigV1Error(
+          "ACTOR_NOT_ALLOWED",
+          "Live config apply requires an authenticated person actor",
+          403,
+        );
+      }
+
+      const rawSafe = assertSafeJsonStructure(raw);
+      if (!rawSafe.ok) {
+        throw new ConfigV1Error("CONFIG_INVALID", rawSafe.issue.message, 400, {
+          issues: [rawSafe.issue],
+        });
+      }
+      if (options.overlay !== undefined && options.overlay !== null) {
+        const overlaySafe = assertSafeJsonStructure(options.overlay);
+        if (!overlaySafe.ok) {
+          throw new ConfigV1Error("CONFIG_INVALID", overlaySafe.issue.message, 400, {
+            issues: [overlaySafe.issue],
+          });
+        }
+      }
+
+      // Strictly parse preconditions whenever provided (never coerce blank/quoted-empty to undefined).
+      let expectedRevision: string | undefined;
+      if (options.expectedRevision !== undefined) {
+        const parsedRev = parseExpectedRevisionValue(options.expectedRevision);
+        if (!parsedRev.ok) {
+          throw new ConfigV1Error("INVALID_PRECONDITION", parsedRev.message, 400);
+        }
+        expectedRevision = parsedRev.value;
+      }
+
+      let expectedPlanHash: string | undefined;
+      if (options.planHash !== undefined) {
+        const parsedHash = parsePlanHashValue(options.planHash);
+        if (!parsedHash.ok) {
+          throw new ConfigV1Error("INVALID_PRECONDITION", parsedHash.message, 400);
+        }
+        expectedPlanHash = parsedHash.value;
+      }
+
+      let idempotencyKey: string | undefined;
+      if (options.idempotencyKey !== undefined) {
+        const parsedKey = parseIdempotencyKeyValue(options.idempotencyKey);
+        if (!parsedKey.ok) {
+          throw new ConfigV1Error("INVALID_PRECONDITION", parsedKey.message, 400);
+        }
+        idempotencyKey = parsedKey.value;
+      }
+
+      if (!dryRun && (!expectedRevision || !expectedPlanHash)) {
+        throw new ConfigV1Error(
+          "PRECONDITION_REQUIRED",
+          "Live config apply requires both expected_revision (or If-Match) and plan_hash from config diff",
+          400,
+        );
+      }
+
+      const isNonPerson = actor.kind !== "person";
+      if (isNonPerson && rawTouchesPersonOnlySection(raw, options.overlay)) {
+        throw new ConfigV1Error(
+          "ACTOR_NOT_ALLOWED",
+          "Outbound webhooks and retail syndication targets require a person actor",
+          403,
+        );
+      }
+
+      const fingerprint = sha256Hex(
+        canonicalJson({
+          raw,
+          overlay: options.overlay ?? null,
+          prune,
+          expectedRevision: expectedRevision ?? null,
+          expectedPlanHash: expectedPlanHash ?? null,
+        }),
+      );
+      const idempotencyKeySha256 = idempotencyKey ? sha256Hex(idempotencyKey) : null;
+
+      return withTenantTransaction(
+        pool,
+        tenantId,
+        async (db) => {
+          const tenantHost = await configStore.lockTenantConfig(db, tenantId);
+          if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
+
+          if (!dryRun) {
+            try {
+              await assertTenantActive(db, tenantId);
+            } catch (error) {
+              if (error instanceof ReviewError && error.code === "illegal_transition") {
+                throw new ConfigV1Error(
+                  "TENANT_INACTIVE",
+                  "Cannot apply config to an uninstalled or redacting tenant",
+                  409,
+                );
+              }
+              if (error instanceof ReviewError && error.code === "not_found") {
+                throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
+              }
+              throw error;
+            }
+          }
+
+          if (idempotencyKeySha256) {
+            const existingReceipt = await configStore.findConfigApplyReceipt(
+              db,
+              tenantId,
+              idempotencyKeySha256,
+            );
+            if (existingReceipt) {
+              if (existingReceipt.requestFingerprintSha256 !== fingerprint) {
+                throw new ConfigV1Error(
+                  "IDEMPOTENCY_CONFLICT",
+                  "Idempotency-Key was already used with a different apply payload",
+                  409,
+                );
+              }
+              if (!dryRun) {
+                return {
+                  ...(existingReceipt.receiptJson as unknown as ReviewsConfigApplyReceipt),
+                  idempotent_replay: true,
+                };
+              }
+            }
+          }
+
+          const state = await readCurrentConfigInTx(db, tenantId, tenantHost);
+          const current = isNonPerson ? redactPersonOnlySections(state.doc) : state.doc;
+          let plan: ReviewsConfigDiffPlan;
+          try {
+            plan = diffReviewsConfigV1(current, raw, {
+              prune,
+              ...(options.overlay !== undefined ? { overlay: options.overlay } : {}),
+            });
+          } catch (error) {
+            mapValidationThrow(error);
+          }
+
+          if (plan.effective_desired.resources.host.kind !== tenantHost) {
+            throw new ConfigV1Error(
+              "HOST_KIND_IMMUTABLE",
+              `Tenant host kind is immutable (${tenantHost}); cannot switch to ${plan.effective_desired.resources.host.kind}`,
+              400,
+            );
+          }
+
+          if (expectedRevision !== undefined && expectedRevision !== plan.base_revision) {
+            throw new ConfigV1Error(
+              "REVISION_CONFLICT",
+              `Expected revision ${expectedRevision} does not match current revision ${plan.base_revision}`,
+              409,
+              { expected_revision: expectedRevision, current_revision: plan.base_revision },
+            );
+          }
+
+          if (expectedPlanHash !== undefined && expectedPlanHash !== plan.plan_hash) {
+            throw new ConfigV1Error(
+              "PLAN_HASH_CONFLICT",
+              `Expected plan_hash ${expectedPlanHash} does not match computed ${plan.plan_hash}`,
+              409,
+              { expected_plan_hash: expectedPlanHash, computed_plan_hash: plan.plan_hash },
+            );
+          }
+
+          if (dryRun) {
+            return {
+              schema: REVIEWS_CONFIG_SCHEMA_ID,
+              schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+              adapted_from: plan.adapted_from,
+              dry_run: true,
+              applied: false,
+              idempotent_replay: false,
+              revision: plan.base_revision,
+              before_revision: plan.base_revision,
+              after_revision: plan.desired_revision,
+              content_sha256: current.content_sha256,
+              plan,
+              config: current,
+              rollback_snapshot: current,
+            };
+          }
+
+          const personActor = actor as Extract<Actor, { kind: "person" }>;
+          const now = clock.now();
+          const target = plan.effective_desired;
+          const specified = new Set(plan.specified_sections);
+
+          // Skip all DB writes on a no-op live apply so timestamps/revisions remain untouched.
+          if (plan.has_changes) {
+            if (
+              canonicalJson(current.resources.publish_policy) !==
+              canonicalJson(target.resources.publish_policy)
+            ) {
+              await insertPolicy(db, {
+                tenantId,
+                config: target.resources.publish_policy,
+                approvedById: personActor.id,
+                approvedByRole: personActor.role,
+                now,
+              });
+            }
+
+            if (
+              canonicalJson(current.resources.request_policy) !==
+              canonicalJson(target.resources.request_policy)
+            ) {
+              const targetProfile = toReviewsProfileV1(target);
+              await insertRequestPolicy(db, {
+                tenantId,
+                config: targetProfile.requestPolicy,
+                approvedById: personActor.id,
+                approvedByRole: personActor.role,
+                now,
+              });
+            }
+
+            const profileSectionChanged =
+              !state.hasProfileRevision ||
+              canonicalJson(current.resources.host) !== canonicalJson(target.resources.host) ||
+              canonicalJson(current.resources.publish_policy) !==
+                canonicalJson(target.resources.publish_policy) ||
+              canonicalJson(current.resources.request_policy) !==
+                canonicalJson(target.resources.request_policy) ||
+              canonicalJson(current.resources.widgets) !==
+                canonicalJson(target.resources.widgets) ||
+              canonicalJson(current.resources.checkout_cro) !==
+                canonicalJson(target.resources.checkout_cro);
+
+            if (profileSectionChanged) {
+              await configStore.insertProfileRevisionWithRefs(db, {
+                tenantId,
+                profile: toReviewsProfileV1(target),
+                hostSecretRefs: hostSecretRefsRecord(target.resources.host.secrets),
+                approvedById: personActor.id,
+                approvedByRole: personActor.role,
+                now,
+              });
+            }
+
+            if (
+              canonicalJson(current.resources.incentive_program) !==
+              canonicalJson(target.resources.incentive_program)
+            ) {
+              await incentiveStore.upsertProgram(
+                db,
+                tenantId,
+                incentiveProgramToDomain(target.resources.incentive_program),
+                now,
+              );
+            }
+
+            if (specified.has("product_review_groups")) {
+              const desiredGroupKeys = new Set(
+                target.resources.product_review_groups.map((g) => g.group_key),
+              );
+              const currentGroupsByKey = new Map(
+                current.resources.product_review_groups.map((g) => [g.group_key, g]),
+              );
+              if (prune) {
+                for (const existing of current.resources.product_review_groups) {
+                  if (!desiredGroupKeys.has(existing.group_key)) {
+                    await configStore.deleteProductGroupByKey(db, tenantId, existing.group_key);
+                  }
+                }
+              }
+              for (const group of target.resources.product_review_groups) {
+                const prev = currentGroupsByKey.get(group.group_key);
+                if (!prev || canonicalJson(prev) !== canonicalJson(group)) {
+                  await configStore.syncProductGroupConfig(db, tenantId, group, now);
+                }
+              }
+            }
+
+            if (specified.has("outbound_webhooks")) {
+              if (target.resources.outbound_webhooks.length > MAX_WEBHOOK_ENDPOINTS_PER_TENANT) {
+                throw new ConfigV1Error(
+                  "ENDPOINT_LIMIT_EXCEEDED",
+                  `At most ${MAX_WEBHOOK_ENDPOINTS_PER_TENANT} outbound webhook endpoints are allowed`,
+                  400,
+                );
+              }
+              const existingByKey = new Map(
+                state.storedWebhooks.map((entry) => [entry.effectiveKey, entry]),
+              );
+              const desiredKeys = new Set(target.resources.outbound_webhooks.map((w) => w.key));
+              if (prune) {
+                for (const existing of state.storedWebhooks) {
+                  if (!desiredKeys.has(existing.effectiveKey)) {
+                    await configStore.deleteOutboundWebhookById(db, tenantId, existing.row.id);
+                  }
+                }
+              }
+              for (const wh of target.resources.outbound_webhooks) {
+                const existing = existingByKey.get(wh.key);
+                if (existing && canonicalJson(existing.config) === canonicalJson(wh)) {
+                  continue;
+                }
+                const resolved = resolveSecret?.(wh.signing_secret_ref);
+                if (resolved !== undefined && resolved.trim() === "") {
+                  throw new ConfigV1Error(
+                    "INVALID_CREDENTIAL",
+                    `Resolved signing secret for outbound webhook "${wh.key}" must not be empty or whitespace`,
+                    400,
+                  );
+                }
+                if (existing) {
+                  // Compare FULL normalized URL (not origin alone) so path changes on shared hosts
+                  // never carry an old signing secret across endpoints.
+                  const urlChanged = existing.row.url !== wh.url;
+                  const refChanged =
+                    existing.config.signing_secret_ref.$secretRef !==
+                    wh.signing_secret_ref.$secretRef;
+                  let secretReplacement:
+                    { readonly ciphertext: string; readonly keyId: string } | undefined;
+                  if (resolved !== undefined) {
+                    secretReplacement = encryptTenantText(
+                      keyring,
+                      tenantId,
+                      OUTBOUND_WEBHOOK_SECRET_PURPOSE,
+                      resolved,
+                    );
+                  } else if (urlChanged || refChanged) {
+                    secretReplacement = encryptTenantText(
+                      keyring,
+                      tenantId,
+                      OUTBOUND_WEBHOOK_SECRET_PURPOSE,
+                      generateWebhookSigningSecret(),
+                    );
+                  }
+                  await configStore.updateOutboundWebhookForConfig(
+                    db,
+                    tenantId,
+                    existing.row.id,
+                    {
+                      configKey: wh.key,
+                      url: wh.url,
+                      topics: wh.topics,
+                      enabled: wh.enabled,
+                      signingSecretRef: wh.signing_secret_ref.$secretRef,
+                      ...(secretReplacement ? { secretReplacement } : {}),
+                    },
+                    now,
+                  );
+                } else {
+                  const plaintext = resolved ?? generateWebhookSigningSecret();
+                  const encrypted = encryptTenantText(
+                    keyring,
+                    tenantId,
+                    OUTBOUND_WEBHOOK_SECRET_PURPOSE,
+                    plaintext,
+                  );
+                  await configStore.insertOutboundWebhookForConfig(
+                    db,
+                    tenantId,
+                    {
+                      configKey: wh.key,
+                      url: wh.url,
+                      topics: wh.topics,
+                      enabled: wh.enabled,
+                      signingSecretRef: wh.signing_secret_ref.$secretRef,
+                      secretCiphertext: encrypted.ciphertext,
+                      secretKeyId: encrypted.keyId,
+                    },
+                    now,
+                  );
+                }
+              }
+            }
+
+            if (specified.has("retail_syndication_targets")) {
+              const existingByPartner = new Map(
+                state.storedSyndicationTargets.map((row) => [row.partner, row]),
+              );
+              const currentTargetsByPartner = new Map(
+                current.resources.retail_syndication_targets.map((t) => [t.partner, t]),
+              );
+              const desiredPartners = new Set(
+                target.resources.retail_syndication_targets.map((t) => t.partner),
+              );
+              if (prune) {
+                for (const existing of state.storedSyndicationTargets) {
+                  if (!desiredPartners.has(existing.partner)) {
+                    const pendingRemovals = await configStore.countOpenRemovalDeliveriesForPartner(
+                      db,
+                      tenantId,
+                      existing.partner,
+                    );
+                    if (pendingRemovals > 0) {
+                      throw new ConfigV1Error(
+                        "PRUNE_BLOCKED_PENDING_REMOVAL",
+                        `Cannot prune retail syndication target "${existing.partner}" while ${pendingRemovals} GDPR removal delivery batch(es) remain undelivered`,
+                        409,
+                        { partner: existing.partner, pending_removals: pendingRemovals },
+                      );
+                    }
+                    await configStore.deleteRetailSyndicationTargetByPartner(
+                      db,
+                      tenantId,
+                      existing.partner,
+                    );
+                  }
+                }
+              }
+              for (const st of target.resources.retail_syndication_targets) {
+                const existing = existingByPartner.get(st.partner);
+                const prevConfig = currentTargetsByPartner.get(st.partner);
+                if (existing && prevConfig && canonicalJson(prevConfig) === canonicalJson(st)) {
+                  continue;
+                }
+                const targetId = existing?.id ?? randomUUID();
+                let credentialAction:
+                  | { readonly kind: "keep" }
+                  | { readonly kind: "clear" }
+                  | {
+                      readonly kind: "replace";
+                      readonly keyId: string;
+                      readonly ciphertext: Buffer;
+                      readonly iv: Buffer;
+                      readonly tag: Buffer;
+                    };
+                if (st.auth_secret_ref === null) {
+                  credentialAction = { kind: "clear" };
+                } else {
+                  const resolved = resolveSecret?.(st.auth_secret_ref);
+                  if (resolved !== undefined) {
+                    if (!isHeaderValueSafe(resolved)) {
+                      throw new ConfigV1Error(
+                        "INVALID_CREDENTIAL",
+                        `Resolved credential for retail syndication partner "${st.partner}" is not a safe HTTP header value`,
+                        400,
+                      );
+                    }
+                    const sealed = sealSyndicationCredential(
+                      keyring,
+                      tenantId,
+                      targetId,
+                      st.partner,
+                      resolved,
+                    );
+                    credentialAction = { kind: "replace", ...sealed };
+                  } else if (existing) {
+                    const urlChanged = existing.endpointUrl !== st.endpoint_url;
+                    const headerChanged = existing.authHeaderName !== st.auth_header_name;
+                    const existingRef =
+                      existing.credentialSecretRef ??
+                      (existing.hasCredential
+                        ? `custody:retail_syndication/${existing.partner}`
+                        : null);
+                    const refChanged = existingRef !== st.auth_secret_ref.$secretRef;
+                    if (existing.hasCredential && (urlChanged || headerChanged || refChanged)) {
+                      throw new ConfigV1Error(
+                        "CREDENTIAL_REQUIRED_ON_CHANGE",
+                        `Retail syndication target "${st.partner}" changed endpoint, auth header, or auth_secret_ref without a resolvable credential`,
+                        400,
+                        { partner: st.partner },
+                      );
+                    }
+                    credentialAction = { kind: "keep" };
+                  } else {
+                    credentialAction = { kind: "clear" };
+                  }
+                }
+                await configStore.upsertRetailSyndicationTargetForConfig(
+                  db,
+                  tenantId,
+                  {
+                    id: targetId,
+                    partner: st.partner,
+                    channel: st.channel,
+                    transport: st.transport,
+                    endpointUrl: st.endpoint_url,
+                    partnerAccountId: st.partner_account_id,
+                    authHeaderName: st.auth_header_name,
+                    credentialSecretRef: st.auth_secret_ref?.$secretRef ?? null,
+                    enabled: st.enabled,
+                    credentialAction,
+                  },
+                  now,
+                );
+              }
+            }
+          }
+
+          const afterState = plan.has_changes
+            ? await readCurrentConfigInTx(db, tenantId, tenantHost)
+            : state;
+          const afterRevision = revisionForConfigDocument(afterState.doc);
+          const receipt: ReviewsConfigApplyReceipt = {
+            schema: REVIEWS_CONFIG_SCHEMA_ID,
+            schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+            adapted_from: plan.adapted_from,
+            dry_run: false,
+            applied: plan.has_changes,
+            idempotent_replay: false,
+            revision: afterRevision,
+            before_revision: plan.base_revision,
+            after_revision: afterRevision,
+            content_sha256: afterState.doc.content_sha256,
+            plan,
+            config: afterState.doc,
+            rollback_snapshot: current,
+          };
+
+          if (idempotencyKeySha256) {
+            await configStore.insertConfigApplyReceipt(db, {
+              tenantId,
+              idempotencyKeySha256,
+              requestFingerprintSha256: fingerprint,
+              planHash: plan.plan_hash,
+              beforeRevision: plan.base_revision,
+              afterRevision,
+              afterContentSha256: afterState.doc.content_sha256,
+              actorId: personActor.id,
+              actorRole: personActor.role,
+              receiptJson: receipt as unknown as Record<string, unknown>,
+              now,
+            });
+          }
+
+          return receipt;
+        },
+        beforeCommit,
+      );
+    },
+  };
+}

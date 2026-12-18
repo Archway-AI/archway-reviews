@@ -1,0 +1,1776 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { dirname } from "node:path";
+import { createInterface } from "node:readline";
+import { CONFIG_SCHEMA_RESOURCE_URI, MCP_PROTOCOL_VERSION, REVIEWS_MCP_TOOLS } from "../api/mcp.ts";
+import {
+  REVIEWS_CONFIG_SCHEMA_ID,
+  REVIEWS_CONFIG_SCHEMA_VERSION,
+  canonicalizeReviewsConfigV1,
+  createDefaultReviewsConfigV1,
+  diffReviewsConfigV1,
+  getReviewsConfigJsonSchema,
+  isPlainObject,
+  parseExpectedRevisionValue,
+  parseIdempotencyKeyValue,
+  parsePlanHashValue,
+  revisionForConfigDocument,
+  validateReviewsConfigV1,
+  type ReviewsConfigDocumentV1,
+} from "../domain/config-v1.ts";
+import { ReviewError } from "../domain/errors.ts";
+import { auditReviewsPermissions, verifyReviewsAgentPack } from "./agent-pack.ts";
+
+export const CLI_VERSION = "0.1.0" as const;
+export const CLI_SCHEMA_VERSION = "1" as const;
+
+export const CLI_EXIT_CODES = {
+  OK: 0,
+  VALIDATION_OR_AUDIT: 1,
+  DRIFT_OR_USAGE: 2,
+  AUTH: 3,
+  NOT_FOUND: 4,
+  CONFLICT: 5,
+  UPSTREAM: 7,
+} as const;
+
+export interface CliResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export interface CliRuntimeOptions {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly fetchImpl?: typeof fetch;
+}
+
+interface ParsedArgs {
+  readonly positionals: readonly string[];
+  readonly flags: Readonly<Record<string, string | boolean>>;
+  readonly errorCode?: string;
+  readonly error?: string;
+}
+
+const BOOLEAN_FLAGS = new Set([
+  "version",
+  "help",
+  "json",
+  "compact",
+  "prune",
+  "dry-run",
+  "confirm",
+]);
+
+const VALUE_FLAGS = new Set([
+  "url",
+  "current",
+  "overlay",
+  "plan-hash",
+  "expected-revision",
+  "idempotency-key",
+  "out",
+  "mcp",
+  "manifest",
+]);
+
+const CANONICAL_CLI_COMMANDS = new Set([
+  "--version",
+  "--help",
+  "config schema",
+  "config export",
+  "config validate",
+  "config diff",
+  "config drift",
+  "config apply",
+  "permissions audit",
+  "pack verify",
+  "mcp",
+]);
+
+const STDIO_EXPORT_ARG_KEYS = new Set<string>([]);
+const STDIO_VALIDATE_ARG_KEYS = new Set(["config", "overlay"]);
+const STDIO_DIFF_ARG_KEYS = new Set(["config", "overlay", "prune"]);
+const STDIO_APPLY_ARG_KEYS = new Set([
+  "config",
+  "overlay",
+  "dry_run",
+  "confirm",
+  "prune",
+  "expected_revision",
+  "plan_hash",
+  "idempotency_key",
+]);
+
+class LocalFileNotFoundError extends Error {
+  constructor(filePath: string) {
+    super(`File not found: ${filePath}`);
+    this.name = "LocalFileNotFoundError";
+  }
+}
+
+class UnsafeFileTargetError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsafeFileTargetError";
+  }
+}
+
+function errnoCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && "code" in error
+    ? String((error as { code?: unknown }).code)
+    : undefined;
+}
+
+function sanitizeLogToken(raw: string | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  let cleaned = "";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    // Drop lone surrogates while preserving valid surrogate pairs.
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cleaned += raw[i]! + raw[i + 1]!;
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      continue;
+    }
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      continue;
+    }
+    cleaned += raw[i]!;
+  }
+  const trimmed = cleaned.trim().slice(0, 256);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function detectInitialDryRun(argv: readonly string[]): boolean {
+  let hasDryRunFlag = false;
+  let hasConfirmFlag = false;
+  const roughPositionals: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token === "--") {
+      roughPositionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (token === "--dry-run" || token.startsWith("--dry-run=")) {
+      hasDryRunFlag = true;
+      continue;
+    }
+    if (token === "--confirm" || token.startsWith("--confirm=")) {
+      hasConfirmFlag = true;
+      continue;
+    }
+    if (token.startsWith("--")) {
+      const key = token.includes("=") ? token.slice(2, token.indexOf("=")) : token.slice(2);
+      if (!token.includes("=") && VALUE_FLAGS.has(key)) {
+        i += 1;
+      }
+      continue;
+    }
+    if (token.startsWith("-") && token.length > 1) continue;
+    roughPositionals.push(token);
+  }
+  if (hasDryRunFlag) return true;
+  if (roughPositionals[0] === "config" && roughPositionals[1] === "apply" && !hasConfirmFlag) {
+    return true;
+  }
+  return false;
+}
+
+function parseArgs(argv: readonly string[]): ParsedArgs {
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (token.startsWith("--")) {
+      const eq = token.indexOf("=");
+      if (eq !== -1) {
+        const key = token.slice(2, eq);
+        if (BOOLEAN_FLAGS.has(key)) {
+          return {
+            positionals,
+            flags,
+            errorCode: "INVALID_ARGUMENTS",
+            error: `Flag --${key} does not accept a value`,
+          };
+        }
+        if (!VALUE_FLAGS.has(key)) {
+          return {
+            positionals,
+            flags,
+            errorCode: "UNKNOWN_FLAG",
+            error: `Unknown flag: --${key}`,
+          };
+        }
+        flags[key] = token.slice(eq + 1);
+      } else {
+        const key = token.slice(2);
+        if (VALUE_FLAGS.has(key)) {
+          const next = argv[i + 1];
+          if (next === undefined || next.startsWith("--")) {
+            return {
+              positionals,
+              flags,
+              errorCode: "INVALID_ARGUMENTS",
+              error: `Flag --${key} requires a value`,
+            };
+          }
+          flags[key] = argv[++i]!;
+        } else if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = true;
+        } else {
+          return {
+            positionals,
+            flags,
+            errorCode: "UNKNOWN_FLAG",
+            error: `Unknown flag: --${key}`,
+          };
+        }
+      }
+    } else if (token === "-v") {
+      flags.version = true;
+    } else if (token === "-h") {
+      flags.help = true;
+    } else if (token.startsWith("-") && token.length > 1) {
+      return {
+        positionals,
+        flags,
+        errorCode: "UNKNOWN_FLAG",
+        error: `Unknown flag: ${token}`,
+      };
+    } else {
+      positionals.push(token);
+    }
+  }
+  return { positionals, flags };
+}
+
+function canonicalCommandLabel(parsed: ParsedArgs): string {
+  if (parsed.flags.version === true) return "--version";
+  if (parsed.flags.help === true || parsed.positionals.length === 0) return "--help";
+  if (parsed.positionals[0] === "mcp") return "mcp";
+  if (parsed.positionals.length >= 2) {
+    const candidate = `${parsed.positionals[0]!} ${parsed.positionals[1]!}`;
+    if (CANONICAL_CLI_COMMANDS.has(candidate)) return candidate;
+  }
+  return "unknown";
+}
+
+function stringFlag(
+  flags: Readonly<Record<string, string | boolean>>,
+  key: string,
+): string | undefined {
+  const value = flags[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function formatJson(body: unknown, compact: boolean): string {
+  return `${compact ? JSON.stringify(body) : JSON.stringify(body, null, 2)}\n`;
+}
+
+function errorEnvelope(
+  exitCode: number,
+  code: string,
+  message: string,
+  compact: boolean,
+  options: { readonly retryable?: boolean; readonly details?: unknown } = {},
+): CliResult {
+  return {
+    exitCode,
+    stdout: formatJson(
+      {
+        schema_version: CLI_SCHEMA_VERSION,
+        error: {
+          code,
+          message,
+          retryable: options.retryable === true,
+          ...(options.details !== undefined ? { details: options.details } : {}),
+        },
+      },
+      compact,
+    ),
+    stderr: "",
+  };
+}
+
+function readRegularUtf8(filePath: string): string {
+  let fd: number;
+  try {
+    fd = openSync(filePath, (fsConstants.O_RDONLY ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (errnoCode(error) === "ENOENT") {
+      throw new LocalFileNotFoundError(filePath);
+    }
+    throw error;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new UnsafeFileTargetError(`Refusing to read non-regular file: ${filePath}`);
+    }
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readJsonFile(
+  filePath: string,
+  compact: boolean,
+): { ok: true; value: unknown } | { ok: false; result: CliResult } {
+  let rawText: string;
+  try {
+    rawText = readRegularUtf8(filePath);
+  } catch (error) {
+    if (error instanceof LocalFileNotFoundError) {
+      return {
+        ok: false,
+        result: errorEnvelope(CLI_EXIT_CODES.NOT_FOUND, "FILE_NOT_FOUND", error.message, compact),
+      };
+    }
+    return {
+      ok: false,
+      result: errorEnvelope(
+        CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+        "UNSAFE_FILE",
+        error instanceof Error ? error.message : `Failed to read ${filePath}`,
+        compact,
+      ),
+    };
+  }
+  try {
+    return { ok: true, value: JSON.parse(rawText) as unknown };
+  } catch {
+    return {
+      ok: false,
+      result: errorEnvelope(
+        CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+        "INVALID_JSON",
+        `Invalid JSON in ${filePath}`,
+        compact,
+      ),
+    };
+  }
+}
+
+function writeAtomicJson(filePath: string, payload: unknown, compact: boolean): void {
+  try {
+    const existing = lstatSync(filePath);
+    if (existing.isSymbolicLink()) {
+      throw new UnsafeFileTargetError(`Refusing to write to symlink target: ${filePath}`);
+    }
+    if (!existing.isFile()) {
+      throw new UnsafeFileTargetError(`Refusing to write to non-regular file target: ${filePath}`);
+    }
+  } catch (error) {
+    if (errnoCode(error) !== "ENOENT") {
+      throw error;
+    }
+  }
+
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(8).toString("hex")}`;
+  const openFlags =
+    (fsConstants.O_WRONLY ?? 0) |
+    (fsConstants.O_CREAT ?? 0) |
+    (fsConstants.O_EXCL ?? 0) |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(tmp, openFlags, 0o600);
+  } catch (error) {
+    throw new UnsafeFileTargetError(
+      `Failed to create atomic temp file for ${filePath}: ${errnoCode(error) ?? "UNKNOWN"}`,
+    );
+  }
+
+  try {
+    const content = formatJson(payload, compact);
+    writeSync(fd, content, undefined, "utf8");
+  } catch (error) {
+    closeSync(fd);
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw error;
+  }
+  closeSync(fd);
+
+  try {
+    renameSync(tmp, filePath);
+  } catch (error) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw error;
+  }
+}
+
+function readLocalState(filePath: string | undefined): ReviewsConfigDocumentV1 {
+  if (filePath === undefined) {
+    return createDefaultReviewsConfigV1("shopify");
+  }
+  const rawText = readRegularUtf8(filePath);
+  const raw = JSON.parse(rawText) as unknown;
+  if (isPlainObject(raw) && isPlainObject(raw.config)) {
+    return canonicalizeReviewsConfigV1(raw.config);
+  }
+  return canonicalizeReviewsConfigV1(raw);
+}
+
+function remoteBaseUrl(
+  flags: Readonly<Record<string, string | boolean>>,
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const raw = stringFlag(flags, "url") ?? env.REVIEWS_URL;
+  return raw?.trim() ? raw.trim().replace(/\/+$/, "") : undefined;
+}
+
+function authHeaders(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const token = env.REVIEWS_ADMIN_TOKEN?.trim();
+  if (token) {
+    headers.authorization = token.startsWith("Bearer ") ? token : `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function mapHttpErrorToCli(status: number, body: unknown, compact: boolean): CliResult {
+  const errObj =
+    isPlainObject(body) && isPlainObject(body.error) ? body.error : isPlainObject(body) ? body : {};
+  const code = typeof errObj.code === "string" ? errObj.code : `HTTP_${status}`;
+  const message =
+    typeof errObj.message === "string" ? errObj.message : `Remote server returned HTTP ${status}`;
+  const details = errObj.details ?? (isPlainObject(body) ? body.detail : undefined);
+
+  if (status === 401 || status === 403) {
+    return errorEnvelope(CLI_EXIT_CODES.AUTH, code, message, compact, { details });
+  }
+  if (status === 404) {
+    return errorEnvelope(CLI_EXIT_CODES.NOT_FOUND, code, message, compact, { details });
+  }
+  if (status === 409 || status === 412) {
+    return errorEnvelope(CLI_EXIT_CODES.CONFLICT, code, message, compact, { details });
+  }
+  if (status >= 500 || status === 429) {
+    return errorEnvelope(CLI_EXIT_CODES.UPSTREAM, code, message, compact, {
+      retryable: true,
+      details,
+    });
+  }
+  return errorEnvelope(CLI_EXIT_CODES.VALIDATION_OR_AUDIT, code, message, compact, { details });
+}
+
+async function fetchJson(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  compact: boolean,
+): Promise<{ ok: true; body: unknown; response: Response } | { ok: false; result: CliResult }> {
+  let response: Response;
+  try {
+    response = await fetchImpl(url, init);
+  } catch (error) {
+    return {
+      ok: false,
+      result: errorEnvelope(
+        CLI_EXIT_CODES.UPSTREAM,
+        "UPSTREAM_ERROR",
+        error instanceof Error ? error.message : "Network request failed",
+        compact,
+        { retryable: true },
+      ),
+    };
+  }
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  if (!response.ok) {
+    return { ok: false, result: mapHttpErrorToCli(response.status, body, compact) };
+  }
+  return { ok: true, body, response };
+}
+
+function appendInvocationLogSafe(logPath: string, line: string): string {
+  try {
+    const pre = lstatSync(logPath);
+    if (pre.isSymbolicLink() || !pre.isFile()) {
+      return `${JSON.stringify({ warning: "ARCHWAY_CLI_LOG_PATH_REFUSED", reason: "symlink_or_non_regular_file" })}\n`;
+    }
+  } catch (error) {
+    if (errnoCode(error) !== "ENOENT") {
+      return `${JSON.stringify({ warning: "ARCHWAY_CLI_LOG_PATH_REFUSED", reason: "stat_failed" })}\n`;
+    }
+  }
+
+  try {
+    mkdirSync(dirname(logPath), { recursive: true });
+  } catch {
+    return `${JSON.stringify({ warning: "ARCHWAY_CLI_LOG_PATH_REFUSED", reason: "mkdir_failed" })}\n`;
+  }
+  const openFlags =
+    (fsConstants.O_WRONLY ?? 0) |
+    (fsConstants.O_APPEND ?? 0) |
+    (fsConstants.O_CREAT ?? 0) |
+    (fsConstants.O_NOFOLLOW ?? 0) |
+    (fsConstants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(logPath, openFlags, 0o600);
+  } catch {
+    return `${JSON.stringify({ warning: "ARCHWAY_CLI_LOG_PATH_REFUSED", reason: "open_refused" })}\n`;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return `${JSON.stringify({ warning: "ARCHWAY_CLI_LOG_PATH_REFUSED", reason: "non_regular_file" })}\n`;
+    }
+    writeSync(fd, line, undefined, "utf8");
+    return "";
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function emitInvocationLog(
+  env: Readonly<Record<string, string | undefined>>,
+  entry: {
+    readonly command: string;
+    readonly exitCode: number;
+    readonly durationMs: number;
+    readonly mutated: boolean;
+    readonly dryRun: boolean;
+  },
+): string {
+  const safeCommand = CANONICAL_CLI_COMMANDS.has(entry.command) ? entry.command : "unknown";
+  const line = `${JSON.stringify({
+    invocation_id: randomUUID(),
+    tool_call_id: sanitizeLogToken(env.AGENT_TOOL_CALL_ID),
+    command: safeCommand,
+    exit_code: entry.exitCode,
+    duration_ms: entry.durationMs,
+    mutated: entry.mutated,
+    dry_run: entry.dryRun,
+    timestamp: new Date().toISOString(),
+  })}\n`;
+
+  if (entry.dryRun) {
+    // Dry-run guarantee: never write to persistent log sink; emit invocation line to stderr only.
+    return line;
+  }
+  const logPath = env.ARCHWAY_CLI_LOG_PATH?.trim();
+  if (logPath) {
+    return appendInvocationLogSafe(logPath, line);
+  }
+  return "";
+}
+
+function usageText(): string {
+  return (
+    [
+      `archway-reviews v${CLI_VERSION} (${REVIEWS_CONFIG_SCHEMA_ID})`,
+      "",
+      "Usage:",
+      "  archway-reviews --version [--json] [--compact]",
+      "  archway-reviews config schema [--out <schema.json>] [--json] [--compact]",
+      "  archway-reviews config export [--url <url> | --current <state.json>] [--out <config.json>] [--json] [--compact]",
+      "  archway-reviews config validate <config.json> [--overlay <overlay.json>] [--json] [--compact]",
+      "  archway-reviews config diff <desired.json> [--current <state.json> | --url <url>] [--overlay <overlay.json>] [--prune] [--json] [--compact]",
+      "  archway-reviews config drift <desired.json> [--current <state.json> | --url <url>] [--overlay <overlay.json>] [--prune] [--json] [--compact]",
+      "  archway-reviews config apply <desired.json> [--current <state.json> | --url <url>] [--overlay <overlay.json>] [--prune] [--dry-run] [--confirm --expected-revision <rev> --plan-hash <hash>] [--idempotency-key <key>] [--json] [--compact]",
+      "  archway-reviews permissions audit <permissions.json|pack-dir> [--mcp <mcp.json>] [--manifest <archway.manifest.json>] [--json] [--compact]",
+      "  archway-reviews pack verify <dir> [--json] [--compact]",
+      "  archway-reviews mcp",
+      "",
+      "Examples:",
+      "  archway-reviews config validate agent-pack/reviews/config.example.json --overlay agent-pack/reviews/overlays/staging.example.json --json",
+      "  archway-reviews config drift config.json --url https://reviews.example --json",
+      "  archway-reviews config apply config.json --url https://reviews.example --dry-run --json",
+      "  archway-reviews pack verify agent-pack --json",
+      "",
+      "Exit codes: 0=ok/in-sync, 1=validation/audit fail, 2=drift/usage, 3=auth, 4=not-found, 5=conflict, 7=upstream",
+    ].join("\n") + "\n"
+  );
+}
+
+export async function runReviewsCli(
+  argv: readonly string[],
+  options: CliRuntimeOptions = {},
+): Promise<CliResult> {
+  const startedAt = Date.now();
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  // Initialize dryRun BEFORE flag/argument parsing so dry-run errors never write to ARCHWAY_CLI_LOG_PATH.
+  let dryRun = detectInitialDryRun(argv);
+  let mutated = false;
+
+  const parsed = parseArgs(argv);
+  const compact = parsed.flags.compact === true;
+  const commandLabel = canonicalCommandLabel(parsed);
+
+  const finish = (result: CliResult): CliResult => {
+    const extraStderr = emitInvocationLog(env, {
+      command: commandLabel,
+      exitCode: result.exitCode,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      mutated,
+      dryRun,
+    });
+    return extraStderr ? { ...result, stderr: `${result.stderr}${extraStderr}` } : result;
+  };
+
+  if (parsed.error) {
+    return finish(
+      errorEnvelope(
+        CLI_EXIT_CODES.DRIFT_OR_USAGE,
+        parsed.errorCode ?? "INVALID_ARGUMENTS",
+        parsed.error,
+        compact,
+      ),
+    );
+  }
+
+  if (parsed.flags.version) {
+    return finish({
+      exitCode: CLI_EXIT_CODES.OK,
+      stdout: formatJson(
+        {
+          schema_version: CLI_SCHEMA_VERSION,
+          name: "archway-reviews",
+          version: CLI_VERSION,
+          config_schema: REVIEWS_CONFIG_SCHEMA_ID,
+        },
+        compact,
+      ),
+      stderr: "",
+    });
+  }
+
+  if (parsed.flags.help || parsed.positionals.length === 0) {
+    return finish({ exitCode: CLI_EXIT_CODES.OK, stdout: usageText(), stderr: "" });
+  }
+
+  const [cmd, sub, arg1] = parsed.positionals;
+
+  if (cmd === "permissions" && sub === "audit") {
+    if (!arg1) {
+      return finish(
+        errorEnvelope(
+          CLI_EXIT_CODES.DRIFT_OR_USAGE,
+          "INVALID_ARGUMENTS",
+          "Usage: archway-reviews permissions audit <permissions.json|dir> [--mcp <mcp.json>] [--manifest <archway.manifest.json>]",
+          compact,
+        ),
+      );
+    }
+    const mcpPath = stringFlag(parsed.flags, "mcp");
+    const manifestPath = stringFlag(parsed.flags, "manifest");
+    const audit = auditReviewsPermissions(arg1, {
+      ...(mcpPath !== undefined ? { mcpPath } : {}),
+      ...(manifestPath !== undefined ? { manifestPath } : {}),
+    });
+    return finish({
+      exitCode: audit.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+      stdout: formatJson(audit, compact),
+      stderr: "",
+    });
+  }
+
+  if (cmd === "pack" && sub === "verify") {
+    if (!arg1) {
+      return finish(
+        errorEnvelope(
+          CLI_EXIT_CODES.DRIFT_OR_USAGE,
+          "INVALID_ARGUMENTS",
+          "Usage: archway-reviews pack verify <dir>",
+          compact,
+        ),
+      );
+    }
+    const result = verifyReviewsAgentPack(arg1);
+    return finish({
+      exitCode: result.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+      stdout: formatJson(result, compact),
+      stderr: "",
+    });
+  }
+
+  if (cmd === "config") {
+    if (sub === "schema") {
+      const schema = getReviewsConfigJsonSchema();
+      const outPath = stringFlag(parsed.flags, "out");
+      if (outPath !== undefined) {
+        try {
+          writeAtomicJson(outPath, schema, compact);
+        } catch (error) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+              "WRITE_REFUSED",
+              error instanceof Error ? error.message : "Failed to write output file",
+              compact,
+            ),
+          );
+        }
+      }
+      return finish({
+        exitCode: CLI_EXIT_CODES.OK,
+        stdout: formatJson(schema, compact),
+        stderr: "",
+      });
+    }
+
+    if (sub === "export") {
+      const baseUrl = remoteBaseUrl(parsed.flags, env);
+      const currentPath = stringFlag(parsed.flags, "current");
+      const outPath = stringFlag(parsed.flags, "out");
+      if (baseUrl && currentPath === undefined) {
+        const res = await fetchJson(
+          fetchImpl,
+          `${baseUrl}/v1/config/export`,
+          { method: "GET", headers: authHeaders(env) },
+          compact,
+        );
+        if (!res.ok) return finish(res.result);
+        if (outPath !== undefined) {
+          try {
+            const payload =
+              isPlainObject(res.body) && "config" in res.body ? res.body.config : res.body;
+            writeAtomicJson(outPath, payload, compact);
+          } catch (error) {
+            return finish(
+              errorEnvelope(
+                CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+                "WRITE_REFUSED",
+                error instanceof Error ? error.message : "Failed to write output file",
+                compact,
+              ),
+            );
+          }
+        }
+        return finish({
+          exitCode: CLI_EXIT_CODES.OK,
+          stdout: formatJson(res.body, compact),
+          stderr: "",
+        });
+      }
+      try {
+        const doc = readLocalState(currentPath);
+        const exported = {
+          revision: revisionForConfigDocument(doc),
+          content_sha256: doc.content_sha256,
+          config: doc,
+        };
+        if (outPath !== undefined) {
+          writeAtomicJson(outPath, doc, compact);
+        }
+        return finish({
+          exitCode: CLI_EXIT_CODES.OK,
+          stdout: formatJson(exported, compact),
+          stderr: "",
+        });
+      } catch (error) {
+        if (error instanceof LocalFileNotFoundError) {
+          return finish(
+            errorEnvelope(CLI_EXIT_CODES.NOT_FOUND, "FILE_NOT_FOUND", error.message, compact),
+          );
+        }
+        if (error instanceof UnsafeFileTargetError) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+              "WRITE_REFUSED",
+              error.message,
+              compact,
+            ),
+          );
+        }
+        return finish(
+          errorEnvelope(
+            CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+            "CONFIG_INVALID",
+            error instanceof Error ? error.message : "Failed to read local config",
+            compact,
+          ),
+        );
+      }
+    }
+
+    if (sub === "validate") {
+      if (!arg1) {
+        return finish(
+          errorEnvelope(
+            CLI_EXIT_CODES.DRIFT_OR_USAGE,
+            "INVALID_ARGUMENTS",
+            "Usage: archway-reviews config validate <config.json> [--overlay <overlay.json>]",
+            compact,
+          ),
+        );
+      }
+      const docRead = readJsonFile(arg1, compact);
+      if (!docRead.ok) return finish(docRead.result);
+
+      let overlay: Record<string, unknown> | null = null;
+      const overlayPath = stringFlag(parsed.flags, "overlay");
+      if (overlayPath !== undefined) {
+        const ovRead = readJsonFile(overlayPath, compact);
+        if (!ovRead.ok) return finish(ovRead.result);
+        if (!isPlainObject(ovRead.value)) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+              "INVALID_OVERLAY",
+              "Overlay file must contain a JSON object",
+              compact,
+            ),
+          );
+        }
+        overlay = ovRead.value;
+      }
+
+      const checked = validateReviewsConfigV1(docRead.value, { overlay });
+      return finish({
+        exitCode: checked.valid ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+        stdout: formatJson(checked, compact),
+        stderr: "",
+      });
+    }
+
+    if (sub === "diff" || sub === "drift") {
+      if (!arg1) {
+        return finish(
+          errorEnvelope(
+            CLI_EXIT_CODES.DRIFT_OR_USAGE,
+            "INVALID_ARGUMENTS",
+            `Usage: archway-reviews config ${sub} <desired.json> [--current <state.json> | --url <url>] [--overlay <overlay.json>] [--prune]`,
+            compact,
+          ),
+        );
+      }
+      const docRead = readJsonFile(arg1, compact);
+      if (!docRead.ok) return finish(docRead.result);
+
+      let overlay: Record<string, unknown> | null = null;
+      const overlayPath = stringFlag(parsed.flags, "overlay");
+      if (overlayPath !== undefined) {
+        const ovRead = readJsonFile(overlayPath, compact);
+        if (!ovRead.ok) return finish(ovRead.result);
+        if (!isPlainObject(ovRead.value)) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+              "INVALID_OVERLAY",
+              "Overlay file must contain a JSON object",
+              compact,
+            ),
+          );
+        }
+        overlay = ovRead.value;
+      }
+
+      const prune = parsed.flags.prune === true;
+      const baseUrl = remoteBaseUrl(parsed.flags, env);
+      const currentPath = stringFlag(parsed.flags, "current");
+
+      if (baseUrl && currentPath === undefined) {
+        const res = await fetchJson(
+          fetchImpl,
+          `${baseUrl}/v1/config/diff`,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...authHeaders(env),
+            },
+            body: JSON.stringify({
+              config: docRead.value,
+              ...(overlay ? { overlay } : {}),
+              prune,
+            }),
+          },
+          compact,
+        );
+        if (!res.ok) return finish(res.result);
+        const hasChanges = isPlainObject(res.body) && res.body.has_changes === true;
+        return finish({
+          exitCode: hasChanges ? CLI_EXIT_CODES.DRIFT_OR_USAGE : CLI_EXIT_CODES.OK,
+          stdout: formatJson(res.body, compact),
+          stderr: "",
+        });
+      }
+
+      try {
+        const current = readLocalState(currentPath);
+        const plan = diffReviewsConfigV1(current, docRead.value, { overlay, prune });
+        return finish({
+          exitCode: plan.has_changes ? CLI_EXIT_CODES.DRIFT_OR_USAGE : CLI_EXIT_CODES.OK,
+          stdout: formatJson(plan, compact),
+          stderr: "",
+        });
+      } catch (error) {
+        if (error instanceof LocalFileNotFoundError) {
+          return finish(
+            errorEnvelope(CLI_EXIT_CODES.NOT_FOUND, "FILE_NOT_FOUND", error.message, compact),
+          );
+        }
+        const code =
+          error instanceof ReviewError && error.code === "profile_contains_secret"
+            ? "RAW_SECRET_FORBIDDEN"
+            : "CONFIG_INVALID";
+        return finish(
+          errorEnvelope(
+            CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+            code,
+            error instanceof Error ? error.message : "Diff failed",
+            compact,
+            error instanceof ReviewError ? { details: error.detail } : {},
+          ),
+        );
+      }
+    }
+
+    if (sub === "apply") {
+      const confirm = parsed.flags.confirm === true;
+      const explicitDryRun = parsed.flags["dry-run"] === true;
+      dryRun = explicitDryRun || !confirm;
+
+      if (!arg1) {
+        return finish(
+          errorEnvelope(
+            CLI_EXIT_CODES.DRIFT_OR_USAGE,
+            "INVALID_ARGUMENTS",
+            "Usage: archway-reviews config apply <desired.json> [--current <state.json> | --url <url>] [--confirm --expected-revision <rev> --plan-hash <hash>]",
+            compact,
+          ),
+        );
+      }
+
+      const prune = parsed.flags.prune === true;
+
+      let expectedRevision: string | undefined;
+      if (Object.hasOwn(parsed.flags, "expected-revision")) {
+        const revCheck = parseExpectedRevisionValue(parsed.flags["expected-revision"]);
+        if (!revCheck.ok) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.DRIFT_OR_USAGE,
+              "INVALID_PRECONDITION",
+              revCheck.message,
+              compact,
+            ),
+          );
+        }
+        expectedRevision = revCheck.value;
+      }
+
+      let planHash: string | undefined;
+      if (Object.hasOwn(parsed.flags, "plan-hash")) {
+        const hashCheck = parsePlanHashValue(parsed.flags["plan-hash"]);
+        if (!hashCheck.ok) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.DRIFT_OR_USAGE,
+              "INVALID_PRECONDITION",
+              hashCheck.message,
+              compact,
+            ),
+          );
+        }
+        planHash = hashCheck.value;
+      }
+
+      let idempotencyKey: string | undefined;
+      if (Object.hasOwn(parsed.flags, "idempotency-key")) {
+        const idemCheck = parseIdempotencyKeyValue(parsed.flags["idempotency-key"]);
+        if (!idemCheck.ok) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.DRIFT_OR_USAGE,
+              "INVALID_PRECONDITION",
+              idemCheck.message,
+              compact,
+            ),
+          );
+        }
+        idempotencyKey = idemCheck.value;
+      }
+
+      if (!dryRun && (planHash === undefined || expectedRevision === undefined)) {
+        return finish(
+          errorEnvelope(
+            CLI_EXIT_CODES.DRIFT_OR_USAGE,
+            "APPROVAL_REQUIRED",
+            "Live apply with --confirm requires both --plan-hash and --expected-revision from config diff",
+            compact,
+          ),
+        );
+      }
+
+      const docRead = readJsonFile(arg1, compact);
+      if (!docRead.ok) return finish(docRead.result);
+
+      let overlay: Record<string, unknown> | null = null;
+      const overlayPath = stringFlag(parsed.flags, "overlay");
+      if (overlayPath !== undefined) {
+        const ovRead = readJsonFile(overlayPath, compact);
+        if (!ovRead.ok) return finish(ovRead.result);
+        if (!isPlainObject(ovRead.value)) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+              "INVALID_OVERLAY",
+              "Overlay file must contain a JSON object",
+              compact,
+            ),
+          );
+        }
+        overlay = ovRead.value;
+      }
+
+      const baseUrl = remoteBaseUrl(parsed.flags, env);
+      const currentPath = stringFlag(parsed.flags, "current");
+
+      if (baseUrl && currentPath === undefined) {
+        const headers: Record<string, string> = {
+          "content-type": "application/json",
+          ...authHeaders(env),
+        };
+        if (expectedRevision !== undefined) headers["if-match"] = `"${expectedRevision}"`;
+        if (idempotencyKey !== undefined) headers["idempotency-key"] = idempotencyKey;
+        const res = await fetchJson(
+          fetchImpl,
+          `${baseUrl}/v1/config/apply`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              config: docRead.value,
+              ...(overlay ? { overlay } : {}),
+              dry_run: dryRun,
+              prune,
+              ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
+              ...(planHash !== undefined ? { plan_hash: planHash } : {}),
+              ...(idempotencyKey !== undefined ? { idempotency_key: idempotencyKey } : {}),
+            }),
+          },
+          compact,
+        );
+        if (!res.ok) return finish(res.result);
+        mutated = !dryRun && isPlainObject(res.body) && res.body.applied === true;
+        return finish({
+          exitCode: CLI_EXIT_CODES.OK,
+          stdout: formatJson(res.body, compact),
+          stderr: "",
+        });
+      }
+
+      if (!dryRun && currentPath === undefined) {
+        return finish(
+          errorEnvelope(
+            CLI_EXIT_CODES.DRIFT_OR_USAGE,
+            "TARGET_REQUIRED",
+            "Live apply requires either --url / REVIEWS_URL or --current <state.json>",
+            compact,
+          ),
+        );
+      }
+
+      try {
+        const current = readLocalState(currentPath);
+        const plan = diffReviewsConfigV1(current, docRead.value, { overlay, prune });
+        if (expectedRevision !== undefined && expectedRevision !== plan.base_revision) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.CONFLICT,
+              "REVISION_CONFLICT",
+              `Expected revision ${expectedRevision} does not match current revision ${plan.base_revision}`,
+              compact,
+            ),
+          );
+        }
+        if (planHash !== undefined && planHash !== plan.plan_hash) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.CONFLICT,
+              "PLAN_HASH_CONFLICT",
+              `Expected plan_hash ${planHash} does not match computed ${plan.plan_hash}`,
+              compact,
+            ),
+          );
+        }
+        if (dryRun) {
+          return finish({
+            exitCode: CLI_EXIT_CODES.OK,
+            stdout: formatJson(
+              {
+                schema: REVIEWS_CONFIG_SCHEMA_ID,
+                schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+                adapted_from: plan.adapted_from,
+                dry_run: true,
+                applied: false,
+                idempotent_replay: false,
+                revision: plan.base_revision,
+                before_revision: plan.base_revision,
+                after_revision: plan.desired_revision,
+                content_sha256: current.content_sha256,
+                plan,
+                config: current,
+                rollback_snapshot: current,
+              },
+              compact,
+            ),
+            stderr: "",
+          });
+        }
+        const nextDoc = plan.effective_desired;
+        if (currentPath !== undefined && plan.has_changes) {
+          writeAtomicJson(currentPath, nextDoc, false);
+        }
+        mutated = plan.has_changes;
+        const afterRevision = revisionForConfigDocument(nextDoc);
+        return finish({
+          exitCode: CLI_EXIT_CODES.OK,
+          stdout: formatJson(
+            {
+              schema: REVIEWS_CONFIG_SCHEMA_ID,
+              schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+              adapted_from: plan.adapted_from,
+              dry_run: false,
+              applied: plan.has_changes,
+              idempotent_replay: false,
+              revision: afterRevision,
+              before_revision: plan.base_revision,
+              after_revision: afterRevision,
+              content_sha256: nextDoc.content_sha256,
+              plan,
+              config: nextDoc,
+              rollback_snapshot: current,
+            },
+            compact,
+          ),
+          stderr: "",
+        });
+      } catch (error) {
+        if (error instanceof LocalFileNotFoundError) {
+          return finish(
+            errorEnvelope(CLI_EXIT_CODES.NOT_FOUND, "FILE_NOT_FOUND", error.message, compact),
+          );
+        }
+        if (error instanceof UnsafeFileTargetError) {
+          return finish(
+            errorEnvelope(
+              CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+              "WRITE_REFUSED",
+              error.message,
+              compact,
+            ),
+          );
+        }
+        return finish(
+          errorEnvelope(
+            CLI_EXIT_CODES.VALIDATION_OR_AUDIT,
+            "CONFIG_INVALID",
+            error instanceof Error ? error.message : "Apply failed",
+            compact,
+          ),
+        );
+      }
+    }
+  }
+
+  return finish(
+    errorEnvelope(
+      CLI_EXIT_CODES.DRIFT_OR_USAGE,
+      "UNKNOWN_COMMAND",
+      "Unknown command. Run archway-reviews --help for supported commands.",
+      compact,
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stdio JSON-RPC 2.0 MCP Server (exposes the 4 canonical Estate config tools + schema resource)
+// ---------------------------------------------------------------------------------------------
+
+const STDIO_CONFIG_TOOLS = REVIEWS_MCP_TOOLS.filter((tool) =>
+  tool.name.startsWith("reviews_config_"),
+);
+
+export interface StdioMcpResponse {
+  readonly jsonrpc: "2.0";
+  readonly id: string | number | null;
+  readonly result?: unknown;
+  readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown };
+}
+
+function isValidRpcId(value: unknown): value is string | number | null {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+function mcpToolResult(payload: unknown) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  };
+}
+
+function findUnknownArgKey(
+  args: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+): string | null {
+  for (const key of Object.keys(args)) {
+    if (!allowed.has(key)) return key;
+  }
+  return null;
+}
+
+export async function handleStdioMcpRequest(
+  rawReq: unknown,
+  options: CliRuntimeOptions = {},
+): Promise<StdioMcpResponse | null> {
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  if (!isPlainObject(rawReq)) {
+    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
+  }
+  const hasId = Object.hasOwn(rawReq, "id") && rawReq.id !== undefined;
+  const id = hasId && isValidRpcId(rawReq.id) ? rawReq.id : null;
+  if (
+    rawReq.jsonrpc !== "2.0" ||
+    typeof rawReq.method !== "string" ||
+    (hasId && !isValidRpcId(rawReq.id))
+  ) {
+    return { jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } };
+  }
+  if (!hasId || rawReq.method.startsWith("notifications/")) {
+    return null;
+  }
+
+  if (rawReq.params !== undefined && !isPlainObject(rawReq.params)) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32602, message: "params must be a JSON object" },
+    };
+  }
+  const params = isPlainObject(rawReq.params) ? rawReq.params : {};
+  const baseUrl = env.REVIEWS_URL?.trim() ? env.REVIEWS_URL.trim().replace(/\/+$/, "") : undefined;
+  const statePath = env.REVIEWS_CONFIG_FILE?.trim() || undefined;
+
+  switch (rawReq.method) {
+    case "initialize":
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          capabilities: { tools: {}, resources: {} },
+          serverInfo: { name: "archway-reviews", version: CLI_VERSION },
+        },
+      };
+
+    case "ping":
+      return { jsonrpc: "2.0", id, result: {} };
+
+    case "resources/list":
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          resources: [
+            {
+              uri: CONFIG_SCHEMA_RESOURCE_URI,
+              name: "Archway Reviews Config v1 JSON Schema",
+              description: "Draft 2020-12 JSON Schema for archway.reviews.config.v1.",
+              mimeType: "application/schema+json",
+            },
+          ],
+        },
+      };
+
+    case "resources/read": {
+      if (params.uri !== CONFIG_SCHEMA_RESOURCE_URI) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: `Unknown resource: ${String(params.uri)}` },
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          contents: [
+            {
+              uri: CONFIG_SCHEMA_RESOURCE_URI,
+              mimeType: "application/schema+json",
+              text: JSON.stringify(getReviewsConfigJsonSchema(), null, 2),
+            },
+          ],
+        },
+      };
+    }
+
+    case "tools/list":
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          tools: STDIO_CONFIG_TOOLS.map((tool) => ({
+            name: tool.name,
+            description: tool.description,
+            inputSchema: tool.inputSchema ?? { type: "object", additionalProperties: true },
+            annotations: { readOnlyHint: tool.readOnly, destructiveHint: !tool.readOnly },
+          })),
+        },
+      };
+
+    case "tools/call": {
+      if (typeof params.name !== "string") {
+        return { jsonrpc: "2.0", id, error: { code: -32602, message: "params.name is required" } };
+      }
+      if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "params.arguments must be a JSON object" },
+        };
+      }
+      const args = isPlainObject(params.arguments) ? params.arguments : {};
+
+      if (params.name === "reviews_config_export") {
+        const unknown = findUnknownArgKey(args, STDIO_EXPORT_ARG_KEYS);
+        if (unknown) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown argument "${unknown}"` },
+          };
+        }
+        if (baseUrl) {
+          const res = await fetchJson(
+            fetchImpl,
+            `${baseUrl}/v1/config/export`,
+            { method: "GET", headers: authHeaders(env) },
+            false,
+          );
+          if (!res.ok) {
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: {
+                code: -32000,
+                message: "export_failed",
+                data: JSON.parse(res.result.stdout),
+              },
+            };
+          }
+          return { jsonrpc: "2.0", id, result: mcpToolResult(res.body) };
+        }
+        try {
+          const doc = readLocalState(statePath);
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: mcpToolResult({
+              revision: revisionForConfigDocument(doc),
+              content_sha256: doc.content_sha256,
+              config: doc,
+            }),
+          };
+        } catch (error) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: error instanceof Error ? error.message : "Failed to read local config",
+            },
+          };
+        }
+      }
+
+      if (params.name === "reviews_config_validate") {
+        const unknown = findUnknownArgKey(args, STDIO_VALIDATE_ARG_KEYS);
+        if (unknown) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown argument "${unknown}"` },
+          };
+        }
+        if (!Object.hasOwn(args, "config")) {
+          return { jsonrpc: "2.0", id, error: { code: -32602, message: "config is required" } };
+        }
+        if (args.overlay !== undefined && args.overlay !== null && !isPlainObject(args.overlay)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "overlay must be a JSON object" },
+          };
+        }
+        const overlay = isPlainObject(args.overlay) ? args.overlay : null;
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: mcpToolResult(validateReviewsConfigV1(args.config, { overlay })),
+        };
+      }
+
+      if (params.name === "reviews_config_diff") {
+        const unknown = findUnknownArgKey(args, STDIO_DIFF_ARG_KEYS);
+        if (unknown) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown argument "${unknown}"` },
+          };
+        }
+        if (!Object.hasOwn(args, "config")) {
+          return { jsonrpc: "2.0", id, error: { code: -32602, message: "config is required" } };
+        }
+        if (args.overlay !== undefined && args.overlay !== null && !isPlainObject(args.overlay)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "overlay must be a JSON object" },
+          };
+        }
+        if (args.prune !== undefined && typeof args.prune !== "boolean") {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "prune must be a boolean" },
+          };
+        }
+        const overlay = isPlainObject(args.overlay) ? args.overlay : null;
+        const prune = args.prune === true;
+        if (baseUrl) {
+          const res = await fetchJson(
+            fetchImpl,
+            `${baseUrl}/v1/config/diff`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json", ...authHeaders(env) },
+              body: JSON.stringify({ config: args.config, ...(overlay ? { overlay } : {}), prune }),
+            },
+            false,
+          );
+          if (!res.ok) {
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32000, message: "diff_failed", data: JSON.parse(res.result.stdout) },
+            };
+          }
+          return { jsonrpc: "2.0", id, result: mcpToolResult(res.body) };
+        }
+        try {
+          const current = readLocalState(statePath);
+          const plan = diffReviewsConfigV1(current, args.config, { overlay, prune });
+          return { jsonrpc: "2.0", id, result: mcpToolResult(plan) };
+        } catch (error) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: error instanceof Error ? error.message : "Invalid config",
+              ...(error instanceof ReviewError ? { data: error.detail } : {}),
+            },
+          };
+        }
+      }
+
+      if (params.name === "reviews_config_apply") {
+        const unknown = findUnknownArgKey(args, STDIO_APPLY_ARG_KEYS);
+        if (unknown) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown argument "${unknown}"` },
+          };
+        }
+        if (!Object.hasOwn(args, "config")) {
+          return { jsonrpc: "2.0", id, error: { code: -32602, message: "config is required" } };
+        }
+        if (args.overlay !== undefined && args.overlay !== null && !isPlainObject(args.overlay)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "overlay must be a JSON object" },
+          };
+        }
+        if (args.dry_run !== undefined && typeof args.dry_run !== "boolean") {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "dry_run must be a boolean" },
+          };
+        }
+        if (args.confirm !== undefined && typeof args.confirm !== "boolean") {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "confirm must be a boolean" },
+          };
+        }
+        if (args.prune !== undefined && typeof args.prune !== "boolean") {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "prune must be a boolean" },
+          };
+        }
+        const dryRun = args.dry_run !== false;
+        const confirm = args.confirm === true;
+        const prune = args.prune === true;
+
+        let expectedRevision: string | undefined;
+        if (Object.hasOwn(args, "expected_revision") && args.expected_revision !== undefined) {
+          const parsedRev = parseExpectedRevisionValue(args.expected_revision);
+          if (!parsedRev.ok) {
+            return { jsonrpc: "2.0", id, error: { code: -32602, message: parsedRev.message } };
+          }
+          expectedRevision = parsedRev.value;
+        }
+
+        let planHash: string | undefined;
+        if (Object.hasOwn(args, "plan_hash") && args.plan_hash !== undefined) {
+          const parsedHash = parsePlanHashValue(args.plan_hash);
+          if (!parsedHash.ok) {
+            return { jsonrpc: "2.0", id, error: { code: -32602, message: parsedHash.message } };
+          }
+          planHash = parsedHash.value;
+        }
+
+        let idempotencyKey: string | undefined;
+        if (Object.hasOwn(args, "idempotency_key") && args.idempotency_key !== undefined) {
+          const parsedIdem = parseIdempotencyKeyValue(args.idempotency_key);
+          if (!parsedIdem.ok) {
+            return { jsonrpc: "2.0", id, error: { code: -32602, message: parsedIdem.message } };
+          }
+          idempotencyKey = parsedIdem.value;
+        }
+
+        if (!dryRun && (!confirm || expectedRevision === undefined || planHash === undefined)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message:
+                "Live reviews_config_apply requires dry_run: false, confirm: true, expected_revision, and plan_hash",
+            },
+          };
+        }
+        const overlay = isPlainObject(args.overlay) ? args.overlay : null;
+
+        if (baseUrl) {
+          const headers: Record<string, string> = {
+            "content-type": "application/json",
+            ...authHeaders(env),
+          };
+          if (expectedRevision !== undefined) headers["if-match"] = `"${expectedRevision}"`;
+          if (idempotencyKey !== undefined) headers["idempotency-key"] = idempotencyKey;
+          const res = await fetchJson(
+            fetchImpl,
+            `${baseUrl}/v1/config/apply`,
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                config: args.config,
+                ...(overlay ? { overlay } : {}),
+                dry_run: dryRun,
+                prune,
+                ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
+                ...(planHash !== undefined ? { plan_hash: planHash } : {}),
+                ...(idempotencyKey !== undefined ? { idempotency_key: idempotencyKey } : {}),
+              }),
+            },
+            false,
+          );
+          if (!res.ok) {
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32000, message: "apply_failed", data: JSON.parse(res.result.stdout) },
+            };
+          }
+          return { jsonrpc: "2.0", id, result: mcpToolResult(res.body) };
+        }
+
+        if (!dryRun && statePath === undefined) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Persisted reviews_config_apply requires REVIEWS_URL or REVIEWS_CONFIG_FILE",
+            },
+          };
+        }
+
+        try {
+          const current = readLocalState(statePath);
+          const plan = diffReviewsConfigV1(current, args.config, { overlay, prune });
+          if (expectedRevision !== undefined && expectedRevision !== plan.base_revision) {
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32000, message: "REVISION_CONFLICT" },
+            };
+          }
+          if (planHash !== undefined && planHash !== plan.plan_hash) {
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32000, message: "PLAN_HASH_CONFLICT" },
+            };
+          }
+          if (dryRun) {
+            return {
+              jsonrpc: "2.0",
+              id,
+              result: mcpToolResult({
+                schema: REVIEWS_CONFIG_SCHEMA_ID,
+                schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+                adapted_from: plan.adapted_from,
+                dry_run: true,
+                applied: false,
+                idempotent_replay: false,
+                revision: plan.base_revision,
+                before_revision: plan.base_revision,
+                after_revision: plan.desired_revision,
+                content_sha256: current.content_sha256,
+                plan,
+                config: current,
+                rollback_snapshot: current,
+              }),
+            };
+          }
+          const nextDoc = plan.effective_desired;
+          if (statePath !== undefined && plan.has_changes) {
+            writeAtomicJson(statePath, nextDoc, false);
+          }
+          const afterRevision = revisionForConfigDocument(nextDoc);
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: mcpToolResult({
+              schema: REVIEWS_CONFIG_SCHEMA_ID,
+              schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+              adapted_from: plan.adapted_from,
+              dry_run: false,
+              applied: plan.has_changes,
+              idempotent_replay: false,
+              revision: afterRevision,
+              before_revision: plan.base_revision,
+              after_revision: afterRevision,
+              content_sha256: nextDoc.content_sha256,
+              plan,
+              config: nextDoc,
+              rollback_snapshot: current,
+            }),
+          };
+        } catch (error) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: error instanceof Error ? error.message : "Invalid config",
+              ...(error instanceof ReviewError ? { data: error.detail } : {}),
+            },
+          };
+        }
+      }
+
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: `Unknown tool: ${params.name}` },
+      };
+    }
+
+    default:
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Method not found: ${rawReq.method}` },
+      };
+  }
+}
+
+export async function runStdioMcpServer(
+  input: NodeJS.ReadableStream = process.stdin,
+  output: NodeJS.WritableStream = process.stdout,
+  options: CliRuntimeOptions = {},
+): Promise<void> {
+  const rl = createInterface({ input, crlfDelay: Infinity });
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      output.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`,
+      );
+      continue;
+    }
+    try {
+      const response = await handleStdioMcpRequest(parsed, options);
+      if (response) {
+        output.write(`${JSON.stringify(response)}\n`);
+      }
+    } catch (error) {
+      output.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32603,
+            message: error instanceof Error ? error.message : "Internal error",
+          },
+        })}\n`,
+      );
+    }
+  }
+}

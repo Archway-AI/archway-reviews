@@ -20,6 +20,9 @@ const SOURCES_CTE = `
   shared_groups as (
     select s.owner_tenant_id as tenant_id, s.group_id
     from product_review_group_share s
+    join tenant ot
+      on ot.id = s.owner_tenant_id
+     and ot.uninstalled_at is null and ot.redact_requested_at is null
     where s.target_tenant_id = $1::uuid and s.target_product_id = $2::text and s.status = 'accepted'
   ),
   feeding_groups as (

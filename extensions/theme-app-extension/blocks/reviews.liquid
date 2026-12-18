@@ -40,7 +40,7 @@
       </section>
     {% endif %}
 
-    {% assign media_fields = 'url,posterUrl' | split: ',' %}
+    {% assign media_fields = 'url,playbackUrl,posterUrl' | split: ',' %}
     {% for rev in payload.reviews %}
       <article id="review-{{ rev.id | escape }}" class="archway-review-card">
         <header>
@@ -54,6 +54,7 @@
         <p>{{ rev.body | escape }}</p>
         {% for media in rev.media %}
           {% assign media_src = '' %}
+          {% assign playback = '' %}
           {% assign poster = '' %}
           {% for field in media_fields %}
             {% assign candidate = media[field] %}
@@ -66,17 +67,26 @@
             {% assign first = candidate | slice: 0 %}
             {% assign prefix = candidate | slice: 0, 2 %}
             {% if scheme == 'https://' or first == '/' and prefix != '//' %}
-              {% if field == 'url' %}
-                {% assign media_src = candidate %}
-              {% else %}
+              {% if field == 'posterUrl' %}
                 {% assign poster = candidate %}
+              {% elsif field == 'playbackUrl' %}
+                {% assign playback = candidate %}
+              {% else %}
+                {% assign media_src = candidate %}
               {% endif %}
             {% endif %}
           {% endfor %}
           {% if media.kind == 'video' %}
             <span class="archway-badge-video">Video</span>
-            {% if media_src != blank %}
-              <video controls preload="metadata" playsinline src="{{ media_src | escape }}"{% if poster != blank %} poster="{{ poster | escape }}"{% endif %}></video>
+            {% if playback != blank or media_src != blank %}
+              <video controls preload="metadata" playsinline{% if poster != blank %} poster="{{ poster | escape }}"{% endif %}>
+                {% if playback != blank and media_src != blank %}
+                  <source src="{{ playback | escape }}" type="application/vnd.apple.mpegurl">
+                  <source src="{{ media_src | escape }}">
+                {% else %}
+                  <source src="{{ playback | default: media_src | escape }}">
+                {% endif %}
+              </video>
             {% endif %}
           {% elsif media.kind == 'image' and media_src != blank %}
             <img loading="lazy" src="{{ media_src | escape }}" alt="Customer review photo">

@@ -231,7 +231,7 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     bodies.mockRestore();
     const { fromSql, fromRows } = await withTenantTransaction(w.pool, id, async (db) => ({
       fromSql: await qaStore.publishedInputHash(db, id, productId),
-      fromRows: hashSummaryInputs(await qaStore.publishedReviews(db, id, productId)),
+      fromRows: hashSummaryInputs((await qaStore.publishedReviews(db, id, productId)).reviews),
     }));
     expect(fromSql).toBe(fromRows);
     expect((await qa.getProductAiSummary(id, productId))?.inputHash).toBe(fromSql);
@@ -242,6 +242,38 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
       criticalThemes: summary.criticalThemes,
     });
     await w.core.eraseReview(id, first);
+    expect(await qa.getProductAiSummary(id, productId)).toBeNull();
+  });
+
+  it("samples every star group proportionally and invalidates on changes outside the sample", async () => {
+    const { id } = await w.tenant();
+    const ids = new Set<string>();
+    for (const [rating, count] of [
+      [1, 1],
+      [2, 19],
+      [3, 40],
+      [4, 60],
+      [5, 280],
+    ] as const) {
+      for (let i = 0; i < count; i++) ids.add(await review(id, rating));
+    }
+    const saved = await qa.generateProductSummary(id, productId, async (reviews) => {
+      expect(reviews).toHaveLength(200);
+      const counts = [1, 2, 3, 4, 5].map(
+        (stars) => reviews.filter((r) => r.rating === stars).length,
+      );
+      expect(counts[0]).toBe(1);
+      for (const [i, target] of [0.5, 9.5, 20, 30, 140].entries()) {
+        expect(Math.abs(Number(counts[i]) - target)).toBeLessThanOrEqual(1);
+      }
+      for (const item of reviews) ids.delete(item.id);
+      return summary;
+    });
+    expect(saved).toMatchObject({ sourceReviewCount: 200, minRatingSeen: 1, maxRatingSeen: 5 });
+    expect(await qa.getProductAiSummary(id, productId)).toEqual(saved);
+    const [unsampled] = ids;
+    if (!unsampled) throw new Error("Expected more reviews than the sample size");
+    await w.core.eraseReview(id, unsampled);
     expect(await qa.getProductAiSummary(id, productId)).toBeNull();
   });
 

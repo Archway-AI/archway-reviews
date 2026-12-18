@@ -28,7 +28,7 @@ import {
   type RetailSyndicationPartner,
   type SyndicationTransport,
 } from "../domain/retail-syndication-delivery.ts";
-import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
+import { redactUrlQuery, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import {
   insiderLabel,
   type SyndicationChannel,
@@ -197,19 +197,13 @@ export interface SyndicationTargetView {
   readonly updatedAt: Date;
 }
 
-function redactEndpoint(raw: string): string {
-  const url = URL.parse(raw);
-  if (!url) return "";
-  return url.search ? `${url.origin}${url.pathname}?[redacted]` : url.href;
-}
-
 function toView(row: TargetRow): SyndicationTargetView {
   return {
     id: row.id,
     partner: row.partner,
     channel: row.channel,
     transport: row.transport,
-    endpointUrl: redactEndpoint(row.endpointUrl),
+    endpointUrl: redactUrlQuery(row.endpointUrl),
     partnerAccountId: row.partnerAccountId,
     authHeaderName: row.authHeaderName,
     hasCredential: row.credentialCiphertext !== null,

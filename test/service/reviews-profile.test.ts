@@ -7,7 +7,7 @@ import {
   DEFAULT_REQUEST_POLICY,
   REVIEWS_PROFILE_SCHEMA_VERSION,
 } from "../../src/domain/reviews-profile.ts";
-import { withTenantTransaction } from "../../src/store/db.ts";
+import { requiredRow, withTenantTransaction } from "../../src/store/db.ts";
 import { agent, createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
 const pilotFixturePath = join(
@@ -99,6 +99,65 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
     expect((await w.core.exportProfile(id)).profile).toEqual(before.profile);
   });
 
+  it("exports and updates a legacy rating banner while refusing it as a new proposal", async () => {
+    const { id } = await w.tenant();
+    const { profile } = await w.core.exportProfile(id);
+    const block = {
+      type: "rating_banner",
+      scoreMode: "fixed",
+      fallbackScore: "4.9",
+      minReviewsToShow: 0,
+      countFormat: "exact",
+      maxStars: 5,
+      starStyle: "stars",
+      starColor: "#FFFFFF",
+      backgroundColor: "#000000",
+      labelTemplate: "50,000 Reviews",
+    };
+    const legacy = {
+      ...profile,
+      checkoutCro: {
+        blocks: [{ id: "rating", enabled: true, slot: "before_pay_button", order: 1, block }],
+        experiments: [],
+      },
+    };
+    await withTenantTransaction(w.pool, id, async (db) => {
+      await db.query(
+        `insert into tenant_profile_revision
+           (tenant_id, version, profile, profile_sha256, approved_by_id, approved_by_role, created_at)
+         values ($1, 2, $2, 'legacy', 'lead-1', 'lead', $3)`,
+        [id, JSON.stringify(legacy), w.clock.now()],
+      );
+    });
+
+    const current = await w.core.exportProfile(id);
+    const banner = current.profile.checkoutCro.blocks[0]?.block;
+    expect(banner).toMatchObject({
+      scoreMode: "live",
+      minReviewsToShow: 1,
+      labelTemplate: "{count} reviews",
+    });
+    expect(banner).not.toHaveProperty("fallbackScore");
+
+    const update = { schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION, widgets: { pageSize: 25 } };
+    const plan = await w.core.planProfile(id, update);
+    const invalid = { code: "profile_invalid" };
+    await expect(w.core.planProfile(id, legacy)).rejects.toMatchObject(invalid);
+    await expect(w.core.applyProfile(id, legacy, plan, lead)).rejects.toMatchObject(invalid);
+    await expect(w.core.applyProfile(id, update, plan, lead)).resolves.toEqual({
+      version: 3,
+      changed: true,
+    });
+    expect((await w.core.exportProfile(id)).profile).toMatchObject({
+      widgets: { pageSize: 25 },
+      checkoutCro: current.profile.checkoutCro,
+    });
+    await expect(w.core.applyProfile(id, update, plan, lead)).resolves.toEqual({
+      version: 3,
+      changed: false,
+    });
+  });
+
   it("backfills a pre-0003 profile from live policies and supports an approved retry", async () => {
     const now = w.clock.now();
     const legacy = {
@@ -112,7 +171,7 @@ describe("reviews-profile.json service, CLI & PG18 FORCE RLS", () => {
        returning id`,
       [now],
     );
-    const id = rows[0]!.id;
+    const { id } = requiredRow(rows);
     await withTenantTransaction(w.pool, id, async (db) => {
       await db.query(
         `insert into publish_policy (tenant_id, version, config, approved_by_id, approved_by_role, created_at)

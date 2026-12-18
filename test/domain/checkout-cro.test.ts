@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { assert, describe, expect, it } from "vitest";
 import {
   assignExperimentVariant,
   computeCheckoutBucket,
@@ -89,7 +89,8 @@ describe("Checkout CRO domain: signing, sticky bucketing, formatting & lift stat
     expect(variants[0]?.completionRate).toBe(0.25);
     expect(variants[1]?.completionRate).toBe(1);
     expect(variants[2]).toMatchObject({ completionRate: 0.5, orders: 60, aovCents: 100 });
-    const lift = variants[2]!.liftVsControl!;
+    const lift = variants[2]?.liftVsControl;
+    assert.exists(lift);
     expect(lift.completionZScore).toBeCloseTo(3.6514837167, 9);
     expect(lift.completionPValue).toBeCloseTo(0.000260729656, 9);
     expect(lift.bayesianProbToBeatControl).toBeCloseTo(0.99991169498, 9);
@@ -115,17 +116,19 @@ describe("Checkout CRO domain: signing, sticky bucketing, formatting & lift stat
 
     expect(report.controlVariantKey).toBe("control");
     const treatment = report.variants.find((v) => v.variantKey === "rating_plus_trust_grid");
-    expect(treatment).toBeDefined();
-    expect(treatment!.completionRate).toBeCloseTo(0.48, 4);
-    expect(treatment!.revenuePerSessionCents).toBeCloseTo(3120, 1);
-    expect(treatment!.aovCents).toBeCloseTo(6500, 1);
-    expect(treatment!.liftVsControl!.completionRateRelative).toBeCloseTo(0.2, 3);
-    expect(treatment!.liftVsControl!.rpsRelative).toBeCloseTo(0.3, 3);
-    expect(treatment!.liftVsControl!.aovRelative).toBeCloseTo(500 / 6000, 3);
-    expect(treatment!.liftVsControl!.completionZScore).toBeGreaterThan(3.0);
-    expect(treatment!.liftVsControl!.completionPValue).toBeLessThan(0.005);
-    expect(treatment!.liftVsControl!.isStatisticallySignificant).toBe(true);
-    expect(treatment!.liftVsControl!.bayesianProbToBeatControl).toBeGreaterThan(0.99);
+    assert.isDefined(treatment);
+    expect(treatment.completionRate).toBeCloseTo(0.48, 4);
+    expect(treatment.revenuePerSessionCents).toBeCloseTo(3120, 1);
+    expect(treatment.aovCents).toBeCloseTo(6500, 1);
+    const lift = treatment.liftVsControl;
+    assert.isNotNull(lift);
+    expect(lift.completionRateRelative).toBeCloseTo(0.2, 3);
+    expect(lift.rpsRelative).toBeCloseTo(0.3, 3);
+    expect(lift.aovRelative).toBeCloseTo(500 / 6000, 3);
+    expect(lift.completionZScore).toBeGreaterThan(3.0);
+    expect(lift.completionPValue).toBeLessThan(0.005);
+    expect(lift.isStatisticallySignificant).toBe(true);
+    expect(lift.bayesianProbToBeatControl).toBeGreaterThan(0.99);
   });
 });
 
@@ -137,18 +140,39 @@ describe("Checkout review claims", () => {
     summary: { publishedCount: 5, verifiedCount: 0, averageRating: 4, verifiedAverageRating: null },
     quote: null,
   } as const;
+  const banner = {
+    type: "rating_banner",
+    scoreMode: "live",
+    minReviewsToShow: 2,
+    countFormat: "exact",
+    maxStars: 5,
+    starStyle: "stars",
+    starColor: "#FFFFFF",
+    backgroundColor: "#000000",
+    labelTemplate: "{count} Verified Reviews",
+  } as const;
+  it.each(["４.９", "٤٫٩", "⁵", "①", "Ⅴ", "㋀"])(
+    "omits banners with literal numerals such as %s at render time",
+    (numeral) => {
+      const spec = { ...banner, labelTemplate: `${numeral} stars · {count} Reviews` };
+      expect(renderCheckoutBlockSpec({ ...base, spec })).toBeNull();
+    },
+  );
+
+  it("omits banners without a live score or enough reviews, even with legacy fallbacks", () => {
+    const spec = { ...banner, fallbackScore: "4.9" };
+    for (const summary of [
+      { ...base.summary, publishedCount: 0, averageRating: null },
+      { ...base.summary, publishedCount: 1 },
+      { ...base.summary, averageRating: null },
+      { ...base.summary, verifiedCount: 3, verifiedAverageRating: null },
+    ]) {
+      expect(renderCheckoutBlockSpec({ ...base, summary, spec })).toBeNull();
+    }
+    expect(renderCheckoutBlockSpec({ ...base, spec })).toMatchObject({ score: "4.0" });
+  });
+
   it("uses neutral copy for unverified counts and respects verified thresholds", () => {
-    const banner = {
-      type: "rating_banner",
-      scoreMode: "live",
-      minReviewsToShow: 2,
-      countFormat: "exact",
-      maxStars: 5,
-      starStyle: "stars",
-      starColor: "#FFFFFF",
-      backgroundColor: "#000000",
-      labelTemplate: "{count} Verified Reviews",
-    } as const;
     expect(
       renderCheckoutBlockSpec({ ...base, spec: { ...banner, verifiedOnly: false } }),
     ).toMatchObject({ label: "5 Customer Reviews" });
@@ -159,7 +183,7 @@ describe("Checkout review claims", () => {
       renderCheckoutBlockSpec({
         ...base,
         summary: { ...base.summary, verifiedCount: 1, verifiedAverageRating: 5 },
-        spec: { ...banner, verifiedOnly: true, scoreMode: "fixed" },
+        spec: { ...banner, verifiedOnly: true },
       }),
     ).toBeNull();
   });

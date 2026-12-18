@@ -5,7 +5,6 @@ import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import {
-  hashSummaryInputs,
   redactPiiForAi,
   safeText,
   validateAiDraftReply,
@@ -18,6 +17,7 @@ import {
 } from "../domain/qa-and-ai.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 import * as store from "../store/qa-and-ai.ts";
 
 export type SummarizeProvider = (reviews: readonly SummaryReview[]) => Promise<SummaryOutput>;
@@ -31,6 +31,21 @@ interface AuthoredText {
 
 function person(actor: Actor): asserts actor is Extract<Actor, { kind: "person" }> {
   if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+}
+
+const MAX_OFFSET = 10_000;
+
+function checkPage(limit: number, offset: number) {
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > 100 ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    offset > MAX_OFFSET
+  ) {
+    throw new ReviewError("invalid_command");
+  }
 }
 
 function checkId(id: string) {
@@ -86,9 +101,10 @@ export function createQaAndAiService({
       const body = validateQuestionBody(input.body);
       const name = displayName(input);
       const email = input.email === undefined ? null : emailHmac(keyring, tenant, input.email);
-      const created = await run(tenant, (db) =>
-        store.insertQuestion(db, tenant, product, name, email, body, clock.now()),
-      );
+      const created = await run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        return store.insertQuestion(db, tenant, product, name, email, body, clock.now());
+      });
       if (onQaEvent) {
         await Promise.resolve(
           onQaEvent({
@@ -137,9 +153,19 @@ export function createQaAndAiService({
       const body = validateAnswerBody(input.body, input.authorKind, actor, input);
       const name = displayName(input);
       const author = safeText(actor.id, 1, 512);
-      const created = await run(tenant, (db) =>
-        store.insertAnswer(db, tenant, id, input.authorKind, author, name, body, clock.now()),
-      );
+      const created = await run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        return store.insertAnswer(
+          db,
+          tenant,
+          id,
+          input.authorKind,
+          author,
+          name,
+          body,
+          clock.now(),
+        );
+      });
       if (onQaEvent) {
         await Promise.resolve(
           onQaEvent({
@@ -158,14 +184,7 @@ export function createQaAndAiService({
       product: string,
       { limit = 50, offset = 0 }: { limit?: number; offset?: number } = {},
     ) {
-      if (
-        !Number.isSafeInteger(limit) ||
-        limit < 1 ||
-        limit > 100 ||
-        !Number.isSafeInteger(offset) ||
-        offset < 0
-      )
-        throw new ReviewError("invalid_command");
+      checkPage(limit, offset);
       return run(tenant, (db) => store.publishedQa(db, tenant, product, limit, offset));
     },
     async listAdminQuestions(
@@ -187,15 +206,7 @@ export function createQaAndAiService({
       if (state !== "pending" && state !== "published" && state !== "hidden") {
         throw new ReviewError("invalid_command");
       }
-      if (
-        !Number.isSafeInteger(limit) ||
-        limit < 1 ||
-        limit > 100 ||
-        !Number.isSafeInteger(offset) ||
-        offset < 0
-      ) {
-        throw new ReviewError("invalid_command");
-      }
+      checkPage(limit, offset);
       const normalizedProduct = productId === undefined ? undefined : safeText(productId, 1, 512);
       return run(tenant, (db) =>
         store.listQuestionsForAdmin(db, tenant, {
@@ -230,11 +241,12 @@ export function createQaAndAiService({
       return run(tenant, (db) => store.attributeSummary(db, tenant, product));
     },
     async generateProductSummary(tenant: string, product: string, provider: SummarizeProvider) {
-      const reviews = await run(tenant, (db) => store.publishedReviews(db, tenant, product));
+      const { reviews, inputHash } = await run(tenant, (db) =>
+        store.publishedReviews(db, tenant, product),
+      );
       const sourceReviewCount = reviews.length;
       if (sourceReviewCount < 3)
         throw new ReviewError("invalid_content", { reason: "insufficient_reviews" });
-      const inputHash = hashSummaryInputs(reviews);
       let minRatingSeen = 5,
         maxRatingSeen = 1,
         criticalCount = 0;
