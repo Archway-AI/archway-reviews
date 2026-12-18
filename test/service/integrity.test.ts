@@ -1,6 +1,8 @@
 // Done-when: "the integrity check computes on fixtures" (§5.4). The arithmetic is checked on pure
 // rows in test/domain/integrity.test.ts. This runs it over real decisions made through the core.
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, assert, beforeAll, describe, expect, it } from "vitest";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createImportService } from "../../src/service/importers.ts";
 import { createWorld, DAY, lead, reviewInput, type World } from "../support/world.ts";
 
 const HOUR = 3_600_000;
@@ -173,5 +175,86 @@ describe("integrity check over stored decisions", () => {
     // Revision 1 and 2 were replaced before any decision. Only the waiting revision 3 counts.
     expect(report.high.total).toBe(0);
     expect(report.low).toMatchObject({ total: 1, decided: 0 });
+  });
+
+  it("counts a one-star import from its first human decision through restoration", async () => {
+    const { id } = await w.tenant();
+    const importer = createImportService({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+      resolveProductId: ({ productId }) => productId,
+    });
+    const from = new Date(w.clock.now().getTime() - HOUR);
+    await importer.importJudgemeCsv(
+      id,
+      `body,rating,review_date,product_id,status\nCracked mug,1,${from.toISOString()},p1,published`,
+    );
+    const [publication] = await w.core.outbox(id);
+    assert(publication);
+    const { reviewId } = publication;
+    const report = async () => (await w.core.integrityReport(id, { from, to: w.clock.now() })).low;
+    w.clock.advance(HOUR);
+    expect((await report()).decided).toBe(0);
+    const removal = await w.decide(
+      id,
+      reviewId,
+      {
+        action: "unpublish",
+        reason: "unrelated",
+        evidence: { kind: "span", quote: "Cracked mug" },
+      },
+      lead,
+      "hide-import",
+    );
+    w.clock.advance(HOUR);
+    const decided = { total: 1, decided: 1, medianDecisionMs: 2 * HOUR };
+    expect(await report()).toMatchObject({ ...decided, publishedShare: 0 });
+    await w.decide(
+      id,
+      reviewId,
+      { action: "revert", decisionId: removal.id },
+      lead,
+      "restore-import",
+    );
+    w.clock.advance(1);
+    expect(await report()).toMatchObject({ ...decided, publishedShare: 1, autoPublishShare: 0 });
+  });
+
+  it("includes older reviews when unpublished or restored in the half-open decision window", async () => {
+    const { id } = await w.tenant();
+    const { reviewId } = await w.core.submitReview(
+      id,
+      reviewInput({ content: { body: "Rough edges", rating: 1 } }),
+    );
+    w.clock.advance(14 * DAY);
+    await w.core.sweepDeadlines(id);
+    w.clock.advance(31 * DAY);
+    const removal = await w.decide(
+      id,
+      reviewId,
+      {
+        action: "unpublish",
+        reason: "unrelated",
+        evidence: { kind: "span", quote: "Rough edges" },
+      },
+      lead,
+      "hide-old",
+    );
+    const report = async () => {
+      const to = w.clock.now();
+      const from = new Date(to.getTime() - 30 * DAY);
+      return (await w.core.integrityReport(id, { from, to })).low;
+    };
+    expect((await report()).total).toBe(0);
+    w.clock.advance(1);
+    const decided = { total: 1, decided: 1, medianDecisionMs: 14 * DAY };
+    expect(await report()).toMatchObject({ ...decided, publishedShare: 0 });
+    await w.decide(id, reviewId, { action: "revert", decisionId: removal.id }, lead, "restore-old");
+    w.clock.advance(30 * DAY);
+    expect(await report()).toMatchObject({ ...decided, publishedShare: 1, autoPublishShare: 1 });
+    w.clock.advance(1);
+    expect((await report()).total).toBe(0);
   });
 });

@@ -33,7 +33,11 @@ describe("mail headers", () => {
     expect(() => createResendMailProvider({ apiKey: randomSecret(), apiOrigin })).toThrow();
   });
 
-  it("quotes the Resend display name and strips NUL from headers", async () => {
+  it.each([
+    [payload.fromName, '"Reviews, \\"Team\\""'],
+    ["Tea\\m\r\n\0", '"Tea\\\\m"'],
+    ["Александра Владимировна Константинская", '"Александра Владимировна Константинская"'],
+  ])("quotes the Resend name %j as UTF-8 without folding", async (fromName, expected) => {
     let sent: unknown;
     const provider = createResendMailProvider({
       apiKey: randomSecret(),
@@ -44,9 +48,9 @@ describe("mail headers", () => {
         return Response.json({ id: "message" });
       },
     });
-    await provider.sendRaw(payload);
+    await provider.sendRaw({ ...payload, fromName });
     expect(sent).toMatchObject({
-      from: '"Reviews, \\"Team\\"" <reviews@example.com>',
+      from: `${expected} <reviews@example.com>`,
       subject: "Thanks!",
       headers: { "X-Custom": "ab" },
     });

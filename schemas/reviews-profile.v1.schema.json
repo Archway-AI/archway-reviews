@@ -215,7 +215,6 @@
             "type": { "const": "rating_banner" },
             "verifiedOnly": { "type": "boolean" },
             "scoreMode": { "const": "live" },
-            "fallbackScore": { "type": "string", "minLength": 1, "maxLength": 10 },
             "minReviewsToShow": { "type": "integer", "minimum": 1, "maximum": 100000 },
             "countFormat": { "type": "string", "enum": ["exact", "rounded_floor_plus"] },
             "countFloorStep": { "type": "integer", "minimum": 10 },
@@ -224,7 +223,7 @@
             "starColor": { "$ref": "#/$defs/hexColor" },
             "labelTemplate": {
               "type": "string",
-              "pattern": "^[^0-9]*[{]count[}][^0-9]*$",
+              "pattern": "^(?![\\s\\S]*\\p{N})[^0-9]*[{]count[}][^0-9]*$",
               "maxLength": 120
             },
             "backgroundColor": { "$ref": "#/$defs/hexColor" },

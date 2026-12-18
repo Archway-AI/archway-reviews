@@ -307,7 +307,8 @@ export function assignExperimentVariant<
     computeBucket: computeCheckoutBucket,
   },
 ): string {
-  if (variants.length === 0) {
+  const lastVariant = variants.at(-1);
+  if (!lastVariant) {
     throw new ReviewError("profile_invalid", { issues: ["experiment has no variants"] });
   }
   const bucket = kernel.computeBucket(tenantSecret, tenantId, experimentId, cartToken);
@@ -316,7 +317,7 @@ export function assignExperimentVariant<
     cumulative += variant.weight;
     if (bucket < cumulative) return variant.variantKey;
   }
-  return variants.at(-1)!.variantKey;
+  return lastVariant.variantKey;
 }
 
 export function formatReviewCount(

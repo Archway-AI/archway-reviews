@@ -32,7 +32,6 @@ import {
   createResendMailProvider,
   createSesMailProvider,
 } from "../../src/service/mail-providers.ts";
-import * as pinnedHttps from "../../src/service/pinned-https.ts";
 import { createPgFeedbackDedupeStore } from "../../src/service/sender-stores.ts";
 import * as tokenCustody from "../../src/store/token-custody.ts";
 import { createWorld, lead, reviewInput, TestClock } from "../support/world.ts";
@@ -77,7 +76,7 @@ describe("production mail dispatch", () => {
     expect(req.headers.get("idempotency-key")).toBe(payload.idempotencyKey);
     expect(req.headers.get("content-type")).toBe("application/json");
     expect(await req.json()).toEqual({
-      from: "Reviews Team <reviews@example.org>",
+      from: '"Reviews Team" <reviews@example.org>',
       to: [payload.toEmail],
       reply_to: payload.replyTo,
       subject: "Thanks!",
@@ -295,6 +294,19 @@ it("validates optional cache settings, preserving a zero browser lifetime", () =
 });
 
 describe("runtime credentials and providers", () => {
+  it.each(["http://localhost:3030/revalidate", "http://10.0.0.7/revalidate"])(
+    "allows an operator storefront at %s",
+    (revalidateUrl) => {
+      const { storefrontRevalidate } = parseRuntimeConfig({
+        ...base,
+        STOREFRONT_REVALIDATE_URL: revalidateUrl,
+        STOREFRONT_REVALIDATE_SECRET: randomSecret(),
+      });
+      expect(storefrontRevalidate?.allowPrivateEndpoint).toBe(true);
+      expect(storefrontRevalidate?.revalidateUrl).toBe(revalidateUrl);
+    },
+  );
+
   const mediaEnv = {
     MEDIA_S3_ENDPOINT: "https://storage.example.org",
     MEDIA_S3_BUCKET: "reviews",
@@ -349,7 +361,9 @@ describe("runtime credentials and providers", () => {
     ["CDN_PURGE_PROVIDER", "cloudflare", "CDN_FASTLY_ENDPOINT"],
   ] as const)("rejects orphaned $2 and its use with $1", (name, provider, key) => {
     for (const selection of [undefined, provider]) {
-      expect(() => parseRuntimeConfig({ ...base, [name]: selection, [key]: "" })).toThrow(name);
+      expect(() => parseRuntimeConfig({ ...base, [name]: selection, [key]: "" })).toThrow(
+        `Invalid or missing ${name} (unexpected ${key})`,
+      );
     }
   });
 
@@ -705,11 +719,7 @@ describe("runtime video processing", () => {
 
 it("drains published reviews through configured host, CDN and storefront adapters unless overridden", async () => {
   const world = await createWorld();
-  const resolve = vi
-    .spyOn(pinnedHttps, "defaultResolveHostIps")
-    .mockResolvedValue(["93.184.216.34"]);
-  const revalidate = vi.fn<pinnedHttps.PinnedHttpsTransport>().mockResolvedValue({ status: 204 });
-  const transport = vi.spyOn(pinnedHttps, "createPinnedHttpsTransport").mockReturnValue(revalidate);
+  const revalidateUrl = "http://10.0.0.7/revalidate";
   const send = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
     Response.json({
       success: true,
@@ -729,7 +739,7 @@ it("drains published reviews through configured host, CDN and storefront adapter
       CDN_PURGE_PROVIDER: "cloudflare",
       CDN_CLOUDFLARE_ZONE_ID: "zone",
       CDN_CLOUDFLARE_API_TOKEN: apiKey,
-      STOREFRONT_REVALIDATE_URL: "https://store.example.org/revalidate",
+      STOREFRONT_REVALIDATE_URL: revalidateUrl,
       STOREFRONT_REVALIDATE_SECRET: randomSecret(),
     });
     const ratingSync = { drainOutbox: vi.fn(async () => 0) };
@@ -768,19 +778,18 @@ it("drains published reviews through configured host, CDN and storefront adapter
     expect(await deps.ratingSync?.drainOutbox(id)).toBe(4);
     const graphql = "https://shop.example.org/admin/api/2027-01/graphql.json";
     expect(send.mock.calls.map(([url]) => String(url)).toSorted()).toEqual(
-      [graphql, graphql, "https://api.cloudflare.com/client/v4/zones/zone/purge_cache"].toSorted(),
+      [
+        graphql,
+        graphql,
+        "https://api.cloudflare.com/client/v4/zones/zone/purge_cache",
+        revalidateUrl,
+      ].toSorted(),
     );
-    expect(revalidate).toHaveBeenCalledTimes(1);
-    const [request] = revalidate.mock.calls[0] ?? [];
-    expect(request?.url.href).toBe("https://store.example.org/revalidate");
-    expect(request?.pinnedIp).toBe("93.184.216.34");
     const widget = send.mock.calls.find(([, init]) => String(init?.body).includes("widget_data"));
     const value = JSON.parse(String(widget?.[1]?.body)).variables.metafields[0].value;
     expect(JSON.parse(value)).toMatchObject({ summary: { count: 1 }, reviews: [{ id: reviewId }] });
   } finally {
     send.mockRestore();
-    transport.mockRestore();
-    resolve.mockRestore();
     await world.close();
   }
 });
@@ -886,6 +895,14 @@ it.each([
     "CDN_CLOUDFLARE_ZONE_ID",
   ],
   [{ STOREFRONT_REVALIDATE_SECRET: randomSecret() }, "STOREFRONT_REVALIDATE_URL"],
+  [
+    {
+      STOREFRONT_REVALIDATE_URL: "ftp://store.internal",
+      STOREFRONT_REVALIDATE_SECRET: randomSecret(),
+    },
+    "STOREFRONT_REVALIDATE_URL",
+  ],
+  [{ APP_BASE_URL: "http://10.0.0.7" }, "APP_BASE_URL"],
   [{ STOREFRONT_REVALIDATE_URL: "https://example.org" }, "STOREFRONT_REVALIDATE_SECRET"],
   [
     {

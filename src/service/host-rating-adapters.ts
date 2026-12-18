@@ -55,19 +55,12 @@ async function requireSession(
   return session;
 }
 
-function assertSafeEndpointUrl(rawUrl: string, label: string): string {
+export function parseWebEndpoint(rawUrl: string, allowHttp = false): URL | null {
   const url = URL.parse(rawUrl);
-  if (
-    !url ||
-    url.username ||
-    url.password ||
-    url.hash ||
-    (url.protocol !== "https:" &&
-      !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
-  ) {
-    throw new HostAdapterError("invalid_endpoint", `${label} must be an HTTPS URL`);
-  }
-  return url.href;
+  if (!url || url.username || url.password || url.hash) return null;
+  if (url.protocol === "https:") return url;
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  return url.protocol === "http:" && (allowHttp || loopback) ? url : null;
 }
 
 /**
@@ -85,11 +78,11 @@ export async function postAdminGraphql<T>(
   if (!/^\d{4}-\d{2}$/.test(apiVersion)) {
     throw new HostAdapterError("invalid_api_version", "Invalid Admin API version");
   }
-  const endpoint = assertSafeEndpointUrl(
-    session.graphqlEndpoint.replaceAll("{version}", apiVersion),
-    "Admin GraphQL endpoint",
-  );
-  const response = await fetchImpl(endpoint, {
+  const endpoint = parseWebEndpoint(session.graphqlEndpoint.replaceAll("{version}", apiVersion));
+  if (!endpoint) {
+    throw new HostAdapterError("invalid_endpoint", "Admin GraphQL endpoint must be an HTTPS URL");
+  }
+  const response = await fetchImpl(endpoint.href, {
     method: "POST",
     redirect: "error",
     signal: AbortSignal.timeout(timeoutMs),
@@ -338,10 +331,12 @@ export function createHostGraphqlRatingAdapter(
 export interface StorefrontRevalidationTarget {
   readonly revalidateUrl: string;
   readonly secret: string;
+  readonly allowPrivateEndpoint?: boolean;
 }
 
 export interface StorefrontRevalidationAdapterDeps {
   readonly resolveTarget: (tenantId: string) => Promise<StorefrontRevalidationTarget | null>;
+  readonly allowPrivateEndpoint?: boolean;
   readonly resolveHostIps?: typeof defaultResolveHostIps;
   readonly httpsRequestImpl?: typeof nodeHttpsRequest;
   readonly fetchImpl?: typeof fetch;
@@ -359,18 +354,19 @@ export function createStorefrontRevalidationAdapter(
   deps: StorefrontRevalidationAdapterDeps,
 ): StorefrontRevalidationAdapter {
   const {
-    fetchImpl,
+    fetchImpl = fetch,
     resolveHostIps = defaultResolveHostIps,
     timeoutMs = DEFAULT_HOST_TIMEOUT_MS,
   } = deps;
   const transport = createPinnedHttpsTransport(deps.httpsRequestImpl);
 
   async function preparePost(target: StorefrontRevalidationTarget) {
-    const endpoint = assertSafeEndpointUrl(target.revalidateUrl, "Revalidation URL");
     const headers = { "content-type": "application/json", "x-revalidate-secret": target.secret };
-    if (fetchImpl) {
+    if (deps.allowPrivateEndpoint ?? target.allowPrivateEndpoint) {
+      const endpoint = parseWebEndpoint(target.revalidateUrl, true);
+      if (!endpoint) throw new HostAdapterError("invalid_endpoint", "Invalid revalidation URL");
       return (body: string) =>
-        fetchImpl(endpoint, {
+        fetchImpl(endpoint.href, {
           method: "POST",
           redirect: "error",
           signal: AbortSignal.timeout(timeoutMs),
@@ -378,8 +374,10 @@ export function createStorefrontRevalidationAdapter(
           body,
         });
     }
-    const checked = validateHttpsMediaUrl(endpoint);
-    if (!checked.ok) throw new HostAdapterError("invalid_endpoint", "Invalid revalidation URL");
+    const checked = validateHttpsMediaUrl(target.revalidateUrl);
+    if (!checked.ok || checked.url.hash) {
+      throw new HostAdapterError("invalid_endpoint", "Invalid revalidation URL");
+    }
     const { url } = checked;
     const ips = await resolveHostIps(url.hostname.replace(/^\[|\]$/g, "")).catch(() => []);
     const pinnedIp = selectPinnedIp(ips);

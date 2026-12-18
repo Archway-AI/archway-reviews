@@ -10,7 +10,7 @@ import {
 } from "../domain/video-processing.ts";
 import type { AiProviderConfig, AiProviderName } from "../service/ai-providers.ts";
 import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purge.ts";
-import { DEFAULT_ADMIN_API_VERSION } from "../service/host-rating-adapters.ts";
+import { DEFAULT_ADMIN_API_VERSION, parseWebEndpoint } from "../service/host-rating-adapters.ts";
 
 const MAX_PROXY_HOPS = 10;
 const PLACEHOLDER_SECRET = /^(?:REPLACE_WITH_|CHANGE_ME)/i;
@@ -119,23 +119,15 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   }
   function webUrl(name: string, originOnly = false) {
     const value = required(name);
-    const url = URL.parse(value);
-    if (
-      !url ||
-      url.username ||
-      url.password ||
-      url.hash ||
-      url.search ||
-      (originOnly && url.pathname !== "/") ||
-      (url.protocol !== "https:" &&
-        !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
-    )
-      invalid(name);
+    const url = parseWebEndpoint(value, name === "STOREFRONT_REVALIDATE_URL");
+    if (!url || url.search || (originOnly && url.pathname !== "/")) invalid(name);
     return originOnly ? url.origin : value;
   }
   function checkProviderKeys(name: string, keys: Record<string, readonly string[]>) {
     for (const [owner, settings] of Object.entries(keys)) {
-      if (owner !== env[name] && settings.some((key) => env[key] !== undefined)) invalid(name);
+      if (owner === env[name]) continue;
+      const unexpected = settings.find((key) => env[key] !== undefined);
+      if (unexpected) invalid(`${name} (unexpected ${unexpected})`);
     }
   }
   function cdnConfig(): CdnPurgeConfig | undefined {
@@ -306,6 +298,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       ? {
           revalidateUrl: webUrl("STOREFRONT_REVALIDATE_URL"),
           secret: secret("STOREFRONT_REVALIDATE_SECRET"),
+          allowPrivateEndpoint: true,
         }
       : undefined;
   const shopifyApiVersion = env.SHOPIFY_API_VERSION ?? DEFAULT_ADMIN_API_VERSION;

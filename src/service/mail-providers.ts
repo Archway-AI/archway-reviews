@@ -22,6 +22,10 @@ function clean(value: string) {
   return value.replaceAll("\0", "").replace(/[\r\n]/g, "");
 }
 
+function quotedName(name: string) {
+  return `"${name.replace(/["\\]/g, "\\$&")}"`;
+}
+
 function customHeaders(payload: MailProviderSendPayload) {
   return Object.entries(payload.headers).map(([key, value]) => {
     const name = clean(key);
@@ -79,7 +83,7 @@ export function createResendMailProvider(options: {
     provider: "resend",
     async sendRaw(payload) {
       const body = JSON.stringify({
-        from: `${displayName(clean(payload.fromName))} <${clean(payload.fromEmail)}>`,
+        from: `${quotedName(clean(payload.fromName))} <${clean(payload.fromEmail)}>`,
         to: [clean(payload.toEmail)],
         ...(payload.replyTo ? { reply_to: clean(payload.replyTo) } : {}),
         subject: clean(payload.subject),
@@ -125,7 +129,7 @@ function encodeWords(text: string) {
 
 function displayName(name: string) {
   if (/[^ -~]/.test(name)) return encodeWords(name);
-  return /^[\w -]+$/.test(name) ? name : `"${name.replace(/["\\]/g, "\\$&")}"`;
+  return /^[\w -]+$/.test(name) ? name : quotedName(name);
 }
 
 function rawMime(payload: MailProviderSendPayload, now: Date) {

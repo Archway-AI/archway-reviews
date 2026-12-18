@@ -54,6 +54,7 @@
         <p>{{ rev.body | escape }}</p>
         {% for media in rev.media %}
           {% assign media_src = '' %}
+          {% assign playback = '' %}
           {% assign poster = '' %}
           {% for field in media_fields %}
             {% assign candidate = media[field] %}
@@ -68,15 +69,24 @@
             {% if scheme == 'https://' or first == '/' and prefix != '//' %}
               {% if field == 'posterUrl' %}
                 {% assign poster = candidate %}
-              {% elsif field == 'url' or media.kind == 'video' %}
+              {% elsif field == 'playbackUrl' %}
+                {% assign playback = candidate %}
+              {% else %}
                 {% assign media_src = candidate %}
               {% endif %}
             {% endif %}
           {% endfor %}
           {% if media.kind == 'video' %}
             <span class="archway-badge-video">Video</span>
-            {% if media_src != blank %}
-              <video controls preload="metadata" playsinline src="{{ media_src | escape }}"{% if poster != blank %} poster="{{ poster | escape }}"{% endif %}></video>
+            {% if playback != blank or media_src != blank %}
+              <video controls preload="metadata" playsinline{% if poster != blank %} poster="{{ poster | escape }}"{% endif %}>
+                {% if playback != blank and media_src != blank %}
+                  <source src="{{ playback | escape }}" type="application/vnd.apple.mpegurl">
+                  <source src="{{ media_src | escape }}">
+                {% else %}
+                  <source src="{{ playback | default: media_src | escape }}">
+                {% endif %}
+              </video>
             {% endif %}
           {% elsif media.kind == 'image' and media_src != blank %}
             <img loading="lazy" src="{{ media_src | escape }}" alt="Customer review photo">

@@ -317,12 +317,15 @@ describe("createStorefrontRevalidationAdapter", () => {
   it("pins a public address for the POST and refuses redirects", async () => {
     const { requests, httpsRequestImpl } = recordingHttps(302);
     const adapter = createStorefrontRevalidationAdapter({
+      allowPrivateEndpoint: false,
       resolveTarget: async () => ({
         revalidateUrl: "https://store.example.org/revalidate",
         secret: "test",
+        allowPrivateEndpoint: true,
       }),
       resolveHostIps: publicDns,
       httpsRequestImpl,
+      fetchImpl: vi.fn<typeof fetch>(),
     });
     await expect(adapter.revalidate(TENANT, ["a"])).rejects.toMatchObject({
       code: "http_error",
@@ -340,8 +343,10 @@ describe("createStorefrontRevalidationAdapter", () => {
 
   it("refuses loopback destinations and mixed DNS answers before connecting", async () => {
     const { requests, httpsRequestImpl } = recordingHttps(204);
+    const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 204 }));
     const resolveHostIps = vi.fn(async () => ["93.184.216.34", "10.0.0.1"]);
     for (const revalidateUrl of [
+      "http://127.0.0.1/revalidate",
       "https://localhost/revalidate",
       "https://store.example.org/revalidate",
     ]) {
@@ -349,6 +354,7 @@ describe("createStorefrontRevalidationAdapter", () => {
         resolveTarget: async () => ({ revalidateUrl, secret: "test" }),
         resolveHostIps,
         httpsRequestImpl,
+        fetchImpl,
       });
       await expect(adapter.revalidate(TENANT, ["a"])).rejects.toMatchObject({
         code: "invalid_endpoint",
@@ -356,20 +362,39 @@ describe("createStorefrontRevalidationAdapter", () => {
     }
     expect(resolveHostIps).toHaveBeenCalledTimes(1);
     expect(requests).toHaveLength(0);
+    expect(calls).toHaveLength(0);
   });
 
-  it("allows a loopback test endpoint with an explicit fetch implementation", async () => {
+  it.each([
+    "http://localhost:3030/revalidate",
+    "http://10.0.0.7/revalidate",
+    "https://store.internal/revalidate",
+  ])("posts to an operator endpoint without following redirects at %s", async (revalidateUrl) => {
     const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 204 }));
     const adapter = createStorefrontRevalidationAdapter({
-      resolveTarget: async () => ({
-        revalidateUrl: "http://127.0.0.1:3030/revalidate",
-        secret: "test",
-      }),
+      allowPrivateEndpoint: true,
+      resolveTarget: async () => ({ revalidateUrl, secret: "test" }),
       fetchImpl,
     });
     expect(await adapter.revalidate(TENANT, ["a"])).toBe(1);
+    expect(calls[0]?.url).toBe(revalidateUrl);
     expect(calls[0]?.init.redirect).toBe("error");
   });
+
+  it.each(["file:///tmp/revalidate", "ftp://store.internal/", "http://user@localhost/"])(
+    "refuses an invalid operator endpoint %s",
+    async (revalidateUrl) => {
+      const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 204 }));
+      const adapter = createStorefrontRevalidationAdapter({
+        resolveTarget: async () => ({ revalidateUrl, secret: "test", allowPrivateEndpoint: true }),
+        fetchImpl,
+      });
+      await expect(adapter.revalidate(TENANT, ["a"])).rejects.toMatchObject({
+        code: "invalid_endpoint",
+      });
+      expect(calls).toHaveLength(0);
+    },
+  );
 
   it("splits 45 tags into batches of 20, 20, 5 with the secret header", async () => {
     const { calls, fetchImpl } = recordingFetch(() => new Response(null, { status: 204 }));
@@ -377,6 +402,7 @@ describe("createStorefrontRevalidationAdapter", () => {
       resolveTarget: async () => ({
         revalidateUrl: "https://storefront.example.com/api/revalidate",
         secret: "revalidate-placeholder",
+        allowPrivateEndpoint: true,
       }),
       fetchImpl,
     });
@@ -399,7 +425,11 @@ describe("createStorefrontRevalidationAdapter", () => {
 
   it("fails closed on non-2xx and on a missing target", async () => {
     const failing = createStorefrontRevalidationAdapter({
-      resolveTarget: async () => ({ revalidateUrl: "https://s.example.com/r", secret: "x" }),
+      resolveTarget: async () => ({
+        revalidateUrl: "https://s.example.com/r",
+        secret: "x",
+        allowPrivateEndpoint: true,
+      }),
       fetchImpl: recordingFetch(() => new Response("nope", { status: 500 })).fetchImpl,
     });
     await expect(failing.revalidate(TENANT, ["a"])).rejects.toMatchObject({ code: "http_error" });

@@ -181,13 +181,18 @@ function safeMediaUrl(url: string | null | undefined): string {
 }
 
 function renderMedia(item: WidgetReviewItem["media"][number]): string {
-  const playback = item.kind === "video" ? safeMediaUrl(item.playbackUrl) : "";
-  const src = playback || safeMediaUrl(item.url);
-  if (!src) return "";
-  if (item.kind === "image") return `<img loading="lazy" src="${src}" alt="Customer review photo">`;
+  const src = safeMediaUrl(item.url);
+  if (item.kind === "image" && src)
+    return `<img loading="lazy" src="${src}" alt="Customer review photo">`;
   if (item.kind !== "video") return "";
+  const playback = safeMediaUrl(item.playbackUrl);
+  if (!playback && !src) return "";
+  const sources =
+    playback && src
+      ? `<source src="${playback}" type="application/vnd.apple.mpegurl"><source src="${src}">`
+      : `<source src="${playback || src}">`;
   const poster = safeMediaUrl(item.posterUrl);
-  return `<video controls preload="metadata" playsinline src="${src}"${poster ? ` poster="${poster}"` : ""}></video>`;
+  return `<video controls preload="metadata" playsinline${poster ? ` poster="${poster}"` : ""}>${sources}</video>`;
 }
 
 /**

@@ -213,20 +213,31 @@ export async function integrityRows(
   window: { from: Date; to: Date },
 ): Promise<IntegrityRow[]> {
   const { rows } = await db.query<IntegrityRow>(
-    `select r.id as "reviewId", coalesce(v.rating, 0) as rating, v.submitted_at as "submittedAt", (r.state = 'erased') as erased,
-       d.first_at as "firstDecisionAt",
-       case when d.action = 'publish' and not (r.state = 'unpublished' and v.n = r.published_revision)
-         then d.actor_kind end as "publishedBy"
-     from review r
-     join review_revision v on v.review_id = r.id
-     left join lateral (
-       select action, actor_kind, first_value(at) over (order by seq) as first_at
+    `with moderation as not materialized (
+       select review_id, revision_n, action, actor_kind, at, seq
        from decision
-       where review_id = r.id and revision_n = v.n and action in ('publish', 'reject')
-         and actor_kind in ('person', 'rule')
-       order by seq desc limit 1
+       where tenant_id = $1 and actor_kind in ('person', 'rule')
+         and (action in ('publish', 'reject', 'unpublish') or (action = 'revert' and state_after = 'published'))
+     ), included as (
+       select review_id, n from review_revision
+       where tenant_id = $1 and submitted_at >= $2 and submitted_at < $3
+       union
+       select review_id, revision_n from moderation where at >= $2 and at < $3
+     )
+     select r.id as "reviewId", coalesce(v.rating, 0) as rating, v.submitted_at as "submittedAt", (r.state = 'erased') as erased,
+       d.first_at as "firstDecisionAt",
+       case when d.action in ('publish', 'revert') and not (r.state = 'unpublished' and v.n = r.published_revision)
+         then d.actor_kind end as "publishedBy"
+     from included i
+     join review r on r.id = i.review_id
+     join review_revision v on v.review_id = i.review_id and v.n = i.n
+     left join lateral (
+       select action, actor_kind, min(at) over () as first_at
+       from moderation
+       where review_id = i.review_id and revision_n = i.n
+       order by (action = 'publish') desc, seq desc limit 1
      ) d on true
-     where r.tenant_id = $1 and v.submitted_at >= $2 and v.submitted_at < $3 and r.state <> 'received'
+     where r.tenant_id = $1 and r.state <> 'received'
        and (d.first_at is not null or v.n = r.current_revision)`,
     [tenantId, window.from, window.to],
   );

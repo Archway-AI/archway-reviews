@@ -415,6 +415,10 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     expect(reviews).toContain("rev.verifiedBuyer");
     expect(reviews).toContain("rev.insiderLabel");
     expect(reviews).toContain("playbackUrl");
+    expect(reviews.replace(/\s+/g, " ")).toContain(
+      '<source src="{{ playback | escape }}" type="application/vnd.apple.mpegurl"> <source src="{{ media_src | escape }}">',
+    );
+    expect(reviews).not.toMatch(/<video[^>]* src=/);
 
     const stars = read("blocks", "star-rating.liquid");
     expect(stars).not.toContain("rating_obj.value");

@@ -22,7 +22,7 @@ describe("bounded reads", () => {
   const qaAndAi = createQaAndAiService({ pool, keyring, clock });
   const incentives = createIncentiveService({ pool, clock });
 
-  it("limits the admin integrity report to the authenticated tenant and the last 30 days", async () => {
+  function integrityHandler() {
     const core = createReviewCore({ pool, keyring, clock });
     const report = computeIntegrity([]);
     const read = vi.spyOn(core, "integrityReport").mockResolvedValue(report);
@@ -36,6 +36,11 @@ describe("bounded reads", () => {
       },
     });
     const url = "https://reviews.example/v1/admin/integrity?tenantId=another";
+    return { read, report, handle, url };
+  }
+
+  it("defaults the admin integrity report to the authenticated tenant and the last 30 days", async () => {
+    const { read, report, handle, url } = integrityHandler();
     expect((await handle(new Request(url))).status).toBe(401);
     expect((await handle(new Request(url, { headers: { "x-test-actor": "agent" } }))).status).toBe(
       403,
@@ -49,6 +54,36 @@ describe("bounded reads", () => {
       from: new Date("2026-11-01T09:00:00.000Z"),
       to: new Date("2026-12-01T09:00:00.001Z"),
     });
+  });
+
+  it.each([
+    ["from=2026-01-01&to=2026-04-01T02:00:00%2B02:00", "2026-01-01", "2026-04-01"],
+    ["to=2026-02-01", "2026-01-02", "2026-02-01"],
+    ["from=2026-11-15T03:00:00Z", "2026-11-15T03:00:00Z", "2026-12-01T09:00:00.001Z"],
+  ])("honors the integrity window %s", async (query, from, to) => {
+    const { read, handle, url } = integrityHandler();
+    const res = await handle(
+      new Request(`${url}&${query}`, { headers: { "x-test-actor": "lead" } }),
+    );
+    expect(res.status).toBe(200);
+    expect(read).toHaveBeenCalledWith(tenant, { from: new Date(from), to: new Date(to) });
+  });
+
+  it.each([
+    "from=",
+    "to=invalid",
+    "from=11/11/2026",
+    "from=2026-02-29&to=2026-03-05",
+    "from=2026-11-10&to=2026-11-10",
+    "from=2026-11-12&to=2026-11-10",
+    "from=2026-01-01&to=2026-04-01T00:00:00.001Z",
+  ])("rejects an invalid integrity window before querying: %s", async (query) => {
+    const { read, handle, url } = integrityHandler();
+    const res = await handle(
+      new Request(`${url}&${query}`, { headers: { "x-test-actor": "lead" } }),
+    );
+    expect(res.status).toBe(400);
+    expect(read).not.toHaveBeenCalled();
   });
 
   it("rejects offsets above 10,000 before querying", async () => {

@@ -30,7 +30,7 @@ const review: WidgetReviewItem = {
 };
 
 describe("review media", () => {
-  it("prefers safe transcoded video, falls back to the original, and ignores playback for images", () => {
+  it("offers HLS first and the original video second, and ignores playback for images", () => {
     const html = renderReviewListHtml([
       {
         ...review,
@@ -38,17 +38,21 @@ describe("review media", () => {
           {
             ...media,
             playbackUrl: "https://video.example.com/ready.m3u8?a=1&b=2",
-            url: "/raw.mp4",
+            url: "/raw.mp4?a=3&b=4",
           },
           { ...media, playbackUrl: "javascript:alert(1)", url: "/fallback.mp4" },
+          { ...media, playbackUrl: "/only.m3u8", url: "//unsafe.example.com/video" },
           { ...media, kind: "image", playbackUrl: "/ignore.mp4", url: "/original.jpg" },
         ],
       },
     ]);
-    expect(html).toContain('src="https://video.example.com/ready.m3u8?a=1&amp;b=2"');
-    expect(html).toContain('src="/fallback.mp4"');
+    expect(html).toContain(
+      '<video controls preload="metadata" playsinline><source src="https://video.example.com/ready.m3u8?a=1&amp;b=2" type="application/vnd.apple.mpegurl"><source src="/raw.mp4?a=3&amp;b=4"></video>',
+    );
+    expect(html).toContain('playsinline><source src="/fallback.mp4"></video>');
+    expect(html).toContain('playsinline><source src="/only.m3u8"></video>');
     expect(html).toContain('src="/original.jpg"');
-    expect(html).not.toMatch(/raw\.mp4|ignore\.mp4|javascript:/);
+    expect(html).not.toMatch(/unsafe\.example|ignore\.mp4|javascript:/);
   });
 
   it("escapes video, poster and image URLs", () => {
@@ -66,7 +70,7 @@ describe("review media", () => {
       },
     ]);
     expect(html).toContain(
-      '<video controls preload="metadata" playsinline src="https://example.com/mug.mp4?x=&quot;&amp;y=2" poster="/preview&quot; onerror=&quot;bad"></video>',
+      '<video controls preload="metadata" playsinline poster="/preview&quot; onerror=&quot;bad"><source src="https://example.com/mug.mp4?x=&quot;&amp;y=2"></video>',
     );
     expect(html).toContain('<img loading="lazy" src="/mug&lt;1&gt;.jpg"');
   });
