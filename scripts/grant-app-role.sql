@@ -14,6 +14,7 @@ begin
     select tablename from pg_tables
     where schemaname = 'public'
       and tablename not in (
+        'config_apply_receipt',
         'review_media_video_cleanup',
         'review_affiliation_change',
         'review_affiliation_command',
@@ -25,6 +26,7 @@ begin
   revoke delete on public.review_media_video_cleanup from reviews_app;
   revoke delete on public.review_affiliation_change from reviews_app;
   revoke update, delete on public.review_affiliation_command from reviews_app;
+  revoke update, delete on public.config_apply_receipt from reviews_app;
   -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.
   revoke insert, update, delete on public.schema_migrations from reviews_app;
   -- The tenant lookups that run before a tenant is known.

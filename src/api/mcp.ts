@@ -1,8 +1,16 @@
 import type { Actor } from "../domain/actor.ts";
+import {
+  getReviewsConfigJsonSchema,
+  isPlainObject,
+  parseExpectedRevisionValue,
+  parseIdempotencyKeyValue,
+  parsePlanHashValue,
+} from "../domain/config-v1.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
-import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import { isSyndicationChannel } from "../domain/syndication-feed.ts";
+import type { CheckoutCroService } from "../service/checkout-cro.ts";
+import { ConfigV1Error, type ReviewsConfigService } from "../service/config-v1.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
@@ -20,7 +28,17 @@ export interface McpToolDefinition {
   readonly description: string;
   readonly readOnly: boolean;
   readonly personOnly: boolean;
+  readonly inputSchema?: Record<string, unknown>;
 }
+
+export interface McpResourceDefinition {
+  readonly uri: string;
+  readonly name: string;
+  readonly description: string;
+  readonly mimeType: string;
+}
+
+export const CONFIG_SCHEMA_RESOURCE_URI = "archway://reviews/config/schema" as const;
 
 export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
@@ -218,7 +236,103 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     readOnly: true,
     personOnly: false,
   },
+  {
+    name: "reviews_config_export",
+    description:
+      "Export canonical archway.reviews.config.v1 JSON covering all 9 merchant settings domains with deterministic content_sha256 and cfg_ revision (zero raw secrets, zero UUIDs).",
+    readOnly: true,
+    personOnly: false,
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
+    name: "reviews_config_validate",
+    description:
+      "Validate an archway.reviews.config.v1 (or legacy archway.reviews.profile.v1) document and optional environment overlay with zero side effects.",
+    readOnly: true,
+    personOnly: false,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["config"],
+      properties: {
+        config: { type: "object" },
+        overlay: { type: "object" },
+      },
+    },
+  },
+  {
+    name: "reviews_config_diff",
+    description:
+      "Compute a deterministic resource-level diff, risk assessment, unmanaged list, and plan_hash against the authenticated tenant's current configuration without writing.",
+    readOnly: true,
+    personOnly: false,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["config"],
+      properties: {
+        config: { type: "object" },
+        overlay: { type: "object" },
+        prune: { type: "boolean", default: false },
+      },
+    },
+  },
+  {
+    name: "reviews_config_apply",
+    description:
+      "Preview (dry_run: true) or transactionally apply (person-only, approval-gated) a reviewed archway.reviews.config.v1 plan. Defaults to dry_run: true and prune: false; live apply requires a person actor, dry_run: false, confirm: true, expected_revision, and matching plan_hash.",
+    readOnly: false,
+    personOnly: false,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["config"],
+      properties: {
+        config: { type: "object" },
+        overlay: { type: "object" },
+        dry_run: { type: "boolean", default: true },
+        confirm: { type: "boolean", default: false },
+        prune: { type: "boolean", default: false },
+        expected_revision: { type: "string" },
+        plan_hash: { type: "string" },
+        idempotency_key: { type: "string" },
+      },
+    },
+  },
 ] as const;
+
+const CONFIG_V1_EXPORT_ARG_KEYS: ReadonlySet<string> = new Set([]);
+const CONFIG_V1_VALIDATE_ARG_KEYS: ReadonlySet<string> = new Set(["config", "overlay"]);
+const CONFIG_V1_DIFF_ARG_KEYS: ReadonlySet<string> = new Set(["config", "overlay", "prune"]);
+const CONFIG_V1_APPLY_ARG_KEYS: ReadonlySet<string> = new Set([
+  "config",
+  "overlay",
+  "dry_run",
+  "confirm",
+  "prune",
+  "expected_revision",
+  "plan_hash",
+  "idempotency_key",
+]);
+
+function assertAllowedMcpArgs(args: Record<string, unknown>, allowed: ReadonlySet<string>): void {
+  for (const key of Object.keys(args)) {
+    if (!allowed.has(key)) {
+      throw new ReviewError("invalid_command", {
+        code: "UNKNOWN_KEY",
+        field: key,
+        message: `Unknown argument "${key}" is not allowed`,
+      });
+    }
+  }
+}
+
+const CONFIG_V1_TOOLS: ReadonlySet<string> = new Set([
+  "reviews_config_export",
+  "reviews_config_validate",
+  "reviews_config_diff",
+  "reviews_config_apply",
+]);
 
 const PRODUCT_GROUP_TOOLS: ReadonlySet<string> = new Set([
   "reviews_product_groups_list",
@@ -255,10 +369,15 @@ export interface ReviewsMcpServerDeps {
   readonly incentives?: IncentiveService;
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
+  readonly configV1?: ReviewsConfigService;
 }
 
 export interface ReviewsMcpServer {
   listTools(): readonly McpToolDefinition[];
+  listResources?(): readonly McpResourceDefinition[];
+  readResource?(
+    uri: string,
+  ): { readonly uri: string; readonly mimeType: string; readonly text: string } | null;
   callTool(
     auth: { readonly tenantId: string; readonly actor: Actor },
     toolName: string,
@@ -300,8 +419,30 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
           ((deps.qaAndAi && deps.aiDraftProvider) || tool.name !== "reviews_ai_reply_draft") &&
           (deps.incentives || !INCENTIVE_TOOLS.has(tool.name)) &&
           (deps.outboundWebhooks || tool.name !== "reviews_outbound_webhooks_list") &&
-          (deps.billing || tool.name !== "reviews_billing_subscription_get"),
+          (deps.billing || tool.name !== "reviews_billing_subscription_get") &&
+          (deps.configV1 || !CONFIG_V1_TOOLS.has(tool.name)),
       ),
+
+    ...(deps.configV1
+      ? {
+          listResources: () => [
+            {
+              uri: CONFIG_SCHEMA_RESOURCE_URI,
+              name: "Archway Reviews Config v1 JSON Schema",
+              description: "Draft 2020-12 JSON Schema for archway.reviews.config.v1.",
+              mimeType: "application/schema+json",
+            },
+          ],
+          readResource: (uri: string) => {
+            if (uri !== CONFIG_SCHEMA_RESOURCE_URI) return null;
+            return {
+              uri: CONFIG_SCHEMA_RESOURCE_URI,
+              mimeType: "application/schema+json",
+              text: JSON.stringify(getReviewsConfigJsonSchema(), null, 2),
+            };
+          },
+        }
+      : {}),
 
     async callTool(auth, toolName, args) {
       switch (toolName) {
@@ -597,6 +738,126 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
           return deps.billing.getSubscription(auth.tenantId);
         }
 
+        case "reviews_config_export": {
+          if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
+          assertAllowedMcpArgs(args, CONFIG_V1_EXPORT_ARG_KEYS);
+          return deps.configV1.exportConfigV1(auth.tenantId, auth.actor);
+        }
+
+        case "reviews_config_validate": {
+          if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
+          assertAllowedMcpArgs(args, CONFIG_V1_VALIDATE_ARG_KEYS);
+          if (!Object.hasOwn(args, "config")) {
+            throw new ReviewError("invalid_command", { field: "config" });
+          }
+          if (args.overlay !== undefined && args.overlay !== null && !isPlainObject(args.overlay)) {
+            throw new ReviewError("invalid_command", { field: "overlay" });
+          }
+          const overlay = isPlainObject(args.overlay) ? args.overlay : null;
+          return deps.configV1.validateConfigV1(args.config, { overlay });
+        }
+
+        case "reviews_config_diff": {
+          if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
+          assertAllowedMcpArgs(args, CONFIG_V1_DIFF_ARG_KEYS);
+          if (!Object.hasOwn(args, "config")) {
+            throw new ReviewError("invalid_command", { field: "config" });
+          }
+          if (args.overlay !== undefined && args.overlay !== null && !isPlainObject(args.overlay)) {
+            throw new ReviewError("invalid_command", { field: "overlay" });
+          }
+          if (args.prune !== undefined && typeof args.prune !== "boolean") {
+            throw new ReviewError("invalid_command", { field: "prune" });
+          }
+          const overlay = isPlainObject(args.overlay) ? args.overlay : null;
+          return deps.configV1.diffConfigV1(auth.tenantId, args.config, {
+            overlay,
+            prune: args.prune === true,
+            actor: auth.actor,
+          });
+        }
+
+        case "reviews_config_apply": {
+          if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
+          assertAllowedMcpArgs(args, CONFIG_V1_APPLY_ARG_KEYS);
+          if (!Object.hasOwn(args, "config")) {
+            throw new ReviewError("invalid_command", { field: "config" });
+          }
+          if (args.overlay !== undefined && args.overlay !== null && !isPlainObject(args.overlay)) {
+            throw new ReviewError("invalid_command", { field: "overlay" });
+          }
+          if (args.dry_run !== undefined && typeof args.dry_run !== "boolean") {
+            throw new ReviewError("invalid_command", { field: "dry_run" });
+          }
+          if (args.confirm !== undefined && typeof args.confirm !== "boolean") {
+            throw new ReviewError("invalid_command", { field: "confirm" });
+          }
+          if (args.prune !== undefined && typeof args.prune !== "boolean") {
+            throw new ReviewError("invalid_command", { field: "prune" });
+          }
+          const dryRun = args.dry_run !== false;
+          if (!dryRun && auth.actor.kind !== "person") {
+            throw new ReviewError("actor_not_allowed");
+          }
+          const confirm = args.confirm === true;
+
+          let expectedRevision: string | undefined;
+          if (Object.hasOwn(args, "expected_revision") && args.expected_revision !== undefined) {
+            const parsed = parseExpectedRevisionValue(args.expected_revision);
+            if (!parsed.ok) {
+              throw new ReviewError("invalid_command", {
+                code: "INVALID_PRECONDITION",
+                field: "expected_revision",
+                message: parsed.message,
+              });
+            }
+            expectedRevision = parsed.value;
+          }
+
+          let planHash: string | undefined;
+          if (Object.hasOwn(args, "plan_hash") && args.plan_hash !== undefined) {
+            const parsed = parsePlanHashValue(args.plan_hash);
+            if (!parsed.ok) {
+              throw new ReviewError("invalid_command", {
+                code: "INVALID_PRECONDITION",
+                field: "plan_hash",
+                message: parsed.message,
+              });
+            }
+            planHash = parsed.value;
+          }
+
+          let idempotencyKey: string | undefined;
+          if (Object.hasOwn(args, "idempotency_key") && args.idempotency_key !== undefined) {
+            const parsed = parseIdempotencyKeyValue(args.idempotency_key);
+            if (!parsed.ok) {
+              throw new ReviewError("invalid_command", {
+                code: "INVALID_PRECONDITION",
+                field: "idempotency_key",
+                message: parsed.message,
+              });
+            }
+            idempotencyKey = parsed.value;
+          }
+
+          if (!dryRun && (!confirm || planHash === undefined || expectedRevision === undefined)) {
+            throw new ReviewError("invalid_command", {
+              reason: "approval_gate_required",
+              message:
+                "Live reviews_config_apply requires dry_run: false, confirm: true, expected_revision, and plan_hash",
+            });
+          }
+          const overlay = isPlainObject(args.overlay) ? args.overlay : null;
+          return deps.configV1.applyConfigV1(auth.tenantId, auth.actor, args.config, {
+            overlay,
+            dryRun,
+            prune: args.prune === true,
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            ...(planHash !== undefined ? { planHash } : {}),
+            ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+          });
+        }
+
         default:
           throw new ReviewError("not_found", { tool: toolName });
       }
@@ -673,30 +934,53 @@ async function handleJsonRpc(
     return jsonRpcError(null, JSONRPC_INVALID_REQUEST, "Invalid Request");
   }
   const id: JsonRpcId = hasId ? (rawId as JsonRpcId) : null;
-  const params = isRecord(body.params) ? body.params : {};
 
   // Notifications carry no id and get no JSON-RPC response body.
   if (!hasId || body.method.startsWith("notifications/")) {
     return new Response(null, { status: 202, headers: { "cache-control": "no-store" } });
   }
+  if (body.params !== undefined && !isRecord(body.params)) {
+    return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "params must be a JSON object");
+  }
+  const params = isRecord(body.params) ? body.params : {};
 
   switch (body.method) {
     case "initialize":
       return jsonRpcResult(id, {
         protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: { tools: {} },
+        capabilities: { tools: {}, ...(mcp.listResources ? { resources: {} } : {}) },
         serverInfo: MCP_SERVER_INFO,
       });
 
     case "ping":
       return jsonRpcResult(id, {});
 
+    case "resources/list":
+      if (!mcp.listResources) {
+        return jsonRpcError(id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${body.method}`);
+      }
+      return jsonRpcResult(id, { resources: mcp.listResources() });
+
+    case "resources/read": {
+      if (!mcp.readResource) {
+        return jsonRpcError(id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${body.method}`);
+      }
+      if (typeof params.uri !== "string") {
+        return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "params.uri is required");
+      }
+      const resource = mcp.readResource(params.uri);
+      if (!resource) {
+        return jsonRpcError(id, JSONRPC_INVALID_PARAMS, `Unknown resource: ${params.uri}`);
+      }
+      return jsonRpcResult(id, { contents: [resource] });
+    }
+
     case "tools/list":
       return jsonRpcResult(id, {
         tools: mcp.listTools().map((tool) => ({
           name: tool.name,
           description: tool.description,
-          inputSchema: { type: "object", additionalProperties: true },
+          inputSchema: tool.inputSchema ?? { type: "object", additionalProperties: true },
           annotations: { readOnlyHint: tool.readOnly, destructiveHint: !tool.readOnly },
         })),
       });
@@ -711,6 +995,9 @@ async function handleJsonRpc(
       if (tool.personOnly && auth.actor.kind !== "person") {
         return jsonRpcError(id, JSONRPC_FORBIDDEN, "actor_not_allowed");
       }
+      if (params.arguments !== undefined && !isRecord(params.arguments)) {
+        return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "params.arguments must be a JSON object");
+      }
       const args = isRecord(params.arguments) ? params.arguments : {};
       try {
         // Same callTool path as the legacy endpoint, so moderation reads stay rating-blind.
@@ -722,6 +1009,18 @@ async function handleJsonRpc(
       } catch (error) {
         if (error instanceof ReviewError) {
           return jsonRpcError(id, reviewErrorCode(error), error.code, { detail: error.detail });
+        }
+        if (error instanceof ConfigV1Error) {
+          const code =
+            error.status === 403
+              ? JSONRPC_FORBIDDEN
+              : error.status === 400
+                ? JSONRPC_INVALID_PARAMS
+                : JSONRPC_SERVER_ERROR;
+          return jsonRpcError(id, code, error.code, {
+            message: error.message,
+            detail: error.detail,
+          });
         }
         return jsonRpcError(id, JSONRPC_INTERNAL_ERROR, "internal_error");
       }
@@ -765,6 +1064,9 @@ export function createMcpHttpHandler(deps: {
     if (!isRecord(body) || typeof body.tool !== "string") {
       return respond(400, { error: "invalid_command" });
     }
+    if (body.arguments !== undefined && !isRecord(body.arguments)) {
+      return respond(400, { error: "invalid_command", detail: { field: "arguments" } });
+    }
     const args = isRecord(body.arguments) ? body.arguments : {};
 
     try {
@@ -781,6 +1083,14 @@ export function createMcpHttpHandler(deps: {
                 ? 409
                 : 400;
         return respond(status, { ok: false, error: error.code, detail: error.detail });
+      }
+      if (error instanceof ConfigV1Error) {
+        return respond(error.status, {
+          ok: false,
+          error: error.code,
+          message: error.message,
+          detail: error.detail,
+        });
       }
       return respond(500, { ok: false, error: "internal_error" });
     }
