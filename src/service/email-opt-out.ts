@@ -4,13 +4,14 @@ import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { lockTenantLifecycle } from "../store/tenants.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { applyCustomerConsentUpdate } from "../store/requests.ts";
 
-/** The authenticated relay supplies the tenant binding separately from the delivered payload. */
+/** Only a separately verified host customer binding can authorize withdrawal before a first order. */
 export async function receiveEmailOptOut(
   pool: pg.Pool,
-  binding: { tenantId: string; workspaceId: string },
+  binding: { tenantId: string; workspaceId: string; customerId?: string },
   event: unknown,
   clock: Clock = systemClock,
 ): Promise<"applied" | "duplicate"> {
@@ -25,7 +26,8 @@ export async function receiveEmailOptOut(
     typeof event.eventId !== "string" ||
     !isUuid(event.eventId) ||
     typeof event.customerId !== "string" ||
-    !isUuid(event.customerId)
+    !isUuid(event.customerId) ||
+    (binding.customerId !== undefined && binding.customerId !== event.customerId)
   ) {
     throw new ReviewError("invalid_reference");
   }
@@ -34,6 +36,7 @@ export async function receiveEmailOptOut(
     .update(JSON.stringify([tenantId, workspaceId, eventId.toLowerCase(), customerId]))
     .digest();
   return withTenantTransaction(pool, tenantId, async (db) => {
+    if ((await lockTenantLifecycle(db, tenantId)) !== "active") throw new ReviewError("not_found");
     const key = [tenantId, workspaceId, eventId, digest];
     const receipt = await db.query(
       `insert into email_opt_out_inbox (tenant_id, workspace_id, event_id, recipient_digest)
@@ -49,7 +52,15 @@ export async function receiveEmailOptOut(
       if (!prior.rowCount) throw new ReviewError("command_conflict");
       return "duplicate";
     }
-    await applyCustomerConsentUpdate(db, tenantId, customerId, false, clock.now(), null, "relay");
+    await applyCustomerConsentUpdate(
+      db,
+      tenantId,
+      customerId,
+      false,
+      clock.now(),
+      null,
+      binding.customerId ? "bound_relay" : "relay",
+    );
     return "applied";
   });
 }

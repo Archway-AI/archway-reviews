@@ -1113,6 +1113,40 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     expect(await reasons("c-erased")).toEqual(["host_consent"]);
   });
 
+  it("honors a verified withdrawal before the first order without trusting the event for identity", async () => {
+    const { id: tenantId } = await w.tenant();
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    const customerId = randomUUID();
+    const binding = { tenantId, workspaceId: randomUUID(), customerId };
+    const event = {
+      schema: "archway.email.opt_out.v1",
+      eventId: randomUUID(),
+      workspaceId: binding.workspaceId,
+      customerId,
+    };
+    const receive = () => receiveEmailOptOut(w.pool, binding, event, w.clock);
+    await expect(
+      receiveEmailOptOut(w.pool, { ...binding, customerId: randomUUID() }, event, w.clock),
+    ).rejects.toMatchObject({ code: "invalid_reference" });
+    expect(await receive()).toBe("applied");
+    expect(await receive()).toBe("duplicate");
+    await seedDelivered(requests, tenantId, "first", "early@example.com", customerId);
+    await seedDelivered(requests, tenantId, "control", "control@example.com", randomUUID());
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("early-withdrawal");
+    expect(capture.sent.map((mail) => mail.toEmail)).toEqual(["control@example.com"]);
+    await w.pool.query("update tenant set uninstalled_at = now() where id=$1", [tenantId]);
+    await expect(
+      receiveEmailOptOut(w.pool, binding, { ...event, eventId: randomUUID() }, w.clock),
+    ).rejects.toMatchObject({ code: "not_found" });
+    expect(
+      (await w.pool.query("select 1 from email_opt_out_inbox where tenant_id=$1", [tenantId]))
+        .rowCount,
+    ).toBe(1);
+  });
+
   it("keeps a relay withdrawal until Commerce proves a later opt-in", async () => {
     const shop = "consent-commerce.myshopify.com";
     const { id: tenantId } = await w.core.createTenant({ host: "commerce", shopKey: shop });

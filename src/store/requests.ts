@@ -49,6 +49,15 @@ export interface RequestRow {
   readonly providerMessageId: string | null;
 }
 
+// Before a first order exists there is no row to lock. Serialize its creation
+// with consent and erasure for this customer, always before taking order locks.
+async function lockCustomerConsent(db: Pick<Db, "query">, tenantId: string, customerId: string) {
+  await db.query(
+    "select pg_advisory_xact_lock(hashtextextended('reviews.consent:' || $1::uuid::text || ':' || $2::text, 0))",
+    [tenantId, customerId],
+  );
+}
+
 export async function upsertRequestOrder(
   db: Pick<Db, "query">,
   input: {
@@ -66,6 +75,7 @@ export async function upsertRequestOrder(
     readonly now: Date;
   },
 ): Promise<void> {
+  if (input.customerId) await lockCustomerConsent(db, input.tenantId, input.customerId);
   await db.query(
     `insert into review_request_order (
        tenant_id, order_id, customer_id, email_hmac, email_key_id,
@@ -179,13 +189,22 @@ export async function applyCustomerConsentUpdate(
   subscribed: boolean,
   now: Date,
   consentAt: Date | null,
-  source: "host" | "relay" = "host",
+  source: "host" | "relay" | "bound_relay" = "host",
 ): Promise<void> {
   // Take the same locks for both sources before reading withdrawals. A separate
   // statement after the wait sees the winning transaction's committed suppression.
+  await lockCustomerConsent(db, tenantId, customerId);
   const orders = await lockCustomerOrders(db, tenantId, customerId);
-  if (source === "relay" && !orders.some((order) => order.installed && !order.revoked)) {
-    throw new ReviewError("not_found");
+  if (source !== "host") {
+    if (!orders.length && source !== "bound_relay") throw new ReviewError("not_found");
+    if (orders.length && !orders.some((order) => order.installed && !order.revoked)) {
+      throw new ReviewError("not_found");
+    }
+    const erased = await db.query(
+      "select 1 from suppression where tenant_id=$1 and customer_id=$2 and erasure_locked limit 1",
+      [tenantId, customerId],
+    );
+    if (erased.rowCount) return;
   }
   if (subscribed) {
     if (
@@ -251,6 +270,7 @@ export async function revokeRequestOrdersForRedaction(
   orderIds: readonly string[],
   now: Date,
 ): Promise<RedactionTargetRow[]> {
+  await lockCustomerConsent(db, tenantId, customerId);
   const { rows } = await db.query<RedactionTargetRow>(
     `update review_request_order
      set revoked_at = coalesce(revoked_at, $4), updated_at = $4
@@ -288,6 +308,7 @@ export async function scrubRequestOrdersForCustomer(
   now: Date,
   extra: { readonly orderIds?: readonly string[]; readonly emailHmacs?: readonly string[] } = {},
 ): Promise<string[]> {
+  await lockCustomerConsent(db, tenantId, customerId);
   const { rows } = await db.query<{ orderId: string; emailHmac: string | null }>(
     `update review_request_order
      set customer_id = null,

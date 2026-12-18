@@ -224,7 +224,7 @@ export async function completeReview({
     async function receive(event: unknown) {
       const inbox = new pg.Pool({ connectionString: databaseUrl, max: 1 });
       try {
-        return await receiveEmailOptOut(inbox, { tenantId, workspaceId }, event);
+        return await receiveEmailOptOut(inbox, { tenantId, workspaceId, customerId }, event);
       } finally {
         await inbox.end();
       }
