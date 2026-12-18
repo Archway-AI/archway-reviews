@@ -391,6 +391,10 @@ describe("PR #16 security audit hardening suite", () => {
       end $$;`);
     await w.pool.query("grant delete on public.review_media_video_cleanup to reviews_app");
     await w.pool.query("grant insert, update, delete on public.schema_migrations to reviews_app");
+    await w.pool.query(
+      `grant update, delete on public.review_affiliation_change, public.review_affiliation_command
+       to reviews_app`,
+    );
     await w.pool.query(script);
     await w.pool.query(script);
 
@@ -403,15 +407,34 @@ describe("PR #16 security audit hardening suite", () => {
        from pg_class where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace`,
     );
     expect(rows.length).toBeGreaterThan(50);
-    expect(rows.filter((row) => !row.usable).map((row) => row.relname)).toEqual([
-      "schema_migrations",
-    ]);
+    expect(
+      rows
+        .filter((row) => !row.usable)
+        .map((row) => row.relname)
+        .toSorted(),
+    ).toEqual(["review_affiliation_command", "schema_migrations"]);
     expect(
       rows
         .filter((row) => !row.deletable)
         .map((row) => row.relname)
         .toSorted(),
-    ).toEqual(["review_media_video_cleanup", "schema_migrations"]);
+    ).toEqual([
+      "review_affiliation_change",
+      "review_affiliation_command",
+      "review_media_video_cleanup",
+      "schema_migrations",
+    ]);
+    const receipts = await w.pool.query<{ privilege: string; held: boolean }>(
+      `select privilege,
+         has_table_privilege('reviews_app', 'public.review_affiliation_command', privilege) as held
+       from unnest(array['select', 'insert', 'update', 'delete']) as privilege`,
+    );
+    expect(receipts.rows).toEqual([
+      { privilege: "select", held: true },
+      { privilege: "insert", held: true },
+      { privilege: "update", held: false },
+      { privilege: "delete", held: false },
+    ]);
     const ledger = await w.pool.query<{ privilege: string; held: boolean }>(
       `select privilege, has_table_privilege('reviews_app', 'public.schema_migrations', privilege) as held
        from unnest(array['select', 'insert', 'update', 'delete']) as privilege`,

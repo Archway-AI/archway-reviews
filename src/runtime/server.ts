@@ -799,7 +799,7 @@ export function composeReviewsApp(
           apiVersion: config.shopifyApiVersion,
         })
       : undefined;
-  async function rewriteShopAppAfterErasure(tenantId: string, productId: string) {
+  async function rewriteShopAppForProduct(tenantId: string, productId: string) {
     if (!shopAppSync) return;
     try {
       await shopAppSync.syncProductReviewsToShopApp(tenantId, productId);
@@ -848,7 +848,7 @@ export function composeReviewsApp(
       ...host?.toRatingSyncDeps(),
       ...(cdnPurge ? { purgeCdn: createCdnPurgeAdapter(cdnPurge).toPurgeCdnCallback() } : {}),
       ...(storefront ? { revalidateStorefront: storefront.forTenant("deployment") } : {}),
-      ...(shopAppSync ? { onProductErased: rewriteShopAppAfterErasure } : {}),
+      ...(shopAppSync ? { onProductSynced: rewriteShopAppForProduct } : {}),
     });
   }
   const ratingSync = adapters.ratingSync ?? configuredRatingSync();

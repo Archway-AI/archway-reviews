@@ -28,7 +28,8 @@ const APP = "reviews";
 const STATE_TTL_MS = 10 * 60_000;
 const SESSION_KEY = "reviews:host-oauth:session";
 const SEAL_LABEL = "reviews:host-oauth:state:v1:";
-const SEALED_VALUE = /^([\w-]{1,3000})\.([\w-]{43})$/;
+const MAX_SEALED_PAYLOAD_CHARS = 3000;
+const SEALED_VALUE = new RegExp(`^([\\w-]{1,${MAX_SEALED_PAYLOAD_CHARS}})\\.([\\w-]{43})$`);
 const NONCE = /^[\w-]{43}$/;
 
 export function createBoundedOAuthStateStore({
@@ -81,6 +82,7 @@ export function createBoundedOAuthStateStore({
 
 interface SealedState {
   readonly host: HostId;
+  readonly deployment: string;
   readonly shop: ShopDomain;
   readonly state: string;
   readonly exp: number;
@@ -96,11 +98,16 @@ function parseSealedState(json: string): SealedState | undefined {
     return undefined;
   }
   if (typeof value !== "object" || value === null) return undefined;
-  const { v, host, shop, state, exp, nonce, tokenMode } = value as Record<string, unknown>;
+  const { v, host, deployment, shop, state, exp, nonce, tokenMode } = value as Record<
+    string,
+    unknown
+  >;
   const domain = parseShopDomain(typeof shop === "string" ? shop : null);
   if (
     v !== 1 ||
     (host !== "shopify" && host !== "commerce") ||
+    typeof deployment !== "string" ||
+    deployment.length === 0 ||
     !domain.ok ||
     typeof state !== "string" ||
     !state ||
@@ -111,7 +118,7 @@ function parseSealedState(json: string): SealedState | undefined {
     (tokenMode !== "expiring" && tokenMode !== "non-expiring")
   )
     return undefined;
-  return { host, shop: domain.value, state, exp, nonce, tokenMode };
+  return { host, deployment, shop: domain.value, state, exp, nonce, tokenMode };
 }
 
 interface HostOAuthDeps {
@@ -299,11 +306,12 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
       .digest();
   }
 
-  function seal(record: OAuthStateRecord) {
+  function seal(record: OAuthStateRecord): string | undefined {
     const payload = Buffer.from(
       JSON.stringify({
         v: 1,
         host: record.host,
+        deployment: record.deployment,
         shop: record.shop,
         state: record.state,
         exp: record.expiresAt.getTime(),
@@ -311,6 +319,7 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
         tokenMode: record.tokenMode,
       }),
     ).toString("base64url");
+    if (payload.length > MAX_SEALED_PAYLOAD_CHARS) return undefined;
     const signature = mac(keyring.currentKeyId(SESSION_KEY), payload).toString("base64url");
     return `${payload}.${signature}`;
   }
@@ -376,9 +385,10 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
         );
         if (!result.ok) return failure(result.error === "begin_failed" ? 502 : 400, result.error);
         const [record] = issued;
-        if (!record) return failure(502, "begin_failed");
+        const sealed = record && seal(record);
+        if (!sealed) return failure(502, "begin_failed");
         const headers = responseHeaders([
-          cookie(seal(record), STATE_TTL_MS / 1000),
+          cookie(sealed, STATE_TTL_MS / 1000),
           ...result.value.setCookie,
         ]);
         headers.set("location", result.value.redirectTo);
@@ -403,6 +413,7 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
     if (!shop.ok || !state || new Set(queryNames).size !== queryNames.length)
       return failure(400, "invalid_query");
     if (sealed.host !== hostId) return failure(401, "host_mismatch");
+    if (sealed.deployment !== host.deployment) return failure(401, "deployment_mismatch");
     if (sealed.shop !== shop.value) return failure(401, "shop_mismatch");
     if (sealed.state !== state || consumed.peek(sealed.nonce)) return failure(401, "unknown_state");
     const sessionId = sealed.nonce;

@@ -6,6 +6,7 @@ import {
   renderGoogleProductReviewsFeedV24,
   type GoogleFeedReviewItem,
 } from "../domain/google-feed.ts";
+import { insiderLabel } from "../domain/syndication-feed.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import { markFeedEntriesSent } from "../store/reviews.ts";
@@ -97,6 +98,7 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
           collectionMethod: "post_fulfillment" | "unsolicited";
           orderId: string | null;
           incentive: { disclosed?: boolean };
+          affiliation: "none" | "employee" | "affiliated";
           submittedAt: Date;
           feedState: "not_sent" | "sent" | "sent_as_spam" | "withdrawn";
         }>(
@@ -111,6 +113,7 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
              r.collection_method as "collectionMethod",
              r.order_id as "orderId",
              r.incentive,
+             r.affiliation::text as affiliation,
              r.submitted_at as "submittedAt",
              f.state as "feedState"
            from review r
@@ -148,6 +151,7 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
             transactionId: r.orderId,
             isIncentivized: r.incentive?.disclosed === true,
             isSpam: r.feedState === "sent_as_spam",
+            insiderLabel: insiderLabel(r.affiliation),
           });
         }
         if (notSentIds.length > 0) {

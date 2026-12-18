@@ -36,7 +36,13 @@ import {
 import { isUuid } from "../domain/uuid.ts";
 import { requiredRow, withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
-import { enqueueRemovalDeliveries, removalBatchSql } from "../store/retail-syndication.ts";
+import {
+  DEFAULT_REMOVAL_PAGE_SIZE,
+  enqueueEraseRemoval,
+  enqueueShopRedactionRemovals,
+  isShopRedactBatchKey,
+  loadRemovedReviewIds,
+} from "../store/retail-syndication.ts";
 import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
 import type { SyndicationFeedService } from "./syndication-feed.ts";
@@ -269,8 +275,6 @@ async function feedContext(db: Db, tenantId: string): Promise<FeedContext> {
   return { publisherName, storefrontBase, merchantDomain };
 }
 
-const MAX_REMOVED_REVIEW_IDS = 5000;
-
 function isRemovalBatchKey(batchKey: string): boolean {
   return (
     isValidBatchKey(batchKey) &&
@@ -278,22 +282,17 @@ function isRemovalBatchKey(batchKey: string): boolean {
   );
 }
 
-async function loadRemovedReviewIds(db: Db, tenantId: string, batchKey: string): Promise<string[]> {
-  let erasedId: string | null = null;
-  if (batchKey.startsWith(ERASE_BATCH_PREFIX)) {
-    erasedId = batchKey.slice(ERASE_BATCH_PREFIX.length);
-    if (!isUuid(erasedId)) return [];
-  } else if (!batchKey.startsWith(SHOP_REDACT_BATCH_PREFIX)) {
-    return [];
-  }
-  const { rows } = await db.query<{ id: string }>(
-    `select id from review
-     where tenant_id = $1 and state = 'erased' and ($2::uuid is null or id = $2::uuid)
-     order by id
-     limit $3`,
-    [tenantId, erasedId, MAX_REMOVED_REVIEW_IDS],
-  );
-  return rows.map((row) => row.id);
+type DeliveryKind = "snapshot" | "removal";
+
+interface DeliveryBatch {
+  readonly batchKey: string;
+  readonly deliveryKind: DeliveryKind;
+}
+
+interface ClaimedDelivery extends DeliveryBatch {
+  readonly id: string;
+  readonly targetId: string;
+  readonly attempts: number;
 }
 
 interface StoreReviewRow {
@@ -368,6 +367,7 @@ export interface RetailSyndicationDeliveryDeps {
   readonly timeoutMs?: number;
   /** How long one `dispatchDueDeliveries` call may keep starting deliveries for its tenant. */
   readonly maxTickMs?: number;
+  readonly removalPageSize?: number;
 }
 
 export type RetailSyndicationDeliveryService = ReturnType<
@@ -379,6 +379,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
   const transport = deps.transportImpl ?? createPinnedSyndicationTransport(deps.httpsRequestImpl);
   const resolveHostIps = deps.resolveHostIps ?? defaultResolveHostIps;
   const maxTickMs = deps.maxTickMs ?? DEFAULT_SYNDICATION_MAX_TICK_MS;
+  const removalPageSize = deps.removalPageSize ?? DEFAULT_REMOVAL_PAGE_SIZE;
   const timeoutMs = Math.min(
     deps.timeoutMs ?? DEFAULT_SYNDICATION_TIMEOUT_MS,
     SYNDICATION_DISPATCH_LEASE_MS / 2,
@@ -388,16 +389,23 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     return withTenantTransaction(pool, tenantId, fn);
   }
 
+  /**
+   * PowerReviews has no removal marker, so its `erase:` removal is the snapshot of what is still
+   * published and its `shop-redact:` removal is an empty snapshot.
+   */
   async function renderFor(
     tenantId: string,
     target: TargetRow,
-    batchKey: string,
+    { batchKey, deliveryKind }: DeliveryBatch,
   ): Promise<PartnerPayload> {
     const now = clock.now();
+    const removal = deliveryKind === "removal";
     const { active, ctx, storeRows, removedReviewIds } = await run(tenantId, async (db) => ({
       active: (await lockTenantLifecycle(db, tenantId)) === "active",
       ctx: await feedContext(db, tenantId),
-      removedReviewIds: await loadRemovedReviewIds(db, tenantId, batchKey),
+      removedReviewIds: removal
+        ? await loadRemovedReviewIds(db, tenantId, batchKey, removalPageSize)
+        : [],
       storeRows:
         target.partner === "google_seller_ratings"
           ? await loadStoreReviews(
@@ -408,8 +416,10 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             )
           : [],
     }));
+    const live =
+      active || (removal && target.partner === "powerreviews" && !isShopRedactBatchKey(batchKey));
     const reviews: SyndicationReviewRecord[] = [];
-    if (active && target.partner === "google_seller_ratings") {
+    if (live && target.partner === "google_seller_ratings") {
       for (const r of storeRows) {
         if (r.rating === null || r.body === null) continue;
         reviews.push({
@@ -428,7 +438,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           insiderLabel: insiderLabel(r.affiliation),
         });
       }
-    } else if (active) {
+    } else if (live) {
       for await (const r of syndicationFeed.streamPublishedReviews(tenantId, target.channel)) {
         reviews.push(r);
       }
@@ -443,7 +453,22 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     });
   }
 
-  function holdLease(tenantId: string, deliveryId: string, claimedUntil: Date) {
+  function releaseTargetLeases(
+    tenantId: string,
+    targetIds: readonly string[],
+    token: string,
+  ): Promise<unknown> {
+    return run(tenantId, (db) =>
+      db.query(
+        `update retail_syndication_target
+         set dispatch_lease_until = null, dispatch_lease_token = null
+         where tenant_id = $1 and id = any($2::uuid[]) and dispatch_lease_token = $3`,
+        [tenantId, targetIds, token],
+      ),
+    );
+  }
+
+  function holdLease(tenantId: string, row: ClaimedDelivery, claimedUntil: Date, token: string) {
     let current = claimedUntil;
     let lost = false;
     let chain: Promise<boolean> = Promise.resolve(true);
@@ -453,10 +478,16 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       try {
         const renewed = await run(tenantId, (db) =>
           db.query(
-            `update retail_syndication_delivery set next_attempt_at = $4
-             where tenant_id = $1 and id = $2 and next_attempt_at = $3
-               and status in ('pending', 'failed')`,
-            [tenantId, deliveryId, current, next],
+            `with target as (
+               update retail_syndication_target set dispatch_lease_until = $4
+               where tenant_id = $1 and id = $5 and dispatch_lease_token = $6
+               returning id
+             )
+             update retail_syndication_delivery d set next_attempt_at = $4
+             from target
+             where d.tenant_id = $1 and d.id = $2 and d.target_id = target.id
+               and d.next_attempt_at = $3 and d.status in ('pending', 'failed')`,
+            [tenantId, row.id, current, next, row.targetId, token],
           ),
         );
         if (renewed.rowCount) {
@@ -738,16 +769,20 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       if (!target.enabled) {
         throw new ReviewError("invalid_command", { reason: "target_disabled" });
       }
-      const payload = await renderFor(tenantId, target, options.batchKey);
+      const payload = await renderFor(tenantId, target, {
+        batchKey: options.batchKey,
+        deliveryKind: "snapshot",
+      });
       const { payloadSha256, payloadBytes } = digest(payload);
       const now = clock.now();
       return run(tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
         const inserted = await db.query<{ id: string }>(
-          `insert into retail_syndication_delivery (id, tenant_id, target_id, batch_key, status,
-             review_count, payload_sha256, payload_bytes, attempts, next_attempt_at, created_at)
-           values ($1, $2, $3, $4, 'pending', $5, $6, $7, 0, $8, $8)
-           on conflict (tenant_id, target_id, batch_key) do nothing
+          `insert into retail_syndication_delivery (id, tenant_id, target_id, delivery_kind,
+             batch_key, status, review_count, payload_sha256, payload_bytes, attempts,
+             next_attempt_at, created_at)
+           values ($1, $2, $3, 'snapshot', $4, 'pending', $5, $6, $7, 0, $8, $8)
+           on conflict (tenant_id, target_id, delivery_kind, batch_key) do nothing
            returning id`,
           [
             randomUUID(),
@@ -775,7 +810,8 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         }>(
           `select id, review_count as "reviewCount", payload_sha256 as "payloadSha256"
            from retail_syndication_delivery
-           where tenant_id = $1 and target_id = $2 and batch_key = $3`,
+           where tenant_id = $1 and target_id = $2 and delivery_kind = 'snapshot'
+             and batch_key = $3`,
           [tenantId, targetId, options.batchKey],
         );
         const row = requiredRow(rows);
@@ -788,25 +824,49 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       });
     },
 
-    /**
-     * Queues `batchKey` for every enabled target so each partner drops the reviews the key names:
-     * `erase:<reviewId>` or `shop-redact:<tenantId>`. Returns the deliveries newly queued.
-     */
     async enqueueRemovalForTargets(
       tenantId: string,
       options: { readonly batchKey: string },
     ): Promise<number> {
-      if (!isRemovalBatchKey(options.batchKey)) {
-        throw new ReviewError("invalid_command", { reason: "invalid_batch_key" });
+      const { batchKey } = options;
+      const now = clock.now();
+      const reviewId = batchKey.startsWith(ERASE_BATCH_PREFIX)
+        ? batchKey.slice(ERASE_BATCH_PREFIX.length)
+        : null;
+      if (reviewId !== null && isUuid(reviewId)) {
+        return run(tenantId, (db) => enqueueEraseRemoval(db, { tenantId, reviewId, now }));
       }
-      return run(tenantId, (db) =>
-        enqueueRemovalDeliveries(db, { tenantId, batchKey: options.batchKey, now: clock.now() }),
-      );
+      if (batchKey === SHOP_REDACT_BATCH_PREFIX + tenantId) {
+        return run(tenantId, (db) =>
+          enqueueShopRedactionRemovals(db, { tenantId, now, pageSize: removalPageSize }),
+        );
+      }
+      throw new ReviewError("invalid_command", { reason: "invalid_batch_key" });
     },
 
     /**
-     * An inactive tenant's removal batches still go out, carrying no live reviews. Its other
-     * batches wait.
+     * Puts a dead-lettered removal back in the queue with a fresh attempt budget. Fix or re-enable
+     * its target first. False when the delivery is not a dead-lettered removal of this tenant.
+     */
+    async requeueDeadLetterRemoval(tenantId: string, deliveryId: string): Promise<boolean> {
+      if (!isUuid(deliveryId)) return false;
+      const { rowCount } = await run(tenantId, (db) =>
+        db.query(
+          `update retail_syndication_delivery
+           set status = 'pending', attempts = 0, next_attempt_at = $3, last_error = null,
+             last_http_status = null
+           where tenant_id = $1 and id = $2 and delivery_kind = 'removal'
+             and status = 'dead_letter'`,
+          [tenantId, deliveryId, clock.now()],
+        ),
+      );
+      return rowCount === 1;
+    },
+
+    /**
+     * Claims at most one due delivery per target, and only for a target no other worker holds, so
+     * one target's payloads are rendered and sent strictly one after another. A target's removals
+     * go before its snapshots. An inactive tenant's removals still go out; its snapshots wait.
      */
     async dispatchDueDeliveries(
       tenantId: string,
@@ -817,58 +877,63 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       }
       const claimedAt = clock.now();
       const leaseUntil = new Date(claimedAt.getTime() + SYNDICATION_DISPATCH_LEASE_MS);
+      const token = randomUUID();
       const claimed = await run(tenantId, async (db) => {
         const lifecycle = await lockTenantLifecycle(db, tenantId);
         if (!lifecycle) throw new ReviewError("not_found");
-        const { rows } = await db.query<{
-          id: string;
-          targetId: string;
-          batchKey: string;
-          attempts: number;
-        }>(
+        const { rows } = await db.query<ClaimedDelivery>(
           `with due as (
-             select d.id from retail_syndication_delivery d
+             select d.target_id, min(d.next_attempt_at) as first_due
+             from retail_syndication_delivery d
              where d.tenant_id = $1 and d.status in ('pending', 'failed')
-               and d.next_attempt_at <= $2
-               and ($5 or ${removalBatchSql("d.batch_key")})
-             order by d.next_attempt_at, d.id
+               and d.next_attempt_at <= $2 and ($5 or d.delivery_kind = 'removal')
+             group by d.target_id
+           ), free as (
+             select t.id from retail_syndication_target t
+             join due on due.target_id = t.id
+             where t.tenant_id = $1
+               and (t.dispatch_lease_until is null or t.dispatch_lease_until <= $2)
+             order by due.first_due, t.id
              limit $3
-             for update skip locked
+             for update of t skip locked
+           ), picked as (
+             select free.id as target_id, next.id
+             from free cross join lateral (
+               select d.id from retail_syndication_delivery d
+               where d.tenant_id = $1 and d.target_id = free.id
+                 and d.status in ('pending', 'failed') and d.next_attempt_at <= $2
+                 and ($5 or d.delivery_kind = 'removal')
+               order by (d.delivery_kind = 'removal') desc, d.next_attempt_at, d.id
+               limit 1
+               for update of d skip locked
+             ) next
+           ), leased as (
+             update retail_syndication_target t
+             set dispatch_lease_until = $4, dispatch_lease_token = $6
+             from picked where t.tenant_id = $1 and t.id = picked.target_id
            )
            update retail_syndication_delivery d set next_attempt_at = $4
-           from due where d.tenant_id = $1 and d.id = due.id
-           returning d.id, d.target_id as "targetId", d.batch_key as "batchKey", d.attempts`,
-          [tenantId, claimedAt, limit, leaseUntil, lifecycle === "active"],
+           from picked where d.tenant_id = $1 and d.id = picked.id
+           returning d.id, d.target_id as "targetId", d.batch_key as "batchKey",
+             d.delivery_kind as "deliveryKind", d.attempts`,
+          [tenantId, claimedAt, limit, leaseUntil, lifecycle === "active", token],
         );
         return rows;
       });
 
-      let delivered = 0;
-      let retried = 0;
-      let deadLettered = 0;
-      for (const [index, row] of claimed.entries()) {
-        if (clock.now().getTime() - claimedAt.getTime() >= maxTickMs) {
-          const unstarted = claimed.slice(index).map((r) => r.id);
-          await run(tenantId, (db) =>
-            db.query(
-              `update retail_syndication_delivery set next_attempt_at = $4
-               where tenant_id = $1 and id = any($2::uuid[]) and next_attempt_at = $3
-                 and status in ('pending', 'failed')`,
-              [tenantId, unstarted, leaseUntil, clock.now()],
-            ),
-          );
-          break;
-        }
-        const hold = holdLease(tenantId, row.id, leaseUntil);
+      async function deliver(
+        row: ClaimedDelivery,
+      ): Promise<"delivered" | "retried" | "deadLettered" | undefined> {
+        const hold = holdLease(tenantId, row, leaseUntil, token);
         let outcome: DeliveryOutcome;
         try {
-          if (!(await hold.renew())) continue;
+          if (!(await hold.renew())) return undefined;
           try {
             const target = await run(tenantId, (db) => readTarget(db, tenantId, row.targetId));
             if (!target || !target.enabled) {
               outcome = fail("target_disabled");
             } else {
-              const payload = await renderFor(tenantId, target, row.batchKey);
+              const payload = await renderFor(tenantId, target, row);
               outcome = await attempt(tenantId, target, row.batchKey, payload, hold.claimForSend);
             }
           } catch {
@@ -877,7 +942,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         } finally {
           await hold.release();
         }
-        if (outcome === null) continue;
+        if (outcome === null) return undefined;
         const lease = hold.lease;
         const finishedAt = clock.now();
         const attempts = row.attempts + 1;
@@ -902,8 +967,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
               ],
             ),
           );
-          if (updated.rowCount) delivered += 1;
-          continue;
+          return updated.rowCount ? "delivered" : undefined;
         }
         const nextAttemptAt =
           outcome.failure.error === "target_disabled"
@@ -927,12 +991,40 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             ],
           ),
         );
-        if (updated.rowCount) {
-          if (nextAttemptAt === null) deadLettered += 1;
-          else retried += 1;
-        }
+        if (!updated.rowCount) return undefined;
+        return nextAttemptAt === null ? "deadLettered" : "retried";
       }
-      return { claimed: claimed.length, delivered, retried, deadLettered };
+
+      const report = { claimed: claimed.length, delivered: 0, retried: 0, deadLettered: 0 };
+      try {
+        for (const [index, row] of claimed.entries()) {
+          if (clock.now().getTime() - claimedAt.getTime() >= maxTickMs) {
+            const unstarted = claimed.slice(index);
+            await run(tenantId, (db) =>
+              db.query(
+                `update retail_syndication_delivery set next_attempt_at = $4
+               where tenant_id = $1 and id = any($2::uuid[]) and next_attempt_at = $3
+                 and status in ('pending', 'failed')`,
+                [tenantId, unstarted.map((r) => r.id), leaseUntil, clock.now()],
+              ),
+            );
+            break;
+          }
+          try {
+            const result = await deliver(row);
+            if (result) report[result] += 1;
+          } finally {
+            await releaseTargetLeases(tenantId, [row.targetId], token);
+          }
+        }
+      } finally {
+        await releaseTargetLeases(
+          tenantId,
+          claimed.map((r) => r.targetId),
+          token,
+        ).catch(() => {});
+      }
+      return report;
     },
 
     async evaluateGoogleSellerRatings(tenantId: string): Promise<GoogleSellerRatingsEligibility> {

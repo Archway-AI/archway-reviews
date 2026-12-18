@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type pg from "pg";
 import type { Actor } from "../domain/actor.ts";
 import { bodyHash, isSafeKey, parseReviewContent, type ReviewContent } from "../domain/content.ts";
@@ -44,10 +45,6 @@ import {
 } from "../domain/publication.ts";
 import { checkEvidence, feedEventForRemoval } from "../domain/reasons.ts";
 import {
-  ERASE_BATCH_PREFIX,
-  SHOP_REDACT_BATCH_PREFIX,
-} from "../domain/retail-syndication-delivery.ts";
-import {
   flagTransition,
   runScreening,
   screeningTransition,
@@ -93,7 +90,12 @@ import {
   type AdminMediaBlobRef,
   type QueueRow,
 } from "../store/reads.ts";
-import { enqueueRemovalDeliveries, openRemovalDeliveries } from "../store/retail-syndication.ts";
+import {
+  DEFAULT_REMOVAL_PAGE_SIZE,
+  enqueueEraseRemoval,
+  enqueueShopRedactionRemovals,
+  openRemovalDeliveries,
+} from "../store/retail-syndication.ts";
 import {
   duplicateExists,
   feedState,
@@ -169,6 +171,7 @@ export interface ReviewCoreDeps {
   readonly onReviewEvent?: (event: ReviewLifecycleEvent) => void | Promise<void>;
   /** Optional post-commit object-storage deletion hook called by `finalizeErasure`. */
   readonly deleteMediaBlob?: (storageKey: string) => Promise<void>;
+  readonly removalPageSize?: number;
 }
 
 export interface SubmitReviewInput {
@@ -289,7 +292,8 @@ export interface ReviewCore {
    * Executes resumable `shop/redact` cleanup and sets `tenant.redacted_at` only once
    * `deleteHostGrant` returns `true` (if supplied; `false` or a throw retries next tick) and zero
    * unscrubbed reviews, cache jobs, media deletions, video cleanups, and partner removal
-   * deliveries remain. The syndication targets are kept until those deliveries settle.
+   * deliveries remain. The syndication targets are kept until every removal is delivered, so a
+   * dead-lettered removal holds the redaction open until it is requeued.
    */
   processTenantRedaction(
     tenantId: string,
@@ -733,6 +737,13 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
       decisionId: null,
       now,
     });
+    const tenant = await db.query<{ redacting: boolean }>(
+      "select redact_requested_at is not null as redacting from tenant where id = $1",
+      [review.tenantId],
+    );
+    if (tenant.rows[0]?.redacting === false) {
+      await enqueueEraseRemoval(db, { tenantId: review.tenantId, reviewId: review.id, now });
+    }
   }
   if (review.state === "published") {
     await syncStoreSummaryIncremental(db, {
@@ -802,6 +813,7 @@ async function profileState(db: Db, tenantId: string, lock: boolean) {
 
 export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
   const { pool, clock, keyring } = deps;
+  const removalPageSize = deps.removalPageSize ?? DEFAULT_REMOVAL_PAGE_SIZE;
   const tx = <T>(fn: (db: Db) => Promise<T>): Promise<T> =>
     withTransaction(pool, fn, deps.beforeCommit);
   const ttx = <T>(tenantId: string, fn: (db: Db) => Promise<T>): Promise<T> => {
@@ -1310,13 +1322,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
            where review_id = $1 and evidence is not null and evidence <> '{"kind": "erased"}'::jsonb`,
           [reviewId],
         );
-        await db.query("select set_config('reviews.erasing', 'off', true)");
-        await db.query("update screening_flag set span = null where review_id = $1", [reviewId]);
         await db.query(
           `update review_affiliation_change set reason = '[erased]'
            where tenant_id = $1 and review_id = $2`,
           [tenantId, reviewId],
         );
+        await db.query("select set_config('reviews.erasing', 'off', true)");
+        await db.query("update screening_flag set span = null where review_id = $1", [reviewId]);
         await db.query("delete from reply where review_id = $1", [reviewId]);
         await db.query("delete from review_media where review_id = $1", [reviewId]);
         await db.query("delete from review_attribute where tenant_id = $1 and review_id = $2", [
@@ -1347,15 +1359,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         await writeTombstones(db, reviewId, now);
         const tenant = await db.query<{ redacting: boolean }>(
-          `select redact_requested_at is not null as redacting from tenant where id = $1`,
+          "select redact_requested_at is not null as redacting from tenant where id = $1",
           [tenantId],
         );
         if (review.publishedRevision !== null && tenant.rows[0]?.redacting === false) {
-          await enqueueRemovalDeliveries(db, {
-            tenantId,
-            batchKey: ERASE_BATCH_PREFIX + reviewId,
-            now,
-          });
+          await enqueueEraseRemoval(db, { tenantId, reviewId, now });
         }
         await db.query("delete from review_external_ref where review_id = $1", [reviewId]);
         await db.query(
@@ -1490,17 +1498,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              and kind in ('sync_rating', 'rewrite_widget_metafield')`,
           [tenantId, clock.now()],
         );
-        const live = await db.query(
-          "select 1 from review where tenant_id = $1 and state <> 'erased' limit 1",
-          [tenantId],
-        );
-        if (live.rowCount === 0) {
-          await enqueueRemovalDeliveries(db, {
-            tenantId,
-            batchKey: SHOP_REDACT_BATCH_PREFIX + tenantId,
-            now: clock.now(),
-          });
-        }
+        await enqueueShopRedactionRemovals(db, {
+          tenantId,
+          now: clock.now(),
+          pageSize: removalPageSize,
+        });
       });
       if (options.dispatchSyndicationRemovals) {
         await options.dispatchSyndicationRemovals().catch(() => {});
@@ -1560,18 +1562,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from product_rating_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from escalation where tenant_id = $1", [tenantId]);
-        const remainingSyndicationRemovals = await openRemovalDeliveries(db, tenantId);
-        const live = await db.query(
-          "select 1 from review where tenant_id = $1 and state <> 'erased' limit 1",
-          [tenantId],
-        );
-        if (live.rowCount === 0 && remainingSyndicationRemovals === 0) {
-          await db.query("delete from retail_syndication_delivery where tenant_id = $1", [
-            tenantId,
-          ]);
-          await db.query("delete from retail_syndication_target where tenant_id = $1", [tenantId]);
-        }
-
         const counts = await db.query<{
           remainingReviews: number;
           remainingCacheJobs: number;
@@ -1597,6 +1587,18 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingMediaDeletes: 0,
           remainingVideoCleanups: 0,
         };
+        await enqueueShopRedactionRemovals(db, {
+          tenantId,
+          now: clock.now(),
+          pageSize: removalPageSize,
+        });
+        const remainingSyndicationRemovals = await openRemovalDeliveries(db, tenantId);
+        if (remaining.remainingReviews === 0 && remainingSyndicationRemovals === 0) {
+          await db.query("delete from retail_syndication_delivery where tenant_id = $1", [
+            tenantId,
+          ]);
+          await db.query("delete from retail_syndication_target where tenant_id = $1", [tenantId]);
+        }
         const mediaDone = !deps.deleteMediaBlob || remaining.remainingMediaDeletes === 0;
         const completed =
           hostGrantDeleted &&
@@ -1788,18 +1790,24 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       if (!isReviewAffiliation(affiliation)) {
         throw new ReviewError("invalid_command", { field: "affiliation" });
       }
-      if (reason === "" || reason.length > 500) {
+      if (reason === "" || reason.length > 500 || reason.includes("\0")) {
         throw new ReviewError("invalid_command", { field: "reason" });
       }
-      if (commandId.trim() === "" || commandId.length > 200)
+      if (commandId.trim() === "" || commandId.length > 200 || commandId.includes("\0")) {
         throw new ReviewError("invalid_command_id");
+      }
+      const commandHash = (keyId: string) =>
+        createHmac("sha256", keyring.tenantKey(tenantId, keyId, "affiliation_command"))
+          .update(commandId, "utf8")
+          .digest("hex");
       return ttx(tenantId, async (db) => {
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state === "erased") throw new ReviewError("illegal_transition");
         const replay = await db.query<{ reviewId: string; affiliation: ReviewAffiliation }>(
-          `select review_id as "reviewId", affiliation_after::text as affiliation
-           from review_affiliation_change where tenant_id = $1 and command_id = $2`,
-          [tenantId, commandId],
+          `select review_id as "reviewId", affiliation::text as affiliation
+           from review_affiliation_command
+           where tenant_id = $1 and command_id_hash = any($2::text[])`,
+          [tenantId, keyring.keyIds().map(commandHash)],
         );
         const replayed = replay.rows[0];
         if (replayed) {
@@ -1809,6 +1817,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           return { reviewId: review.id, affiliation };
         }
         const now = clock.now();
+        const hash = commandHash(keyring.currentKeyId(tenantId));
+        await db.query(
+          `insert into review_affiliation_command
+             (tenant_id, command_id_hash, review_id, affiliation, at)
+           values ($1, $2, $3, $4::affiliation_kind, $5)`,
+          [tenantId, hash, review.id, affiliation, now],
+        );
         const changed = await db.query(
           `with previous as (
              select affiliation from review where tenant_id = $1 and id = $2
@@ -1819,10 +1834,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
            )
            insert into review_affiliation_change
              (tenant_id, review_id, affiliation_before, affiliation_after, reason, actor_id,
-              actor_role, command_id, at)
+              actor_role, command_id_hash, at)
            select $1, updated.id, previous.affiliation, $3::affiliation_kind, $5, $6, $7, $8, $4
            from updated, previous`,
-          [tenantId, review.id, affiliation, now, reason, actor.id, actor.role, commandId],
+          [tenantId, review.id, affiliation, now, reason, actor.id, actor.role, hash],
         );
         if (changed.rowCount && review.state === "published") {
           await enqueue(db, {

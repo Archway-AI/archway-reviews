@@ -38,6 +38,8 @@ function fixture({
   orgId = host === "commerce" ? tenantId : null,
   ring = keyring,
   now = () => grantedAt,
+  commerceDeployment = "commerce.example.test",
+  state = "initial",
 }: {
   host?: HostId;
   origin?: string;
@@ -46,11 +48,10 @@ function fixture({
   orgId?: string | null;
   ring?: Keyring;
   now?: () => Date;
+  commerceDeployment?: string;
+  state?: string;
 } = {}) {
-  const deployment = parseDeployment(
-    host,
-    host === "shopify" ? "shopify" : "commerce.example.test",
-  );
+  const deployment = parseDeployment(host, host === "shopify" ? "shopify" : commerceDeployment);
   if (!deployment.ok) throw new Error("invalid test deployment");
   const parsed = parseTenantKey({
     host,
@@ -64,7 +65,7 @@ function fixture({
   const expiresAt = new Date(grantedAt.getTime() + 3600_000);
   const begin = vi.fn(async ({ callbackPath }: { callbackPath: string }) => {
     const headers = new Headers({
-      location: `https://${shop}/admin/oauth/authorize?state=initial&redirect_uri=${origin}${callbackPath}`,
+      location: `https://${shop}/admin/oauth/authorize?state=${state}&redirect_uri=${origin}${callbackPath}`,
     });
     headers.append("set-cookie", stateCookie);
     headers.append("set-cookie", "host-extra=1; Path=/");
@@ -328,6 +329,7 @@ describe("standalone host OAuth", () => {
     expect(claims).toEqual({
       v: 1,
       host: "shopify",
+      deployment: SHOPIFY_DEPLOYMENT,
       shop,
       state: "initial",
       exp: grantedAt.getTime() + 600_000,
@@ -357,6 +359,30 @@ describe("standalone host OAuth", () => {
     }
     expect(callback).not.toHaveBeenCalled();
     expect(queryTenant).not.toHaveBeenCalled();
+  });
+
+  it("refuses a callback whose state was sealed by another Commerce deployment that shares the keyring", async () => {
+    const first = fixture({ host: "commerce", commerceDeployment: "commerce-a.example.test" });
+    const second = fixture({ host: "commerce", commerceDeployment: "commerce-b.example.test" });
+    const cookie = cookieFor(await first.install());
+
+    const refused = await second.finish(cookie);
+    expect(refused.status).toBe(401);
+    expect(await refused.json()).toEqual({ error: "deployment_mismatch" });
+    expect(second.callback).not.toHaveBeenCalled();
+    expect(second.queryTenant).not.toHaveBeenCalled();
+    expect((await first.finish(cookie)).status).toBe(200);
+  });
+
+  it("fails the install instead of issuing a cookie the callback would reject as oversized", async () => {
+    const fits = await fixture({ state: "s".repeat(2000) }).install();
+    expect(fits.status).toBe(302);
+    expect(cookieFor(fits)).toMatch(/=[\w-]{1,3000}\.[\w-]{43}$/);
+
+    const oversized = await fixture({ state: "s".repeat(2200) }).install();
+    expect(oversized.status).toBe(502);
+    expect(await oversized.json()).toEqual({ error: "begin_failed" });
+    expect(oversized.headers.getSetCookie().join()).not.toContain("reviews_oauth");
   });
 
   it("uses safe error codes for invalid shops and failures in the host adapter", async () => {
