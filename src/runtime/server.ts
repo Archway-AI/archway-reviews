@@ -1170,7 +1170,8 @@ const HOT_PATH_FUNCTIONS = [
  * has BYPASSRLS reads every tenant's rows. A role without `execute` on a tenant lookup cannot
  * serve the route that calls it, one without it on the review policy's share lookup cannot read a
  * review, and one without it on a hot path function cannot serve a product page, a question list
- * or a checkout render. A tenant table without FORCE row level security is open to its owner.
+ * or a checkout render. One that cannot read and write `product_rating_sync_state` cannot record
+ * a rating sync. A tenant table without FORCE row level security is open to its owner.
  */
 export async function databaseRoleProblems(
   db: Pick<pg.Pool, "query">,
@@ -1187,13 +1188,18 @@ export async function databaseRoleProblems(
     rolsuper: boolean;
     rolbypassrls: boolean;
     granted: (boolean | null)[];
+    syncState: boolean | null;
   }>(
     `select current_user::text as role, r.rolsuper, r.rolbypassrls,
        array(
          select has_function_privilege(current_user, to_regprocedure('public.' || f.signature), 'execute')
          from unnest($1::text[]) with ordinality as f(signature, position)
          order by f.position
-       ) as granted
+       ) as granted,
+       (select bool_and(
+          has_table_privilege(current_user, to_regclass('public.product_rating_sync_state'), p.name)
+        )
+        from unnest(array['select', 'insert', 'update', 'delete']) as p(name)) as "syncState"
      from pg_roles r where r.rolname = current_user`,
     [lookups],
   );
@@ -1207,6 +1213,11 @@ export async function databaseRoleProblems(
       problems.push(`Database role ${row.role} lacks execute on ${signature}.`);
     }
   });
+  if (row.syncState !== true) {
+    problems.push(
+      `Database role ${row.role} lacks select, insert, update or delete on product_rating_sync_state.`,
+    );
+  }
   const unforced = await db.query<{ relname: string }>(
     `select relname from pg_class
      where relkind in ('r', 'p') and relnamespace = 'public'::regnamespace

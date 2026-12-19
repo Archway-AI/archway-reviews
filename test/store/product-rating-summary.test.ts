@@ -1,6 +1,9 @@
-import { readFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, inject, it, vi } from "vitest";
 import { assignExperimentVariant } from "../../src/domain/checkout-cro.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { parseProfile } from "../../src/domain/reviews-profile.ts";
@@ -9,10 +12,12 @@ import { createImportService } from "../../src/service/importers.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
+import { createRatingSyncService } from "../../src/service/rating-sync.ts";
 import { createReviewCore, type ReviewCore } from "../../src/service/review-core.ts";
 import { createBillingService } from "../../src/service/webhooks-and-billing.ts";
 import { productSummary } from "../../src/store/public.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
+import { migrate } from "../../src/store/migrate.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
 const GRANT_SCRIPT = readFileSync(
@@ -29,6 +34,88 @@ const SINGLE_STATEMENT_FUNCTIONS = [
   "read_shopify_checkout_cro_bundle(text, text, text[])",
   "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz)",
 ];
+
+const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
+const MIGRATION_0026 = "0026_product_rating_summary_and_single_rtt.sql";
+
+/** One call of each one-statement function, for a tenant or, for the Shopify read, its shop. */
+const TENANT_SCOPED_CALLS: readonly {
+  readonly name: string;
+  readonly by: "tenant" | "shop";
+  readonly sql: string;
+}[] = [
+  {
+    name: "fetch_product_page_bundle",
+    by: "tenant",
+    sql: "select * from public.fetch_product_page_bundle($1, 'scope-sku', null, null, 5)",
+  },
+  {
+    name: "fetch_product_group_rollup",
+    by: "tenant",
+    sql: "select * from public.fetch_product_group_rollup($1, 'scope-sku')",
+  },
+  {
+    name: "fetch_shared_product_reviews",
+    by: "tenant",
+    sql: "select * from public.fetch_shared_product_reviews($1, 'scope-sku', 5, 0)",
+  },
+  {
+    name: "fetch_published_questions",
+    by: "tenant",
+    sql: "select * from public.fetch_published_questions($1, 'scope-sku', 5, 0)",
+  },
+  {
+    name: "read_checkout_cro_bundle",
+    by: "tenant",
+    sql: "select * from public.read_checkout_cro_bundle($1, 'scope-cart', '{scope-sku}')",
+  },
+  {
+    name: "assign_checkout_cro_variant with no candidate",
+    by: "tenant",
+    sql: `select * from public.assign_checkout_cro_variant(
+            $1, 'scope-lock', 'scope-exp', 'scope-cart', null, '{}',
+            'before_express_checkout', 'USD', 0, now())`,
+  },
+  {
+    name: "assign_checkout_cro_variant with a candidate",
+    by: "tenant",
+    sql: `select * from public.assign_checkout_cro_variant(
+            $1, 'scope-lock', 'scope-exp', 'scope-cart', 'v1', '{v1}',
+            'before_express_checkout', 'USD', 0, now())`,
+  },
+  {
+    name: "read_shopify_checkout_cro_bundle",
+    by: "shop",
+    sql: "select * from public.read_shopify_checkout_cro_bundle($1, 'scope-cart', '{scope-sku}')",
+  },
+];
+
+function noop() {}
+
+function deferred() {
+  let resolve: () => void = noop;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function scopeOf(db: Pick<pg.PoolClient, "query">) {
+  const { rows } = await db.query<{ tenant: string }>(
+    "select coalesce(current_setting('app.tenant_id', true), '') as tenant",
+  );
+  return rows[0]?.tenant;
+}
+
+async function commitAfter(client: pg.PoolClient, work: Promise<unknown>) {
+  try {
+    await work;
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback").catch(() => {});
+    throw error;
+  }
+}
 
 interface SummaryRow {
   readonly tenantId: string;
@@ -115,6 +202,70 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     const { reviewId, tag } = await submit(tenantId, productId, rating);
     await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${tag}`);
     return reviewId;
+  }
+
+  async function uninstall(tenantId: string) {
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+      tenantId,
+      w.clock.now(),
+    ]);
+  }
+
+  /** Runs `shop/redact` one review at a time, as a worker that is resumed after each batch. */
+  async function redactInBatchesOfOne(tenantId: string) {
+    for (let pass = 0; pass < 8; pass++) {
+      const { completed } = await core.processTenantRedaction(tenantId, {
+        batchSize: 1,
+        maxBatches: 1,
+        deleteHostGrant: () => Promise.resolve(true),
+        drainCacheInvalidations: async () => {
+          const open = await core.outbox(tenantId, { open: true });
+          await core.markOutboxDone(
+            tenantId,
+            open.map((job) => job.id),
+          );
+        },
+      });
+      if (completed) return true;
+    }
+    return false;
+  }
+
+  async function redactedAt(tenantId: string) {
+    const { rows } = await w.pool.query<{ redactedAt: Date | null }>(
+      `select redacted_at as "redactedAt" from tenant where id = $1`,
+      [tenantId],
+    );
+    return rows[0]?.redactedAt ?? null;
+  }
+
+  async function installShopify(tenantId: string, shopDomain: string) {
+    await w.pool.query(
+      `insert into host_install (tenant_id, host, shop_domain, installed_at, updated_at)
+       values ($1, 'shopify', $2, now(), now())`,
+      [tenantId, shopDomain],
+    );
+  }
+
+  /** Resolves once `work` has settled or the backend `pid` waits on a lock. */
+  async function settledOrBlocked(work: Promise<unknown>, pid: number) {
+    let settled = false;
+    const mark = () => {
+      settled = true;
+    };
+    work.then(mark, mark);
+    await vi.waitFor(
+      async () => {
+        if (settled) return;
+        const { rows } = await w.pool.query(
+          "select 1 from pg_stat_activity where pid = $1 and wait_event_type = 'Lock'",
+          [pid],
+        );
+        expect(rows).toHaveLength(1);
+      },
+      { timeout: 15_000, interval: 20 },
+    );
+    return settled ? "settled" : "blocked";
   }
 
   beforeAll(async () => {
@@ -441,10 +592,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     });
     await groups.acceptShare(stranger, again.id);
     expect(await visibleTo(stranger)).toEqual(["owner-sku"]);
-    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
-      owner,
-      w.clock.now(),
-    ]);
+    await uninstall(owner);
     expect(await visibleTo(stranger)).toEqual([]);
     expect(await groups.rollup(stranger, "stranger-sku")).toMatchObject({
       publishedCount: 0,
@@ -452,22 +600,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     });
 
     expect(await core.requestTenantRedaction(owner)).toBe(true);
-    const redact = () =>
-      core.processTenantRedaction(owner, {
-        batchSize: 1,
-        maxBatches: 1,
-        deleteHostGrant: () => Promise.resolve(true),
-        drainCacheInvalidations: async () => {
-          const open = await core.outbox(owner, { open: true });
-          await core.markOutboxDone(
-            owner,
-            open.map((job) => job.id),
-          );
-        },
-      });
-    let completed = false;
-    for (let pass = 0; pass < 8 && !completed; pass++) completed = (await redact()).completed;
-    expect(completed).toBe(true);
+    expect(await redactInBatchesOfOne(owner)).toBe(true);
     const leftover = await w.pool.query(
       "select product_id from product_rating_summary where tenant_id = $1",
       [owner],
@@ -768,6 +901,560 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
       ]);
     } finally {
       await one.end();
+    }
+  });
+
+  it("refuses a blanket delete of live summary rows, so a redaction that a previous release began still completes", async () => {
+    const tenantId = (await w.tenant()).id;
+    await published(tenantId, "legacy-redact", 5);
+    await published(tenantId, "legacy-redact", 3);
+    await uninstall(tenantId);
+    expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+
+    await expect(
+      withTenantTransaction(app, tenantId, (db) =>
+        db.query("delete from product_rating_summary where tenant_id = $1", [tenantId]),
+      ),
+    ).rejects.toMatchObject({
+      code: "23514",
+      constraint: "product_rating_summary_live_delete_blocked",
+    });
+    const live = await w.pool.query<{ publishedCount: number }>(
+      `select published_count as "publishedCount" from product_rating_summary
+       where tenant_id = $1 and product_id = 'legacy-redact'`,
+      [tenantId],
+    );
+    expect(live.rows).toEqual([{ publishedCount: 2 }]);
+
+    expect(await redactInBatchesOfOne(tenantId)).toBe(true);
+    const left = await w.pool.query("select 1 from product_rating_summary where tenant_id = $1", [
+      tenantId,
+    ]);
+    expect(left.rows).toEqual([]);
+    expect(await redactedAt(tenantId)).toBeInstanceOf(Date);
+    await expectNoDrift();
+  });
+
+  it("lets a deleted tenant cascade to a live summary row, and keeps a tenant that still has reviews", async () => {
+    const guard = await w.pool.query<{ publicExecute: boolean }>(
+      `select has_function_privilege(
+         'public', 'public.reviews_product_rating_summary_prevent_live_delete()', 'execute'
+       ) as "publicExecute"`,
+    );
+    expect(guard.rows).toEqual([{ publicExecute: false }]);
+
+    const client = await w.pool.connect();
+    try {
+      await client.query("begin");
+      const bare = await client.query<{ id: string }>(
+        `insert into tenant (host, shop_key, public_key, created_at)
+         values ('shopify', 'cascade-only.myshopify.com', 'pk_cascade_only', now())
+         returning id`,
+      );
+      const bareId = bare.rows[0]?.id;
+      await client.query(
+        `insert into product_rating_summary
+           (tenant_id, product_id, published_count, rating_sum, histogram)
+         values ($1, 'live', 1, 5, '{0,0,0,0,1}')`,
+        [bareId],
+      );
+      await client.query("savepoint direct_delete");
+      await expect(
+        client.query("delete from product_rating_summary where tenant_id = $1", [bareId]),
+      ).rejects.toMatchObject({
+        code: "23514",
+        constraint: "product_rating_summary_live_delete_blocked",
+      });
+      await client.query("rollback to savepoint direct_delete");
+
+      const removed = await client.query("delete from tenant where id = $1", [bareId]);
+      expect(removed.rowCount).toBe(1);
+      const orphans = await client.query(
+        "select 1 from product_rating_summary where tenant_id = $1",
+        [bareId],
+      );
+      expect(orphans.rows).toEqual([]);
+    } finally {
+      await client.query("rollback").catch(() => {});
+      client.release();
+    }
+
+    const tenantId = (await w.tenant()).id;
+    await published(tenantId, "kept", 4);
+    await expect(
+      w.pool.query("delete from tenant where id = $1", [tenantId]),
+    ).rejects.toMatchObject({ code: "23503" });
+    const kept = await w.pool.query<{ publishedCount: number }>(
+      `select published_count as "publishedCount" from product_rating_summary where tenant_id = $1`,
+      [tenantId],
+    );
+    expect(kept.rows).toEqual([{ publishedCount: 1 }]);
+    await expectNoDrift();
+  });
+
+  it("writes no sync receipt when the tenant is redacted while the host write is in flight", async () => {
+    const tenantId = (await w.tenant()).id;
+    await published(tenantId, "late-sync", 5);
+    const hostCalled = deferred();
+    const hostAnswers = deferred();
+    const sync = createRatingSyncService({
+      pool: app,
+      clock: w.clock,
+      core,
+      writeHostMetafields: async () => {
+        hostCalled.resolve();
+        await hostAnswers.promise;
+      },
+    });
+    const receiptRows = async () => {
+      const { rows } = await w.pool.query<{ summary: number; syncState: number; log: number }>(
+        `select
+           (select count(*)::int from product_rating_summary where tenant_id = $1) as summary,
+           (select count(*)::int from product_rating_sync_state where tenant_id = $1) as "syncState",
+           (select count(*)::int from rating_sync_log where tenant_id = $1) as log`,
+        [tenantId],
+      );
+      return rows[0];
+    };
+
+    const syncing = sync.syncProductRating(tenantId, "late-sync");
+    await hostCalled.promise;
+    await uninstall(tenantId);
+    expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+    expect(await redactInBatchesOfOne(tenantId)).toBe(true);
+    const redacted = await redactedAt(tenantId);
+    expect(redacted).toBeInstanceOf(Date);
+    expect(await receiptRows()).toEqual({ summary: 0, syncState: 0, log: 0 });
+
+    hostAnswers.resolve();
+    await expect(syncing).resolves.toMatchObject({ productId: "late-sync", ratingCount: 1 });
+    expect(await receiptRows()).toEqual({ summary: 0, syncState: 0, log: 0 });
+    expect(await redactedAt(tenantId)).toEqual(redacted);
+  });
+
+  describe("tenant scope of the one-statement functions", () => {
+    const shopA = "scope-a.myshopify.com";
+    const shopB = "scope-b.myshopify.com";
+    let a: string;
+    let b: string;
+
+    const targetOf = (call: (typeof TENANT_SCOPED_CALLS)[number], tenantId: string) =>
+      call.by === "tenant" ? tenantId : tenantId === a ? shopA : shopB;
+
+    beforeAll(async () => {
+      a = (await w.tenant(shopA)).id;
+      b = (await w.tenant(shopB)).id;
+      await installShopify(a, shopA);
+      await installShopify(b, shopB);
+      await published(a, "scope-sku", 5);
+      await published(b, "scope-sku", 1);
+    });
+
+    it("keeps the caller's tenant when called for that tenant inside its transaction", async () => {
+      await withTenantTransaction(app, a, async (db) => {
+        for (const call of TENANT_SCOPED_CALLS) {
+          await db.query(call.sql, [targetOf(call, a)]);
+          expect(await scopeOf(db), call.name).toBe(a);
+        }
+        const page = await db.query<{ reviews: unknown[] }>(
+          "select reviews from public.fetch_product_page_bundle($1, 'scope-sku', null, null, 5)",
+          [a],
+        );
+        expect(page.rows[0]?.reviews).toHaveLength(1);
+        expect((await db.query("select 1 from review")).rowCount).toBe(1);
+      });
+    });
+
+    it("refuses another tenant, a null tenant and another tenant's shop, and keeps the caller's tenant", async () => {
+      await withTenantTransaction(app, a, async (db) => {
+        for (const call of TENANT_SCOPED_CALLS) {
+          const wrongTargets = call.by === "tenant" ? [b, null] : [shopB];
+          for (const target of wrongTargets) {
+            const label = `${call.name} for ${target ?? "null"}`;
+            await db.query("savepoint wrong_tenant");
+            await expect(db.query(call.sql, [target]), label).rejects.toMatchObject({
+              code: "42501",
+              message: "tenant_scope_mismatch",
+            });
+            await db.query("rollback to savepoint wrong_tenant");
+            expect(await scopeOf(db), label).toBe(a);
+          }
+        }
+        const mine = await db.query<{ tenantId: string }>(
+          `select distinct tenant_id as "tenantId" from review`,
+        );
+        expect(mine.rows).toEqual([{ tenantId: a }]);
+      });
+      const written = await w.pool.query(
+        "select 1 from checkout_cro_exposure where tenant_id = $1",
+        [b],
+      );
+      expect(written.rows).toEqual([]);
+    });
+
+    it("leaves an unscoped transaction unscoped after every call", async () => {
+      const client = await app.connect();
+      try {
+        await client.query("begin");
+        for (const call of TENANT_SCOPED_CALLS) {
+          await client.query(call.sql, [targetOf(call, a)]);
+          expect(await scopeOf(client), call.name).toBe("");
+          expect((await client.query("select 1 from review")).rows, call.name).toEqual([]);
+        }
+        const page = await client.query<{ reviews: unknown[] }>(
+          "select reviews from public.fetch_product_page_bundle($1, 'scope-sku', null, null, 5)",
+          [a],
+        );
+        expect(page.rows[0]?.reviews).toHaveLength(1);
+        expect(await scopeOf(client)).toBe("");
+        const notInstalled = await client.query(
+          "select * from public.read_shopify_checkout_cro_bundle($1, 'scope-cart', '{}')",
+          ["scope-not-installed.myshopify.com"],
+        );
+        expect(notInstalled.rows).toEqual([]);
+        expect(await scopeOf(client)).toBe("");
+        expect((await client.query("select 1 from review")).rows).toEqual([]);
+        await client.query("commit");
+      } finally {
+        await client.query("rollback").catch(() => {});
+        client.release();
+      }
+      const stored = await w.pool.query<{ tenantId: string; variantKey: string }>(
+        `select tenant_id as "tenantId", variant_key as "variantKey" from checkout_cro_exposure
+         where experiment_id = 'scope-exp'`,
+      );
+      expect(stored.rows).toEqual([{ tenantId: a, variantKey: "v1" }]);
+    });
+
+    it("retains no tenant on one reused autocommit connection across alternating tenants", async () => {
+      const one = new pg.Pool({
+        connectionString: w.pool.options.connectionString,
+        options: "-c role=reviews_app",
+        max: 1,
+      });
+      try {
+        for (let round = 0; round < 4; round++) {
+          const tenantId = round % 2 === 0 ? a : b;
+          for (const call of TENANT_SCOPED_CALLS) {
+            await one.query(call.sql, [targetOf(call, tenantId)]);
+            expect(await scopeOf(one), call.name).toBe("");
+            expect((await one.query("select 1 from review")).rows, call.name).toEqual([]);
+          }
+          const page = await one.query<{ reviews: { rating: number }[] }>(
+            "select reviews from public.fetch_product_page_bundle($1, 'scope-sku', null, null, 5)",
+            [tenantId],
+          );
+          expect(page.rows[0]?.reviews.map((review) => review.rating)).toEqual([
+            tenantId === a ? 5 : 1,
+          ]);
+        }
+      } finally {
+        await one.end();
+      }
+    });
+  });
+
+  it("completes overlapping bulk publishes of existing and new products without a deadlock", async () => {
+    const tenantId = (await w.tenant()).id;
+    const template = await published(tenantId, "lock-b", 4);
+    await published(tenantId, "lock-z", 4);
+    const sessions = new pg.Pool({
+      connectionString: w.pool.options.connectionString,
+      options: "-c role=reviews_app",
+      max: 4,
+    });
+    const open = async () => {
+      const client = await sessions.connect();
+      const { rows } = await client.query<{ pid: number }>("select pg_backend_pid() as pid");
+      await client.query("begin");
+      await client.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+      return { client, pid: rows[0]?.pid ?? 0 };
+    };
+    const publishIn = (client: pg.PoolClient, productIds: readonly string[]) =>
+      client.query(
+        `insert into review
+           (tenant_id, subject_kind, product_id, source, collection_method,
+            app_verification_status, verification_method, state, current_revision,
+            published_revision, published_rating, submitted_at, published_at, created_at,
+            updated_at)
+         select r.tenant_id, r.subject_kind, p.product_id, r.source, r.collection_method,
+           r.app_verification_status, r.verification_method, 'published', 1, 1, 4,
+           r.submitted_at, r.submitted_at, r.created_at, r.updated_at
+         from review r
+         cross join unnest($2::text[]) as p (product_id)
+         where r.id = $1`,
+        [template, productIds],
+      );
+
+    const holder = await open();
+    const firstBulk = await open();
+    const firstOfA = await open();
+    const secondBulk = await open();
+    try {
+      await publishIn(holder.client, ["lock-z"]);
+
+      const first = commitAfter(
+        firstBulk.client,
+        publishIn(firstBulk.client, ["lock-a", "lock-b", "lock-z"]),
+      );
+      expect(await settledOrBlocked(first, firstBulk.pid)).toBe("blocked");
+      const single = commitAfter(firstOfA.client, publishIn(firstOfA.client, ["lock-a"]));
+      await settledOrBlocked(single, firstOfA.pid);
+      const second = commitAfter(
+        secondBulk.client,
+        publishIn(secondBulk.client, ["lock-a", "lock-b"]),
+      );
+      await settledOrBlocked(second, secondBulk.pid);
+      await holder.client.query("commit");
+
+      expect(await Promise.allSettled([first, single, second])).toEqual([
+        { status: "fulfilled", value: undefined },
+        { status: "fulfilled", value: undefined },
+        { status: "fulfilled", value: undefined },
+      ]);
+    } finally {
+      for (const session of [holder, firstBulk, firstOfA, secondBulk]) {
+        await session.client.query("rollback").catch(() => {});
+        session.client.release();
+      }
+      await sessions.end();
+    }
+
+    const counts = await w.pool.query<{ productId: string; publishedCount: number }>(
+      `select product_id as "productId", published_count as "publishedCount"
+       from product_rating_summary where tenant_id = $1 order by product_id`,
+      [tenantId],
+    );
+    expect(counts.rows).toEqual([
+      { productId: "lock-a", publishedCount: 3 },
+      { productId: "lock-b", publishedCount: 3 },
+      { productId: "lock-z", publishedCount: 3 },
+    ]);
+    await expectNoDrift();
+  });
+
+  it("takes no lock and writes nothing for an update that changes no count", async () => {
+    const tenantId = (await w.tenant()).id;
+    const reviewId = await published(tenantId, "untouched", 5);
+    const client = await w.pool.connect();
+    try {
+      await client.query("begin");
+      const before = await client.query<{ updatedAt: Date }>(
+        `select updated_at as "updatedAt" from product_rating_summary where tenant_id = $1`,
+        [tenantId],
+      );
+      await client.query("update review set language = 'en' where id = $1", [reviewId]);
+      const locks = await client.query(
+        "select 1 from pg_locks where pid = pg_backend_pid() and locktype = 'advisory'",
+      );
+      expect(locks.rows).toEqual([]);
+      const after = await client.query<{ updatedAt: Date; xmax: string }>(
+        `select updated_at as "updatedAt", xmax::text from product_rating_summary
+         where tenant_id = $1`,
+        [tenantId],
+      );
+      expect(after.rows).toEqual([{ updatedAt: before.rows[0]?.updatedAt, xmax: "0" }]);
+    } finally {
+      await client.query("rollback").catch(() => {});
+      client.release();
+    }
+  });
+
+  it("keeps the owner's sync receipt from a share target, and hides a product once its last review is unpublished", async () => {
+    const policies = await w.pool.query<{ name: string; forced: boolean }>(
+      `select p.polname as name, c.relforcerowsecurity as forced
+       from pg_policy p join pg_class c on c.oid = p.polrelid
+       where c.oid = 'public.product_rating_sync_state'::regclass`,
+    );
+    expect(policies.rows).toEqual([
+      { name: "product_rating_sync_state_tenant_isolation", forced: true },
+    ]);
+    const receiptColumns = await w.pool.query(
+      `select 1 from information_schema.columns
+       where table_schema = 'public' and table_name = 'product_rating_summary'
+         and column_name in ('synced_value', 'synced_at')`,
+    );
+    expect(receiptColumns.rows).toEqual([]);
+
+    const owner = (await w.tenant()).id;
+    const target = (await w.tenant()).id;
+    const reviewId = await published(owner, "synced-sku", 5);
+    await groups.upsertGroup(owner, { groupKey: "synced", scope: "sister_storefront", title: "S" });
+    await groups.addMembers(owner, "synced", [{ productId: "synced-sku" }]);
+    const share = await groups.grantShare(owner, {
+      groupKey: "synced",
+      targetTenantId: target,
+      targetProductId: "target-synced-sku",
+    });
+    await groups.acceptShare(target, share.id);
+    const sync = createRatingSyncService({
+      pool: app,
+      clock: w.clock,
+      core,
+      writeHostMetafields: () => Promise.resolve(),
+    });
+    await sync.syncProductRating(owner, "synced-sku");
+
+    const receiptsSeenBy = (tenantId: string) =>
+      withTenantTransaction(app, tenantId, async (db) => {
+        const { rows } = await db.query<{ productId: string; syncedValue: string | null }>(
+          `select product_id as "productId", synced_value as "syncedValue"
+           from product_rating_sync_state`,
+        );
+        return rows;
+      });
+    const ownerCountsSeenBy = (tenantId: string) =>
+      withTenantTransaction(app, tenantId, async (db) => {
+        const { rows } = await db.query<{ productId: string; publishedCount: number }>(
+          `select product_id as "productId", published_count as "publishedCount"
+           from product_rating_summary where tenant_id = $1`,
+          [owner],
+        );
+        return rows;
+      });
+
+    expect(await receiptsSeenBy(owner)).toEqual([
+      { productId: "synced-sku", syncedValue: expect.stringContaining('"5.0"') },
+    ]);
+    expect(await receiptsSeenBy(target)).toEqual([]);
+    expect(await ownerCountsSeenBy(target)).toEqual([
+      { productId: "synced-sku", publishedCount: 1 },
+    ]);
+
+    await w.decide(
+      owner,
+      reviewId,
+      { action: "unpublish", reason: "unrelated", evidence: { kind: "span", quote: "Review" } },
+      lead,
+      "unpublish-synced",
+    );
+    expect(await ownerCountsSeenBy(target)).toEqual([]);
+    expect(await ownerCountsSeenBy(owner)).toEqual([
+      { productId: "synced-sku", publishedCount: 0 },
+    ]);
+    expect(await receiptsSeenBy(target)).toEqual([]);
+  });
+
+  it("refuses a published review without a rating", async () => {
+    const tenantId = (await w.tenant()).id;
+    const template = await published(tenantId, "rated", 4);
+    const { reviewId } = await submit(tenantId, "rated", 3);
+    await expect(
+      w.pool.query(
+        `update review set state = 'published', published_revision = current_revision,
+           published_at = now()
+         where id = $1`,
+        [reviewId],
+      ),
+    ).rejects.toMatchObject({ code: "23514", constraint: "review_published_rating_present" });
+    await expect(
+      w.pool.query(
+        `insert into review
+           (tenant_id, subject_kind, product_id, source, collection_method,
+            app_verification_status, verification_method, state, current_revision,
+            published_revision, published_rating, submitted_at, published_at, created_at,
+            updated_at)
+         select tenant_id, subject_kind, product_id, source, collection_method,
+           app_verification_status, verification_method, 'published', 1, 1, null,
+           submitted_at, submitted_at, created_at, updated_at
+         from review where id = $1`,
+        [template],
+      ),
+    ).rejects.toMatchObject({ code: "23514", constraint: "review_published_rating_present" });
+    await expect(
+      w.pool.query("update review set published_rating = null where id = $1", [template]),
+    ).rejects.toMatchObject({ code: "23514", constraint: "review_published_rating_present" });
+    await expectNoDrift();
+  });
+
+  it("repairs a published review without a rating on upgrade, moves sync receipts, and stops on a review it cannot repair", async () => {
+    const adminUrl = inject("pgAdminUrl");
+    const name = `prs_upgrade_${process.pid}_${Date.now()}`;
+    const before0026 = mkdtempSync(join(tmpdir(), "migrations-before-0026-"));
+    cpSync(MIGRATIONS_DIR, before0026, {
+      recursive: true,
+      filter: (source) => !source.endsWith(MIGRATION_0026),
+    });
+    const admin = new pg.Client({ connectionString: adminUrl });
+    await admin.connect();
+    await admin.query(`create database ${name}`);
+    const url = new URL(adminUrl);
+    url.pathname = `/${name}`;
+    const upgrade = new pg.Pool({ connectionString: url.toString(), max: 1 });
+    try {
+      await migrate(upgrade, before0026);
+      const tenant = await upgrade.query<{ id: string }>(
+        `insert into tenant (host, shop_key, public_key, created_at)
+         values ('shopify', 'legacy.myshopify.com', 'pk_legacy', now())
+         returning id`,
+      );
+      const tenantId = tenant.rows[0]?.id;
+      const legacyReview = (productId: string) =>
+        upgrade.query<{ id: string }>(
+          `insert into review
+             (tenant_id, subject_kind, product_id, source, collection_method,
+              app_verification_status, verification_method, state, current_revision,
+              published_revision, published_rating, submitted_at, published_at, created_at,
+              updated_at)
+           values ($1, 'product', $2, 'onsite', 'unsolicited', 'unverified', 'none', 'published',
+             1, 1, null, now(), now(), now(), now())
+           returning id`,
+          [tenantId, productId],
+        );
+      const repairable = (await legacyReview("legacy-sku")).rows[0]?.id;
+      await upgrade.query(
+        `insert into review_revision
+           (tenant_id, review_id, n, title, body, rating, body_hash, submitted_at)
+         values ($1, $2, 1, 'Legacy', 'Written before published_rating existed.', 4, 'hash', now())`,
+        [tenantId, repairable],
+      );
+      const unrepairable = (await legacyReview("legacy-sku")).rows[0]?.id;
+      await upgrade.query(
+        `insert into product_rating_summary
+           (tenant_id, product_id, average, count, histogram, computed_at, synced_value, synced_at)
+         values ($1, 'legacy-sku', 4.000, 1, '{0,0,0,1,0}', now(), 'legacy-receipt',
+           '2026-11-30T00:00:00Z')`,
+        [tenantId],
+      );
+
+      await expect(migrate(upgrade)).rejects.toThrow(
+        /^1 published review rows have no published_rating between 1 and 5/,
+      );
+      const unchanged = await upgrade.query(
+        "select to_regclass('public.product_rating_sync_state') as moved",
+      );
+      expect(unchanged.rows).toEqual([{ moved: null }]);
+
+      await upgrade.query(
+        "update review set state = 'unpublished', published_revision = null where id = $1",
+        [unrepairable],
+      );
+      expect((await migrate(upgrade)).applied).toEqual([MIGRATION_0026]);
+
+      const repaired = await upgrade.query<{ publishedRating: number }>(
+        `select published_rating as "publishedRating" from review where id = $1`,
+        [repairable],
+      );
+      expect(repaired.rows).toEqual([{ publishedRating: 4 }]);
+      const summary = await upgrade.query<{ publishedCount: number; histogram: number[] }>(
+        `select published_count as "publishedCount", histogram from product_rating_summary
+         where tenant_id = $1 and product_id = 'legacy-sku'`,
+        [tenantId],
+      );
+      expect(summary.rows).toEqual([{ publishedCount: 1, histogram: [0, 0, 0, 1, 0] }]);
+      const receipt = await upgrade.query<{ syncedValue: string; syncedAt: Date }>(
+        `select synced_value as "syncedValue", synced_at as "syncedAt"
+         from product_rating_sync_state where tenant_id = $1 and product_id = 'legacy-sku'`,
+        [tenantId],
+      );
+      expect(receipt.rows).toEqual([
+        { syncedValue: "legacy-receipt", syncedAt: new Date("2026-11-30T00:00:00Z") },
+      ]);
+    } finally {
+      await upgrade.end();
+      await admin.query(`drop database if exists ${name} with (force)`);
+      await admin.end();
+      rmSync(before0026, { recursive: true, force: true });
     }
   });
 });

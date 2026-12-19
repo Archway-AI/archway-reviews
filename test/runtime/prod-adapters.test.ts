@@ -1736,8 +1736,12 @@ describe("database role preflight", () => {
         `Database role ${role} lacks execute on shared_readable_products().`,
         ...hotReads.map((read) => `Database role ${role} lacks execute on ${read}.`),
         `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
+        `Database role ${role} lacks select, insert, update or delete on product_rating_sync_state.`,
       ]);
       await client.query("reset role");
+      await client.query(
+        `grant select, insert, update, delete on product_rating_sync_state to ${role}`,
+      );
       await client.query(
         `grant execute on function resolve_feed_token(text, text, timestamptz),
            resolve_installed_commerce_tenant(text, uuid), resolve_installed_shopify_tenant(text),

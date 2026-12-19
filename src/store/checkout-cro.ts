@@ -242,6 +242,18 @@ export async function readShopifyCheckoutCroBundle(
   return rows[0] ? bundleFromRow(rows[0]) : null;
 }
 
+/** The tenant of an installed Shopify shop domain, or null when the shop is not installed. */
+export async function resolveInstalledShopifyTenant(
+  db: Pick<Db, "query">,
+  shopDomain: string,
+): Promise<string | null> {
+  const { rows } = await db.query<{ tenantId: string | null }>(
+    `select public.resolve_installed_shopify_tenant($1) as "tenantId"`,
+    [shopDomain],
+  );
+  return rows[0]?.tenantId ?? null;
+}
+
 /** Single indexed point lookup on `store_rating_summary`; initializes lazily if absent. */
 export async function readStoreRatingSummary(
   db: Pick<Db, "query">,

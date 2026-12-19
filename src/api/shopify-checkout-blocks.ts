@@ -7,6 +7,7 @@ import {
 import { ReviewError } from "../domain/errors.ts";
 import { verifyShopifySessionToken } from "../domain/shopify-session-token.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
+import { resolveInstalledShopifyTenant } from "../store/checkout-cro.ts";
 
 export interface ShopifyCheckoutBlocksHandlerDeps {
   cro: CheckoutCroService;
@@ -44,14 +45,6 @@ async function readBody(request: Request) {
   }
 }
 
-async function installedTenant(pool: pg.Pool, shopDomain: string) {
-  const { rows } = await pool.query<{ tenantId: string | null }>(
-    `select public.resolve_installed_shopify_tenant($1) as "tenantId"`,
-    [shopDomain],
-  );
-  return rows[0]?.tenantId ?? undefined;
-}
-
 export function createShopifyCheckoutBlocksHandler(deps: ShopifyCheckoutBlocksHandlerDeps) {
   const origins = new Set(["https://extensions.shopifycdn.com", ...(deps.allowedOrigins ?? [])]);
   return async (request: Request): Promise<Response> => {
@@ -86,18 +79,22 @@ export function createShopifyCheckoutBlocksHandler(deps: ShopifyCheckoutBlocksHa
     if (!verified.ok) return unauthorized();
     try {
       const refuseInstalledShop = async (status: number, error: string) =>
-        (await installedTenant(deps.pool, verified.shopDomain))
+        (await resolveInstalledShopifyTenant(deps.pool, verified.shopDomain))
           ? respond(status, { error })
           : unauthorized();
       const parsed = await readBody(request);
-      if (parsed.error)
-        return refuseInstalledShop(parsed.error === "payload_too_large" ? 413 : 400, parsed.error);
+      if (parsed.error) {
+        return await refuseInstalledShop(
+          parsed.error === "payload_too_large" ? 413 : 400,
+          parsed.error,
+        );
+      }
       let renderRequest: CheckoutBlockRenderRequest;
       try {
         renderRequest = parseCheckoutBlockRenderRequest(parsed.body);
       } catch (error) {
         if (!(error instanceof ReviewError)) throw error;
-        return refuseInstalledShop(error.code === "not_found" ? 404 : 400, error.code);
+        return await refuseInstalledShop(error.code === "not_found" ? 404 : 400, error.code);
       }
       const rendered = await deps.cro.renderShopifyBlocks(verified.shopDomain, renderRequest);
       if (!rendered) return unauthorized();

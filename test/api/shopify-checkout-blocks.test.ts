@@ -324,6 +324,119 @@ describe("Shopify checkout render bridge", () => {
     }
   });
 
+  it.each(["renderBlocks", "renderShopifyBlocks"] as const)(
+    "%s with a locking plan check renders from the profile committed while the check waited",
+    async (method) => {
+      const shopKey = `locked-${method.toLowerCase()}.myshopify.com`;
+      const { id } = await w.core.createTenant({ host: "shopify", shopKey });
+      await install(id, shopKey);
+      const profile = { ...pilot, host: { ...pilot.host, shopDomain: shopKey } };
+      await w.core.applyProfile(id, profile, await w.core.planProfile(id, profile), lead);
+      const billing = createBillingService({ pool: w.pool, clock: w.clock });
+      await billing.recordSubscriptionUpdate(id, { planTier: "scale", status: "active" });
+      await billing.recordSubscriptionUpdate(id, { planTier: "scale", status: "cancelled" });
+      const events: unknown[] = [];
+      const locking = createCheckoutCroService({
+        ...w,
+        tenantSecret: () => tenantSecret,
+        getEntitlementsInTx: (db, tenant) => billing.entitlementsInTx(db, tenant),
+        onEvent: (event) => {
+          events.push(event);
+        },
+      });
+      const lockedCart = { ...cart, cartToken: "locked-cart" };
+      expect(await locking.renderBlocks(id, lockedCart)).toMatchObject({ blocks: [] });
+
+      const writer = await w.pool.connect();
+      try {
+        await writer.query("begin");
+        await writer.query("select set_config('app.tenant_id', $1, true)", [id]);
+        await writer.query(
+          "update tenant_billing_subscription set status = 'active' where tenant_id = $1",
+          [id],
+        );
+        await writer.query(
+          `insert into tenant_profile_revision
+             (tenant_id, version, profile, profile_sha256, approved_by_id, approved_by_role,
+              created_at)
+           select tenant_id, version + 1,
+             jsonb_set(profile, '{checkoutCro,experiments}', '[]'::jsonb),
+             'experiment-removed', approved_by_id, approved_by_role, created_at
+           from tenant_profile_revision where tenant_id = $1
+           order by version desc limit 1`,
+          [id],
+        );
+
+        const rendering =
+          method === "renderBlocks"
+            ? locking.renderBlocks(id, lockedCart)
+            : locking.renderShopifyBlocks(shopKey, lockedCart);
+        await vi.waitFor(
+          async () => {
+            const waiting = await w.pool.query(
+              `select 1 from pg_stat_activity
+               where datname = current_database() and wait_event_type = 'Lock'
+                 and query like '%tenant_billing_subscription%for update%'`,
+            );
+            expect(waiting.rows).toHaveLength(1);
+          },
+          { timeout: 15_000, interval: 20 },
+        );
+        await writer.query("commit");
+
+        const rendered = await rendering;
+        expect(rendered?.meta.experiment).toBeUndefined();
+        expect(rendered?.blocks.length).toBeGreaterThan(0);
+        expect(JSON.stringify(rendered)).not.toContain(experiment.experimentId);
+      } finally {
+        await writer.query("rollback").catch(() => {});
+        writer.release();
+      }
+      const exposures = await w.pool.query(
+        "select 1 from checkout_cro_exposure where tenant_id = $1",
+        [id],
+      );
+      expect(exposures.rows).toEqual([]);
+      expect(JSON.stringify(events)).not.toContain(experiment.experimentId);
+    },
+  );
+
+  it.each([
+    ["malformed JSON", () => "{"],
+    ["a body over 256 KiB", () => "x".repeat(257 * 1024)],
+    ["invalid render fields", () => JSON.stringify({ ...cart, slot: "not-a-slot" })],
+  ])(
+    "answers 500 as JSON with its headers when the installed-shop lookup fails on %s",
+    async (_case, body) => {
+      const failing = new pg.Pool({ connectionString: w.pool.options.connectionString, max: 1 });
+      failing.query = (() =>
+        Promise.reject(new Error("installed shop lookup failed"))) as typeof failing.query;
+      try {
+        const refusing = createShopifyCheckoutBlocksHandler({
+          cro,
+          pool: failing,
+          clock: w.clock,
+          shopifyClientId: clientId,
+          shopifyClientSecret: clientSecret,
+        });
+        const response = await refusing(
+          new Request(endpoint, {
+            method: "POST",
+            headers: { origin, authorization: "Bearer " + token() },
+            body: body(),
+          }),
+        );
+        expect(response.status).toBe(500);
+        expect(await response.json()).toEqual({ error: "internal_error" });
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+        expect(response.headers.get("access-control-allow-origin")).toBe(origin);
+      } finally {
+        await failing.end();
+      }
+    },
+  );
+
   it("accepts the inclusive skew boundaries and requires canonical JWT segments", () => {
     const jwt = token({ exp: now - 10, sub: "buyer" });
     const options = { clientId, clientSecret, nowSec: now };

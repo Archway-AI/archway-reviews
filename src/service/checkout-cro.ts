@@ -36,6 +36,7 @@ import {
   recordCheckoutOrderAttribution,
   refreshDailyRollupsSql,
   refreshStoreRatingSummary,
+  resolveInstalledShopifyTenant,
   type CheckoutCroBundle,
 } from "../store/checkout-cro.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
@@ -61,6 +62,12 @@ export interface RenderBlocksResponse {
 }
 
 export interface CheckoutCroServiceDeps {
+  /**
+   * The deterministic bucketing kernel. A render calls it only for a cart with no valid stored
+   * variant, and before `assign_checkout_cro_variant` takes the cart's lock. Concurrent cold first
+   * renders of one cart may therefore each call it. The stored variant and the exposure event
+   * are still written once. A warm render never calls it.
+   */
   readonly kernel?: CheckoutExperimentKernel;
   readonly pool: pg.Pool;
   readonly clock: Clock;
@@ -71,7 +78,11 @@ export interface CheckoutCroServiceDeps {
   readonly onEvent?: (event: CanonicalCroEvent) => void | Promise<void>;
   /** Optional pre-transaction entitlements lookup for callers managing their own connection. */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
-  /** Optional transaction-scoped entitlements lookup. With it every render opens a transaction. */
+  /**
+   * Optional transaction-scoped entitlements lookup. With it every render opens a transaction,
+   * runs the lookup first, and reads the profile and the cart in that transaction. A lookup that
+   * waits on a lock therefore renders from what was committed while it waited.
+   */
   readonly getEntitlementsInTx?: (db: Db, tenantId: string) => Promise<TenantEntitlements>;
   /**
    * Optional plan check on the subscription row that the render's own read returns, so a warm
@@ -85,8 +96,8 @@ export interface CheckoutCroServiceDeps {
 export interface CheckoutCroService {
   renderBlocks(tenantId: string, rawRequest: unknown): Promise<RenderBlocksResponse>;
   /**
-   * Renders for a Shopify shop domain. The installed-tenant lookup shares the render's one read.
-   * Null when the shop is not installed.
+   * Renders for a Shopify shop domain. The installed-tenant lookup shares the render's one read,
+   * or runs first when `getEntitlementsInTx` is set. Null when the shop is not installed.
    */
   renderShopifyBlocks(
     shopDomain: string,
@@ -298,35 +309,14 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     return { blocks, activeExperimentMeta, newExposure };
   }
 
-  async function renderFromBundle(
+  async function respond(
     tenantId: string,
     req: CheckoutBlockRenderRequest,
-    bundle: CheckoutCroBundle,
+    outcome: RenderOutcome | null,
     started: number,
     now: Date,
   ): Promise<RenderBlocksResponse> {
-    const noBlocks = { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
-    if (
-      entitlementsForSubscription &&
-      !allowsCapability(entitlementsForSubscription(bundle.subscription), "checkoutCro")
-    ) {
-      return noBlocks;
-    }
-    let outcome: RenderOutcome | null;
-    if (getEntitlementsInTx) {
-      outcome = await withTenantTransaction(pool, tenantId, async (db) =>
-        allowsCapability(await getEntitlementsInTx(db, tenantId), "checkoutCro")
-          ? compose(tenantId, req, bundle, now, db)
-          : null,
-      );
-    } else {
-      outcome =
-        (await compose(tenantId, req, bundle, now, null)) ??
-        (await withTenantTransaction(pool, tenantId, (db) =>
-          compose(tenantId, req, bundle, now, db),
-        ));
-    }
-    if (!outcome) return noBlocks;
+    if (!outcome) return { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
 
     const renderMs = Math.round((performance.now() - started) * 100) / 100;
     if (
@@ -358,12 +348,58 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     };
   }
 
+  /** The lock-free render: no transaction unless the bundle lacks something the render needs. */
+  async function renderFromBundle(
+    tenantId: string,
+    req: CheckoutBlockRenderRequest,
+    bundle: CheckoutCroBundle,
+    started: number,
+    now: Date,
+  ): Promise<RenderBlocksResponse> {
+    if (
+      entitlementsForSubscription &&
+      !allowsCapability(entitlementsForSubscription(bundle.subscription), "checkoutCro")
+    ) {
+      return respond(tenantId, req, null, started, now);
+    }
+    const outcome =
+      (await compose(tenantId, req, bundle, now, null)) ??
+      (await withTenantTransaction(pool, tenantId, (db) =>
+        compose(tenantId, req, bundle, now, db),
+      ));
+    return respond(tenantId, req, outcome, started, now);
+  }
+
+  /** The `getEntitlementsInTx` render: the lookup, the read and the writes share one transaction. */
+  async function renderInTransaction(
+    entitlementsInTx: NonNullable<CheckoutCroServiceDeps["getEntitlementsInTx"]>,
+    tenantId: string,
+    req: CheckoutBlockRenderRequest,
+    started: number,
+    now: Date,
+  ): Promise<RenderBlocksResponse> {
+    const outcome = await withTenantTransaction(pool, tenantId, async (db) => {
+      if (!allowsCapability(await entitlementsInTx(db, tenantId), "checkoutCro")) return null;
+      const bundle = await readCheckoutCroBundle(
+        db,
+        tenantId,
+        req.cartToken,
+        cartProductIdsOf(req),
+      );
+      return compose(tenantId, req, bundle, now, db);
+    });
+    return respond(tenantId, req, outcome, started, now);
+  }
+
   return {
     async renderBlocks(tenantId, rawRequest) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       const req = parseCheckoutBlockRenderRequest(rawRequest);
       const started = performance.now();
       const now = clock.now();
+      if (getEntitlementsInTx) {
+        return renderInTransaction(getEntitlementsInTx, tenantId, req, started, now);
+      }
       if (getEntitlements && !allowsCapability(await getEntitlements(tenantId), "checkoutCro")) {
         return { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
       }
@@ -379,6 +415,11 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     async renderShopifyBlocks(shopDomain, req) {
       const started = performance.now();
       const now = clock.now();
+      if (getEntitlementsInTx) {
+        const tenantId = await resolveInstalledShopifyTenant(pool, shopDomain);
+        if (!tenantId) return null;
+        return renderInTransaction(getEntitlementsInTx, tenantId, req, started, now);
+      }
       const bundle = await readShopifyCheckoutCroBundle(
         pool,
         shopDomain,

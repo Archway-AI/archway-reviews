@@ -287,6 +287,7 @@ describe("PR #16 security audit hardening suite", () => {
         "request",
         "suppression",
         "product_rating_summary",
+        "product_rating_sync_state",
         "escalation",
         "import_batch",
         "remoderation_item",
@@ -480,7 +481,15 @@ describe("PR #16 security audit hardening suite", () => {
     try {
       await client.query("set role reviews_app");
       expect(await databaseRoleProblems(client, { video: true })).toEqual([]);
+      await client.query("reset role");
+      await client.query("begin");
+      await client.query("revoke delete on public.product_rating_sync_state from reviews_app");
+      await client.query("set local role reviews_app");
+      expect(await databaseRoleProblems(client, { video: true })).toEqual([
+        "Database role reviews_app lacks select, insert, update or delete on product_rating_sync_state.",
+      ]);
     } finally {
+      await client.query("rollback").catch(() => {});
       await client.query("reset role");
       client.release();
     }

@@ -49,10 +49,84 @@ variant assignment. Each is
 `SECURITY INVOKER`. It reads as `reviews_app` under `FORCE ROW LEVEL SECURITY`.
 
 Migration 0026 also replaces the `average`, `count`, `computed_at` and `variant_id` columns of
-`product_rating_summary` with live counts that triggers on `review` maintain. An instance that
-still runs the previous release fails its rating sync jobs against the new columns. The jobs stay
-queued and succeed once that instance runs this release. Deploy every instance soon after the
-migration.
+`product_rating_summary` with live counts that triggers on `review` maintain. It moves
+`synced_value` and `synced_at` to the new table `product_rating_sync_state`, and it requires a
+rating between 1 and 5 on every published review. It stops if a published review has no rating
+and no published revision to take one from. Repair or unpublish those rows and run it again.
+
+**Stop the previous release before migration 0026. Do not roll across it.** The previous release
+and this one cannot share the database.
+
+1. Drain and stop every API server and every background worker of the previous release. This
+   includes the workers that run `shop/redact`.
+2. Confirm that no previous-release process is connected to the database.
+3. Run the migration and `scripts/grant-app-role.sql`.
+4. Start this release.
+
+A previous-release process that is still running after the migration fails in two ways. Its
+rating sync jobs fail against the new columns. Its `shop/redact` passes fail with
+`product_rating_summary_live_delete_blocked`, because that release deletes every summary row of
+the tenant while reviews are still published. Both kinds of job stay queued. Nothing is lost.
+
+**If versions overlapped.** Stop every previous-release process first. Then, as the owner, check
+that the summary still equals a recount:
+
+```sql
+select count(*)
+from (
+  select tenant_id, product_id, count(*)::int as published_count
+  from review
+  where state = 'published' and subject_kind = 'product' and published_rating between 1 and 5
+  group by tenant_id, product_id
+) r
+full join (
+  select tenant_id, product_id, published_count from product_rating_summary
+  where published_count > 0
+) s using (tenant_id, product_id)
+where r.published_count is distinct from s.published_count;
+```
+
+`0` means nothing drifted. Queued redactions and rating syncs then finish on this release with no
+further action. On any other result, rebuild the summary from `review` in one transaction:
+
+```sql
+begin;
+lock table review in share row exclusive mode;
+update product_rating_summary
+set published_count = 0, verified_count = 0, rating_sum = 0, verified_rating_sum = 0,
+    histogram = '{0,0,0,0,0}', updated_at = now();
+insert into product_rating_summary
+  (tenant_id, product_id, published_count, verified_count, rating_sum, verified_rating_sum,
+   histogram, updated_at)
+select
+  tenant_id,
+  product_id,
+  count(*)::int,
+  count(*) filter (where app_verification_status = 'verified_buyer')::int,
+  sum(published_rating)::int,
+  coalesce(sum(published_rating) filter (where app_verification_status = 'verified_buyer'), 0)::int,
+  array[
+    count(*) filter (where published_rating = 1)::int,
+    count(*) filter (where published_rating = 2)::int,
+    count(*) filter (where published_rating = 3)::int,
+    count(*) filter (where published_rating = 4)::int,
+    count(*) filter (where published_rating = 5)::int
+  ],
+  now()
+from review
+where state = 'published' and subject_kind = 'product' and published_rating between 1 and 5
+group by tenant_id, product_id
+on conflict (tenant_id, product_id) do update set
+  published_count = excluded.published_count,
+  verified_count = excluded.verified_count,
+  rating_sum = excluded.rating_sum,
+  verified_rating_sum = excluded.verified_rating_sum,
+  histogram = excluded.histogram,
+  updated_at = excluded.updated_at;
+commit;
+```
+
+Run the check again. It returns `0`.
 
 ## 2. Secrets and service
 
@@ -61,8 +135,8 @@ migration.
    before the first start. Setting it sends nothing: a tenant sends mail only after its
    `requestPolicy.senderAdapter` leaves `capture` (section 5).
 2. Set `REQUIRE_STRICT_DB_ROLE=true` in `prd`. Startup then refuses a role that bypasses row level
-   security or lacks a lookup grant, and a table without `FORCE ROW LEVEL SECURITY`. Without it,
-   startup only warns.
+   security, lacks a lookup grant or cannot write `product_rating_sync_state`, and a table
+   without `FORCE ROW LEVEL SECURITY`. Without it, startup only warns.
 3. Rotate a keyring key in two steps: deploy the new key in `KEYRING_JSON` to every instance before
    you change `KEYRING_PRIMARY_KEY_ID`, and keep a retired key in `KEYRING_JSON` while any command,
    cookie or row may still match it.
@@ -123,7 +197,7 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
 - The import report's `counts.total` equals the vendor export's row count. Investigate any
   `unmapped` or `conflicts`.
 - On 10 products, the average and count match the previous vendor within rounding.
-- On Shopify, `product_rating_summary.synced_value` is set for every product with a published
+- On Shopify, `product_rating_sync_state.synced_value` is set for every product with a published
   review, and the host admin shows the same `reviews.rating` metafields. Skip this check on Archway
   Commerce. It has no rating writer, so `synced_value` stays empty there.
 - On Shopify, a product whose last published review was removed has `synced_at` set and

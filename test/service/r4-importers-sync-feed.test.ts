@@ -508,11 +508,11 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       tenantId,
     ]);
     expect(receipts.rowCount).toBe(0);
-    const summary = await w.pool.query<{ synced_value: string | null }>(
-      "select synced_value from product_rating_summary where tenant_id = $1",
+    const syncState = await w.pool.query(
+      "select 1 from product_rating_sync_state where tenant_id = $1",
       [tenantId],
     );
-    expect(summary.rows.every((r) => r.synced_value === null)).toBe(true);
+    expect(syncState.rows).toEqual([]);
   });
 
   it("leaves jobs pending when their required external callback is not configured", async () => {
@@ -652,6 +652,14 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       [tenantId, productId],
     );
     expect(summary.rows[0]!.count).toBe(2);
+    const syncState = await w.pool.query<{ syncedValue: string | null; syncedAt: Date | null }>(
+      `select synced_value as "syncedValue", synced_at as "syncedAt"
+       from product_rating_sync_state where tenant_id = $1 and product_id = $2`,
+      [tenantId, productId],
+    );
+    expect(syncState.rows).toEqual([
+      { syncedValue: expect.stringContaining('"scale_max":"5.0"'), syncedAt: expect.any(Date) },
+    ]);
   });
 
   it("serves rotating path-token Google v2.4 XML feed with 7-day grace period and Machine 3 feed state transitions", async () => {

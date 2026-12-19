@@ -3,6 +3,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { DEFAULT_OUTBOX_LIST_LIMIT, maxOpenOutboxId, type OutboxJob } from "../store/outbox.ts";
 import { productSummary } from "../store/public.ts";
+import { lockTenantState } from "../store/tenants.ts";
 import { createProductQueue } from "./product-queue.ts";
 import type { ReviewCore } from "./review-core.ts";
 
@@ -45,9 +46,10 @@ export interface RatingSyncServiceDeps {
 export interface RatingSyncService {
   /**
    * Reads the live published summary, writes it to the host, and only then records the receipt
-   * (`synced_value`, `synced_at`, `rating_sync_log`). Serialized per (tenant, product) so a stale
+   * (`product_rating_sync_state`, `rating_sync_log`). Serialized per (tenant, product) so a stale
    * summary can never overwrite a newer one at the host. Without `writeHostMetafields` nothing
-   * is recorded as synced.
+   * is recorded as synced. A tenant that was uninstalled or redacted while the host write was in
+   * flight gets no receipt, so a late host response cannot write rows back after redaction.
    */
   syncProductRating(tenantId: string, productId: string): Promise<HostMetafieldWritePayload>;
   /**
@@ -91,7 +93,7 @@ async function recordSyncReceipt(
   now: Date,
 ): Promise<void> {
   await db.query(
-    `insert into product_rating_summary (tenant_id, product_id, synced_value, synced_at)
+    `insert into product_rating_sync_state (tenant_id, product_id, synced_value, synced_at)
      values ($1, $2, $3, $4)
      on conflict (tenant_id, product_id) do update set
        synced_value = excluded.synced_value,
@@ -141,7 +143,9 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         };
         if (deps.writeHostMetafields) {
           await deps.writeHostMetafields(payload);
-          await recordSyncReceipt(db, payload, now);
+          if ((await lockTenantState(db, tenantId)) === "active") {
+            await recordSyncReceipt(db, payload, now);
+          }
         }
         return payload;
       }),

@@ -5,7 +5,11 @@
 --    product by primary key and no longer recount `review`.
 -- 2. The hot reads run as one statement each. A SECURITY INVOKER function sets `app.tenant_id`
 --    for its own statement and reads as the calling role, so FORCE ROW LEVEL SECURITY still
---    decides every row. The setting is transaction-local. A pooled connection keeps nothing.
+--    decides every row. Called with no tenant in scope, it sets the tenant and clears it again
+--    before it returns, so the rest of an enclosing transaction stays unscoped. Called inside a
+--    transaction that is already scoped, it changes nothing and refuses any other tenant with
+--    `tenant_scope_mismatch` (42501). It catches no exception, so it opens no subtransaction: an
+--    error aborts the statement and PostgreSQL reverts the setting.
 --
 -- The functions that only read are VOLATILE because they call `set_config`. Every relation is
 -- schema-qualified and `pg_temp` is last on the search path, so a caller cannot shadow one.
@@ -30,8 +34,61 @@ begin
 end;
 $$;
 
+-- A published review always carries the rating of its published revision. A row written before
+-- 0015, or by hand, may lack it. Such a row would show on a shared review page and be missing
+-- from every count, so it is repaired here and refused from now on.
+update public.review r
+set published_rating = v.rating
+from public.review_revision v
+where r.state = 'published'
+  and (r.published_rating is null or r.published_rating not between 1 and 5)
+  and v.review_id = r.id
+  and v.n = r.published_revision
+  and v.rating between 1 and 5;
+
+do $$
+declare
+  v_unrated bigint;
+begin
+  select count(*) into v_unrated
+  from public.review r
+  where r.state = 'published'
+    and (r.published_rating is null or r.published_rating not between 1 and 5);
+  if v_unrated > 0 then
+    raise exception
+      '% published review rows have no published_rating between 1 and 5 and no published revision that holds one. Repair or unpublish them, then run this migration again.',
+      v_unrated;
+  end if;
+end;
+$$;
+
+-- `is not null` is explicit: a null rating would make the check null, and a null check passes.
+alter table public.review
+  add constraint review_published_rating_present
+  check (state <> 'published' or (published_rating is not null and published_rating between 1 and 5));
+
+-- The receipt of the last host write moves to its own table. Only the owner reads it: a store
+-- that holds a share reads the owner's counts and never the owner's host sync state.
+create table public.product_rating_sync_state (
+  tenant_id uuid not null references public.tenant (id) on delete cascade,
+  product_id text not null,
+  synced_value text,
+  synced_at timestamptz,
+  primary key (tenant_id, product_id)
+);
+alter table public.product_rating_sync_state enable row level security;
+alter table public.product_rating_sync_state force row level security;
+create policy product_rating_sync_state_tenant_isolation on public.product_rating_sync_state
+  using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
+  with check (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
+
+insert into public.product_rating_sync_state (tenant_id, product_id, synced_value, synced_at)
+select s.tenant_id, s.product_id, s.synced_value, s.synced_at
+from public.product_rating_summary s
+where s.synced_value is not null or s.synced_at is not null;
+
 -- `average`, `count` and `computed_at` were a copy taken at each host sync. The live counts
--- replace them. `synced_value` and `synced_at` stay as the receipt of the last host write.
+-- replace them.
 drop index public.summary_product_level;
 alter table public.product_rating_summary
   drop constraint product_rating_summary_tenant_id_fkey,
@@ -39,6 +96,8 @@ alter table public.product_rating_summary
   drop column average,
   drop column count,
   drop column computed_at,
+  drop column synced_value,
+  drop column synced_at,
   add column published_count integer not null default 0 check (published_count >= 0),
   add column verified_count integer not null default 0 check (verified_count >= 0),
   add column rating_sum integer not null default 0 check (rating_sum >= 0),
@@ -79,12 +138,13 @@ on conflict (tenant_id, product_id) do update set
   verified_rating_sum = excluded.verified_rating_sum,
   histogram = excluded.histogram;
 
--- A store that holds an accepted share reads the owner's summary rows, on the same terms as
--- `review_shared_group_read`.
+-- A store that holds an accepted share reads the owner's summary rows that count a published
+-- review, on the same terms as `review_shared_group_read`.
 create policy product_rating_summary_shared_group_read on public.product_rating_summary
   for select
   using (
-    exists (
+    product_rating_summary.published_count > 0
+    and exists (
       select 1
       from public.shared_readable_products() sp
       where sp.owner_tenant_id = product_rating_summary.tenant_id
@@ -93,17 +153,24 @@ create policy product_rating_summary_shared_group_read on public.product_rating_
   );
 
 -- One trigger function per statement kind, from one template. Each adds the statement's net
--- change to the summary in one statement: rows that became counted add, rows that stopped being
--- counted subtract. A review counts while it is a published product review with a rating.
+-- change to the summary: rows that became counted add, rows that stopped being counted subtract.
+-- A review counts while it is a published product review with a rating.
 --
--- Existing summary rows are locked in key order and then updated. Only a product with no row yet
--- is inserted, because PostgreSQL checks a proposed row's constraints before it looks for a
--- conflict, and a net decrease would fail `published_count >= 0` there. The insert still resolves
--- a conflict by adding, for two first reviews of one product that commit together.
+-- Before it writes, the function takes one transaction advisory lock per changed product, in
+-- ascending key order. Every writer orders every key the same way, whether the summary row
+-- exists yet or not, so two statements that overlap cannot wait on each other in a cycle. The
+-- write is a separate statement, so under READ COMMITTED it sees every row committed while it
+-- waited. A statement that changes no count takes no lock and writes nothing.
+--
+-- Under the locks, existing summary rows are locked in key order and then updated. Only a product
+-- with no row yet is inserted, because PostgreSQL checks a proposed row's constraints before it
+-- looks for a conflict, and a net decrease would fail `published_count >= 0` there. The row locks
+-- and the conflict clause stay as a second guard for a writer that does not take the advisory lock.
 do $do$
 declare
   v_kind text;
   v_changes text;
+  v_net text;
 begin
   foreach v_kind in array array['insert', 'update', 'delete'] loop
     v_changes := case v_kind
@@ -111,6 +178,38 @@ begin
       when 'delete' then 'select -1 as sign, o.* from old_rows o'
       else 'select -1 as sign, o.* from old_rows o union all select 1 as sign, n.* from new_rows n'
     end;
+    v_net := format(
+      $net$
+          select d.*
+          from (
+            select
+              c.tenant_id,
+              c.product_id,
+              sum(c.sign)::int as n,
+              coalesce(sum(c.sign) filter (where c.app_verification_status = 'verified_buyer'), 0)::int as v,
+              sum(c.sign * c.published_rating)::int as s,
+              coalesce(
+                sum(c.sign * c.published_rating) filter (where c.app_verification_status = 'verified_buyer'),
+                0
+              )::int as vs,
+              array[
+                coalesce(sum(c.sign) filter (where c.published_rating = 1), 0)::int,
+                coalesce(sum(c.sign) filter (where c.published_rating = 2), 0)::int,
+                coalesce(sum(c.sign) filter (where c.published_rating = 3), 0)::int,
+                coalesce(sum(c.sign) filter (where c.published_rating = 4), 0)::int,
+                coalesce(sum(c.sign) filter (where c.published_rating = 5), 0)::int
+              ] as h
+            from (%s) c
+            where c.state = 'published'
+              and c.subject_kind = 'product'
+              and c.product_id is not null
+              and c.published_rating between 1 and 5
+            group by c.tenant_id, c.product_id
+          ) d
+          where d.n <> 0 or d.v <> 0 or d.s <> 0 or d.vs <> 0 or d.h <> '{0,0,0,0,0}'::int[]
+      $net$,
+      v_changes
+    );
     execute format(
       $fn$
       create function public.reviews_product_rating_summary_after_%1$s()
@@ -119,36 +218,25 @@ begin
       security invoker
       set search_path = pg_catalog, public, pg_temp
       as $body$
+      declare
+        v_lock_key bigint;
+        v_locked boolean := false;
       begin
-        with changed as materialized (
-          select
-            c.tenant_id,
-            c.product_id,
-            sum(c.sign)::int as n,
-            coalesce(sum(c.sign) filter (where c.app_verification_status = 'verified_buyer'), 0)::int as v,
-            sum(c.sign * c.published_rating)::int as s,
-            coalesce(
-              sum(c.sign * c.published_rating) filter (where c.app_verification_status = 'verified_buyer'),
-              0
-            )::int as vs,
-            array[
-              coalesce(sum(c.sign) filter (where c.published_rating = 1), 0)::int,
-              coalesce(sum(c.sign) filter (where c.published_rating = 2), 0)::int,
-              coalesce(sum(c.sign) filter (where c.published_rating = 3), 0)::int,
-              coalesce(sum(c.sign) filter (where c.published_rating = 4), 0)::int,
-              coalesce(sum(c.sign) filter (where c.published_rating = 5), 0)::int
-            ] as h
-          from (%2$s) c
-          where c.state = 'published'
-            and c.subject_kind = 'product'
-            and c.product_id is not null
-            and c.published_rating between 1 and 5
-          group by c.tenant_id, c.product_id
-        ),
-        net as materialized (
-          select * from changed d
-          where d.n <> 0 or d.v <> 0 or d.s <> 0 or d.vs <> 0 or d.h <> '{0,0,0,0,0}'::int[]
-        ),
+        for v_lock_key in
+          select distinct
+            hashtextextended('product_rating_summary:' || k.tenant_id::text || ':' || k.product_id, 0)
+              as lock_key
+          from (%2$s) k
+          order by 1
+        loop
+          perform pg_advisory_xact_lock(v_lock_key);
+          v_locked := true;
+        end loop;
+        if not v_locked then
+          return null;
+        end if;
+
+        with net as materialized (%2$s),
         held as materialized (
           select s.tenant_id, s.product_id
           from public.product_rating_summary s
@@ -202,7 +290,7 @@ begin
       $body$
       $fn$,
       v_kind,
-      v_changes
+      v_net
     );
     execute format(
       'revoke all on function public.reviews_product_rating_summary_after_%s() from public',
@@ -228,6 +316,33 @@ create trigger review_product_rating_summary_delete
   referencing old table as old_rows
   for each statement execute function public.reviews_product_rating_summary_after_delete();
 
+-- A summary row that still counts a published review cannot be deleted directly. The previous
+-- release deleted every summary row of a tenant on each redaction pass. Here that would leave the
+-- reviews of later passes with no row to subtract from, and their erasure would fail
+-- `published_count >= 0` on every retry. A direct delete runs this trigger at depth 1 and is
+-- refused. The cascade from a deleted tenant runs it at depth 2 and passes.
+create function public.reviews_product_rating_summary_prevent_live_delete()
+returns trigger
+language plpgsql
+security invoker
+set search_path = pg_catalog, public, pg_temp
+as $$
+begin
+  if old.published_count > 0 and pg_trigger_depth() = 1 then
+    raise exception
+      'product_rating_summary row for product % still counts % published reviews',
+      old.product_id, old.published_count
+      using errcode = '23514', constraint = 'product_rating_summary_live_delete_blocked';
+  end if;
+  return old;
+end;
+$$;
+revoke all on function public.reviews_product_rating_summary_prevent_live_delete() from public;
+
+create trigger product_rating_summary_prevent_live_delete
+  before delete on public.product_rating_summary
+  for each row execute function public.reviews_product_rating_summary_prevent_live_delete();
+
 -- 2. One-statement hot reads ----------------------------------------------------------------------
 
 -- A product page: newest published reviews after the cursor, with replies and media, and the
@@ -247,10 +362,16 @@ set search_path = pg_catalog, public, pg_temp
 set plan_cache_mode = force_generic_plan
 as $$
 declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
   v_after_submitted_at timestamptz := coalesce(p_after_submitted_at, 'infinity'::timestamptz);
   v_after_id uuid := coalesce(p_after_id, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid);
 begin
-  perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  end if;
   return query
   with page as (
     select r.id, r.subject_kind, r.product_id, v.rating, v.title, v.body,
@@ -327,6 +448,9 @@ begin
        where s.tenant_id = p_tenant_id and s.product_id = p_product_id),
       '{0,0,0,0,0}'::int[]
     );
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
+  end if;
 end;
 $$;
 
@@ -371,8 +495,15 @@ security invoker
 set search_path = pg_catalog, public, pg_temp
 set plan_cache_mode = force_generic_plan
 as $$
+declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
 begin
-  perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  end if;
   return query
   with feeding_groups as materialized (
     select f.tenant_id, f.group_id from public.product_feeding_groups(p_tenant_id, p_product_id) f
@@ -406,6 +537,9 @@ begin
   from sources s
   left join public.product_rating_summary prs
     on prs.tenant_id = s.tenant_id and prs.product_id = s.product_id;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
+  end if;
 end;
 $$;
 
@@ -439,8 +573,15 @@ security invoker
 set search_path = pg_catalog, public, pg_temp
 set plan_cache_mode = force_generic_plan
 as $$
+declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
 begin
-  perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  end if;
   return query
   with feeding_groups as materialized (
     select f.tenant_id, f.group_id from public.product_feeding_groups(p_tenant_id, p_product_id) f
@@ -489,6 +630,9 @@ begin
     author_display_name, verified_buyer, insider_label, incentive_disclosed, published_at
   ) on true
   order by item.published_at desc nulls last, item.id desc;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
+  end if;
 end;
 $$;
 
@@ -515,8 +659,15 @@ security invoker
 set search_path = pg_catalog, public, pg_temp
 set plan_cache_mode = force_generic_plan
 as $$
+declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
 begin
-  perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  end if;
   return query
   select q.id, q.product_id, q.body, q.author_display_name, q.state::text, q.submitted_at,
     q.published_at,
@@ -536,6 +687,9 @@ begin
   where q.tenant_id = p_tenant_id and q.product_id = p_product_id and q.state = 'published'
   order by q.submitted_at desc, q.id
   limit p_limit offset p_offset;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
+  end if;
 end;
 $$;
 
@@ -686,8 +840,15 @@ security invoker
 set search_path = pg_catalog, public, pg_temp
 set plan_cache_mode = force_generic_plan
 as $$
+declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
 begin
-  perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  end if;
   return query
   select
     p_tenant_id,
@@ -738,11 +899,14 @@ begin
   ) rev on true
   left join public.tenant_billing_subscription b on b.tenant_id = p_tenant_id
   left join public.store_rating_summary s on s.tenant_id = p_tenant_id;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
+  end if;
 end;
 $$;
 
 -- The same row for a Shopify shop domain, or no row when the shop is not installed. The tenant
--- lookup and the read share one statement.
+-- lookup and the read share one statement. A shop that is not installed changes no setting.
 create function public.read_shopify_checkout_cro_bundle(
   p_shop_domain text,
   p_cart_token text,
@@ -767,13 +931,23 @@ set search_path = pg_catalog, public, pg_temp
 set plan_cache_mode = force_generic_plan
 as $$
 declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
   v_tenant_id uuid := public.resolve_installed_shopify_tenant(p_shop_domain);
 begin
   if v_tenant_id is null then
     return;
   end if;
+  if v_prev_tenant <> '' and v_prev_tenant::uuid <> v_tenant_id then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', v_tenant_id::text, true);
+  end if;
   return query
   select * from public.read_checkout_cro_bundle(v_tenant_id, p_cart_token, p_cart_product_ids);
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
+  end if;
 end;
 $$;
 
@@ -802,10 +976,17 @@ set search_path = pg_catalog, public, pg_temp
 set plan_cache_mode = force_generic_plan
 as $$
 declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
   v_assigned text;
-  v_written bigint;
+  v_variant text;
+  v_written bigint := 0;
 begin
-  perform set_config('app.tenant_id', p_tenant_id::text, true);
+  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  end if;
   perform pg_advisory_xact_lock(hashtextextended(p_lock_key, 0));
   select e.variant_key into v_assigned
   from public.checkout_cro_exposure e
@@ -813,27 +994,30 @@ begin
     and e.experiment_id = p_experiment_id
     and e.cart_token = p_cart_token;
   if v_assigned = any (p_valid_variant_keys) then
-    return query select v_assigned, false;
-    return;
+    v_variant := v_assigned;
+  elsif p_candidate_variant_key is not null then
+    insert into public.checkout_cro_exposure as e
+      (tenant_id, experiment_id, cart_token, variant_key, slot, currency_code, subtotal_cents,
+       exposed_at)
+    values
+      (p_tenant_id, p_experiment_id, p_cart_token, p_candidate_variant_key, p_slot,
+       p_currency_code, p_subtotal_cents, p_exposed_at)
+    on conflict (tenant_id, experiment_id, cart_token) do update set
+      variant_key = excluded.variant_key,
+      exposed_at = excluded.exposed_at,
+      slot = excluded.slot,
+      currency_code = excluded.currency_code,
+      subtotal_cents = excluded.subtotal_cents
+    where e.variant_key <> excluded.variant_key;
+    get diagnostics v_written = row_count;
+    v_variant := p_candidate_variant_key;
   end if;
-  if p_candidate_variant_key is null then
-    return;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
   end if;
-  insert into public.checkout_cro_exposure as e
-    (tenant_id, experiment_id, cart_token, variant_key, slot, currency_code, subtotal_cents,
-     exposed_at)
-  values
-    (p_tenant_id, p_experiment_id, p_cart_token, p_candidate_variant_key, p_slot,
-     p_currency_code, p_subtotal_cents, p_exposed_at)
-  on conflict (tenant_id, experiment_id, cart_token) do update set
-    variant_key = excluded.variant_key,
-    exposed_at = excluded.exposed_at,
-    slot = excluded.slot,
-    currency_code = excluded.currency_code,
-    subtotal_cents = excluded.subtotal_cents
-  where e.variant_key <> excluded.variant_key;
-  get diagnostics v_written = row_count;
-  return query select p_candidate_variant_key, v_written > 0;
+  if v_variant is not null then
+    return query select v_variant, v_written > 0;
+  end if;
 end;
 $$;
 
@@ -854,7 +1038,9 @@ revoke all on function
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'reviews_app') then
-    grant select, insert, update, delete on public.product_rating_summary to reviews_app;
+    grant select, insert, update, delete on
+      public.product_rating_summary, public.product_rating_sync_state
+      to reviews_app;
     grant execute on function
       public.fetch_product_page_bundle(uuid, text, timestamptz, uuid, int),
       public.product_feeding_groups(uuid, text),
