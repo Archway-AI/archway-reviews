@@ -3,6 +3,7 @@ import { REJECTION_REASONS } from "../../../src/domain/reasons.ts";
 import { describe, expect, it, vi } from "vitest";
 import {
   ADMIN_IMPORT_FORMATS,
+  ADMIN_SECTION_IDS,
   AiGovernancePanel,
   createShopifyEmbeddedAdminClient,
   ImportFormatPicker,
@@ -19,7 +20,9 @@ import {
   RequestHealthCard,
   ReviewsAdminApiError,
   ReviewsAdminApp,
+  ReviewsAdminWorkspace,
   SyndicationFeedsPanel,
+  buildReviewsAdminNavItems,
 } from "../src/index.tsx";
 
 const queueItem = {
@@ -984,5 +987,92 @@ describe("Embedded admin transport", () => {
         redirect: "error",
       },
     ]);
+  });
+});
+
+const everyPanel = {
+  queueItems: [queueItem],
+  qa: { questions: [question] },
+  ai: { summary, draft },
+  incentives: { program, issuances: [issuance] },
+  integrations: { billing, endpoints: [endpoint] },
+  replyTarget: { reviewId: "rev-101" },
+  requestHealth: { byState: { sent: 42 }, byExitReason: {} },
+  croReport: { experimentId: "exp-1", controlVariantKey: null, variants: [] },
+  productGroups: [],
+  profilePlan: {
+    baseVersion: 3,
+    planHash: "abcdef0123456789",
+    changes: [{ op: "change" as const, path: "/x", before: 1, after: 2 }],
+  },
+};
+const sectionIds = (html: string) => [...html.matchAll(/<section id="([^"]+)"/g)].map((m) => m[1]);
+const gated = (extra: Partial<Parameters<typeof ReviewsAdminWorkspace>[0]>) =>
+  buttons(renderToStaticMarkup(<ReviewsAdminWorkspace {...everyPanel} {...extra} />)).filter(
+    (b) =>
+      b.label === "Publish" || b.label.startsWith("Reject:") || b.label.includes("Apply Profile"),
+  );
+
+describe("Console Tier 1 workspace", () => {
+  it("renders every section without an app shell around it", () => {
+    const html = renderToStaticMarkup(<ReviewsAdminWorkspace {...everyPanel} />);
+    expect(sectionIds(html)).toEqual([...ADMIN_SECTION_IDS]);
+    expect(html).toMatch(
+      /^<div class="space-y-6 p-6 tabular-nums" data-reviews-workspace="embedded">/,
+    );
+    expect(html).not.toMatch(/data-ds-surface|<nav|<aside|<main|href="#|Archway Reviews/);
+  });
+
+  it("forwards handlers to its panels", () => {
+    const unwired = gated({});
+    expect(unwired).toHaveLength(10);
+    expect(unwired.every((b) => b.disabled)).toBe(true);
+    const wired = gated({
+      onPublish: () => {},
+      onReject: () => {},
+      onApplyProfile: () => {},
+      qa: { questions: [question], onModerate: () => {} },
+    });
+    expect(wired).toHaveLength(10);
+    expect(wired.some((b) => b.disabled)).toBe(false);
+  });
+
+  it("builds nav items for configured panels only, with the pending queue count", () => {
+    const optional: readonly string[] = ["qa", "ai", "incentives", "integrations"];
+    const base = buildReviewsAdminNavItems({ queueItems: [] });
+    expect(base.map((item) => item.id)).toEqual(
+      ADMIN_SECTION_IDS.filter((id) => !optional.includes(id)),
+    );
+    expect(base[0]).toEqual({
+      id: "moderation",
+      label: "Moderation Queue",
+      href: "#moderation",
+      count: 0,
+    });
+
+    const full = buildReviewsAdminNavItems({
+      ...everyPanel,
+      queueItems: [queueItem, queueItem, queueItem],
+    });
+    expect(full.map((item) => item.id)).toEqual([...ADMIN_SECTION_IDS]);
+    expect(full.map((item) => item.href)).toEqual(ADMIN_SECTION_IDS.map((id) => `#${id}`));
+    expect(full.map((item) => item.count)).toEqual([3, ...Array(11).fill(undefined)]);
+
+    for (const key of ["qa", "ai", "incentives", "integrations"] as const) {
+      const only = buildReviewsAdminNavItems({ queueItems: [], [key]: everyPanel[key] });
+      expect(only.map((item) => item.id)).toEqual(
+        ADMIN_SECTION_IDS.filter((id) => id === key || !optional.includes(id)),
+      );
+    }
+  });
+
+  it("wraps the same workspace and nav in the standalone app shell", () => {
+    const app = renderToStaticMarkup(<ReviewsAdminApp activeSection="cro" {...everyPanel} />);
+    expect(app).toContain('data-ds-surface="app"');
+    expect(sectionIds(app)).toEqual([...ADMIN_SECTION_IDS]);
+    expect(app.match(/data-reviews-workspace/g)).toHaveLength(1);
+    for (const item of buildReviewsAdminNavItems(everyPanel)) {
+      expect(app).toContain(`href="${item.href}"`);
+    }
   });
 });
