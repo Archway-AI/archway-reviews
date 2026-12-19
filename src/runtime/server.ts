@@ -855,17 +855,27 @@ export function composeReviewsApp(
           apiVersion: config.shopifyApiVersion,
         })
       : undefined;
-  async function rewriteShopAppForProduct(tenantId: string, productId: string) {
-    if (!shopAppSync) return;
+  /** Resolves to `false` when `confirmSend` refused the rewrite, so its outbox jobs stay open. */
+  async function rewriteShopAppForProduct(
+    tenantId: string,
+    productId: string,
+    confirmSend?: () => Promise<boolean>,
+  ): Promise<boolean> {
+    if (!shopAppSync) return true;
     try {
-      await shopAppSync.syncProductReviewsToShopApp(tenantId, productId);
+      const sync = await shopAppSync.syncProductReviewsToShopApp(
+        tenantId,
+        productId,
+        confirmSend ? { confirmSend } : {},
+      );
+      return sync.skipped !== true;
     } catch (error) {
-      if (error instanceof HostAdapterError && error.code === "no_session") return;
+      if (error instanceof HostAdapterError && error.code === "no_session") return true;
       if (
         error instanceof ReviewError &&
         (error.code === "invalid_command" || error.code === "illegal_transition")
       ) {
-        return;
+        return true;
       }
       throw error;
     }
@@ -1162,7 +1172,7 @@ const HOT_PATH_FUNCTIONS = [
   "checkout_cro_top_quote_any_5(uuid, text[])",
   "read_checkout_cro_bundle(uuid, text, text[])",
   "read_shopify_checkout_cro_bundle(text, text, text[])",
-  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[])",
+  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[], int[])",
 ];
 
 /**

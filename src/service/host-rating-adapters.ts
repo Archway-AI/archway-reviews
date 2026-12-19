@@ -192,6 +192,11 @@ export interface WidgetMetafieldInput {
   readonly productId: string;
   /** Widget payload to store; when omitted it is loaded through `loadWidgetPayload`. */
   readonly payload?: unknown;
+  /**
+   * Asked once the payload and the session are loaded, right before the host is written. When it
+   * resolves to `false` the payload is dropped and nothing is sent.
+   */
+  readonly confirmSend?: () => Promise<boolean>;
 }
 
 export interface HostGraphqlRatingAdapterDeps {
@@ -209,7 +214,8 @@ export interface HostGraphqlRatingAdapter {
   writeHostMetafields(
     payload: HostMetafieldWriteInput,
   ): Promise<{ readonly compareDigest: string | null }>;
-  writeWidgetMetafield(input: WidgetMetafieldInput): Promise<void>;
+  /** Resolves to `false` when `confirmSend` refused the write, and to `true` once it is sent. */
+  writeWidgetMetafield(input: WidgetMetafieldInput): Promise<boolean>;
   /** The callbacks typed exactly as `createRatingSyncService` expects them. */
   toRatingSyncDeps(): Required<
     Pick<RatingSyncServiceDeps, "writeHostMetafields" | "writeWidgetMetafield">
@@ -305,6 +311,7 @@ export function createHostGraphqlRatingAdapter(
         throw new HostAdapterError("invalid_payload", "Widget payload is not JSON-serializable");
       }
       const session = await requireSession(deps.resolveShopSession, input.tenantId);
+      if (input.confirmSend && !(await input.confirmSend())) return false;
       await metafieldsSet(session, [
         {
           ownerId: toProductGid(input.productId, session.productGidPrefix),
@@ -314,6 +321,7 @@ export function createHostGraphqlRatingAdapter(
           value: serialized,
         },
       ]);
+      return true;
     },
   };
 

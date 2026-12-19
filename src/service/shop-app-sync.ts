@@ -159,11 +159,20 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
   const serialized = createProductQueue();
 
   return {
-    /** Writes the product's Shop App sync metafield. Rejects rather than report a false write. */
+    /**
+     * Writes the product's Shop App sync metafield. Rejects rather than report a false write.
+     * `confirmSend` is asked right before the host is written. When it resolves to `false`
+     * nothing is sent and the result has `skipped`.
+     */
     syncProductReviewsToShopApp(
       tenantId: string,
       productId: string,
-    ): Promise<{ readonly productId: string; readonly reviewCount: number }> {
+      options: { readonly confirmSend?: () => Promise<boolean> } = {},
+    ): Promise<{
+      readonly productId: string;
+      readonly reviewCount: number;
+      readonly skipped?: true;
+    }> {
       const canonicalId = shopifyProductId(productId);
       if (!canonicalId) {
         return Promise.reject(new ReviewError("invalid_command", { reason: "invalid_product_id" }));
@@ -241,6 +250,9 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
             })),
           });
 
+          if (options.confirmSend && !(await options.confirmSend())) {
+            return { productId: canonicalId, reviewCount, skipped: true };
+          }
           const data = await postAdminGraphql<{
             readonly metafieldsSet?: {
               readonly userErrors?: readonly { readonly message: string }[];

@@ -826,6 +826,7 @@ begin
             )
             select jsonb_build_object(
               'reviewId', w.id,
+              'publishedRevision', w.published_revision,
               'productId', w.product_id,
               'rating', w.published_rating,
               'body', v.body,
@@ -1103,10 +1104,13 @@ $$;
 -- nothing and returns `installationActive` false, and the caller must discard what it read. The
 -- row lock holds the tenant in that state until the statement, or the caller's transaction, ends.
 --
--- One review can also be erased or unpublished during the wait while the tenant stays active.
--- `p_quote_review_ids` are the reviews whose text the caller read before it. `quotesCurrent` is
--- true when each of them is still published in a statement after the wait, and the caller must
--- read its quotes again when it is false. It is false whenever `installationActive` is.
+-- One review can also be erased, unpublished or edited during the wait while the tenant stays
+-- active. `p_quote_review_ids` are the reviews whose text the caller read before it, and
+-- `p_quote_revisions` the `published_revision` it read of each, in the same order.
+-- `quotesCurrent` is true when each of them is still published at that revision in a statement
+-- after the wait, and the caller must read its quotes again when it is false. A null revision
+-- only requires that the review is still published. `quotesCurrent` is false whenever
+-- `installationActive` is.
 --
 -- For an active tenant a stored variant that is still valid wins. Otherwise the candidate is
 -- stored, and a null candidate stores nothing and returns a null `variantKey`.
@@ -1123,7 +1127,8 @@ create function public.assign_checkout_cro_variant(
   p_exposed_at timestamptz,
   p_expected_lifecycle_generation bigint,
   p_shop_domain text default null,
-  p_quote_review_ids uuid[] default null
+  p_quote_review_ids uuid[] default null,
+  p_quote_revisions int[] default null
 )
 returns table (
   "variantKey" text,
@@ -1165,16 +1170,18 @@ begin
     v_active := coalesce(public.resolve_installed_shopify_tenant(p_shop_domain) = p_tenant_id, false);
   end if;
   if v_active then
-    v_quotes_current := not exists (
+    v_quotes_current := coalesce(array_length(p_quote_review_ids, 1), 0) = 0 or not exists (
       select 1
-      from unnest(p_quote_review_ids) as quoted(review_id)
-      where not exists (
-        select 1
-        from public.review r
-        where r.tenant_id = p_tenant_id
-          and r.id = quoted.review_id
-          and r.state = 'published'
-      )
+      from unnest(p_quote_review_ids, p_quote_revisions) as q(review_id, published_revision)
+      where q.review_id is not null
+        and not exists (
+          select 1
+          from public.review r
+          where r.tenant_id = p_tenant_id
+            and r.id = q.review_id
+            and r.state = 'published'
+            and (q.published_revision is null or r.published_revision = q.published_revision)
+        )
     );
     select e.variant_key into v_assigned
     from public.checkout_cro_exposure e
@@ -1219,7 +1226,7 @@ revoke all on function
   public.checkout_cro_top_quote(uuid, text[], boolean, int),
   public.read_checkout_cro_bundle(uuid, text, text[]),
   public.read_shopify_checkout_cro_bundle(text, text, text[]),
-  public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[])
+  public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[], int[])
   from public;
 
 do $$
@@ -1241,7 +1248,7 @@ begin
       public.checkout_cro_top_quote_any_5(uuid, text[]),
       public.read_checkout_cro_bundle(uuid, text, text[]),
       public.read_shopify_checkout_cro_bundle(text, text, text[]),
-      public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[])
+      public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[], int[])
       to reviews_app;
   end if;
 end;

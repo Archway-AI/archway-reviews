@@ -8,6 +8,7 @@ import { assignExperimentVariant } from "../../src/domain/checkout-cro.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { parseProfile } from "../../src/domain/reviews-profile.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
+import { createHostGraphqlRatingAdapter } from "../../src/service/host-rating-adapters.ts";
 import { createImportService } from "../../src/service/importers.ts";
 import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
@@ -32,7 +33,7 @@ const SINGLE_STATEMENT_FUNCTIONS = [
   "fetch_published_questions(uuid, text, int, int)",
   "read_checkout_cro_bundle(uuid, text, text[])",
   "read_shopify_checkout_cro_bundle(text, text, text[])",
-  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[])",
+  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[], int[])",
 ];
 
 const PILOT_PROFILE = parseProfile(
@@ -1480,12 +1481,15 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     ["renderBlocks", "erased"],
     ["renderShopifyBlocks", "erased"],
     ["renderShopifyBlocks", "unpublished"],
+    ["renderBlocks", "edited"],
+    ["renderShopifyBlocks", "edited"],
   ] as const)(
     "%s never shows a quote whose one review is %s while a cold render waits for its cart, and the tenant stays active",
     async (method, change) => {
       const shopKey = `cold-quote-${method.toLowerCase()}-${change}.myshopify.com`;
       const tenantSecret = "q".repeat(64);
       const quoteBody = "Withdrawn while the render waited.";
+      const editedBody = "Edited to one star while the render waited.";
       const tenantId = (await w.tenant(shopKey)).id;
       await installShopify(tenantId, shopKey);
       const profile = {
@@ -1570,6 +1574,18 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
           );
           await core.finalizeErasure(tenantId, reviewId);
           expect(await erasedBodies(reviewId)).toEqual([{ body: null }]);
+        } else if (change === "edited") {
+          await core.submitRevision(tenantId, reviewId, { body: editedBody, rating: 1 });
+          await w.decide(tenantId, reviewId, { action: "publish" }, lead, `edit-${shopKey}`);
+          const review = await w.pool.query(
+            `select state, published_revision as "publishedRevision",
+               published_rating as "publishedRating"
+             from review where id = $1`,
+            [reviewId],
+          );
+          expect(review.rows).toEqual([
+            { state: "published", publishedRevision: 2, publishedRating: 1 },
+          ]);
         } else {
           await w.decide(
             tenantId,
@@ -1594,6 +1610,8 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
 
         const rendered = await rendering;
         expect(JSON.stringify(rendered)).not.toContain(quoteBody);
+        expect(JSON.stringify(rendered)).not.toContain(editedBody);
+        expect(JSON.stringify(rendered)).not.toContain("publishedRevision");
         expect(rendered?.meta.experiment).toMatchObject({ variantKey: "product_quote" });
         expect(rendered?.blocks.some((block) => block.type === "quote_card")).toBe(false);
       } finally {
@@ -1723,10 +1741,227 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
 
     await sync.drainOutbox(tenantId);
     expect(hostWrites).toMatchObject([{ tenantId, productId, ratingCount: 1 }]);
-    expect(widgetWrites).toEqual([{ tenantId, productId }]);
+    expect(widgetWrites).toMatchObject([{ tenantId, productId }]);
     expect(await openJobs("sync_rating")).toBe(0);
     expect(await openJobs("rewrite_widget_metafield")).toBe(0);
     expect(await receiptCounts(tenantId)).toEqual({ syncState: 1, log: 1 });
+  });
+
+  it.each(["sync_rating", "rewrite_widget_metafield"] as const)(
+    "drainOutbox writes nothing to the host for a %s job and keeps it open when the tenant is uninstalled and reinstalled while its check waits for the outbox table",
+    async (kind) => {
+      const tenantId = (await w.tenant()).id;
+      const productId = `outbox-wait-${kind}`;
+      await published(tenantId, productId, 5);
+      const openJobs = async () =>
+        (await core.outbox(tenantId, { open: true })).filter((job) => job.kind === kind).length;
+      expect(await openJobs()).toBe(1);
+      const hostWrites: unknown[] = [];
+      const record = (write: unknown) => {
+        hostWrites.push(write);
+        return Promise.resolve();
+      };
+      const pageRead = deferred();
+      const tableLocked = deferred();
+      const sync = createRatingSyncService({
+        pool: app,
+        clock: w.clock,
+        core: {
+          outbox: async (...args) => {
+            const jobs = await core.outbox(...args);
+            pageRead.resolve();
+            await tableLocked.promise;
+            return jobs;
+          },
+          markOutboxDone: (...args) => core.markOutboxDone(...args),
+        },
+        ...(kind === "sync_rating"
+          ? { writeHostMetafields: record }
+          : { writeWidgetMetafield: record }),
+      });
+
+      const holder = await w.pool.connect();
+      try {
+        const draining = sync.drainOutbox(tenantId);
+        await pageRead.promise;
+        await holder.query("begin");
+        await holder.query("lock table outbox in access exclusive mode");
+        tableLocked.resolve();
+        await lockWait("relation", "%from outbox%");
+
+        await uninstall(tenantId);
+        await reinstall(tenantId);
+        await holder.query("commit");
+        const completed = await draining;
+        expect(hostWrites).toEqual([]);
+        expect(completed).toBe(0);
+      } finally {
+        await holder.query("rollback").catch(() => {});
+        holder.release();
+      }
+      expect(await openJobs()).toBe(1);
+      expect(await receiptCounts(tenantId)).toEqual({ syncState: 0, log: 0 });
+
+      expect(await sync.drainOutbox(tenantId)).toBe(1);
+      expect(hostWrites).toHaveLength(1);
+      expect(await openJobs()).toBe(0);
+    },
+  );
+
+  it("drainOutbox records no receipt and keeps a rating job open when the tenant is uninstalled and reinstalled during the host write, and the next drain syncs it", async () => {
+    const tenantId = (await w.tenant()).id;
+    const productId = "reinstalled-in-flight";
+    await published(tenantId, productId, 5);
+    const openRatingJobs = async () =>
+      (await core.outbox(tenantId, { open: true })).filter((job) => job.kind === "sync_rating")
+        .length;
+    const hostWrites: unknown[] = [];
+    const writing = deferred();
+    const answered = deferred();
+    const sync = createRatingSyncService({
+      pool: app,
+      clock: w.clock,
+      core,
+      writeHostMetafields: async (payload) => {
+        hostWrites.push(payload);
+        writing.resolve();
+        await answered.promise;
+      },
+    });
+
+    const draining = sync.drainOutbox(tenantId);
+    await writing.promise;
+    await uninstall(tenantId);
+    await reinstall(tenantId);
+    answered.resolve();
+    expect(await draining).toBe(0);
+    expect(hostWrites).toHaveLength(1);
+    expect(await openRatingJobs()).toBe(1);
+    expect(await receiptCounts(tenantId)).toEqual({ syncState: 0, log: 0 });
+
+    expect(await sync.drainOutbox(tenantId)).toBe(1);
+    expect(hostWrites).toHaveLength(2);
+    expect(await openRatingJobs()).toBe(0);
+    expect(await receiptCounts(tenantId)).toEqual({ syncState: 1, log: 1 });
+  });
+
+  it.each([
+    "the tenant is uninstalled and reinstalled",
+    "the publish_revision job is closed and only an unrelated widget job stays open",
+  ] as const)(
+    "drainOutbox does not call onProductSynced when %s during the widget write",
+    async (change) => {
+      const tenantId = (await w.tenant()).id;
+      const productId = `synced-guard-${change.length}`;
+      const reviewId = await published(tenantId, productId, 5);
+      await core.submitRevision(tenantId, reviewId, { body: "Edited after a week.", rating: 4 });
+      await w.decide(tenantId, reviewId, { action: "publish" }, lead, `edit-${productId}`);
+      const openWidgetJobs = async () =>
+        (await core.outbox(tenantId, { open: true })).filter(
+          (job) => job.kind === "rewrite_widget_metafield",
+        );
+      const before = await openWidgetJobs();
+      expect(before.map((job) => job.cause)).toEqual(["publish", "publish_revision"]);
+      const widgetWrites: unknown[] = [];
+      const synced: unknown[] = [];
+      const writing = deferred();
+      const answered = deferred();
+      const sync = createRatingSyncService({
+        pool: app,
+        clock: w.clock,
+        core,
+        writeWidgetMetafield: async (input) => {
+          widgetWrites.push(input.productId);
+          writing.resolve();
+          await answered.promise;
+        },
+        onProductSynced: (syncedTenantId, syncedProductId) => {
+          synced.push([syncedTenantId, syncedProductId]);
+          return Promise.resolve();
+        },
+      });
+
+      const draining = sync.drainOutbox(tenantId);
+      await writing.promise;
+      if (change === "the tenant is uninstalled and reinstalled") {
+        await uninstall(tenantId);
+        await reinstall(tenantId);
+      } else {
+        await core.markOutboxDone(
+          tenantId,
+          before.filter((job) => job.cause === "publish_revision").map((job) => job.id),
+        );
+      }
+      const stillOpen = (await openWidgetJobs()).length;
+      answered.resolve();
+      const completed = await draining;
+      expect(synced).toEqual([]);
+      expect(completed).toBe(0);
+      expect(widgetWrites).toEqual([productId]);
+      expect(await openWidgetJobs()).toHaveLength(stillOpen);
+
+      expect(await sync.drainOutbox(tenantId)).toBe(stillOpen);
+      expect(widgetWrites).toEqual([productId, productId]);
+      expect(synced).toEqual(stillOpen === 2 ? [[tenantId, productId]] : []);
+      expect(await openWidgetJobs()).toEqual([]);
+    },
+  );
+
+  it("drainOutbox sends no erased review text to the host when the tenant is redacted and reinstalled while the widget writer holds its loaded payload", async () => {
+    const tenantId = (await w.tenant()).id;
+    const productId = "730001";
+    const { reviewId, tag } = await submit(tenantId, productId, 5);
+    await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${tag}`);
+    const reviewBody = `Review ${tag} of ${productId}.`;
+    const requests: string[] = [];
+    const loadedPages: string[] = [];
+    const loaded = deferred();
+    const resumed = deferred();
+    const host = createHostGraphqlRatingAdapter({
+      resolveShopSession: () =>
+        Promise.resolve({
+          graphqlEndpoint: "https://widget-race.myshopify.com/admin/api/{version}/graphql.json",
+          accessToken: "token",
+        }),
+      fetchImpl: (_url, init) => {
+        requests.push(String(init?.body));
+        return Promise.resolve(
+          Response.json({ data: { metafieldsSet: { metafields: [], userErrors: [] } } }),
+        );
+      },
+      loadWidgetPayload: async (input) => {
+        const page = await reads.productPage(input.tenantId, input.productId, {
+          mediaUrlFor: (id) => `https://media.example/${id}`,
+        });
+        loadedPages.push(JSON.stringify(page));
+        loaded.resolve();
+        await resumed.promise;
+        return page;
+      },
+    });
+    const sync = createRatingSyncService({
+      pool: app,
+      clock: w.clock,
+      core,
+      writeWidgetMetafield: host.toRatingSyncDeps().writeWidgetMetafield,
+    });
+
+    const draining = sync.drainOutbox(tenantId);
+    await loaded.promise;
+    expect(loadedPages).toHaveLength(1);
+    expect(loadedPages[0]).toContain(reviewBody);
+
+    await uninstall(tenantId);
+    expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+    expect(await redactInBatchesOfOne(tenantId)).toBe(true);
+    expect(await erasedBodies(reviewId)).toEqual([{ body: null }]);
+    expect(await core.outbox(tenantId, { open: true })).toEqual([]);
+    await reinstall(tenantId);
+    resumed.resolve();
+
+    const completed = await draining;
+    expect(requests).toEqual([]);
+    expect(completed).toBe(0);
   });
 
   it("returns no checkout bundle row for a tenant that is unknown, uninstalled, asked to redact or redacted", async () => {

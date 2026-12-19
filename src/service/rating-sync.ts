@@ -2,8 +2,8 @@ import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import {
-  anyOutboxJobOpen,
   DEFAULT_OUTBOX_LIST_LIMIT,
+  isInstallationOutboxWorkWanted,
   maxOpenOutboxId,
   type OutboxJob,
 } from "../store/outbox.ts";
@@ -36,10 +36,16 @@ export interface RatingSyncServiceDeps {
   readonly clock: Clock;
   readonly core: Pick<ReviewCore, "outbox" | "markOutboxDone">;
   readonly writeHostMetafields?: (payload: HostMetafieldWritePayload) => Promise<void>;
+  /**
+   * Writes the product's widget data to the host. `confirmSend` resolves to whether the write is
+   * still wanted. A writer that waits between loading the data and sending it must ask right
+   * before it sends, and resolve to `false` without sending when the answer is no.
+   */
   readonly writeWidgetMetafield?: (input: {
     readonly tenantId: string;
     readonly productId: string;
-  }) => Promise<void>;
+    readonly confirmSend?: () => Promise<boolean>;
+  }) => Promise<boolean | void>;
   readonly purgeCdn?: ((surrogateKeys: readonly string[]) => Promise<void>) & {
     readonly maxTagsPerRequest?: number;
   };
@@ -47,9 +53,14 @@ export interface RatingSyncServiceDeps {
   /**
    * Rewrites host copies of a product's review content after an erasure or a change to a
    * published review. Runs with the product's `rewrite_widget_metafield` jobs, which stay open
-   * until it resolves.
+   * until it resolves, and when it resolves to `false`. `confirmSend` resolves to whether the
+   * rewrite is still wanted, as for `writeWidgetMetafield`.
    */
-  readonly onProductSynced?: (tenantId: string, productId: string) => Promise<void>;
+  readonly onProductSynced?: (
+    tenantId: string,
+    productId: string,
+    confirmSend?: () => Promise<boolean>,
+  ) => Promise<boolean | void>;
 }
 
 export interface RatingSyncService {
@@ -62,7 +73,8 @@ export interface RatingSyncService {
    * The sync belongs to the installation that was active when it was called. If the tenant was
    * uninstalled, redacted or reinstalled while the sync waited its turn, the host is not written.
    * If that happened while the host write was in flight, no receipt is recorded, so a late host
-   * response cannot write rows back after redaction. The host write holds no tenant row lock.
+   * response cannot write rows back after redaction, and a drain keeps the job open. The host
+   * write holds no tenant row lock.
    */
   syncProductRating(tenantId: string, productId: string): Promise<HostMetafieldWritePayload>;
   /**
@@ -71,8 +83,9 @@ export interface RatingSyncService {
    *
    * A page of jobs belongs to the installation that was active before the page was read. If the
    * tenant was uninstalled, redacted or reinstalled since, the host is not written for the
-   * page's rating and widget jobs and they stay open, unless a redaction closed them. The next
-   * drain of an active tenant attempts the open ones again.
+   * page's rating and widget jobs and they stay open, unless a redaction closed them. The same
+   * holds for a job whose host write was in flight when that happened. The next drain of an
+   * active tenant attempts the open ones again.
    */
   drainOutbox(
     tenantId: string,
@@ -119,19 +132,16 @@ function sameInstallation(
 
 /**
  * Whether a host write for the installation `expected` is still wanted: the tenant is still at
- * that installation and, with `jobIds`, one of those outbox jobs is still open. A redaction
- * closes a tenant's jobs.
+ * that installation and, with `jobIds`, one of those outbox jobs is still open.
  */
-async function stillWanted(
-  db: Db,
+function checkOutboxStillWanted(
+  db: Pick<Db, "query">,
   tenantId: string,
   expected: TenantStateWithGeneration | undefined,
   jobIds?: readonly string[],
 ): Promise<boolean> {
-  return (
-    sameInstallation(expected, await readTenantStateWithGeneration(db, tenantId)) &&
-    (jobIds === undefined || (await anyOutboxJobOpen(db, tenantId, jobIds)))
-  );
+  if (expected?.state !== "active") return Promise.resolve(false);
+  return isInstallationOutboxWorkWanted(db, tenantId, expected.lifecycleGeneration, jobIds ?? null);
 }
 
 async function recordSyncReceipt(
@@ -172,7 +182,8 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
 
   /**
    * The sync for the installation `expected`, which the caller read before any wait. `synced`
-   * is false when the host write was skipped because it is no longer wanted.
+   * is false when the host write was skipped because it is no longer wanted, or when the tenant
+   * left that installation during the host write.
    */
   function syncForInstallation(
     tenantId: string,
@@ -196,14 +207,15 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         };
         const { writeHostMetafields } = deps;
         if (!writeHostMetafields) return { payload, synced: true };
-        if (!(await stillWanted(db, tenantId, expected, openJobIds))) {
+        if (!(await checkOutboxStillWanted(db, tenantId, expected, openJobIds))) {
           return { payload, synced: false };
         }
 
         await writeHostMetafields(payload);
-        if (sameInstallation(expected, await lockTenantStateWithGeneration(db, tenantId))) {
-          await recordSyncReceipt(db, payload, now);
+        if (!sameInstallation(expected, await lockTenantStateWithGeneration(db, tenantId))) {
+          return { payload, synced: false };
         }
+        await recordSyncReceipt(db, payload, now);
         return { payload, synced: true };
       }),
     );
@@ -330,14 +342,19 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
               (job) => job.cause === "erase" || job.cause === "publish_revision",
             );
             const synced = changed.length > 0 ? onProductSynced : undefined;
-            await runGroup(writeWidgetMetafield ? all : changed, async (ids) => {
-              const wanted = await withTenantTransaction(pool, tenantId, (db) =>
-                stillWanted(db, tenantId, expected, ids),
+            const confirmOpen = (ids: readonly string[]) => () =>
+              withTenantTransaction(pool, tenantId, (db) =>
+                checkOutboxStillWanted(db, tenantId, expected, ids),
               );
-              if (!wanted) return false;
-              await writeWidgetMetafield?.({ tenantId, productId });
-              await synced?.(tenantId, productId);
-              return true;
+            await runGroup(writeWidgetMetafield ? all : changed, async (ids) => {
+              const confirmSend = confirmOpen(ids);
+              if (!(await confirmSend())) return false;
+              const written = await writeWidgetMetafield?.({ tenantId, productId, confirmSend });
+              if (written === false) return false;
+              if (!synced) return true;
+              const confirmChanged = confirmOpen(changed.map((job) => job.id));
+              if (!(await confirmChanged())) return false;
+              return (await synced(tenantId, productId, confirmChanged)) !== false;
             });
           }
         }

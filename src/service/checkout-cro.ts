@@ -266,6 +266,10 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
             ),
           );
         if (!locked && !selfContained) return undefined;
+        const quoted = new Map<string, number | null>();
+        for (const quote of quotes.values()) {
+          if (quote) quoted.set(quote.reviewId, quote.publishedRevision ?? null);
+        }
         const assigned = await assignCheckoutVariant(db, {
           tenantId,
           experimentId: runningExp.experimentId,
@@ -286,9 +290,8 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
           exposedAt: now,
           expectedLifecycleGeneration: bundle.lifecycleGeneration,
           shopDomain: "shopDomain" in subject ? subject.shopDomain : null,
-          quoteReviewIds: [
-            ...new Set([...quotes.values()].flatMap((quote) => (quote ? [quote.reviewId] : []))),
-          ],
+          quoteReviewIds: [...quoted.keys()],
+          quoteRevisions: [...quoted.values()],
         });
         if (!assigned.installationActive) return "installation_inactive";
         if (!assigned.quotesCurrent) {

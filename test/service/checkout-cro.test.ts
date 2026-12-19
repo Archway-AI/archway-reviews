@@ -361,6 +361,7 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
         expectedLifecycleGeneration: "1",
         shopDomain: null,
         quoteReviewIds: [],
+        quoteRevisions: [],
       });
     const stored = async () => {
       const { rows } = await w.pool.query<{ variantKey: string; exposedAt: Date }>(

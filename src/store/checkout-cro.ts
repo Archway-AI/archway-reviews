@@ -429,9 +429,11 @@ export async function readCheckoutAssignment(
  * `installationActive` is false: the tenant was uninstalled, redacted or reinstalled since the
  * caller's read, and the caller must discard that read.
  *
- * `quoteReviewIds` are the reviews whose text the caller read before the wait. `quotesCurrent` is
- * false when one of them is no longer published after it, and the caller must read its quotes
- * again. It is also false when `installationActive` is.
+ * `quoteReviewIds` are the reviews whose text the caller read before the wait, and
+ * `quoteRevisions` the published revision it read of each, in the same order. `quotesCurrent` is
+ * false when one of them is no longer published at that revision after it, and the caller must
+ * read its quotes again. A null revision only requires a published review. `quotesCurrent` is
+ * also false when `installationActive` is.
  *
  * `public.assign_checkout_cro_variant` sets `app.tenant_id` for itself, so this runs on a pool
  * without a transaction, or inside a transaction already scoped to `tenantId`.
@@ -451,6 +453,7 @@ export async function assignCheckoutVariant(
     readonly expectedLifecycleGeneration: string;
     readonly shopDomain: string | null;
     readonly quoteReviewIds: readonly string[];
+    readonly quoteRevisions: readonly (number | null)[];
   },
 ): Promise<{
   readonly variantKey: string | null;
@@ -464,7 +467,7 @@ export async function assignCheckoutVariant(
     installationActive: boolean;
     quotesCurrent: boolean;
   }>(
-    "select * from public.assign_checkout_cro_variant($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+    "select * from public.assign_checkout_cro_variant($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     [
       input.tenantId,
       JSON.stringify([input.tenantId, input.experimentId, input.cartToken]),
@@ -479,6 +482,7 @@ export async function assignCheckoutVariant(
       input.expectedLifecycleGeneration,
       input.shopDomain,
       input.quoteReviewIds,
+      input.quoteRevisions,
     ],
   );
   return requiredRow(rows);

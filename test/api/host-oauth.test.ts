@@ -673,7 +673,7 @@ it("refreshes expiring Shopify grants via custody CAS and shares the canonical O
         rows: [{ shopDomain: shop, deployment: "123456789" }],
       };
     }
-    if (sql.includes("select exists")) return { rowCount: 1, rows: [{ open: true }] };
+    if (sql.includes("select exists")) return { rowCount: 1, rows: [{ wanted: true }] };
     if (sql.includes("from outbox")) {
       return {
         rowCount: 1,
@@ -806,7 +806,7 @@ it("refuses a stored Shopify install whose shop domain does not parse, before an
     if (sql.includes("from host_install")) {
       return { rowCount: 1, rows: [{ shopDomain: "attacker.example/x", deployment: "123456789" }] };
     }
-    if (sql.includes("select exists")) return { rowCount: 1, rows: [{ open: true }] };
+    if (sql.includes("select exists")) return { rowCount: 1, rows: [{ wanted: true }] };
     if (sql.includes("from outbox")) {
       return {
         rowCount: 1,
