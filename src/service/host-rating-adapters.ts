@@ -211,9 +211,15 @@ export interface HostGraphqlRatingAdapterDeps {
 }
 
 export interface HostGraphqlRatingAdapter {
+  /**
+   * `confirmSend` is asked once the session is loaded, right before each request to the host.
+   * When it resolves to `false` that request and the ones after it are not sent, and the result
+   * has `skipped`.
+   */
   writeHostMetafields(
     payload: HostMetafieldWriteInput,
-  ): Promise<{ readonly compareDigest: string | null }>;
+    options?: { readonly confirmSend?: () => Promise<boolean> },
+  ): Promise<{ readonly compareDigest: string | null; readonly skipped?: true }>;
   /** Resolves to `false` when `confirmSend` refused the write, and to `true` once it is sent. */
   writeWidgetMetafield(input: WidgetMetafieldInput): Promise<boolean>;
   /** The callbacks typed exactly as `createRatingSyncService` expects them. */
@@ -244,14 +250,18 @@ export function createHostGraphqlRatingAdapter(
   }
 
   const adapter: Omit<HostGraphqlRatingAdapter, "toRatingSyncDeps"> = {
-    async writeHostMetafields(payload) {
+    async writeHostMetafields(payload, options) {
       if (!Number.isSafeInteger(payload.ratingCount) || payload.ratingCount < 0) {
         throw new HostAdapterError("invalid_payload", "ratingCount must be a non-negative integer");
       }
       const session = await requireSession(deps.resolveShopSession, payload.tenantId);
       const ownerId = toProductGid(payload.productId, session.productGidPrefix);
+      const refused = async () =>
+        options?.confirmSend !== undefined && !(await options.confirmSend());
+      const skipped = { compareDigest: null, skipped: true } as const;
 
       if (payload.ratingJson === null) {
+        if (await refused()) return skipped;
         // Zero published reviews: clear `reviews.rating` (a "0.0" rating is outside 1.0–5.0 and
         // invalid) and publish an explicit zero count.
         const data = await postAdminGraphql<MetafieldsDeleteData>(
@@ -262,6 +272,7 @@ export function createHostGraphqlRatingAdapter(
           { metafields: [{ ownerId, namespace: RATING_NAMESPACE, key: "rating" }] },
         );
         assertNoUserErrors("metafieldsDelete", data.metafieldsDelete);
+        if (await refused()) return skipped;
         await metafieldsSet(session, [
           {
             ownerId,
@@ -274,6 +285,7 @@ export function createHostGraphqlRatingAdapter(
         return { compareDigest: null };
       }
 
+      if (await refused()) return skipped;
       const written = await metafieldsSet(session, [
         {
           ownerId,
@@ -328,9 +340,8 @@ export function createHostGraphqlRatingAdapter(
   return {
     ...adapter,
     toRatingSyncDeps: () => ({
-      writeHostMetafields: async (payload) => {
-        await adapter.writeHostMetafields(payload);
-      },
+      writeHostMetafields: async (payload, options) =>
+        (await adapter.writeHostMetafields(payload, options)).skipped !== true,
       writeWidgetMetafield: (input) => adapter.writeWidgetMetafield(input),
     }),
   };

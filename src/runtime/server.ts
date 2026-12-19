@@ -90,7 +90,7 @@ import {
   type WebhookTransport,
 } from "../service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   findActiveTenantByPublicKey,
@@ -859,7 +859,7 @@ export function composeReviewsApp(
   async function rewriteShopAppForProduct(
     tenantId: string,
     productId: string,
-    confirmSend?: () => Promise<boolean>,
+    confirmSend?: (db?: Db) => Promise<boolean>,
   ): Promise<boolean> {
     if (!shopAppSync) return true;
     try {
@@ -870,12 +870,12 @@ export function composeReviewsApp(
       );
       return sync.skipped !== true;
     } catch (error) {
-      if (error instanceof HostAdapterError && error.code === "no_session") return true;
+      if (error instanceof ReviewError && error.code === "invalid_command") return true;
       if (
-        error instanceof ReviewError &&
-        (error.code === "invalid_command" || error.code === "illegal_transition")
+        (error instanceof HostAdapterError && error.code === "no_session") ||
+        (error instanceof ReviewError && error.code === "illegal_transition")
       ) {
-        return true;
+        return confirmSend ? await confirmSend() : true;
       }
       throw error;
     }

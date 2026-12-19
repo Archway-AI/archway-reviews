@@ -35,12 +35,16 @@ export interface RatingSyncServiceDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly core: Pick<ReviewCore, "outbox" | "markOutboxDone">;
-  readonly writeHostMetafields?: (payload: HostMetafieldWritePayload) => Promise<void>;
   /**
-   * Writes the product's widget data to the host. `confirmSend` resolves to whether the write is
-   * still wanted. A writer that waits between loading the data and sending it must ask right
-   * before it sends, and resolve to `false` without sending when the answer is no.
+   * Writes the product's rating to the host. `confirmSend` resolves to whether the write is
+   * still wanted. A writer that waits before it sends must ask right before each request, and
+   * resolve to `false` without sending when the answer is no.
    */
+  readonly writeHostMetafields?: (
+    payload: HostMetafieldWritePayload,
+    options?: { readonly confirmSend?: () => Promise<boolean> },
+  ) => Promise<boolean | void>;
+  /** Writes the product's widget data to the host. `confirmSend` is as for `writeHostMetafields`. */
   readonly writeWidgetMetafield?: (input: {
     readonly tenantId: string;
     readonly productId: string;
@@ -54,12 +58,13 @@ export interface RatingSyncServiceDeps {
    * Rewrites host copies of a product's review content after an erasure or a change to a
    * published review. Runs with the product's `rewrite_widget_metafield` jobs, which stay open
    * until it resolves, and when it resolves to `false`. `confirmSend` resolves to whether the
-   * rewrite is still wanted, as for `writeWidgetMetafield`.
+   * rewrite is still wanted, as for `writeWidgetMetafield`. A caller that holds a transaction of
+   * this pool for the tenant passes its client, so the check takes no second connection.
    */
   readonly onProductSynced?: (
     tenantId: string,
     productId: string,
-    confirmSend?: () => Promise<boolean>,
+    confirmSend?: (db?: Db) => Promise<boolean>,
   ) => Promise<boolean | void>;
 }
 
@@ -130,20 +135,6 @@ function sameInstallation(
   );
 }
 
-/**
- * Whether a host write for the installation `expected` is still wanted: the tenant is still at
- * that installation and, with `jobIds`, one of those outbox jobs is still open.
- */
-function checkOutboxStillWanted(
-  db: Pick<Db, "query">,
-  tenantId: string,
-  expected: TenantStateWithGeneration | undefined,
-  jobIds?: readonly string[],
-): Promise<boolean> {
-  if (expected?.state !== "active") return Promise.resolve(false);
-  return isInstallationOutboxWorkWanted(db, tenantId, expected.lifecycleGeneration, jobIds ?? null);
-}
-
 async function recordSyncReceipt(
   db: Db,
   payload: HostMetafieldWritePayload,
@@ -181,6 +172,23 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
   const pendingDrains = new Map<string, { afterId: string; throughId: string }>();
 
   /**
+   * Whether a host write for the installation `expected` is still wanted: the tenant is still at
+   * that installation and, with `jobIds`, one of those outbox jobs is still open.
+   */
+  function checkOutboxStillWanted(
+    tenantId: string,
+    expected: TenantStateWithGeneration | undefined,
+    jobIds?: readonly string[],
+    db?: Pick<Db, "query">,
+  ): Promise<boolean> {
+    if (expected?.state !== "active") return Promise.resolve(false);
+    const { lifecycleGeneration } = expected;
+    const ask = (client: Pick<Db, "query">) =>
+      isInstallationOutboxWorkWanted(client, tenantId, lifecycleGeneration, jobIds ?? null);
+    return db ? ask(db) : withTenantTransaction(pool, tenantId, ask);
+  }
+
+  /**
    * The sync for the installation `expected`, which the caller read before any wait. `synced`
    * is false when the host write was skipped because it is no longer wanted, or when the tenant
    * left that installation during the host write.
@@ -207,11 +215,12 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         };
         const { writeHostMetafields } = deps;
         if (!writeHostMetafields) return { payload, synced: true };
-        if (!(await checkOutboxStillWanted(db, tenantId, expected, openJobIds))) {
+        const confirmSend = () => checkOutboxStillWanted(tenantId, expected, openJobIds, db);
+        if (!(await confirmSend())) return { payload, synced: false };
+
+        if ((await writeHostMetafields(payload, { confirmSend })) === false) {
           return { payload, synced: false };
         }
-
-        await writeHostMetafields(payload);
         if (!sameInstallation(expected, await lockTenantStateWithGeneration(db, tenantId))) {
           return { payload, synced: false };
         }
@@ -342,19 +351,18 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
               (job) => job.cause === "erase" || job.cause === "publish_revision",
             );
             const synced = changed.length > 0 ? onProductSynced : undefined;
-            const confirmOpen = (ids: readonly string[]) => () =>
-              withTenantTransaction(pool, tenantId, (db) =>
-                checkOutboxStillWanted(db, tenantId, expected, ids),
-              );
+            const confirmOpen = (ids: readonly string[]) => (db?: Db) =>
+              checkOutboxStillWanted(tenantId, expected, ids, db);
             await runGroup(writeWidgetMetafield ? all : changed, async (ids) => {
               const confirmSend = confirmOpen(ids);
               if (!(await confirmSend())) return false;
               const written = await writeWidgetMetafield?.({ tenantId, productId, confirmSend });
               if (written === false) return false;
-              if (!synced) return true;
+              if (!synced) return confirmSend();
               const confirmChanged = confirmOpen(changed.map((job) => job.id));
               if (!(await confirmChanged())) return false;
-              return (await synced(tenantId, productId, confirmChanged)) !== false;
+              if ((await synced(tenantId, productId, confirmChanged)) === false) return false;
+              return confirmChanged();
             });
           }
         }

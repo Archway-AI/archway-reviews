@@ -6,7 +6,7 @@ import { ReviewError } from "../domain/errors.ts";
 import type { ImportSource, NormalizedImportRow } from "../domain/import-key.ts";
 import { isRecord } from "../domain/policy.ts";
 import { insiderLabel } from "../domain/syndication-feed.ts";
-import { requiredRow, withTenantTransaction } from "../store/db.ts";
+import { requiredRow, withTenantTransaction, type Db } from "../store/db.ts";
 import { assertTenantActive } from "../store/tenants.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -161,13 +161,13 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
   return {
     /**
      * Writes the product's Shop App sync metafield. Rejects rather than report a false write.
-     * `confirmSend` is asked right before the host is written. When it resolves to `false`
-     * nothing is sent and the result has `skipped`.
+     * `confirmSend` is asked right before the host is written, with the client of the open
+     * transaction. When it resolves to `false` nothing is sent and the result has `skipped`.
      */
     syncProductReviewsToShopApp(
       tenantId: string,
       productId: string,
-      options: { readonly confirmSend?: () => Promise<boolean> } = {},
+      options: { readonly confirmSend?: (db?: Db) => Promise<boolean> } = {},
     ): Promise<{
       readonly productId: string;
       readonly reviewCount: number;
@@ -250,7 +250,7 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
             })),
           });
 
-          if (options.confirmSend && !(await options.confirmSend())) {
+          if (options.confirmSend && !(await options.confirmSend(db))) {
             return { productId: canonicalId, reviewCount, skipped: true };
           }
           const data = await postAdminGraphql<{

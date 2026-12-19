@@ -58,6 +58,8 @@ function deferred() {
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
 
+const confirmSendAnswering = (wanted: boolean) => () => Promise.resolve(wanted);
+
 function metafieldsInput(call: Call | undefined): Record<string, unknown>[] {
   ok(call);
   return call.body.variables?.metafields as Record<string, unknown>[];
@@ -208,6 +210,48 @@ describe("createHostGraphqlRatingAdapter", () => {
     ]);
     // Never an out-of-range "0.0" rating.
     expect(JSON.stringify(calls)).not.toContain("0.0");
+  });
+
+  it("asks confirmSend before each rating request and sends none after a refusal", async () => {
+    const { calls, fetchImpl } = recordingFetch((call) =>
+      call.body.query?.includes("metafieldsDelete")
+        ? json({ data: { metafieldsDelete: { deletedMetafields: [], userErrors: [] } } })
+        : json({ data: { metafieldsSet: { metafields: [], userErrors: [] } } }),
+    );
+    const adapter = createHostGraphqlRatingAdapter({
+      resolveShopSession: async () => SESSION,
+      fetchImpl,
+    });
+    const rated = {
+      tenantId: TENANT,
+      productId: "42",
+      ratingJson: JSON.stringify({ value: "4.0", scale_min: "1.0", scale_max: "5.0" }),
+      ratingCount: 1,
+    };
+    const unrated = { ...rated, ratingJson: null, ratingCount: 0 };
+    const skipped = { compareDigest: null, skipped: true };
+    const refuse = confirmSendAnswering(false);
+
+    expect(await adapter.writeHostMetafields(rated, { confirmSend: refuse })).toEqual(skipped);
+    expect(await adapter.writeHostMetafields(unrated, { confirmSend: refuse })).toEqual(skipped);
+    expect(
+      await adapter.toRatingSyncDeps().writeHostMetafields(rated, { confirmSend: refuse }),
+    ).toBe(false);
+    expect(calls).toEqual([]);
+
+    const answers = [true, false];
+    const refuseSecond = () => Promise.resolve(answers.shift() === true);
+    expect(await adapter.writeHostMetafields(unrated, { confirmSend: refuseSecond })).toEqual(
+      skipped,
+    );
+    expect(calls.map((call) => call.body.query?.includes("metafieldsDelete"))).toEqual([true]);
+
+    expect(
+      await adapter
+        .toRatingSyncDeps()
+        .writeHostMetafields(rated, { confirmSend: confirmSendAnswering(true) }),
+    ).toBe(true);
+    expect(calls).toHaveLength(2);
   });
 
   it("writes the $app:reviews widget_payload JSON metafield (direct or via loader)", async () => {
