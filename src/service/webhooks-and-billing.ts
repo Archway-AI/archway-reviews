@@ -574,6 +574,16 @@ export function createBillingService(deps: {
     },
 
     /**
+     * The plan for a subscription row that the caller already read without a lock. Null is a
+     * tenant with no row, which is on the default plan.
+     */
+    entitlementsForSubscription(
+      subscription: { readonly planTier: PlanTier; readonly status: SubscriptionStatus } | null,
+    ): TenantEntitlements {
+      return resolveEntitlements(subscription ?? DEFAULT_SUBSCRIPTION);
+    },
+
+    /**
      * Applies an authoritative status from the host (Shopify `app_subscriptions/update` webhook or
      * an admin sync). `status` accepts our values or Shopify's `AppSubscriptionStatus` enum.
      *

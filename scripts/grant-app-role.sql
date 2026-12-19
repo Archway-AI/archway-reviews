@@ -56,4 +56,21 @@ begin
     public.resolve_video_asset_tenant(text, text),
     public.shared_readable_products()
     to reviews_app;
+  -- The one-statement hot reads and the cold-cart variant assignment. Each is SECURITY INVOKER:
+  -- it runs as reviews_app under FORCE row level security, scoped to the tenant it is called for.
+  grant execute on function
+    public.fetch_product_page_bundle(uuid, text, timestamptz, uuid, int),
+    public.product_feeding_groups(uuid, text),
+    public.fetch_product_group_rollup(uuid, text),
+    public.fetch_shared_product_reviews(uuid, text, int, int),
+    public.fetch_published_questions(uuid, text, int, int),
+    public.checkout_cro_top_quote(uuid, text[], boolean, int),
+    public.checkout_cro_top_quote_verified_4(uuid, text[]),
+    public.checkout_cro_top_quote_verified_5(uuid, text[]),
+    public.checkout_cro_top_quote_any_4(uuid, text[]),
+    public.checkout_cro_top_quote_any_5(uuid, text[]),
+    public.read_checkout_cro_bundle(uuid, text, text[]),
+    public.read_shopify_checkout_cro_bundle(text, text, text[]),
+    public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz)
+    to reviews_app;
 end $$;

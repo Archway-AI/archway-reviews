@@ -1,5 +1,9 @@
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
+import {
+  parseCheckoutBlockRenderRequest,
+  type CheckoutBlockRenderRequest,
+} from "../domain/checkout-cro.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { verifyShopifySessionToken } from "../domain/shopify-session-token.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
@@ -81,12 +85,22 @@ export function createShopifyCheckoutBlocksHandler(deps: ShopifyCheckoutBlocksHa
     });
     if (!verified.ok) return unauthorized();
     try {
-      const tenantId = await installedTenant(deps.pool, verified.shopDomain);
-      if (!tenantId) return unauthorized();
+      const refuseInstalledShop = async (status: number, error: string) =>
+        (await installedTenant(deps.pool, verified.shopDomain))
+          ? respond(status, { error })
+          : unauthorized();
       const parsed = await readBody(request);
       if (parsed.error)
-        return respond(parsed.error === "payload_too_large" ? 413 : 400, { error: parsed.error });
-      const rendered = await deps.cro.renderBlocks(tenantId, parsed.body);
+        return refuseInstalledShop(parsed.error === "payload_too_large" ? 413 : 400, parsed.error);
+      let renderRequest: CheckoutBlockRenderRequest;
+      try {
+        renderRequest = parseCheckoutBlockRenderRequest(parsed.body);
+      } catch (error) {
+        if (!(error instanceof ReviewError)) throw error;
+        return refuseInstalledShop(error.code === "not_found" ? 404 : 400, error.code);
+      }
+      const rendered = await deps.cro.renderShopifyBlocks(verified.shopDomain, renderRequest);
+      if (!rendered) return unauthorized();
       const experiment = rendered.meta.experiment;
       const cartAttributes = experiment
         ? {

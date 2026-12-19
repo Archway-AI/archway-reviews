@@ -45,18 +45,6 @@ const base = parseProfile(
 const pilot = { ...base, host: { ...base.host, kind: "shopify", shopDomain: shop } };
 const experiment = pilot.checkoutCro.experiments[0]!;
 
-const WARM_RENDER_STEPS = [
-  "resolve_installed_shopify_tenant",
-  "begin",
-  "set_config",
-  "tenant_billing_subscription",
-  "tenant_profile_revision",
-  "review_revision",
-  "commit",
-];
-const warmRenderStep = (statement: string) =>
-  WARM_RENDER_STEPS.find((marker) => statement.includes(marker));
-
 describe("Shopify checkout render bridge", () => {
   let w: World;
   let tenantId: string;
@@ -191,7 +179,7 @@ describe("Shopify checkout render bridge", () => {
     expect(await response.json()).toMatchObject({ cartAttributes: {} });
   });
 
-  it("renders a warm cart in one tenant lookup and one transaction that reads the plan without waiting on its lock", async () => {
+  it("renders a warm cart in one statement and a cold cart in two, without waiting on the plan's row lock", async () => {
     const pool = new pg.Pool({ connectionString: w.pool.options.connectionString, max: 2 });
     const holder = await w.pool.connect();
     try {
@@ -202,7 +190,7 @@ describe("Shopify checkout render bridge", () => {
           ...w,
           pool,
           tenantSecret: () => tenantSecret,
-          getEntitlementsInTx: (db, id) => billing.entitlementsReadOnlyInTx(db, id),
+          entitlementsForSubscription: billing.entitlementsForSubscription,
         }),
         pool,
         clock: w.clock,
@@ -250,8 +238,27 @@ describe("Shopify checkout render bridge", () => {
       expect(await response.json()).toMatchObject({
         blocks: [{ type: "rating_banner" }, { type: "quote_card", matchedProductId: "book" }],
       });
-      expect(checkouts).toBe(2);
-      expect(statements.map(warmRenderStep)).toEqual(WARM_RENDER_STEPS);
+      expect(checkouts).toBe(1);
+      expect(statements).toEqual([
+        expect.stringContaining("public.read_shopify_checkout_cro_bundle("),
+      ]);
+
+      statements.length = 0;
+      const coldRender = await gated(
+        new Request(endpoint, {
+          method: "POST",
+          headers: { origin, authorization: "Bearer " + token() },
+          body: JSON.stringify({ ...cart, cartToken: "cold-" + cartToken }),
+        }),
+      );
+      expect(coldRender.status).toBe(200);
+      expect(await coldRender.json()).toMatchObject({
+        cartAttributes: { checkout_experiments: expect.stringContaining(experimentId) },
+      });
+      expect(statements).toEqual([
+        expect.stringContaining("public.read_shopify_checkout_cro_bundle("),
+        expect.stringContaining("public.assign_checkout_cro_variant("),
+      ]);
 
       await billing.recordSubscriptionUpdate(tenantId, { planTier: "scale", status: "cancelled" });
       expect(await (await render()).json()).toMatchObject({ blocks: [], cartAttributes: {} });
@@ -267,18 +274,7 @@ describe("Shopify checkout render bridge", () => {
           planTier: "scale",
           status: "active",
         });
-        expect(() =>
-          createCheckoutCroService({
-            ...w,
-            pool: oneClientPool,
-            tenantSecret: () => tenantSecret,
-            getEntitlements: async (id) =>
-              (await oneClientBilling.getSubscription(id)).entitlements,
-            getEntitlementsInTx: (db, id) => oneClientBilling.entitlementsReadOnlyInTx(db, id),
-          }),
-        ).toThrow("checkout_cro_entitlements_hook_conflict");
-
-        for (const hooks of [
+        const hookChoices = [
           {
             getEntitlements: async (id: string) =>
               (await oneClientBilling.getSubscription(id)).entitlements,
@@ -287,7 +283,25 @@ describe("Shopify checkout render bridge", () => {
             getEntitlementsInTx: (db: pg.PoolClient, id: string) =>
               oneClientBilling.entitlementsReadOnlyInTx(db, id),
           },
-        ]) {
+          { entitlementsForSubscription: oneClientBilling.entitlementsForSubscription },
+        ];
+        for (const [first, second] of [
+          [0, 1],
+          [0, 2],
+          [1, 2],
+        ] as const) {
+          expect(() =>
+            createCheckoutCroService({
+              ...w,
+              pool: oneClientPool,
+              tenantSecret: () => tenantSecret,
+              ...hookChoices[first],
+              ...hookChoices[second],
+            }),
+          ).toThrow("checkout_cro_entitlements_hook_conflict");
+        }
+
+        for (const hooks of hookChoices) {
           const singlePoolCro = createCheckoutCroService({
             ...w,
             pool: oneClientPool,

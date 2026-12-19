@@ -25,6 +25,8 @@ describe("loadtest CLI options", () => {
       jsonOut: null,
       suites: ["soak", "isolation", "blackbox", "production"],
       soakSeconds: null,
+      workers: 1,
+      clients: 32,
     });
   });
 
@@ -40,7 +42,16 @@ describe("loadtest CLI options", () => {
       jsonOut: "out.json",
       suites: ["soak", "production"],
       soakSeconds: 30,
+      workers: 1,
+      clients: 32,
     });
+  });
+
+  it("reads the HTTP worker count and the soak's virtual clients", () => {
+    expect(
+      parseCliOptions([`--database-url=${URL}`, "--workers=4", "--clients=64"], {}),
+    ).toMatchObject({ workers: 4, clients: 64 });
+    expect(parseCliOptions([`--database-url=${URL}`, "--workers=32"], {}).workers).toBe(32);
   });
 
   it.each([
@@ -55,6 +66,13 @@ describe("loadtest CLI options", () => {
     [[`--database-url=${URL}`, "--suites="]],
     [[`--database-url=${URL}`, "--suites=,"]],
     [[`--database-url=${URL}`, "--soak-seconds=0"]],
+    [[`--database-url=${URL}`, "--workers=0"]],
+    [[`--database-url=${URL}`, "--workers=33"]],
+    [[`--database-url=${URL}`, "--workers=2.5"]],
+    [[`--database-url=${URL}`, "--workers="]],
+    [[`--database-url=${URL}`, "--clients=0"]],
+    [[`--database-url=${URL}`, "--clients=30"]],
+    [[`--database-url=${URL}`, "--clients=260"]],
     [[`--database-url=${URL}`, "--unknown=1"]],
     [[`--database-url=${URL}`, "positional"]],
   ])("refuses %j", (argv) => {

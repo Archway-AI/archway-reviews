@@ -192,12 +192,10 @@ export function createPublicReads(
     async productPage(tenantId, productId, options) {
       const limit = Math.min(Math.max(options.limit ?? DEFAULT_PAGE, 1), MAX_PAGE);
       const after = options.cursor === undefined ? undefined : decodeCursor(options.cursor);
-      const { rows, summary } = await withTenantTransaction(pool, tenantId, (db) =>
-        productPageBundle(db, tenantId, productId, {
-          limit: limit + 1,
-          after,
-        }),
-      );
+      const { rows, summary } = await productPageBundle(pool, tenantId, productId, {
+        limit: limit + 1,
+        after,
+      });
       const page = rows.slice(0, limit);
       const last = page.at(-1);
       return {

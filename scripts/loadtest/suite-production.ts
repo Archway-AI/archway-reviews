@@ -111,6 +111,7 @@ function productionEnv(environment: Environment, port: number): Record<string, s
     MEDIA_S3_ACCESS_KEY_ID: "LOADTESTACCESSKEY",
     MEDIA_S3_SECRET_ACCESS_KEY: secret(),
     WORKER_INTERVAL_MS: "600000",
+    ...(environment.httpWorkers > 1 ? { HTTP_WORKERS: String(environment.httpWorkers) } : {}),
   };
 }
 

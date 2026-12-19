@@ -98,8 +98,12 @@ export async function insertAnswer(
   return rows[0];
 }
 
+/**
+ * One statement. `public.fetch_published_questions` sets `app.tenant_id` for itself, so this runs
+ * on a pool without a transaction.
+ */
 export async function publishedQa(
-  db: Db,
+  db: Pick<Db, "query">,
   tenant: string,
   product: string,
   limit: number,
@@ -107,13 +111,7 @@ export async function publishedQa(
 ) {
   return (
     await db.query<Question & { answers: (Omit<Answer, "createdAt"> & { createdAt: string })[] }>(
-      `select ${questionFields},
-       (select coalesce(jsonb_agg(jsonb_build_object('id', a.id, 'authorKind', a.author_kind,
-       'authorDisplayName', a.author_display_name, 'body', a.body, 'createdAt', a.created_at)
-       order by a.created_at, a.id), '[]'::jsonb)
-       from product_answer a where a.tenant_id = q.tenant_id and a.question_id = q.id and a.state = 'published') as answers
-       from product_question q where tenant_id = $1 and product_id = $2 and state = 'published'
-       order by submitted_at desc, id limit $3 offset $4`,
+      "select * from public.fetch_published_questions($1, $2, $3, $4)",
       [tenant, product, limit, offset],
     )
   ).rows;

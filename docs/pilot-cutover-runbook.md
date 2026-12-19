@@ -20,7 +20,7 @@ tokens into tickets, chat or this file. Stop at the first failed Verify.
 3. Run `DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm migrate`.
 4. As the owner, run `scripts/grant-app-role.sql`. Run it again after every later migration.
 
-**Verify.** This returns `f, f, f, f, t, t, t, t, t`. The app can record and read opt-out receipts but cannot change or delete them.
+**Verify.** This returns `f, f, f, f, t, t, t, t, t, t`. The app can record and read opt-out receipts but cannot change or delete them.
 
 ```sql
 select rolsuper, rolbypassrls,
@@ -30,9 +30,29 @@ select rolsuper, rolbypassrls,
   has_function_privilege(rolname, 'resolve_installed_commerce_tenant(text, uuid)', 'execute'),
   has_function_privilege(rolname, 'resolve_installed_shopify_tenant(text)', 'execute'),
   has_function_privilege(rolname, 'shared_readable_products()', 'execute'),
-  has_function_privilege(rolname, 'resolve_video_asset_tenant(text, text)', 'execute')
+  has_function_privilege(rolname, 'resolve_video_asset_tenant(text, text)', 'execute'),
+  (select bool_and(has_function_privilege(rolname, p.oid, 'execute')) and count(*) = 13
+   from pg_proc p
+   where p.pronamespace = 'public'::regnamespace
+     and (p.proname in (
+            'fetch_product_page_bundle', 'product_feeding_groups', 'fetch_product_group_rollup',
+            'fetch_shared_product_reviews', 'fetch_published_questions',
+            'read_checkout_cro_bundle', 'read_shopify_checkout_cro_bundle',
+            'assign_checkout_cro_variant')
+          or p.proname like 'checkout\_cro\_top\_quote%'))
 from pg_roles where rolname = 'reviews_app';
 ```
+
+The last column covers the one-statement hot reads that migration 0026 adds: product pages,
+group rollups, shared reviews, published questions, the warm checkout render and the cold-cart
+variant assignment. Each is
+`SECURITY INVOKER`. It reads as `reviews_app` under `FORCE ROW LEVEL SECURITY`.
+
+Migration 0026 also replaces the `average`, `count`, `computed_at` and `variant_id` columns of
+`product_rating_summary` with live counts that triggers on `review` maintain. An instance that
+still runs the previous release fails its rating sync jobs against the new columns. The jobs stay
+queued and succeed once that instance runs this release. Deploy every instance soon after the
+migration.
 
 ## 2. Secrets and service
 
@@ -48,7 +68,11 @@ from pg_roles where rolname = 'reviews_app';
    cookie or row may still match it.
 4. Launch only through the approved scoped Doppler launcher. Never export secrets into a shell
    profile.
-5. Run `pnpm start`.
+5. Run `pnpm start`. To serve from more than one core on a host, set `HTTP_WORKERS` (2 to 32).
+   One primary process then checks the configuration and the database role once and forks that
+   many HTTP workers on `PORT`. Only the first worker runs maintenance. Each worker holds its own
+   pool, so keep `HTTP_WORKERS` x `DATABASE_POOL_MAX` below the server's `max_connections`.
+   `SIGTERM` to the primary drains every worker and exits `0`.
 6. Point the video provider's webhook at `POST /v1/webhooks/video/cloudflare_stream` or
    `POST /v1/webhooks/video/mux`.
 

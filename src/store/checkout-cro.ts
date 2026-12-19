@@ -1,7 +1,8 @@
 import type { QuoteCandidate, StoreSummarySnapshot } from "../domain/checkout-cro.ts";
 import type { VariantAggregateInput } from "../domain/cro-stats.ts";
+import type { PlanTier, SubscriptionStatus } from "../domain/billing.ts";
 import type { ReviewsProfileV1 } from "../domain/reviews-profile.ts";
-import type { Db } from "./db.ts";
+import { requiredRow, type Db } from "./db.ts";
 
 /**
  * Recomputes `store_rating_summary` in Postgres using a single SQL set aggregation over
@@ -140,65 +141,105 @@ export async function applyStoreRatingSummaryDelta(
   return (rowCount ?? 0) === 1;
 }
 
+export interface QuoteSelector {
+  readonly matchMode: "cart_product_first" | "store_top";
+  readonly verifiedOnly: boolean;
+  readonly minRating: 4 | 5;
+}
+
+/** Names the quote a `quote_card` shows. Two cards with the same key show the same quote. */
+export function quoteKey(selector: QuoteSelector): string {
+  return `${selector.matchMode}|${selector.verifiedOnly}|${selector.minRating === 5 ? 5 : 4}`;
+}
+
+export interface CheckoutCroBundle {
+  readonly tenantId: string;
+  /** The tenant's subscription row, or null for a tenant on the default plan. */
+  readonly subscription: {
+    readonly planTier: PlanTier;
+    readonly status: SubscriptionStatus;
+  } | null;
+  /** Null for a tenant with no profile revision. */
+  readonly profile: ReviewsProfileV1 | null;
+  /** Null until the store summary is first computed. */
+  readonly summary: StoreSummarySnapshot | null;
+  readonly assignments: Readonly<Record<string, string>>;
+  /** The top quote for each distinct `quote_card` in the profile, by `quoteKey`. */
+  readonly quotes: ReadonlyMap<string, QuoteCandidate | null>;
+}
+
+interface CheckoutCroBundleRow {
+  readonly tenantId: string;
+  readonly planTier: PlanTier | null;
+  readonly subscriptionStatus: SubscriptionStatus | null;
+  readonly profile: ReviewsProfileV1 | null;
+  readonly publishedCount: number | null;
+  readonly verifiedCount: number | null;
+  readonly ratingSum: number | null;
+  readonly verifiedRatingSum: number | null;
+  readonly assignments: Record<string, string>;
+  readonly quotes: readonly (QuoteSelector & { readonly quote: QuoteCandidate | null })[];
+}
+
+function bundleFromRow(row: CheckoutCroBundleRow): CheckoutCroBundle {
+  const verifiedCount = row.verifiedCount ?? 0;
+  return {
+    tenantId: row.tenantId,
+    subscription:
+      row.planTier === null || row.subscriptionStatus === null
+        ? null
+        : { planTier: row.planTier, status: row.subscriptionStatus },
+    profile: row.profile,
+    summary:
+      row.publishedCount === null
+        ? null
+        : {
+            publishedCount: row.publishedCount,
+            verifiedCount,
+            averageRating:
+              row.publishedCount > 0 ? (row.ratingSum ?? 0) / row.publishedCount : null,
+            verifiedAverageRating:
+              verifiedCount > 0 ? (row.verifiedRatingSum ?? 0) / verifiedCount : null,
+          },
+    assignments: row.assignments,
+    quotes: new Map(row.quotes.map((entry) => [quoteKey(entry), entry.quote])),
+  };
+}
+
 /**
- * Fetches the active tenant profile revision, precomputed store rating summary, and any existing
- * sticky experiment assignments for `cartToken` in ONE read-only SQL round-trip.
+ * Everything a warm checkout render reads, in one statement that takes no row lock: the plan, the
+ * active profile, the store summary, the cart's sticky variants and the top quotes.
+ * `public.read_checkout_cro_bundle` sets `app.tenant_id` for itself, so this runs on a pool
+ * without a transaction, or inside a transaction already scoped to `tenantId`.
  */
-export async function readRenderContext(
+export async function readCheckoutCroBundle(
   db: Pick<Db, "query">,
   tenantId: string,
   cartToken: string,
-): Promise<{
-  readonly profile: ReviewsProfileV1;
-  readonly summary: StoreSummarySnapshot | null;
-  readonly assignments: Readonly<Record<string, string>>;
-} | null> {
-  const { rows } = await db.query<{
-    profile: ReviewsProfileV1;
-    publishedCount: number | null;
-    verifiedCount: number | null;
-    ratingSum: number | null;
-    verifiedRatingSum: number | null;
-    assignments: Record<string, string>;
-  }>(
-    `with rev as (
-       select profile
-       from tenant_profile_revision
-       where tenant_id = $1
-       order by version desc
-       limit 1
-     )
-     select
-       rev.profile,
-       s.published_count as "publishedCount",
-       s.verified_count as "verifiedCount",
-       s.rating_sum as "ratingSum",
-       s.verified_rating_sum as "verifiedRatingSum",
-       coalesce(
-         (select jsonb_object_agg(e.experiment_id, e.variant_key)
-          from checkout_cro_exposure e
-          where e.tenant_id = $1 and e.cart_token = $2),
-         '{}'::jsonb
-       ) as assignments
-     from rev
-     left join store_rating_summary s on s.tenant_id = $1`,
-    [tenantId, cartToken],
+  cartProductIds: readonly string[],
+): Promise<CheckoutCroBundle> {
+  const { rows } = await db.query<CheckoutCroBundleRow>(
+    "select * from public.read_checkout_cro_bundle($1, $2, $3)",
+    [tenantId, cartToken, cartProductIds],
   );
-  const row = rows[0];
-  if (!row) return null;
-  const summary: StoreSummarySnapshot | null =
-    row.publishedCount === null
-      ? null
-      : {
-          publishedCount: row.publishedCount,
-          verifiedCount: row.verifiedCount ?? 0,
-          averageRating: row.publishedCount > 0 ? (row.ratingSum ?? 0) / row.publishedCount : null,
-          verifiedAverageRating:
-            (row.verifiedCount ?? 0) > 0
-              ? (row.verifiedRatingSum ?? 0) / (row.verifiedCount ?? 1)
-              : null,
-        };
-  return { profile: row.profile, summary, assignments: row.assignments ?? {} };
+  return bundleFromRow(requiredRow(rows));
+}
+
+/**
+ * The same read for a Shopify shop domain, with the installed-tenant lookup in the same statement.
+ * Null when the shop is not installed.
+ */
+export async function readShopifyCheckoutCroBundle(
+  db: Pick<Db, "query">,
+  shopDomain: string,
+  cartToken: string,
+  cartProductIds: readonly string[],
+): Promise<CheckoutCroBundle | null> {
+  const { rows } = await db.query<CheckoutCroBundleRow>(
+    "select * from public.read_shopify_checkout_cro_bundle($1, $2, $3)",
+    [shopDomain, cartToken, cartProductIds],
+  );
+  return rows[0] ? bundleFromRow(rows[0]) : null;
 }
 
 /** Single indexed point lookup on `store_rating_summary`; initializes lazily if absent. */
@@ -233,111 +274,27 @@ export async function readStoreRatingSummary(
 }
 
 /**
- * Finds the top published quote for `quote_card`.
- * Strictly filters `state = 'published'` and reads `published_rating` (populated only from
- * `published_revision` on publish) so pending/rejected edits never leak.
- * Uses O(log N) B-tree index seeks ordered by `(published_rating desc, submitted_at desc, id desc)`
- * (per cart product via LATERAL, then store fallback) and joins `review_revision` only ONCE after
- * `LIMIT 1`, avoiding full-store scans even when a product has zero 5-star reviews.
+ * Finds the top published quote for `quote_card` under the caller's `app.tenant_id`. Reads
+ * `published_rating`, which is set only from `published_revision`, so a pending or rejected edit
+ * never shows. The cart's products are tried first and the store is the fallback.
  */
 export async function findTopPublishedQuote(
   db: Pick<Db, "query">,
-  params: {
+  params: QuoteSelector & {
     readonly tenantId: string;
     readonly cartProductIds: readonly string[];
-    readonly matchMode: "cart_product_first" | "store_top";
-    readonly verifiedOnly: boolean;
-    readonly minRating: 4 | 5;
   },
 ): Promise<QuoteCandidate | null> {
-  const verifiedClause = params.verifiedOnly
-    ? "and r.app_verification_status = 'verified_buyer'"
-    : "";
-  const hasCart = params.matchMode === "cart_product_first" && params.cartProductIds.length > 0;
-  const ratingCond = params.minRating === 5 ? "r.published_rating = 5" : "r.published_rating >= 4";
-
-  const storeBranch = `(
-    select
-      r.id,
-      r.product_id,
-      r.published_revision,
-      r.published_rating,
-      r.author_display_name,
-      r.app_verification_status,
-      r.incentive,
-      r.affiliation
-    from review r
-    where r.tenant_id = $1
-      and r.state = 'published'
-      and ${ratingCond}
-      ${verifiedClause}
-    order by r.published_rating desc, r.submitted_at desc, r.id desc
-    limit 1
-  )`;
-
-  const winnerCte = hasCart
-    ? `(
-        select
-          q.id,
-          q.product_id,
-          q.published_revision,
-          q.published_rating,
-          q.author_display_name,
-          q.app_verification_status,
-          q.incentive,
-          q.affiliation
-        from unnest($2::text[]) as p(product_id)
-        cross join lateral (
-          select
-            r.id,
-            r.product_id,
-            r.published_revision,
-            r.published_rating,
-            r.submitted_at,
-            r.author_display_name,
-            r.app_verification_status,
-            r.incentive,
-            r.affiliation
-          from review r
-          where r.tenant_id = $1
-            and r.state = 'published'
-            and r.subject_kind = 'product'
-            and r.product_id = p.product_id
-            and ${ratingCond}
-            ${verifiedClause}
-          order by r.published_rating desc, r.submitted_at desc, r.id desc
-          limit 1
-        ) q
-        order by q.published_rating desc, q.submitted_at desc, q.id desc
-        limit 1
-      )
-      union all
-      ${storeBranch}
-      limit 1`
-    : storeBranch;
-
-  const queryParams: unknown[] = hasCart
-    ? [params.tenantId, params.cartProductIds]
-    : [params.tenantId];
-
-  const { rows } = await db.query<QuoteCandidate>(
-    `with winner as (
-       ${winnerCte}
-     )
-     select
-       w.id as "reviewId",
-       w.product_id as "productId",
-       w.published_rating as rating,
-       v.body,
-       w.author_display_name as "authorName",
-       (w.app_verification_status = 'verified_buyer') as "verifiedBuyer",
-       coalesce((w.incentive->>'disclosed')::boolean, false) as "incentiveDisclosed",
-       w.affiliation
-     from winner w
-     join review_revision v on v.review_id = w.id and v.n = w.published_revision`,
-    queryParams,
+  const { rows } = await db.query<{ quote: QuoteCandidate | null }>(
+    "select public.checkout_cro_top_quote($1, $2, $3, $4) as quote",
+    [
+      params.tenantId,
+      params.matchMode === "cart_product_first" ? params.cartProductIds : [],
+      params.verifiedOnly,
+      params.minRating,
+    ],
   );
-  return rows[0] ?? null;
+  return rows[0]?.quote ?? null;
 }
 
 /**
@@ -418,52 +375,43 @@ export async function readCheckoutAssignment(
   return rows[0]?.variant_key ?? null;
 }
 
-export async function lockCheckoutAssignment(
-  db: Db,
-  tenantId: string,
-  experimentId: string,
-  cartToken: string,
-) {
-  // Serialize first renders even when the exposure row does not yet exist.
-  await db.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
-    JSON.stringify([tenantId, experimentId, cartToken]),
-  ]);
-}
-
-export async function recordCheckoutExposure(
+/**
+ * A cold cart's first render, in one statement: waits its turn for `(tenant, experiment, cart)`,
+ * keeps a stored variant that is still valid, and otherwise stores `candidateVariantKey`. Null
+ * when there is no valid stored variant and no candidate. `public.assign_checkout_cro_variant`
+ * sets `app.tenant_id` for itself, so this runs on a pool without a transaction, or inside a
+ * transaction already scoped to `tenantId`.
+ */
+export async function assignCheckoutVariant(
   db: Pick<Db, "query">,
   input: {
     readonly tenantId: string;
     readonly experimentId: string;
     readonly cartToken: string;
-    readonly variantKey: string;
+    readonly candidateVariantKey: string | null;
+    readonly validVariantKeys: readonly string[];
     readonly slot: string;
     readonly currencyCode: string;
     readonly subtotalCents: number;
     readonly exposedAt: Date;
   },
-): Promise<boolean> {
-  const { rowCount } = await db.query(
-    `insert into checkout_cro_exposure
-       (tenant_id, experiment_id, cart_token, variant_key, slot, currency_code, subtotal_cents, exposed_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8)
-     on conflict (tenant_id, experiment_id, cart_token) do update
-       set variant_key = excluded.variant_key, exposed_at = excluded.exposed_at,
-           slot = excluded.slot, currency_code = excluded.currency_code,
-           subtotal_cents = excluded.subtotal_cents
-       where checkout_cro_exposure.variant_key <> excluded.variant_key`,
+): Promise<{ readonly variantKey: string; readonly newlyExposed: boolean } | null> {
+  const { rows } = await db.query<{ variantKey: string; newlyExposed: boolean }>(
+    "select * from public.assign_checkout_cro_variant($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     [
       input.tenantId,
+      JSON.stringify([input.tenantId, input.experimentId, input.cartToken]),
       input.experimentId,
       input.cartToken,
-      input.variantKey,
+      input.candidateVariantKey,
+      input.validVariantKeys,
       input.slot,
       input.currencyCode,
       Math.max(0, Math.round(input.subtotalCents)),
       input.exposedAt,
     ],
   );
-  return (rowCount ?? 0) > 0;
+  return rows[0] ?? null;
 }
 
 export async function recordCheckoutOrderAttribution(

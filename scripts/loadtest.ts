@@ -21,7 +21,8 @@ import {
 } from "./loadtest/support.ts";
 
 const USAGE = `Usage: node scripts/loadtest.ts --database-url=postgres://superuser@host:port/postgres
-  [--mode=full|quick] [--json-out=<path>] [--suites=1,2,3,4] [--soak-seconds=<n>]`;
+  [--mode=full|quick] [--json-out=<path>] [--suites=1,2,3,4] [--soak-seconds=<n>]
+  [--workers=<1..32>] [--clients=<4..256, a multiple of 4>]`;
 
 const SUITE_TITLES: Readonly<Record<SuiteId, string>> = {
   soak: "Suite 1: sustained mixed HTTP + worker load and soak",
@@ -38,7 +39,7 @@ function runSuite(
 ): Promise<SuiteResult> {
   switch (id) {
     case "soak":
-      return runSoakSuite(environment, dataset, options.mode, options.soakSeconds);
+      return runSoakSuite(environment, dataset, options.mode, options.soakSeconds, options.clients);
     case "isolation":
       return runIsolationSuite(environment, dataset, options.mode);
     case "blackbox":
@@ -56,7 +57,7 @@ interface SuiteRun {
 
 async function runSuites(options: CliOptions, cleanup: CleanupStack): Promise<SuiteRun> {
   const database = await createThrowawayDatabase(options.databaseUrl, cleanup);
-  const environment = await bootEnvironment(database, cleanup);
+  const environment = await bootEnvironment(database, cleanup, options.workers);
   const dataset = await seedDataset(environment, options.mode);
   const suites: SuiteResult[] = [];
   for (const id of options.suites) {
@@ -128,6 +129,7 @@ async function main(): Promise<number> {
     migrationsApplied: database.migrationsApplied,
     databaseRole: `${database.appRole} (throwaway LOGIN member of reviews_app, NOSUPERUSER, NOBYPASSRLS, REQUIRE_STRICT_DB_ROLE=true)`,
     poolMax,
+    httpWorkers: options.workers,
     checks: { passed: total - failed, failed },
     harnessErrors,
     suites,

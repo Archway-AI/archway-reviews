@@ -27,6 +27,7 @@ import {
   createNodeReviewsServer,
   DatabaseRoleError,
   databaseRoleProblems,
+  httpWorkerEnv,
   startFromEnv,
 } from "../../src/runtime/server.ts";
 import {
@@ -422,6 +423,34 @@ describe("trusted proxy hops", () => {
       expect(() => parseRuntimeConfig({ ...base, DATABASE_POOL_MAX: max })).toThrow(
         "DATABASE_POOL_MAX",
       );
+    }
+  });
+  it("serves from one process by default and accepts one through thirty-two HTTP workers", () => {
+    expect(parseRuntimeConfig(base)).toMatchObject({ httpWorkers: 1, backgroundWorker: true });
+    for (const workers of ["1", "4", "32"]) {
+      expect(parseRuntimeConfig({ ...base, HTTP_WORKERS: workers }).httpWorkers).toBe(
+        Number(workers),
+      );
+    }
+    for (const workers of ["0", "-1", "2.5", "33", "", "four", "1e1", " 2"]) {
+      expect(() => parseRuntimeConfig({ ...base, HTTP_WORKERS: workers })).toThrow("HTTP_WORKERS");
+    }
+    expect(
+      parseRuntimeConfig({ ...base, REVIEWS_DISABLE_BACKGROUND_WORKER: "true" }).backgroundWorker,
+    ).toBe(false);
+    expect(
+      parseRuntimeConfig({ ...base, REVIEWS_DISABLE_BACKGROUND_WORKER: "false" }).backgroundWorker,
+    ).toBe(true);
+    expect(() => parseRuntimeConfig({ ...base, REVIEWS_DISABLE_BACKGROUND_WORKER: "yes" })).toThrow(
+      "REVIEWS_DISABLE_BACKGROUND_WORKER",
+    );
+  });
+  it("runs maintenance in the first cluster worker only", () => {
+    const clusterEnv = { ...base, HTTP_WORKERS: "3" };
+    expect(httpWorkerEnv(clusterEnv, 1)).toBe(clusterEnv);
+    expect(parseRuntimeConfig(httpWorkerEnv(clusterEnv, 1)).backgroundWorker).toBe(true);
+    for (const index of [2, 3]) {
+      expect(parseRuntimeConfig(httpWorkerEnv(clusterEnv, index)).backgroundWorker).toBe(false);
     }
   });
   it("accepts only zero through ten trusted hops", () => {
@@ -1675,6 +1704,21 @@ describe("database role preflight", () => {
   });
 
   it("names a bypassing role and each missing lookup grant, and refuses to start when strict", async () => {
+    const hotReads = [
+      "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int)",
+      "product_feeding_groups(uuid, text)",
+      "fetch_product_group_rollup(uuid, text)",
+      "fetch_shared_product_reviews(uuid, text, int, int)",
+      "fetch_published_questions(uuid, text, int, int)",
+      "checkout_cro_top_quote(uuid, text[], boolean, int)",
+      "checkout_cro_top_quote_verified_4(uuid, text[])",
+      "checkout_cro_top_quote_verified_5(uuid, text[])",
+      "checkout_cro_top_quote_any_4(uuid, text[])",
+      "checkout_cro_top_quote_any_5(uuid, text[])",
+      "read_checkout_cro_bundle(uuid, text, text[])",
+      "read_shopify_checkout_cro_bundle(text, text, text[])",
+      "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz)",
+    ];
     const world = await createWorld();
     const role = `reviews_preflight_${randomBytes(6).toString("hex")}`;
     const client = await world.pool.connect();
@@ -1690,13 +1734,14 @@ describe("database role preflight", () => {
         `Database role ${role} lacks execute on resolve_installed_commerce_tenant(text, uuid).`,
         `Database role ${role} lacks execute on resolve_installed_shopify_tenant(text).`,
         `Database role ${role} lacks execute on shared_readable_products().`,
+        ...hotReads.map((read) => `Database role ${role} lacks execute on ${read}.`),
         `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
       ]);
       await client.query("reset role");
       await client.query(
         `grant execute on function resolve_feed_token(text, text, timestamptz),
            resolve_installed_commerce_tenant(text, uuid), resolve_installed_shopify_tenant(text),
-           shared_readable_products() to ${role}`,
+           shared_readable_products(), ${hotReads.join(", ")} to ${role}`,
       );
       await client.query(`set role ${role}`);
       expect(await databaseRoleProblems(client, { video: false })).toEqual([]);

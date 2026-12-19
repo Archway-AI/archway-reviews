@@ -11,41 +11,6 @@ import type { Db } from "./db.ts";
 
 type Query = Pick<Db, "query">;
 
-const SOURCES_CTE = `
-  own_groups as (
-    select m.tenant_id, m.group_id
-    from product_review_group_member m
-    where m.tenant_id = $1::uuid and m.product_id = $2::text
-  ),
-  shared_groups as (
-    select s.owner_tenant_id as tenant_id, s.group_id
-    from product_review_group_share s
-    join tenant ot
-      on ot.id = s.owner_tenant_id
-     and ot.uninstalled_at is null and ot.redact_requested_at is null and ot.redacted_at is null
-    where s.target_tenant_id = $1::uuid and s.target_product_id = $2::text and s.status = 'accepted'
-  ),
-  feeding_groups as (
-    select tenant_id, group_id from own_groups
-    union
-    select tenant_id, group_id from shared_groups
-  ),
-  sources as (
-    select $1::uuid as tenant_id, $2::text as product_id
-    union
-    select m.tenant_id, m.product_id
-    from feeding_groups g
-    join product_review_group_member m on m.tenant_id = g.tenant_id and m.group_id = g.group_id
-  )`;
-
-const PUBLISHED_SOURCE_REVIEWS = `
-  from sources s
-  join review r
-    on r.tenant_id = s.tenant_id and r.product_id = s.product_id
-   and r.state = 'published' and r.subject_kind = 'product'`;
-
-const FEEDING_GROUP_IDS = `array(select group_id from feeding_groups order by group_id) as "groupIds"`;
-
 const GROUP_COLUMNS = `
   g.id, g.group_key as "groupKey", g.scope, g.title,
   g.created_at as "createdAt", g.updated_at as "updatedAt",
@@ -249,10 +214,11 @@ export async function revokeProductGroupShare(
 }
 
 /**
- * One statement: direct reviews, same-tenant siblings and shared cross-store reviews. `sources`
- * lists each product once, so a review reached through overlapping groups counts once. All
- * published ratings count, 1 to 5; nothing filters low stars. Ratings come from
- * `review.published_rating`, so the statement never reads `review_revision`.
+ * One statement: direct reviews, same-tenant siblings and shared cross-store reviews, summed from
+ * each source product's `product_rating_summary` row. A product reached through overlapping
+ * groups counts once. All published ratings count, 1 to 5; nothing filters low stars.
+ * `public.fetch_product_group_rollup` sets `app.tenant_id` for itself, so this runs on a pool
+ * without a transaction, or inside a transaction already scoped to `tenantId`.
  */
 export async function queryProductGroupRollup(
   db: Query,
@@ -262,51 +228,19 @@ export async function queryProductGroupRollup(
   const { rows } = await db.query<{
     groupIds: string[];
     groupKeys: string[];
-    h1: number;
-    h2: number;
-    h3: number;
-    h4: number;
-    h5: number;
+    histogram: number[];
     verifiedCount: number;
     verifiedRatingSum: number;
     crossStore: boolean;
-  }>(
-    `with ${SOURCES_CTE}
-     select
-       ${FEEDING_GROUP_IDS},
-       coalesce(
-         (select array_agg(distinct g.group_key order by g.group_key)
-          from feeding_groups f
-          join product_review_group g on g.tenant_id = f.tenant_id and g.id = f.group_id),
-         '{}'
-       ) as "groupKeys",
-       count(*) filter (where r.published_rating = 1)::int as h1,
-       count(*) filter (where r.published_rating = 2)::int as h2,
-       count(*) filter (where r.published_rating = 3)::int as h3,
-       count(*) filter (where r.published_rating = 4)::int as h4,
-       count(*) filter (where r.published_rating = 5)::int as h5,
-       count(*) filter (where r.app_verification_status = 'verified_buyer')::int as "verifiedCount",
-       coalesce(
-         sum(r.published_rating) filter (where r.app_verification_status = 'verified_buyer'),
-         0
-       )::int as "verifiedRatingSum",
-       coalesce(bool_or(r.tenant_id <> $1::uuid), false) as "crossStore"
-     ${PUBLISHED_SOURCE_REVIEWS}`,
-    [tenantId, productId],
-  );
+  }>("select * from public.fetch_product_group_rollup($1, $2)", [tenantId, productId]);
   const row = rows[0];
+  const [h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0] = row?.histogram ?? [];
   return {
     groupIds: row?.groupIds ?? [],
     rollup: rollupFromCounts({
       productId,
       groupKeys: row?.groupKeys ?? [],
-      histogram: {
-        1: row?.h1 ?? 0,
-        2: row?.h2 ?? 0,
-        3: row?.h3 ?? 0,
-        4: row?.h4 ?? 0,
-        5: row?.h5 ?? 0,
-      },
+      histogram: { 1: h1, 2: h2, 3: h3, 4: h4, 5: h5 },
       verifiedCount: row?.verifiedCount ?? 0,
       verifiedRatingSum: row?.verifiedRatingSum ?? 0,
       includesCrossStoreShares: row?.crossStore ?? false,
@@ -315,8 +249,8 @@ export async function queryProductGroupRollup(
 }
 
 /**
- * Published reviews, newest first, each once, with group metadata even on an empty page. The page
- * is cut from `review` first, so `review_revision` is read only for the rows returned.
+ * Published reviews, newest first, each once, with group metadata even on an empty page. One
+ * statement, on the same terms as `queryProductGroupRollup`.
  */
 export async function querySharedProductReviews(
   db: Query,
@@ -326,40 +260,12 @@ export async function querySharedProductReviews(
 ): Promise<{ reviews: readonly SharedProductReviewItem[]; groupIds: readonly string[] }> {
   const { rows } = await db.query<
     ({ id: null } | SharedProductReviewItem) & { groupIds: string[] }
-  >(
-    `with ${SOURCES_CTE},
-     page as (
-       select
-         r.id, r.tenant_id, r.product_id, r.published_revision, r.published_at,
-         r.author_display_name, r.app_verification_status, r.affiliation, r.incentive
-       ${PUBLISHED_SOURCE_REVIEWS}
-       order by r.published_at desc nulls last, r.id desc
-       limit $3 offset $4
-     )
-     select metadata.*, item.*
-     from (select ${FEEDING_GROUP_IDS}) metadata
-     left join (
-       select
-         p.id,
-         p.tenant_id as "sourceTenantId",
-         p.product_id as "sourceProductId",
-         (p.tenant_id = $1::uuid and p.product_id <> $2::text) as "isSharedFromSibling",
-         (p.tenant_id <> $1::uuid) as "isCrossStoreShare",
-         v.rating, v.title, v.body,
-         p.author_display_name as "authorDisplayName",
-         (p.app_verification_status = 'verified_buyer') as "verifiedBuyer",
-         case p.affiliation::text
-           when 'employee' then 'Employee of this brand'
-           when 'affiliated' then 'Affiliated with this brand'
-         end as "insiderLabel",
-         coalesce((p.incentive ->> 'disclosed')::boolean, false) as "incentiveDisclosed",
-         p.published_at as "publishedAt"
-       from page p
-       join review_revision v on v.review_id = p.id and v.n = p.published_revision
-     ) item on true
-     order by item."publishedAt" desc nulls last, item.id desc`,
-    [tenantId, productId, options.limit ?? 20, options.offset ?? 0],
-  );
+  >("select * from public.fetch_shared_product_reviews($1, $2, $3, $4)", [
+    tenantId,
+    productId,
+    options.limit ?? 20,
+    options.offset ?? 0,
+  ]);
   return {
     reviews: rows.flatMap(({ groupIds: _groupIds, ...review }) =>
       review.id === null ? [] : [review],

@@ -44,7 +44,7 @@ export interface RatingSyncServiceDeps {
 
 export interface RatingSyncService {
   /**
-   * Reads the published summary, writes it to the host, and only then records the receipt
+   * Reads the live published summary, writes it to the host, and only then records the receipt
    * (`synced_value`, `synced_at`, `rating_sync_log`). Serialized per (tenant, product) so a stale
    * summary can never overwrite a newer one at the host. Without `writeHostMetafields` nothing
    * is recorded as synced.
@@ -85,38 +85,17 @@ function revalidateTagsFor(job: OutboxJob): string[] {
   return [`review:${job.reviewId}`, job.productId === null ? "store" : `product:${job.productId}`];
 }
 
-async function persistSummary(
-  db: Db,
-  input: {
-    readonly tenantId: string;
-    readonly productId: string;
-    readonly average: number | null;
-    readonly count: number;
-    readonly histogram: readonly number[];
-    readonly now: Date;
-  },
-): Promise<void> {
-  await db.query(
-    `insert into product_rating_summary
-       (tenant_id, product_id, variant_id, average, count, histogram, computed_at)
-     values ($1, $2, null, $3, $4, $5, $6)
-     on conflict (tenant_id, product_id) where variant_id is null do update set
-       average = excluded.average,
-       count = excluded.count,
-       histogram = excluded.histogram,
-       computed_at = excluded.computed_at`,
-    [input.tenantId, input.productId, input.average ?? 0, input.count, input.histogram, input.now],
-  );
-}
-
 async function recordSyncReceipt(
   db: Db,
   payload: HostMetafieldWritePayload,
   now: Date,
 ): Promise<void> {
   await db.query(
-    `update product_rating_summary set synced_value = $3, synced_at = $4
-     where tenant_id = $1 and product_id = $2 and variant_id is null`,
+    `insert into product_rating_summary (tenant_id, product_id, synced_value, synced_at)
+     values ($1, $2, $3, $4)
+     on conflict (tenant_id, product_id) do update set
+       synced_value = excluded.synced_value,
+       synced_at = excluded.synced_at`,
     [payload.tenantId, payload.productId, payload.ratingJson, now],
   );
   const hostRow = await db.query<{ host: "shopify" | "commerce" }>(
@@ -160,20 +139,6 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
           ratingJson: shopifyRatingJson(summary.average),
           ratingCount: summary.count,
         };
-        await persistSummary(db, {
-          tenantId,
-          productId,
-          average: summary.average,
-          count: summary.count,
-          histogram: [
-            summary.histogram["1"],
-            summary.histogram["2"],
-            summary.histogram["3"],
-            summary.histogram["4"],
-            summary.histogram["5"],
-          ],
-          now,
-        });
         if (deps.writeHostMetafields) {
           await deps.writeHostMetafields(payload);
           await recordSyncReceipt(db, payload, now);

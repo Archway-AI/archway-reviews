@@ -648,7 +648,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     );
     expect(log.rows.map((r) => r.rating_count).toSorted()).toEqual([1, 2]);
     const summary = await w.pool.query<{ count: number }>(
-      "select count from product_rating_summary where tenant_id = $1 and product_id = $2",
+      "select published_count as count from product_rating_summary where tenant_id = $1 and product_id = $2",
       [tenantId, productId],
     );
     expect(summary.rows[0]!.count).toBe(2);

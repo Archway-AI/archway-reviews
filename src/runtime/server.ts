@@ -13,13 +13,15 @@ import {
 import type { SenderPort } from "@archwayai/sender-port";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import cluster from "node:cluster";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import pg from "pg";
 import { createReviewsAppHandler, type ReviewsAppRouterDeps } from "../api/app.ts";
+import type { SharedRateLimit } from "../api/rate-limit.ts";
 import { createAdminAuthenticator, createProtectedResourceHandler } from "../api/auth.ts";
 import { createHostOAuthHandler } from "../api/host-oauth.ts";
 import { isMediaUploadPath } from "../api/collection.ts";
@@ -98,6 +100,7 @@ import {
 import { createPostgresTokenCustody, deletePreRedactionGrant } from "../store/token-custody.ts";
 import { createPostgresDeliveryLog, createPostgresReplayLedger } from "../store/webhook-ledger.ts";
 import { parseRuntimeConfig, resolveClientIp, type RuntimeConfig } from "./config.ts";
+import { createPrimaryRateLimit, startHttpCluster } from "./http-cluster.ts";
 
 const GRANT_GONE: ReadonlySet<RefreshError> = new Set(["no_token", "refresh_token_expired"]);
 const MAX_BODY = 12 * 1024 * 1024;
@@ -379,6 +382,8 @@ interface Adapters {
   /** Replaces the configured Cloudflare Stream or Mux adapter; enables video processing alone. */
   videoAdapter?: VideoProcessorAdapter;
   videoWebhookSecrets?: Partial<Record<VideoProcessorAdapter["provider"], string>>;
+  /** Holds per-IP public write limits across worker processes. Default: per process. */
+  sharedRateLimit?: SharedRateLimit;
 }
 
 function extractResendTenantHint(rawBody: Uint8Array): {
@@ -726,7 +731,7 @@ export function composeReviewsApp(
   const cro = createCheckoutCroService({
     ...services,
     tenantSecret: croBucketingSecret,
-    getEntitlementsInTx: (db, tenantId) => billing.entitlementsReadOnlyInTx(db, tenantId),
+    entitlementsForSubscription: billing.entitlementsForSubscription,
     onEvent: async (event) => {
       if (event.event_name === "checkout_experiment_converted") {
         await outboundWebhooks
@@ -1056,6 +1061,7 @@ export function composeReviewsApp(
     outboundWebhooks,
     billing,
     getEntitlements,
+    ...(adapters.sharedRateLimit ? { sharedRateLimit: adapters.sharedRateLimit } : {}),
     configV1,
     retailSyndicationDelivery,
     deleteHostGrant,
@@ -1143,12 +1149,28 @@ const TENANT_LOOKUP_FUNCTIONS = [
 ];
 const REVIEW_POLICY_FUNCTION = "shared_readable_products()";
 const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";
+const HOT_PATH_FUNCTIONS = [
+  "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int)",
+  "product_feeding_groups(uuid, text)",
+  "fetch_product_group_rollup(uuid, text)",
+  "fetch_shared_product_reviews(uuid, text, int, int)",
+  "fetch_published_questions(uuid, text, int, int)",
+  "checkout_cro_top_quote(uuid, text[], boolean, int)",
+  "checkout_cro_top_quote_verified_4(uuid, text[])",
+  "checkout_cro_top_quote_verified_5(uuid, text[])",
+  "checkout_cro_top_quote_any_4(uuid, text[])",
+  "checkout_cro_top_quote_any_5(uuid, text[])",
+  "read_checkout_cro_bundle(uuid, text, text[])",
+  "read_shopify_checkout_cro_bundle(text, text, text[])",
+  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz)",
+];
 
 /**
  * What is wrong with the role in `DATABASE_URL`, one sentence each. A role that is a superuser or
  * has BYPASSRLS reads every tenant's rows. A role without `execute` on a tenant lookup cannot
- * serve the route that calls it, and one without it on the review policy's share lookup cannot
- * read a review. A tenant table without FORCE row level security is open to its owner.
+ * serve the route that calls it, one without it on the review policy's share lookup cannot read a
+ * review, and one without it on a hot path function cannot serve a product page, a question list
+ * or a checkout render. A tenant table without FORCE row level security is open to its owner.
  */
 export async function databaseRoleProblems(
   db: Pick<pg.Pool, "query">,
@@ -1157,6 +1179,7 @@ export async function databaseRoleProblems(
   const lookups = [
     ...TENANT_LOOKUP_FUNCTIONS,
     REVIEW_POLICY_FUNCTION,
+    ...HOT_PATH_FUNCTIONS,
     ...(options.video ? [VIDEO_LOOKUP_FUNCTION] : []),
   ];
   const { rows } = await db.query<{
@@ -1215,6 +1238,10 @@ async function checkDatabaseRole(pool: pg.Pool, config: RuntimeConfig, adapters:
   }
 }
 
+/**
+ * Serves from this one process. As a `node:cluster` worker it trusts the primary's database role
+ * check, asks the primary for per-IP rate decisions, and leaves the cluster once it has drained.
+ */
 export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = {}) {
   const config = parseRuntimeConfig(env);
   const pool = new pg.Pool({
@@ -1224,31 +1251,38 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
   });
   pool.on("error", () => console.error("Idle database connection failed"));
   try {
-    await checkDatabaseRole(pool, config, adapters);
-    const deps = composeReviewsApp(pool, config, systemClock, adapters);
+    if (!cluster.isWorker) await checkDatabaseRole(pool, config, adapters);
+    const deps = composeReviewsApp(pool, config, systemClock, {
+      ...(cluster.isWorker ? { sharedRateLimit: createPrimaryRateLimit() } : {}),
+      ...adapters,
+    });
     const http = createNodeReviewsServer(deps);
     const mailConfigured = adapters.mailProvider ?? config.mail;
-    const worker = createReviewsWorkerRunner({
-      pool,
-      clock: deps.clock,
-      core: deps.core,
-      cro: deps.cro,
-      requests: mailConfigured ? deps.requests : null,
-      outboundWebhooks: deps.outboundWebhooks,
-      incentives: deps.incentives,
-      retailSyndicationDelivery: deps.retailSyndicationDelivery,
-      ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
-      ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),
-      deleteHostGrant: deps.deleteHostGrant,
-      onError: ({ stage }) => console.error("Maintenance failed", stage),
-    });
+    const worker = config.backgroundWorker
+      ? createReviewsWorkerRunner({
+          pool,
+          clock: deps.clock,
+          core: deps.core,
+          cro: deps.cro,
+          requests: mailConfigured ? deps.requests : null,
+          outboundWebhooks: deps.outboundWebhooks,
+          incentives: deps.incentives,
+          retailSyndicationDelivery: deps.retailSyndicationDelivery,
+          ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
+          ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),
+          deleteHostGrant: deps.deleteHostGrant,
+          onError: ({ stage }) => console.error("Maintenance failed", stage),
+        })
+      : null;
     const address = await http.start();
-    if (!mailConfigured) console.warn("Mail delivery unconfigured. Request jobs remain queued.");
-    if (!config.media) console.warn("Media storage is in memory and will reset on restart.");
-    if (config.video && !config.video.webhookSecret) {
-      console.warn("Video webhook secret unset. Provider status webhooks will be refused.");
+    if (worker) {
+      if (!mailConfigured) console.warn("Mail delivery unconfigured. Request jobs remain queued.");
+      if (!config.media) console.warn("Media storage is in memory and will reset on restart.");
+      if (config.video && !config.video.webhookSecret) {
+        console.warn("Video webhook secret unset. Provider status webhooks will be refused.");
+      }
+      worker.start(config.workerIntervalMs);
     }
-    worker.start(config.workerIntervalMs);
     let closing: Promise<void> | undefined;
     function close() {
       closing ??= finish();
@@ -1256,11 +1290,12 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
     }
     async function finish() {
       try {
-        await Promise.all([http.close(), worker.stop()]);
+        await Promise.all([http.close(), worker?.stop()]);
       } finally {
         process.off("SIGINT", shutdown);
         process.off("SIGTERM", shutdown);
         await pool.end();
+        if (cluster.isWorker) cluster.worker?.disconnect();
       }
     }
     function shutdown() {
@@ -1278,8 +1313,62 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
   }
 }
 
+/** The environment of cluster worker `index`, from 1. Only the first runs maintenance. */
+export function httpWorkerEnv(env: NodeJS.ProcessEnv, index: number): NodeJS.ProcessEnv {
+  return index === 1 ? env : { ...env, REVIEWS_DISABLE_BACKGROUND_WORKER: "true" };
+}
+
+/**
+ * Starts what `HTTP_WORKERS` asks for. With 1 it is `startFromEnv`. Above 1 this process becomes
+ * the primary: it checks the configuration and the database role once, then forks the workers,
+ * which share `PORT`. Only the first worker runs background maintenance. SIGTERM and SIGINT go to
+ * every worker, and the primary exits 0 once each has drained and exited 0. A worker that dies on
+ * its own stops the cluster with exit code 1, so the process manager restarts all of it.
+ */
+export async function startClusterFromEnv(
+  env: NodeJS.ProcessEnv,
+  adapters: Adapters = {},
+): Promise<{ close(): Promise<void> }> {
+  const config = parseRuntimeConfig(env);
+  if (config.httpWorkers === 1) return startFromEnv(env, adapters);
+  const pool = new pg.Pool({
+    connectionString: config.databaseUrl,
+    connectionTimeoutMillis: 5000,
+    max: 1,
+  });
+  try {
+    await checkDatabaseRole(pool, config, adapters);
+  } finally {
+    await pool.end();
+  }
+  let closing: Promise<void> | undefined;
+  function stop(signal: NodeJS.Signals, lostWorker = false) {
+    closing ??= workers.close(signal).then((clean) => {
+      process.off("SIGINT", onSigint);
+      process.off("SIGTERM", onSigterm);
+      if (!clean || lostWorker) process.exitCode = 1;
+    });
+    return closing;
+  }
+  const onSigint = () => void stop("SIGINT");
+  const onSigterm = () => void stop("SIGTERM");
+  const workers = await startHttpCluster({
+    workers: config.httpWorkers,
+    exec: fileURLToPath(import.meta.url),
+    envFor: (index) => httpWorkerEnv(env, index),
+    onWorkerLost: (index) => {
+      console.error(`HTTP worker ${index} exited unexpectedly. Stopping the cluster.`);
+      void stop("SIGTERM", true);
+    },
+  });
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+  return { close: () => stop("SIGTERM") };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  startFromEnv(process.env).catch((error: unknown) => {
+  const start = cluster.isWorker ? startFromEnv : startClusterFromEnv;
+  start(process.env).catch((error: unknown) => {
     if (error instanceof DatabaseRoleError) console.error(error.message);
     console.error("Reviews startup failed. Check runtime configuration.");
     process.exitCode = 1;

@@ -116,9 +116,7 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
   ) => {
     requireTenant(tenantId);
     const product = parseProductId(productId);
-    return withTenantTransaction(pool, tenantId, (db) =>
-      queryProductGroupRollup(db, tenantId, product),
-    );
+    return queryProductGroupRollup(pool, tenantId, product);
   };
 
   const sharedReviewPage: ProductGroupService["sharedReviewPage"] = async (
@@ -129,9 +127,7 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
     requireTenant(tenantId);
     const product = parseProductId(productId);
     const page = parsePage(options);
-    return withTenantTransaction(pool, tenantId, (db) =>
-      querySharedProductReviews(db, tenantId, product, page),
-    );
+    return querySharedProductReviews(pool, tenantId, product, page);
   };
 
   return {

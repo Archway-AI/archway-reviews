@@ -85,6 +85,21 @@ export async function publishedReviewWithExtras(
   return rows[0];
 }
 
+function summaryFromHistogram(histogram: readonly number[] | undefined): RatingSummary {
+  const [h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0] = histogram ?? [];
+  const count = h1 + h2 + h3 + h4 + h5;
+  const total = h1 + h2 * 2 + h3 * 3 + h4 * 4 + h5 * 5;
+  return {
+    count,
+    average: count === 0 ? null : Math.round((total / count) * 100) / 100,
+    histogram: { "1": h1, "2": h2, "3": h3, "4": h4, "5": h5 },
+  };
+}
+
+/**
+ * One statement. `public.fetch_product_page_bundle` sets `app.tenant_id` for itself, so this runs
+ * on a pool without a transaction, or inside a transaction already scoped to `tenantId`.
+ */
 export async function productPageBundle(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -92,95 +107,22 @@ export async function productPageBundle(
   page: { limit: number; after?: { submittedAt: Date; id: string } | undefined },
 ): Promise<{ readonly rows: PublicRowWithExtras[]; readonly summary: RatingSummary }> {
   const { rows } = await db.query<{
-    rows: (Omit<PublicRowWithExtras, "submittedAt"> & { submittedAt: string })[];
-    h1: number;
-    h2: number;
-    h3: number;
-    h4: number;
-    h5: number;
-  }>(
-    `with page_base as (
-       select r.id, r.subject_kind, r.product_id, v.rating, v.title, v.body,
-         r.author_display_name, (r.app_verification_status = 'verified_buyer') as verified,
-         r.affiliation, r.incentive, r.language, r.submitted_at
-       from review r
-       join review_revision v on v.review_id = r.id and v.n = r.published_revision
-       where r.tenant_id = $1
-         and r.state = 'published'
-         and r.subject_kind = 'product'
-         and r.product_id = $2
-         and ($3::timestamptz is null or (r.submitted_at, r.id) < ($3::timestamptz, $4::uuid))
-       order by r.submitted_at desc, r.id desc
-       limit $5
-     ),
-     page_enriched as (
-       select
-         r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
-         r.rating, r.title, r.body, r.author_display_name as "authorName",
-         r.verified, r.affiliation, r.incentive, r.language,
-         r.submitted_at as "submittedAt",
-         rpl.replies, med.media
-       from page_base r
-       ${LATERAL_EXTRAS}
-     ),
-     summary as (
-       select
-         count(*) filter (where r.published_rating = 1)::int as h1,
-         count(*) filter (where r.published_rating = 2)::int as h2,
-         count(*) filter (where r.published_rating = 3)::int as h3,
-         count(*) filter (where r.published_rating = 4)::int as h4,
-         count(*) filter (where r.published_rating = 5)::int as h5
-       from review r
-       where r.tenant_id = $1
-         and r.state = 'published'
-         and r.subject_kind = 'product'
-         and r.product_id = $2
-     )
-     select
-       coalesce(
-         (select jsonb_agg(
-            jsonb_build_object(
-              'id', p.id,
-              'subjectKind', p."subjectKind",
-              'productId', p."productId",
-              'rating', p.rating,
-              'title', p.title,
-              'body', p.body,
-              'authorName', p."authorName",
-              'verified', p.verified,
-              'affiliation', p.affiliation,
-              'incentive', p.incentive,
-              'language', p.language,
-              'submittedAt', to_char(p."submittedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-              'replies', p.replies,
-              'media', p.media
-            )
-            order by p."submittedAt" desc, p.id desc
-          ) from page_enriched p),
-         '[]'::jsonb
-       ) as rows,
-       s.h1, s.h2, s.h3, s.h4, s.h5
-     from summary s`,
-    [tenantId, productId, page.after?.submittedAt ?? null, page.after?.id ?? null, page.limit],
-  );
+    reviews: (Omit<PublicRowWithExtras, "submittedAt"> & { submittedAt: string })[];
+    histogram: number[];
+  }>("select reviews, histogram from public.fetch_product_page_bundle($1, $2, $3, $4, $5)", [
+    tenantId,
+    productId,
+    page.after?.submittedAt ?? null,
+    page.after?.id ?? null,
+    page.limit,
+  ]);
   const res = rows[0];
-  const h1 = res?.h1 ?? 0;
-  const h2 = res?.h2 ?? 0;
-  const h3 = res?.h3 ?? 0;
-  const h4 = res?.h4 ?? 0;
-  const h5 = res?.h5 ?? 0;
-  const count = h1 + h2 + h3 + h4 + h5;
-  const total = h1 * 1 + h2 * 2 + h3 * 3 + h4 * 4 + h5 * 5;
   return {
-    rows: (res?.rows ?? []).map((row) => ({
+    rows: (res?.reviews ?? []).map((row) => ({
       ...row,
       submittedAt: new Date(row.submittedAt),
     })),
-    summary: {
-      count,
-      average: count === 0 ? null : Math.round((total / count) * 100) / 100,
-      histogram: { "1": h1, "2": h2, "3": h3, "4": h4, "5": h5 },
-    },
+    summary: summaryFromHistogram(res?.histogram),
   };
 }
 
@@ -214,34 +156,20 @@ export interface RatingSummary {
   readonly histogram: Record<"1" | "2" | "3" | "4" | "5", number>;
 }
 
-/** Published product reviews only. A store review never counts in a product's rating (J11). */
+/**
+ * Published product reviews only. A store review never counts in a product's rating (J11). Reads
+ * the product's live `product_rating_summary` row.
+ */
 export async function productSummary(
   db: Pick<Db, "query">,
   tenantId: string,
   productId: string,
 ): Promise<RatingSummary> {
-  const { rows } = await db.query<{ rating: number; n: string }>(
-    `select r.published_rating as rating, count(*) as n
-     from review r
-     where r.tenant_id = $1 and r.state = 'published' and r.subject_kind = 'product'
-       and r.product_id = $2 and r.published_rating is not null
-     group by r.published_rating`,
+  const { rows } = await db.query<{ histogram: number[] }>(
+    "select histogram from product_rating_summary where tenant_id = $1 and product_id = $2",
     [tenantId, productId],
   );
-  const histogram = { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 };
-  let count = 0;
-  let total = 0;
-  for (const row of rows) {
-    const n = Number(row.n);
-    histogram[String(row.rating) as keyof typeof histogram] = n;
-    count += n;
-    total += n * row.rating;
-  }
-  return {
-    count,
-    average: count === 0 ? null : Math.round((total / count) * 100) / 100,
-    histogram,
-  };
+  return summaryFromHistogram(rows[0]?.histogram);
 }
 
 export async function shownReplies(

@@ -9,7 +9,9 @@ import {
   type CanonicalCroEvent,
   type CheckoutBlockExperimentMeta,
   type CheckoutBlockRenderRequest,
+  type QuoteCandidate,
   type RenderedCheckoutBlock,
+  type StoreSummarySnapshot,
 } from "../domain/checkout-cro.ts";
 import type { ExperimentLiftReport } from "../domain/cro-stats.ts";
 import type { Clock } from "../domain/deadline.ts";
@@ -24,15 +26,17 @@ import type {
 } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
 import {
+  assignCheckoutVariant,
   findTopPublishedQuote,
-  lockCheckoutAssignment,
-  readExperimentAggregates,
+  quoteKey,
   readCheckoutAssignment,
-  readRenderContext,
-  recordCheckoutExposure,
+  readCheckoutCroBundle,
+  readExperimentAggregates,
+  readShopifyCheckoutCroBundle,
   recordCheckoutOrderAttribution,
   refreshDailyRollupsSql,
   refreshStoreRatingSummary,
+  type CheckoutCroBundle,
 } from "../store/checkout-cro.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
@@ -67,12 +71,27 @@ export interface CheckoutCroServiceDeps {
   readonly onEvent?: (event: CanonicalCroEvent) => void | Promise<void>;
   /** Optional pre-transaction entitlements lookup for callers managing their own connection. */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
-  /** Optional transaction-scoped entitlements lookup sharing the render transaction's client. */
+  /** Optional transaction-scoped entitlements lookup. With it every render opens a transaction. */
   readonly getEntitlementsInTx?: (db: Db, tenantId: string) => Promise<TenantEntitlements>;
+  /**
+   * Optional plan check on the subscription row that the render's own read returns, so a warm
+   * render stays one statement. Null is a tenant with no subscription row.
+   */
+  readonly entitlementsForSubscription?: (
+    subscription: CheckoutCroBundle["subscription"],
+  ) => TenantEntitlements;
 }
 
 export interface CheckoutCroService {
   renderBlocks(tenantId: string, rawRequest: unknown): Promise<RenderBlocksResponse>;
+  /**
+   * Renders for a Shopify shop domain. The installed-tenant lookup shares the render's one read.
+   * Null when the shop is not installed.
+   */
+  renderShopifyBlocks(
+    shopDomain: string,
+    request: CheckoutBlockRenderRequest,
+  ): Promise<RenderBlocksResponse | null>;
   recordOrderAttribution(
     tenantId: string,
     input: OrderAttributionInput,
@@ -86,6 +105,17 @@ export interface CheckoutCroService {
   refreshStoreSummary(tenantId: string): Promise<void>;
 }
 
+function cartProductIdsOf(req: CheckoutBlockRenderRequest): string[] {
+  return [
+    ...new Set(
+      req.cartLines.flatMap((line) => {
+        const numericId = /^gid:\/\/shopify\/Product\/([1-9]\d*)$/.exec(line.productId)?.[1];
+        return numericId === undefined ? [line.productId] : [line.productId, numericId];
+      }),
+    ),
+  ];
+}
+
 export function createCheckoutCroService(deps: CheckoutCroServiceDeps): CheckoutCroService {
   const {
     pool,
@@ -94,10 +124,238 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     onEvent,
     getEntitlements,
     getEntitlementsInTx,
+    entitlementsForSubscription,
     kernel = defaultTsExperimentKernel,
   } = deps;
-  if (getEntitlements && getEntitlementsInTx) {
+  if (
+    [getEntitlements, getEntitlementsInTx, entitlementsForSubscription].filter(Boolean).length > 1
+  ) {
     throw new Error("checkout_cro_entitlements_hook_conflict");
+  }
+
+  type RenderOutcome = {
+    readonly blocks: RenderedCheckoutBlock[];
+    readonly activeExperimentMeta: CheckoutBlockExperimentMeta | undefined;
+    readonly newExposure: boolean;
+  };
+
+  /**
+   * Builds the blocks for one render from `bundle`. With `db` null it opens no transaction, and
+   * resolves to undefined when the render needs one: a store summary not computed yet, or a
+   * quote the bundle does not hold.
+   */
+  function compose(
+    tenantId: string,
+    req: CheckoutBlockRenderRequest,
+    bundle: CheckoutCroBundle,
+    now: Date,
+    db: Db,
+  ): Promise<RenderOutcome>;
+  function compose(
+    tenantId: string,
+    req: CheckoutBlockRenderRequest,
+    bundle: CheckoutCroBundle,
+    now: Date,
+    db: null,
+  ): Promise<RenderOutcome | undefined>;
+  async function compose(
+    tenantId: string,
+    req: CheckoutBlockRenderRequest,
+    bundle: CheckoutCroBundle,
+    now: Date,
+    db: Db | null,
+  ): Promise<RenderOutcome | undefined> {
+    if (!bundle.profile) throw new ReviewError("not_found");
+    const { checkoutCro } = bundle.profile;
+
+    // Running experiment for this slot wins; concluded experiment serves winner; else static blocks.
+    const runningExp = checkoutCro.experiments.find(
+      (e) => e.slot === req.slot && e.status === "running",
+    );
+    const concludedExp = !runningExp
+      ? checkoutCro.experiments.find(
+          (e) => e.slot === req.slot && e.status === "concluded" && e.winnerVariantKey !== null,
+        )
+      : undefined;
+
+    let activeExperimentMeta: CheckoutBlockExperimentMeta | undefined;
+    let selectedSpecs: Array<{
+      readonly id: string;
+      readonly order: number;
+      readonly block: CheckoutCroBlockSpec;
+    }> = [];
+    let newExposure = false;
+
+    if (runningExp) {
+      // Warm path: the bundle already holds the cart's valid sticky variant.
+      const warmKey = bundle.assignments[runningExp.experimentId];
+      let variant =
+        warmKey !== undefined
+          ? runningExp.variants.find((v) => v.variantKey === warmKey)
+          : undefined;
+      if (!variant) {
+        // Cold or stale-variant path. One write is one statement. A render that may also write
+        // the store summary, or read a quote the bundle lacks, does all of it in a transaction.
+        const selfContained =
+          bundle.summary !== null &&
+          runningExp.variants.every((v) =>
+            v.blocks.every(
+              (b) => b.block.type !== "quote_card" || bundle.quotes.has(quoteKey(b.block)),
+            ),
+          );
+        if (!db && !selfContained) return undefined;
+        const assigned = await assignCheckoutVariant(db ?? pool, {
+          tenantId,
+          experimentId: runningExp.experimentId,
+          cartToken: req.cartToken,
+          candidateVariantKey:
+            assignExperimentVariant(
+              tenantSecret(tenantId),
+              tenantId,
+              runningExp.experimentId,
+              req.cartToken,
+              runningExp.variants,
+              kernel,
+            ) || null,
+          validVariantKeys: runningExp.variants.map((v) => v.variantKey),
+          slot: req.slot,
+          currencyCode: req.currencyCode,
+          subtotalCents: req.subtotal,
+          exposedAt: now,
+        });
+        variant = assigned
+          ? runningExp.variants.find((v) => v.variantKey === assigned.variantKey)
+          : undefined;
+        newExposure = assigned?.newlyExposed ?? false;
+      }
+      if (variant) {
+        activeExperimentMeta = {
+          experimentId: runningExp.experimentId,
+          variantKey: variant.variantKey,
+          sourceApp: "archway-reviews",
+        };
+        selectedSpecs = [...variant.blocks];
+      }
+    } else if (concludedExp) {
+      const winner = concludedExp.variants.find(
+        (v) => v.variantKey === concludedExp.winnerVariantKey,
+      );
+      if (winner) selectedSpecs = [...winner.blocks];
+    } else {
+      selectedSpecs = checkoutCro.blocks
+        .filter((b) => b.slot === req.slot && b.enabled)
+        .map((b) => ({ id: b.id, order: b.order, block: b.block }));
+    }
+
+    let summary: StoreSummarySnapshot = {
+      publishedCount: 0,
+      verifiedCount: 0,
+      averageRating: null,
+      verifiedAverageRating: null,
+    };
+    if (selectedSpecs.some((s) => s.block.type === "rating_banner")) {
+      if (bundle.summary) summary = bundle.summary;
+      else if (!db) return undefined;
+      else summary = await refreshStoreRatingSummary(db, tenantId, now);
+    }
+
+    const quotesByBlockId = new Map<string, QuoteCandidate | null>();
+    for (const entry of selectedSpecs) {
+      if (entry.block.type !== "quote_card") continue;
+      const key = quoteKey(entry.block);
+      if (bundle.quotes.has(key)) {
+        quotesByBlockId.set(entry.id, bundle.quotes.get(key) ?? null);
+      } else if (!db) {
+        return undefined;
+      } else {
+        quotesByBlockId.set(
+          entry.id,
+          await findTopPublishedQuote(db, {
+            tenantId,
+            cartProductIds: cartProductIdsOf(req),
+            matchMode: entry.block.matchMode,
+            verifiedOnly: entry.block.verifiedOnly,
+            minRating: entry.block.minRating,
+          }),
+        );
+      }
+    }
+
+    const blocks: RenderedCheckoutBlock[] = [];
+    for (const entry of selectedSpecs) {
+      const rendered = renderCheckoutBlockSpec({
+        id: entry.id,
+        slot: req.slot,
+        order: entry.order,
+        spec: entry.block,
+        summary,
+        quote: quotesByBlockId.get(entry.id) ?? null,
+        ...(activeExperimentMeta ? { experiment: activeExperimentMeta } : {}),
+      });
+      if (rendered) blocks.push(rendered);
+    }
+
+    return { blocks, activeExperimentMeta, newExposure };
+  }
+
+  async function renderFromBundle(
+    tenantId: string,
+    req: CheckoutBlockRenderRequest,
+    bundle: CheckoutCroBundle,
+    started: number,
+    now: Date,
+  ): Promise<RenderBlocksResponse> {
+    const noBlocks = { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
+    if (
+      entitlementsForSubscription &&
+      !allowsCapability(entitlementsForSubscription(bundle.subscription), "checkoutCro")
+    ) {
+      return noBlocks;
+    }
+    let outcome: RenderOutcome | null;
+    if (getEntitlementsInTx) {
+      outcome = await withTenantTransaction(pool, tenantId, async (db) =>
+        allowsCapability(await getEntitlementsInTx(db, tenantId), "checkoutCro")
+          ? compose(tenantId, req, bundle, now, db)
+          : null,
+      );
+    } else {
+      outcome =
+        (await compose(tenantId, req, bundle, now, null)) ??
+        (await withTenantTransaction(pool, tenantId, (db) =>
+          compose(tenantId, req, bundle, now, db),
+        ));
+    }
+    if (!outcome) return noBlocks;
+
+    const renderMs = Math.round((performance.now() - started) * 100) / 100;
+    if (
+      onEvent &&
+      outcome.blocks.length > 0 &&
+      (!outcome.activeExperimentMeta || outcome.newExposure)
+    ) {
+      await onEvent(
+        buildCheckoutBlockViewedEvent({
+          tenantId,
+          slot: req.slot,
+          cartToken: req.cartToken,
+          blockIds: outcome.blocks.map((b) => b.id),
+          currencyCode: req.currencyCode,
+          subtotalCents: Math.round(req.subtotal),
+          ...(outcome.activeExperimentMeta ? { experiment: outcome.activeExperimentMeta } : {}),
+          occurredAt: now,
+        }),
+      );
+    }
+
+    return {
+      blocks: outcome.blocks,
+      meta: {
+        slot: req.slot,
+        renderMs,
+        ...(outcome.activeExperimentMeta ? { experiment: outcome.activeExperimentMeta } : {}),
+      },
+    };
   }
 
   return {
@@ -109,183 +367,32 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       if (getEntitlements && !allowsCapability(await getEntitlements(tenantId), "checkoutCro")) {
         return { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
       }
+      const bundle = await readCheckoutCroBundle(
+        pool,
+        tenantId,
+        req.cartToken,
+        cartProductIdsOf(req),
+      );
+      return renderFromBundle(tenantId, req, bundle, started, now);
+    },
 
-      const outcome = await withTenantTransaction(pool, tenantId, async (db) => {
-        if (
-          getEntitlementsInTx &&
-          !allowsCapability(await getEntitlementsInTx(db, tenantId), "checkoutCro")
-        ) {
-          return null;
-        }
-        const snapshot = await readRenderContext(db, tenantId, req.cartToken);
-        if (!snapshot) throw new ReviewError("not_found");
-        const { checkoutCro } = snapshot.profile;
-
-        // Running experiment for this slot wins; concluded experiment serves winner; else static blocks.
-        const runningExp = checkoutCro.experiments.find(
-          (e) => e.slot === req.slot && e.status === "running",
-        );
-        const concludedExp = !runningExp
-          ? checkoutCro.experiments.find(
-              (e) => e.slot === req.slot && e.status === "concluded" && e.winnerVariantKey !== null,
-            )
-          : undefined;
-
-        let activeExperimentMeta: CheckoutBlockExperimentMeta | undefined;
-        let selectedSpecs: Array<{
-          readonly id: string;
-          readonly order: number;
-          readonly block: CheckoutCroBlockSpec;
-        }> = [];
-        let newExposure = false;
-
-        if (runningExp) {
-          // Warm fast path: cart already holds a valid sticky variant from `readRenderContext`.
-          // Zero locks, zero writes, zero WAL flush, and no redundant bucketing calls.
-          const warmKey = snapshot.assignments[runningExp.experimentId];
-          let variant =
-            warmKey !== undefined
-              ? runningExp.variants.find((v) => v.variantKey === warmKey)
-              : undefined;
-          if (!variant) {
-            // Cold or stale-variant path: serialize first assignment per (tenant, experiment, cart).
-            await lockCheckoutAssignment(db, tenantId, runningExp.experimentId, req.cartToken);
-            const assignedKey = await readCheckoutAssignment(
-              db,
-              tenantId,
-              runningExp.experimentId,
-              req.cartToken,
-            );
-            variant =
-              assignedKey !== null
-                ? runningExp.variants.find((v) => v.variantKey === assignedKey)
-                : undefined;
-            if (!variant) {
-              const candidateKey = assignExperimentVariant(
-                tenantSecret(tenantId),
-                tenantId,
-                runningExp.experimentId,
-                req.cartToken,
-                runningExp.variants,
-                kernel,
-              );
-              if (candidateKey) {
-                variant = runningExp.variants.find((v) => v.variantKey === candidateKey);
-                if (variant) {
-                  newExposure = await recordCheckoutExposure(db, {
-                    tenantId,
-                    experimentId: runningExp.experimentId,
-                    cartToken: req.cartToken,
-                    variantKey: variant.variantKey,
-                    slot: req.slot,
-                    currencyCode: req.currencyCode,
-                    subtotalCents: req.subtotal,
-                    exposedAt: now,
-                  });
-                }
-              }
-            }
-          }
-          if (variant) {
-            activeExperimentMeta = {
-              experimentId: runningExp.experimentId,
-              variantKey: variant.variantKey,
-              sourceApp: "archway-reviews",
-            };
-            selectedSpecs = [...variant.blocks];
-          }
-        } else if (concludedExp) {
-          const winner = concludedExp.variants.find(
-            (v) => v.variantKey === concludedExp.winnerVariantKey,
-          );
-          if (winner) selectedSpecs = [...winner.blocks];
-        } else {
-          selectedSpecs = checkoutCro.blocks
-            .filter((b) => b.slot === req.slot && b.enabled)
-            .map((b) => ({ id: b.id, order: b.order, block: b.block }));
-        }
-
-        const needsSummary = selectedSpecs.some((s) => s.block.type === "rating_banner");
-        const quoteSpecs = selectedSpecs.filter((s) => s.block.type === "quote_card");
-        const summary = needsSummary
-          ? (snapshot.summary ?? (await refreshStoreRatingSummary(db, tenantId, now)))
-          : {
-              publishedCount: 0,
-              verifiedCount: 0,
-              averageRating: null,
-              verifiedAverageRating: null,
-            };
-
-        const cartProductIds = [
-          ...new Set(
-            req.cartLines.flatMap((l) => {
-              const m = /^gid:\/\/shopify\/Product\/([1-9]\d*)$/.exec(l.productId);
-              return m ? [l.productId, m[1]!] : [l.productId];
-            }),
-          ),
-        ];
-        const quotesByBlockId = new Map<
-          string,
-          Awaited<ReturnType<typeof findTopPublishedQuote>>
-        >();
-        for (const entry of quoteSpecs) {
-          if (entry.block.type !== "quote_card") continue;
-          const q = await findTopPublishedQuote(db, {
-            tenantId,
-            cartProductIds,
-            matchMode: entry.block.matchMode,
-            verifiedOnly: entry.block.verifiedOnly,
-            minRating: entry.block.minRating,
-          });
-          quotesByBlockId.set(entry.id, q);
-        }
-
-        const blocks: RenderedCheckoutBlock[] = [];
-        for (const entry of selectedSpecs) {
-          const rendered = renderCheckoutBlockSpec({
-            id: entry.id,
-            slot: req.slot,
-            order: entry.order,
-            spec: entry.block,
-            summary,
-            quote: quotesByBlockId.get(entry.id) ?? null,
-            ...(activeExperimentMeta ? { experiment: activeExperimentMeta } : {}),
-          });
-          if (rendered) blocks.push(rendered);
-        }
-
-        return { blocks, activeExperimentMeta, newExposure };
-      });
-
-      if (!outcome) return { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
-      const renderMs = Math.round((performance.now() - started) * 100) / 100;
+    async renderShopifyBlocks(shopDomain, req) {
+      const started = performance.now();
+      const now = clock.now();
+      const bundle = await readShopifyCheckoutCroBundle(
+        pool,
+        shopDomain,
+        req.cartToken,
+        cartProductIdsOf(req),
+      );
+      if (!bundle) return null;
       if (
-        onEvent &&
-        outcome.blocks.length > 0 &&
-        (!outcome.activeExperimentMeta || outcome.newExposure)
+        getEntitlements &&
+        !allowsCapability(await getEntitlements(bundle.tenantId), "checkoutCro")
       ) {
-        await onEvent(
-          buildCheckoutBlockViewedEvent({
-            tenantId,
-            slot: req.slot,
-            cartToken: req.cartToken,
-            blockIds: outcome.blocks.map((b) => b.id),
-            currencyCode: req.currencyCode,
-            subtotalCents: Math.round(req.subtotal),
-            ...(outcome.activeExperimentMeta ? { experiment: outcome.activeExperimentMeta } : {}),
-            occurredAt: now,
-          }),
-        );
+        return { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
       }
-
-      return {
-        blocks: outcome.blocks,
-        meta: {
-          slot: req.slot,
-          renderMs,
-          ...(outcome.activeExperimentMeta ? { experiment: outcome.activeExperimentMeta } : {}),
-        },
-      };
+      return renderFromBundle(bundle.tenantId, req, bundle, started, now);
     },
 
     async recordOrderAttribution(tenantId, input) {

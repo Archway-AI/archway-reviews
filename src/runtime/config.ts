@@ -421,6 +421,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     ...(oauth ? { oauth } : {}),
     media,
     workerIntervalMs: number("WORKER_INTERVAL_MS", 60000, 2147483647),
+    backgroundWorker: !flag("REVIEWS_DISABLE_BACKGROUND_WORKER"),
+    httpWorkers: number("HTTP_WORKERS", 1, 32),
   };
 }
 export type RuntimeConfig = ReturnType<typeof parseRuntimeConfig>;

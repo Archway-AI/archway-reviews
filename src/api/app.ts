@@ -41,6 +41,7 @@ import { createPublicReadHandler } from "./public-read.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
 import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
+import type { SharedRateLimit } from "./rate-limit.ts";
 import { createSyndicationFeedHandler } from "./syndication-feed.ts";
 import { createAdminWebhooksAndBillingHandler } from "./webhooks-and-billing.ts";
 import { createWebhooksHandler, type WebhooksHandlerDeps } from "./webhooks.ts";
@@ -86,6 +87,8 @@ export interface ReviewsAppRouterDeps {
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
   readonly getEntitlements?: GetEntitlements;
+  /** Holds per-IP public write limits across worker processes. Default: per process. */
+  readonly sharedRateLimit?: SharedRateLimit;
   /** Enables `/v1/admin/syndication/*` (retail partner targets, deliveries, GSR eligibility). */
   readonly retailSyndicationDelivery?: RetailSyndicationDeliveryService;
   /** Enables `/v1/admin/shop-app/sync` and `/v1/admin/shop-app/ingest`. */
@@ -112,6 +115,7 @@ export function createReviewsAppHandler(
   deps: ReviewsAppRouterDeps,
 ): (request: Request) => Promise<Response> {
   const entitled = deps.getEntitlements ? { getEntitlements: deps.getEntitlements } : {};
+  const rateLimited = deps.sharedRateLimit ? { sharedRateLimit: deps.sharedRateLimit } : {};
   const publicRead = createPublicReadHandler({
     pool: deps.pool,
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
@@ -148,6 +152,7 @@ export function createReviewsAppHandler(
     ...(deps.qaAndAi ? { qaAndAi: deps.qaAndAi } : {}),
     ...(deps.canUploadVideo ? { canUploadVideo: deps.canUploadVideo } : {}),
     ...entitled,
+    ...rateLimited,
   });
   const googleFeed = createGoogleFeedHandler({ feed: deps.feed });
   const mcp = createMcpHttpHandler({ mcp: deps.mcp, authenticate: deps.authenticateAdmin });
@@ -198,6 +203,7 @@ export function createReviewsAppHandler(
         qaAndAi: deps.qaAndAi,
         clock: deps.clock,
         ...entitled,
+        ...rateLimited,
       })
     : null;
   const adminQaAndAi = deps.qaAndAi
