@@ -659,6 +659,13 @@ it("refreshes expiring Shopify grants via custody CAS and shares the canonical O
     },
   );
 
+  const activeTenant = {
+    id: tenantId,
+    host: "shopify",
+    uninstalled: false,
+    redacting: false,
+    lifecycleGeneration: "1",
+  };
   const clientQuery = vi.fn(async (sql: string) => {
     if (sql.includes("from host_install")) {
       return {
@@ -666,6 +673,7 @@ it("refreshes expiring Shopify grants via custody CAS and shares the canonical O
         rows: [{ shopDomain: shop, deployment: "123456789" }],
       };
     }
+    if (sql.includes("select exists")) return { rowCount: 1, rows: [{ wanted: true }] };
     if (sql.includes("from outbox")) {
       return {
         rowCount: 1,
@@ -683,12 +691,12 @@ it("refreshes expiring Shopify grants via custody CAS and shares the canonical O
         ],
       };
     }
-    if (sql.includes("from tenant")) return { rowCount: 1, rows: [{ host: "shopify" }] };
+    if (sql.includes("from tenant")) return { rowCount: 1, rows: [activeTenant] };
     if (sql.includes("from review")) return { rowCount: 0, rows: [] };
     return { rowCount: 1, rows: [{ count: "0", average: null, histogram: [0, 0, 0, 0, 0] }] };
   });
   const pool = Object.assign(new pg.Pool(), {
-    query: vi.fn(async () => ({ rows: [{ id: tenantId }] })),
+    query: vi.fn(async () => ({ rows: [activeTenant] })),
     connect: vi.fn(async () => ({ query: clientQuery, release: vi.fn() })),
   });
   const clientSecret = "test-app-credential-for-mocked-host";
@@ -787,10 +795,18 @@ it("refuses a stored Shopify install whose shop domain does not parse, before an
     obtainedAt: new Date(now.getTime() - 3_600_000),
     grantId: "grant-1",
   });
+  const activeTenant = {
+    id: tenantId,
+    host: "shopify",
+    uninstalled: false,
+    redacting: false,
+    lifecycleGeneration: "1",
+  };
   const clientQuery = vi.fn(async (sql: string) => {
     if (sql.includes("from host_install")) {
       return { rowCount: 1, rows: [{ shopDomain: "attacker.example/x", deployment: "123456789" }] };
     }
+    if (sql.includes("select exists")) return { rowCount: 1, rows: [{ wanted: true }] };
     if (sql.includes("from outbox")) {
       return {
         rowCount: 1,
@@ -808,10 +824,11 @@ it("refuses a stored Shopify install whose shop domain does not parse, before an
         ],
       };
     }
+    if (sql.includes("from tenant")) return { rowCount: 1, rows: [activeTenant] };
     return { rowCount: 0, rows: [] };
   });
   const pool = Object.assign(new pg.Pool(), {
-    query: vi.fn(async () => ({ rows: [{ id: tenantId }] })),
+    query: vi.fn(async () => ({ rows: [activeTenant] })),
     connect: vi.fn(async () => ({ query: clientQuery, release: vi.fn() })),
   });
   const config = parseRuntimeConfig({

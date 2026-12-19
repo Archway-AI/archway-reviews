@@ -134,15 +134,17 @@ describe("Postgres video processing", () => {
         `insert into public.review
            (id, tenant_id, subject_kind, product_id, source, collection_method,
             app_verification_status, verification_method, state, current_revision,
-            published_revision, published_at, submitted_at, created_at, updated_at)
+            published_revision, published_rating, published_at, submitted_at, created_at,
+            updated_at)
          values ($1, $2, 'product', $3, 'onsite', 'unsolicited',
-                 'unverified', 'none', $4, 1, $5, $6, $7, $7, $7)`,
+                 'unverified', 'none', $4, 1, $5, $6, $7, $8, $8, $8)`,
         [
           reviewId,
           tenantId,
           productId,
           state,
           state === "published" ? 1 : null,
+          state === "published" ? 5 : null,
           state === "published" ? now : null,
           now,
         ],

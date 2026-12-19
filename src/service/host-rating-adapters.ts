@@ -192,6 +192,11 @@ export interface WidgetMetafieldInput {
   readonly productId: string;
   /** Widget payload to store; when omitted it is loaded through `loadWidgetPayload`. */
   readonly payload?: unknown;
+  /**
+   * Asked once the payload and the session are loaded, right before the host is written. When it
+   * resolves to `false` the payload is dropped and nothing is sent.
+   */
+  readonly confirmSend?: () => Promise<boolean>;
 }
 
 export interface HostGraphqlRatingAdapterDeps {
@@ -206,10 +211,17 @@ export interface HostGraphqlRatingAdapterDeps {
 }
 
 export interface HostGraphqlRatingAdapter {
+  /**
+   * `confirmSend` is asked once the session is loaded, right before each request to the host.
+   * When it resolves to `false` that request and the ones after it are not sent, and the result
+   * has `skipped`.
+   */
   writeHostMetafields(
     payload: HostMetafieldWriteInput,
-  ): Promise<{ readonly compareDigest: string | null }>;
-  writeWidgetMetafield(input: WidgetMetafieldInput): Promise<void>;
+    options?: { readonly confirmSend?: () => Promise<boolean> },
+  ): Promise<{ readonly compareDigest: string | null; readonly skipped?: true }>;
+  /** Resolves to `false` when `confirmSend` refused the write, and to `true` once it is sent. */
+  writeWidgetMetafield(input: WidgetMetafieldInput): Promise<boolean>;
   /** The callbacks typed exactly as `createRatingSyncService` expects them. */
   toRatingSyncDeps(): Required<
     Pick<RatingSyncServiceDeps, "writeHostMetafields" | "writeWidgetMetafield">
@@ -238,14 +250,18 @@ export function createHostGraphqlRatingAdapter(
   }
 
   const adapter: Omit<HostGraphqlRatingAdapter, "toRatingSyncDeps"> = {
-    async writeHostMetafields(payload) {
+    async writeHostMetafields(payload, options) {
       if (!Number.isSafeInteger(payload.ratingCount) || payload.ratingCount < 0) {
         throw new HostAdapterError("invalid_payload", "ratingCount must be a non-negative integer");
       }
       const session = await requireSession(deps.resolveShopSession, payload.tenantId);
       const ownerId = toProductGid(payload.productId, session.productGidPrefix);
+      const refused = async () =>
+        options?.confirmSend !== undefined && !(await options.confirmSend());
+      const skipped = { compareDigest: null, skipped: true } as const;
 
       if (payload.ratingJson === null) {
+        if (await refused()) return skipped;
         // Zero published reviews: clear `reviews.rating` (a "0.0" rating is outside 1.0–5.0 and
         // invalid) and publish an explicit zero count.
         const data = await postAdminGraphql<MetafieldsDeleteData>(
@@ -256,6 +272,7 @@ export function createHostGraphqlRatingAdapter(
           { metafields: [{ ownerId, namespace: RATING_NAMESPACE, key: "rating" }] },
         );
         assertNoUserErrors("metafieldsDelete", data.metafieldsDelete);
+        if (await refused()) return skipped;
         await metafieldsSet(session, [
           {
             ownerId,
@@ -268,6 +285,7 @@ export function createHostGraphqlRatingAdapter(
         return { compareDigest: null };
       }
 
+      if (await refused()) return skipped;
       const written = await metafieldsSet(session, [
         {
           ownerId,
@@ -305,6 +323,7 @@ export function createHostGraphqlRatingAdapter(
         throw new HostAdapterError("invalid_payload", "Widget payload is not JSON-serializable");
       }
       const session = await requireSession(deps.resolveShopSession, input.tenantId);
+      if (input.confirmSend && !(await input.confirmSend())) return false;
       await metafieldsSet(session, [
         {
           ownerId: toProductGid(input.productId, session.productGidPrefix),
@@ -314,15 +333,15 @@ export function createHostGraphqlRatingAdapter(
           value: serialized,
         },
       ]);
+      return true;
     },
   };
 
   return {
     ...adapter,
     toRatingSyncDeps: () => ({
-      writeHostMetafields: async (payload) => {
-        await adapter.writeHostMetafields(payload);
-      },
+      writeHostMetafields: async (payload, options) =>
+        (await adapter.writeHostMetafields(payload, options)).skipped !== true,
       writeWidgetMetafield: (input) => adapter.writeWidgetMetafield(input),
     }),
   };

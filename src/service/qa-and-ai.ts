@@ -185,7 +185,7 @@ export function createQaAndAiService({
       { limit = 50, offset = 0 }: { limit?: number; offset?: number } = {},
     ) {
       checkPage(limit, offset);
-      return run(tenant, (db) => store.publishedQa(db, tenant, product, limit, offset));
+      return store.publishedQa(pool, tenant, product, limit, offset);
     },
     async listAdminQuestions(
       tenant: string,

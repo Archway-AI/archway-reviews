@@ -152,6 +152,40 @@ export async function maxOpenOutboxId(db: Pick<Db, "query">, tenantId: string): 
   return rows[0]!.maxId;
 }
 
+/**
+ * Whether outbox work of the installation at `expectedGeneration` is still wanted: the tenant is
+ * active at that `lifecycle_generation` and, with `openJobIds`, one of those jobs is still open.
+ * A redaction closes a tenant's jobs. Both facts come from one statement, so no uninstall and
+ * reinstall can pass between them.
+ */
+export async function isInstallationOutboxWorkWanted(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  expectedGeneration: string,
+  openJobIds: readonly string[] | null,
+): Promise<boolean> {
+  const { rows } = await db.query<{ wanted: boolean }>(
+    `select exists (
+       select 1
+       from tenant t
+       where t.id = $1
+         and t.uninstalled_at is null
+         and t.redact_requested_at is null
+         and t.redacted_at is null
+         and t.lifecycle_generation = $2
+         and ($3::bigint[] is null or exists (
+           select 1
+           from outbox o
+           where o.tenant_id = t.id
+             and o.id = any($3::bigint[])
+             and o.done_at is null
+         ))
+     ) as wanted`,
+    [tenantId, expectedGeneration, openJobIds],
+  );
+  return rows[0]?.wanted === true;
+}
+
 export async function markDone(
   db: Pick<Db, "query">,
   tenantId: string,

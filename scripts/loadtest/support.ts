@@ -14,7 +14,16 @@ export interface CliOptions {
   readonly jsonOut: string | null;
   readonly suites: readonly SuiteId[];
   readonly soakSeconds: number | null;
+  /** HTTP worker processes that serve the load. 1 serves from the harness process. */
+  readonly workers: number;
+  /** Virtual clients of the soak, spread over its load threads. */
+  readonly clients: number;
 }
+
+export const DEFAULT_SOAK_CLIENTS = 32;
+export const SOAK_LOAD_THREADS = 4;
+const MAX_HTTP_WORKERS = 32;
+const MAX_SOAK_CLIENTS = 256;
 
 const SUITE_ALIASES: ReadonlyMap<string, SuiteId> = new Map(
   SUITE_IDS.flatMap((suite, index) => [
@@ -34,7 +43,15 @@ export function parseCliOptions(argv: readonly string[], env: NodeJS.ProcessEnv)
     if (!match?.[1] || match[2] === undefined) throw new UsageError(`Unknown argument ${arg}`);
     flags.set(match[1], match[2]);
   }
-  const known = new Set(["mode", "database-url", "json-out", "suites", "soak-seconds"]);
+  const known = new Set([
+    "mode",
+    "database-url",
+    "json-out",
+    "suites",
+    "soak-seconds",
+    "workers",
+    "clients",
+  ]);
   for (const name of flags.keys()) {
     if (!known.has(name)) throw new UsageError(`Unknown flag --${name}`);
   }
@@ -59,12 +76,29 @@ export function parseCliOptions(argv: readonly string[], env: NodeJS.ProcessEnv)
   if (soakRaw !== undefined && !/^[1-9]\d{0,3}$/.test(soakRaw)) {
     throw new UsageError("--soak-seconds must be an integer from 1 to 9999");
   }
+  const workersRaw = flags.get("workers") ?? "1";
+  if (!/^[1-9]\d?$/.test(workersRaw) || Number(workersRaw) > MAX_HTTP_WORKERS) {
+    throw new UsageError(`--workers must be an integer from 1 to ${MAX_HTTP_WORKERS}`);
+  }
+  const clientsRaw = flags.get("clients") ?? String(DEFAULT_SOAK_CLIENTS);
+  const clients = Number(clientsRaw);
+  if (
+    !/^[1-9]\d{0,2}$/.test(clientsRaw) ||
+    clients > MAX_SOAK_CLIENTS ||
+    clients % SOAK_LOAD_THREADS !== 0
+  ) {
+    throw new UsageError(
+      `--clients must be a multiple of ${SOAK_LOAD_THREADS} from ${SOAK_LOAD_THREADS} to ${MAX_SOAK_CLIENTS}`,
+    );
+  }
   return {
     mode,
     databaseUrl,
     jsonOut: flags.get("json-out") || null,
     suites: SUITE_IDS.filter((suite) => suites.includes(suite)),
     soakSeconds: soakRaw === undefined ? null : Number(soakRaw),
+    workers: Number(workersRaw),
+    clients,
   };
 }
 

@@ -1,11 +1,20 @@
-import { refreshStoreRatingSummary } from "../../src/store/checkout-cro.ts";
+import { assignCheckoutVariant, refreshStoreRatingSummary } from "../../src/store/checkout-cro.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { parseProfile } from "../../src/domain/reviews-profile.ts";
 import { defaultTsExperimentKernel } from "../../src/domain/experiment-kernel.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
-import { createWorld, DAY, lead, reviewInput, TestClock, type World } from "../support/world.ts";
+import {
+  createWorld,
+  DAY,
+  lead,
+  MINUTE,
+  reviewInput,
+  TestClock,
+  type World,
+} from "../support/world.ts";
 
 const pilotProfile = JSON.parse(
   readFileSync(
@@ -237,12 +246,31 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
     await w.core.applyProfile(id, profile, await w.core.planProfile(id, profile), lead);
     const experimentId = "exp_checkout_reviews_banner_v1";
     const computeBucket = vi.fn(() => 0);
+    const racing = new pg.Pool({ connectionString: w.pool.options.connectionString, max: 4 });
+    const query = racing.query.bind(racing) as (...args: unknown[]) => Promise<unknown>;
+    const held: (() => void)[] = [];
+    let holding = true;
+    racing.query = ((...args: unknown[]) => {
+      if (!holding || !String(args[0]).includes("public.assign_checkout_cro_variant(")) {
+        return query(...args);
+      }
+      return new Promise<void>((release) => {
+        held.push(release);
+        if (held.length < 2) return;
+        holding = false;
+        for (const go of held) go();
+      }).then(() => query(...args));
+    }) as typeof racing.query;
+    const viewed: unknown[] = [];
     const cro = createCheckoutCroService({
-      pool: w.pool,
+      pool: racing,
       clock: w.clock,
       core: w.core,
       tenantSecret: () => "secret",
       kernel: { ...defaultTsExperimentKernel, computeBucket },
+      onEvent: (event) => {
+        viewed.push(event);
+      },
     });
     const req = {
       slot: "before_express_checkout",
@@ -251,48 +279,150 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       subtotal: 5000,
       currencyCode: "USD",
     };
-    const [first, repeat] = await Promise.all([
-      cro.renderBlocks(id, req),
-      cro.renderBlocks(id, req),
-    ]);
-    expect(first.meta.experiment?.variantKey).toBe("baseline");
-    expect(repeat.meta.experiment).toEqual(first.meta.experiment);
-    await cro.renderBlocks(id, { ...req, cartToken: "second" });
-    computeBucket.mockReturnValue(99);
-    expect((await cro.renderBlocks(id, req)).meta.experiment).toEqual(first.meta.experiment);
-    expect(computeBucket).toHaveBeenCalledTimes(2);
-    await cro.renderBlocks(id, { ...req, cartToken: "third" });
-    const order = {
-      orderId: "one",
-      totalCents: 100,
-      currencyCode: "USD",
-      checkoutExperiments: { [experimentId]: "product_quote", unseen: "control" },
+    try {
+      await cro.refreshStoreSummary(id);
+      const [first, repeat] = await Promise.all([
+        cro.renderBlocks(id, req),
+        cro.renderBlocks(id, req),
+      ]);
+      expect(held).toHaveLength(2);
+      expect(computeBucket).toHaveBeenCalledTimes(2);
+      expect(first.meta.experiment?.variantKey).toBe("baseline");
+      expect(repeat.meta.experiment).toEqual(first.meta.experiment);
+      const stored = await w.pool.query<{ variantKey: string }>(
+        `select variant_key as "variantKey" from checkout_cro_exposure
+         where tenant_id = $1 and experiment_id = $2 and cart_token = 'first'`,
+        [id, experimentId],
+      );
+      expect(stored.rows).toEqual([{ variantKey: "baseline" }]);
+      expect(viewed).toMatchObject([{ event_name: "checkout_block_viewed" }]);
+
+      computeBucket.mockReturnValue(99);
+      expect((await cro.renderBlocks(id, req)).meta.experiment).toEqual(first.meta.experiment);
+      expect(computeBucket).toHaveBeenCalledTimes(2);
+      expect(viewed).toHaveLength(1);
+
+      computeBucket.mockReturnValue(0);
+      await cro.renderBlocks(id, { ...req, cartToken: "second" });
+      computeBucket.mockReturnValue(99);
+      await cro.renderBlocks(id, { ...req, cartToken: "third" });
+      const order = {
+        orderId: "one",
+        totalCents: 100,
+        currencyCode: "USD",
+        checkoutExperiments: { [experimentId]: "product_quote", unseen: "control" },
+      };
+      expect(await cro.recordOrderAttribution(id, order)).toEqual({ recorded: 0 });
+      expect(await cro.recordOrderAttribution(id, { ...order, cartToken: "unseen" })).toEqual({
+        recorded: 0,
+      });
+      expect(await cro.recordOrderAttribution(id, { ...order, cartToken: "first" })).toEqual({
+        recorded: 1,
+      });
+      await cro.recordOrderAttribution(id, {
+        ...order,
+        cartToken: "first",
+        orderId: "two",
+        totalCents: 300,
+      });
+      const report = await cro.experimentLiftReport(id, experimentId);
+      expect(report.controlVariantKey).toBe("baseline");
+      expect(report.variants.find((v) => v.variantKey === "baseline")).toMatchObject({
+        sessions: 2,
+        orders: 2,
+        completionRate: 0.5,
+        aovCents: 200,
+      });
+      expect(
+        report.variants.find((v) => v.variantKey !== "baseline")?.liftVsControl
+          ?.completionRateAbsolute,
+      ).toBe(-0.5);
+    } finally {
+      await racing.end();
+    }
+  });
+
+  it("replaces a stored variant that is no longer valid, and reports a new exposure only when it writes", async () => {
+    const { id: tenantId } = await w.core.createTenant({
+      host: "commerce",
+      shopKey: "cro-stale-variant.example.com",
+    });
+    const assign = (candidateVariantKey: string | null, validVariantKeys: readonly string[]) =>
+      assignCheckoutVariant(w.pool, {
+        tenantId,
+        experimentId: "exp-stale",
+        cartToken: "cart-stale",
+        candidateVariantKey,
+        validVariantKeys,
+        slot: "before_express_checkout",
+        currencyCode: "USD",
+        subtotalCents: 1250,
+        exposedAt: w.clock.now(),
+        expectedLifecycleGeneration: "1",
+        shopDomain: null,
+        quoteReviewIds: [],
+        quoteRevisions: [],
+      });
+    const stored = async () => {
+      const { rows } = await w.pool.query<{ variantKey: string; exposedAt: Date }>(
+        `select variant_key as "variantKey", exposed_at as "exposedAt" from checkout_cro_exposure
+         where tenant_id = $1 and experiment_id = 'exp-stale'`,
+        [tenantId],
+      );
+      return rows;
     };
-    expect(await cro.recordOrderAttribution(id, order)).toEqual({ recorded: 0 });
-    expect(await cro.recordOrderAttribution(id, { ...order, cartToken: "unseen" })).toEqual({
-      recorded: 0,
+
+    expect(await assign(null, ["a", "b"])).toEqual({
+      variantKey: null,
+      newlyExposed: false,
+      installationActive: true,
+      quotesCurrent: true,
     });
-    expect(await cro.recordOrderAttribution(id, { ...order, cartToken: "first" })).toEqual({
-      recorded: 1,
+    expect(await stored()).toEqual([]);
+    const firstExposure = w.clock.now();
+    expect(await assign("a", ["a", "b"])).toEqual({
+      variantKey: "a",
+      newlyExposed: true,
+      installationActive: true,
+      quotesCurrent: true,
     });
-    await cro.recordOrderAttribution(id, {
-      ...order,
-      cartToken: "first",
-      orderId: "two",
-      totalCents: 300,
+    w.clock.advance(MINUTE);
+    expect(await assign("b", ["a", "b"])).toEqual({
+      variantKey: "a",
+      newlyExposed: false,
+      installationActive: true,
+      quotesCurrent: true,
     });
-    const report = await cro.experimentLiftReport(id, experimentId);
-    expect(report.controlVariantKey).toBe("baseline");
-    expect(report.variants.find((v) => v.variantKey === "baseline")).toMatchObject({
-      sessions: 2,
-      orders: 2,
-      completionRate: 0.5,
-      aovCents: 200,
+    expect(await stored()).toEqual([{ variantKey: "a", exposedAt: firstExposure }]);
+
+    expect(await assign(null, ["b", "c"])).toEqual({
+      variantKey: null,
+      newlyExposed: false,
+      installationActive: true,
+      quotesCurrent: true,
     });
-    expect(
-      report.variants.find((v) => v.variantKey !== "baseline")?.liftVsControl
-        ?.completionRateAbsolute,
-    ).toBe(-0.5);
+    expect(await stored()).toEqual([{ variantKey: "a", exposedAt: firstExposure }]);
+    const reassigned = w.clock.now();
+    expect(await assign("b", ["b", "c"])).toEqual({
+      variantKey: "b",
+      newlyExposed: true,
+      installationActive: true,
+      quotesCurrent: true,
+    });
+    expect(await stored()).toEqual([{ variantKey: "b", exposedAt: reassigned }]);
+    expect(await assign(null, ["b", "c"])).toEqual({
+      variantKey: "b",
+      newlyExposed: false,
+      installationActive: true,
+      quotesCurrent: true,
+    });
+    expect(await assign("c", ["b", "c"])).toEqual({
+      variantKey: "b",
+      newlyExposed: false,
+      installationActive: true,
+      quotesCurrent: true,
+    });
+    expect(await stored()).toEqual([{ variantKey: "b", exposedAt: reassigned }]);
   });
 
   it("uses the injected kernel for assignment and lift over the recorded exposure", async () => {

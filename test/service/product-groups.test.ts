@@ -1,6 +1,4 @@
-import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { planNodes } from "../../scripts/loadtest/explain.ts";
 import {
   parseProductGroupInput,
   parseProductGroupMemberInput,
@@ -15,9 +13,6 @@ import {
   querySharedProductReviews,
 } from "../../src/store/product-groups.ts";
 import { createWorld, lead, MINUTE, reviewInput, type World } from "../support/world.ts";
-
-const scansOf = (plan: Record<string, unknown>[], relation: string) =>
-  plan.filter((node) => node["Relation Name"] === relation);
 
 describe("Product review groups: SKU families, bundles and multi-store sharing (R6)", () => {
   let w: World;
@@ -334,31 +329,45 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
       await client.query("begin");
       await client.query("set local enable_seqscan = off");
       await client.query("select set_config('app.tenant_id', $1, true)", [target]);
-      const plans: Record<string, unknown>[][] = [];
-      const explaining = {
-        async query(text: string, values?: unknown[]) {
-          const { rows } = await client.query<{
-            "QUERY PLAN": [{ Plan: Record<string, unknown> }];
-          }>(`explain (analyze, format json) ${text}`, values);
-          const root = rows[0]?.["QUERY PLAN"][0]?.Plan;
-          plans.push(root ? [...planNodes(root)] : []);
-          return { rows: [], rowCount: 0 };
-        },
-      } as unknown as Pick<pg.PoolClient, "query">;
-      await queryProductGroupRollup(explaining, target, "t1");
-      await querySharedProductReviews(explaining, target, "t1", { limit: 2 });
-      const [rollupPlan = [], pagePlan = []] = plans;
-      expect(scansOf(rollupPlan, "review").length).toBeGreaterThan(0);
-      expect(scansOf(rollupPlan, "review_revision")).toEqual([]);
+      const reads = async () => {
+        const { rows } = await client.query<{
+          relname: string;
+          seqScans: number;
+          indexScans: number;
+          rowsByIndex: number;
+        }>(
+          `select relname, seq_scan::int as "seqScans", coalesce(idx_scan, 0)::int as "indexScans",
+             coalesce(idx_tup_fetch, 0)::int as "rowsByIndex"
+           from pg_stat_xact_all_tables
+           where schemaname = 'public'
+             and relname in ('review', 'review_revision', 'product_rating_summary')`,
+        );
+        return new Map(rows.map((row) => [row.relname, row]));
+      };
+      const summaryKeyScans = async () =>
+        (
+          await client.query<{ scans: number }>(
+            `select pg_stat_get_xact_numscans('public.product_rating_summary_pkey'::regclass)::int
+               as scans`,
+          )
+        ).rows[0]?.scans ?? 0;
 
-      const revisionReads = scansOf(pagePlan, "review_revision");
-      expect(revisionReads.map((node) => node["Node Type"])).toEqual(["Index Scan"]);
+      const before = await reads();
+      await queryProductGroupRollup(client, target, "t1");
+      const afterRollup = await reads();
+      expect(await summaryKeyScans()).toBeGreaterThan(0);
+      expect(afterRollup.get("product_rating_summary")?.seqScans).toBe(0);
+      expect(afterRollup.get("review")).toEqual(before.get("review"));
+      expect(afterRollup.get("review_revision")).toEqual(before.get("review_revision"));
+
+      await querySharedProductReviews(client, target, "t1", { limit: 2 });
+      const afterPage = await reads();
+      expect(afterPage.get("review")?.seqScans).toBe(0);
+      expect(afterPage.get("review_revision")?.seqScans).toBe(0);
       expect(
-        revisionReads.map((node) => Number(node["Actual Rows"]) * Number(node["Actual Loops"])),
-      ).toEqual([2]);
-      for (const node of [...scansOf(rollupPlan, "review"), ...scansOf(pagePlan, "review")]) {
-        expect(node["Node Type"]).not.toBe("Seq Scan");
-      }
+        (afterPage.get("review_revision")?.rowsByIndex ?? 0) -
+          (afterRollup.get("review_revision")?.rowsByIndex ?? 0),
+      ).toBe(2);
     } finally {
       await client.query("rollback").catch(() => {});
       client.release();
@@ -548,8 +557,16 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
            product_review_group, product_review_group_member, product_review_group_share
          to ${role}`,
       );
-      await client.query(`grant select on review, review_revision, tenant to ${role}`);
-      await client.query(`grant execute on function public.shared_readable_products() to ${role}`);
+      await client.query(
+        `grant select on review, review_revision, tenant, product_rating_summary to ${role}`,
+      );
+      await client.query(
+        `grant execute on function public.shared_readable_products(),
+           public.product_feeding_groups(uuid, text),
+           public.fetch_product_group_rollup(uuid, text),
+           public.fetch_shared_product_reviews(uuid, text, int, int)
+         to ${role}`,
+      );
 
       async function asTenant<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
         await client.query("begin");

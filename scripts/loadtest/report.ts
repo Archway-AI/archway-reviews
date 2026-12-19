@@ -11,6 +11,7 @@ export interface LoadtestReport {
   readonly migrationsApplied: number;
   readonly databaseRole: string;
   readonly poolMax: number;
+  readonly httpWorkers: number;
   readonly checks: { readonly passed: number; readonly failed: number };
   readonly harnessErrors: readonly string[];
   readonly suites: readonly SuiteResult[];
@@ -71,7 +72,7 @@ function soakLines(suite: SuiteResult): string[] {
     latencyLine("PDP during imports", field(metrics, "imports", "duringImport", "pdp")),
     `  memory: RSS first third ${String(field(metrics, "memory", "rssFirstThirdMb"))} MB, last third ${String(field(metrics, "memory", "rssLastThirdMb"))} MB; heapUsed ${String(field(metrics, "memory", "heapFirstThirdMb"))} -> ${String(field(metrics, "memory", "heapLastThirdMb"))} MB`,
     `  postgres: ${JSON.stringify(field(metrics, "postgres"))}  pool: ${JSON.stringify(field(metrics, "pool"))}`,
-    `  server event loop utilization ${String(field(metrics, "serverEventLoopUtilization"))}, worker ticks ${String(field(metrics, "worker", "ticks"))}`,
+    `  server event loop utilization ${String(field(metrics, "serverEventLoopUtilization"))} (per process ${JSON.stringify(field(metrics, "serverEventLoopUtilizationPerProcess"))}), worker ticks ${String(field(metrics, "worker", "ticks"))}`,
     `  host: ${String(field(metrics, "host", "logicalCpus"))} logical CPUs, load average ${JSON.stringify(field(metrics, "host", "loadAverageAtStart"))} -> ${JSON.stringify(field(metrics, "host", "loadAverageAtEnd"))}`,
   );
   return lines;
@@ -80,7 +81,7 @@ function soakLines(suite: SuiteResult): string[] {
 export function renderSummary(report: LoadtestReport): string {
   const lines = [
     `Archway Reviews load test: ${report.ok ? "PASS" : "FAIL"} (${report.mode} mode, ${Math.round(report.durationMs / 1000)} s)`,
-    `PostgreSQL ${report.postgres}, Node ${report.node}, ${report.migrationsApplied} migrations, server role ${report.databaseRole}, pool max ${report.poolMax}`,
+    `PostgreSQL ${report.postgres}, Node ${report.node}, ${report.migrationsApplied} migrations, server role ${report.databaseRole}, pool max ${report.poolMax}, HTTP workers ${report.httpWorkers}`,
     `Checks: ${report.checks.passed} passed, ${report.checks.failed} failed`,
   ];
   for (const error of report.harnessErrors) lines.push(`  FAIL ${error}`);

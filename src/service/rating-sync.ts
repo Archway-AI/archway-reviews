@@ -1,8 +1,18 @@
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { DEFAULT_OUTBOX_LIST_LIMIT, maxOpenOutboxId, type OutboxJob } from "../store/outbox.ts";
+import {
+  DEFAULT_OUTBOX_LIST_LIMIT,
+  isInstallationOutboxWorkWanted,
+  maxOpenOutboxId,
+  type OutboxJob,
+} from "../store/outbox.ts";
 import { productSummary } from "../store/public.ts";
+import {
+  lockTenantStateWithGeneration,
+  readTenantStateWithGeneration,
+  type TenantStateWithGeneration,
+} from "../store/tenants.ts";
 import { createProductQueue } from "./product-queue.ts";
 import type { ReviewCore } from "./review-core.ts";
 
@@ -25,11 +35,21 @@ export interface RatingSyncServiceDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly core: Pick<ReviewCore, "outbox" | "markOutboxDone">;
-  readonly writeHostMetafields?: (payload: HostMetafieldWritePayload) => Promise<void>;
+  /**
+   * Writes the product's rating to the host. `confirmSend` resolves to whether the write is
+   * still wanted. A writer that waits before it sends must ask right before each request, and
+   * resolve to `false` without sending when the answer is no.
+   */
+  readonly writeHostMetafields?: (
+    payload: HostMetafieldWritePayload,
+    options?: { readonly confirmSend?: () => Promise<boolean> },
+  ) => Promise<boolean | void>;
+  /** Writes the product's widget data to the host. `confirmSend` is as for `writeHostMetafields`. */
   readonly writeWidgetMetafield?: (input: {
     readonly tenantId: string;
     readonly productId: string;
-  }) => Promise<void>;
+    readonly confirmSend?: () => Promise<boolean>;
+  }) => Promise<boolean | void>;
   readonly purgeCdn?: ((surrogateKeys: readonly string[]) => Promise<void>) & {
     readonly maxTagsPerRequest?: number;
   };
@@ -37,22 +57,40 @@ export interface RatingSyncServiceDeps {
   /**
    * Rewrites host copies of a product's review content after an erasure or a change to a
    * published review. Runs with the product's `rewrite_widget_metafield` jobs, which stay open
-   * until it resolves.
+   * until it resolves, and when it resolves to `false`. `confirmSend` resolves to whether the
+   * rewrite is still wanted, as for `writeWidgetMetafield`. A caller that holds a transaction of
+   * this pool for the tenant passes its client, so the check takes no second connection.
    */
-  readonly onProductSynced?: (tenantId: string, productId: string) => Promise<void>;
+  readonly onProductSynced?: (
+    tenantId: string,
+    productId: string,
+    confirmSend?: (db?: Db) => Promise<boolean>,
+  ) => Promise<boolean | void>;
 }
 
 export interface RatingSyncService {
   /**
-   * Reads the published summary, writes it to the host, and only then records the receipt
-   * (`synced_value`, `synced_at`, `rating_sync_log`). Serialized per (tenant, product) so a stale
+   * Reads the live published summary, writes it to the host, and only then records the receipt
+   * (`product_rating_sync_state`, `rating_sync_log`). Serialized per (tenant, product) so a stale
    * summary can never overwrite a newer one at the host. Without `writeHostMetafields` nothing
    * is recorded as synced.
+   *
+   * The sync belongs to the installation that was active when it was called. If the tenant was
+   * uninstalled, redacted or reinstalled while the sync waited its turn, the host is not written.
+   * If that happened while the host write was in flight, no receipt is recorded, so a late host
+   * response cannot write rows back after redaction, and a drain keeps the job open. The host
+   * write holds no tenant row lock.
    */
   syncProductRating(tenantId: string, productId: string): Promise<HostMetafieldWritePayload>;
   /**
    * Attempts open jobs oldest first through the newest job open at drain start; marks only
    * succeeded groups done and rethrows the first failure so retries resume cleanly.
+   *
+   * A page of jobs belongs to the installation that was active before the page was read. If the
+   * tenant was uninstalled, redacted or reinstalled since, the host is not written for the
+   * page's rating and widget jobs and they stay open, unless a redaction closed them. The same
+   * holds for a job whose host write was in flight when that happened. The next drain of an
+   * active tenant attempts the open ones again.
    */
   drainOutbox(
     tenantId: string,
@@ -85,27 +123,15 @@ function revalidateTagsFor(job: OutboxJob): string[] {
   return [`review:${job.reviewId}`, job.productId === null ? "store" : `product:${job.productId}`];
 }
 
-async function persistSummary(
-  db: Db,
-  input: {
-    readonly tenantId: string;
-    readonly productId: string;
-    readonly average: number | null;
-    readonly count: number;
-    readonly histogram: readonly number[];
-    readonly now: Date;
-  },
-): Promise<void> {
-  await db.query(
-    `insert into product_rating_summary
-       (tenant_id, product_id, variant_id, average, count, histogram, computed_at)
-     values ($1, $2, null, $3, $4, $5, $6)
-     on conflict (tenant_id, product_id) where variant_id is null do update set
-       average = excluded.average,
-       count = excluded.count,
-       histogram = excluded.histogram,
-       computed_at = excluded.computed_at`,
-    [input.tenantId, input.productId, input.average ?? 0, input.count, input.histogram, input.now],
+/** Whether the tenant was active at both reads, with no uninstall, redaction or reinstall between. */
+function sameInstallation(
+  before: TenantStateWithGeneration | undefined,
+  after: TenantStateWithGeneration | undefined,
+): boolean {
+  return (
+    before?.state === "active" &&
+    after?.state === "active" &&
+    after.lifecycleGeneration === before.lifecycleGeneration
   );
 }
 
@@ -115,8 +141,11 @@ async function recordSyncReceipt(
   now: Date,
 ): Promise<void> {
   await db.query(
-    `update product_rating_summary set synced_value = $3, synced_at = $4
-     where tenant_id = $1 and product_id = $2 and variant_id is null`,
+    `insert into product_rating_sync_state (tenant_id, product_id, synced_value, synced_at)
+     values ($1, $2, $3, $4)
+     on conflict (tenant_id, product_id) do update set
+       synced_value = excluded.synced_value,
+       synced_at = excluded.synced_at`,
     [payload.tenantId, payload.productId, payload.ratingJson, now],
   );
   const hostRow = await db.query<{ host: "shopify" | "commerce" }>(
@@ -142,10 +171,34 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
   const serialized = createProductQueue();
   const pendingDrains = new Map<string, { afterId: string; throughId: string }>();
 
-  function syncProductRating(
+  /**
+   * Whether a host write for the installation `expected` is still wanted: the tenant is still at
+   * that installation and, with `jobIds`, one of those outbox jobs is still open.
+   */
+  function checkOutboxStillWanted(
+    tenantId: string,
+    expected: TenantStateWithGeneration | undefined,
+    jobIds?: readonly string[],
+    db?: Pick<Db, "query">,
+  ): Promise<boolean> {
+    if (expected?.state !== "active") return Promise.resolve(false);
+    const { lifecycleGeneration } = expected;
+    const ask = (client: Pick<Db, "query">) =>
+      isInstallationOutboxWorkWanted(client, tenantId, lifecycleGeneration, jobIds ?? null);
+    return db ? ask(db) : withTenantTransaction(pool, tenantId, ask);
+  }
+
+  /**
+   * The sync for the installation `expected`, which the caller read before any wait. `synced`
+   * is false when the host write was skipped because it is no longer wanted, or when the tenant
+   * left that installation during the host write.
+   */
+  function syncForInstallation(
     tenantId: string,
     productId: string,
-  ): Promise<HostMetafieldWritePayload> {
+    expected: TenantStateWithGeneration | undefined,
+    openJobIds?: readonly string[],
+  ): Promise<{ readonly payload: HostMetafieldWritePayload; readonly synced: boolean }> {
     return serialized(tenantId, productId, () =>
       withTenantTransaction(pool, tenantId, async (db) => {
         await db.query(
@@ -160,27 +213,29 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
           ratingJson: shopifyRatingJson(summary.average),
           ratingCount: summary.count,
         };
-        await persistSummary(db, {
-          tenantId,
-          productId,
-          average: summary.average,
-          count: summary.count,
-          histogram: [
-            summary.histogram["1"],
-            summary.histogram["2"],
-            summary.histogram["3"],
-            summary.histogram["4"],
-            summary.histogram["5"],
-          ],
-          now,
-        });
-        if (deps.writeHostMetafields) {
-          await deps.writeHostMetafields(payload);
-          await recordSyncReceipt(db, payload, now);
+        const { writeHostMetafields } = deps;
+        if (!writeHostMetafields) return { payload, synced: true };
+        const confirmSend = () => checkOutboxStillWanted(tenantId, expected, openJobIds, db);
+        if (!(await confirmSend())) return { payload, synced: false };
+
+        if ((await writeHostMetafields(payload, { confirmSend })) === false) {
+          return { payload, synced: false };
         }
-        return payload;
+        if (!sameInstallation(expected, await lockTenantStateWithGeneration(db, tenantId))) {
+          return { payload, synced: false };
+        }
+        await recordSyncReceipt(db, payload, now);
+        return { payload, synced: true };
       }),
     );
+  }
+
+  async function syncProductRating(
+    tenantId: string,
+    productId: string,
+  ): Promise<HostMetafieldWritePayload> {
+    const expected = await readTenantStateWithGeneration(pool, tenantId);
+    return (await syncForInstallation(tenantId, productId, expected)).payload;
   }
 
   async function revalidateTagsInChunks(tags: readonly string[]): Promise<number> {
@@ -201,14 +256,21 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
     async drainOutbox(tenantId, options) {
       const failures: unknown[] = [];
 
-      async function drainPage(jobs: readonly OutboxJob[]): Promise<number> {
+      async function drainPage(
+        jobs: readonly OutboxJob[],
+        expected: TenantStateWithGeneration | undefined,
+      ): Promise<number> {
         const doneIds: string[] = [];
 
-        async function runGroup(group: readonly OutboxJob[], fn: () => Promise<unknown>) {
+        /** `fn` resolves to false when it skipped the group, whose jobs then stay open. */
+        async function runGroup(
+          group: readonly OutboxJob[],
+          fn: (ids: readonly string[]) => Promise<boolean>,
+        ) {
           if (group.length === 0) return;
+          const ids = group.map((job) => job.id);
           try {
-            await fn();
-            for (const job of group) doneIds.push(job.id);
+            if (await fn(ids)) doneIds.push(...ids);
           } catch (error) {
             failures.push(error);
           }
@@ -277,7 +339,10 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         } = deps;
         if (!options?.skipHostMetafields && writeHostMetafields) {
           for (const [productId, group] of byProduct("sync_rating")) {
-            await runGroup(group, () => syncProductRating(tenantId, productId));
+            await runGroup(
+              group,
+              async (ids) => (await syncForInstallation(tenantId, productId, expected, ids)).synced,
+            );
           }
         }
         if (!options?.skipHostMetafields && (writeWidgetMetafield || onProductSynced)) {
@@ -286,9 +351,18 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
               (job) => job.cause === "erase" || job.cause === "publish_revision",
             );
             const synced = changed.length > 0 ? onProductSynced : undefined;
-            await runGroup(writeWidgetMetafield ? all : changed, async () => {
-              await writeWidgetMetafield?.({ tenantId, productId });
-              await synced?.(tenantId, productId);
+            const confirmOpen = (ids: readonly string[]) => (db?: Db) =>
+              checkOutboxStillWanted(tenantId, expected, ids, db);
+            await runGroup(writeWidgetMetafield ? all : changed, async (ids) => {
+              const confirmSend = confirmOpen(ids);
+              if (!(await confirmSend())) return false;
+              const written = await writeWidgetMetafield?.({ tenantId, productId, confirmSend });
+              if (written === false) return false;
+              if (!synced) return confirmSend();
+              const confirmChanged = confirmOpen(changed.map((job) => job.id));
+              if (!(await confirmChanged())) return false;
+              if ((await synced(tenantId, productId, confirmChanged)) === false) return false;
+              return confirmChanged();
             });
           }
         }
@@ -320,12 +394,13 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
       let done = 0;
       let afterId = pending?.afterId;
       for (let page = 0; page < MAX_DRAIN_PAGES; page++) {
+        const expected = await readTenantStateWithGeneration(pool, tenantId);
         const jobs = await core.outbox(tenantId, {
           open: true,
           throughId,
           ...(afterId === undefined ? {} : { afterId }),
         });
-        if (jobs.length > 0) done += await drainPage(jobs);
+        if (jobs.length > 0) done += await drainPage(jobs, expected);
         afterId = jobs.at(-1)?.id;
         if (!afterId || afterId === throughId || jobs.length < DEFAULT_OUTBOX_LIST_LIMIT) {
           pendingDrains.delete(tenantId);

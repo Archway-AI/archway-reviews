@@ -119,6 +119,7 @@ it("yields after five pages and resumes past jobs without a configured adapter",
   vi.spyOn(client, "query").mockImplementation(async () => ({
     rows: [{ maxId: String(cap + 1) }],
   }));
+  vi.spyOn(pool, "query").mockImplementation(async () => ({ rows: [] }));
   const jobs = Array.from({ length: cap + 1 }, (_, i): OutboxJob => ({
     id: String(i + 1),
     reviewId: "r",

@@ -1629,7 +1629,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from review_attribute where tenant_id = $1", [tenantId]);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
         await db.query("delete from import_batch where tenant_id = $1", [tenantId]);
-        await db.query("delete from product_rating_summary where tenant_id = $1", [tenantId]);
+        await db.query(
+          "delete from product_rating_summary where tenant_id = $1 and published_count = 0",
+          [tenantId],
+        );
+        await db.query("delete from product_rating_sync_state where tenant_id = $1", [tenantId]);
         await db.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from escalation where tenant_id = $1", [tenantId]);
         await db.query("delete from workflow_runs where workspace_id = $1::text", [tenantId]);

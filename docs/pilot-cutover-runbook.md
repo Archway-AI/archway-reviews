@@ -20,7 +20,7 @@ tokens into tickets, chat or this file. Stop at the first failed Verify.
 3. Run `DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm migrate`.
 4. As the owner, run `scripts/grant-app-role.sql`. Run it again after every later migration.
 
-**Verify.** This returns `f, f, f, f, t, t, t, t, t`. The app can record and read opt-out receipts but cannot change or delete them.
+**Verify.** This returns `f, f, f, f, t, t, t, t, t, t`. The app can record and read opt-out receipts but cannot change or delete them.
 
 ```sql
 select rolsuper, rolbypassrls,
@@ -30,9 +30,160 @@ select rolsuper, rolbypassrls,
   has_function_privilege(rolname, 'resolve_installed_commerce_tenant(text, uuid)', 'execute'),
   has_function_privilege(rolname, 'resolve_installed_shopify_tenant(text)', 'execute'),
   has_function_privilege(rolname, 'shared_readable_products()', 'execute'),
-  has_function_privilege(rolname, 'resolve_video_asset_tenant(text, text)', 'execute')
+  has_function_privilege(rolname, 'resolve_video_asset_tenant(text, text)', 'execute'),
+  (select bool_and(has_function_privilege(rolname, p.oid, 'execute')) and count(*) = 13
+   from pg_proc p
+   where p.pronamespace = 'public'::regnamespace
+     and (p.proname in (
+            'fetch_product_page_bundle', 'product_feeding_groups', 'fetch_product_group_rollup',
+            'fetch_shared_product_reviews', 'fetch_published_questions',
+            'read_checkout_cro_bundle', 'read_shopify_checkout_cro_bundle',
+            'assign_checkout_cro_variant')
+          or p.proname like 'checkout\_cro\_top\_quote%'))
 from pg_roles where rolname = 'reviews_app';
 ```
+
+The last column covers the one-statement hot reads that migration 0026 adds: product pages,
+group rollups, shared reviews, published questions, the warm checkout render and the cold-cart
+variant assignment. Each is
+`SECURITY INVOKER`. It reads as `reviews_app` under `FORCE ROW LEVEL SECURITY`.
+
+Migration 0026 also replaces the `average`, `count`, `computed_at` and `variant_id` columns of
+`product_rating_summary` with live counts that triggers on `review` maintain. It moves
+`synced_value` and `synced_at` to the new table `product_rating_sync_state`, and it requires a
+rating between 1 and 5 on every published review. It stops if a published review has no rating
+and no published revision to take one from. Repair or unpublish those rows and run it again.
+
+Migration 0026 is one forward migration from 0025. A database that ran an earlier draft of 0026
+does not get the later changes, because the ledger already lists the file. Drop and recreate any
+disposable preview database that ran a draft.
+
+**Stop the previous release before migration 0026. Do not roll across it.** The previous release
+and this one cannot share the database.
+
+1. Drain and stop every API server and every background worker of the previous release. This
+   includes the workers that run `shop/redact`.
+2. Confirm that no previous-release process is connected to the database.
+3. Run the migration and `scripts/grant-app-role.sql`.
+4. Start this release.
+
+A previous-release process that is still running after the migration does one of three things.
+
+- Its rating sync jobs fail against the new columns. They stay queued.
+- A `shop/redact` pass of it that tries to delete a live summary row (`published_count > 0`)
+  fails with `product_rating_summary_live_delete_blocked` (SQLSTATE `23514`). That release
+  deletes every summary row of the tenant on each pass, also while reviews are still published.
+  The redaction stays queued.
+- A final `shop/redact` pass of it for a tenant with no live summary row (`published_count = 0`
+  on every row, or no row) can complete. It sets `redacted_at`, and the
+  `tenant_redacted_clear_rating_sync_state` trigger then deletes the tenant's
+  `product_rating_sync_state` rows, which that release does not know.
+
+Nothing is lost in any of the three.
+
+**If versions overlapped.** Stop every previous-release process first. Then, as the owner, run
+two checks.
+
+The first check compares every summary value with a recount: both counts, both rating sums and
+the histogram. A summary row that holds only zeros counts as no row.
+
+```sql
+select count(*)
+from (
+  select
+    tenant_id,
+    product_id,
+    count(*)::int as published_count,
+    count(*) filter (where app_verification_status = 'verified_buyer')::int as verified_count,
+    sum(published_rating)::int as rating_sum,
+    coalesce(
+      sum(published_rating) filter (where app_verification_status = 'verified_buyer'), 0
+    )::int as verified_rating_sum,
+    array[
+      count(*) filter (where published_rating = 1)::int,
+      count(*) filter (where published_rating = 2)::int,
+      count(*) filter (where published_rating = 3)::int,
+      count(*) filter (where published_rating = 4)::int,
+      count(*) filter (where published_rating = 5)::int
+    ] as histogram
+  from review
+  where state = 'published' and subject_kind = 'product' and published_rating between 1 and 5
+  group by tenant_id, product_id
+) r
+full join (
+  select tenant_id, product_id, published_count, verified_count, rating_sum,
+    verified_rating_sum, histogram
+  from product_rating_summary
+  where (published_count, verified_count, rating_sum, verified_rating_sum, histogram)
+    is distinct from (0, 0, 0, 0, '{0,0,0,0,0}'::int[])
+) s using (tenant_id, product_id)
+where (r.published_count, r.verified_count, r.rating_sum, r.verified_rating_sum, r.histogram)
+  is distinct from
+  (s.published_count, s.verified_count, s.rating_sum, s.verified_rating_sum, s.histogram);
+```
+
+The second check counts sync receipts of tenants that are already redacted. A trigger deletes a
+tenant's receipts when its `redacted_at` is set, so this finds only a receipt that was written
+around the trigger.
+
+```sql
+select count(*)
+from product_rating_sync_state s
+join tenant t on t.id = s.tenant_id
+where t.redacted_at is not null;
+```
+
+`0` from both checks means nothing drifted and no receipt is left. Queued redactions and rating
+syncs then finish on this release with no further action.
+
+If the second check does not return `0`, delete those receipts:
+
+```sql
+delete from product_rating_sync_state s
+using tenant t
+where t.id = s.tenant_id and t.redacted_at is not null;
+```
+
+If the first check does not return `0`, rebuild the summary from `review` in one transaction:
+
+```sql
+begin;
+lock table review in share row exclusive mode;
+update product_rating_summary
+set published_count = 0, verified_count = 0, rating_sum = 0, verified_rating_sum = 0,
+    histogram = '{0,0,0,0,0}', updated_at = now();
+insert into product_rating_summary
+  (tenant_id, product_id, published_count, verified_count, rating_sum, verified_rating_sum,
+   histogram, updated_at)
+select
+  tenant_id,
+  product_id,
+  count(*)::int,
+  count(*) filter (where app_verification_status = 'verified_buyer')::int,
+  sum(published_rating)::int,
+  coalesce(sum(published_rating) filter (where app_verification_status = 'verified_buyer'), 0)::int,
+  array[
+    count(*) filter (where published_rating = 1)::int,
+    count(*) filter (where published_rating = 2)::int,
+    count(*) filter (where published_rating = 3)::int,
+    count(*) filter (where published_rating = 4)::int,
+    count(*) filter (where published_rating = 5)::int
+  ],
+  now()
+from review
+where state = 'published' and subject_kind = 'product' and published_rating between 1 and 5
+group by tenant_id, product_id
+on conflict (tenant_id, product_id) do update set
+  published_count = excluded.published_count,
+  verified_count = excluded.verified_count,
+  rating_sum = excluded.rating_sum,
+  verified_rating_sum = excluded.verified_rating_sum,
+  histogram = excluded.histogram,
+  updated_at = excluded.updated_at;
+commit;
+```
+
+Run both checks again. Each returns `0`.
 
 ## 2. Secrets and service
 
@@ -41,14 +192,18 @@ from pg_roles where rolname = 'reviews_app';
    before the first start. Setting it sends nothing: a tenant sends mail only after its
    `requestPolicy.senderAdapter` leaves `capture` (section 5).
 2. Set `REQUIRE_STRICT_DB_ROLE=true` in `prd`. Startup then refuses a role that bypasses row level
-   security or lacks a lookup grant, and a table without `FORCE ROW LEVEL SECURITY`. Without it,
-   startup only warns.
+   security, lacks a lookup grant or cannot write `product_rating_sync_state`, and a table
+   without `FORCE ROW LEVEL SECURITY`. Without it, startup only warns.
 3. Rotate a keyring key in two steps: deploy the new key in `KEYRING_JSON` to every instance before
    you change `KEYRING_PRIMARY_KEY_ID`, and keep a retired key in `KEYRING_JSON` while any command,
    cookie or row may still match it.
 4. Launch only through the approved scoped Doppler launcher. Never export secrets into a shell
    profile.
-5. Run `pnpm start`.
+5. Run `pnpm start`. To serve from more than one core on a host, set `HTTP_WORKERS` (2 to 32).
+   One primary process then checks the configuration and the database role once and forks that
+   many HTTP workers on `PORT`. Only the first worker runs maintenance. Each worker holds its own
+   pool, so keep `HTTP_WORKERS` x `DATABASE_POOL_MAX` below the server's `max_connections`.
+   `SIGTERM` to the primary drains every worker and exits `0`.
 6. Point the video provider's webhook at `POST /v1/webhooks/video/cloudflare_stream` or
    `POST /v1/webhooks/video/mux`.
 
@@ -99,7 +254,7 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
 - The import report's `counts.total` equals the vendor export's row count. Investigate any
   `unmapped` or `conflicts`.
 - On 10 products, the average and count match the previous vendor within rounding.
-- On Shopify, `product_rating_summary.synced_value` is set for every product with a published
+- On Shopify, `product_rating_sync_state.synced_value` is set for every product with a published
   review, and the host admin shows the same `reviews.rating` metafields. Skip this check on Archway
   Commerce. It has no rating writer, so `synced_value` stays empty there.
 - On Shopify, a product whose last published review was removed has `synced_at` set and

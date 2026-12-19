@@ -1897,6 +1897,27 @@ describe("Shop App sync", () => {
     expect(maxInFlight).toBe(1);
   });
 
+  it("sends nothing to the shop_app_sync metafield when confirmSend refuses the write", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-confirm.myshopify.com");
+    await publishedProductReview(tenantId, "515151", 5, "sa-confirm");
+    const calls: GraphqlCall[] = [];
+    const svc = shopApp(() => metafieldOk, calls);
+
+    expect(
+      await svc.syncProductReviewsToShopApp(tenantId, "515151", {
+        confirmSend: () => Promise.resolve(false),
+      }),
+    ).toEqual({ productId: "515151", reviewCount: 1, skipped: true });
+    expect(calls).toEqual([]);
+
+    expect(
+      await svc.syncProductReviewsToShopApp(tenantId, "515151", {
+        confirmSend: () => Promise.resolve(true),
+      }),
+    ).toEqual({ productId: "515151", reviewCount: 1 });
+    expect(calls).toHaveLength(1);
+  });
+
   it("summarizes every published review in SQL but writes only the newest 100", async () => {
     const { id: tenantId } = await w.tenant("shopapp-many.myshopify.com");
     const importer = createImportService({

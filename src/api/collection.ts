@@ -7,6 +7,7 @@ import type { CollectionService } from "../service/collection.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
 import type { RequestService } from "../service/requests.ts";
 import { decodePathSegment } from "./admin-moderation.ts";
+import { rateLimiterFor, type SharedRateLimit } from "./rate-limit.ts";
 
 export interface CollectionHandlerDeps {
   readonly collection: CollectionService;
@@ -14,6 +15,8 @@ export interface CollectionHandlerDeps {
   readonly qaAndAi?: Pick<QaAndAiService, "answerQuestion">;
   /** Max public on-site review posts per IP+shop per 60s window. Default 10. */
   readonly publicRateLimitPerMinute?: number;
+  /** Holds the public review limit across worker processes. Default: this process only. */
+  readonly sharedRateLimit?: SharedRateLimit;
   readonly onHoneypotHit?: (meta: { readonly publicKey: string; readonly ip: string }) => void;
   readonly canUploadVideo?: (tenantId: string) => Promise<boolean>;
   readonly getEntitlements?: GetEntitlements;
@@ -82,8 +85,6 @@ const COLLECTION_FORM_CSP = [
   "form-action 'self'",
   "frame-ancestors 'none'",
 ].join("; ");
-
-const MAX_RATE_BUCKETS = 4096;
 
 function renderCollectionHtmlForm(
   token: string,
@@ -244,32 +245,11 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
 export function createCollectionHandler(
   deps: CollectionHandlerDeps,
 ): (request: Request) => Promise<Response> {
-  const rateLimit = deps.publicRateLimitPerMinute ?? 10;
-  const buckets = new Map<string, number[]>();
-
-  function allowRate(key: string): boolean {
-    const now = Date.now();
-    const cutoff = now - 60_000;
-    const recent = (buckets.get(key) ?? []).filter((ts) => ts > cutoff);
-    if (!buckets.has(key) && buckets.size >= MAX_RATE_BUCKETS) {
-      for (const [k, timestamps] of buckets) {
-        if (timestamps.every((ts) => ts <= cutoff)) buckets.delete(k);
-      }
-      if (buckets.size >= MAX_RATE_BUCKETS) {
-        const oldest = buckets.keys().next().value;
-        if (oldest !== undefined) buckets.delete(oldest);
-      }
-    }
-    if (recent.length >= rateLimit) {
-      buckets.delete(key);
-      buckets.set(key, recent);
-      return false;
-    }
-    recent.push(now);
-    buckets.delete(key);
-    buckets.set(key, recent);
-    return true;
-  }
+  const allowRate = rateLimiterFor(
+    "public-reviews",
+    deps.publicRateLimitPerMinute ?? 10,
+    deps.sharedRateLimit,
+  );
 
   return async (request) => {
     const url = new URL(request.url);
@@ -445,7 +425,7 @@ export function createCollectionHandler(
           request.headers.get("cf-connecting-ip")?.trim() ||
           "unknown";
 
-        if (!allowRate(`${publicKey}:${ip}`)) {
+        if (!(await allowRate(`${publicKey}:${ip}`))) {
           return respond(429, { error: "rate_limited" });
         }
 

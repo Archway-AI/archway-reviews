@@ -174,6 +174,8 @@ export interface StoreSummarySnapshot {
 
 export interface QuoteCandidate {
   readonly reviewId: string;
+  /** The review's `published_revision` that `body` and `rating` were read from. */
+  readonly publishedRevision?: number;
   readonly productId: string | null;
   readonly rating: number;
   readonly body: string;

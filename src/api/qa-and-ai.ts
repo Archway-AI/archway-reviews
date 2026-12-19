@@ -12,6 +12,7 @@ import {
   readJsonBody,
   reviewErrorResponse,
 } from "./admin-moderation.ts";
+import { rateLimiterFor, type SharedRateLimit } from "./rate-limit.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 
 interface PublicQaAndAiHandlerDeps {
@@ -20,6 +21,8 @@ interface PublicQaAndAiHandlerDeps {
   readonly clock?: Clock;
   /** Max public question submissions per IP+shop per 60s window. Default 10. */
   readonly publicRateLimitPerMinute?: number;
+  /** Holds the public question limit across worker processes. Default: this process only. */
+  readonly sharedRateLimit?: SharedRateLimit;
   readonly onHoneypotHit?: (meta: { readonly publicKey: string; readonly ip: string }) => void;
   readonly getEntitlements?: GetEntitlements;
 }
@@ -33,7 +36,6 @@ interface AdminQaAndAiHandlerDeps {
 }
 
 const notFound = () => jsonResponse(404, { error: "not_found" });
-const MAX_RATE_BUCKETS = 4096;
 
 function publicCacheJson(body: unknown, productId: string): Response {
   const headers: Record<string, string> = {
@@ -66,32 +68,12 @@ async function readAuthoredText(request: Request) {
 
 export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
   const { pool, qaAndAi, clock, onHoneypotHit } = deps;
-  const rateLimit = deps.publicRateLimitPerMinute ?? 10;
-  const buckets = new Map<string, number[]>();
-
-  function allowRate(key: string): boolean {
-    const now = clock?.now().getTime() ?? Date.now();
-    const cutoff = now - 60_000;
-    const recent = (buckets.get(key) ?? []).filter((ts) => ts > cutoff);
-    if (!buckets.has(key) && buckets.size >= MAX_RATE_BUCKETS) {
-      for (const [k, timestamps] of buckets) {
-        if (timestamps.every((ts) => ts <= cutoff)) buckets.delete(k);
-      }
-      if (buckets.size >= MAX_RATE_BUCKETS) {
-        const oldest = buckets.keys().next().value;
-        if (oldest !== undefined) buckets.delete(oldest);
-      }
-    }
-    if (recent.length >= rateLimit) {
-      buckets.delete(key);
-      buckets.set(key, recent);
-      return false;
-    }
-    recent.push(now);
-    buckets.delete(key);
-    buckets.set(key, recent);
-    return true;
-  }
+  const allowRate = rateLimiterFor(
+    "public-questions",
+    deps.publicRateLimitPerMinute ?? 10,
+    deps.sharedRateLimit,
+    clock ? () => clock.now().getTime() : undefined,
+  );
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -111,7 +93,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
           request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
           request.headers.get("cf-connecting-ip")?.trim() ||
           "unknown";
-        if (!allowRate(`${publicKey}:${ip}`)) {
+        if (!(await allowRate(`${publicKey}:${ip}`))) {
           return jsonResponse(429, { error: "rate_limited" });
         }
         const input = await readJsonBody(request);

@@ -6,6 +6,7 @@ import checkoutBlocks, {
   fetchShopifyCheckoutBlocks,
 } from "../../extensions/checkout-ui-extension/src/CheckoutBlocks.ts";
 import { createShopifyCheckoutBlocksHandler } from "../../src/api/shopify-checkout-blocks.ts";
+import { allowsCapability, type TenantEntitlements } from "../../src/domain/billing.ts";
 import { assignExperimentVariant } from "../../src/domain/checkout-cro.ts";
 import { parseProfile } from "../../src/domain/reviews-profile.ts";
 import {
@@ -45,17 +46,15 @@ const base = parseProfile(
 const pilot = { ...base, host: { ...base.host, kind: "shopify", shopDomain: shop } };
 const experiment = pilot.checkoutCro.experiments[0]!;
 
-const WARM_RENDER_STEPS = [
-  "resolve_installed_shopify_tenant",
-  "begin",
-  "set_config",
-  "tenant_billing_subscription",
-  "tenant_profile_revision",
-  "review_revision",
-  "commit",
-];
-const warmRenderStep = (statement: string) =>
-  WARM_RENDER_STEPS.find((marker) => statement.includes(marker));
+function noop() {}
+
+function deferred() {
+  let resolve: () => void = noop;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 describe("Shopify checkout render bridge", () => {
   let w: World;
@@ -91,6 +90,130 @@ describe("Shopify checkout render bridge", () => {
         [id, domain, removed ? w.clock.now() : null],
       ),
     );
+  }
+
+  /**
+   * An installed shop on the Scale plan whose checkout profile runs no experiment: the pilot's
+   * rating banner and trust grid, and a quote card. It has one published verified review with
+   * `quoteBody`, and so a store summary: its renders are warm.
+   */
+  async function staticShop(shopKey: string, quoteBody: string) {
+    const quoteCard = pilot.checkoutCro.experiments
+      .flatMap((running) => running.variants)
+      .flatMap((variant) => variant.blocks)
+      .flatMap((entry) => (entry.block.type === "quote_card" ? [entry.block] : []))[0];
+    if (!quoteCard) throw new Error("The pilot profile has no quote card.");
+    const { id } = await w.core.createTenant({ host: "shopify", shopKey });
+    await install(id, shopKey);
+    const profile = {
+      ...pilot,
+      host: { ...pilot.host, shopDomain: shopKey },
+      checkoutCro: {
+        experiments: [],
+        blocks: [
+          ...pilot.checkoutCro.blocks,
+          { id: "static-quote", slot: cart.slot, order: 3, enabled: true, block: quoteCard },
+        ],
+      },
+    };
+    await w.core.applyProfile(id, profile, await w.core.planProfile(id, profile), lead);
+    const { reviewId } = await w.core.submitReview(
+      id,
+      reviewInput({
+        subject: { kind: "product", productId: "book" },
+        content: { title: "Great", body: quoteBody, rating: 5 },
+        author: { displayName: "Jordan" },
+        verification: {
+          status: "verified_buyer",
+          method: "signed_link",
+          verifiedAt: w.clock.now(),
+        },
+      }),
+    );
+    await w.decide(id, reviewId, { action: "publish" }, lead, "publish-" + shopKey);
+    const billing = createBillingService({ pool: w.pool, clock: w.clock });
+    await billing.recordSubscriptionUpdate(id, { planTier: "scale", status: "active" });
+    return { id, reviewId, billing };
+  }
+
+  /** A handler for `service` that also records what each `renderShopifyBlocks` resolved to. */
+  function recordingHandler(service: CheckoutCroService) {
+    const rendered: unknown[] = [];
+    const gated = createShopifyCheckoutBlocksHandler({
+      cro: {
+        ...service,
+        renderShopifyBlocks: async (domain, request) => {
+          const out = await service.renderShopifyBlocks(domain, request);
+          rendered.push(out);
+          return out;
+        },
+      },
+      pool: w.pool,
+      clock: w.clock,
+      shopifyClientId: clientId,
+      shopifyClientSecret: clientSecret,
+    });
+    const render = (shopKey: string, cartToken: string) =>
+      gated(
+        new Request(endpoint, {
+          method: "POST",
+          headers: { origin, authorization: "Bearer " + token({ dest: "https://" + shopKey }) },
+          body: JSON.stringify({ ...cart, cartToken }),
+        }),
+      );
+    return { rendered, render };
+  }
+
+  async function uninstallShop(id: string) {
+    await w.pool.query(
+      `update host_install set install_state = 'uninstalled', uninstalled_at = $2, updated_at = $2
+       where tenant_id = $1`,
+      [id, w.clock.now()],
+    );
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [id, w.clock.now()]);
+  }
+
+  /** Runs `shop/redact` to completion and confirms that it erased the review. */
+  async function redactShop(id: string, reviewId: string) {
+    expect(await w.core.requestTenantRedaction(id)).toBe(true);
+    const { completed } = await w.core.processTenantRedaction(id, {
+      deleteHostGrant: () => Promise.resolve(true),
+      drainCacheInvalidations: async () => {
+        const open = await w.core.outbox(id, { open: true });
+        await w.core.markOutboxDone(
+          id,
+          open.map((job) => job.id),
+        );
+      },
+    });
+    expect(completed).toBe(true);
+    const revisions = await w.pool.query<{ body: string | null }>(
+      "select body from review_revision where review_id = $1",
+      [reviewId],
+    );
+    expect(revisions.rows).toEqual([{ body: null }]);
+  }
+
+  /** Replays the statements of a reinstall: the tenant's flags are cleared and its shop is installed. */
+  async function reinstallShop(id: string) {
+    await w.pool.query(
+      `update tenant set uninstalled_at = null, redact_requested_at = null, redacted_at = null
+       where id = $1`,
+      [id],
+    );
+    await w.pool.query(
+      `update host_install set install_state = 'installed', uninstalled_at = null, updated_at = $2
+       where tenant_id = $1`,
+      [id, w.clock.now()],
+    );
+  }
+
+  async function exposuresOf(id: string) {
+    const { rows } = await w.pool.query(
+      "select 1 from checkout_cro_exposure where tenant_id = $1",
+      [id],
+    );
+    return rows;
   }
 
   beforeAll(async () => {
@@ -191,7 +314,7 @@ describe("Shopify checkout render bridge", () => {
     expect(await response.json()).toMatchObject({ cartAttributes: {} });
   });
 
-  it("renders a warm cart in one tenant lookup and one transaction that reads the plan without waiting on its lock", async () => {
+  it("renders a warm cart in one statement and a cold cart in two, without waiting on the plan's row lock", async () => {
     const pool = new pg.Pool({ connectionString: w.pool.options.connectionString, max: 2 });
     const holder = await w.pool.connect();
     try {
@@ -202,7 +325,7 @@ describe("Shopify checkout render bridge", () => {
           ...w,
           pool,
           tenantSecret: () => tenantSecret,
-          getEntitlementsInTx: (db, id) => billing.entitlementsReadOnlyInTx(db, id),
+          entitlementsForSubscription: billing.entitlementsForSubscription,
         }),
         pool,
         clock: w.clock,
@@ -250,8 +373,27 @@ describe("Shopify checkout render bridge", () => {
       expect(await response.json()).toMatchObject({
         blocks: [{ type: "rating_banner" }, { type: "quote_card", matchedProductId: "book" }],
       });
-      expect(checkouts).toBe(2);
-      expect(statements.map(warmRenderStep)).toEqual(WARM_RENDER_STEPS);
+      expect(checkouts).toBe(1);
+      expect(statements).toEqual([
+        expect.stringContaining("public.read_shopify_checkout_cro_bundle("),
+      ]);
+
+      statements.length = 0;
+      const coldRender = await gated(
+        new Request(endpoint, {
+          method: "POST",
+          headers: { origin, authorization: "Bearer " + token() },
+          body: JSON.stringify({ ...cart, cartToken: "cold-" + cartToken }),
+        }),
+      );
+      expect(coldRender.status).toBe(200);
+      expect(await coldRender.json()).toMatchObject({
+        cartAttributes: { checkout_experiments: expect.stringContaining(experimentId) },
+      });
+      expect(statements).toEqual([
+        expect.stringContaining("public.read_shopify_checkout_cro_bundle("),
+        expect.stringContaining("public.assign_checkout_cro_variant("),
+      ]);
 
       await billing.recordSubscriptionUpdate(tenantId, { planTier: "scale", status: "cancelled" });
       expect(await (await render()).json()).toMatchObject({ blocks: [], cartAttributes: {} });
@@ -267,18 +409,7 @@ describe("Shopify checkout render bridge", () => {
           planTier: "scale",
           status: "active",
         });
-        expect(() =>
-          createCheckoutCroService({
-            ...w,
-            pool: oneClientPool,
-            tenantSecret: () => tenantSecret,
-            getEntitlements: async (id) =>
-              (await oneClientBilling.getSubscription(id)).entitlements,
-            getEntitlementsInTx: (db, id) => oneClientBilling.entitlementsReadOnlyInTx(db, id),
-          }),
-        ).toThrow("checkout_cro_entitlements_hook_conflict");
-
-        for (const hooks of [
+        const hookChoices = [
           {
             getEntitlements: async (id: string) =>
               (await oneClientBilling.getSubscription(id)).entitlements,
@@ -287,7 +418,25 @@ describe("Shopify checkout render bridge", () => {
             getEntitlementsInTx: (db: pg.PoolClient, id: string) =>
               oneClientBilling.entitlementsReadOnlyInTx(db, id),
           },
-        ]) {
+          { entitlementsForSubscription: oneClientBilling.entitlementsForSubscription },
+        ];
+        for (const [first, second] of [
+          [0, 1],
+          [0, 2],
+          [1, 2],
+        ] as const) {
+          expect(() =>
+            createCheckoutCroService({
+              ...w,
+              pool: oneClientPool,
+              tenantSecret: () => tenantSecret,
+              ...hookChoices[first],
+              ...hookChoices[second],
+            }),
+          ).toThrow("checkout_cro_entitlements_hook_conflict");
+        }
+
+        for (const hooks of hookChoices) {
           const singlePoolCro = createCheckoutCroService({
             ...w,
             pool: oneClientPool,
@@ -309,6 +458,261 @@ describe("Shopify checkout render bridge", () => {
       await pool.end();
     }
   });
+
+  it.each(["renderBlocks", "renderShopifyBlocks"] as const)(
+    "%s with a locking plan check renders from the profile committed while the check waited",
+    async (method) => {
+      const shopKey = `locked-${method.toLowerCase()}.myshopify.com`;
+      const { id } = await w.core.createTenant({ host: "shopify", shopKey });
+      await install(id, shopKey);
+      const profile = { ...pilot, host: { ...pilot.host, shopDomain: shopKey } };
+      await w.core.applyProfile(id, profile, await w.core.planProfile(id, profile), lead);
+      const billing = createBillingService({ pool: w.pool, clock: w.clock });
+      await billing.recordSubscriptionUpdate(id, { planTier: "scale", status: "active" });
+      await billing.recordSubscriptionUpdate(id, { planTier: "scale", status: "cancelled" });
+      const events: unknown[] = [];
+      const locking = createCheckoutCroService({
+        ...w,
+        tenantSecret: () => tenantSecret,
+        getEntitlementsInTx: (db, tenant) => billing.entitlementsInTx(db, tenant),
+        onEvent: (event) => {
+          events.push(event);
+        },
+      });
+      const lockedCart = { ...cart, cartToken: "locked-cart" };
+      expect(await locking.renderBlocks(id, lockedCart)).toMatchObject({ blocks: [] });
+
+      const writer = await w.pool.connect();
+      try {
+        await writer.query("begin");
+        await writer.query("select set_config('app.tenant_id', $1, true)", [id]);
+        await writer.query(
+          "update tenant_billing_subscription set status = 'active' where tenant_id = $1",
+          [id],
+        );
+        await writer.query(
+          `insert into tenant_profile_revision
+             (tenant_id, version, profile, profile_sha256, approved_by_id, approved_by_role,
+              created_at)
+           select tenant_id, version + 1,
+             jsonb_set(profile, '{checkoutCro,experiments}', '[]'::jsonb),
+             'experiment-removed', approved_by_id, approved_by_role, created_at
+           from tenant_profile_revision where tenant_id = $1
+           order by version desc limit 1`,
+          [id],
+        );
+
+        const rendering =
+          method === "renderBlocks"
+            ? locking.renderBlocks(id, lockedCart)
+            : locking.renderShopifyBlocks(shopKey, lockedCart);
+        await vi.waitFor(
+          async () => {
+            const waiting = await w.pool.query(
+              `select 1 from pg_stat_activity
+               where datname = current_database() and wait_event_type = 'Lock'
+                 and query like '%tenant_billing_subscription%for update%'`,
+            );
+            expect(waiting.rows).toHaveLength(1);
+          },
+          { timeout: 15_000, interval: 20 },
+        );
+        await writer.query("commit");
+
+        const rendered = await rendering;
+        expect(rendered?.meta.experiment).toBeUndefined();
+        expect(rendered?.blocks.length).toBeGreaterThan(0);
+        expect(JSON.stringify(rendered)).not.toContain(experiment.experimentId);
+      } finally {
+        await writer.query("rollback").catch(() => {});
+        writer.release();
+      }
+      const exposures = await w.pool.query(
+        "select 1 from checkout_cro_exposure where tenant_id = $1",
+        [id],
+      );
+      expect(exposures.rows).toEqual([]);
+      expect(JSON.stringify(events)).not.toContain(experiment.experimentId);
+    },
+  );
+
+  it("answers 401 and renders nothing when the shop is uninstalled while a locking plan check waits", async () => {
+    const shopKey = "uninstalled-while-locked.myshopify.com";
+    const quoteBody = "Shown until the shop is uninstalled.";
+    const { id, billing } = await staticShop(shopKey, quoteBody);
+    await billing.recordSubscriptionUpdate(id, { planTier: "scale", status: "cancelled" });
+    const events: unknown[] = [];
+    const { rendered, render } = recordingHandler(
+      createCheckoutCroService({
+        ...w,
+        tenantSecret: () => tenantSecret,
+        getEntitlementsInTx: (db, tenant) => billing.entitlementsInTx(db, tenant),
+        onEvent: (event) => {
+          events.push(event);
+        },
+      }),
+    );
+
+    const activating = await w.pool.connect();
+    try {
+      await activating.query("begin");
+      await activating.query("select set_config('app.tenant_id', $1, true)", [id]);
+      await activating.query(
+        "update tenant_billing_subscription set status = 'active' where tenant_id = $1",
+        [id],
+      );
+
+      const responding = render(shopKey, "uninstalled-while-locked");
+      await vi.waitFor(
+        async () => {
+          const waiting = await w.pool.query(
+            `select 1 from pg_stat_activity
+             where datname = current_database() and wait_event_type = 'Lock'
+               and query like '%tenant_billing_subscription%for update%'`,
+          );
+          expect(waiting.rows).toHaveLength(1);
+        },
+        { timeout: 15_000, interval: 20 },
+      );
+
+      await uninstallShop(id);
+      await activating.query("commit");
+
+      const response = await responding;
+      expect(response.status).toBe(401);
+      expect(JSON.stringify(await response.json())).not.toContain(quoteBody);
+      expect(rendered).toEqual([null]);
+    } finally {
+      await activating.query("rollback").catch(() => {});
+      activating.release();
+    }
+    expect(await exposuresOf(id)).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  it.each([
+    ["redacted", false],
+    ["redacted and then reinstalled", true],
+  ] as const)(
+    "answers 401 and shows no erased quote when the shop is %s while getEntitlements is pending",
+    async (lifecycle, reinstalled) => {
+      const shopKey = `pending-plan-${lifecycle.length}.myshopify.com`;
+      const quoteBody = "Erased while the plan lookup was pending.";
+      const { id, reviewId, billing } = await staticShop(shopKey, quoteBody);
+      const allowed = (await billing.getSubscription(id)).entitlements;
+      expect(allowsCapability(allowed, "checkoutCro")).toBe(true);
+      const lookups: string[] = [];
+      const planAnswers = deferred();
+      const events: unknown[] = [];
+      const pending = createCheckoutCroService({
+        ...w,
+        tenantSecret: () => tenantSecret,
+        getEntitlements: async (tenant) => {
+          lookups.push(tenant);
+          await planAnswers.promise;
+          return allowed;
+        },
+        onEvent: (event) => {
+          events.push(event);
+        },
+      });
+      const { rendered, render } = recordingHandler(pending);
+
+      const responding = render(shopKey, "pending-plan");
+      const renderingByTenant = pending.renderBlocks(id, { ...cart, cartToken: "pending-plan" });
+      await vi.waitFor(() => expect(lookups).toEqual([id, id]));
+      await uninstallShop(id);
+      await redactShop(id, reviewId);
+      if (reinstalled) await reinstallShop(id);
+      planAnswers.resolve();
+
+      const response = await responding;
+      expect(response.status).toBe(401);
+      expect(JSON.stringify(await response.json())).not.toContain(quoteBody);
+      expect(rendered).toEqual([null]);
+      expect(await renderingByTenant).toMatchObject({ blocks: [], meta: { slot: cart.slot } });
+      expect(await exposuresOf(id)).toEqual([]);
+      expect(events).toEqual([]);
+    },
+  );
+
+  it("answers 401 when the shop is redacted and reinstalled after a read-only plan check read the previous installation's plan", async () => {
+    const shopKey = "previous-plan.myshopify.com";
+    const { id, reviewId, billing } = await staticShop(shopKey, "Shown to the first installation.");
+    const plansRead: TenantEntitlements[] = [];
+    const planRead = deferred();
+    const planAnswers = deferred();
+    const events: unknown[] = [];
+    const { rendered, render } = recordingHandler(
+      createCheckoutCroService({
+        ...w,
+        tenantSecret: () => tenantSecret,
+        getEntitlementsInTx: async (db, tenant) => {
+          const entitlements = await billing.entitlementsReadOnlyInTx(db, tenant);
+          plansRead.push(entitlements);
+          planRead.resolve();
+          await planAnswers.promise;
+          return entitlements;
+        },
+        onEvent: (event) => {
+          events.push(event);
+        },
+      }),
+    );
+
+    const responding = render(shopKey, "previous-plan");
+    await planRead.promise;
+    await uninstallShop(id);
+    await redactShop(id, reviewId);
+    await reinstallShop(id);
+    const replacementPlan = (await billing.getSubscription(id)).entitlements;
+    planAnswers.resolve();
+
+    const response = await responding;
+    expect(plansRead.map((plan) => allowsCapability(plan, "checkoutCro"))).toEqual([true]);
+    expect(allowsCapability(replacementPlan, "checkoutCro")).toBe(false);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "unauthorized" });
+    expect(rendered).toEqual([null]);
+    expect(await exposuresOf(id)).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  it.each([
+    ["malformed JSON", () => "{"],
+    ["a body over 256 KiB", () => "x".repeat(257 * 1024)],
+    ["invalid render fields", () => JSON.stringify({ ...cart, slot: "not-a-slot" })],
+  ])(
+    "answers 500 as JSON with its headers when the installed-shop lookup fails on %s",
+    async (_case, body) => {
+      const failing = new pg.Pool({ connectionString: w.pool.options.connectionString, max: 1 });
+      failing.query = (() =>
+        Promise.reject(new Error("installed shop lookup failed"))) as typeof failing.query;
+      try {
+        const refusing = createShopifyCheckoutBlocksHandler({
+          cro,
+          pool: failing,
+          clock: w.clock,
+          shopifyClientId: clientId,
+          shopifyClientSecret: clientSecret,
+        });
+        const response = await refusing(
+          new Request(endpoint, {
+            method: "POST",
+            headers: { origin, authorization: "Bearer " + token() },
+            body: body(),
+          }),
+        );
+        expect(response.status).toBe(500);
+        expect(await response.json()).toEqual({ error: "internal_error" });
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+        expect(response.headers.get("access-control-allow-origin")).toBe(origin);
+      } finally {
+        await failing.end();
+      }
+    },
+  );
 
   it("accepts the inclusive skew boundaries and requires canonical JWT segments", () => {
     const jwt = token({ exp: now - 10, sub: "buyer" });

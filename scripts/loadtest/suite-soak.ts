@@ -3,7 +3,7 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import type { Db } from "../../src/store/db.ts";
-import { findTopPublishedQuote, readRenderContext } from "../../src/store/checkout-cro.ts";
+import { findTopPublishedQuote, readCheckoutCroBundle } from "../../src/store/checkout-cro.ts";
 import { productPageBundle } from "../../src/store/public.ts";
 import { integrityGroupStats, queueRows } from "../../src/store/reads.ts";
 import type { Environment } from "./bootstrap.ts";
@@ -20,6 +20,7 @@ import {
   parseJson,
   runConcurrently,
   shopifyRenderCall,
+  SOAK_LOAD_THREADS,
   summarizeLatency,
   type HttpCall,
   type HttpClient,
@@ -35,8 +36,7 @@ const BASELINE_CLIENTS = 4;
 const CRO_P99_TARGET_MS = 50;
 const CRO_P99_HARD_GATE_MS = 150;
 const PDP_IMPORT_P99_LIMIT_MS = 800;
-const VIRTUAL_CLIENTS = 32;
-const LOAD_THREADS = 4;
+const LOAD_THREADS = SOAK_LOAD_THREADS;
 const WORKER_TICK_MS = 2_000;
 const TICK_GAP_ALLOWANCE = 1.5;
 const RSS_GROWTH_LIMIT = 1.35;
@@ -69,9 +69,26 @@ const SOAK_SHAPES: Readonly<Record<Mode, SoakShape>> = {
   },
 };
 
+const EXPLAIN_EXECUTIONS = 10;
+
 interface ExplainedQuery extends PlanSummary {
   readonly name: string;
   readonly coldExecutionMs: number;
+  /** Every execution on the one session, in order, so a plan-cache regression shows. */
+  readonly executionsMs: readonly number[];
+}
+
+/**
+ * Sequential scans the transaction has started on each guarded relation. EXPLAIN does not show
+ * the statements a function runs, and this counts them too.
+ */
+async function guardedSeqScans(client: Pick<Db, "query">): Promise<Map<string, number>> {
+  const { rows } = await client.query<{ relname: string; scans: string }>(
+    `select relname, seq_scan::text as scans from pg_stat_xact_all_tables
+     where schemaname = 'public' and relname = any($1::text[])`,
+    [GUARDED_RELATIONS],
+  );
+  return new Map(rows.map((row) => [row.relname, Number(row.scans)]));
 }
 
 async function explainAsAppRole(
@@ -93,15 +110,29 @@ async function explainAsAppRole(
           values,
         );
         plans.push(summarizePlan(rows[0]?.["QUERY PLAN"], GUARDED_RELATIONS));
-        return { rows: [], rowCount: 0 };
+        return client.query(text, values);
       },
     } as unknown as Pick<Db, "query">;
-    for (let attempt = 0; attempt < 3; attempt++) await run(explaining);
+    const scansBefore = await guardedSeqScans(client);
+    for (let attempt = 0; attempt < EXPLAIN_EXECUTIONS; attempt++) await run(explaining);
+    const scansAfter = await guardedSeqScans(client);
     await client.query("rollback");
     const cold = plans[0];
     const warm = plans.at(-1);
     if (!cold || !warm) throw new Error(`No plan captured for ${name}`);
-    return { name, ...warm, coldExecutionMs: cold.executionMs };
+    const scannedInside = [...scansAfter]
+      .filter(([relation, scans]) => scans > (scansBefore.get(relation) ?? 0))
+      .map(([relation]) => relation);
+    const withInside = (relations: readonly string[]) =>
+      [...new Set([...relations, ...scannedInside])].toSorted();
+    return {
+      name,
+      ...warm,
+      seqScans: withInside(warm.seqScans),
+      executedSeqScans: withInside(warm.executedSeqScans),
+      coldExecutionMs: cold.executionMs,
+      executionsMs: plans.map((plan) => plan.executionMs),
+    };
   } catch (error) {
     await client.query("rollback").catch(() => {});
     throw error;
@@ -159,8 +190,8 @@ async function explainHotPaths(environment: Environment, dataset: Dataset, check
     await explainAsAppRole(environment, pilot.id, "moderationQueue (pending + flags)", (db) =>
       queueRows(db, pilot.id),
     ),
-    await explainAsAppRole(environment, pilot.id, "readRenderContext (warm cart)", (db) =>
-      readRenderContext(db, pilot.id, warmCart),
+    await explainAsAppRole(environment, pilot.id, "readCheckoutCroBundle (warm cart)", (db) =>
+      readCheckoutCroBundle(db, pilot.id, warmCart, [fourStarProduct]),
     ),
   ];
   for (const query of queries) {
@@ -513,6 +544,7 @@ export async function runSoakSuite(
   dataset: Dataset,
   mode: Mode,
   soakSecondsOverride: number | null,
+  virtualClients: number,
 ): Promise<SuiteResult> {
   const started = performance.now();
   const checks = new Checks();
@@ -587,7 +619,7 @@ export async function runSoakSuite(
     const usage = process.memoryUsage();
     memory.push({
       atSec: Math.round((Date.now() - startAtEpochMs) / 100) / 10,
-      rssMb: toMb(usage.rss),
+      rssMb: toMb(usage.rss + environment.httpWorkerRssBytes()),
       heapUsedMb: toMb(usage.heapUsed),
       externalMb: toMb(usage.external),
     });
@@ -646,12 +678,12 @@ export async function runSoakSuite(
   let outputs: SoakWorkerOutput[];
   let imports: ImportOutcome[];
   let loadAverageAtStart: number[];
-  let serverLoopUtilization: number;
+  let serverLoopUtilization: number[];
   try {
     const threads = Array.from({ length: LOAD_THREADS }, (_, workerIndex) =>
       watch(
         spawnLoadThread(
-          loadInput(workerIndex, VIRTUAL_CLIENTS / LOAD_THREADS, startAtEpochMs, durationMs),
+          loadInput(workerIndex, virtualClients / LOAD_THREADS, startAtEpochMs, durationMs),
           abort.signal,
         ),
       ),
@@ -659,7 +691,7 @@ export async function runSoakSuite(
 
     await delay(Math.max(0, startAtEpochMs - Date.now()), undefined, { signal: abort.signal });
     loadAverageAtStart = loadavg();
-    const loopUtilization = performance.eventLoopUtilization();
+    const loopsAtStart = environment.serverLoops();
     loopDelay.enable();
     sampleMemory();
     timers.push(
@@ -688,8 +720,14 @@ export async function runSoakSuite(
       ]),
     );
     [outputs, imports] = await Promise.all([Promise.all(threads), importing]);
-    serverLoopUtilization =
-      Math.round(performance.eventLoopUtilization(loopUtilization).utilization * 1000) / 1000;
+    serverLoopUtilization = environment
+      .serverLoops()
+      .map(
+        (loop, index) =>
+          Math.round(
+            performance.eventLoopUtilization(loop, loopsAtStart[index]).utilization * 1000,
+          ) / 1000,
+      );
     for (const timer of timers) clearInterval(timer);
     sampleMemory();
     loopDelay.disable();
@@ -864,7 +902,7 @@ export async function runSoakSuite(
       baseline,
       soak: {
         seconds: soakSeconds,
-        virtualClients: VIRTUAL_CLIENTS,
+        virtualClients,
         loadThreads: LOAD_THREADS,
         totalRequests: traffic.total,
         requestsPerSecond: Math.round(traffic.total / soakSeconds),
@@ -887,11 +925,16 @@ export async function runSoakSuite(
         rssLastThirdMb: Math.round(rssLate * 10) / 10,
         heapFirstThirdMb: Math.round(heapEarly * 10) / 10,
         heapLastThirdMb: Math.round(heapLate * 10) / 10,
-        note: "The server and the harness share one process. Load threads have their own heaps but count in RSS.",
+        note:
+          environment.httpWorkers === 1
+            ? "The server and the harness share one process. Load threads have their own heaps but count in RSS."
+            : "RSS sums the harness process, which holds the load threads, and every HTTP worker process. Heap is the harness alone.",
       },
       postgres: pgActivity,
       pool: { max: environment.poolMax, ...pool },
-      serverEventLoopUtilization: serverLoopUtilization,
+      httpWorkers: environment.httpWorkers,
+      serverEventLoopUtilization: Math.round(mean(serverLoopUtilization) * 1000) / 1000,
+      serverEventLoopUtilizationPerProcess: serverLoopUtilization,
       host: {
         logicalCpus: availableParallelism(),
         loadAverageAtStart,

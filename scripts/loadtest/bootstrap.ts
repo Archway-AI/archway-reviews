@@ -4,10 +4,13 @@ import { once } from "node:events";
 import { readdirSync, readFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
+import { performance, type EventLoopUtilization } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import type { SharedRateLimit } from "../../src/api/rate-limit.ts";
 import { systemClock } from "../../src/domain/deadline.ts";
 import { parseRuntimeConfig, type RuntimeConfig } from "../../src/runtime/config.ts";
+import { startHttpCluster } from "../../src/runtime/http-cluster.ts";
 import {
   composeReviewsApp,
   createNodeReviewsServer,
@@ -24,6 +27,7 @@ const APP_ROLE = "reviews_app";
 const PUBLIC_PARTNER_IP = "93.184.216.34";
 const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
 const GRANT_SCRIPT = fileURLToPath(new URL("../grant-app-role.sql", import.meta.url));
+const HTTP_WORKER_SCRIPT = fileURLToPath(new URL("./http-worker.ts", import.meta.url));
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export type ReviewsDeps = ReturnType<typeof composeReviewsApp>;
@@ -53,6 +57,58 @@ export interface OutboundLog {
   readonly workerErrors: string[];
 }
 
+const OUTBOUND_COUNTERS = [
+  "outboundWebhooks",
+  "hostMetafieldWrites",
+  "widgetMetafieldWrites",
+  "cdnPurges",
+  "storefrontRevalidations",
+] as const;
+type OutboundCounter = (typeof OUTBOUND_COUNTERS)[number];
+
+/** What a serving process did towards the outside. An HTTP worker reports each one to the harness. */
+export type OutboundEvent =
+  | { readonly kind: "count"; readonly counter: OutboundCounter }
+  | { readonly kind: "syndication"; readonly request: SyndicationHttpRequest }
+  | { readonly kind: "blockedFetch"; readonly url: string }
+  | { readonly kind: "workerError"; readonly stage: string };
+
+export type OutboundSink = (event: OutboundEvent) => void;
+
+/** One HTTP worker's cumulative event loop times and resident memory, sent once a second. */
+export interface WorkerVitals {
+  readonly loop: EventLoopUtilization;
+  readonly rssBytes: number;
+}
+
+export type HttpWorkerMessage =
+  | { readonly type: "loadtest.outbound"; readonly event: OutboundEvent }
+  | ({ readonly type: "loadtest.vitals" } & WorkerVitals);
+
+function isHttpWorkerMessage(message: unknown): message is HttpWorkerMessage {
+  if (typeof message !== "object" || message === null) return false;
+  const { type } = message as { type?: unknown };
+  return type === "loadtest.outbound" || type === "loadtest.vitals";
+}
+
+function recordInto(log: OutboundLog): OutboundSink {
+  return (event) => {
+    switch (event.kind) {
+      case "count":
+        log[event.counter] += 1;
+        return;
+      case "syndication":
+        log.syndication.push(event.request);
+        return;
+      case "blockedFetch":
+        log.blockedFetches.push(event.url);
+        return;
+      case "workerError":
+        log.workerErrors.push(event.stage);
+    }
+  };
+}
+
 export interface Database {
   readonly name: string;
   readonly appRole: string;
@@ -76,7 +132,14 @@ export interface Environment {
   readonly outbound: OutboundLog;
   readonly port: number;
   readonly roleProblems: readonly string[];
+  /** Application connections all serving processes may hold together. */
   readonly poolMax: number;
+  /** HTTP worker processes behind the port. 1 serves from the harness process itself. */
+  readonly httpWorkers: number;
+  /** Cumulative event loop times of each process that serves HTTP. */
+  serverLoops(): EventLoopUtilization[];
+  /** Resident memory of the HTTP worker processes. 0 when the harness serves. */
+  httpWorkerRssBytes(): number;
   readonly cleanup: CleanupStack;
 }
 
@@ -220,13 +283,13 @@ export async function createThrowawayDatabase(
   };
 }
 
-function installOutboundGuard(blocked: string[]): () => void {
+export function installOutboundGuard(outbound: OutboundSink): () => void {
   const original = globalThis.fetch;
   globalThis.fetch = (input, init) => {
     const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const url = new URL(raw);
     if (LOOPBACK_HOSTS.has(url.hostname)) return original(input, init);
-    blocked.push(`${url.origin}${url.pathname}`);
+    outbound({ kind: "blockedFetch", url: `${url.origin}${url.pathname}` });
     return Promise.reject(new Error("Loadtest refuses non-loopback fetch"));
   };
   return () => {
@@ -254,9 +317,66 @@ async function serveJwks(keys: readonly object[], cleanup: CleanupStack): Promis
 
 const randomSecret = () => randomBytes(32).toString("base64url");
 
+export function createAppPool(config: RuntimeConfig, outbound: OutboundSink): pg.Pool {
+  const pool = new pg.Pool({
+    connectionString: config.databaseUrl,
+    connectionTimeoutMillis: 5000,
+    max: config.databasePoolMax,
+  });
+  pool.on("error", () => {
+    outbound({ kind: "workerError", stage: "idle database connection failed" });
+  });
+  return pool;
+}
+
+/**
+ * The application with every outward call replaced by a counter. The harness and each HTTP
+ * worker compose the same one, so a request behaves the same whichever process serves it.
+ */
+export function composeLoadtestApp(
+  appPool: pg.Pool,
+  config: RuntimeConfig,
+  outbound: OutboundSink,
+  sharedRateLimit?: SharedRateLimit,
+) {
+  let ratingSync: RatingSyncService | undefined;
+  const drainOutbox: RatingSyncService["drainOutbox"] = (tenantId, options) => {
+    if (!ratingSync) throw new Error("Rating sync is not composed yet");
+    return ratingSync.drainOutbox(tenantId, options);
+  };
+  const deps = composeReviewsApp(appPool, config, systemClock, {
+    mailProvider: new CaptureMailProvider(),
+    billingProvider: createMemoryBillingProvider(),
+    ratingSync: { drainOutbox },
+    outboundWebhookResolveHostIps: async () => [PUBLIC_PARTNER_IP],
+    outboundWebhookTransport: async () => {
+      outbound({ kind: "count", counter: "outboundWebhooks" });
+      return { status: 200 };
+    },
+    retailSyndicationResolveHostIps: async () => [PUBLIC_PARTNER_IP],
+    retailSyndicationTransport: async (request) => {
+      outbound({ kind: "syndication", request });
+      return { status: 200 };
+    },
+    ...(sharedRateLimit ? { sharedRateLimit } : {}),
+  });
+  ratingSync = createRatingSyncService({
+    pool: appPool,
+    clock: deps.clock,
+    core: deps.core,
+    writeHostMetafields: async () => outbound({ kind: "count", counter: "hostMetafieldWrites" }),
+    writeWidgetMetafield: async () => outbound({ kind: "count", counter: "widgetMetafieldWrites" }),
+    purgeCdn: async () => outbound({ kind: "count", counter: "cdnPurges" }),
+    revalidateStorefront: async () =>
+      outbound({ kind: "count", counter: "storefrontRevalidations" }),
+  });
+  return { deps, drainOutbox };
+}
+
 export async function bootEnvironment(
   database: Database,
   cleanup: CleanupStack,
+  httpWorkers = 1,
 ): Promise<Environment> {
   const port = await freePort();
   const oauthKeys = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -310,6 +430,9 @@ export async function bootEnvironment(
     REQUIRE_STRICT_DB_ROLE: "true",
     TRUST_PROXY_HOPS: "1",
     WORKER_INTERVAL_MS: "2000",
+    ...(httpWorkers > 1
+      ? { HTTP_WORKERS: String(httpWorkers), REVIEWS_DISABLE_BACKGROUND_WORKER: "true" }
+      : {}),
   };
   const config = parseRuntimeConfig(env);
   const outbound: OutboundLog = {
@@ -322,57 +445,15 @@ export async function bootEnvironment(
     blockedFetches: [],
     workerErrors: [],
   };
-  cleanup.defer("outbound fetch guard", installOutboundGuard(outbound.blockedFetches));
-  const appPool = new pg.Pool({
-    connectionString: config.databaseUrl,
-    connectionTimeoutMillis: 5000,
-    max: config.databasePoolMax,
-  });
-  appPool.on("error", () => {
-    outbound.workerErrors.push("idle database connection failed");
-  });
+  const record = recordInto(outbound);
+  cleanup.defer("outbound fetch guard", installOutboundGuard(record));
+  const appPool = createAppPool(config, record);
   cleanup.defer("application pool", () => appPool.end());
   const roleProblems = await databaseRoleProblems(appPool, { video: false });
   if (config.requireStrictDbRole && roleProblems.length > 0) {
     throw new Error(`REQUIRE_STRICT_DB_ROLE refused startup. ${roleProblems.join(" ")}`);
   }
-  let ratingSync: RatingSyncService | undefined;
-  const drainOutbox: RatingSyncService["drainOutbox"] = (tenantId, options) => {
-    if (!ratingSync) throw new Error("Rating sync is not composed yet");
-    return ratingSync.drainOutbox(tenantId, options);
-  };
-  const deps = composeReviewsApp(appPool, config, systemClock, {
-    mailProvider: new CaptureMailProvider(),
-    billingProvider: createMemoryBillingProvider(),
-    ratingSync: { drainOutbox },
-    outboundWebhookResolveHostIps: async () => [PUBLIC_PARTNER_IP],
-    outboundWebhookTransport: async () => {
-      outbound.outboundWebhooks += 1;
-      return { status: 200 };
-    },
-    retailSyndicationResolveHostIps: async () => [PUBLIC_PARTNER_IP],
-    retailSyndicationTransport: async (request) => {
-      outbound.syndication.push(request);
-      return { status: 200 };
-    },
-  });
-  ratingSync = createRatingSyncService({
-    pool: appPool,
-    clock: deps.clock,
-    core: deps.core,
-    writeHostMetafields: async () => {
-      outbound.hostMetafieldWrites += 1;
-    },
-    writeWidgetMetafield: async () => {
-      outbound.widgetMetafieldWrites += 1;
-    },
-    purgeCdn: async () => {
-      outbound.cdnPurges += 1;
-    },
-    revalidateStorefront: async () => {
-      outbound.storefrontRevalidations += 1;
-    },
-  });
+  const { deps, drainOutbox } = composeLoadtestApp(appPool, config, record);
   const http = createNodeReviewsServer(deps);
   const worker = createReviewsWorkerRunner({
     pool: appPool,
@@ -388,8 +469,26 @@ export async function bootEnvironment(
     onError: ({ stage }) => outbound.workerErrors.push(stage),
   });
   cleanup.defer("worker runner", () => worker.stop());
-  await http.start();
-  cleanup.defer("HTTP server", () => http.close());
+  const workerVitals = new Map<number, WorkerVitals>();
+  if (httpWorkers === 1) {
+    await http.start();
+    cleanup.defer("HTTP server", () => http.close());
+  } else {
+    const workers = await startHttpCluster({
+      workers: httpWorkers,
+      exec: HTTP_WORKER_SCRIPT,
+      envFor: () => env,
+      onMessage: (index, message) => {
+        if (!isHttpWorkerMessage(message)) return;
+        if (message.type === "loadtest.outbound") record(message.event);
+        else workerVitals.set(index, { loop: message.loop, rssBytes: message.rssBytes });
+      },
+      onWorkerLost: (index) => outbound.workerErrors.push(`HTTP worker ${index} exited`),
+    });
+    cleanup.defer("HTTP workers", async () => {
+      await workers.close();
+    });
+  }
   return {
     database,
     env,
@@ -401,7 +500,14 @@ export async function bootEnvironment(
     outbound,
     port,
     roleProblems,
-    poolMax: config.databasePoolMax,
+    poolMax: config.databasePoolMax * (httpWorkers === 1 ? 1 : httpWorkers + 1),
+    httpWorkers,
+    serverLoops: () =>
+      httpWorkers === 1
+        ? [performance.eventLoopUtilization()]
+        : [...workerVitals.values()].map((vitals) => vitals.loop),
+    httpWorkerRssBytes: () =>
+      [...workerVitals.values()].reduce((sum, vitals) => sum + vitals.rssBytes, 0),
     cleanup,
   };
 }

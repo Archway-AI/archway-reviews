@@ -1,5 +1,6 @@
 import { CaptureMailProvider } from "@archwayai/sender-port";
 import { once } from "node:events";
+import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { execFileSync, spawn } from "node:child_process";
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
@@ -420,6 +421,97 @@ it("starts the production entrypoint and exits cleanly on SIGTERM", async () => 
         },
         { timeout: 5000 },
       );
+    } finally {
+      child.kill("SIGTERM");
+      expect(await exit).toEqual([0, null]);
+    }
+  } finally {
+    await w.close();
+  }
+});
+
+const clusterReviewBody = (n: number) =>
+  JSON.stringify({
+    productId: "cluster-product",
+    rating: 5,
+    body: `Cluster review ${n}: arrived quickly and works exactly as described.`,
+  });
+
+it("serves from two HTTP workers that share the port and one rate limit, and drains an in-flight request on SIGTERM", async () => {
+  const w = await createWorld();
+  try {
+    const tenant = await w.tenant("cluster.myshopify.com");
+    const host = "127.0.0.1";
+    const probe = createServer();
+    probe.listen(0, host);
+    await once(probe, "listening");
+    const address = probe.address();
+    probe.close();
+    await once(probe, "close");
+    if (!address || typeof address === "string") throw new Error("No port");
+    const origin = `http://${host}:${address.port}`;
+    const child = spawn(process.execPath, ["src/runtime/server.ts"], {
+      env: {
+        ...env,
+        HOST: host,
+        PORT: String(address.port),
+        DATABASE_URL: w.pool.options.connectionString,
+        HTTP_WORKERS: "2",
+        TRUST_PROXY_HOPS: "1",
+      },
+      stdio: "ignore",
+      timeout: 30000,
+    });
+    const exit = once(child, "exit");
+    try {
+      await vi.waitFor(
+        async () => {
+          const res = await fetch(`${origin}/readyz`, { headers: { connection: "close" } });
+          expect(res.status).toBe(200);
+        },
+        { timeout: 10000 },
+      );
+      const statuses: number[] = [];
+      for (let n = 0; n < 12; n++) {
+        const res = await fetch(`${origin}/v1/${tenant.publicKey}/reviews`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            connection: "close",
+            "x-forwarded-for": "203.0.113.8",
+          },
+          body: clusterReviewBody(n),
+        });
+        statuses.push(res.status);
+      }
+      expect(statuses).toEqual([...Array.from({ length: 10 }, () => 201), 429, 429]);
+
+      const late = Buffer.from(clusterReviewBody(99));
+      const held = httpRequest({
+        host,
+        port: address.port,
+        method: "POST",
+        path: `/v1/${tenant.publicKey}/reviews`,
+        headers: {
+          "content-type": "application/json",
+          "content-length": late.length,
+          "x-forwarded-for": "203.0.113.9",
+        },
+      });
+      const answered = new Promise<number>((resolve, reject) => {
+        held.on("response", (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        });
+        held.on("error", reject);
+      });
+      await new Promise<void>((resolve) => held.write(late.subarray(0, 10), () => resolve()));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      child.kill("SIGTERM");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(child.exitCode).toBeNull();
+      held.end(late.subarray(10));
+      expect(await answered).toBe(201);
     } finally {
       child.kill("SIGTERM");
       expect(await exit).toEqual([0, null]);
