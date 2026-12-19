@@ -24,7 +24,7 @@ import type {
   CheckoutCroExperimentConfig,
   CheckoutCroBlockSpec,
 } from "../domain/reviews-profile.ts";
-import { isUuid } from "../domain/uuid.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import {
   assignCheckoutVariant,
   findTopPublishedQuote,
@@ -196,6 +196,10 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
    * when the render needs more than the bundle holds: a store summary not computed yet, or a
    * quote the bundle lacks. With `locked` true the transaction of `db` has held the tenant's
    * lifecycle lock since before `bundle` was read, so a quote read there is not an erased one.
+   *
+   * A cold cart waits for its turn after `bundle` was read, and one review can be erased or
+   * unpublished during that wait while the tenant stays active. The assignment reports that, and
+   * the quotes are then read again.
    */
   function compose(
     subject: RenderSubject,
@@ -242,6 +246,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       readonly block: CheckoutCroBlockSpec;
     }> = [];
     let newExposure = false;
+    let quotes = bundle.quotes;
 
     if (runningExp) {
       // Warm path: the bundle already holds the cart's valid sticky variant.
@@ -281,8 +286,16 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
           exposedAt: now,
           expectedLifecycleGeneration: bundle.lifecycleGeneration,
           shopDomain: "shopDomain" in subject ? subject.shopDomain : null,
+          quoteReviewIds: [
+            ...new Set([...quotes.values()].flatMap((quote) => (quote ? [quote.reviewId] : []))),
+          ],
         });
         if (!assigned.installationActive) return "installation_inactive";
+        if (!assigned.quotesCurrent) {
+          const fresh = await readBundle(db, subject, req);
+          if (!belongsTo(fresh, bundle)) return "installation_inactive";
+          quotes = new Map([...quotes.keys()].map((key) => [key, fresh.quotes.get(key) ?? null]));
+        }
         variant = runningExp.variants.find((v) => v.variantKey === assigned.variantKey);
         newExposure = assigned.newlyExposed;
       }
@@ -320,8 +333,8 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     for (const entry of selectedSpecs) {
       if (entry.block.type !== "quote_card") continue;
       const key = quoteKey(entry.block);
-      if (bundle.quotes.has(key)) {
-        quotesByBlockId.set(entry.id, bundle.quotes.get(key) ?? null);
+      if (quotes.has(key)) {
+        quotesByBlockId.set(entry.id, quotes.get(key) ?? null);
       } else if (!locked) {
         return undefined;
       } else {
@@ -362,10 +375,14 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
    * rendered. This locks the tenant's lifecycle, requires the installation that `stale` was read
    * from, and renders from a bundle read under that lock.
    *
-   * The store summary's lock comes first when the summary may be written, so the wait for it
-   * holds no tenant row lock and cannot hold up a redaction. Publishing takes the two locks in
-   * the other order, which is safe: both take the tenant row FOR SHARE. A redaction and an
-   * install take it FOR UPDATE and never take the summary's lock.
+   * The tenant row lock comes first and the store summary's lock second, the order of every
+   * other writer of the summary: publishing, importing and erasing. An uninstall or a redaction
+   * that starts during the wait for the summary's lock waits for this render. With the summary's
+   * lock first, an uninstall queued behind an importer's tenant row lock would block this
+   * render's tenant row lock while the importer waits for the summary's lock: a deadlock.
+   *
+   * `not_entitled`: the plan stopped allowing checkout blocks since `stale` was read. Only
+   * `entitlementsForSubscription` is checked again here. The other hooks answered before `stale`.
    */
   async function composeLocked(
     db: Db,
@@ -373,9 +390,8 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     req: CheckoutBlockRenderRequest,
     stale: CheckoutCroBundle,
     now: Date,
-  ): Promise<Composed> {
+  ): Promise<Composed | "not_entitled"> {
     const { tenantId } = stale;
-    if (stale.summary === null) await lockStoreRatingSummary(db, tenantId);
     const tenant = await lockTenantStateWithGeneration(db, tenantId);
     if (tenant?.state !== "active" || tenant.lifecycleGeneration !== stale.lifecycleGeneration) {
       return "installation_inactive";
@@ -386,8 +402,15 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     ) {
       return "installation_inactive";
     }
+    if (stale.summary === null) await lockStoreRatingSummary(db, tenantId);
     const bundle = await readBundle(db, subject, req);
     if (!belongsTo(bundle, stale)) return "installation_inactive";
+    if (
+      entitlementsForSubscription &&
+      !allowsCapability(entitlementsForSubscription(bundle.subscription), "checkoutCro")
+    ) {
+      return "not_entitled";
+    }
     const summary = bundle.summary ?? (await refreshStoreRatingSummary(db, tenantId, now));
     return compose(subject, req, { ...bundle, summary }, now, db, true);
   }
@@ -517,7 +540,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     req: CheckoutBlockRenderRequest,
     bundle: CheckoutCroBundle,
     now: Date,
-  ): Promise<Composed> {
+  ): Promise<Composed | "not_entitled"> {
     return (
       (await compose(subject, req, bundle, now, pool, false)) ??
       (await withTenantTransaction(pool, bundle.tenantId, (db) =>
@@ -530,7 +553,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     async renderBlocks(tenantId, rawRequest) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       const req = parseCheckoutBlockRenderRequest(rawRequest);
-      return (await render({ tenantId }, req)) ?? noBlocks(req);
+      return (await render({ tenantId: canonicalUuid(tenantId) }, req)) ?? noBlocks(req);
     },
 
     renderShopifyBlocks(shopDomain, req) {

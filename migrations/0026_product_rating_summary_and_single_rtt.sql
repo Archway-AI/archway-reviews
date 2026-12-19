@@ -1103,6 +1103,11 @@ $$;
 -- nothing and returns `installationActive` false, and the caller must discard what it read. The
 -- row lock holds the tenant in that state until the statement, or the caller's transaction, ends.
 --
+-- One review can also be erased or unpublished during the wait while the tenant stays active.
+-- `p_quote_review_ids` are the reviews whose text the caller read before it. `quotesCurrent` is
+-- true when each of them is still published in a statement after the wait, and the caller must
+-- read its quotes again when it is false. It is false whenever `installationActive` is.
+--
 -- For an active tenant a stored variant that is still valid wins. Otherwise the candidate is
 -- stored, and a null candidate stores nothing and returns a null `variantKey`.
 create function public.assign_checkout_cro_variant(
@@ -1117,9 +1122,15 @@ create function public.assign_checkout_cro_variant(
   p_subtotal_cents bigint,
   p_exposed_at timestamptz,
   p_expected_lifecycle_generation bigint,
-  p_shop_domain text default null
+  p_shop_domain text default null,
+  p_quote_review_ids uuid[] default null
 )
-returns table ("variantKey" text, "newlyExposed" boolean, "installationActive" boolean)
+returns table (
+  "variantKey" text,
+  "newlyExposed" boolean,
+  "installationActive" boolean,
+  "quotesCurrent" boolean
+)
 language plpgsql
 volatile
 security invoker
@@ -1132,6 +1143,7 @@ declare
   v_assigned text;
   v_variant text;
   v_written bigint := 0;
+  v_quotes_current boolean := false;
 begin
   if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
@@ -1153,6 +1165,17 @@ begin
     v_active := coalesce(public.resolve_installed_shopify_tenant(p_shop_domain) = p_tenant_id, false);
   end if;
   if v_active then
+    v_quotes_current := not exists (
+      select 1
+      from unnest(p_quote_review_ids) as quoted(review_id)
+      where not exists (
+        select 1
+        from public.review r
+        where r.tenant_id = p_tenant_id
+          and r.id = quoted.review_id
+          and r.state = 'published'
+      )
+    );
     select e.variant_key into v_assigned
     from public.checkout_cro_exposure e
     where e.tenant_id = p_tenant_id
@@ -1181,7 +1204,7 @@ begin
   if v_prev_tenant = '' then
     perform set_config('app.tenant_id', '', true);
   end if;
-  return query select v_variant, v_written > 0, v_active;
+  return query select v_variant, v_written > 0, v_active, v_quotes_current;
 end;
 $$;
 
@@ -1196,7 +1219,7 @@ revoke all on function
   public.checkout_cro_top_quote(uuid, text[], boolean, int),
   public.read_checkout_cro_bundle(uuid, text, text[]),
   public.read_shopify_checkout_cro_bundle(text, text, text[]),
-  public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text)
+  public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[])
   from public;
 
 do $$
@@ -1218,7 +1241,7 @@ begin
       public.checkout_cro_top_quote_any_5(uuid, text[]),
       public.read_checkout_cro_bundle(uuid, text, text[]),
       public.read_shopify_checkout_cro_bundle(text, text, text[]),
-      public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text)
+      public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[])
       to reviews_app;
   end if;
 end;

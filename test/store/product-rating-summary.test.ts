@@ -32,7 +32,7 @@ const SINGLE_STATEMENT_FUNCTIONS = [
   "fetch_published_questions(uuid, text, int, int)",
   "read_checkout_cro_bundle(uuid, text, text[])",
   "read_shopify_checkout_cro_bundle(text, text, text[])",
-  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text)",
+  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[])",
 ];
 
 const PILOT_PROFILE = parseProfile(
@@ -354,8 +354,15 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     return rows[0];
   }
 
-  /** Resolves once one backend of this database waits on a lock of `kind` in a statement like `query`. */
-  async function lockWait(kind: "advisory" | "relation", query: string) {
+  /**
+   * Resolves once `backends` backends of this database wait on a lock of `kind` in a statement
+   * like `query`. A wait for a row lock that another transaction holds is of kind `transactionid`.
+   */
+  async function lockWait(
+    kind: "advisory" | "relation" | "transactionid",
+    query: string,
+    backends = 1,
+  ) {
     await vi.waitFor(
       async () => {
         const waiting = await w.pool.query(
@@ -364,7 +371,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
              and wait_event = $1 and query like $2`,
           [kind, query],
         );
-        expect(waiting.rows).toHaveLength(1);
+        expect(waiting.rows).toHaveLength(backends);
       },
       { timeout: 15_000, interval: 20 },
     );
@@ -1469,6 +1476,137 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     },
   );
 
+  it.each([
+    ["renderBlocks", "erased"],
+    ["renderShopifyBlocks", "erased"],
+    ["renderShopifyBlocks", "unpublished"],
+  ] as const)(
+    "%s never shows a quote whose one review is %s while a cold render waits for its cart, and the tenant stays active",
+    async (method, change) => {
+      const shopKey = `cold-quote-${method.toLowerCase()}-${change}.myshopify.com`;
+      const tenantSecret = "q".repeat(64);
+      const quoteBody = "Withdrawn while the render waited.";
+      const tenantId = (await w.tenant(shopKey)).id;
+      await installShopify(tenantId, shopKey);
+      const profile = {
+        ...PILOT_PROFILE,
+        host: { ...PILOT_PROFILE.host, kind: "shopify", shopDomain: shopKey },
+      };
+      await w.core.applyProfile(
+        tenantId,
+        profile,
+        await w.core.planProfile(tenantId, profile),
+        lead,
+      );
+      const { reviewId } = await core.submitReview(
+        tenantId,
+        reviewInput({
+          subject: { kind: "product", productId: "cold-quote-sku" },
+          content: { title: "Great", body: quoteBody, rating: 5 },
+          author: { customerId: "cust-cold-quote", displayName: "Riley" },
+          verification: {
+            status: "verified_buyer",
+            method: "signed_link",
+            verifiedAt: w.clock.now(),
+          },
+        }),
+      );
+      await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${shopKey}`);
+
+      const experiment = profile.checkoutCro.experiments[0];
+      if (!experiment) throw new Error("The pilot profile has no experiment.");
+      const [warmUpCart, cartToken] = Array.from(
+        { length: 256 },
+        (_, i) => `cold-quote-${i}`,
+      ).filter(
+        (candidate) =>
+          assignExperimentVariant(
+            tenantSecret,
+            tenantId,
+            experiment.experimentId,
+            candidate,
+            experiment.variants,
+          ) === "product_quote",
+      );
+      if (!warmUpCart || !cartToken) throw new Error("No two carts map to product_quote.");
+      const events: unknown[] = [];
+      const cro = createCheckoutCroService({
+        pool: app,
+        clock: w.clock,
+        core,
+        tenantSecret: () => tenantSecret,
+        onEvent: (event) => {
+          events.push(event);
+        },
+      });
+      const request = {
+        slot: "before_express_checkout",
+        cartLines: [{ productId: "cold-quote-sku", quantity: 1 }],
+        subtotal: 4999,
+        currencyCode: "USD",
+      } as const;
+      const render = (cart: string) =>
+        method === "renderBlocks"
+          ? cro.renderBlocks(tenantId, { ...request, cartToken: cart })
+          : cro.renderShopifyBlocks(shopKey, { ...request, cartToken: cart });
+      expect(JSON.stringify(await render(warmUpCart))).toContain(quoteBody);
+      events.length = 0;
+
+      const holder = await w.pool.connect();
+      try {
+        await holder.query("begin");
+        await holder.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [
+          JSON.stringify([tenantId, experiment.experimentId, cartToken]),
+        ]);
+        const rendering = render(cartToken);
+        await lockWait("advisory", "%assign_checkout_cro_variant%");
+
+        if (change === "erased") {
+          await core.eraseReview(tenantId, reviewId);
+          const open = await core.outbox(tenantId, { open: true });
+          await core.markOutboxDone(
+            tenantId,
+            open.map((job) => job.id),
+          );
+          await core.finalizeErasure(tenantId, reviewId);
+          expect(await erasedBodies(reviewId)).toEqual([{ body: null }]);
+        } else {
+          await w.decide(
+            tenantId,
+            reviewId,
+            {
+              action: "unpublish",
+              reason: "unrelated",
+              evidence: { kind: "span", quote: "Withdrawn" },
+            },
+            lead,
+            `unpub-${shopKey}`,
+          );
+        }
+        const tenant = await w.pool.query(
+          `select 1 from tenant
+           where id = $1 and uninstalled_at is null and redact_requested_at is null
+             and redacted_at is null`,
+          [tenantId],
+        );
+        expect(tenant.rows).toHaveLength(1);
+        await holder.query("commit");
+
+        const rendered = await rendering;
+        expect(JSON.stringify(rendered)).not.toContain(quoteBody);
+        expect(rendered?.meta.experiment).toMatchObject({ variantKey: "product_quote" });
+        expect(rendered?.blocks.some((block) => block.type === "quote_card")).toBe(false);
+      } finally {
+        await holder.query("rollback").catch(() => {});
+        holder.release();
+      }
+      expect(await exposureCount(tenantId)).toBe(2);
+      expect(events).toHaveLength(1);
+      expect(JSON.stringify(await render(cartToken))).not.toContain(quoteBody);
+      expect(JSON.stringify(await render(warmUpCart))).not.toContain(quoteBody);
+    },
+  );
+
   it.each(["drainOutbox", "syncProductRating"] as const)(
     "%s writes nothing to the host and records no receipt when the tenant is redacted and reinstalled while the sync waits for its product",
     async (caller) => {
@@ -1479,13 +1617,27 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         (await core.outbox(tenantId, { open: true })).filter((job) => job.kind === "sync_rating")
           .length;
       expect(await openRatingJobs()).toBe(1);
+      expect(
+        (await core.outbox(tenantId, { open: true })).filter(
+          (job) => job.kind === "rewrite_widget_metafield",
+        ),
+      ).toHaveLength(1);
       const hostWrites: unknown[] = [];
+      const widgetWrites: unknown[] = [];
       const sync = createRatingSyncService({
         pool: app,
         clock: w.clock,
         core,
         writeHostMetafields: (payload) => {
           hostWrites.push(payload);
+          return Promise.resolve();
+        },
+        writeWidgetMetafield: (input) => {
+          widgetWrites.push(input);
+          return Promise.resolve();
+        },
+        onProductSynced: (...synced) => {
+          widgetWrites.push(synced);
           return Promise.resolve();
         },
       });
@@ -1516,9 +1668,66 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         holder.release();
       }
       expect(hostWrites).toEqual([]);
+      expect(widgetWrites).toEqual([]);
       expect(await receiptCounts(tenantId)).toEqual({ syncState: 0, log: 0 });
     },
   );
+
+  it("drainOutbox leaves a skipped rating job and widget job open when the tenant is uninstalled and reinstalled with no redaction, and the next drain syncs them", async () => {
+    const tenantId = (await w.tenant()).id;
+    const productId = "skipped-sync";
+    await published(tenantId, productId, 5);
+    const openJobs = async (kind: "sync_rating" | "rewrite_widget_metafield") =>
+      (await core.outbox(tenantId, { open: true })).filter((job) => job.kind === kind).length;
+    expect(await openJobs("sync_rating")).toBe(1);
+    expect(await openJobs("rewrite_widget_metafield")).toBe(1);
+    const hostWrites: unknown[] = [];
+    const widgetWrites: unknown[] = [];
+    const sync = createRatingSyncService({
+      pool: app,
+      clock: w.clock,
+      core,
+      writeHostMetafields: (payload) => {
+        hostWrites.push(payload);
+        return Promise.resolve();
+      },
+      writeWidgetMetafield: (input) => {
+        widgetWrites.push(input);
+        return Promise.resolve();
+      },
+    });
+
+    const holder = await w.pool.connect();
+    try {
+      await holder.query("begin");
+      await holder.query(
+        "select pg_advisory_xact_lock(hashtextextended($1::text || ':rating_sync:' || $2, 0))",
+        [tenantId, productId],
+      );
+      const draining = sync.drainOutbox(tenantId);
+      await lockWait("advisory", "%:rating_sync:%");
+
+      await uninstall(tenantId);
+      await reinstall(tenantId);
+      await holder.query("commit");
+      await draining;
+    } finally {
+      await holder.query("rollback").catch(() => {});
+      holder.release();
+    }
+    expect(hostWrites).toEqual([]);
+    expect(widgetWrites).toEqual([]);
+    expect(await openJobs("sync_rating")).toBe(1);
+    expect(await openJobs("rewrite_widget_metafield")).toBe(1);
+    expect(await receiptCounts(tenantId)).toEqual({ syncState: 0, log: 0 });
+
+    await sync.drainOutbox(tenantId);
+    expect(hostWrites).toMatchObject([{ tenantId, productId, ratingCount: 1 }]);
+    expect(widgetWrites).toEqual([{ tenantId, productId }]);
+    expect(await openJobs("sync_rating")).toBe(0);
+    expect(await openJobs("rewrite_widget_metafield")).toBe(0);
+    expect(await receiptCounts(tenantId)).toEqual({ syncState: 1, log: 1 });
+  });
 
   it("returns no checkout bundle row for a tenant that is unknown, uninstalled, asked to redact or redacted", async () => {
     const shopKey = "inactive-bundle.myshopify.com";
@@ -1641,10 +1850,72 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     },
   );
 
-  it("renderShopifyBlocks shows no erased quote and writes no store summary when the shop is redacted while its fallback waits for a pool client", async () => {
-    const shopKey = "pool-wait.myshopify.com";
-    const quoteBody = "Erased while the render waited for a client.";
-    const { tenantId, reviewId, billing, request } = await staticCheckoutShop(shopKey, quoteBody);
+  it.each([
+    ["redacted", false],
+    ["redacted and then reinstalled", true],
+  ] as const)(
+    "renderShopifyBlocks shows no erased quote and writes no store summary when the shop is %s while its fallback waits for a pool client",
+    async (lifecycle, reinstalled) => {
+      const shopKey = `pool-wait-${lifecycle.length}.myshopify.com`;
+      const quoteBody = "Erased while the render waited for a client.";
+      const { tenantId, reviewId, billing, request } = await staticCheckoutShop(shopKey, quoteBody);
+      await w.pool.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
+      const oneClient = new pg.Pool({
+        connectionString: w.pool.options.connectionString,
+        options: "-c role=reviews_app",
+        max: 1,
+      });
+      const events: unknown[] = [];
+      const cro = createCheckoutCroService({
+        pool: oneClient,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "c".repeat(64),
+        entitlementsForSubscription: billing.entitlementsForSubscription,
+        onEvent: (event) => {
+          events.push(event);
+        },
+      });
+      let takingTheClient: Promise<pg.PoolClient> | undefined;
+      oneClient.once("release", () => {
+        takingTheClient = oneClient.connect();
+      });
+
+      try {
+        const rendering = cro.renderShopifyBlocks(shopKey, request);
+        const client = await vi.waitFor(() => {
+          if (!takingTheClient) throw new Error("The bundle read has not released its client.");
+          return takingTheClient;
+        });
+        try {
+          await uninstall(tenantId);
+          expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+          expect(await redactInBatchesOfOne(tenantId)).toBe(true);
+          expect(await erasedBodies(reviewId)).toEqual([{ body: null }]);
+          expect(await storeSummaryCount(tenantId)).toBe(0);
+          if (reinstalled) await reinstall(tenantId);
+        } finally {
+          client.release();
+        }
+
+        const rendered = await rendering;
+        expect(JSON.stringify(rendered)).not.toContain(quoteBody);
+        expect(rendered).toBeNull();
+      } finally {
+        await oneClient.end();
+      }
+      expect(await storeSummaryCount(tenantId)).toBe(0);
+      expect(events).toEqual([]);
+    },
+  );
+
+  it("renderShopifyBlocks renders nothing when the subscription is cancelled and the profile is changed while its fallback waits for a pool client", async () => {
+    const shopKey = "plan-wait.myshopify.com";
+    const addedHeading = "Heading added with the cancellation";
+    const { tenantId, billing, request } = await staticCheckoutShop(
+      shopKey,
+      "Shown while the plan allows checkout blocks.",
+    );
     await w.pool.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
     const oneClient = new pg.Pool({
       connectionString: w.pool.options.connectionString,
@@ -1674,18 +1945,26 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         return takingTheClient;
       });
       try {
-        await uninstall(tenantId);
-        expect(await core.requestTenantRedaction(tenantId)).toBe(true);
-        expect(await redactInBatchesOfOne(tenantId)).toBe(true);
-        expect(await erasedBodies(reviewId)).toEqual([{ body: null }]);
-        expect(await storeSummaryCount(tenantId)).toBe(0);
+        const changed = staticCheckoutProfile(shopKey, addedHeading);
+        await w.core.applyProfile(
+          tenantId,
+          changed,
+          await w.core.planProfile(tenantId, changed),
+          lead,
+        );
+        await billing.recordSubscriptionUpdate(tenantId, {
+          planTier: "scale",
+          status: "cancelled",
+        });
+        const { entitlements } = await billing.getSubscription(tenantId);
+        expect(entitlements.capabilities.checkoutCro).toBe(false);
       } finally {
         client.release();
       }
 
       const rendered = await rendering;
-      expect(JSON.stringify(rendered)).not.toContain(quoteBody);
-      expect(rendered).toBeNull();
+      expect(JSON.stringify(rendered)).not.toContain(addedHeading);
+      expect(rendered).toEqual({ blocks: [], meta: { slot: request.slot, renderMs: 0 } });
     } finally {
       await oneClient.end();
     }
@@ -1693,13 +1972,49 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     expect(events).toEqual([]);
   });
 
+  it.each(["getEntitlements", "getEntitlementsInTx", "entitlementsForSubscription"] as const)(
+    "renderBlocks renders the same blocks for a tenant id in upper case with %s",
+    async (hook) => {
+      const shopKey = `upper-${hook.toLowerCase()}.myshopify.com`;
+      const quoteBody = "Rendered for either spelling of the tenant id.";
+      const { tenantId, billing, request } = await staticCheckoutShop(shopKey, quoteBody);
+      const events: { tenant_id: string }[] = [];
+      const cro = createCheckoutCroService({
+        pool: app,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "c".repeat(64),
+        onEvent: (event) => {
+          events.push(event);
+        },
+        ...(hook === "getEntitlements"
+          ? {
+              getEntitlements: async (id: string) =>
+                (await billing.getSubscription(id)).entitlements,
+            }
+          : hook === "getEntitlementsInTx"
+            ? { getEntitlementsInTx: billing.entitlementsReadOnlyInTx }
+            : { entitlementsForSubscription: billing.entitlementsForSubscription }),
+      });
+
+      expect(tenantId.toUpperCase()).not.toBe(tenantId);
+      const lower = await cro.renderBlocks(tenantId, request);
+      const upper = await cro.renderBlocks(tenantId.toUpperCase(), request);
+      expect(JSON.stringify(lower.blocks)).toContain(quoteBody);
+      expect(upper.blocks).toEqual(lower.blocks);
+      expect(events.map((event) => event.tenant_id)).toEqual([tenantId, tenantId]);
+    },
+  );
+
   it.each([
-    ["redacted", false],
-    ["redacted and then reinstalled", true],
+    ["renderBlocks", "redacted"],
+    ["renderBlocks", "redacted and then reinstalled"],
+    ["renderShopifyBlocks", "redacted"],
+    ["renderShopifyBlocks", "redacted and then reinstalled"],
   ] as const)(
-    "renderShopifyBlocks renders nothing and writes no store summary when the shop is %s while its fallback waits for the summary's lock",
-    async (lifecycle, reinstalled) => {
-      const shopKey = `summary-wait-${lifecycle.length}.myshopify.com`;
+    "%s holds up an uninstall that starts while its fallback waits for the summary's lock, and no store summary is left once the shop is %s",
+    async (method, lifecycle) => {
+      const shopKey = `summary-wait-${method.toLowerCase()}-${lifecycle.length}.myshopify.com`;
       const { tenantId, billing, request } = await staticCheckoutShop(shopKey, null);
       expect(await storeSummaryCount(tenantId)).toBe(0);
       const events: unknown[] = [];
@@ -1721,25 +2036,114 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
           "select pg_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0))",
           [tenantId],
         );
-        const rendering = cro.renderShopifyBlocks(shopKey, request);
+        const rendering =
+          method === "renderBlocks"
+            ? cro.renderBlocks(tenantId, request)
+            : cro.renderShopifyBlocks(shopKey, request);
         await lockWait("advisory", "%:store_rating_summary%");
 
-        await uninstall(tenantId);
-        expect(await core.requestTenantRedaction(tenantId)).toBe(true);
-        expect(await redactInBatchesOfOne(tenantId)).toBe(true);
-        expect(await redactedAt(tenantId)).toBeInstanceOf(Date);
-        if (reinstalled) await reinstall(tenantId);
-        await holder.query("commit");
+        const redacting = (async () => {
+          await uninstall(tenantId);
+          expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+          expect(await redactInBatchesOfOne(tenantId)).toBe(true);
+          if (lifecycle === "redacted and then reinstalled") await reinstall(tenantId);
+        })();
+        try {
+          await lockWait("transactionid", "update tenant set uninstalled_at%");
+          await holder.query("commit");
 
-        expect(await rendering).toBeNull();
+          const rendered = await rendering;
+          if (method === "renderBlocks") {
+            expect(rendered?.blocks.length).toBeGreaterThan(0);
+            expect(events).toHaveLength(1);
+          } else {
+            expect(rendered).toBeNull();
+            expect(events).toEqual([]);
+          }
+        } finally {
+          await holder.query("rollback").catch(() => {});
+          await redacting;
+        }
+        expect(await redactedAt(tenantId)).toEqual(
+          lifecycle === "redacted" ? expect.any(Date) : null,
+        );
       } finally {
-        await holder.query("rollback").catch(() => {});
         holder.release();
       }
       expect(await storeSummaryCount(tenantId)).toBe(0);
-      expect(events).toEqual([]);
     },
   );
+
+  it("completes a render, an import and an uninstall that meet on the tenant row and the summary's lock, with no deadlock", async () => {
+    const shopKey = "lock-order.myshopify.com";
+    const { tenantId, billing, request } = await staticCheckoutShop(shopKey, null);
+    const cro = createCheckoutCroService({
+      pool: app,
+      clock: w.clock,
+      core,
+      tenantSecret: () => "c".repeat(64),
+      entitlementsForSubscription: billing.entitlementsForSubscription,
+    });
+    const importer = createImportService({
+      pool: app,
+      clock: w.clock,
+      keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+      core,
+      resolveProductId: ({ productId }) => productId,
+    });
+
+    const holder = await w.pool.connect();
+    try {
+      await holder.query("begin");
+      await holder.query(
+        "select pg_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0))",
+        [tenantId],
+      );
+      const rendering = cro.renderShopifyBlocks(shopKey, request).then(() => "render");
+      await lockWait("advisory", "%:store_rating_summary%");
+      const importing = importer
+        .importNormalizedRows(tenantId, {
+          source: "import_judgeme",
+          fileHash: "lock-order-import",
+          rows: [
+            {
+              source: "import_judgeme",
+              sourceId: "lock-order-1",
+              subjectKind: "product",
+              productId: "lock-order-sku",
+              productHandle: null,
+              sku: null,
+              title: "Imported",
+              body: "Imported review: sturdy, well packed and exactly as described.",
+              rating: 5,
+              submittedAt: new Date("2026-11-01T00:00:00.000Z"),
+              authorName: "Importer",
+              authorEmail: "importer-lock-order@example.com",
+              sourceStatus: "published",
+              replyBody: null,
+              replyDate: null,
+              replyIsPublic: true,
+              imageUrls: [],
+              vendorVerifiedClaim: false,
+            },
+          ],
+        })
+        .then(() => "import");
+      await lockWait("advisory", "%:store_rating_summary%", 2);
+      const uninstalling = w.pool
+        .query("update tenant set uninstalled_at = $2 where id = $1", [tenantId, w.clock.now()])
+        .then(() => "uninstalled");
+      const all = Promise.all([rendering, importing, uninstalling]);
+      all.catch(noop);
+      await lockWait("transactionid", "update tenant set uninstalled_at%");
+      await holder.query("commit");
+
+      expect(await all).toEqual(["render", "import", "uninstalled"]);
+    } finally {
+      await holder.query("rollback").catch(() => {});
+      holder.release();
+    }
+  });
 
   describe("tenant scope of the one-statement functions", () => {
     const shopA = "scope-a.myshopify.com";
@@ -2090,6 +2494,12 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     const url = new URL(adminUrl);
     url.pathname = `/${name}`;
     const upgrade = new pg.Pool({ connectionString: url.toString(), max: 1 });
+    let dropping = false;
+    upgrade.on("error", (err: Error & { code?: string }) => {
+      // `drop database ... with (force)` can terminate closing idle clients with 57P01.
+      if (dropping && err.code === "57P01") return;
+      throw err;
+    });
     try {
       await migrate(upgrade, before0026);
       const tenant = await upgrade.query<{ id: string }>(
@@ -2160,6 +2570,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         { syncedValue: "legacy-receipt", syncedAt: new Date("2026-11-30T00:00:00Z") },
       ]);
     } finally {
+      dropping = true;
       await upgrade.end();
       await admin.query(`drop database if exists ${name} with (force)`);
       await admin.end();

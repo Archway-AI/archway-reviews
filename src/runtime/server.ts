@@ -1162,7 +1162,7 @@ const HOT_PATH_FUNCTIONS = [
   "checkout_cro_top_quote_any_5(uuid, text[])",
   "read_checkout_cro_bundle(uuid, text, text[])",
   "read_shopify_checkout_cro_bundle(text, text, text[])",
-  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text)",
+  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text, uuid[])",
 ];
 
 /**

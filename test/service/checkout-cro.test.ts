@@ -360,6 +360,7 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
         exposedAt: w.clock.now(),
         expectedLifecycleGeneration: "1",
         shopDomain: null,
+        quoteReviewIds: [],
       });
     const stored = async () => {
       const { rows } = await w.pool.query<{ variantKey: string; exposedAt: Date }>(
@@ -374,6 +375,7 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       variantKey: null,
       newlyExposed: false,
       installationActive: true,
+      quotesCurrent: true,
     });
     expect(await stored()).toEqual([]);
     const firstExposure = w.clock.now();
@@ -381,12 +383,14 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       variantKey: "a",
       newlyExposed: true,
       installationActive: true,
+      quotesCurrent: true,
     });
     w.clock.advance(MINUTE);
     expect(await assign("b", ["a", "b"])).toEqual({
       variantKey: "a",
       newlyExposed: false,
       installationActive: true,
+      quotesCurrent: true,
     });
     expect(await stored()).toEqual([{ variantKey: "a", exposedAt: firstExposure }]);
 
@@ -394,6 +398,7 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       variantKey: null,
       newlyExposed: false,
       installationActive: true,
+      quotesCurrent: true,
     });
     expect(await stored()).toEqual([{ variantKey: "a", exposedAt: firstExposure }]);
     const reassigned = w.clock.now();
@@ -401,17 +406,20 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       variantKey: "b",
       newlyExposed: true,
       installationActive: true,
+      quotesCurrent: true,
     });
     expect(await stored()).toEqual([{ variantKey: "b", exposedAt: reassigned }]);
     expect(await assign(null, ["b", "c"])).toEqual({
       variantKey: "b",
       newlyExposed: false,
       installationActive: true,
+      quotesCurrent: true,
     });
     expect(await assign("c", ["b", "c"])).toEqual({
       variantKey: "b",
       newlyExposed: false,
       installationActive: true,
+      quotesCurrent: true,
     });
     expect(await stored()).toEqual([{ variantKey: "b", exposedAt: reassigned }]);
   });

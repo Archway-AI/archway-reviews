@@ -68,6 +68,11 @@ export interface RatingSyncService {
   /**
    * Attempts open jobs oldest first through the newest job open at drain start; marks only
    * succeeded groups done and rethrows the first failure so retries resume cleanly.
+   *
+   * A page of jobs belongs to the installation that was active before the page was read. If the
+   * tenant was uninstalled, redacted or reinstalled since, the host is not written for the
+   * page's rating and widget jobs and they stay open, unless a redaction closed them. The next
+   * drain of an active tenant attempts the open ones again.
    */
   drainOutbox(
     tenantId: string,
@@ -112,6 +117,23 @@ function sameInstallation(
   );
 }
 
+/**
+ * Whether a host write for the installation `expected` is still wanted: the tenant is still at
+ * that installation and, with `jobIds`, one of those outbox jobs is still open. A redaction
+ * closes a tenant's jobs.
+ */
+async function stillWanted(
+  db: Db,
+  tenantId: string,
+  expected: TenantStateWithGeneration | undefined,
+  jobIds?: readonly string[],
+): Promise<boolean> {
+  return (
+    sameInstallation(expected, await readTenantStateWithGeneration(db, tenantId)) &&
+    (jobIds === undefined || (await anyOutboxJobOpen(db, tenantId, jobIds)))
+  );
+}
+
 async function recordSyncReceipt(
   db: Db,
   payload: HostMetafieldWritePayload,
@@ -149,15 +171,15 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
   const pendingDrains = new Map<string, { afterId: string; throughId: string }>();
 
   /**
-   * `openJobIds` are the outbox jobs this sync runs for. A redaction closes them, so with none
-   * of them still open the sync is no longer wanted and the host is not written.
+   * The sync for the installation `expected`, which the caller read before any wait. `synced`
+   * is false when the host write was skipped because it is no longer wanted.
    */
-  async function syncProductRating(
+  function syncForInstallation(
     tenantId: string,
     productId: string,
+    expected: TenantStateWithGeneration | undefined,
     openJobIds?: readonly string[],
-  ): Promise<HostMetafieldWritePayload> {
-    const expected = await readTenantStateWithGeneration(pool, tenantId);
+  ): Promise<{ readonly payload: HostMetafieldWritePayload; readonly synced: boolean }> {
     return serialized(tenantId, productId, () =>
       withTenantTransaction(pool, tenantId, async (db) => {
         await db.query(
@@ -173,20 +195,26 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
           ratingCount: summary.count,
         };
         const { writeHostMetafields } = deps;
-        if (!writeHostMetafields) return payload;
-
-        if (!sameInstallation(expected, await readTenantStateWithGeneration(db, tenantId))) {
-          return payload;
+        if (!writeHostMetafields) return { payload, synced: true };
+        if (!(await stillWanted(db, tenantId, expected, openJobIds))) {
+          return { payload, synced: false };
         }
-        if (openJobIds && !(await anyOutboxJobOpen(db, tenantId, openJobIds))) return payload;
 
         await writeHostMetafields(payload);
         if (sameInstallation(expected, await lockTenantStateWithGeneration(db, tenantId))) {
           await recordSyncReceipt(db, payload, now);
         }
-        return payload;
+        return { payload, synced: true };
       }),
     );
+  }
+
+  async function syncProductRating(
+    tenantId: string,
+    productId: string,
+  ): Promise<HostMetafieldWritePayload> {
+    const expected = await readTenantStateWithGeneration(pool, tenantId);
+    return (await syncForInstallation(tenantId, productId, expected)).payload;
   }
 
   async function revalidateTagsInChunks(tags: readonly string[]): Promise<number> {
@@ -207,14 +235,21 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
     async drainOutbox(tenantId, options) {
       const failures: unknown[] = [];
 
-      async function drainPage(jobs: readonly OutboxJob[]): Promise<number> {
+      async function drainPage(
+        jobs: readonly OutboxJob[],
+        expected: TenantStateWithGeneration | undefined,
+      ): Promise<number> {
         const doneIds: string[] = [];
 
-        async function runGroup(group: readonly OutboxJob[], fn: () => Promise<unknown>) {
+        /** `fn` resolves to false when it skipped the group, whose jobs then stay open. */
+        async function runGroup(
+          group: readonly OutboxJob[],
+          fn: (ids: readonly string[]) => Promise<boolean>,
+        ) {
           if (group.length === 0) return;
+          const ids = group.map((job) => job.id);
           try {
-            await fn();
-            for (const job of group) doneIds.push(job.id);
+            if (await fn(ids)) doneIds.push(...ids);
           } catch (error) {
             failures.push(error);
           }
@@ -283,12 +318,9 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         } = deps;
         if (!options?.skipHostMetafields && writeHostMetafields) {
           for (const [productId, group] of byProduct("sync_rating")) {
-            await runGroup(group, () =>
-              syncProductRating(
-                tenantId,
-                productId,
-                group.map((job) => job.id),
-              ),
+            await runGroup(
+              group,
+              async (ids) => (await syncForInstallation(tenantId, productId, expected, ids)).synced,
             );
           }
         }
@@ -298,9 +330,14 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
               (job) => job.cause === "erase" || job.cause === "publish_revision",
             );
             const synced = changed.length > 0 ? onProductSynced : undefined;
-            await runGroup(writeWidgetMetafield ? all : changed, async () => {
+            await runGroup(writeWidgetMetafield ? all : changed, async (ids) => {
+              const wanted = await withTenantTransaction(pool, tenantId, (db) =>
+                stillWanted(db, tenantId, expected, ids),
+              );
+              if (!wanted) return false;
               await writeWidgetMetafield?.({ tenantId, productId });
               await synced?.(tenantId, productId);
+              return true;
             });
           }
         }
@@ -332,12 +369,13 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
       let done = 0;
       let afterId = pending?.afterId;
       for (let page = 0; page < MAX_DRAIN_PAGES; page++) {
+        const expected = await readTenantStateWithGeneration(pool, tenantId);
         const jobs = await core.outbox(tenantId, {
           open: true,
           throughId,
           ...(afterId === undefined ? {} : { afterId }),
         });
-        if (jobs.length > 0) done += await drainPage(jobs);
+        if (jobs.length > 0) done += await drainPage(jobs, expected);
         afterId = jobs.at(-1)?.id;
         if (!afterId || afterId === throughId || jobs.length < DEFAULT_OUTBOX_LIST_LIMIT) {
           pendingDrains.delete(tenantId);
