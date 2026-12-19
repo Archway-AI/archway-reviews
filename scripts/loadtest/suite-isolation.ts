@@ -50,6 +50,11 @@ function listOf(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
+/** A different shopper address for each read, so the sweep stays under the public read limit. */
+const shopper = (worker: number, iteration: number) => ({
+  "x-forwarded-for": `10.${200 + (worker % 50)}.${(iteration >> 8) & 255}.${iteration & 255}`,
+});
+
 async function rlsIsolationSweep(
   environment: Environment,
   dataset: Dataset,
@@ -143,6 +148,7 @@ async function rlsIsolationSweep(
           const result = await http.send({
             method: "GET",
             path: `/v1/${tenant.publicKey}/products/${tenant.hot[0]}/reviews?limit=10`,
+            headers: shopper(worker, iteration),
           });
           if (expectStatus("pdp", result, [200])) {
             ownedBy(
@@ -172,6 +178,7 @@ async function rlsIsolationSweep(
             await http.send({
               method: "GET",
               path: `/v1/${tenant.publicKey}/reviews/${other.sampleReviewId}`,
+              headers: shopper(worker, iteration),
             }),
           );
           break;
@@ -197,6 +204,7 @@ async function rlsIsolationSweep(
             const result = await http.send({
               method: "GET",
               path: `/v1/public/${tenant.publicKey}/products/${dataset.pilot.hot[0]}/group-reviews`,
+              headers: shopper(worker, iteration),
             });
             if (expectStatus("group reviews", result, [200])) {
               ownedBy(

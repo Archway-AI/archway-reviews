@@ -430,6 +430,8 @@ it("starts the production entrypoint and exits cleanly on SIGTERM", async () => 
   }
 });
 
+const CLUSTER_READ_LIMIT = 12;
+
 const clusterReviewBody = (n: number) =>
   JSON.stringify({
     productId: "cluster-product",
@@ -437,7 +439,7 @@ const clusterReviewBody = (n: number) =>
     body: `Cluster review ${n}: arrived quickly and works exactly as described.`,
   });
 
-it("serves from two HTTP workers that share the port and one rate limit, and drains an in-flight request on SIGTERM", async () => {
+it("serves from two HTTP workers that share the port and each rate limit, and drains an in-flight request on SIGTERM", async () => {
   const w = await createWorld();
   try {
     const tenant = await w.tenant("cluster.myshopify.com");
@@ -458,6 +460,7 @@ it("serves from two HTTP workers that share the port and one rate limit, and dra
         DATABASE_URL: w.pool.options.connectionString,
         HTTP_WORKERS: "2",
         TRUST_PROXY_HOPS: "1",
+        PUBLIC_READ_RATE_LIMIT_PER_MINUTE: String(CLUSTER_READ_LIMIT),
       },
       stdio: "ignore",
       timeout: 30000,
@@ -485,6 +488,37 @@ it("serves from two HTTP workers that share the port and one rate limit, and dra
         statuses.push(res.status);
       }
       expect(statuses).toEqual([...Array.from({ length: 10 }, () => 201), 429, 429]);
+
+      const untilNextMinute = 60_000 - (Date.now() % 60_000);
+      if (untilNextMinute < 5000) {
+        await new Promise((resolve) => setTimeout(resolve, untilNextMinute + 100));
+      }
+      const readPaths = [
+        `/v1/${tenant.publicKey}/products/cluster-product/reviews`,
+        `/v1/public/${tenant.publicKey}/products/cluster-product/qa`,
+        `/v1/public/${tenant.publicKey}/products/cluster-product/group-rollup`,
+        "/v1/pk_cluster_unknown/products/cluster-product/reviews",
+      ];
+      const read = (n: number, forwardedFor: string) =>
+        fetch(origin + readPaths[n % readPaths.length], {
+          headers: { connection: "close", "x-forwarded-for": forwardedFor },
+        });
+      const reads: Response[] = [];
+      for (let n = 0; n < 2 * CLUSTER_READ_LIMIT + 4; n++) {
+        reads.push(await read(n, "203.0.113.8"));
+      }
+      expect(reads.map((res) => res.status === 429)).toEqual([
+        ...Array.from({ length: CLUSTER_READ_LIMIT }, () => false),
+        ...Array.from({ length: CLUSTER_READ_LIMIT + 4 }, () => true),
+      ]);
+      expect(reads.slice(0, 3).map((res) => res.status)).toEqual([200, 200, 200]);
+      for (const refused of reads.slice(CLUSTER_READ_LIMIT)) {
+        expect(refused.headers.get("cache-control")).toBe("no-store");
+        expect(refused.headers.get("access-control-allow-origin")).toBe("*");
+        expect(refused.headers.get("retry-after")).toMatch(/^([1-9]|[1-5]\d|6[01])$/);
+      }
+      expect((await read(0, "198.51.100.1, 203.0.113.8")).status).toBe(429);
+      expect((await read(0, "203.0.113.10")).status).toBe(200);
 
       const late = Buffer.from(clusterReviewBody(99));
       const held = httpRequest({

@@ -1,6 +1,6 @@
 import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from "vitest";
@@ -94,6 +94,7 @@ function staticCheckoutProfile(shopKey: string, quoteHeading: string) {
 
 const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
 const MIGRATION_0026 = "0026_product_rating_summary_and_single_rtt.sql";
+const MIGRATION_0027 = "0027_moderation_alerts.sql";
 
 /** One call of each one-statement function, for a tenant or, for the Shopify read, its shop. */
 const TENANT_SCOPED_CALLS: readonly {
@@ -2599,17 +2600,12 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
           if (lifecycle === "redacted and then reinstalled") await reinstall(tenantId);
         })();
         try {
-          await lockWait("transactionid", "update tenant set uninstalled_at%");
+          await lockWait("transactionid", "update host_install set install_state%");
           await holder.query("commit");
 
           const rendered = await rendering;
-          if (method === "renderBlocks") {
-            expect(rendered?.blocks.length).toBeGreaterThan(0);
-            expect(events).toHaveLength(1);
-          } else {
-            expect(rendered).toBeNull();
-            expect(events).toEqual([]);
-          }
+          expect(rendered?.blocks.length).toBeGreaterThan(0);
+          expect(events).toHaveLength(1);
         } finally {
           await holder.query("rollback").catch(() => {});
           await redacting;
@@ -3036,7 +3032,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     const before0026 = mkdtempSync(join(tmpdir(), "migrations-before-0026-"));
     cpSync(MIGRATIONS_DIR, before0026, {
       recursive: true,
-      filter: (source) => !source.endsWith(MIGRATION_0026),
+      filter: (source) => !source.endsWith(".sql") || basename(source) < MIGRATION_0026,
     });
     const admin = new pg.Client({ connectionString: adminUrl });
     await admin.connect();
@@ -3098,7 +3094,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         "update review set state = 'unpublished', published_revision = null where id = $1",
         [unrepairable],
       );
-      expect((await migrate(upgrade)).applied).toEqual([MIGRATION_0026]);
+      expect((await migrate(upgrade)).applied).toEqual([MIGRATION_0026, MIGRATION_0027]);
 
       const repaired = await upgrade.query<{ publishedRating: number }>(
         `select published_rating as "publishedRating" from review where id = $1`,

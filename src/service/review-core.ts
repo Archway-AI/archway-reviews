@@ -17,6 +17,7 @@ import {
   type IntegrityReport,
 } from "../domain/integrity.ts";
 import type { Keyring } from "../domain/keyring.ts";
+import type { ModerationAlertRecord } from "../domain/moderation-alerts.ts";
 import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
 import {
   checkedPolicy,
@@ -77,6 +78,13 @@ import {
   type OutboxCause,
   type OutboxJob,
 } from "../store/outbox.ts";
+import { listModerationAlerts, recordDueModerationAlerts } from "../store/moderation-alerts.ts";
+import {
+  hasLeasedDelivery,
+  hasLeasedDeliveryForReview,
+  scrubDeliveriesForErasure,
+  stopTenantDeliveries,
+} from "../store/webhooks-and-billing.ts";
 import {
   adminMediaBlobRef,
   queueRow,
@@ -134,6 +142,7 @@ import {
   insertPolicy,
   insertTenant,
   lockTenant,
+  lockTenantLifecycle,
   readPolicyVersion,
   tenantExists,
   type TenantRow,
@@ -170,6 +179,20 @@ export interface ReviewCoreDeps {
   readonly beforeCommit?: () => void | Promise<void>;
   /** Optional post-commit event hook for outbound webhooks and Shopify Flow triggers. */
   readonly onReviewEvent?: (event: ReviewLifecycleEvent) => void | Promise<void>;
+  /**
+   * Runs once per new moderation alert inside the sweep's transaction, so what it writes commits
+   * with the alert or not at all. A throw rolls the whole sweep back.
+   */
+  readonly onModerationAlertInTx?: (
+    db: Db,
+    tenantId: string,
+    alert: ModerationAlertRecord,
+  ) => Promise<void>;
+  /** Runs once per new moderation alert after the sweep commits. A throw is ignored. */
+  readonly onModerationAlert?: (
+    tenantId: string,
+    alert: ModerationAlertRecord,
+  ) => void | Promise<void>;
   /** Optional post-commit object-storage deletion hook called by `finalizeErasure`. */
   readonly deleteMediaBlob?: (storageKey: string) => Promise<void>;
   readonly removalPageSize?: number;
@@ -289,6 +312,16 @@ export interface ReviewCore {
   ): Promise<{ readonly reviewId: string; readonly affiliation: ReviewAffiliation }>;
   /** D8: publishes every pending review and revision that has waited out the deadline. */
   sweepDeadlines(tenantId: string): Promise<DecisionRecord[]>;
+  /**
+   * Records an alert for each waiting review that has passed the decision SLA, or is still
+   * flagged at day 3 or day 10, and returns the new alerts. An inactive tenant gets none.
+   */
+  sweepModerationAlerts(tenantId: string): Promise<ModerationAlertRecord[]>;
+  /** Newest first. `activeOnly` keeps the alerts whose revision still waits for a decision. */
+  listModerationAlerts(
+    tenantId: string,
+    options?: { readonly limit?: number; readonly activeOnly?: boolean },
+  ): Promise<ModerationAlertRecord[]>;
 
   eraseReview(tenantId: string, reviewId: string): Promise<void>;
   /** Deletes the text, media and identity once the removal jobs are done (§2.5). */
@@ -796,6 +829,11 @@ async function erase(
       now,
     });
   }
+  await db.query("delete from moderation_alert where tenant_id = $1 and review_id = $2", [
+    review.tenantId,
+    review.id,
+  ]);
+  await scrubDeliveriesForErasure(db, review.tenantId, { reviewIds: [review.id] }, now);
 }
 
 function toBlindRevision(row: QueueRow, flags: BlindRevisionView["flags"]): BlindRevisionView {
@@ -1345,6 +1383,43 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       return decided;
     },
 
+    async sweepModerationAlerts(tenantId) {
+      const alerts = await ttx(tenantId, async (db) => {
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return [];
+        const policy = await activePolicy(db, tenantId);
+        // Read after the connection checkout and the lock wait. A time read before them can be
+        // older than the deadline that passed while the sweep waited.
+        const recorded = await recordDueModerationAlerts(db, tenantId, {
+          now: clock.now(),
+          policyVersion: policy.version,
+          decisionSlaHours: policy.config.decision_sla_hours,
+          deadlineDays: policy.config.deadline_days,
+        });
+        if (deps.onModerationAlertInTx) {
+          for (const alert of recorded) await deps.onModerationAlertInTx(db, tenantId, alert);
+        }
+        return recorded;
+      });
+      if (deps.onModerationAlert) {
+        for (const alert of alerts) {
+          try {
+            await deps.onModerationAlert(tenantId, alert);
+          } catch {}
+        }
+      }
+      return alerts;
+    },
+
+    async listModerationAlerts(tenantId, options = {}) {
+      const limit = options.limit ?? 100;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+        throw new ReviewError("invalid_command");
+      }
+      return ttx(tenantId, (db) =>
+        listModerationAlerts(db, tenantId, { limit, activeOnly: options.activeOnly ?? false }),
+      );
+    },
+
     async eraseReview(tenantId, reviewId) {
       await ttx(tenantId, async (db) =>
         erase(db, await lockOrThrow(db, tenantId, reviewId), clock.now()),
@@ -1356,9 +1431,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await lockImportTombstones(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
-        if ((await openJobsForReview(db, reviewId)) > 0)
-          throw new ReviewError("erasure_jobs_pending");
         const now = clock.now();
+        if (
+          (await openJobsForReview(db, reviewId)) > 0 ||
+          (await hasLeasedDeliveryForReview(db, tenantId, reviewId, now))
+        ) {
+          throw new ReviewError("erasure_jobs_pending");
+        }
         await db.query(
           `insert into media_deletion_outbox (tenant_id, storage_key, created_at, next_attempt_at)
            select tenant_id, storage_key, $3, $3
@@ -1399,6 +1478,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           tenantId,
           reviewId,
         ]);
+        await db.query("delete from moderation_alert where tenant_id = $1 and review_id = $2", [
+          tenantId,
+          reviewId,
+        ]);
         await db.query(
           `update incentive_issuance
            set state = 'erased',
@@ -1414,13 +1497,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             [tenantId, review.productId],
           );
         }
-        await db.query(
-          `update outbound_webhook_delivery
-           set payload_json = '{}'::jsonb,
-               status = case when status in ('pending', 'failed') then 'dead_letter' else status end
-           where tenant_id = $1 and payload_json->>'reviewId' = $2`,
-          [tenantId, reviewId],
-        );
+        await scrubDeliveriesForErasure(db, tenantId, { reviewIds: [reviewId] }, now);
         await writeTombstones(db, reviewId, now);
         const tenant = await db.query<{ redacting: boolean }>(
           "select redact_requested_at is not null as redacting from tenant where id = $1",
@@ -1531,6 +1608,19 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       if (!state || !state.uninstalled || !state.redactRequested) return idle;
       if (state.redacted) return { ...idle, completed: true };
 
+      const early = await ttx(tenantId, async (db) => {
+        const { rows } = await db.query<{ redacted: boolean }>(
+          `select redacted_at is not null as redacted from tenant
+           where id = $1 and uninstalled_at is not null and redact_requested_at is not null
+           for share`,
+          [tenantId],
+        );
+        if (!rows[0]) return idle;
+        if (rows[0].redacted) return { ...idle, completed: true };
+        await stopTenantDeliveries(db, tenantId, clock.now());
+        return null;
+      });
+      if (early) return early;
       const hostGrantDeleted = options.deleteHostGrant
         ? await options.deleteHostGrant().catch(() => false)
         : true;
@@ -1606,8 +1696,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from product_answer where tenant_id = $1", [tenantId]);
         await db.query("delete from product_question where tenant_id = $1", [tenantId]);
         await db.query("delete from product_ai_summary where tenant_id = $1", [tenantId]);
-        await db.query("delete from outbound_webhook_delivery where tenant_id = $1", [tenantId]);
-        await db.query("delete from outbound_webhook_endpoint where tenant_id = $1", [tenantId]);
+        await db.query("delete from moderation_alert where tenant_id = $1", [tenantId]);
         await db.query("delete from checkout_cro_order_attribution where tenant_id = $1", [
           tenantId,
         ]);
@@ -1681,6 +1770,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           pageSize: removalPageSize,
         });
         const remainingSyndicationRemovals = await openRemovalDeliveries(db, tenantId);
+        const deliveryLeased = await hasLeasedDelivery(db, tenantId, clock.now());
+        if (remaining.remainingReviews === 0 && !deliveryLeased) {
+          await db.query("delete from outbound_webhook_delivery where tenant_id = $1", [tenantId]);
+          await db.query("delete from outbound_webhook_endpoint where tenant_id = $1", [tenantId]);
+        }
         if (remaining.remainingReviews === 0 && remainingSyndicationRemovals === 0) {
           await db.query("delete from retail_syndication_delivery where tenant_id = $1", [
             tenantId,
@@ -1690,6 +1784,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const mediaDone = !deps.deleteMediaBlob || remaining.remainingMediaDeletes === 0;
         const completed =
           hostGrantDeleted &&
+          !deliveryLeased &&
           remaining.remainingReviews === 0 &&
           remaining.remainingCacheJobs === 0 &&
           mediaDone &&

@@ -31,6 +31,10 @@ import { hasCapability } from "../domain/billing.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
+import {
+  MODERATION_ALERT_TOPIC_BY_KIND,
+  moderationAlertEventId,
+} from "../domain/moderation-alerts.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import type { ProtectedResourceConfig } from "../domain/s2s-auth.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
@@ -309,6 +313,13 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     if (allowAnyOrigin && !res.hasHeader("access-control-allow-origin")) {
       res.setHeader("access-control-allow-origin", "*");
     }
+    if (
+      allowAnyOrigin &&
+      res.hasHeader("retry-after") &&
+      !res.hasHeader("access-control-expose-headers")
+    ) {
+      res.setHeader("access-control-expose-headers", "Retry-After");
+    }
     if (unreadStream && !res.hasHeader("connection")) {
       res.setHeader("connection", "close");
     }
@@ -382,7 +393,7 @@ interface Adapters {
   /** Replaces the configured Cloudflare Stream or Mux adapter; enables video processing alone. */
   videoAdapter?: VideoProcessorAdapter;
   videoWebhookSecrets?: Partial<Record<VideoProcessorAdapter["provider"], string>>;
-  /** Holds per-IP public write limits across worker processes. Default: per process. */
+  /** Holds per-IP public limits across worker processes. Default: per process. */
   sharedRateLimit?: SharedRateLimit;
 }
 
@@ -682,6 +693,29 @@ export function composeReviewsApp(
   const core = createReviewCore({
     ...common,
     deleteMediaBlob: storage.deleteMediaBlob,
+    onModerationAlertInTx: async (db, tenantId, alert) => {
+      await outboundWebhooks.enqueueEventInTx(db, tenantId, {
+        eventId: moderationAlertEventId(alert.id),
+        topic: MODERATION_ALERT_TOPIC_BY_KIND[alert.kind],
+        payload: {
+          alertId: alert.id,
+          kind: alert.kind,
+          reviewId: alert.reviewId,
+          revisionN: alert.revisionN,
+          subjectKind: alert.subjectKind,
+          productId: alert.productId,
+          screening: alert.screening,
+          flagChecks: alert.flagChecks,
+          submittedAt: alert.submittedAt.toISOString(),
+          dueAt: alert.dueAt.toISOString(),
+          deadlineAt: alert.deadlineAt.toISOString(),
+          decisionSlaHours: alert.decisionSlaHours,
+          deadlineDays: alert.deadlineDays,
+          policyVersion: alert.policyVersion,
+          triggeredAt: alert.triggeredAt.toISOString(),
+        },
+      });
+    },
     onReviewEvent: async (event) => {
       const eventId =
         event.kind === "review.submitted"
@@ -1083,6 +1117,7 @@ export function composeReviewsApp(
     canUploadVideo: async (tenantId: string) =>
       hasCapability(await getEntitlements(tenantId), "videoReviews"),
     trustProxyHops: config.trustProxyHops,
+    publicReadRateLimitPerMinute: config.publicReadRateLimitPerMinute,
     getMediaBlob: storage.getMediaBlob,
     publicBaseUrl: appBaseUrl,
     ...aiProviders,
@@ -1181,7 +1216,9 @@ const HOT_PATH_FUNCTIONS = [
  * serve the route that calls it, one without it on the review policy's share lookup cannot read a
  * review, and one without it on a hot path function cannot serve a product page, a question list
  * or a checkout render. One that cannot read and write `product_rating_sync_state` cannot record
- * a rating sync. A tenant table without FORCE row level security is open to its owner.
+ * a rating sync, and one that cannot read, insert and delete `moderation_alert` cannot record a
+ * moderation alert or erase one. A tenant table without FORCE row level security is open to its
+ * owner.
  */
 export async function databaseRoleProblems(
   db: Pick<pg.Pool, "query">,
@@ -1199,6 +1236,7 @@ export async function databaseRoleProblems(
     rolbypassrls: boolean;
     granted: (boolean | null)[];
     syncState: boolean | null;
+    moderationAlert: boolean | null;
   }>(
     `select current_user::text as role, r.rolsuper, r.rolbypassrls,
        array(
@@ -1209,7 +1247,11 @@ export async function databaseRoleProblems(
        (select bool_and(
           has_table_privilege(current_user, to_regclass('public.product_rating_sync_state'), p.name)
         )
-        from unnest(array['select', 'insert', 'update', 'delete']) as p(name)) as "syncState"
+        from unnest(array['select', 'insert', 'update', 'delete']) as p(name)) as "syncState",
+       (select bool_and(
+          has_table_privilege(current_user, to_regclass('public.moderation_alert'), p.name)
+        )
+        from unnest(array['select', 'insert', 'delete']) as p(name)) as "moderationAlert"
      from pg_roles r where r.rolname = current_user`,
     [lookups],
   );
@@ -1227,6 +1269,9 @@ export async function databaseRoleProblems(
     problems.push(
       `Database role ${row.role} lacks select, insert, update or delete on product_rating_sync_state.`,
     );
+  }
+  if (row.moderationAlert !== true) {
+    problems.push(`Database role ${row.role} lacks select, insert or delete on moderation_alert.`);
   }
   const unforced = await db.query<{ relname: string }>(
     `select relname from pg_class

@@ -1,8 +1,24 @@
 const MAX_RATE_BUCKETS = 4096;
+const MAX_COUNTER_BUCKETS = 16_384;
 const WINDOW_MS = 60_000;
+const WINDOW_SEC = 60;
 
 /** Whether one more request for `key` fits its limit. A refused request is not counted. */
 export type RateLimiter = (key: string) => boolean | Promise<boolean>;
+
+export interface RateLimitResult {
+  readonly allowed: boolean;
+  /** Whole seconds after which a retry fits, from 1 to 61. 0 when `allowed`. */
+  readonly retryAfterSec: number;
+}
+
+export type DetailedRateLimiter = (key: string) => RateLimitResult | Promise<RateLimitResult>;
+
+/**
+ * How a limit counts. `exact` keeps every timestamp of the last 60 seconds, which suits a small
+ * write limit. `counter` keeps three numbers per key, which suits a read limit in the hundreds.
+ */
+export type RateWindow = "exact" | "counter";
 
 /**
  * Decides across every process that shares it, for a named scope. `HTTP_WORKERS` above 1 supplies
@@ -12,7 +28,10 @@ export type SharedRateLimit = (
   scope: string,
   key: string,
   limitPerMinute: number,
-) => Promise<boolean>;
+  window?: RateWindow,
+) => Promise<RateLimitResult>;
+
+const ALLOWED: RateLimitResult = { allowed: true, retryAfterSec: 0 };
 
 /** A sliding 60 second window per key, held in this process. */
 export function createRateLimiter(
@@ -41,6 +60,88 @@ export function createRateLimiter(
   };
 }
 
+interface CounterBucket {
+  windowIdx: number;
+  prevCount: number;
+  currCount: number;
+}
+
+/**
+ * An approximate sliding 60 second window per key in constant time and memory. It counts the
+ * current clock minute and weighs the minute before by the share of it that still lies inside the
+ * window, so a burst at the end of one minute cannot be repeated at the start of the next. It
+ * looks at two clock minutes and assumes the earlier one was spread evenly.
+ *
+ * All arithmetic is in whole milliseconds. A caller that is refused and then waits
+ * `retryAfterSec` seconds is let in, at every offset in the minute. The clock never runs
+ * backwards here: a reading earlier than the last one counts as the last one, so a clock step
+ * cannot wipe a refusal. A limit of 0 or less allows everything. `maxBuckets` bounds the keys
+ * held: the least recently seen go first.
+ */
+export function createSlidingWindowCounterLimiter(
+  limitPerMinute: number,
+  now: () => number = Date.now,
+  maxBuckets = MAX_COUNTER_BUCKETS,
+): (key: string) => RateLimitResult {
+  if (limitPerMinute <= 0) return () => ALLOWED;
+  // Insertion order is least recently seen first, because every request re-inserts its key.
+  const buckets = new Map<string, CounterBucket>();
+  let lastTime = 0;
+
+  function makeRoom(windowIdx: number): void {
+    for (const [key, bucket] of buckets) {
+      if (bucket.windowIdx >= windowIdx - 1) break;
+      buckets.delete(key);
+    }
+    if (buckets.size < maxBuckets) return;
+    const oldest = buckets.keys().next().value;
+    if (oldest !== undefined) buckets.delete(oldest);
+  }
+
+  return (key) => {
+    const time = Math.max(now(), lastTime);
+    lastTime = time;
+    const windowIdx = Math.floor(time / WINDOW_MS);
+    const remainingMs = WINDOW_MS - (time - windowIdx * WINDOW_MS);
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      if (buckets.size >= maxBuckets) makeRoom(windowIdx);
+      bucket = { windowIdx, prevCount: 0, currCount: 0 };
+    } else {
+      buckets.delete(key);
+      if (bucket.windowIdx !== windowIdx) {
+        bucket.prevCount = bucket.windowIdx === windowIdx - 1 ? bucket.currCount : 0;
+        bucket.currCount = 0;
+        bucket.windowIdx = windowIdx;
+      }
+    }
+    buckets.set(key, bucket);
+    const room = (limitPerMinute - bucket.currCount) * WINDOW_MS;
+    const weighed = bucket.prevCount * remainingMs;
+    if (weighed < room) {
+      bucket.currCount++;
+      return ALLOWED;
+    }
+    // A full minute opens one millisecond into the next: at its first millisecond this minute
+    // still weighs in full. Otherwise the minute before must lose `weighed - room` of weight,
+    // at `prevCount` per millisecond. prevCount is above 0 here, or there would be room.
+    const waitMs =
+      room <= 0 ? remainingMs + 1 : Math.floor((weighed - room) / bucket.prevCount) + 1;
+    return { allowed: false, retryAfterSec: Math.ceil(waitMs / 1000) };
+  };
+}
+
+/** The limiter a cluster primary holds for one scope. An `exact` refusal names the whole window. */
+export function createWindowLimiter(
+  window: RateWindow,
+  limitPerMinute: number,
+  now?: () => number,
+): (key: string) => RateLimitResult {
+  if (window === "counter") return createSlidingWindowCounterLimiter(limitPerMinute, now);
+  const allow = createRateLimiter(limitPerMinute, now);
+  return (key) => (allow(key) ? ALLOWED : { allowed: false, retryAfterSec: WINDOW_SEC });
+}
+
 /** The limiter a public write handler uses: the shared one when given, else one in this process. */
 export function rateLimiterFor(
   scope: string,
@@ -49,6 +150,55 @@ export function rateLimiterFor(
   now?: () => number,
 ): RateLimiter {
   return shared
-    ? (key) => shared(scope, key, limitPerMinute)
+    ? async (key) => (await shared(scope, key, limitPerMinute, "exact")).allowed
     : createRateLimiter(limitPerMinute, now);
+}
+
+/**
+ * The client address `server.ts` resolved from the socket and `TRUST_PROXY_HOPS`. It overwrites
+ * `x-forwarded-for` and drops `cf-connecting-ip`, so a caller cannot choose this value.
+ */
+export function clientIpFromRequest(request: Request): string {
+  return (
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    request.headers.get("cf-connecting-ip")?.trim() ||
+    "unknown"
+  );
+}
+
+const RATE_LIMITED = JSON.stringify({ error: "rate_limited" });
+
+export function rateLimitedResponse(retryAfterSec: number): Response {
+  return new Response(RATE_LIMITED, {
+    status: 429,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "retry-after": String(retryAfterSec),
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+/** The 429 for a request whose client address is over its limit, else null. */
+export type RequestRateGate = (request: Request) => Promise<Response | null>;
+
+/**
+ * One per-IP budget for every public storefront read route. The key is the address alone, so a
+ * caller cannot widen its budget by spraying public keys. A limit of 0 or less gives no gate, so
+ * a disabled limit costs a request nothing.
+ */
+export function publicReadRateGate(
+  limitPerMinute: number,
+  shared: SharedRateLimit | undefined,
+  now?: () => number,
+): RequestRateGate | undefined {
+  if (limitPerMinute <= 0) return undefined;
+  const limit: DetailedRateLimiter = shared
+    ? (key) => shared("public-reads", key, limitPerMinute, "counter")
+    : createSlidingWindowCounterLimiter(limitPerMinute, now);
+  return async (request) => {
+    const result = await limit(clientIpFromRequest(request));
+    return result.allowed ? null : rateLimitedResponse(result.retryAfterSec);
+  };
 }

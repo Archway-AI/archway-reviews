@@ -2,6 +2,7 @@ import type pg from "pg";
 import { isSafeKey } from "../domain/content.ts";
 import type { GetMediaBlob } from "../service/media-storage.ts";
 import { BadCursor, createPublicReads } from "../service/public-reads.ts";
+import type { RequestRateGate } from "./rate-limit.ts";
 
 function decode(part: string | undefined): string | undefined {
   try {
@@ -52,6 +53,8 @@ export function createPublicReadHandler(deps: {
   getMediaBlob?: GetMediaBlob;
   publicBaseUrl?: string;
   videoProcessorConfigured?: boolean;
+  /** Refuses a client IP over the shared public read limit, before any database read. */
+  limitPublicRead?: RequestRateGate;
 }): (request: Request) => Promise<Response> {
   const rawMaxAge = deps.mediaCacheMaxAgeSec;
   const mediaCacheMaxAgeSec =
@@ -66,7 +69,16 @@ export function createPublicReadHandler(deps: {
     if (request.method !== "GET") return notFound();
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter((part) => part !== "");
-    if (parts[0] !== "v1" || parts.length < 4) return notFound();
+    if (parts[0] !== "v1") return notFound();
+    const route =
+      parts.length === 4 && (parts[2] === "media" || parts[2] === "reviews")
+        ? parts[2]
+        : parts.length === 5 && parts[2] === "products" && parts[4] === "reviews"
+          ? "products"
+          : null;
+    if (route === null) return notFound();
+    const limited = await deps.limitPublicRead?.(request);
+    if (limited) return limited;
     const publicKey = decode(parts[1]);
     if (publicKey === undefined) return notFound();
     const tenantId = await reads.tenantForKey(publicKey);
@@ -76,7 +88,7 @@ export function createPublicReadHandler(deps: {
     const mediaUrlFor = (mediaId: string) =>
       `${originPrefix}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(mediaId)}`;
 
-    if (parts.length === 4 && parts[2] === "media") {
+    if (route === "media") {
       const mediaId = decode(parts[3]);
       if (mediaId === undefined || !deps.getMediaBlob) return notFound();
       const item = await reads.publishedMediaBlobRef(tenantId, mediaId);
@@ -102,7 +114,7 @@ export function createPublicReadHandler(deps: {
       });
     }
 
-    if (parts.length === 4 && parts[2] === "reviews") {
+    if (route === "reviews") {
       const reviewId = decode(parts[3]);
       const review =
         reviewId === undefined ? null : await reads.review(tenantId, reviewId, mediaUrlFor);
@@ -113,31 +125,28 @@ export function createPublicReadHandler(deps: {
       ]);
     }
 
-    if (parts.length === 5 && parts[2] === "products" && parts[4] === "reviews") {
-      const productId = decode(parts[3]);
-      if (productId === undefined || !isSafeKey(productId)) return notFound();
-      const limit = url.searchParams.get("limit");
-      const cursor = url.searchParams.get("cursor");
-      try {
-        const page = await reads.productPage(tenantId, productId, {
-          ...(limit === null ? {} : { limit: Number.parseInt(limit, 10) || 10 }),
-          ...(cursor === null ? {} : { cursor }),
-          mediaUrlFor,
+    const productId = decode(parts[3]);
+    if (productId === undefined || !isSafeKey(productId)) return notFound();
+    const limit = url.searchParams.get("limit");
+    const cursor = url.searchParams.get("cursor");
+    try {
+      const page = await reads.productPage(tenantId, productId, {
+        ...(limit === null ? {} : { limit: Number.parseInt(limit, 10) || 10 }),
+        ...(cursor === null ? {} : { cursor }),
+        mediaUrlFor,
+      });
+      return json(page, [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)]);
+    } catch (error) {
+      if (error instanceof BadCursor) {
+        return new Response(JSON.stringify({ error: "bad_request" }), {
+          status: 400,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+          },
         });
-        return json(page, [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)]);
-      } catch (error) {
-        if (error instanceof BadCursor) {
-          return new Response(JSON.stringify({ error: "bad_request" }), {
-            status: 400,
-            headers: {
-              "content-type": "application/json; charset=utf-8",
-              "cache-control": "no-store",
-            },
-          });
-        }
-        throw error;
       }
+      throw error;
     }
-    return notFound();
   };
 }

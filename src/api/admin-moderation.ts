@@ -182,7 +182,7 @@ export interface AdminModerationHandlerDeps {
     | "moderationMediaBlobRef"
     | "setReviewAffiliation"
   > &
-    Partial<Pick<ReviewCore, "integrityReport">>;
+    Partial<Pick<ReviewCore, "integrityReport" | "listModerationAlerts">>;
   readonly clock?: Clock;
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies?: Pick<ReplyService, "postReply">;
@@ -194,6 +194,7 @@ export interface AdminModerationHandlerDeps {
 /**
  * Admin moderation, replies, request health and imports:
  *   GET  /v1/admin/moderation/queue
+ *   GET  /v1/admin/moderation/alerts?limit=&activeOnly=
  *   GET  /v1/admin/moderation/items/:reviewId
  *   GET  /v1/admin/moderation/items/:reviewId/media/:mediaId
  *   POST /v1/admin/moderation/items/:reviewId/media/:mediaId/decide   { action: "reject" | "restore" }
@@ -203,7 +204,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/requests/health
  *   POST /v1/admin/imports                                            { format, payload }
  *
- * Queue and item reads are the core's rating-blind views (16 CFR 465). Every mutation is
+ * Queue, item and alert reads are the core's rating-blind views (16 CFR 465). Every mutation is
  * person-only, and the decision body goes to `core.decide` / `core.moderateMedia` unread, so its
  * closed reasons and unknown-field refusal (a `rating` included) stay the only gate.
  */
@@ -292,6 +293,21 @@ export function createAdminModerationHandler(
 
         case "GET moderation/queue":
           return jsonResponse(200, await deps.core.moderationQueue(auth.tenantId));
+
+        case "GET moderation/alerts": {
+          if (!deps.core.listModerationAlerts) break;
+          const limit = intParam(url.searchParams.get("limit"));
+          const activeOnly = url.searchParams.get("activeOnly") ?? "false";
+          if (activeOnly !== "true" && activeOnly !== "false") {
+            throw new ReviewError("invalid_command");
+          }
+          return jsonResponse(200, {
+            alerts: await deps.core.listModerationAlerts(auth.tenantId, {
+              ...(limit === undefined ? {} : { limit }),
+              activeOnly: activeOnly === "true",
+            }),
+          });
+        }
 
         case "GET moderation/items/:id":
           return jsonResponse(200, await deps.core.moderationItem(auth.tenantId, id));

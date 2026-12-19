@@ -58,6 +58,225 @@ Migration 0026 is one forward migration from 0025. A database that ran an earlie
 does not get the later changes, because the ledger already lists the file. Drop and recreate any
 disposable preview database that ran a draft.
 
+Migration 0027 adds the table `moderation_alert` under `FORCE ROW LEVEL SECURITY`, a trigger on
+`review`, and three nullable columns on `outbound_webhook_delivery`: `review_id`,
+`lifecycle_generation` and `leased_until`. It also changes four more things.
+
+- A pending delivery from before 0027 has no lifecycle generation, so the migration moves it to
+  `dead_letter` with `last_error = 'pre_0027_unknown_lifecycle_generation'`. It is never sent.
+- Every new delivery row gets the tenant's generation, and the review its payload names, from the
+  trigger `stamp_outbound_webhook_delivery_defaults`, also when the writer does not set them.
+- `endpoint_id` may be null. Deleting an endpoint keeps a delivery that a dispatcher still holds,
+  without its endpoint, so an erasure waits for that send. The dispatcher deletes the row when it
+  lets go.
+- A host install that is uninstalled, or deleted, makes its tenant inactive. A change of
+  `host_install.install_state` or `uninstalled_at` raises `tenant.lifecycle_generation`, and
+  deleting a `host_install` row sets `tenant.uninstalled_at`.
+
+The migration fills `review_id` from the payload where the payload names a review. It locks
+`outbound_webhook_delivery` against reads and writes while it does that, so on a large delivery
+table run it in a quiet period.
+
+Migration 0027 is one forward migration from 0026. A database that ran an earlier draft of 0027
+does not get the later changes, because the ledger keys on the file name. Drop and recreate any
+disposable preview database that ran a draft.
+
+Run `scripts/grant-app-role.sql` after it: the app needs `select`, `insert` and `delete` on
+`moderation_alert`, and with `REQUIRE_STRICT_DB_ROLE=true` startup refuses a role that lacks one
+of them. The triggers run as the role that writes the row, so the same grant covers them. This
+returns `t` only when the role holds all three:
+
+```sql
+select bool_and(has_table_privilege('reviews_app', 'public.moderation_alert', p.name))
+from unnest(array['select', 'insert', 'delete']) as p(name);
+```
+
+Do not pass `'select, insert, delete'` as one string. PostgreSQL then answers `t` when the role
+holds any one of them.
+
+**Stop the previous release before 0027. Do not roll across it.** A previous-release process
+ignores `leased_until`. Its eraser can finalize an erasure while this release sends a delivery
+about that review, and its dispatcher sends without checking the review, the tenant or the
+generation. So no previous-release API server, eraser or worker may run while this release
+dispatches or writes. Follow this order.
+
+1. Let the previous release's background worker send what is due, then stop it.
+2. Stop every other previous-release process: API servers, and every process that erases
+   reviews or runs `shop/redact`.
+3. Confirm that no previous-release process is connected to the database.
+4. Check the pending deliveries. Every row this counts goes to `dead_letter` in the migration:
+
+   ```sql
+   select tenant_id, count(*) from outbound_webhook_delivery
+   where status = 'pending' group by tenant_id;
+   ```
+
+5. Run the migration, then `scripts/grant-app-role.sql`. Run the privilege check above.
+6. Run the repair below.
+7. Start this release's API servers and background worker.
+
+**Repair after the migration.** Run these as the owner. Each is safe to run again.
+
+Delete the alerts of erased or scrubbed reviews:
+
+```sql
+delete from moderation_alert a
+using review r
+where r.tenant_id = a.tenant_id and r.id = a.review_id
+  and (r.state = 'erased' or r.scrubbed_at is not null);
+```
+
+Strip every delivery that still names an erased, scrubbed or tombstoned review, by its
+`review_id`, by the review id in its payload, or by the review id in its event id. The last one
+finds a `review.submitted:<review id>` row whose payload an earlier release already emptied. A
+row that a dispatcher holds keeps its `review_id` until its lease ends. Run it again after that.
+
+```sql
+with erased as (
+  select tenant_id, id as review_id from review
+  where state = 'erased' or scrubbed_at is not null
+  union
+  select tenant_id, review_id from erasure_tombstone
+)
+update outbound_webhook_delivery d
+set payload_json = '{}'::jsonb,
+    event_id = 'erased:' || d.id::text,
+    status = case when d.status = 'pending' then 'dead_letter' else d.status end,
+    review_id = case when d.leased_until > now() then d.review_id end
+from erased x
+where d.tenant_id = x.tenant_id
+  and (d.review_id = x.review_id
+    or d.payload_json->>'reviewId' = x.review_id::text
+    or position(x.review_id::text in lower(d.event_id)) > 0);
+```
+
+Both of these then return `0`. The second counts only deliveries about an erased, scrubbed or
+tombstoned review, so a live review's delivery in the same tenant is not counted. A row may still
+name the review by `review_id` only while a dispatcher holds it, after the repair stripped it and
+moved it out of `pending`. A row with `leased_until` null is counted.
+
+```sql
+select count(*) from moderation_alert a
+join review r on r.tenant_id = a.tenant_id and r.id = a.review_id
+where r.state = 'erased' or r.scrubbed_at is not null;
+
+with erased as (
+  select tenant_id, id as review_id from review
+  where state = 'erased' or scrubbed_at is not null
+  union
+  select tenant_id, review_id from erasure_tombstone
+)
+select count(*) from outbound_webhook_delivery d
+where exists (
+  select 1 from erased x
+  where x.tenant_id = d.tenant_id
+    and (d.payload_json->>'reviewId' = x.review_id::text
+      or position(x.review_id::text in lower(d.event_id)) > 0
+      or (d.review_id = x.review_id
+        and not (d.leased_until is not null and d.leased_until > now()
+          and d.status = 'dead_letter'
+          and d.payload_json = '{}'::jsonb
+          and d.event_id = 'erased:' || d.id::text)))
+);
+```
+
+**Rolling 0027 back.** The previous release does not honour `leased_until`, so stop every process
+of this release first: background workers, then API servers. Then wait until no lease is live and
+remove the deliveries that lost their endpoint. This returns `0` once every lease has ended:
+
+```sql
+select count(*) from outbound_webhook_delivery where leased_until > now();
+
+delete from outbound_webhook_delivery where endpoint_id is null;
+```
+
+The previous release sends every due `pending` row and checks neither the lifecycle generation
+nor the install state. Move every pending row that this release would not send to `dead_letter`
+first, whatever its `next_attempt_at`, so a retry scheduled for later is caught too. This is a row
+from before 0027 or from an older lifecycle generation, or a row of a tenant that is uninstalled,
+asked to redact, redacted, or whose host install is not installed. A host-bound tenant whose host
+install row was deleted has `uninstalled_at` set by 0027, so the uninstalled term covers it. A
+tenant that never had a host install row was made without a host, and the dispatcher judges it by
+the tenant row alone, so this does too.
+
+```sql
+update outbound_webhook_delivery d
+set status = 'dead_letter', last_error = 'rollback_stale_lifecycle'
+from tenant t
+where t.id = d.tenant_id and d.status = 'pending'
+  and (d.lifecycle_generation is null
+    or d.lifecycle_generation <> t.lifecycle_generation
+    or t.uninstalled_at is not null
+    or t.redact_requested_at is not null
+    or t.redacted_at is not null
+    or exists (select 1 from host_install h
+      where h.tenant_id = t.id
+        and (h.install_state <> 'installed' or h.uninstalled_at is not null)));
+```
+
+This returns `0` before you go on:
+
+```sql
+select count(*) from outbound_webhook_delivery d
+join tenant t on t.id = d.tenant_id
+where d.status = 'pending'
+  and (d.lifecycle_generation is null
+    or d.lifecycle_generation <> t.lifecycle_generation
+    or t.uninstalled_at is not null
+    or t.redact_requested_at is not null
+    or t.redacted_at is not null
+    or exists (select 1 from host_install h
+      where h.tenant_id = t.id
+        and (h.install_state <> 'installed' or h.uninstalled_at is not null)));
+```
+
+Run the repair above, then start the previous release. It ignores the new table and the new
+columns, and the triggers keep working for it. Delivery rows that this release stripped stay
+stripped. While the schema stays, an endpoint that the previous release deletes leaves its
+deliveries without an endpoint. Run the `delete ... where endpoint_id is null` above from time to
+time. To remove the schema as well, stop every process, run the quarantine `update` above again
+and check that its `count(*)` returns `0`, then run:
+
+```sql
+drop trigger host_install_bump_lifecycle_generation on host_install;
+drop function reviews_host_install_bump_lifecycle_generation();
+create or replace function public.reviews_tenant_bump_lifecycle_generation()
+returns trigger
+language plpgsql
+security invoker
+set search_path = pg_catalog, public, pg_temp
+as $$
+begin
+  if old.uninstalled_at is distinct from new.uninstalled_at
+    or old.redact_requested_at is distinct from new.redact_requested_at
+    or old.redacted_at is distinct from new.redacted_at
+  then
+    new.lifecycle_generation := old.lifecycle_generation + 1;
+  else
+    new.lifecycle_generation := old.lifecycle_generation;
+  end if;
+  return new;
+end;
+$$;
+drop trigger stamp_outbound_webhook_delivery_defaults on outbound_webhook_delivery;
+drop function reviews_stamp_outbound_webhook_delivery_defaults();
+delete from outbound_webhook_delivery where endpoint_id is null;
+alter table outbound_webhook_delivery drop constraint outbound_webhook_delivery_endpoint_fkey;
+alter table outbound_webhook_delivery
+  alter column endpoint_id set not null,
+  add constraint outbound_webhook_delivery_tenant_id_endpoint_id_fkey
+    foreign key (tenant_id, endpoint_id) references outbound_webhook_endpoint (tenant_id, id)
+    on delete cascade;
+drop index outbound_webhook_delivery_orphaned;
+drop trigger review_erased_clear_moderation_alerts on review;
+drop function reviews_review_erased_clear_moderation_alerts();
+drop table moderation_alert;
+drop index outbound_webhook_delivery_tenant_review;
+alter table outbound_webhook_delivery
+  drop column review_id, drop column lifecycle_generation, drop column leased_until;
+delete from schema_migrations where name = '0027_moderation_alerts.sql';
+```
+
 **Stop the previous release before migration 0026. Do not roll across it.** The previous release
 and this one cannot share the database.
 
@@ -204,7 +423,17 @@ Run both checks again. Each returns `0`.
    many HTTP workers on `PORT`. Only the first worker runs maintenance. Each worker holds its own
    pool, so keep `HTTP_WORKERS` x `DATABASE_POOL_MAX` below the server's `max_connections`.
    `SIGTERM` to the primary drains every worker and exits `0`.
-6. Point the video provider's webhook at `POST /v1/webhooks/video/cloudflare_stream` or
+6. Set `TRUST_PROXY_HOPS` to the number of proxies in front of the service before public traffic.
+   `PUBLIC_READ_RATE_LIMIT_PER_MINUTE` (default `600`, `0` turns it off) caps public storefront
+   reads per client IP, and the client IP comes from the socket and `TRUST_PROXY_HOPS`. Behind a
+   proxy with `TRUST_PROXY_HOPS=0`, every shopper shares the proxy's address and one budget. With
+   `HTTP_WORKERS` above 1 the primary holds the counts for all workers. The counts are per host:
+   keep an edge limit as well if more than one host serves traffic.
+7. To receive moderation alerts, subscribe an outbound webhook endpoint to
+   `moderation.sla_breached`, `moderation.flagged_day_3` and `moderation.flagged_day_10`. The
+   background worker records the alerts whether or not an endpoint exists, and
+   `GET /v1/admin/moderation/alerts` lists them.
+8. Point the video provider's webhook at `POST /v1/webhooks/video/cloudflare_stream` or
    `POST /v1/webhooks/video/mux`.
 
 **Verify.** `GET /readyz` returns `200`. The startup log contains none of

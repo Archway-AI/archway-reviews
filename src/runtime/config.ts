@@ -423,6 +423,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     workerIntervalMs: number("WORKER_INTERVAL_MS", 60000, 2147483647),
     backgroundWorker: !flag("REVIEWS_DISABLE_BACKGROUND_WORKER"),
     httpWorkers: number("HTTP_WORKERS", 1, 32),
+    publicReadRateLimitPerMinute: number("PUBLIC_READ_RATE_LIMIT_PER_MINUTE", 600, 100_000, 0),
   };
 }
 export type RuntimeConfig = ReturnType<typeof parseRuntimeConfig>;

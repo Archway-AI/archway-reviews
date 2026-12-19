@@ -324,17 +324,6 @@ export async function updateOutboundWebhookForConfig(
   }
 }
 
-export async function deleteOutboundWebhookById(
-  db: Db,
-  tenantId: string,
-  id: string,
-): Promise<void> {
-  await db.query(`delete from outbound_webhook_endpoint where tenant_id = $1 and id = $2`, [
-    tenantId,
-    id,
-  ]);
-}
-
 export async function listRetailSyndicationTargetsForConfig(
   db: Db,
   tenantId: string,
