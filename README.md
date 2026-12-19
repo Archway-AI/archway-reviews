@@ -5,6 +5,17 @@ Product reviews and checkout social proof for Shopify Plus and Archway Commerce,
 To move a merchant onto the service, follow `docs/pilot-cutover-runbook.md`.
 The checks CI runs are in `.github/workflows/ci.yml`.
 
+## Archway Console
+
+`console-app.manifest.json` registers Reviews with Archway Console as a Tier 1 app
+(`archway.console-app.v1`). `test/domain/console-app-manifest.test.ts` checks every field. It ties
+the config schema, the config and MCP paths, and the deep links to the code in this repository.
+
+`apps/admin` exports two ways to mount the admin UI. `ReviewsAdminApp` is the standalone app with
+its own sidebar. `ReviewsAdminWorkspace` is the same content without a shell, for a host that
+brings its own navigation, such as Archway Console or the embedded Shopify admin. Such a host builds
+its navigation from `buildReviewsAdminNavItems()`.
+
 ## Load and resilience test
 
 `pnpm loadtest --database-url=postgres://<superuser>@<host>:<port>/postgres` runs four suites

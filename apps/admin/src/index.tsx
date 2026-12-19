@@ -40,23 +40,11 @@ import type {
   AdminOutboundWebhookEndpoint,
   AdminBillingSnapshot,
 } from "./client.ts";
+import type { AdminSectionId } from "./sections.ts";
 
 export * from "./client.ts";
 export { createShopifyEmbeddedAdminClient } from "./shopify-embedded.ts";
-
-export type AdminSectionId =
-  | "moderation"
-  | "replies"
-  | "requests"
-  | "cro"
-  | "importers"
-  | "groups"
-  | "feeds"
-  | "profile"
-  | "qa"
-  | "ai"
-  | "incentives"
-  | "integrations";
+export { ADMIN_SECTION_IDS, type AdminSectionId } from "./sections.ts";
 
 function safeAdminPreviewUrl(url: string | undefined): string | null {
   if (!url || /[\\\p{Cc}]/u.test(url)) return null;
@@ -1157,9 +1145,7 @@ function pick<K extends string, V>(key: K, value: V | undefined): Partial<Record
   return (value === undefined ? {} : { [key]: value }) as Partial<Record<K, V>>;
 }
 
-/** Complete Archway Reviews Admin Shell built on `@archwayai/ui` v3 primitives. */
-export function ReviewsAdminApp(props: {
-  readonly activeSection: AdminSectionId;
+export interface ReviewsAdminWorkspaceProps {
   readonly qa?: ComponentProps<typeof QaModerationPanel>;
   readonly ai?: ComponentProps<typeof AiGovernancePanel>;
   readonly incentives?: ComponentProps<typeof IncentivesPanel>;
@@ -1192,8 +1178,19 @@ export function ReviewsAdminApp(props: {
   readonly onCreateGroup?: () => void;
   readonly onRotateFeedToken?: (channel: SyndicationChannel) => void;
   readonly onApplyProfile?: () => void;
-}) {
-  const nav: readonly ArchwayShellNavItem[] = [
+}
+
+export type ReviewsAdminAppProps = ReviewsAdminWorkspaceProps & {
+  readonly activeSection: AdminSectionId;
+};
+
+export function buildReviewsAdminNavItems(
+  props: Pick<
+    ReviewsAdminWorkspaceProps,
+    "queueItems" | "qa" | "ai" | "incentives" | "integrations"
+  >,
+): readonly ArchwayShellNavItem[] {
+  return [
     {
       id: "moderation",
       label: "Moderation Queue",
@@ -1214,123 +1211,132 @@ export function ReviewsAdminApp(props: {
       : []),
     { id: "profile", label: "reviews-profile.json", href: "#profile" },
   ];
+}
 
+export function ReviewsAdminWorkspace(props: ReviewsAdminWorkspaceProps) {
+  return (
+    <div className="space-y-6 p-6 tabular-nums" data-reviews-workspace="embedded">
+      <section id="moderation">
+        <BlindModerationQueuePanel
+          items={props.queueItems}
+          {...pick("onPublish", props.onPublish)}
+          {...pick("onReject", props.onReject)}
+          {...pick("getMediaPreviewUrl", props.getMediaPreviewUrl)}
+          {...pick("onPreviewMedia", props.onPreviewMedia)}
+          {...pick("onRejectMedia", props.onRejectMedia)}
+          {...pick("onRestoreMedia", props.onRestoreMedia)}
+        />
+      </section>
+      {props.qa ? (
+        <section id="qa">
+          <QaModerationPanel {...props.qa} />
+        </section>
+      ) : null}
+      {props.replyTarget ? (
+        <section id="replies">
+          <ReplyComposerPanel
+            key={props.replyTarget.reviewId}
+            reviewId={props.replyTarget.reviewId}
+            {...pick("reviewExcerpt", props.replyTarget.reviewExcerpt)}
+            {...pick("onSubmit", props.onSubmitReply)}
+          />
+        </section>
+      ) : null}
+      {props.ai ? (
+        <section id="ai">
+          <AiGovernancePanel {...props.ai} />
+        </section>
+      ) : null}
+      {props.incentives ? (
+        <section id="incentives">
+          <IncentivesPanel {...props.incentives} />
+        </section>
+      ) : null}
+      {props.requestHealth ? (
+        <section id="requests">
+          <RequestHealthCard
+            byState={props.requestHealth.byState}
+            byExitReason={props.requestHealth.byExitReason}
+          />
+        </section>
+      ) : null}
+      {props.croReport ? (
+        <section id="cro">
+          <CheckoutCroLiftDashboard
+            report={props.croReport}
+            {...pick("onRefreshRollups", props.onRefreshRollups)}
+          />
+        </section>
+      ) : null}
+      <section id="importers">
+        {props.importReport ? (
+          <ImporterReportPanel
+            report={props.importReport}
+            {...pick("selectedFormat", props.selectedImportFormat)}
+            {...pick("onSelectFormat", props.onSelectImportFormat)}
+          />
+        ) : (
+          <Card>
+            <CardHeader>
+              <CardTitle>Importers</CardTitle>
+              <CardDescription>
+                Idempotent vendor imports with erasure tombstones &amp; SSRF media guards.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ImportFormatPicker
+                {...pick("selected", props.selectedImportFormat)}
+                {...pick("onSelect", props.onSelectImportFormat)}
+              />
+            </CardContent>
+          </Card>
+        )}
+      </section>
+      {props.productGroups ? (
+        <section id="groups">
+          <ProductGroupsPanel
+            groups={props.productGroups}
+            {...pick("onCreateGroup", props.onCreateGroup)}
+          />
+        </section>
+      ) : null}
+      <section id="feeds">
+        <SyndicationFeedsPanel
+          {...pick("status", props.feedStatus)}
+          {...pick("onRotateToken", props.onRotateFeedToken)}
+        />
+      </section>
+      {props.integrations ? (
+        <section id="integrations">
+          <IntegrationsAndBillingPanel {...props.integrations} />
+        </section>
+      ) : null}
+      {props.profilePlan ? (
+        <section id="profile">
+          <ProfileConfigDiffPanel
+            baseVersion={props.profilePlan.baseVersion}
+            planHash={props.profilePlan.planHash}
+            changes={props.profilePlan.changes}
+            {...pick("onApply", props.onApplyProfile)}
+          />
+        </section>
+      ) : null}
+    </div>
+  );
+}
+
+/** Complete Archway Reviews Admin Shell built on `@archwayai/ui` v3 primitives. */
+export function ReviewsAdminApp({ activeSection, ...workspace }: ReviewsAdminAppProps) {
   return (
     <ArchwayAppShell
       surface="app"
       className="tabular-nums"
       productName="Archway Reviews"
       productMark={<ArchwayMark />}
-      nav={nav}
-      activeId={props.activeSection}
+      nav={buildReviewsAdminNavItems(workspace)}
+      activeId={activeSection}
     >
-      <div className="space-y-6 p-6">
-        <section id="moderation">
-          <BlindModerationQueuePanel
-            items={props.queueItems}
-            {...pick("onPublish", props.onPublish)}
-            {...pick("onReject", props.onReject)}
-            {...pick("getMediaPreviewUrl", props.getMediaPreviewUrl)}
-            {...pick("onPreviewMedia", props.onPreviewMedia)}
-            {...pick("onRejectMedia", props.onRejectMedia)}
-            {...pick("onRestoreMedia", props.onRestoreMedia)}
-          />
-        </section>
-        {props.qa ? (
-          <section id="qa">
-            <QaModerationPanel {...props.qa} />
-          </section>
-        ) : null}
-        {props.replyTarget ? (
-          <section id="replies">
-            <ReplyComposerPanel
-              key={props.replyTarget.reviewId}
-              reviewId={props.replyTarget.reviewId}
-              {...pick("reviewExcerpt", props.replyTarget.reviewExcerpt)}
-              {...pick("onSubmit", props.onSubmitReply)}
-            />
-          </section>
-        ) : null}
-        {props.ai ? (
-          <section id="ai">
-            <AiGovernancePanel {...props.ai} />
-          </section>
-        ) : null}
-        {props.incentives ? (
-          <section id="incentives">
-            <IncentivesPanel {...props.incentives} />
-          </section>
-        ) : null}
-        {props.requestHealth ? (
-          <section id="requests">
-            <RequestHealthCard
-              byState={props.requestHealth.byState}
-              byExitReason={props.requestHealth.byExitReason}
-            />
-          </section>
-        ) : null}
-        {props.croReport ? (
-          <section id="cro">
-            <CheckoutCroLiftDashboard
-              report={props.croReport}
-              {...pick("onRefreshRollups", props.onRefreshRollups)}
-            />
-          </section>
-        ) : null}
-        <section id="importers">
-          {props.importReport ? (
-            <ImporterReportPanel
-              report={props.importReport}
-              {...pick("selectedFormat", props.selectedImportFormat)}
-              {...pick("onSelectFormat", props.onSelectImportFormat)}
-            />
-          ) : (
-            <Card>
-              <CardHeader>
-                <CardTitle>Importers</CardTitle>
-                <CardDescription>
-                  Idempotent vendor imports with erasure tombstones &amp; SSRF media guards.
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <ImportFormatPicker
-                  {...pick("selected", props.selectedImportFormat)}
-                  {...pick("onSelect", props.onSelectImportFormat)}
-                />
-              </CardContent>
-            </Card>
-          )}
-        </section>
-        {props.productGroups ? (
-          <section id="groups">
-            <ProductGroupsPanel
-              groups={props.productGroups}
-              {...pick("onCreateGroup", props.onCreateGroup)}
-            />
-          </section>
-        ) : null}
-        <section id="feeds">
-          <SyndicationFeedsPanel
-            {...pick("status", props.feedStatus)}
-            {...pick("onRotateToken", props.onRotateFeedToken)}
-          />
-        </section>
-        {props.integrations ? (
-          <section id="integrations">
-            <IntegrationsAndBillingPanel {...props.integrations} />
-          </section>
-        ) : null}
-        {props.profilePlan ? (
-          <section id="profile">
-            <ProfileConfigDiffPanel
-              baseVersion={props.profilePlan.baseVersion}
-              planHash={props.profilePlan.planHash}
-              changes={props.profilePlan.changes}
-              {...pick("onApply", props.onApplyProfile)}
-            />
-          </section>
-        ) : null}
-      </div>
+      <ReviewsAdminWorkspace {...workspace} />
     </ArchwayAppShell>
   );
 }

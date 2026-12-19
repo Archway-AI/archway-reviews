@@ -10,7 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@archwayai/ui": "0.6.0",
+    "@archwayai/ui": "^0.10.0",
     "lucide-react": "0.577.0",
     "react": "19.3.0",
     "react-dom": "19.3.0"
