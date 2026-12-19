@@ -152,6 +152,22 @@ export async function maxOpenOutboxId(db: Pick<Db, "query">, tenantId: string): 
   return rows[0]!.maxId;
 }
 
+/** Whether any of the jobs `ids` is still open. A redaction closes a tenant's rating jobs. */
+export async function anyOutboxJobOpen(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  ids: readonly string[],
+): Promise<boolean> {
+  const { rows } = await db.query<{ open: boolean }>(
+    `select exists (
+       select 1 from outbox
+       where tenant_id = $1 and id = any($2::bigint[]) and done_at is null
+     ) as open`,
+    [tenantId, ids],
+  );
+  return rows[0]?.open === true;
+}
+
 export async function markDone(
   db: Pick<Db, "query">,
   tenantId: string,

@@ -60,6 +60,32 @@ function runbookSql(opening: string): string {
   return sql;
 }
 
+/** The pilot profile for `shopKey` with no experiment and one more static block: a quote card. */
+function staticCheckoutProfile(shopKey: string, quoteHeading: string) {
+  const quoteCard = PILOT_PROFILE.checkoutCro.experiments
+    .flatMap((experiment) => experiment.variants)
+    .flatMap((variant) => variant.blocks)
+    .flatMap((entry) => (entry.block.type === "quote_card" ? [entry.block] : []))[0];
+  if (!quoteCard) throw new Error("The pilot profile has no quote card.");
+  return {
+    ...PILOT_PROFILE,
+    host: { ...PILOT_PROFILE.host, kind: "shopify", shopDomain: shopKey },
+    checkoutCro: {
+      experiments: [],
+      blocks: [
+        ...PILOT_PROFILE.checkoutCro.blocks,
+        {
+          id: "static-quote",
+          slot: "before_express_checkout",
+          order: 3,
+          enabled: true,
+          block: { ...quoteCard, heading: quoteHeading },
+        },
+      ],
+    },
+  };
+}
+
 const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
 const MIGRATION_0026 = "0026_product_rating_summary_and_single_rtt.sql";
 
@@ -308,6 +334,91 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
        values ($1, 'shopify', $2, now(), now())`,
       [tenantId, shopDomain],
     );
+  }
+
+  async function storeSummaryCount(tenantId: string) {
+    const { rows } = await w.pool.query<{ summaries: number }>(
+      "select count(*)::int as summaries from store_rating_summary where tenant_id = $1",
+      [tenantId],
+    );
+    return rows[0]?.summaries;
+  }
+
+  async function receiptCounts(tenantId: string) {
+    const { rows } = await w.pool.query<{ syncState: number; log: number }>(
+      `select
+         (select count(*)::int from product_rating_sync_state where tenant_id = $1) as "syncState",
+         (select count(*)::int from rating_sync_log where tenant_id = $1) as log`,
+      [tenantId],
+    );
+    return rows[0];
+  }
+
+  /** Resolves once one backend of this database waits on a lock of `kind` in a statement like `query`. */
+  async function lockWait(kind: "advisory" | "relation", query: string) {
+    await vi.waitFor(
+      async () => {
+        const waiting = await w.pool.query(
+          `select 1 from pg_stat_activity
+           where datname = current_database() and wait_event_type = 'Lock'
+             and wait_event = $1 and query like $2`,
+          [kind, query],
+        );
+        expect(waiting.rows).toHaveLength(1);
+      },
+      { timeout: 15_000, interval: 20 },
+    );
+  }
+
+  /**
+   * An installed Shopify shop on the Scale plan whose checkout profile runs no experiment: the
+   * pilot's rating banner and trust grid, and a quote card under `quoteHeading`. With
+   * `quoteBody` it has one published verified review, and so a store summary.
+   */
+  async function staticCheckoutShop(
+    shopKey: string,
+    quoteBody: string | null,
+    quoteHeading = "Verified Parent Review",
+  ) {
+    const tenantId = (await w.tenant(shopKey)).id;
+    await installShopify(tenantId, shopKey);
+    const profile = staticCheckoutProfile(shopKey, quoteHeading);
+    await w.core.applyProfile(tenantId, profile, await w.core.planProfile(tenantId, profile), lead);
+    const billing = createBillingService({ pool: app, clock: w.clock });
+    await billing.recordSubscriptionUpdate(tenantId, { planTier: "scale", status: "active" });
+    let reviewId: string | null = null;
+    if (quoteBody !== null) {
+      ({ reviewId } = await core.submitReview(
+        tenantId,
+        reviewInput({
+          subject: { kind: "product", productId: "static-sku" },
+          content: { title: "Great", body: quoteBody, rating: 5 },
+          author: { customerId: `cust-${shopKey}`, displayName: "Riley" },
+          verification: {
+            status: "verified_buyer",
+            method: "signed_link",
+            verifiedAt: w.clock.now(),
+          },
+        }),
+      ));
+      await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${shopKey}`);
+    }
+    const request = {
+      slot: "before_express_checkout",
+      cartToken: `cart-${shopKey}`,
+      cartLines: [{ productId: "static-sku", quantity: 1 }],
+      subtotal: 4999,
+      currencyCode: "USD",
+    } as const;
+    return { tenantId, reviewId, billing, request };
+  }
+
+  async function erasedBodies(reviewId: string | null) {
+    const { rows } = await w.pool.query<{ body: string | null }>(
+      "select body from review_revision where review_id = $1",
+      [reviewId],
+    );
+    return rows;
   }
 
   /** Resolves once `work` has settled or the backend `pid` waits on a lock. */
@@ -1116,6 +1227,15 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     expect(await generationAfter(reinstalled)).toBe("5");
     expect(await generationAfter("uninstalled_at = $2", [frozen])).toBe("6");
 
+    const direct = await app.query<{ generation: string }>(
+      `update tenant set lifecycle_generation = 1 where id = $1
+       returning lifecycle_generation as generation`,
+      [tenantId],
+    );
+    expect(direct.rows).toEqual([{ generation: "6" }]);
+    expect(await generationAfter(`lifecycle_generation = 1, ${reinstalled}`)).toBe("7");
+    expect(await generationAfter("lifecycle_generation = 99")).toBe("7");
+
     const functions = await w.pool.query<{ definer: boolean; publicExecute: boolean }>(
       `select p.prosecdef as definer,
          has_function_privilege('public', p.oid, 'execute') as "publicExecute"
@@ -1345,6 +1465,278 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         holder.release();
       }
       expect(await exposureCount(tenantId)).toBe(0);
+      expect(events).toEqual([]);
+    },
+  );
+
+  it.each(["drainOutbox", "syncProductRating"] as const)(
+    "%s writes nothing to the host and records no receipt when the tenant is redacted and reinstalled while the sync waits for its product",
+    async (caller) => {
+      const tenantId = (await w.tenant()).id;
+      const productId = `queued-sync-${caller.toLowerCase()}`;
+      await published(tenantId, productId, 5);
+      const openRatingJobs = async () =>
+        (await core.outbox(tenantId, { open: true })).filter((job) => job.kind === "sync_rating")
+          .length;
+      expect(await openRatingJobs()).toBe(1);
+      const hostWrites: unknown[] = [];
+      const sync = createRatingSyncService({
+        pool: app,
+        clock: w.clock,
+        core,
+        writeHostMetafields: (payload) => {
+          hostWrites.push(payload);
+          return Promise.resolve();
+        },
+      });
+
+      const holder = await w.pool.connect();
+      try {
+        await holder.query("begin");
+        await holder.query(
+          "select pg_advisory_xact_lock(hashtextextended($1::text || ':rating_sync:' || $2, 0))",
+          [tenantId, productId],
+        );
+        const syncing =
+          caller === "drainOutbox"
+            ? sync.drainOutbox(tenantId)
+            : sync.syncProductRating(tenantId, productId);
+        await lockWait("advisory", "%:rating_sync:%");
+
+        await uninstall(tenantId);
+        expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+        expect(await redactInBatchesOfOne(tenantId)).toBe(true);
+        expect(await openRatingJobs()).toBe(0);
+        expect(await receiptCounts(tenantId)).toEqual({ syncState: 0, log: 0 });
+        await reinstall(tenantId);
+        await holder.query("commit");
+        await syncing;
+      } finally {
+        await holder.query("rollback").catch(() => {});
+        holder.release();
+      }
+      expect(hostWrites).toEqual([]);
+      expect(await receiptCounts(tenantId)).toEqual({ syncState: 0, log: 0 });
+    },
+  );
+
+  it("returns no checkout bundle row for a tenant that is unknown, uninstalled, asked to redact or redacted", async () => {
+    const shopKey = "inactive-bundle.myshopify.com";
+    const { tenantId } = await staticCheckoutShop(shopKey, "Shown while the shop is installed.");
+    const bundleRows = async (id: string) => {
+      const { rows } = await app.query(
+        "select * from public.read_checkout_cro_bundle($1, 'cart', '{}')",
+        [id],
+      );
+      return rows.length;
+    };
+    const shopifyBundleRows = async () => {
+      const { rows } = await app.query(
+        "select * from public.read_shopify_checkout_cro_bundle($1, 'cart', '{}')",
+        [shopKey],
+      );
+      return rows.length;
+    };
+    const setFlags = (assignments: string) =>
+      w.pool.query(`update tenant set ${assignments} where id = $1`, [tenantId]);
+    const active = "uninstalled_at = null, redact_requested_at = null, redacted_at = null";
+
+    expect(await bundleRows(tenantId)).toBe(1);
+    expect(await shopifyBundleRows()).toBe(1);
+    expect(await bundleRows("00000000-0000-4000-8000-000000000000")).toBe(0);
+    for (const flag of ["uninstalled_at", "redact_requested_at", "redacted_at"]) {
+      await setFlags(`${flag} = now()`);
+      expect(await bundleRows(tenantId)).toBe(0);
+      expect(await shopifyBundleRows()).toBe(0);
+      await setFlags(active);
+      expect(await bundleRows(tenantId)).toBe(1);
+    }
+
+    await w.pool.query(
+      "update host_install set install_state = 'uninstalled' where tenant_id = $1",
+      [tenantId],
+    );
+    expect(await bundleRows(tenantId)).toBe(1);
+    expect(await shopifyBundleRows()).toBe(0);
+    expect(await scopeOf(app)).toBe("");
+  });
+
+  it.each([
+    "renderShopifyBlocks with entitlementsForSubscription",
+    "renderShopifyBlocks with getEntitlementsInTx",
+    "renderBlocks",
+  ] as const)(
+    "%s never shows a profile that was added with the uninstall while its read waited for the profile table",
+    async (path) => {
+      const shopKey = `snapshot-${path.length}.myshopify.com`;
+      const addedHeading = "Heading added with the uninstall";
+      const { tenantId, billing, request } = await staticCheckoutShop(
+        shopKey,
+        "Shown while the shop is installed.",
+      );
+      const fresh = new pg.Pool({
+        connectionString: w.pool.options.connectionString,
+        options: "-c role=reviews_app",
+        max: 2,
+      });
+      const events: unknown[] = [];
+      const cro = createCheckoutCroService({
+        pool: fresh,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "c".repeat(64),
+        onEvent: (event) => {
+          events.push(event);
+        },
+        ...(path === "renderShopifyBlocks with getEntitlementsInTx"
+          ? { getEntitlementsInTx: billing.entitlementsReadOnlyInTx }
+          : { entitlementsForSubscription: billing.entitlementsForSubscription }),
+      });
+
+      const uninstalling = await w.pool.connect();
+      try {
+        await uninstalling.query("begin");
+        await uninstalling.query("lock table tenant_profile_revision in access exclusive mode");
+        const rendering =
+          path === "renderBlocks"
+            ? cro.renderBlocks(tenantId, request)
+            : cro.renderShopifyBlocks(shopKey, request);
+        await lockWait("relation", "%checkout_cro_bundle%");
+
+        await uninstalling.query(
+          `insert into tenant_profile_revision
+             (tenant_id, version, profile, profile_sha256, approved_by_id, approved_by_role,
+              created_at)
+           select tenant_id, version + 1, $2::jsonb, 'added-with-the-uninstall', approved_by_id,
+             approved_by_role, created_at
+           from tenant_profile_revision where tenant_id = $1
+           order by version desc limit 1`,
+          [tenantId, JSON.stringify(staticCheckoutProfile(shopKey, addedHeading))],
+        );
+        await uninstalling.query(
+          `update host_install set install_state = 'uninstalled', uninstalled_at = $2,
+             updated_at = $2
+           where tenant_id = $1`,
+          [tenantId, w.clock.now()],
+        );
+        await uninstalling.query("update tenant set uninstalled_at = $2 where id = $1", [
+          tenantId,
+          w.clock.now(),
+        ]);
+        await uninstalling.query("commit");
+
+        const rendered = await rendering;
+        expect(JSON.stringify(rendered)).not.toContain(addedHeading);
+        if (path === "renderBlocks") {
+          expect(rendered).toMatchObject({ blocks: [], meta: { slot: request.slot } });
+        } else {
+          expect(rendered).toBeNull();
+        }
+      } finally {
+        await uninstalling.query("rollback").catch(() => {});
+        uninstalling.release();
+        await fresh.end();
+      }
+      expect(events).toEqual([]);
+    },
+  );
+
+  it("renderShopifyBlocks shows no erased quote and writes no store summary when the shop is redacted while its fallback waits for a pool client", async () => {
+    const shopKey = "pool-wait.myshopify.com";
+    const quoteBody = "Erased while the render waited for a client.";
+    const { tenantId, reviewId, billing, request } = await staticCheckoutShop(shopKey, quoteBody);
+    await w.pool.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
+    const oneClient = new pg.Pool({
+      connectionString: w.pool.options.connectionString,
+      options: "-c role=reviews_app",
+      max: 1,
+    });
+    const events: unknown[] = [];
+    const cro = createCheckoutCroService({
+      pool: oneClient,
+      clock: w.clock,
+      core,
+      tenantSecret: () => "c".repeat(64),
+      entitlementsForSubscription: billing.entitlementsForSubscription,
+      onEvent: (event) => {
+        events.push(event);
+      },
+    });
+    let takingTheClient: Promise<pg.PoolClient> | undefined;
+    oneClient.once("release", () => {
+      takingTheClient = oneClient.connect();
+    });
+
+    try {
+      const rendering = cro.renderShopifyBlocks(shopKey, request);
+      const client = await vi.waitFor(() => {
+        if (!takingTheClient) throw new Error("The bundle read has not released its client.");
+        return takingTheClient;
+      });
+      try {
+        await uninstall(tenantId);
+        expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+        expect(await redactInBatchesOfOne(tenantId)).toBe(true);
+        expect(await erasedBodies(reviewId)).toEqual([{ body: null }]);
+        expect(await storeSummaryCount(tenantId)).toBe(0);
+      } finally {
+        client.release();
+      }
+
+      const rendered = await rendering;
+      expect(JSON.stringify(rendered)).not.toContain(quoteBody);
+      expect(rendered).toBeNull();
+    } finally {
+      await oneClient.end();
+    }
+    expect(await storeSummaryCount(tenantId)).toBe(0);
+    expect(events).toEqual([]);
+  });
+
+  it.each([
+    ["redacted", false],
+    ["redacted and then reinstalled", true],
+  ] as const)(
+    "renderShopifyBlocks renders nothing and writes no store summary when the shop is %s while its fallback waits for the summary's lock",
+    async (lifecycle, reinstalled) => {
+      const shopKey = `summary-wait-${lifecycle.length}.myshopify.com`;
+      const { tenantId, billing, request } = await staticCheckoutShop(shopKey, null);
+      expect(await storeSummaryCount(tenantId)).toBe(0);
+      const events: unknown[] = [];
+      const cro = createCheckoutCroService({
+        pool: app,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "c".repeat(64),
+        entitlementsForSubscription: billing.entitlementsForSubscription,
+        onEvent: (event) => {
+          events.push(event);
+        },
+      });
+
+      const holder = await w.pool.connect();
+      try {
+        await holder.query("begin");
+        await holder.query(
+          "select pg_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0))",
+          [tenantId],
+        );
+        const rendering = cro.renderShopifyBlocks(shopKey, request);
+        await lockWait("advisory", "%:store_rating_summary%");
+
+        await uninstall(tenantId);
+        expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+        expect(await redactInBatchesOfOne(tenantId)).toBe(true);
+        expect(await redactedAt(tenantId)).toBeInstanceOf(Date);
+        if (reinstalled) await reinstall(tenantId);
+        await holder.query("commit");
+
+        expect(await rendering).toBeNull();
+      } finally {
+        await holder.query("rollback").catch(() => {});
+        holder.release();
+      }
+      expect(await storeSummaryCount(tenantId)).toBe(0);
       expect(events).toEqual([]);
     },
   );

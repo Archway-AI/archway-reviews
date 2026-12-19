@@ -5,6 +5,20 @@ import type { ReviewsProfileV1 } from "../domain/reviews-profile.ts";
 import { requiredRow, type Db } from "./db.ts";
 
 /**
+ * Makes the caller's transaction the only writer of the tenant's `store_rating_summary` row. Its
+ * own statement, so the next statement takes its snapshot after the wait.
+ */
+export async function lockStoreRatingSummary(
+  db: Pick<Db, "query">,
+  tenantId: string,
+): Promise<void> {
+  await db.query(
+    "select pg_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0))",
+    [tenantId],
+  );
+}
+
+/**
  * Recomputes `store_rating_summary` in Postgres using a single SQL set aggregation over
  * published reviews (`published_revision` only).
  */
@@ -13,11 +27,7 @@ export async function refreshStoreRatingSummary(
   tenantId: string,
   now: Date,
 ): Promise<StoreSummarySnapshot> {
-  // A separate statement gives the aggregate a fresh snapshot after waiting.
-  await db.query(
-    "select pg_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0))",
-    [tenantId],
-  );
+  await lockStoreRatingSummary(db, tenantId);
   const { rows } = await db.query<{
     publishedCount: number;
     verifiedCount: number;
@@ -95,11 +105,7 @@ export async function applyStoreRatingSummaryDelta(
     readonly now: Date;
   },
 ): Promise<boolean> {
-  // Separate lock statement guarantees a fresh MVCC snapshot if a concurrent refresh just inserted/updated the row.
-  await db.query(
-    "select pg_advisory_xact_lock(hashtextextended($1::text || ':store_rating_summary', 0))",
-    [input.tenantId],
-  );
+  await lockStoreRatingSummary(db, input.tenantId);
   const { rowCount } = await db.query(
     `update store_rating_summary
      set published_count = published_count + $2,
@@ -154,11 +160,8 @@ export function quoteKey(selector: QuoteSelector): string {
 
 export interface CheckoutCroBundle {
   readonly tenantId: string;
-  /**
-   * The tenant's `lifecycle_generation` at this read, as PostgreSQL's bigint text. Null when the
-   * tenant does not exist.
-   */
-  readonly lifecycleGeneration: string | null;
+  /** The tenant's `lifecycle_generation` at this read, as PostgreSQL's bigint text. */
+  readonly lifecycleGeneration: string;
   /** The tenant's subscription row, or null for a tenant on the default plan. */
   readonly subscription: {
     readonly planTier: PlanTier;
@@ -175,7 +178,7 @@ export interface CheckoutCroBundle {
 
 interface CheckoutCroBundleRow {
   readonly tenantId: string;
-  readonly lifecycleGeneration: string | null;
+  readonly lifecycleGeneration: string;
   readonly planTier: PlanTier | null;
   readonly subscriptionStatus: SubscriptionStatus | null;
   readonly profile: ReviewsProfileV1 | null;
@@ -215,7 +218,9 @@ function bundleFromRow(row: CheckoutCroBundleRow): CheckoutCroBundle {
 
 /**
  * Everything a warm checkout render reads, in one statement that takes no row lock: the plan, the
- * active profile, the store summary, the cart's sticky variants and the top quotes.
+ * active profile, the store summary, the cart's sticky variants and the top quotes. Null when the
+ * tenant does not exist, is uninstalled, asked for redaction or is redacted. That check and the
+ * values share one snapshot.
  * `public.read_checkout_cro_bundle` sets `app.tenant_id` for itself, so this runs on a pool
  * without a transaction, or inside a transaction already scoped to `tenantId`.
  */
@@ -224,16 +229,16 @@ export async function readCheckoutCroBundle(
   tenantId: string,
   cartToken: string,
   cartProductIds: readonly string[],
-): Promise<CheckoutCroBundle> {
+): Promise<CheckoutCroBundle | null> {
   const { rows } = await db.query<CheckoutCroBundleRow>(
     "select * from public.read_checkout_cro_bundle($1, $2, $3)",
     [tenantId, cartToken, cartProductIds],
   );
-  return bundleFromRow(requiredRow(rows));
+  return rows[0] ? bundleFromRow(rows[0]) : null;
 }
 
 /**
- * The same read for a Shopify shop domain, with the installed-tenant lookup in the same statement.
+ * The same read for a Shopify shop domain, with the installed-tenant lookup in the same snapshot.
  * Null when the shop is not installed.
  */
 export async function readShopifyCheckoutCroBundle(
@@ -259,6 +264,26 @@ export async function resolveInstalledShopifyTenant(
     [shopDomain],
   );
   return rows[0]?.tenantId ?? null;
+}
+
+/**
+ * The tenant of an installed Shopify shop domain with its `lifecycle_generation`, as PostgreSQL's
+ * bigint text, or null when the shop is not installed. One statement that takes no lock.
+ */
+export async function resolveInstalledShopifyTenantWithGeneration(
+  db: Pick<Db, "query">,
+  shopDomain: string,
+): Promise<{ readonly tenantId: string; readonly lifecycleGeneration: string } | null> {
+  const { rows } = await db.query<{ tenantId: string; lifecycleGeneration: string }>(
+    `select t.id as "tenantId", t.lifecycle_generation::text as "lifecycleGeneration"
+     from public.tenant t
+     where t.id = public.resolve_installed_shopify_tenant($1)
+       and t.uninstalled_at is null
+       and t.redact_requested_at is null
+       and t.redacted_at is null`,
+    [shopDomain],
+  );
+  return rows[0] ?? null;
 }
 
 /** Single indexed point lookup on `store_rating_summary`; initializes lazily if absent. */
@@ -419,7 +444,7 @@ export async function assignCheckoutVariant(
     readonly currencyCode: string;
     readonly subtotalCents: number;
     readonly exposedAt: Date;
-    readonly expectedLifecycleGeneration: string | null;
+    readonly expectedLifecycleGeneration: string;
     readonly shopDomain: string | null;
   },
 ): Promise<{

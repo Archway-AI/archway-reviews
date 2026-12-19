@@ -67,10 +67,19 @@ and this one cannot share the database.
 3. Run the migration and `scripts/grant-app-role.sql`.
 4. Start this release.
 
-A previous-release process that is still running after the migration fails in two ways. Its
-rating sync jobs fail against the new columns. Its `shop/redact` passes fail with
-`product_rating_summary_live_delete_blocked`, because that release deletes every summary row of
-the tenant while reviews are still published. Both kinds of job stay queued. Nothing is lost.
+A previous-release process that is still running after the migration does one of three things.
+
+- Its rating sync jobs fail against the new columns. They stay queued.
+- A `shop/redact` pass of it that tries to delete a live summary row (`published_count > 0`)
+  fails with `product_rating_summary_live_delete_blocked` (SQLSTATE `23514`). That release
+  deletes every summary row of the tenant on each pass, also while reviews are still published.
+  The redaction stays queued.
+- A final `shop/redact` pass of it for a tenant with no live summary row (`published_count = 0`
+  on every row, or no row) can complete. It sets `redacted_at`, and the
+  `tenant_redacted_clear_rating_sync_state` trigger then deletes the tenant's
+  `product_rating_sync_state` rows, which that release does not know.
+
+Nothing is lost in any of the three.
 
 **If versions overlapped.** Stop every previous-release process first. Then, as the owner, run
 two checks.

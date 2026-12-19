@@ -348,7 +348,8 @@ create trigger product_rating_summary_prevent_live_delete
 -- `lifecycle_generation` rises by one each time a tenant is uninstalled, asked to redact, redacted
 -- or reinstalled. Work that waits reads it before the wait and compares it after. An equal value
 -- means the tenant went through none of those in between. A timestamp cannot say that: a tenant
--- that was redacted and reinstalled is active again, and a frozen clock repeats its value.
+-- that was redacted and reinstalled is active again, and a frozen clock repeats its value. Only
+-- the trigger moves it: an update that sets the column directly keeps the old value.
 alter table public.tenant
   add column lifecycle_generation bigint not null default 1 check (lifecycle_generation >= 1);
 
@@ -364,6 +365,8 @@ begin
     or old.redacted_at is distinct from new.redacted_at
   then
     new.lifecycle_generation := old.lifecycle_generation + 1;
+  else
+    new.lifecycle_generation := old.lifecycle_generation;
   end if;
   return new;
 end;
@@ -881,6 +884,11 @@ $$;
 -- plan, the active profile, the store summary, the cart's sticky experiment variants, and the top
 -- quote for each distinct `quote_card` the profile's checkout section holds. It takes no row lock
 -- and writes nothing. `profile` is null for a tenant with no profile yet.
+--
+-- No row for a tenant that does not exist, is uninstalled, asked for redaction or is redacted.
+-- That check and every value of the row come from one statement, so from one snapshot: a profile
+-- that was added after an uninstall is never returned. `checkout_cro_top_quote` is STABLE and
+-- reads in the same snapshot.
 create function public.read_checkout_cro_bundle(
   p_tenant_id uuid,
   p_cart_token text,
@@ -916,7 +924,7 @@ begin
   end if;
   return query
   select
-    p_tenant_id,
+    t.id,
     t.lifecycle_generation,
     b.plan_tier::text,
     b.status::text,
@@ -928,7 +936,7 @@ begin
     coalesce(
       (select jsonb_object_agg(e.experiment_id, e.variant_key)
        from public.checkout_cro_exposure e
-       where e.tenant_id = p_tenant_id and e.cart_token = p_cart_token),
+       where e.tenant_id = t.id and e.cart_token = p_cart_token),
       '{}'::jsonb
     ),
     coalesce(
@@ -938,7 +946,7 @@ begin
            'verifiedOnly', card.verified_only,
            'minRating', card.min_rating,
            'quote', public.checkout_cro_top_quote(
-             p_tenant_id,
+             t.id,
              case when card.match_mode = 'cart_product_first'
                then p_cart_product_ids else '{}'::text[] end,
              card.verified_only,
@@ -955,25 +963,35 @@ begin
        ) card),
       '[]'::jsonb
     )
-  from (select 1) one
+  from public.tenant t
   left join lateral (
     select r.profile
     from public.tenant_profile_revision r
-    where r.tenant_id = p_tenant_id
+    where r.tenant_id = t.id
     order by r.version desc
     limit 1
   ) rev on true
-  left join public.tenant t on t.id = p_tenant_id
-  left join public.tenant_billing_subscription b on b.tenant_id = p_tenant_id
-  left join public.store_rating_summary s on s.tenant_id = p_tenant_id;
+  left join public.tenant_billing_subscription b on b.tenant_id = t.id
+  left join public.store_rating_summary s on s.tenant_id = t.id
+  where t.id = p_tenant_id
+    and t.uninstalled_at is null
+    and t.redact_requested_at is null
+    and t.redacted_at is null;
   if v_prev_tenant = '' then
     perform set_config('app.tenant_id', '', true);
   end if;
 end;
 $$;
 
--- The same row for a Shopify shop domain, or no row when the shop is not installed. The tenant
--- lookup and the read share one statement. A shop that is not installed changes no setting.
+-- The same row for a Shopify shop domain, or no row when the shop is not installed. A shop that
+-- is not installed changes no setting.
+--
+-- The first lookup only finds the tenant to scope the read to. The read repeats the lookup in
+-- its own statement, so the installed shop, the active tenant and every value of the row come
+-- from one snapshot. PostgreSQL takes a new snapshot for each statement of a VOLATILE function,
+-- so this function holds the read itself and does not call `read_checkout_cro_bundle`: a call
+-- would read in a later snapshot than the lookup. `resolve_installed_shopify_tenant` is STABLE
+-- and reads in the snapshot of the statement that calls it.
 create function public.read_shopify_checkout_cro_bundle(
   p_shop_domain text,
   p_cart_token text,
@@ -1012,7 +1030,61 @@ begin
     perform set_config('app.tenant_id', v_tenant_id::text, true);
   end if;
   return query
-  select * from public.read_checkout_cro_bundle(v_tenant_id, p_cart_token, p_cart_product_ids);
+  select
+    t.id,
+    t.lifecycle_generation,
+    b.plan_tier::text,
+    b.status::text,
+    rev.profile,
+    s.published_count,
+    s.verified_count,
+    s.rating_sum,
+    s.verified_rating_sum,
+    coalesce(
+      (select jsonb_object_agg(e.experiment_id, e.variant_key)
+       from public.checkout_cro_exposure e
+       where e.tenant_id = t.id and e.cart_token = p_cart_token),
+      '{}'::jsonb
+    ),
+    coalesce(
+      (select jsonb_agg(
+         jsonb_build_object(
+           'matchMode', card.match_mode,
+           'verifiedOnly', card.verified_only,
+           'minRating', card.min_rating,
+           'quote', public.checkout_cro_top_quote(
+             t.id,
+             case when card.match_mode = 'cart_product_first'
+               then p_cart_product_ids else '{}'::text[] end,
+             card.verified_only,
+             card.min_rating
+           )
+         )
+       )
+       from (
+         select distinct
+           spec ->> 'matchMode' as match_mode,
+           coalesce((spec -> 'verifiedOnly') = 'true'::jsonb, false) as verified_only,
+           case when (spec -> 'minRating') = '5'::jsonb then 5 else 4 end as min_rating
+         from jsonb_path_query(rev.profile, '$.checkoutCro.** ? (@.type == "quote_card")') as spec
+       ) card),
+      '[]'::jsonb
+    )
+  from public.tenant t
+  left join lateral (
+    select r.profile
+    from public.tenant_profile_revision r
+    where r.tenant_id = t.id
+    order by r.version desc
+    limit 1
+  ) rev on true
+  left join public.tenant_billing_subscription b on b.tenant_id = t.id
+  left join public.store_rating_summary s on s.tenant_id = t.id
+  where t.id = v_tenant_id
+    and t.uninstalled_at is null
+    and t.redact_requested_at is null
+    and t.redacted_at is null
+    and public.resolve_installed_shopify_tenant(p_shop_domain) = v_tenant_id;
   if v_prev_tenant = '' then
     perform set_config('app.tenant_id', '', true);
   end if;

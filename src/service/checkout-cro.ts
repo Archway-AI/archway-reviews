@@ -28,6 +28,7 @@ import { isUuid } from "../domain/uuid.ts";
 import {
   assignCheckoutVariant,
   findTopPublishedQuote,
+  lockStoreRatingSummary,
   quoteKey,
   readCheckoutAssignment,
   readCheckoutCroBundle,
@@ -37,10 +38,12 @@ import {
   refreshDailyRollupsSql,
   refreshStoreRatingSummary,
   resolveInstalledShopifyTenant,
+  resolveInstalledShopifyTenantWithGeneration,
   type CheckoutCroBundle,
 } from "../store/checkout-cro.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
+import { lockTenantStateWithGeneration, readTenantStateWithGeneration } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 
 export interface OrderAttributionInput {
@@ -76,12 +79,17 @@ export interface CheckoutCroServiceDeps {
   readonly tenantSecret: (tenantId: string) => string;
   /** Optional sink forwarding canonical `archway.event.v1` events to `archway-pixel` / `archway-attribution`. */
   readonly onEvent?: (event: CanonicalCroEvent) => void | Promise<void>;
-  /** Optional pre-transaction entitlements lookup for callers managing their own connection. */
+  /**
+   * Optional entitlements lookup for callers managing their own connection. The render reads the
+   * profile and the cart after the lookup resolves, and renders nothing when the tenant was
+   * uninstalled, redacted or reinstalled while the lookup ran.
+   */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
   /**
    * Optional transaction-scoped entitlements lookup. With it every render opens a transaction,
    * runs the lookup first, and reads the profile and the cart in that transaction. A lookup that
-   * waits on a lock therefore renders from what was committed while it waited.
+   * waits on a lock therefore renders from what was committed while it waited, and renders
+   * nothing when the tenant was uninstalled, redacted or reinstalled since the render began.
    */
   readonly getEntitlementsInTx?: (db: Db, tenantId: string) => Promise<TenantEntitlements>;
   /**
@@ -97,8 +105,8 @@ export interface CheckoutCroService {
   renderBlocks(tenantId: string, rawRequest: unknown): Promise<RenderBlocksResponse>;
   /**
    * Renders for a Shopify shop domain. The installed-tenant lookup shares the render's one read,
-   * or runs first when `getEntitlementsInTx` is set. Null when the shop is not installed, also
-   * when it stopped being installed while the render waited.
+   * or runs first when `getEntitlements` or `getEntitlementsInTx` is set. Null when the shop is
+   * not installed, also when it was uninstalled, redacted or reinstalled while the render waited.
    */
   renderShopifyBlocks(
     shopDomain: string,
@@ -156,38 +164,65 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
   };
   /** `installation_inactive`: the tenant was uninstalled, redacted or reinstalled after the read. */
   type Composed = RenderOutcome | "installation_inactive";
+  /** One installation of a tenant: it ends at an uninstall, a redaction or a reinstall. */
+  type Installation = Pick<CheckoutCroBundle, "tenantId" | "lifecycleGeneration">;
+  type RenderSubject = { readonly tenantId: string } | { readonly shopDomain: string };
+
+  function readBundle(
+    db: Pick<Db, "query">,
+    subject: RenderSubject,
+    req: CheckoutBlockRenderRequest,
+  ): Promise<CheckoutCroBundle | null> {
+    return "shopDomain" in subject
+      ? readShopifyCheckoutCroBundle(db, subject.shopDomain, req.cartToken, cartProductIdsOf(req))
+      : readCheckoutCroBundle(db, subject.tenantId, req.cartToken, cartProductIdsOf(req));
+  }
+
+  function belongsTo(
+    bundle: CheckoutCroBundle | null,
+    installation: Installation,
+  ): bundle is CheckoutCroBundle {
+    return (
+      bundle !== null &&
+      bundle.tenantId === installation.tenantId &&
+      bundle.lifecycleGeneration === installation.lifecycleGeneration
+    );
+  }
 
   /**
-   * Builds the blocks for one render from `bundle`. `shopDomain` is the Shopify shop the render
-   * is for, or null for a render by tenant id. With `db` null it opens no transaction, and
-   * resolves to undefined when the render needs one: a store summary not computed yet, or a
-   * quote the bundle does not hold.
+   * Builds the blocks for one render from `bundle`, with its statements on `db`.
+   *
+   * With `locked` false it takes no lock that outlives a statement, and resolves to undefined
+   * when the render needs more than the bundle holds: a store summary not computed yet, or a
+   * quote the bundle lacks. With `locked` true the transaction of `db` has held the tenant's
+   * lifecycle lock since before `bundle` was read, so a quote read there is not an erased one.
    */
   function compose(
-    tenantId: string,
-    shopDomain: string | null,
+    subject: RenderSubject,
     req: CheckoutBlockRenderRequest,
-    bundle: CheckoutCroBundle,
+    bundle: CheckoutCroBundle & { readonly summary: StoreSummarySnapshot },
     now: Date,
     db: Db,
+    locked: true,
   ): Promise<Composed>;
   function compose(
-    tenantId: string,
-    shopDomain: string | null,
+    subject: RenderSubject,
     req: CheckoutBlockRenderRequest,
     bundle: CheckoutCroBundle,
     now: Date,
-    db: null,
+    db: Pick<Db, "query">,
+    locked: false,
   ): Promise<Composed | undefined>;
   async function compose(
-    tenantId: string,
-    shopDomain: string | null,
+    subject: RenderSubject,
     req: CheckoutBlockRenderRequest,
     bundle: CheckoutCroBundle,
     now: Date,
-    db: Db | null,
+    db: Pick<Db, "query">,
+    locked: boolean,
   ): Promise<Composed | undefined> {
     if (!bundle.profile) throw new ReviewError("not_found");
+    const { tenantId } = bundle;
     const { checkoutCro } = bundle.profile;
 
     // Running experiment for this slot wins; concluded experiment serves winner; else static blocks.
@@ -217,7 +252,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
           : undefined;
       if (!variant) {
         // Cold or stale-variant path. One write is one statement. A render that may also write
-        // the store summary, or read a quote the bundle lacks, does all of it in a transaction.
+        // the store summary, or read a quote the bundle lacks, does all of it under the lock.
         const selfContained =
           bundle.summary !== null &&
           runningExp.variants.every((v) =>
@@ -225,8 +260,8 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
               (b) => b.block.type !== "quote_card" || bundle.quotes.has(quoteKey(b.block)),
             ),
           );
-        if (!db && !selfContained) return undefined;
-        const assigned = await assignCheckoutVariant(db ?? pool, {
+        if (!locked && !selfContained) return undefined;
+        const assigned = await assignCheckoutVariant(db, {
           tenantId,
           experimentId: runningExp.experimentId,
           cartToken: req.cartToken,
@@ -245,7 +280,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
           subtotalCents: req.subtotal,
           exposedAt: now,
           expectedLifecycleGeneration: bundle.lifecycleGeneration,
-          shopDomain,
+          shopDomain: "shopDomain" in subject ? subject.shopDomain : null,
         });
         if (!assigned.installationActive) return "installation_inactive";
         variant = runningExp.variants.find((v) => v.variantKey === assigned.variantKey);
@@ -277,9 +312,8 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       verifiedAverageRating: null,
     };
     if (selectedSpecs.some((s) => s.block.type === "rating_banner")) {
-      if (bundle.summary) summary = bundle.summary;
-      else if (!db) return undefined;
-      else summary = await refreshStoreRatingSummary(db, tenantId, now);
+      if (!bundle.summary) return undefined;
+      summary = bundle.summary;
     }
 
     const quotesByBlockId = new Map<string, QuoteCandidate | null>();
@@ -288,7 +322,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       const key = quoteKey(entry.block);
       if (bundle.quotes.has(key)) {
         quotesByBlockId.set(entry.id, bundle.quotes.get(key) ?? null);
-      } else if (!db) {
+      } else if (!locked) {
         return undefined;
       } else {
         quotesByBlockId.set(
@@ -321,15 +355,50 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     return { blocks, activeExperimentMeta, newExposure };
   }
 
+  /**
+   * The render that `compose` could not finish without a lock, in the transaction of `db`.
+   * `stale` was read before this transaction waited for a connection or a lock, and a tenant can
+   * be uninstalled, redacted and reinstalled during such a wait. So nothing of `stale` is
+   * rendered. This locks the tenant's lifecycle, requires the installation that `stale` was read
+   * from, and renders from a bundle read under that lock.
+   *
+   * The store summary's lock comes first when the summary may be written, so the wait for it
+   * holds no tenant row lock and cannot hold up a redaction. Publishing takes the two locks in
+   * the other order, which is safe: both take the tenant row FOR SHARE. A redaction and an
+   * install take it FOR UPDATE and never take the summary's lock.
+   */
+  async function composeLocked(
+    db: Db,
+    subject: RenderSubject,
+    req: CheckoutBlockRenderRequest,
+    stale: CheckoutCroBundle,
+    now: Date,
+  ): Promise<Composed> {
+    const { tenantId } = stale;
+    if (stale.summary === null) await lockStoreRatingSummary(db, tenantId);
+    const tenant = await lockTenantStateWithGeneration(db, tenantId);
+    if (tenant?.state !== "active" || tenant.lifecycleGeneration !== stale.lifecycleGeneration) {
+      return "installation_inactive";
+    }
+    if (
+      "shopDomain" in subject &&
+      (await resolveInstalledShopifyTenant(db, subject.shopDomain)) !== tenantId
+    ) {
+      return "installation_inactive";
+    }
+    const bundle = await readBundle(db, subject, req);
+    if (!belongsTo(bundle, stale)) return "installation_inactive";
+    const summary = bundle.summary ?? (await refreshStoreRatingSummary(db, tenantId, now));
+    return compose(subject, req, { ...bundle, summary }, now, db, true);
+  }
+
   async function respond(
     tenantId: string,
     req: CheckoutBlockRenderRequest,
-    outcome: RenderOutcome | null,
+    outcome: RenderOutcome,
     started: number,
     now: Date,
   ): Promise<RenderBlocksResponse> {
-    if (!outcome) return noBlocks(req);
-
     const renderMs = Math.round((performance.now() - started) * 100) / 100;
     if (
       onEvent &&
@@ -361,114 +430,111 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
   }
 
   /**
-   * The lock-free render: no transaction unless the bundle lacks something the render needs.
-   * Null when the installation stopped being active after `bundle` was read. Nothing from the
-   * bundle is then rendered and no event is emitted.
+   * One render. Null when the subject has no active installation: the tenant or the shop is
+   * unknown, or it was uninstalled, redacted or reinstalled before the render could finish. Then
+   * nothing is rendered or written and no event is emitted.
+   *
+   * With no lookup hook, or with `entitlementsForSubscription`, a warm render is one statement
+   * that takes no row lock. With a lookup hook the installation is read first, the hook runs, and
+   * the bundle is read after it, so the render shows nothing that was read before the hook's wait.
+   * The installation is checked before the plan: a hook that ran across a reinstall answered for
+   * the previous installation.
    */
-  async function renderFromBundle(
-    tenantId: string,
-    shopDomain: string | null,
+  async function render(
+    subject: RenderSubject,
     req: CheckoutBlockRenderRequest,
-    bundle: CheckoutCroBundle,
-    started: number,
-    now: Date,
   ): Promise<RenderBlocksResponse | null> {
-    if (
-      entitlementsForSubscription &&
-      !allowsCapability(entitlementsForSubscription(bundle.subscription), "checkoutCro")
-    ) {
-      return respond(tenantId, req, null, started, now);
+    const started = performance.now();
+    const now = clock.now();
+    const finish = (tenantId: string, outcome: Composed | "not_entitled") => {
+      if (outcome === "installation_inactive") return null;
+      if (outcome === "not_entitled") return noBlocks(req);
+      return respond(tenantId, req, outcome, started, now);
+    };
+
+    if (getEntitlementsInTx) {
+      const installation = await currentInstallation(subject);
+      if (!installation) return null;
+      const { tenantId } = installation;
+      const outcome = await withTenantTransaction(pool, tenantId, async (db) => {
+        const entitlements = await getEntitlementsInTx(db, tenantId);
+        if (
+          "shopDomain" in subject &&
+          (await resolveInstalledShopifyTenant(db, subject.shopDomain)) !== tenantId
+        ) {
+          return "installation_inactive";
+        }
+        const bundle = await readBundle(db, subject, req);
+        if (!belongsTo(bundle, installation)) return "installation_inactive";
+        if (!allowsCapability(entitlements, "checkoutCro")) return "not_entitled";
+        return (
+          (await compose(subject, req, bundle, now, db, false)) ??
+          (await composeLocked(db, subject, req, bundle, now))
+        );
+      });
+      return finish(tenantId, outcome);
     }
-    const outcome =
-      (await compose(tenantId, shopDomain, req, bundle, now, null)) ??
-      (await withTenantTransaction(pool, tenantId, (db) =>
-        compose(tenantId, shopDomain, req, bundle, now, db),
-      ));
-    if (outcome === "installation_inactive") return null;
-    return respond(tenantId, req, outcome, started, now);
+
+    if (getEntitlements) {
+      const installation = await currentInstallation(subject);
+      if (!installation) return null;
+      const entitlements = await getEntitlements(installation.tenantId);
+      const bundle = await readBundle(pool, subject, req);
+      if (!belongsTo(bundle, installation)) return null;
+      return finish(
+        bundle.tenantId,
+        allowsCapability(entitlements, "checkoutCro")
+          ? await composeFromPool(subject, req, bundle, now)
+          : "not_entitled",
+      );
+    }
+
+    const bundle = await readBundle(pool, subject, req);
+    if (!bundle) return null;
+    return finish(
+      bundle.tenantId,
+      !entitlementsForSubscription ||
+        allowsCapability(entitlementsForSubscription(bundle.subscription), "checkoutCro")
+        ? await composeFromPool(subject, req, bundle, now)
+        : "not_entitled",
+    );
   }
 
-  /**
-   * The `getEntitlementsInTx` render: the lookup, the read and the writes share one transaction.
-   * The lookup may wait on a lock, and the caller resolved `shopDomain` to `tenantId` before
-   * that wait. So the shop is resolved again after it. Null when the shop is no longer installed
-   * for `tenantId`, or when the installation stopped being active later in the render.
-   */
-  async function renderInTransaction(
-    entitlementsInTx: NonNullable<CheckoutCroServiceDeps["getEntitlementsInTx"]>,
-    tenantId: string,
-    shopDomain: string | null,
+  /** The subject's active installation, read on the pool without a lock, or null. */
+  async function currentInstallation(subject: RenderSubject): Promise<Installation | null> {
+    if ("shopDomain" in subject) {
+      return resolveInstalledShopifyTenantWithGeneration(pool, subject.shopDomain);
+    }
+    const tenant = await readTenantStateWithGeneration(pool, subject.tenantId);
+    return tenant?.state === "active"
+      ? { tenantId: subject.tenantId, lifecycleGeneration: tenant.lifecycleGeneration }
+      : null;
+  }
+
+  /** Lock-free on the pool. Opens a transaction only when the bundle lacks what the render needs. */
+  async function composeFromPool(
+    subject: RenderSubject,
     req: CheckoutBlockRenderRequest,
-    started: number,
+    bundle: CheckoutCroBundle,
     now: Date,
-  ): Promise<RenderBlocksResponse | null> {
-    const outcome = await withTenantTransaction(pool, tenantId, async (db) => {
-      const entitlements = await entitlementsInTx(db, tenantId);
-      if (
-        shopDomain !== null &&
-        (await resolveInstalledShopifyTenant(db, shopDomain)) !== tenantId
-      ) {
-        return "installation_inactive";
-      }
-      if (!allowsCapability(entitlements, "checkoutCro")) return null;
-      const bundle = await readCheckoutCroBundle(
-        db,
-        tenantId,
-        req.cartToken,
-        cartProductIdsOf(req),
-      );
-      return compose(tenantId, shopDomain, req, bundle, now, db);
-    });
-    if (outcome === "installation_inactive") return null;
-    return respond(tenantId, req, outcome, started, now);
+  ): Promise<Composed> {
+    return (
+      (await compose(subject, req, bundle, now, pool, false)) ??
+      (await withTenantTransaction(pool, bundle.tenantId, (db) =>
+        composeLocked(db, subject, req, bundle, now),
+      ))
+    );
   }
 
   return {
     async renderBlocks(tenantId, rawRequest) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       const req = parseCheckoutBlockRenderRequest(rawRequest);
-      const started = performance.now();
-      const now = clock.now();
-      if (getEntitlementsInTx) {
-        return (
-          (await renderInTransaction(getEntitlementsInTx, tenantId, null, req, started, now)) ??
-          noBlocks(req)
-        );
-      }
-      if (getEntitlements && !allowsCapability(await getEntitlements(tenantId), "checkoutCro")) {
-        return noBlocks(req);
-      }
-      const bundle = await readCheckoutCroBundle(
-        pool,
-        tenantId,
-        req.cartToken,
-        cartProductIdsOf(req),
-      );
-      return (await renderFromBundle(tenantId, null, req, bundle, started, now)) ?? noBlocks(req);
+      return (await render({ tenantId }, req)) ?? noBlocks(req);
     },
 
-    async renderShopifyBlocks(shopDomain, req) {
-      const started = performance.now();
-      const now = clock.now();
-      if (getEntitlementsInTx) {
-        const tenantId = await resolveInstalledShopifyTenant(pool, shopDomain);
-        if (!tenantId) return null;
-        return renderInTransaction(getEntitlementsInTx, tenantId, shopDomain, req, started, now);
-      }
-      const bundle = await readShopifyCheckoutCroBundle(
-        pool,
-        shopDomain,
-        req.cartToken,
-        cartProductIdsOf(req),
-      );
-      if (!bundle) return null;
-      if (
-        getEntitlements &&
-        !allowsCapability(await getEntitlements(bundle.tenantId), "checkoutCro")
-      ) {
-        return noBlocks(req);
-      }
-      return renderFromBundle(bundle.tenantId, shopDomain, req, bundle, started, now);
+    renderShopifyBlocks(shopDomain, req) {
+      return render({ shopDomain }, req);
     },
 
     async recordOrderAttribution(tenantId, input) {
