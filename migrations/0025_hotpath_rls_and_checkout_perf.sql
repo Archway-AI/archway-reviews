@@ -60,7 +60,7 @@ security definer
 set search_path = pg_catalog, public, pg_temp
 set row_security = off
 as $$
-  select t.id
+  select case when count(*) = 1 then min(t.id::text)::uuid end
   from public.tenant t
   join public.host_install i on i.tenant_id = t.id
   where t.host = 'shopify'
@@ -71,8 +71,7 @@ as $$
     and i.host = 'shopify'
     and lower(i.shop_domain) = lower(p_shop_domain)
     and i.install_state = 'installed'
-    and i.uninstalled_at is null
-  limit 1;
+    and i.uninstalled_at is null;
 $$;
 
 revoke all on function public.resolve_installed_shopify_tenant(text) from public;

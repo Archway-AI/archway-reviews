@@ -160,14 +160,19 @@ function declaresNoBody(req: IncomingMessage): boolean {
   );
 }
 
-function isStreamedMedia(response: Response): boolean {
-  const type = response.headers.get("content-type") ?? "";
-  return (
-    type.startsWith("image/") ||
-    type.startsWith("video/") ||
-    type.startsWith("audio/") ||
-    type.startsWith("application/octet-stream")
-  );
+const BOUNDED_RESPONSE_TYPES = [
+  "application/json",
+  "text/plain",
+  "text/html",
+  "text/css",
+  "application/javascript",
+  "text/javascript",
+];
+
+function shouldBufferResponse(response: Response, path: string): boolean {
+  if (path.startsWith("/v1/feeds/")) return false;
+  const type = (response.headers.get("content-type") ?? "").toLowerCase();
+  return BOUNDED_RESPONSE_TYPES.some((prefix) => type.startsWith(prefix));
 }
 
 async function toRequest(
@@ -282,6 +287,7 @@ export function createNodeReviewsServer(deps: ServerDeps) {
   async function route(request: Request) {
     const path = new URL(request.url).pathname;
     return {
+      path,
       response: await dispatch(request, path),
       allowAnyOrigin:
         (request.method === "GET" && isPublicStorefrontRead(path)) ||
@@ -290,8 +296,10 @@ export function createNodeReviewsServer(deps: ServerDeps) {
   }
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const input = await toRequest(req, origin, deps.trustProxyHops);
-    const { response, allowAnyOrigin } =
-      input instanceof Request ? await route(input) : { response: input, allowAnyOrigin: false };
+    const { path, response, allowAnyOrigin } =
+      input instanceof Request
+        ? await route(input)
+        : { path: "", response: input, allowAnyOrigin: false };
     const unreadStream = !req.readableEnded && !(input instanceof Request && declaresNoBody(req));
     res.statusCode = response.status;
     response.headers.forEach((value, name) => res.setHeader(name, value));
@@ -318,8 +326,8 @@ export function createNodeReviewsServer(deps: ServerDeps) {
         .catch(() => undefined);
     }
     if (!response.body) res.end();
-    else if (isStreamedMedia(response)) await pipeline(Readable.fromWeb(response.body), res);
-    else res.end(await response.bytes());
+    else if (shouldBufferResponse(response, path)) res.end(await response.bytes());
+    else await pipeline(Readable.fromWeb(response.body), res);
     if (unreadStream && !req.destroyed) req.destroy();
   }
   const server = createServer((req, res) => {
@@ -718,7 +726,7 @@ export function composeReviewsApp(
   const cro = createCheckoutCroService({
     ...services,
     tenantSecret: croBucketingSecret,
-    getEntitlements: (tenantId, db) => billing.entitlementsReadOnlyInTx(db, tenantId),
+    getEntitlementsInTx: (db, tenantId) => billing.entitlementsReadOnlyInTx(db, tenantId),
     onEvent: async (event) => {
       if (event.event_name === "checkout_experiment_converted") {
         await outboundWebhooks

@@ -1516,6 +1516,41 @@ describe("Node HTTP adapter", () => {
       }
     });
   });
+
+  it("streams feed exports through pipeline without buffering the full body via Response.bytes()", async () => {
+    const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
+    const appDeps = composeReviewsApp(pool, parseRuntimeConfig(base), new TestClock());
+    const xml = `<?xml version="1.0" encoding="UTF-8"?><feed>${"x".repeat(4096)}</feed>`;
+    const http = createNodeReviewsServer({
+      ...appDeps,
+      feed: {
+        ...appDeps.feed,
+        generateFeedForToken: async () => xml,
+      },
+      port: 0,
+      host: "127.0.0.1",
+    });
+    const bytesSpy = vi.spyOn(Response.prototype, "bytes");
+    const agent = new HttpAgent({ keepAlive: true, maxSockets: 1 });
+    try {
+      const { port } = await http.start();
+      const feed = await exchange(port, agent, { path: "/v1/feeds/google/tok_stream_check" });
+      expect(feed.status).toBe(200);
+      expect(feed.body).toBe(xml);
+      expect(feed.headers["transfer-encoding"]).toBe("chunked");
+      expect(bytesSpy).not.toHaveBeenCalled();
+
+      const meta = await exchange(port, agent, { path: METADATA_PATH });
+      expect(meta.status).toBe(200);
+      expect(meta.headers["transfer-encoding"]).toBeUndefined();
+      expect(bytesSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      bytesSpy.mockRestore();
+      agent.destroy();
+      await http.close();
+      await pool.end();
+    }
+  });
 });
 
 describe("production configuration fails closed", () => {

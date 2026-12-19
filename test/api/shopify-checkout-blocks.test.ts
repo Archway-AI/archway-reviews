@@ -202,7 +202,7 @@ describe("Shopify checkout render bridge", () => {
           ...w,
           pool,
           tenantSecret: () => tenantSecret,
-          getEntitlements: (id, db) => billing.entitlementsReadOnlyInTx(db, id),
+          getEntitlementsInTx: (db, id) => billing.entitlementsReadOnlyInTx(db, id),
         }),
         pool,
         clock: w.clock,
@@ -255,6 +255,51 @@ describe("Shopify checkout render bridge", () => {
 
       await billing.recordSubscriptionUpdate(tenantId, { planTier: "scale", status: "cancelled" });
       expect(await (await render()).json()).toMatchObject({ blocks: [], cartAttributes: {} });
+
+      const oneClientPool = new pg.Pool({
+        connectionString: w.pool.options.connectionString,
+        max: 1,
+        connectionTimeoutMillis: 1500,
+      });
+      try {
+        const oneClientBilling = createBillingService({ pool: oneClientPool, clock: w.clock });
+        await oneClientBilling.recordSubscriptionUpdate(tenantId, {
+          planTier: "scale",
+          status: "active",
+        });
+        expect(() =>
+          createCheckoutCroService({
+            ...w,
+            pool: oneClientPool,
+            tenantSecret: () => tenantSecret,
+            getEntitlements: async (id) =>
+              (await oneClientBilling.getSubscription(id)).entitlements,
+            getEntitlementsInTx: (db, id) => oneClientBilling.entitlementsReadOnlyInTx(db, id),
+          }),
+        ).toThrow("checkout_cro_entitlements_hook_conflict");
+
+        for (const hooks of [
+          {
+            getEntitlements: async (id: string) =>
+              (await oneClientBilling.getSubscription(id)).entitlements,
+          },
+          {
+            getEntitlementsInTx: (db: pg.PoolClient, id: string) =>
+              oneClientBilling.entitlementsReadOnlyInTx(db, id),
+          },
+        ]) {
+          const singlePoolCro = createCheckoutCroService({
+            ...w,
+            pool: oneClientPool,
+            tenantSecret: () => tenantSecret,
+            ...hooks,
+          });
+          const out = await singlePoolCro.renderBlocks(tenantId, { ...cart, cartToken });
+          expect(out.blocks).toHaveLength(2);
+        }
+      } finally {
+        await oneClientPool.end();
+      }
     } finally {
       await holder.query("rollback").catch(() => {});
       holder.release();

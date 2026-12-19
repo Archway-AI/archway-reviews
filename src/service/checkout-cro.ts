@@ -65,8 +65,10 @@ export interface CheckoutCroServiceDeps {
   readonly tenantSecret: (tenantId: string) => string;
   /** Optional sink forwarding canonical `archway.event.v1` events to `archway-pixel` / `archway-attribution`. */
   readonly onEvent?: (event: CanonicalCroEvent) => void | Promise<void>;
-  /** Called with the render transaction's client, so the plan check needs no second connection. */
-  readonly getEntitlements?: (tenantId: string, db: Db) => Promise<TenantEntitlements>;
+  /** Optional pre-transaction entitlements lookup for callers managing their own connection. */
+  readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
+  /** Optional transaction-scoped entitlements lookup sharing the render transaction's client. */
+  readonly getEntitlementsInTx?: (db: Db, tenantId: string) => Promise<TenantEntitlements>;
 }
 
 export interface CheckoutCroService {
@@ -91,8 +93,12 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     tenantSecret,
     onEvent,
     getEntitlements,
+    getEntitlementsInTx,
     kernel = defaultTsExperimentKernel,
   } = deps;
+  if (getEntitlements && getEntitlementsInTx) {
+    throw new Error("checkout_cro_entitlements_hook_conflict");
+  }
 
   return {
     async renderBlocks(tenantId, rawRequest) {
@@ -100,9 +106,17 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
       const req = parseCheckoutBlockRenderRequest(rawRequest);
       const started = performance.now();
       const now = clock.now();
+      if (getEntitlements && !allowsCapability(await getEntitlements(tenantId), "checkoutCro")) {
+        return { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
+      }
 
       const outcome = await withTenantTransaction(pool, tenantId, async (db) => {
-        if (!allowsCapability(await getEntitlements?.(tenantId, db), "checkoutCro")) return null;
+        if (
+          getEntitlementsInTx &&
+          !allowsCapability(await getEntitlementsInTx(db, tenantId), "checkoutCro")
+        ) {
+          return null;
+        }
         const snapshot = await readRenderContext(db, tenantId, req.cartToken);
         if (!snapshot) throw new ReviewError("not_found");
         const { checkoutCro } = snapshot.profile;
