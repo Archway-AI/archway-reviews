@@ -36,19 +36,13 @@ const SOURCES_CTE = `
     select m.tenant_id, m.product_id
     from feeding_groups g
     join product_review_group_member m on m.tenant_id = g.tenant_id and m.group_id = g.group_id
-  ),
-  shared_reviews as (
-    select distinct
-      r.id, r.tenant_id, r.product_id, r.published_at, v.rating, v.title, v.body,
-      r.author_display_name, (r.app_verification_status = 'verified_buyer') as verified,
-      r.affiliation::text as affiliation,
-      coalesce((r.incentive ->> 'disclosed')::boolean, false) as incentive_disclosed
-    from sources s
-    join review r
-      on r.tenant_id = s.tenant_id and r.product_id = s.product_id
-     and r.state = 'published' and r.subject_kind = 'product'
-    join review_revision v on v.review_id = r.id and v.n = r.published_revision
   )`;
+
+const PUBLISHED_SOURCE_REVIEWS = `
+  from sources s
+  join review r
+    on r.tenant_id = s.tenant_id and r.product_id = s.product_id
+   and r.state = 'published' and r.subject_kind = 'product'`;
 
 const FEEDING_GROUP_IDS = `array(select group_id from feeding_groups order by group_id) as "groupIds"`;
 
@@ -255,9 +249,10 @@ export async function revokeProductGroupShare(
 }
 
 /**
- * One statement: direct reviews, same-tenant siblings and shared cross-store reviews, deduplicated
- * by review id before counting, so a review reached through overlapping groups counts once. All
- * published ratings count, 1 to 5; nothing filters low stars.
+ * One statement: direct reviews, same-tenant siblings and shared cross-store reviews. `sources`
+ * lists each product once, so a review reached through overlapping groups counts once. All
+ * published ratings count, 1 to 5; nothing filters low stars. Ratings come from
+ * `review.published_rating`, so the statement never reads `review_revision`.
  */
 export async function queryProductGroupRollup(
   db: Query,
@@ -285,15 +280,18 @@ export async function queryProductGroupRollup(
           join product_review_group g on g.tenant_id = f.tenant_id and g.id = f.group_id),
          '{}'
        ) as "groupKeys",
-       count(*) filter (where rating = 1)::int as h1,
-       count(*) filter (where rating = 2)::int as h2,
-       count(*) filter (where rating = 3)::int as h3,
-       count(*) filter (where rating = 4)::int as h4,
-       count(*) filter (where rating = 5)::int as h5,
-       count(*) filter (where verified)::int as "verifiedCount",
-       coalesce(sum(rating) filter (where verified), 0)::int as "verifiedRatingSum",
-       coalesce(bool_or(tenant_id <> $1::uuid), false) as "crossStore"
-     from shared_reviews`,
+       count(*) filter (where r.published_rating = 1)::int as h1,
+       count(*) filter (where r.published_rating = 2)::int as h2,
+       count(*) filter (where r.published_rating = 3)::int as h3,
+       count(*) filter (where r.published_rating = 4)::int as h4,
+       count(*) filter (where r.published_rating = 5)::int as h5,
+       count(*) filter (where r.app_verification_status = 'verified_buyer')::int as "verifiedCount",
+       coalesce(
+         sum(r.published_rating) filter (where r.app_verification_status = 'verified_buyer'),
+         0
+       )::int as "verifiedRatingSum",
+       coalesce(bool_or(r.tenant_id <> $1::uuid), false) as "crossStore"
+     ${PUBLISHED_SOURCE_REVIEWS}`,
     [tenantId, productId],
   );
   const row = rows[0];
@@ -316,7 +314,10 @@ export async function queryProductGroupRollup(
   };
 }
 
-/** Deduplicated published reviews, newest first, with group metadata even on an empty page. */
+/**
+ * Published reviews, newest first, each once, with group metadata even on an empty page. The page
+ * is cut from `review` first, so `review_revision` is read only for the rows returned.
+ */
 export async function querySharedProductReviews(
   db: Query,
   tenantId: string,
@@ -326,30 +327,37 @@ export async function querySharedProductReviews(
   const { rows } = await db.query<
     ({ id: null } | SharedProductReviewItem) & { groupIds: string[] }
   >(
-    `with ${SOURCES_CTE}
-     select metadata.*, page.*
+    `with ${SOURCES_CTE},
+     page as (
+       select
+         r.id, r.tenant_id, r.product_id, r.published_revision, r.published_at,
+         r.author_display_name, r.app_verification_status, r.affiliation, r.incentive
+       ${PUBLISHED_SOURCE_REVIEWS}
+       order by r.published_at desc nulls last, r.id desc
+       limit $3 offset $4
+     )
+     select metadata.*, item.*
      from (select ${FEEDING_GROUP_IDS}) metadata
      left join (
        select
-         id,
-         tenant_id as "sourceTenantId",
-         product_id as "sourceProductId",
-         (tenant_id = $1::uuid and product_id <> $2::text) as "isSharedFromSibling",
-         (tenant_id <> $1::uuid) as "isCrossStoreShare",
-         rating, title, body,
-         author_display_name as "authorDisplayName",
-         verified as "verifiedBuyer",
-         case affiliation
+         p.id,
+         p.tenant_id as "sourceTenantId",
+         p.product_id as "sourceProductId",
+         (p.tenant_id = $1::uuid and p.product_id <> $2::text) as "isSharedFromSibling",
+         (p.tenant_id <> $1::uuid) as "isCrossStoreShare",
+         v.rating, v.title, v.body,
+         p.author_display_name as "authorDisplayName",
+         (p.app_verification_status = 'verified_buyer') as "verifiedBuyer",
+         case p.affiliation::text
            when 'employee' then 'Employee of this brand'
            when 'affiliated' then 'Affiliated with this brand'
          end as "insiderLabel",
-         incentive_disclosed as "incentiveDisclosed",
-         published_at as "publishedAt"
-       from shared_reviews
-       order by published_at desc nulls last, id desc
-       limit $3 offset $4
-     ) page on true
-     order by page."publishedAt" desc nulls last, page.id desc`,
+         coalesce((p.incentive ->> 'disclosed')::boolean, false) as "incentiveDisclosed",
+         p.published_at as "publishedAt"
+       from page p
+       join review_revision v on v.review_id = p.id and v.n = p.published_revision
+     ) item on true
+     order by item."publishedAt" desc nulls last, item.id desc`,
     [tenantId, productId, options.limit ?? 20, options.offset ?? 0],
   );
   return {

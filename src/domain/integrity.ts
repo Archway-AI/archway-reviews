@@ -57,6 +57,25 @@ function median(values: readonly number[]): number | null {
     : ((sorted[mid - 1] as number) + (sorted[mid] as number)) / 2;
 }
 
+export interface GroupCounts {
+  readonly total: number;
+  readonly decided: number;
+  readonly published: number;
+  readonly byRule: number;
+  readonly medianDecisionMs: number | null;
+}
+
+export function groupStats(counts: GroupCounts): GroupStats {
+  const { total, decided, published, byRule, medianDecisionMs } = counts;
+  return {
+    total,
+    decided,
+    publishedShare: decided === 0 ? null : published / decided,
+    autoPublishShare: published === 0 ? null : byRule / published,
+    medianDecisionMs,
+  };
+}
+
 function stats(rows: readonly IntegrityRow[]): GroupStats {
   const decisionTimes: number[] = [];
   let published = 0;
@@ -67,14 +86,13 @@ function stats(rows: readonly IntegrityRow[]): GroupStats {
     if (row.publishedBy !== null) published++;
     if (row.publishedBy === "rule") byRule++;
   }
-  const decided = decisionTimes.length;
-  return {
+  return groupStats({
     total: rows.length,
-    decided,
-    publishedShare: decided === 0 ? null : published / decided,
-    autoPublishShare: published === 0 ? null : byRule / published,
+    decided: decisionTimes.length,
+    published,
+    byRule,
     medianDecisionMs: median(decisionTimes),
-  };
+  });
 }
 
 function gap(high: number | null, low: number | null): number | null {
@@ -85,10 +103,20 @@ export function computeIntegrity(
   rows: readonly IntegrityRow[],
   options: IntegrityOptions = {},
 ): IntegrityReport {
-  const { minSample, shareGap, timeRatio } = { ...DEFAULTS, ...options };
   const live = rows.filter((row) => !row.erased);
-  const low = stats(live.filter((row) => row.rating <= 3));
-  const high = stats(live.filter((row) => row.rating >= 4));
+  return computeIntegrityFromGroups(
+    stats(live.filter((row) => row.rating <= 3)),
+    stats(live.filter((row) => row.rating >= 4)),
+    options,
+  );
+}
+
+export function computeIntegrityFromGroups(
+  low: GroupStats,
+  high: GroupStats,
+  options: IntegrityOptions = {},
+): IntegrityReport {
+  const { minSample, shareGap, timeRatio } = { ...DEFAULTS, ...options };
   const gaps = {
     publishedShare: gap(high.publishedShare, low.publishedShare),
     autoPublishShare: gap(high.autoPublishShare, low.autoPublishShare),

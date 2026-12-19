@@ -14,7 +14,7 @@ import {
 } from "@archwayai/sender-port";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { request as httpRequest } from "node:http";
+import { Agent as HttpAgent, request as httpRequest } from "node:http";
 import pg from "pg";
 import { assert, describe, expect, it, vi } from "vitest";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
@@ -409,6 +409,19 @@ describe("trusted proxy hops", () => {
     expect(resolveClientIp("invalid", "203.0.113.5", 1)).toBe("unknown");
     for (const hops of [-1, 1.5, 11]) {
       expect(resolveClientIp(peer, "203.0.113.5", hops)).toBe(peer);
+    }
+  });
+  it("defaults the database pool to twenty connections and accepts one through one hundred", () => {
+    expect(parseRuntimeConfig(base).databasePoolMax).toBe(20);
+    for (const max of ["1", "20", "100"]) {
+      expect(parseRuntimeConfig({ ...base, DATABASE_POOL_MAX: max }).databasePoolMax).toBe(
+        Number(max),
+      );
+    }
+    for (const max of ["0", "-1", "1.5", "101", "", "ten", "1e2"]) {
+      expect(() => parseRuntimeConfig({ ...base, DATABASE_POOL_MAX: max })).toThrow(
+        "DATABASE_POOL_MAX",
+      );
     }
   });
   it("accepts only zero through ten trusted hops", () => {
@@ -1413,6 +1426,98 @@ describe("client address behind trusted proxies", () => {
   });
 });
 
+interface Exchange {
+  readonly status: number;
+  readonly headers: Record<string, string | string[] | undefined>;
+  readonly body: string;
+  readonly reusedSocket: boolean;
+}
+
+function exchange(
+  port: number,
+  agent: HttpAgent,
+  options: { method?: string; path: string; headers?: Record<string, string>; body?: string },
+) {
+  return new Promise<Exchange>((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        agent,
+        path: options.path,
+        method: options.method ?? "GET",
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString(),
+            reusedSocket: req.reusedSocket,
+          }),
+        );
+      },
+    ).on("error", reject);
+    req.end(options.body);
+  });
+}
+
+const METADATA_PATH = "/.well-known/oauth-protected-resource";
+
+describe("Node HTTP adapter", () => {
+  it("answers bodiless reads with one sized write and keeps the connection open", async () => {
+    await withServer("0", async (port) => {
+      const agent = new HttpAgent({ keepAlive: true, maxSockets: 1 });
+      try {
+        const paths = [METADATA_PATH, "/v1/pk_adapter_test/summary", METADATA_PATH];
+        const answers: Exchange[] = [];
+        for (const path of paths) answers.push(await exchange(port, agent, { path }));
+        expect(answers.map((answer) => answer.reusedSocket)).toEqual([false, true, true]);
+        for (const answer of answers) {
+          expect(answer.headers.connection).not.toBe("close");
+          expect(answer.headers["transfer-encoding"]).toBeUndefined();
+          expect(Number(answer.headers["content-length"])).toBe(Buffer.byteLength(answer.body));
+        }
+        expect(answers[0]?.status).toBe(200);
+        expect(JSON.parse(answers[0]?.body ?? "")).toHaveProperty("resource");
+        expect(answers[1]?.headers["access-control-allow-origin"]).toBe("*");
+      } finally {
+        agent.destroy();
+      }
+    });
+  });
+
+  it("refuses a read that carries a body, sized or chunked", async () => {
+    await withServer("0", async (port) => {
+      const agent = new HttpAgent({ keepAlive: true, maxSockets: 1 });
+      try {
+        for (const headers of [{ "content-length": "2" }, { "transfer-encoding": "chunked" }]) {
+          for (const method of ["GET", "HEAD"]) {
+            const refused = await exchange(port, agent, {
+              method,
+              path: METADATA_PATH,
+              headers,
+              body: "{}",
+            });
+            expect(refused.status).toBe(400);
+          }
+        }
+        const empty = await exchange(port, agent, {
+          path: METADATA_PATH,
+          headers: { "content-length": "0" },
+        });
+        expect(empty.status).toBe(200);
+        expect(JSON.parse(empty.body)).toHaveProperty("resource");
+      } finally {
+        agent.destroy();
+      }
+    });
+  });
+});
+
 describe("production configuration fails closed", () => {
   const production = { ...base, NODE_ENV: "production", ALLOW_IN_MEMORY_MEDIA: "true" };
   const media = {
@@ -1548,12 +1653,15 @@ describe("database role preflight", () => {
       expect(await databaseRoleProblems(client, { video: true })).toEqual([
         `Database role ${role} lacks execute on resolve_feed_token(text, text, timestamptz).`,
         `Database role ${role} lacks execute on resolve_installed_commerce_tenant(text, uuid).`,
+        `Database role ${role} lacks execute on resolve_installed_shopify_tenant(text).`,
+        `Database role ${role} lacks execute on shared_readable_products().`,
         `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
       ]);
       await client.query("reset role");
       await client.query(
         `grant execute on function resolve_feed_token(text, text, timestamptz),
-           resolve_installed_commerce_tenant(text, uuid) to ${role}`,
+           resolve_installed_commerce_tenant(text, uuid), resolve_installed_shopify_tenant(text),
+           shared_readable_products() to ${role}`,
       );
       await client.query(`set role ${role}`);
       expect(await databaseRoleProblems(client, { video: false })).toEqual([]);

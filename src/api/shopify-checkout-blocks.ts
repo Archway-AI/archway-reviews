@@ -3,8 +3,6 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { verifyShopifySessionToken } from "../domain/shopify-session-token.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
-import { withTenantTransaction } from "../store/db.ts";
-import { findTenantIdByHostShop } from "../store/requests.ts";
 
 export interface ShopifyCheckoutBlocksHandlerDeps {
   cro: CheckoutCroService;
@@ -43,19 +41,11 @@ async function readBody(request: Request) {
 }
 
 async function installedTenant(pool: pg.Pool, shopDomain: string) {
-  const tenantId = await findTenantIdByHostShop(pool, "shopify", shopDomain);
-  if (!tenantId) return;
-  // Shop lookup alone also matches provisioned and formerly installed tenants.
-  return withTenantTransaction(pool, tenantId, async (db) => {
-    const result = await db.query(
-      `select 1 from host_install i join tenant t on t.id = i.tenant_id
-       where i.tenant_id = $1 and i.host = 'shopify' and lower(i.shop_domain) = $2
-         and i.install_state = 'installed' and i.uninstalled_at is null
-         and t.uninstalled_at is null`,
-      [tenantId, shopDomain],
-    );
-    return result.rowCount ? tenantId : undefined;
-  });
+  const { rows } = await pool.query<{ tenantId: string | null }>(
+    `select public.resolve_installed_shopify_tenant($1) as "tenantId"`,
+    [shopDomain],
+  );
+  return rows[0]?.tenantId ?? undefined;
 }
 
 export function createShopifyCheckoutBlocksHandler(deps: ShopifyCheckoutBlocksHandlerDeps) {

@@ -432,6 +432,191 @@ describe("migration 0023 and scripts/grant-app-role.sql", () => {
     expect(byUuid.rows).toEqual([{ tenant_id: commerce.id }]);
   });
 
+  it("pins the 0025 SECURITY DEFINER functions: no PUBLIC execute, a fixed search path and row_security=off", async () => {
+    const { rows } = await w.pool.query(
+      `select p.proname as name, p.prosecdef as definer, p.provolatile as volatility,
+              p.proconfig as config,
+              has_function_privilege('public', p.oid, 'execute') as "publicExecute",
+              has_function_privilege('reviews_app', p.oid, 'execute') as "appExecute"
+       from pg_proc p
+       where p.oid in (
+         'public.shared_readable_products()'::regprocedure,
+         'public.resolve_installed_shopify_tenant(text)'::regprocedure
+       )
+       order by p.proname`,
+    );
+    expect(rows).toEqual(
+      ["resolve_installed_shopify_tenant", "shared_readable_products"].map((name) => ({
+        name,
+        definer: true,
+        volatility: "s",
+        config: ["search_path=pg_catalog, public, pg_temp", "row_security=off"],
+        publicExecute: false,
+        appExecute: true,
+      })),
+    );
+  });
+
+  it("opens to reviews_app only the published reviews of products in a share its tenant accepted from an active owner", async () => {
+    const { id: owner } = await w.tenant();
+    const { id: target } = await w.tenant();
+    const { id: stranger } = await w.tenant();
+    const shared = await publishedReview(owner, "share-open");
+    const unshared = await publishedReview(owner, "share-closed");
+    const { reviewId: pending } = await w.core.submitReview(
+      owner,
+      reviewInput({
+        subject: { kind: "product", productId: "prod-share-open" },
+        author: { customerId: "cust-share-pending", displayName: "Buyer pending" },
+        order: { orderId: "order-share-pending", lineItemId: "li-share-pending" },
+      }),
+    );
+    const ownerGroups = createProductGroupService({ pool: w.pool, clock: w.clock });
+    const appGroups = createProductGroupService({ pool: restricted, clock: w.clock });
+    await ownerGroups.upsertGroup(owner, { groupKey: "open", scope: "bundle", title: "Open" });
+    await ownerGroups.addMembers(owner, "open", [{ productId: "prod-share-open" }]);
+    const share = await ownerGroups.grantShare(owner, {
+      groupKey: "open",
+      targetTenantId: target,
+      targetProductId: "target-sku",
+    });
+
+    const read = (tenantId: string) =>
+      withTenantTransaction(restricted, tenantId, async (db) => ({
+        products: (
+          await db.query<{ owner_tenant_id: string; product_id: string }>(
+            "select owner_tenant_id, product_id from public.shared_readable_products()",
+          )
+        ).rows,
+        reviews: (
+          await db.query<{ id: string }>("select id from review where tenant_id = $1", [owner])
+        ).rows.map((row) => row.id),
+        revisions: (
+          await db.query<{ review_id: string }>(
+            "select review_id from review_revision where tenant_id = $1",
+            [owner],
+          )
+        ).rows.map((row) => row.review_id),
+      }));
+    const nothing = { products: [], reviews: [], revisions: [] };
+
+    expect(await read(target)).toEqual(nothing);
+    await appGroups.acceptShare(target, share.id);
+    expect(await read(target)).toEqual({
+      products: [{ owner_tenant_id: owner, product_id: "prod-share-open" }],
+      reviews: [shared],
+      revisions: [shared],
+    });
+    expect(await read(stranger)).toEqual(nothing);
+    const anonymous = await restricted.query(
+      "select (select count(*)::int from public.shared_readable_products()) as products, (select count(*)::int from review) as reviews",
+    );
+    expect(anonymous.rows).toEqual([{ products: 0, reviews: 0 }]);
+    const own = await read(owner);
+    expect(own.products).toEqual([]);
+    expect(own.reviews.toSorted()).toEqual([shared, unshared, pending].toSorted());
+
+    const shadowed = await withTenantTransaction(restricted, stranger, async (db) => {
+      await db.query(
+        `create temp table product_review_group_share
+           (owner_tenant_id uuid, group_id uuid, target_tenant_id uuid, status text)
+         on commit drop`,
+      );
+      await db.query(
+        `insert into pg_temp.product_review_group_share
+         select tenant_id, id, $1, 'accepted' from product_review_group`,
+        [stranger],
+      );
+      const { rows } = await db.query("select * from public.shared_readable_products()");
+      return rows;
+    });
+    expect(shadowed).toEqual([]);
+
+    await w.pool.query("update tenant set redact_requested_at = now() where id = $1", [owner]);
+    expect(await read(target)).toEqual(nothing);
+    await w.pool.query("update tenant set redact_requested_at = null where id = $1", [owner]);
+    expect((await read(target)).reviews).toEqual([shared]);
+    await appGroups.revokeIncomingShare(target, share.id);
+    expect(await read(target)).toEqual(nothing);
+  });
+
+  it("resolves a Shopify shop to its tenant in one call only while the shop is installed and the tenant active", async () => {
+    const tag = randomUUID().slice(0, 8);
+    const shop = `Shop-${tag}.myshopify.com`;
+    const installed = await w.core.createTenant({ host: "shopify", shopKey: shop });
+    const never = await w.core.createTenant({
+      host: "shopify",
+      shopKey: `never-${tag}.myshopify.com`,
+    });
+    const removed = await w.core.createTenant({
+      host: "shopify",
+      shopKey: `removed-${tag}.myshopify.com`,
+    });
+    const commerce = await w.core.createTenant({ host: "commerce", shopKey: `org-${tag}` });
+    const install = (tenantId: string, host: string, domain: string, state: string) =>
+      withTenantTransaction(w.pool, tenantId, (db) =>
+        db.query(
+          `insert into host_install
+             (tenant_id, host, shop_domain, install_state, installed_at, updated_at, uninstalled_at)
+           values ($1, $2, $3, $4, now(), now(), case when $4 = 'installed' then null else now() end)`,
+          [tenantId, host, domain, state],
+        ),
+      );
+    await install(installed.id, "shopify", shop.toLowerCase(), "installed");
+    await install(removed.id, "shopify", `removed-${tag}.myshopify.com`, "uninstalled");
+    await install(commerce.id, "commerce", `org-${tag}`, "installed");
+
+    const resolve = async (domain: string) =>
+      (
+        await restricted.query<{ tenantId: string | null }>(
+          `select public.resolve_installed_shopify_tenant($1) as "tenantId"`,
+          [domain],
+        )
+      ).rows[0]?.tenantId;
+
+    expect((await restricted.query("select 1 from host_install")).rowCount).toBe(0);
+    expect(await resolve(shop.toLowerCase())).toBe(installed.id);
+    expect(await resolve(shop.toUpperCase())).toBe(installed.id);
+    expect(await resolve(`never-${tag}.myshopify.com`)).toBeNull();
+    expect(await resolve(`removed-${tag}.myshopify.com`)).toBeNull();
+    expect(await resolve(`org-${tag}`)).toBeNull();
+    expect(await resolve("unknown.myshopify.com")).toBeNull();
+    expect(never.id).not.toBe(installed.id);
+
+    const client = await restricted.connect();
+    try {
+      await client.query("begin");
+      await client.query(
+        `create temp table host_install
+           (tenant_id uuid, host text, shop_domain text, install_state text, uninstalled_at timestamptz)
+         on commit drop`,
+      );
+      await client.query(
+        "insert into pg_temp.host_install values ($1, 'shopify', $2, 'installed', null)",
+        [never.id, `never-${tag}.myshopify.com`],
+      );
+      const forged = await client.query(
+        `select public.resolve_installed_shopify_tenant($1) as "tenantId"`,
+        [`never-${tag}.myshopify.com`],
+      );
+      expect(forged.rows).toEqual([{ tenantId: null }]);
+    } finally {
+      await client.query("rollback");
+      client.release();
+    }
+
+    for (const column of ["redact_requested_at", "uninstalled_at"]) {
+      await w.pool.query(`update tenant set ${column} = now() where id = $1`, [installed.id]);
+      expect(await resolve(shop), column).toBeNull();
+      if (column === "redact_requested_at") {
+        await w.pool.query("update tenant set redact_requested_at = null where id = $1", [
+          installed.id,
+        ]);
+        expect(await resolve(shop)).toBe(installed.id);
+      }
+    }
+  });
+
   it("drops the unhardened reviews_append_only()", async () => {
     const { rows } = await w.pool.query(
       `select to_regprocedure('public.reviews_append_only()') as legacy,

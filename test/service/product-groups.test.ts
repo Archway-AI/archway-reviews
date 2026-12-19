@@ -1,4 +1,6 @@
+import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { planNodes } from "../../scripts/loadtest/explain.ts";
 import {
   parseProductGroupInput,
   parseProductGroupMemberInput,
@@ -13,6 +15,9 @@ import {
   querySharedProductReviews,
 } from "../../src/store/product-groups.ts";
 import { createWorld, lead, MINUTE, reviewInput, type World } from "../support/world.ts";
+
+const scansOf = (plan: Record<string, unknown>[], relation: string) =>
+  plan.filter((node) => node["Relation Name"] === relation);
 
 describe("Product review groups: SKU families, bundles and multi-store sharing (R6)", () => {
   let w: World;
@@ -236,6 +241,130 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     });
   });
 
+  it("matches a revision-joined reference across shares, siblings and overlapping groups, and reads revisions only for the page", async () => {
+    const { id: owner } = await w.tenant("parity-owner.myshopify.com");
+    const { id: target } = await w.tenant("parity-target.myshopify.com");
+    await seedReview(owner, "a1", 5);
+    await seedReview(owner, "a1", 1, { verified: false });
+    await seedReview(owner, "a2", 4);
+    await seedReview(owner, "a3", 2);
+    await seedReview(target, "t1", 3);
+    await seedReview(target, "t1-sibling", 5, { verified: false });
+    await seedReview(owner, "a1", 5, { outcome: "pending" });
+    await seedReview(owner, "a2", 5, { outcome: "reject" });
+    await seedReview(owner, "a-unshared", 1);
+    await seedReview(target, "t-unrelated", 1);
+
+    await groups.upsertGroup(owner, { groupKey: "family", scope: "sku_family", title: "Family" });
+    await groups.addMembers(owner, "family", [{ productId: "a1" }, { productId: "a2" }]);
+    await groups.upsertGroup(owner, { groupKey: "bundle", scope: "bundle", title: "Bundle" });
+    await groups.addMembers(owner, "bundle", [{ productId: "a2" }, { productId: "a3" }]);
+    await groups.upsertGroup(target, { groupKey: "own", scope: "sku_family", title: "Own" });
+    await groups.addMembers(target, "own", [{ productId: "t1" }, { productId: "t1-sibling" }]);
+    for (const groupKey of ["family", "bundle"]) {
+      const share = await groups.grantShare(owner, {
+        groupKey,
+        targetTenantId: target,
+        targetProductId: "t1",
+      });
+      await groups.acceptShare(target, share.id);
+    }
+
+    const { rows: reference } = await w.pool.query<{
+      id: string;
+      sourceTenantId: string;
+      sourceProductId: string;
+      rating: number;
+      title: string;
+      body: string;
+      verifiedBuyer: boolean;
+    }>(
+      `select r.id, r.tenant_id as "sourceTenantId", r.product_id as "sourceProductId",
+              v.rating, v.title, v.body,
+              (r.app_verification_status = 'verified_buyer') as "verifiedBuyer"
+       from review r
+       join review_revision v on v.review_id = r.id and v.n = r.published_revision
+       where r.state = 'published' and r.subject_kind = 'product'
+         and ((r.tenant_id = $1 and r.product_id in ('a1', 'a2', 'a3'))
+           or (r.tenant_id = $2 and r.product_id in ('t1', 't1-sibling')))
+       order by r.published_at desc nulls last, r.id desc`,
+      [owner, target],
+    );
+    expect(reference.map((row) => row.rating).toSorted()).toEqual([1, 2, 3, 4, 5, 5]);
+
+    const verified = reference.filter((row) => row.verifiedBuyer);
+    const sum = (rows: typeof reference) => rows.reduce((total, row) => total + row.rating, 0);
+    expect(await groups.rollup(target, "t1")).toEqual({
+      productId: "t1",
+      groupKeys: ["bundle", "family", "own"],
+      publishedCount: 6,
+      verifiedCount: 4,
+      averageRating: sum(reference) / 6,
+      verifiedAverageRating: sum(verified) / 4,
+      histogram: { 1: 1, 2: 1, 3: 1, 4: 1, 5: 2 },
+      includesCrossStoreShares: true,
+    });
+
+    const all = await groups.sharedReviews(target, "t1");
+    expect(
+      all.map(({ id, sourceTenantId, sourceProductId, rating, title, body, verifiedBuyer }) => ({
+        id,
+        sourceTenantId,
+        sourceProductId,
+        rating,
+        title,
+        body,
+        verifiedBuyer,
+      })),
+    ).toEqual(reference);
+    expect(all.map((item) => [item.sourceProductId, item.isSharedFromSibling])).toEqual(
+      reference.map((row) => [row.sourceProductId, row.sourceProductId === "t1-sibling"]),
+    );
+    expect(all.map((item) => item.isCrossStoreShare)).toEqual(
+      reference.map((row) => row.sourceTenantId === owner),
+    );
+    const paged = [];
+    for (const offset of [0, 2, 4, 6]) {
+      paged.push(...(await groups.sharedReviews(target, "t1", { limit: 2, offset })));
+    }
+    expect(paged).toEqual(all);
+
+    const client = await w.pool.connect();
+    try {
+      await client.query("begin");
+      await client.query("set local enable_seqscan = off");
+      await client.query("select set_config('app.tenant_id', $1, true)", [target]);
+      const plans: Record<string, unknown>[][] = [];
+      const explaining = {
+        async query(text: string, values?: unknown[]) {
+          const { rows } = await client.query<{
+            "QUERY PLAN": [{ Plan: Record<string, unknown> }];
+          }>(`explain (analyze, format json) ${text}`, values);
+          const root = rows[0]?.["QUERY PLAN"][0]?.Plan;
+          plans.push(root ? [...planNodes(root)] : []);
+          return { rows: [], rowCount: 0 };
+        },
+      } as unknown as Pick<pg.PoolClient, "query">;
+      await queryProductGroupRollup(explaining, target, "t1");
+      await querySharedProductReviews(explaining, target, "t1", { limit: 2 });
+      const [rollupPlan = [], pagePlan = []] = plans;
+      expect(scansOf(rollupPlan, "review").length).toBeGreaterThan(0);
+      expect(scansOf(rollupPlan, "review_revision")).toEqual([]);
+
+      const revisionReads = scansOf(pagePlan, "review_revision");
+      expect(revisionReads.map((node) => node["Node Type"])).toEqual(["Index Scan"]);
+      expect(
+        revisionReads.map((node) => Number(node["Actual Rows"]) * Number(node["Actual Loops"])),
+      ).toEqual([2]);
+      for (const node of [...scansOf(rollupPlan, "review"), ...scansOf(pagePlan, "review")]) {
+        expect(node["Node Type"]).not.toBe("Seq Scan");
+      }
+    } finally {
+      await client.query("rollback").catch(() => {});
+      client.release();
+    }
+  });
+
   it("shares a group to a sister storefront's product, and revoking removes it at once", async () => {
     const { id: a } = await w.tenant("brand-us.myshopify.com");
     const { id: b } = await w.tenant("brand-uk.myshopify.com");
@@ -420,6 +549,7 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
          to ${role}`,
       );
       await client.query(`grant select on review, review_revision, tenant to ${role}`);
+      await client.query(`grant execute on function public.shared_readable_products() to ${role}`);
 
       async function asTenant<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
         await client.query("begin");

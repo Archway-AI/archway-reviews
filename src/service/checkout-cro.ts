@@ -1,5 +1,5 @@
 import type pg from "pg";
-import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
+import { allowsCapability, type TenantEntitlements } from "../domain/billing.ts";
 import {
   assignExperimentVariant,
   buildCheckoutBlockViewedEvent,
@@ -34,7 +34,7 @@ import {
   refreshDailyRollupsSql,
   refreshStoreRatingSummary,
 } from "../store/checkout-cro.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import type { ReviewCore } from "./review-core.ts";
 
@@ -65,7 +65,8 @@ export interface CheckoutCroServiceDeps {
   readonly tenantSecret: (tenantId: string) => string;
   /** Optional sink forwarding canonical `archway.event.v1` events to `archway-pixel` / `archway-attribution`. */
   readonly onEvent?: (event: CanonicalCroEvent) => void | Promise<void>;
-  readonly getEntitlements?: GetEntitlements;
+  /** Called with the render transaction's client, so the plan check needs no second connection. */
+  readonly getEntitlements?: (tenantId: string, db: Db) => Promise<TenantEntitlements>;
 }
 
 export interface CheckoutCroService {
@@ -97,13 +98,11 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     async renderBlocks(tenantId, rawRequest) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       const req = parseCheckoutBlockRenderRequest(rawRequest);
-      if (!allowsCapability(await getEntitlements?.(tenantId), "checkoutCro")) {
-        return { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
-      }
       const started = performance.now();
       const now = clock.now();
 
       const outcome = await withTenantTransaction(pool, tenantId, async (db) => {
+        if (!allowsCapability(await getEntitlements?.(tenantId, db), "checkoutCro")) return null;
         const snapshot = await readRenderContext(db, tenantId, req.cartToken);
         if (!snapshot) throw new ReviewError("not_found");
         const { checkoutCro } = snapshot.profile;
@@ -244,6 +243,7 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
         return { blocks, activeExperimentMeta, newExposure };
       });
 
+      if (!outcome) return { blocks: [], meta: { slot: req.slot, renderMs: 0 } };
       const renderMs = Math.round((performance.now() - started) * 100) / 100;
       if (
         onEvent &&

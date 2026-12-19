@@ -12,7 +12,7 @@ import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { feedTransition, type FeedEvent } from "../domain/feed.ts";
 import {
-  computeIntegrity,
+  computeIntegrityFromGroups,
   type IntegrityOptions,
   type IntegrityReport,
 } from "../domain/integrity.ts";
@@ -82,7 +82,7 @@ import {
   queueRow,
   queueRows,
   erasedAt,
-  integrityRows,
+  integrityGroupStats,
   overdueCandidates,
   reviewForDecidedView,
   revisionWithRating,
@@ -2028,9 +2028,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async integrityReport(tenantId, window, options) {
-      return ttx(tenantId, async (db) =>
-        computeIntegrity(await integrityRows(db, tenantId, window), options),
-      );
+      const { low, high } = await ttx(tenantId, (db) => integrityGroupStats(db, tenantId, window));
+      return computeIntegrityFromGroups(low, high, options);
     },
 
     outbox: (tenantId, options) => ttx(tenantId, (db) => listOutbox(db, tenantId, options)),

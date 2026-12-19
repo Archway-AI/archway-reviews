@@ -1,4 +1,9 @@
-import type { IntegrityRow } from "../domain/integrity.ts";
+import {
+  groupStats,
+  type GroupCounts,
+  type GroupStats,
+  type IntegrityRow,
+} from "../domain/integrity.ts";
 import type { PublicationState } from "../domain/publication.ts";
 import type { ScreeningState } from "../domain/screening.ts";
 import type { FlagView, MediaStatus, ModerationMediaView } from "../domain/views.ts";
@@ -207,13 +212,7 @@ export async function erasedAt(
   return rows[0]?.erasedAt ?? null;
 }
 
-export async function integrityRows(
-  db: Pick<Db, "query">,
-  tenantId: string,
-  window: { from: Date; to: Date },
-): Promise<IntegrityRow[]> {
-  const { rows } = await db.query<IntegrityRow>(
-    `with moderation as not materialized (
+const INTEGRITY_INCLUDED = `with moderation as not materialized (
        select review_id, revision_n, action, actor_kind, at, seq
        from decision
        where tenant_id = $1 and actor_kind in ('person', 'rule')
@@ -223,12 +222,9 @@ export async function integrityRows(
        where tenant_id = $1 and submitted_at >= $2 and submitted_at < $3
        union
        select review_id, revision_n from moderation where at >= $2 and at < $3
-     )
-     select r.id as "reviewId", coalesce(v.rating, 0) as rating, v.submitted_at as "submittedAt", (r.state = 'erased') as erased,
-       d.first_at as "firstDecisionAt",
-       case when d.action in ('publish', 'revert') and not (r.state = 'unpublished' and v.n = r.published_revision)
-         then d.actor_kind end as "publishedBy"
-     from included i
+     )`;
+
+const INTEGRITY_FROM = `from included i
      join review r on r.id = i.review_id
      join review_revision v on v.review_id = i.review_id and v.n = i.n
      left join lateral (
@@ -238,8 +234,54 @@ export async function integrityRows(
        order by (action = 'publish') desc, seq desc limit 1
      ) d on true
      where r.tenant_id = $1 and r.state <> 'received'
-       and (d.first_at is not null or v.n = r.current_revision)`,
+       and (d.first_at is not null or v.n = r.current_revision)`;
+
+const PUBLISHED_BY = `case when d.action in ('publish', 'revert') and not (r.state = 'unpublished' and v.n = r.published_revision)
+  then d.actor_kind end`;
+
+export async function integrityRows(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  window: { from: Date; to: Date },
+): Promise<IntegrityRow[]> {
+  const { rows } = await db.query<IntegrityRow>(
+    `${INTEGRITY_INCLUDED}
+     select r.id as "reviewId", coalesce(v.rating, 0) as rating, v.submitted_at as "submittedAt", (r.state = 'erased') as erased,
+       d.first_at as "firstDecisionAt", ${PUBLISHED_BY} as "publishedBy"
+     ${INTEGRITY_FROM}`,
     [tenantId, window.from, window.to],
   );
   return rows;
+}
+
+export async function integrityGroupStats(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  window: { from: Date; to: Date },
+): Promise<{ low: GroupStats; high: GroupStats }> {
+  const { rows } = await db.query<GroupCounts & { high: boolean }>(
+    `${INTEGRITY_INCLUDED}
+     select coalesce(v.rating, 0) >= 4 as high,
+       count(*)::int as total,
+       count(d.first_at)::int as decided,
+       count(${PUBLISHED_BY})::int as published,
+       (count(*) filter (where ${PUBLISHED_BY} = 'rule'))::int as "byRule",
+       percentile_cont(0.5) within group (order by (
+         floor(extract(epoch from d.first_at) * 1000) - floor(extract(epoch from v.submitted_at) * 1000)
+       )::float8) as "medianDecisionMs"
+     ${INTEGRITY_FROM} and r.state <> 'erased'
+     group by 1`,
+    [tenantId, window.from, window.to],
+  );
+  const group = (high: boolean) =>
+    groupStats(
+      rows.find((row) => row.high === high) ?? {
+        total: 0,
+        decided: 0,
+        published: 0,
+        byRule: 0,
+        medianDecisionMs: null,
+      },
+    );
+  return { low: group(false), high: group(true) };
 }
