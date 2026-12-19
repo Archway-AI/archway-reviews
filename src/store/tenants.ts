@@ -58,21 +58,52 @@ export async function lockTenant(db: Db, tenantId: string): Promise<boolean> {
   return (rowCount ?? 0) > 0;
 }
 
-/** Lock the lifecycle through the write. A pending redaction takes precedence over uninstall. */
-export async function lockTenantState(
+export type TenantState = "active" | "uninstalled" | "redacting";
+
+/**
+ * The tenant's `lifecycle_generation`, as PostgreSQL's bigint text, read without a lock. It
+ * rises each time the tenant is uninstalled, asked to redact, redacted or reinstalled. Read it
+ * before a wait and compare it with `lockTenantStateWithGeneration` after.
+ */
+export async function readTenantLifecycleGeneration(
+  db: Pick<Db, "query">,
+  tenantId: string,
+): Promise<string | undefined> {
+  const { rows } = await db.query<{ lifecycleGeneration: string }>(
+    `select lifecycle_generation as "lifecycleGeneration" from tenant where id = $1`,
+    [tenantId],
+  );
+  return rows[0]?.lifecycleGeneration;
+}
+
+/**
+ * Lock the lifecycle through the write. A pending redaction takes precedence over uninstall.
+ * An "active" tenant with the generation that was read before a wait went through no uninstall,
+ * redaction or reinstall during it.
+ */
+export async function lockTenantStateWithGeneration(
   db: Db,
   tenantId: string,
-): Promise<"active" | "uninstalled" | "redacting" | undefined> {
-  const { rows } = await db.query<{ uninstalled: boolean; redacting: boolean }>(
+): Promise<{ readonly state: TenantState; readonly lifecycleGeneration: string } | undefined> {
+  const { rows } = await db.query<{
+    uninstalled: boolean;
+    redacting: boolean;
+    lifecycleGeneration: string;
+  }>(
     `select uninstalled_at is not null as uninstalled,
-            (redact_requested_at is not null or redacted_at is not null) as redacting
+            (redact_requested_at is not null or redacted_at is not null) as redacting,
+            lifecycle_generation as "lifecycleGeneration"
      from tenant where id = $1 for share`,
     [tenantId],
   );
   const row = rows[0];
   if (!row) return undefined;
-  if (row.redacting) return "redacting";
-  return row.uninstalled ? "uninstalled" : "active";
+  const state = row.redacting ? "redacting" : row.uninstalled ? "uninstalled" : "active";
+  return { state, lifecycleGeneration: row.lifecycleGeneration };
+}
+
+export async function lockTenantState(db: Db, tenantId: string): Promise<TenantState | undefined> {
+  return (await lockTenantStateWithGeneration(db, tenantId))?.state;
 }
 
 export async function lockTenantLifecycle(

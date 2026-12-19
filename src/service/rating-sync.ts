@@ -3,7 +3,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { DEFAULT_OUTBOX_LIST_LIMIT, maxOpenOutboxId, type OutboxJob } from "../store/outbox.ts";
 import { productSummary } from "../store/public.ts";
-import { lockTenantState } from "../store/tenants.ts";
+import { lockTenantStateWithGeneration, readTenantLifecycleGeneration } from "../store/tenants.ts";
 import { createProductQueue } from "./product-queue.ts";
 import type { ReviewCore } from "./review-core.ts";
 
@@ -48,8 +48,9 @@ export interface RatingSyncService {
    * Reads the live published summary, writes it to the host, and only then records the receipt
    * (`product_rating_sync_state`, `rating_sync_log`). Serialized per (tenant, product) so a stale
    * summary can never overwrite a newer one at the host. Without `writeHostMetafields` nothing
-   * is recorded as synced. A tenant that was uninstalled or redacted while the host write was in
-   * flight gets no receipt, so a late host response cannot write rows back after redaction.
+   * is recorded as synced. A tenant that was uninstalled, redacted or reinstalled while the host
+   * write was in flight gets no receipt, so a late host response cannot write rows back after
+   * redaction. The host write holds no tenant row lock.
    */
   syncProductRating(tenantId: string, productId: string): Promise<HostMetafieldWritePayload>;
   /**
@@ -134,6 +135,7 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
           [tenantId, productId],
         );
         const now = clock.now();
+        const generationBeforeHostWrite = await readTenantLifecycleGeneration(db, tenantId);
         const summary = await productSummary(db, tenantId, productId);
         const payload: HostMetafieldWritePayload = {
           tenantId,
@@ -143,7 +145,11 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         };
         if (deps.writeHostMetafields) {
           await deps.writeHostMetafields(payload);
-          if ((await lockTenantState(db, tenantId)) === "active") {
+          const current = await lockTenantStateWithGeneration(db, tenantId);
+          if (
+            current?.state === "active" &&
+            current.lifecycleGeneration === generationBeforeHostWrite
+          ) {
             await recordSyncReceipt(db, payload, now);
           }
         }

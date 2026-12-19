@@ -32,8 +32,33 @@ const SINGLE_STATEMENT_FUNCTIONS = [
   "fetch_published_questions(uuid, text, int, int)",
   "read_checkout_cro_bundle(uuid, text, text[])",
   "read_shopify_checkout_cro_bundle(text, text, text[])",
-  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz)",
+  "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text)",
 ];
+
+const PILOT_PROFILE = parseProfile(
+  JSON.parse(
+    readFileSync(
+      new URL("../../examples/magic-story-pilot.reviews-profile.json", import.meta.url),
+      "utf8",
+    ),
+  ),
+);
+
+const RUNBOOK_SQL = [
+  ...readFileSync(new URL("../../docs/pilot-cutover-runbook.md", import.meta.url), "utf8").matchAll(
+    /```sql\n([\s\S]*?)```/g,
+  ),
+].flatMap((block) => block[1] ?? []);
+
+/** The one SQL block of the cutover runbook that starts with `opening`. */
+function runbookSql(opening: string): string {
+  const blocks = RUNBOOK_SQL.filter((sql) => sql.startsWith(opening));
+  const [sql] = blocks;
+  if (sql === undefined || blocks.length !== 1) {
+    throw new Error(`The runbook holds ${blocks.length} SQL blocks that start with "${opening}".`);
+  }
+  return sql;
+}
 
 const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
 const MIGRATION_0026 = "0026_product_rating_summary_and_single_rtt.sql";
@@ -74,14 +99,14 @@ const TENANT_SCOPED_CALLS: readonly {
     by: "tenant",
     sql: `select * from public.assign_checkout_cro_variant(
             $1, 'scope-lock', 'scope-exp', 'scope-cart', null, '{}',
-            'before_express_checkout', 'USD', 0, now())`,
+            'before_express_checkout', 'USD', 0, now(), 1)`,
   },
   {
     name: "assign_checkout_cro_variant with a candidate",
     by: "tenant",
     sql: `select * from public.assign_checkout_cro_variant(
             $1, 'scope-lock', 'scope-exp', 'scope-cart', 'v1', '{v1}',
-            'before_express_checkout', 'USD', 0, now())`,
+            'before_express_checkout', 'USD', 0, now(), 1)`,
   },
   {
     name: "read_shopify_checkout_cro_bundle",
@@ -205,10 +230,48 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
   }
 
   async function uninstall(tenantId: string) {
+    await w.pool.query(
+      `update host_install set install_state = 'uninstalled', uninstalled_at = $2, updated_at = $2
+       where tenant_id = $1`,
+      [tenantId, w.clock.now()],
+    );
     await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
       tenantId,
       w.clock.now(),
     ]);
+  }
+
+  /** Replays the statements of a reinstall: the tenant's flags are cleared and its shop is installed. */
+  async function reinstall(tenantId: string) {
+    await w.pool.query(
+      `update tenant set uninstalled_at = null, redact_requested_at = null, redacted_at = null
+       where id = $1`,
+      [tenantId],
+    );
+    await w.pool.query(
+      `insert into host_install (tenant_id, host, shop_domain, installed_at, updated_at)
+       select id, 'shopify', shop_key, $2, $2 from tenant where id = $1
+       on conflict (tenant_id) do update set
+         install_state = 'installed', uninstalled_at = null, updated_at = excluded.updated_at`,
+      [tenantId, w.clock.now()],
+    );
+  }
+
+  async function syncStateRows(tenantId: string) {
+    const { rows } = await w.pool.query<{ syncedValue: string | null; synced: boolean }>(
+      `select synced_value as "syncedValue", synced_at is not null as synced
+       from product_rating_sync_state where tenant_id = $1`,
+      [tenantId],
+    );
+    return rows;
+  }
+
+  async function exposureCount(tenantId: string) {
+    const { rows } = await w.pool.query<{ exposures: number }>(
+      "select count(*)::int as exposures from checkout_cro_exposure where tenant_id = $1",
+      [tenantId],
+    );
+    return rows[0]?.exposures;
   }
 
   /** Runs `shop/redact` one review at a time, as a worker that is resumed after each batch. */
@@ -748,15 +811,7 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     const shopKey = "rtt-commerce.example.com";
     const tenantSecret = "r".repeat(64);
     const tenant = await w.core.createTenant({ host: "commerce", shopKey });
-    const baseProfile = parseProfile(
-      JSON.parse(
-        readFileSync(
-          new URL("../../examples/magic-story-pilot.reviews-profile.json", import.meta.url),
-          "utf8",
-        ),
-      ),
-    );
-    const profile = { ...baseProfile, host: { ...baseProfile.host, shopDomain: shopKey } };
+    const profile = { ...PILOT_PROFILE, host: { ...PILOT_PROFILE.host, shopDomain: shopKey } };
     const plan = await w.core.planProfile(tenant.id, profile);
     await w.core.applyProfile(tenant.id, profile, plan, lead);
 
@@ -992,45 +1047,307 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
     await expectNoDrift();
   });
 
-  it("writes no sync receipt when the tenant is redacted while the host write is in flight", async () => {
-    const tenantId = (await w.tenant()).id;
-    await published(tenantId, "late-sync", 5);
-    const hostCalled = deferred();
-    const hostAnswers = deferred();
-    const sync = createRatingSyncService({
-      pool: app,
-      clock: w.clock,
-      core,
-      writeHostMetafields: async () => {
-        hostCalled.resolve();
-        await hostAnswers.promise;
-      },
-    });
-    const receiptRows = async () => {
-      const { rows } = await w.pool.query<{ summary: number; syncState: number; log: number }>(
-        `select
+  it.each([
+    ["redacted", false],
+    ["redacted and then reinstalled", true],
+  ] as const)(
+    "writes no sync receipt when the tenant is %s while the host write is in flight",
+    async (_lifecycle, reinstalled) => {
+      const tenantId = (await w.tenant()).id;
+      await published(tenantId, "late-sync", 5);
+      const hostCalled = deferred();
+      const hostAnswers = deferred();
+      const sync = createRatingSyncService({
+        pool: app,
+        clock: w.clock,
+        core,
+        writeHostMetafields: async () => {
+          hostCalled.resolve();
+          await hostAnswers.promise;
+        },
+      });
+      const receiptRows = async () => {
+        const { rows } = await w.pool.query<{ summary: number; syncState: number; log: number }>(
+          `select
            (select count(*)::int from product_rating_summary where tenant_id = $1) as summary,
            (select count(*)::int from product_rating_sync_state where tenant_id = $1) as "syncState",
            (select count(*)::int from rating_sync_log where tenant_id = $1) as log`,
-        [tenantId],
+          [tenantId],
+        );
+        return rows[0];
+      };
+
+      const syncing = sync.syncProductRating(tenantId, "late-sync");
+      await hostCalled.promise;
+      await uninstall(tenantId);
+      expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+      expect(await redactInBatchesOfOne(tenantId)).toBe(true);
+      const redacted = await redactedAt(tenantId);
+      expect(redacted).toBeInstanceOf(Date);
+      expect(await receiptRows()).toEqual({ summary: 0, syncState: 0, log: 0 });
+      if (reinstalled) await reinstall(tenantId);
+
+      hostAnswers.resolve();
+      await expect(syncing).resolves.toMatchObject({ productId: "late-sync", ratingCount: 1 });
+      expect(await receiptRows()).toEqual({ summary: 0, syncState: 0, log: 0 });
+      expect(await redactedAt(tenantId)).toEqual(reinstalled ? null : redacted);
+    },
+  );
+
+  it("raises lifecycle_generation once per uninstall, redaction request, redaction and reinstall, and for no other update", async () => {
+    const tenantId = (await w.tenant()).id;
+    const frozen = w.clock.now();
+    const generationAfter = async (assignments: string, params: readonly unknown[] = []) => {
+      const { rows } = await w.pool.query<{ generation: string }>(
+        `update tenant set ${assignments} where id = $1
+         returning lifecycle_generation as generation`,
+        [tenantId, ...params],
       );
-      return rows[0];
+      return rows[0]?.generation;
     };
+    const reinstalled = "uninstalled_at = null, redact_requested_at = null, redacted_at = null";
 
-    const syncing = sync.syncProductRating(tenantId, "late-sync");
-    await hostCalled.promise;
-    await uninstall(tenantId);
-    expect(await core.requestTenantRedaction(tenantId)).toBe(true);
-    expect(await redactInBatchesOfOne(tenantId)).toBe(true);
-    const redacted = await redactedAt(tenantId);
-    expect(redacted).toBeInstanceOf(Date);
-    expect(await receiptRows()).toEqual({ summary: 0, syncState: 0, log: 0 });
+    expect(await generationAfter("shop_key = shop_key")).toBe("1");
+    expect(await generationAfter("uninstalled_at = $2", [frozen])).toBe("2");
+    expect(await generationAfter("uninstalled_at = $2", [frozen])).toBe("2");
+    expect(await generationAfter("redact_requested_at = $2", [frozen])).toBe("3");
+    expect(await generationAfter("redacted_at = $2", [frozen])).toBe("4");
+    expect(await generationAfter(reinstalled)).toBe("5");
+    expect(await generationAfter(reinstalled)).toBe("5");
+    expect(await generationAfter("uninstalled_at = $2", [frozen])).toBe("6");
 
-    hostAnswers.resolve();
-    await expect(syncing).resolves.toMatchObject({ productId: "late-sync", ratingCount: 1 });
-    expect(await receiptRows()).toEqual({ summary: 0, syncState: 0, log: 0 });
-    expect(await redactedAt(tenantId)).toEqual(redacted);
+    const functions = await w.pool.query<{ definer: boolean; publicExecute: boolean }>(
+      `select p.prosecdef as definer,
+         has_function_privilege('public', p.oid, 'execute') as "publicExecute"
+       from pg_proc p
+       where p.oid in (
+         'public.reviews_tenant_bump_lifecycle_generation()'::regprocedure,
+         'public.reviews_tenant_redacted_clear_sync_state()'::regprocedure
+       )`,
+    );
+    expect(functions.rows).toEqual([
+      { definer: false, publicExecute: false },
+      { definer: false, publicExecute: false },
+    ]);
   });
+
+  it.each([
+    "reviews_app in the tenant's transaction",
+    "the owner with no tenant in scope",
+  ] as const)(
+    "clears the sync receipt when a previous-release worker completes the redaction as %s",
+    async (actor) => {
+      const tenantId = (await w.tenant()).id;
+      const sync = createRatingSyncService({
+        pool: app,
+        clock: w.clock,
+        core,
+        writeHostMetafields: () => Promise.resolve(),
+      });
+      await sync.syncProductRating(tenantId, "never-reviewed");
+      expect(await syncStateRows(tenantId)).toEqual([{ syncedValue: null, synced: true }]);
+      await uninstall(tenantId);
+      expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+
+      const previousReleaseFinalPass = async (db: Pick<pg.PoolClient, "query">) => {
+        await db.query("delete from product_rating_summary where tenant_id = $1", [tenantId]);
+        await db.query("delete from rating_sync_log where tenant_id = $1", [tenantId]);
+        await db.query("update tenant set redacted_at = coalesce(redacted_at, $2) where id = $1", [
+          tenantId,
+          w.clock.now(),
+        ]);
+        return scopeOf(db);
+      };
+      if (actor === "reviews_app in the tenant's transaction") {
+        expect(await withTenantTransaction(app, tenantId, previousReleaseFinalPass)).toBe(tenantId);
+      } else {
+        const owner = await w.pool.connect();
+        try {
+          await owner.query("begin");
+          expect(await previousReleaseFinalPass(owner)).toBe("");
+          await owner.query("commit");
+        } finally {
+          await owner.query("rollback").catch(() => {});
+          owner.release();
+        }
+      }
+
+      expect(await redactedAt(tenantId)).toBeInstanceOf(Date);
+      expect(await syncStateRows(tenantId)).toEqual([]);
+      expect(await core.processTenantRedaction(tenantId)).toMatchObject({ completed: true });
+    },
+  );
+
+  it("catches histogram-only drift and a residual receipt with the runbook's overlap checks, and clears both with its repairs", async () => {
+    const driftCheck = runbookSql("select count(*)\nfrom (");
+    const receiptCheck = runbookSql("select count(*)\nfrom product_rating_sync_state");
+    const receiptCleanup = runbookSql("delete from product_rating_sync_state");
+    const rebuild = runbookSql("begin;\nlock table review");
+    const found = async (sql: string) => {
+      const { rows } = await w.pool.query<{ count: string }>(sql);
+      return Number(rows[0]?.count);
+    };
+    const tenantId = (await w.tenant()).id;
+    await published(tenantId, "runbook-drift", 5);
+    const redactedId = (await w.tenant()).id;
+    await uninstall(redactedId);
+    expect(await core.requestTenantRedaction(redactedId)).toBe(true);
+    expect(await redactInBatchesOfOne(redactedId)).toBe(true);
+    expect(await found(driftCheck)).toBe(0);
+    expect(await found(receiptCheck)).toBe(0);
+
+    await w.pool.query(
+      `update product_rating_summary set histogram = '{0,0,0,1,0}'
+       where tenant_id = $1 and product_id = 'runbook-drift'`,
+      [tenantId],
+    );
+    await w.pool.query(
+      `insert into product_rating_sync_state (tenant_id, product_id, synced_at)
+       values ($1, 'runbook-receipt', now())`,
+      [redactedId],
+    );
+    const drifted = await w.pool.query<{ publishedCount: number }>(
+      `select published_count as "publishedCount" from product_rating_summary
+       where tenant_id = $1 and product_id = 'runbook-drift'`,
+      [tenantId],
+    );
+    expect(drifted.rows).toEqual([{ publishedCount: 1 }]);
+    expect(await found(driftCheck)).toBe(1);
+    expect(await found(receiptCheck)).toBe(1);
+
+    await w.pool.query(receiptCleanup);
+    await w.pool.query(rebuild);
+    expect(await found(driftCheck)).toBe(0);
+    expect(await found(receiptCheck)).toBe(0);
+    await expectNoDrift();
+  });
+
+  it.each([
+    ["renderBlocks", "redacted"],
+    ["renderBlocks", "redacted and then reinstalled"],
+    ["renderShopifyBlocks", "redacted"],
+    ["renderShopifyBlocks", "redacted and then reinstalled"],
+  ] as const)(
+    "%s shows no erased quote and writes no exposure when the shop is %s while a cold render waits for its cart",
+    async (method, lifecycle) => {
+      const shopKey = `cold-wait-${method.toLowerCase()}-${lifecycle.length}.myshopify.com`;
+      const tenantSecret = "c".repeat(64);
+      const quoteBody = "Erased while the render waited.";
+      const tenantId = (await w.tenant(shopKey)).id;
+      await installShopify(tenantId, shopKey);
+      const profile = {
+        ...PILOT_PROFILE,
+        host: { ...PILOT_PROFILE.host, kind: "shopify", shopDomain: shopKey },
+      };
+      await w.core.applyProfile(
+        tenantId,
+        profile,
+        await w.core.planProfile(tenantId, profile),
+        lead,
+      );
+      const { reviewId } = await core.submitReview(
+        tenantId,
+        reviewInput({
+          subject: { kind: "product", productId: "cold-wait-sku" },
+          content: { title: "Great", body: quoteBody, rating: 5 },
+          author: { customerId: "cust-cold-wait", displayName: "Riley" },
+          verification: {
+            status: "verified_buyer",
+            method: "signed_link",
+            verifiedAt: w.clock.now(),
+          },
+        }),
+      );
+      await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${shopKey}`);
+
+      const experiment = profile.checkoutCro.experiments[0];
+      if (!experiment) throw new Error("The pilot profile has no experiment.");
+      const [warmUpCart, cartToken] = Array.from(
+        { length: 256 },
+        (_, i) => `cold-wait-${i}`,
+      ).filter(
+        (candidate) =>
+          assignExperimentVariant(
+            tenantSecret,
+            tenantId,
+            experiment.experimentId,
+            candidate,
+            experiment.variants,
+          ) === "product_quote",
+      );
+      if (!warmUpCart || !cartToken) throw new Error("No two carts map to product_quote.");
+      const events: unknown[] = [];
+      const cro = createCheckoutCroService({
+        pool: app,
+        clock: w.clock,
+        core,
+        tenantSecret: () => tenantSecret,
+        onEvent: (event) => {
+          events.push(event);
+        },
+      });
+      const request = {
+        slot: "before_express_checkout",
+        cartLines: [{ productId: "cold-wait-sku", quantity: 1 }],
+        subtotal: 4999,
+        currencyCode: "USD",
+      } as const;
+      const render = (cart: string) =>
+        method === "renderBlocks"
+          ? cro.renderBlocks(tenantId, { ...request, cartToken: cart })
+          : cro.renderShopifyBlocks(shopKey, { ...request, cartToken: cart });
+      expect(JSON.stringify(await render(warmUpCart))).toContain(quoteBody);
+      expect(events).toHaveLength(1);
+      events.length = 0;
+
+      const holder = await w.pool.connect();
+      try {
+        await holder.query("begin");
+        await holder.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [
+          JSON.stringify([tenantId, experiment.experimentId, cartToken]),
+        ]);
+        const rendering = render(cartToken);
+        await vi.waitFor(
+          async () => {
+            const waiting = await w.pool.query(
+              `select 1 from pg_stat_activity
+               where datname = current_database() and wait_event_type = 'Lock'
+                 and wait_event = 'advisory' and query like '%assign_checkout_cro_variant%'`,
+            );
+            expect(waiting.rows).toHaveLength(1);
+          },
+          { timeout: 15_000, interval: 20 },
+        );
+
+        await uninstall(tenantId);
+        expect(await core.requestTenantRedaction(tenantId)).toBe(true);
+        expect(await redactInBatchesOfOne(tenantId)).toBe(true);
+        expect(await redactedAt(tenantId)).toBeInstanceOf(Date);
+        const revisions = await w.pool.query<{ body: string | null }>(
+          "select body from review_revision where review_id = $1",
+          [reviewId],
+        );
+        expect(revisions.rows).toEqual([{ body: null }]);
+        expect(await exposureCount(tenantId)).toBe(0);
+        if (lifecycle === "redacted and then reinstalled") await reinstall(tenantId);
+        await holder.query("commit");
+
+        const rendered = await rendering;
+        if (method === "renderBlocks") {
+          expect(rendered).toMatchObject({ blocks: [], meta: { slot: request.slot } });
+          expect(rendered?.meta.experiment).toBeUndefined();
+        } else {
+          expect(rendered).toBeNull();
+        }
+        expect(JSON.stringify(rendered)).not.toContain(quoteBody);
+      } finally {
+        await holder.query("rollback").catch(() => {});
+        holder.release();
+      }
+      expect(await exposureCount(tenantId)).toBe(0);
+      expect(events).toEqual([]);
+    },
+  );
 
   describe("tenant scope of the one-statement functions", () => {
     const shopA = "scope-a.myshopify.com";

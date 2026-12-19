@@ -401,6 +401,114 @@ describe("Shopify checkout render bridge", () => {
     },
   );
 
+  it("answers 401 and starts no experiment when the shop is uninstalled while a locking plan check waits", async () => {
+    const shopKey = "uninstalled-while-locked.myshopify.com";
+    const { id } = await w.core.createTenant({ host: "shopify", shopKey });
+    await install(id, shopKey);
+    const profile = {
+      ...pilot,
+      host: { ...pilot.host, shopDomain: shopKey },
+      checkoutCro: { ...pilot.checkoutCro, experiments: [] },
+    };
+    await w.core.applyProfile(id, profile, await w.core.planProfile(id, profile), lead);
+    const billing = createBillingService({ pool: w.pool, clock: w.clock });
+    await billing.recordSubscriptionUpdate(id, { planTier: "scale", status: "active" });
+    await billing.recordSubscriptionUpdate(id, { planTier: "scale", status: "cancelled" });
+    const events: unknown[] = [];
+    const rendered: unknown[] = [];
+    const locking = createCheckoutCroService({
+      ...w,
+      tenantSecret: () => tenantSecret,
+      getEntitlementsInTx: (db, tenant) => billing.entitlementsInTx(db, tenant),
+      onEvent: (event) => {
+        events.push(event);
+      },
+    });
+    const gated = createShopifyCheckoutBlocksHandler({
+      cro: {
+        ...locking,
+        renderShopifyBlocks: async (domain, request) => {
+          const out = await locking.renderShopifyBlocks(domain, request);
+          rendered.push(out);
+          return out;
+        },
+      },
+      pool: w.pool,
+      clock: w.clock,
+      shopifyClientId: clientId,
+      shopifyClientSecret: clientSecret,
+    });
+
+    const activating = await w.pool.connect();
+    const uninstalling = await w.pool.connect();
+    try {
+      await activating.query("begin");
+      await activating.query("select set_config('app.tenant_id', $1, true)", [id]);
+      await activating.query(
+        "update tenant_billing_subscription set status = 'active' where tenant_id = $1",
+        [id],
+      );
+
+      const responding = gated(
+        new Request(endpoint, {
+          method: "POST",
+          headers: { origin, authorization: "Bearer " + token({ dest: "https://" + shopKey }) },
+          body: JSON.stringify({ ...cart, cartToken: "uninstalled-while-locked" }),
+        }),
+      );
+      await vi.waitFor(
+        async () => {
+          const waiting = await w.pool.query(
+            `select 1 from pg_stat_activity
+             where datname = current_database() and wait_event_type = 'Lock'
+               and query like '%tenant_billing_subscription%for update%'`,
+          );
+          expect(waiting.rows).toHaveLength(1);
+        },
+        { timeout: 15_000, interval: 20 },
+      );
+
+      await uninstalling.query("begin");
+      await uninstalling.query("select set_config('app.tenant_id', $1, true)", [id]);
+      await uninstalling.query(
+        `insert into tenant_profile_revision
+           (tenant_id, version, profile, profile_sha256, approved_by_id, approved_by_role,
+            created_at)
+         select tenant_id, version + 1,
+           jsonb_set(profile, '{checkoutCro,experiments}', $2::jsonb),
+           'experiment-started', approved_by_id, approved_by_role, created_at
+         from tenant_profile_revision where tenant_id = $1
+         order by version desc limit 1`,
+        [id, JSON.stringify(pilot.checkoutCro.experiments)],
+      );
+      await uninstalling.query(
+        `update host_install set install_state = 'uninstalled', uninstalled_at = now(),
+           updated_at = now()
+         where tenant_id = $1`,
+        [id],
+      );
+      await uninstalling.query("update tenant set uninstalled_at = now() where id = $1", [id]);
+      await uninstalling.query("commit");
+      await activating.query("commit");
+
+      const response = await responding;
+      expect(response.status).toBe(401);
+      expect(JSON.stringify(await response.json())).not.toContain(experiment.experimentId);
+      expect(rendered).toEqual([null]);
+    } finally {
+      await activating.query("rollback").catch(() => {});
+      await uninstalling.query("rollback").catch(() => {});
+      activating.release();
+      uninstalling.release();
+    }
+    const exposures = await w.pool.query(
+      "select 1 from checkout_cro_exposure where tenant_id = $1",
+      [id],
+    );
+    expect(exposures.rows).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
   it.each([
     ["malformed JSON", () => "{"],
     ["a body over 256 KiB", () => "x".repeat(257 * 1024)],

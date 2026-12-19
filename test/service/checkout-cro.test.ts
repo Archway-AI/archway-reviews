@@ -358,6 +358,8 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
         currencyCode: "USD",
         subtotalCents: 1250,
         exposedAt: w.clock.now(),
+        expectedLifecycleGeneration: "1",
+        shopDomain: null,
       });
     const stored = async () => {
       const { rows } = await w.pool.query<{ variantKey: string; exposedAt: Date }>(
@@ -368,21 +370,49 @@ describe("Checkout CRO service: live rollups, cart-matched quotes, attribution &
       return rows;
     };
 
-    expect(await assign(null, ["a", "b"])).toBeNull();
+    expect(await assign(null, ["a", "b"])).toEqual({
+      variantKey: null,
+      newlyExposed: false,
+      installationActive: true,
+    });
     expect(await stored()).toEqual([]);
     const firstExposure = w.clock.now();
-    expect(await assign("a", ["a", "b"])).toEqual({ variantKey: "a", newlyExposed: true });
+    expect(await assign("a", ["a", "b"])).toEqual({
+      variantKey: "a",
+      newlyExposed: true,
+      installationActive: true,
+    });
     w.clock.advance(MINUTE);
-    expect(await assign("b", ["a", "b"])).toEqual({ variantKey: "a", newlyExposed: false });
+    expect(await assign("b", ["a", "b"])).toEqual({
+      variantKey: "a",
+      newlyExposed: false,
+      installationActive: true,
+    });
     expect(await stored()).toEqual([{ variantKey: "a", exposedAt: firstExposure }]);
 
-    expect(await assign(null, ["b", "c"])).toBeNull();
+    expect(await assign(null, ["b", "c"])).toEqual({
+      variantKey: null,
+      newlyExposed: false,
+      installationActive: true,
+    });
     expect(await stored()).toEqual([{ variantKey: "a", exposedAt: firstExposure }]);
     const reassigned = w.clock.now();
-    expect(await assign("b", ["b", "c"])).toEqual({ variantKey: "b", newlyExposed: true });
+    expect(await assign("b", ["b", "c"])).toEqual({
+      variantKey: "b",
+      newlyExposed: true,
+      installationActive: true,
+    });
     expect(await stored()).toEqual([{ variantKey: "b", exposedAt: reassigned }]);
-    expect(await assign(null, ["b", "c"])).toEqual({ variantKey: "b", newlyExposed: false });
-    expect(await assign("c", ["b", "c"])).toEqual({ variantKey: "b", newlyExposed: false });
+    expect(await assign(null, ["b", "c"])).toEqual({
+      variantKey: "b",
+      newlyExposed: false,
+      installationActive: true,
+    });
+    expect(await assign("c", ["b", "c"])).toEqual({
+      variantKey: "b",
+      newlyExposed: false,
+      installationActive: true,
+    });
     expect(await stored()).toEqual([{ variantKey: "b", exposedAt: reassigned }]);
   });
 

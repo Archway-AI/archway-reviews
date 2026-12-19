@@ -1717,7 +1717,7 @@ describe("database role preflight", () => {
       "checkout_cro_top_quote_any_5(uuid, text[])",
       "read_checkout_cro_bundle(uuid, text, text[])",
       "read_shopify_checkout_cro_bundle(text, text, text[])",
-      "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz)",
+      "assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text)",
     ];
     const world = await createWorld();
     const role = `reviews_preflight_${randomBytes(6).toString("hex")}`;

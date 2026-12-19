@@ -54,6 +54,10 @@ Migration 0026 also replaces the `average`, `count`, `computed_at` and `variant_
 rating between 1 and 5 on every published review. It stops if a published review has no rating
 and no published revision to take one from. Repair or unpublish those rows and run it again.
 
+Migration 0026 is one forward migration from 0025. A database that ran an earlier draft of 0026
+does not get the later changes, because the ledger already lists the file. Drop and recreate any
+disposable preview database that ran a draft.
+
 **Stop the previous release before migration 0026. Do not roll across it.** The previous release
 and this one cannot share the database.
 
@@ -68,26 +72,70 @@ rating sync jobs fail against the new columns. Its `shop/redact` passes fail wit
 `product_rating_summary_live_delete_blocked`, because that release deletes every summary row of
 the tenant while reviews are still published. Both kinds of job stay queued. Nothing is lost.
 
-**If versions overlapped.** Stop every previous-release process first. Then, as the owner, check
-that the summary still equals a recount:
+**If versions overlapped.** Stop every previous-release process first. Then, as the owner, run
+two checks.
+
+The first check compares every summary value with a recount: both counts, both rating sums and
+the histogram. A summary row that holds only zeros counts as no row.
 
 ```sql
 select count(*)
 from (
-  select tenant_id, product_id, count(*)::int as published_count
+  select
+    tenant_id,
+    product_id,
+    count(*)::int as published_count,
+    count(*) filter (where app_verification_status = 'verified_buyer')::int as verified_count,
+    sum(published_rating)::int as rating_sum,
+    coalesce(
+      sum(published_rating) filter (where app_verification_status = 'verified_buyer'), 0
+    )::int as verified_rating_sum,
+    array[
+      count(*) filter (where published_rating = 1)::int,
+      count(*) filter (where published_rating = 2)::int,
+      count(*) filter (where published_rating = 3)::int,
+      count(*) filter (where published_rating = 4)::int,
+      count(*) filter (where published_rating = 5)::int
+    ] as histogram
   from review
   where state = 'published' and subject_kind = 'product' and published_rating between 1 and 5
   group by tenant_id, product_id
 ) r
 full join (
-  select tenant_id, product_id, published_count from product_rating_summary
-  where published_count > 0
+  select tenant_id, product_id, published_count, verified_count, rating_sum,
+    verified_rating_sum, histogram
+  from product_rating_summary
+  where (published_count, verified_count, rating_sum, verified_rating_sum, histogram)
+    is distinct from (0, 0, 0, 0, '{0,0,0,0,0}'::int[])
 ) s using (tenant_id, product_id)
-where r.published_count is distinct from s.published_count;
+where (r.published_count, r.verified_count, r.rating_sum, r.verified_rating_sum, r.histogram)
+  is distinct from
+  (s.published_count, s.verified_count, s.rating_sum, s.verified_rating_sum, s.histogram);
 ```
 
-`0` means nothing drifted. Queued redactions and rating syncs then finish on this release with no
-further action. On any other result, rebuild the summary from `review` in one transaction:
+The second check counts sync receipts of tenants that are already redacted. A trigger deletes a
+tenant's receipts when its `redacted_at` is set, so this finds only a receipt that was written
+around the trigger.
+
+```sql
+select count(*)
+from product_rating_sync_state s
+join tenant t on t.id = s.tenant_id
+where t.redacted_at is not null;
+```
+
+`0` from both checks means nothing drifted and no receipt is left. Queued redactions and rating
+syncs then finish on this release with no further action.
+
+If the second check does not return `0`, delete those receipts:
+
+```sql
+delete from product_rating_sync_state s
+using tenant t
+where t.id = s.tenant_id and t.redacted_at is not null;
+```
+
+If the first check does not return `0`, rebuild the summary from `review` in one transaction:
 
 ```sql
 begin;
@@ -126,7 +174,7 @@ on conflict (tenant_id, product_id) do update set
 commit;
 ```
 
-Run the check again. It returns `0`.
+Run both checks again. Each returns `0`.
 
 ## 2. Secrets and service
 

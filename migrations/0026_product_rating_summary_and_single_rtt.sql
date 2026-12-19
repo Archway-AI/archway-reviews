@@ -343,7 +343,71 @@ create trigger product_rating_summary_prevent_live_delete
   before delete on public.product_rating_summary
   for each row execute function public.reviews_product_rating_summary_prevent_live_delete();
 
--- 2. One-statement hot reads ----------------------------------------------------------------------
+-- 2. Tenant lifecycle generation -----------------------------------------------------------------
+
+-- `lifecycle_generation` rises by one each time a tenant is uninstalled, asked to redact, redacted
+-- or reinstalled. Work that waits reads it before the wait and compares it after. An equal value
+-- means the tenant went through none of those in between. A timestamp cannot say that: a tenant
+-- that was redacted and reinstalled is active again, and a frozen clock repeats its value.
+alter table public.tenant
+  add column lifecycle_generation bigint not null default 1 check (lifecycle_generation >= 1);
+
+create function public.reviews_tenant_bump_lifecycle_generation()
+returns trigger
+language plpgsql
+security invoker
+set search_path = pg_catalog, public, pg_temp
+as $$
+begin
+  if old.uninstalled_at is distinct from new.uninstalled_at
+    or old.redact_requested_at is distinct from new.redact_requested_at
+    or old.redacted_at is distinct from new.redacted_at
+  then
+    new.lifecycle_generation := old.lifecycle_generation + 1;
+  end if;
+  return new;
+end;
+$$;
+revoke all on function public.reviews_tenant_bump_lifecycle_generation() from public;
+
+create trigger tenant_bump_lifecycle_generation
+  before update on public.tenant
+  for each row execute function public.reviews_tenant_bump_lifecycle_generation();
+
+-- A redacted tenant keeps no sync receipt, whichever release completes the redaction. The
+-- previous release sets `redacted_at` and does not know `product_rating_sync_state`. Called with
+-- no tenant in scope, the function sets the tenant for its delete and clears it again.
+create function public.reviews_tenant_redacted_clear_sync_state()
+returns trigger
+language plpgsql
+security invoker
+set search_path = pg_catalog, public, pg_temp
+as $$
+declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+begin
+  if v_prev_tenant <> '' and v_prev_tenant::uuid <> new.id then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', new.id::text, true);
+  end if;
+  delete from public.product_rating_sync_state where tenant_id = new.id;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
+  end if;
+  return null;
+end;
+$$;
+revoke all on function public.reviews_tenant_redacted_clear_sync_state() from public;
+
+create trigger tenant_redacted_clear_rating_sync_state
+  after update of redacted_at on public.tenant
+  for each row
+  when (old.redacted_at is null and new.redacted_at is not null)
+  execute function public.reviews_tenant_redacted_clear_sync_state();
+
+-- 3. One-statement hot reads ----------------------------------------------------------------------
 
 -- A product page: newest published reviews after the cursor, with replies and media, and the
 -- product's histogram from its summary row. A null cursor reads from the newest review.
@@ -693,7 +757,7 @@ begin
 end;
 $$;
 
--- 3. One-statement Checkout CRO read and cold-cart assignment ---------------------------------------
+-- 4. One-statement Checkout CRO read and cold-cart assignment ---------------------------------------
 
 -- The top published quote for a `quote_card`, as JSON, or null. One function per pair of
 -- "verified only" and minimum rating, from one template, so each holds a constant predicate that
@@ -813,10 +877,10 @@ begin
 end;
 $$;
 
--- Everything a warm checkout render reads, in one row: the plan, the active profile, the store
--- summary, the cart's sticky experiment variants, and the top quote for each distinct
--- `quote_card` the profile's checkout section holds. It takes no row lock and writes nothing.
--- `profile` is null for a tenant with no profile yet.
+-- Everything a warm checkout render reads, in one row: the tenant's lifecycle generation, the
+-- plan, the active profile, the store summary, the cart's sticky experiment variants, and the top
+-- quote for each distinct `quote_card` the profile's checkout section holds. It takes no row lock
+-- and writes nothing. `profile` is null for a tenant with no profile yet.
 create function public.read_checkout_cro_bundle(
   p_tenant_id uuid,
   p_cart_token text,
@@ -824,6 +888,7 @@ create function public.read_checkout_cro_bundle(
 )
 returns table (
   "tenantId" uuid,
+  "lifecycleGeneration" bigint,
   "planTier" text,
   "subscriptionStatus" text,
   profile jsonb,
@@ -852,6 +917,7 @@ begin
   return query
   select
     p_tenant_id,
+    t.lifecycle_generation,
     b.plan_tier::text,
     b.status::text,
     rev.profile,
@@ -897,6 +963,7 @@ begin
     order by r.version desc
     limit 1
   ) rev on true
+  left join public.tenant t on t.id = p_tenant_id
   left join public.tenant_billing_subscription b on b.tenant_id = p_tenant_id
   left join public.store_rating_summary s on s.tenant_id = p_tenant_id;
   if v_prev_tenant = '' then
@@ -914,6 +981,7 @@ create function public.read_shopify_checkout_cro_bundle(
 )
 returns table (
   "tenantId" uuid,
+  "lifecycleGeneration" bigint,
   "planTier" text,
   "subscriptionStatus" text,
   profile jsonb,
@@ -953,9 +1021,18 @@ $$;
 
 -- A cold cart's first render: resolves or writes the cart's sticky variant in one statement.
 -- Renders of one cart wait on the advisory lock in turn, also before any exposure row exists, so
--- only the first one writes. A stored variant that is still valid wins. Otherwise the candidate
--- is stored, and a null candidate stores nothing and returns no row. `p_lock_key` is the key the
--- application has always locked on.
+-- only the first one writes. `p_lock_key` is the key the application has always locked on.
+--
+-- The caller read its quotes before this wait, and a shop can be uninstalled, redacted and
+-- reinstalled during it. So after the wait, in a new statement that sees what was committed
+-- meanwhile, the function locks the tenant row FOR SHARE and requires an active tenant whose
+-- `lifecycle_generation` still equals the one the caller read. With `p_shop_domain` it also
+-- requires that the shop is still installed for this tenant. If any of that fails it writes
+-- nothing and returns `installationActive` false, and the caller must discard what it read. The
+-- row lock holds the tenant in that state until the statement, or the caller's transaction, ends.
+--
+-- For an active tenant a stored variant that is still valid wins. Otherwise the candidate is
+-- stored, and a null candidate stores nothing and returns a null `variantKey`.
 create function public.assign_checkout_cro_variant(
   p_tenant_id uuid,
   p_lock_key text,
@@ -966,9 +1043,11 @@ create function public.assign_checkout_cro_variant(
   p_slot text,
   p_currency_code text,
   p_subtotal_cents bigint,
-  p_exposed_at timestamptz
+  p_exposed_at timestamptz,
+  p_expected_lifecycle_generation bigint,
+  p_shop_domain text default null
 )
-returns table ("variantKey" text, "newlyExposed" boolean)
+returns table ("variantKey" text, "newlyExposed" boolean, "installationActive" boolean)
 language plpgsql
 volatile
 security invoker
@@ -977,6 +1056,7 @@ set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_active boolean;
   v_assigned text;
   v_variant text;
   v_written bigint := 0;
@@ -988,40 +1068,52 @@ begin
     perform set_config('app.tenant_id', p_tenant_id::text, true);
   end if;
   perform pg_advisory_xact_lock(hashtextextended(p_lock_key, 0));
-  select e.variant_key into v_assigned
-  from public.checkout_cro_exposure e
-  where e.tenant_id = p_tenant_id
-    and e.experiment_id = p_experiment_id
-    and e.cart_token = p_cart_token;
-  if v_assigned = any (p_valid_variant_keys) then
-    v_variant := v_assigned;
-  elsif p_candidate_variant_key is not null then
-    insert into public.checkout_cro_exposure as e
-      (tenant_id, experiment_id, cart_token, variant_key, slot, currency_code, subtotal_cents,
-       exposed_at)
-    values
-      (p_tenant_id, p_experiment_id, p_cart_token, p_candidate_variant_key, p_slot,
-       p_currency_code, p_subtotal_cents, p_exposed_at)
-    on conflict (tenant_id, experiment_id, cart_token) do update set
-      variant_key = excluded.variant_key,
-      exposed_at = excluded.exposed_at,
-      slot = excluded.slot,
-      currency_code = excluded.currency_code,
-      subtotal_cents = excluded.subtotal_cents
-    where e.variant_key <> excluded.variant_key;
-    get diagnostics v_written = row_count;
-    v_variant := p_candidate_variant_key;
+  perform 1
+  from public.tenant t
+  where t.id = p_tenant_id
+    and t.uninstalled_at is null
+    and t.redact_requested_at is null
+    and t.redacted_at is null
+    and t.lifecycle_generation = p_expected_lifecycle_generation
+  for share;
+  v_active := found;
+  if v_active and p_shop_domain is not null then
+    v_active := coalesce(public.resolve_installed_shopify_tenant(p_shop_domain) = p_tenant_id, false);
+  end if;
+  if v_active then
+    select e.variant_key into v_assigned
+    from public.checkout_cro_exposure e
+    where e.tenant_id = p_tenant_id
+      and e.experiment_id = p_experiment_id
+      and e.cart_token = p_cart_token;
+    if v_assigned = any (p_valid_variant_keys) then
+      v_variant := v_assigned;
+    elsif p_candidate_variant_key is not null then
+      insert into public.checkout_cro_exposure as e
+        (tenant_id, experiment_id, cart_token, variant_key, slot, currency_code, subtotal_cents,
+         exposed_at)
+      values
+        (p_tenant_id, p_experiment_id, p_cart_token, p_candidate_variant_key, p_slot,
+         p_currency_code, p_subtotal_cents, p_exposed_at)
+      on conflict (tenant_id, experiment_id, cart_token) do update set
+        variant_key = excluded.variant_key,
+        exposed_at = excluded.exposed_at,
+        slot = excluded.slot,
+        currency_code = excluded.currency_code,
+        subtotal_cents = excluded.subtotal_cents
+      where e.variant_key <> excluded.variant_key;
+      get diagnostics v_written = row_count;
+      v_variant := p_candidate_variant_key;
+    end if;
   end if;
   if v_prev_tenant = '' then
     perform set_config('app.tenant_id', '', true);
   end if;
-  if v_variant is not null then
-    return query select v_variant, v_written > 0;
-  end if;
+  return query select v_variant, v_written > 0, v_active;
 end;
 $$;
 
--- 4. Grants -----------------------------------------------------------------------------------------
+-- 5. Grants -----------------------------------------------------------------------------------------
 
 revoke all on function
   public.fetch_product_page_bundle(uuid, text, timestamptz, uuid, int),
@@ -1032,7 +1124,7 @@ revoke all on function
   public.checkout_cro_top_quote(uuid, text[], boolean, int),
   public.read_checkout_cro_bundle(uuid, text, text[]),
   public.read_shopify_checkout_cro_bundle(text, text, text[]),
-  public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz)
+  public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text)
   from public;
 
 do $$
@@ -1054,7 +1146,7 @@ begin
       public.checkout_cro_top_quote_any_5(uuid, text[]),
       public.read_checkout_cro_bundle(uuid, text, text[]),
       public.read_shopify_checkout_cro_bundle(text, text, text[]),
-      public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz)
+      public.assign_checkout_cro_variant(uuid, text, text, text, text, text[], text, text, bigint, timestamptz, bigint, text)
       to reviews_app;
   end if;
 end;

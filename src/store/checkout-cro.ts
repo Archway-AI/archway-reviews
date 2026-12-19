@@ -154,6 +154,11 @@ export function quoteKey(selector: QuoteSelector): string {
 
 export interface CheckoutCroBundle {
   readonly tenantId: string;
+  /**
+   * The tenant's `lifecycle_generation` at this read, as PostgreSQL's bigint text. Null when the
+   * tenant does not exist.
+   */
+  readonly lifecycleGeneration: string | null;
   /** The tenant's subscription row, or null for a tenant on the default plan. */
   readonly subscription: {
     readonly planTier: PlanTier;
@@ -170,6 +175,7 @@ export interface CheckoutCroBundle {
 
 interface CheckoutCroBundleRow {
   readonly tenantId: string;
+  readonly lifecycleGeneration: string | null;
   readonly planTier: PlanTier | null;
   readonly subscriptionStatus: SubscriptionStatus | null;
   readonly profile: ReviewsProfileV1 | null;
@@ -185,6 +191,7 @@ function bundleFromRow(row: CheckoutCroBundleRow): CheckoutCroBundle {
   const verifiedCount = row.verifiedCount ?? 0;
   return {
     tenantId: row.tenantId,
+    lifecycleGeneration: row.lifecycleGeneration,
     subscription:
       row.planTier === null || row.subscriptionStatus === null
         ? null
@@ -389,10 +396,16 @@ export async function readCheckoutAssignment(
 
 /**
  * A cold cart's first render, in one statement: waits its turn for `(tenant, experiment, cart)`,
- * keeps a stored variant that is still valid, and otherwise stores `candidateVariantKey`. Null
- * when there is no valid stored variant and no candidate. `public.assign_checkout_cro_variant`
- * sets `app.tenant_id` for itself, so this runs on a pool without a transaction, or inside a
- * transaction already scoped to `tenantId`.
+ * keeps a stored variant that is still valid, and otherwise stores `candidateVariantKey`.
+ * `variantKey` is null when there is no valid stored variant and no candidate.
+ *
+ * After the wait it requires an active tenant still at `expectedLifecycleGeneration` and, with
+ * `shopDomain`, a shop still installed for the tenant. Otherwise it writes nothing and
+ * `installationActive` is false: the tenant was uninstalled, redacted or reinstalled since the
+ * caller's read, and the caller must discard that read.
+ *
+ * `public.assign_checkout_cro_variant` sets `app.tenant_id` for itself, so this runs on a pool
+ * without a transaction, or inside a transaction already scoped to `tenantId`.
  */
 export async function assignCheckoutVariant(
   db: Pick<Db, "query">,
@@ -406,10 +419,20 @@ export async function assignCheckoutVariant(
     readonly currencyCode: string;
     readonly subtotalCents: number;
     readonly exposedAt: Date;
+    readonly expectedLifecycleGeneration: string | null;
+    readonly shopDomain: string | null;
   },
-): Promise<{ readonly variantKey: string; readonly newlyExposed: boolean } | null> {
-  const { rows } = await db.query<{ variantKey: string; newlyExposed: boolean }>(
-    "select * from public.assign_checkout_cro_variant($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+): Promise<{
+  readonly variantKey: string | null;
+  readonly newlyExposed: boolean;
+  readonly installationActive: boolean;
+}> {
+  const { rows } = await db.query<{
+    variantKey: string | null;
+    newlyExposed: boolean;
+    installationActive: boolean;
+  }>(
+    "select * from public.assign_checkout_cro_variant($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     [
       input.tenantId,
       JSON.stringify([input.tenantId, input.experimentId, input.cartToken]),
@@ -421,9 +444,11 @@ export async function assignCheckoutVariant(
       input.currencyCode,
       Math.max(0, Math.round(input.subtotalCents)),
       input.exposedAt,
+      input.expectedLifecycleGeneration,
+      input.shopDomain,
     ],
   );
-  return rows[0] ?? null;
+  return requiredRow(rows);
 }
 
 export async function recordCheckoutOrderAttribution(
