@@ -429,6 +429,7 @@ export async function bootEnvironment(
     SES_WEBHOOK_SECRET: secrets.sesWebhook,
     REQUIRE_STRICT_DB_ROLE: "true",
     TRUST_PROXY_HOPS: "1",
+    PUBLIC_READ_RATE_LIMIT_PER_MINUTE: "600",
     WORKER_INTERVAL_MS: "2000",
     ...(httpWorkers > 1
       ? { HTTP_WORKERS: String(httpWorkers), REVIEWS_DISABLE_BACKGROUND_WORKER: "true" }

@@ -1,32 +1,48 @@
 import cluster, { type Worker } from "node:cluster";
 import { once } from "node:events";
-import { createRateLimiter, type SharedRateLimit } from "../api/rate-limit.ts";
+import {
+  createWindowLimiter,
+  type RateLimitResult,
+  type RateWindow,
+  type SharedRateLimit,
+} from "../api/rate-limit.ts";
 
-interface RateQuestion {
+export interface RateQuestion {
   readonly type: "reviews.rate";
   readonly id: number;
   readonly scope: string;
   readonly key: string;
   readonly limitPerMinute: number;
+  readonly window: RateWindow;
 }
 
 interface RateAnswer {
   readonly type: "reviews.rate.answer";
   readonly id: number;
   readonly allowed: boolean;
+  readonly retryAfterSec: number;
 }
+
+export const MAX_PENDING_RATE_QUESTIONS = 1024;
+const RATE_ANSWER_TIMEOUT_MS = 2_000;
+const MAX_LIMIT_PER_MINUTE = 100_000;
+const MAX_RETRY_AFTER_SEC = 61;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
 
-function isRateQuestion(message: unknown): message is RateQuestion {
+const isIntegerIn = (value: unknown, min: number, max: number): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+
+export function isRateQuestion(message: unknown): message is RateQuestion {
   return (
     isRecord(message) &&
     message.type === "reviews.rate" &&
-    typeof message.id === "number" &&
+    isIntegerIn(message.id, 0, Number.MAX_SAFE_INTEGER) &&
     typeof message.scope === "string" &&
     typeof message.key === "string" &&
-    typeof message.limitPerMinute === "number"
+    isIntegerIn(message.limitPerMinute, 1, MAX_LIMIT_PER_MINUTE) &&
+    (message.window === "exact" || message.window === "counter")
   );
 }
 
@@ -34,39 +50,96 @@ function isRateAnswer(message: unknown): message is RateAnswer {
   return (
     isRecord(message) &&
     message.type === "reviews.rate.answer" &&
-    typeof message.id === "number" &&
-    typeof message.allowed === "boolean"
+    isIntegerIn(message.id, 0, Number.MAX_SAFE_INTEGER) &&
+    typeof message.allowed === "boolean" &&
+    (message.allowed
+      ? message.retryAfterSec === 0
+      : isIntegerIn(message.retryAfterSec, 1, MAX_RETRY_AFTER_SEC))
   );
+}
+
+/** The part of `process` a worker talks to its primary through. */
+export interface PrimaryChannel {
+  send?(
+    message: unknown,
+    sendHandle: undefined,
+    options: undefined,
+    callback: (error: Error | null) => void,
+  ): boolean;
+  on(event: "message", listener: (message: unknown) => void): unknown;
+  on(event: "disconnect", listener: () => void): unknown;
 }
 
 /**
  * For a worker process: asks the primary, which holds the one set of rate windows for the whole
- * cluster. A worker exits when its primary goes away, so an unanswered question ends with it.
+ * cluster. A question ends in an answer or an error, never in a wait without end: the send
+ * failed, the primary disconnected, no valid answer came within `timeoutMs`, or
+ * `MAX_PENDING_RATE_QUESTIONS` are already waiting. `send` returning false only means the
+ * channel is backed up. The question is still queued, so that is no error.
  */
-export function createPrimaryRateLimit(): SharedRateLimit {
-  const waiting = new Map<number, (allowed: boolean) => void>();
+export function createPrimaryRateLimit(
+  channel: PrimaryChannel = process,
+  timeoutMs = RATE_ANSWER_TIMEOUT_MS,
+): SharedRateLimit {
+  const waiting = new Map<
+    number,
+    {
+      readonly resolve: (result: RateLimitResult) => void;
+      readonly reject: (error: Error) => void;
+      readonly timer: NodeJS.Timeout;
+    }
+  >();
   let nextId = 0;
-  process.on("message", (message: unknown) => {
+  function take(id: number) {
+    const question = waiting.get(id);
+    if (!question) return undefined;
+    waiting.delete(id);
+    clearTimeout(question.timer);
+    return question;
+  }
+  channel.on("message", (message: unknown) => {
     if (!isRateAnswer(message)) return;
-    waiting.get(message.id)?.(message.allowed);
-    waiting.delete(message.id);
+    take(message.id)?.resolve({ allowed: message.allowed, retryAfterSec: message.retryAfterSec });
   });
-  return (scope, key, limitPerMinute) =>
+  channel.on("disconnect", () => {
+    for (const id of waiting.keys()) {
+      take(id)?.reject(new Error("The cluster primary disconnected"));
+    }
+  });
+  return (scope, key, limitPerMinute, window = "exact") =>
     new Promise((resolve, reject) => {
+      if (waiting.size >= MAX_PENDING_RATE_QUESTIONS) {
+        reject(new Error("Too many rate questions wait for the cluster primary"));
+        return;
+      }
+      const id = nextId;
+      nextId = (nextId + 1) % Number.MAX_SAFE_INTEGER;
       const question: RateQuestion = {
         type: "reviews.rate",
-        id: nextId++,
+        id,
         scope,
         key,
         limitPerMinute,
+        window,
       };
-      waiting.set(question.id, resolve);
-      if (!process.send?.(question)) {
-        waiting.delete(question.id);
-        reject(new Error("The cluster primary is not reachable"));
+      const timer = setTimeout(() => {
+        take(id)?.reject(new Error("The cluster primary did not answer in time"));
+      }, timeoutMs);
+      timer.unref();
+      waiting.set(id, { resolve, reject, timer });
+      try {
+        if (!channel.send) throw new Error("The cluster primary is not reachable");
+        channel.send(question, undefined, undefined, (error) => {
+          if (error) take(id)?.reject(error);
+        });
+      } catch (error) {
+        take(id)?.reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
 }
+
+/** A worker that disconnects while its answer is on the way no longer needs the answer. */
+function ignoreSendError(): void {}
 
 export interface HttpClusterOptions {
   /** How many worker processes share the port. */
@@ -98,12 +171,12 @@ export async function startHttpCluster(options: HttpClusterOptions): Promise<Htt
   let serving = false;
   let closing = false;
   let lost = false;
-  const limiters = new Map<string, (key: string) => boolean>();
-  function allowRate(question: RateQuestion): boolean {
-    const name = `${question.scope}\n${question.limitPerMinute}`;
+  const limiters = new Map<string, (key: string) => RateLimitResult>();
+  function decideRate(question: RateQuestion): RateLimitResult {
+    const name = `${question.scope}\n${question.limitPerMinute}\n${question.window}`;
     let limiter = limiters.get(name);
     if (!limiter) {
-      limiter = createRateLimiter(question.limitPerMinute);
+      limiter = createWindowLimiter(question.window, question.limitPerMinute);
       limiters.set(name, limiter);
     }
     return limiter(question.key);
@@ -129,9 +202,9 @@ export async function startHttpCluster(options: HttpClusterOptions): Promise<Htt
       const answer: RateAnswer = {
         type: "reviews.rate.answer",
         id: message.id,
-        allowed: allowRate(message),
+        ...decideRate(message),
       };
-      if (worker.isConnected()) worker.send(answer);
+      if (worker.isConnected()) worker.send(answer, ignoreSendError);
     });
     void exited.then(() => {
       if (!serving || closing || lost) return;

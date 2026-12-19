@@ -24,6 +24,7 @@ import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
 import { deletePreRedactionGrant } from "../store/token-custody.ts";
+import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -419,18 +420,11 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           redactedOrderIds: readonly string[],
           reviewIds: readonly string[] = [],
         ) => {
-          await db.query(
-            `update outbound_webhook_delivery
-             set payload_json = '{}'::jsonb,
-                 status = case when status in ('pending', 'failed') then 'dead_letter' else status end
-             where tenant_id = $1
-               and (
-                 payload_json->>'customerId' = $2
-                 or payload_json->>'reviewId' = any($3::text[])
-                 or payload_json->>'orderId' = any($4::text[])
-                 or payload_json->>'order_id' = any($4::text[])
-               )`,
-            [tenantId, customerId, [...reviewIds], [...redactedOrderIds]],
+          await scrubDeliveriesForErasure(
+            db,
+            tenantId,
+            { reviewIds, customerId, orderIds: redactedOrderIds },
+            deps.clock.now(),
           );
           if (redactedOrderIds.length === 0) return;
           const delAttr = await db.query<{ cartToken: string | null }>(

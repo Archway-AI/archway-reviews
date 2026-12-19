@@ -1455,6 +1455,137 @@ describe("client address behind trusted proxies", () => {
   });
 });
 
+function readExchange(port: number, path: string, forwardedFor: string | string[]) {
+  return new Promise<{ status: number; headers: Record<string, string | string[] | undefined> }>(
+    (resolve, reject) => {
+      httpRequest(
+        {
+          host: "127.0.0.1",
+          port,
+          path,
+          method: "GET",
+          headers: { connection: "close", "x-forwarded-for": forwardedFor },
+        },
+        (res) => {
+          res.resume();
+          resolve({ status: res.statusCode ?? 0, headers: res.headers });
+        },
+      )
+        .on("error", reject)
+        .end();
+    },
+  );
+}
+
+async function withReadLimitedServer(
+  settings: Record<string, string>,
+  run: (port: number, poolCalls: () => number) => Promise<void>,
+) {
+  const world = await createWorld();
+  const query = vi.spyOn(world.pool, "query");
+  const connect = vi.spyOn(world.pool, "connect");
+  const http = createNodeReviewsServer({
+    ...composeReviewsApp(world.pool, parseRuntimeConfig({ ...base, ...settings }), world.clock),
+    port: 0,
+    host: "127.0.0.1",
+  });
+  try {
+    await run((await http.start()).port, () => query.mock.calls.length + connect.mock.calls.length);
+  } finally {
+    await http.close();
+    await world.close();
+  }
+}
+
+describe("public read rate limit on a real listener", () => {
+  it("accepts 0 through 100000 for PUBLIC_READ_RATE_LIMIT_PER_MINUTE and defaults to 600", () => {
+    expect(parseRuntimeConfig(base).publicReadRateLimitPerMinute).toBe(600);
+    for (const value of ["0", "600", "100000"]) {
+      expect(
+        parseRuntimeConfig({ ...base, PUBLIC_READ_RATE_LIMIT_PER_MINUTE: value })
+          .publicReadRateLimitPerMinute,
+      ).toBe(Number(value));
+    }
+    for (const value of ["-1", "100001", "abc", "", "1.5", "1e3", " 600"]) {
+      expect(() =>
+        parseRuntimeConfig({ ...base, PUBLIC_READ_RATE_LIMIT_PER_MINUTE: value }),
+      ).toThrow("PUBLIC_READ_RATE_LIMIT_PER_MINUTE");
+    }
+  });
+
+  it("answers 429 with Retry-After, no-store, nosniff and any-origin CORS on every public read route", async () => {
+    await withReadLimitedServer(
+      { PUBLIC_READ_RATE_LIMIT_PER_MINUTE: "3", TRUST_PROXY_HOPS: "1" },
+      async (port, poolCalls) => {
+        const paths = [
+          "/v1/pk_limit/products/p-1/reviews",
+          "/v1/pk_limit/reviews/r-1",
+          "/v1/pk_limit/media/m-1",
+          "/v1/public/pk_limit/products/p-1/qa",
+          "/v1/public/pk_limit/products/p-1/attributes",
+          "/v1/public/pk_limit/products/p-1/summary-ai",
+          "/v1/public/pk_limit/products/p-1/group-rollup",
+          "/v1/public/pk_limit/products/p-1/group-reviews",
+        ];
+        for (const path of paths.slice(0, 3)) {
+          const served = await readExchange(port, path, "203.0.113.5");
+          expect(served.status).toBe(404);
+          expect(served.headers["access-control-allow-origin"]).toBe("*");
+          expect(served.headers["retry-after"]).toBeUndefined();
+        }
+        const callsWhenLimited = poolCalls();
+        expect(callsWhenLimited).toBeGreaterThanOrEqual(3);
+        for (const path of paths) {
+          const refused = await readExchange(port, path, "203.0.113.5");
+          expect([path, refused.status]).toEqual([path, 429]);
+          expect(refused.headers).toMatchObject({
+            "access-control-allow-origin": "*",
+            "access-control-expose-headers": "Retry-After",
+            "cache-control": "no-store",
+            "content-type": "application/json; charset=utf-8",
+            "retry-after": "61",
+            "x-content-type-options": "nosniff",
+          });
+        }
+        expect(poolCalls()).toBe(callsWhenLimited);
+        expect((await readExchange(port, paths[0] ?? "", "203.0.113.6")).status).toBe(404);
+        expect(poolCalls()).toBeGreaterThan(callsWhenLimited);
+      },
+    );
+  });
+
+  it("limits reads by the address the trusted proxy appended, whatever the client put first", async () => {
+    await withReadLimitedServer(
+      { PUBLIC_READ_RATE_LIMIT_PER_MINUTE: "5", TRUST_PROXY_HOPS: "1" },
+      async (port) => {
+        const path = "/v1/pk_spoof/products/p-1/reviews";
+        for (let n = 0; n < 5; n++) {
+          const served = await readExchange(port, path, [`198.51.100.${n + 1}`, "203.0.113.7"]);
+          expect(served.status).toBe(404);
+        }
+        for (let n = 0; n < 5; n++) {
+          const spoofed = await readExchange(port, path, [`192.0.2.${n + 1}`, "203.0.113.7"]);
+          expect(spoofed.status).toBe(429);
+        }
+        expect((await readExchange(port, path, ["203.0.113.7", "203.0.113.8"])).status).toBe(404);
+      },
+    );
+  });
+
+  it("limits reads by the socket address when no proxy is trusted", async () => {
+    await withReadLimitedServer(
+      { PUBLIC_READ_RATE_LIMIT_PER_MINUTE: "4", TRUST_PROXY_HOPS: "0" },
+      async (port) => {
+        const path = "/v1/public/pk_socket/products/p-1/qa";
+        for (let n = 0; n < 4; n++) {
+          expect((await readExchange(port, path, `198.51.100.${n + 1}`)).status).toBe(404);
+        }
+        expect((await readExchange(port, path, "203.0.113.9")).status).toBe(429);
+      },
+    );
+  });
+});
+
 interface Exchange {
   readonly status: number;
   readonly headers: Record<string, string | string[] | undefined>;
@@ -1737,11 +1868,13 @@ describe("database role preflight", () => {
         ...hotReads.map((read) => `Database role ${role} lacks execute on ${read}.`),
         `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
         `Database role ${role} lacks select, insert, update or delete on product_rating_sync_state.`,
+        `Database role ${role} lacks select, insert or delete on moderation_alert.`,
       ]);
       await client.query("reset role");
       await client.query(
         `grant select, insert, update, delete on product_rating_sync_state to ${role}`,
       );
+      await client.query(`grant select, insert, delete on moderation_alert to ${role}`);
       await client.query(
         `grant execute on function resolve_feed_token(text, text, timestamptz),
            resolve_installed_commerce_tenant(text, uuid), resolve_installed_shopify_tenant(text),

@@ -96,6 +96,7 @@ function productReviews(tenant: SeededTenant, productId: string, query = ""): Ht
   return {
     method: "GET",
     path: `/v1/${tenant.publicKey}/products/${productId}/reviews${query}`,
+    headers: { "x-forwarded-for": shopperIp() },
   };
 }
 
@@ -124,7 +125,11 @@ function pdpSharedGroup(): Operation {
   const path = ownGroup
     ? `/v1/public/${pilot.publicKey}/products/${pilot.hot[0] ?? "p-0001"}/${route}`
     : `/v1/public/${partner.publicKey}/products/${SHARED_TARGET_PRODUCT}/${route}`;
-  return { group: "pdp.shared_group", call: { method: "GET", path }, expected: [200] };
+  return {
+    group: "pdp.shared_group",
+    call: { method: "GET", path, headers: { "x-forwarded-for": shopperIp() } },
+    expected: [200],
+  };
 }
 
 function pdpFourStar(): Operation {
@@ -207,7 +212,11 @@ function qaRead(): Operation {
   const productId = pick([...tenant.hot, ...tenant.regular], "p-0001");
   return {
     group: "qa.read",
-    call: { method: "GET", path: `/v1/public/${tenant.publicKey}/products/${productId}/qa` },
+    call: {
+      method: "GET",
+      path: `/v1/public/${tenant.publicKey}/products/${productId}/qa`,
+      headers: { "x-forwarded-for": shopperIp() },
+    },
     expected: [200],
   };
 }

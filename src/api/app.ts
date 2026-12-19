@@ -41,7 +41,7 @@ import { createPublicReadHandler } from "./public-read.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
 import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
-import type { SharedRateLimit } from "./rate-limit.ts";
+import { publicReadRateGate, type SharedRateLimit } from "./rate-limit.ts";
 import { createSyndicationFeedHandler } from "./syndication-feed.ts";
 import { createAdminWebhooksAndBillingHandler } from "./webhooks-and-billing.ts";
 import { createWebhooksHandler, type WebhooksHandlerDeps } from "./webhooks.ts";
@@ -87,8 +87,13 @@ export interface ReviewsAppRouterDeps {
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
   readonly getEntitlements?: GetEntitlements;
-  /** Holds per-IP public write limits across worker processes. Default: per process. */
+  /** Holds per-IP public limits across worker processes. Default: per process. */
   readonly sharedRateLimit?: SharedRateLimit;
+  /**
+   * Public storefront reads allowed per client IP per minute, across every public read route.
+   * Default 600. 0 disables the limit.
+   */
+  readonly publicReadRateLimitPerMinute?: number;
   /** Enables `/v1/admin/syndication/*` (retail partner targets, deliveries, GSR eligibility). */
   readonly retailSyndicationDelivery?: RetailSyndicationDeliveryService;
   /** Enables `/v1/admin/shop-app/sync` and `/v1/admin/shop-app/ingest`. */
@@ -116,8 +121,15 @@ export function createReviewsAppHandler(
 ): (request: Request) => Promise<Response> {
   const entitled = deps.getEntitlements ? { getEntitlements: deps.getEntitlements } : {};
   const rateLimited = deps.sharedRateLimit ? { sharedRateLimit: deps.sharedRateLimit } : {};
+  const limitPublicRead = publicReadRateGate(
+    deps.publicReadRateLimitPerMinute ?? 600,
+    deps.sharedRateLimit,
+    () => deps.clock.now().getTime(),
+  );
+  const readLimited = limitPublicRead ? { limitPublicRead } : {};
   const publicRead = createPublicReadHandler({
     pool: deps.pool,
+    ...readLimited,
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
     ...(deps.mediaCacheMaxAgeSec !== undefined
@@ -176,6 +188,7 @@ export function createReviewsAppHandler(
         productGroups: deps.productGroups,
         authenticate: deps.authenticateAdmin,
         ...entitled,
+        ...readLimited,
       })
     : null;
   const syndicationFeed = deps.syndicationFeed
@@ -204,6 +217,7 @@ export function createReviewsAppHandler(
         clock: deps.clock,
         ...entitled,
         ...rateLimited,
+        ...readLimited,
       })
     : null;
   const adminQaAndAi = deps.qaAndAi

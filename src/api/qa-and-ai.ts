@@ -12,7 +12,12 @@ import {
   readJsonBody,
   reviewErrorResponse,
 } from "./admin-moderation.ts";
-import { rateLimiterFor, type SharedRateLimit } from "./rate-limit.ts";
+import {
+  clientIpFromRequest,
+  rateLimiterFor,
+  type RequestRateGate,
+  type SharedRateLimit,
+} from "./rate-limit.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 
 interface PublicQaAndAiHandlerDeps {
@@ -23,6 +28,8 @@ interface PublicQaAndAiHandlerDeps {
   readonly publicRateLimitPerMinute?: number;
   /** Holds the public question limit across worker processes. Default: this process only. */
   readonly sharedRateLimit?: SharedRateLimit;
+  /** Refuses a client IP over the shared public read limit, before any database read. */
+  readonly limitPublicRead?: RequestRateGate;
   readonly onHoneypotHit?: (meta: { readonly publicKey: string; readonly ip: string }) => void;
   readonly getEntitlements?: GetEntitlements;
 }
@@ -82,6 +89,10 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         url.pathname,
       );
     if (!match || request.method !== (match[3] === "questions" ? "POST" : "GET")) return notFound();
+    if (match[3] !== "questions") {
+      const limited = await deps.limitPublicRead?.(request);
+      if (limited) return limited;
+    }
     const publicKey = decodePathSegment(match[1] ?? "");
     const productId = decodePathSegment(match[2] ?? "");
     if (!publicKey || publicKey.includes("\0")) return notFound();
@@ -89,10 +100,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
 
     try {
       if (match[3] === "questions") {
-        const ip =
-          request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-          request.headers.get("cf-connecting-ip")?.trim() ||
-          "unknown";
+        const ip = clientIpFromRequest(request);
         if (!(await allowRate(`${publicKey}:${ip}`))) {
           return jsonResponse(429, { error: "rate_limited" });
         }

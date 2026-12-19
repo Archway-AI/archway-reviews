@@ -937,6 +937,24 @@ describe("host webhook bridge hardening (live PostgreSQL)", () => {
         ],
       );
 
+      const { reviewId } = await w.core.submitReview(
+        tenantId,
+        reviewInput({
+          author: { displayName: "Guest", email: "guest@example.com" },
+          order: { orderId: "order-elsewhere", lineItemId: "li-elsewhere" },
+        }),
+      );
+      await w.pool.query(
+        `insert into outbound_webhook_delivery
+           (tenant_id, endpoint_id, event_id, topic, payload_json, status, next_attempt_at,
+            created_at, review_id)
+         select $1, $2, 'review.published:' || $3 || ':' || status, 'review.published',
+           jsonb_build_object('reviewId', $3::text), status, $4, $4, linked
+         from (values ('delivered', $3::uuid), ('pending', $3::uuid), ('dead_letter', null))
+           as row(status, linked)`,
+        [tenantId, endpointId, reviewId, w.clock.now()],
+      );
+
       const res = await deliver(bridge, {
         topic: "customers/redact",
         shopDomain: shop,
@@ -951,15 +969,33 @@ describe("host webhook bridge hardening (live PostgreSQL)", () => {
 
       expect(res).toMatchObject({ status: 200, outcome: "processed" });
       expect((await attribution()).rows).toEqual([]);
-      const deliveries = await w.pool.query<{ eventId: string; payload: unknown; status: string }>(
-        `select event_id as "eventId", payload_json as payload, status
-         from outbound_webhook_delivery where tenant_id = $1 order by event_id`,
+      const deliveries = await w.pool.query<{
+        erasedEventId: boolean;
+        eventId: string;
+        payload: unknown;
+        status: string;
+        reviewId: string | null;
+      }>(
+        `select event_id = 'erased:' || id::text as "erasedEventId", event_id as "eventId",
+           payload_json as payload, status, review_id as "reviewId"
+         from outbound_webhook_delivery where tenant_id = $1 order by status, event_id`,
         [tenantId],
       );
-      expect(deliveries.rows).toEqual([
-        { eventId: "evt-guest", payload: {}, status: "dead_letter" },
-        { eventId: "evt-other", payload: { orderId: "unrelated-order" }, status: "pending" },
+      const erased = { erasedEventId: true, payload: {}, reviewId: null };
+      expect(deliveries.rows).toMatchObject([
+        { ...erased, status: "dead_letter" },
+        { ...erased, status: "dead_letter" },
+        { ...erased, status: "dead_letter" },
+        { ...erased, status: "delivered" },
+        {
+          eventId: "evt-other",
+          payload: { orderId: "unrelated-order" },
+          status: "pending",
+          reviewId: null,
+        },
       ]);
+      expect(JSON.stringify(deliveries.rows)).not.toContain(reviewId);
+      expect(JSON.stringify(deliveries.rows)).not.toContain(guestOrderId);
     });
   });
 });

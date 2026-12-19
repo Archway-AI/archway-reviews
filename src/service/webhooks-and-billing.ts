@@ -39,7 +39,7 @@ import {
 import { redactUrlQuery, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { assertTenantActive } from "../store/tenants.ts";
+import { lockTenantStateWithGeneration } from "../store/tenants.ts";
 import * as store from "../store/webhooks-and-billing.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -65,6 +65,8 @@ const DISPATCH_CONCURRENCY = 8;
 const MAX_CLAIM_BATCH = 24;
 /** A claimed row is hidden from other dispatchers this long; must exceed the HTTP timeout. */
 export const DISPATCH_LEASE_MS = 60_000;
+/** A confirmed send holds its row for the HTTP timeout plus this margin. */
+export const SEND_LEASE_MARGIN_MS = 30_000;
 
 function person(actor: Actor): asserts actor is Extract<Actor, { kind: "person" }> {
   if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
@@ -108,6 +110,12 @@ export interface OutboundWebhookServiceDeps {
   readonly timeoutMs?: number;
 }
 
+export interface EnqueueEventInput {
+  readonly eventId: string;
+  readonly topic: string;
+  readonly payload: unknown;
+}
+
 export interface DispatchReport {
   readonly claimed: number;
   readonly delivered: number;
@@ -134,12 +142,18 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     return withTenantTransaction(pool, tenantId, fn);
   }
 
-  /** One delivery attempt. Returns the HTTP status on 2xx, or a failure to record. */
+  /**
+   * One delivery attempt. Returns the HTTP status on 2xx, a failure to record, or `withdrawn`
+   * when the last check before the send refused the row or ran too late to cover the send. A
+   * withdrawn row was not sent and its lease is already given up. `onSendLease` hears the lease
+   * the row moved to before the send, which the result is then recorded under.
+   */
   async function attempt(
     tenantId: string,
     row: store.DueDelivery,
     now: Date,
-  ): Promise<{ ok: true; status: number } | { ok: false; failure: Failure }> {
+    onSendLease: (sendLeaseUntil: Date) => void,
+  ): Promise<{ ok: true; status: number } | { ok: false; failure: Failure } | "withdrawn"> {
     const checked = validateHttpsMediaUrl(row.url);
     if (!checked.ok) return fail(`ssrf_rejected:${checked.reason}`);
     const hostname = checked.url.hostname.replace(/^\[|\]$/g, "");
@@ -186,6 +200,21 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
         rawBody: body,
       }),
     };
+    const sendLeaseUntil = await run(tenantId, (db) =>
+      store.confirmDeliverySend(
+        db,
+        tenantId,
+        row,
+        () => clock.now(),
+        timeoutMs + SEND_LEASE_MARGIN_MS,
+      ),
+    );
+    if (!sendLeaseUntil) return "withdrawn";
+    onSendLease(sendLeaseUntil);
+    if (clock.now().getTime() + timeoutMs >= sendLeaseUntil.getTime()) {
+      await run(tenantId, (db) => store.clearDeliveryLease(db, tenantId, row.id, sendLeaseUntil));
+      return "withdrawn";
+    }
     try {
       const { status } = await transport({
         url: checked.url,
@@ -200,6 +229,41 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
       const name = error instanceof Error ? error.name : "";
       return fail(name === "TimeoutError" || name === "AbortError" ? "timeout" : "network_error");
     }
+  }
+
+  async function enqueueEventInTx(
+    db: Db,
+    tenantId: string,
+    event: EnqueueEventInput,
+  ): Promise<number> {
+    if (!isValidEventId(event.eventId)) throw new ReviewError("invalid_command");
+    if (!isOutboundWebhookTopic(event.topic)) throw new ReviewError("invalid_command");
+    const topic = event.topic;
+    const shaped = prepareOutboundPayload(topic, event.payload);
+    if (!shaped.ok) throw new ReviewError("invalid_content", { reason: shaped.error });
+    const tenant = await lockTenantStateWithGeneration(db, tenantId);
+    if (!tenant) throw new ReviewError("not_found");
+    if (tenant.state !== "active") {
+      throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+    }
+    if (!hasCapability(await entitlementsIn(db, tenantId), "outboundWebhooks")) return 0;
+    const reviewId =
+      typeof shaped.value.reviewId === "string" && isUuid(shaped.value.reviewId)
+        ? shaped.value.reviewId
+        : null;
+    if (reviewId !== null && !(await store.lockReviewForEvent(db, tenantId, reviewId))) return 0;
+    return store.enqueueDeliveries(
+      db,
+      tenantId,
+      {
+        eventId: event.eventId,
+        topic,
+        payload: shaped.value,
+        reviewId,
+        lifecycleGeneration: tenant.lifecycleGeneration,
+      },
+      clock.now(),
+    );
   }
 
   return {
@@ -255,7 +319,9 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     async deleteEndpoint(tenantId: string, endpointId: string, actor: Actor) {
       requireLead(actor);
       if (!isUuid(endpointId)) throw new ReviewError("not_found");
-      const deleted = await run(tenantId, (db) => store.deleteEndpoint(db, tenantId, endpointId));
+      const deleted = await run(tenantId, (db) =>
+        store.deleteEndpoint(db, tenantId, endpointId, clock.now()),
+      );
       if (!deleted) throw new ReviewError("not_found");
       return { deleted: true as const, id: endpointId };
     },
@@ -277,27 +343,16 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
      * (endpoint, eventId). Payloads for unpublished content lose every rating-like field (FTC
      * 16 CFR 465). A tenant without the `outboundWebhooks` entitlement enqueues nothing.
      */
-    async enqueueEvent(
-      tenantId: string,
-      event: { readonly eventId: string; readonly topic: string; readonly payload: unknown },
-    ) {
-      if (!isValidEventId(event.eventId)) throw new ReviewError("invalid_command");
-      if (!isOutboundWebhookTopic(event.topic)) throw new ReviewError("invalid_command");
-      const topic = event.topic;
-      const shaped = prepareOutboundPayload(topic, event.payload);
-      if (!shaped.ok) throw new ReviewError("invalid_content", { reason: shaped.error });
-      const enqueued = await run(tenantId, async (db) => {
-        await assertTenantActive(db, tenantId);
-        if (!hasCapability(await entitlementsIn(db, tenantId), "outboundWebhooks")) return 0;
-        return store.enqueueDeliveries(
-          db,
-          tenantId,
-          { eventId: event.eventId, topic, payload: shaped.value },
-          clock.now(),
-        );
-      });
+    async enqueueEvent(tenantId: string, event: EnqueueEventInput) {
+      const enqueued = await run(tenantId, (db) => enqueueEventInTx(db, tenantId, event));
       return { enqueued };
     },
+
+    /**
+     * `enqueueEvent` inside the caller's open tenant transaction, so the deliveries commit with
+     * the caller's own writes and no second connection is checked out.
+     */
+    enqueueEventInTx,
 
     async dispatchDueDeliveries(
       tenantId: string,
@@ -315,47 +370,74 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
         const batchSize = Math.min(totalLimit - claimed, MAX_CLAIM_BATCH);
         const claimedAt = clock.now();
         const leaseUntil = new Date(claimedAt.getTime() + DISPATCH_LEASE_MS);
-        const rows = await run(tenantId, (db) =>
+        const claim = await run(tenantId, (db) =>
           store.claimDueDeliveries(db, tenantId, claimedAt, batchSize, leaseUntil),
         );
+        deadLettered += claim.staleDeadLettered;
+        const { rows } = claim;
         if (rows.length === 0) break;
         claimed += rows.length;
 
+        const leaseByRowId = new Map(rows.map((row) => [row.id, row.leaseUntil]));
         let cursor = 0;
         const workerCount = Math.min(DISPATCH_CONCURRENCY, rows.length);
         const workers = Array.from({ length: workerCount }, async () => {
           while (true) {
             const row = rows[cursor++];
             if (!row) break;
-            const now = clock.now();
             const outcome = row.enabled
-              ? await attempt(tenantId, row, now)
-              : { ok: false as const, failure: { statusCode: null, error: "endpoint_disabled" } };
+              ? await attempt(tenantId, row, clock.now(), (sendLeaseUntil) =>
+                  leaseByRowId.set(row.id, sendLeaseUntil),
+                )
+              : fail("endpoint_disabled");
+            if (outcome === "withdrawn") {
+              leaseByRowId.delete(row.id);
+              continue;
+            }
+            const activeLeaseUntil = leaseByRowId.get(row.id) ?? row.leaseUntil;
             const finishedAt = clock.now();
             if (outcome.ok) {
-              const updated = await run(tenantId, (db) =>
-                store.markDelivered(db, tenantId, row.id, outcome.status, finishedAt, leaseUntil),
+              const recorded = await run(tenantId, (db) =>
+                store.markDelivered(
+                  db,
+                  tenantId,
+                  row.id,
+                  outcome.status,
+                  finishedAt,
+                  activeLeaseUntil,
+                ),
               );
-              if (updated) delivered += 1;
+              leaseByRowId.delete(row.id);
+              if (recorded) delivered += 1;
               continue;
             }
             const nextAttemptAt = row.enabled
               ? nextWebhookRetryAt(row.attempts + 1, finishedAt)
               : null;
-            const updated = await run(tenantId, (db) =>
+            const recorded = await run(tenantId, (db) =>
               store.markFailed(db, tenantId, row.id, {
                 ...outcome.failure,
                 nextAttemptAt,
-                expectedLeaseUntil: leaseUntil,
+                activeLeaseUntil,
               }),
             );
-            if (updated) {
+            leaseByRowId.delete(row.id);
+            if (recorded) {
               if (nextAttemptAt === null) deadLettered += 1;
               else retried += 1;
             }
           }
         });
-        await Promise.all(workers);
+        const settled = await Promise.allSettled(workers);
+        // A row whose result write failed, or that no worker reached after one failed, still
+        // holds its lease. Give it up, or an erasure waits out the full lease.
+        await Promise.allSettled(
+          [...leaseByRowId].map(([id, lease]) =>
+            run(tenantId, (db) => store.clearDeliveryLease(db, tenantId, id, lease)),
+          ),
+        );
+        const failure = settled.find((result) => result.status === "rejected");
+        if (failure) throw failure.reason;
         if (rows.length < batchSize) break;
       }
 

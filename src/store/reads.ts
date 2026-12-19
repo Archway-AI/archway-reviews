@@ -60,7 +60,7 @@ const QUEUE_SELECT = `
   left join review_revision pub on pub.review_id = r.id and pub.n = r.published_revision`;
 
 // Waiting for a decision: a pending review, or a published review with an edit nobody has rejected.
-const AWAITING = `(r.state = 'pending' or (r.state = 'published'
+export const AWAITING = `(r.state = 'pending' or (r.state = 'published'
     and r.current_revision > r.published_revision
     and not exists (select 1 from decision d where d.review_id = r.id
       and d.revision_n = r.current_revision and d.scope = 'revision' and d.action = 'reject')))`;

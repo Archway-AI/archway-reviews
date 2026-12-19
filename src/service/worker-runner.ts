@@ -14,6 +14,7 @@ import type { OutboundWebhookService } from "./webhooks-and-billing.ts";
 export interface WorkerTickSummary {
   tenantsProcessed: number;
   deadlinesPublished: number;
+  moderationAlertsTriggered?: number;
   requestsProcessed: number;
   croRollupRows: number;
   outboundWebhooksAttempted?: number;
@@ -26,6 +27,7 @@ type Stage =
   | "tenants"
   | "install"
   | "deadlines"
+  | "moderationAlerts"
   | "requests"
   | "cro"
   | "ratingSync"
@@ -45,7 +47,10 @@ export interface ReviewsWorkerDeps {
     Partial<
       Pick<
         ReviewCore,
-        "finalizePendingErasures" | "drainPendingMediaDeletions" | "processTenantRedaction"
+        | "sweepModerationAlerts"
+        | "finalizePendingErasures"
+        | "drainPendingMediaDeletions"
+        | "processTenantRedaction"
       >
     >;
   readonly cro: Pick<CheckoutCroService, "refreshDailyRollups">;
@@ -161,6 +166,14 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         summary.tenantsProcessed++;
         const decisions = await attempt("deadlines", () => deps.core.sweepDeadlines(id));
         summary.deadlinesPublished += decisions?.length ?? 0;
+        const { sweepModerationAlerts } = deps.core;
+        if (sweepModerationAlerts) {
+          const alerts = await attempt("moderationAlerts", () => sweepModerationAlerts(id));
+          if (alerts && alerts.length > 0) {
+            summary.moderationAlertsTriggered =
+              (summary.moderationAlertsTriggered ?? 0) + alerts.length;
+          }
+        }
         const rollup = await attempt("cro", () => deps.cro.refreshDailyRollups(id));
         summary.croRollupRows += rollup?.upsertedRows ?? 0;
         if (ratingSync) await attempt("ratingSync", () => ratingSync.drainOutbox(id));

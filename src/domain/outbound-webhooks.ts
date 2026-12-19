@@ -14,6 +14,9 @@ export const OUTBOUND_WEBHOOK_TOPICS = [
   "answer.published",
   "checkout.experiment_converted",
   "incentive.issued",
+  "moderation.sla_breached",
+  "moderation.flagged_day_3",
+  "moderation.flagged_day_10",
 ] as const;
 export type OutboundWebhookTopic = (typeof OUTBOUND_WEBHOOK_TOPICS)[number];
 
@@ -152,6 +155,9 @@ export const RATING_REDACTED_TOPICS: ReadonlySet<OutboundWebhookTopic> = new Set
   "review.submitted",
   "review.rejected",
   "question.submitted",
+  "moderation.sla_breached",
+  "moderation.flagged_day_3",
+  "moderation.flagged_day_10",
 ]);
 
 const RATING_KEY_TOKENS = new Set([

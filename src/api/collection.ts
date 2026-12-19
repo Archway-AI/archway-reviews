@@ -7,7 +7,7 @@ import type { CollectionService } from "../service/collection.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
 import type { RequestService } from "../service/requests.ts";
 import { decodePathSegment } from "./admin-moderation.ts";
-import { rateLimiterFor, type SharedRateLimit } from "./rate-limit.ts";
+import { clientIpFromRequest, rateLimiterFor, type SharedRateLimit } from "./rate-limit.ts";
 
 export interface CollectionHandlerDeps {
   readonly collection: CollectionService;
@@ -420,10 +420,7 @@ export function createCollectionHandler(
         parts[2] === "reviews"
       ) {
         const publicKey = pathSegment(parts[1]);
-        const ip =
-          request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-          request.headers.get("cf-connecting-ip")?.trim() ||
-          "unknown";
+        const ip = clientIpFromRequest(request);
 
         if (!(await allowRate(`${publicKey}:${ip}`))) {
           return respond(429, { error: "rate_limited" });

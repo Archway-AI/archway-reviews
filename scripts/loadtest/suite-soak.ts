@@ -20,6 +20,7 @@ import {
   parseJson,
   runConcurrently,
   shopifyRenderCall,
+  sleep,
   SOAK_LOAD_THREADS,
   summarizeLatency,
   type HttpCall,
@@ -38,6 +39,8 @@ const CRO_P99_HARD_GATE_MS = 150;
 const PDP_IMPORT_P99_LIMIT_MS = 800;
 const LOAD_THREADS = SOAK_LOAD_THREADS;
 const WORKER_TICK_MS = 2_000;
+const PUBLIC_READ_LIMIT = 600;
+const WINDOW_MS = 60_000;
 const TICK_GAP_ALLOWANCE = 1.5;
 const RSS_GROWTH_LIMIT = 1.35;
 
@@ -539,6 +542,130 @@ function spawnLoadThread(input: SoakWorkerInput, cancel?: AbortSignal): Promise<
   });
 }
 
+const publicRead = (path: string, forwardedFor: string): HttpCall => ({
+  method: "GET",
+  path,
+  headers: { "x-forwarded-for": forwardedFor, connection: "close" },
+});
+
+const READ_PROBE_ATTEMPTS = 3;
+const clockMinute = () => Math.floor(Date.now() / WINDOW_MS);
+
+/**
+ * One address reads past the public read limit across every kind of public read route. Each
+ * request opens its own connection, so with more than one HTTP worker the requests spread over
+ * the workers and the limit must hold for all of them together. The counts are exact only when
+ * the whole burst falls in one clock minute. A burst that crosses a minute boundary is run again
+ * from a fresh address, so a slow host does not fail the check.
+ */
+async function publicReadLimitProbe(
+  http: HttpClient,
+  environment: Environment,
+  dataset: Dataset,
+  checks: Checks,
+) {
+  const tenant = dataset.pilot;
+  const product = tenant.hot[0];
+  const extra = 40;
+  const routes: { readonly path: string; readonly served: readonly number[] }[] = [
+    { path: `/v1/${tenant.publicKey}/products/${product}/reviews?limit=10`, served: [200] },
+    { path: `/v1/${tenant.publicKey}/reviews/${tenant.sampleReviewId}`, served: [200] },
+    { path: `/v1/${tenant.publicKey}/media/00000000-0000-4000-8000-000000000000`, served: [404] },
+    { path: `/v1/public/${tenant.publicKey}/products/${product}/qa`, served: [200] },
+    { path: `/v1/public/${tenant.publicKey}/products/${product}/attributes`, served: [200] },
+    { path: `/v1/public/${tenant.publicKey}/products/${product}/summary-ai`, served: [200, 404] },
+    { path: `/v1/public/${tenant.publicKey}/products/${product}/group-rollup`, served: [200] },
+    { path: `/v1/public/${tenant.publicKey}/products/${product}/group-reviews`, served: [200] },
+    { path: `/v1/pk_unknown_read_probe/products/${product}/reviews`, served: [404] },
+    { path: `/v1/public/pk_unknown_read_probe/products/${product}/qa`, served: [404] },
+  ];
+  const routeAt = (n: number) => routes[n % routes.length] ?? { path: "", served: [] };
+
+  async function burst(abusive: string) {
+    const untilBoundary = WINDOW_MS - (Date.now() % WINDOW_MS);
+    if (untilBoundary < 10_000) await sleep(untilBoundary + 250);
+    const minute = clockMinute();
+    const served: number[] = [];
+    for (let n = 0; n < PUBLIC_READ_LIMIT; n++) {
+      served.push((await http.send(publicRead(routeAt(n).path, abusive))).status);
+    }
+    const refused = [];
+    for (let n = 0; n < extra; n++) {
+      refused.push(await http.send(publicRead(routeAt(n).path, abusive)));
+    }
+    const spoofed: number[] = [];
+    for (let n = 0; n < routes.length; n++) {
+      const forwarded = `198.51.100.${n + 1}, ${abusive}`;
+      spoofed.push((await http.send(publicRead(routeAt(n).path, forwarded))).status);
+    }
+    return { abusive, served, refused, spoofed, inOneMinute: clockMinute() === minute };
+  }
+
+  let attempts = 1;
+  let run = await burst("203.0.113.100");
+  while (!run.inOneMinute && attempts < READ_PROBE_ATTEMPTS) {
+    run = await burst(`203.0.113.${100 + attempts}`);
+    attempts += 1;
+  }
+  const { served, refused, spoofed } = run;
+  checks.expect(
+    `Public read limit: a burst of ${PUBLIC_READ_LIMIT + extra + routes.length} reads fits in one clock minute within ${READ_PROBE_ATTEMPTS} attempts`,
+    run.inOneMinute,
+    { attempts },
+  );
+
+  const where = `across ${environment.httpWorkers} HTTP worker(s)`;
+  checks.equal(
+    `Public read limit: one IP is served its first ${PUBLIC_READ_LIMIT} reads on ${routes.length} routes ${where}`,
+    served.map((status, n) => routeAt(n).served.includes(status)),
+    served.map(() => true),
+  );
+  checks.equal(
+    `Public read limit: the same IP then gets 429 on every route, known public key or not, ${where}`,
+    refused.map((result) => result.status),
+    refused.map(() => 429),
+  );
+  const retryAfter = refused.map((result) => Number(result.headers["retry-after"]));
+  checks.expect(
+    "Public read limit: each 429 is no-store, names a Retry-After of 1 to 61 seconds and allows any origin",
+    refused.every(
+      (result, n) =>
+        result.headers["cache-control"] === "no-store" &&
+        result.headers["access-control-allow-origin"] === "*" &&
+        result.headers["x-content-type-options"] === "nosniff" &&
+        Number.isInteger(retryAfter[n]) &&
+        (retryAfter[n] ?? 0) >= 1 &&
+        (retryAfter[n] ?? 0) <= 61,
+    ),
+    { retryAfter: [...new Set(retryAfter)] },
+  );
+  checks.equal(
+    "Public read limit: a rotated left-most X-Forwarded-For entry does not escape it (TRUST_PROXY_HOPS=1)",
+    spoofed,
+    spoofed.map(() => 429),
+  );
+  const neighbour = [];
+  for (let n = 0; n < 6; n++) {
+    neighbour.push((await http.send(publicRead(routeAt(n).path, `203.0.113.${91 + n}`))).status);
+  }
+  checks.equal(
+    "Public read limit: other IPs are still served while the abusive IP is limited",
+    neighbour.map((status, n) => routeAt(n).served.includes(status)),
+    neighbour.map(() => true),
+  );
+  return {
+    limitPerMinute: PUBLIC_READ_LIMIT,
+    httpWorkers: environment.httpWorkers,
+    routes: routes.length,
+    attempts,
+    served: served.length,
+    refused: refused.length,
+    retryAfterSeconds: [...new Set(retryAfter)],
+    spoofed,
+    neighbour,
+  };
+}
+
 export async function runSoakSuite(
   environment: Environment,
   dataset: Dataset,
@@ -573,6 +700,7 @@ export async function runSoakSuite(
   );
   const explain = await explainHotPaths(environment, dataset, checks);
   const burst = await perIpBurstProbe(http, dataset, checks);
+  const publicReadLimit = await publicReadLimitProbe(http, environment, dataset, checks);
   const warmCarts = await prewarmCarts(http, environment, dataset, shape.warmCartsPerTenant);
 
   const loadInput = (workerIndex: number, clients: number, startAt: number, ms: number) => ({
@@ -899,6 +1027,7 @@ export async function runSoakSuite(
       },
       explain,
       burst,
+      publicReadLimit,
       baseline,
       soak: {
         seconds: soakSeconds,

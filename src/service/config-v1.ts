@@ -58,6 +58,7 @@ import { withTenantTransaction, type Db } from "../store/db.ts";
 import * as incentiveStore from "../store/incentives.ts";
 import { activeRequestPolicy, insertRequestPolicy } from "../store/profiles.ts";
 import { activePolicy, assertTenantActive, insertPolicy } from "../store/tenants.ts";
+import * as webhookStore from "../store/webhooks-and-billing.ts";
 import { RETAIL_SYNDICATION_CREDENTIAL_INFO } from "./retail-syndication-delivery.ts";
 import { OUTBOUND_WEBHOOK_SECRET_PURPOSE } from "./webhooks-and-billing.ts";
 
@@ -811,7 +812,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
               if (prune) {
                 for (const existing of state.storedWebhooks) {
                   if (!desiredKeys.has(existing.effectiveKey)) {
-                    await configStore.deleteOutboundWebhookById(db, tenantId, existing.row.id);
+                    await webhookStore.deleteEndpoint(db, tenantId, existing.row.id, now);
                   }
                 }
               }

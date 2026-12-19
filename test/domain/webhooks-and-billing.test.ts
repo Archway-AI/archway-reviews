@@ -59,6 +59,9 @@ describe("outbound webhook domain", () => {
       "answer.published",
       "checkout.experiment_converted",
       "incentive.issued",
+      "moderation.sla_breached",
+      "moderation.flagged_day_3",
+      "moderation.flagged_day_10",
     ]);
     expect(MAX_WEBHOOK_ENDPOINTS_PER_TENANT).toBe(10);
     expect(MAX_DELIVERY_ATTEMPTS).toBe(6);

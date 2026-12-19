@@ -18,12 +18,15 @@ import {
   reviewErrorResponse,
 } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
+import type { RequestRateGate } from "./rate-limit.ts";
 
 export interface ProductGroupsHandlerDeps {
   readonly pool: pg.Pool;
   readonly productGroups: ProductGroupService;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
   readonly getEntitlements?: GetEntitlements;
+  /** Refuses a client IP over the shared public read limit, before any database read. */
+  readonly limitPublicRead?: RequestRateGate;
 }
 
 const NOT_FOUND = { error: "not_found" } as const;
@@ -98,6 +101,8 @@ export function createProductGroupsHandler(
     ) {
       return jsonResponse(404, NOT_FOUND);
     }
+    const limited = await deps.limitPublicRead?.(request);
+    if (limited) return limited;
     const publicKey = decodePathSegment(rawKey ?? "");
     const productId = decodePathSegment(rawProduct ?? "");
     if (!publicKey || !productId) return jsonResponse(404, NOT_FOUND);
