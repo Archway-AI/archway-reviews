@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 import type pg from "pg";
 import { bodyHash, parseReviewContent, type ReviewContent } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
@@ -55,6 +56,7 @@ import {
 import type { ReviewCore } from "./review-core.ts";
 
 const IMPORT_TX_CHUNK_SIZE = 500;
+const IMPORT_ROWS_PER_TICK = 100;
 const IMPORT_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const VERIFY_ORDER_CONCURRENCY = 16;
 const MAX_IMPORT_REPORT_DETAILS = 500;
@@ -335,6 +337,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
       for (const row of slice) {
         const i = total++;
+        if (i % IMPORT_ROWS_PER_TICK === 0) await setImmediate();
         const parsedContent = parseReviewContent({
           title: row.title,
           body: row.body,

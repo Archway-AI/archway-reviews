@@ -392,6 +392,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     invalid("MEDIA_S3_* (or ALLOW_IN_MEMORY_MEDIA=true)");
   return {
     databaseUrl,
+    databasePoolMax: number("DATABASE_POOL_MAX", 20, 100),
     host,
     port: number("PORT", 3000, 65535),
     appBaseUrl: webUrl("APP_BASE_URL", true),

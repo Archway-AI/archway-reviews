@@ -566,6 +566,14 @@ export function createBillingService(deps: {
     },
 
     /**
+     * The plan as the caller's open transaction sees it, read without a row lock. For read paths
+     * that write nothing the plan gates, so concurrent readers never queue behind one another.
+     */
+    entitlementsReadOnlyInTx(db: Db, tenantId: string): Promise<TenantEntitlements> {
+      return entitlementsIn(db, tenantId);
+    },
+
+    /**
      * Applies an authoritative status from the host (Shopify `app_subscriptions/update` webhook or
      * an admin sync). `status` accepts our values or Shopify's `AppSubscriptionStatus` enum.
      *

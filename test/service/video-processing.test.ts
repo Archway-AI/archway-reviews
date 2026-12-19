@@ -99,6 +99,7 @@ describe("Postgres video processing", () => {
         grant select, update on public.review, public.review_media, public.tenant to reviews_app;
         grant select on public.product_review_group_member, public.product_review_group_share
           to reviews_app;
+        grant execute on function public.shared_readable_products() to reviews_app;
         grant select, insert on public.outbox to reviews_app;
         grant usage on sequence public.outbox_id_seq to reviews_app;
       `);

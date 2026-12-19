@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import { requireLead } from "../domain/actor.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
@@ -145,9 +146,13 @@ const CSV_STREAM_FORMATS = {
   reviewsio: "reviewsio_csv",
 } as const satisfies Record<Exclude<ImportFormat, "powerreviews_xml">, CsvImportFormat>;
 
+const CSV_RECORDS_PER_TICK = 500;
+
 async function assertCsvParses(csv: string): Promise<void> {
+  let records = 0;
   for await (const _ of streamCsvRecords([csv])) {
     void _;
+    if (++records % CSV_RECORDS_PER_TICK === 0) await setImmediate();
   }
 }
 

@@ -200,6 +200,18 @@ describe("PR #16 security audit hardening suite", () => {
       ).rejects.toMatchObject({ code: "42501" });
       await admin.query("rollback");
 
+      await admin.query(`grant select on public.review to ${noExecRole}`);
+      for (const statement of [
+        "select public.resolve_installed_shopify_tenant('shop.myshopify.com')",
+        "select * from public.shared_readable_products()",
+        "select id from public.review",
+      ]) {
+        await admin.query("begin");
+        await admin.query(`set local role ${noExecRole}`);
+        await expect(admin.query(statement), statement).rejects.toMatchObject({ code: "42501" });
+        await admin.query("rollback");
+      }
+
       await admin.query("begin");
       await admin.query(`set local role ${execRole}`);
       await admin.query(`
@@ -253,7 +265,9 @@ describe("PR #16 security audit hardening suite", () => {
       );
       await admin.query(`grant usage, select on all sequences in schema public to ${role}`);
       await admin.query(
-        `grant execute on function public.resolve_feed_token(text, text, timestamptz) to ${role}`,
+        `grant execute on function
+           public.resolve_feed_token(text, text, timestamptz), public.shared_readable_products()
+         to ${role}`,
       );
 
       await admin.query("begin");

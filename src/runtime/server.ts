@@ -152,6 +152,29 @@ interface ServerDeps extends ReviewsAppRouterDeps {
   trustProxyHops?: number;
 }
 
+function declaresNoBody(req: IncomingMessage): boolean {
+  return (
+    (req.method === "GET" || req.method === "HEAD") &&
+    req.headers["content-length"] === undefined &&
+    req.headers["transfer-encoding"] === undefined
+  );
+}
+
+const BOUNDED_RESPONSE_TYPES = [
+  "application/json",
+  "text/plain",
+  "text/html",
+  "text/css",
+  "application/javascript",
+  "text/javascript",
+];
+
+function shouldBufferResponse(response: Response, path: string): boolean {
+  if (path.startsWith("/v1/feeds/")) return false;
+  const type = (response.headers.get("content-type") ?? "").toLowerCase();
+  return BOUNDED_RESPONSE_TYPES.some((prefix) => type.startsWith(prefix));
+}
+
 async function toRequest(
   req: IncomingMessage,
   origin: string,
@@ -200,6 +223,7 @@ async function toRequest(
     Boolean(headers.get("authorization")) || Boolean(headers.get("x-archway-admin-signature"));
   const maxBody = isLargeBodyRoute(path) && presentsAdminCredential ? MAX_BODY : MAX_JSON_BODY;
   if (Number(headers.get("content-length")) > maxBody) return tooLarge();
+  if (declaresNoBody(req)) return new Request(origin + path, { method, headers });
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -232,8 +256,7 @@ export function createNodeReviewsServer(deps: ServerDeps) {
   const app = createReviewsAppHandler(deps);
   const metadata = createProtectedResourceHandler(deps.protectedResource);
   const origin = new URL(deps.protectedResource.resourceUrl).origin;
-  async function route(request: Request) {
-    const path = new URL(request.url).pathname;
+  async function dispatch(request: Request, path: string) {
     if (request.method === "OPTIONS" && isPublicStorefrontRead(path)) {
       return new Response(null, {
         status: 204,
@@ -259,25 +282,30 @@ export function createNodeReviewsServer(deps: ServerDeps) {
         );
       }
     }
-    const response = await app(request);
-    if (
-      (request.method === "GET" && isPublicStorefrontRead(path)) ||
-      (request.method === "POST" && isPublicQuestionPost(path))
-    ) {
-      const headers = new Headers(response.headers);
-      if (!headers.has("access-control-allow-origin")) {
-        headers.set("access-control-allow-origin", "*");
-      }
-      return new Response(response.body, { status: response.status, headers });
-    }
-    return response;
+    return app(request);
+  }
+  async function route(request: Request) {
+    const path = new URL(request.url).pathname;
+    return {
+      path,
+      response: await dispatch(request, path),
+      allowAnyOrigin:
+        (request.method === "GET" && isPublicStorefrontRead(path)) ||
+        (request.method === "POST" && isPublicQuestionPost(path)),
+    };
   }
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const input = await toRequest(req, origin, deps.trustProxyHops);
-    const response = input instanceof Response ? input : await route(input);
-    const unreadStream = !req.readableEnded;
+    const { path, response, allowAnyOrigin } =
+      input instanceof Request
+        ? await route(input)
+        : { path: "", response: input, allowAnyOrigin: false };
+    const unreadStream = !req.readableEnded && !(input instanceof Request && declaresNoBody(req));
     res.statusCode = response.status;
     response.headers.forEach((value, name) => res.setHeader(name, value));
+    if (allowAnyOrigin && !res.hasHeader("access-control-allow-origin")) {
+      res.setHeader("access-control-allow-origin", "*");
+    }
     if (unreadStream && !res.hasHeader("connection")) {
       res.setHeader("connection", "close");
     }
@@ -297,8 +325,9 @@ export function createNodeReviewsServer(deps: ServerDeps) {
         .pipeTo(new WritableStream(), { signal: AbortSignal.timeout(1000), preventCancel: true })
         .catch(() => undefined);
     }
-    if (response.body) await pipeline(Readable.fromWeb(response.body), res);
-    else res.end();
+    if (!response.body) res.end();
+    else if (shouldBufferResponse(response, path)) res.end(await response.bytes());
+    else await pipeline(Readable.fromWeb(response.body), res);
     if (unreadStream && !req.destroyed) req.destroy();
   }
   const server = createServer((req, res) => {
@@ -697,7 +726,7 @@ export function composeReviewsApp(
   const cro = createCheckoutCroService({
     ...services,
     tenantSecret: croBucketingSecret,
-    getEntitlements,
+    getEntitlementsInTx: (db, tenantId) => billing.entitlementsReadOnlyInTx(db, tenantId),
     onEvent: async (event) => {
       if (event.event_name === "checkout_experiment_converted") {
         await outboundWebhooks
@@ -1110,20 +1139,26 @@ export class DatabaseRoleError extends Error {
 const TENANT_LOOKUP_FUNCTIONS = [
   "resolve_feed_token(text, text, timestamptz)",
   "resolve_installed_commerce_tenant(text, uuid)",
+  "resolve_installed_shopify_tenant(text)",
 ];
+const REVIEW_POLICY_FUNCTION = "shared_readable_products()";
 const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";
 
 /**
  * What is wrong with the role in `DATABASE_URL`, one sentence each. A role that is a superuser or
  * has BYPASSRLS reads every tenant's rows. A role without `execute` on a tenant lookup cannot
- * serve the route that calls it. A tenant table without FORCE row level security is open to its
- * owner.
+ * serve the route that calls it, and one without it on the review policy's share lookup cannot
+ * read a review. A tenant table without FORCE row level security is open to its owner.
  */
 export async function databaseRoleProblems(
   db: Pick<pg.Pool, "query">,
   options: { readonly video: boolean },
 ): Promise<string[]> {
-  const lookups = [...TENANT_LOOKUP_FUNCTIONS, ...(options.video ? [VIDEO_LOOKUP_FUNCTION] : [])];
+  const lookups = [
+    ...TENANT_LOOKUP_FUNCTIONS,
+    REVIEW_POLICY_FUNCTION,
+    ...(options.video ? [VIDEO_LOOKUP_FUNCTION] : []),
+  ];
   const { rows } = await db.query<{
     role: string;
     rolsuper: boolean;
@@ -1182,7 +1217,11 @@ async function checkDatabaseRole(pool: pg.Pool, config: RuntimeConfig, adapters:
 
 export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = {}) {
   const config = parseRuntimeConfig(env);
-  const pool = new pg.Pool({ connectionString: config.databaseUrl, connectionTimeoutMillis: 5000 });
+  const pool = new pg.Pool({
+    connectionString: config.databaseUrl,
+    connectionTimeoutMillis: 5000,
+    max: config.databasePoolMax,
+  });
   pool.on("error", () => console.error("Idle database connection failed"));
   try {
     await checkDatabaseRole(pool, config, adapters);

@@ -47,10 +47,13 @@ begin
     from reviews_app;
   -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.
   revoke insert, update, delete on public.schema_migrations from reviews_app;
-  -- The tenant lookups that run before a tenant is known.
+  -- The tenant lookups that run before a tenant is known, and the share lookup that the review
+  -- read policy calls.
   grant execute on function
     public.resolve_feed_token(text, text, timestamptz),
     public.resolve_installed_commerce_tenant(text, uuid),
-    public.resolve_video_asset_tenant(text, text)
+    public.resolve_installed_shopify_tenant(text),
+    public.resolve_video_asset_tenant(text, text),
+    public.shared_readable_products()
     to reviews_app;
 end $$;

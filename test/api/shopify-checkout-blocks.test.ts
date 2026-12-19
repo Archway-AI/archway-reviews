@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import checkoutBlocks, {
   buildShopifyCheckoutViewModel,
@@ -15,6 +16,7 @@ import {
   createCheckoutCroService,
   type CheckoutCroService,
 } from "../../src/service/checkout-cro.ts";
+import { createBillingService } from "../../src/service/webhooks-and-billing.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
@@ -42,6 +44,18 @@ const base = parseProfile(
 );
 const pilot = { ...base, host: { ...base.host, kind: "shopify", shopDomain: shop } };
 const experiment = pilot.checkoutCro.experiments[0]!;
+
+const WARM_RENDER_STEPS = [
+  "resolve_installed_shopify_tenant",
+  "begin",
+  "set_config",
+  "tenant_billing_subscription",
+  "tenant_profile_revision",
+  "review_revision",
+  "commit",
+];
+const warmRenderStep = (statement: string) =>
+  WARM_RENDER_STEPS.find((marker) => statement.includes(marker));
 
 describe("Shopify checkout render bridge", () => {
   let w: World;
@@ -175,6 +189,125 @@ describe("Shopify checkout render bridge", () => {
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("access-control-allow-origin")).toBe(origin);
     expect(await response.json()).toMatchObject({ cartAttributes: {} });
+  });
+
+  it("renders a warm cart in one tenant lookup and one transaction that reads the plan without waiting on its lock", async () => {
+    const pool = new pg.Pool({ connectionString: w.pool.options.connectionString, max: 2 });
+    const holder = await w.pool.connect();
+    try {
+      const billing = createBillingService({ pool, clock: w.clock });
+      await billing.recordSubscriptionUpdate(tenantId, { planTier: "scale", status: "active" });
+      const gated = createShopifyCheckoutBlocksHandler({
+        cro: createCheckoutCroService({
+          ...w,
+          pool,
+          tenantSecret: () => tenantSecret,
+          getEntitlementsInTx: (db, id) => billing.entitlementsReadOnlyInTx(db, id),
+        }),
+        pool,
+        clock: w.clock,
+        shopifyClientId: clientId,
+        shopifyClientSecret: clientSecret,
+      });
+      const { experimentId, variants } = experiment;
+      const cartToken = Array.from({ length: 256 }, (_, i) => "warm-" + i).find(
+        (candidate) =>
+          assignExperimentVariant(tenantSecret, tenantId, experimentId, candidate, variants) ===
+          "product_quote",
+      );
+      const render = () =>
+        gated(
+          new Request(endpoint, {
+            method: "POST",
+            headers: { origin, authorization: "Bearer " + token() },
+            body: JSON.stringify({ ...cart, cartToken }),
+          }),
+        );
+      expect((await render()).status).toBe(200);
+
+      const statements: string[] = [];
+      let checkouts = 0;
+      const recorded = new WeakSet<pg.PoolClient>();
+      pool.on("acquire", (client) => {
+        checkouts += 1;
+        if (recorded.has(client)) return;
+        recorded.add(client);
+        const query = client.query.bind(client) as (...args: unknown[]) => unknown;
+        client.query = ((...args: unknown[]) => {
+          statements.push(String(args[0]));
+          return query(...args);
+        }) as typeof client.query;
+      });
+      await holder.query("begin");
+      await holder.query(
+        "select 1 from tenant_billing_subscription where tenant_id = $1 for update",
+        [tenantId],
+      );
+      const response = await render();
+      await holder.query("rollback");
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        blocks: [{ type: "rating_banner" }, { type: "quote_card", matchedProductId: "book" }],
+      });
+      expect(checkouts).toBe(2);
+      expect(statements.map(warmRenderStep)).toEqual(WARM_RENDER_STEPS);
+
+      await billing.recordSubscriptionUpdate(tenantId, { planTier: "scale", status: "cancelled" });
+      expect(await (await render()).json()).toMatchObject({ blocks: [], cartAttributes: {} });
+
+      const oneClientPool = new pg.Pool({
+        connectionString: w.pool.options.connectionString,
+        max: 1,
+        connectionTimeoutMillis: 1500,
+      });
+      try {
+        const oneClientBilling = createBillingService({ pool: oneClientPool, clock: w.clock });
+        await oneClientBilling.recordSubscriptionUpdate(tenantId, {
+          planTier: "scale",
+          status: "active",
+        });
+        expect(() =>
+          createCheckoutCroService({
+            ...w,
+            pool: oneClientPool,
+            tenantSecret: () => tenantSecret,
+            getEntitlements: async (id) =>
+              (await oneClientBilling.getSubscription(id)).entitlements,
+            getEntitlementsInTx: (db, id) => oneClientBilling.entitlementsReadOnlyInTx(db, id),
+          }),
+        ).toThrow("checkout_cro_entitlements_hook_conflict");
+
+        for (const hooks of [
+          {
+            getEntitlements: async (id: string) =>
+              (await oneClientBilling.getSubscription(id)).entitlements,
+          },
+          {
+            getEntitlementsInTx: (db: pg.PoolClient, id: string) =>
+              oneClientBilling.entitlementsReadOnlyInTx(db, id),
+          },
+        ]) {
+          const singlePoolCro = createCheckoutCroService({
+            ...w,
+            pool: oneClientPool,
+            tenantSecret: () => tenantSecret,
+            ...hooks,
+          });
+          const out = await singlePoolCro.renderBlocks(tenantId, { ...cart, cartToken });
+          expect(out.blocks).toHaveLength(2);
+        }
+      } finally {
+        await oneClientPool.end();
+      }
+    } finally {
+      await holder.query("rollback").catch(() => {});
+      holder.release();
+      await withTenantTransaction(w.pool, tenantId, (db) =>
+        db.query("delete from tenant_billing_subscription where tenant_id = $1", [tenantId]),
+      );
+      await pool.end();
+    }
   });
 
   it("accepts the inclusive skew boundaries and requires canonical JWT segments", () => {

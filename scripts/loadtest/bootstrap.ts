@@ -326,6 +326,7 @@ export async function bootEnvironment(
   const appPool = new pg.Pool({
     connectionString: config.databaseUrl,
     connectionTimeoutMillis: 5000,
+    max: config.databasePoolMax,
   });
   appPool.on("error", () => {
     outbound.workerErrors.push("idle database connection failed");
@@ -400,7 +401,7 @@ export async function bootEnvironment(
     outbound,
     port,
     roleProblems,
-    poolMax: appPool.options.max ?? 10,
+    poolMax: config.databasePoolMax,
     cleanup,
   };
 }

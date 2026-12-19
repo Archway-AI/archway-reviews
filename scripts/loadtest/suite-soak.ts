@@ -5,7 +5,7 @@ import { Worker } from "node:worker_threads";
 import type { Db } from "../../src/store/db.ts";
 import { findTopPublishedQuote, readRenderContext } from "../../src/store/checkout-cro.ts";
 import { productPageBundle } from "../../src/store/public.ts";
-import { integrityRows, queueRows } from "../../src/store/reads.ts";
+import { integrityGroupStats, queueRows } from "../../src/store/reads.ts";
 import type { Environment } from "./bootstrap.ts";
 import { summarizePlan, type PlanSummary } from "./explain.ts";
 import { CHECKOUT_SLOT, type Dataset, type SeededTenant } from "./seed.ts";
@@ -176,7 +176,10 @@ async function explainHotPaths(environment: Environment, dataset: Dataset, check
     pilot.id,
     "integrityReport (30-day window)",
     (db) =>
-      integrityRows(db, pilot.id, { from: new Date(now - INTEGRITY_WINDOW_MS), to: new Date(now) }),
+      integrityGroupStats(db, pilot.id, {
+        from: new Date(now - INTEGRITY_WINDOW_MS),
+        to: new Date(now),
+      }),
   );
   checks.equal(
     `EXPLAIN ${integrity.name}: no executed Seq Scan on review, review_revision or decision`,

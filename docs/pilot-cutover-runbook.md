@@ -20,7 +20,7 @@ tokens into tickets, chat or this file. Stop at the first failed Verify.
 3. Run `DATABASE_URL="$MIGRATION_DATABASE_URL" pnpm migrate`.
 4. As the owner, run `scripts/grant-app-role.sql`. Run it again after every later migration.
 
-**Verify.** This returns `f, f, f, f, t, t, t`. The app can record and read opt-out receipts but cannot change or delete them.
+**Verify.** This returns `f, f, f, f, t, t, t, t, t`. The app can record and read opt-out receipts but cannot change or delete them.
 
 ```sql
 select rolsuper, rolbypassrls,
@@ -28,6 +28,8 @@ select rolsuper, rolbypassrls,
   has_table_privilege(rolname, 'email_opt_out_inbox', 'update, delete'),
   has_function_privilege(rolname, 'resolve_feed_token(text, text, timestamptz)', 'execute'),
   has_function_privilege(rolname, 'resolve_installed_commerce_tenant(text, uuid)', 'execute'),
+  has_function_privilege(rolname, 'resolve_installed_shopify_tenant(text)', 'execute'),
+  has_function_privilege(rolname, 'shared_readable_products()', 'execute'),
   has_function_privilege(rolname, 'resolve_video_asset_tenant(text, text)', 'execute')
 from pg_roles where rolname = 'reviews_app';
 ```

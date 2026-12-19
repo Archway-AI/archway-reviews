@@ -782,7 +782,9 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       );
       await admin.query(`grant usage, select on all sequences in schema public to ${role}`);
       await admin.query(
-        `grant execute on function public.resolve_feed_token(text, text, timestamptz) to ${role}`,
+        `grant execute on function
+           public.resolve_feed_token(text, text, timestamptz), public.shared_readable_products()
+         to ${role}`,
       );
     } finally {
       admin.release();
