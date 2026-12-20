@@ -1,6 +1,9 @@
-import { isValidElement, type ReactNode } from "react";
+import { type ComponentProps, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { REJECTION_REASONS } from "../../../src/domain/reasons.ts";
+import { ArchwayAppShell } from "@archwayai/ui";
 import { describe, expect, it, vi } from "vitest";
 import {
   ADMIN_IMPORT_FORMATS,
@@ -25,6 +28,7 @@ import {
   ReviewsAdminWorkspace,
   SyndicationFeedsPanel,
   buildReviewsAdminNavItems,
+  resolveReviewsAdminSection,
   type AdminModerationAlert,
 } from "../src/index.tsx";
 
@@ -762,7 +766,7 @@ describe("Admin console parity", () => {
     expect(html).toContain('data-ds-surface="app"');
     for (const id of ["qa", "ai", "incentives", "integrations"]) {
       expect(html).toContain(`id="${id}"`);
-      expect(html).toContain(`href="#${id}"`);
+      expect(html).toContain(`href="/${id}"`);
     }
   });
 });
@@ -1145,7 +1149,7 @@ describe("Console Tier 1 workspace", () => {
     expect(app).toContain('data-ds-surface="app"');
     expect(sectionIds(app)).toEqual([...ADMIN_SECTION_IDS]);
     expect(app.match(/data-reviews-workspace/g)).toHaveLength(1);
-    for (const item of buildReviewsAdminNavItems(everyPanel)) {
+    for (const item of buildReviewsAdminNavItems(everyPanel, "path")) {
       expect(app).toContain(`href="${item.href}"`);
     }
   });
@@ -1356,5 +1360,143 @@ describe("Moderation alerts", () => {
     expect(app).toMatch(/class="aui-shell tabular-nums max-md:flex-col"/);
     expect(sectionIds(app)).toEqual([...ADMIN_SECTION_IDS]);
     expect(app).toContain("No SLA or flagged-review alerts recorded.");
+  });
+});
+
+describe("shell mode", () => {
+  it("renders data-ds-mode light by default and dark on request", () => {
+    const light = renderToStaticMarkup(
+      <ReviewsAdminApp activeSection="moderation" queueItems={[]} />,
+    );
+    expect(light).toContain('data-ds-mode="light"');
+    const dark = renderToStaticMarkup(
+      <ReviewsAdminApp activeSection="moderation" queueItems={[]} mode="dark" />,
+    );
+    expect(dark).toContain('data-ds-mode="dark"');
+    expect(dark).not.toContain('data-ds-mode="light"');
+  });
+});
+
+const manifest = JSON.parse(
+  readFileSync(join(import.meta.dirname, "..", "..", "..", "console-app.manifest.json"), "utf8"),
+) as { deepLinks: Record<string, string> };
+
+describe("resolveReviewsAdminSection", () => {
+  it("maps every manifest deep link to an admin section", () => {
+    for (const [name, path] of Object.entries(manifest.deepLinks)) {
+      expect(resolveReviewsAdminSection(path), path).toBe(
+        name === "overview" ? "moderation" : name,
+      );
+    }
+  });
+
+  it("maps every section path, tolerating one trailing slash", () => {
+    for (const id of ADMIN_SECTION_IDS) {
+      expect(resolveReviewsAdminSection(`/${id}`)).toBe(id);
+      expect(resolveReviewsAdminSection(`/${id}/`)).toBe(id);
+    }
+  });
+
+  it("defers the root path to a valid hash, then falls back to moderation", () => {
+    expect(resolveReviewsAdminSection("/", "#qa")).toBe("qa");
+    expect(resolveReviewsAdminSection("/", "#nope")).toBe("moderation");
+    expect(resolveReviewsAdminSection("/", "qa")).toBe("moderation");
+    expect(resolveReviewsAdminSection("/unknown", "#feeds")).toBe("feeds");
+    expect(resolveReviewsAdminSection("/unknown")).toBe("moderation");
+    expect(resolveReviewsAdminSection("/qa", "#feeds")).toBe("feeds");
+    expect(resolveReviewsAdminSection("/qa", "#nope")).toBe("qa");
+    expect(resolveReviewsAdminSection("/constructor")).toBe("moderation");
+    expect(resolveReviewsAdminSection("")).toBe("moderation");
+  });
+});
+
+describe("admin navigation and section resolution", () => {
+  const origin = "https://console.test";
+  const props = { queueItems: [], qa: { questions: [] } };
+  type Props = ComponentProps<typeof ReviewsAdminWorkspace>;
+
+  /** The current nav hrefs, plus the `<main>` sections marked active, after rendering `location`. */
+  function render(location: URL, hrefMode: "hash" | "path", workspace: Props = props) {
+    const section = resolveReviewsAdminSection(location.pathname, location.hash);
+    const html = renderToStaticMarkup(
+      hrefMode === "path" ? (
+        <ReviewsAdminApp {...workspace} activeSection={section} />
+      ) : (
+        <ArchwayAppShell
+          surface="app"
+          productName="Archway Reviews"
+          nav={buildReviewsAdminNavItems(workspace, hrefMode)}
+          activeId={section}
+        >
+          <ReviewsAdminWorkspace {...workspace} activeSection={section} />
+        </ArchwayAppShell>
+      ),
+    );
+    const main = /<main\b[^>]*>([\s\S]*)<\/main>/.exec(html)?.[1] ?? "";
+    const current = [...html.matchAll(/<a href="([^"]+)"[^>]*aria-current="page"/g)].map(
+      (match) => match[1],
+    );
+    const active = [...main.matchAll(/<section id="([^"]+)"[^>]*data-active-section="true"/g)].map(
+      (match) => match[1],
+    );
+    return { current, active, main };
+  }
+
+  for (const hrefMode of ["path", "hash"] as const) {
+    it(`keeps aria-current and the active <main> section in agreement across clicks (${hrefMode})`, () => {
+      const href = (id: string) => (hrefMode === "path" ? `/${id}` : `#${id}`);
+      let location = new URL("/qa", origin);
+      const first = render(location, hrefMode);
+      expect(first).toMatchObject({ current: [href("qa")], active: ["qa"] });
+      for (const id of ["feeds", "qa", "moderation", "feeds", "profile"] as const) {
+        const link = buildReviewsAdminNavItems(props, hrefMode).find((item) => item.id === id);
+        expect(link?.href).toBe(href(id));
+        location = new URL(link?.href ?? "", location);
+        expect(render(location, hrefMode)).toMatchObject({ current: [href(id)], active: [id] });
+      }
+      if (hrefMode === "path") expect(location.href).toBe(`${origin}/profile`);
+      // No profilePlan: the profile link still lands on a mounted, active empty panel.
+      expect(render(location, hrefMode).main).toContain("No pending profile plan to review.");
+    });
+  }
+
+  it("mounts an active empty panel for each always-linked section without data", () => {
+    for (const id of ["replies", "requests", "cro", "groups", "profile"] as const) {
+      const { current, active, main } = render(new URL(`/${id}`, origin), "path", {
+        queueItems: [],
+      });
+      expect({ current, active }).toEqual({ current: [`/${id}`], active: [id] });
+      expect(main.match(new RegExp(`<section id="${id}"`, "g"))).toHaveLength(1);
+    }
+    // Without activeSection, the workspace still omits panels that have no data.
+    const embedded = renderToStaticMarkup(<ReviewsAdminWorkspace queueItems={[]} />);
+    expect([...embedded.matchAll(/<section id="([^"]+)"/g)].map((m) => m[1])).toEqual([
+      "moderation",
+      "importers",
+      "feeds",
+    ]);
+    expect(embedded).not.toContain("data-active-section");
+  });
+
+  it("opens moderation when an unconfigured optional section is requested, then follows clicks", () => {
+    const bare = { queueItems: [] };
+    for (const id of ["qa", "ai", "incentives", "integrations"] as const) {
+      const fallback = render(new URL(`/${id}`, origin), "path", bare);
+      expect(fallback).toMatchObject({ current: ["/moderation"], active: ["moderation"] });
+      expect(fallback.main).not.toContain(`<section id="${id}"`);
+    }
+    for (const id of ["feeds", "profile"] as const) {
+      expect(render(new URL(`/${id}`, origin), "path", bare)).toMatchObject({
+        current: [`/${id}`],
+        active: [id],
+      });
+    }
+  });
+
+  it("emits manifest deep links as path hrefs", () => {
+    const paths = buildReviewsAdminNavItems(props, "path").map((item) => item.href);
+    for (const [name, path] of Object.entries(manifest.deepLinks)) {
+      if (name !== "overview") expect(paths).toContain(path);
+    }
   });
 });

@@ -27,6 +27,7 @@ import {
   type CheckoutBlockTenantBinding,
 } from "./checkout-blocks.ts";
 import { createCollectionHandler } from "./collection.ts";
+import { applyAdminResponseHeaders, UNAUTHORIZED, type AdminAuthResult } from "./console-auth.ts";
 import { createConfigV1HttpHandler } from "./config-v1.ts";
 import {
   createCustomerAccountReviewsHandler,
@@ -57,7 +58,14 @@ export interface ReviewsAppRouterDeps {
   readonly mcp: ReviewsMcpServer;
   /** Enables canonical Estate Config-as-Code routes (`/v1/config/*`). */
   readonly configV1?: ReviewsConfigService;
-  readonly authenticateAdmin: (request: Request) => Promise<AdminAuthContext | null>;
+  /**
+   * Resolves the admin caller. When it carries `.detailed` (as `createAdminAuthenticator` does),
+   * failures keep their status and code (e.g. 403 `store_selection_required`); otherwise every
+   * failure is 401 `unauthorized`.
+   */
+  readonly authenticateAdmin: ((request: Request) => Promise<AdminAuthContext | null>) & {
+    readonly detailed?: (request: Request) => Promise<AdminAuthResult>;
+  };
   readonly resolveCheckoutTenant: (request: Request) => Promise<CheckoutBlockTenantBinding | null>;
   /** Enables `POST /v1/checkout-blocks/commerce-render` (`CHECKOUTBLOCKS1B-v1` single-block adapter). */
   readonly resolveCommerceCheckoutTenant?: (
@@ -116,9 +124,42 @@ export interface ReviewsAppRouterDeps {
   readonly protectedResourceMetadata?: () => unknown;
 }
 
+/** Admin surfaces: `/v1/admin/*`, `/v1/config/*` (bar the public schema) and `/v1/mcp*`. */
+export function isAdminSurface(method: string, pathname: string): boolean {
+  const path = pathname.replace(/\/+$/, "");
+  if (method === "GET" && path === "/v1/config/schema.json") return false;
+  return (
+    path.startsWith("/v1/admin/") ||
+    path.startsWith("/v1/config/") ||
+    path === "/v1/mcp" ||
+    path.startsWith("/v1/mcp/")
+  );
+}
+
+function withAdminHeaders(response: Response): Response {
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: applyAdminResponseHeaders(new Headers(response.headers)),
+  });
+}
+
 export function createReviewsAppHandler(
   deps: ReviewsAppRouterDeps,
 ): (request: Request) => Promise<Response> {
+  const authenticateDetailed =
+    deps.authenticateAdmin.detailed ??
+    (async (request: Request): Promise<AdminAuthResult> => {
+      const context = await deps.authenticateAdmin(request);
+      return context ? { ok: true, context } : UNAUTHORIZED;
+    });
+  // The router authenticates each admin request once; handlers read that result. Verifying twice
+  // would also spend a Console S2S nonce twice.
+  const authResults = new WeakMap<Request, AdminAuthResult>();
+  const authenticateAdmin = async (request: Request): Promise<AdminAuthContext | null> => {
+    const result = authResults.get(request) ?? (await authenticateDetailed(request));
+    return result.ok ? result.context : null;
+  };
   const entitled = deps.getEntitlements ? { getEntitlements: deps.getEntitlements } : {};
   const rateLimited = deps.sharedRateLimit ? { sharedRateLimit: deps.sharedRateLimit } : {};
   const limitPublicRead = publicReadRateGate(
@@ -151,11 +192,11 @@ export function createReviewsAppHandler(
     : null;
   const adminProfile = createAdminProfileHandler({
     core: deps.core,
-    authenticate: deps.authenticateAdmin,
+    authenticate: authenticateAdmin,
   });
   const adminExperiments = createAdminExperimentsHandler({
     cro: deps.cro,
-    authenticate: deps.authenticateAdmin,
+    authenticate: authenticateAdmin,
     ...entitled,
   });
   const collection = createCollectionHandler({
@@ -167,17 +208,17 @@ export function createReviewsAppHandler(
     ...rateLimited,
   });
   const googleFeed = createGoogleFeedHandler({ feed: deps.feed });
-  const mcp = createMcpHttpHandler({ mcp: deps.mcp, authenticate: deps.authenticateAdmin });
+  const mcp = createMcpHttpHandler({ mcp: deps.mcp, authenticate: authenticateAdmin });
   const configV1Handler = createConfigV1HttpHandler({
     ...(deps.configV1 ? { configV1: deps.configV1 } : {}),
-    authenticate: deps.authenticateAdmin,
+    authenticate: authenticateAdmin,
     listMcpTools: () => deps.mcp.listTools(),
   });
   const adminModeration = createAdminModerationHandler({
     clock: deps.clock,
     core: deps.core,
     requests: deps.requests,
-    authenticate: deps.authenticateAdmin,
+    authenticate: authenticateAdmin,
     ...(deps.replies ? { replies: deps.replies } : {}),
     ...(deps.importer ? { importer: deps.importer } : {}),
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
@@ -186,7 +227,7 @@ export function createReviewsAppHandler(
     ? createProductGroupsHandler({
         pool: deps.pool,
         productGroups: deps.productGroups,
-        authenticate: deps.authenticateAdmin,
+        authenticate: authenticateAdmin,
         ...entitled,
         ...readLimited,
       })
@@ -194,7 +235,7 @@ export function createReviewsAppHandler(
   const syndicationFeed = deps.syndicationFeed
     ? createSyndicationFeedHandler({
         syndicationFeed: deps.syndicationFeed,
-        authenticate: deps.authenticateAdmin,
+        authenticate: authenticateAdmin,
         ...entitled,
       })
     : null;
@@ -223,7 +264,7 @@ export function createReviewsAppHandler(
   const adminQaAndAi = deps.qaAndAi
     ? createAdminQaAndAiHandler({
         qaAndAi: deps.qaAndAi,
-        authenticate: deps.authenticateAdmin,
+        authenticate: authenticateAdmin,
         ...(deps.aiSummarizeProvider ? { summarizeProvider: deps.aiSummarizeProvider } : {}),
         ...(deps.aiDraftProvider ? { draftProvider: deps.aiDraftProvider } : {}),
         ...entitled,
@@ -232,7 +273,7 @@ export function createReviewsAppHandler(
   const adminIncentives = deps.incentives
     ? createAdminIncentivesHandler({
         incentives: deps.incentives,
-        authenticate: deps.authenticateAdmin,
+        authenticate: authenticateAdmin,
       })
     : null;
   const adminWebhooksAndBilling =
@@ -240,13 +281,13 @@ export function createReviewsAppHandler(
       ? createAdminWebhooksAndBillingHandler({
           outboundWebhooks: deps.outboundWebhooks,
           billing: deps.billing,
-          authenticate: deps.authenticateAdmin,
+          authenticate: authenticateAdmin,
         })
       : null;
   const retailSyndication =
     deps.retailSyndicationDelivery || deps.shopAppSync
       ? createRetailSyndicationHandler({
-          authenticate: deps.authenticateAdmin,
+          authenticate: authenticateAdmin,
           ...(deps.retailSyndicationDelivery
             ? { retailSyndicationDelivery: deps.retailSyndicationDelivery }
             : {}),
@@ -275,10 +316,7 @@ export function createReviewsAppHandler(
     clock: deps.clock,
   });
 
-  return async (request) => {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "");
-
+  async function dispatch(request: Request, path: string): Promise<Response> {
     if (request.method === "GET" && (path === "/healthz" || path === "/api/health")) {
       return new Response(JSON.stringify({ ok: true, service: "archway-reviews" }), {
         status: 200,
@@ -376,5 +414,18 @@ export function createReviewsAppHandler(
       return collection(request);
     }
     return publicRead(request);
+  }
+
+  return async (request) => {
+    const path = new URL(request.url).pathname.replace(/\/+$/, "");
+    if (!isAdminSurface(request.method, path)) return dispatch(request, path);
+    const auth = await authenticateDetailed(request);
+    authResults.set(request, auth);
+    // A missing or bad credential falls through so each handler keeps its own 401 body; every
+    // other failure (403 store selection, 401 dual credentials, 400, 503) is answered here.
+    const structured = !auth.ok && (auth.status !== 401 || auth.error !== UNAUTHORIZED.error);
+    return withAdminHeaders(
+      structured ? jsonResponse(auth.status, { error: auth.error }) : await dispatch(request, path),
+    );
   };
 }

@@ -26,13 +26,14 @@
     "supportsDryRun": true
   },
   "deepLinks": {
-    "moderation": "/#moderation",
-    "qa": "/#qa",
-    "cro": "/#cro",
-    "importers": "/#importers",
-    "groups": "/#groups",
-    "feeds": "/#feeds",
-    "profile": "/#profile"
+    "overview": "/",
+    "moderation": "/moderation",
+    "qa": "/qa",
+    "cro": "/cro",
+    "importers": "/importers",
+    "groups": "/groups",
+    "feeds": "/feeds",
+    "profile": "/profile"
   },
   "pairedApps": ["commerce", "convert", "campaigns"]
 }

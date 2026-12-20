@@ -14,7 +14,7 @@ import {
   Separator,
   type ArchwayShellNavItem,
 } from "@archwayai/ui";
-import { type ComponentProps, useId, useState } from "react";
+import { type ComponentProps, type ReactNode, useId, useState } from "react";
 import type { ExperimentLiftReport } from "../../../src/domain/cro-stats.ts";
 import type { ModerationAlertKind } from "../../../src/domain/moderation-alerts.ts";
 import type { ProductGroupScope } from "../../../src/domain/product-groups.ts";
@@ -46,7 +46,7 @@ import type { AdminSectionId } from "./sections.ts";
 
 export * from "./client.ts";
 export { createShopifyEmbeddedAdminClient } from "./shopify-embedded.ts";
-export { ADMIN_SECTION_IDS, type AdminSectionId } from "./sections.ts";
+export { ADMIN_SECTION_IDS, resolveReviewsAdminSection, type AdminSectionId } from "./sections.ts";
 
 function safeAdminPreviewUrl(url: string | undefined): string | null {
   if (!url || /[\\\p{Cc}]/u.test(url)) return null;
@@ -1319,10 +1319,14 @@ export interface ReviewsAdminWorkspaceProps {
   readonly onCreateGroup?: () => void;
   readonly onRotateFeedToken?: (channel: SyndicationChannel) => void;
   readonly onApplyProfile?: () => void;
+  /** Marks this section `data-active-section` and mounts its empty state when it has no data. */
+  readonly activeSection?: AdminSectionId;
 }
 
 export type ReviewsAdminAppProps = ReviewsAdminWorkspaceProps & {
   readonly activeSection: AdminSectionId;
+  /** Shell color mode. Defaults to "light". */
+  readonly mode?: "light" | "dark";
 };
 
 export function buildReviewsAdminNavItems(
@@ -1330,37 +1334,88 @@ export function buildReviewsAdminNavItems(
     ReviewsAdminWorkspaceProps,
     "queueItems" | "qa" | "ai" | "incentives" | "integrations"
   >,
+  hrefMode: "hash" | "path" = "hash",
 ): readonly ArchwayShellNavItem[] {
+  const href = (id: AdminSectionId) => (hrefMode === "path" ? `/${id}` : `#${id}`);
   return [
     {
       id: "moderation",
       label: "Moderation Queue",
-      href: "#moderation",
+      href: href("moderation"),
       count: props.queueItems.length,
     },
-    ...(props.qa ? [{ id: "qa", label: "Product Q&A", href: "#qa" }] : []),
-    { id: "replies", label: "Replies", href: "#replies" },
-    ...(props.ai ? [{ id: "ai", label: "AI Governance", href: "#ai" }] : []),
-    ...(props.incentives ? [{ id: "incentives", label: "Incentives", href: "#incentives" }] : []),
-    { id: "requests", label: "Request Health", href: "#requests" },
-    { id: "cro", label: "Checkout CRO", href: "#cro" },
-    { id: "importers", label: "Importers", href: "#importers" },
-    { id: "groups", label: "Product Groups", href: "#groups" },
-    { id: "feeds", label: "Syndication Feeds", href: "#feeds" },
-    ...(props.integrations
-      ? [{ id: "integrations", label: "Integrations & Billing", href: "#integrations" }]
+    ...(props.qa ? [{ id: "qa", label: "Product Q&A", href: href("qa") }] : []),
+    { id: "replies", label: "Replies", href: href("replies") },
+    ...(props.ai ? [{ id: "ai", label: "AI Governance", href: href("ai") }] : []),
+    ...(props.incentives
+      ? [{ id: "incentives", label: "Incentives", href: href("incentives") }]
       : []),
-    { id: "profile", label: "reviews-profile.json", href: "#profile" },
+    { id: "requests", label: "Request Health", href: href("requests") },
+    { id: "cro", label: "Checkout CRO", href: href("cro") },
+    { id: "importers", label: "Importers", href: href("importers") },
+    { id: "groups", label: "Product Groups", href: href("groups") },
+    { id: "feeds", label: "Syndication Feeds", href: href("feeds") },
+    ...(props.integrations
+      ? [{ id: "integrations", label: "Integrations & Billing", href: href("integrations") }]
+      : []),
+    { id: "profile", label: "reviews-profile.json", href: href("profile") },
   ];
 }
 
+/**
+ * Empty states for sections the nav always links but whose data is optional. They mount only when
+ * their section is active, so a nav link never points at a missing panel.
+ */
+const EMPTY_SECTIONS: Partial<
+  Record<AdminSectionId, { readonly title: string; readonly description: string }>
+> = {
+  replies: {
+    title: "Replies",
+    description: "Choose a review in the moderation queue to draft a public reply.",
+  },
+  requests: { title: "Request Health", description: "No review request data yet." },
+  cro: { title: "Checkout CRO", description: "No checkout experiment report yet." },
+  groups: { title: "Product Groups", description: "No product review groups yet." },
+  profile: { title: "reviews-profile.json", description: "No pending profile plan to review." },
+};
+
+/** A workspace section. Renders nothing without content unless it is active and has an empty state. */
+function WorkspaceSection(props: {
+  readonly id: AdminSectionId;
+  readonly activeSection: AdminSectionId | undefined;
+  readonly className?: string;
+  readonly children?: ReactNode;
+}) {
+  const active = props.activeSection === props.id;
+  const empty = active ? EMPTY_SECTIONS[props.id] : undefined;
+  if (props.children == null && !empty) return null;
+  return (
+    <section
+      id={props.id}
+      {...pick("className", props.className)}
+      {...(active ? { "data-active-section": "true" } : {})}
+    >
+      {props.children ??
+        (empty ? (
+          <Card className="min-w-0 [overflow-wrap:anywhere]">
+            <CardHeader>
+              <CardTitle>{empty.title}</CardTitle>
+              <CardDescription>{empty.description}</CardDescription>
+            </CardHeader>
+          </Card>
+        ) : null)}
+    </section>
+  );
+}
+
 export function ReviewsAdminWorkspace(props: ReviewsAdminWorkspaceProps) {
+  const active = props.activeSection;
   return (
     <div
       className="min-w-0 space-y-6 p-4 sm:p-6 tabular-nums [overflow-wrap:anywhere]"
       data-reviews-workspace="embedded"
     >
-      <section id="moderation" className="space-y-4">
+      <WorkspaceSection id="moderation" activeSection={active} className="space-y-4">
         <BlindModerationQueuePanel
           items={props.queueItems}
           {...pick("onPublish", props.onPublish)}
@@ -1378,49 +1433,43 @@ export function ReviewsAdminWorkspace(props: ReviewsAdminWorkspaceProps) {
             {...pick("onSelectReview", props.onSelectAlertReview)}
           />
         ) : null}
-      </section>
-      {props.qa ? (
-        <section id="qa">
-          <QaModerationPanel {...props.qa} />
-        </section>
-      ) : null}
-      {props.replyTarget ? (
-        <section id="replies">
+      </WorkspaceSection>
+      <WorkspaceSection id="qa" activeSection={active}>
+        {props.qa ? <QaModerationPanel {...props.qa} /> : null}
+      </WorkspaceSection>
+      <WorkspaceSection id="replies" activeSection={active}>
+        {props.replyTarget ? (
           <ReplyComposerPanel
             key={props.replyTarget.reviewId}
             reviewId={props.replyTarget.reviewId}
             {...pick("reviewExcerpt", props.replyTarget.reviewExcerpt)}
             {...pick("onSubmit", props.onSubmitReply)}
           />
-        </section>
-      ) : null}
-      {props.ai ? (
-        <section id="ai">
-          <AiGovernancePanel {...props.ai} />
-        </section>
-      ) : null}
-      {props.incentives ? (
-        <section id="incentives">
-          <IncentivesPanel {...props.incentives} />
-        </section>
-      ) : null}
-      {props.requestHealth ? (
-        <section id="requests">
+        ) : null}
+      </WorkspaceSection>
+      <WorkspaceSection id="ai" activeSection={active}>
+        {props.ai ? <AiGovernancePanel {...props.ai} /> : null}
+      </WorkspaceSection>
+      <WorkspaceSection id="incentives" activeSection={active}>
+        {props.incentives ? <IncentivesPanel {...props.incentives} /> : null}
+      </WorkspaceSection>
+      <WorkspaceSection id="requests" activeSection={active}>
+        {props.requestHealth ? (
           <RequestHealthCard
             byState={props.requestHealth.byState}
             byExitReason={props.requestHealth.byExitReason}
           />
-        </section>
-      ) : null}
-      {props.croReport ? (
-        <section id="cro">
+        ) : null}
+      </WorkspaceSection>
+      <WorkspaceSection id="cro" activeSection={active}>
+        {props.croReport ? (
           <CheckoutCroLiftDashboard
             report={props.croReport}
             {...pick("onRefreshRollups", props.onRefreshRollups)}
           />
-        </section>
-      ) : null}
-      <section id="importers">
+        ) : null}
+      </WorkspaceSection>
+      <WorkspaceSection id="importers" activeSection={active}>
         {props.importReport ? (
           <ImporterReportPanel
             report={props.importReport}
@@ -1443,52 +1492,54 @@ export function ReviewsAdminWorkspace(props: ReviewsAdminWorkspaceProps) {
             </CardContent>
           </Card>
         )}
-      </section>
-      {props.productGroups ? (
-        <section id="groups">
+      </WorkspaceSection>
+      <WorkspaceSection id="groups" activeSection={active}>
+        {props.productGroups ? (
           <ProductGroupsPanel
             groups={props.productGroups}
             {...pick("onCreateGroup", props.onCreateGroup)}
           />
-        </section>
-      ) : null}
-      <section id="feeds">
+        ) : null}
+      </WorkspaceSection>
+      <WorkspaceSection id="feeds" activeSection={active}>
         <SyndicationFeedsPanel
           {...pick("status", props.feedStatus)}
           {...pick("onRotateToken", props.onRotateFeedToken)}
         />
-      </section>
-      {props.integrations ? (
-        <section id="integrations">
-          <IntegrationsAndBillingPanel {...props.integrations} />
-        </section>
-      ) : null}
-      {props.profilePlan ? (
-        <section id="profile">
+      </WorkspaceSection>
+      <WorkspaceSection id="integrations" activeSection={active}>
+        {props.integrations ? <IntegrationsAndBillingPanel {...props.integrations} /> : null}
+      </WorkspaceSection>
+      <WorkspaceSection id="profile" activeSection={active}>
+        {props.profilePlan ? (
           <ProfileConfigDiffPanel
             baseVersion={props.profilePlan.baseVersion}
             planHash={props.profilePlan.planHash}
             changes={props.profilePlan.changes}
             {...pick("onApply", props.onApplyProfile)}
           />
-        </section>
-      ) : null}
+        ) : null}
+      </WorkspaceSection>
     </div>
   );
 }
 
 /** Complete Archway Reviews Admin Shell built on `@archwayai/ui` v3 primitives. */
-export function ReviewsAdminApp({ activeSection, ...workspace }: ReviewsAdminAppProps) {
+export function ReviewsAdminApp({ activeSection, mode, ...workspace }: ReviewsAdminAppProps) {
+  const nav = buildReviewsAdminNavItems(workspace, "path");
+  // A section without a nav link (an unconfigured optional panel) opens moderation instead.
+  const active = nav.some((item) => item.id === activeSection) ? activeSection : "moderation";
   return (
     <ArchwayAppShell
       surface="app"
       className="tabular-nums max-md:flex-col"
       productName="Archway Reviews"
       productMark={<ArchwayMark />}
-      nav={buildReviewsAdminNavItems(workspace)}
-      activeId={activeSection}
+      nav={nav}
+      activeId={active}
+      mode={mode ?? "light"}
     >
-      <ReviewsAdminWorkspace {...workspace} />
+      <ReviewsAdminWorkspace {...workspace} activeSection={active} />
     </ArchwayAppShell>
   );
 }

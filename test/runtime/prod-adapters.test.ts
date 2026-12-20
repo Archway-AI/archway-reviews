@@ -1944,9 +1944,14 @@ function settingNames(text: string, pattern: RegExp) {
 describe(".env.example and the runtime configuration name the same settings", () => {
   const example = readFileSync(new URL("../../.env.example", import.meta.url), "utf8");
   const source = readFileSync(new URL("../../src/runtime/config.ts", import.meta.url), "utf8");
+  // Console OIDC validation reads its CONSOLE_OIDC_* settings directly in console-auth.ts.
+  const consoleAuth = readFileSync(
+    new URL("../../src/api/console-auth.ts", import.meta.url),
+    "utf8",
+  );
   const documented = settingNames(example, /^(?:# ?)?([A-Z][A-Z0-9_]*)=/gm);
   const literals = settingNames(source, /"(_?[A-Z][A-Z0-9_]*)"/g);
-  const direct = settingNames(source, /\benv\.([A-Z][A-Z0-9_]*)\b/g);
+  const direct = settingNames(source + "\n" + consoleAuth, /\benv\.([A-Z][A-Z0-9_]*)\b/g);
   const notRead = new Set(["STOREFRONT_BASE_URL"]);
 
   function builtFromLiterals(name: string): boolean {
