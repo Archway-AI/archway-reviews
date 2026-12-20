@@ -12,9 +12,11 @@ import {
   parseIdempotencyKeyValue,
   parsePlanHashValue,
 } from "../domain/config-v1.ts";
+import { redactModerationItemForAgent, untrusted } from "../domain/agent-views.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isSyndicationChannel } from "../domain/syndication-feed.ts";
+import type { ModerationItem } from "../domain/views.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import { ConfigV1Error, type ReviewsConfigService } from "../service/config-v1.ts";
 import type { ImportService } from "../service/importers.ts";
@@ -27,7 +29,7 @@ import type { ReviewCore } from "../service/review-core.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
 import { IMPORT_FORMATS, isImportFormat, runImport } from "./admin-moderation.ts";
-import type { AdminAuthContext } from "./admin-profile.ts";
+import { requireProfileCapabilities, type AdminAuthContext } from "./admin-profile.ts";
 
 export interface McpToolDefinition {
   readonly name: string;
@@ -255,7 +257,7 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     name: "reviews_billing_subscription_get",
     description: "Read the tenant's current billing subscription tier and capability entitlements.",
     readOnly: true,
-    personOnly: false,
+    personOnly: true,
   },
   {
     name: "reviews_config_export",
@@ -417,6 +419,8 @@ export interface ReviewsMcpServerDeps {
 }
 
 export interface ReviewsMcpServer {
+  /** Refuses a tenant without the `mcpAccess` capability. */
+  authorize(auth: { readonly tenantId: string }): Promise<void>;
   listTools(): readonly McpToolDefinition[];
   listResources?(): readonly McpResourceDefinition[];
   readResource?(
@@ -451,22 +455,34 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
     return deps.incentives;
   };
 
+  const listTools = () =>
+    REVIEWS_MCP_TOOLS.filter(
+      (tool) =>
+        (deps.productGroups || !PRODUCT_GROUP_TOOLS.has(tool.name)) &&
+        (deps.syndicationFeed || tool.name !== "reviews_syndication_token_rotate") &&
+        (deps.qaAndAi || !QA_AND_AI_TOOLS.has(tool.name)) &&
+        ((deps.qaAndAi && deps.aiSummarizeProvider) ||
+          tool.name !== "reviews_ai_summary_generate") &&
+        ((deps.qaAndAi && deps.aiDraftProvider) || tool.name !== "reviews_ai_reply_draft") &&
+        (deps.incentives || !INCENTIVE_TOOLS.has(tool.name)) &&
+        (Boolean(deps.core.listModerationAlerts) || tool.name !== "reviews_moderation_alerts") &&
+        (deps.outboundWebhooks || tool.name !== "reviews_outbound_webhooks_list") &&
+        (deps.billing || tool.name !== "reviews_billing_subscription_get") &&
+        (deps.configV1 || !CONFIG_V1_TOOLS.has(tool.name)),
+    );
+
+  async function entitlementsWithMcpAccess(tenantId: string) {
+    const entitlements = await deps.getEntitlements?.(tenantId);
+    requireCapability(entitlements, "mcpAccess");
+    return entitlements;
+  }
+
   return {
-    listTools: () =>
-      REVIEWS_MCP_TOOLS.filter(
-        (tool) =>
-          (deps.productGroups || !PRODUCT_GROUP_TOOLS.has(tool.name)) &&
-          (deps.syndicationFeed || tool.name !== "reviews_syndication_token_rotate") &&
-          (deps.qaAndAi || !QA_AND_AI_TOOLS.has(tool.name)) &&
-          ((deps.qaAndAi && deps.aiSummarizeProvider) ||
-            tool.name !== "reviews_ai_summary_generate") &&
-          ((deps.qaAndAi && deps.aiDraftProvider) || tool.name !== "reviews_ai_reply_draft") &&
-          (deps.incentives || !INCENTIVE_TOOLS.has(tool.name)) &&
-          (Boolean(deps.core.listModerationAlerts) || tool.name !== "reviews_moderation_alerts") &&
-          (deps.outboundWebhooks || tool.name !== "reviews_outbound_webhooks_list") &&
-          (deps.billing || tool.name !== "reviews_billing_subscription_get") &&
-          (deps.configV1 || !CONFIG_V1_TOOLS.has(tool.name)),
-      ),
+    async authorize(auth) {
+      await entitlementsWithMcpAccess(auth.tenantId);
+    },
+
+    listTools,
 
     ...(deps.configV1
       ? {
@@ -490,20 +506,27 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
       : {}),
 
     async callTool(auth, toolName, args) {
+      const entitlements = await entitlementsWithMcpAccess(auth.tenantId);
+      const tool = REVIEWS_MCP_TOOLS.find((candidate) => candidate.name === toolName);
+      if (!tool) throw new ReviewError("not_found", { tool: toolName });
+      if (tool.personOnly && auth.actor.kind !== "person") {
+        throw new ReviewError("actor_not_allowed");
+      }
       if (LEAD_ONLY_TOOLS.has(toolName)) requireLead(auth.actor);
-      const entitlements = await deps.getEntitlements?.(auth.tenantId);
-      requireCapability(entitlements, "mcpAccess");
       const capability = TOOL_CAPABILITIES.get(toolName);
       if (capability) requireCapability(entitlements, capability);
+      if (!listTools().includes(tool)) throw new ReviewError("not_found", { tool: toolName });
+      const forActor = (item: ModerationItem) =>
+        auth.actor.kind === "agent" ? redactModerationItemForAgent(item) : item;
       switch (toolName) {
         case "reviews_moderation_queue":
-          return deps.core.moderationQueue(auth.tenantId);
+          return untrusted((await deps.core.moderationQueue(auth.tenantId)).map(forActor));
 
         case "reviews_moderation_item": {
           if (typeof args.reviewId !== "string") {
             throw new ReviewError("invalid_command", { field: "reviewId" });
           }
-          return deps.core.moderationItem(auth.tenantId, args.reviewId);
+          return untrusted(forActor(await deps.core.moderationItem(auth.tenantId, args.reviewId)));
         }
 
         case "reviews_moderation_alerts": {
@@ -598,6 +621,7 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
               issues: ["expectedVersion and planHash are required"],
             });
           }
+          await requireProfileCapabilities(deps.core, auth.tenantId, args.proposal, entitlements);
           return deps.core.applyProfile(
             auth.tenantId,
             args.proposal,
@@ -672,10 +696,12 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
           ) {
             throw new ReviewError("invalid_command", { field: "productId|limit|offset" });
           }
-          return qaAndAi().listPublishedQa(auth.tenantId, args.productId, {
-            ...(args.limit !== undefined ? { limit: args.limit } : {}),
-            ...(args.offset !== undefined ? { offset: args.offset } : {}),
-          });
+          return untrusted(
+            await qaAndAi().listPublishedQa(auth.tenantId, args.productId, {
+              ...(args.limit !== undefined ? { limit: args.limit } : {}),
+              ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            }),
+          );
         }
 
         case "reviews_qa_queue": {
@@ -691,15 +717,17 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
               field: "state|productId|limit|offset",
             });
           }
-          return qaAndAi().listAdminQuestions(
-            auth.tenantId,
-            {
-              state,
-              ...(args.productId !== undefined ? { productId: args.productId } : {}),
-              ...(args.limit !== undefined ? { limit: args.limit } : {}),
-              ...(args.offset !== undefined ? { offset: args.offset } : {}),
-            },
-            auth.actor,
+          return untrusted(
+            await qaAndAi().listAdminQuestions(
+              auth.tenantId,
+              {
+                state,
+                ...(args.productId !== undefined ? { productId: args.productId } : {}),
+                ...(args.limit !== undefined ? { limit: args.limit } : {}),
+                ...(args.offset !== undefined ? { offset: args.offset } : {}),
+              },
+              auth.actor,
+            ),
           );
         }
 
@@ -745,7 +773,9 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
           if (typeof args.productId !== "string") {
             throw new ReviewError("invalid_command", { field: "productId" });
           }
-          return qaAndAi().getProductAttributeSummary(auth.tenantId, args.productId);
+          return untrusted(
+            await qaAndAi().getProductAttributeSummary(auth.tenantId, args.productId),
+          );
         }
 
         case "reviews_ai_summary_get": {
@@ -761,10 +791,15 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
           if (typeof args.productId !== "string") {
             throw new ReviewError("invalid_command", { field: "productId" });
           }
+          if (args.force !== undefined && typeof args.force !== "boolean") {
+            throw new ReviewError("invalid_command", { field: "force" });
+          }
           return qaAndAi().generateProductSummary(
             auth.tenantId,
             args.productId,
             deps.aiSummarizeProvider,
+            auth.actor,
+            { force: args.force === true },
           );
         }
 
@@ -1010,6 +1045,14 @@ async function handleJsonRpc(
     return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "params must be a JSON object");
   }
   const params = isRecord(body.params) ? body.params : {};
+  try {
+    await mcp.authorize(auth);
+  } catch (error) {
+    if (error instanceof ReviewError) {
+      return jsonRpcError(id, reviewErrorCode(error), error.code, { detail: error.detail });
+    }
+    return jsonRpcError(id, JSONRPC_INTERNAL_ERROR, "internal_error");
+  }
 
   switch (body.method) {
     case "initialize":
@@ -1048,7 +1091,12 @@ async function handleJsonRpc(
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema ?? { type: "object", additionalProperties: true },
-          annotations: { readOnlyHint: tool.readOnly, destructiveHint: !tool.readOnly },
+          annotations: {
+            readOnlyHint: tool.readOnly,
+            destructiveHint: !tool.readOnly,
+            personOnly: tool.personOnly,
+            approvalRequired: !tool.readOnly,
+          },
         })),
       });
 
@@ -1056,12 +1104,8 @@ async function handleJsonRpc(
       if (typeof params.name !== "string") {
         return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "params.name is required");
       }
-      const tool = mcp.listTools().find((t) => t.name === params.name);
+      const tool = REVIEWS_MCP_TOOLS.find((t) => t.name === params.name);
       if (!tool) return jsonRpcError(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${params.name}`);
-      // Person-only approvals: agents and rules may read and draft, never approve or mutate.
-      if (tool.personOnly && auth.actor.kind !== "person") {
-        return jsonRpcError(id, JSONRPC_FORBIDDEN, "actor_not_allowed");
-      }
       if (params.arguments !== undefined && !isRecord(params.arguments)) {
         return jsonRpcError(id, JSONRPC_INVALID_PARAMS, "params.arguments must be a JSON object");
       }
@@ -1104,6 +1148,7 @@ const LEGACY_STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
   not_found: 404,
   stale_revision: 409,
   command_conflict: 409,
+  rate_limited: 429,
 };
 
 export function createMcpHttpHandler(deps: {
@@ -1118,6 +1163,14 @@ export function createMcpHttpHandler(deps: {
     const path = url.pathname.replace(/\/+$/, "");
 
     if (request.method === "GET" && path === "/v1/mcp/tools") {
+      try {
+        await deps.mcp.authorize(auth);
+      } catch (error) {
+        if (error instanceof ReviewError) {
+          return respond(LEGACY_STATUS_BY_CODE[error.code] ?? 400, { error: error.code });
+        }
+        return respond(500, { error: "internal_error" });
+      }
       return respond(200, { tools: deps.mcp.listTools() });
     }
     if (request.method !== "POST" || path !== "/v1/mcp") {

@@ -1,17 +1,41 @@
 import { requireLead, type Actor } from "../domain/actor.ts";
+import {
+  requireCapability,
+  type GetEntitlements,
+  type TenantEntitlements,
+} from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
+import { changesLiveCheckoutCro } from "../domain/reviews-profile.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 
 export interface AdminAuthContext {
   readonly tenantId: string;
   readonly actor: Actor;
+  readonly scopes?: ReadonlySet<string>;
 }
 
 export interface AdminProfileHandlerDeps {
   readonly core: Pick<ReviewCore, "exportProfile" | "planProfile" | "applyProfile">;
   /** Host-supplied auth seam (better-auth / OAuth 2.1 / Base session). Never trust caller body for tenant/actor. */
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
+  readonly getEntitlements?: GetEntitlements;
+}
+
+/** The plan gate `config-v1` applies to Checkout CRO, for the legacy profile apply paths. */
+export async function requireProfileCapabilities(
+  core: Pick<ReviewCore, "exportProfile" | "planProfile">,
+  tenantId: string,
+  proposal: unknown,
+  entitlements: TenantEntitlements | undefined,
+): Promise<void> {
+  if (!entitlements) return;
+  const [current, plan] = await Promise.all([
+    core.exportProfile(tenantId),
+    core.planProfile(tenantId, proposal),
+  ]);
+  if (changesLiveCheckoutCro(current.profile.checkoutCro, plan.desired.checkoutCro))
+    requireCapability(entitlements, "checkoutCro");
 }
 
 const HEADERS = {
@@ -27,6 +51,8 @@ function jsonResponse(status: number, body: unknown): Response {
 function mapError(error: unknown): Response {
   if (error instanceof ReviewError) {
     switch (error.code) {
+      case "plan_upgrade_required":
+        return jsonResponse(402, { error: error.code, detail: error.detail });
       case "actor_not_allowed":
         return jsonResponse(403, { error: error.code });
       case "not_found":
@@ -106,6 +132,12 @@ export function createAdminProfileHandler(
             detail: { issues: ["Expected { proposal, expectedVersion, planHash }"] },
           });
         }
+        await requireProfileCapabilities(
+          deps.core,
+          auth.tenantId,
+          body.proposal,
+          await deps.getEntitlements?.(auth.tenantId),
+        );
         const result = await deps.core.applyProfile(
           auth.tenantId,
           body.proposal,

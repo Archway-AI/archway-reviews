@@ -39,7 +39,7 @@ import {
 import { redactUrlQuery, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { lockTenantStateWithGeneration } from "../store/tenants.ts";
+import { assertTenantActive, lockTenantStateWithGeneration } from "../store/tenants.ts";
 import * as store from "../store/webhooks-and-billing.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -293,6 +293,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
             capability: "outboundWebhooks",
           });
         }
+        await assertTenantActive(db, tenantId);
         await store.lockTenantEndpoints(db, tenantId);
         if ((await store.countEndpoints(db, tenantId)) >= MAX_WEBHOOK_ENDPOINTS_PER_TENANT) {
           throw new ReviewError("invalid_content", {

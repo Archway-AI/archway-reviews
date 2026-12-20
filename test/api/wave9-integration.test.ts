@@ -154,8 +154,9 @@ describe("Wave 9 wiring over PostgreSQL", () => {
       rawBody: body,
       tenantId,
       actorId: lead.id,
-      actorKind,
-      role: "lead",
+      ...(actorKind === "agent"
+        ? { actorKind, role: "agent" as const }
+        : { actorKind, role: "lead" as const }),
     });
     return new Request(APP + path, {
       method,
@@ -165,7 +166,7 @@ describe("Wave 9 wiring over PostgreSQL", () => {
         "x-archway-tenant": tenantId,
         "x-archway-actor": lead.id,
         "x-archway-actor-kind": actorKind,
-        "x-archway-role": "lead",
+        "x-archway-role": actorKind === "agent" ? "agent" : "lead",
         "x-archway-admin-signature": signature,
       },
       ...(body ? { body } : {}),

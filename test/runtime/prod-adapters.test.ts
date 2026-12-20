@@ -576,7 +576,9 @@ describe("runtime AI and token custody", () => {
         Response.json({ choices: [{ message: { content: JSON.stringify({ draftBody }) } }] }),
       );
     try {
-      const deps = composeReviewsApp(pool, config);
+      const deps = composeReviewsApp(pool, config, undefined, {
+        aiFetch: (url, init) => fetch(url, init),
+      });
       expect(deps.mcp.listTools().map(({ name }) => name)).toEqual(
         expect.arrayContaining(["reviews_ai_summary_generate", "reviews_ai_reply_draft"]),
       );
@@ -1358,7 +1360,7 @@ it("persists send idempotency across app restarts under PG18 FORCE RLS for Resen
 });
 
 describe("request body caps before authentication", () => {
-  it("allows a large import or MCP body only when the request presents an admin credential", async () => {
+  it("allows a large import or MCP body only when the request presents a well-formed admin credential", async () => {
     const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
     const http = createNodeReviewsServer({
       ...composeReviewsApp(pool, parseRuntimeConfig(base), new TestClock()),
@@ -1380,16 +1382,15 @@ describe("request body caps before authentication", () => {
         expect(await post(path, twoMiB)).toBe(413);
         expect(await post(path, twoMiB, { authorization: "" })).toBe(413);
       }
-      expect(await post("/v1/mcp", twoMiB, { Authorization: "Bearer not-a-token" })).toBe(401);
+      const wellFormedBearer = { authorization: "Bearer aaa.bbb.ccc" };
+      expect(await post("/v1/mcp", twoMiB, { Authorization: "Bearer not-a-token" })).toBe(413);
+      expect(await post("/v1/mcp", twoMiB, wellFormedBearer)).toBe(401);
       expect(
         await post("/v1/admin/imports", twoMiB, { "X-Archway-Admin-Signature": "not-a-signature" }),
-      ).toBe(401);
-      expect(
-        await post("/v1/mcp", 12 * 1024 * 1024 + 1, { authorization: "Bearer not-a-token" }),
       ).toBe(413);
-      expect(
-        await post("/v1/admin/moderation/queue", twoMiB, { authorization: "Bearer not-a-token" }),
-      ).toBe(413);
+      expect(await post("/v1/admin/imports", twoMiB, wellFormedBearer)).toBe(401);
+      expect(await post("/v1/mcp", 12 * 1024 * 1024 + 1, wellFormedBearer)).toBe(413);
+      expect(await post("/v1/admin/moderation/queue", twoMiB, wellFormedBearer)).toBe(413);
     } finally {
       await http.close();
       await pool.end();
@@ -1869,12 +1870,14 @@ describe("database role preflight", () => {
         `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
         `Database role ${role} lacks select, insert, update or delete on product_rating_sync_state.`,
         `Database role ${role} lacks select, insert or delete on moderation_alert.`,
+        `Database role ${role} lacks usage on sequence product_ai_summary_generation_seq.`,
       ]);
       await client.query("reset role");
       await client.query(
         `grant select, insert, update, delete on product_rating_sync_state to ${role}`,
       );
       await client.query(`grant select, insert, delete on moderation_alert to ${role}`);
+      await client.query(`grant usage on sequence product_ai_summary_generation_seq to ${role}`);
       await client.query(
         `grant execute on function resolve_feed_token(text, text, timestamptz),
            resolve_installed_commerce_tenant(text, uuid), resolve_installed_shopify_tenant(text),

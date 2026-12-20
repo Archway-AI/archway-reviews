@@ -383,8 +383,9 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
         { tenantId: tenant.id, actor: lead },
         "reviews_qa_queue",
         { state: "pending", productId: "book-1" },
-      )) as Array<{ id: string }>;
-      expect(pendingMcp.map((q) => q.id)).toEqual(
+      )) as { untrustedUserContent: true; data: Array<{ id: string }> };
+      expect(pendingMcp.untrustedUserContent).toBe(true);
+      expect(pendingMcp.data.map((q) => q.id)).toEqual(
         expect.arrayContaining([question.id, emailOnlyQuestion.id]),
       );
 
@@ -434,11 +435,10 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
         { tenantId: tenant.id, actor: lead },
         "reviews_qa_list",
         { productId: "book-1" },
-      )) as Array<{ id: string; answers: Array<{ authorKind: string }> }>;
-      expect(qaList.find((q) => q.id === question.id)?.answers.map((a) => a.authorKind)).toEqual([
-        "merchant",
-        "verified_buyer",
-      ]);
+      )) as { data: Array<{ id: string; answers: Array<{ authorKind: string }> }> };
+      expect(
+        qaList.data.find((q) => q.id === question.id)?.answers.map((a) => a.authorKind),
+      ).toEqual(["merchant", "verified_buyer"]);
 
       // GDPR customers/redact for customer 777 (who answered someone else's question) erases their answer!
       const redactBuyerWh = signedWebhook({

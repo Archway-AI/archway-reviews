@@ -161,7 +161,8 @@ describe("integrity report aggregated in PostgreSQL", () => {
     expect(empty.high).toEqual(empty.low);
 
     const all = computeIntegrity(await integrityRows(w.pool, tenantId, everything));
-    expect(all.low.total + all.high.total).toBe((REVIEWS / 8) * 6);
+    // Erased, never-screened and still-pending reviews stay out: 5 of the 8 seeded kinds count.
+    expect(all.low.total + all.high.total).toBe((REVIEWS / 8) * 5);
     expect(all.low.autoPublishShare).toBeGreaterThan(0);
     expect(all.low.publishedShare).toBeLessThan(1);
   });

@@ -17,6 +17,7 @@ export type ReviewErrorCode =
   | "invalid_subject"
   | "flag_cited"
   | "plan_upgrade_required"
+  | "rate_limited"
   // Decision parse errors (see parseDecisionCommand).
   | "invalid_command"
   | "unknown_action"

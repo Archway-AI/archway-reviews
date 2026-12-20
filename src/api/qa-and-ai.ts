@@ -254,13 +254,19 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
             await qaAndAi.setReviewAttributes(tenantId, id, input.attributes),
           );
         }
-        case "POST ai/products/summary":
+        case "POST ai/products/summary": {
           if (!summarizeProvider) return notFound();
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
+          const force = request.body ? (await readJsonBody(request))?.force : undefined;
+          if (force !== undefined && typeof force !== "boolean")
+            throw new ReviewError("invalid_command", { field: "force" });
           return jsonResponse(
             200,
-            await qaAndAi.generateProductSummary(tenantId, id, summarizeProvider),
+            await qaAndAi.generateProductSummary(tenantId, id, summarizeProvider, actor, {
+              force: force === true,
+            }),
           );
+        }
         case "POST ai/reviews/draft-reply":
           if (!draftProvider) return notFound();
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");

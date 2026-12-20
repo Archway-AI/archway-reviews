@@ -108,17 +108,24 @@ describe("integrity check over stored decisions", () => {
   it("leaves another tenant's reviews and reviews outside the window out", async () => {
     const t = (await w.tenant()).id;
     const other = (await w.tenant()).id;
-    await w.core.submitReview(t, reviewInput({ content: { body: "in", rating: 5 } }));
-    await w.core.submitReview(other, reviewInput({ content: { body: "other", rating: 5 } }));
-    const report = await w.core.integrityReport(t, {
-      from: new Date("2026-01-01T00:00:00Z"),
-      to: new Date("2026-02-01T00:00:00Z"),
-    });
+    const mine = await w.core.submitReview(t, reviewInput({ content: { body: "in", rating: 5 } }));
+    const theirs = await w.core.submitReview(
+      other,
+      reviewInput({ content: { body: "other", rating: 5 } }),
+    );
+    await w.decide(t, mine.reviewId, { action: "publish" }, lead, "window-in");
+    await w.decide(other, theirs.reviewId, { action: "publish" }, lead, "window-other");
+    const report = await w.core.integrityReport(
+      t,
+      { from: new Date("2026-01-01T00:00:00Z"), to: new Date("2026-02-01T00:00:00Z") },
+      { minSample: 0 },
+    );
     expect(report.low.total + report.high.total).toBe(0);
-    const now = await w.core.integrityReport(t, {
-      from: new Date("2026-12-01T00:00:00Z"),
-      to: new Date("2027-01-01T00:00:00Z"),
-    });
+    const now = await w.core.integrityReport(
+      t,
+      { from: new Date("2026-12-01T00:00:00Z"), to: new Date("2027-01-01T00:00:00Z") },
+      { minSample: 0 },
+    );
     expect(now.high.total).toBe(1);
   });
 
@@ -160,7 +167,7 @@ describe("integrity check over stored decisions", () => {
     expect(report.low.medianDecisionMs).toBe(1.5 * HOUR);
   });
 
-  it("leaves an edit that nobody decided out until it is the current revision, and counts it once", async () => {
+  it("leaves revisions that nobody decided out of the counts", async () => {
     const t = (await w.tenant()).id;
     const id = (
       await w.core.submitReview(t, reviewInput({ content: { body: "v1 mug", rating: 5 } }))
@@ -170,11 +177,11 @@ describe("integrity check over stored decisions", () => {
     const report = await w.core.integrityReport(
       t,
       { from: new Date("2026-12-01T00:00:00Z"), to: new Date("2027-12-01T00:00:00Z") },
-      { minSample: 1 },
+      { minSample: 0 },
     );
-    // Revision 1 and 2 were replaced before any decision. Only the waiting revision 3 counts.
+    // Revision 1 and 2 were replaced before any decision, and revision 3 still waits for one.
     expect(report.high.total).toBe(0);
-    expect(report.low).toMatchObject({ total: 1, decided: 0 });
+    expect(report.low).toMatchObject({ total: 0, decided: 0 });
   });
 
   it("counts a one-star import from its first human decision through restoration", async () => {
@@ -194,7 +201,8 @@ describe("integrity check over stored decisions", () => {
     const [publication] = await w.core.outbox(id);
     assert(publication);
     const { reviewId } = publication;
-    const report = async () => (await w.core.integrityReport(id, { from, to: w.clock.now() })).low;
+    const report = async () =>
+      (await w.core.integrityReport(id, { from, to: w.clock.now() }, { minSample: 0 })).low;
     w.clock.advance(HOUR);
     expect((await report()).decided).toBe(0);
     const removal = await w.decide(
@@ -245,7 +253,7 @@ describe("integrity check over stored decisions", () => {
     const report = async () => {
       const to = w.clock.now();
       const from = new Date(to.getTime() - 30 * DAY);
-      return (await w.core.integrityReport(id, { from, to })).low;
+      return (await w.core.integrityReport(id, { from, to }, { minSample: 0 })).low;
     };
     expect((await report()).total).toBe(0);
     w.clock.advance(1);

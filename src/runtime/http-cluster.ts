@@ -1,19 +1,23 @@
 import cluster, { type Worker } from "node:cluster";
 import { once } from "node:events";
 import {
-  createWindowLimiter,
+  createRateWindows,
+  type RateCheck,
   type RateLimitResult,
   type RateWindow,
   type SharedRateLimit,
 } from "../api/rate-limit.ts";
 
-export interface RateQuestion {
+export interface RateQuestion extends RateCheck {
   readonly type: "reviews.rate";
   readonly id: number;
-  readonly scope: string;
-  readonly key: string;
-  readonly limitPerMinute: number;
-  readonly window: RateWindow;
+}
+
+/** One request counted against every check together, or against none. */
+export interface RateAllQuestion {
+  readonly type: "reviews.rate.all";
+  readonly id: number;
+  readonly checks: readonly RateCheck[];
 }
 
 interface RateAnswer {
@@ -24,6 +28,7 @@ interface RateAnswer {
 }
 
 export const MAX_PENDING_RATE_QUESTIONS = 1024;
+export const MAX_RATE_CHECKS = 8;
 const RATE_ANSWER_TIMEOUT_MS = 2_000;
 const MAX_LIMIT_PER_MINUTE = 100_000;
 const MAX_RETRY_AFTER_SEC = 61;
@@ -34,15 +39,34 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isIntegerIn = (value: unknown, min: number, max: number): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 
+function isRateCheck(value: unknown): value is RateCheck {
+  return (
+    isRecord(value) &&
+    typeof value.scope === "string" &&
+    typeof value.key === "string" &&
+    isIntegerIn(value.limitPerMinute, 1, MAX_LIMIT_PER_MINUTE) &&
+    (value.window === "exact" || value.window === "counter")
+  );
+}
+
 export function isRateQuestion(message: unknown): message is RateQuestion {
   return (
     isRecord(message) &&
     message.type === "reviews.rate" &&
     isIntegerIn(message.id, 0, Number.MAX_SAFE_INTEGER) &&
-    typeof message.scope === "string" &&
-    typeof message.key === "string" &&
-    isIntegerIn(message.limitPerMinute, 1, MAX_LIMIT_PER_MINUTE) &&
-    (message.window === "exact" || message.window === "counter")
+    isRateCheck(message)
+  );
+}
+
+export function isRateAllQuestion(message: unknown): message is RateAllQuestion {
+  return (
+    isRecord(message) &&
+    message.type === "reviews.rate.all" &&
+    isIntegerIn(message.id, 0, Number.MAX_SAFE_INTEGER) &&
+    Array.isArray(message.checks) &&
+    message.checks.length >= 1 &&
+    message.checks.length <= MAX_RATE_CHECKS &&
+    message.checks.every(isRateCheck)
   );
 }
 
@@ -106,7 +130,9 @@ export function createPrimaryRateLimit(
       take(id)?.reject(new Error("The cluster primary disconnected"));
     }
   });
-  return (scope, key, limitPerMinute, window = "exact") =>
+  const ask = (
+    toQuestion: (id: number) => RateQuestion | RateAllQuestion,
+  ): Promise<RateLimitResult> =>
     new Promise((resolve, reject) => {
       if (waiting.size >= MAX_PENDING_RATE_QUESTIONS) {
         reject(new Error("Too many rate questions wait for the cluster primary"));
@@ -114,14 +140,7 @@ export function createPrimaryRateLimit(
       }
       const id = nextId;
       nextId = (nextId + 1) % Number.MAX_SAFE_INTEGER;
-      const question: RateQuestion = {
-        type: "reviews.rate",
-        id,
-        scope,
-        key,
-        limitPerMinute,
-        window,
-      };
+      const question = toQuestion(id);
       const timer = setTimeout(() => {
         take(id)?.reject(new Error("The cluster primary did not answer in time"));
       }, timeoutMs);
@@ -136,6 +155,14 @@ export function createPrimaryRateLimit(
         take(id)?.reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
+  return Object.assign(
+    (scope: string, key: string, limitPerMinute: number, window: RateWindow = "exact") =>
+      ask((id) => ({ type: "reviews.rate", id, scope, key, limitPerMinute, window })),
+    {
+      checkAll: (checks: readonly RateCheck[]) =>
+        ask((id) => ({ type: "reviews.rate.all", id, checks })),
+    },
+  );
 }
 
 /** A worker that disconnects while its answer is on the way no longer needs the answer. */
@@ -171,16 +198,7 @@ export async function startHttpCluster(options: HttpClusterOptions): Promise<Htt
   let serving = false;
   let closing = false;
   let lost = false;
-  const limiters = new Map<string, (key: string) => RateLimitResult>();
-  function decideRate(question: RateQuestion): RateLimitResult {
-    const name = `${question.scope}\n${question.limitPerMinute}\n${question.window}`;
-    let limiter = limiters.get(name);
-    if (!limiter) {
-      limiter = createWindowLimiter(question.window, question.limitPerMinute);
-      limiters.set(name, limiter);
-    }
-    return limiter(question.key);
-  }
+  const decideRate = createRateWindows();
   const exits: Promise<boolean>[] = [];
   const forked: Worker[] = [];
   const listening: Promise<unknown>[] = [];
@@ -198,11 +216,13 @@ export async function startHttpCluster(options: HttpClusterOptions): Promise<Htt
       ]),
     );
     worker.on("message", (message: unknown) => {
-      if (!isRateQuestion(message)) return options.onMessage?.(index, message);
+      if (!isRateQuestion(message) && !isRateAllQuestion(message)) {
+        return options.onMessage?.(index, message);
+      }
       const answer: RateAnswer = {
         type: "reviews.rate.answer",
         id: message.id,
-        ...decideRate(message),
+        ...decideRate(message.type === "reviews.rate" ? [message] : message.checks),
       };
       if (worker.isConnected()) worker.send(answer, ignoreSendError);
     });

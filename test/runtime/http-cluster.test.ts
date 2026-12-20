@@ -2,21 +2,28 @@ import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createPrimaryRateLimit,
+  isRateAllQuestion,
   isRateQuestion,
   MAX_PENDING_RATE_QUESTIONS,
+  MAX_RATE_CHECKS,
   type PrimaryChannel,
+  type RateAllQuestion,
   type RateQuestion,
 } from "../../src/runtime/http-cluster.ts";
 
 type SendCallback = (error: Error | null) => void;
 
-function fakePrimary(send?: (question: RateQuestion, callback: SendCallback) => boolean) {
+type Question = RateQuestion | RateAllQuestion;
+
+function fakePrimary(send?: (question: Question, callback: SendCallback) => boolean) {
   const events = new EventEmitter();
-  const asked: RateQuestion[] = [];
+  const asked: Question[] = [];
   const channel: PrimaryChannel = {
     on: (event, listener) => events.on(event, listener),
     send(message, _handle, _options, callback) {
-      if (!isRateQuestion(message)) throw new Error("the worker sent no rate question");
+      if (!isRateQuestion(message) && !isRateAllQuestion(message)) {
+        throw new Error("the worker sent no rate question");
+      }
       asked.push(message);
       return send ? send(message, callback) : true;
     },
@@ -71,6 +78,19 @@ describe("rate questions from a worker to the cluster primary", () => {
     primary.answer(allowed(0));
     expect(await first).toEqual({ allowed: true, retryAfterSec: 0 });
     expect(await second).toEqual({ allowed: false, retryAfterSec: 61 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("asks once for a list of checks the primary decides together", async () => {
+    const primary = fakePrimary();
+    const checks = [
+      { scope: "ai-generation-actor", key: "a", limitPerMinute: 1, window: "counter" },
+      { scope: "ai-generation-tenant", key: "t", limitPerMinute: 2, window: "counter" },
+    ] as const;
+    const outcome = createPrimaryRateLimit(primary.channel).checkAll(checks);
+    expect(primary.asked).toEqual([{ type: "reviews.rate.all", id: 0, checks }]);
+    primary.answer({ type: "reviews.rate.answer", id: 0, allowed: false, retryAfterSec: 30 });
+    expect(await outcome).toEqual({ allowed: false, retryAfterSec: 30 });
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -221,5 +241,32 @@ describe("rate questions the primary accepts", () => {
     { type: "reviews.rate.answer" },
   ])("refuses %j", (change) => {
     expect(isRateQuestion({ ...question, ...change })).toBe(false);
+  });
+});
+
+describe("check lists the primary accepts", () => {
+  const check = { scope: "ai-generation-actor", key: "a", limitPerMinute: 1, window: "counter" };
+  const question = { type: "reviews.rate.all", id: 0, checks: [check] };
+
+  it("accepts one to eight valid checks", () => {
+    expect(isRateAllQuestion(question)).toBe(true);
+    expect(
+      isRateAllQuestion({
+        ...question,
+        checks: Array.from({ length: MAX_RATE_CHECKS }, () => check),
+      }),
+    ).toBe(true);
+  });
+
+  it.each([
+    { checks: [] },
+    { checks: Array.from({ length: MAX_RATE_CHECKS + 1 }, () => check) },
+    { checks: [{ ...check, limitPerMinute: 0 }] },
+    { checks: [{ ...check, window: "sliding" }] },
+    { checks: check },
+    { id: -1 },
+    { type: "reviews.rate" },
+  ])("refuses %j", (change) => {
+    expect(isRateAllQuestion({ ...question, ...change })).toBe(false);
   });
 });

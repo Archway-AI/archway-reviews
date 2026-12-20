@@ -335,7 +335,7 @@
             "reward_value": {
               "type": "integer",
               "minimum": 0,
-              "maximum": 10000000
+              "maximum": 100000
             },
             "currency_code": {
               "type": ["string", "null"],
@@ -361,6 +361,21 @@
               "type": "string",
               "minLength": 8,
               "maxLength": 240
+            }
+          },
+          "if": {
+            "required": ["reward_type"],
+            "properties": {
+              "reward_type": {
+                "const": "percentage_off"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reward_value": {
+                "maximum": 95
+              }
             }
           }
         },

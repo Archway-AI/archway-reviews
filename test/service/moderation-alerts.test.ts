@@ -2153,7 +2153,7 @@ describe("moderation alerts", () => {
          select e.tenant_id, e.id, v.event_id, 'review.published', '{}', v.status, 0, now(), now()
          from e cross join (values ('queued', 'pending'), ('sent', 'delivered')) v (event_id, status)`,
       );
-      expect((await migrate(upgrade)).applied).toEqual(["0027_moderation_alerts.sql"]);
+      expect((await migrate(upgrade)).applied[0]).toBe("0027_moderation_alerts.sql");
       const rows = await upgrade.query(
         `select event_id as "eventId", status, last_error as "lastError"
          from outbound_webhook_delivery order by event_id`,

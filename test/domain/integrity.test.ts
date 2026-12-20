@@ -33,7 +33,7 @@ const fixture: IntegrityRow[] = [
   row(2, { action: "publish", by: "person", afterHours: 20 }),
   row(3, { action: "publish", by: "rule", afterHours: 30 }),
   row(1, { action: "reject", by: "person", afterHours: 40 }),
-  row(3, null), // pending: counted, not decided
+  row(3, null), // pending: left out until decided
   row(4, { action: "publish", by: "rule", afterHours: 2 }),
   row(5, { action: "publish", by: "rule", afterHours: 4 }),
   row(5, { action: "publish", by: "rule", afterHours: 6 }),
@@ -45,8 +45,8 @@ const fixture: IntegrityRow[] = [
 describe("integrity check", () => {
   const report = computeIntegrity(fixture, { minSample: 4 });
 
-  it("leaves erased reviews out and splits at 3 and 4 stars", () => {
-    expect(report.low.total).toBe(5);
+  it("leaves erased and undecided reviews out and splits at 3 and 4 stars", () => {
+    expect(report.low.total).toBe(4);
     expect(report.high.total).toBe(5);
   });
 

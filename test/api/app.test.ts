@@ -213,7 +213,7 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     );
   }
 
-  it("serves tenant integrity metrics only to authenticated people without caching", async () => {
+  it("serves tenant integrity metrics only to leads, without caching or small buckets", async () => {
     const { id: tenant } = await w.tenant();
     const { reviewId } = await w.core.submitReview(
       tenant,
@@ -223,12 +223,14 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     const path = "/v1/admin/integrity";
     expect((await call(path)).status).toBe(401);
     expect((await call(path, { tenant, as: "agent" })).status).toBe(403);
-    const response = await call(path, { tenant, as: "moderator" });
+    expect((await call(path, { tenant, as: "moderator" })).status).toBe(403);
+    const response = await call(path, { tenant, as: "lead" });
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(await response.json()).toMatchObject({
-      low: { total: 1, publishedShare: 1 },
+      low: { total: 0, publishedShare: null },
       high: { total: 0 },
+      countsRedacted: true,
     });
   });
 

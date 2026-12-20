@@ -189,10 +189,15 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     await review(id, 3, false);
     let calls = 0;
     await expect(
-      qa.generateProductSummary(id, productId, async () => {
-        calls++;
-        return summary;
-      }),
+      qa.generateProductSummary(
+        id,
+        productId,
+        async () => {
+          calls++;
+          return summary;
+        },
+        lead,
+      ),
     ).rejects.toThrow();
     expect(calls).toBe(0);
     for (const rating of [2, 3, 4]) await review(id, rating);
@@ -204,15 +209,20 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
       { summaryText: "Contact sam@example.com with feedback." },
     ]) {
       await expect(
-        qa.generateProductSummary(id, productId, async () => ({ ...summary, ...bad })),
+        qa.generateProductSummary(id, productId, async () => ({ ...summary, ...bad }), lead),
       ).rejects.toMatchObject({ code: "invalid_content" });
     }
     expect(await qa.getProductAiSummary(id, productId)).toBeNull();
-    await qa.generateProductSummary(id, productId, async (reviews) => {
-      expect(reviews.map((r) => r.rating).toSorted()).toEqual([1, 2, 3, 4, 5]);
-      expect(JSON.stringify(reviews)).not.toMatch(/email|customerId|author/i);
-      return summary;
-    });
+    await qa.generateProductSummary(
+      id,
+      productId,
+      async (reviews) => {
+        expect(reviews.map((r) => r.rating).toSorted()).toEqual([1, 2, 3, 4, 5]);
+        expect(JSON.stringify(reviews)).not.toMatch(/email|customerId|author/i);
+        return summary;
+      },
+      lead,
+    );
     expect(await qa.getProductAiSummary(id, productId)).toMatchObject({
       ...summary,
       sourceReviewCount: 5,
@@ -257,18 +267,23 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     ] as const) {
       for (let i = 0; i < count; i++) ids.add(await review(id, rating));
     }
-    const saved = await qa.generateProductSummary(id, productId, async (reviews) => {
-      expect(reviews).toHaveLength(200);
-      const counts = [1, 2, 3, 4, 5].map(
-        (stars) => reviews.filter((r) => r.rating === stars).length,
-      );
-      expect(counts[0]).toBe(1);
-      for (const [i, target] of [0.5, 9.5, 20, 30, 140].entries()) {
-        expect(Math.abs(Number(counts[i]) - target)).toBeLessThanOrEqual(1);
-      }
-      for (const item of reviews) ids.delete(item.id);
-      return summary;
-    });
+    const saved = await qa.generateProductSummary(
+      id,
+      productId,
+      async (reviews) => {
+        expect(reviews).toHaveLength(200);
+        const counts = [1, 2, 3, 4, 5].map(
+          (stars) => reviews.filter((r) => r.rating === stars).length,
+        );
+        expect(counts[0]).toBe(1);
+        for (const [i, target] of [0.5, 9.5, 20, 30, 140].entries()) {
+          expect(Math.abs(Number(counts[i]) - target)).toBeLessThanOrEqual(1);
+        }
+        for (const item of reviews) ids.delete(item.id);
+        return summary;
+      },
+      lead,
+    );
     expect(saved).toMatchObject({ sourceReviewCount: 200, minRatingSeen: 1, maxRatingSeen: 5 });
     expect(await qa.getProductAiSummary(id, productId)).toEqual(saved);
     const [unsampled] = ids;
@@ -298,14 +313,19 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     expect(calls).toBe(0);
     await w.core.submitRevision(id, first, { body: "Unmoderated edit", rating: 5 });
     await expect(
-      qa.generateProductSummary(id, productId, async (reviews) => {
-        expect(reviews.find((r) => r.id === first)).toMatchObject({
-          rating: 1,
-          body: "Review at 1 stars",
-        });
-        await w.decide(id, pending, { action: "publish" }, lead, "publish-" + pending);
-        return summary;
-      }),
+      qa.generateProductSummary(
+        id,
+        productId,
+        async (reviews) => {
+          expect(reviews.find((r) => r.id === first)).toMatchObject({
+            rating: 1,
+            body: "Review at 1 stars",
+          });
+          await w.decide(id, pending, { action: "publish" }, lead, "publish-" + pending);
+          return summary;
+        },
+        lead,
+      ),
     ).rejects.toMatchObject({ code: "stale_revision" });
     expect(await qa.getProductAiSummary(id, productId)).toBeNull();
   });
@@ -402,7 +422,7 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     await qa.setReviewAttributes(id, reviewId, [fit]);
     await review(id, 4);
     await review(id, 5);
-    await qa.generateProductSummary(id, productId, async () => summary);
+    await qa.generateProductSummary(id, productId, async () => summary, lead);
 
     await expect(qa.setReviewAttributes(other.id, reviewId, [])).rejects.toMatchObject({
       code: "not_found",
@@ -460,23 +480,38 @@ describe("Product Q&A, buyer attributes and governed AI", () => {
     await qa.setReviewAttributes(id, r2, [{ ...fit, valueText: "True to size", numericScale: 3 }]);
 
     await expect(
-      qa.generateProductSummary(id, productId, async () => ({
-        ...summary,
-        summaryText: "Call +1 (312) 555-0199 for replacement sleeves if stitching loosens.",
-      })),
+      qa.generateProductSummary(
+        id,
+        productId,
+        async () => ({
+          ...summary,
+          summaryText: "Call +1 (312) 555-0199 for replacement sleeves if stitching loosens.",
+        }),
+        lead,
+      ),
     ).rejects.toMatchObject({ code: "invalid_content", detail: { reason: "phone_not_allowed" } });
 
     await expect(
-      qa.generateProductSummary(id, productId, async () => ({
-        ...summary,
-        criticalThemes: ["Call 312-555-0199 for support"],
-      })),
+      qa.generateProductSummary(
+        id,
+        productId,
+        async () => ({
+          ...summary,
+          criticalThemes: ["Call 312-555-0199 for support"],
+        }),
+        lead,
+      ),
     ).rejects.toMatchObject({ code: "invalid_content", detail: { reason: "phone_not_allowed" } });
 
-    const saved = await qa.generateProductSummary(id, productId, async () => ({
-      ...summary,
-      modelId: "claude-sonnet-20261215",
-    }));
+    const saved = await qa.generateProductSummary(
+      id,
+      productId,
+      async () => ({
+        ...summary,
+        modelId: "claude-sonnet-20261215",
+      }),
+      lead,
+    );
     expect(saved.modelId).toBe("claude-sonnet-20261215");
 
     await w.core.eraseReview(id, r1);

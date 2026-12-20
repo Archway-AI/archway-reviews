@@ -21,9 +21,13 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import pg from "pg";
 import { createReviewsAppHandler, isAdminSurface, type ReviewsAppRouterDeps } from "../api/app.ts";
-import type { SharedRateLimit } from "../api/rate-limit.ts";
+import { keyedRateLimiterAll, type SharedRateLimit } from "../api/rate-limit.ts";
 import { createAdminAuthenticator, createProtectedResourceHandler } from "../api/auth.ts";
-import { applyAdminResponseHeaders, hardenNodeHttpServer } from "../api/console-auth.ts";
+import {
+  applyAdminResponseHeaders,
+  hardenNodeHttpServer,
+  MAX_TOKEN_BYTES,
+} from "../api/console-auth.ts";
 import { createHostOAuthHandler } from "../api/host-oauth.ts";
 import { isMediaUploadPath } from "../api/collection.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
@@ -37,9 +41,13 @@ import {
   moderationAlertEventId,
 } from "../domain/moderation-alerts.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
-import type { ProtectedResourceConfig } from "../domain/s2s-auth.ts";
+import {
+  ADMIN_SIGNATURE_PATTERN,
+  isFreshAdminTimestamp,
+  type ProtectedResourceConfig,
+} from "../domain/s2s-auth.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
-import { createAiProviders } from "../service/ai-providers.ts";
+import { createAiProviders, type AiFetch } from "../service/ai-providers.ts";
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
@@ -134,9 +142,31 @@ function getHostFetchRouter() {
   return hostFetchRouter;
 }
 
-function isLargeBodyRoute(path: string): boolean {
-  const pathname = path.split("?")[0] ?? "/";
-  return pathname === "/v1/mcp" || pathname.startsWith("/v1/admin/import");
+function isLargeBodyRoute(pathname: string): boolean {
+  let end = pathname.length;
+  while (end > 1 && pathname[end - 1] === "/") end--;
+  const normalizedPath = pathname.slice(0, end);
+  return normalizedPath === "/v1/mcp" || normalizedPath === "/v1/admin/imports";
+}
+
+const BEARER_JWT = /^Bearer +[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/i;
+
+function presentsWellFormedAdminCredential(headers: Headers, now: Date): boolean {
+  const authorization = headers.get("authorization");
+  if (authorization !== null)
+    return authorization.length <= MAX_TOKEN_BYTES + 7 && BEARER_JWT.test(authorization);
+  const signature = headers.get("x-archway-admin-signature");
+  const stamp = headers.get("x-archway-timestamp");
+  const tenant = headers.get("x-archway-tenant");
+  return (
+    signature !== null &&
+    ADMIN_SIGNATURE_PATTERN.test(signature) &&
+    stamp !== null &&
+    /^(0|[1-9]\d{0,15})$/.test(stamp) &&
+    isFreshAdminTimestamp(Number(stamp), now) &&
+    tenant !== null &&
+    isUuid(tenant)
+  );
 }
 
 function isSingleValueHeader(name: string): boolean {
@@ -186,6 +216,7 @@ function shouldBufferResponse(response: Response, path: string): boolean {
 async function toRequest(
   req: IncomingMessage,
   origin: string,
+  now: Date,
   trustProxyHops = 0,
 ): Promise<Request | Response> {
   const path = req.url ?? "/";
@@ -227,9 +258,10 @@ async function toRequest(
       duplex: "half",
     } as RequestInit);
   }
-  const presentsAdminCredential =
-    Boolean(headers.get("authorization")) || Boolean(headers.get("x-archway-admin-signature"));
-  const maxBody = isLargeBodyRoute(path) && presentsAdminCredential ? MAX_BODY : MAX_JSON_BODY;
+  const maxBody =
+    isLargeBodyRoute(pathname) && presentsWellFormedAdminCredential(headers, now)
+      ? MAX_BODY
+      : MAX_JSON_BODY;
   if (Number(headers.get("content-length")) > maxBody) return tooLarge();
   if (declaresNoBody(req)) return new Request(origin + path, { method, headers });
   let size = 0;
@@ -318,7 +350,7 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     return isAdminSurface(req.method ?? "GET", pathname);
   }
   async function handle(req: IncomingMessage, res: ServerResponse) {
-    const input = await toRequest(req, origin, deps.trustProxyHops);
+    const input = await toRequest(req, origin, deps.clock.now(), deps.trustProxyHops);
     const { path, response, allowAnyOrigin } =
       input instanceof Request
         ? await route(input)
@@ -400,6 +432,8 @@ interface Adapters {
   resolveProductId?: ImportServiceDeps["resolveProductId"];
   aiSummarizeProvider?: SummarizeProvider;
   aiDraftProvider?: DraftProvider;
+  /** Replaces the DNS-pinned HTTPS transport of the configured AI provider. */
+  aiFetch?: AiFetch;
   couponProvider?: CouponProvider;
   billingProvider?: BillingProvider;
   resolveShopSession?: ResolveShopSession;
@@ -544,7 +578,12 @@ export function composeReviewsApp(
   });
   const common = { pool, clock, keyring };
   const custody = adapters.custody ?? createPostgresTokenCustody({ pool, keyring, clock });
-  const configuredAi = config.ai ? createAiProviders(config.ai) : undefined;
+  const configuredAi = config.ai
+    ? createAiProviders({
+        ...config.ai,
+        ...(adapters.aiFetch ? { fetchImpl: adapters.aiFetch } : {}),
+      })
+    : undefined;
   const aiSummarizeProvider = adapters.aiSummarizeProvider ?? configuredAi?.summarizeProvider;
   const aiDraftProvider = adapters.aiDraftProvider ?? configuredAi?.draftProvider;
   const aiProviders = {
@@ -867,8 +906,20 @@ export function composeReviewsApp(
     getEntitlements,
     ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider } : {}),
   });
+  const limitAiGeneration = keyedRateLimiterAll(
+    [
+      { scope: "ai-generation-actor", limitPerMinute: config.aiGenerationRateLimitPerMinute },
+      {
+        scope: "ai-generation-tenant",
+        limitPerMinute: config.aiGenerationTenantRateLimitPerMinute,
+      },
+    ],
+    adapters.sharedRateLimit,
+    () => clock.now().getTime(),
+  );
   const qaAndAi = createQaAndAiService({
     ...common,
+    ...(limitAiGeneration ? { limitAiGeneration } : {}),
     onQaEvent: async (event) => {
       const eventId =
         event.kind === "answer.published"
@@ -1148,6 +1199,7 @@ export function composeReviewsApp(
       hasCapability(await getEntitlements(tenantId), "videoReviews"),
     trustProxyHops: config.trustProxyHops,
     publicReadRateLimitPerMinute: config.publicReadRateLimitPerMinute,
+    adminRateLimitPerMinute: config.adminRateLimitPerMinute,
     getMediaBlob: storage.getMediaBlob,
     publicBaseUrl: appBaseUrl,
     ...aiProviders,
@@ -1246,8 +1298,8 @@ const HOT_PATH_FUNCTIONS = [
  * review, and one without it on a hot path function cannot serve a product page, a question list
  * or a checkout render. One that cannot read and write `product_rating_sync_state` cannot record
  * a rating sync, and one that cannot read, insert and delete `moderation_alert` cannot record a
- * moderation alert or erase one. A tenant table without FORCE row level security is open to its
- * owner.
+ * moderation alert or erase one. One without `usage` on `product_ai_summary_generation_seq`
+ * cannot save an AI summary. A tenant table without FORCE row level security is open to its owner.
  */
 export async function databaseRoleProblems(
   db: Pick<pg.Pool, "query">,
@@ -1266,6 +1318,7 @@ export async function databaseRoleProblems(
     granted: (boolean | null)[];
     syncState: boolean | null;
     moderationAlert: boolean | null;
+    summarySequence: boolean | null;
   }>(
     `select current_user::text as role, r.rolsuper, r.rolbypassrls,
        array(
@@ -1280,7 +1333,10 @@ export async function databaseRoleProblems(
        (select bool_and(
           has_table_privilege(current_user, to_regclass('public.moderation_alert'), p.name)
         )
-        from unnest(array['select', 'insert', 'delete']) as p(name)) as "moderationAlert"
+        from unnest(array['select', 'insert', 'delete']) as p(name)) as "moderationAlert",
+       has_sequence_privilege(
+         current_user, to_regclass('public.product_ai_summary_generation_seq'), 'usage'
+       ) as "summarySequence"
      from pg_roles r where r.rolname = current_user`,
     [lookups],
   );
@@ -1301,6 +1357,11 @@ export async function databaseRoleProblems(
   }
   if (row.moderationAlert !== true) {
     problems.push(`Database role ${row.role} lacks select, insert or delete on moderation_alert.`);
+  }
+  if (row.summarySequence !== true) {
+    problems.push(
+      `Database role ${row.role} lacks usage on sequence product_ai_summary_generation_seq.`,
+    );
   }
   const unforced = await db.query<{ relname: string }>(
     `select relname from pg_class

@@ -112,7 +112,7 @@ export interface ReviewsConfigServiceDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly keyring: Keyring;
-  readonly resolveSecret?: (ref: SecretRef) => string | undefined;
+  readonly resolveSecret?: (tenantId: string, ref: SecretRef) => string | undefined;
   readonly beforeCommit?: () => void | Promise<void>;
   /** Called with the apply transaction's client, so the plan check needs no second connection. */
   readonly getEntitlements?: (tenantId: string, db: Db) => Promise<TenantEntitlements>;
@@ -493,6 +493,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         const baseDoc = isNonPerson ? redactPersonOnlySections(doc) : doc;
         try {
           return diffReviewsConfigV1(baseDoc, raw, {
+            tenantId,
             prune: options.prune === true,
             ...(options.overlay !== undefined ? { overlay: options.overlay } : {}),
           });
@@ -590,10 +591,13 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
         pool,
         tenantId,
         async (db) => {
-          const tenantHost = await configStore.lockTenantConfig(db, tenantId);
+          const tenantHost = dryRun
+            ? await configStore.readTenantHost(db, tenantId)
+            : await configStore.lockTenantConfig(db, tenantId);
           if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
 
           if (!dryRun) {
+            await webhookStore.lockTenantEndpoints(db, tenantId);
             try {
               await assertTenantActive(db, tenantId);
             } catch (error) {
@@ -611,7 +615,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             }
           }
 
-          if (idempotencyKeySha256) {
+          if (idempotencyKeySha256 && !dryRun) {
             const existingReceipt = await configStore.findConfigApplyReceipt(
               db,
               tenantId,
@@ -625,12 +629,10 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
                   409,
                 );
               }
-              if (!dryRun) {
-                return {
-                  ...(existingReceipt.receiptJson as unknown as ReviewsConfigApplyReceipt),
-                  idempotent_replay: true,
-                };
-              }
+              return {
+                ...(existingReceipt.receiptJson as unknown as ReviewsConfigApplyReceipt),
+                idempotent_replay: true,
+              };
             }
           }
 
@@ -639,6 +641,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           let plan: ReviewsConfigDiffPlan;
           try {
             plan = diffReviewsConfigV1(current, raw, {
+              tenantId,
               prune,
               ...(options.overlay !== undefined ? { overlay: options.overlay } : {}),
             });
@@ -821,7 +824,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
                 if (existing && canonicalJson(existing.config) === canonicalJson(wh)) {
                   continue;
                 }
-                const resolved = resolveSecret?.(wh.signing_secret_ref);
+                const resolved = resolveSecret?.(tenantId, wh.signing_secret_ref);
                 if (resolved !== undefined && resolved.trim() === "") {
                   throw new ConfigV1Error(
                     "INVALID_CREDENTIAL",
@@ -947,7 +950,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
                 if (st.auth_secret_ref === null) {
                   credentialAction = { kind: "clear" };
                 } else {
-                  const resolved = resolveSecret?.(st.auth_secret_ref);
+                  const resolved = resolveSecret?.(tenantId, st.auth_secret_ref);
                   if (resolved !== undefined) {
                     if (!isHeaderValueSafe(resolved)) {
                       throw new ConfigV1Error(

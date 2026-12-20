@@ -1,3 +1,6 @@
+import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
+import { Readable } from "node:stream";
 import { ReviewError } from "../domain/errors.ts";
 import {
   MAX_SUMMARY_REVIEWS,
@@ -5,6 +8,8 @@ import {
   type SummaryReview,
 } from "../domain/qa-and-ai.ts";
 import { isRecord } from "../domain/policy.ts";
+import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
+import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
 import type { DraftProvider, SummarizeProvider } from "./qa-and-ai.ts";
 
 export type AiProviderName = "anthropic" | "openai";
@@ -12,13 +17,18 @@ export type AiProviderName = "anthropic" | "openai";
 export interface AiProviderConfig {
   readonly apiKey: string;
   readonly model: string;
-  /** Origin (and optional path prefix) of the API. HTTPS only, except loopback for tests. */
+  /** Origin (and optional path prefix) of the API. HTTPS to a public host only. */
   readonly baseUrl?: string;
+  /** Tests only: also accept `http://` on a loopback host. */
+  readonly allowLoopbackHttp?: boolean;
   readonly timeoutMs?: number;
   readonly maxResponseBytes?: number;
   readonly maxOutputTokens?: number;
-  readonly fetchImpl?: typeof fetch;
+  /** Replaces the DNS-pinned HTTPS transport. */
+  readonly fetchImpl?: AiFetch;
 }
+
+export type AiFetch = (url: string, init: RequestInit) => Promise<Response>;
 
 export interface AiProviders {
   readonly summarizeProvider: SummarizeProvider;
@@ -50,7 +60,11 @@ export class AiProviderError extends Error {
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 256 * 1024;
 const DEFAULT_MAX_OUTPUT_TOKENS = 1024;
+const MAX_TIMEOUT_MS = 120_000;
+const MAX_RESPONSE_BYTES = 1_048_576;
+const MAX_OUTPUT_TOKENS = 4096;
 const MAX_INPUT_FIELD_CHARS = 2000;
+export const MAX_SUMMARY_PROMPT_CHARS = 48_000;
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export const SUMMARY_SYSTEM_PROMPT = [
@@ -76,16 +90,20 @@ export const DRAFT_SYSTEM_PROMPT = [
   'Respond with only a JSON object: {"draftBody": string (1-5000 chars)}.',
 ].join("\n");
 
-function resolveEndpoint(baseUrl: string, path: string): string {
+function resolveEndpoint(
+  baseUrl: string,
+  path: string,
+  allowLoopbackHttp = false,
+): { readonly url: string; readonly loopback: boolean } {
   let url: URL;
   try {
     url = new URL(baseUrl);
   } catch {
     throw new AiProviderError("invalid_config");
   }
-  const loopbackHttp = url.protocol === "http:" && LOOPBACK.has(url.hostname);
+  const loopback = allowLoopbackHttp && url.protocol === "http:" && LOOPBACK.has(url.hostname);
   if (
-    (url.protocol !== "https:" && !loopbackHttp) ||
+    (!loopback && !validateHttpsMediaUrl(baseUrl).ok) ||
     url.username ||
     url.password ||
     url.hash ||
@@ -93,10 +111,84 @@ function resolveEndpoint(baseUrl: string, path: string): string {
   ) {
     throw new AiProviderError("invalid_config");
   }
-  return `${url.origin}${url.pathname.replace(/\/+$/, "")}${path}`;
+  return { url: `${url.origin}${url.pathname.replace(/\/+$/, "")}${path}`, loopback };
 }
 
-function checkConfig(config: AiProviderConfig) {
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+function untilAborted<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new AiProviderError("transport_failed"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new AiProviderError("transport_failed"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    work()
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+/** POSTs over HTTPS to the address checked at resolve time, so DNS cannot later point it inward. */
+export function createPinnedAiFetch(
+  resolveHostIps = defaultResolveHostIps,
+  request = httpsRequest,
+): AiFetch {
+  return async (rawUrl, init) => {
+    const url = new URL(rawUrl);
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    const signal = init.signal ?? undefined;
+    const ips = signal
+      ? await untilAborted(() => resolveHostIps(hostname), signal)
+      : await resolveHostIps(hostname);
+    if (signal?.aborted) throw new AiProviderError("transport_failed");
+    const pinnedIp = selectPinnedIp(ips);
+    if (!pinnedIp) throw new AiProviderError("transport_failed");
+    const body = typeof init.body === "string" ? init.body : "";
+    return new Promise<Response>((resolve, reject) => {
+      const outgoing = request(
+        {
+          protocol: "https:",
+          hostname,
+          port: url.port ? Number(url.port) : 443,
+          path: `${url.pathname}${url.search}`,
+          method: init.method ?? "GET",
+          ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
+          headers: {
+            ...(init.headers as Record<string, string>),
+            host: url.host,
+            "content-length": String(Buffer.byteLength(body, "utf8")),
+          },
+          agent: false,
+          lookup: pinnedLookup(pinnedIp),
+          ...(signal ? { signal } : {}),
+        },
+        (response) => {
+          const status = response.statusCode ?? 502;
+          const headers = new Headers();
+          for (const [name, value] of Object.entries(response.headers))
+            if (value !== undefined)
+              headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+          if (status >= 300 && status < 400) {
+            response.destroy();
+            reject(new AiProviderError("http_error", status));
+            return;
+          }
+          resolve(
+            new Response(
+              NULL_BODY_STATUSES.has(status)
+                ? null
+                : (Readable.toWeb(response) as ReadableStream<Uint8Array>),
+              { status, headers },
+            ),
+          );
+        },
+      );
+      outgoing.on("error", reject);
+      outgoing.end(body);
+    });
+  };
+}
+
+function checkConfig(config: AiProviderConfig, loopback: boolean) {
   if (typeof config.apiKey !== "string" || config.apiKey.trim().length < 8) {
     throw new AiProviderError("invalid_config");
   }
@@ -106,10 +198,15 @@ function checkConfig(config: AiProviderConfig) {
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxBytes = config.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   const maxTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
-  for (const n of [timeoutMs, maxBytes, maxTokens]) {
-    if (!Number.isSafeInteger(n) || n <= 0) throw new AiProviderError("invalid_config");
+  for (const [n, max] of [
+    [timeoutMs, MAX_TIMEOUT_MS],
+    [maxBytes, MAX_RESPONSE_BYTES],
+    [maxTokens, MAX_OUTPUT_TOKENS],
+  ] as const) {
+    if (!Number.isSafeInteger(n) || n <= 0 || n > max) throw new AiProviderError("invalid_config");
   }
-  return { timeoutMs, maxBytes, maxTokens, fetchImpl: config.fetchImpl ?? fetch };
+  const fetchImpl: AiFetch = config.fetchImpl ?? (loopback ? fetch : createPinnedAiFetch());
+  return { timeoutMs, maxBytes, maxTokens, fetchImpl };
 }
 
 async function readBounded(response: Response, maxBytes: number): Promise<string> {
@@ -222,14 +319,9 @@ function draftFromModel(text: string): string {
 const clip = (value: string | null) =>
   value === null ? null : value.slice(0, MAX_INPUT_FIELD_CHARS);
 
-function summaryUserMessage(reviews: readonly SummaryReview[]): string {
-  if (reviews.length > MAX_SUMMARY_REVIEWS) {
-    throw new ReviewError("invalid_content", {
-      reason: "too_many_reviews",
-      limit: MAX_SUMMARY_REVIEWS,
-    });
-  }
+function summaryPrompt(reviews: readonly SummaryReview[], fieldChars: number): string {
   const critical = reviews.filter((r) => r.rating <= 3).length;
+  const cut = (value: string | null) => (value === null ? null : value.slice(0, fieldChars));
   return JSON.stringify({
     task: "summarize_reviews",
     ratingDistribution: {
@@ -237,8 +329,33 @@ function summaryUserMessage(reviews: readonly SummaryReview[]): string {
       critical,
       positive: reviews.length - critical,
     },
-    reviews: reviews.map((r) => ({ rating: r.rating, title: clip(r.title), body: clip(r.body) })),
+    reviews: reviews.map((r) => ({ rating: r.rating, title: cut(r.title), body: cut(r.body) })),
   });
+}
+
+/**
+ * Every review keeps a place in the prompt, so the rating mix the model sees matches the corpus.
+ * When the text would pass the budget, every excerpt is cut to the same, smaller length.
+ */
+export function summaryUserMessage(reviews: readonly SummaryReview[]): string {
+  if (reviews.length > MAX_SUMMARY_REVIEWS) {
+    throw new ReviewError("invalid_content", {
+      reason: "too_many_reviews",
+      limit: MAX_SUMMARY_REVIEWS,
+    });
+  }
+  let fieldChars = MAX_INPUT_FIELD_CHARS;
+  let message = summaryPrompt(reviews, fieldChars);
+  while (message.length > MAX_SUMMARY_PROMPT_CHARS && fieldChars > 0) {
+    const overflow = message.length - MAX_SUMMARY_PROMPT_CHARS;
+    const shrink = Math.ceil(overflow / Math.max(1, 2 * reviews.length));
+    fieldChars = Math.max(0, fieldChars - Math.max(shrink, 1));
+    message = summaryPrompt(reviews, fieldChars);
+  }
+  if (message.length > MAX_SUMMARY_PROMPT_CHARS) {
+    throw new ReviewError("invalid_content", { reason: "prompt_too_large" });
+  }
+  return message;
 }
 
 function draftUserMessage(review: SummaryReview): string {
@@ -269,8 +386,12 @@ function providersFor(
 }
 
 export function createAnthropicAiProviders(config: AiProviderConfig): AiProviders {
-  const opts = checkConfig(config);
-  const url = resolveEndpoint(config.baseUrl ?? "https://api.anthropic.com", "/v1/messages");
+  const { url, loopback } = resolveEndpoint(
+    config.baseUrl ?? "https://api.anthropic.com",
+    "/v1/messages",
+    config.allowLoopbackHttp,
+  );
+  const opts = checkConfig(config, loopback);
   const headers = { "x-api-key": config.apiKey, "anthropic-version": "2023-06-01" };
 
   async function complete(system: string, user: string) {
@@ -307,8 +428,12 @@ export function createAnthropicAiProviders(config: AiProviderConfig): AiProvider
 }
 
 export function createOpenAiAiProviders(config: AiProviderConfig): AiProviders {
-  const opts = checkConfig(config);
-  const url = resolveEndpoint(config.baseUrl ?? "https://api.openai.com", "/v1/chat/completions");
+  const { url, loopback } = resolveEndpoint(
+    config.baseUrl ?? "https://api.openai.com",
+    "/v1/chat/completions",
+    config.allowLoopbackHttp,
+  );
+  const opts = checkConfig(config, loopback);
   const headers = { authorization: `Bearer ${config.apiKey}` };
 
   async function complete(system: string, user: string) {
@@ -318,6 +443,7 @@ export function createOpenAiAiProviders(config: AiProviderConfig): AiProviders {
       {
         model: config.model,
         max_completion_tokens: opts.maxTokens,
+        temperature: 0,
         response_format: { type: "json_object" },
         messages: [
           { role: "system", content: system },

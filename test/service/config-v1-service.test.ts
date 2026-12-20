@@ -173,7 +173,10 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
   function buildStack(
     authResolver?: (req: Request) => { tenantId: string; actor: typeof lead | typeof agent } | null,
     options: {
-      readonly resolveSecret?: (ref: { readonly $secretRef: string }) => string | undefined;
+      readonly resolveSecret?: (
+        tenantId: string,
+        ref: { readonly $secretRef: string },
+      ) => string | undefined;
       readonly disableConfigV1?: boolean;
     } = {},
   ) {
@@ -850,7 +853,7 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
         if (token === "Bearer agent-token") return { tenantId: tenant.id, actor: agent };
         return null;
       },
-      { resolveSecret: (ref) => secretMap.get(ref.$secretRef) },
+      { resolveSecret: (_tenantId, ref) => secretMap.get(ref.$secretRef) },
     );
 
     const rpc = (token: string, body: unknown) =>
@@ -1036,11 +1039,19 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
     });
     expect(upperApplied.applied).toBe(true);
 
-    // P1-2: Dry-run with an already-committed live Idempotency-Key & different payload -> 409 IDEMPOTENCY_CONFLICT
+    // A dry run never reads apply receipts, so it cannot probe which keys were used.
     await expect(
       configV1.applyConfigV1(tenant.id, lead, tinyPatch, {
         dryRun: true,
         idempotencyKey: "sec-idem-live-1",
+      }),
+    ).resolves.toMatchObject({ dry_run: true, applied: false, idempotent_replay: false });
+    await expect(
+      configV1.applyConfigV1(tenant.id, lead, tinyPatch, {
+        dryRun: false,
+        idempotencyKey: "sec-idem-live-1",
+        expectedRevision: upperApplied.revision,
+        planHash: upperPlan.plan_hash,
       }),
     ).rejects.toMatchObject({ status: 409, code: "IDEMPOTENCY_CONFLICT" });
 

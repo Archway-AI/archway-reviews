@@ -217,17 +217,19 @@ describe("PR33 billing capability entitlements over PostgreSQL", () => {
 
   describe("MCP access", () => {
     it.each(LAPSED)(
-      "a %s tenant keeps the handshake but gets plan_upgrade_required on tools/call",
+      "a %s tenant gets plan_upgrade_required on the handshake, tool list and tools/call",
       async (plan) => {
         const t = await h.tenantOn(plan);
-        expect((await rpc(t.id, "initialize", {})).result).toMatchObject({
-          serverInfo: { name: "archway-reviews" },
-        });
-        expect((await rpc(t.id, "tools/list", {})).result).toMatchObject({
-          tools: expect.arrayContaining([
-            expect.objectContaining({ name: "reviews_moderation_queue" }),
-          ]),
-        });
+        const refused = {
+          code: -32000,
+          message: "plan_upgrade_required",
+          data: { detail: { capability: "mcpAccess" } },
+        };
+        for (const method of ["initialize", "tools/list"])
+          expect((await rpc(t.id, method, {})).error).toEqual(refused);
+        const tools = await h.admin("GET", "/v1/mcp/tools", t.id);
+        expect(tools.status).toBe(402);
+        expect(await tools.json()).toEqual({ error: "plan_upgrade_required" });
         const call = { name: "reviews_moderation_queue", arguments: {} };
         expect((await rpc(t.id, "tools/call", call)).error).toEqual({
           code: -32000,
@@ -396,7 +398,7 @@ describe("PR33 billing capability entitlements over PostgreSQL", () => {
     it("omits the public AI summary while the plan lacks it and never refuses public reads", async () => {
       const t = await h.tenantOn("starter");
       for (const rating of [5, 4, 2]) await h.publishedReview(t.id, `pub-${rating}`, rating);
-      await h.deps.qaAndAi.generateProductSummary(t.id, "prod-1", summarize);
+      await h.deps.qaAndAi.generateProductSummary(t.id, "prod-1", summarize, lead);
       const summaryPath = `${APP}/v1/public/${t.publicKey}/products/prod-1/summary-ai`;
 
       expect((await h.app(new Request(summaryPath))).status).toBe(404);

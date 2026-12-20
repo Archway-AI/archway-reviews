@@ -24,20 +24,60 @@ export type RateWindow = "exact" | "counter";
  * Decides across every process that shares it, for a named scope. `HTTP_WORKERS` above 1 supplies
  * one, so the limit holds for the whole cluster and not once per worker.
  */
-export type SharedRateLimit = (
-  scope: string,
-  key: string,
-  limitPerMinute: number,
-  window?: RateWindow,
-) => Promise<RateLimitResult>;
+export interface SharedRateLimit {
+  (
+    scope: string,
+    key: string,
+    limitPerMinute: number,
+    window?: RateWindow,
+  ): Promise<RateLimitResult>;
+  /** Counts one request against every check, or against none when any check refuses it. */
+  checkAll(checks: readonly RateCheck[]): Promise<RateLimitResult>;
+}
+
+/** One key's budget in a named scope. */
+export interface RateCheck {
+  readonly scope: string;
+  readonly key: string;
+  readonly limitPerMinute: number;
+  readonly window: RateWindow;
+}
 
 const ALLOWED: RateLimitResult = { allowed: true, retryAfterSec: 0 };
 
-/** A sliding 60 second window per key, held in this process. */
-export function createRateLimiter(
-  limitPerMinute: number,
-  now: () => number = Date.now,
-): (key: string) => boolean {
+/** A window's answer for one key. `admit` counts the request; nothing is counted until it runs. */
+interface RateAdmission {
+  readonly result: RateLimitResult;
+  readonly admit: () => void;
+}
+
+type RateWindowCounter = (key: string) => RateAdmission;
+
+function noop(): void {}
+
+const UNLIMITED: RateAdmission = { result: ALLOWED, admit: noop };
+
+/**
+ * Counts the request in every window only when every window allows it. A refusal names the
+ * longest wait among the windows that refused.
+ */
+function admitAll(admissions: readonly RateAdmission[]): RateLimitResult {
+  const refusals = admissions.filter(({ result }) => !result.allowed);
+  if (refusals.length > 0) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(...refusals.map(({ result }) => result.retryAfterSec)),
+    };
+  }
+  for (const { admit } of admissions) admit();
+  return ALLOWED;
+}
+
+function admitOne(counter: RateWindowCounter): (key: string) => RateLimitResult {
+  return (key) => admitAll([counter(key)]);
+}
+
+function exactWindowCounter(limitPerMinute: number, now: () => number): RateWindowCounter {
   const buckets = new Map<string, number[]>();
   return (key) => {
     const time = now();
@@ -52,12 +92,21 @@ export function createRateLimiter(
         if (oldest !== undefined) buckets.delete(oldest);
       }
     }
-    const allowed = recent.length < limitPerMinute;
-    if (allowed) recent.push(time);
     buckets.delete(key);
     buckets.set(key, recent);
-    return allowed;
+    return recent.length < limitPerMinute
+      ? { result: ALLOWED, admit: () => recent.push(time) }
+      : { result: { allowed: false, retryAfterSec: WINDOW_SEC }, admit: noop };
   };
+}
+
+/** A sliding 60 second window per key, held in this process. */
+export function createRateLimiter(
+  limitPerMinute: number,
+  now: () => number = Date.now,
+): (key: string) => boolean {
+  const decide = admitOne(exactWindowCounter(limitPerMinute, now));
+  return (key) => decide(key).allowed;
 }
 
 interface CounterBucket {
@@ -83,7 +132,15 @@ export function createSlidingWindowCounterLimiter(
   now: () => number = Date.now,
   maxBuckets = MAX_COUNTER_BUCKETS,
 ): (key: string) => RateLimitResult {
-  if (limitPerMinute <= 0) return () => ALLOWED;
+  return admitOne(slidingWindowCounter(limitPerMinute, now, maxBuckets));
+}
+
+function slidingWindowCounter(
+  limitPerMinute: number,
+  now: () => number,
+  maxBuckets = MAX_COUNTER_BUCKETS,
+): RateWindowCounter {
+  if (limitPerMinute <= 0) return () => UNLIMITED;
   // Insertion order is least recently seen first, because every request re-inserts its key.
   const buckets = new Map<string, CounterBucket>();
   let lastTime = 0;
@@ -119,27 +176,60 @@ export function createSlidingWindowCounterLimiter(
     const room = (limitPerMinute - bucket.currCount) * WINDOW_MS;
     const weighed = bucket.prevCount * remainingMs;
     if (weighed < room) {
-      bucket.currCount++;
-      return ALLOWED;
+      const admitted = bucket;
+      return { result: ALLOWED, admit: () => admitted.currCount++ };
     }
     // A full minute opens one millisecond into the next: at its first millisecond this minute
     // still weighs in full. Otherwise the minute before must lose `weighed - room` of weight,
     // at `prevCount` per millisecond. prevCount is above 0 here, or there would be room.
     const waitMs =
       room <= 0 ? remainingMs + 1 : Math.floor((weighed - room) / bucket.prevCount) + 1;
-    return { allowed: false, retryAfterSec: Math.ceil(waitMs / 1000) };
+    return {
+      result: { allowed: false, retryAfterSec: Math.ceil(waitMs / 1000) },
+      admit: noop,
+    };
   };
 }
 
-/** The limiter a cluster primary holds for one scope. An `exact` refusal names the whole window. */
+function windowCounter(
+  window: RateWindow,
+  limitPerMinute: number,
+  now: () => number = Date.now,
+): RateWindowCounter {
+  return window === "counter"
+    ? slidingWindowCounter(limitPerMinute, now)
+    : exactWindowCounter(limitPerMinute, now);
+}
+
+/** The limiter for one scope. An `exact` refusal names the whole window. */
 export function createWindowLimiter(
   window: RateWindow,
   limitPerMinute: number,
   now?: () => number,
 ): (key: string) => RateLimitResult {
-  if (window === "counter") return createSlidingWindowCounterLimiter(limitPerMinute, now);
-  const allow = createRateLimiter(limitPerMinute, now);
-  return (key) => (allow(key) ? ALLOWED : { allowed: false, retryAfterSec: WINDOW_SEC });
+  return admitOne(windowCounter(window, limitPerMinute, now));
+}
+
+/**
+ * Every scope's windows in one place, as a cluster primary holds them. A list of checks is
+ * decided together: all are counted or none are.
+ */
+export function createRateWindows(
+  now?: () => number,
+): (checks: readonly RateCheck[]) => RateLimitResult {
+  const counters = new Map<string, RateWindowCounter>();
+  return (checks) =>
+    admitAll(
+      checks.map(({ scope, key, limitPerMinute, window }) => {
+        const name = `${scope}\n${limitPerMinute}\n${window}`;
+        let counter = counters.get(name);
+        if (!counter) {
+          counter = windowCounter(window, limitPerMinute, now);
+          counters.set(name, counter);
+        }
+        return counter(key);
+      }),
+    );
 }
 
 /** The limiter a public write handler uses: the shared one when given, else one in this process. */
@@ -184,21 +274,81 @@ export function rateLimitedResponse(retryAfterSec: number): Response {
 export type RequestRateGate = (request: Request) => Promise<Response | null>;
 
 /**
+ * A per-key budget for one scope: the shared one when given, else one in this process. A limit of
+ * 0 or less gives no limiter, so a disabled limit costs a request nothing.
+ */
+export function keyedRateLimiter(
+  scope: string,
+  limitPerMinute: number,
+  shared: SharedRateLimit | undefined,
+  now?: () => number,
+): DetailedRateLimiter | undefined {
+  if (limitPerMinute <= 0) return undefined;
+  return shared
+    ? (key) => shared(scope, key, limitPerMinute, "counter")
+    : createSlidingWindowCounterLimiter(limitPerMinute, now);
+}
+
+export interface RateBudget {
+  readonly scope: string;
+  readonly limitPerMinute: number;
+}
+
+/**
+ * One request counted against several budgets at once: key `i` goes to budget `i`, and every
+ * budget is charged or none is. A budget with a limit of 0 or less is left out. With none left
+ * there is no limiter.
+ */
+export function keyedRateLimiterAll(
+  budgets: readonly RateBudget[],
+  shared: SharedRateLimit | undefined,
+  now?: () => number,
+): ((keys: readonly string[]) => RateLimitResult | Promise<RateLimitResult>) | undefined {
+  if (!budgets.some((budget) => budget.limitPerMinute > 0)) return undefined;
+  const checksFor = (keys: readonly string[]): RateCheck[] => {
+    if (keys.length !== budgets.length) throw new Error("Each rate budget needs one key");
+    return budgets.flatMap(({ scope, limitPerMinute }, index) =>
+      limitPerMinute > 0
+        ? [{ scope, key: keys[index] as string, limitPerMinute, window: "counter" as const }]
+        : [],
+    );
+  };
+  if (shared) return (keys) => shared.checkAll(checksFor(keys));
+  const decide = createRateWindows(now);
+  return (keys) => decide(checksFor(keys));
+}
+
+function clientIpRateGate(
+  scope: string,
+  limitPerMinute: number,
+  shared: SharedRateLimit | undefined,
+  now?: () => number,
+): RequestRateGate | undefined {
+  const limit = keyedRateLimiter(scope, limitPerMinute, shared, now);
+  if (!limit) return undefined;
+  return async (request) => {
+    const result = await limit(clientIpFromRequest(request));
+    return result.allowed ? null : rateLimitedResponse(result.retryAfterSec);
+  };
+}
+
+/**
  * One per-IP budget for every public storefront read route. The key is the address alone, so a
- * caller cannot widen its budget by spraying public keys. A limit of 0 or less gives no gate, so
- * a disabled limit costs a request nothing.
+ * caller cannot widen its budget by spraying public keys.
  */
 export function publicReadRateGate(
   limitPerMinute: number,
   shared: SharedRateLimit | undefined,
   now?: () => number,
 ): RequestRateGate | undefined {
-  if (limitPerMinute <= 0) return undefined;
-  const limit: DetailedRateLimiter = shared
-    ? (key) => shared("public-reads", key, limitPerMinute, "counter")
-    : createSlidingWindowCounterLimiter(limitPerMinute, now);
-  return async (request) => {
-    const result = await limit(clientIpFromRequest(request));
-    return result.allowed ? null : rateLimitedResponse(result.retryAfterSec);
-  };
+  return clientIpRateGate("public-reads", limitPerMinute, shared, now);
+}
+
+/** One per-IP budget for every admin and MCP request, checked before authentication. */
+export function adminRequestRateGate(
+  limitPerMinute: number,
+  shared: SharedRateLimit | undefined,
+  now?: () => number,
+): RequestRateGate | undefined {
+  return clientIpRateGate("admin-requests", limitPerMinute, shared, now);
 }

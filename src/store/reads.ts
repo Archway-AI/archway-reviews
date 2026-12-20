@@ -97,6 +97,7 @@ export interface AdminMediaBlobRef {
   readonly status: MediaStatus;
   readonly storageKey: string;
   readonly mimeType: string | null;
+  readonly awaitingDecision: boolean;
 }
 
 /**
@@ -110,7 +111,8 @@ export async function adminMediaBlobRef(
   mediaId: string,
 ): Promise<AdminMediaBlobRef | undefined> {
   const { rows } = await db.query<AdminMediaBlobRef>(
-    `select m.id, m.review_id as "reviewId", m.kind, m.status, m.storage_key as "storageKey", b.mime_type as "mimeType"
+    `select m.id, m.review_id as "reviewId", m.kind, m.status, m.storage_key as "storageKey", b.mime_type as "mimeType",
+       ${AWAITING} as "awaitingDecision"
      from review_media m
      join review r on r.tenant_id = m.tenant_id and r.id = m.review_id
      left join review_media_blob b on b.tenant_id = m.tenant_id and b.media_id = m.id
@@ -269,7 +271,7 @@ export async function integrityGroupStats(
        percentile_cont(0.5) within group (order by (
          floor(extract(epoch from d.first_at) * 1000) - floor(extract(epoch from v.submitted_at) * 1000)
        )::float8) as "medianDecisionMs"
-     ${INTEGRITY_FROM} and r.state <> 'erased'
+     ${INTEGRITY_FROM} and r.state <> 'erased' and d.first_at is not null
      group by 1`,
     [tenantId, window.from, window.to],
   );

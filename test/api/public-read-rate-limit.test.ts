@@ -10,6 +10,7 @@ import {
   publicReadRateGate,
   rateLimitedResponse,
   rateLimiterFor,
+  type RateWindow,
   type SharedRateLimit,
 } from "../../src/api/rate-limit.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
@@ -246,17 +247,17 @@ describe("public read rate gate", () => {
   });
 
   it("asks the shared limiter by IP alone, in the public-reads scope and the counter window", async () => {
-    const shared = vi.fn<SharedRateLimit>(async (_scope, key) =>
+    const ask = vi.fn(async (_scope: string, key: string, _limit: number, _window?: RateWindow) =>
       key === "203.0.113.1"
         ? { allowed: false, retryAfterSec: 9 }
         : { allowed: true, retryAfterSec: 0 },
     );
-    const gate = publicReadRateGate(600, shared);
+    const gate = publicReadRateGate(600, Object.assign(ask, { checkAll: vi.fn() }));
     expect(await gate?.(readRequest("203.0.113.2", "/v1/pk_a/products/p/reviews"))).toBeNull();
     const refused = await gate?.(readRequest("203.0.113.1", "/v1/pk_b/reviews/r"));
     expect(refused?.status).toBe(429);
     expect(refused?.headers.get("retry-after")).toBe("9");
-    expect(shared.mock.calls).toEqual([
+    expect(ask.mock.calls).toEqual([
       ["public-reads", "203.0.113.2", 600, "counter"],
       ["public-reads", "203.0.113.1", 600, "counter"],
     ]);
@@ -265,13 +266,19 @@ describe("public read rate gate", () => {
   it("keeps the write limiters on the exact window when shared", async () => {
     const primary = new Map<string, ReturnType<typeof createWindowLimiter>>();
     const calls: string[] = [];
-    const shared: SharedRateLimit = async (scope, key, limitPerMinute, window = "exact") => {
+    const ask = async (
+      scope: string,
+      key: string,
+      limitPerMinute: number,
+      window: RateWindow = "exact",
+    ) => {
       calls.push(`${scope} ${window}`);
       const name = `${scope} ${limitPerMinute} ${window}`;
       const limiter = primary.get(name) ?? createWindowLimiter(window, limitPerMinute);
       primary.set(name, limiter);
       return limiter(key);
     };
+    const shared: SharedRateLimit = Object.assign(ask, { checkAll: vi.fn() });
     const allowWrite = rateLimiterFor("public-questions", 2, shared);
     expect([await allowWrite("k"), await allowWrite("k"), await allowWrite("k")]).toEqual([
       true,
