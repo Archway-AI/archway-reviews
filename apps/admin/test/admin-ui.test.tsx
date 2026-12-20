@@ -1,3 +1,4 @@
+import { isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { REJECTION_REASONS } from "../../../src/domain/reasons.ts";
 import { describe, expect, it, vi } from "vitest";
@@ -9,6 +10,7 @@ import {
   ImportFormatPicker,
   IncentivesPanel,
   IntegrationsAndBillingPanel,
+  ModerationAlertsPanel,
   QaModerationPanel,
   BlindModerationQueuePanel,
   CheckoutCroLiftDashboard,
@@ -23,6 +25,7 @@ import {
   ReviewsAdminWorkspace,
   SyndicationFeedsPanel,
   buildReviewsAdminNavItems,
+  type AdminModerationAlert,
 } from "../src/index.tsx";
 
 const queueItem = {
@@ -1013,12 +1016,83 @@ const gated = (extra: Partial<Parameters<typeof ReviewsAdminWorkspace>[0]>) =>
       b.label === "Publish" || b.label.startsWith("Reject:") || b.label.includes("Apply Profile"),
   );
 
+const UNBROKEN = "W".repeat(96);
+const WRAP = "[overflow-wrap:anywhere]";
+
+describe("Unbroken text stays inside its card", () => {
+  it("wraps a 64-character control variant key and keeps the variant table scrolling", () => {
+    const key = "v".repeat(64);
+    const html = renderToStaticMarkup(
+      <CheckoutCroLiftDashboard
+        report={{ experimentId: "exp-1", controlVariantKey: key, variants: [] }}
+      />,
+    );
+    expect(html).toMatch(
+      new RegExp(
+        `<p data-slot="card-description" class="[^"]*\\[overflow-wrap:anywhere\\][^"]*">[^<]*${key}`,
+      ),
+    );
+    expect(html).toContain(
+      '<div class="overflow-x-auto"><table class="w-full whitespace-nowrap text-left text-sm tabular-nums [overflow-wrap:normal]">',
+    );
+  });
+
+  it("wraps an unbroken reply excerpt", () => {
+    const html = renderToStaticMarkup(
+      <ReplyComposerPanel reviewId="r-1" reviewExcerpt={UNBROKEN} />,
+    );
+    expect(html).toMatch(
+      new RegExp(`<blockquote class="[^"]*\\[overflow-wrap:anywhere\\][^"]*">${UNBROKEN}<`),
+    );
+  });
+
+  it("wraps an unbroken AI summary and themes", () => {
+    const html = renderToStaticMarkup(
+      <AiGovernancePanel
+        summary={{
+          ...summary,
+          summaryText: UNBROKEN,
+          positiveThemes: [UNBROKEN],
+          criticalThemes: [UNBROKEN],
+        }}
+      />,
+    );
+    expect(html).toContain(`<p class="${WRAP}">${UNBROKEN}</p>`);
+    expect(html.split(`${WRAP}">${UNBROKEN}</span>`)).toHaveLength(3);
+  });
+
+  it("wraps long request states and exit reasons inside their tiles", () => {
+    const html = renderToStaticMarkup(
+      <RequestHealthCard
+        byState={{ WAITING_FOR_TRIGGER: 3 }}
+        byExitReason={{ NOT_REQUESTED: 2 }}
+      />,
+    );
+    expect(html).toContain(
+      `<div class="min-w-0 rounded-md border p-3 ${WRAP}"><div class="text-xs uppercase opacity-70">WAITING_FOR_TRIGGER</div>`,
+    );
+    expect(html).toMatch(
+      new RegExp(`class="[^"]*min-w-0 max-w-full \\[overflow-wrap:anywhere\\]"[^>]*>NOT_REQUESTED`),
+    );
+  });
+
+  it("gives every panel card min-w-0 and overflow-wrap:anywhere", () => {
+    const html = renderToStaticMarkup(<ReviewsAdminWorkspace {...everyPanel} />);
+    const cards = html.match(/<div data-slot="card" class="[^"]*"/g) ?? [];
+    expect(cards.length).toBeGreaterThan(10);
+    for (const card of cards) {
+      expect(card).toContain("min-w-0");
+      expect(card).toContain(WRAP);
+    }
+  });
+});
+
 describe("Console Tier 1 workspace", () => {
   it("renders every section without an app shell around it", () => {
     const html = renderToStaticMarkup(<ReviewsAdminWorkspace {...everyPanel} />);
     expect(sectionIds(html)).toEqual([...ADMIN_SECTION_IDS]);
     expect(html).toMatch(
-      /^<div class="space-y-6 p-6 tabular-nums" data-reviews-workspace="embedded">/,
+      /^<div class="min-w-0 space-y-6 p-4 sm:p-6 tabular-nums \[overflow-wrap:anywhere\]" data-reviews-workspace="embedded">/,
     );
     expect(html).not.toMatch(/data-ds-surface|<nav|<aside|<main|href="#|Archway Reviews/);
   });
@@ -1074,5 +1148,213 @@ describe("Console Tier 1 workspace", () => {
     for (const item of buildReviewsAdminNavItems(everyPanel)) {
       expect(app).toContain(`href="${item.href}"`);
     }
+  });
+});
+
+const RATING_SIGNALS = /rating|stars?\b|★|sentiment|score/i;
+
+function alertOf(kind: AdminModerationAlert["kind"], n: number): AdminModerationAlert {
+  return {
+    id: `00000000-0000-4000-8000-00000000000${n}`,
+    kind,
+    reviewId: `7f3c2a9e-5b1d-4c8e-9a6f-0d2e4b6c8a1${n}`,
+    revisionN: n,
+    subjectKind: "product",
+    productId: n === 3 ? null : `gid://shopify/Product/90210${n}`,
+    screening: kind === "decision_sla" ? "clean" : "flagged",
+    flagChecks: kind === "decision_sla" ? [] : ["profanity", "spam_links"],
+    submittedAt: new Date("2026-12-01T10:00:00.000Z"),
+    dueAt: new Date("2026-12-03T10:00:00.000Z"),
+    deadlineAt: new Date("2026-12-15T10:00:00.000Z"),
+    decisionSlaHours: 48,
+    deadlineDays: 14,
+    policyVersion: 2,
+    triggeredAt: new Date("2026-12-03T10:05:00.000Z"),
+  };
+}
+
+const ALERTS = [
+  alertOf("decision_sla", 1),
+  alertOf("flagged_day_3", 2),
+  alertOf("flagged_day_10", 3),
+];
+
+function textOf(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  return "";
+}
+
+/** Every element in a rendered-once tree that carries an `onClick`, by its text label. */
+function clickables(node: ReactNode): { label: string; onClick: () => void }[] {
+  if (Array.isArray(node)) return node.flatMap(clickables);
+  if (!isValidElement<{ children?: ReactNode; onClick?: () => void }>(node)) return [];
+  const { children, onClick } = node.props;
+  return [...(onClick ? [{ label: textOf(children), onClick }] : []), ...clickables(children)];
+}
+
+describe("Moderation alerts", () => {
+  it("getModerationAlerts reads the alerts route and hydrates every instant", async () => {
+    const wire = ALERTS.map((alert) => JSON.parse(JSON.stringify(alert)) as unknown);
+    const { calls, fetchImpl } = mockFetch([
+      { status: 200, body: { alerts: wire } },
+      { status: 200, body: { alerts: wire.slice(0, 1) } },
+      { status: 200, body: { alerts: [] } },
+    ]);
+    const client = createReviewsAdminClient({
+      baseUrl: "https://admin.example.com/",
+      fetchImpl,
+      getHeaders: () => ({ authorization: "Bearer session" }),
+    });
+
+    const alerts = await client.getModerationAlerts();
+    expect(alerts).toEqual(ALERTS);
+    for (const alert of alerts) {
+      for (const key of ["submittedAt", "dueAt", "deadlineAt", "triggeredAt"] as const) {
+        expect(alert[key]).toBeInstanceOf(Date);
+      }
+      expect(Object.keys(alert).filter((key) => RATING_SIGNALS.test(key))).toEqual([]);
+      expect(Object.keys(alert).filter((key) => /body|title|author|email/i.test(key))).toEqual([]);
+    }
+    expect(await client.getModerationAlerts({ limit: 25, activeOnly: true })).toEqual(
+      ALERTS.slice(0, 1),
+    );
+    await client.getModerationAlerts({ activeOnly: false });
+    expect(calls.map((call) => [call.method, call.url])).toEqual([
+      ["GET", "https://admin.example.com/v1/admin/moderation/alerts"],
+      ["GET", "https://admin.example.com/v1/admin/moderation/alerts?limit=25&activeOnly=true"],
+      ["GET", "https://admin.example.com/v1/admin/moderation/alerts?activeOnly=false"],
+    ]);
+    expect(calls[0]?.headers).toMatchObject({ authorization: "Bearer session" });
+  });
+
+  it("shows an honest empty state for all history and for active alerts", () => {
+    const html = renderToStaticMarkup(<ModerationAlertsPanel alerts={[]} />);
+    expect(html).toContain("0 alerts");
+    expect(html).toContain("No SLA or flagged-review alerts recorded.");
+    expect(html).not.toContain("No active SLA or flagged-review alerts.");
+    expect(buttons(html)).toEqual([]);
+
+    const active = renderToStaticMarkup(<ModerationAlertsPanel alerts={[]} activeOnly />);
+    expect(active).toContain("No active SLA or flagged-review alerts.");
+    expect(active).not.toContain("No SLA or flagged-review alerts recorded.");
+  });
+
+  it("puts tabular figures on the root card of a standalone render", () => {
+    const html = renderToStaticMarkup(<ModerationAlertsPanel alerts={ALERTS} />);
+    expect(html).toMatch(/^<div data-slot="card" class="[^"]*\btabular-nums\b[^"]*"/);
+  });
+
+  it("renders every alert kind with its flags, IDs, policy window and times, and no rating", () => {
+    const html = renderToStaticMarkup(<ModerationAlertsPanel alerts={ALERTS} />);
+    expect(html).toContain("3 alerts");
+    expect([...html.matchAll(/data-alert-kind="([^"]+)"/g)].map((m) => m[1])).toEqual([
+      "decision_sla",
+      "flagged_day_3",
+      "flagged_day_10",
+    ]);
+    for (const label of ["Decision SLA", "Flagged · Day 3", "Flagged · Day 10"]) {
+      expect(html).toContain(label);
+    }
+    expect(html.match(/data-flag-check="profanity"/g)).toHaveLength(2);
+    expect(html.match(/data-flag-check="spam_links"/g)).toHaveLength(2);
+    for (const alert of ALERTS) {
+      expect(html).toContain(`<span class="font-mono break-all">${alert.reviewId}</span>`);
+      expect(html).toContain(`<time dateTime="${alert.dueAt.toISOString()}">`);
+      expect(html).toContain(`<time dateTime="${alert.deadlineAt.toISOString()}">`);
+      expect(html).toContain(`<time dateTime="${alert.triggeredAt.toISOString()}">`);
+    }
+    expect(html).toContain("gid://shopify/Product/902101");
+    expect(html.match(/· Product /g)).toHaveLength(2);
+    expect(html).toContain("2026-12-03 10:05 UTC");
+    expect(html.replaceAll("<!-- -->", "")).toContain(
+      '<p class="tabular-nums">SLA 48h · deadline 14d</p>',
+    );
+    expect(html).not.toMatch(/font-mono[^"]*">SLA/);
+    expect(html.replaceAll(/<[^>]+>/g, " ")).not.toMatch(RATING_SIGNALS);
+    expect(buttons(html)).toEqual([]);
+  });
+
+  it("offers the history filter and review inspection only when wired, and calls back", () => {
+    const toggled: boolean[] = [];
+    const selected: string[] = [];
+    const props = {
+      alerts: ALERTS,
+      activeOnly: true,
+      onToggleActiveOnly: (activeOnly: boolean) => toggled.push(activeOnly),
+      onSelectReview: (reviewId: string) => selected.push(reviewId),
+    };
+    const html = renderToStaticMarkup(<ModerationAlertsPanel {...props} />);
+    expect(html).toMatch(/aria-pressed="true"[^>]*>Active only</);
+    expect(html).toMatch(/aria-pressed="false"[^>]*>All history</);
+    expect(buttons(html).map((b) => b.label)).toEqual([
+      "Active only",
+      "All history",
+      "Inspect review",
+      "Inspect review",
+      "Inspect review",
+    ]);
+
+    const controls = clickables(ModerationAlertsPanel(props));
+    for (const control of controls) control.onClick();
+    expect(toggled).toEqual([true, false]);
+    expect(selected).toEqual(ALERTS.map((alert) => alert.reviewId));
+  });
+
+  it("renders alerts inside the moderation section of the workspace and the app, and keeps the layout inside 390px", () => {
+    const croReport = {
+      experimentId: "exp_checkout_reviews_banner_v1",
+      controlVariantKey: "control",
+      variants: [
+        {
+          variantKey: "control",
+          sessions: 1000,
+          orders: 400,
+          revenueCents: 2_400_000,
+          completionRate: 0.4,
+          revenuePerSessionCents: 2400,
+          aovCents: 6000,
+          liftVsControl: null,
+        },
+      ],
+    };
+    const workspace = renderToStaticMarkup(
+      <ReviewsAdminWorkspace
+        {...everyPanel}
+        croReport={croReport}
+        moderationAlerts={ALERTS}
+        moderationAlertsActiveOnly={false}
+        onToggleModerationAlertsActiveOnly={() => {}}
+        onSelectAlertReview={() => {}}
+      />,
+    );
+    expect(sectionIds(workspace)).toEqual([...ADMIN_SECTION_IDS]);
+    const moderation = workspace.slice(
+      workspace.indexOf('<section id="moderation" class="space-y-4">'),
+      workspace.indexOf('<section id="qa"'),
+    );
+    expect(moderation.indexOf("Blind Moderation Queue")).toBeGreaterThan(-1);
+    expect(moderation.indexOf("Moderation Alerts")).toBeGreaterThan(
+      moderation.indexOf("Blind Moderation Queue"),
+    );
+    expect(moderation).toContain("3 alerts");
+    expect(moderation).toMatch(/aria-pressed="true"[^>]*>All history</);
+    expect(workspace).toMatch(
+      /^<div class="min-w-0 space-y-6 p-4 sm:p-6 tabular-nums \[overflow-wrap:anywhere\]"/,
+    );
+    expect(workspace).toContain(
+      '<div class="overflow-x-auto"><table class="w-full whitespace-nowrap text-left text-sm tabular-nums [overflow-wrap:normal]">',
+    );
+    expect(workspace).not.toMatch(/class="flex items-center justify-between/);
+
+    const without = renderToStaticMarkup(<ReviewsAdminWorkspace {...everyPanel} />);
+    expect(without).not.toContain("Moderation Alerts");
+
+    const app = renderToStaticMarkup(
+      <ReviewsAdminApp activeSection="moderation" {...everyPanel} moderationAlerts={[]} />,
+    );
+    expect(app).toMatch(/class="aui-shell tabular-nums max-md:flex-col"/);
+    expect(sectionIds(app)).toEqual([...ADMIN_SECTION_IDS]);
+    expect(app).toContain("No SLA or flagged-review alerts recorded.");
   });
 });

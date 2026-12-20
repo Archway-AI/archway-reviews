@@ -6,6 +6,7 @@ import {
   isInstallationOutboxWorkWanted,
   maxOpenOutboxId,
   type OutboxJob,
+  type OutboxKind,
 } from "../store/outbox.ts";
 import { productSummary } from "../store/public.ts";
 import {
@@ -18,6 +19,10 @@ import type { ReviewCore } from "./review-core.ts";
 
 export const REVALIDATE_TAG_CHUNK_SIZE = 20;
 const MAX_DRAIN_PAGES = 5;
+const CACHE_INVALIDATION_KINDS: ReadonlySet<OutboxKind> = new Set([
+  "purge_cdn",
+  "revalidate_storefront",
+]);
 
 export interface HostMetafieldWritePayload {
   readonly tenantId: string;
@@ -91,10 +96,15 @@ export interface RatingSyncService {
    * page's rating and widget jobs and they stay open, unless a redaction closed them. The same
    * holds for a job whose host write was in flight when that happened. The next drain of an
    * active tenant attempts the open ones again.
+   *
+   * With `onlyCacheInvalidations`, only `purge_cdn` and `revalidate_storefront` jobs are drawn;
+   * rating and widget jobs are neither attempted nor closed, so a redaction's cache drain cannot
+   * close a reinstalled installation's host jobs. Cache-only drains keep their own resume
+   * cursor, so they never move the cursor of a full drain.
    */
   drainOutbox(
     tenantId: string,
-    options?: { readonly skipHostMetafields?: boolean },
+    options?: { readonly onlyCacheInvalidations?: boolean },
   ): Promise<number>;
   revalidateTagsInChunks(tags: readonly string[]): Promise<number>;
 }
@@ -170,6 +180,7 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
   const { pool, clock, core } = deps;
   const serialized = createProductQueue();
   const pendingDrains = new Map<string, { afterId: string; throughId: string }>();
+  const pendingCacheDrains = new Map<string, { afterId: string; throughId: string }>();
 
   /**
    * Whether a host write for the installation `expected` is still wanted: the tenant is still at
@@ -255,11 +266,15 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
 
     async drainOutbox(tenantId, options) {
       const failures: unknown[] = [];
+      const onlyCacheInvalidations = options?.onlyCacheInvalidations === true;
 
       async function drainPage(
-        jobs: readonly OutboxJob[],
+        page: readonly OutboxJob[],
         expected: TenantStateWithGeneration | undefined,
       ): Promise<number> {
+        const jobs = onlyCacheInvalidations
+          ? page.filter((job) => CACHE_INVALIDATION_KINDS.has(job.kind))
+          : page;
         const doneIds: string[] = [];
 
         /** `fn` resolves to false when it skipped the group, whose jobs then stay open. */
@@ -325,7 +340,7 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         for (const job of jobs) {
           const productScoped =
             job.kind === "sync_rating" || job.kind === "rewrite_widget_metafield";
-          if (productScoped && (job.productId === null || options?.skipHostMetafields)) {
+          if (productScoped && job.productId === null) {
             doneIds.push(job.id);
           }
         }
@@ -337,7 +352,7 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
           purgeCdn,
           revalidateStorefront,
         } = deps;
-        if (!options?.skipHostMetafields && writeHostMetafields) {
+        if (writeHostMetafields) {
           for (const [productId, group] of byProduct("sync_rating")) {
             await runGroup(
               group,
@@ -345,7 +360,7 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
             );
           }
         }
-        if (!options?.skipHostMetafields && (writeWidgetMetafield || onProductSynced)) {
+        if (writeWidgetMetafield || onProductSynced) {
           for (const [productId, all] of byProduct("rewrite_widget_metafield")) {
             const changed = all.filter(
               (job) => job.cause === "erase" || job.cause === "publish_revision",
@@ -387,7 +402,8 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         return doneIds.length;
       }
 
-      const pending = pendingDrains.get(tenantId);
+      const resumeCursors = onlyCacheInvalidations ? pendingCacheDrains : pendingDrains;
+      const pending = resumeCursors.get(tenantId);
       const throughId =
         pending?.throughId ??
         (await withTenantTransaction(pool, tenantId, (db) => maxOpenOutboxId(db, tenantId)));
@@ -403,10 +419,10 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         if (jobs.length > 0) done += await drainPage(jobs, expected);
         afterId = jobs.at(-1)?.id;
         if (!afterId || afterId === throughId || jobs.length < DEFAULT_OUTBOX_LIST_LIMIT) {
-          pendingDrains.delete(tenantId);
+          resumeCursors.delete(tenantId);
           break;
         }
-        pendingDrains.set(tenantId, { afterId, throughId });
+        resumeCursors.set(tenantId, { afterId, throughId });
       }
       if (failures.length > 0) throw failures[0];
       return done;

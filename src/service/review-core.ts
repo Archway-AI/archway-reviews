@@ -769,20 +769,47 @@ class TenantNotRedactingError extends ReviewError {
   }
 }
 
+/**
+ * Where a tenant stands against the redaction cycle a worker started at `generation`:
+ * `current` while that cycle is still open, `finished` once a peer set `redacted_at` for it, and
+ * `stale` when the tenant has since been reinstalled, uninstalled again, or asked to redact again.
+ * Setting `redacted_at` raises `lifecycle_generation` by exactly one, so a cycle a peer finished
+ * reads as `generation + 1`.
+ */
+type RedactionCycle = "current" | "finished" | "stale";
+
+async function lockRedactionCycle(
+  db: Db,
+  tenantId: string,
+  generation: string,
+  lock: "share" | "update",
+): Promise<RedactionCycle> {
+  const { rows } = await db.query<{ cycle: RedactionCycle }>(
+    `select case
+       when uninstalled_at is null or redact_requested_at is null then 'stale'
+       when redacted_at is null and lifecycle_generation = $2::bigint then 'current'
+       when redacted_at is not null and lifecycle_generation = $2::bigint + 1 then 'finished'
+       else 'stale'
+     end as cycle
+     from tenant where id = $1
+     for ${lock}`,
+    [tenantId, generation],
+  );
+  return rows[0]?.cycle ?? "stale";
+}
+
 async function erase(
   db: Db,
   review: ReviewRow,
   now: Date,
-  options: { readonly requireRedacting?: boolean } = {},
+  options: { readonly redactionGeneration?: string } = {},
 ): Promise<void> {
-  if (options.requireRedacting) {
-    const redacting = await db.query(
-      `select 1 from tenant
-       where id = $1 and redact_requested_at is not null and redacted_at is null
-       for share`,
-      [review.tenantId],
-    );
-    if (redacting.rows.length === 0) throw new TenantNotRedactingError();
+  if (
+    options.redactionGeneration !== undefined &&
+    (await lockRedactionCycle(db, review.tenantId, options.redactionGeneration, "share")) !==
+      "current"
+  ) {
+    throw new TenantNotRedactingError();
   }
   const step = publicationTransition(review.state, "erase", "system");
   if (!step.ok) throw new ReviewError(step.error);
@@ -903,7 +930,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
   async function eraseUnlessErased(
     tenantId: string,
     reviewId: string,
-    options: { readonly requireRedacting?: boolean } = {},
+    options: { readonly redactionGeneration?: string } = {},
   ): Promise<void> {
     await ttx(tenantId, async (db) => {
       const review = await lockOrThrow(db, tenantId, reviewId);
@@ -1590,27 +1617,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       const batchSize = options.batchSize ?? 500;
       const maxBatches = options.maxBatches ?? Number.POSITIVE_INFINITY;
 
-      const state = await ttx(tenantId, async (db) => {
-        const { rows } = await db.query<{
-          uninstalled: boolean;
-          redactRequested: boolean;
-          redacted: boolean;
-        }>(
-          `select
-             uninstalled_at is not null as uninstalled,
-             redact_requested_at is not null as "redactRequested",
-             redacted_at is not null as redacted
-           from tenant where id = $1`,
-          [tenantId],
-        );
-        return rows[0];
-      });
-      if (!state || !state.uninstalled || !state.redactRequested) return idle;
-      if (state.redacted) return { ...idle, completed: true };
+      const cycleEnd = { finished: { ...idle, completed: true }, stale: idle };
 
-      const early = await ttx(tenantId, async (db) => {
-        const { rows } = await db.query<{ redacted: boolean }>(
-          `select redacted_at is not null as redacted from tenant
+      const started = await ttx(tenantId, async (db) => {
+        const { rows } = await db.query<{ redacted: boolean; generation: string }>(
+          `select redacted_at is not null as redacted, lifecycle_generation::text as generation
+           from tenant
            where id = $1 and uninstalled_at is not null and redact_requested_at is not null
            for share`,
           [tenantId],
@@ -1618,9 +1630,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if (!rows[0]) return idle;
         if (rows[0].redacted) return { ...idle, completed: true };
         await stopTenantDeliveries(db, tenantId, clock.now());
-        return null;
+        return rows[0].generation;
       });
-      if (early) return early;
+      if (typeof started !== "string") return started;
+      const generation = started;
       const hostGrantDeleted = options.deleteHostGrant
         ? await options.deleteHostGrant().catch(() => false)
         : true;
@@ -1640,7 +1653,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if (batch.length === 0) break;
         for (const reviewId of batch) {
           try {
-            await eraseUnlessErased(tenantId, reviewId, { requireRedacting: true });
+            await eraseUnlessErased(tenantId, reviewId, { redactionGeneration: generation });
           } catch (error) {
             if (error instanceof TenantNotRedactingError) return idle;
             throw error;
@@ -1649,7 +1662,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         }
       }
 
-      await ttx(tenantId, async (db) => {
+      const settled = await ttx(tenantId, async (db) => {
+        const cycle = await lockRedactionCycle(db, tenantId, generation, "update");
+        if (cycle !== "current") return cycleEnd[cycle];
         await enqueueShopRedactionRemovals(db, {
           tenantId,
           now: clock.now(),
@@ -1663,7 +1678,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              and kind in ('sync_rating', 'rewrite_widget_metafield')`,
           [tenantId, clock.now()],
         );
+        return null;
       });
+      if (settled) return settled;
       if (options.dispatchSyndicationRemovals) {
         await options.dispatchSyndicationRemovals().catch(() => {});
       }
@@ -1684,14 +1701,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       }
 
       return ttx(tenantId, async (db) => {
-        const pending = await db.query<{ redacted: boolean }>(
-          `select redacted_at is not null as redacted from tenant
-           where id = $1 and uninstalled_at is not null and redact_requested_at is not null
-           for update`,
-          [tenantId],
-        );
-        if (!pending.rows[0]) return idle;
-        if (pending.rows[0].redacted) return { ...idle, completed: true };
+        const cycle = await lockRedactionCycle(db, tenantId, generation, "update");
+        if (cycle !== "current") return cycleEnd[cycle];
 
         await db.query("delete from product_answer where tenant_id = $1", [tenantId]);
         await db.query("delete from product_question where tenant_id = $1", [tenantId]);
