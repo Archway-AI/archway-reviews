@@ -332,7 +332,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       ...(ratingSync
         ? {
             drainCacheInvalidations: async () => {
-              await ratingSync.drainOutbox(tenantId, { skipHostMetafields: true });
+              await ratingSync.drainOutbox(tenantId, { onlyCacheInvalidations: true });
             },
           }
         : {}),

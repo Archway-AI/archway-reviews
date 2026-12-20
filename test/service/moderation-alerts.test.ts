@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { derivedKeyring, encryptTenantText } from "../../src/domain/keyring.ts";
 import {
   dueAtForModerationAlert,
   MODERATION_ALERT_TOPIC_BY_KIND,
@@ -24,8 +24,12 @@ import {
 import { DEFAULT_PUBLISH_POLICY } from "../../src/domain/policy.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { createRatingSyncService } from "../../src/service/rating-sync.ts";
 import { createReviewCore, type ReviewLifecycleEvent } from "../../src/service/review-core.ts";
-import type { WebhookTransportRequest } from "../../src/service/webhooks-and-billing.ts";
+import {
+  OUTBOUND_WEBHOOK_SECRET_PURPOSE,
+  type WebhookTransportRequest,
+} from "../../src/service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { migrate } from "../../src/store/migrate.ts";
 import { createWorld, DAY, lead, MINUTE, reviewInput, type World } from "../support/world.ts";
@@ -313,6 +317,8 @@ describe("moderation alerts", () => {
   }
 
   const TENANT_SHARE_LOCK = "from tenant where id = $1 for share";
+  const DELIVERY_ROW_LOCK =
+    "from outbound_webhook_delivery where tenant_id = $1 and id = $2 for update";
 
   async function clearFlags(tenantId: string, reviewId: string) {
     const { rows } = await w.pool.query<{ id: string }>(
@@ -1304,6 +1310,69 @@ describe("moderation alerts", () => {
     expect(sent.map((request) => request.url.href)).toEqual([newUrl]);
   });
 
+  it("sends nothing when the claim runs out while the last check waits for the delivery row lock", async () => {
+    const { id } = await queuedAlert();
+    const resolver = pauseResolver();
+    const dispatch = deps.outboundWebhooks.dispatchDueDeliveries(id);
+    const holder = await w.pool.connect();
+    try {
+      await resolver.reached(1);
+      await holder.query("begin");
+      await holder.query(
+        "select 1 from outbound_webhook_delivery where tenant_id = $1 for update",
+        [id],
+      );
+      resolver.resume();
+      await expect.poll(() => lockWaiters(DELIVERY_ROW_LOCK)).toBe(1);
+      w.clock.advance(61_000);
+      await holder.query("commit");
+    } finally {
+      resolver.resume();
+      await holder.query("rollback");
+      holder.release();
+    }
+    expect(await dispatch).toEqual({ claimed: 1, delivered: 0, retried: 0, deadLettered: 0 });
+    expect(sent).toEqual([]);
+    expect(await deliveries(id)).toMatchObject([{ status: "pending", leased: false }]);
+  });
+
+  it("withdraws a send whose signing secret alone rotates during the DNS step, and signs the next attempt with the new secret", async () => {
+    const { id } = await queuedAlert();
+    const { rows } = await w.pool.query<{ url: string }>(
+      "select url from outbound_webhook_endpoint where tenant_id = $1",
+      [id],
+    );
+    const rotatedSecret = `whsec_${randomBytes(24).toString("hex")}`;
+    const sealed = encryptTenantText(
+      config.keyring,
+      id,
+      OUTBOUND_WEBHOOK_SECRET_PURPOSE,
+      rotatedSecret,
+    );
+    const resolver = pauseResolver();
+    const dispatch = deps.outboundWebhooks.dispatchDueDeliveries(id);
+    try {
+      await resolver.reached(1);
+      await w.pool.query(
+        `update outbound_webhook_endpoint
+         set signing_secret_enc = $2, signing_secret_key_id = $3
+         where tenant_id = $1`,
+        [id, sealed.ciphertext, sealed.keyId],
+      );
+    } finally {
+      resolver.resume();
+    }
+    expect(await dispatch).toEqual({ claimed: 1, delivered: 0, retried: 0, deadLettered: 0 });
+    expect(sent).toEqual([]);
+    expect(await deliveries(id)).toMatchObject([{ status: "pending", leased: false }]);
+
+    expect(await deps.outboundWebhooks.dispatchDueDeliveries(id)).toMatchObject({ delivered: 1 });
+    expect(sent.map((request) => request.url.href)).toEqual(rows.map((row) => row.url));
+    const [request] = sent;
+    const nowSec = Math.floor(w.clock.now().getTime() / 1000);
+    expect(request && signedBy(request, rotatedSecret, nowSec)).toBe(true);
+  });
+
   it.each([200, 500])(
     "waits for an open uninstall before it records a %i, then records nothing and gives the lease up",
     async (status) => {
@@ -1494,7 +1563,7 @@ describe("moderation alerts", () => {
     const held: (() => void)[] = [];
     const pool = hookedPool(w.pool, async (sql, query) => {
       const result = await query();
-      if (sql.includes('as "redactRequested"')) checked = true;
+      if (sql.includes("lifecycle_generation::text as generation")) checked = true;
       else if (sql === "commit" && checked) {
         checked = false;
         await new Promise<void>((resolve) => held.push(resolve));
@@ -1528,6 +1597,487 @@ describe("moderation alerts", () => {
     expect(endpoints).toEqual([{ enabled: true }]);
     expect(await deliveries(id)).toMatchObject([{ status: "pending", lastError: null }]);
     expect(outcome).toMatchObject({ completed: false });
+  });
+
+  it("returns idle, without illegal_transition, when the tenant is redacted and reinstalled while a worker waits on deleteHostGrant", async () => {
+    const id = await tenant("growth");
+    await endpoint(id);
+    await submit(id, "clean");
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [id, w.clock.now()]);
+    expect(await deps.core.requestTenantRedaction(id)).toBe(true);
+
+    const held: ((deleted: boolean) => void)[] = [];
+    const first = deps.core.processTenantRedaction(id, {
+      deleteHostGrant: () => new Promise<boolean>((resolve) => held.push(resolve)),
+    });
+    try {
+      await expect.poll(() => held.length).toBe(1);
+      expect(await deps.core.processTenantRedaction(id)).toMatchObject({ completed: true });
+      await w.pool.query(
+        `update tenant set uninstalled_at = null, redact_requested_at = null, redacted_at = null
+         where id = $1`,
+        [id],
+      );
+      await deps.billing.recordSubscriptionUpdate(id, { planTier: "growth", status: "ACTIVE" });
+      await questionEvents(id, 1);
+    } finally {
+      for (const release of held) release(true);
+    }
+    expect(await first).toMatchObject({ completed: false, remainingReviews: 0 });
+    const { rows: endpoints } = await w.pool.query<{ enabled: boolean }>(
+      "select enabled from outbound_webhook_endpoint where tenant_id = $1",
+      [id],
+    );
+    expect(endpoints).toEqual([{ enabled: true }]);
+    expect(await deliveries(id)).toMatchObject([{ status: "pending", lastError: null }]);
+    const { rows: tenantRows } = await w.pool.query<{ live: boolean }>(
+      `select uninstalled_at is null and redact_requested_at is null and redacted_at is null as live
+       from tenant where id = $1`,
+      [id],
+    );
+    expect(tenantRows).toEqual([{ live: true }]);
+  });
+
+  it("keeps a worker paused in cycle one's deleteHostGrant from finishing redaction cycle two", async () => {
+    const id = await tenant("growth");
+    await submit(id, "clean");
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [id, w.clock.now()]);
+    expect(await deps.core.requestTenantRedaction(id)).toBe(true);
+
+    const cycleOneGrant: ((deleted: boolean) => void)[] = [];
+    const workerA = deps.core.processTenantRedaction(id, {
+      deleteHostGrant: () => new Promise<boolean>((resolve) => cycleOneGrant.push(resolve)),
+    });
+    let cycleTwoGrantCalls = 0;
+    try {
+      await expect.poll(() => cycleOneGrant.length).toBe(1);
+      expect(await deps.core.processTenantRedaction(id)).toMatchObject({ completed: true });
+
+      w.clock.advance(MINUTE);
+      await w.pool.query(
+        `update tenant set uninstalled_at = null, redact_requested_at = null, redacted_at = null
+         where id = $1`,
+        [id],
+      );
+      await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        id,
+        w.clock.now(),
+      ]);
+      expect(await deps.core.requestTenantRedaction(id)).toBe(true);
+      expect(
+        await deps.core.processTenantRedaction(id, {
+          deleteHostGrant: async () => {
+            cycleTwoGrantCalls++;
+            return false;
+          },
+        }),
+      ).toMatchObject({ completed: false, remainingHostGrants: 1 });
+    } finally {
+      for (const release of cycleOneGrant) release(true);
+    }
+
+    expect(await workerA).toMatchObject({ completed: false, remainingReviews: 0 });
+    const redacted = async () => {
+      const { rows } = await w.pool.query<{ redacted: boolean }>(
+        "select redacted_at is not null as redacted from tenant where id = $1",
+        [id],
+      );
+      return rows[0]?.redacted;
+    };
+    expect(await redacted()).toBe(false);
+
+    expect(
+      await deps.core.processTenantRedaction(id, {
+        deleteHostGrant: async () => {
+          cycleTwoGrantCalls++;
+          return false;
+        },
+      }),
+    ).toMatchObject({ completed: false, remainingHostGrants: 1 });
+    expect(cycleTwoGrantCalls).toBe(2);
+    expect(await redacted()).toBe(false);
+
+    expect(
+      await deps.core.processTenantRedaction(id, {
+        deleteHostGrant: async () => {
+          cycleTwoGrantCalls++;
+          return true;
+        },
+      }),
+    ).toMatchObject({ completed: true, remainingHostGrants: 0 });
+    expect(cycleTwoGrantCalls).toBe(3);
+    expect(await redacted()).toBe(true);
+  });
+
+  it("leaves a reinstalled shop's host jobs open when a redaction worker paused in the syndication dispatch resumes", async () => {
+    const world = await createWorld();
+    try {
+      const app = composeReviewsApp(world.pool, config, world.clock);
+      const id = (await app.core.createTenant({ host: "commerce", shopKey: "r.example.com" })).id;
+      const ratings: string[] = [];
+      const widgets: string[] = [];
+      const ratingSync = createRatingSyncService({
+        pool: world.pool,
+        clock: world.clock,
+        core: app.core,
+        writeHostMetafields: async (payload) => {
+          ratings.push(payload.productId);
+        },
+        writeWidgetMetafield: async (input) => {
+          widgets.push(input.productId);
+        },
+        purgeCdn: async () => {},
+        revalidateStorefront: async () => {},
+      });
+      const held: (() => void)[] = [];
+      const runner = createReviewsWorkerRunner({
+        ...app,
+        requests: null,
+        ratingSync,
+        retailSyndicationDelivery: {
+          dispatchDueDeliveries: async () => {
+            if (held.length === 0) await new Promise<void>((resolve) => held.push(resolve));
+            return { claimed: 0, delivered: 0, retried: 0, deadLettered: 0 };
+          },
+        },
+      });
+      const publish = async (productId: string, key: string) => {
+        const { reviewId } = await app.core.submitReview(
+          id,
+          reviewInput({
+            subject: { kind: "product", productId },
+            order: { orderId: `order-${key}`, lineItemId: `li-${key}` },
+          }),
+        );
+        await world.decide(id, reviewId, { action: "publish" }, lead, `cmd-${key}`);
+      };
+      const openHostJobs = async () =>
+        (await app.core.outbox(id, { open: true }))
+          .filter((job) => job.kind === "sync_rating" || job.kind === "rewrite_widget_metafield")
+          .map((job) => `${job.kind}:${job.productId}`)
+          .toSorted();
+
+      await publish("prod-before", "before");
+      await world.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        id,
+        world.clock.now(),
+      ]);
+      expect(await app.core.requestTenantRedaction(id)).toBe(true);
+
+      const workerA = runner.runTick();
+      try {
+        await expect.poll(() => held.length).toBe(1);
+        expect(await openHostJobs()).toEqual([]);
+        const workerB = createReviewsWorkerRunner({ ...app, requests: null, ratingSync });
+        expect(await workerB.runTick()).toMatchObject({ errors: 0 });
+        const { rows } = await world.pool.query<{ redacted: boolean }>(
+          "select redacted_at is not null as redacted from tenant where id = $1",
+          [id],
+        );
+        expect(rows).toEqual([{ redacted: true }]);
+
+        world.clock.advance(MINUTE);
+        await world.pool.query(
+          `update tenant set uninstalled_at = null, redact_requested_at = null, redacted_at = null
+           where id = $1`,
+          [id],
+        );
+        await publish("prod-after", "after");
+        expect(await openHostJobs()).toEqual([
+          "rewrite_widget_metafield:prod-after",
+          "sync_rating:prod-after",
+        ]);
+      } finally {
+        for (const release of held) release();
+      }
+      await workerA;
+      expect(await openHostJobs()).toEqual([
+        "rewrite_widget_metafield:prod-after",
+        "sync_rating:prod-after",
+      ]);
+      expect({ ratings, widgets }).toEqual({ ratings: [], widgets: [] });
+
+      expect(await runner.runTick()).toMatchObject({ tenantsProcessed: 1, errors: 0 });
+      expect({ ratings, widgets }).toEqual({ ratings: ["prod-after"], widgets: ["prod-after"] });
+      expect(await openHostJobs()).toEqual([]);
+    } finally {
+      await world.close();
+    }
+  });
+
+  it("resumes a cache-only drain from its own cursor, past 2,500 older stuck jobs, without moving the full drain's cursor", async () => {
+    const world = await createWorld();
+    try {
+      const app = composeReviewsApp(world.pool, config, world.clock);
+      const id = (await app.core.createTenant({ host: "commerce", shopKey: "c.example.com" })).id;
+      const purged: string[][] = [];
+      const revalidated: string[][] = [];
+      const ratingSync = createRatingSyncService({
+        pool: world.pool,
+        clock: world.clock,
+        core: app.core,
+        purgeCdn: async (keys) => {
+          purged.push([...keys]);
+        },
+        revalidateStorefront: async (tags) => {
+          revalidated.push([...tags]);
+          throw new Error("storefront down");
+        },
+      });
+      const runner = createReviewsWorkerRunner({ ...app, requests: null, ratingSync });
+      const { reviewId } = await app.core.submitReview(
+        id,
+        reviewInput({
+          subject: { kind: "product", productId: "prod-erased" },
+          order: { orderId: "order-erased", lineItemId: "li-erased" },
+        }),
+      );
+      await world.decide(id, reviewId, { action: "publish" }, lead, "cmd-erased");
+      await world.pool.query(
+        "update outbox set done_at = $2 where tenant_id = $1 and done_at is null",
+        [id, world.clock.now()],
+      );
+      await world.pool.query(
+        `insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
+         select $1, $2, 'revalidate_storefront', 'seed-' || lpad(n::text, 4, '0'), 'publish',
+                '{}'::jsonb, $3
+         from generate_series(1, 2500) as n
+         order by n`,
+        [id, reviewId, world.clock.now()],
+      );
+      const openJobs = async (kind: string, cause: string) => {
+        const { rows } = await world.pool.query<{ seeds: number; others: number }>(
+          `select count(*) filter (where product_id like 'seed-%')::int as seeds,
+                  count(*) filter (where product_id not like 'seed-%')::int as others
+           from outbox
+           where tenant_id = $1 and done_at is null and kind = $2 and cause = $3`,
+          [id, kind, cause],
+        );
+        return rows[0];
+      };
+      const seedTags = () => revalidated.flat().filter((tag) => tag.startsWith("product:seed-"));
+
+      world.clock.advance(MINUTE);
+      await world.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        id,
+        world.clock.now(),
+      ]);
+      expect(await app.core.requestTenantRedaction(id)).toBe(true);
+
+      expect(await runner.runTick()).toMatchObject({ errors: 0 });
+      expect(await openJobs("purge_cdn", "erase")).toEqual({ seeds: 0, others: 1 });
+      expect(purged).toEqual([]);
+      expect(seedTags().length).toBeGreaterThan(0);
+
+      revalidated.length = 0;
+      await expect(ratingSync.drainOutbox(id)).rejects.toThrow("storefront down");
+      expect(seedTags()).toContain("product:seed-0001");
+
+      revalidated.length = 0;
+      expect(await runner.runTick()).toMatchObject({ errors: 0 });
+      expect(await openJobs("purge_cdn", "erase")).toEqual({ seeds: 0, others: 0 });
+      expect(purged.length).toBeGreaterThan(0);
+      expect(seedTags()).toEqual([]);
+      expect(await openJobs("revalidate_storefront", "publish")).toEqual({
+        seeds: 2500,
+        others: 0,
+      });
+
+      revalidated.length = 0;
+      await expect(ratingSync.drainOutbox(id)).rejects.toThrow("storefront down");
+      expect(revalidated.flat()).toContain("product:prod-erased");
+      expect(seedTags()).toEqual([]);
+    } finally {
+      await world.close();
+    }
+  });
+
+  it("leaves the host jobs of a tenant reinstalled earlier in the same tick open for its next active tick", async () => {
+    const world = await createWorld();
+    try {
+      const app = composeReviewsApp(world.pool, config, world.clock);
+      const ids = [
+        (await app.core.createTenant({ host: "commerce", shopKey: "t1.example.com" })).id,
+        (await app.core.createTenant({ host: "commerce", shopKey: "t2.example.com" })).id,
+      ].toSorted();
+      const [first, second] = ids;
+      if (first === undefined || second === undefined) throw new Error("two tenants expected");
+      const ratings: string[] = [];
+      const widgets: string[] = [];
+      const ratingSync = createRatingSyncService({
+        pool: world.pool,
+        clock: world.clock,
+        core: app.core,
+        writeHostMetafields: async (payload) => {
+          ratings.push(payload.productId);
+        },
+        writeWidgetMetafield: async (input) => {
+          widgets.push(input.productId);
+        },
+        purgeCdn: async () => {},
+        revalidateStorefront: async () => {},
+      });
+      const reinstallSecond = async () => {
+        await world.pool.query("update tenant set uninstalled_at = null where id = $1", [second]);
+        const { reviewId } = await app.core.submitReview(
+          second,
+          reviewInput({
+            subject: { kind: "product", productId: "prod-back" },
+            order: { orderId: "order-back", lineItemId: "li-back" },
+          }),
+        );
+        await world.decide(second, reviewId, { action: "publish" }, lead, "cmd-back");
+      };
+      let duringFirst: (() => Promise<void>) | undefined = reinstallSecond;
+      const runner = createReviewsWorkerRunner({
+        ...app,
+        requests: null,
+        ratingSync: {
+          drainOutbox: async (tenantId, options) => {
+            const hook = tenantId === first ? duringFirst : undefined;
+            duringFirst = undefined;
+            await hook?.();
+            return ratingSync.drainOutbox(tenantId, options);
+          },
+        },
+      });
+      const openHostJobs = async () =>
+        (await app.core.outbox(second, { open: true }))
+          .filter((job) => job.kind === "sync_rating" || job.kind === "rewrite_widget_metafield")
+          .map((job) => `${job.kind}:${job.productId}`)
+          .toSorted();
+
+      await world.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        second,
+        world.clock.now(),
+      ]);
+
+      expect(await runner.runTick()).toMatchObject({ tenantsProcessed: 1, errors: 0 });
+      expect(duringFirst).toBeUndefined();
+      expect(await openHostJobs()).toEqual([
+        "rewrite_widget_metafield:prod-back",
+        "sync_rating:prod-back",
+      ]);
+      expect({ ratings, widgets }).toEqual({ ratings: [], widgets: [] });
+
+      expect(await runner.runTick()).toMatchObject({ tenantsProcessed: 2, errors: 0 });
+      expect({ ratings, widgets }).toEqual({ ratings: ["prod-back"], widgets: ["prod-back"] });
+      expect(await openHostJobs()).toEqual([]);
+    } finally {
+      await world.close();
+    }
+  });
+
+  it("reads the host install after the tenant lock, so a reinstall the worker waited on keeps its host jobs open", async () => {
+    const world = await createWorld();
+    try {
+      const app = composeReviewsApp(world.pool, config, world.clock);
+      const id = (await app.core.createTenant({ host: "commerce", shopKey: "w.example.com" })).id;
+      await world.pool.query(
+        `insert into host_install (tenant_id, host, shop_domain, install_state, installed_at, updated_at)
+         values ($1::uuid, 'shopify', 'w.myshopify.com', 'installed', $2, $2)`,
+        [id, world.clock.now()],
+      );
+      const ratings: string[] = [];
+      const widgets: string[] = [];
+      const ratingSync = createRatingSyncService({
+        pool: world.pool,
+        clock: world.clock,
+        core: app.core,
+        writeHostMetafields: async (payload) => {
+          ratings.push(payload.productId);
+        },
+        writeWidgetMetafield: async (input) => {
+          widgets.push(input.productId);
+        },
+        purgeCdn: async () => {},
+        revalidateStorefront: async () => {},
+      });
+      const drains: string[] = [];
+      const runner = createReviewsWorkerRunner({
+        ...app,
+        requests: null,
+        ratingSync: {
+          drainOutbox: async (tenantId, options) => {
+            drains.push(options?.onlyCacheInvalidations === true ? "cache-only" : "full");
+            return ratingSync.drainOutbox(tenantId, options);
+          },
+        },
+      });
+      const openHostJobs = async () =>
+        (await app.core.outbox(id, { open: true }))
+          .filter((job) => job.kind === "sync_rating" || job.kind === "rewrite_widget_metafield")
+          .map((job) => `${job.kind}:${job.productId}`)
+          .toSorted();
+
+      const { reviewId } = await app.core.submitReview(
+        id,
+        reviewInput({
+          subject: { kind: "product", productId: "prod-waited" },
+          order: { orderId: "order-waited", lineItemId: "li-waited" },
+        }),
+      );
+      await world.decide(id, reviewId, { action: "publish" }, lead, "cmd-waited");
+      await world.pool.query(
+        `update host_install set install_state = 'uninstalled', uninstalled_at = $2
+         where tenant_id = $1`,
+        [id, world.clock.now()],
+      );
+      await world.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        id,
+        world.clock.now(),
+      ]);
+      expect(await openHostJobs()).toEqual([
+        "rewrite_widget_metafield:prod-waited",
+        "sync_rating:prod-waited",
+      ]);
+
+      const reinstall = await world.pool.connect();
+      let tick: ReturnType<typeof runner.runTick> | undefined;
+      try {
+        await reinstall.query("begin");
+        const { rows } = await reinstall.query<{ pid: number }>("select pg_backend_pid() as pid");
+        const reinstallPid = rows[0]?.pid;
+        await reinstall.query("update tenant set uninstalled_at = null where id = $1", [id]);
+        await reinstall.query(
+          `update host_install set install_state = 'installed', uninstalled_at = null
+           where tenant_id = $1`,
+          [id],
+        );
+        tick = runner.runTick();
+        await expect
+          .poll(async () => {
+            const blocked = await world.pool.query(
+              `select 1 from pg_stat_activity
+               where position('for share' in query) > 0
+                 and $1::int = any(pg_blocking_pids(pid))`,
+              [reinstallPid],
+            );
+            return blocked.rows.length;
+          })
+          .toBe(1);
+        await reinstall.query("commit");
+      } finally {
+        reinstall.release(true);
+      }
+      expect(await tick).toMatchObject({ tenantsProcessed: 0, errors: 0 });
+      expect(drains).toEqual([]);
+      expect(await openHostJobs()).toEqual([
+        "rewrite_widget_metafield:prod-waited",
+        "sync_rating:prod-waited",
+      ]);
+      expect({ ratings, widgets }).toEqual({ ratings: [], widgets: [] });
+
+      expect(await runner.runTick()).toMatchObject({ tenantsProcessed: 1, errors: 0 });
+      expect(drains).toEqual(["full"]);
+      expect({ ratings, widgets }).toEqual({
+        ratings: ["prod-waited"],
+        widgets: ["prod-waited"],
+      });
+      expect(await openHostJobs()).toEqual([]);
+    } finally {
+      await world.close();
+    }
   });
 
   it("stamps a row from a writer that does not know the new columns, so a reinstall never replays it", async () => {

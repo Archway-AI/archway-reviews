@@ -7,6 +7,7 @@ import type {
   ProfilePlan,
 } from "../../../src/domain/reviews-profile.ts";
 import type { ExperimentLiftReport } from "../../../src/domain/cro-stats.ts";
+import type { ModerationAlertRecord } from "../../../src/domain/moderation-alerts.ts";
 import type {
   ProductGroup,
   ProductGroupInput,
@@ -90,6 +91,9 @@ export interface AdminQaAnswer {
 }
 
 export type AdminReviewAttribute = ReviewAttribute;
+
+/** One row of `GET /v1/admin/moderation/alerts`: no rating, review text, flag span or identity. */
+export type AdminModerationAlert = ModerationAlertRecord;
 
 export interface AdminAiSummary extends SummaryOutput {
   readonly productId: string;
@@ -196,6 +200,10 @@ export class ReviewsAdminApiError extends Error {
 
 export interface ReviewsAdminClient {
   getModerationQueue(): Promise<readonly ModerationItem[]>;
+  getModerationAlerts(options?: {
+    readonly limit?: number;
+    readonly activeOnly?: boolean;
+  }): Promise<readonly AdminModerationAlert[]>;
   decideReview(
     reviewId: string,
     input: { readonly decision: unknown; readonly commandId: string },
@@ -353,6 +361,16 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         readonly ModerationItem[] | { readonly items: readonly ModerationItem[] }
       >("GET", "/v1/admin/moderation/queue");
       return "items" in res ? res.items : res;
+    },
+    async getModerationAlerts(options = {}) {
+      const res = await call<{ readonly alerts: readonly AdminModerationAlert[] }>(
+        "GET",
+        `/v1/admin/moderation/alerts${query({
+          limit: options.limit,
+          activeOnly: options.activeOnly === undefined ? undefined : String(options.activeOnly),
+        })}`,
+      );
+      return res.alerts;
     },
     decideReview: (reviewId, input) =>
       call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/decide`, input),

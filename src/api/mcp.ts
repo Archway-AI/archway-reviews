@@ -60,6 +60,21 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     personOnly: false,
   },
   {
+    name: "reviews_moderation_alerts",
+    description:
+      "List moderation decision SLA and day-3/day-10 flagged review alerts (strictly rating-blind, FTC 16 CFR 465).",
+    readOnly: true,
+    personOnly: false,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 500, default: 100 },
+        activeOnly: { type: "boolean", default: false },
+      },
+    },
+  },
+  {
     name: "reviews_moderation_decide",
     description:
       "Record a person moderation decision (publish/reject/unpublish/revert/change_reason).",
@@ -307,6 +322,7 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
 ] as const;
 
+const MODERATION_ALERTS_ARG_KEYS: ReadonlySet<string> = new Set(["limit", "activeOnly"]);
 const CONFIG_V1_EXPORT_ARG_KEYS: ReadonlySet<string> = new Set([]);
 const CONFIG_V1_VALIDATE_ARG_KEYS: ReadonlySet<string> = new Set(["config", "overlay"]);
 const CONFIG_V1_DIFF_ARG_KEYS: ReadonlySet<string> = new Set(["config", "overlay", "prune"]);
@@ -382,7 +398,8 @@ const TOOL_CAPABILITIES: ReadonlyMap<string, BooleanCapability> = new Map<
 ]);
 
 export interface ReviewsMcpServerDeps {
-  readonly core: ReviewCore;
+  readonly core: Omit<ReviewCore, "listModerationAlerts"> &
+    Partial<Pick<ReviewCore, "listModerationAlerts">>;
   readonly cro: CheckoutCroService;
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies: ReplyService;
@@ -445,6 +462,7 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
             tool.name !== "reviews_ai_summary_generate") &&
           ((deps.qaAndAi && deps.aiDraftProvider) || tool.name !== "reviews_ai_reply_draft") &&
           (deps.incentives || !INCENTIVE_TOOLS.has(tool.name)) &&
+          (Boolean(deps.core.listModerationAlerts) || tool.name !== "reviews_moderation_alerts") &&
           (deps.outboundWebhooks || tool.name !== "reviews_outbound_webhooks_list") &&
           (deps.billing || tool.name !== "reviews_billing_subscription_get") &&
           (deps.configV1 || !CONFIG_V1_TOOLS.has(tool.name)),
@@ -486,6 +504,29 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
             throw new ReviewError("invalid_command", { field: "reviewId" });
           }
           return deps.core.moderationItem(auth.tenantId, args.reviewId);
+        }
+
+        case "reviews_moderation_alerts": {
+          if (!deps.core.listModerationAlerts) {
+            throw new ReviewError("not_found", { tool: toolName });
+          }
+          assertAllowedMcpArgs(args, MODERATION_ALERTS_ARG_KEYS);
+          const { limit, activeOnly } = args;
+          if (
+            limit !== undefined &&
+            (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 500)
+          ) {
+            throw new ReviewError("invalid_command", { field: "limit" });
+          }
+          if (activeOnly !== undefined && typeof activeOnly !== "boolean") {
+            throw new ReviewError("invalid_command", { field: "activeOnly" });
+          }
+          return {
+            alerts: await deps.core.listModerationAlerts(auth.tenantId, {
+              ...(limit !== undefined ? { limit } : {}),
+              ...(activeOnly !== undefined ? { activeOnly } : {}),
+            }),
+          };
         }
 
         case "reviews_moderation_decide": {

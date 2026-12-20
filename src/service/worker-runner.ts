@@ -214,7 +214,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
               ...(ratingSync
                 ? {
                     drainCacheInvalidations: async () => {
-                      await ratingSync.drainOutbox(id, { skipHostMetafields: true });
+                      await ratingSync.drainOutbox(id, { onlyCacheInvalidations: true });
                     },
                   }
                 : {}),
@@ -222,15 +222,38 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
           );
         } else {
           await attempt("ratingSync", async () => {
-            await withTenantTransaction(deps.pool, id, (db) =>
-              db.query(
+            const stillInactive = await withTenantTransaction(deps.pool, id, async (db) => {
+              const tenantRow = await db.query<{ tenantInactive: boolean }>(
+                `select (uninstalled_at is not null
+                         or redact_requested_at is not null
+                         or redacted_at is not null) as "tenantInactive"
+                 from tenant where id = $1 for share`,
+                [id],
+              );
+              const tenant = tenantRow.rows[0];
+              if (tenant === undefined) return false;
+              // A separate statement takes a fresh snapshot once the lock is held. A subquery in
+              // the locking statement would keep the snapshot from before a lock wait.
+              if (!tenant.tenantInactive) {
+                const hostRow = await db.query(
+                  `select 1 from host_install where tenant_id = $1
+                     and (install_state <> 'installed' or uninstalled_at is not null)
+                   limit 1`,
+                  [id],
+                );
+                if (hostRow.rows.length === 0) return false;
+              }
+              await db.query(
                 `update outbox set done_at = coalesce(done_at, $2)
                  where tenant_id = $1 and done_at is null
                    and kind in ('sync_rating', 'rewrite_widget_metafield')`,
                 [id, deps.clock.now()],
-              ),
-            );
-            if (ratingSync) await ratingSync.drainOutbox(id, { skipHostMetafields: true });
+              );
+              return true;
+            });
+            if (stillInactive && ratingSync) {
+              await ratingSync.drainOutbox(id, { onlyCacheInvalidations: true });
+            }
           });
         }
       }
