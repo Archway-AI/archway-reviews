@@ -1,5 +1,3 @@
-// Proves Reviews conforms to the Archway Console plug-in contract (`archway.console-app.v1`):
-// manifest, Console OIDC, Console Tier 2 S2S, SSRF-safe JWKS fetch, admin headers, server hardening.
 import { randomSecret } from "@archwayai/host-kit/testing";
 import { generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -111,10 +109,6 @@ function expectAdminHeaders(res: Response) {
   expect(res.headers.get("referrer-policy")).toBe("no-referrer");
 }
 
-// ---------------------------------------------------------------------------------------------
-// 1. Manifest
-// ---------------------------------------------------------------------------------------------
-
 describe("manifest and advertised API routes", () => {
   const raw: unknown = JSON.parse(
     readFileSync(join(import.meta.dirname, "..", "..", "console-app.manifest.json"), "utf8"),
@@ -182,10 +176,6 @@ describe("manifest and advertised API routes", () => {
     expect(res.status).toBe(401);
   });
 });
-
-// ---------------------------------------------------------------------------------------------
-// 2. Console OIDC end to end
-// ---------------------------------------------------------------------------------------------
 
 interface Keys {
   readonly privateKey: KeyObject;
@@ -661,10 +651,6 @@ describe("Console OIDC", () => {
   });
 });
 
-// ---------------------------------------------------------------------------------------------
-// 3. SSRF-safe JWKS fetch and URL parsing
-// ---------------------------------------------------------------------------------------------
-
 describe("pinnedJwksFetch", () => {
   const URL_OK = "https://console.example.com/.well-known/jwks.json";
   const encoder = new TextEncoder();
@@ -859,10 +845,6 @@ describe("parseStrictCanonicalHttpsUrl", () => {
   });
 });
 
-// ---------------------------------------------------------------------------------------------
-// 5. Startup fails closed
-// ---------------------------------------------------------------------------------------------
-
 describe("startup configuration", () => {
   it("accepts a valid Console OIDC configuration", () => {
     expect(parseRuntimeConfig(oidc()).consoleOidc?.issuer).toBe(ISSUER);
@@ -1037,15 +1019,10 @@ describe("startup configuration", () => {
   });
 });
 
-// ---------------------------------------------------------------------------------------------
-// 6. Console Tier 2 S2S on /v1/config/*, and 4. dual credentials
-// ---------------------------------------------------------------------------------------------
-
 describe("Console Tier 2 S2S", () => {
   let w: World;
   let tenantId: string;
   let otherTenantId: string;
-  // The kit's own fixture org; the store is a UUID the signer sends in upper case.
   const orgId = "org_conformance_1";
   const storeId = randomUUID();
   const secretText = s2sSecretText();
@@ -1060,9 +1037,9 @@ describe("Console Tier 2 S2S", () => {
     CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify([{ orgId, storeId, tenantId }]),
   });
 
-  let standalone: (request: Request) => Promise<Response>; // no bindings
-  let bound: (request: Request) => Promise<Response>; // S2S bindings, with HMAC admin
-  let oidcBound: (request: Request) => Promise<Response>; // bindings inherited from OIDC
+  let standalone: (request: Request) => Promise<Response>;
+  let bound: (request: Request) => Promise<Response>;
+  let oidcBound: (request: Request) => Promise<Response>;
 
   beforeAll(async () => {
     w = await createWorld();
@@ -1116,7 +1093,6 @@ describe("Console Tier 2 S2S", () => {
     readonly nonce?: string;
   }
 
-  /** Signs with the kit's own signer, so acceptance proves wire compatibility. */
   function signed(o: SignOptions, secretBase64 = secretText): Request {
     const method = o.method ?? "GET";
     const body = o.body === undefined ? "" : JSON.stringify(o.body);
@@ -1200,7 +1176,6 @@ describe("Console Tier 2 S2S", () => {
 
     it("validates, diffs and dry-run applies the exported config", async () => {
       const exported = await exportConfig();
-      // Person-only sections stay out of what a machine caller proposes.
       const config = structuredClone(exported.config) as { resources: Record<string, unknown> };
       delete config.resources.outbound_webhooks;
       delete config.resources.retail_syndication_targets;
@@ -1471,10 +1446,6 @@ describe("Console Tier 2 S2S", () => {
   });
 });
 
-// ---------------------------------------------------------------------------------------------
-// 7. Admin response headers
-// ---------------------------------------------------------------------------------------------
-
 describe("admin response headers", () => {
   let w: World;
   let tenantId: string;
@@ -1629,10 +1600,6 @@ describe("admin response headers", () => {
     }
   });
 });
-
-// ---------------------------------------------------------------------------------------------
-// 8. Node server hardening
-// ---------------------------------------------------------------------------------------------
 
 describe("HTTP server hardening", () => {
   let w: World;

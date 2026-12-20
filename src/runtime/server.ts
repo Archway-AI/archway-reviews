@@ -413,7 +413,6 @@ interface Adapters {
   videoWebhookSecrets?: Partial<Record<VideoProcessorAdapter["provider"], string>>;
   /** Holds per-IP public limits across worker processes. Default: per process. */
   sharedRateLimit?: SharedRateLimit;
-  /** Replaces the pinned HTTPS fetch of the Console OIDC JWKS. */
   fetchConsoleJwks?: (url: string) => Promise<unknown>;
 }
 

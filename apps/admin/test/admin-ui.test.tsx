@@ -1415,7 +1415,6 @@ describe("admin navigation and section resolution", () => {
   const props = { queueItems: [], qa: { questions: [] } };
   type Props = ComponentProps<typeof ReviewsAdminWorkspace>;
 
-  /** The current nav hrefs, plus the `<main>` sections marked active, after rendering `location`. */
   function render(location: URL, hrefMode: "hash" | "path", workspace: Props = props) {
     const section = resolveReviewsAdminSection(location.pathname, location.hash);
     const html = renderToStaticMarkup(
@@ -1455,7 +1454,6 @@ describe("admin navigation and section resolution", () => {
         expect(render(location, hrefMode)).toMatchObject({ current: [href(id)], active: [id] });
       }
       if (hrefMode === "path") expect(location.href).toBe(`${origin}/profile`);
-      // No profilePlan: the profile link still lands on a mounted, active empty panel.
       expect(render(location, hrefMode).main).toContain("No pending profile plan to review.");
     });
   }
@@ -1468,7 +1466,6 @@ describe("admin navigation and section resolution", () => {
       expect({ current, active }).toEqual({ current: [`/${id}`], active: [id] });
       expect(main.match(new RegExp(`<section id="${id}"`, "g"))).toHaveLength(1);
     }
-    // Without activeSection, the workspace still omits panels that have no data.
     const embedded = renderToStaticMarkup(<ReviewsAdminWorkspace queueItems={[]} />);
     expect([...embedded.matchAll(/<section id="([^"]+)"/g)].map((m) => m[1])).toEqual([
       "moderation",

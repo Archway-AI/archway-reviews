@@ -1,5 +1,3 @@
-// Archway Console plug-in auth. Each check mirrors `@archwayai/console-kit@0.1.0` (`/oidc`, `/s2s`,
-// `/http`); `test/api/console-kit-parity.test.ts` runs both on identical input.
 import {
   createHash,
   createHmac,
@@ -39,20 +37,39 @@ const FORBIDDEN = authFailure(403, "forbidden");
 const STORE_SELECTION_REQUIRED = authFailure(403, "store_selection_required");
 const OIDC_UNAVAILABLE = authFailure(503, "console_oidc_unavailable");
 
-/** A store id the caller already checked against `IDENTIFIER`: UUIDs lowercased, others exact. */
-function canonicalStoreId(storeId: string): string {
-  return canonicalConsoleStoreId(storeId) ?? storeId;
-}
+const IPV4_CURRENT_NETWORK = 0;
+const IPV4_RFC1918_CLASS_A = 10;
+const IPV4_CGNAT_FIRST = 100;
+const IPV4_CGNAT_SECOND_MIN = 64;
+const IPV4_CGNAT_SECOND_MAX = 127;
+const IPV4_LOOPBACK = 127;
+const IPV4_LINK_LOCAL_FIRST = 169;
+const IPV4_LINK_LOCAL_SECOND = 254;
+const IPV4_RFC1918_CLASS_B_FIRST = 172;
+const IPV4_RFC1918_CLASS_B_SECOND_MIN = 16;
+const IPV4_RFC1918_CLASS_B_SECOND_MAX = 31;
+const IPV4_RFC1918_CLASS_C_FIRST = 192;
+const IPV4_RFC1918_CLASS_C_SECOND = 168;
+const IPV4_BENCHMARK_FIRST = 198;
+const IPV4_MULTICAST_AND_RESERVED_MIN = 224;
+
+const IPV6_IPV4_MAPPED_GROUP5 = 0xffff;
+const IPV6_NAT64_PREFIX_GROUP0 = 0x0064;
+const IPV6_NAT64_PREFIX_GROUP1 = 0xff9b;
+const IPV6_GLOBAL_UNICAST_MASK = 0xe000;
+const IPV6_GLOBAL_UNICAST_PREFIX = 0x2000;
+const IPV6_IETF_PROTOCOL_GROUP0 = 0x2001;
+const IPV6_IETF_PROTOCOL_GROUP1_MASK = 0xfe00;
+const IPV6_DOCUMENTATION_GROUP1 = 0x0db8;
+const IPV6_6TO4_GROUP0 = 0x2002;
+const IPV6_TEST_3FFF_GROUP0 = 0x3fff;
+const IPV6_TEST_3FFF_GROUP1_MASK = 0xf000;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const proto: unknown = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
-
-// ---------------------------------------------------------------------------------------------
-// HTTP and SSRF helpers (`/http`)
-// ---------------------------------------------------------------------------------------------
 
 function parseIpv4Octets(ip: string): readonly [number, number, number, number] | null {
   const parts = ip.split(".");
@@ -65,21 +82,29 @@ function isBlockedIpv4(ip: string): boolean {
   const octets = parseIpv4Octets(ip);
   if (!octets) return true;
   const [a, b, c] = octets;
+  const isCurrentOrLoopback = a === IPV4_CURRENT_NETWORK || a === IPV4_LOOPBACK;
+  const isPrivateRfc1918 =
+    a === IPV4_RFC1918_CLASS_A ||
+    (a === IPV4_RFC1918_CLASS_B_FIRST &&
+      b >= IPV4_RFC1918_CLASS_B_SECOND_MIN &&
+      b <= IPV4_RFC1918_CLASS_B_SECOND_MAX) ||
+    (a === IPV4_RFC1918_CLASS_C_FIRST && b === IPV4_RFC1918_CLASS_C_SECOND);
+  const isCarrierGradeNat =
+    a === IPV4_CGNAT_FIRST && b >= IPV4_CGNAT_SECOND_MIN && b <= IPV4_CGNAT_SECOND_MAX;
+  const isLinkLocal = a === IPV4_LINK_LOCAL_FIRST && b === IPV4_LINK_LOCAL_SECOND;
+  const isIetfProtocolOrTestNet =
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 88 && c === 99) ||
+    (a === IPV4_BENCHMARK_FIRST && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113);
   return (
-    a === 0 || // 0.0.0.0/8
-    a === 10 || // RFC 1918
-    (a === 100 && b >= 64 && b <= 127) || // CGNAT
-    a === 127 || // loopback
-    (a === 169 && b === 254) || // link-local, cloud metadata (IMDS)
-    (a === 172 && b >= 16 && b <= 31) || // RFC 1918
-    (a === 192 && b === 0 && c === 0) || // IETF protocol assignments
-    (a === 192 && b === 0 && c === 2) || // TEST-NET-1
-    (a === 192 && b === 88 && c === 99) || // 6to4 relay anycast
-    (a === 192 && b === 168) || // RFC 1918
-    (a === 198 && (b === 18 || b === 19)) || // benchmarking
-    (a === 198 && b === 51 && c === 100) || // TEST-NET-2
-    (a === 203 && b === 0 && c === 113) || // TEST-NET-3
-    a >= 224 // multicast, reserved, broadcast
+    isCurrentOrLoopback ||
+    isPrivateRfc1918 ||
+    isCarrierGradeNat ||
+    isLinkLocal ||
+    isIetfProtocolOrTestNet ||
+    a >= IPV4_MULTICAST_AND_RESERVED_MIN
   );
 }
 
@@ -115,11 +140,6 @@ function expandIpv6Groups(raw: string): readonly number[] | null {
   return [...left, ...Array<number>(missing).fill(0), ...right];
 }
 
-/**
- * True when an address must never be dialled: anything that is not public unicast. IPv6 is
- * allowlisted to Global Unicast (`2000::/3`), except IPv4-mapped and well-known NAT64 addresses,
- * which are judged by the IPv4 address they carry. Malformed input is blocked.
- */
 export function isBlockedIpAddress(rawIp: string): boolean {
   if (typeof rawIp !== "string" || rawIp.length === 0 || rawIp.trim() !== rawIp) return true;
   if (rawIp.includes("%")) return true;
@@ -136,15 +156,23 @@ export function isBlockedIpAddress(rawIp: string): boolean {
   if (!groups || groups.length !== 8) return true;
   const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
   const low32 = `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
-  const zeroPrefix = g2 === 0 && g3 === 0 && g4 === 0;
-  if (g0 === 0 && g1 === 0 && zeroPrefix && g5 === 0xffff) return isBlockedIpv4(low32); // ::ffff:0:0/96
-  if (g0 === 0x64 && g1 === 0xff9b && zeroPrefix && g5 === 0) return isBlockedIpv4(low32); // 64:ff9b::/96
-  if ((g0 & 0xe000) !== 0x2000) return true; // outside 2000::/3
-  if (g0 === 0x2001 && (g1 & 0xfe00) === 0) return true; // 2001::/23 IETF protocol assignments
-  if (g0 === 0x2001 && g1 === 0x0db8) return true; // 2001:db8::/32 documentation
-  if (g0 === 0x2002) return true; // 2002::/16 6to4
-  if (g0 === 0x3fff && (g1 & 0xf000) === 0) return true; // 3fff::/20 documentation
-  return false;
+  const zeroMiddleGroups = g2 === 0 && g3 === 0 && g4 === 0;
+  const isIpv4Mapped = g0 === 0 && g1 === 0 && zeroMiddleGroups && g5 === IPV6_IPV4_MAPPED_GROUP5;
+  if (isIpv4Mapped) return isBlockedIpv4(low32);
+  const isNat64WellKnown =
+    g0 === IPV6_NAT64_PREFIX_GROUP0 &&
+    g1 === IPV6_NAT64_PREFIX_GROUP1 &&
+    zeroMiddleGroups &&
+    g5 === 0;
+  if (isNat64WellKnown) return isBlockedIpv4(low32);
+  const isGlobalUnicast = (g0 & IPV6_GLOBAL_UNICAST_MASK) === IPV6_GLOBAL_UNICAST_PREFIX;
+  if (!isGlobalUnicast) return true;
+  const isIetfProtocolBlock =
+    g0 === IPV6_IETF_PROTOCOL_GROUP0 && (g1 & IPV6_IETF_PROTOCOL_GROUP1_MASK) === 0;
+  const isDocumentationBlock = g0 === IPV6_IETF_PROTOCOL_GROUP0 && g1 === IPV6_DOCUMENTATION_GROUP1;
+  const is6to4Block = g0 === IPV6_6TO4_GROUP0;
+  const isTest3fffBlock = g0 === IPV6_TEST_3FFF_GROUP0 && (g1 & IPV6_TEST_3FFF_GROUP1_MASK) === 0;
+  return isIetfProtocolBlock || isDocumentationBlock || is6to4Block || isTest3fffBlock;
 }
 
 function isLoopbackAddress(ip: string): boolean {
@@ -173,12 +201,6 @@ function hasDotSegment(rawUrl: string): boolean {
   );
 }
 
-/**
- * Parses a URL only when it is already canonical lowercase HTTPS: no port, userinfo, query,
- * fragment, backslash, `//`, dot segment, punycode, invalid DNS label, single-label or special-use
- * host, or non-public IP literal. With `allowLoopbackHttp`,
- * `http://localhost|127.0.0.1|[::1]:<port>` is also accepted (local dev only).
- */
 export function parseStrictCanonicalHttpsUrl(
   rawUrl: string,
   options: { readonly maxLength?: number; readonly allowLoopbackHttp?: boolean } = {},
@@ -226,10 +248,6 @@ function familyOf(option: unknown): 4 | 6 | undefined {
   return undefined;
 }
 
-/**
- * A `net`/`tls` `lookup` that answers only with the verified addresses, so the socket connects to
- * exactly what the SSRF check saw (no second DNS query, no rebinding window).
- */
 export function createPinnedLookup(addresses: readonly ResolvedAddress[]): LookupFunction {
   const pinned = addresses.map(({ address, family }) => {
     if (isIP(address) !== family) throw new Error("Pinned address does not match its family");
@@ -253,7 +271,6 @@ export function createPinnedLookup(addresses: readonly ResolvedAddress[]): Looku
 export const JWKS_MAX_BYTES = 256 * 1024;
 export const JWKS_TIMEOUT_MS = 5000;
 
-/** A failure that means "keys cannot be loaded now" (503), as opposed to a bad token (401). */
 class JwksUnavailableError extends Error {}
 
 export type ResolveHost = (hostname: string) => Promise<readonly ResolvedAddress[]>;
@@ -271,7 +288,6 @@ export type JwksTransport = (
     readonly signal: AbortSignal;
   },
 ) => Promise<JwksTransportResponse>;
-/** Returns the parsed JWKS document; rejects once `signal` aborts. */
 export type JwksFetch = (url: string, signal?: AbortSignal) => Promise<unknown>;
 
 const resolveWithDns: ResolveHost = async (hostname) =>
@@ -315,10 +331,6 @@ const nodeTransport: JwksTransport = (url, init) =>
     req.end();
   });
 
-/**
- * Starts `work` on the next microtask unless `signal` has aborted by then. Rejects as unavailable
- * as soon as `signal` aborts.
- */
 function untilAborted<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(new JwksUnavailableError("JWKS fetch timeout"));
   return new Promise((resolve, reject) => {
@@ -345,13 +357,6 @@ async function readCappedBody(body: AsyncIterable<Uint8Array>): Promise<Buffer> 
   return Buffer.concat(chunks);
 }
 
-/**
- * A JWKS fetcher that resolves DNS once, refuses to dial if any answer is non-public or does not
- * match its family, pins the socket to those answers (SNI and certificate checks stay on the
- * hostname), refuses redirects and non-2xx answers, and caps size (256 KiB) both from
- * `content-length` and while streaming. One deadline covers DNS, connect and body: the caller's
- * `signal`, or 5 s started before DNS.
- */
 export function pinnedJwksFetch(
   resolveHost: ResolveHost = resolveWithDns,
   transport: JwksTransport = nodeTransport,
@@ -420,7 +425,6 @@ export function pinnedJwksFetch(
   };
 }
 
-/** Headers every admin response carries, success or error. */
 export function applyAdminResponseHeaders(headers: Headers): Headers {
   headers.set("cache-control", "private, no-store");
   const vary = (headers.get("vary") ?? "")
@@ -435,14 +439,14 @@ export function applyAdminResponseHeaders(headers: Headers): Headers {
   return headers;
 }
 
-/**
- * Keep-alive outlives common load-balancer idle timeouts (60 s), so the balancer, not Node,
- * closes idle sockets; headers time out just after keep-alive, and a whole request after 30 s.
- */
 function validTimeout(ms: number): boolean {
   return Number.isSafeInteger(ms) && ms >= 1000 && ms <= 600_000;
 }
 
+/**
+ * Keep-alive exceeds standard 60 s load-balancer idle timeouts so the balancer closes idle sockets
+ * instead of Node. Headers time out after keep-alive, and a full request times out at 30 s.
+ */
 export function hardenNodeHttpServer(
   server: Server,
   options: {
@@ -467,10 +471,6 @@ export function hardenNodeHttpServer(
   return server;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Console OIDC (`/oidc`)
-// ---------------------------------------------------------------------------------------------
-
 export type ConsoleOidcMode = "off" | "on" | "invalid";
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -480,7 +480,6 @@ export function consoleOidcMode(env: Env): ConsoleOidcMode {
   return value === "true" ? "on" : "invalid";
 }
 
-/** Console OIDC replaces the standalone admin credentials; running both is refused. */
 export function assertUnambiguousAdminAuthMode(
   env: Env,
   staticSecretEnvKeys: readonly string[],
@@ -514,7 +513,6 @@ function hasValue(headers: Headers, name: string): boolean {
   return (headers.get(name) ?? "").trim() !== "";
 }
 
-/** A request presents one credential: a bearer token or a signature, never both. Blank values do not count. */
 export function rejectDualCredentials(headers: Headers): AdminAuthFailure | null {
   return hasValue(headers, "authorization") &&
     S2S_CREDENTIAL_HEADERS.some((name) => hasValue(headers, name))
@@ -522,7 +520,6 @@ export function rejectDualCredentials(headers: Headers): AdminAuthFailure | null
     : null;
 }
 
-/** Selects the S2S verifier. Blank values do not count, as in `rejectDualCredentials`. */
 export function hasConsoleS2sCredential(headers: Headers): boolean {
   return [
     CONSOLE_S2S_HEADERS.signature,
@@ -552,11 +549,8 @@ export function mapConsoleRole(
 }
 
 export interface ConsoleStoreBinding {
-  /** Exact, case-sensitive org identifier. */
   readonly orgId: string;
-  /** Canonical store id: UUIDs lowercased, other identifiers exact. */
   readonly storeId: string;
-  /** Lowercase tenant UUID. */
   readonly tenantId: string;
 }
 
@@ -566,10 +560,6 @@ function bindingKey(orgId: string, storeId: string): string {
   return `${orgId}\0${storeId}`;
 }
 
-/**
- * Parses `[{ orgId, storeId, tenantId }]` as the kit does: org and store ids are 1-128 character
- * identifiers (orgs kept exact, UUID stores lowercased), tenants are UUIDs, pairs are unique.
- */
 export function parseConsoleStoreBindingsJson(raw: string): readonly ConsoleStoreBinding[] {
   const parsed: unknown = JSON.parse(raw);
   if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > MAX_STORE_BINDINGS)
@@ -588,7 +578,9 @@ export function parseConsoleStoreBindingsJson(raw: string): readonly ConsoleStor
       throw new Error("store binding has an invalid org or store id");
     const tenant = normalizeUuidLower(tenantId);
     if (!tenant) throw new Error("store binding tenantId must be a UUID");
-    const binding = { orgId, storeId: canonicalStoreId(storeId), tenantId: tenant };
+    const canonicalStore = canonicalConsoleStoreId(storeId);
+    if (!canonicalStore) throw new Error("store binding has an invalid org or store id");
+    const binding = { orgId, storeId: canonicalStore, tenantId: tenant };
     const key = bindingKey(binding.orgId, binding.storeId);
     if (seen.has(key)) throw new Error("duplicate store binding");
     seen.add(key);
@@ -609,7 +601,6 @@ export interface ConsoleOidcConfig {
   readonly jwksUrl: string;
   readonly maxTokenTtlSeconds: number;
   readonly allowLoopbackHttp: boolean;
-  /** Reviews is store-scoped: every request resolves one store to one tenant. */
   readonly storeScope: "required";
   readonly allowedActorKinds: readonly "person"[];
   readonly allowedRoles: readonly ConsoleOrgRole[];
@@ -623,9 +614,7 @@ export interface ConsoleOidcConfigOptions {
   readonly allowedActorKinds: readonly "person"[];
   readonly allowedRoles: readonly ConsoleOrgRole[];
   readonly roleMap: ConsoleRoleMap;
-  /** Used when `CONSOLE_OIDC_MAX_TOKEN_TTL_SECONDS` is unset. Default 3600. */
   readonly maxTokenTtlSeconds?: number;
-  /** A caller-supplied binding resolver makes `CONSOLE_OIDC_STORE_BINDINGS_JSON` optional. */
   readonly hasBindingResolver?: boolean;
 }
 
@@ -633,7 +622,6 @@ function invalid(name: string): never {
   throw new Error(`Invalid or missing ${name}`);
 }
 
-/** The kit's canonical audience: a strict URL, written as its origin or origin plus path. */
 function isCanonicalAudience(value: string, allowLoopbackHttp: boolean): boolean {
   const url = parseStrictCanonicalHttpsUrl(value, { maxLength: 512, allowLoopbackHttp });
   if (!url) return false;
@@ -641,7 +629,6 @@ function isCanonicalAudience(value: string, allowLoopbackHttp: boolean): boolean
   return value === canonical && !(url.pathname !== "/" && url.pathname.endsWith("/"));
 }
 
-/** Validates `CONSOLE_OIDC_*`. Errors name the variable, never its value. */
 export function validateConsoleOidcConfig(
   env: Env,
   options: ConsoleOidcConfigOptions,
@@ -699,7 +686,6 @@ export function validateConsoleOidcConfig(
 }
 
 export interface OperatorPrincipal {
-  /** `console:<sub>` */
   readonly actor: string;
   readonly subject: string;
   readonly orgId: string;
@@ -712,7 +698,6 @@ export interface OperatorPrincipal {
 export type ConsoleOidcResult =
   { readonly ok: true; readonly principal: OperatorPrincipal } | AdminAuthFailure;
 
-/** The kit's binding lookup; throwing means the binding store is down (503). */
 export type ResolveStoreBinding = (lookup: {
   readonly orgId: string;
   readonly storeId: string;
@@ -723,10 +708,8 @@ export type ResolveStoreBinding = (lookup: {
 
 export interface ConsoleOidcVerifierOptions {
   readonly clock: Clock;
-  /** Default: `pinnedJwksFetch()`. */
   readonly fetchJwks?: JwksFetch;
   readonly resolveBinding?: ResolveStoreBinding;
-  /** Integer 0..120. Default 30. */
   readonly clockToleranceSeconds?: number;
 }
 
@@ -749,7 +732,6 @@ function decodeBase64Url(segment: string): Buffer | null {
   return bytes.toString("base64url") === segment ? bytes : null;
 }
 
-/** A minimal unsigned big-endian integer: nonempty, no leading zero byte. */
 function decodeBase64UrlUInt(value: unknown): Buffer | null {
   const bytes = typeof value === "string" ? decodeBase64Url(value) : null;
   return bytes && bytes.length > 0 && bytes[0] !== 0 ? bytes : null;
@@ -770,7 +752,6 @@ function isKid(value: unknown): value is string {
   return typeof value === "string" && value.trim() === value && value !== "" && value.length <= 256;
 }
 
-/** An RS256 verification key, or null when the entry is not an admissible public RSA key. */
 function compileRsaJwk(jwk: Record<string, unknown>): KeyObject | null {
   if (
     jwk.kty !== "RSA" ||
@@ -800,17 +781,11 @@ function compileRsaJwk(jwk: Record<string, unknown>): KeyObject | null {
 }
 
 export interface CompiledJwks {
-  /** Every well-formed `kid` in the document, usable or not; a known `kid` never forces a refetch. */
   readonly knownKids: ReadonlySet<string>;
   readonly keys: ReadonlyMap<string, KeyObject>;
   readonly fetchedAt: number;
 }
 
-/**
- * Compiles a JWKS into RS256 keys by `kid`. A malformed or empty document is unavailable; an
- * inadmissible entry (private fields, other algorithms, weak RSA) or a duplicated `kid` is only
- * unusable, and unrelated keys stay usable.
- */
 export function compileConsoleJwks(document: unknown, fetchedAt: number): CompiledJwks {
   if (!isPlainRecord(document) || !Array.isArray(document.keys))
     throw new JwksUnavailableError("Invalid JWKS document");
@@ -834,12 +809,6 @@ export function compileConsoleJwks(document: unknown, fetchedAt: number): Compil
   return { knownKids, keys, fetchedAt };
 }
 
-/**
- * The kit's single-flight key cache: valid cached keys answer at once; a caller that needs keys
- * joins the refresh in flight before any cooldown check, so concurrent callers share one fetch.
- * Fetch attempts are 30 s apart unless the clock moves backwards. A failed fetch throws
- * `JwksUnavailableError` (503); a fetched set without the `kid` answers null (401).
- */
 function jwksCache(fetchJwks: JwksFetch, jwksUrl: string, nowMs: () => number) {
   let cached: CompiledJwks | undefined;
   let inflight: Promise<CompiledJwks> | undefined;
@@ -917,12 +886,6 @@ function clientBound(claims: Record<string, unknown>, clientId: string): boolean
   return values.length > 0 && values.every((value) => value === clientId);
 }
 
-/**
- * Verifies a Console OIDC access token (RS256 only) and resolves its single store to a tenant, in
- * the kit's order: token validity (401), then client and store policy (403), then the binding.
- * 403 `store_selection_required` means no store was selected; 503 means keys or bindings cannot be
- * loaded now.
- */
 export function createConsoleOidcVerifier(
   config: ConsoleOidcConfig,
   options: ConsoleOidcVerifierOptions,
@@ -1019,7 +982,8 @@ export function createConsoleOidcVerifier(
     if (rawStoreId === undefined)
       return storeRole === undefined ? STORE_SELECTION_REQUIRED : FORBIDDEN;
 
-    const storeId = canonicalStoreId(rawStoreId);
+    const storeId = canonicalConsoleStoreId(rawStoreId);
+    if (!storeId) return FORBIDDEN;
     let resolved: string | null;
     try {
       resolved = await resolveBinding({
@@ -1057,13 +1021,8 @@ export function createConsoleOidcVerifier(
   };
 }
 
-// ---------------------------------------------------------------------------------------------
-// Console Tier 2 S2S HMAC (`/s2s`), scoped to `/v1/config/*`
-// ---------------------------------------------------------------------------------------------
-
 const MAX_SECRET_BASE64_CHARS = 4096;
 
-/** Decodes padded, canonical standard Base64 (at most 4096 characters) of at least 32 bytes. */
 export function decodeCanonicalBase64Secret(raw: string): Buffer | null {
   if (
     typeof raw !== "string" ||
@@ -1105,12 +1064,6 @@ function withoutQuestionMark(search: string | undefined): string {
   return search.startsWith("?") ? search.slice(1) : search;
 }
 
-/**
- * The workspace travels only in the signed header. A query-string override (any decoded key
- * matching `workspace`, `workspace_id`, `workspace-id` or `workspaceId`, ignoring leading `?`) or a
- * `??` prefix is 400 `workspace_query_param_forbidden`; a malformed header is 400
- * `invalid_workspace_header`; an empty header counts as absent.
- */
 export function extractWorkspaceHeader(
   headers: Headers,
   search?: string,
@@ -1160,7 +1113,6 @@ function canonicalSigningInput(parts: {
 export interface SignConsoleS2sInput {
   readonly method: string;
   readonly pathname: string;
-  /** The query string with or without its leading `?`. */
   readonly search?: string;
   readonly body?: string | Uint8Array;
   readonly secretBase64: string;
@@ -1171,11 +1123,6 @@ export interface SignConsoleS2sInput {
   readonly nonce: string;
 }
 
-/**
- * Returns the Console S2S header set for a request, byte-identical to the kit signer: the signature
- * is 64 lowercase hex characters of HMAC-SHA256 over the `v1` canonical input, and a UUID store is
- * lowercased in both the digest and its header. The org id is signed and sent exactly.
- */
 export function signConsoleS2sRequest(
   input: SignConsoleS2sInput,
 ): Readonly<Record<string, string>> {
@@ -1193,7 +1140,8 @@ export function signConsoleS2sRequest(
   if (!Number.isSafeInteger(input.timestampSec) || input.timestampSec <= 0)
     throw new Error("Invalid timestampSec for S2S signature");
   if (!NONCE.test(input.nonce)) throw new Error("Invalid nonce for S2S signature");
-  const storeId = input.storeId === undefined ? "" : canonicalStoreId(input.storeId);
+  const storeId = input.storeId === undefined ? "" : canonicalConsoleStoreId(input.storeId);
+  if (storeId === null) throw new Error("Invalid storeId for S2S signature");
   const workspaceId = input.workspaceId ?? "";
   const signature = createHmac("sha256", secret)
     .update(canonicalSigningInput({ ...input, search, storeId, workspaceId }), "utf8")
@@ -1208,16 +1156,10 @@ export function signConsoleS2sRequest(
   };
 }
 
-/** The kit's replay guard: true when `nonce` was unused and is now held for `ttlMs`. */
 export interface S2sNonceStore {
   consume(nonce: string, ttlMs: number): Promise<boolean> | boolean;
 }
 
-/**
- * In-memory replay guard for one process. When full of unexpired nonces it refuses new ones rather
- * than evicting, so replay protection never weakens inside the window. A second replica has its
- * own memory: run one instance, or back `S2sNonceStore` with an atomic shared store.
- */
 export function createMemoryNonceStore(
   options: { readonly maxEntries?: number; readonly nowMs?: () => number } = {},
 ): S2sNonceStore {
@@ -1242,9 +1184,7 @@ export function createMemoryNonceStore(
 
 export interface VerifiedConsoleS2s {
   readonly ok: true;
-  /** Exact wire value. */
   readonly orgId: string;
-  /** Canonical store id (UUIDs lowercased), or null. */
   readonly storeId: string | null;
   readonly workspaceId: string | null;
 }
@@ -1253,10 +1193,6 @@ function isValidSkew(seconds: number): boolean {
   return Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= 3600;
 }
 
-/**
- * Verifies a Console S2S request with the kit's checks, order and error codes. The nonce is held
- * for `2 * skew + 30` seconds; a nonce store that throws is 503 `s2s_nonce_store_unavailable`.
- */
 export async function verifyConsoleS2sRequest(input: {
   readonly secret: Uint8Array;
   readonly request: Request;
@@ -1325,7 +1261,6 @@ export async function verifyConsoleS2sRequest(input: {
   if (!timingSafeEqual(expected, Buffer.from(signature, "hex")))
     return authFailure(401, "s2s_invalid_signature");
 
-  // Only signed requests reach the nonce store, so forged traffic cannot fill it.
   let accepted: boolean;
   try {
     accepted = await input.nonceStore.consume(nonce, (skew * 2 + 30) * 1000);
@@ -1333,10 +1268,12 @@ export async function verifyConsoleS2sRequest(input: {
     return authFailure(503, "s2s_nonce_store_unavailable");
   }
   if (!accepted) return authFailure(401, "s2s_nonce_replayed");
+  const storeId = wireStoreId === "" ? null : canonicalConsoleStoreId(wireStoreId);
+  if (wireStoreId !== "" && storeId === null) return authFailure(401, "s2s_invalid_store_id");
   return {
     ok: true,
     orgId,
-    storeId: wireStoreId === "" ? null : canonicalStoreId(wireStoreId),
+    storeId,
     workspaceId: workspace.workspaceId,
   };
 }
@@ -1345,17 +1282,9 @@ export interface ConsoleS2sOptions {
   readonly secret: Uint8Array;
   readonly bindings?: readonly ConsoleStoreBinding[];
   readonly nonceStore?: S2sNonceStore;
-  /** Integer 0..3600. Default 300. */
   readonly maxSkewSeconds?: number;
 }
 
-/**
- * Authenticates a Console Tier 2 S2S request on `/v1/config/*` as the agent
- * `console-s2s:<orgId>`, so person-only config sections stay redacted and blocked. With store
- * bindings the (org, store) pair selects the tenant and a workspace, if sent, must name the same
- * tenant. Without bindings (refused in production by the runtime config) the workspace header
- * must be the tenant UUID.
- */
 export function createConsoleS2sAuthenticator(
   options: ConsoleS2sOptions,
   clock: Clock,

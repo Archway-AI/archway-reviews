@@ -36,7 +36,6 @@ interface AdminOptions {
   readonly oauth?: OAuthOptions;
   readonly consoleOidc?: ConsoleOidcConfig;
   readonly consoleOidcOptions?: Omit<ConsoleOidcVerifierOptions, "clock">;
-  /** Console Tier 2 S2S HMAC; accepted on `/v1/config/*` only. */
   readonly consoleS2s?: ConsoleS2sOptions;
 }
 
@@ -146,11 +145,6 @@ function known(context: AdminAuthContext | null): AdminAuthResult {
   return context ? { ok: true, context } : UNAUTHORIZED;
 }
 
-/**
- * Resolves the admin caller, or the exact failure (status and code) to send. Precedence: a request
- * with two credentials is refused; Console S2S headers go to the S2S verifier; a bearer token goes
- * to Console OIDC when configured, else to standalone OAuth; then the legacy admin HMAC.
- */
 export function createDetailedAdminAuthenticator(options: AdminOptions) {
   const bearer = options.oauth && bearerVerifier(options.oauth, options.clock);
   const consoleOidc =
@@ -219,7 +213,6 @@ export function createAdminAuthenticator(options: AdminOptions) {
     const result = await detailed(request);
     return result.ok ? result.context : null;
   };
-  // `.detailed` shares this instance's key cache and Console S2S nonce store.
   return Object.assign(authenticate, { detailed });
 }
 

@@ -1,6 +1,13 @@
-// Differential tests: Reviews' Console auth and `@archwayai/console-kit@0.1.0` (vendored, unmodified,
-// in test/support) get identical input and must give identical answers.
-import { generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from "node:crypto";
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  randomUUID,
+  sign,
+  type KeyObject,
+} from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createConsoleOidcVerifier,
@@ -42,10 +49,6 @@ function lower(h: Record<string, string>, name: string) {
 function pad(h: Record<string, string>) {
   h["x-archway-s2s-timestamp"] = "0" + h["x-archway-s2s-timestamp"];
 }
-
-// ---------------------------------------------------------------------------------------------
-// S2S
-// ---------------------------------------------------------------------------------------------
 
 describe("S2S wire parity", () => {
   const secretBase64 = randomBytes(32).toString("base64");
@@ -247,10 +250,6 @@ describe("S2S wire parity", () => {
   });
 });
 
-// ---------------------------------------------------------------------------------------------
-// OIDC
-// ---------------------------------------------------------------------------------------------
-
 interface TestKey {
   readonly kid: string;
   readonly privateKey: KeyObject;
@@ -306,7 +305,6 @@ function deferred<T>(): Deferred<T> {
 
 type Outcome = { ok: true; tenantId: string | null } | { ok: false; status: number; error: string };
 
-/** Builds a Reviews verifier and a kit verifier that share one clock and one JWKS source. */
 function pair(
   source: () => Promise<unknown>,
   options: { resolveBinding?: () => string | null | Promise<string | null> } = {},
@@ -547,10 +545,6 @@ describe("OIDC verifier parity", () => {
   });
 });
 
-// ---------------------------------------------------------------------------------------------
-// JWKS refresh under concurrency, with a deferred fetch
-// ---------------------------------------------------------------------------------------------
-
 function harness() {
   let pending = deferred<unknown>();
   const v = pair(() => pending.promise);
@@ -567,7 +561,6 @@ function harness() {
       org_role: "owner",
       store_id: STORE,
     });
-  /** Starts three concurrent calls on each verifier, then settles the shared fetch. */
   async function burst(k: TestKey, settle: (d: Deferred<unknown>) => void) {
     const t = token(k);
     const calls = [0, 1, 2].flatMap(() => [v.reviews(t), v.kit(t)]);
@@ -651,10 +644,6 @@ describe("JWKS refresh concurrency", () => {
     expect(v.fetches()).toEqual({ reviews: 3, kit: 3 });
   });
 });
-
-// ---------------------------------------------------------------------------------------------
-// The 5-second JWKS deadline covers DNS, connect and body
-// ---------------------------------------------------------------------------------------------
 
 describe("JWKS deadline", () => {
   afterEach(() => {
@@ -795,5 +784,28 @@ describe("JWKS deadline", () => {
     expect(await caught).toBeInstanceOf(Error);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(late.destroyed).toBe(true);
+  });
+});
+
+describe("vendored Console Kit 0.1.0 test oracle integrity", () => {
+  const EXPECTED_GIT_BLOBS: Readonly<Record<string, string>> = {
+    "http.ts": "8d59c3d376f1ce41585001b58eb9aafe538a19c1",
+    "index.ts": "7c87fe1901cbdf04998135469605c019fbb47d7a",
+    "manifest.ts": "a50b581dd6426c15c2400eebb7dd790248e6142a",
+    "oidc.ts": "0901bdb6a6a8f6e380a4f79c00731d2d8696eebe",
+    "s2s.ts": "f00ec99abfdafb9f77d4dff8622be9dc13e3ba02",
+    "testing.ts": "1a13a88bf455780902241f6f66e740499e0ef0b4",
+  };
+
+  it("matches the pinned upstream git blob SHA-1 for every oracle file", () => {
+    const dir = join(import.meta.dirname, "..", "support", "console-kit-0.1.0");
+    for (const [name, expected] of Object.entries(EXPECTED_GIT_BLOBS)) {
+      const content = readFileSync(join(dir, name));
+      const actual = createHash("sha1")
+        .update(`blob ${content.byteLength}\0`)
+        .update(content)
+        .digest("hex");
+      expect(actual, name).toBe(expected);
+    }
   });
 });

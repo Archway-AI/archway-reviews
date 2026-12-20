@@ -1944,7 +1944,6 @@ function settingNames(text: string, pattern: RegExp) {
 describe(".env.example and the runtime configuration name the same settings", () => {
   const example = readFileSync(new URL("../../.env.example", import.meta.url), "utf8");
   const source = readFileSync(new URL("../../src/runtime/config.ts", import.meta.url), "utf8");
-  // Console OIDC validation reads its CONSOLE_OIDC_* settings directly in console-auth.ts.
   const consoleAuth = readFileSync(
     new URL("../../src/api/console-auth.ts", import.meta.url),
     "utf8",

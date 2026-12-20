@@ -1,4 +1,3 @@
-/** Schema id of the Console app manifest (`@archwayai/console-kit/manifest`). */
 export const CONSOLE_APP_SCHEMA_ID = "archway.console-app.v1";
 
 export const CONSOLE_APP_CATEGORIES = [
@@ -16,7 +15,6 @@ export type ConsoleStoreScopeMode = "required" | "optional" | "none";
 export type ConsoleActorKind = "person" | "agent";
 export type ConsoleRole = "owner" | "admin" | "member" | "viewer";
 
-/** Every field is required: Reviews fills the optional kit fields too. */
 export interface ConsoleAppManifest {
   readonly schema: typeof CONSOLE_APP_SCHEMA_ID;
   readonly appSlug: string;
@@ -48,13 +46,11 @@ export interface ConsoleAppManifest {
   readonly pairedApps: readonly string[];
 }
 
-/** `ok: true` carries the normalized manifest; `ok: false` carries every violation found. */
 export type ConsoleAppManifestResult =
   | { readonly ok: true; readonly manifest: ConsoleAppManifest }
   | { readonly ok: false; readonly errors: readonly string[] };
 
 export interface ValidateConsoleAppManifestOptions {
-  /** Allow `http://127.0.0.1`, `http://localhost` and `http://[::1]` origins (local dev only). */
   readonly allowLoopbackHttp?: boolean | undefined;
 }
 
@@ -117,26 +113,22 @@ const STORE_SCOPES: readonly string[] = ["required", "optional", "none"];
 const ACTOR_KINDS: readonly ConsoleActorKind[] = ["person", "agent"];
 const ROLES: readonly ConsoleRole[] = ["owner", "admin", "member", "viewer"];
 
-/** Lower-cases a canonical 8-4-4-4-12 hex UUID; returns null for anything else. */
 export function normalizeUuidLower(value: unknown): string | null {
   return typeof value === "string" && UUID_SHAPE.test(value) ? value.toLowerCase() : null;
 }
 
-/** UUID store ids become lowercase, other kit identifiers stay exact, anything else is null. */
 export function canonicalConsoleStoreId(value: unknown): string | null {
   const uuid = normalizeUuidLower(value);
   if (uuid !== null) return uuid;
   return typeof value === "string" && CONSOLE_IDENTIFIER_RE.test(value) ? value : null;
 }
 
-/** `store:<canonical store id>`. Throws on an invalid identifier. */
 export function buildStoreScope(storeId: string): string {
   const id = canonicalConsoleStoreId(storeId);
   if (id === null) throw new Error("Invalid storeId for store scope.");
   return `store:${id}`;
 }
 
-/** Returns the canonical store id from a `store:<id>` scope token, else null. */
 export function parseStoreScope(scope: string): string | null {
   if (typeof scope !== "string" || !scope.startsWith("store:")) return null;
   return canonicalConsoleStoreId(scope.slice("store:".length));
@@ -225,7 +217,6 @@ function endpointBase(url: URL): string {
   return path ? `${url.origin}${path}` : url.origin;
 }
 
-/** The one deep link template grammar, used by manifest validation and resolution. Null means valid. */
 function deepLinkTemplateProblem(value: unknown): string | null {
   if (
     typeof value !== "string" ||
@@ -330,10 +321,6 @@ function checkPath(value: unknown, path: string, errors: string[]): string {
   return problem === null ? (value as string) : "";
 }
 
-/**
- * Validates a parsed `archway.console-app.v1` manifest like `@archwayai/console-kit` 0.1.0, then
- * applies Reviews policy: every optional kit field is required and no field may look like a secret.
- */
 export function validateConsoleAppManifest(
   input: unknown,
   options: ValidateConsoleAppManifestOptions = {},
@@ -504,11 +491,6 @@ export function validateConsoleAppManifest(
   };
 }
 
-/**
- * Resolves `manifest.deepLinks[linkKey]` to an absolute canonical Studio URL like the kit.
- * Revalidates the template and `surfaces.studioUrl`, then substitutes `{name}` segments from
- * `params`. Throws on any violation.
- */
 export function resolveAppDeepLink(
   manifest: ConsoleAppManifest,
   linkKey: string,

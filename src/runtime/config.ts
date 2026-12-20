@@ -314,8 +314,9 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     }
     return secrets;
   }
-  function consoleOidcConfig() {
+  function parseAdminAuthConfig() {
     const mode = assertUnambiguousAdminAuthMode(env, STANDALONE_ADMIN_AUTH_ENV_KEYS);
+    let consoleOidc: ReturnType<typeof validateConsoleOidcConfig> | undefined;
     if (mode === "off") {
       const stray = Object.keys(env).find(
         (key) =>
@@ -324,15 +325,26 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
           env[key] !== undefined,
       );
       if (stray) invalid(`${stray} (CONSOLE_OIDC_ENABLED is not true)`);
-      return undefined;
+    } else {
+      consoleOidc = validateConsoleOidcConfig(env, {
+        allowLoopbackHttp: !production && env.CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP === "true",
+        storeScope: "required",
+        allowedActorKinds: ["person"],
+        allowedRoles: ["owner", "admin", "member"],
+        roleMap: { owner: "lead", admin: "lead", member: "moderator" },
+      });
     }
-    return validateConsoleOidcConfig(env, {
-      allowLoopbackHttp: !production && env.CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP === "true",
-      storeScope: "required",
-      allowedActorKinds: ["person"],
-      allowedRoles: ["owner", "admin", "member"],
-      roleMap: { owner: "lead", admin: "lead", member: "moderator" },
-    });
+    const consoleS2s = consoleS2sConfig(consoleOidc?.bindings);
+    const oauth = ["OAUTH_ISSUER_URL", "OAUTH_JWKS_URL", "OAUTH_AUDIENCE"].some(
+      (k) => env[k] !== undefined,
+    )
+      ? {
+          issuer: webUrl("OAUTH_ISSUER_URL"),
+          jwksUrl: webUrl("OAUTH_JWKS_URL"),
+          audience: required("OAUTH_AUDIENCE"),
+        }
+      : undefined;
+    return { consoleOidc, consoleS2s, oauth };
   }
   function consoleS2sConfig(oidcBindings: readonly ConsoleStoreBinding[] | undefined) {
     if (env.CONSOLE_S2S_SECRET === undefined) {
@@ -350,7 +362,6 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
         invalid("CONSOLE_S2S_STORE_BINDINGS_JSON");
       }
     }
-    // A signature identifies the caller; only a binding says which tenant a store selects.
     if (!bindings && production)
       invalid(
         "CONSOLE_S2S_STORE_BINDINGS_JSON (or CONSOLE_OIDC_STORE_BINDINGS_JSON) in production",
@@ -415,18 +426,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     invalid("DATABASE_URL (sslmode)");
   const host = env.HOST === undefined ? "0.0.0.0" : required("HOST");
   if (!isIP(host) && !/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*$/.test(host)) invalid("HOST");
-  // Before the OAuth parser, so a Console/standalone conflict is reported as such.
-  const consoleOidc = consoleOidcConfig();
-  const consoleS2s = consoleS2sConfig(consoleOidc?.bindings);
-  const oauth = ["OAUTH_ISSUER_URL", "OAUTH_JWKS_URL", "OAUTH_AUDIENCE"].some(
-    (k) => env[k] !== undefined,
-  )
-    ? {
-        issuer: webUrl("OAUTH_ISSUER_URL"),
-        jwksUrl: webUrl("OAUTH_JWKS_URL"),
-        audience: required("OAUTH_AUDIENCE"),
-      }
-    : undefined;
+  const { consoleOidc, consoleS2s, oauth } = parseAdminAuthConfig();
   const media = ["ENDPOINT", "BUCKET", "REGION", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"].some(
     (k) => env["MEDIA_S3_" + k] !== undefined,
   )
@@ -450,7 +450,6 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   if (!flag("ALLOW_IN_MEMORY_MEDIA") && !media && production)
     invalid("MEDIA_S3_* (or ALLOW_IN_MEMORY_MEDIA=true)");
   const httpWorkers = number("HTTP_WORKERS", 1, 32);
-  // The S2S replay guard is in process memory; another worker would accept a replayed request.
   if (consoleS2s && httpWorkers > 1) invalid("CONSOLE_S2S_SECRET (requires HTTP_WORKERS=1)");
   return {
     databaseUrl,

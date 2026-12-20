@@ -15,7 +15,9 @@ function tree(files: Record<string, string>): string {
 
 describe("boundaries:check", () => {
   it("accepts the real source tree", () => {
-    expect(checkBoundaries(join(import.meta.dirname, "..", "src"))).toEqual([]);
+    const repoRoot = join(import.meta.dirname, "..");
+    expect(checkBoundaries(join(repoRoot, "src"), repoRoot)).toEqual([]);
+    expect(checkBoundaries(join(repoRoot, "apps", "admin", "src"), repoRoot)).toEqual([]);
   });
 
   it("keeps HTTP, database and host code out of the domain core", () => {
@@ -41,5 +43,24 @@ describe("boundaries:check", () => {
     expect(checkBoundaries(root).map((v) => `${v.file}: ${v.specifier}`)).toEqual([
       "store/a.ts: ../service/s.ts",
     ]);
+  });
+
+  it("blocks production source files from importing test code", () => {
+    const repo = tree({
+      "src/api/a.ts": 'import { x } from "../../test/support/console-kit-0.1.0/index.ts";',
+      "src/runtime/b.ts": 'import { y } from "../../test/helpers.ts";',
+      "apps/admin/src/c.tsx": 'import { z } from "../../../test/fixture.ts";',
+    });
+    expect(
+      checkBoundaries(join(repo, "src"), repo).map((v) => `${v.file}: ${v.specifier}`),
+    ).toEqual([
+      "api/a.ts: ../../test/support/console-kit-0.1.0/index.ts",
+      "runtime/b.ts: ../../test/helpers.ts",
+    ]);
+    expect(
+      checkBoundaries(join(repo, "apps", "admin", "src"), repo).map(
+        (v) => `${v.file}: ${v.specifier}`,
+      ),
+    ).toEqual(["c.tsx: ../../../test/fixture.ts"]);
   });
 });

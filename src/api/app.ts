@@ -58,11 +58,6 @@ export interface ReviewsAppRouterDeps {
   readonly mcp: ReviewsMcpServer;
   /** Enables canonical Estate Config-as-Code routes (`/v1/config/*`). */
   readonly configV1?: ReviewsConfigService;
-  /**
-   * Resolves the admin caller. When it carries `.detailed` (as `createAdminAuthenticator` does),
-   * failures keep their status and code (e.g. 403 `store_selection_required`); otherwise every
-   * failure is 401 `unauthorized`.
-   */
   readonly authenticateAdmin: ((request: Request) => Promise<AdminAuthContext | null>) & {
     readonly detailed?: (request: Request) => Promise<AdminAuthResult>;
   };
@@ -124,7 +119,6 @@ export interface ReviewsAppRouterDeps {
   readonly protectedResourceMetadata?: () => unknown;
 }
 
-/** Admin surfaces: `/v1/admin/*`, `/v1/config/*` (bar the public schema) and `/v1/mcp*`. */
 export function isAdminSurface(method: string, pathname: string): boolean {
   const path = pathname.replace(/\/+$/, "");
   if (method === "GET" && path === "/v1/config/schema.json") return false;
@@ -153,8 +147,6 @@ export function createReviewsAppHandler(
       const context = await deps.authenticateAdmin(request);
       return context ? { ok: true, context } : UNAUTHORIZED;
     });
-  // The router authenticates each admin request once; handlers read that result. Verifying twice
-  // would also spend a Console S2S nonce twice.
   const authResults = new WeakMap<Request, AdminAuthResult>();
   const authenticateAdmin = async (request: Request): Promise<AdminAuthContext | null> => {
     const result = authResults.get(request) ?? (await authenticateDetailed(request));
@@ -421,8 +413,6 @@ export function createReviewsAppHandler(
     if (!isAdminSurface(request.method, path)) return dispatch(request, path);
     const auth = await authenticateDetailed(request);
     authResults.set(request, auth);
-    // A missing or bad credential falls through so each handler keeps its own 401 body; every
-    // other failure (403 store selection, 401 dual credentials, 400, 503) is answered here.
     const structured = !auth.ok && (auth.status !== 401 || auth.error !== UNAUTHORIZED.error);
     return withAdminHeaders(
       structured ? jsonResponse(auth.status, { error: auth.error }) : await dispatch(request, path),

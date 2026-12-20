@@ -450,7 +450,7 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
 
 **Verify.** The exit code is `0`. Record the output in the cutover ticket.
 
-## 4. Host surfaces
+## 4. Host integrations
 
 - **Install.** Register `/v1/auth/shopify/callback` or `/v1/auth/commerce/callback` on
   `APP_BASE_URL` at the host. Open `/v1/auth/<host>/install?shop=<domain>` in the merchant's

@@ -1362,10 +1362,6 @@ export function buildReviewsAdminNavItems(
   ];
 }
 
-/**
- * Empty states for sections the nav always links but whose data is optional. They mount only when
- * their section is active, so a nav link never points at a missing panel.
- */
 const EMPTY_SECTIONS: Partial<
   Record<AdminSectionId, { readonly title: string; readonly description: string }>
 > = {
@@ -1379,7 +1375,6 @@ const EMPTY_SECTIONS: Partial<
   profile: { title: "reviews-profile.json", description: "No pending profile plan to review." },
 };
 
-/** A workspace section. Renders nothing without content unless it is active and has an empty state. */
 function WorkspaceSection(props: {
   readonly id: AdminSectionId;
   readonly activeSection: AdminSectionId | undefined;
@@ -1527,7 +1522,6 @@ export function ReviewsAdminWorkspace(props: ReviewsAdminWorkspaceProps) {
 /** Complete Archway Reviews Admin Shell built on `@archwayai/ui` v3 primitives. */
 export function ReviewsAdminApp({ activeSection, mode, ...workspace }: ReviewsAdminAppProps) {
   const nav = buildReviewsAdminNavItems(workspace, "path");
-  // A section without a nav link (an unconfigured optional panel) opens moderation instead.
   const active = nav.some((item) => item.id === activeSection) ? activeSection : "moderation";
   return (
     <ArchwayAppShell

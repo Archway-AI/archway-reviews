@@ -23,7 +23,7 @@ function* sourceFiles(dir: string): Generator<string> {
   for (const name of readdirSync(dir)) {
     const path = join(dir, name);
     if (statSync(path).isDirectory()) yield* sourceFiles(path);
-    else if (name.endsWith(".ts")) yield path;
+    else if (name.endsWith(".ts") || name.endsWith(".tsx")) yield path;
   }
 }
 
@@ -48,15 +48,29 @@ function layerOf(srcRoot: string, absolute: string): string | undefined {
   return first && first in ALLOWED_LAYERS ? first : undefined;
 }
 
-export function checkBoundaries(srcRoot: string): Violation[] {
+function isUnderTestDir(repoRoot: string, absolute: string): boolean {
+  const rel = relative(join(repoRoot, "test"), absolute);
+  return rel === "" || (!rel.startsWith("..") && rel !== "..");
+}
+
+export function checkBoundaries(srcRoot: string, repoRoot = resolve(srcRoot, "..")): Violation[] {
   const violations: Violation[] = [];
   for (const file of sourceFiles(srcRoot)) {
     const layer = layerOf(srcRoot, file);
-    if (!layer) continue;
     const shown = relative(srcRoot, file).split(sep).join("/");
     for (const specifier of specifiers(readFileSync(file, "utf8"))) {
       if (specifier.startsWith(".")) {
-        const target = layerOf(srcRoot, resolve(dirname(file), specifier));
+        const resolved = resolve(dirname(file), specifier);
+        if (isUnderTestDir(repoRoot, resolved)) {
+          violations.push({
+            file: shown,
+            specifier,
+            rule: "production source may not import from test/",
+          });
+          continue;
+        }
+        if (!layer) continue;
+        const target = layerOf(srcRoot, resolved);
         if (target && !(ALLOWED_LAYERS[layer] as readonly string[]).includes(target)) {
           violations.push({ file: shown, specifier, rule: `${layer} may not import ${target}` });
         }
@@ -73,8 +87,11 @@ export function checkBoundaries(srcRoot: string): Violation[] {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src");
-  const violations = checkBoundaries(root);
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const violations = [
+    ...checkBoundaries(join(repoRoot, "src"), repoRoot),
+    ...checkBoundaries(join(repoRoot, "apps", "admin", "src"), repoRoot),
+  ];
   for (const v of violations) console.error(`${v.file}: imports ${v.specifier} (${v.rule})`);
   if (violations.length > 0) process.exit(1);
   console.log("boundaries ok");
