@@ -451,6 +451,12 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     invalid("MEDIA_S3_* (or ALLOW_IN_MEMORY_MEDIA=true)");
   const httpWorkers = number("HTTP_WORKERS", 1, 32);
   if (consoleS2s && httpWorkers > 1) invalid("CONSOLE_S2S_SECRET (requires HTTP_WORKERS=1)");
+  const aiGenerationRateLimitPerMinute = number(
+    "AI_GENERATION_RATE_LIMIT_PER_MINUTE",
+    30,
+    10_000,
+    0,
+  );
   return {
     databaseUrl,
     databasePoolMax: number("DATABASE_POOL_MAX", 20, 100),
@@ -487,6 +493,14 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     backgroundWorker: !flag("REVIEWS_DISABLE_BACKGROUND_WORKER"),
     httpWorkers,
     publicReadRateLimitPerMinute: number("PUBLIC_READ_RATE_LIMIT_PER_MINUTE", 600, 100_000, 0),
+    adminRateLimitPerMinute: number("ADMIN_RATE_LIMIT_PER_MINUTE", 600, 100_000, 0),
+    aiGenerationRateLimitPerMinute,
+    aiGenerationTenantRateLimitPerMinute: number(
+      "AI_GENERATION_TENANT_RATE_LIMIT_PER_MINUTE",
+      aiGenerationRateLimitPerMinute,
+      100_000,
+      0,
+    ),
   };
 }
 export type RuntimeConfig = ReturnType<typeof parseRuntimeConfig>;

@@ -1,5 +1,5 @@
 import type pg from "pg";
-import type { Actor } from "../domain/actor.ts";
+import { requireLead, type Actor } from "../domain/actor.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -19,9 +19,16 @@ import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { assertTenantActive } from "../store/tenants.ts";
 import * as store from "../store/qa-and-ai.ts";
+import type { StoredSummary } from "../store/qa-and-ai.ts";
 
 export type SummarizeProvider = (reviews: readonly SummaryReview[]) => Promise<SummaryOutput>;
 export type DraftProvider = (review: SummaryReview) => Promise<string>;
+/** Counts one model call against the actor key and the tenant key together, or against neither. */
+export type AiGenerationLimiter = (
+  keys: readonly [actor: string, tenant: string],
+) =>
+  | { readonly allowed: boolean; readonly retryAfterSec: number }
+  | Promise<{ readonly allowed: boolean; readonly retryAfterSec: number }>;
 export type QaAndAiService = ReturnType<typeof createQaAndAiService>;
 
 interface AuthoredText {
@@ -83,15 +90,108 @@ export function createQaAndAiService({
   keyring,
   clock,
   onQaEvent,
+  limitAiGeneration,
 }: {
   pool: pg.Pool;
   keyring: Keyring;
   clock: Clock;
   onQaEvent?: (event: QaLifecycleEvent) => void | Promise<void>;
+  /** Budget for model calls per actor and per tenant. Default: unlimited. */
+  limitAiGeneration?: AiGenerationLimiter;
 }) {
   function run<T>(tenant: string, fn: (db: Db) => Promise<T>) {
     return withTenantTransaction(pool, tenant, fn);
   }
+  async function spendAiBudget(tenant: string, actor: Extract<Actor, { kind: "person" }>) {
+    if (!limitAiGeneration) return;
+    const result = await limitAiGeneration([
+      `ai:actor:${tenant}:${actor.id}`,
+      `ai:tenant:${tenant}`,
+    ]);
+    if (!result.allowed)
+      throw new ReviewError("rate_limited", { retryAfterSec: result.retryAfterSec });
+  }
+  /** Every admitted generation for one input, oldest first. A refused normal call resolves null. */
+  const summariesInFlight = new Map<string, Promise<StoredSummary | null>[]>();
+  /** Saves per product, kept only while a reader or generation for that product runs. */
+  const summaryActivity = new Map<string, { active: number; saves: number }>();
+
+  async function withSummaryActivity<T>(
+    tenant: string,
+    product: string,
+    fn: (activity: { saves: number }) => Promise<T>,
+  ): Promise<T> {
+    const key = `${tenant}\n${product}`;
+    const activity = summaryActivity.get(key) ?? { active: 0, saves: 0 };
+    activity.active += 1;
+    summaryActivity.set(key, activity);
+    try {
+      return await fn(activity);
+    } finally {
+      activity.active -= 1;
+      if (activity.active === 0) summaryActivity.delete(key);
+    }
+  }
+
+  function generate(
+    tenant: string,
+    product: string,
+    provider: SummarizeProvider,
+    reviews: readonly SummaryReview[],
+    inputHash: string,
+  ): Promise<StoredSummary> {
+    return withSummaryActivity(tenant, product, async (activity) => {
+      const generationSeq = await run(tenant, store.nextSummaryGenerationSeq);
+      const summary = await summarize(tenant, product, provider, reviews, inputHash);
+      await run(tenant, async (db) => {
+        if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
+          throw new ReviewError("stale_revision");
+        await store.saveSummary(db, tenant, summary, generationSeq);
+        if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
+          throw new ReviewError("stale_revision");
+      });
+      activity.saves += 1;
+      return summary;
+    });
+  }
+
+  async function summarize(
+    tenant: string,
+    product: string,
+    provider: SummarizeProvider,
+    reviews: readonly SummaryReview[],
+    inputHash: string,
+  ): Promise<StoredSummary> {
+    const sourceReviewCount = reviews.length;
+    let minRatingSeen = 5,
+      maxRatingSeen = 1,
+      criticalCount = 0;
+    for (const { rating } of reviews) {
+      minRatingSeen = Math.min(minRatingSeen, rating);
+      maxRatingSeen = Math.max(maxRatingSeen, rating);
+      if (rating <= 3) criticalCount++;
+    }
+    const scrubbedReviews: SummaryReview[] = reviews.map((review) => ({
+      ...review,
+      title: review.title === null ? null : redactPiiForAi(review.title),
+      body: review.body === null ? null : redactPiiForAi(review.body),
+    }));
+    const output = validateBalancedAiSummary(await provider(scrubbedReviews), {
+      sourceReviewCount,
+      criticalCount,
+      positiveCount: sourceReviewCount - criticalCount,
+    });
+    return {
+      ...output,
+      productId: product,
+      sourceReviewCount,
+      minRatingSeen,
+      maxRatingSeen,
+      inputHash,
+      generatedAt: clock.now(),
+    };
+  }
+
   return {
     async submitQuestion(
       tenant: string,
@@ -240,45 +340,71 @@ export function createQaAndAiService({
     getProductAttributeSummary(tenant: string, product: string) {
       return run(tenant, (db) => store.attributeSummary(db, tenant, product));
     },
-    async generateProductSummary(tenant: string, product: string, provider: SummarizeProvider) {
-      const { reviews, inputHash } = await run(tenant, (db) =>
-        store.publishedReviews(db, tenant, product),
-      );
-      const sourceReviewCount = reviews.length;
-      if (sourceReviewCount < 3)
-        throw new ReviewError("invalid_content", { reason: "insufficient_reviews" });
-      let minRatingSeen = 5,
-        maxRatingSeen = 1,
-        criticalCount = 0;
-      for (const { rating } of reviews) {
-        minRatingSeen = Math.min(minRatingSeen, rating);
-        maxRatingSeen = Math.max(maxRatingSeen, rating);
-        if (rating <= 3) criticalCount++;
-      }
-      const scrubbedReviews: SummaryReview[] = reviews.map((review) => ({
-        ...review,
-        title: review.title === null ? null : redactPiiForAi(review.title),
-        body: review.body === null ? null : redactPiiForAi(review.body),
-      }));
-      const output = validateBalancedAiSummary(await provider(scrubbedReviews), {
-        sourceReviewCount,
-        criticalCount,
-        positiveCount: sourceReviewCount - criticalCount,
-      });
-      const summary = {
-        ...output,
-        productId: product,
-        sourceReviewCount,
-        minRatingSeen,
-        maxRatingSeen,
-        inputHash,
-        generatedAt: clock.now(),
-      };
-      return run(tenant, async (db) => {
-        if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
-          throw new ReviewError("stale_revision");
-        await store.saveSummary(db, tenant, summary);
-        return summary;
+    async generateProductSummary(
+      tenant: string,
+      product: string,
+      provider: SummarizeProvider,
+      actor: Actor,
+      { force = false }: { force?: boolean } = {},
+    ): Promise<StoredSummary> {
+      person(actor);
+      if (force) requireLead(actor);
+      return withSummaryActivity(tenant, product, async (activity) => {
+        let savesBeforeRead = activity.saves;
+        const { reviews, inputHash } = await run(tenant, (db) =>
+          store.publishedReviews(db, tenant, product),
+        );
+        if (!force) {
+          const existing = await run(tenant, (db) => store.findSummary(db, tenant, product));
+          if (existing?.inputHash === inputHash) return existing;
+        }
+        if (reviews.length < 3)
+          throw new ReviewError("invalid_content", { reason: "insufficient_reviews" });
+        const key = `${tenant}\n${product}\n${inputHash}`;
+        const track = <T extends StoredSummary | null>(flight: Promise<T>): Promise<T> => {
+          const flights = summariesInFlight.get(key) ?? [];
+          const tracked = flight.finally(() => {
+            flights.splice(flights.indexOf(tracked), 1);
+            if (flights.length === 0) summariesInFlight.delete(key);
+          });
+          flights.push(tracked);
+          summariesInFlight.set(key, flights);
+          return tracked;
+        };
+        if (force) {
+          await spendAiBudget(tenant, actor);
+          return track(generate(tenant, product, provider, reviews, inputHash));
+        }
+        for (;;) {
+          if (activity.saves !== savesBeforeRead) {
+            savesBeforeRead = activity.saves;
+            const saved = await run(tenant, (db) => store.findSummary(db, tenant, product));
+            if (saved?.inputHash === inputHash) return saved;
+            continue;
+          }
+          const flight = summariesInFlight.get(key)?.[0];
+          if (!flight) break;
+          const joined = await flight.catch(async (error: unknown) => {
+            if (activity.saves === savesBeforeRead) throw error;
+            savesBeforeRead = activity.saves;
+            const saved = await run(tenant, (db) => store.findSummary(db, tenant, product));
+            if (saved?.inputHash === inputHash) return saved;
+            throw error;
+          });
+          if (joined) return joined;
+        }
+        let refusal: unknown;
+        const result = await track(
+          spendAiBudget(tenant, actor).then(
+            () => generate(tenant, product, provider, reviews, inputHash),
+            (error: unknown) => {
+              refusal = error;
+              return null;
+            },
+          ),
+        );
+        if (!result) throw refusal;
+        return result;
       });
     },
     getProductAiSummary(tenant: string, product: string) {
@@ -303,6 +429,7 @@ export function createQaAndAiService({
         title: review.title === null ? null : redactPiiForAi(review.title),
         body: review.body === null ? null : redactPiiForAi(review.body),
       };
+      await spendAiBudget(tenant, actor);
       return validateAiDraftReply(await provider(scrubbed));
     },
   };

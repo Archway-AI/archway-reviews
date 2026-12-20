@@ -404,6 +404,13 @@ commit;
 
 Run both checks again. Each returns `0`.
 
+Migration 0028 is additive. It adds the sequence `product_ai_summary_generation_seq` and the column
+`product_ai_summary.generation_seq` (default `0`). It is safe to run while the previous release
+serves traffic. It grants the sequence to `reviews_app` when the role exists, and
+`scripts/grant-app-role.sql` grants it again. Run the grant script after it as usual. With
+`REQUIRE_STRICT_DB_ROLE=true` startup refuses a role that lacks `usage` on the sequence. A
+previous-release process can still save a summary, but it does not order its saves.
+
 ## 2. Secrets and service
 
 1. Create Doppler configs `stg` and `prd` from `.env.example`. `DATABASE_URL` is the `reviews_app`
@@ -429,6 +436,19 @@ Run both checks again. Each returns `0`.
    proxy with `TRUST_PROXY_HOPS=0`, every shopper shares the proxy's address and one budget. With
    `HTTP_WORKERS` above 1 the primary holds the counts for all workers. The counts are per host:
    keep an edge limit as well if more than one host serves traffic.
+   `ADMIN_RATE_LIMIT_PER_MINUTE` (default `600`, `0` turns it off) caps admin, Config-as-Code and
+   MCP requests per client IP, counted before authentication.
+   `AI_GENERATION_RATE_LIMIT_PER_MINUTE` (default `30`, `0` turns it off) caps AI summary and
+   reply-draft model calls per actor, over HTTP and MCP together.
+   `AI_GENERATION_TENANT_RATE_LIMIT_PER_MINUTE` (defaults to the per-actor limit, `0` turns it off)
+   caps the same calls for all actors in one tenant. A call counts against both limits or
+   neither: a refusal by either one costs the other nothing. A caller who joins a summary that is
+   already being generated for the same input makes no model call and is not charged. Joining
+   holds within one worker, so with `HTTP_WORKERS` above 1 two workers can each generate the
+   same summary. The order of saved summaries holds across workers and hosts: each model call
+   takes a number from a PostgreSQL sequence first, and a summary of the same reviews never
+   replaces one from a later call. A call whose reviews changed while it ran saves nothing and
+   returns `stale_revision`.
 7. To receive moderation alerts, subscribe an outbound webhook endpoint to
    `moderation.sla_breached`, `moderation.flagged_day_3` and `moderation.flagged_day_10`. The
    background worker records the alerts whether or not an endpoint exists, and
@@ -466,7 +486,11 @@ it at production. Each run adds a synthetic tenant and deletes nothing.
   the Shopify Checkout UI Extension.
 - **Admin.** Mount `apps/admin` behind a server-side proxy that signs each request with
   `signAdminS2SRequest`. `ADMIN_HMAC_SECRET` never reaches the browser. Serve media previews with
-  `Cache-Control: no-store`.
+  `Cache-Control: no-store`. Every signed request must send `X-Archway-Actor-Kind`: `person` with
+  `X-Archway-Role` `lead` or `moderator`, or `agent` with no role or the role `agent`. A request
+  without an actor kind, or an agent with a human role, gets `401`. The timestamp may run at most
+  60 s ahead of the server clock. To block replays inside the skew window, also sign and send
+  `X-Archway-Nonce` (16 to 128 characters from `A-Z a-z 0-9 _ -`).
 
 **Verify.** The product page shows the widget and server-rendered JSON-LD. An unauthenticated
 `/v1/admin/*` request and an unsigned `commerce-render` request both return `401`.

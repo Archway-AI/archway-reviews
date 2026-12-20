@@ -290,17 +290,29 @@ export interface StoredSummary extends SummaryOutput {
   generatedAt: Date;
 }
 
-export async function saveSummary(db: Db, tenant: string, s: StoredSummary) {
+/** The order of a summary model call across every worker, as PostgreSQL's bigint text. */
+export async function nextSummaryGenerationSeq(db: Db) {
+  const { rows } = await db.query<{ seq: string }>(
+    "select nextval('public.product_ai_summary_generation_seq')::text as seq",
+  );
+  return rows[0]!.seq;
+}
+
+/** Keeps a stored summary of the same reviews that a later model call produced. */
+export async function saveSummary(db: Db, tenant: string, s: StoredSummary, generationSeq: string) {
   await db.query(
     `insert into product_ai_summary
      (tenant_id, product_id, source_review_count, min_rating_seen, max_rating_seen, positive_themes,
-     critical_themes, summary_text, model_id, input_hash, generated_at)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     critical_themes, summary_text, model_id, input_hash, generated_at, generation_seq)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::bigint)
      on conflict (tenant_id, product_id) do update set
      source_review_count = excluded.source_review_count, min_rating_seen = excluded.min_rating_seen,
      max_rating_seen = excluded.max_rating_seen, positive_themes = excluded.positive_themes,
      critical_themes = excluded.critical_themes, summary_text = excluded.summary_text,
-     model_id = excluded.model_id, input_hash = excluded.input_hash, generated_at = excluded.generated_at`,
+     model_id = excluded.model_id, input_hash = excluded.input_hash, generated_at = excluded.generated_at,
+     generation_seq = excluded.generation_seq
+     where product_ai_summary.generation_seq < excluded.generation_seq
+       or product_ai_summary.input_hash <> excluded.input_hash`,
     [
       tenant,
       s.productId,
@@ -313,6 +325,7 @@ export async function saveSummary(db: Db, tenant: string, s: StoredSummary) {
       s.modelId,
       s.inputHash,
       s.generatedAt,
+      generationSeq,
     ],
   );
 }

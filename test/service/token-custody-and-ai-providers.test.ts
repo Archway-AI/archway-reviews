@@ -611,8 +611,16 @@ describe("createAnthropicAiProviders", () => {
       expectProviderError(caught, "invalid_config", baseUrl);
     }
     for (const baseUrl of ["http://localhost:8080", "http://127.0.0.1:9", "http://[::1]:9/"]) {
+      expect(() => createAnthropicAiProviders({ apiKey: API_KEY, model: "m-1", baseUrl })).toThrow(
+        AiProviderError,
+      );
       expect(() =>
-        createAnthropicAiProviders({ apiKey: API_KEY, model: "m-1", baseUrl }),
+        createAnthropicAiProviders({
+          apiKey: API_KEY,
+          model: "m-1",
+          baseUrl,
+          allowLoopbackHttp: true,
+        }),
       ).not.toThrow();
     }
   });
@@ -641,6 +649,7 @@ describe("createOpenAiAiProviders", () => {
       apiKey: API_KEY,
       model: "gpt-test",
       baseUrl: "http://localhost:4010/proxy/",
+      allowLoopbackHttp: true,
       fetchImpl: impl,
     });
     expect(await p.summarizeProvider(reviews)).toEqual({ ...goodSummary, modelId: "gpt-test" });

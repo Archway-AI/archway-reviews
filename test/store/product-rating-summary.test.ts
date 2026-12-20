@@ -3094,7 +3094,10 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         "update review set state = 'unpublished', published_revision = null where id = $1",
         [unrepairable],
       );
-      expect((await migrate(upgrade)).applied).toEqual([MIGRATION_0026, MIGRATION_0027]);
+      expect((await migrate(upgrade)).applied.slice(0, 2)).toEqual([
+        MIGRATION_0026,
+        MIGRATION_0027,
+      ]);
 
       const repaired = await upgrade.query<{ publishedRating: number }>(
         `select published_rating as "publishedRating" from review where id = $1`,

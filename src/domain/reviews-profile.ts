@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isSafeKey } from "./content.ts";
 import { ReviewError } from "./errors.ts";
+import { assertSafeJsonStructure, MAX_JSON_DEPTH } from "./json-structure.ts";
 import {
   DEFAULT_PUBLISH_POLICY,
   findForbiddenSignals,
@@ -317,31 +318,51 @@ function failInvalid(issues: readonly string[]): never {
   throw new ReviewError("profile_invalid", { issues });
 }
 
-function scanSecretsAndPii(input: unknown, path = ""): string[] {
-  if (typeof input === "string") {
-    for (const pattern of RAW_SECRET_PATTERNS) {
-      if (pattern.re.test(input)) {
-        return [`${path || "value"} appears to contain a raw secret (${pattern.label})`];
+const MAX_SECRET_FINDINGS = 100;
+
+function assertSafeProfileJson(input: unknown): void {
+  const safe = assertSafeJsonStructure(input);
+  if (!safe.ok) failInvalid([safe.issue.message]);
+}
+
+function rawSecretLabel(text: string): string | undefined {
+  return RAW_SECRET_PATTERNS.find((pattern) => pattern.re.test(text))?.label;
+}
+
+type ScanStep =
+  | { readonly kind: "value"; readonly value: unknown; readonly path: string }
+  | { readonly kind: "forbidden_key"; readonly path: string };
+
+function scanSecretsAndPii(input: unknown): string[] {
+  assertSafeProfileJson(input);
+  const found: string[] = [];
+  const stack: ScanStep[] = [{ kind: "value", value: input, path: "" }];
+  while (stack.length > 0 && found.length < MAX_SECRET_FINDINGS) {
+    const step = stack.pop()!;
+    if (step.kind === "forbidden_key") {
+      found.push(`${step.path} is not allowed in declarative profile JSON`);
+      continue;
+    }
+    const { value, path } = step;
+    if (typeof value === "string") {
+      const label = rawSecretLabel(value);
+      if (label) found.push(`${path || "value"} appears to contain a raw secret (${label})`);
+    } else if (Array.isArray(value)) {
+      for (let i = value.length - 1; i >= 0; i--)
+        stack.push({ kind: "value", value: value[i], path: `${path}[${i}]` });
+    } else if (isRecord(value)) {
+      const entries = Object.entries(value);
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const [key, item] = entries[i]!;
+        const nextPath = path === "" ? key : `${path}.${key}`;
+        stack.push({ kind: "value", value: item, path: nextPath });
+        const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+        if (FORBIDDEN_SECRET_OR_PII_KEYS.has(normalized))
+          stack.push({ kind: "forbidden_key", path: nextPath });
       }
     }
-    return [];
   }
-  if (Array.isArray(input)) {
-    return input.flatMap((item, i) => scanSecretsAndPii(item, `${path}[${i}]`));
-  }
-  if (isRecord(input)) {
-    const found: string[] = [];
-    for (const [key, value] of Object.entries(input)) {
-      const nextPath = path === "" ? key : `${path}.${key}`;
-      const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
-      if (FORBIDDEN_SECRET_OR_PII_KEYS.has(normalized)) {
-        found.push(`${nextPath} is not allowed in declarative profile JSON`);
-      }
-      found.push(...scanSecretsAndPii(value, nextPath));
-    }
-    return found;
-  }
-  return [];
+  return found;
 }
 
 function rejectUnknownKeys(
@@ -1238,6 +1259,7 @@ function parseProfileWithBlocks(
   base: ReviewsProfileV1,
   parseBlock: typeof parseBlockSpec,
 ): ReviewsProfileV1 {
+  assertSafeProfileJson(raw);
   const secretFindings = scanSecretsAndPii(raw);
   if (secretFindings.length > 0) {
     throw new ReviewError("profile_contains_secret", { issues: secretFindings });
@@ -1319,13 +1341,57 @@ export function validateProfile(raw: unknown): ReviewsProfileV1 {
   return parseProfile(raw, DEFAULT_REVIEWS_PROFILE);
 }
 
-export function canonicalJson(value: unknown): string {
+function changedItems<T>(
+  items: readonly T[],
+  before: readonly T[],
+  id: (item: T) => string,
+): boolean {
+  const prior = new Map(before.map((item) => [id(item), canonicalJson(item)]));
+  return items.some((item) => prior.get(id(item)) !== canonicalJson(item));
+}
+
+/**
+ * Whether moving from `current` to `desired` adds or changes live Checkout CRO: an enabled static
+ * block, or an experiment that runs or names a winner. Turning CRO off needs no capability.
+ */
+export function changesLiveCheckoutCro(
+  current: CheckoutCroConfig,
+  desired: CheckoutCroConfig,
+): boolean {
+  return (
+    changedItems(
+      desired.blocks.filter((block) => block.enabled),
+      current.blocks,
+      (block) => block.id,
+    ) ||
+    changedItems(
+      desired.experiments.filter(
+        (experiment) => experiment.status === "running" || experiment.winnerVariantKey !== null,
+      ),
+      current.experiments,
+      (experiment) => experiment.experimentId,
+    )
+  );
+}
+
+function canonicalJsonAt(value: unknown, depth: number): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
+  if (depth > MAX_JSON_DEPTH)
+    failInvalid([`JSON document exceeds maximum nesting depth (${MAX_JSON_DEPTH})`]);
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalJsonAt(v, depth + 1)).join(",")}]`;
   const entries = Object.entries(value as Record<string, unknown>)
     .filter(([, v]) => v !== undefined)
     .toSorted(([a], [b]) => compareCodeUnits(a, b));
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJsonAt(v, depth + 1)}`).join(",")}}`;
+}
+
+/**
+ * Sorted-key JSON. Depth is capped so a hostile document cannot overflow the stack. Size is not:
+ * the work is linear, untrusted input is size-checked before it gets here, and a stored config
+ * can legitimately hold more than `MAX_JSON_NODES` values.
+ */
+export function canonicalJson(value: unknown): string {
+  return canonicalJsonAt(value, 0);
 }
 
 export function profileSha256(profile: ReviewsProfileV1): string {

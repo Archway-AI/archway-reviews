@@ -1,5 +1,6 @@
 import { setImmediate } from "node:timers/promises";
 import { requireLead } from "../domain/actor.ts";
+import { redactModerationItemForAgent } from "../domain/agent-views.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
@@ -55,6 +56,9 @@ export function intParam(value: string | null): number | undefined {
 }
 
 const DAY_MS = 86_400_000;
+const MIN_INTEGRITY_WINDOW_MS = 7 * DAY_MS;
+// Rounding each bound out to midnight can add up to one day to a 90-day request.
+const MAX_INTEGRITY_WINDOW_MS = 91 * DAY_MS;
 
 function isoParam(value: string | null): number | undefined {
   if (value === null) return undefined;
@@ -102,9 +106,10 @@ const STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
   flag_cited: 422,
   quote_not_in_review: 422,
   note_too_short: 422,
+  rate_limited: 429,
 };
 
-/** `ReviewError` → `{ error: code, detail? }` with 400/402/403/404/409/422; anything else is a 500. */
+/** `ReviewError` → `{ error: code, detail? }` with 400/402/403/404/409/422/429; anything else is a 500. */
 export function reviewErrorResponse(error: unknown): Response {
   if (!(error instanceof ReviewError)) return jsonResponse(500, { error: "internal_error" });
   const status = STATUS_BY_CODE[error.code] ?? 400;
@@ -224,9 +229,14 @@ export function createAdminModerationHandler(
       if (reviewId === null || mediaId === null) return jsonResponse(404, { error: "not_found" });
       try {
         if (request.method === "GET" && !mediaRoute[3]) {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
           if (!deps.getMediaBlob) return jsonResponse(404, { error: "not_found" });
           const ref = await deps.core.moderationMediaBlobRef(auth.tenantId, reviewId, mediaId);
-          if (!ref) return jsonResponse(404, { error: "not_found" });
+          if (
+            !ref ||
+            (ref.status === "rejected" && auth.actor.role !== "lead" && !ref.awaitingDecision)
+          )
+            return jsonResponse(404, { error: "not_found" });
           const blob = await deps.getMediaBlob(ref.storageKey);
           if (!blob) return jsonResponse(404, { error: "not_found" });
           const mimeType =
@@ -275,13 +285,16 @@ export function createAdminModerationHandler(
     try {
       switch (route) {
         case "GET integrity": {
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          requireLead(auth.actor);
           if (!deps.core.integrityReport) break;
           const now = (deps.clock ?? systemClock).now().getTime();
           const until = isoParam(url.searchParams.get("to"));
-          const from = isoParam(url.searchParams.get("from")) ?? (until ?? now) - 30 * DAY_MS;
-          const to = until ?? now + 1;
-          if (from >= to || to - from > 90 * DAY_MS) throw new ReviewError("invalid_command");
+          const to = Math.ceil((until ?? now + 1) / DAY_MS) * DAY_MS;
+          const from =
+            Math.floor((isoParam(url.searchParams.get("from")) ?? to - 30 * DAY_MS) / DAY_MS) *
+            DAY_MS;
+          if (to - from < MIN_INTEGRITY_WINDOW_MS || to - from > MAX_INTEGRITY_WINDOW_MS)
+            throw new ReviewError("invalid_command");
           return jsonResponse(
             200,
             await deps.core.integrityReport(auth.tenantId, {
@@ -291,8 +304,13 @@ export function createAdminModerationHandler(
           );
         }
 
-        case "GET moderation/queue":
-          return jsonResponse(200, await deps.core.moderationQueue(auth.tenantId));
+        case "GET moderation/queue": {
+          const queue = await deps.core.moderationQueue(auth.tenantId);
+          return jsonResponse(
+            200,
+            auth.actor.kind === "agent" ? queue.map(redactModerationItemForAgent) : queue,
+          );
+        }
 
         case "GET moderation/alerts": {
           if (!deps.core.listModerationAlerts) break;
@@ -309,8 +327,13 @@ export function createAdminModerationHandler(
           });
         }
 
-        case "GET moderation/items/:id":
-          return jsonResponse(200, await deps.core.moderationItem(auth.tenantId, id));
+        case "GET moderation/items/:id": {
+          const item = await deps.core.moderationItem(auth.tenantId, id);
+          return jsonResponse(
+            200,
+            auth.actor.kind === "agent" ? redactModerationItemForAgent(item) : item,
+          );
+        }
 
         case "POST moderation/items/:id/decide": {
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");

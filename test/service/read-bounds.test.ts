@@ -39,7 +39,7 @@ describe("bounded reads", () => {
     return { read, report, handle, url };
   }
 
-  it("defaults the admin integrity report to the authenticated tenant and the last 30 days", async () => {
+  it("defaults the admin integrity report to the authenticated tenant and the last 30 whole days", async () => {
     const { read, report, handle, url } = integrityHandler();
     expect((await handle(new Request(url))).status).toBe(401);
     expect((await handle(new Request(url, { headers: { "x-test-actor": "agent" } }))).status).toBe(
@@ -51,15 +51,17 @@ describe("bounded reads", () => {
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(await res.json()).toEqual(report);
     expect(read).toHaveBeenCalledWith(tenant, {
-      from: new Date("2026-11-01T09:00:00.000Z"),
-      to: new Date("2026-12-01T09:00:00.001Z"),
+      from: new Date("2026-11-02T00:00:00.000Z"),
+      to: new Date("2026-12-02T00:00:00.000Z"),
     });
   });
 
   it.each([
     ["from=2026-01-01&to=2026-04-01T02:00:00%2B02:00", "2026-01-01", "2026-04-01"],
+    ["from=2026-01-01T12:00:00Z&to=2026-04-01T12:00:00Z", "2026-01-01", "2026-04-02"],
     ["to=2026-02-01", "2026-01-02", "2026-02-01"],
-    ["from=2026-11-15T03:00:00Z", "2026-11-15T03:00:00Z", "2026-12-01T09:00:00.001Z"],
+    ["from=2026-11-15T03:00:00Z", "2026-11-15T00:00:00Z", "2026-12-02T00:00:00Z"],
+    ["from=2026-11-01T12:00:00Z&to=2026-11-07T12:00:00Z", "2026-11-01", "2026-11-08"],
   ])("honors the integrity window %s", async (query, from, to) => {
     const { read, handle, url } = integrityHandler();
     const res = await handle(
@@ -76,7 +78,9 @@ describe("bounded reads", () => {
     "from=2026-02-29&to=2026-03-05",
     "from=2026-11-10&to=2026-11-10",
     "from=2026-11-12&to=2026-11-10",
-    "from=2026-01-01&to=2026-04-01T00:00:00.001Z",
+    "from=2026-01-01&to=2026-04-02T00:00:00.001Z",
+    "from=2026-11-01T12:00:00Z&to=2026-11-07",
+    "from=2026-11-30T23:59:59Z&to=2026-12-01T00:00:01Z",
   ])("rejects an invalid integrity window before querying: %s", async (query) => {
     const { read, handle, url } = integrityHandler();
     const res = await handle(

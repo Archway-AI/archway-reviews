@@ -105,6 +105,9 @@ function integerInRange(value: unknown, min: number, max: number): value is numb
   return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
 }
 
+export const MAX_PERCENTAGE_OFF = 95;
+export const MAX_FIXED_AMOUNT_OFF_CENTS = 100_000;
+
 const currencies = new Set(Intl.supportedValuesOf("currency"));
 const prefixPattern = /^[A-Z0-9]{2,12}$/;
 
@@ -133,12 +136,12 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
   )
     invalid("rewardType");
   if (rewardType === "fixed_amount_off") {
-    if (!integerInRange(rewardValue, 1, 10_000_000)) invalid("rewardValue");
+    if (!integerInRange(rewardValue, 1, MAX_FIXED_AMOUNT_OFF_CENTS)) invalid("rewardValue");
     if (typeof currencyCode !== "string" || !currencies.has(currencyCode)) invalid("currencyCode");
   } else {
     if (currencyCode !== null) invalid("currencyCode");
     if (rewardType === "percentage_off") {
-      if (!integerInRange(rewardValue, 1, 100)) invalid("rewardValue");
+      if (!integerInRange(rewardValue, 1, MAX_PERCENTAGE_OFF)) invalid("rewardValue");
     } else if (rewardValue !== 0) invalid("rewardValue");
   }
   if (minOrderCents !== null && !integerInRange(minOrderCents, 0, 2_147_483_647))

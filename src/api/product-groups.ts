@@ -147,6 +147,7 @@ export function createProductGroupsHandler(
         return jsonResponse(200, { groups: await productGroups.listGroups(tenantId) });
       }
       if (request.method === "GET" && groupKey === "incoming-shares" && parts.length === 4) {
+        if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
         return jsonResponse(200, { shares: await productGroups.listIncomingShares(tenantId) });
       }
       requireLead(actor);

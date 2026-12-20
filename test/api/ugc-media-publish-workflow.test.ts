@@ -39,12 +39,12 @@ function makeExifPng(): Uint8Array {
 interface AdminCaller {
   readonly id: string;
   readonly kind: "person" | "agent";
-  readonly role: "lead" | "moderator";
+  readonly role: "lead" | "moderator" | "agent";
 }
 
 const LEAD_CALLER: AdminCaller = { id: lead.id, kind: "person", role: "lead" };
 const MODERATOR_CALLER: AdminCaller = { id: moderator.id, kind: "person", role: "moderator" };
-const AGENT_CALLER: AdminCaller = { id: agent.id, kind: "agent", role: "moderator" };
+const AGENT_CALLER: AdminCaller = { id: agent.id, kind: "agent", role: "agent" };
 
 function adminHeaders(
   secret: string,
@@ -64,8 +64,9 @@ function adminHeaders(
     rawBody: body,
     tenantId,
     actorId: caller.id,
-    actorKind: caller.kind,
-    role: caller.role,
+    ...(caller.kind === "agent"
+      ? { actorKind: "agent" as const, role: "agent" as const }
+      : { actorKind: "person" as const, role: caller.role === "lead" ? "lead" : "moderator" }),
   });
   return {
     "content-type": "application/json",

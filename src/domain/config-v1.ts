@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
 import { isSafeKey } from "./content.ts";
 import { ReviewError } from "./errors.ts";
+import { assertSafeJsonStructure, MAX_JSON_DEPTH, MAX_JSON_NODES } from "./json-structure.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
+  MAX_FIXED_AMOUNT_OFF_CENTS,
+  MAX_PERCENTAGE_OFF,
   validateIncentiveProgramInput,
   type IncentiveProgramInput,
   type RewardType,
@@ -71,12 +74,11 @@ export interface SecretRef {
 
 export const SECRET_REF_PATTERN =
   /^(?:env:[A-Za-z0-9_-]{1,128}|(?:custody|vault|doppler|connect):[A-Za-z0-9_./:-]{1,128})$/;
+export { assertSafeJsonStructure, MAX_JSON_DEPTH, MAX_JSON_NODES };
 export const ENV_SLOT_PATTERN = /^env:([A-Z][A-Z0-9_]{1,63})$/;
 export const RESOURCE_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const REVISION_PATTERN = /^cfg_[0-9a-f]{16}$/;
 export const PLAN_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
-export const MAX_JSON_DEPTH = 32;
-export const MAX_JSON_NODES = 10_000;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const DOMAIN_PATTERN =
   /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
@@ -499,59 +501,6 @@ export function parseIdempotencyKeyValue(
     }
   }
   return { ok: true, value: trimmed };
-}
-
-export function assertSafeJsonStructure(
-  value: unknown,
-  maxDepth = MAX_JSON_DEPTH,
-  maxNodes = MAX_JSON_NODES,
-): { readonly ok: true } | { readonly ok: false; readonly issue: ConfigValidationIssue } {
-  let nodes = 0;
-  const stack: Array<{ readonly node: unknown; readonly depth: number; readonly path: string }> = [
-    { node: value, depth: 0, path: "$" },
-  ];
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    nodes += 1;
-    if (nodes > maxNodes) {
-      return {
-        ok: false,
-        issue: {
-          path: current.path,
-          code: "STRUCTURE_LIMIT_EXCEEDED",
-          message: `JSON document exceeds maximum node count (${maxNodes})`,
-        },
-      };
-    }
-    if (current.depth > maxDepth) {
-      return {
-        ok: false,
-        issue: {
-          path: current.path,
-          code: "STRUCTURE_LIMIT_EXCEEDED",
-          message: `JSON document exceeds maximum nesting depth (${maxDepth})`,
-        },
-      };
-    }
-    if (Array.isArray(current.node)) {
-      for (let i = current.node.length - 1; i >= 0; i--) {
-        stack.push({
-          node: current.node[i],
-          depth: current.depth + 1,
-          path: `${current.path}[${i}]`,
-        });
-      }
-    } else if (typeof current.node === "object" && current.node !== null) {
-      for (const key of Object.keys(current.node)) {
-        stack.push({
-          node: (current.node as Record<string, unknown>)[key],
-          depth: current.depth + 1,
-          path: current.path === "$" ? key : `${current.path}.${key}`,
-        });
-      }
-    }
-  }
-  return { ok: true };
 }
 
 export function stripUrlQueryAndFragment(rawUrl: string): string {
@@ -2488,6 +2437,100 @@ function assessDiffRisk(
     elevate("medium", "host binding or secret references changed");
   }
 
+  const curIncentive = current.resources.incentive_program;
+  const nextIncentive = effective.resources.incentive_program;
+  if (nextIncentive.enabled) {
+    if (
+      curIncentive.enabled &&
+      curIncentive.reward_type === nextIncentive.reward_type &&
+      nextIncentive.reward_value > curIncentive.reward_value
+    ) {
+      elevate(
+        "high",
+        `incentive_program raises reward_value from ${curIncentive.reward_value} to ${nextIncentive.reward_value}`,
+      );
+    }
+    const rewardTermsSet =
+      !curIncentive.enabled ||
+      curIncentive.reward_type !== nextIncentive.reward_type ||
+      curIncentive.reward_value !== nextIncentive.reward_value ||
+      curIncentive.currency_code !== nextIncentive.currency_code;
+    if (
+      rewardTermsSet &&
+      ((nextIncentive.reward_type === "percentage_off" && nextIncentive.reward_value >= 50) ||
+        (nextIncentive.reward_type === "fixed_amount_off" && nextIncentive.reward_value >= 50_000))
+    ) {
+      elevate(
+        "high",
+        `incentive_program offers a large ${nextIncentive.reward_type} reward (${nextIncentive.reward_value})`,
+      );
+    }
+    if (curIncentive.require_media && !nextIncentive.require_media) {
+      elevate("high", "incentive_program stops requiring media");
+    }
+    if (
+      curIncentive.min_order_cents !== null &&
+      (nextIncentive.min_order_cents === null ||
+        nextIncentive.min_order_cents < curIncentive.min_order_cents)
+    ) {
+      elevate("high", "incentive_program lowers or clears min_order_cents");
+    }
+    if (
+      nextIncentive.expires_in_days > 90 &&
+      nextIncentive.expires_in_days > curIncentive.expires_in_days
+    ) {
+      elevate(
+        "high",
+        `incentive_program extends expires_in_days to ${nextIncentive.expires_in_days}`,
+      );
+    }
+  }
+
+  const curRequest = current.resources.request_policy;
+  const nextRequest = effective.resources.request_policy;
+  if (
+    curRequest.consent_mode === "subscribed_only" &&
+    nextRequest.consent_mode === "existing_customer_optout"
+  ) {
+    elevate("high", "request_policy weakens consent_mode to existing_customer_optout");
+  }
+  if (nextRequest.dedup_window_days < curRequest.dedup_window_days) {
+    elevate(
+      "high",
+      `request_policy lowers dedup_window_days from ${curRequest.dedup_window_days} to ${nextRequest.dedup_window_days}`,
+    );
+  }
+  if (curRequest.delay_days > 0 && nextRequest.delay_days === 0) {
+    elevate("high", "request_policy lowers delay_days to 0");
+  }
+
+  if (nextPolicy.decision_sla_hours > curPolicy.decision_sla_hours) {
+    elevate(
+      "high",
+      `publish_policy extends decision_sla_hours from ${curPolicy.decision_sla_hours} to ${nextPolicy.decision_sla_hours}`,
+    );
+  }
+
+  const membersByGroup = (doc: ReviewsConfigDocumentV1) =>
+    new Map(
+      doc.resources.product_review_groups.map((group) => [
+        group.group_key,
+        canonicalJson(group.members.map((member) => member.product_id).toSorted(compareCodeUnits)),
+      ]),
+    );
+  const curMembers = membersByGroup(current);
+  const nextMembers = membersByGroup(effective);
+  const empty = canonicalJson([]);
+  const regrouped = [...new Set([...curMembers.keys(), ...nextMembers.keys()])].filter(
+    (key) => (curMembers.get(key) ?? empty) !== (nextMembers.get(key) ?? empty),
+  );
+  if (regrouped.length > 0) {
+    elevate(
+      "high",
+      `product_review_groups membership changes in ${regrouped.toSorted(compareCodeUnits).join(", ")}`,
+    );
+  }
+
   return { level, reasons };
 }
 
@@ -2497,6 +2540,8 @@ export function diffReviewsConfigV1(
   options: {
     readonly prune?: boolean;
     readonly overlay?: Record<string, unknown> | null;
+    /** Binds the plan hash to one tenant, so an approval cannot be replayed on another. */
+    readonly tenantId?: string;
   } = {},
 ): ReviewsConfigDiffPlan {
   const prune = options.prune === true;
@@ -2577,6 +2622,7 @@ export function diffReviewsConfigV1(
     canonicalJson({
       schema: REVIEWS_CONFIG_SCHEMA_ID,
       schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+      ...(options.tenantId !== undefined ? { tenant_id: options.tenantId } : {}),
       base_revision,
       desired_revision,
       prune,
@@ -2781,7 +2827,7 @@ export function getReviewsConfigJsonSchema() {
                 type: "string",
                 enum: ["percentage_off", "fixed_amount_off", "free_shipping"],
               },
-              reward_value: { type: "integer", minimum: 0, maximum: 10_000_000 },
+              reward_value: { type: "integer", minimum: 0, maximum: MAX_FIXED_AMOUNT_OFF_CENTS },
               currency_code: { type: ["string", "null"], pattern: "^[A-Z]{3}$" },
               min_order_cents: { type: ["integer", "null"], minimum: 0 },
               code_prefix: { type: "string", pattern: "^[A-Z0-9]{2,12}$" },
@@ -2789,6 +2835,12 @@ export function getReviewsConfigJsonSchema() {
               require_media: { type: "boolean" },
               disclosure_text: { type: "string", minLength: 8, maxLength: 240 },
             },
+            if: {
+              required: ["reward_type"],
+              properties: { reward_type: { const: "percentage_off" } },
+            },
+            // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
+            then: { properties: { reward_value: { maximum: MAX_PERCENTAGE_OFF } } },
           },
           product_review_groups: {
             type: "array",

@@ -44,6 +44,11 @@ export interface IntegrityReport {
   };
   readonly sampleRecommended: boolean;
   readonly reasons: readonly IntegrityReason[];
+  /**
+   * True when either group has fewer decided reviews than `minSample`. Both groups and the gaps
+   * then read as empty, so a small bucket cannot reveal how individual ratings were decided.
+   */
+  readonly countsRedacted: boolean;
 }
 
 const DEFAULTS = { minSample: 20, shareGap: 0.15, timeRatio: 2 } as const;
@@ -103,7 +108,7 @@ export function computeIntegrity(
   rows: readonly IntegrityRow[],
   options: IntegrityOptions = {},
 ): IntegrityReport {
-  const live = rows.filter((row) => !row.erased);
+  const live = rows.filter((row) => !row.erased && row.firstDecisionAt !== null);
   return computeIntegrityFromGroups(
     stats(live.filter((row) => row.rating <= 3)),
     stats(live.filter((row) => row.rating >= 4)),
@@ -111,36 +116,58 @@ export function computeIntegrity(
   );
 }
 
+const REDACTED_GROUP: GroupStats = {
+  total: 0,
+  decided: 0,
+  publishedShare: null,
+  autoPublishShare: null,
+  medianDecisionMs: null,
+};
+
 export function computeIntegrityFromGroups(
   low: GroupStats,
   high: GroupStats,
   options: IntegrityOptions = {},
 ): IntegrityReport {
   const { minSample, shareGap, timeRatio } = { ...DEFAULTS, ...options };
+  if (low.decided < minSample || high.decided < minSample) {
+    return {
+      low: REDACTED_GROUP,
+      high: REDACTED_GROUP,
+      gaps: { publishedShare: null, autoPublishShare: null, medianDecisionMs: null },
+      sampleRecommended: false,
+      reasons: [],
+      countsRedacted: true,
+    };
+  }
   const gaps = {
     publishedShare: gap(high.publishedShare, low.publishedShare),
     autoPublishShare: gap(high.autoPublishShare, low.autoPublishShare),
     medianDecisionMs: gap(high.medianDecisionMs, low.medianDecisionMs),
   };
 
-  const enough = low.decided >= minSample && high.decided >= minSample;
   const reasons: IntegrityReason[] = [];
-  if (enough) {
-    if (gaps.publishedShare !== null && Math.abs(gaps.publishedShare) > shareGap) {
-      reasons.push("published_share_gap");
-    }
-    if (gaps.autoPublishShare !== null && Math.abs(gaps.autoPublishShare) > shareGap) {
-      reasons.push("auto_publish_share_gap");
-    }
-    const [a, b] = [low.medianDecisionMs, high.medianDecisionMs];
-    if (
-      a !== null &&
-      b !== null &&
-      Math.min(a, b) > 0 &&
-      Math.max(a, b) / Math.min(a, b) > timeRatio
-    ) {
-      reasons.push("decision_time_gap");
-    }
+  if (gaps.publishedShare !== null && Math.abs(gaps.publishedShare) > shareGap) {
+    reasons.push("published_share_gap");
   }
-  return { low, high, gaps, sampleRecommended: reasons.length > 0, reasons };
+  if (gaps.autoPublishShare !== null && Math.abs(gaps.autoPublishShare) > shareGap) {
+    reasons.push("auto_publish_share_gap");
+  }
+  const [a, b] = [low.medianDecisionMs, high.medianDecisionMs];
+  if (
+    a !== null &&
+    b !== null &&
+    Math.min(a, b) > 0 &&
+    Math.max(a, b) / Math.min(a, b) > timeRatio
+  ) {
+    reasons.push("decision_time_gap");
+  }
+  return {
+    low,
+    high,
+    gaps,
+    sampleRecommended: reasons.length > 0,
+    reasons,
+    countsRedacted: false,
+  };
 }

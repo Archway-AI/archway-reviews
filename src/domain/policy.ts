@@ -1,3 +1,5 @@
+import { ReviewError } from "./errors.ts";
+import { assertSafeJsonStructure } from "./json-structure.ts";
 import { err, ok, type Result } from "./result.ts";
 import { FLAG_CHECKS, type FlagCheck } from "./screening.ts";
 
@@ -43,20 +45,37 @@ function names(text: string): boolean {
     .some((token) => FORBIDDEN.has(token));
 }
 
-/** Paths of every key or string value that names a forbidden signal, at any depth. */
+export const MAX_SIGNAL_FINDINGS = 100;
+
+/**
+ * Paths of every key or string value that names a forbidden signal, at any depth, in document
+ * order and at most `MAX_SIGNAL_FINDINGS` of them.
+ */
 export function findForbiddenSignals(input: unknown, path = ""): string[] {
-  if (typeof input === "string") return path !== "" && names(input) ? [path] : [];
-  if (Array.isArray(input)) {
-    return input.flatMap((item, index) => findForbiddenSignals(item, `${path}[${index}]`));
+  const safe = assertSafeJsonStructure(input);
+  if (!safe.ok) throw new ReviewError("policy_invalid", { issues: [safe.issue.message] });
+  const found: string[] = [];
+  const stack: { readonly value: unknown; readonly path: string; readonly keyNamed: boolean }[] = [
+    { value: input, path, keyNamed: false },
+  ];
+  while (stack.length > 0 && found.length < MAX_SIGNAL_FINDINGS) {
+    const { value, path: here, keyNamed } = stack.pop()!;
+    if (keyNamed) found.push(here);
+    if (typeof value === "string") {
+      if (!keyNamed && here !== "" && names(value)) found.push(here);
+      continue;
+    }
+    const children: (typeof stack)[number][] = Array.isArray(value)
+      ? value.map((item, index) => ({ value: item, path: `${here}[${index}]`, keyNamed: false }))
+      : typeof value === "object" && value !== null
+        ? Object.entries(value).map(([key, item]) => {
+            const child = here === "" ? key : `${here}.${key}`;
+            return { value: item, path: child, keyNamed: names(key) };
+          })
+        : [];
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]!);
   }
-  if (typeof input === "object" && input !== null) {
-    return Object.entries(input).flatMap(([key, value]) => {
-      const here = path === "" ? key : `${path}.${key}`;
-      const inner = findForbiddenSignals(value, here);
-      return names(key) && !inner.includes(here) ? [here, ...inner] : inner;
-    });
-  }
-  return [];
+  return found;
 }
 
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -68,6 +87,8 @@ function positiveInt(value: unknown, max: number): value is number {
 
 /** The boundary for a policy version. The lint on forbidden signals runs first. */
 export function parsePublishPolicy(input: unknown): Result<PublishPolicyConfig, PolicyError> {
+  const safe = assertSafeJsonStructure(input);
+  if (!safe.ok) return err({ code: "policy_invalid", issues: [safe.issue.message] });
   const paths = findForbiddenSignals(input);
   if (paths.length > 0) return err({ code: "policy_names_forbidden_signal", paths });
 

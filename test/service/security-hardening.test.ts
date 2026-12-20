@@ -1878,9 +1878,10 @@ describe("PR #16 security audit hardening suite", () => {
       await import("../../src/domain/s2s-auth.ts");
     const tenantId = randomUUID();
     const sent = tenantId.toUpperCase();
-    expect(parseAdminIdentity({ tenantId: sent, actorId: "lead-1", role: "lead" })?.tenantId).toBe(
-      tenantId,
-    );
+    expect(
+      parseAdminIdentity({ tenantId: sent, actorId: "lead-1", actorKind: "person", role: "lead" })
+        ?.tenantId,
+    ).toBe(tenantId);
     const request = {
       secret: "s2s-test-signing-input",
       timestamp: 1_700_000_000,
@@ -1888,6 +1889,7 @@ describe("PR #16 security audit hardening suite", () => {
       pathnameAndQuery: "/admin/reviews",
       tenantId: sent,
       actorId: "lead-1",
+      actorKind: "person" as const,
       role: "lead" as const,
       rawBody: "{}",
     };

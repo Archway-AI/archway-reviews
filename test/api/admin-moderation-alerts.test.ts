@@ -88,8 +88,7 @@ describe("GET /v1/admin/moderation/alerts", () => {
       rawBody: "",
       tenantId: tenant,
       actorId,
-      actorKind,
-      role,
+      ...(actorKind === "agent" ? { actorKind, role: "agent" as const } : { actorKind, role }),
     });
     return app(
       new Request(APP + path, {
@@ -98,7 +97,7 @@ describe("GET /v1/admin/moderation/alerts", () => {
           "x-archway-tenant": tenant,
           "x-archway-actor": actorId,
           "x-archway-actor-kind": actorKind,
-          "x-archway-role": role,
+          "x-archway-role": actorKind === "agent" ? "agent" : role,
           "x-archway-admin-signature": signature,
         },
       }),
@@ -336,8 +335,7 @@ describe("MCP reviews_moderation_alerts", () => {
       rawBody: raw,
       tenantId: tenant,
       actorId,
-      actorKind,
-      role,
+      ...(actorKind === "agent" ? { actorKind, role: "agent" as const } : { actorKind, role }),
     });
     return (options.handler ?? app)(
       new Request(APP + path, {
@@ -348,7 +346,7 @@ describe("MCP reviews_moderation_alerts", () => {
           "x-archway-tenant": tenant,
           "x-archway-actor": actorId,
           "x-archway-actor-kind": actorKind,
-          "x-archway-role": role,
+          "x-archway-role": actorKind === "agent" ? "agent" : role,
           "x-archway-admin-signature": signature,
         },
         ...(raw ? { body: raw } : {}),

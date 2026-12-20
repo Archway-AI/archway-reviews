@@ -42,7 +42,7 @@ import { createPublicReadHandler } from "./public-read.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
 import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
-import { publicReadRateGate, type SharedRateLimit } from "./rate-limit.ts";
+import { adminRequestRateGate, publicReadRateGate, type SharedRateLimit } from "./rate-limit.ts";
 import { createSyndicationFeedHandler } from "./syndication-feed.ts";
 import { createAdminWebhooksAndBillingHandler } from "./webhooks-and-billing.ts";
 import { createWebhooksHandler, type WebhooksHandlerDeps } from "./webhooks.ts";
@@ -97,6 +97,11 @@ export interface ReviewsAppRouterDeps {
    * Default 600. 0 disables the limit.
    */
   readonly publicReadRateLimitPerMinute?: number;
+  /**
+   * Admin, Config-as-Code and MCP requests allowed per client IP per minute, counted before
+   * authentication. Default 600. 0 disables the limit.
+   */
+  readonly adminRateLimitPerMinute?: number;
   /** Enables `/v1/admin/syndication/*` (retail partner targets, deliveries, GSR eligibility). */
   readonly retailSyndicationDelivery?: RetailSyndicationDeliveryService;
   /** Enables `/v1/admin/shop-app/sync` and `/v1/admin/shop-app/ingest`. */
@@ -160,6 +165,11 @@ export function createReviewsAppHandler(
     () => deps.clock.now().getTime(),
   );
   const readLimited = limitPublicRead ? { limitPublicRead } : {};
+  const limitAdminRequest = adminRequestRateGate(
+    deps.adminRateLimitPerMinute ?? 600,
+    deps.sharedRateLimit,
+    () => deps.clock.now().getTime(),
+  );
   const publicRead = createPublicReadHandler({
     pool: deps.pool,
     ...readLimited,
@@ -185,6 +195,7 @@ export function createReviewsAppHandler(
   const adminProfile = createAdminProfileHandler({
     core: deps.core,
     authenticate: authenticateAdmin,
+    ...entitled,
   });
   const adminExperiments = createAdminExperimentsHandler({
     cro: deps.cro,
@@ -411,6 +422,8 @@ export function createReviewsAppHandler(
   return async (request) => {
     const path = new URL(request.url).pathname.replace(/\/+$/, "");
     if (!isAdminSurface(request.method, path)) return dispatch(request, path);
+    const limited = await limitAdminRequest?.(request);
+    if (limited) return withAdminHeaders(limited);
     const auth = await authenticateDetailed(request);
     authResults.set(request, auth);
     const structured = !auth.ok && (auth.status !== 401 || auth.error !== UNAUTHORIZED.error);

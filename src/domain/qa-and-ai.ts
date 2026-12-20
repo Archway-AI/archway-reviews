@@ -3,14 +3,33 @@ import { isLead, type Actor } from "./actor.ts";
 import { ReviewError } from "./errors.ts";
 import { isRecord } from "./policy.ts";
 import { lintMerchantReply } from "./reply-lint.ts";
+import { foldForChecks } from "./text-fold.ts";
 
 const HTML = /<\s*(?:\/?\s*[a-z]|!|\?)/i;
-const LINK = /(?:https?:\/\/|www\.|\[[^\]]+\]\([^)]+\))/i;
-const PHONE = /\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6}/u;
-const PHONE_GLOBAL = /\+?\p{Nd}(?:[\s().+/\p{Pd}]*\p{Nd}){6,}/gu;
+const BARE_DOMAIN_TLDS =
+  "com|net|org|io|co|ai|shop|store|xyz|info|biz|me|us|uk|ca|de|fr|au|gg|ly|link|click|site|online|app|dev|example";
+const LINK = new RegExp(
+  [
+    String.raw`https?:\/\/`,
+    String.raw`www\.`,
+    String.raw`\[[^\]\n]*\]\([^)\n]*\)`,
+    String.raw`^\s*\[[^\]\n]+\]:\s*<?(?:[a-z][a-z0-9+.-]*:|\/|www\.|\S+\.[a-z]{2,}\b)`,
+    String.raw`(?:^|[\s("'<])\/\/[a-z0-9]`,
+    String.raw`\b(?:javascript|vbscript|mailto|tel|ftp):`,
+    String.raw`\bdata:[a-z]+\/`,
+    String.raw`\b[a-z0-9-]{2,}\.(?:${BARE_DOMAIN_TLDS})\b`,
+  ].join("|"),
+  "im",
+);
+const PHONE = /\p{Nd}(?:[\s().+/\p{Pd}\u2212]*\p{Nd}){6}/u;
+const PHONE_GLOBAL = /\+?\p{Nd}(?:[\s().+/\p{Pd}\u2212]*\p{Nd}){6,}/gu;
 
-function normalizeForChecks(text: string): string {
-  return text.normalize("NFKC").replace(/\p{Cf}/gu, "");
+/** NFKC without format characters or combining marks on non-letters, which split digit runs. */
+function normalizeForRedaction(text: string): string {
+  return text
+    .normalize("NFKC")
+    .replace(/\p{Cf}/gu, "")
+    .replace(/(?<![\p{L}\p{M}])\p{M}+/gu, "");
 }
 
 function isEmailToken(token: string): boolean {
@@ -72,13 +91,13 @@ export function safeText(raw: unknown, min: number, max: number, multiline = fal
     invalid("invalid_text");
   const text = raw.trim();
   if (text.length < min || text.length > max) invalid("text_length");
-  if (containsEmail(normalizeForChecks(text))) invalid("email_not_allowed");
+  if (containsEmail(foldForChecks(text))) invalid("email_not_allowed");
   return text;
 }
 
 /** Strips emails and phone-like digit sequences before sending review text to an external AI model. */
 export function redactPiiForAi(text: string): string {
-  return redactEmailsLinear(normalizeForChecks(text)).replace(PHONE_GLOBAL, "[redacted]");
+  return redactEmailsLinear(normalizeForRedaction(text)).replace(PHONE_GLOBAL, "[redacted]");
 }
 
 export function validateQuestionBody(raw: unknown): string {
@@ -176,7 +195,7 @@ function aiText(
   kind: "summary" | "draft" | "model" = "summary",
 ): string {
   const text = safeText(raw, min, max, kind === "draft");
-  const normalized = normalizeForChecks(text);
+  const normalized = foldForChecks(text);
   if (HTML.test(normalized)) invalid("html_not_allowed");
   if (LINK.test(normalized)) invalid("url_not_allowed");
   if (kind !== "model" && PHONE.test(normalized)) invalid("phone_not_allowed");
@@ -208,12 +227,18 @@ export function validateBalancedAiSummary(
   )
     invalid("invalid_distribution");
   if (!isRecord(output)) invalid("invalid_summary");
-  return {
+  const summary = {
     summaryText: aiText(output.summaryText, 20, 800),
     positiveThemes: validateThemes(output.positiveThemes, positiveCount),
     criticalThemes: validateThemes(output.criticalThemes, criticalCount),
     modelId: aiText(output.modelId, 1, 256, "model"),
   };
+  const hits = [summary.summaryText, ...summary.positiveThemes, ...summary.criticalThemes].flatMap(
+    (text) => lintMerchantReply(text).hits,
+  );
+  if (hits.length > 0)
+    throw new ReviewError("invalid_content", { reason: "summary_lint_blocked", hits });
+  return summary;
 }
 
 export function validateAiDraftReply(raw: unknown) {

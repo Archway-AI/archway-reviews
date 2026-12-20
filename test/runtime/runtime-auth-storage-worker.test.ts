@@ -42,6 +42,7 @@ const fields = {
   timestamp,
   tenantId,
   actorId: lead.id,
+  actorKind: "person",
   role: "lead",
   rawBody: "",
 } as const;
@@ -131,7 +132,17 @@ describe("admin authentication", () => {
     expect(await authenticate(request(bearer()))).toEqual({ tenantId, actor: lead });
     expect(
       await authenticate(
-        request(bearer({ actor_kind: "agent", aud: ["other", oauth.audience] }, true)),
+        request(
+          bearer(
+            {
+              actor_kind: "agent",
+              role: undefined,
+              aud: ["other", oauth.audience],
+              azp: "agent-app",
+            },
+            true,
+          ),
+        ),
       ),
     ).toEqual({ tenantId, actor: { kind: "agent", id: lead.id } });
     for (const claims of [
@@ -338,6 +349,7 @@ it("serves health, readiness, discovery and both admin credentials on a real lis
       (
         await get(path, {
           "X-Archway-Actor": lead.id,
+          "X-Archway-Actor-Kind": "person",
           "X-Archway-Role": lead.role,
           "X-Archway-Tenant": id,
           "X-Archway-Timestamp": String(timestamp),
