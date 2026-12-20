@@ -8,7 +8,7 @@ compliance: ftc-16-cfr-465-neutral
 
 Hi {{ customer_first_name }},
 
-Thank you for shopping with {{ brand_name }}. We would appreciate your honest feedback on the items from order {{ order_number }} — whether it is 1 star or 5 stars, every genuine review helps other shoppers decide.
+Thank you for shopping with {{ brand_name }}. We would appreciate your honest feedback on the items from order {{ order_number }}. Whether it is 1 star or 5 stars, every genuine review helps other shoppers decide.
 
 {% for item in line_items %}
 - **{{ item.title }}**: [Share your honest review]({{ item.review_url }})

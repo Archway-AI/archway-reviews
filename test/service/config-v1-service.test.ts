@@ -618,7 +618,7 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
       }),
     );
     expect(exportRes.status).toBe(200);
-    expect(exportRes.headers.get("cache-control")).toBe("no-store");
+    expect(exportRes.headers.get("cache-control")).toBe("private, no-store");
     const exported = (await exportRes.json()) as {
       revision: string;
       content_sha256: string;

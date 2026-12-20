@@ -20,9 +20,10 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import pg from "pg";
-import { createReviewsAppHandler, type ReviewsAppRouterDeps } from "../api/app.ts";
+import { createReviewsAppHandler, isAdminSurface, type ReviewsAppRouterDeps } from "../api/app.ts";
 import type { SharedRateLimit } from "../api/rate-limit.ts";
 import { createAdminAuthenticator, createProtectedResourceHandler } from "../api/auth.ts";
+import { applyAdminResponseHeaders, hardenNodeHttpServer } from "../api/console-auth.ts";
 import { createHostOAuthHandler } from "../api/host-oauth.ts";
 import { isMediaUploadPath } from "../api/collection.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
@@ -259,6 +260,13 @@ function isPublicQuestionPost(path: string): boolean {
   return /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path);
 }
 
+function setAdminHeaders(res: ServerResponse) {
+  const headers = new Headers();
+  const vary = res.getHeader("vary");
+  if (vary !== undefined) headers.set("vary", String(vary));
+  applyAdminResponseHeaders(headers).forEach((value, name) => res.setHeader(name, value));
+}
+
 export function createNodeReviewsServer(deps: ServerDeps) {
   const app = createReviewsAppHandler(deps);
   const metadata = createProtectedResourceHandler(deps.protectedResource);
@@ -301,6 +309,14 @@ export function createNodeReviewsServer(deps: ServerDeps) {
         (request.method === "POST" && isPublicQuestionPost(path)),
     };
   }
+  function isAdminRequest(req: IncomingMessage): boolean {
+    const target = req.url ?? "/";
+    let pathname = target.split("?")[0] ?? "/";
+    try {
+      pathname = new URL(target, origin).pathname;
+    } catch {}
+    return isAdminSurface(req.method ?? "GET", pathname);
+  }
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const input = await toRequest(req, origin, deps.trustProxyHops);
     const { path, response, allowAnyOrigin } =
@@ -310,6 +326,7 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     const unreadStream = !req.readableEnded && !(input instanceof Request && declaresNoBody(req));
     res.statusCode = response.status;
     response.headers.forEach((value, name) => res.setHeader(name, value));
+    if (isAdminRequest(req)) setAdminHeaders(res);
     if (allowAnyOrigin && !res.hasHeader("access-control-allow-origin")) {
       res.setHeader("access-control-allow-origin", "*");
     }
@@ -347,12 +364,13 @@ export function createNodeReviewsServer(deps: ServerDeps) {
   const server = createServer((req, res) => {
     handle(req, res).catch(() => {
       if (res.headersSent) res.destroy();
-      else res.writeHead(500, { connection: "close" }).end();
+      else {
+        if (isAdminRequest(req)) setAdminHeaders(res);
+        res.writeHead(500, { connection: "close" }).end();
+      }
     });
   });
-  server.headersTimeout = 10_000;
-  server.requestTimeout = 30_000;
-  server.keepAliveTimeout = 5_000;
+  hardenNodeHttpServer(server);
   server.maxHeadersCount = 64;
   server.maxConnections = 1000;
   return {
@@ -395,6 +413,7 @@ interface Adapters {
   videoWebhookSecrets?: Partial<Record<VideoProcessorAdapter["provider"], string>>;
   /** Holds per-IP public limits across worker processes. Default: per process. */
   sharedRateLimit?: SharedRateLimit;
+  fetchConsoleJwks?: (url: string) => Promise<unknown>;
 }
 
 function extractResendTenantHint(rawBody: Uint8Array): {
@@ -512,6 +531,17 @@ export function composeReviewsApp(
   adapters: Adapters = {},
 ) {
   const { keyring, appBaseUrl, senderHmacSecret, media, oauth, shopify, commerce } = config;
+  const { consoleOidc, consoleS2s } = config;
+  const authenticateAdmin = createAdminAuthenticator({
+    clock,
+    ...(config.adminHmacSecret ? { adminHmacSecret: config.adminHmacSecret } : {}),
+    ...(oauth ? { oauth } : {}),
+    ...(consoleOidc ? { consoleOidc } : {}),
+    ...(adapters.fetchConsoleJwks
+      ? { consoleOidcOptions: { fetchJwks: adapters.fetchConsoleJwks } }
+      : {}),
+    ...(consoleS2s ? { consoleS2s } : {}),
+  });
   const common = { pool, clock, keyring };
   const custody = adapters.custody ?? createPostgresTokenCustody({ pool, keyring, clock });
   const configuredAi = config.ai ? createAiProviders(config.ai) : undefined;
@@ -1140,14 +1170,13 @@ export function composeReviewsApp(
     ...(Object.keys(webhooks).length ? { webhooks } : {}),
     host: config.host,
     port: config.port,
-    authenticateAdmin: createAdminAuthenticator({
-      clock,
-      ...(config.adminHmacSecret ? { adminHmacSecret: config.adminHmacSecret } : {}),
-      ...(oauth ? { oauth } : {}),
-    }),
+    authenticateAdmin,
     protectedResource: {
       resourceUrl: appBaseUrl,
-      authorizationServers: oauth ? [oauth.issuer] : [],
+      authorizationServers: [
+        ...(oauth ? [oauth.issuer] : []),
+        ...(consoleOidc ? [consoleOidc.issuer] : []),
+      ],
       scopesSupported: [],
     },
     async resolveCheckoutTenant(request: Request) {

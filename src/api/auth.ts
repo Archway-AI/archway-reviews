@@ -8,6 +8,18 @@ import {
   type ProtectedResourceConfig,
 } from "../domain/s2s-auth.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
+import {
+  createConsoleOidcVerifier,
+  createConsoleS2sAuthenticator,
+  extractBearerToken,
+  hasConsoleS2sCredential,
+  rejectDualCredentials,
+  UNAUTHORIZED,
+  type AdminAuthResult,
+  type ConsoleOidcConfig,
+  type ConsoleOidcVerifierOptions,
+  type ConsoleS2sOptions,
+} from "./console-auth.ts";
 
 interface OAuthOptions {
   readonly issuer: string;
@@ -22,6 +34,9 @@ interface AdminOptions {
   readonly adminHmacSecret?: string;
   readonly maxSkewSeconds?: number;
   readonly oauth?: OAuthOptions;
+  readonly consoleOidc?: ConsoleOidcConfig;
+  readonly consoleOidcOptions?: Omit<ConsoleOidcVerifierOptions, "clock">;
+  readonly consoleS2s?: ConsoleS2sOptions;
 }
 
 function keyLoader(config: OAuthOptions, clock: Clock) {
@@ -126,38 +141,79 @@ function bearerVerifier(config: OAuthOptions, clock: Clock) {
   };
 }
 
-export function createAdminAuthenticator(options: AdminOptions) {
+function known(context: AdminAuthContext | null): AdminAuthResult {
+  return context ? { ok: true, context } : UNAUTHORIZED;
+}
+
+export function createDetailedAdminAuthenticator(options: AdminOptions) {
   const bearer = options.oauth && bearerVerifier(options.oauth, options.clock);
-  return async (request: Request): Promise<AdminAuthContext | null> => {
+  const consoleOidc =
+    options.consoleOidc &&
+    createConsoleOidcVerifier(options.consoleOidc, {
+      ...options.consoleOidcOptions,
+      clock: options.clock,
+    });
+  const consoleS2s =
+    options.consoleS2s && createConsoleS2sAuthenticator(options.consoleS2s, options.clock);
+
+  return async (request: Request): Promise<AdminAuthResult> => {
     try {
       const headers = request.headers;
+      const dual = rejectDualCredentials(headers);
+      if (dual) return dual;
+      if (hasConsoleS2sCredential(headers)) {
+        return consoleS2s ? await consoleS2s(request) : UNAUTHORIZED;
+      }
       const authorization = headers.get("authorization");
+      if (authorization !== null) {
+        if (consoleOidc) {
+          const token = extractBearerToken(headers);
+          if (!token) return UNAUTHORIZED;
+          const verified = await consoleOidc(token);
+          if (!verified.ok) return verified;
+          const { tenantId, actor, localRole } = verified.principal;
+          return {
+            ok: true,
+            context: { tenantId, actor: { kind: "person", id: actor, role: localRole } },
+          };
+        }
+        return known(bearer ? await bearer(authorization) : null);
+      }
       const signature = headers.get("x-archway-admin-signature");
-      if (authorization !== null)
-        return bearer && signature === null ? await bearer(authorization) : null;
       const stamp = headers.get("x-archway-timestamp");
       if (!options.adminHmacSecret || !signature || !stamp || !/^(0|[1-9]\d*)$/.test(stamp))
-        return null;
+        return UNAUTHORIZED;
       const url = new URL(request.url);
-      return verifyAdminS2SRequest({
-        secret: options.adminHmacSecret,
-        signature,
-        timestamp: Number(stamp),
-        method: request.method,
-        pathnameAndQuery: url.pathname + url.search,
-        tenantId: headers.get("x-archway-tenant"),
-        actorId: headers.get("x-archway-actor"),
-        actorKind: headers.get("x-archway-actor-kind") ?? undefined,
-        role: headers.get("x-archway-role"),
-        rawBody: new Uint8Array(await request.clone().arrayBuffer()),
-        now: options.clock.now(),
-        maxSkewSeconds: options.maxSkewSeconds ?? 300,
-      });
+      return known(
+        verifyAdminS2SRequest({
+          secret: options.adminHmacSecret,
+          signature,
+          timestamp: Number(stamp),
+          method: request.method,
+          pathnameAndQuery: url.pathname + url.search,
+          tenantId: headers.get("x-archway-tenant"),
+          actorId: headers.get("x-archway-actor"),
+          actorKind: headers.get("x-archway-actor-kind") ?? undefined,
+          role: headers.get("x-archway-role"),
+          rawBody: new Uint8Array(await request.clone().arrayBuffer()),
+          now: options.clock.now(),
+          maxSkewSeconds: options.maxSkewSeconds ?? 300,
+        }),
+      );
     } catch {
       // Malformed credentials and unavailable verification keys both deny access.
-      return null;
+      return UNAUTHORIZED;
     }
   };
+}
+
+export function createAdminAuthenticator(options: AdminOptions) {
+  const detailed = createDetailedAdminAuthenticator(options);
+  const authenticate = async (request: Request): Promise<AdminAuthContext | null> => {
+    const result = await detailed(request);
+    return result.ok ? result.context : null;
+  };
+  return Object.assign(authenticate, { detailed });
 }
 
 export function createProtectedResourceHandler(config: ProtectedResourceConfig) {

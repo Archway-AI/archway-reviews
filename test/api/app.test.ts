@@ -225,7 +225,7 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     expect((await call(path, { tenant, as: "agent" })).status).toBe(403);
     const response = await call(path, { tenant, as: "moderator" });
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(await response.json()).toMatchObject({
       low: { total: 1, publishedShare: 1 },
       high: { total: 0 },

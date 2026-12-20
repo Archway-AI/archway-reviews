@@ -122,7 +122,7 @@ describe("GET /v1/admin/moderation/alerts", () => {
     async (role) => {
       const response = await get("", role);
       expect(response.status).toBe(200);
-      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
       const body = (await response.json()) as { alerts: AlertJson[] };
       expect(Object.keys(body)).toEqual(["alerts"]);
       expect(body.alerts[0]).toMatchObject({ reviewId: waiting, kind: "flagged_day_3" });
@@ -144,7 +144,7 @@ describe("GET /v1/admin/moderation/alerts", () => {
   it("serves an agent the same alerts as a person, and nothing a person does not see", async () => {
     const asAgent = await get("", "moderator", tenantId, "agent");
     expect(asAgent.status).toBe(200);
-    expect(asAgent.headers.get("cache-control")).toBe("no-store");
+    expect(asAgent.headers.get("cache-control")).toBe("private, no-store");
     const body = (await asAgent.json()) as { alerts: AlertJson[] };
     expect(body.alerts).toHaveLength(4);
     expect(body.alerts).toEqual(await alerts(""));

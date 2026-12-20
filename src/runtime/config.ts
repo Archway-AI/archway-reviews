@@ -1,5 +1,12 @@
 import { parseDeployment } from "@archwayai/host-kit";
 import { isIP } from "node:net";
+import {
+  assertUnambiguousAdminAuthMode,
+  decodeCanonicalBase64Secret,
+  parseConsoleStoreBindingsJson,
+  validateConsoleOidcConfig,
+  type ConsoleStoreBinding,
+} from "../api/console-auth.ts";
 import { derivedKeyring, MIN_MASTER_BYTES } from "../domain/keyring.ts";
 import { isUuid } from "../domain/uuid.ts";
 import {
@@ -13,6 +20,12 @@ import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purg
 import { DEFAULT_ADMIN_API_VERSION, parseWebEndpoint } from "../service/host-rating-adapters.ts";
 
 const MAX_PROXY_HOPS = 10;
+const STANDALONE_ADMIN_AUTH_ENV_KEYS = [
+  "ADMIN_HMAC_SECRET",
+  "OAUTH_ISSUER_URL",
+  "OAUTH_JWKS_URL",
+  "OAUTH_AUDIENCE",
+];
 const LOOPBACK_DB_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
 const TLS_SSL_MODES = ["require", "verify-ca", "verify-full"];
 const PLACEHOLDER_SECRET = /^(?:REPLACE_WITH_|CHANGE_ME)/i;
@@ -301,6 +314,60 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     }
     return secrets;
   }
+  function parseAdminAuthConfig() {
+    const mode = assertUnambiguousAdminAuthMode(env, STANDALONE_ADMIN_AUTH_ENV_KEYS);
+    let consoleOidc: ReturnType<typeof validateConsoleOidcConfig> | undefined;
+    if (mode === "off") {
+      const stray = Object.keys(env).find(
+        (key) =>
+          key.startsWith("CONSOLE_OIDC_") &&
+          key !== "CONSOLE_OIDC_ENABLED" &&
+          env[key] !== undefined,
+      );
+      if (stray) invalid(`${stray} (CONSOLE_OIDC_ENABLED is not true)`);
+    } else {
+      consoleOidc = validateConsoleOidcConfig(env, {
+        allowLoopbackHttp: !production && env.CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP === "true",
+        storeScope: "required",
+        allowedActorKinds: ["person"],
+        allowedRoles: ["owner", "admin", "member"],
+        roleMap: { owner: "lead", admin: "lead", member: "moderator" },
+      });
+    }
+    const consoleS2s = consoleS2sConfig(consoleOidc?.bindings);
+    const oauth = ["OAUTH_ISSUER_URL", "OAUTH_JWKS_URL", "OAUTH_AUDIENCE"].some(
+      (k) => env[k] !== undefined,
+    )
+      ? {
+          issuer: webUrl("OAUTH_ISSUER_URL"),
+          jwksUrl: webUrl("OAUTH_JWKS_URL"),
+          audience: required("OAUTH_AUDIENCE"),
+        }
+      : undefined;
+    return { consoleOidc, consoleS2s, oauth };
+  }
+  function consoleS2sConfig(oidcBindings: readonly ConsoleStoreBinding[] | undefined) {
+    if (env.CONSOLE_S2S_SECRET === undefined) {
+      if (env.CONSOLE_S2S_STORE_BINDINGS_JSON !== undefined)
+        invalid("CONSOLE_S2S_STORE_BINDINGS_JSON (CONSOLE_S2S_SECRET is not set)");
+      return undefined;
+    }
+    const s2sSecret = decodeCanonicalBase64Secret(credential("CONSOLE_S2S_SECRET"));
+    if (!s2sSecret) invalid("CONSOLE_S2S_SECRET");
+    let bindings = oidcBindings;
+    if (env.CONSOLE_S2S_STORE_BINDINGS_JSON !== undefined) {
+      try {
+        bindings = parseConsoleStoreBindingsJson(env.CONSOLE_S2S_STORE_BINDINGS_JSON);
+      } catch {
+        invalid("CONSOLE_S2S_STORE_BINDINGS_JSON");
+      }
+    }
+    if (!bindings && production)
+      invalid(
+        "CONSOLE_S2S_STORE_BINDINGS_JSON (or CONSOLE_OIDC_STORE_BINDINGS_JSON) in production",
+      );
+    return { secret: s2sSecret, ...(bindings ? { bindings } : {}) };
+  }
   const cdnPurge = cdnConfig();
   if (cdnPurge) validateCdnPurgeConfig(cdnPurge);
   const storefrontRevalidate =
@@ -359,15 +426,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     invalid("DATABASE_URL (sslmode)");
   const host = env.HOST === undefined ? "0.0.0.0" : required("HOST");
   if (!isIP(host) && !/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*$/.test(host)) invalid("HOST");
-  const oauth = ["OAUTH_ISSUER_URL", "OAUTH_JWKS_URL", "OAUTH_AUDIENCE"].some(
-    (k) => env[k] !== undefined,
-  )
-    ? {
-        issuer: webUrl("OAUTH_ISSUER_URL"),
-        jwksUrl: webUrl("OAUTH_JWKS_URL"),
-        audience: required("OAUTH_AUDIENCE"),
-      }
-    : undefined;
+  const { consoleOidc, consoleS2s, oauth } = parseAdminAuthConfig();
   const media = ["ENDPOINT", "BUCKET", "REGION", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"].some(
     (k) => env["MEDIA_S3_" + k] !== undefined,
   )
@@ -390,6 +449,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   }
   if (!flag("ALLOW_IN_MEMORY_MEDIA") && !media && production)
     invalid("MEDIA_S3_* (or ALLOW_IN_MEMORY_MEDIA=true)");
+  const httpWorkers = number("HTTP_WORKERS", 1, 32);
+  if (consoleS2s && httpWorkers > 1) invalid("CONSOLE_S2S_SECRET (requires HTTP_WORKERS=1)");
   return {
     databaseUrl,
     databasePoolMax: number("DATABASE_POOL_MAX", 20, 100),
@@ -419,10 +480,12 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       ? { adminHmacSecret: secret("ADMIN_HMAC_SECRET") }
       : {}),
     ...(oauth ? { oauth } : {}),
+    ...(consoleOidc ? { consoleOidc } : {}),
+    ...(consoleS2s ? { consoleS2s } : {}),
     media,
     workerIntervalMs: number("WORKER_INTERVAL_MS", 60000, 2147483647),
     backgroundWorker: !flag("REVIEWS_DISABLE_BACKGROUND_WORKER"),
-    httpWorkers: number("HTTP_WORKERS", 1, 32),
+    httpWorkers,
     publicReadRateLimitPerMinute: number("PUBLIC_READ_RATE_LIMIT_PER_MINUTE", 600, 100_000, 0),
   };
 }

@@ -1307,7 +1307,7 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
       });
       expect(previewRes.status).toBe(200);
       expect(previewRes.headers.get("content-type")).toBe("image/png");
-      expect(previewRes.headers.get("cache-control")).toBe("no-store");
+      expect(previewRes.headers.get("cache-control")).toBe("private, no-store");
       expect(previewRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
       const previewBytes = Buffer.from(await previewRes.arrayBuffer());
       expect(previewBytes.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
