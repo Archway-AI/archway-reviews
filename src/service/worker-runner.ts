@@ -115,6 +115,30 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       }
     }
 
+    function hasPendingCleanup(tenantId: string): Promise<boolean> {
+      return withTenantTransaction(deps.pool, tenantId, async (db) => {
+        const { rows } = await db.query<{ pending: boolean }>(
+          `select (
+             exists (select 1 from review where tenant_id = $1
+                     and (state <> 'erased' or scrubbed_at is null))
+             or exists (select 1 from outbox where tenant_id = $1 and done_at is null)
+             or exists (select 1 from media_deletion_outbox
+                        where tenant_id = $1 and done_at is null)
+             or exists (select 1 from review_media_video_cleanup
+                        where tenant_id = $1 and completed_at is null)
+             or exists (select 1 from review_media_video_asset
+                        where tenant_id = $1 and status <> 'deleted')
+             or exists (select 1 from retail_syndication_delivery
+                        where tenant_id = $1 and status in ('pending', 'failed'))
+             or exists (select 1 from incentive_issuance
+                        where tenant_id = $1 and revocation_pending = true)
+           ) as pending`,
+          [tenantId],
+        );
+        return rows[0]?.pending ?? true;
+      });
+    }
+
     const { requests } = deps;
     if (requests)
       summary.requestsProcessed =
@@ -126,11 +150,13 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         id: string;
         tenantUninstalled: boolean;
         redactPending: boolean;
+        redacted: boolean;
       }>(
         `select
            id,
            uninstalled_at is not null as "tenantUninstalled",
-           (redact_requested_at is not null and redacted_at is null) as "redactPending"
+           (redact_requested_at is not null and redacted_at is null) as "redactPending",
+           redacted_at is not null as "redacted"
          from tenant
          where ($1::uuid is null or id > $1)
          order by id limit $2`,
@@ -141,7 +167,8 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
     const tenants = page.rows.slice(0, TENANTS_PER_TICK);
     cursor = page.rows.length > TENANTS_PER_TICK ? (tenants.at(-1)?.id ?? null) : null;
 
-    for (const { id, tenantUninstalled, redactPending } of tenants) {
+    for (const { id, tenantUninstalled, redactPending, redacted } of tenants) {
+      if (redacted && !((await attempt("tenants", () => hasPendingCleanup(id))) ?? true)) continue;
       const hostActive = await attempt("install", () =>
         withTenantTransaction(deps.pool, id, async (db) => {
           const result = await db.query(

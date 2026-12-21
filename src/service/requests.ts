@@ -20,7 +20,7 @@ import { invitationDispatch } from "./invitation-dispatch.ts";
 import type { TenantEntitlements } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { emailHmac } from "../domain/email.ts";
+import { emailHmac, isSingleEmailAddress } from "../domain/email.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { requestTransition, type RequestExitReason } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
@@ -58,6 +58,7 @@ import {
 import { assertTenantActive, lockTenantState } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sender-stores.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 const WORKFLOW_SEND_REVIEW_REQUEST = "reviews.send_request";
 const DAY_MS = 86_400_000;
@@ -261,7 +262,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     marketingProvider: mailProvider,
     idempotencyStore: deps.idempotencyStore ?? createPgSendIdempotencyStore(pool, clock),
     feedbackDedupeStore: deps.feedbackDedupeStore ?? createPgFeedbackDedupeStore(pool, clock),
-    defaultUnsubscribeBaseUrl: `${appBaseUrl.replace(/\/+$/, "")}/v1/unsubscribe`,
+    defaultUnsubscribeBaseUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe`,
     now: () => clock.now().getTime(),
     ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
   };
@@ -550,6 +551,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           order.recipientEmailEncKeyId,
           order.recipientEmailEnc,
         );
+        if (!isSingleEmailAddress(toEmail)) {
+          return { ok: false as const, reason: "no_email" as RequestExitReason };
+        }
 
         if (
           !firstReq?.emailHmac ||
@@ -567,7 +571,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           { tenantId, requestId: firstRequestId, orderId },
           nowSec,
         );
-        const collectUrl = `${appBaseUrl.replace(/\/+$/, "")}/v1/collect/${linkToken}`;
+        const collectUrl = `${trimTrailingSlashes(appBaseUrl)}/v1/collect/${linkToken}`;
 
         const workspaceKey = deriveWorkspaceHmacKey(senderHmacSecret, tenantId);
         const senderEmailHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, toEmail);
@@ -605,7 +609,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           html: `<p>Share your review in one tap: <a href="${escapeHtml(collectUrl)}">Review your order</a></p><p>${escapeHtml(policy.postalAddress ?? "")}</p>`,
           text: `Share your review in one tap: ${collectUrl}\n\n${policy.postalAddress ?? ""}`,
           unsubscribeToken,
-          unsubscribeBaseUrl: `${appBaseUrl.replace(/\/+$/, "")}/v1/unsubscribe`,
+          unsubscribeBaseUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe`,
           hasMarketingConsent:
             policy.consentMode === "existing_customer_optout" ? true : order.hasMarketingConsent,
           consentScope: "marketing",
@@ -717,9 +721,11 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     async recordOrderCreated(tenantId, input) {
       const now = clock.now();
-      const hashed = input.email ? emailHmac(keyring, tenantId, input.email) : undefined;
-      const encrypted = input.email
-        ? encryptTenantText(keyring, tenantId, "order_pii", input.email.trim().toLowerCase())
+      const email =
+        input.email && isSingleEmailAddress(input.email.trim()) ? input.email.trim() : null;
+      const hashed = email ? emailHmac(keyring, tenantId, email) : undefined;
+      const encrypted = email
+        ? encryptTenantText(keyring, tenantId, "order_pii", email.toLowerCase())
         : undefined;
 
       await withTenantTransaction(pool, tenantId, async (db) => {

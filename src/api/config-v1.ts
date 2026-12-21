@@ -10,6 +10,7 @@ import { ReviewError } from "../domain/errors.ts";
 import { ConfigV1Error, type ReviewsConfigService } from "../service/config-v1.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 import type { McpToolDefinition } from "./mcp.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export interface ConfigV1HttpHandlerDeps {
   readonly configV1?: ReviewsConfigService;
@@ -136,7 +137,7 @@ export function createConfigV1HttpHandler(
 ): (request: Request) => Promise<Response> {
   return async (request) => {
     const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "");
+    const path = trimTrailingSlashes(url.pathname);
 
     if (request.method === "GET" && path === "/v1/config/schema.json") {
       return jsonResponse(200, getReviewsConfigJsonSchema(), {

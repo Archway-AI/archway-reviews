@@ -14,6 +14,7 @@ import {
   type AllowedMediaMime,
 } from "../domain/media-upload.ts";
 import { requestTransition } from "../domain/request.ts";
+import { isUuid } from "../domain/uuid.ts";
 import { isPgError, withTenantTransaction, type Db } from "../store/db.ts";
 import {
   countMediaForReview,
@@ -62,6 +63,8 @@ export interface CollectionServiceDeps {
     readonly mimeType: AllowedMediaMime;
     readonly bytes: Uint8Array;
   }) => Promise<void>;
+  /** Removes a blob stored by `putMediaBlob` whose database row never committed. */
+  readonly deleteMediaBlob?: (storageKey: string) => Promise<void>;
   /** Optional billing entitlement resolver gating paid media capabilities (e.g. video reviews). */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
   readonly videoProcessing?: Pick<VideoProcessingService, "submitMediaForProcessing">;
@@ -73,6 +76,16 @@ export interface CollectionService {
    * touching any request body, so upload routes can refuse bad links before buffering bytes.
    */
   assertLinkActive(token: string): Promise<{ readonly tenantId: string }>;
+  /**
+   * Cheap read-only check for an upload route: link active, review owned by the link's order and
+   * still `pending`, and room left for `kind`. `any` only refuses when neither images nor videos
+   * have room. Holds no connection or lock after it returns.
+   */
+  preflightMediaUpload(
+    token: string,
+    reviewId: string,
+    kind: "image" | "video" | "any",
+  ): Promise<{ readonly tenantId: string }>;
   /**
    * Resolves a verified-buyer identity from a signed collection link + unrevoked, non-cancelled,
    * non-test order so buyer-authenticated endpoints (e.g. Q&A answers) derive `customerId` from
@@ -136,8 +149,50 @@ function isSignedLinkDuplicate(error: unknown): boolean {
   );
 }
 
+async function assertMediaUploadAllowed(
+  db: Db,
+  claims: { readonly tenantId: string; readonly orderId: string },
+  reviewId: string,
+  kind: "image" | "video" | "any",
+  lock: boolean,
+): Promise<void> {
+  await readLiveOrder(db, claims.tenantId, claims.orderId);
+  if (!isUuid(reviewId)) throw new ReviewError("not_found");
+  const owner = await db.query<{ state: string }>(
+    `select state from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased'${
+      lock ? " for update" : ""
+    }`,
+    [claims.tenantId, reviewId, claims.orderId],
+  );
+  if (!owner.rows[0]) throw new ReviewError("not_found");
+  if (owner.rows[0].state !== "pending") throw new ReviewError("illegal_transition");
+
+  const images = await countMediaForReview(db, claims.tenantId, reviewId, "image");
+  const videos = await countMediaForReview(db, claims.tenantId, reviewId, "video");
+  const imagesFull = images >= MAX_IMAGES_PER_REVIEW;
+  const videosFull = videos >= MAX_VIDEOS_PER_REVIEW;
+  if (kind === "image" && imagesFull) {
+    throw new ReviewError("invalid_content", { reason: "max_images_exceeded" });
+  }
+  if (kind === "video" && videosFull) {
+    throw new ReviewError("invalid_content", { reason: "max_videos_exceeded" });
+  }
+  if (kind === "any" && imagesFull && videosFull) {
+    throw new ReviewError("invalid_content", { reason: "max_media_exceeded" });
+  }
+}
+
 export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
-  const { pool, clock, keyring, core, putMediaBlob, getEntitlements, videoProcessing } = deps;
+  const {
+    pool,
+    clock,
+    keyring,
+    core,
+    putMediaBlob,
+    deleteMediaBlob,
+    getEntitlements,
+    videoProcessing,
+  } = deps;
 
   function verifyToken(token: string) {
     const res = verifyCollectionLinkToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
@@ -150,7 +205,30 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     return res;
   }
 
+  async function discardOrphanBlob(tenantId: string, storageKey: string): Promise<void> {
+    if (!deleteMediaBlob) return;
+    try {
+      await deleteMediaBlob(storageKey);
+    } catch {
+      await withTenantTransaction(pool, tenantId, (db) =>
+        db.query(
+          `insert into media_deletion_outbox (tenant_id, storage_key, created_at, next_attempt_at)
+           values ($1, $2, $3, $3)`,
+          [tenantId, storageKey, clock.now()],
+        ),
+      ).catch(() => {});
+    }
+  }
+
   return {
+    async preflightMediaUpload(token, reviewId, kind) {
+      const claims = verifyToken(token);
+      await withTenantTransaction(pool, claims.tenantId, (db) =>
+        assertMediaUploadAllowed(db, claims, reviewId, kind, false),
+      );
+      return { tenantId: claims.tenantId };
+    },
+
     async assertLinkActive(token) {
       const claims = verifyToken(token);
       await withTenantTransaction(pool, claims.tenantId, (db) =>
@@ -371,51 +449,33 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const now = clock.now();
       const storageKey = `media/${claims.tenantId}/${randomUUID()}.${extension}`;
 
-      const saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
-        await readLiveOrder(db, claims.tenantId, claims.orderId);
-        const owner = await db.query<{ id: string; state: string }>(
-          `select id, state from review where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased' for update`,
-          [claims.tenantId, reviewId, claims.orderId],
-        );
-        if (!owner.rows[0]) throw new ReviewError("not_found");
-        if (owner.rows[0].state !== "pending") {
-          throw new ReviewError("illegal_transition");
-        }
+      await withTenantTransaction(pool, claims.tenantId, (db) =>
+        assertMediaUploadAllowed(db, claims, reviewId, kind, false),
+      );
 
-        if (kind === "video") {
-          const existingVideos = await countMediaForReview(db, claims.tenantId, reviewId, "video");
-          if (existingVideos >= MAX_VIDEOS_PER_REVIEW) {
-            throw new ReviewError("invalid_content", { reason: "max_videos_exceeded" });
-          }
-        } else {
-          const existingImages = await countMediaForReview(db, claims.tenantId, reviewId, "image");
-          if (existingImages >= MAX_IMAGES_PER_REVIEW) {
-            throw new ReviewError("invalid_content", { reason: "max_images_exceeded" });
-          }
-        }
+      await putMediaBlob?.({ tenantId: claims.tenantId, storageKey, mimeType, bytes: uploadBytes });
 
-        const inserted = await insertSanitizedMedia(db, {
-          tenantId: claims.tenantId,
-          reviewId,
-          kind,
-          storageKey,
-          mimeType,
-          byteLength: uploadBytes.byteLength,
-          sha256,
-          width,
-          height,
-          now,
+      let saved: { readonly mediaId: string; readonly storageKey: string };
+      try {
+        saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
+          await assertMediaUploadAllowed(db, claims, reviewId, kind, true);
+          return insertSanitizedMedia(db, {
+            tenantId: claims.tenantId,
+            reviewId,
+            kind,
+            storageKey,
+            mimeType,
+            byteLength: uploadBytes.byteLength,
+            sha256,
+            width,
+            height,
+            now,
+          });
         });
-
-        await putMediaBlob?.({
-          tenantId: claims.tenantId,
-          storageKey: inserted.storageKey,
-          mimeType,
-          bytes: uploadBytes,
-        });
-
-        return inserted;
-      });
+      } catch (error) {
+        if (putMediaBlob) await discardOrphanBlob(claims.tenantId, storageKey);
+        throw error;
+      }
 
       let processing: "processing" | "failed" | undefined;
       if (kind === "video" && videoProcessing) {

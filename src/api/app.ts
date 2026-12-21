@@ -42,9 +42,16 @@ import { createPublicReadHandler } from "./public-read.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
 import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
-import { adminRequestRateGate, publicReadRateGate, type SharedRateLimit } from "./rate-limit.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
+import {
+  adminRequestRateGate,
+  publicEndpointRateGate,
+  publicReadRateGate,
+  type SharedRateLimit,
+} from "./rate-limit.ts";
 import { createSyndicationFeedHandler } from "./syndication-feed.ts";
 import { createAdminWebhooksAndBillingHandler } from "./webhooks-and-billing.ts";
+import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import { createWebhooksHandler, type WebhooksHandlerDeps } from "./webhooks.ts";
 
 export interface ReviewsAppRouterDeps {
@@ -102,6 +109,23 @@ export interface ReviewsAppRouterDeps {
    * authentication. Default 600. 0 disables the limit.
    */
   readonly adminRateLimitPerMinute?: number;
+  /**
+   * Unauthenticated `/v1/collect/*`, `/v1/unsubscribe/*`, `/v1/feeds/*` and `/v1/auth/*` requests
+   * allowed per client IP per minute, per route family, counted before any database read.
+   * Default 1200. 0 disables the limit.
+   */
+  readonly publicEndpointRateLimitPerMinute?: number;
+  /**
+   * `/v1/checkout-blocks/render` requests allowed per client IP per minute. The host platform calls
+   * it for every merchant's checkouts from a few addresses, so it has its own, larger budget.
+   * Default 12000. 0 disables the limit.
+   */
+  readonly checkoutRenderRateLimitPerMinute?: number;
+  /**
+   * `POST /v1/:publicKey/reviews` and `POST /v1/public/:publicKey/products/:id/questions` allowed
+   * per client IP per minute, counted before the body or key is read. Default 30. 0 disables it.
+   */
+  readonly publicWriteIpRateLimitPerMinute?: number;
   /** Enables `/v1/admin/syndication/*` (retail partner targets, deliveries, GSR eligibility). */
   readonly retailSyndicationDelivery?: RetailSyndicationDeliveryService;
   /** Enables `/v1/admin/shop-app/sync` and `/v1/admin/shop-app/ingest`. */
@@ -125,7 +149,7 @@ export interface ReviewsAppRouterDeps {
 }
 
 export function isAdminSurface(method: string, pathname: string): boolean {
-  const path = pathname.replace(/\/+$/, "");
+  const path = trimTrailingSlashes(pathname);
   if (method === "GET" && path === "/v1/config/schema.json") return false;
   return (
     path.startsWith("/v1/admin/") ||
@@ -133,6 +157,25 @@ export function isAdminSurface(method: string, pathname: string): boolean {
     path === "/v1/mcp" ||
     path.startsWith("/v1/mcp/")
   );
+}
+
+type PublicEndpointFamily = "collect" | "unsubscribe" | "feeds" | "auth" | "checkout-render";
+
+const PUBLIC_ENDPOINT_FAMILIES: readonly PublicEndpointFamily[] = [
+  "collect",
+  "unsubscribe",
+  "feeds",
+  "auth",
+  "checkout-render",
+];
+
+function publicEndpointFamily(path: string): PublicEndpointFamily | null {
+  if (path.startsWith("/v1/collect/")) return "collect";
+  if (path.startsWith("/v1/unsubscribe/")) return "unsubscribe";
+  if (path.startsWith("/v1/feeds/")) return "feeds";
+  if (path.startsWith("/v1/auth/")) return "auth";
+  if (path === "/v1/checkout-blocks/render") return "checkout-render";
+  return null;
 }
 
 function withAdminHeaders(response: Response): Response {
@@ -165,6 +208,19 @@ export function createReviewsAppHandler(
     () => deps.clock.now().getTime(),
   );
   const readLimited = limitPublicRead ? { limitPublicRead } : {};
+  const publicEndpointGates = new Map(
+    PUBLIC_ENDPOINT_FAMILIES.map((family) => [
+      family,
+      publicEndpointRateGate(
+        family,
+        family === "checkout-render"
+          ? (deps.checkoutRenderRateLimitPerMinute ?? 12_000)
+          : (deps.publicEndpointRateLimitPerMinute ?? 1200),
+        deps.sharedRateLimit,
+        () => deps.clock.now().getTime(),
+      ),
+    ]),
+  );
   const limitAdminRequest = adminRequestRateGate(
     deps.adminRateLimitPerMinute ?? 600,
     deps.sharedRateLimit,
@@ -202,8 +258,13 @@ export function createReviewsAppHandler(
     authenticate: authenticateAdmin,
     ...entitled,
   });
+  const writeIpLimited = {
+    publicIpRateLimitPerMinute: deps.publicWriteIpRateLimitPerMinute ?? 30,
+  };
   const collection = createCollectionHandler({
     collection: deps.collection,
+    resolveActiveTenant: (publicKey) => findActiveTenantByPublicKey(deps.pool, publicKey),
+    ...writeIpLimited,
     requests: deps.requests,
     ...(deps.qaAndAi ? { qaAndAi: deps.qaAndAi } : {}),
     ...(deps.canUploadVideo ? { canUploadVideo: deps.canUploadVideo } : {}),
@@ -259,6 +320,7 @@ export function createReviewsAppHandler(
         pool: deps.pool,
         qaAndAi: deps.qaAndAi,
         clock: deps.clock,
+        ...writeIpLimited,
         ...entitled,
         ...rateLimited,
         ...readLimited,
@@ -420,8 +482,13 @@ export function createReviewsAppHandler(
   }
 
   return async (request) => {
-    const path = new URL(request.url).pathname.replace(/\/+$/, "");
-    if (!isAdminSurface(request.method, path)) return dispatch(request, path);
+    const path = trimTrailingSlashes(new URL(request.url).pathname);
+    if (!isAdminSurface(request.method, path)) {
+      const family = publicEndpointFamily(path);
+      const limited = family ? await publicEndpointGates.get(family)?.(request) : null;
+      if (limited) return limited;
+      return dispatch(request, path);
+    }
     const limited = await limitAdminRequest?.(request);
     if (limited) return withAdminHeaders(limited);
     const auth = await authenticateDetailed(request);

@@ -5,6 +5,7 @@ import { isSyndicationChannel } from "../domain/syndication-feed.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import { decodePathSegment, jsonResponse, reviewErrorResponse } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
+import { isFeedTokenSyntax } from "./path.ts";
 
 export interface SyndicationFeedHandlerDeps {
   readonly syndicationFeed: SyndicationFeedService;
@@ -63,6 +64,7 @@ export function createSyndicationFeedHandler(
     const channel = decodePathSegment(parts[2] ?? "");
     const token = decodePathSegment(parts[3] ?? "");
     if (!channel || !token || !isSyndicationChannel(channel)) return feedNotFound();
+    if (!isFeedTokenSyntax(token, "sfeed_")) return feedNotFound();
 
     const feed = await deps.syndicationFeed.generateFeedForToken(token, channel);
     if (!feed) return feedNotFound();

@@ -791,6 +791,24 @@ describe("Embedded admin transport", () => {
     expect(calls[0]?.url).toBe("https://example.com/proxy/v1/admin/qa/questions");
   });
 
+  it("rejects unsafe base URLs and path segments in the admin client", async () => {
+    for (const baseUrl of [
+      "",
+      "http://example.com",
+      "https://user:pw@example.com",
+      "https://example.com?x=1",
+      "https://example.com#f",
+    ]) {
+      expect(() => createReviewsAdminClient({ baseUrl })).toThrow();
+    }
+    const { calls, fetchImpl } = mockFetch([{ status: 200, body: {} }]);
+    const client = createReviewsAdminClient({ baseUrl: "http://127.0.0.1:3000", fetchImpl });
+    for (const id of ["", ".", "..", "a\u0000b"]) {
+      expect(() => client.getExperimentLift(id)).toThrow(/segment/i);
+    }
+    expect(calls).toEqual([]);
+  });
+
   it("allows local HTTP development and rejects insecure remote origins", async () => {
     const { calls, fetchImpl } = mockFetch([{ status: 200, body: [] }]);
     const options = { getSessionToken: async () => "local", fetchImpl };

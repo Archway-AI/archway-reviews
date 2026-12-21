@@ -10,6 +10,7 @@ import {
   type PublishPolicyConfig,
 } from "./policy.ts";
 import { isUuid } from "./uuid.ts";
+import { trimTrailingSlashes } from "./base-url.ts";
 
 export const REVIEWS_PROFILE_SCHEMA_VERSION = "archway.reviews.profile.v1" as const;
 
@@ -467,7 +468,7 @@ function checkHttpsUrl(
       }
       return parsed.origin + parsed.pathname + parsed.search;
     }
-    return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+    return parsed.origin + trimTrailingSlashes(parsed.pathname);
   } catch {
     issues.push(`${label} must be a valid https:// URL`);
     return "";

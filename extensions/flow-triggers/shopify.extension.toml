@@ -78,11 +78,6 @@ description = "A shopper asked a question about a product."
   key = "Question ID"
   description = "Archway Reviews question ID."
 
-  [[extensions.settings.fields]]
-  type = "multi_line_text_field"
-  key = "Question text"
-  description = "The question as the shopper wrote it."
-
 [[extensions]]
 name = "Checkout experiment converted"
 type = "flow_trigger"

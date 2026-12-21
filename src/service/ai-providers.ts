@@ -11,6 +11,7 @@ import { isRecord } from "../domain/policy.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
 import type { DraftProvider, SummarizeProvider } from "./qa-and-ai.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export type AiProviderName = "anthropic" | "openai";
 
@@ -111,7 +112,7 @@ function resolveEndpoint(
   ) {
     throw new AiProviderError("invalid_config");
   }
-  return { url: `${url.origin}${url.pathname.replace(/\/+$/, "")}${path}`, loopback };
+  return { url: `${url.origin}${trimTrailingSlashes(url.pathname)}${path}`, loopback };
 }
 
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);

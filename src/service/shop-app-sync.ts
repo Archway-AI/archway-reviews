@@ -18,13 +18,13 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import type { ImportService } from "./importers.ts";
-import { createProductQueue } from "./product-queue.ts";
 
 export const SHOP_APP_SYNC_NAMESPACE = WIDGET_NAMESPACE;
 export const SHOP_APP_SYNC_KEY = "shop_app_sync";
 /** Newest reviews written to the metafield; the summary always counts every review. */
 export const SHOP_APP_SYNC_MAX_REVIEWS = 100;
 export const SHOP_APP_INGEST_MAX_REVIEWS = 1000;
+export const SHOP_APP_SYNC_MAX_PAYLOAD_BYTES = 1_500_000;
 
 export const SHOP_APP_SOURCE: ImportSource = "shop_app";
 
@@ -33,6 +33,35 @@ const SHOPIFY_PRODUCT_ID = /^(?:gid:\/\/shopify\/Product\/)?([0-9]{1,20})$/;
 const ORDER_ID = /^(?:gid:\/\/shopify\/Order\/)?([0-9]{1,20})$/;
 const MAX_AUTHOR_CHARS = 100;
 
+/** How long a worker owns a product's sync once it claims the lease. */
+export const SHOP_APP_SYNC_LEASE_MS = 30_000;
+/** The longest the host write may take. */
+export const SHOP_APP_SYNC_HOST_DEADLINE_MS = 20_000;
+/** The host write must end at least this long before the lease does. */
+const LEASE_SAFETY_MARGIN_MS = 1_000;
+const LEASE_POLL_MS = 15;
+
+const leaseWaiters = new Map<string, Set<() => void>>();
+
+function waitForLease(key: string, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const waiters = leaseWaiters.get(key) ?? new Set<() => void>();
+    leaseWaiters.set(key, waiters);
+    const wake = () => {
+      clearTimeout(timer);
+      waiters.delete(wake);
+      if (waiters.size === 0 && leaseWaiters.get(key) === waiters) leaseWaiters.delete(key);
+      resolve();
+    };
+    const timer = setTimeout(wake, ms);
+    waiters.add(wake);
+  });
+}
+
+function wakeLeaseWaiters(key: string): void {
+  for (const wake of leaseWaiters.get(key) ?? []) wake();
+}
+
 export interface ShopAppSyncServiceDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
@@ -40,6 +69,11 @@ export interface ShopAppSyncServiceDeps {
   readonly importer: Pick<ImportService, "importNormalizedRows">;
   readonly apiVersion?: string;
   readonly fetchImpl?: typeof fetch;
+  readonly maxPayloadBytes?: number;
+  /** How long a sync waits for another worker's lease on the product before it gives up. */
+  readonly leaseWaitMs?: number;
+  readonly leaseMs?: number;
+  readonly hostDeadlineMs?: number;
 }
 
 export interface ShopAppIngestSummary {
@@ -155,16 +189,66 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
   const { pool, clock, importer } = deps;
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const maxPayloadBytes = deps.maxPayloadBytes ?? SHOP_APP_SYNC_MAX_PAYLOAD_BYTES;
+  const leaseMs = deps.leaseMs ?? SHOP_APP_SYNC_LEASE_MS;
+  const hostDeadlineMs = deps.hostDeadlineMs ?? SHOP_APP_SYNC_HOST_DEADLINE_MS;
+  const leaseWaitMs = deps.leaseWaitMs ?? leaseMs;
 
-  const serialized = createProductQueue();
+  async function claimLease(tenantId: string, productId: string, key: string): Promise<string> {
+    const token = randomUUID();
+    const giveUpAt = performance.now() + leaseWaitMs;
+    for (;;) {
+      const claimed = await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        const params = [tenantId, productId, token, leaseMs / 1000];
+        const won = await db.query(
+          `insert into shop_app_sync_lease (tenant_id, product_id, lease_token, leased_until, updated_at)
+           values ($1, $2, $3, clock_timestamp() + make_interval(secs => $4), clock_timestamp())
+           on conflict (tenant_id, product_id) do update
+             set lease_token = excluded.lease_token
+             where shop_app_sync_lease.leased_until is null
+               or shop_app_sync_lease.leased_until <= clock_timestamp()
+           returning lease_token`,
+          params,
+        );
+        if (won.rowCount !== 1) return false;
+        await db.query(
+          `update shop_app_sync_lease
+           set leased_until = clock_timestamp() + make_interval(secs => $4),
+             updated_at = clock_timestamp()
+           where tenant_id = $1 and product_id = $2 and lease_token = $3`,
+          params,
+        );
+        return true;
+      });
+      if (claimed) return token;
+      const left = giveUpAt - performance.now();
+      if (left <= 0) {
+        throw new HostAdapterError("lease_busy", "Another worker is syncing this product");
+      }
+      await waitForLease(key, Math.min(LEASE_POLL_MS, left));
+    }
+  }
+
+  async function releaseLease(tenantId: string, productId: string, token: string): Promise<void> {
+    await withTenantTransaction(pool, tenantId, (db) =>
+      db.query(
+        `delete from shop_app_sync_lease
+         where tenant_id = $1 and product_id = $2 and lease_token = $3`,
+        [tenantId, productId, token],
+      ),
+    );
+  }
 
   return {
     /**
      * Writes the product's Shop App sync metafield. Rejects rather than report a false write.
-     * `confirmSend` is asked right before the host is written, with the client of the open
-     * transaction. When it resolves to `false` nothing is sent and the result has `skipped`.
+     * Holds the product's lease across workers from the snapshot read to the host write, and no
+     * database connection while it waits or writes. `confirmSend` is asked right before the host
+     * is written, with the client of the open transaction. When it resolves to `false` nothing
+     * is sent and the result has `skipped`.
      */
-    syncProductReviewsToShopApp(
+    async syncProductReviewsToShopApp(
       tenantId: string,
       productId: string,
       options: { readonly confirmSend?: (db?: Db) => Promise<boolean> } = {},
@@ -175,16 +259,14 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
     }> {
       const canonicalId = shopifyProductId(productId);
       if (!canonicalId) {
-        return Promise.reject(new ReviewError("invalid_command", { reason: "invalid_product_id" }));
+        throw new ReviewError("invalid_command", { reason: "invalid_product_id" });
       }
-      return serialized(tenantId, canonicalId, async () => {
+      const key = `${tenantId}\0${canonicalId}`;
+      const token = await claimLease(tenantId, canonicalId, key);
+      try {
         const session = await deps.resolveShopSession(tenantId);
         if (!session) throw new HostAdapterError("no_session", "No host session for tenant");
-        return withTenantTransaction(pool, tenantId, async (db) => {
-          await db.query(
-            `select pg_advisory_xact_lock(hashtextextended($1::text || ':shop_app_sync:' || $2, 0))`,
-            [tenantId, canonicalId],
-          );
+        const prepared = await withTenantTransaction(pool, tenantId, async (db) => {
           await assertTenantActive(db, tenantId);
           const summary = await db.query<{
             reviewCount: number;
@@ -251,37 +333,80 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
           });
 
           if (options.confirmSend && !(await options.confirmSend(db))) {
-            return { productId: canonicalId, reviewCount, skipped: true };
+            return { reviewCount, value: null };
           }
-          const data = await postAdminGraphql<{
-            readonly metafieldsSet?: {
-              readonly userErrors?: readonly { readonly message: string }[];
-            } | null;
-          }>(fetchImpl, session, apiVersion, METAFIELDS_SET_MUTATION, {
+          const renewedAt = performance.now();
+          const renewed = await db.query<{ remainingMs: number }>(
+            `update shop_app_sync_lease
+             set leased_until = clock_timestamp() + make_interval(secs => $4),
+               updated_at = clock_timestamp()
+             where tenant_id = $1 and product_id = $2 and lease_token = $3
+             returning (extract(epoch from (leased_until - clock_timestamp())) * 1000)::float8
+               as "remainingMs"`,
+            [tenantId, canonicalId, token, leaseMs / 1000],
+          );
+          const lease = renewed.rows[0];
+          if (!lease) throw new HostAdapterError("lease_lost", "The product lease was lost");
+          return { reviewCount, value, remainingMs: lease.remainingMs, renewedAt };
+        });
+        if (prepared.value === null) {
+          return { productId: canonicalId, reviewCount: prepared.reviewCount, skipped: true };
+        }
+        if (Buffer.byteLength(prepared.value, "utf8") > maxPayloadBytes) {
+          throw new HostAdapterError(
+            "payload_too_large",
+            `Shop App sync payload exceeds ${maxPayloadBytes} bytes`,
+          );
+        }
+        const hostTimeoutMs = Math.min(
+          hostDeadlineMs,
+          Math.floor(
+            prepared.remainingMs -
+              (performance.now() - prepared.renewedAt) -
+              LEASE_SAFETY_MARGIN_MS,
+          ),
+        );
+        if (hostTimeoutMs <= 0) {
+          throw new HostAdapterError("timeout", "Shop App sync lease cannot cover the host write");
+        }
+        const data = await postAdminGraphql<{
+          readonly metafieldsSet?: {
+            readonly userErrors?: readonly { readonly message: string }[];
+          } | null;
+        }>(
+          fetchImpl,
+          session,
+          apiVersion,
+          METAFIELDS_SET_MUTATION,
+          {
             metafields: [
               {
                 ownerId: toProductGid(canonicalId, session.productGidPrefix),
                 namespace: SHOP_APP_SYNC_NAMESPACE,
                 key: SHOP_APP_SYNC_KEY,
                 type: "json",
-                value,
+                value: prepared.value,
               },
             ],
-          });
-          if (!data.metafieldsSet) {
-            throw new HostAdapterError("invalid_response", "metafieldsSet returned no payload");
-          }
-          const userErrors = data.metafieldsSet.userErrors ?? [];
-          if (userErrors.length > 0) {
-            throw new HostAdapterError(
-              "user_errors",
-              "metafieldsSet returned userErrors",
-              userErrors,
-            );
-          }
-          return { productId: canonicalId, reviewCount };
-        });
-      });
+          },
+          hostTimeoutMs,
+        );
+        if (!data.metafieldsSet) {
+          throw new HostAdapterError("invalid_response", "metafieldsSet returned no payload");
+        }
+        const userErrors = data.metafieldsSet.userErrors ?? [];
+        if (userErrors.length > 0) {
+          throw new HostAdapterError(
+            "user_errors",
+            "metafieldsSet returned userErrors",
+            userErrors,
+          );
+        }
+        return { productId: canonicalId, reviewCount: prepared.reviewCount };
+      } finally {
+        await releaseLease(tenantId, canonicalId, token).catch(() => {});
+        wakeLeaseWaiters(key);
+      }
     },
 
     /** Imports Shop App buyer reviews. Re-sending a review is a duplicate, never a second row. */

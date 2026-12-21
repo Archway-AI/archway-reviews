@@ -1,4 +1,5 @@
 import type { GoogleFeedService } from "../service/google-feed.ts";
+import { isFeedTokenSyntax } from "./path.ts";
 
 /**
  * Serves the Google Product Reviews XML v2.4 feed at a rotating unguessable path token:
@@ -25,7 +26,9 @@ export function createGoogleFeedHandler(deps: {
       if (error instanceof URIError) return new Response("Not Found", { status: 404 });
       throw error;
     }
-    if (!token) return new Response("Not Found", { status: 404 });
+    if (!isFeedTokenSyntax(token, "gfeed_", "sfeed_")) {
+      return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
+    }
 
     const xml = await deps.feed.generateFeedForToken(token);
     if (xml === null) {

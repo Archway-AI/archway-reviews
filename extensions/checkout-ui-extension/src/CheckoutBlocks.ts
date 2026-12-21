@@ -18,16 +18,25 @@ interface RenderResponse {
   cartAttributes: { checkout_experiments?: string };
 }
 
+const CANONICAL_API_ORIGIN = "https://api.reviews.archwayai.com";
+
 function apiBaseUrlFor(
   apiBaseUrl: string,
   allowLocalhost: boolean,
   allowedOrigins: readonly string[] | undefined,
 ): URL | null {
-  const url = new URL(apiBaseUrl);
+  let url: URL;
+  try {
+    url = new URL(apiBaseUrl);
+  } catch {
+    return null;
+  }
   const local = allowLocalhost && url.protocol === "http:" && url.hostname === "localhost";
   if ((!local && url.protocol !== "https:") || url.username || url.password) return null;
   if (url.search || url.hash) return null;
-  if (allowedOrigins && !allowedOrigins.includes(url.origin)) return null;
+  if (!(allowedOrigins ?? (local ? [url.origin] : [CANONICAL_API_ORIGIN])).includes(url.origin)) {
+    return null;
+  }
   return url;
 }
 
@@ -278,7 +287,10 @@ async function getSessionTokenBounded(budgetMs: number): Promise<string | null> 
   }
 }
 
-export default function checkoutBlocks(options?: { readonly budgetMs?: number }) {
+export default function checkoutBlocks(options?: {
+  readonly budgetMs?: number;
+  readonly allowedOrigins?: readonly string[];
+}) {
   const budgetMs = Math.min(options?.budgetMs ?? CHECKOUT_BUDGET_MS, CHECKOUT_BUDGET_MS);
   let revision = 0;
   async function refresh(current: number) {
@@ -311,6 +323,7 @@ export default function checkoutBlocks(options?: { readonly budgetMs?: number })
       })),
       sessionToken,
       timeoutMs: remainingMs,
+      ...(options?.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}),
     });
     if (current !== revision) return;
     document.body.replaceChildren(...buildShopifyCheckoutViewModel(response).map(renderNode));

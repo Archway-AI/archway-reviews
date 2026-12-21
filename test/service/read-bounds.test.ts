@@ -104,7 +104,7 @@ describe("bounded reads", () => {
       const handle = createPublicQaAndAiHandler({ pool, qaAndAi, clock });
       const method = route === "questions" ? "POST" : "GET";
       const request = new Request(
-        `https://reviews.example/v1/public/shop/products/a%20b/${route}`,
+        `https://reviews.example/v1/public/pk_shopshop0123/products/a%20b/${route}`,
         {
           method,
           ...(method === "POST" ? { body: JSON.stringify({ body: "Does it fit?" }) } : {}),

@@ -60,6 +60,7 @@ import {
 import { FLAG_CHECKS } from "./screening.ts";
 import { SYNDICATION_CHANNELS, type SyndicationChannel } from "./syndication-feed.ts";
 import { validateHttpsMediaUrl } from "./ssrf.ts";
+import { trimTrailingSlashes } from "./base-url.ts";
 
 export const REVIEWS_CONFIG_SCHEMA_ID = "archway.reviews.config.v1" as const;
 export const REVIEWS_CONFIG_SCHEMA_VERSION = "1" as const;
@@ -1075,7 +1076,7 @@ function checkHttpsUrl(value: unknown, path: string, issues: ConfigValidationIss
     });
     return "";
   }
-  return checked.url.origin + checked.url.pathname.replace(/\/+$/, "");
+  return checked.url.origin + trimTrailingSlashes(checked.url.pathname);
 }
 
 function parseHostV1(

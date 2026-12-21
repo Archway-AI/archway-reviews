@@ -21,6 +21,7 @@ import type {
   ModerationItem,
   ModerationMediaView,
 } from "../../../src/domain/views.ts";
+import { parseApiBaseUrl, pathSegment } from "../../../src/domain/base-url.ts";
 import type { ImportReport } from "../../../src/service/importers.ts";
 
 export const ADMIN_IMPORT_FORMATS = [
@@ -315,9 +316,9 @@ function query(options: Readonly<Record<string, string | number | undefined>> = 
 }
 
 export function createReviewsAdminClient(config: ReviewsAdminClientConfig): ReviewsAdminClient {
-  const base = config.baseUrl.replace(/\/+$/, "");
+  const base = parseApiBaseUrl(config.baseUrl);
   const doFetch = config.fetchImpl ?? ((input, init) => fetch(input, init));
-  const seg = encodeURIComponent;
+  const seg = pathSegment;
 
   async function call<T>(
     method: "GET" | "POST" | "PUT" | "DELETE",

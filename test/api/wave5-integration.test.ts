@@ -86,6 +86,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       }> = [];
       let billingSessionLive = false;
       const deps = composeReviewsApp(w.pool, config, w.clock, {
+        confirmOrderOwnership: async () => true,
         couponProvider,
         resolveShopSession: async () =>
           billingSessionLive
@@ -412,6 +413,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       );
       const orderStatus = await fetchCustomerOrderReviewStatus({
         apiBaseUrl: baseEnv.APP_BASE_URL,
+        allowedOrigins: [new URL(baseEnv.APP_BASE_URL).origin],
         sessionToken: buyerJwt,
         orderId: "9501",
         fetchImpl: (input, init) => app(new Request(input, init)),
@@ -470,6 +472,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       );
       const deniedStatus = await fetchCustomerOrderReviewStatus({
         apiBaseUrl: baseEnv.APP_BASE_URL,
+        allowedOrigins: [new URL(baseEnv.APP_BASE_URL).origin],
         sessionToken: otherBuyerJwt,
         orderId: "9501",
         fetchImpl: (input, init) => app(new Request(input, init)),

@@ -17,6 +17,7 @@ import {
   reviewErrorResponse,
 } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export interface RetailSyndicationHandlerDeps {
   readonly retailSyndicationDelivery?: RetailSyndicationDeliveryService;
@@ -113,7 +114,7 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    const matched = route(request.method, url.pathname.replace(/\/+$/, ""), delivery, shopAppSync);
+    const matched = route(request.method, trimTrailingSlashes(url.pathname), delivery, shopAppSync);
     if (!matched) {
       return jsonResponse(404, { error: "not_found" });
     }

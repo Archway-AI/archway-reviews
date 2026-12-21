@@ -15,6 +15,7 @@ import {
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import { markFeedEntriesSent } from "../store/reviews.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
 const DEFAULT_PAGE_SIZE = 500;
@@ -85,7 +86,7 @@ function requireChannel(channel: string): SyndicationChannel {
 async function feedContext(db: Db, tenantId: string): Promise<FeedContext> {
   const prof = await activeProfileRevision(db, tenantId);
   const storefrontBase =
-    prof?.profile.host.storefrontBaseUrl?.replace(/\/+$/, "") ||
+    trimTrailingSlashes(prof?.profile.host.storefrontBaseUrl) ||
     (prof?.profile.host.shopDomain
       ? `https://${prof.profile.host.shopDomain}`
       : "https://store.example.com");

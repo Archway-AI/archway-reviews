@@ -263,6 +263,7 @@ describe("Shopify checkout render bridge", () => {
         ...cart,
         cartToken,
         apiBaseUrl,
+        allowedOrigins: [apiBaseUrl],
         sessionToken: token(),
         fetchImpl: (input, init) => handler(new Request(input, init)),
       });
@@ -855,6 +856,21 @@ describe("Shopify checkout network budget", () => {
     expect(called).toBe(false);
     expect(response).toEqual(fallback);
   });
+  it("sends the session token only to the canonical origin unless the build allowlists another", async () => {
+    const urls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      urls.push(String(input));
+      return Response.json({ blocks: [], cartAttributes: {} });
+    };
+    expect(await fetchShopifyCheckoutBlocks({ ...options, fetchImpl })).toEqual(fallback);
+    const canonical = await fetchShopifyCheckoutBlocks({
+      ...options,
+      apiBaseUrl: "https://api.reviews.archwayai.com",
+      fetchImpl,
+    });
+    expect(canonical.ok).toBe(true);
+    expect(urls).toEqual(["https://api.reviews.archwayai.com/v1/checkout-blocks/shopify-render"]);
+  });
   it("calls http://localhost only with allowLocalhost and enforces allowedOrigins", async () => {
     const urls: string[] = [];
     const run = (extra: Partial<Parameters<typeof fetchShopifyCheckoutBlocks>[0]>) =>
@@ -909,7 +925,7 @@ it("writes independently keyed attributes so concurrent checkout experiments nev
     }),
   );
   try {
-    checkoutBlocks();
+    checkoutBlocks({ allowedOrigins: [apiBaseUrl] });
     await vi.waitFor(() =>
       expect(applyAttributeChange).toHaveBeenCalledWith({
         type: "updateAttribute",
@@ -961,7 +977,7 @@ it("projects callout_banner blocks and bounds stalled sessionToken.get() within 
   });
   vi.stubGlobal("fetch", fetchSpy);
   try {
-    checkoutBlocks({ budgetMs: 15 });
+    checkoutBlocks({ budgetMs: 15, allowedOrigins: [apiBaseUrl] });
     await vi.waitFor(() => expect(replaceChildren).toHaveBeenCalledWith());
     expect(fetchSpy).not.toHaveBeenCalled();
   } finally {

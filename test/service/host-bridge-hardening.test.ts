@@ -134,6 +134,18 @@ function commerceTenantKey(host: HostAdapter, clientId: string): TenantKey {
   return parsed.value;
 }
 
+const orderQuery = (owned: ReadonlySet<string>) => {
+  const queried: string[] = [];
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    const { variables } = JSON.parse(String(init?.body)) as { variables: { id: string } };
+    queried.push(variables.id);
+    return Response.json({
+      data: { order: owned.has(variables.id) ? { id: variables.id } : null },
+    });
+  };
+  return { fetchImpl, queried };
+};
+
 describe("host webhook bridge hardening (live PostgreSQL)", () => {
   let w: World;
   let hostAdmin: ReturnType<typeof createHostAdminStub>;
@@ -242,6 +254,15 @@ describe("host webhook bridge hardening (live PostgreSQL)", () => {
     const subscription = async () => (await billing.getSubscription(tenantId)).subscription;
     return { shop, tenantId, billing, api, sessions, bridge, subscription };
   }
+
+  const cancelledAt = async (tenantId: string, orderId: string) =>
+    (
+      await w.pool.query<{ cancelledAt: Date | null }>(
+        `select cancelled_at as "cancelledAt" from review_request_order
+         where tenant_id = $1 and order_id = $2`,
+        [tenantId, orderId],
+      )
+    ).rows[0]?.cancelledAt ?? null;
 
   async function orderIds(tenantId: string) {
     const { rows } = await w.pool.query<{ orderId: string }>(
@@ -678,6 +699,152 @@ describe("host webhook bridge hardening (live PostgreSQL)", () => {
         status: "active",
         externalSubscriptionId: "cm-subscription-1",
       });
+    });
+  });
+
+  describe("order and fulfillment topics bind the order to the resolved tenant", () => {
+    it("stores an order on Shopify only when the shop's own Admin API confirms it", async () => {
+      const shop = "order-owner-create.myshopify.com";
+      const { id: tenantId } = await w.tenant(shop);
+      const api = orderQuery(new Set(["gid://shopify/Order/8001"]));
+      const bridge = shopifyBridge({
+        resolveShopSession: sessionFor(shop, { calls: 0 }),
+        fetchImpl: api.fetchImpl,
+      });
+
+      await deliver(bridge, orderCreated(shop, "wh-owner-foreign", orderWithItems(8002)));
+      expect(await orderIds(tenantId)).toEqual([]);
+
+      await deliver(bridge, orderCreated(shop, "wh-owner-own", orderWithItems(8001)));
+      expect(await orderIds(tenantId)).toEqual(["8001"]);
+      expect(api.queried).toEqual(["gid://shopify/Order/8002", "gid://shopify/Order/8001"]);
+    });
+
+    it("does not cancel or deliver another shop's order replayed under this shop's header", async () => {
+      const shop = "order-owner-mutate.myshopify.com";
+      const victimShop = "order-owner-victim.myshopify.com";
+      const { id: tenantId } = await w.tenant(shop);
+      const { id: victimId } = await w.tenant(victimShop);
+      const open = shopifyBridge({
+        resolveShopSession: sessionFor(shop, { calls: 0 }),
+        fetchImpl: orderQuery(new Set(["gid://shopify/Order/8101"])).fetchImpl,
+      });
+      await deliver(open, orderCreated(shop, "wh-mut-create", orderWithItems(8101)));
+      await requestService().recordOrderCreated(victimId, {
+        orderId: "8102",
+        hasMarketingConsent: false,
+        isTestOrder: false,
+        items: [],
+      });
+
+      for (const [topic, webhookId, body] of [
+        [
+          "orders/cancelled",
+          "wh-mut-cancel-foreign",
+          { id: 8102, cancelled_at: "2026-01-01T00:00:00Z" },
+        ],
+        [
+          "fulfillments/update",
+          "wh-mut-fulfil-foreign",
+          { order_id: 8102, shipment_status: "delivered" },
+        ],
+        [
+          "fulfillment_events/create",
+          "wh-mut-event-foreign",
+          { order_id: 8102, status: "delivered" },
+        ],
+        [
+          "orders/fulfilled",
+          "wh-mut-fulfilled-foreign",
+          { id: 8102, fulfillment_status: "fulfilled" },
+        ],
+      ] as const) {
+        await deliver(open, { topic, shopDomain: shop, webhookId, body });
+      }
+      expect(await orderIds(tenantId)).toEqual(["8101"]);
+      const { rows } = await w.pool.query(
+        `select cancelled_at, delivered_at, fulfilled_at from review_request_order
+         where tenant_id = $1 and order_id = '8102'`,
+        [victimId],
+      );
+      expect(rows[0]).toEqual({ cancelled_at: null, delivered_at: null, fulfilled_at: null });
+
+      await deliver(open, {
+        topic: "orders/cancelled",
+        shopDomain: shop,
+        webhookId: "wh-mut-cancel-own",
+        body: { id: 8101, cancelled_at: "2026-01-01T00:00:00Z" },
+      });
+      expect(await cancelledAt(tenantId, "8101")).not.toBeNull();
+    });
+
+    it("applies later events to a recorded order without an Admin API lookup", async () => {
+      const shop = "order-owner-recorded.myshopify.com";
+      const { id: tenantId } = await w.tenant(shop);
+      await requestService().recordOrderCreated(tenantId, {
+        orderId: "8301",
+        hasMarketingConsent: false,
+        isTestOrder: false,
+        items: [],
+      });
+      const lookups = { calls: 0 };
+      const bridge = shopifyBridge({
+        resolveShopSession: sessionFor(shop, lookups),
+        fetchImpl: orderQuery(new Set()).fetchImpl,
+      });
+      await deliver(bridge, {
+        topic: "orders/cancelled",
+        shopDomain: shop,
+        webhookId: "wh-recorded-cancel",
+        body: { id: 8301, cancelled_at: "2026-01-01T00:00:00Z" },
+      });
+      expect(await cancelledAt(tenantId, "8301")).not.toBeNull();
+      expect(lookups.calls).toBe(0);
+    });
+
+    it("answers 503 for a Shopify order delivery when no host session can be resolved", async () => {
+      const shop = "order-owner-nosession.myshopify.com";
+      const { id: tenantId } = await w.tenant(shop);
+      const res = await deliver(
+        shopifyBridge({ resolveShopSession: () => Promise.resolve(null) }),
+        orderCreated(shop, "wh-owner-nosession", orderWithItems(8201)),
+      );
+      expect(res.status).toBe(503);
+      expect(await orderIds(tenantId)).toEqual([]);
+    });
+
+    it("records an order on Commerce only when the adapter's shop proof is a signature", async () => {
+      const shop = "cm-order-proof.myshopify.com";
+      const secret = "cm_order_proof_secret_32bytes!!!";
+      const tenant = await w.core.createTenant({ host: "commerce", shopKey: shop });
+      const signatureHost = commerceAdapter(new Map([[shop, secret]]));
+      const headerOnlyHost: HostAdapter = { ...signatureHost, shopProof: "header_only" };
+
+      await deliver(
+        commerceBridge(headerOnlyHost),
+        orderCreated(shop, "wh-cm-order-header-only", orderWithItems(8301)),
+        secret,
+      );
+      expect(await orderIds(tenant.id)).toEqual([]);
+
+      await deliver(
+        commerceBridge(signatureHost),
+        orderCreated(shop, "wh-cm-order-signature", orderWithItems(8301)),
+        secret,
+      );
+      expect(await orderIds(tenant.id)).toEqual(["8301"]);
+
+      await deliver(
+        commerceBridge(headerOnlyHost),
+        {
+          topic: "orders/cancelled",
+          shopDomain: shop,
+          webhookId: "wh-cm-cancel-header-only",
+          body: { id: 8301, cancelled_at: "2026-01-01T00:00:00Z" },
+        },
+        secret,
+      );
+      expect(await cancelledAt(tenant.id, "8301")).toBeNull();
     });
   });
 

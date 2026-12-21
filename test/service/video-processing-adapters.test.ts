@@ -23,6 +23,7 @@ function muxFixture() {
   const adapter = createMuxAdapter(
     { tokenId: randomUUID(), tokenSecret: "fake-mux-token" },
     fetchImpl,
+    fetchImpl,
   );
   return { adapter, fetchImpl };
 }
@@ -215,6 +216,7 @@ describe("video provider adapters", () => {
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
     const adapter = createMuxAdapter(
       { tokenId: randomUUID(), tokenSecret: "fake-mux-token" },
+      fetchImpl,
       fetchImpl,
     );
     expect(await adapter.submitUpload(upload)).toEqual({ externalAssetId: "mux-asset" });

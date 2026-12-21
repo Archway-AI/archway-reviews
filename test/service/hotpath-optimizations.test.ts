@@ -749,7 +749,7 @@ describe("10x runtime hot-path optimizations", () => {
     }
   });
 
-  it("keeps store_rating_summary consistent after a partial multi-chunk import failure, handles >4KiB author names, and serializes concurrent deltas with refreshes", async () => {
+  it("keeps store_rating_summary consistent after a partial multi-chunk import failure, handles maximum-length author names, and serializes concurrent deltas with refreshes", async () => {
     const tenant = await w.tenant("partial-import-and-lock.myshopify.com");
     const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
     const importer = createImportService({
@@ -767,13 +767,12 @@ describe("10x runtime hot-path optimizations", () => {
         subject: { kind: "product", productId: "prod-large-name" },
         content: {
           title: "Long name",
-          body: "Published with an oversized author display name.",
+          body: "Published with a maximum-length author display name.",
           rating: 4,
         },
-        // >4 KiB random-ish noncompressible string verifies B-tree index excludes unbounded display fields.
         author: {
           customerId: "cust-long",
-          displayName: Array.from({ length: 200 }, (_, i) => `${randomUUID()}-${i}`).join(" "),
+          displayName: `${randomUUID()}-${randomUUID()}`.slice(0, 100),
           email: "long@example.com",
         },
       }),

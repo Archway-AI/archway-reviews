@@ -13,10 +13,12 @@ import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { createReplyService } from "../../src/service/replies.ts";
 import { createRequestService, type OrderCreatedInput } from "../../src/service/requests.ts";
 import { createReviewCore, type ReviewCore } from "../../src/service/review-core.ts";
+import { createShopAppSyncService } from "../../src/service/shop-app-sync.ts";
 import {
   createBillingService,
   createMemoryBillingProvider,
 } from "../../src/service/webhooks-and-billing.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, lead, MINUTE, moderator, reviewInput, type World } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
@@ -171,6 +173,12 @@ describe("GDPR redaction completeness", () => {
         await billing.recordSubscriptionUpdate(tenant.id, { planTier: "growth", status: "ACTIVE" });
         await groups.upsertGroup(tenant.id, { groupKey: "fam", scope: "sku_family", title: "Fam" });
         await groups.addMembers(tenant.id, "fam", [{ productId: "p-a" }, { productId: "p-b" }]);
+        await w.pool.query(
+          `insert into shop_app_sync_lease (tenant_id, product_id, lease_token, leased_until)
+           values ($1, '101', gen_random_uuid(), now() + interval '1 minute'),
+             ($1, '102', null, null)`,
+          [tenant.id],
+        );
       }
       const share = async (ownerId: string, targetId: string) => {
         const granted = await groups.grantShare(ownerId, {
@@ -185,13 +193,51 @@ describe("GDPR redaction completeness", () => {
       const incoming = await share(kept.id, gone.id);
       const unrelated = await share(kept.id, third.id);
 
-      await markForRedaction(w, gone.id);
-      expect(
-        await w.core.processTenantRedaction(gone.id, {
-          drainCacheInvalidations: () => settleOutbox(w.core, gone.id),
-        }),
-      ).toMatchObject({ completed: true });
-      expect(await redactedAt(w, gone.id)).toBeInstanceOf(Date);
+      const leases = async (tenantId: string) =>
+        (
+          await w.pool.query<{ productId: string; live: boolean }>(
+            `select product_id as "productId", leased_until > now() as live
+             from shop_app_sync_lease where tenant_id = $1 order by product_id`,
+            [tenantId],
+          )
+        ).rows;
+      const app = await reviewsAppPool(w.pool);
+      try {
+        const appCore = createReviewCore({ pool: app, clock: w.clock, keyring });
+        const redact = () =>
+          appCore.processTenantRedaction(gone.id, {
+            drainCacheInvalidations: () => settleOutbox(appCore, gone.id),
+          });
+        await markForRedaction(w, gone.id);
+        expect(await redact()).toMatchObject({ completed: false });
+        expect(await redactedAt(w, gone.id)).toBeNull();
+        expect(await leases(gone.id)).toEqual([{ productId: "101", live: true }]);
+
+        await w.pool.query(
+          "update shop_app_sync_lease set leased_until = now() - interval '1 second' where tenant_id = $1",
+          [gone.id],
+        );
+        expect(await redact()).toMatchObject({ completed: true });
+        expect(await redactedAt(w, gone.id)).toBeInstanceOf(Date);
+        expect(await leases(gone.id)).toEqual([]);
+        expect(await leases(kept.id)).toEqual([
+          { productId: "101", live: true },
+          { productId: "102", live: null },
+        ]);
+
+        const shopApp = createShopAppSyncService({
+          pool: app,
+          clock: w.clock,
+          importer: { importNormalizedRows: () => Promise.reject(new Error("unused")) },
+          resolveShopSession: () => Promise.reject(new Error("unused")),
+        });
+        await expect(shopApp.syncProductReviewsToShopApp(gone.id, "103")).rejects.toMatchObject({
+          code: "illegal_transition",
+        });
+        expect(await leases(gone.id)).toEqual([]);
+      } finally {
+        await app.end();
+      }
 
       const perTenant = async (tenantId: string) => {
         const runId = runs.get(tenantId) ?? "";
@@ -286,6 +332,66 @@ describe("GDPR redaction completeness", () => {
       expect(byId.has(outgoing)).toBe(false);
       expect(byId.get(incoming)).toMatchObject({ status: "revoked", revokedAt: expect.any(Date) });
       expect(byId.get(unrelated)).toMatchObject({ status: "accepted", revokedAt: null });
+    });
+
+    it("defers completion while a lease that expired during the lease delete is still stored", async () => {
+      const { id } = await w.tenant();
+      await w.pool.query(
+        `insert into shop_app_sync_lease (tenant_id, product_id, lease_token, leased_until)
+         values ($1, '201', gen_random_uuid(), clock_timestamp() + interval '1.5 seconds'),
+           ($1, '202', null, null)`,
+        [id],
+      );
+      const liveLease = async () =>
+        (
+          await w.pool.query<{ live: boolean }>(
+            `select leased_until > clock_timestamp() as live
+             from shop_app_sync_lease where tenant_id = $1 and product_id = '201'`,
+            [id],
+          )
+        ).rows[0]?.live;
+      await markForRedaction(w, id);
+      const holder = await w.pool.connect();
+      try {
+        await holder.query("begin");
+        await holder.query(
+          "select 1 from shop_app_sync_lease where tenant_id = $1 and product_id = '202' for update",
+          [id],
+        );
+        const first = w.core.processTenantRedaction(id, {
+          drainCacheInvalidations: () => settleOutbox(w.core, id),
+        });
+        await expect
+          .poll(async () => {
+            const { rows } = await w.pool.query<{ n: number }>(
+              `select count(*)::int as n from pg_stat_activity
+               where datname = current_database() and wait_event_type = 'Lock'`,
+            );
+            return rows[0]!.n;
+          })
+          .toBe(1);
+        expect(await liveLease()).toBe(true);
+        await expect.poll(liveLease, { timeout: 3000 }).toBe(false);
+        await holder.query("commit");
+
+        expect(await first).toMatchObject({ completed: false });
+        expect(await redactedAt(w, id)).toBeNull();
+      } finally {
+        await holder.query("rollback").catch(() => {});
+        holder.release();
+      }
+      expect(
+        await w.core.processTenantRedaction(id, {
+          drainCacheInvalidations: () => settleOutbox(w.core, id),
+        }),
+      ).toMatchObject({ completed: true });
+      expect(
+        await count(
+          w.pool,
+          "select count(*)::int as n from shop_app_sync_lease where tenant_id = $1",
+          [id],
+        ),
+      ).toBe(0);
     });
 
     it("keeps a revocation-pending incentive until the host grant is gone, then deletes every issuance", async () => {
@@ -496,7 +602,13 @@ describe("GDPR redaction completeness", () => {
   describe("finalizeErasure", () => {
     it("deletes the reply send-idempotency key of each erased reply and keeps another review's", async () => {
       const { id } = await w.tenant();
-      const replies = createReplyService({ pool: w.pool, clock: w.clock, sender: requests.sender });
+      const replies = createReplyService({
+        pool: w.pool,
+        clock: w.clock,
+        sender: requests.sender,
+        keyring,
+        senderHmacSecret: SENDER_SECRET,
+      });
       const erased = await publishedReview(id);
       const kept = await publishedReview(id);
       const replyTo = async (reviewId: string) =>

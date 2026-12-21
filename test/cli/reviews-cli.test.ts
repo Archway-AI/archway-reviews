@@ -416,6 +416,40 @@ describe("archway-reviews agent-native CLI, permissions audit, pack verify, and 
     expect(logContent).not.toContain(secretToken);
   });
 
+  it("rejects unsafe API base URLs and fetches without redirects, with a timeout", async () => {
+    const calls: RequestInit[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      calls.push(init ?? {});
+      return Response.json({ error: { code: "UNAVAILABLE" } }, { status: 503 });
+    };
+    for (const url of [
+      "http://reviews.example",
+      "https://user:pw@reviews.example",
+      "https://reviews.example?x=1",
+      "https://reviews.example#f",
+    ]) {
+      const res = await runReviewsCli(["config", "export", "--url", url, "--json"], {
+        env: { REVIEWS_ADMIN_TOKEN: "tok" },
+        fetchImpl,
+      });
+      expect(res.exitCode).toBe(CLI_EXIT_CODES.DRIFT_OR_USAGE);
+    }
+    const mcp = await handleStdioMcpRequest(
+      { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      { env: { REVIEWS_URL: "http://evil.example" }, fetchImpl },
+    );
+    expect(mcp).toMatchObject({ error: { code: -32603 } });
+    expect(calls).toEqual([]);
+
+    await runReviewsCli(["config", "export", "--url", "http://127.0.0.1:9", "--json"], {
+      env: { REVIEWS_ADMIN_TOKEN: "tok" },
+      fetchImpl,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.redirect).toBe("error");
+    expect(calls[0]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
   it("passes permissions audit and pack verify on valid packs and fails on wildcard, missing approval, tamper, symlink, or raw secret", async () => {
     const dir = makeTempDir();
     createValidTempPack(dir);

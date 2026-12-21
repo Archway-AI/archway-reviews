@@ -11,6 +11,7 @@ import { isRecord } from "../domain/policy.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import { reviewErrorResponse } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export interface CheckoutBlockTenantBinding {
   readonly tenantId: string;
@@ -53,9 +54,24 @@ export function createCheckoutBlocksHandler(
 
   return async (request) => {
     const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "");
+    const path = trimTrailingSlashes(url.pathname);
     if (request.method !== "POST" || path !== "/v1/checkout-blocks/render") {
       return respond(404, { error: "not_found" });
+    }
+
+    const tsHeader = request.headers.get("x-archway-timestamp");
+    if (tsHeader === null && !deps.allowLegacyUnsignedTimestamp)
+      return respond(401, { error: "invalid_timestamp" });
+    if (tsHeader !== null) {
+      if (!/^\d{1,15}$/.test(tsHeader)) return respond(401, { error: "invalid_timestamp" });
+      const nowSec = Math.floor((deps.clock?.now().getTime() ?? Date.now()) / 1000);
+      if (Math.abs(nowSec - Number(tsHeader)) > toleranceSec) {
+        return respond(401, { error: "timestamp_out_of_window" });
+      }
+    }
+    const sig = request.headers.get("x-archway-signature");
+    if (!sig || !/^v1=[0-9a-fA-F]{64}$/.test(sig)) {
+      return respond(401, { error: "invalid_signature" });
     }
 
     const binding = await deps.resolveTenant(request);
@@ -82,19 +98,7 @@ export function createCheckoutBlocksHandler(
       reader.releaseLock();
     }
     if (!size) return respond(400, { error: "invalid_body" });
-    const tsHeader = request.headers.get("x-archway-timestamp");
-    if (tsHeader === null && !deps.allowLegacyUnsignedTimestamp)
-      return respond(401, { error: "invalid_timestamp" });
-    if (tsHeader !== null) {
-      if (!/^\d{1,15}$/.test(tsHeader)) return respond(401, { error: "invalid_timestamp" });
-      const nowSec = Math.floor((deps.clock?.now().getTime() ?? Date.now()) / 1000);
-      if (Math.abs(nowSec - Number(tsHeader)) > toleranceSec) {
-        return respond(401, { error: "timestamp_out_of_window" });
-      }
-    }
-
     const rawBytes = Buffer.concat(chunks, size);
-    const sig = request.headers.get("x-archway-signature");
     if (
       !verifyCheckoutBlockSignature(rawBytes, sig, binding.signingSecret, tsHeader ?? undefined)
     ) {
@@ -145,7 +149,7 @@ export function createCommerceCheckoutBlocksHandler(
 
   return async (request) => {
     const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "");
+    const path = trimTrailingSlashes(url.pathname);
     if (request.method !== "POST" || path !== "/v1/checkout-blocks/commerce-render") {
       return respond(404, { error: "not_found" });
     }
@@ -156,9 +160,6 @@ export function createCommerceCheckoutBlocksHandler(
       return respond(401, { error: "unauthorized" });
     }
 
-    const binding = await deps.resolveTenant(request);
-    if (!binding) return respond(401, { error: "unauthorized" });
-
     const tsHeader = request.headers.get("x-archway-timestamp");
     if (tsHeader === null || !/^\d{1,15}$/.test(tsHeader)) {
       return respond(401, { error: "invalid_timestamp" });
@@ -167,6 +168,13 @@ export function createCommerceCheckoutBlocksHandler(
     if (Math.abs(nowSec - Number(tsHeader)) > toleranceSec) {
       return respond(401, { error: "timestamp_out_of_window" });
     }
+    const sig = request.headers.get("x-archway-signature");
+    if (!sig || !/^v1=[0-9a-fA-F]{64}$/.test(sig)) {
+      return respond(401, { error: "invalid_signature" });
+    }
+
+    const binding = await deps.resolveTenant(request);
+    if (!binding) return respond(401, { error: "unauthorized" });
 
     const reader = request.body?.getReader();
     if (!reader) return respond(400, { error: "invalid_body" });
@@ -191,7 +199,6 @@ export function createCommerceCheckoutBlocksHandler(
     if (!size) return respond(400, { error: "invalid_body" });
 
     const rawBytes = Buffer.concat(chunks, size);
-    const sig = request.headers.get("x-archway-signature");
     if (!verifyCheckoutBlockSignature(rawBytes, sig, binding.signingSecret, tsHeader)) {
       return respond(401, { error: "invalid_signature" });
     }

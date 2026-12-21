@@ -36,7 +36,6 @@ export type ShopifyFlowTrigger =
       readonly handle: "question-submitted";
       readonly productId: string;
       readonly questionId: string;
-      readonly questionText: string;
     }
   | {
       readonly handle: "checkout-experiment-converted";
@@ -75,7 +74,6 @@ export function buildFlowTriggerPayload(trigger: ShopifyFlowTrigger): Record<str
       return {
         product_id: toShopifyGid("Product", trigger.productId.trim()),
         "Question ID": trigger.questionId,
-        "Question text": trigger.questionText,
       };
     case "checkout-experiment-converted":
       return {

@@ -116,13 +116,21 @@ export function importKeyWindow(
 const MAX_CSV_COLUMNS = 256;
 const MAX_CSV_FIELD_CHARS = 128 * 1024;
 const MAX_CSV_ROW_BYTES = 1_048_576;
+const DEFAULT_CSV_TOTAL_BYTES = 16 * 1024 * 1024;
 
 /**
  * Minimal RFC 4180 CSV reader handling quoted fields, embedded commas and newlines, escaped `""`
  * and a UTF-8 BOM. Yields one record per data row, keyed by trimmed, lower-cased header, so
  * callers can shape and chunk rows without holding every parsed record at once.
  */
-export function* csvRecords(csvText: string): Generator<Record<string, string>> {
+export function* csvRecords(
+  csvText: string,
+  options: { readonly maxTotalBytes?: number } = {},
+): Generator<Record<string, string>> {
+  const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_CSV_TOTAL_BYTES;
+  if (Buffer.byteLength(csvText, "utf8") > maxTotalBytes) {
+    throw new ReviewError("invalid_content", { reason: "csv_total_too_large" });
+  }
   let headers: string[] | null = null;
   let row: string[] = [];
   let field = "";

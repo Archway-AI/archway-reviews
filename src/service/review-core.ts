@@ -1,7 +1,13 @@
 import { createHmac } from "node:crypto";
 import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
-import { bodyHash, isSafeKey, parseReviewContent, type ReviewContent } from "../domain/content.ts";
+import {
+  bodyHash,
+  isSafeKey,
+  parseAuthorDisplayName,
+  parseReviewContent,
+  type ReviewContent,
+} from "../domain/content.ts";
 import { deadlineSince, isOverdue, type Clock } from "../domain/deadline.ts";
 import {
   type DecisionRecord,
@@ -407,6 +413,12 @@ export { isUuid };
 
 function parseContent(input: SubmitReviewInput["content"]): ReviewContent {
   const parsed = parseReviewContent(input);
+  if (!parsed.ok) throw new ReviewError("invalid_content", parsed.error);
+  return parsed.value;
+}
+
+function parseAuthorName(input: string | null | undefined): string | null {
+  const parsed = parseAuthorDisplayName(input);
   if (!parsed.ok) throw new ReviewError("invalid_content", parsed.error);
   return parsed.value;
 }
@@ -1165,6 +1177,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async submitReview(tenantId, input, options = {}) {
       const content = parseContent(input.content);
+      const authorDisplayName = parseAuthorName(input.author?.displayName);
       if (input.subject.kind === "product") {
         if (!isSafeKey(input.subject.productId))
           throw new ReviewError("invalid_subject", { field: "productId" });
@@ -1186,7 +1199,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           productId: input.subject.kind === "product" ? input.subject.productId : null,
           variantId: input.subject.kind === "product" ? (input.subject.variantId ?? null) : null,
           authorCustomerId: input.author?.customerId ?? null,
-          authorDisplayName: input.author?.displayName ?? null,
+          authorDisplayName,
           authorEmailHmac: email?.hmac ?? null,
           authorEmailKeyId: email?.keyId ?? null,
           orderId: input.order?.orderId ?? null,
@@ -1214,7 +1227,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           await insertFeedEntry(db, { tenantId, reviewId, now });
 
         const review = (await lockReview(db, tenantId, reviewId)) as ReviewRow;
-        await screenRevision(db, review, 1, content, now, input.author?.displayName ?? null);
+        await screenRevision(db, review, 1, content, now, authorDisplayName);
         const screened = publicationTransition(review.state, "finish_screening", "system");
         if (!screened.ok) throw new Error("the finish_screening row must be legal");
         await setReviewState(db, {
@@ -1389,6 +1402,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       const decided: DecisionRecord[] = [];
       for (const { id } of candidates) {
         const record = await ttx(tenantId, async (db) => {
+          if ((await lockTenantLifecycle(db, tenantId)) !== "active") return undefined;
           const review = await lockReview(db, tenantId, id);
           if (!review) return undefined;
           const row = await queueRow(db, tenantId, id);
@@ -1750,6 +1764,19 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from rating_sync_log where tenant_id = $1", [tenantId]);
         await db.query("delete from syndication_export_log where tenant_id = $1", [tenantId]);
         await db.query("delete from tenant_billing_subscription where tenant_id = $1", [tenantId]);
+        await db.query(
+          `delete from shop_app_sync_lease
+           where tenant_id = $1 and (leased_until is null or leased_until <= clock_timestamp())`,
+          [tenantId],
+        );
+        const shopAppLeased =
+          (
+            await db.query(
+              `select 1 from shop_app_sync_lease
+               where tenant_id = $1 limit 1`,
+              [tenantId],
+            )
+          ).rowCount === 1;
         const counts = await db.query<{
           remainingReviews: number;
           remainingCacheJobs: number;
@@ -1796,6 +1823,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const completed =
           hostGrantDeleted &&
           !deliveryLeased &&
+          !shopAppLeased &&
           remaining.remainingReviews === 0 &&
           remaining.remainingCacheJobs === 0 &&
           mediaDone &&

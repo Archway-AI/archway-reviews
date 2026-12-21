@@ -156,7 +156,8 @@ export async function listIncomingProductGroupShares(
     `select ${SHARE_COLUMNS}
      from product_review_group_share
      where target_tenant_id = $1
-     order by created_at desc, id desc`,
+     order by created_at desc, id desc
+     limit 200`,
     [targetTenantId],
   );
   return rows;

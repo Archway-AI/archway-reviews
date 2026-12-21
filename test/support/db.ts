@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import pg from "pg";
 import { inject } from "vitest";
 
@@ -36,4 +37,24 @@ export async function createTestDb(): Promise<TestDb> {
       await cleanup.end();
     },
   };
+}
+
+/** A pool on `pool`'s database that runs as the granted, RLS-bound `reviews_app` role. */
+export async function reviewsAppPool(pool: pg.Pool, max = 2): Promise<pg.Pool> {
+  await pool.query(`
+    do $$
+    begin
+      if not exists (select 1 from pg_roles where rolname = 'reviews_app') then
+        create role reviews_app nologin nosuperuser nocreatedb nocreaterole nobypassrls;
+      end if;
+    exception when duplicate_object or unique_violation then null;
+    end $$;`);
+  await pool.query(
+    readFileSync(new URL("../../scripts/grant-app-role.sql", import.meta.url), "utf8"),
+  );
+  return new pg.Pool({
+    connectionString: pool.options.connectionString,
+    options: "-c role=reviews_app",
+    max,
+  });
 }

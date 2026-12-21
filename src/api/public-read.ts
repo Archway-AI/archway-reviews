@@ -1,12 +1,14 @@
 import type pg from "pg";
-import { isSafeKey } from "../domain/content.ts";
+import { hasNul, isSafeKey } from "../domain/content.ts";
 import type { GetMediaBlob } from "../service/media-storage.ts";
 import { BadCursor, createPublicReads } from "../service/public-reads.ts";
 import type { RequestRateGate } from "./rate-limit.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 function decode(part: string | undefined): string | undefined {
   try {
-    return decodeURIComponent(part ?? "");
+    const decoded = decodeURIComponent(part ?? "");
+    return hasNul(decoded) ? undefined : decoded;
   } catch {
     return undefined;
   }
@@ -63,7 +65,7 @@ export function createPublicReadHandler(deps: {
       : 300;
   const videoProcessorConfigured = deps.videoProcessorConfigured ?? false;
   const reads = createPublicReads(deps.pool, { videoProcessorConfigured });
-  const basePrefix = deps.publicBaseUrl ? deps.publicBaseUrl.replace(/\/+$/, "") : "";
+  const basePrefix = deps.publicBaseUrl ? trimTrailingSlashes(deps.publicBaseUrl) : "";
 
   return async (request) => {
     if (request.method !== "GET") return notFound();

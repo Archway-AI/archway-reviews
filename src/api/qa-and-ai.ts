@@ -14,11 +14,14 @@ import {
 } from "./admin-moderation.ts";
 import {
   clientIpFromRequest,
+  publicWriteIpLimiter,
   rateLimiterFor,
   type RequestRateGate,
   type SharedRateLimit,
 } from "./rate-limit.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
+import { isPublicKeySyntax } from "./path.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 interface PublicQaAndAiHandlerDeps {
   readonly pool: pg.Pool;
@@ -26,6 +29,8 @@ interface PublicQaAndAiHandlerDeps {
   readonly clock?: Clock;
   /** Max public question submissions per IP+shop per 60s window. Default 10. */
   readonly publicRateLimitPerMinute?: number;
+  /** Max public question posts per IP per 60s window, counted first. Default 30. 0 disables. */
+  readonly publicIpRateLimitPerMinute?: number;
   /** Holds the public question limit across worker processes. Default: this process only. */
   readonly sharedRateLimit?: SharedRateLimit;
   /** Refuses a client IP over the shared public read limit, before any database read. */
@@ -81,6 +86,12 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
     deps.sharedRateLimit,
     clock ? () => clock.now().getTime() : undefined,
   );
+  const allowIp = publicWriteIpLimiter(
+    "public-questions-ip",
+    deps.publicIpRateLimitPerMinute ?? 30,
+    deps.sharedRateLimit,
+    clock ? () => clock.now().getTime() : undefined,
+  );
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -89,19 +100,24 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         url.pathname,
       );
     if (!match || request.method !== (match[3] === "questions" ? "POST" : "GET")) return notFound();
-    if (match[3] !== "questions") {
+    const ip = clientIpFromRequest(request);
+    if (match[3] === "questions") {
+      if (allowIp && !(await allowIp(ip))) return jsonResponse(429, { error: "rate_limited" });
+    } else {
       const limited = await deps.limitPublicRead?.(request);
       if (limited) return limited;
     }
     const publicKey = decodePathSegment(match[1] ?? "");
     const productId = decodePathSegment(match[2] ?? "");
     if (!publicKey || publicKey.includes("\0")) return notFound();
+    if (match[3] === "questions" && !isPublicKeySyntax(publicKey)) return notFound();
     if (!productId || !isSafeKey(productId)) return jsonResponse(400, { error: "invalid_command" });
 
     try {
       if (match[3] === "questions") {
-        const ip = clientIpFromRequest(request);
-        if (!(await allowRate(`${publicKey}:${ip}`))) {
+        const tenant = await findActiveTenantByPublicKey(pool, publicKey);
+        if (!tenant) return notFound();
+        if (!(await allowRate(`${tenant.id}:${ip}`))) {
           return jsonResponse(429, { error: "rate_limited" });
         }
         const input = await readJsonBody(request);
@@ -117,8 +133,6 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         ) {
           throw new ReviewError("invalid_command");
         }
-        const tenant = await findActiveTenantByPublicKey(pool, publicKey);
-        if (!tenant) return notFound();
         if (!allowsCapability(await deps.getEntitlements?.(tenant.id), "qaAndAi")) {
           return notFound();
         }
@@ -171,7 +185,7 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
   const { qaAndAi, summarizeProvider, draftProvider } = deps;
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    const pathname = url.pathname.replace(/\/+$/, "");
+    const pathname = trimTrailingSlashes(url.pathname);
 
     if (request.method === "GET" && pathname === "/v1/admin/qa/questions") {
       try {

@@ -77,26 +77,44 @@ function admitOne(counter: RateWindowCounter): (key: string) => RateLimitResult 
   return (key) => admitAll([counter(key)]);
 }
 
+/** Head entries one admission inspects. Bounds eviction work however full the map is. */
+const EVICTION_PROBES = 4;
+
 function exactWindowCounter(limitPerMinute: number, now: () => number): RateWindowCounter {
+  // Insertion order is oldest last admission first: only `admit` writes, and it re-inserts its key.
   const buckets = new Map<string, number[]>();
+
+  function makeRoom(cutoff: number): void {
+    const heads = buckets.entries();
+    for (let probe = 0; probe < EVICTION_PROBES; probe++) {
+      const head = heads.next();
+      if (head.done) return;
+      const [key, timestamps] = head.value;
+      if ((timestamps[timestamps.length - 1] ?? -Infinity) > cutoff) break;
+      buckets.delete(key);
+    }
+    if (buckets.size >= MAX_RATE_BUCKETS) {
+      const oldest = buckets.keys().next().value;
+      if (oldest !== undefined) buckets.delete(oldest);
+    }
+  }
+
   return (key) => {
     const time = now();
     const cutoff = time - WINDOW_MS;
     const recent = (buckets.get(key) ?? []).filter((ts) => ts > cutoff);
-    if (!buckets.has(key) && buckets.size >= MAX_RATE_BUCKETS) {
-      for (const [k, timestamps] of buckets) {
-        if (timestamps.every((ts) => ts <= cutoff)) buckets.delete(k);
-      }
-      if (buckets.size >= MAX_RATE_BUCKETS) {
-        const oldest = buckets.keys().next().value;
-        if (oldest !== undefined) buckets.delete(oldest);
-      }
+    if (recent.length >= limitPerMinute) {
+      return { result: { allowed: false, retryAfterSec: WINDOW_SEC }, admit: noop };
     }
-    buckets.delete(key);
-    buckets.set(key, recent);
-    return recent.length < limitPerMinute
-      ? { result: ALLOWED, admit: () => recent.push(time) }
-      : { result: { allowed: false, retryAfterSec: WINDOW_SEC }, admit: noop };
+    return {
+      result: ALLOWED,
+      admit: () => {
+        if (buckets.has(key)) buckets.delete(key);
+        else if (buckets.size >= MAX_RATE_BUCKETS) makeRoom(cutoff);
+        recent.push(time);
+        buckets.set(key, recent);
+      },
+    };
   };
 }
 
@@ -125,7 +143,7 @@ interface CounterBucket {
  * `retryAfterSec` seconds is let in, at every offset in the minute. The clock never runs
  * backwards here: a reading earlier than the last one counts as the last one, so a clock step
  * cannot wipe a refusal. A limit of 0 or less allows everything. `maxBuckets` bounds the keys
- * held: the least recently seen go first.
+ * held: the least recently counted go first.
  */
 export function createSlidingWindowCounterLimiter(
   limitPerMinute: number,
@@ -141,12 +159,17 @@ function slidingWindowCounter(
   maxBuckets = MAX_COUNTER_BUCKETS,
 ): RateWindowCounter {
   if (limitPerMinute <= 0) return () => UNLIMITED;
-  // Insertion order is least recently seen first, because every request re-inserts its key.
+  // Insertion order is oldest counted window first: `admit` re-inserts its key, and a check
+  // re-inserts only a key already counted in the current window.
   const buckets = new Map<string, CounterBucket>();
   let lastTime = 0;
 
   function makeRoom(windowIdx: number): void {
-    for (const [key, bucket] of buckets) {
+    const heads = buckets.entries();
+    for (let probe = 0; probe < EVICTION_PROBES; probe++) {
+      const head = heads.next();
+      if (head.done) return;
+      const [key, bucket] = head.value;
       if (bucket.windowIdx >= windowIdx - 1) break;
       buckets.delete(key);
     }
@@ -160,30 +183,38 @@ function slidingWindowCounter(
     lastTime = time;
     const windowIdx = Math.floor(time / WINDOW_MS);
     const remainingMs = WINDOW_MS - (time - windowIdx * WINDOW_MS);
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      if (buckets.size >= maxBuckets) makeRoom(windowIdx);
-      bucket = { windowIdx, prevCount: 0, currCount: 0 };
-    } else {
+    const bucket = buckets.get(key);
+    let prevCount = 0;
+    let currCount = 0;
+    if (bucket?.windowIdx === windowIdx) {
+      ({ prevCount, currCount } = bucket);
       buckets.delete(key);
-      if (bucket.windowIdx !== windowIdx) {
-        bucket.prevCount = bucket.windowIdx === windowIdx - 1 ? bucket.currCount : 0;
-        bucket.currCount = 0;
-        bucket.windowIdx = windowIdx;
-      }
+      buckets.set(key, bucket);
+    } else if (bucket?.windowIdx === windowIdx - 1) {
+      prevCount = bucket.currCount;
     }
-    buckets.set(key, bucket);
-    const room = (limitPerMinute - bucket.currCount) * WINDOW_MS;
-    const weighed = bucket.prevCount * remainingMs;
+    const room = (limitPerMinute - currCount) * WINDOW_MS;
+    const weighed = prevCount * remainingMs;
     if (weighed < room) {
-      const admitted = bucket;
-      return { result: ALLOWED, admit: () => admitted.currCount++ };
+      return {
+        result: ALLOWED,
+        admit: () => {
+          const live = buckets.get(key);
+          if (live) buckets.delete(key);
+          else if (buckets.size >= maxBuckets) makeRoom(windowIdx);
+          buckets.set(
+            key,
+            live?.windowIdx === windowIdx
+              ? { ...live, currCount: live.currCount + 1 }
+              : { windowIdx, prevCount, currCount: 1 },
+          );
+        },
+      };
     }
     // A full minute opens one millisecond into the next: at its first millisecond this minute
     // still weighs in full. Otherwise the minute before must lose `weighed - room` of weight,
     // at `prevCount` per millisecond. prevCount is above 0 here, or there would be room.
-    const waitMs =
-      room <= 0 ? remainingMs + 1 : Math.floor((weighed - room) / bucket.prevCount) + 1;
+    const waitMs = room <= 0 ? remainingMs + 1 : Math.floor((weighed - room) / prevCount) + 1;
     return {
       result: { allowed: false, retryAfterSec: Math.ceil(waitMs / 1000) },
       admit: noop,
@@ -342,6 +373,32 @@ export function publicReadRateGate(
   now?: () => number,
 ): RequestRateGate | undefined {
   return clientIpRateGate("public-reads", limitPerMinute, shared, now);
+}
+
+/**
+ * One per-IP budget for the unauthenticated token, feed, unsubscribe, checkout and host sign-in
+ * routes. The key is the address alone.
+ */
+export function publicEndpointRateGate(
+  family: string,
+  limitPerMinute: number,
+  shared: SharedRateLimit | undefined,
+  now?: () => number,
+): RequestRateGate | undefined {
+  return clientIpRateGate(`public-endpoints:${family}`, limitPerMinute, shared, now);
+}
+
+/**
+ * A strict per-IP budget for one public write route, counted before the request is read. A limit
+ * of 0 or less gives no limiter.
+ */
+export function publicWriteIpLimiter(
+  scope: string,
+  limitPerMinute: number,
+  shared: SharedRateLimit | undefined,
+  now?: () => number,
+): RateLimiter | undefined {
+  return limitPerMinute > 0 ? rateLimiterFor(scope, limitPerMinute, shared, now) : undefined;
 }
 
 /** One per-IP budget for every admin and MCP request, checked before authentication. */

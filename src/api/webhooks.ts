@@ -4,6 +4,7 @@ import { parseSesEventPayload, verifyAndParseResendWebhook } from "@archwayai/se
 import type { Clock } from "../domain/deadline.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export interface WebhooksHandlerDeps {
   readonly shopify?: WebhookReceiver;
@@ -104,7 +105,7 @@ export function createWebhooksHandler(
   return async (request) => {
     if (request.method !== "POST") return respond(404, { error: "not_found" });
     const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "");
+    const path = trimTrailingSlashes(url.pathname);
 
     if (deps.videoProcessing) {
       if (path === "/v1/webhooks/video/cloudflare_stream") {

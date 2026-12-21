@@ -8,6 +8,7 @@ import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { changesLiveCheckoutCro } from "../domain/reviews-profile.ts";
 import type { ReviewCore } from "../service/review-core.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export interface AdminAuthContext {
   readonly tenantId: string;
@@ -96,7 +97,7 @@ export function createAdminProfileHandler(
       if (!auth) return jsonResponse(401, { error: "unauthorized" });
 
       const url = new URL(request.url);
-      const path = url.pathname.replace(/\/+$/, "");
+      const path = trimTrailingSlashes(url.pathname);
 
       if (request.method === "GET" && path === "/v1/admin/profile") {
         const exported = await deps.core.exportProfile(auth.tenantId);

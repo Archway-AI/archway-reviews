@@ -12,6 +12,7 @@ import { withTenantTransaction } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import { markFeedEntriesSent } from "../store/reviews.ts";
 import type { ReviewCore } from "./review-core.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
 
@@ -83,7 +84,7 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
       return withTenantTransaction(pool, tenantId, async (db) => {
         const prof = await activeProfileRevision(db, tenantId);
         const storefrontBase =
-          prof?.profile.host.storefrontBaseUrl?.replace(/\/+$/, "") ||
+          trimTrailingSlashes(prof?.profile.host.storefrontBaseUrl) ||
           (prof?.profile.host.shopDomain
             ? `https://${prof.profile.host.shopDomain}`
             : "https://store.example.com");

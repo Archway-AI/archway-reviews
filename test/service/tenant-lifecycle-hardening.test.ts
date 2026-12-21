@@ -645,4 +645,23 @@ describe("Tenant lifecycle hardening on public and write paths", () => {
       expect(res.status).toBe(400);
     });
   });
+
+  describe("signed collection submission rejects a malformed productId", () => {
+    it.each([["prod\0-1"], ["prod\n1"], [""], ["p".repeat(129)]])(
+      "%j answers 400",
+      async (productId) => {
+        const { id } = await w.tenant();
+        const token = await liveOrderLink(id, "order-bad-product");
+        const res = await collectionHandler(
+          new Request(`https://reviews.example.com/v1/collect/${token}/submit`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ productId, rating: 5, body: "Fine product." }),
+          }),
+        );
+        expect(res.status).toBe(400);
+        expect(await orderReviews(id, "order-bad-product")).toBe(0);
+      },
+    );
+  });
 });
