@@ -3066,6 +3066,7 @@ function parseRequestPolicy(
       "ses_tenant",
       "resend",
       "klaviyo_event",
+      "campaigns",
     ]),
   };
 }

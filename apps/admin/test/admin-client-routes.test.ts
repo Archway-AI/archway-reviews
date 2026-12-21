@@ -2174,5 +2174,16 @@ describe("R13 P2-07 embedded config documents enforce schema, version, and resou
       canonical: CONFIG_DOC,
     }).client.validateConfigV1(CONFIG_DOC);
     expect(validatedDoc.canonical).toEqual(CONFIG_DOC);
+
+    const campaignsProfile = {
+      tenantId: "t1",
+      version: 2,
+      profile: {
+        ...DEFAULT_REVIEWS_PROFILE,
+        requestPolicy: { ...DEFAULT_REVIEWS_PROFILE.requestPolicy, senderAdapter: "campaigns" },
+      },
+    };
+    const decoded = await harness(200, campaignsProfile).client.exportProfile();
+    expect(decoded.profile.requestPolicy.senderAdapter).toBe("campaigns");
   });
 });

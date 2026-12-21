@@ -1326,6 +1326,7 @@ const isSenderAdapter = memberOf<RequestPolicy["senderAdapter"]>({
   ses_tenant: true,
   resend: true,
   klaviyo_event: true,
+  campaigns: true,
 });
 const isFlagChecksMap: Shape = (value) =>
   isRecord(value) &&

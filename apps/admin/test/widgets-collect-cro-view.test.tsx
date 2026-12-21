@@ -17,10 +17,16 @@ import { ApplyApproval } from "../src/studio/ui.tsx";
 import {
   CollectView,
   EQUAL_REWARD_NOTICE,
+  RequestPolicyForm,
   validateIncentive,
 } from "../src/studio/views/CollectView.tsx";
 import { CroView, experimentLiftKey, groupBlocksBySlot } from "../src/studio/views/CroView.tsx";
-import { hasErrors, isHostname, validateRequestPolicy } from "../src/studio/views/profile-edit.tsx";
+import {
+  formatValue,
+  hasErrors,
+  isHostname,
+  validateRequestPolicy,
+} from "../src/studio/views/profile-edit.tsx";
 import { WidgetPreview, WidgetsView } from "../src/studio/views/WidgetsView.tsx";
 import { setupStatus } from "./setup-fixture.ts";
 
@@ -204,6 +210,19 @@ describe("request policy validation", () => {
       "maxProductsPerRequest",
       "reminders",
     ]);
+  });
+
+  it("exposes Archway Campaigns as a sending method option and diff label", () => {
+    const html = renderToStaticMarkup(
+      <RequestPolicyForm
+        draft={{ ...policy, senderAdapter: "campaigns" }}
+        onChange={() => {}}
+        errors={{}}
+      />,
+    );
+    expect(html).toContain('value="campaigns"');
+    expect(html).toContain("Archway Campaigns");
+    expect(formatValue("campaigns")).toBe("Archway Campaigns");
   });
 });
 
