@@ -456,5 +456,6 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     expect(stars).toContain("rating_obj.rating | round");
     expect(stars).not.toContain("★★★★★");
     expect(stars).toMatch(/for star in \(1\.\.scale_max\)/);
+    expect(stars).toContain("{% if rating_count == 1 %}review{% else %}reviews{% endif %}");
   });
 });
