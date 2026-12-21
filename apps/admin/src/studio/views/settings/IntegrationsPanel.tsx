@@ -293,7 +293,7 @@ export function DeliveryLog(props: {
               </td>
               <td className="py-1.5 pr-3">{delivery.attempts}</td>
               <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
-                {delivery.lastStatusCode ?? "—"}
+                {delivery.lastStatusCode ?? "-"}
                 {delivery.lastError ? (
                   <span className="block text-xs text-ds-muted">{delivery.lastError}</span>
                 ) : null}

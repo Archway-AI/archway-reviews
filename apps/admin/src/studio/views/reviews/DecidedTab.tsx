@@ -173,7 +173,7 @@ export function PaginationBar(props: {
   return (
     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm">
       <span className="tabular-nums text-ds-muted">
-        Showing {from}–{to} of {total}
+        Showing {from} to {to} of {total}
       </span>
       <div className="flex gap-2">
         <Button size="sm" variant="secondary" disabled={offset <= 0} onClick={props.onPrevious}>
@@ -376,7 +376,7 @@ export function DecidedTab() {
             </select>
           )}
         </Field>
-        <Field label="Product (SKU)">
+        <Field label="Product">
           {(id) => (
             <>
               <input

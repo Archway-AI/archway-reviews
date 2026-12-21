@@ -35,7 +35,7 @@ export const PREVIEW_DEVICES: readonly { readonly id: PreviewDevice; readonly la
 export const PREVIEW_SURFACES: readonly { readonly id: PreviewSurface; readonly label: string }[] =
   [
     { id: "star_badge", label: "Star rating badge" },
-    { id: "reviews", label: "Product reviews + AI + attributes" },
+    { id: "reviews", label: "Product reviews" },
     { id: "order_status", label: "Order status prompt" },
   ];
 
@@ -365,8 +365,8 @@ function ComplianceNote(props: { readonly children: ReactNode }) {
 export function ComplianceIndicators() {
   return (
     <ul aria-label="Locked by policy" className="min-w-0 space-y-2">
-      <ComplianceNote>Sort order locked to most recent (FTC 16 CFR 465)</ComplianceNote>
-      <ComplianceNote>Store review rich snippets off (Google policy)</ComplianceNote>
+      <ComplianceNote>Sorted newest first so every rating gets equal placement.</ComplianceNote>
+      <ComplianceNote>Store-wide review rich snippets stay off per Google policy.</ComplianceNote>
     </ul>
   );
 }
@@ -550,7 +550,7 @@ export function CustomerAccountCard(props: {
           <p className="text-[0.8125rem] font-medium text-ds-foreground">
             API base URL for the block
           </p>
-          <p className="text-sm text-ds-foreground">—</p>
+          <p className="text-sm text-ds-foreground">-</p>
           <p className="text-xs text-ds-muted">Set your public API URL to show this</p>
         </div>
       )}
@@ -642,7 +642,7 @@ function WidgetsWorkspace(props: {
       <div className="min-w-0 space-y-3 lg:sticky lg:top-4 lg:self-start">
         <SectionCard
           title="Storefront preview"
-          description="Sample reviews for the Fieldwork Goods Pour-over kettle."
+          description="Live preview using sample reviews."
           badge={
             <Badge tone="neutral">
               <ShieldCheck aria-hidden="true" className="mr-1 inline size-3" />
@@ -651,7 +651,7 @@ function WidgetsWorkspace(props: {
           }
         >
           <Segmented
-            label="Preview surface"
+            label="Preview section"
             options={PREVIEW_SURFACES}
             value={surface}
             onChange={setSurface}
@@ -671,7 +671,7 @@ export function WidgetsView() {
     <Page wide>
       <PageHeader
         title="Widgets"
-        description="Choose what shoppers see on product pages, and preview it before you apply."
+        description="Configure product page widgets and preview changes before saving."
         actions={
           <>
             <Segmented

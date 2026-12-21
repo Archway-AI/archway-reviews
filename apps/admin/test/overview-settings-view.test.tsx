@@ -173,7 +173,7 @@ describe("Overview", () => {
     const empty = render(<OverviewKpiGrid status={null} />);
     expect(empty.match(/data-kpi=""/g)).toHaveLength(5);
     expect(empty.match(/data-unavailable="true"/g)).toHaveLength(5);
-    expect(empty).toContain("—");
+    expect(empty).toContain(">-<");
     const noProducts = render(
       <OverviewKpiGrid
         status={status({
@@ -189,6 +189,11 @@ describe("Overview", () => {
     );
     expect(noProducts).toContain("No products synced yet");
     expect(noProducts.match(/data-unavailable="true"/g)).toHaveLength(1);
+    const commerce = render(
+      <OverviewKpiGrid status={status({ host: { ...status().host, kind: "commerce" } })} />,
+    );
+    expect(commerce.match(/data-kpi=""/g)).toHaveLength(4);
+    expect(commerce).toContain("lg:grid-cols-4");
   });
 
   it("computes coverage from synced over synced, pending and failed", () => {
@@ -203,18 +208,17 @@ describe("Overview", () => {
     expect(metafieldCoverage({ ...sync, enabled: false })).toBeNull();
   });
 
-  it("shows the sample banner copy, the rating-blind pulse card and quick jumps", () => {
+  it("shows the sample banner copy, the rating-blind moderation card and quick jumps", () => {
     const html = render(<OverviewView />, [["getSetupStatus", status()]]);
     expect(SAMPLE_MODE_COPY).toBe(
-      "Sample data mode. No customer emails or live storefront changes will happen.",
+      "Sample mode. Changes stay in this preview and never reach customers.",
     );
     expect(html).toContain(SAMPLE_MODE_COPY);
-    expect(html).toContain("Moderators decide without seeing star ratings.");
-    expect(html).toContain("Every rating from 1 to 5 is published if it meets the policy.");
+    expect(html).toContain("Moderators review text without seeing star ratings.");
+    expect(html).toContain("Every honest review goes live if it meets your policy.");
     expect(html).toContain("48 hours");
     expect(html).toContain("14 days");
-    for (const label of ["Open blind queue", "Answer questions", "View activity"])
-      expect(html).toContain(label);
+    for (const label of ["Open queue", "Questions", "Activity"]) expect(html).toContain(label);
     expect(html).not.toContain("font-mono");
   });
 
@@ -232,17 +236,11 @@ describe("Settings", () => {
   it("lists the five tabs and the connected store summary", () => {
     const rt = runtime({ location: { route: "settings", tab: "setup" } });
     const html = render(<SettingsView />, [["getSetupStatus", status()]], rt);
-    for (const label of [
-      "Storefront &amp; setup",
-      "Moderation policy",
-      "Integrations",
-      "Billing",
-      "Advanced config",
-    ])
+    for (const label of ["Setup", "Moderation", "Integrations", "Billing", "Config"])
       expect(html).toContain(label);
     expect(html).toContain("fieldwork-goods.myshopify.com");
     expect(html).toContain("Connected store");
-    expect(html).not.toContain("Go to Storefront");
+    expect(html).not.toContain("Go to Setup");
   });
 
   it("renders the moderation policy editor from the exported profile", () => {
@@ -263,7 +261,7 @@ describe("Settings", () => {
     expect(html).toContain('value="48"');
     expect(html).toContain("Spam links");
     expect(html).toContain("Review changes");
-    expect(html).toContain("integrity audit");
+    expect(html).toContain("Moderation fairness report");
   });
 
   it("describes a profile change in plain language", () => {
@@ -273,7 +271,7 @@ describe("Settings", () => {
       before: 48,
       after: 24,
     };
-    expect(describeProfileChange(change)).toBe("Decision target (hours): 48 → 24");
+    expect(describeProfileChange(change)).toBe("Decision target (hours) changed from 48 to 24");
     expect(
       describeProfileChange({
         path: "publishPolicy.auto_publish_clean",
@@ -281,7 +279,7 @@ describe("Settings", () => {
         before: false,
         after: true,
       }),
-    ).toBe("Auto-publish clean reviews: off → on");
+    ).toBe("Auto-publish clean reviews changed from off to on");
   });
 });
 

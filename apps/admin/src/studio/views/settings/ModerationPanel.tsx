@@ -110,7 +110,7 @@ function plainValue(value: unknown): string {
 
 export function describeProfileChange(change: ProfileChange): string {
   const label = CHANGE_LABELS[change.path] ?? change.path;
-  return `${label}: ${plainValue(change.before)} → ${plainValue(change.after)}`;
+  return `${label} changed from ${plainValue(change.before)} to ${plainValue(change.after)}`;
 }
 
 export function PolicyChangeList(props: { readonly changes: readonly ProfileChange[] }) {
@@ -294,11 +294,11 @@ type WindowDays = (typeof WINDOWS)[number];
 const DAY_MS = 86_400_000;
 
 function percent(value: number | null): string {
-  return value === null ? "—" : `${Math.round(value * 100)}%`;
+  return value === null ? "-" : `${Math.round(value * 100)}%`;
 }
 
 function duration(ms: number | null): string {
-  if (ms === null) return "—";
+  if (ms === null) return "-";
   const minutes = Math.round(ms / 60_000);
   if (minutes < 60) return `${minutes} min`;
   const hours = minutes / 60;
@@ -410,8 +410,8 @@ function IntegrityAuditCard() {
     resource.error.status === 403;
   return (
     <SectionCard
-      title="FTC 16 CFR 465 moderation integrity audit"
-      description="Compares how reviews were decided, split by their star rating after the decision. Moderators never see ratings while deciding."
+      title="Moderation fairness report"
+      description="Publish and reject rates by star rating after moderation. Moderators never see ratings while deciding."
       badge={<Badge tone="neutral">Store lead only</Badge>}
     >
       <Field label="Period">

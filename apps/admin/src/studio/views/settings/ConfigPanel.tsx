@@ -302,8 +302,8 @@ function ConfigEditor(props: { readonly initial: string }) {
 
   const editor = (
     <SectionCard
-      title="Configuration file"
-      description="The full store configuration as JSON. Validate and compare before you apply anything."
+      title="Store config JSON"
+      description="Validate and preview changes before applying."
       actions={
         focus ? null : (
           <Button size="sm" variant="secondary" onClick={() => setFocus(true)}>

@@ -147,7 +147,7 @@ function ExcludedProductsField(props: {
 }
 
 const SENDER_OPTIONS = [
-  { value: "capture", label: "Capture only (no email leaves the system)" },
+  { value: "capture", label: "Test mode, no emails sent" },
   { value: "campaigns", label: "Archway Campaigns" },
   { value: "ses_tenant", label: "Amazon SES" },
   { value: "resend", label: "Resend" },
@@ -322,8 +322,8 @@ function RequestPolicyEditor(props: { readonly exported: ProfileExport }) {
   const errors = validateRequestPolicy(draft);
   return (
     <SectionCard
-      title="Post-delivery email request policy"
-      description="Saving these settings never sends an email. It only changes when future requests go out."
+      title="Email schedule"
+      description="Changes apply to future orders only. Saving will not send emails right away."
     >
       <RequestPolicyForm draft={draft} onChange={setDraft} errors={errors} />
       <ProfileApplyFlow
@@ -436,7 +436,8 @@ export function EqualRewardNotice() {
       <div className="min-w-0">
         <p className="font-medium">{EQUAL_REWARD_NOTICE}</p>
         <p className="text-xs text-ds-muted">
-          Rewards tied to positive ratings break the FTC rule on review incentives (16 CFR 465).
+          Offer the same reward regardless of rating. Tying coupons to positive reviews breaks FTC
+          rules.
         </p>
       </div>
     </div>
@@ -638,8 +639,8 @@ function IncentiveEditor(props: { readonly program: AdminIncentiveProgram }) {
   );
   return (
     <SectionCard
-      title="Equal-reward program"
-      description="Thank customers for reviews without influencing what they say."
+      title="Thank-you coupons"
+      description="Thank customers for honest reviews with the same reward for every rating."
       badge={<Badge tone={saved.enabled ? "ok" : "neutral"}>{saved.enabled ? "On" : "Off"}</Badge>}
     >
       <EqualRewardNotice />
@@ -689,7 +690,7 @@ export function IssuancesTable(props: { readonly rows: readonly AdminIncentiveIs
         <tbody>
           {props.rows.map((row) => (
             <tr key={row.id} className="border-b border-ds-line last:border-0">
-              <td className="px-2 py-2 font-mono">{row.couponCode ?? "—"}</td>
+              <td className="px-2 py-2 font-mono">{row.couponCode ?? "-"}</td>
               <td className="px-2 py-2">{rewardLabel(row)}</td>
               <td className="px-2 py-2">{STATE_LABELS[row.state]}</td>
               <td className="px-2 py-2">{formatTime(row.issuedAt)}</td>
@@ -715,7 +716,7 @@ function IncentivesTab() {
       <ResourceView resource={program} label="incentive program">
         {(data) => <IncentiveEditor key={new Date(data.updatedAt).getTime()} program={data} />}
       </ResourceView>
-      <SectionCard title="Recent issuances" description="The latest coupons given to reviewers.">
+      <SectionCard title="Recent coupons" description="Latest thank-you coupons sent to customers.">
         <ResourceView resource={issuances} label="issued coupons">
           {(rows) => <IssuancesTable rows={rows} />}
         </ResourceView>
@@ -729,7 +730,7 @@ export function CollectView(): ReactNode {
     <Page>
       <PageHeader
         title="Requests"
-        description="Ask customers for reviews after delivery, and thank them fairly."
+        description="Send review requests after delivery and manage thank-you coupons."
       />
       <RouteTabs panels={{ requests: <RequestsTab />, incentives: <IncentivesTab /> }} />
     </Page>

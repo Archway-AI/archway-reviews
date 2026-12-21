@@ -70,7 +70,7 @@ const VALUE_LABELS: Readonly<Record<string, string>> = {
   fulfilled: "Fulfilment",
   subscribed_only: "Subscribed customers only",
   existing_customer_optout: "Existing customers unless they opt out",
-  capture: "Capture only (no email leaves the system)",
+  capture: "Test mode, no emails sent",
   campaigns: "Archway Campaigns",
   ses_tenant: "Amazon SES",
   resend: "Resend",
@@ -179,7 +179,7 @@ export function PlanChangeList(props: { readonly plan: ProfilePlan }) {
           >
             <p className="font-medium text-ds-foreground">{plain.label}</p>
             <p className="text-ds-muted [overflow-wrap:anywhere]">
-              <span className="line-through">{plain.before}</span> →{" "}
+              <span className="line-through">{plain.before}</span> to{" "}
               <span className="text-ds-foreground">{plain.after}</span>
             </p>
           </li>

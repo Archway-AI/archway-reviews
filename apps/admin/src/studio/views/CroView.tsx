@@ -223,7 +223,7 @@ function BlocksTab() {
         {(data: ProfileExport) => (
           <SectionCard
             title="Checkout blocks"
-            description="What shoppers see at each point in checkout. To change blocks, edit your config in Settings, then Advanced config."
+            description="Blocks shown at each checkout step. Edit them in Settings under Config."
           >
             <CheckoutBlocksBySlot blocks={data.profile.checkoutCro.blocks} />
           </SectionCard>
@@ -245,10 +245,8 @@ export function BayesianExplainer() {
     >
       <p className="font-medium text-ds-foreground">How to read the probability</p>
       <p className="mt-1">
-        The percentage next to each variant is the chance it beats the control, based on the orders
-        seen so far. A high number means strong evidence. A middling number means we are still
-        collecting data. It is a probability, not a promise, so wait for it to settle before you
-        pick a winner.
+        The percentage next to each variant is the chance it beats the control based on orders so
+        far. Wait for enough orders before picking a winner.
       </p>
     </div>
   );
@@ -317,7 +315,7 @@ function ExperimentsPanel(props: { readonly experiments: readonly CheckoutCroExp
     <>
       <SectionCard
         title="Experiments"
-        description={`Where it runs: ${CHECKOUT_SLOT_LABELS[current.slot] ?? current.slot}.`}
+        description={`Shown ${(CHECKOUT_SLOT_LABELS[current.slot] ?? current.slot).toLowerCase()}.`}
       >
         <ExperimentSwitcher
           experiments={props.experiments}
@@ -348,7 +346,7 @@ export function CroView() {
     <Page>
       <PageHeader
         title="Checkout CRO"
-        description="Test social proof at checkout and see what it does to orders."
+        description="Test review blocks at checkout and measure conversion lift."
       />
       <RouteTabs panels={{ experiments: <ExperimentsTab />, blocks: <BlocksTab /> }} />
     </Page>

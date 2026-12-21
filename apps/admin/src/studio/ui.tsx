@@ -25,7 +25,7 @@ import {
 } from "./runtime.tsx";
 
 export const SAMPLE_MODE_COPY =
-  "Sample data mode. No customer emails or live storefront changes will happen.";
+  "Sample mode. Changes stay in this preview and never reach customers.";
 
 export function SampleModeBanner() {
   const { session } = useStudio();
@@ -147,7 +147,7 @@ export function Kpi(props: {
       <span className="text-[0.8125rem] font-medium text-ds-muted [overflow-wrap:anywhere]">
         {props.label}
       </span>
-      <span className="font-sans text-2xl font-semibold tabular-nums">{missing ? "—" : shown}</span>
+      <span className="font-sans text-2xl font-semibold tabular-nums">{missing ? "-" : shown}</span>
       <span className="text-xs text-ds-dim [overflow-wrap:anywhere]">
         {missing ? (props.unavailableLabel ?? "Not available yet") : (props.caption ?? " ")}
       </span>
@@ -272,9 +272,7 @@ export function ApplyApproval(props: {
         </div>
       ) : null}
       {session.mode === "sample" ? (
-        <p className="text-xs text-ds-muted">
-          Sample data mode: this only changes the sample workspace.
-        </p>
+        <p className="text-xs text-ds-muted">Sample mode only. Your live store will not change.</p>
       ) : null}
       <Button
         variant="primary"
@@ -364,9 +362,9 @@ export function StatusBadge(props: {
 export function useStoreTime(): (at: Date | string | null | undefined) => string {
   const { session } = useStudio();
   return (at) => {
-    if (!at) return "—";
+    if (!at) return "-";
     const date = typeof at === "string" ? new Date(at) : at;
-    if (Number.isNaN(date.getTime())) return "—";
+    if (Number.isNaN(date.getTime())) return "-";
     return new Intl.DateTimeFormat("en-US", {
       timeZone: session.timezone,
       dateStyle: "medium",

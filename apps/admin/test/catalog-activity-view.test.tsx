@@ -161,7 +161,7 @@ describe("ActivityLog markup", () => {
     );
     expect(html).toContain("Decision overdue for a review");
     expect(html).toContain("Retail delivery failed");
-    expect(html).toContain("Webhook delivered:");
+    expect(html).toContain("Webhook delivered for");
     expect(html).toContain("Mar 3, 2026, 3:00 AM");
     expect(html).toContain('aria-pressed="true"');
     expect(html).toContain("View technical details");
@@ -191,7 +191,7 @@ describe("ActivityLog markup", () => {
       />,
     );
     expect(html).toContain("Couldn&#x27;t load syndication deliveries.");
-    expect(html).toContain("Webhook delivered:");
+    expect(html).toContain("Webhook delivered for");
   });
 
   it("never renders a rating or star", () => {

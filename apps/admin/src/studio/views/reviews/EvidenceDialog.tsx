@@ -215,7 +215,7 @@ export function EvidenceForm(props: EvidenceDialogProps) {
               {flags.map((flag) => (
                 <option key={flag.id} value={flag.id}>
                   {FLAG_CHECK_LABELS[flag.check]}
-                  {flag.span ? ` — “${flag.span}”` : ""}
+                  {flag.span ? `, "${flag.span}"` : ""}
                 </option>
               ))}
             </select>

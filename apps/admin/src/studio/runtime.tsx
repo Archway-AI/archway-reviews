@@ -621,7 +621,7 @@ export function describeError(error: unknown): ErrorCopy {
     if (error.status === 402)
       return {
         title: "Not included in your plan",
-        description: "Upgrade in Settings → Billing to use this feature.",
+        description: "Upgrade your plan in Settings under Billing to use this feature.",
       };
     if (error.code === "store_selection_required")
       return {

@@ -137,8 +137,8 @@ describe("WidgetsView", () => {
   );
 
   it("renders compliance indicators and device and focus controls", () => {
-    expect(html).toContain("Sort order locked to most recent (FTC 16 CFR 465)");
-    expect(html).toContain("Store review rich snippets off (Google policy)");
+    expect(html).toContain("Sorted newest first so every rating gets equal placement.");
+    expect(html).toContain("Store-wide review rich snippets stay off per Google policy.");
     expect(html).toContain("Focus mode");
     for (const label of ["Desktop", "Mobile", "Side by side"]) expect(html).toContain(label);
     expect(html).toContain('aria-pressed="true"');

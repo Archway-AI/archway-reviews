@@ -29,9 +29,9 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     path: "/reviews",
     label: "Reviews",
     tabs: [
-      { id: "queue", label: "Blind queue" },
-      { id: "published", label: "Published & decided" },
-      { id: "qa", label: "Q&A & AI" },
+      { id: "queue", label: "Queue" },
+      { id: "published", label: "Decided" },
+      { id: "qa", label: "Questions" },
     ],
   },
   widgets: { id: "widgets", path: "/widgets", label: "Widgets", tabs: [] },
@@ -40,8 +40,8 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     path: "/collect",
     label: "Requests",
     tabs: [
-      { id: "requests", label: "Request schedule" },
-      { id: "incentives", label: "Incentives" },
+      { id: "requests", label: "Schedule" },
+      { id: "incentives", label: "Coupons" },
     ],
   },
   cro: {
@@ -49,8 +49,8 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     path: "/cro",
     label: "Checkout CRO",
     tabs: [
-      { id: "experiments", label: "Experiments & lift" },
-      { id: "blocks", label: "Checkout blocks & setup" },
+      { id: "experiments", label: "Experiments" },
+      { id: "blocks", label: "Blocks" },
     ],
   },
   catalog: {
@@ -58,9 +58,9 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     path: "/catalog",
     label: "Syndication",
     tabs: [
-      { id: "importers", label: "Importers" },
+      { id: "importers", label: "Import" },
       { id: "groups", label: "Product groups" },
-      { id: "syndication", label: "Feeds & retail" },
+      { id: "syndication", label: "Feeds" },
     ],
   },
   activity: { id: "activity", path: "/activity", label: "Activity log", tabs: [] },
@@ -69,11 +69,11 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     path: "/settings",
     label: "Settings",
     tabs: [
-      { id: "setup", label: "Storefront & setup" },
-      { id: "moderation", label: "Moderation policy" },
+      { id: "setup", label: "Setup" },
+      { id: "moderation", label: "Moderation" },
       { id: "integrations", label: "Integrations" },
       { id: "billing", label: "Billing" },
-      { id: "config", label: "Advanced config" },
+      { id: "config", label: "Config" },
     ],
   },
 };

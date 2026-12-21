@@ -32,8 +32,7 @@ export function qaQueueKey(filter: QaFilter, productId: string, offset = 0): str
 const STATE_TONES = { pending: "warn", published: "ok", hidden: "neutral" } as const;
 const STATE_LABELS = { pending: "Pending", published: "Published", hidden: "Hidden" } as const;
 
-export const AI_REVIEW_NOTE =
-  "AI-written text can be wrong or one-sided. Read it and edit it before you rely on it.";
+export const AI_REVIEW_NOTE = "Review and edit AI drafts before publishing.";
 
 function MerchantAnswerComposer(props: { readonly question: AdminQaQuestion }) {
   const { client } = useStudio();
@@ -128,8 +127,8 @@ export function QuestionList(props: {
   if (props.questions.length === 0)
     return (
       <Empty
-        title="No questions here"
-        description="Shopper questions will show up as they arrive."
+        title="No questions yet"
+        description="Customer questions appear here as they arrive."
       />
     );
   return (
@@ -192,7 +191,7 @@ export function QaPagination(props: {
   return (
     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm">
       <span className="tabular-nums text-ds-muted">
-        {count === 0 ? "No more questions" : `Showing ${offset + 1}–${offset + count}`}
+        {count === 0 ? "No more questions" : `Showing ${offset + 1} to ${offset + count}`}
       </span>
       <div className="flex gap-2">
         <Button size="sm" variant="secondary" disabled={offset <= 0} onClick={props.onPrevious}>
@@ -223,10 +222,10 @@ export function AiSummaryCard(props: {
   const hasProduct = props.productId.trim() !== "";
   return (
     <SectionCard
-      title="AI product review summary"
-      description="A short, balanced summary of what buyers say about one product."
+      title="Product review summary"
+      description="Short summary of positive and critical themes for one product."
     >
-      <Field label="Product (SKU)">
+      <Field label="Product">
         {(id) => (
           <>
             <input
@@ -264,8 +263,8 @@ export function AiSummaryCard(props: {
             <ThemePills title="Critical themes" tone="warn" themes={summary.criticalThemes} />
           </div>
           <p className="text-xs text-ds-muted tabular-nums">
-            Based on {summary.sourceReviewCount} reviews (ratings {summary.minRatingSeen}–
-            {summary.maxRatingSeen})
+            Based on {summary.sourceReviewCount} reviews, rated {summary.minRatingSeen} to{" "}
+            {summary.maxRatingSeen} stars.
           </p>
         </div>
       ) : null}
@@ -333,8 +332,8 @@ export function QaTab() {
   return (
     <>
       <SectionCard
-        title="Questions from shoppers"
-        description="Approve questions before they appear, and answer them as the store."
+        title="Customer questions"
+        description="Approve questions before they appear on product pages, then post store replies."
       >
         <div className="flex min-w-0 flex-wrap items-end gap-3">
           <div className="flex flex-wrap gap-2" role="group" aria-label="Question state">

@@ -32,7 +32,7 @@ export function ReviewsView() {
     <Page>
       <PageHeader
         title="Reviews"
-        description="Decide on new reviews without seeing scores, manage what is already decided, and answer shopper questions."
+        description="Moderate new reviews without star ratings, reply to decided reviews, and answer customer questions."
       />
       <RouteTabs
         panels={{
