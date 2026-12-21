@@ -8,7 +8,8 @@ import {
   type ConsoleStoreBinding,
 } from "../api/console-auth.ts";
 import { derivedKeyring, MIN_MASTER_BYTES } from "../domain/keyring.ts";
-import { isUuid } from "../domain/uuid.ts";
+import { isRecord } from "../domain/policy.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import {
   validateCloudflareStreamConfig,
   validateMuxConfig,
@@ -29,7 +30,9 @@ const STANDALONE_ADMIN_AUTH_ENV_KEYS = [
 const LOOPBACK_DB_HOSTS = ["localhost", "127.0.0.1", "::1", "[::1]"];
 const TLS_SSL_MODES = ["require", "verify-ca", "verify-full"];
 const PLACEHOLDER_SECRET = /^(?:REPLACE_WITH_|CHANGE_ME)/i;
+const WORKSPACE_BINDINGS_ENV_KEY = "EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON";
 const MAIL_ENV_KEYS = {
+  campaigns: ["CAMPAIGNS_BASE_URL", "CAMPAIGNS_ADMIN_KEY"],
   resend: ["RESEND_API_KEY", "RESEND_WEBHOOK_SECRET"],
   ses: [
     "SES_REGION",
@@ -159,6 +162,44 @@ function parseKeyring(json: string, primary: string) {
   return derivedKeyring(masters, primary);
 }
 
+function parseWorkspaceBindings(json: string): {
+  tenantIdsByWorkspace: ReadonlyMap<string, string>;
+  workspaceIdsByTenant: ReadonlyMap<string, string>;
+} {
+  const name = WORKSPACE_BINDINGS_ENV_KEY;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    invalid(name);
+  }
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : isRecord(parsed)
+      ? Object.entries(parsed).map(([workspaceId, tenantId]) => ({ workspaceId, tenantId }))
+      : invalid(name);
+  const tenantIdsByWorkspace = new Map<string, string>();
+  const workspaceIdsByTenant = new Map<string, string>();
+  for (const entry of entries) {
+    if (!isRecord(entry) || Object.keys(entry).length !== 2) invalid(name);
+    const { workspaceId, tenantId } = entry;
+    if (
+      typeof workspaceId !== "string" ||
+      !isUuid(workspaceId) ||
+      typeof tenantId !== "string" ||
+      !isUuid(tenantId)
+    ) {
+      invalid(name);
+    }
+    const workspace = canonicalUuid(workspaceId);
+    const tenant = canonicalUuid(tenantId);
+    if (tenantIdsByWorkspace.has(workspace) || workspaceIdsByTenant.has(tenant)) invalid(name);
+    tenantIdsByWorkspace.set(workspace, tenant);
+    workspaceIdsByTenant.set(tenant, workspace);
+  }
+  return { tenantIdsByWorkspace, workspaceIdsByTenant };
+}
+
 export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   const production = env.NODE_ENV === "production";
   function required(name: string) {
@@ -235,6 +276,19 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
         return undefined;
       case "resend":
         return { provider: "resend" as const, apiKey: credential("RESEND_API_KEY") };
+      case "campaigns": {
+        const baseUrl = webUrl("CAMPAIGNS_BASE_URL", true);
+        const adminKey = credential("CAMPAIGNS_ADMIN_KEY");
+        if (adminKey.length < 16) invalid("CAMPAIGNS_ADMIN_KEY");
+        return {
+          provider: "campaigns" as const,
+          baseUrl,
+          adminKey,
+          allowLoopbackHttp: !production,
+          workspaceIdsByTenant:
+            workspaceBindings?.workspaceIdsByTenant ?? invalid(WORKSPACE_BINDINGS_ENV_KEY),
+        };
+      }
       case "ses": {
         const region = required("SES_REGION");
         const accessKeyId = credential("SES_ACCESS_KEY_ID");
@@ -254,6 +308,16 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       default:
         invalid("MAIL_PROVIDER");
     }
+  }
+  function emailOptOutConfig() {
+    const secretName = "EMAIL_OPT_OUT_WEBHOOK_SECRET";
+    if (env[secretName] === undefined && (env.MAIL_PROVIDER === "campaigns" || !workspaceBindings))
+      return undefined;
+    const webhookSecret = credential(secretName);
+    if (webhookSecret.length < 32) invalid(secretName);
+    const tenantIdsByWorkspace =
+      workspaceBindings?.tenantIdsByWorkspace ?? invalid(WORKSPACE_BINDINGS_ENV_KEY);
+    return { secret: webhookSecret, tenantIdsByWorkspace };
   }
   function aiConfig(): (AiProviderConfig & { readonly provider: AiProviderName }) | undefined {
     const provider = env.AI_PROVIDER;
@@ -468,7 +532,11 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       : undefined;
   const shopifyApiVersion = env.SHOPIFY_API_VERSION ?? DEFAULT_ADMIN_API_VERSION;
   if (!/^\d{4}-\d{2}$/.test(shopifyApiVersion)) invalid("SHOPIFY_API_VERSION");
+  const workspaceBindingsJson = env[WORKSPACE_BINDINGS_ENV_KEY];
+  const workspaceBindings =
+    workspaceBindingsJson === undefined ? undefined : parseWorkspaceBindings(workspaceBindingsJson);
   const mail = mailConfig();
+  const emailOptOut = emailOptOutConfig();
   const ai = aiConfig();
   const video = videoConfig();
   const resendWebhookSecretsList = resendWebhookSecrets();
@@ -569,6 +637,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     ...(cdnPurge ? { cdnPurge } : {}),
     ...(storefrontRevalidate ? { storefrontRevalidate } : {}),
     ...(mail ? { mail } : {}),
+    ...(emailOptOut ? { emailOptOut } : {}),
     ...(ai ? { ai } : {}),
     ...(video ? { video } : {}),
     ...(resendWebhookSecretsList ? { resendWebhookSecrets: resendWebhookSecretsList } : {}),

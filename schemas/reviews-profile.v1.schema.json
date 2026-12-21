@@ -79,7 +79,7 @@
         "postalAddress": { "type": ["string", "null"], "minLength": 5, "maxLength": 240 },
         "senderAdapter": {
           "type": "string",
-          "enum": ["capture", "ses_tenant", "resend", "klaviyo_event"]
+          "enum": ["capture", "ses_tenant", "resend", "klaviyo_event", "campaigns"]
         }
       }
     },

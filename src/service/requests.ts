@@ -158,6 +158,8 @@ export interface RequestServiceDeps {
   readonly keyring: Keyring;
   readonly core: Pick<ReviewCore, "exportProfile">;
   readonly mailProvider?: MailProviderDispatch;
+  readonly transactionalMailProvider?: MailProviderDispatch;
+  readonly expectedSenderAdapter?: RequestPolicyConfig["senderAdapter"];
   readonly idempotencyStore?: SendIdempotencyStore;
   readonly feedbackDedupeStore?: FeedbackDedupeStore;
   readonly senderHmacSecret: string;
@@ -251,6 +253,8 @@ class RequestDeliverability extends InMemoryTenantDeliverabilityStore {
 export function createRequestService(deps: RequestServiceDeps): RequestService {
   const { pool, clock, keyring, senderHmacSecret, appBaseUrl, getEntitlements } = deps;
   const mailProvider = deps.mailProvider ?? new CaptureMailProvider();
+  const transactionalMailProvider = deps.transactionalMailProvider ?? mailProvider;
+  const expectedSenderAdapter = deps.expectedSenderAdapter ?? mailProvider.provider;
   const suppressions = createPgSuppressionStore(pool);
   const deliverability = new RequestDeliverability({
     now: () => clock.now().getTime(),
@@ -260,6 +264,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     suppressions,
     deliverability,
     marketingProvider: mailProvider,
+    transactionalProvider: transactionalMailProvider,
     idempotencyStore: deps.idempotencyStore ?? createPgSendIdempotencyStore(pool, clock),
     feedbackDedupeStore: deps.feedbackDedupeStore ?? createPgFeedbackDedupeStore(pool, clock),
     defaultUnsubscribeBaseUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe`,
@@ -435,7 +440,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
           }
         }
-        if (policy.senderAdapter !== mailProvider.provider) return failWith("paused");
+        if (policy.senderAdapter !== expectedSenderAdapter) return failWith("paused");
         if (order.cancelledAt !== null) return failWith("order_cancelled");
         if (!order.recipientEmailEnc || !order.recipientEmailEncKeyId || !order.emailHmac) {
           return failWith("no_email");
@@ -516,7 +521,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendOutcome = await ctx.step(
       "dispatch_mail",
       async () => {
-        if (policy.senderAdapter !== mailProvider.provider) {
+        if (policy.senderAdapter !== expectedSenderAdapter) {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {

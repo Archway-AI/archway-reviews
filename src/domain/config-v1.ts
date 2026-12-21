@@ -244,7 +244,7 @@ export interface RequestPolicyConfigV1 {
   readonly sender_name: string | null;
   readonly sender_domain: string | null;
   readonly postal_address: string | null;
-  readonly sender_adapter: "capture" | "ses_tenant" | "resend" | "klaviyo_event";
+  readonly sender_adapter: RequestPolicyConfig["senderAdapter"];
 }
 
 export interface WidgetsConfigV1 {
@@ -2735,7 +2735,7 @@ export function getReviewsConfigJsonSchema() {
               postal_address: { type: ["string", "null"], minLength: 5, maxLength: 240 },
               sender_adapter: {
                 type: "string",
-                enum: ["capture", "ses_tenant", "resend", "klaviyo_event"],
+                enum: ["capture", "ses_tenant", "resend", "klaviyo_event", "campaigns"],
               },
             },
           },

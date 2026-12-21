@@ -1,10 +1,27 @@
 import type { WebhookReceiver } from "@archwayai/host-kit";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { parseSesEventPayload, verifyAndParseResendWebhook } from "@archwayai/sender-port";
-import type { Clock } from "../domain/deadline.ts";
+import type pg from "pg";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
+import { systemClock, type Clock } from "../domain/deadline.ts";
+import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
+import { isEmailOptOutEvent, receiveEmailOptOut } from "../service/email-opt-out.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
-import { trimTrailingSlashes } from "../domain/base-url.ts";
+
+interface EmailOptOutBinding {
+  readonly tenantId: string;
+  readonly workspaceId: string;
+}
+
+interface EmailOptOutWebhookDeps {
+  readonly pool: pg.Pool;
+  readonly secret: string;
+  readonly resolveOptOutBinding: (
+    request: Request,
+    workspaceId: string,
+  ) => EmailOptOutBinding | null | Promise<EmailOptOutBinding | null>;
+}
 
 export interface WebhooksHandlerDeps {
   readonly shopify?: WebhookReceiver;
@@ -18,6 +35,7 @@ export interface WebhooksHandlerDeps {
   readonly sesWebhookSecret?: string;
   /** Caller-provided SES/SNS authenticity check (for example SNS message signature verification). */
   readonly verifySesFeedback?: (request: Request, rawBody: Uint8Array) => Promise<boolean>;
+  readonly emailOptOut?: EmailOptOutWebhookDeps;
   /** Enables the signed Cloudflare Stream and Mux status webhooks. */
   readonly videoProcessing?: Pick<VideoProcessingService, "handleProviderWebhook">;
   readonly clock?: Clock;
@@ -26,6 +44,12 @@ export interface WebhooksHandlerDeps {
 export const SES_SIGNATURE_HEADER = "x-archway-ses-signature";
 export const SES_TIMESTAMP_HEADER = "x-archway-ses-timestamp";
 export const SES_REPLAY_SKEW_SECONDS = 300;
+const EMAIL_OPT_OUT_REPLAY_SKEW_SECONDS = 300;
+const EMAIL_OPT_OUT_ERROR_STATUS: Partial<Record<ReviewErrorCode, number>> = {
+  invalid_reference: 400,
+  not_found: 404,
+  command_conflict: 409,
+};
 
 export function signSesFeedback(
   secret: string,
@@ -89,6 +113,66 @@ function respond(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: HEADERS });
 }
 
+function emailOptOutSignatureValid(
+  secret: string,
+  rawBody: Uint8Array,
+  header: string,
+  now: Date,
+): boolean {
+  const [stamp, ...signatures] = header.split(",").map((part) => part.trim());
+  const timestamp = stamp?.match(/^t=([1-9]\d{0,11})$/)?.[1];
+  if (
+    !timestamp ||
+    signatures.length < 1 ||
+    signatures.length > 2 ||
+    signatures.some((s) => !/^v1=[0-9a-fA-F]{64}$/.test(s))
+  ) {
+    return false;
+  }
+  if (
+    Math.abs(Math.floor(now.getTime() / 1000) - Number(timestamp)) >
+    EMAIL_OPT_OUT_REPLAY_SKEW_SECONDS
+  ) {
+    return false;
+  }
+  const expected = createHmac("sha256", secret).update(`${timestamp}.`).update(rawBody).digest();
+  return signatures.some((s) => timingSafeEqual(Buffer.from(s.slice(3), "hex"), expected));
+}
+
+async function receiveEmailOptOutRequest(
+  deps: EmailOptOutWebhookDeps,
+  request: Request,
+  clock: Clock,
+): Promise<Response> {
+  const header = request.headers.get("x-archway-signature-v2");
+  if (!header) return respond(401, { error: "invalid_signature" });
+  const rawBody = new Uint8Array(await request.arrayBuffer());
+  if (!emailOptOutSignatureValid(deps.secret, rawBody, header, clock.now())) {
+    return respond(401, { error: "invalid_signature" });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBody));
+  } catch {
+    return respond(400, { error: "invalid_reference" });
+  }
+  if (!isEmailOptOutEvent(parsed)) return respond(400, { error: "invalid_reference" });
+  const binding = await deps.resolveOptOutBinding(request, parsed.workspaceId);
+  if (!binding) return respond(401, { error: "unknown_workspace" });
+  const { tenantId, workspaceId } = binding;
+  try {
+    const status = await receiveEmailOptOut(deps.pool, { tenantId, workspaceId }, parsed, clock);
+    return respond(200, { ok: true, status });
+  } catch (error) {
+    if (error instanceof ReviewError) {
+      const status = EMAIL_OPT_OUT_ERROR_STATUS[error.code];
+      if (status !== undefined) return respond(status, { error: error.code });
+    }
+    throw error;
+  }
+}
+
 /**
  * Unified HTTP webhook entrypoint:
  *   POST /v1/webhooks/shopify        -> `@archwayai/host-kit` Shopify webhook receiver
@@ -126,6 +210,10 @@ export function createWebhooksHandler(
       const rawBody = new Uint8Array(await request.arrayBuffer());
       const res = await deps.commerce.receive({ rawBody, headers: request.headers });
       return respond(res.status, { outcome: res.outcome });
+    }
+
+    if (path === "/v1/webhooks/mail/opt-out" && deps.emailOptOut) {
+      return receiveEmailOptOutRequest(deps.emailOptOut, request, deps.clock ?? systemClock);
     }
 
     if (path === "/v1/webhooks/mail/resend" && deps.resendSecrets && deps.resolveMailWorkspaceId) {

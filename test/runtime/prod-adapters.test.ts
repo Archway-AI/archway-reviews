@@ -12,7 +12,7 @@ import {
   type FeedbackResult,
   type MailProviderSendPayload,
 } from "@archwayai/sender-port";
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Agent as HttpAgent, request as httpRequest } from "node:http";
 import pg from "pg";
@@ -239,6 +239,139 @@ const sesEnv = {
   SES_WEBHOOK_SECRET: randomSecret(),
 };
 
+const campaignsWorkspaceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const campaignsTenantId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const campaignsEnv = {
+  ...base,
+  MAIL_PROVIDER: "campaigns",
+  CAMPAIGNS_BASE_URL: "https://campaigns.example.org",
+  CAMPAIGNS_ADMIN_KEY: randomSecret(),
+  EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: JSON.stringify({
+    [campaignsWorkspaceId]: campaignsTenantId,
+  }),
+};
+
+describe("Campaigns runtime configuration", () => {
+  it("requires shared workspace bindings even with the opt-out webhook disabled", () => {
+    const config = parseRuntimeConfig(campaignsEnv);
+    expect(config.emailOptOut).toBeUndefined();
+    expect(config.mail).toMatchObject({
+      provider: "campaigns",
+      workspaceIdsByTenant: new Map([[campaignsTenantId, campaignsWorkspaceId]]),
+    });
+    expect(() =>
+      parseRuntimeConfig({ ...campaignsEnv, EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: undefined }),
+    ).toThrow("EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON");
+  });
+
+  it("allows a production HTTPS origin and development loopback HTTP", () => {
+    expect(
+      parseRuntimeConfig({
+        ...campaignsEnv,
+        NODE_ENV: "production",
+        ALLOW_IN_MEMORY_MEDIA: "true",
+      }).mail,
+    ).toMatchObject({
+      provider: "campaigns",
+      baseUrl: campaignsEnv.CAMPAIGNS_BASE_URL,
+      allowLoopbackHttp: false,
+    });
+    expect(
+      parseRuntimeConfig({ ...campaignsEnv, CAMPAIGNS_BASE_URL: "http://127.0.0.1:8080" }).mail,
+    ).toMatchObject({
+      provider: "campaigns",
+      baseUrl: "http://127.0.0.1:8080",
+      allowLoopbackHttp: true,
+    });
+    expect(() =>
+      parseRuntimeConfig({
+        ...campaignsEnv,
+        NODE_ENV: "production",
+        CAMPAIGNS_BASE_URL: "http://127.0.0.1:8080",
+      }),
+    ).toThrow("CAMPAIGNS_BASE_URL");
+  });
+
+  it.each([
+    undefined,
+    "http://campaigns.example.org",
+    "http://10.0.0.1",
+    "https://campaigns.example.org/path",
+    "https://campaigns.example.org?query",
+    "https://campaigns.example.org#fragment",
+    "https://account@campaigns.example.org",
+  ])("rejects invalid Campaigns origins (%#)", (CAMPAIGNS_BASE_URL) => {
+    expect(() => parseRuntimeConfig({ ...campaignsEnv, CAMPAIGNS_BASE_URL })).toThrow(
+      "CAMPAIGNS_BASE_URL",
+    );
+  });
+
+  it.each([undefined, "too-short", "REPLACE_WITH_CAMPAIGNS_ADMIN_KEY", "CHANGE_ME_CAMPAIGNS"])(
+    "rejects invalid Campaigns credentials (%#)",
+    (CAMPAIGNS_ADMIN_KEY) => {
+      expect(() => parseRuntimeConfig({ ...campaignsEnv, CAMPAIGNS_ADMIN_KEY })).toThrow(
+        "CAMPAIGNS_ADMIN_KEY",
+      );
+    },
+  );
+});
+
+describe("Email opt-out runtime configuration", () => {
+  const workspaceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const tenantId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const optOutEnv = {
+    ...base,
+    EMAIL_OPT_OUT_WEBHOOK_SECRET: randomSecret(),
+    EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: JSON.stringify({ [workspaceId]: tenantId }),
+  };
+
+  it("uses canonical workspace and tenant UUIDs with either binding format", () => {
+    expect(parseRuntimeConfig(base).emailOptOut).toBeUndefined();
+    for (const bindings of [
+      { [workspaceId.toUpperCase()]: tenantId.toUpperCase() },
+      [{ workspaceId: workspaceId.toUpperCase(), tenantId: tenantId.toUpperCase() }],
+    ]) {
+      const config = parseRuntimeConfig({
+        ...optOutEnv,
+        EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: JSON.stringify(bindings, null, 2),
+      });
+      expect(config.emailOptOut?.tenantIdsByWorkspace).toEqual(new Map([[workspaceId, tenantId]]));
+    }
+  });
+
+  it.each([
+    ["EMAIL_OPT_OUT_WEBHOOK_SECRET", undefined],
+    ["EMAIL_OPT_OUT_WEBHOOK_SECRET", "short"],
+    ["EMAIL_OPT_OUT_WEBHOOK_SECRET", "é".repeat(16)],
+    ["EMAIL_OPT_OUT_WEBHOOK_SECRET", "REPLACE_WITH_EMAIL_OPT_OUT_WEBHOOK_SECRET"],
+    ["EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON", undefined],
+  ] as const)("requires both settings and validates the secret (%#)", (name, value) => {
+    expect(() => parseRuntimeConfig({ ...optOutEnv, [name]: value })).toThrow(name);
+  });
+
+  it.each([
+    "{",
+    "null",
+    "42",
+    JSON.stringify({ "not-a-workspace": tenantId }),
+    JSON.stringify({ [workspaceId]: "not-a-tenant" }),
+    JSON.stringify([{ workspaceId, tenantId: 42 }]),
+    JSON.stringify([{ workspaceId, tenantId, customerId: tenantId }]),
+    JSON.stringify([
+      { workspaceId, tenantId },
+      { workspaceId: workspaceId.toUpperCase(), tenantId },
+    ]),
+    JSON.stringify({
+      [workspaceId]: tenantId,
+      "cccccccc-cccc-4ccc-8ccc-cccccccccccc": tenantId.toUpperCase(),
+    }),
+  ])("rejects malformed or ambiguous workspace bindings (%#)", (bindings) => {
+    expect(() =>
+      parseRuntimeConfig({ ...optOutEnv, EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: bindings }),
+    ).toThrow("EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON");
+  });
+});
+
 it("keeps production integrations optional and parses complete configurations", () => {
   const minimal = parseRuntimeConfig(base);
   expect(minimal.mail).toBeUndefined();
@@ -355,6 +488,18 @@ describe("runtime credentials and providers", () => {
     ["MAIL_PROVIDER", "resend", "SES_WEBHOOK_SECRET"],
     ["MAIL_PROVIDER", "ses", "RESEND_API_KEY"],
     ["MAIL_PROVIDER", "ses", "RESEND_WEBHOOK_SECRET"],
+    ["MAIL_PROVIDER", "resend", "CAMPAIGNS_BASE_URL"],
+    ["MAIL_PROVIDER", "resend", "CAMPAIGNS_ADMIN_KEY"],
+    ["MAIL_PROVIDER", "ses", "CAMPAIGNS_BASE_URL"],
+    ["MAIL_PROVIDER", "ses", "CAMPAIGNS_ADMIN_KEY"],
+    ["MAIL_PROVIDER", "campaigns", "RESEND_API_KEY"],
+    ["MAIL_PROVIDER", "campaigns", "RESEND_WEBHOOK_SECRET"],
+    ["MAIL_PROVIDER", "campaigns", "SES_REGION"],
+    ["MAIL_PROVIDER", "campaigns", "SES_ENDPOINT"],
+    ["MAIL_PROVIDER", "campaigns", "SES_ACCESS_KEY_ID"],
+    ["MAIL_PROVIDER", "campaigns", "SES_SECRET_ACCESS_KEY"],
+    ["MAIL_PROVIDER", "campaigns", "SES_CONFIGURATION_SET"],
+    ["MAIL_PROVIDER", "campaigns", "SES_WEBHOOK_SECRET"],
     ["CDN_PURGE_PROVIDER", "fastly", "CDN_CLOUDFLARE_ZONE_ID"],
     ["CDN_PURGE_PROVIDER", "fastly", "CDN_CLOUDFLARE_API_TOKEN"],
     ["CDN_PURGE_PROVIDER", "fastly", "CDN_CLOUDFLARE_ENDPOINT"],
@@ -1244,103 +1389,174 @@ it.each(["configured", "injected"])(
   },
 );
 
-it("enforces tenant requestPolicy.senderAdapter so capture-only tenants never send live email", async () => {
-  const world = await createWorld();
-  try {
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValue(Response.json({ id: "resend-live-1" }));
-    const deps = composeReviewsApp(world.pool, parseRuntimeConfig(env), world.clock);
-    const tenant = await deps.core.createTenant({
-      host: "shopify",
-      shopKey: "capture-guard.myshopify.com",
-    });
+it.each([
+  { adapter: "resend", settings: env },
+  { adapter: "campaigns", settings: campaignsEnv },
+] as const)(
+  "gates $adapter invitations and replies by tenant senderAdapter",
+  async ({ adapter, settings }) => {
+    const world = await createWorld();
+    try {
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async () =>
+          Response.json(
+            adapter === "campaigns"
+              ? { ok: true, status: "sent", provider_message_id: "campaigns-live-1" }
+              : { id: "resend-live-1" },
+          ),
+        );
+      const tenant = await world.tenant("capture-guard.myshopify.com");
+      const workspaceId = randomUUID();
+      const config = parseRuntimeConfig(
+        adapter === "campaigns"
+          ? {
+              ...settings,
+              EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: JSON.stringify({ [workspaceId]: tenant.id }),
+            }
+          : settings,
+      );
+      const deps = composeReviewsApp(world.pool, config, world.clock);
 
-    const exported = await deps.core.exportProfile(tenant.id);
-    const captureProfile = {
-      ...exported.profile,
-      requestPolicy: {
-        ...exported.profile.requestPolicy,
-        enabled: true,
-        delayDays: 0,
-        consentMode: "existing_customer_optout" as const,
-        senderName: "Example Store",
-        senderDomain: "reviews.example.org",
-        postalAddress: "123 Example St, Austin, TX 78701",
-        senderAdapter: "capture" as const,
-      },
-    };
-    const diff1 = await deps.core.planProfile(tenant.id, captureProfile);
-    await deps.core.applyProfile(
-      tenant.id,
-      captureProfile,
-      {
-        tenantId: tenant.id,
-        baseVersion: exported.version,
-        planHash: diff1.planHash,
-      },
-      { kind: "person", id: "lead-1", role: "lead" },
-    );
-
-    await deps.requests.recordOrderCreated(tenant.id, {
-      orderId: "ord-cap-1",
-      email: "buyer@example.org",
-      hasMarketingConsent: true,
-      isTestOrder: false,
-      items: [{ lineItemId: "li-1", productId: "p-1", title: "Book", imageUrl: null }],
-    });
-    await deps.requests.handleFulfillmentDelivered(tenant.id, "ord-cap-1");
-    await deps.requests.processDueJobs("w-1", 10);
-    expect(fetchSpy).toHaveBeenCalledTimes(0);
-
-    const { reviewId } = await deps.core.submitReview(tenant.id, reviewInput());
-    await expect(
-      deps.replies.postReply(
-        tenant.id,
-        reviewId,
-        {
-          shownOnSite: false,
-          emailed: true,
-          body: "Thanks for your feedback!",
-          recipientEmail: "buyer@example.org",
+      const exported = await deps.core.exportProfile(tenant.id);
+      const captureProfile = {
+        ...exported.profile,
+        requestPolicy: {
+          ...exported.profile.requestPolicy,
+          enabled: true,
+          delayDays: 0,
+          consentMode: "existing_customer_optout" as const,
+          senderName: "Example Store",
+          senderDomain: "reviews.example.org",
+          postalAddress: "123 Example St, Austin, TX 78701",
+          senderAdapter: "capture" as const,
         },
-        { kind: "person", id: "mod-1", role: "moderator" },
-      ),
-    ).rejects.toThrow();
-    expect(fetchSpy).toHaveBeenCalledTimes(0);
+      };
+      const diff1 = await deps.core.planProfile(tenant.id, captureProfile);
+      await deps.core.applyProfile(
+        tenant.id,
+        captureProfile,
+        {
+          tenantId: tenant.id,
+          baseVersion: exported.version,
+          planHash: diff1.planHash,
+        },
+        { kind: "person", id: "lead-1", role: "lead" },
+      );
 
-    const exported2 = await deps.core.exportProfile(tenant.id);
-    const liveProfile = {
-      ...exported2.profile,
-      requestPolicy: { ...exported2.profile.requestPolicy, senderAdapter: "resend" as const },
-    };
-    const diff2 = await deps.core.planProfile(tenant.id, liveProfile);
-    await deps.core.applyProfile(
-      tenant.id,
-      liveProfile,
-      {
-        tenantId: tenant.id,
-        baseVersion: exported2.version,
-        planHash: diff2.planHash,
-      },
-      { kind: "person", id: "lead-1", role: "lead" },
-    );
+      await deps.requests.recordOrderCreated(tenant.id, {
+        orderId: "ord-cap-1",
+        email: "buyer@example.org",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-1", productId: "p-1", title: "Book", imageUrl: null }],
+      });
+      await deps.requests.handleFulfillmentDelivered(tenant.id, "ord-cap-1");
+      await deps.requests.processDueJobs("w-1", 10);
+      expect(fetchSpy).toHaveBeenCalledTimes(0);
 
-    await deps.requests.recordOrderCreated(tenant.id, {
-      orderId: "ord-live-1",
-      email: "buyer2@example.org",
-      hasMarketingConsent: true,
-      isTestOrder: false,
-      items: [{ lineItemId: "li-2", productId: "p-1", title: "Book", imageUrl: null }],
-    });
-    await deps.requests.handleFulfillmentDelivered(tenant.id, "ord-live-1");
-    await deps.requests.processDueJobs("w-1", 10);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-  } finally {
-    vi.restoreAllMocks();
-    await world.close();
-  }
-});
+      const { reviewId } = await deps.core.submitReview(
+        tenant.id,
+        reviewInput({
+          author: { customerId: "cust-1", displayName: "Sam", email: "buyer@example.org" },
+        }),
+      );
+      const emailReply = () =>
+        deps.replies.postReply(
+          tenant.id,
+          reviewId,
+          {
+            shownOnSite: false,
+            emailed: true,
+            body: "Thanks for your feedback!",
+            recipientEmail: "buyer@example.org",
+          },
+          { kind: "person", id: "mod-1", role: "moderator" },
+        );
+      await expect(emailReply()).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "reply_not_delivered", status: "rejected" },
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+      const exported2 = await deps.core.exportProfile(tenant.id);
+      const liveProfile = {
+        ...exported2.profile,
+        requestPolicy: { ...exported2.profile.requestPolicy, senderAdapter: adapter },
+      };
+      const diff2 = await deps.core.planProfile(tenant.id, liveProfile);
+      await deps.core.applyProfile(
+        tenant.id,
+        liveProfile,
+        {
+          tenantId: tenant.id,
+          baseVersion: exported2.version,
+          planHash: diff2.planHash,
+        },
+        { kind: "person", id: "lead-1", role: "lead" },
+      );
+
+      await deps.requests.recordOrderCreated(tenant.id, {
+        orderId: "ord-live-1",
+        email: "buyer2@example.org",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-2", productId: "p-1", title: "Book", imageUrl: null }],
+      });
+      await deps.requests.handleFulfillmentDelivered(tenant.id, "ord-live-1");
+      await deps.requests.processDueJobs("w-1", 10);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      await expect(deps.requests.healthCard(tenant.id)).resolves.toMatchObject({
+        byState: { sent: 1 },
+      });
+
+      if (adapter === "campaigns") {
+        fetchSpy.mockResolvedValueOnce(
+          Response.json({ ok: true, status: "queued", delivery_id: "campaigns-reply-1" }),
+        );
+      }
+      await expect(emailReply()).resolves.toMatchObject({ emailed: true });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      if (adapter === "campaigns") {
+        const [invitationCall, replyCall] = fetchSpy.mock.calls;
+        assert.isDefined(invitationCall);
+        assert.isDefined(replyCall);
+        const invitation = new Request(...invitationCall);
+        const reply = new Request(...replyCall);
+        for (const message of [invitation, reply]) {
+          expect(message.url).toBe("https://campaigns.example.org/internal/transactional/send");
+          expect(Object.fromEntries(message.headers)).toEqual({
+            authorization: `Bearer ${campaignsEnv.CAMPAIGNS_ADMIN_KEY}`,
+            "content-type": "application/json",
+          });
+        }
+        const invitationBody = await invitation.json();
+        expect(invitationBody).toMatchObject({
+          workspace_id: workspaceId,
+          tenant_key: tenant.id,
+          source_app: "reviews",
+          stream: "reviews_request",
+          has_marketing_consent: true,
+          to_email: "buyer2@example.org",
+        });
+        expect(invitationBody).not.toHaveProperty("headers");
+        const replyBody = await reply.json();
+        expect(replyBody).toMatchObject({
+          workspace_id: workspaceId,
+          tenant_key: tenant.id,
+          source_app: "reviews",
+          stream: "support",
+          to_email: "buyer@example.org",
+        });
+        expect(replyBody).not.toHaveProperty("has_marketing_consent");
+      }
+    } finally {
+      vi.restoreAllMocks();
+      await world.close();
+    }
+  },
+);
 
 it("serializes feedback deduplication across independent store instances via Postgres leases", async () => {
   const world = await createWorld();

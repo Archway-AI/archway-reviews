@@ -162,7 +162,7 @@
             },
             "sender_adapter": {
               "type": "string",
-              "enum": ["capture", "ses_tenant", "resend", "klaviyo_event"]
+              "enum": ["capture", "ses_tenant", "resend", "klaviyo_event", "campaigns"]
             }
           }
         },
