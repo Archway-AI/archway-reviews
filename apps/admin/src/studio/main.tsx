@@ -35,7 +35,7 @@ async function createClient(
 ): Promise<ReviewsAdminClient> {
   if (session.mode === "sample")
     return (await import("./sample-data.ts")).createSampleReviewsAdminClient();
-  const bffBaseUrl = `${window.location.origin}/api`;
+  const bffBaseUrl = `${window.location.origin}${session.basePath ?? ""}/api`;
   const shopify = window.shopify;
   if (session.shopifyEmbedded && shopify)
     return createShopifyEmbeddedAdminClient({
@@ -62,11 +62,11 @@ const auth =
     ? createStudioAuth(session.oidc, browserAuthEnv())
     : null;
 let signInFailed = false;
-if (window.location.pathname === AUTH_CALLBACK_PATH) {
+if (window.location.pathname === `${session.basePath ?? ""}${AUTH_CALLBACK_PATH}`) {
   // Blocked storage or a failed exchange must show the sign-in screen, never a blank page.
   const result = auth
-    ? await auth.completeSignIn().catch(() => ({ ok: false, returnTo: "/" }))
-    : { ok: false, returnTo: "/" };
+    ? await auth.completeSignIn().catch(() => ({ ok: false, returnTo: session.basePath || "/" }))
+    : { ok: false, returnTo: session.basePath || "/" };
   signInFailed = !result.ok;
   window.history.replaceState(null, "", result.returnTo);
 }

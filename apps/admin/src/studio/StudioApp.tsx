@@ -119,12 +119,13 @@ const FOCUS_BACK: Partial<Record<StudioRouteId, string>> = {
   settings: "Back to Settings",
 };
 
-function currentLocation(): StudioLocation {
-  if (typeof window === "undefined") return resolveStudioLocation("/");
+function currentLocation(basePath = ""): StudioLocation {
+  if (typeof window === "undefined") return resolveStudioLocation("/", "", "", basePath);
   return resolveStudioLocation(
     window.location.pathname,
     window.location.search,
     window.location.hash,
+    basePath,
   );
 }
 
@@ -419,7 +420,7 @@ function RailLink(props: {
   readonly count?: number | null;
   readonly indent?: boolean;
 }) {
-  const { location, navigate } = useStudio();
+  const { session, location, navigate } = useStudio();
   const { setOpenMobile } = useSidebar();
   const onClick = useLinkHandler((route, options) => {
     setOpenMobile(false);
@@ -431,7 +432,10 @@ function RailLink(props: {
     <SidebarMenuItem>
       <SidebarMenuButton asChild isActive={props.active} tooltip={def.label}>
         <a
-          href={studioHref(props.route, { embedded: location.embedded })}
+          href={studioHref(props.route, {
+            embedded: location.embedded,
+            basePath: session.basePath ?? "",
+          })}
           aria-current={props.active ? "page" : undefined}
           data-rail-route={props.route}
           onClick={onClick(props.route)}
@@ -672,7 +676,7 @@ function StandaloneHeader(props: { readonly onOpenCommands: () => void }) {
 }
 
 export function EmbeddedNav() {
-  const { location, navigate } = useStudio();
+  const { session, location, navigate } = useStudio();
   const onClick = useLinkHandler(navigate);
   return (
     <nav
@@ -686,7 +690,7 @@ export function EmbeddedNav() {
           return (
             <li key={route}>
               <a
-                href={studioHref(route, { embedded: true })}
+                href={studioHref(route, { embedded: true, basePath: session.basePath ?? "" })}
                 aria-current={active ? "page" : undefined}
                 onClick={onClick(route)}
                 className={`block rounded-ds-sm px-2.5 py-1.5 text-sm whitespace-nowrap ${active ? "bg-ds-card font-medium text-ds-foreground shadow-sm" : "text-ds-muted hover:bg-ds-hover hover:text-ds-foreground"}`}
@@ -703,13 +707,16 @@ export function EmbeddedNav() {
 
 /** Shopify App Bridge 4 renders this declarative menu in the Shopify Admin sidebar. */
 export function ShopifyNavMenu() {
+  const { session } = useStudio();
+  const basePath = session.basePath ?? "";
   return (
     <ui-nav-menu>
       <a href="/" rel="home">
         Overview
       </a>
+      {basePath ? <a href={basePath}>Reviews overview</a> : null}
       {[...PRIMARY_ROUTE_IDS.slice(1), ...UTILITY_ROUTE_IDS].map((route) => (
-        <a key={route} href={STUDIO_ROUTES[route].path}>
+        <a key={route} href={studioHref(route, { basePath })}>
           {STUDIO_ROUTES[route].label}
         </a>
       ))}
@@ -1047,8 +1054,9 @@ export function ConfirmationKeyBridge(props: { readonly onKey: (key: string | nu
 }
 
 function StudioWorkspace(props: StudioAppProps) {
+  const basePath = props.session.basePath ?? "";
   const [location, setLocation] = useState<StudioLocation>(
-    () => props.initialLocation ?? currentLocation(),
+    () => props.initialLocation ?? currentLocation(basePath),
   );
   const [revision, setRevision] = useState(0);
   const { confirmedSteps, setStepConfirmed, setConfirmationKey } = useConfirmations(
@@ -1059,20 +1067,25 @@ function StudioWorkspace(props: StudioAppProps) {
 
   useEffect(() => {
     if (props.initialLocation) return;
-    const sync = () => setLocation(currentLocation());
+    const sync = () => setLocation(currentLocation(basePath));
     window.addEventListener("popstate", sync);
     window.addEventListener("shopify:navigate", sync);
     return () => {
       window.removeEventListener("popstate", sync);
       window.removeEventListener("shopify:navigate", sync);
     };
-  }, [props.initialLocation]);
+  }, [props.initialLocation, basePath]);
 
   const go = useCallback(
     (next: StudioLocation, replace = false) => {
       setLocation(next);
       if (typeof window === "undefined" || props.initialLocation) return;
-      const href = studioHref(next.route, { tab: next.tab, focus: next.focus, embedded });
+      const href = studioHref(next.route, {
+        tab: next.tab,
+        focus: next.focus,
+        embedded,
+        basePath,
+      });
       const params = new URLSearchParams(window.location.search);
       const keep = ["shop", "host", "store_id"].filter((key) => params.has(key));
       const url = new URL(href, window.location.origin);
@@ -1080,7 +1093,7 @@ function StudioWorkspace(props: StudioAppProps) {
       window.history[replace ? "replaceState" : "pushState"](null, "", url.pathname + url.search);
       if (!replace) window.scrollTo({ top: 0 });
     },
-    [embedded, props.initialLocation],
+    [embedded, props.initialLocation, basePath],
   );
 
   const runtime = useMemo<StudioRuntime>(

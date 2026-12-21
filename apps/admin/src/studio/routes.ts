@@ -137,11 +137,26 @@ function validTab(route: StudioRouteId, tab: string | null | undefined): string 
  * Resolves a browser location to a Studio route. Canonical paths win, then legacy path aliases,
  * then a legacy `#section` fragment on the root path. Anything else opens the Overview.
  */
-export function resolveStudioLocation(pathname: string, search = "", hash = ""): StudioLocation {
+export function resolveStudioLocation(
+  pathname: string,
+  search = "",
+  hash = "",
+  basePath = "",
+): StudioLocation {
   const params = new URLSearchParams(search);
   const embedded = params.get("embedded") === "1";
   const focus = params.get("focus") === "1";
-  const path = pathname.length > 1 ? pathname.replace(/\/+$/, "") || "/" : pathname || "/";
+  const prefix = basePath.replace(/\/+$/, "");
+  let relativePath = pathname || "/";
+  if (prefix) {
+    if (relativePath === prefix || relativePath === `${prefix}/`) {
+      relativePath = "/";
+    } else if (relativePath.startsWith(`${prefix}/`)) {
+      relativePath = relativePath.slice(prefix.length);
+    }
+  }
+  const path =
+    relativePath.length > 1 ? relativePath.replace(/\/+$/, "") || "/" : relativePath || "/";
   const canonical = ROUTE_BY_PATH.get(path);
   if (canonical) {
     const fragment = path === "/" && hash.startsWith("#") ? hash.slice(1) : "";
@@ -163,6 +178,7 @@ export function studioHref(
     readonly tab?: string | null;
     readonly focus?: boolean;
     readonly embedded?: boolean;
+    readonly basePath?: string;
   } = {},
 ): string {
   const params = new URLSearchParams();
@@ -171,7 +187,10 @@ export function studioHref(
   if (options.focus) params.set("focus", "1");
   if (options.embedded) params.set("embedded", "1");
   const query = params.toString();
-  return `${STUDIO_ROUTES[route].path}${query ? `?${query}` : ""}`;
+  const prefix = (options.basePath ?? "").replace(/\/+$/, "");
+  const routePath = STUDIO_ROUTES[route].path;
+  const fullPath = prefix ? (routePath === "/" ? prefix : `${prefix}${routePath}`) : routePath;
+  return `${fullPath}${query ? `?${query}` : ""}`;
 }
 
 export function activeTab(location: StudioLocation): string | null {
