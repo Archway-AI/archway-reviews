@@ -27,6 +27,7 @@ import {
   createReviewsStudioHandler,
   MAX_MEDIA_PREVIEW_BYTES,
   MAX_MODERATION_QUEUE_BYTES,
+  type StudioEnv,
 } from "../src/studio/server.ts";
 import {
   CHECKOUT_CANONICAL_API_ORIGIN,
@@ -173,6 +174,49 @@ describe("P1 #1 Console OIDC session config", () => {
     expect(parseStudioSession(JSON.parse(JSON.stringify(session))).oidc).toEqual(session.oidc);
   });
 
+  it("supports Better Auth authorize endpoint and RFC 8707 resource, failing closed on bad values", () => {
+    const url = new URL(`${ORIGIN}/`);
+    const session = buildStudioSession(url, {
+      ...OIDC_ENV,
+      CONSOLE_OIDC_AUTHORIZE_ENDPOINT: `${ISSUER}/api/auth/oauth2/authorize`,
+      CONSOLE_OIDC_TOKEN_ENDPOINT: `${ISSUER}/api/auth/oauth2/token`,
+      CONSOLE_OIDC_RESOURCE: "https://reviews.archwayai.com/api",
+    });
+    expect(session.oidc).toEqual({
+      issuer: ISSUER,
+      clientId: "reviews-studio",
+      audience: null,
+      scopes: "openid profile",
+      authorizeEndpoint: `${ISSUER}/api/auth/oauth2/authorize`,
+      resource: "https://reviews.archwayai.com/api",
+    });
+    expect(parseStudioSession(JSON.parse(JSON.stringify(session))).oidc).toEqual(session.oidc);
+    expect(
+      buildStudioSession(url, {
+        ...OIDC_ENV,
+        CONSOLE_OIDC_AUTHORIZE_ENDPOINT: "https://evil.example.test/api/auth/oauth2/authorize",
+      }).oidc,
+    ).toBeNull();
+    expect(
+      buildStudioSession(url, {
+        ...OIDC_ENV,
+        CONSOLE_OIDC_AUTHORIZE_ENDPOINT: `${ISSUER}/api/auth/oauth2/authorize?foo=bar`,
+      }).oidc,
+    ).toBeNull();
+    expect(
+      buildStudioSession(url, {
+        ...OIDC_ENV,
+        CONSOLE_OIDC_RESOURCE: "http://evil.example.test/api",
+      }).oidc,
+    ).toBeNull();
+    expect(
+      buildStudioSession(url, {
+        ...OIDC_ENV,
+        CONSOLE_OIDC_RESOURCE: "https://reviews.archwayai.com/api?bad=1",
+      }).oidc,
+    ).toBeNull();
+  });
+
   it("serves /auth/callback as the Studio shell", async () => {
     const handler = createReviewsStudioHandler({ env: OIDC_ENV, clientDir });
     const res = await handler(new Request(`${ORIGIN}/auth/callback?code=x&state=y`));
@@ -181,7 +225,7 @@ describe("P1 #1 Console OIDC session config", () => {
   });
 });
 
-function tokenSetup(upstream: () => Response | Promise<Response>, env = OIDC_ENV) {
+function tokenSetup(upstream: () => Response | Promise<Response>, env: StudioEnv = OIDC_ENV) {
   const fetchImpl = vi.fn<typeof fetch>(async () => upstream());
   return { fetchImpl, handler: createReviewsStudioHandler({ env, clientDir, fetchImpl }) };
 }
@@ -208,6 +252,30 @@ describe("P1 #1 POST /api/auth/token", () => {
       code_verifier: VERIFIER,
     });
     expect(String(init?.body)).not.toContain("client-secret");
+  });
+
+  it("posts to a configured Better Auth token endpoint with the RFC 8707 resource indicator", async () => {
+    const { handler, fetchImpl } = tokenSetup(
+      () => Response.json({ access_token: "at-2", token_type: "Bearer", expires_in: 900 }),
+      {
+        ...OIDC_ENV,
+        CONSOLE_OIDC_TOKEN_ENDPOINT: `${ISSUER}/api/auth/oauth2/token`,
+        CONSOLE_OIDC_RESOURCE: "https://reviews.archwayai.com/api",
+      },
+    );
+    const res = await handler(tokenRequest(goodBody));
+    expect(res.status).toBe(200);
+    const [target, init] = fetchImpl.mock.calls[0] ?? [];
+    expect(String(target)).toBe(`${ISSUER}/api/auth/oauth2/token`);
+    const form = new URLSearchParams(String(init?.body));
+    expect(Object.fromEntries(form)).toEqual({
+      grant_type: "authorization_code",
+      code: "auth-code-1",
+      redirect_uri: `${ORIGIN}/auth/callback`,
+      client_id: "reviews-studio",
+      code_verifier: VERIFIER,
+      resource: "https://reviews.archwayai.com/api",
+    });
   });
 
   it("is absent when OIDC is not configured", async () => {
@@ -326,6 +394,24 @@ describe("P1 #1 browser PKCE sign-in", () => {
       code_challenge_method: "S256",
       audience: "reviews-api",
     });
+  });
+
+  it("uses authorizeEndpoint and RFC 8707 resource without appending store scope hints", async () => {
+    const betterAuthOidc: StudioOidcConfig = {
+      ...OIDC,
+      audience: "https://reviews.archwayai.com/api",
+      authorizeEndpoint: `${ISSUER}/api/auth/oauth2/authorize`,
+      resource: "https://reviews.archwayai.com/api",
+    };
+    const { env, assign } = authEnv({
+      search: "?org_id=org_archwayai&store_id=6F2C3B1A-1111-4222-8333-944455556666",
+    });
+    expect(await createStudioAuth(betterAuthOidc, env).signIn()).toBe("redirected");
+    const url = new URL(String(assign.mock.calls[0]?.[0]));
+    expect(url.origin + url.pathname).toBe(`${ISSUER}/api/auth/oauth2/authorize`);
+    expect(url.searchParams.get("resource")).toBe("https://reviews.archwayai.com/api");
+    expect(url.searchParams.get("audience")).toBeNull();
+    expect(url.searchParams.get("scope")).toBe("openid profile");
   });
 
   it("never redirects a framed Studio to the identity provider", async () => {

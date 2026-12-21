@@ -245,6 +245,8 @@ export function oidcServerConfig(env: StudioEnv): OidcServerConfig | null {
     clientId: env.CONSOLE_OIDC_CLIENT_ID,
     audience: env.CONSOLE_OIDC_AUDIENCE,
     scopes: env.CONSOLE_OIDC_SCOPES ?? DEFAULT_OIDC_SCOPES,
+    authorizeEndpoint: env.CONSOLE_OIDC_AUTHORIZE_ENDPOINT,
+    resource: env.CONSOLE_OIDC_RESOURCE,
   });
   if (!config) return null;
   const issuer = new URL(config.issuer);
@@ -256,6 +258,7 @@ export function oidcServerConfig(env: StudioEnv): OidcServerConfig | null {
     tokenEndpoint.origin !== issuer.origin ||
     tokenEndpoint.username ||
     tokenEndpoint.password ||
+    tokenEndpoint.search ||
     tokenEndpoint.hash
   )
     return null;
@@ -311,6 +314,8 @@ export function buildStudioSession(url: URL, env: StudioEnv, basePath = ""): Stu
           clientId: oidc.clientId,
           audience: oidc.audience,
           scopes: oidc.scopes,
+          ...(oidc.authorizeEndpoint ? { authorizeEndpoint: oidc.authorizeEndpoint } : {}),
+          ...(oidc.resource ? { resource: oidc.resource } : {}),
         }
       : null,
     checkoutAllowedOrigins: parseOriginList(env.REVIEWS_CHECKOUT_ALLOWED_ORIGINS),
@@ -729,6 +734,7 @@ async function exchangeAuthCode(
         redirect_uri: fields.redirectUri,
         client_id: oidc.clientId,
         code_verifier: fields.codeVerifier,
+        ...(oidc.resource ? { resource: oidc.resource } : {}),
       }).toString(),
       redirect: "error",
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(TOKEN_EXCHANGE_TIMEOUT_MS)]),
