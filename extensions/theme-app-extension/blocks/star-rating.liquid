@@ -4,7 +4,7 @@
   The `rating` metafield value is Shopify's Liquid rating object: `.rating`, `.scale_min`, `.scale_max`.
 {% endcomment %}
 {% assign rating_obj = product.metafields.reviews.rating.value %}
-{% assign rating_count = product.metafields.reviews.rating_count.value | default: 0 %}
+{% assign rating_count = product.metafields.reviews.rating_count.value | default: 0 | plus: 0 %}
 {% if rating_count > 0 and rating_obj %}
   {% assign scale_max = rating_obj.scale_max | default: 5 | round %}
   {% assign filled_stars = rating_obj.rating | round %}
@@ -15,7 +15,7 @@
       {%- endfor -%}
     </span>
     <span class="archway-rating-value">{{ rating_obj.rating | escape }}</span>
-    <span class="archway-rating-count">({{ rating_count | escape }} reviews)</span>
+    <span class="archway-rating-count">({{ rating_count | escape }} {% if rating_count == 1 %}review{% else %}reviews{% endif %})</span>
   </div>
 {% endif %}
 
