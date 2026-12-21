@@ -424,9 +424,13 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
 
     // Theme app extensions only allow blocks/, so the head embed lives there with target "head".
     expect(existsSync(join(ext, "embeds"))).toBe(false);
+    expect(existsSync(join(ext, "locales", "en.default.json"))).toBe(true);
     expect(read("blocks", "reviews-core.liquid")).toMatch(/"target":\s*"head"/);
 
     const reviews = read("blocks", "reviews.liquid");
+    expect(reviews).toContain(
+      'width="{{ img_width | escape }}" height="{{ img_height | escape }}"',
+    );
     expect(reviews).toMatch(
       /\{% if rev\.incentiveDisclosed %\}<span class="archway-incentive">Incentivized review<\/span>\{% endif %\}/,
     );
