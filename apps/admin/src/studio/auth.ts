@@ -159,13 +159,25 @@ function readJson<T>(storage: StudioAuthEnv["storage"], key: string): T | null {
   }
 }
 
-function safeReturnTo(path: string): string {
-  return path.startsWith("/") && !path.startsWith("//") && !path.startsWith(AUTH_CALLBACK_PATH)
+function safeReturnTo(path: string, basePath = ""): string {
+  const prefix = basePath.replace(/\/+$/, "");
+  const fallback = prefix || "/";
+  const callbackPath = `${prefix}${AUTH_CALLBACK_PATH}`;
+  return path.startsWith("/") &&
+    !path.startsWith("//") &&
+    !path.startsWith(AUTH_CALLBACK_PATH) &&
+    !path.startsWith(callbackPath)
     ? path
-    : "/";
+    : fallback;
 }
 
-export function createStudioAuth(oidc: StudioOidcConfig | null, env: StudioAuthEnv): StudioAuth {
+export function createStudioAuth(
+  oidc: StudioOidcConfig | null,
+  env: StudioAuthEnv,
+  basePath = "",
+): StudioAuth {
+  const prefix = basePath.replace(/\/+$/, "");
+  const callbackPath = `${prefix}${AUTH_CALLBACK_PATH}`;
   const listeners = new Set<() => void>();
   let unauthorized = false;
   const emit = () => {
@@ -215,13 +227,16 @@ export function createStudioAuth(oidc: StudioOidcConfig | null, env: StudioAuthE
       const pending: PendingSignIn = {
         state,
         codeVerifier,
-        returnTo: safeReturnTo(env.location.pathname + env.location.search + env.location.hash),
+        returnTo: safeReturnTo(
+          env.location.pathname + env.location.search + env.location.hash,
+          prefix,
+        ),
       };
       if (!safeSetItem(env.storage, PENDING_KEY, JSON.stringify(pending)))
         throw new StorageUnavailableError();
       env.location.assign(
         authorizeUrl(oidc, {
-          redirectUri: env.location.origin + AUTH_CALLBACK_PATH,
+          redirectUri: env.location.origin + callbackPath,
           state,
           codeChallenge,
           storeScope: storeScopeHint(env.location.search),
@@ -234,17 +249,17 @@ export function createStudioAuth(oidc: StudioOidcConfig | null, env: StudioAuthE
       safeRemoveItem(env.storage, PENDING_KEY);
       const params = new URLSearchParams(env.location.search);
       const code = params.get("code");
-      const returnTo = safeReturnTo(pending?.returnTo ?? "/");
+      const returnTo = safeReturnTo(pending?.returnTo ?? (prefix || "/"), prefix);
       if (!oidc || !pending || !code || params.get("state") !== pending.state)
         return { ok: false, returnTo };
       const response = await env
-        .fetchImpl(`${env.location.origin}/api/auth/token`, {
+        .fetchImpl(`${env.location.origin}${prefix}/api/auth/token`, {
           method: "POST",
           headers: { "content-type": "application/json", accept: "application/json" },
           body: JSON.stringify({
             code,
             codeVerifier: pending.codeVerifier,
-            redirectUri: env.location.origin + AUTH_CALLBACK_PATH,
+            redirectUri: env.location.origin + callbackPath,
           }),
           credentials: "same-origin",
           redirect: "error",

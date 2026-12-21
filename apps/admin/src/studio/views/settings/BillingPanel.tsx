@@ -45,13 +45,14 @@ export const SALES_CONTACT_URL = "mailto:sales@archwayai.com";
  * land back in the embedded app, not on a bare standalone Studio page that has lost the shop frame.
  */
 export function billingReturnUrl(
-  session: Pick<StudioSession, "shopifyEmbedded" | "shopifyApiKey" | "storeDomain">,
+  session: Pick<StudioSession, "shopifyEmbedded" | "shopifyApiKey" | "storeDomain" | "basePath">,
   origin: string,
 ): string {
+  const prefix = session.basePath ?? "";
   if (session.shopifyEmbedded && session.shopifyApiKey) {
-    return `https://${session.storeDomain}/admin/apps/${encodeURIComponent(session.shopifyApiKey)}/settings?tab=billing`;
+    return `https://${session.storeDomain}/admin/apps/${encodeURIComponent(session.shopifyApiKey)}${prefix}/settings?tab=billing`;
   }
-  return `${origin}/settings?tab=billing`;
+  return `${origin}${prefix}/settings?tab=billing`;
 }
 
 function capitalize(value: string): string {

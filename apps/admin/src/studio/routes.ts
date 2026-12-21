@@ -160,7 +160,10 @@ export function resolveStudioLocation(
   const canonical = ROUTE_BY_PATH.get(path);
   if (canonical) {
     const fragment = path === "/" && hash.startsWith("#") ? hash.slice(1) : "";
-    const alias = fragment ? LEGACY_ROUTE_ALIASES[fragment] : undefined;
+    const alias =
+      fragment && Object.hasOwn(LEGACY_ROUTE_ALIASES, fragment)
+        ? LEGACY_ROUTE_ALIASES[fragment]
+        : undefined;
     if (alias) return { route: alias.route, tab: alias.tab ?? null, focus, embedded };
     return { route: canonical, tab: validTab(canonical, params.get("tab")), focus, embedded };
   }

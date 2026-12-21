@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { isIP } from "node:net";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import {
   sidebarPrePaintScript,
   sidebarPrePaintScriptSha256,
@@ -125,6 +128,67 @@ const SPA_PATHS = new Set([
 interface ClientAssets {
   readonly scripts: readonly string[];
   readonly styles: readonly string[];
+  readonly preloads: readonly string[];
+}
+
+interface CachedAsset {
+  readonly contentType: string;
+  readonly etag: string;
+  readonly raw: Uint8Array<ArrayBuffer>;
+  readonly gzip: Uint8Array<ArrayBuffer> | null;
+  readonly br: Uint8Array<ArrayBuffer> | null;
+}
+
+const MAX_CACHED_ASSETS = 64;
+const COMPRESSIBLE_EXTS = new Set([".js", ".css", ".svg", ".json", ".map"]);
+const MAX_RATE_BUCKETS = 16_384;
+const RATE_WINDOW_MS = 60_000;
+const SHUTDOWN_DRAIN_MS = 20_000;
+
+interface RateWindow {
+  windowStart: number;
+  prevCount: number;
+  count: number;
+}
+
+function createStudioRateLimiter() {
+  const buckets = new Map<string, RateWindow>();
+  return function check(
+    bucket: string,
+    key: string,
+    limitPerMinute: number,
+  ): { allowed: boolean; retryAfterSec: number } {
+    if (limitPerMinute <= 0) return { allowed: true, retryAfterSec: 0 };
+    const nowMs = Date.now();
+    const mapKey = `${bucket}:${key}`;
+    const currentWindow = Math.floor(nowMs / RATE_WINDOW_MS) * RATE_WINDOW_MS;
+    const elapsedRatio = (nowMs - currentWindow) / RATE_WINDOW_MS;
+    let entry = buckets.get(mapKey);
+    if (!entry) {
+      if (buckets.size >= MAX_RATE_BUCKETS) {
+        const oldest = buckets.keys().next();
+        if (!oldest.done) buckets.delete(oldest.value);
+      }
+      entry = { windowStart: currentWindow, prevCount: 0, count: 0 };
+    } else if (entry.windowStart < currentWindow) {
+      entry.prevCount = entry.windowStart === currentWindow - RATE_WINDOW_MS ? entry.count : 0;
+      entry.windowStart = currentWindow;
+      entry.count = 0;
+    }
+    const estimated = entry.prevCount * (1 - elapsedRatio) + entry.count;
+    if (estimated >= limitPerMinute) {
+      buckets.delete(mapKey);
+      buckets.set(mapKey, entry);
+      return {
+        allowed: false,
+        retryAfterSec: Math.ceil(Math.max(1_000, currentWindow + RATE_WINDOW_MS - nowMs) / 1_000),
+      };
+    }
+    entry.count += 1;
+    buckets.delete(mapKey);
+    buckets.set(mapKey, entry);
+    return { allowed: true, retryAfterSec: 0 };
+  };
 }
 
 type FrameMode =
@@ -311,6 +375,10 @@ export function renderStudioHtml(session: StudioSession, assets: ClientAssets): 
     ...assets.styles.map(
       (href) => `<link rel="stylesheet" href="${escapeHtml(`${session.basePath ?? ""}${href}`)}">`,
     ),
+    ...(assets.preloads ?? []).map(
+      (href) =>
+        `<link rel="modulepreload" href="${escapeHtml(`${session.basePath ?? ""}${href}`)}">`,
+    ),
     ...assets.scripts.map(
       (src) =>
         `<script type="module" src="${escapeHtml(`${session.basePath ?? ""}${src}`)}"></script>`,
@@ -332,13 +400,22 @@ async function loadAssets(clientDir: string): Promise<ClientAssets | null> {
   try {
     const manifest = JSON.parse(
       await readFile(join(clientDir, ".vite", "manifest.json"), "utf8"),
-    ) as Record<string, { file?: unknown; css?: unknown; isEntry?: unknown }>;
+    ) as Record<string, { file?: unknown; css?: unknown; imports?: unknown; isEntry?: unknown }>;
     const entry = Object.values(manifest).find((chunk) => chunk.isEntry === true);
     if (!entry || typeof entry.file !== "string") return null;
     const css = Array.isArray(entry.css)
       ? entry.css.filter((f): f is string => typeof f === "string")
       : [];
-    return { scripts: [`/${entry.file}`], styles: css.map((file) => `/${file}`) };
+    const preloads = Array.isArray(entry.imports)
+      ? entry.imports
+          .map((key) => (typeof key === "string" ? manifest[key]?.file : undefined))
+          .filter((f): f is string => typeof f === "string")
+      : [];
+    return {
+      scripts: [`/${entry.file}`],
+      styles: css.map((file) => `/${file}`),
+      preloads: preloads.map((file) => `/${file}`),
+    };
   } catch {
     return null;
   }
@@ -361,27 +438,69 @@ function rawPathOf(request: Request): string {
   return afterScheme || "/";
 }
 
-async function serveAsset(clientDir: string, pathname: string): Promise<Response> {
-  const notFound = json(404, { error: "not_found" });
-  const root = await realpath(clientDir).catch(() => null);
-  if (!root) return notFound;
-  const assetsRoot = join(root, "assets") + sep;
-  const target = resolve(root, `.${pathname}`);
-  if (!target.startsWith(assetsRoot)) return notFound;
-  try {
-    const real = await realpath(target);
-    if (!real.startsWith(assetsRoot) || !(await stat(real)).isFile()) return notFound;
-    return new Response(new Uint8Array(await readFile(real)), {
-      headers: {
-        "content-type": CONTENT_TYPES[extname(real)] ?? "application/octet-stream",
-        "cache-control": "public, max-age=31536000, immutable",
-        "x-content-type-options": "nosniff",
-        "referrer-policy": "no-referrer",
-      },
-    });
-  } catch {
-    return notFound;
+async function serveAsset(
+  clientDir: string,
+  pathname: string,
+  request: Request,
+  cache: Map<string, CachedAsset>,
+): Promise<Response> {
+  let cached = cache.get(pathname);
+  if (!cached) {
+    const root = await realpath(clientDir).catch(() => null);
+    if (!root) return json(404, { error: "not_found" });
+    const assetsRoot = join(root, "assets") + sep;
+    const target = resolve(root, `.${pathname}`);
+    if (!target.startsWith(assetsRoot)) return json(404, { error: "not_found" });
+    try {
+      const real = await realpath(target);
+      if (!real.startsWith(assetsRoot) || !(await stat(real)).isFile()) {
+        return json(404, { error: "not_found" });
+      }
+      const ext = extname(real);
+      const rawBuf = await readFile(real);
+      const raw = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength).slice();
+      const etag = `"${createHash("sha256").update(raw).digest("base64url").slice(0, 16)}"`;
+      const compressible = COMPRESSIBLE_EXTS.has(ext) && raw.byteLength >= 1024;
+      const gz = compressible ? gzipSync(raw) : null;
+      const br = compressible ? brotliCompressSync(raw) : null;
+      cached = {
+        contentType: CONTENT_TYPES[ext] ?? "application/octet-stream",
+        etag,
+        raw,
+        gzip: gz ? new Uint8Array(gz.buffer, gz.byteOffset, gz.byteLength).slice() : null,
+        br: br ? new Uint8Array(br.buffer, br.byteOffset, br.byteLength).slice() : null,
+      };
+      if (cache.size >= MAX_CACHED_ASSETS) {
+        const oldest = cache.keys().next();
+        if (!oldest.done) cache.delete(oldest.value);
+      }
+      cache.set(pathname, cached);
+    } catch {
+      return json(404, { error: "not_found" });
+    }
   }
+
+  const baseHeaders: Record<string, string> = {
+    "content-type": cached.contentType,
+    "cache-control": "public, max-age=31536000, immutable",
+    etag: cached.etag,
+    vary: "Accept-Encoding",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+  };
+  if (request.headers.get("if-none-match") === cached.etag) {
+    return new Response(null, { status: 304, headers: baseHeaders });
+  }
+  const acceptEncoding = request.headers.get("accept-encoding") ?? "";
+  let body: Uint8Array<ArrayBuffer> = cached.raw;
+  if (cached.br && /\bbr\b/i.test(acceptEncoding)) {
+    body = cached.br;
+    baseHeaders["content-encoding"] = "br";
+  } else if (cached.gzip && /\bgzip\b/i.test(acceptEncoding)) {
+    body = cached.gzip;
+    baseHeaders["content-encoding"] = "gzip";
+  }
+  return new Response(request.method === "HEAD" ? null : body, { headers: baseHeaders });
 }
 
 function allowedUpstreamPath(path: string): boolean {
@@ -396,7 +515,27 @@ function sameOrigin(request: Request): boolean {
   if (site && site !== "same-origin") return false;
   const origin = request.headers.get("origin");
   if (!origin) return site === "same-origin";
-  return URL.parse(origin)?.host === new URL(request.url).host;
+  return URL.parse(origin)?.origin === new URL(request.url).origin;
+}
+
+function createByteCappedStream(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  errorMessage = "payload_too_large",
+): ReadableStream<Uint8Array> {
+  let seen = 0;
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        seen += chunk.byteLength;
+        if (seen > maxBytes) {
+          controller.error(new Error(errorMessage));
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+    }),
+  );
 }
 
 async function readCapped(
@@ -407,15 +546,25 @@ async function readCapped(
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > max) {
-      await reader.cancel();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message === "payload_too_large" || error.message === "upstream_response_too_large")
+    ) {
       return null;
     }
-    chunks.push(value);
+    throw error;
   }
   const out = new Uint8Array(size);
   let offset = 0;
@@ -446,14 +595,19 @@ async function proxy(
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
+  if (flag(env, "STUDIO_TRUST_PROXY")) {
+    const xff = request.headers.get("x-forwarded-for")?.trim();
+    if (xff && xff.length <= 256) headers.set("x-forwarded-for", xff);
+  }
   let body: Uint8Array<ArrayBuffer> | undefined;
   if (request.method !== "GET") {
     const limit =
       upstreamPath === "/v1/admin/imports" ? MAX_IMPORT_BODY_BYTES : MAX_PROXY_BODY_BYTES;
-    if (Number(request.headers.get("content-length")) > limit)
-      return json(413, { error: "payload_too_large" });
+    const declared = request.headers.get("content-length");
+    if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > limit))
+      return json(413, { error: "payload_too_large" }, { connection: "close" });
     const read = await readCapped(request.body, limit);
-    if (!read) return json(413, { error: "payload_too_large" });
+    if (!read) return json(413, { error: "payload_too_large" }, { connection: "close" });
     body = read.byteLength ? read : undefined;
   }
   const target = new URL(base.pathname.replace(/\/+$/, "") + upstreamPath + search, base.origin);
@@ -478,24 +632,44 @@ async function proxy(
       : CONFIG_RESPONSE_PATHS.has(route)
         ? MAX_CONFIG_RESPONSE_BYTES
         : MAX_UPSTREAM_RESPONSE_BYTES;
-  const bytes = await readCapped(upstream.body, limit).catch(() => null);
-  if (!bytes) return json(502, { error: "upstream_response_too_large" });
+  const declaredLen = upstream.headers.get("content-length");
+  if (declaredLen !== null && (!/^\d+$/.test(declaredLen) || Number(declaredLen) > limit)) {
+    await upstream.body?.cancel().catch(() => undefined);
+    return json(502, { error: "upstream_response_too_large" });
+  }
   if (mediaPreview) {
     const type = (upstream.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();
-    return new Response(upstream.status === 204 ? null : bytes, {
-      status: upstream.status,
-      headers: {
-        ...SECURITY_HEADERS,
-        "content-type": type && SAFE_MEDIA_TYPES.has(type) ? type : "application/octet-stream",
-        "content-disposition": "inline",
-        "content-security-policy": "default-src 'none'; sandbox",
+    const resHeaders = {
+      ...SECURITY_HEADERS,
+      "content-type": type && SAFE_MEDIA_TYPES.has(type) ? type : "application/octet-stream",
+      "content-disposition": "inline",
+      "content-security-policy": "default-src 'none'; sandbox",
+    };
+    if (upstream.status === 204 || !upstream.body) {
+      return new Response(null, { status: upstream.status, headers: resHeaders });
+    }
+    return new Response(
+      createByteCappedStream(upstream.body, limit, "upstream_response_too_large"),
+      {
+        status: upstream.status,
+        headers: resHeaders,
       },
-    });
+    );
   }
   const contentType = upstream.headers.get("content-type") ?? "application/json";
+  if (contentType.toLowerCase().startsWith("text/html")) {
+    await upstream.body?.cancel().catch(() => undefined);
+    return json(502, { error: "upstream_unexpected_content_type" });
+  }
+  const bytes = await readCapped(upstream.body, limit).catch(() => null);
+  if (!bytes) return json(502, { error: "upstream_response_too_large" });
   return new Response(upstream.status === 204 ? null : bytes, {
     status: upstream.status,
-    headers: { ...SECURITY_HEADERS, "content-type": contentType },
+    headers: {
+      ...SECURITY_HEADERS,
+      "content-type": contentType,
+      "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+    },
   });
 }
 
@@ -520,6 +694,7 @@ async function exchangeAuthCode(
   request: Request,
   env: StudioEnv,
   fetchImpl: typeof fetch,
+  basePath = "",
 ): Promise<Response> {
   const oidc = upstreamBase(env) ? oidcServerConfig(env) : null;
   if (!oidc) return json(404, { error: "not_found" });
@@ -536,7 +711,9 @@ async function exchangeAuthCode(
     fields = null;
   }
   if (!fields) return json(400, { error: "invalid_token_request" });
-  if (fields.redirectUri !== `${new URL(request.url).origin}${AUTH_CALLBACK_PATH}`)
+  const expectedOrigin =
+    safeHttpsUrl(env.STUDIO_PUBLIC_ORIGIN)?.replace(/\/+$/, "") ?? new URL(request.url).origin;
+  if (fields.redirectUri !== `${expectedOrigin}${basePath}${AUTH_CALLBACK_PATH}`)
     return json(400, { error: "redirect_uri_mismatch" });
   let upstream: Response;
   try {
@@ -587,15 +764,32 @@ async function exchangeAuthCode(
   });
 }
 
+const REQUEST_REMOTE_ADDR = new WeakMap<Request, string>();
+
 export function createReviewsStudioHandler(
   options: ReviewsStudioHandlerOptions = {},
 ): (request: Request) => Promise<Response> {
   const env = options.env ?? process.env;
   const clientDir = options.clientDir ?? DEFAULT_CLIENT_DIR;
   const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
+  const trustProxy = flag(env, "STUDIO_TRUST_PROXY");
+  const checkRate = createStudioRateLimiter();
+  const assetCache = new Map<string, CachedAsset>();
   let assets: Promise<ClientAssets | null> | null = null;
   const clientAssets = () =>
     (assets ??= loadAssets(clientDir).then((a) => a ?? ((assets = null), null)));
+
+  function clientKey(request: Request): string {
+    if (trustProxy) {
+      const xff = request.headers.get("x-forwarded-for");
+      if (xff) {
+        const parts = xff.split(",");
+        const last = parts[parts.length - 1]?.trim() ?? "";
+        if (last && isIP(last) !== 0) return last;
+      }
+    }
+    return REQUEST_REMOTE_ADDR.get(request) ?? "local";
+  }
 
   return async (request) => {
     const rawPath = rawPathOf(request);
@@ -613,25 +807,41 @@ export function createReviewsStudioHandler(
       });
     }
     const basePath = mountPrefixFor(request, env);
+    const varyHeader = trustProxy ? "Authorization, X-Forwarded-Prefix" : "Authorization";
     if (pathname === "/api/session") {
       if (request.method !== "GET") return json(405, { error: "method_not_allowed" });
-      return json(200, buildStudioSession(url, env, basePath));
+      const rl = checkRate("session", clientKey(request), 600);
+      if (!rl.allowed)
+        return json(429, { error: "rate_limited" }, { "retry-after": String(rl.retryAfterSec) });
+      return json(200, buildStudioSession(url, env, basePath), { vary: varyHeader });
     }
-    if (pathname === "/api/auth/token") return exchangeAuthCode(request, env, fetchImpl);
-    if (pathname.startsWith("/api/v1/") || pathname === "/api/mcp/manifest")
+    if (pathname === "/api/auth/token") {
+      const rl = checkRate("auth-token", clientKey(request), 20);
+      if (!rl.allowed)
+        return json(429, { error: "rate_limited" }, { "retry-after": String(rl.retryAfterSec) });
+      return exchangeAuthCode(request, env, fetchImpl, basePath);
+    }
+    if (pathname.startsWith("/api/v1/") || pathname === "/api/mcp/manifest") {
+      const rl = checkRate("api", clientKey(request), 600);
+      if (!rl.allowed)
+        return json(429, { error: "rate_limited" }, { "retry-after": String(rl.retryAfterSec) });
       return proxy(request, pathname.slice("/api".length), url.search, env, fetchImpl);
+    }
     if (pathname.startsWith("/api/")) return json(404, { error: "not_found" });
 
     if (pathname.startsWith("/assets/")) {
       if (request.method !== "GET" && request.method !== "HEAD")
         return json(405, { error: "method_not_allowed" });
-      return serveAsset(clientDir, pathname);
+      return serveAsset(clientDir, pathname, request, assetCache);
     }
 
     const route = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
     if (!SPA_PATHS.has(route)) return json(404, { error: "not_found" });
     if (request.method !== "GET" && request.method !== "HEAD")
       return json(405, { error: "method_not_allowed" });
+    const rl = checkRate("spa", clientKey(request), 600);
+    if (!rl.allowed)
+      return json(429, { error: "rate_limited" }, { "retry-after": String(rl.retryAfterSec) });
     const built = await clientAssets();
     if (!built) return json(503, { error: "client_not_built" });
     const frame = frameModeFor(url, env);
@@ -639,6 +849,7 @@ export function createReviewsStudioHandler(
     return new Response(request.method === "HEAD" ? null : renderStudioHtml(session, built), {
       headers: {
         ...SECURITY_HEADERS,
+        vary: varyHeader,
         "content-type": "text/html; charset=utf-8",
         "content-security-policy": contentSecurityPolicy(frame),
         ...(frame.kind === "standalone" ? { "x-frame-options": "DENY" } : {}),
@@ -647,36 +858,66 @@ export function createReviewsStudioHandler(
   };
 }
 
-async function toRequest(
-  req: IncomingMessage,
-  origin: string,
-  signal: AbortSignal,
-): Promise<Request | Response> {
+function maxRequestBodyForRoute(pathname: string, headers: Headers): number {
+  if (pathname === "/api/auth/token") return MAX_TOKEN_REQUEST_BYTES;
+  if (pathname === "/api/v1/admin/imports") {
+    return /^Bearer\s+\S+$/i.test(headers.get("authorization") ?? "")
+      ? MAX_IMPORT_BODY_BYTES
+      : MAX_PROXY_BODY_BYTES;
+  }
+  if (pathname.startsWith("/api/v1/") || pathname === "/api/mcp/manifest") {
+    return MAX_PROXY_BODY_BYTES;
+  }
+  return 0;
+}
+
+function toRequest(req: IncomingMessage, origin: string, signal: AbortSignal): Request | Response {
   const path = req.url ?? "/";
   if (unsafeRawPath(path)) return json(400, { error: "bad_path" });
   const headers = new Headers();
   for (const [name, values] of Object.entries(req.headersDistinct)) {
     for (const value of values ?? []) headers.append(name, value);
   }
-  const method = req.method ?? "GET";
-  if (method === "GET" || method === "HEAD")
-    return new Request(origin + path, { method, headers, signal });
-  const limit = MAX_IMPORT_BODY_BYTES;
-  if (Number(headers.get("content-length")) > limit)
-    return json(413, { error: "payload_too_large" });
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req as AsyncIterable<Buffer>) {
-    size += chunk.length;
-    if (size > limit) return json(413, { error: "payload_too_large" });
-    chunks.push(chunk);
+  const method = (req.method ?? "GET").toUpperCase();
+  const parsed = URL.parse(origin + path);
+  if (!parsed) return json(400, { error: "bad_request" });
+
+  if (method === "GET" || method === "HEAD") {
+    const hasBody =
+      headers.has("transfer-encoding") ||
+      (headers.get("content-length") !== null && headers.get("content-length") !== "0");
+    if (hasBody) return json(400, { error: "body_not_allowed" });
+    const request = new Request(parsed, { method, headers, signal });
+    if (req.socket.remoteAddress) REQUEST_REMOTE_ADDR.set(request, req.socket.remoteAddress);
+    return request;
   }
-  return new Request(origin + path, {
+
+  const limit = maxRequestBodyForRoute(parsed.pathname, headers);
+  const declared = headers.get("content-length");
+  if (declared !== null) {
+    if (!/^\d+$/.test(declared)) return json(400, { error: "invalid_content_length" });
+    if (limit > 0 && Number(declared) > limit) {
+      return json(413, { error: "payload_too_large" }, { connection: "close" });
+    }
+  }
+  if (limit === 0) {
+    // Do not buffer bodies for routes that reject non-GET writes (404/405).
+    return new Request(parsed, { method, headers, signal });
+  }
+  const body = createByteCappedStream(
+    Readable.toWeb(req) as ReadableStream<Uint8Array>,
+    limit,
+    "payload_too_large",
+  );
+  const request = new Request(parsed, {
     method,
     headers,
     signal,
-    ...(size ? { body: Buffer.concat(chunks, size) } : {}),
-  });
+    body,
+    duplex: "half",
+  } as RequestInit);
+  if (req.socket.remoteAddress) REQUEST_REMOTE_ADDR.set(request, req.socket.remoteAddress);
+  return request;
 }
 
 async function writeResponse(res: ServerResponse, response: Response): Promise<void> {
@@ -699,10 +940,14 @@ export function startReviewsStudioServer(
   const env = options.env ?? process.env;
   const handler = createReviewsStudioHandler(options);
   const server = createServer((req, res) => {
-    const host =
-      req.headers.host && /^[A-Za-z0-9.:[\]-]+$/.test(req.headers.host)
-        ? req.headers.host
-        : "localhost";
+    const rawHost = req.headers.host?.trim();
+    if (rawHost && !URL.parse(`http://${rawHost}`)) {
+      res
+        .writeHead(400, { "content-type": "application/json", ...SECURITY_HEADERS })
+        .end('{"error":"invalid_host"}');
+      return;
+    }
+    const host = rawHost || "localhost";
     const proto =
       env.STUDIO_TRUST_PROXY === "true" && req.headers["x-forwarded-proto"] === "https"
         ? "https"
@@ -715,8 +960,8 @@ export function startReviewsStudioServer(
     res.once("close", onClose);
     const cleanup = () => res.off("close", onClose);
     res.once("finish", cleanup);
-    toRequest(req, `${proto}://${host}`, controller.signal)
-      .then((request) => (request instanceof Response ? request : handler(request)))
+    const reqOrRes = toRequest(req, `${proto}://${host}`, controller.signal);
+    Promise.resolve(reqOrRes instanceof Response ? reqOrRes : handler(reqOrRes))
       .then((response) => writeResponse(res, response))
       .catch(() => {
         if (res.destroyed) return;
@@ -727,8 +972,11 @@ export function startReviewsStudioServer(
             .end('{"error":"internal"}');
       });
   });
+  server.requestTimeout = 30_000;
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
+  server.maxRequestsPerSocket = 1000;
+  server.maxConnections = 2048;
   server.listen(options.port ?? Number(env.PORT ?? 4420));
   return server;
 }
@@ -740,6 +988,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const port = typeof address === "object" && address ? address.port : "?";
     console.log(`Archway Reviews Studio listening on :${port}`);
   });
+  let shuttingDown = false;
   for (const signal of ["SIGINT", "SIGTERM"] as const)
-    process.once(signal, () => server.close(() => process.exit(0)));
+    process.once(signal, () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      const force = setTimeout(() => server.closeAllConnections(), SHUTDOWN_DRAIN_MS);
+      force.unref();
+      server.close(() => {
+        clearTimeout(force);
+        process.exit(0);
+      });
+    });
 }
