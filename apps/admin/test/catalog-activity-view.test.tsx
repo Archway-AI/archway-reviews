@@ -26,6 +26,7 @@ import {
   ChannelFeedCard,
   FeedTokenRevealContent,
   ImportDetailTables,
+  detectImportFormat,
   feedPublicUrl,
   validateEndpointUrl,
 } from "../src/studio/views/CatalogView.tsx";
@@ -330,5 +331,52 @@ describe("catalog view", () => {
     expect(feeds).toContain("Send queued deliveries");
     expect(feeds).toContain("Ingest Shop reviews");
     expect(resolveStudioLocation("/catalog", "?tab=syndication").tab).toBe("syndication");
+  });
+
+  it("renders a SelectField format dropdown, file dropzone, and collapsed paste toggle on Import", () => {
+    const html = render(<CatalogView />, new Map(), "catalog", "importers");
+    expect(html).toContain('data-import-format-select=""');
+    expect(html).not.toContain("Supported formats");
+    expect(html).not.toContain("data-format=");
+    expect(html).toContain('data-import-dropzone=""');
+    expect(html).toContain("Paste CSV or XML instead");
+    expect(html).not.toContain("<textarea");
+    expect(html).toContain(
+      "Original star ratings are kept as exported. Pending reviews enter the blind moderation queue.",
+    );
+  });
+
+  it("auto-detects supported CSV and XML review exports from headers without guessing", () => {
+    expect(detectImportFormat('<?xml version="1.0"?><reviews></reviews>', "export.xml")).toBe(
+      "powerreviews_xml",
+    );
+    expect(
+      detectImportFormat(
+        "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,picture_urls\n",
+      ),
+    ).toBe("judgeme");
+    expect(
+      detectImportFormat("reviewId,productId,rating,title,body,dateCreated,isVerifiedBuyer\n"),
+    ).toBe("okendo");
+    expect(detectImportFormat("review_id,consumer_name,consumer_email,stars,text\n")).toBe(
+      "trustpilot",
+    );
+    expect(detectImportFormat("review_id,page_id,headline,comments,rating\n")).toBe(
+      "powerreviews_csv",
+    );
+    expect(detectImportFormat("review_score,review_title,review_content,display_name\n")).toBe(
+      "yotpo",
+    );
+    expect(detectImportFormat("id,status,rating,email,img,nickname,review,productId\n")).toBe(
+      "loox",
+    );
+    expect(
+      detectImportFormat("id,state,customer_name,customer_email,rating,body,merchant_reply\n"),
+    ).toBe("junip");
+    expect(detectImportFormat("id,product_id,rating,content,author,email,public_reply\n")).toBe(
+      "klaviyo",
+    );
+    expect(detectImportFormat("store_review_id,rating,comments,date_created\n")).toBe("reviewsio");
+    expect(detectImportFormat("rating,body\n5,Great\n")).toBeUndefined();
   });
 });
