@@ -246,6 +246,8 @@ export function RequestPolicyForm(props: {
           ]}
           onChange={(value) => set("consentMode", value)}
         />
+      </div>
+      <div className="grid min-w-0 gap-4 border-t border-ds-line pt-4 sm:grid-cols-2 lg:grid-cols-3">
         <SelectField
           label="Sending method"
           value={draft.senderAdapter}

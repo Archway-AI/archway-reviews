@@ -410,7 +410,7 @@ export function DecidedTab() {
                 value={searchDraft}
                 onChange={(event) => setSearchDraft(event.target.value)}
               />
-              <Button type="submit" size="sm" variant="secondary">
+              <Button type="submit" size="md" variant="secondary">
                 Search
               </Button>
             </div>

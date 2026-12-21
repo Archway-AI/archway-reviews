@@ -223,7 +223,7 @@ export function CopyField(props: {
   const id = useId();
   const [copied, setCopied] = useState(false);
   return (
-    <div className="min-w-0 space-y-1">
+    <div className="min-w-0 space-y-1.5">
       <label htmlFor={id} className="block text-[0.8125rem] font-medium text-ds-foreground">
         {props.label}
       </label>
@@ -232,11 +232,11 @@ export function CopyField(props: {
           id={id}
           readOnly
           value={props.value}
-          className={`min-w-0 flex-1 rounded-ds-sm border border-ds-line bg-ds-card px-2 py-1.5 text-sm ${props.mono === false ? "" : "font-mono text-xs"}`}
+          className={`${inputClass} flex-1 ${props.mono === false ? "" : "font-mono text-xs"}`}
           onFocus={(event) => event.currentTarget.select()}
         />
         <Button
-          size="sm"
+          size="md"
           variant="secondary"
           onClick={() => {
             void navigator.clipboard?.writeText(props.value).then(() => {
@@ -415,7 +415,7 @@ export function Field(props: {
 }) {
   const id = useId();
   return (
-    <div className="min-w-0 space-y-1">
+    <div className="min-w-0 space-y-1.5">
       <label htmlFor={id} className="block text-[0.8125rem] font-medium text-ds-foreground">
         {props.label}
       </label>
@@ -432,4 +432,4 @@ export function Field(props: {
 }
 
 export const inputClass =
-  "w-full min-w-0 rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-sm text-ds-foreground";
+  "studio-field block w-full min-w-0 rounded-ds-sm border border-ds-line-strong bg-ds-card px-3 text-sm text-ds-foreground placeholder:text-ds-dim transition-colors hover:border-ds-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ds-foreground disabled:cursor-not-allowed disabled:opacity-50";
