@@ -38,6 +38,8 @@ export interface StudioOidcConfig {
   readonly clientId: string;
   readonly audience: string | null;
   readonly scopes: string;
+  readonly authorizeEndpoint?: string;
+  readonly resource?: string;
 }
 
 export const DEFAULT_OIDC_SCOPES = "openid profile";
@@ -152,11 +154,29 @@ export function parseOidcConfig(raw: unknown): StudioOidcConfig | null {
     typeof record.scopes === "string" && record.scopes.length <= 512
       ? record.scopes.trim().replace(/\s+/g, " ")
       : "";
+  let authorizeEndpoint: string | undefined;
+  if (
+    record.authorizeEndpoint !== undefined &&
+    record.authorizeEndpoint !== null &&
+    record.authorizeEndpoint !== ""
+  ) {
+    const parsedAuthorize = safeIssuerUrl(record.authorizeEndpoint);
+    if (!parsedAuthorize || new URL(parsedAuthorize).origin !== new URL(issuer).origin) return null;
+    authorizeEndpoint = parsedAuthorize;
+  }
+  let resource: string | undefined;
+  if (record.resource !== undefined && record.resource !== null && record.resource !== "") {
+    const parsedResource = safeIssuerUrl(record.resource);
+    if (!parsedResource) return null;
+    resource = parsedResource;
+  }
   return {
     issuer,
     clientId,
     audience,
     scopes: OIDC_SCOPES.test(scopes) ? scopes : DEFAULT_OIDC_SCOPES,
+    ...(authorizeEndpoint ? { authorizeEndpoint } : {}),
+    ...(resource ? { resource } : {}),
   };
 }
 

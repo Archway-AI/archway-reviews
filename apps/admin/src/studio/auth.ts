@@ -135,7 +135,7 @@ export function authorizeUrl(
     readonly storeScope: string | null;
   },
 ): string {
-  const url = new URL(`${oidc.issuer}/oauth/authorize`);
+  const url = new URL(oidc.authorizeEndpoint ?? `${oidc.issuer}/oauth/authorize`);
   const scopes = input.storeScope ? `${oidc.scopes} ${input.storeScope}` : oidc.scopes;
   url.search = new URLSearchParams({
     response_type: "code",
@@ -145,7 +145,11 @@ export function authorizeUrl(
     state: input.state,
     code_challenge: input.codeChallenge,
     code_challenge_method: "S256",
-    ...(oidc.audience ? { audience: oidc.audience } : {}),
+    ...(oidc.resource
+      ? { resource: oidc.resource }
+      : oidc.audience
+        ? { audience: oidc.audience }
+        : {}),
   }).toString();
   return url.href;
 }
@@ -239,7 +243,7 @@ export function createStudioAuth(
           redirectUri: env.location.origin + callbackPath,
           state,
           codeChallenge,
-          storeScope: storeScopeHint(env.location.search),
+          storeScope: oidc.resource ? null : storeScopeHint(env.location.search),
         }),
       );
       return "redirected";
