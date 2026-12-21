@@ -34,7 +34,15 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
       { id: "qa", label: "Questions" },
     ],
   },
-  widgets: { id: "widgets", path: "/widgets", label: "Widgets", tabs: [] },
+  widgets: {
+    id: "widgets",
+    path: "/widgets",
+    label: "Widgets",
+    tabs: [
+      { id: "display", label: "Display" },
+      { id: "install", label: "Install" },
+    ],
+  },
   collect: {
     id: "collect",
     path: "/collect",

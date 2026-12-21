@@ -286,8 +286,8 @@ export function DeliveryLog(props: {
           {props.deliveries.map((delivery) => (
             <tr key={delivery.id} className="border-t border-ds-line align-top">
               <td className="py-1.5 pr-3">{TOPIC_LABELS[delivery.topic] ?? delivery.topic}</td>
-              <td className="py-1.5 pr-3">
-                <Badge tone={DELIVERY_TONE[delivery.status]}>
+              <td className="py-1.5 pr-3 whitespace-nowrap">
+                <Badge className="whitespace-nowrap" tone={DELIVERY_TONE[delivery.status]}>
                   {DELIVERY_LABEL[delivery.status]}
                 </Badge>
               </td>

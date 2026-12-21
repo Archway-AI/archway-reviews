@@ -237,13 +237,14 @@ function runtime(tab: string): StudioRuntime {
 }
 
 describe("decided reviews", () => {
-  it("shows stars in the decided list", () => {
+  it("shows stars in the decided list and keeps status badges on one line", () => {
     const html = renderToStaticMarkup(
       <DecidedList items={[decidedItem]} formatTime={() => "Nov 21, 2026"} />,
     );
     expect(html).toContain('data-rating="4"');
     expect(html).toContain("Great mug");
     expect(html).toContain("Published");
+    expect(html).toMatch(/whitespace-nowrap[^>]*>Published</);
   });
 
   it("renders the decided tab with preloaded data and no queue data", () => {

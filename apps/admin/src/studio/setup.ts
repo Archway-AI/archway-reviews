@@ -98,6 +98,7 @@ export function setupProgress(
       manual: true,
       links:
         shopify && links.appEmbed ? [{ label: "Open theme editor", href: links.appEmbed }] : [],
+      route: { route: "widgets", tab: "install" },
     },
     {
       id: "theme_blocks",
@@ -113,7 +114,7 @@ export function setupProgress(
           ? [{ label: "Add reviews section", href: links.reviews }]
           : []),
       ],
-      route: { route: "widgets" },
+      route: { route: "widgets", tab: "install" },
     },
     {
       id: "metafields",
@@ -124,7 +125,7 @@ export function setupProgress(
       done: status.metafieldSync.enabled && status.metafieldSync.syncedProducts > 0,
       manual: false,
       links: [],
-      route: { route: "widgets" },
+      route: { route: "widgets", tab: "display" },
     },
     {
       id: "requests",

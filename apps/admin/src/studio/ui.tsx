@@ -182,6 +182,39 @@ export function CodeBlock(props: { readonly children: string; readonly label?: s
   );
 }
 
+export function CopyableCodeBlock(props: {
+  readonly label: string;
+  readonly code: string;
+  readonly wrap?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="min-w-0 space-y-1.5">
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <span className="text-xs font-medium text-ds-foreground">{props.label}</span>
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => {
+            void navigator.clipboard?.writeText(props.code).then(() => {
+              setCopied(true);
+              setTimeout(() => setCopied(false), 2000);
+            });
+          }}
+        >
+          {copied ? "Copied" : "Copy"}
+        </Button>
+      </div>
+      <pre
+        aria-label={props.label}
+        className={`max-h-96 min-w-0 overflow-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 font-mono text-xs leading-relaxed text-ds-foreground ${props.wrap === false ? "whitespace-pre" : "whitespace-pre-wrap break-all"}`}
+      >
+        {props.code}
+      </pre>
+    </div>
+  );
+}
+
 export function CopyField(props: {
   readonly label: string;
   readonly value: string;
@@ -191,7 +224,7 @@ export function CopyField(props: {
   const [copied, setCopied] = useState(false);
   return (
     <div className="min-w-0 space-y-1">
-      <label htmlFor={id} className="text-[0.8125rem] font-medium text-ds-foreground">
+      <label htmlFor={id} className="block text-[0.8125rem] font-medium text-ds-foreground">
         {props.label}
       </label>
       <div className="flex min-w-0 gap-2">
@@ -383,7 +416,7 @@ export function Field(props: {
   const id = useId();
   return (
     <div className="min-w-0 space-y-1">
-      <label htmlFor={id} className="text-[0.8125rem] font-medium text-ds-foreground">
+      <label htmlFor={id} className="block text-[0.8125rem] font-medium text-ds-foreground">
         {props.label}
       </label>
       {props.children(id)}

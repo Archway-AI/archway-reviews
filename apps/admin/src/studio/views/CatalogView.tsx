@@ -1454,8 +1454,10 @@ export function DeliveriesTable(props: {
                   {target ? partnerLabel(target.partner) : "Removed target"}
                 </td>
                 <td className="py-2 pr-3">{delivery.reviewCount}</td>
-                <td className="py-2 pr-3">
-                  <Badge tone={badge.tone}>{badge.label}</Badge>
+                <td className="py-2 pr-3 whitespace-nowrap">
+                  <Badge className="whitespace-nowrap" tone={badge.tone}>
+                    {badge.label}
+                  </Badge>
                   {delivery.lastError ? (
                     <p className="mt-1 text-xs text-ds-muted [overflow-wrap:anywhere]">
                       {delivery.lastError}

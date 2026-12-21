@@ -155,7 +155,7 @@ describe("SetupChecklistCard", () => {
   it("shows the Overview checklist while setup is unfinished", () => {
     const html = render(<SetupChecklist variant="overview" />, [["getSetupStatus", status()]]);
     expect(html).toContain("4 of 6 done");
-    expect(html).toContain("Go to Widgets");
+    expect(html).toContain("Go to Install");
   });
 });
 

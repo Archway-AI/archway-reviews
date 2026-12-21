@@ -77,6 +77,11 @@ table {
   font-variant-numeric: tabular-nums;
 }
 
+[data-slot="badge"] {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
 .archway-shell {
   background: var(--ds-ground);
 }

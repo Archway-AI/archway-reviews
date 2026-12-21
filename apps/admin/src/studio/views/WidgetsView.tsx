@@ -5,10 +5,11 @@ import type { ProfileExport, WidgetsConfig } from "../../../../../src/domain/rev
 import { validateExtensionBaseUrl } from "../../../../../extensions/shared/api-base-url.ts";
 import { CHECKOUT_CANONICAL_API_ORIGIN, extensionApiBase } from "../session.ts";
 import type { AdminSetupStatus } from "../../client.ts";
+import { activeTab } from "../routes.ts";
 import { type Resource, useStudio } from "../runtime.tsx";
 import { themeEditorLinks } from "../setup.ts";
 import {
-  CodeBlock,
+  CopyableCodeBlock,
   CopyField,
   Field,
   inputClass,
@@ -16,6 +17,7 @@ import {
   PageHeader,
   RatingStars,
   ResourceView,
+  RouteTabs,
   SectionCard,
   TechnicalDetails,
 } from "../ui.tsx";
@@ -506,26 +508,23 @@ export function CustomerAccountCard(props: {
     ? validateExtensionBaseUrl(props.publicApiUrl, { allowedOrigins: allowed })
     : null;
   const api = extensionApiBase(props.publicApiUrl, allowed, { fallback: false });
+  const originMismatch =
+    checked !== null && !checked.ok && checked.reason.includes("not one the extension accepts");
   return (
     <SectionCard
-      title="Customer account order status"
-      description="Ask for a review from the order status page customers already visit."
+      title="Order status page"
+      description="Add a review prompt to Shopify customer order pages."
     >
       <ol className="min-w-0 list-decimal space-y-1.5 pl-5 text-sm text-ds-muted">
+        <li>Open Shopify Settings, Checkout, Customize, then Customer accounts.</li>
         <li>
-          In Shopify, open Settings, then Checkout, then Customize and choose Customer accounts.
+          Add the <span className="font-mono text-xs break-all">{CUSTOMER_ACCOUNT_EXTENSION}</span>{" "}
+          block to the order status page.
         </li>
         <li>
-          Add the app block{" "}
-          <span className="font-mono text-xs break-all">{CUSTOMER_ACCOUNT_EXTENSION}</span> to the
-          order status page.
+          Paste the API base URL into <span className="font-mono text-xs">api_base_url</span> and
+          save.
         </li>
-        <li>
-          Paste the API base URL below into the block's{" "}
-          <span className="font-mono text-xs">api_base_url</span> setting. The block adds the rest
-          of the path itself.
-        </li>
-        <li>Save, then place a test order to see the prompt.</li>
       </ol>
       {api.value ? (
         <CopyField label="API base URL for the block" value={api.value} />
@@ -533,88 +532,138 @@ export function CustomerAccountCard(props: {
         <div
           role="alert"
           data-customer-account-url-warning=""
-          className="min-w-0 rounded-ds-md border border-ds-warning bg-ds-card p-3 text-sm [overflow-wrap:anywhere]"
+          className="min-w-0 rounded-ds-md border border-ds-warning bg-ds-card px-3 py-2.5 text-sm [overflow-wrap:anywhere]"
         >
-          <p className="font-medium text-ds-foreground">
-            Your API URL isn't one the order status block accepts
-          </p>
+          <p className="font-medium text-ds-foreground">API URL not accepted by this block</p>
           <p className="mt-0.5 text-xs text-ds-muted">
-            Your public API URL <span className="font-mono">{props.publicApiUrl}</span> cannot be
-            used. {checked.reason} The block only calls{" "}
-            <span className="font-mono">{allowed.join(", ")}</span>, over HTTPS, with no username,
-            query string or fragment; otherwise it stays empty.
+            {!originMismatch ? `${checked.reason} ` : ""}
+            Allowed: <span className="font-mono">{allowed.join(", ")}</span>. Current URL (
+            <span className="font-mono">{props.publicApiUrl}</span>) is blocked.
           </p>
         </div>
       ) : (
-        <div className="min-w-0 space-y-1">
-          <p className="text-[0.8125rem] font-medium text-ds-foreground">
-            API base URL for the block
-          </p>
-          <p className="text-sm text-ds-foreground">-</p>
-          <p className="text-xs text-ds-muted">Set your public API URL to show this</p>
-        </div>
+        <p className="text-xs text-ds-muted">
+          Set your public API URL to copy the <span className="font-mono">api_base_url</span> value.
+        </p>
       )}
     </SectionCard>
   );
 }
 
+function escapeSingleQuotedAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("'", "&#39;");
+}
+
 export function buildEmbedSnippet(publicKey: string | null, pageSize: number): string {
-  const config = JSON.stringify({
-    publicKey: publicKey ?? "YOUR_PUBLIC_KEY",
-    productId: "YOUR_PRODUCT_ID",
-    limit: clampPageSize(pageSize),
-  });
+  const config = escapeSingleQuotedAttr(
+    JSON.stringify({
+      publicKey: publicKey ?? "YOUR_PUBLIC_KEY",
+      productId: "YOUR_PRODUCT_ID",
+      limit: clampPageSize(pageSize),
+    }),
+  );
   return `<section class="archway-reviews-widget" data-archway-reviews-widget data-archway-reviews-config='${config}'></section>`;
+}
+
+export function buildHydrationSnippet(publicApiUrl: string | null): string {
+  const origin = (publicApiUrl ?? CHECKOUT_CANONICAL_API_ORIGIN).replace(/\/+$/, "");
+  return [
+    'import { hydrateReviewsWidgets } from "@archwayai/reviews-widgets";',
+    "",
+    "await hydrateReviewsWidgets({",
+    "  root: document,",
+    `  apiOrigin: ${JSON.stringify(origin)},`,
+    "});",
+  ].join("\n");
 }
 
 export function HeadlessEmbedCard(props: {
   readonly publicKey: string | null;
+  readonly publicApiUrl?: string | null;
   readonly pageSize: number;
+  readonly defaultOpen?: boolean;
 }) {
-  const snippet = buildEmbedSnippet(props.publicKey, props.pageSize);
+  const htmlSnippet = buildEmbedSnippet(props.publicKey, props.pageSize);
+  const loaderSnippet = buildHydrationSnippet(props.publicApiUrl ?? null);
+  const content = (
+    <div className="min-w-0 space-y-4">
+      <p className="text-xs text-ds-muted">
+        Install <span className="font-mono">@archwayai/reviews-widgets</span>, place the section on
+        your product page (replacing <span className="font-mono">YOUR_PRODUCT_ID</span>), and run
+        the loader on page load. For server-side rendering and JSON-LD, render with{" "}
+        <span className="font-mono">renderReviewsWidgetSectionHtml</span> first.
+      </p>
+      <CopyableCodeBlock label="1. Product page container (HTML)" code={htmlSnippet} />
+      <CopyableCodeBlock label="2. Client loader (JavaScript)" code={loaderSnippet} wrap={false} />
+      <p className="text-xs text-ds-muted">
+        The public key is safe to ship to browsers. The section tag stays empty until the loader
+        runs or you render reviews server-side.
+      </p>
+    </div>
+  );
   return (
     <SectionCard
-      title="Headless and Archway Commerce"
-      description="Not on a Shopify theme? Place the reviews section yourself."
+      title="Headless & Archway Commerce"
+      description="Embed reviews in custom storefronts with @archwayai/reviews-widgets."
     >
-      <TechnicalDetails>
-        <p className="text-xs text-ds-muted">
-          Replace YOUR_PRODUCT_ID with the product's ID. The public key is safe to ship to browsers.
-        </p>
-        <CodeBlock label="Embed snippet">{snippet}</CodeBlock>
-        <CopyField label="Copy the snippet" value={snippet} />
-      </TechnicalDetails>
+      {props.defaultOpen ? (
+        content
+      ) : (
+        <TechnicalDetails label="View embed code">{content}</TechnicalDetails>
+      )}
     </SectionCard>
   );
 }
 
-function SetupCards(props: {
+function InstallTab(props: {
   readonly setup: Resource<AdminSetupStatus> & { readonly reload: () => void };
   readonly pageSize: number;
 }) {
   const { session } = useStudio();
   return (
-    <>
-      <ResourceView resource={props.setup} label="theme setup">
-        {(status) => <ThemeEditorCard status={status} apiKey={session.shopifyApiKey} />}
+    <div className="max-w-4xl min-w-0 space-y-6">
+      <ResourceView resource={props.setup} label="storefront setup">
+        {(status) => {
+          const publicKey = status.publicKey ?? session.publicKey;
+          const headless = (
+            <HeadlessEmbedCard
+              publicKey={publicKey}
+              publicApiUrl={session.publicApiUrl}
+              pageSize={props.pageSize}
+              defaultOpen={status.host.kind !== "shopify"}
+            />
+          );
+          const themeEditor = <ThemeEditorCard status={status} apiKey={session.shopifyApiKey} />;
+          const orderStatus = (
+            <CustomerAccountCard
+              publicApiUrl={session.publicApiUrl}
+              allowedOrigins={session.customerAccountAllowedOrigins}
+            />
+          );
+          return status.host.kind === "shopify" ? (
+            <>
+              {themeEditor}
+              {orderStatus}
+              {headless}
+            </>
+          ) : (
+            <>
+              {headless}
+              {status.host.shopDomain ? themeEditor : null}
+              {orderStatus}
+            </>
+          );
+        }}
       </ResourceView>
-      <CustomerAccountCard
-        publicApiUrl={session.publicApiUrl}
-        allowedOrigins={session.customerAccountAllowedOrigins}
-      />
-      <HeadlessEmbedCard
-        publicKey={props.setup.status === "ready" ? props.setup.data.publicKey : session.publicKey}
-        pageSize={props.pageSize}
-      />
-    </>
+    </div>
   );
 }
 
-function WidgetsWorkspace(props: {
-  readonly exported: ProfileExport;
-  readonly device: PreviewDevice;
-  readonly setup: Resource<AdminSetupStatus> & { readonly reload: () => void };
-}) {
+function DisplayTab(props: { readonly exported: ProfileExport; readonly device: PreviewDevice }) {
   const { location } = useStudio();
   const saved = props.exported.profile.widgets;
   const [draft, setDraft] = useState<WidgetsConfig>(saved);
@@ -625,7 +674,7 @@ function WidgetsWorkspace(props: {
     <div
       className={`grid min-w-0 gap-6 ${location.focus ? "lg:grid-cols-[minmax(0,1fr)_minmax(0,3fr)]" : "lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]"}`}
     >
-      <div className="min-w-0 space-y-6">
+      <div className="min-w-0">
         <SectionCard title="Widget settings" description="Changes show in the preview right away.">
           <WidgetSettingsEditor draft={draft} onChange={setDraft} errors={errors} />
           <ProfileApplyFlow
@@ -637,7 +686,6 @@ function WidgetsWorkspace(props: {
             subject="Widget settings"
           />
         </SectionCard>
-        <SetupCards setup={props.setup} pageSize={draft.pageSize} />
       </div>
       <div className="min-w-0 space-y-3 lg:sticky lg:top-4 lg:self-start">
         <SectionCard
@@ -667,36 +715,45 @@ export function WidgetsView() {
   const { setup, location, setFocus } = useStudio();
   const [device, setDevice] = useState<PreviewDevice>("desktop");
   const exported = useProfileExport();
+  const tab = activeTab(location) ?? "display";
+  const pageSize = exported.status === "ready" ? exported.data.profile.widgets.pageSize : 10;
   return (
-    <Page wide>
+    <Page wide={tab === "display"}>
       <PageHeader
         title="Widgets"
-        description="Configure product page widgets and preview changes before saving."
+        description="Configure storefront widgets, preview changes, and install blocks."
         actions={
-          <>
-            <Segmented
-              label="Compare devices"
-              options={PREVIEW_DEVICES}
-              value={device}
-              onChange={setDevice}
-            />
-            <Button
-              size="sm"
-              variant={location.focus ? "ink" : "secondary"}
-              aria-pressed={location.focus}
-              onClick={() => setFocus(!location.focus)}
-            >
-              <Maximize2 aria-hidden="true" className="mr-1.5 size-3.5" />
-              Focus mode
-            </Button>
-          </>
+          tab === "display" ? (
+            <>
+              <Segmented
+                label="Compare devices"
+                options={PREVIEW_DEVICES}
+                value={device}
+                onChange={setDevice}
+              />
+              <Button
+                size="sm"
+                variant={location.focus ? "ink" : "secondary"}
+                aria-pressed={location.focus}
+                onClick={() => setFocus(!location.focus)}
+              >
+                <Maximize2 aria-hidden="true" className="mr-1.5 size-3.5" />
+                Focus mode
+              </Button>
+            </>
+          ) : undefined
         }
       />
-      <ResourceView resource={exported} label="widget settings">
-        {(data) => (
-          <WidgetsWorkspace key={data.version} exported={data} device={device} setup={setup} />
-        )}
-      </ResourceView>
+      <RouteTabs
+        panels={{
+          display: (
+            <ResourceView resource={exported} label="widget settings">
+              {(data) => <DisplayTab key={data.version} exported={data} device={device} />}
+            </ResourceView>
+          ),
+          install: <InstallTab setup={setup} pageSize={pageSize} />,
+        }}
+      />
     </Page>
   );
 }
