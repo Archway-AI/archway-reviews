@@ -13,6 +13,14 @@ export const PUBLICATION_STATES = [
 export type PublicationState = (typeof PUBLICATION_STATES)[number];
 export type PublicationFrom = PublicationState | "none";
 
+/** The states a moderator has decided: the only ones the decided list and detail return. */
+export const DECIDED_STATES = [
+  "published",
+  "rejected",
+  "unpublished",
+] as const satisfies readonly PublicationState[];
+export type DecidedState = (typeof DECIDED_STATES)[number];
+
 export const PUBLICATION_EVENTS = [
   "submit",
   "finish_screening",

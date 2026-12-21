@@ -3,8 +3,9 @@ import { requireLead } from "../domain/actor.ts";
 import { redactModerationItemForAgent } from "../domain/agent-views.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
-import { hasNul } from "../domain/content.ts";
+import { hasNul, isSafeKey } from "../domain/content.ts";
 import { isRecord } from "../domain/policy.ts";
+import { displayEvidence } from "../domain/reasons.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
 import {
   csvImportHashes,
@@ -18,8 +19,12 @@ import type { RequestService } from "../service/requests.ts";
 import {
   REVIEW_AFFILIATIONS,
   isReviewAffiliation,
+  type DecidedReviewListOptions,
   type ReviewCore,
 } from "../service/review-core.ts";
+import type { SetupStatusService } from "../service/setup-status.ts";
+import { DECIDED_STATES, type DecidedState } from "../domain/publication.ts";
+import { MAX_QUEUE_RESPONSE_BYTES, takeWithinByteBudget } from "../store/reads.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 
@@ -75,6 +80,35 @@ function isoParam(value: string | null): number | undefined {
   return ms;
 }
 
+const DECIDED_REVIEW_PARAMS = ["state", "productId", "rating", "search", "limit", "offset"];
+
+/** Query string → typed options. Ranges (limit, offset, search length) are the core's to enforce. */
+export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewListOptions {
+  if (DECIDED_REVIEW_PARAMS.some((name) => params.getAll(name).length > 1))
+    throw new ReviewError("invalid_command");
+  const state = params.get("state");
+  const productId = params.get("productId");
+  const rating = params.get("rating");
+  const search = params.get("search")?.trim();
+  const limit = intParam(params.get("limit"));
+  const offset = intParam(params.get("offset"));
+  if (
+    (state !== null && !(DECIDED_STATES as readonly string[]).includes(state)) ||
+    (productId !== null && !isSafeKey(productId)) ||
+    (rating !== null && !/^[1-5]$/.test(rating)) ||
+    (search !== undefined && hasNul(search))
+  )
+    throw new ReviewError("invalid_command");
+  return {
+    ...(state === null ? {} : { state: state as DecidedState }),
+    ...(productId === null ? {} : { productId }),
+    ...(rating === null ? {} : { rating: Number(rating) as 1 | 2 | 3 | 4 | 5 }),
+    ...(search ? { search } : {}),
+    ...(limit === undefined ? {} : { limit }),
+    ...(offset === undefined ? {} : { offset }),
+  };
+}
+
 /** A malformed escape is a path nobody has: null, so callers answer 404 rather than 500. */
 export function decodePathSegment(segment: string): string | null {
   try {
@@ -91,6 +125,7 @@ const STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
   not_found: 404,
   decision_not_found: 404,
   stale_revision: 409,
+  group_already_exists: 409,
   command_conflict: 409,
   illegal_transition: 409,
   no_pending_revision: 409,
@@ -109,6 +144,7 @@ const STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
   flag_cited: 422,
   quote_not_in_review: 422,
   note_too_short: 422,
+  note_too_long: 422,
   rate_limited: 429,
 };
 
@@ -190,7 +226,18 @@ export interface AdminModerationHandlerDeps {
     | "moderationMediaBlobRef"
     | "setReviewAffiliation"
   > &
-    Partial<Pick<ReviewCore, "integrityReport" | "listModerationAlerts">>;
+    Partial<
+      Pick<
+        ReviewCore,
+        | "integrityReport"
+        | "listModerationAlerts"
+        | "listDecidedReviews"
+        | "decidedReview"
+        | "listReviewReplies"
+        | "auditTimeline"
+      >
+    >;
+  readonly setupStatus?: Pick<SetupStatusService, "setupStatus">;
   readonly clock?: Clock;
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies?: Pick<ReplyService, "postReply">;
@@ -207,12 +254,18 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/moderation/items/:reviewId/media/:mediaId
  *   POST /v1/admin/moderation/items/:reviewId/media/:mediaId/decide   { action: "reject" | "restore" }
  *   POST /v1/admin/moderation/items/:reviewId/decide                  { decision, commandId }
+ *   GET  /v1/admin/reviews?state=&productId=&rating=&search=&limit=&offset=
+ *   GET  /v1/admin/reviews/:reviewId
+ *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
+ *   GET  /v1/admin/reviews/:reviewId/timeline
  *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed }
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
  *   GET  /v1/admin/requests/health
+ *   GET  /v1/admin/setup
  *   POST /v1/admin/imports                                            { format, payload }
  *
- * Queue, item and alert reads are the core's rating-blind views (16 CFR 465). Every mutation is
+ * Queue, item and alert reads are the core's rating-blind views (16 CFR 465). Review reads show a
+ * rating only for decided reviews and are person-only. Every mutation is
  * person-only, and the decision body goes to `core.decide` / `core.moderateMedia` unread, so its
  * closed reasons and unknown-field refusal (a `rating` included) stay the only gate.
  */
@@ -308,11 +361,13 @@ export function createAdminModerationHandler(
         }
 
         case "GET moderation/queue": {
-          const queue = await deps.core.moderationQueue(auth.tenantId);
-          return jsonResponse(
-            200,
-            auth.actor.kind === "agent" ? queue.map(redactModerationItemForAgent) : queue,
-          );
+          const rawLimit = url.searchParams.get("limit");
+          const limit = intParam(rawLimit);
+          if (limit !== undefined && limit < 1) throw new ReviewError("invalid_command");
+          const queue = await deps.core.moderationQueue(auth.tenantId, limit);
+          const items =
+            auth.actor.kind === "agent" ? queue.map(redactModerationItemForAgent) : queue;
+          return jsonResponse(200, takeWithinByteBudget(items, MAX_QUEUE_RESPONSE_BYTES, limit));
         }
 
         case "GET moderation/alerts": {
@@ -351,7 +406,56 @@ export function createAdminModerationHandler(
             auth.actor,
             body.commandId,
           );
-          return jsonResponse(200, record);
+          return jsonResponse(200, { ...record, evidence: displayEvidence(record.evidence) });
+        }
+
+        case "GET reviews": {
+          if (!deps.core.listDecidedReviews) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          return jsonResponse(
+            200,
+            await deps.core.listDecidedReviews(
+              auth.tenantId,
+              parseDecidedReviewQuery(url.searchParams),
+            ),
+          );
+        }
+
+        case "GET reviews/:id": {
+          if (!deps.core.decidedReview) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          return jsonResponse(200, await deps.core.decidedReview(auth.tenantId, id));
+        }
+
+        case "GET reviews/:id/replies": {
+          if (!deps.core.listReviewReplies) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          if (["limit", "offset"].some((name) => url.searchParams.getAll(name).length > 1))
+            throw new ReviewError("invalid_command");
+          const limit = intParam(url.searchParams.get("limit"));
+          const offset = intParam(url.searchParams.get("offset"));
+          return jsonResponse(
+            200,
+            await deps.core.listReviewReplies(auth.tenantId, id, {
+              ...(limit === undefined ? {} : { limit }),
+              ...(offset === undefined ? {} : { offset }),
+            }),
+          );
+        }
+
+        case "GET reviews/:id/timeline": {
+          if (!deps.core.auditTimeline) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          return jsonResponse(200, {
+            reviewId: id,
+            entries: await deps.core.auditTimeline(auth.tenantId, id),
+          });
+        }
+
+        case "GET setup": {
+          if (!deps.setupStatus) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          return jsonResponse(200, await deps.setupStatus.setupStatus(auth.tenantId));
         }
 
         case "POST reviews/:id/replies": {

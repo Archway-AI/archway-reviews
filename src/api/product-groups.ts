@@ -3,10 +3,7 @@ import { requireLead } from "../domain/actor.ts";
 import { requireCapability, type GetEntitlements } from "../domain/billing.ts";
 import { isSafeKey } from "../domain/content.ts";
 import { ReviewError } from "../domain/errors.ts";
-import {
-  parseProductGroupMemberInput,
-  PRODUCT_GROUP_CACHE_TAG_PREFIX,
-} from "../domain/product-groups.ts";
+import { PRODUCT_GROUP_CACHE_TAG_PREFIX } from "../domain/product-groups.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
 import { withTenantTransaction } from "../store/db.ts";
@@ -79,8 +76,16 @@ async function findShareTarget(
  *   POST   /v1/admin/product-groups                              { groupKey, scope, title, members? }
  *   POST   /v1/admin/product-groups/:groupId/members             { members }
  *   DELETE /v1/admin/product-groups/:groupId/members/:productId
+ *   DELETE /v1/admin/product-groups/:groupId/members?productId=  (slash-safe, e.g. Shopify GIDs)
  *   POST   /v1/admin/product-groups/:groupId/shares              { targetTenantId, targetProductId }
  *   DELETE /v1/admin/product-groups/:groupId/shares/:shareId
+ *   POST   /v1/admin/product-groups/members                      { groupKey, productId, role? }
+ *   DELETE /v1/admin/product-groups/members?groupKey=&productId=
+ *   POST   /v1/admin/product-groups/shares                       { groupKey, targetTenantId, targetProductId }
+ *   DELETE /v1/admin/product-groups/shares/:shareId?groupKey=
+ *   GET    /v1/admin/product-groups/incoming-shares
+ *   POST   /v1/admin/product-groups/incoming-shares/:shareId/accept
+ *   DELETE /v1/admin/product-groups/incoming-shares/:shareId
  *
  * Public storefront reads, same 404-for-every-"no" convention as `public-read.ts`:
  *   GET /v1/public/:publicKey/products/:productId/group-rollup
@@ -136,67 +141,88 @@ export function createProductGroupsHandler(
     const auth = await deps.authenticate(request);
     if (!auth) return jsonResponse(401, { error: "unauthorized" });
 
-    const [groupKey, sub, rawItem] = parts.slice(3).map((p) => decodePathSegment(p));
-    if ([groupKey, sub, rawItem].includes(null) || parts.length > 6) {
+    const decoded = parts.slice(3).map((p) => decodePathSegment(p));
+    if (decoded.includes(null) || parts.length > 6) {
       return jsonResponse(404, NOT_FOUND);
     }
+    const [first, second, third] = decoded as (string | undefined)[];
+    const query = new URL(request.url).searchParams;
+    // Keyless forms carry `groupKey` in the body or query, so keys like `season/winter` work.
+    const keyless =
+      (first === "members" || first === "shares") &&
+      (parts.length === 4 || (parts.length === 5 && query.has("groupKey")));
+    const groupKey = keyless ? query.get("groupKey") : first;
+    const sub = keyless ? first : second;
+    const rawItem = keyless ? second : third;
+    const bodyGroupKey = (body: Record<string, unknown> | null): string | null | undefined => {
+      if (!keyless) return groupKey;
+      if (typeof body?.groupKey !== "string") {
+        throw new ReviewError("invalid_command", { field: "groupKey" });
+      }
+      return body.groupKey;
+    };
     const { tenantId, actor } = auth;
 
     try {
       if (request.method === "GET" && parts.length === 3) {
         return jsonResponse(200, { groups: await productGroups.listGroups(tenantId) });
       }
-      if (request.method === "GET" && groupKey === "incoming-shares" && parts.length === 4) {
+      if (request.method === "GET" && first === "incoming-shares" && parts.length === 4) {
         if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
         return jsonResponse(200, { shares: await productGroups.listIncomingShares(tenantId) });
       }
       requireLead(actor);
 
-      if (
-        request.method === "POST" &&
-        groupKey === "incoming-shares" &&
-        sub &&
-        rawItem === "accept" &&
-        parts.length === 6
-      ) {
-        requireCapability(await deps.getEntitlements?.(tenantId), "productGroups");
-        return jsonResponse(200, await productGroups.acceptShare(tenantId, sub));
-      }
-      if (
-        request.method === "DELETE" &&
-        groupKey === "incoming-shares" &&
-        sub &&
-        parts.length === 5
-      ) {
-        return jsonResponse(200, await productGroups.revokeIncomingShare(tenantId, sub));
-      }
-
       if (request.method === "POST" && parts.length === 3) {
         requireCapability(await deps.getEntitlements?.(tenantId), "productGroups");
         const body = await readJsonBody(request);
         if (!body) throw new ReviewError("invalid_command", { field: "group" });
-        const { members, ...group } = body;
-        const parsedMembers =
-          members !== undefined ? parseProductGroupMemberInput(members) : undefined;
-        let saved = await productGroups.upsertGroup(tenantId, group);
-        if (parsedMembers !== undefined) {
-          saved = await productGroups.addMembers(tenantId, saved.groupKey, parsedMembers);
+        const { members, createOnly, ...group } = body;
+        if (createOnly !== undefined && typeof createOnly !== "boolean") {
+          throw new ReviewError("invalid_command", { field: "createOnly" });
         }
-        return jsonResponse(200, saved);
+        if (createOnly === true) {
+          return jsonResponse(200, await productGroups.createGroup(tenantId, group, members));
+        }
+        return jsonResponse(200, await productGroups.upsertGroup(tenantId, group, members));
       }
-      if (groupKey === undefined || groupKey === null) return jsonResponse(404, NOT_FOUND);
 
-      if (request.method === "POST" && sub === "members" && parts.length === 5) {
+      if (request.method === "POST" && sub === "members" && rawItem === undefined) {
         requireCapability(await deps.getEntitlements?.(tenantId), "productGroups");
         const body = await readJsonBody(request);
-        return jsonResponse(200, await productGroups.addMembers(tenantId, groupKey, body?.members));
+        const key = bodyGroupKey(body);
+        if (!key) return jsonResponse(404, NOT_FOUND);
+        const preserveExistingRoles = body?.preserveExistingRoles;
+        if (preserveExistingRoles !== undefined && typeof preserveExistingRoles !== "boolean") {
+          throw new ReviewError("invalid_command", { field: "preserveExistingRoles" });
+        }
+        const members =
+          keyless && body?.members === undefined
+            ? [
+                {
+                  productId: body?.productId,
+                  ...(body?.role !== undefined ? { role: body.role } : {}),
+                },
+              ]
+            : body?.members;
+        return jsonResponse(
+          200,
+          await productGroups.addMembers(tenantId, key, members, {
+            preserveExistingRoles: preserveExistingRoles === true,
+          }),
+        );
       }
-      if (request.method === "DELETE" && sub === "members" && rawItem) {
-        return jsonResponse(200, await productGroups.removeMember(tenantId, groupKey, rawItem));
+      if (request.method === "DELETE" && sub === "members" && groupKey) {
+        // Shopify GIDs contain slashes, so `?productId=` carries them without a path segment.
+        const productId = rawItem ?? query.get("productId");
+        if (!productId) throw new ReviewError("invalid_command", { field: "productId" });
+        return jsonResponse(200, await productGroups.removeMember(tenantId, groupKey, productId));
       }
-      if (request.method === "POST" && sub === "shares" && parts.length === 5) {
+      if (request.method === "POST" && sub === "shares" && rawItem === undefined) {
         requireCapability(await deps.getEntitlements?.(tenantId), "productGroups");
         const body = await readJsonBody(request);
+        const key = bodyGroupKey(body);
+        if (!key) return jsonResponse(404, NOT_FOUND);
         if (
           !body ||
           typeof body.targetTenantId !== "string" ||
@@ -207,19 +233,29 @@ export function createProductGroupsHandler(
           });
         }
         const share = await productGroups.grantShare(tenantId, {
-          groupKey,
+          groupKey: key,
           targetTenantId: body.targetTenantId,
           targetProductId: body.targetProductId,
         });
         return jsonResponse(201, share);
       }
-      if (request.method === "DELETE" && sub === "shares" && rawItem) {
+      if (request.method === "DELETE" && sub === "shares" && rawItem && groupKey) {
         const target = await findShareTarget(pool, tenantId, groupKey, rawItem);
         if (!target) throw new ReviewError("not_found");
         return jsonResponse(
           200,
           await productGroups.revokeShare(tenantId, { groupKey, ...target }),
         );
+      }
+
+      if (first === "incoming-shares" && second && isUuid(second)) {
+        if (request.method === "POST" && third === "accept" && parts.length === 6) {
+          requireCapability(await deps.getEntitlements?.(tenantId), "productGroups");
+          return jsonResponse(200, await productGroups.acceptShare(tenantId, second));
+        }
+        if (request.method === "DELETE" && parts.length === 5) {
+          return jsonResponse(200, await productGroups.revokeIncomingShare(tenantId, second));
+        }
       }
       return jsonResponse(404, NOT_FOUND);
     } catch (error) {

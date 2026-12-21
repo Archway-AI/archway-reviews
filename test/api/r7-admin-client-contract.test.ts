@@ -1,0 +1,407 @@
+import { randomSecret } from "@archwayai/host-kit/testing";
+import { randomBytes, randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createReviewsAdminClient, type ReviewsAdminClient } from "../../apps/admin/src/client.ts";
+import { createReviewsAppHandler } from "../../src/api/app.ts";
+import { MAX_EVIDENCE_DISPLAY_CHARS } from "../../src/domain/reasons.ts";
+import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
+import { parseRuntimeConfig } from "../../src/runtime/config.ts";
+import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { createMemoryCouponProvider } from "../../src/service/incentives.ts";
+import { createMemoryBillingProvider } from "../../src/service/webhooks-and-billing.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { DAY, createWorld, lead, reviewInput, type World } from "../support/world.ts";
+
+const APP = "https://reviews.example.org";
+const PUBLIC_IP = "93.184.216.34";
+const adminSecret = randomSecret();
+const config = parseRuntimeConfig({
+  DATABASE_URL: "postgresql://localhost/reviews",
+  APP_BASE_URL: APP,
+  KEYRING_JSON: JSON.stringify({ primary: randomBytes(32).toString("base64") }),
+  KEYRING_PRIMARY_KEY_ID: "primary",
+  CHECKOUT_SIGNING_SECRET: randomSecret(),
+  SENDER_HMAC_SECRET: randomSecret(),
+  ADMIN_HMAC_SECRET: adminSecret,
+});
+const JUDGEME_CSV = [
+  "id,product_id,product_handle,rating,title,body,reviewer_name,review_date,status",
+  "ct-1,101,mug,5,Great,Keeps tea warm all day,Ana,2026-11-01T10:00:00Z,published",
+].join("\n");
+const NOT_EXERCISED = [
+  "getModerationMediaPreviewUrl",
+  "fetchModerationMediaPreview",
+  "syncShopApp",
+];
+
+/** Each call goes through the real router, so every body is what `jsonResponse` serialized. */
+describe("R7 P2-04 Studio admin client against real backend responses over PostgreSQL", () => {
+  let w: World;
+  let deps: ReturnType<typeof composeReviewsApp>;
+  let app: (request: Request) => Promise<Response>;
+  let tenantId: string;
+  let otherTenantId: string;
+  let client: ReviewsAdminClient;
+  let other: ReviewsAdminClient;
+  let lastBody = "";
+  const called = new Set<string>();
+  const ids = { published: "", rejected: "", pending: "", decidable: "", media: "", question: "" };
+
+  function clientFor(tenant: string): ReviewsAdminClient {
+    const live = createReviewsAdminClient({
+      baseUrl: APP,
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        const rawBody = typeof init?.body === "string" ? init.body : "";
+        const timestamp = Math.floor(w.clock.now().getTime() / 1000);
+        const signature = signAdminS2SRequest({
+          secret: adminSecret,
+          timestamp,
+          method,
+          pathnameAndQuery: `${url.pathname}${url.search}`,
+          rawBody,
+          tenantId: tenant,
+          actorId: lead.id,
+          actorKind: "person",
+          role: "lead",
+        });
+        const res = await app(
+          new Request(input, {
+            ...init,
+            headers: {
+              "content-type": "application/json",
+              "x-archway-timestamp": String(timestamp),
+              "x-archway-tenant": tenant,
+              "x-archway-actor": lead.id,
+              "x-archway-actor-kind": "person",
+              "x-archway-role": "lead",
+              "x-archway-admin-signature": signature,
+            },
+          }),
+        );
+        lastBody = await res.clone().text();
+        return res;
+      },
+    });
+    return new Proxy(live, {
+      get(target, key, receiver) {
+        called.add(String(key));
+        return Reflect.get(target, key, receiver);
+      },
+    });
+  }
+
+  /** The client resolves with exactly the JSON the backend sent: nothing dropped or reshaped. */
+  async function same<T>(pending: Promise<T>, key?: string): Promise<T> {
+    const result = await pending;
+    const sent = JSON.parse(lastBody) as Record<string, unknown>;
+    expect(JSON.parse(JSON.stringify(result))).toEqual(key === undefined ? sent : sent[key]);
+    return result;
+  }
+
+  async function submit(productId: string, body: string): Promise<string> {
+    const { reviewId } = await deps.core.submitReview(
+      tenantId,
+      reviewInput({
+        subject: { kind: "product", productId },
+        content: { title: "Mug", body, rating: 4 },
+        author: { customerId: `c-${randomUUID()}`, displayName: "Sam", email: "sam@example.com" },
+        order: { orderId: `o-${randomUUID()}`, lineItemId: "li-1" },
+      }),
+    );
+    return reviewId;
+  }
+
+  const decide = (reviewId: string, command: Record<string, unknown>) =>
+    deps.core.decide(tenantId, reviewId, { revision: 1, ...command }, lead, randomUUID());
+
+  beforeAll(async () => {
+    w = await createWorld();
+    deps = composeReviewsApp(w.pool, config, w.clock, {
+      couponProvider: createMemoryCouponProvider(),
+      billingProvider: createMemoryBillingProvider(),
+      resolveShopSession: async () => ({
+        graphqlEndpoint: "https://contract.myshopify.com/admin/api/{version}/graphql.json",
+        accessToken: "shpat_contract_fixture",
+      }),
+      outboundWebhookResolveHostIps: async () => [PUBLIC_IP],
+      outboundWebhookTransport: async () => ({ status: 200 }),
+      retailSyndicationResolveHostIps: async () => [PUBLIC_IP],
+      retailSyndicationTransport: async () => ({ status: 200 }),
+      aiSummarizeProvider: async () => ({
+        summaryText: "Buyers say the mug keeps drinks warm and feels sturdy in hand.",
+        positiveThemes: ["warmth"],
+        criticalThemes: ["lid"],
+        modelId: "contract-model",
+      }),
+      aiDraftProvider: async () => "Thank you for sharing how the mug works for you.",
+    });
+    app = createReviewsAppHandler(deps);
+    const shop = `contract-${randomUUID()}.myshopify.com`;
+    const tenant = await deps.core.createTenant({ host: "shopify", shopKey: shop });
+    const target = await deps.core.createTenant({
+      host: "shopify",
+      shopKey: `contract-${randomUUID()}.myshopify.com`,
+    });
+    tenantId = tenant.id;
+    otherTenantId = target.id;
+    for (const id of [tenantId, otherTenantId]) {
+      await deps.billing.recordSubscriptionUpdate(id, { planTier: "scale", status: "active" });
+    }
+    await withTenantTransaction(w.pool, tenantId, (db) =>
+      db.query(
+        `insert into host_install (tenant_id, host, shop_domain, installed_at, updated_at)
+         values ($1, 'shopify', $2, now(), now())`,
+        [tenantId, shop],
+      ),
+    );
+    client = clientFor(tenantId);
+    other = clientFor(otherTenantId);
+
+    await client.createOutboundWebhook({
+      url: "https://hooks.merchant.example/reviews",
+      topics: ["review.published"],
+    });
+    const published: string[] = [];
+    for (const body of ["Keeps tea warm.", "Sturdy handle.", "Nice glaze, a bit heavy."]) {
+      const reviewId = await submit("mug", body);
+      await decide(reviewId, { action: "publish" });
+      published.push(reviewId);
+    }
+    ids.published = published[0]!;
+    ids.rejected = await submit("mug", "Same wording as other reviews today.");
+    await decide(ids.rejected, {
+      action: "reject",
+      reason: "fake",
+      evidence: { kind: "note", text: "Near-identical text to other submissions." },
+    });
+    ids.pending = await submit("mug", "Email me at sam@example.com about the lid.");
+    ids.decidable = await submit("cup", "Fine cup for the price.");
+    ids.media = (
+      await withTenantTransaction(w.pool, tenantId, (db) =>
+        db.query<{ id: string }>(
+          `insert into review_media (tenant_id, review_id, kind, storage_key, status, width, height)
+           values ($1, $2, 'image', $3, 'pending', 640, 480) returning id`,
+          [tenantId, ids.pending, `${tenantId}/${ids.pending}/photo.jpg`],
+        ),
+      )
+    ).rows[0]!.id;
+    w.clock.advance(3 * DAY);
+    await deps.core.sweepModerationAlerts(tenantId);
+    ids.question = (
+      await deps.qaAndAi.submitQuestion(tenantId, {
+        productId: "mug",
+        body: "Is it dishwasher safe?",
+      })
+    ).id;
+  }, 120_000);
+
+  afterAll(async () => {
+    await w?.close();
+  });
+
+  it("decodes the moderation queue, item, media decision and alerts", async () => {
+    const queue = await same(client.getModerationQueue());
+    const pending = queue.find((item) => item.review.id === ids.pending);
+    expect(pending?.review.pending.flags.length).toBeGreaterThan(0);
+    expect(pending?.review.media).toEqual([
+      { id: ids.media, kind: "image", status: "pending", width: 640, height: 480 },
+    ]);
+    await same(client.getModerationItem(ids.pending));
+    await same(client.moderateReviewMedia(ids.pending, ids.media, "reject"));
+    const before = await same(client.getModerationAlerts({ activeOnly: false }), "alerts");
+    expect(before.some((alert) => alert.reviewId === ids.decidable && alert.active)).toBe(true);
+    const decision = await same(
+      client.decideReview(ids.decidable, {
+        decision: { action: "publish", revision: 1 },
+        commandId: randomUUID(),
+      }),
+    );
+    expect(decision).toMatchObject({ action: "publish", stateAfter: "published" });
+    const after = await same(client.getModerationAlerts({ activeOnly: false }), "alerts");
+    expect(after.filter((alert) => alert.reviewId === ids.decidable).map((a) => a.active)).toEqual(
+      before.filter((alert) => alert.reviewId === ids.decidable).map(() => false),
+    );
+  });
+
+  it("R10 P2-01 decodes a committed decision whose span quote is over 4,000 chars", async () => {
+    const body = "The mug is fine but arrived late. ".repeat(150);
+    const reviewId = await submit("cup", body);
+    const quote = body.slice(0, MAX_EVIDENCE_DISPLAY_CHARS + 1);
+    const decision = await same(
+      client.decideReview(reviewId, {
+        decision: {
+          action: "reject",
+          revision: 1,
+          reason: "unrelated",
+          evidence: { kind: "span", quote },
+        },
+        commandId: randomUUID(),
+      }),
+    );
+    expect(decision.evidence).toEqual({
+      kind: "span",
+      quote: quote.slice(0, MAX_EVIDENCE_DISPLAY_CHARS),
+      truncated: true,
+    });
+    const stored = await deps.core.decidedReview(tenantId, reviewId);
+    expect(stored.decision.evidence).toEqual(decision.evidence);
+  });
+
+  it("decodes decided list summaries and DecisionRecord details, replies and timelines", async () => {
+    const page = await same(client.listDecidedReviews({ limit: 100 }));
+    expect(page.items.map((item) => item.decision.kind)).toContain("reject");
+    for (const reviewId of [ids.published, ids.rejected]) {
+      const detail = await same(client.getDecidedReview(reviewId));
+      expect(detail.decision.action).toBe(reviewId === ids.rejected ? "reject" : "publish");
+      const timeline = await same(client.getReviewTimeline(reviewId));
+      expect(timeline.entries.map((entry) => entry.kind)).toEqual(["revision", "decision"]);
+    }
+    await same(
+      client.postReply(ids.published, {
+        body: "Thanks for the kind words about the mug.",
+        shownOnSite: true,
+        emailed: false,
+      }),
+    );
+    const replies = await same(client.listReviewReplies(ids.published, { limit: 50 }));
+    expect(replies.total).toBe(1);
+    await same(
+      client.setReviewAffiliation(ids.published, {
+        affiliation: "employee",
+        reason: "Staff purchase",
+        commandId: randomUUID(),
+      }),
+    );
+    await same(
+      client.setReviewAttributes(ids.published, [
+        { attributeKey: "fit", attributeLabel: "Fit", valueText: "True to size", numericScale: 4 },
+      ]),
+    );
+  });
+
+  it("decodes setup, integrity, request health and billing", async () => {
+    await same(client.getSetupStatus());
+    await same(client.getIntegrityReport());
+    await same(client.getRequestHealth());
+    await same(client.getBillingSubscription());
+  });
+
+  it("decodes Q&A, AI summaries and reply drafts", async () => {
+    const questions = await same(client.listQaQueue({ state: "all" }));
+    expect(questions.map((question) => question.id)).toContain(ids.question);
+    await same(client.moderateQuestion(ids.question, "published"));
+    await same(client.answerQuestion(ids.question, { body: "Yes, on the top rack." }));
+    await same(client.generateAiSummary("mug"));
+    await same(client.draftAiReply(ids.published));
+  });
+
+  it("decodes incentives and outbound webhooks", async () => {
+    await same(
+      client.updateIncentiveProgram({
+        enabled: true,
+        rewardType: "percentage_off",
+        rewardValue: 10,
+        currencyCode: null,
+        minOrderCents: null,
+        codePrefix: "THANKS",
+        expiresInDays: 30,
+        requireMedia: false,
+        disclosureText: "Equal thank-you coupon for every 1-5 star review.",
+      }),
+    );
+    await same(client.getIncentiveProgram());
+    await same(client.issueIncentive(ids.published));
+    await same(client.listIncentiveIssuances(), "issuances");
+    const [endpoint] = await same(client.listOutboundWebhooks(), "endpoints");
+    const deliveries = await same(client.listWebhookDeliveries(), "deliveries");
+    expect(deliveries.length).toBeGreaterThan(0);
+    await same(client.deleteOutboundWebhook(endpoint!.id));
+  });
+
+  it("decodes product groups and cross-store shares on both tenants", async () => {
+    await same(
+      client.upsertProductGroup({
+        groupKey: "mugs",
+        scope: "sku_family",
+        title: "Mugs",
+        members: [{ productId: "mug", role: "primary" }],
+      }),
+    );
+    await same(
+      client.addProductGroupMember("mugs", { members: [{ productId: "cup", role: "member" }] }),
+    );
+    await same(client.removeProductGroupMember("mugs", "cup"));
+    await same(client.listProductGroups(), "groups");
+    const share = await same(
+      client.createProductGroupShare("mugs", {
+        targetTenantId: otherTenantId,
+        targetProductId: "their-mug",
+      }),
+    );
+    await same(other.listIncomingShares(), "shares");
+    await same(other.acceptIncomingShare(share.id));
+    await same(other.revokeIncomingShare(share.id));
+    await same(client.revokeProductGroupShare("mugs", share.id));
+  });
+
+  it("decodes feeds, retail syndication and Shop app ingest", async () => {
+    await same(client.rotateFeedToken("google_v2_4"));
+    await same(client.listFeedStatus(), "channels");
+    const target = await same(
+      client.upsertSyndicationTarget({
+        partner: "walmart",
+        channel: "retail_syndication",
+        transport: "https_push",
+        endpointUrl: "https://walmart.example.com/reviews",
+      }),
+      "target",
+    );
+    await same(client.listSyndicationTargets(), "targets");
+    await same(client.enqueueSyndicationDelivery({ targetId: target.id, batchKey: "batch-1" }));
+    await same(client.dispatchSyndicationDeliveries({ limit: 5 }));
+    const deliveries = await same(client.listSyndicationDeliveries(), "deliveries");
+    expect(deliveries).toHaveLength(1);
+    await same(client.getGsrEligibility());
+    await same(
+      client.disableSyndicationTarget(target.id, target.updatedAt.toISOString()),
+      "target",
+    );
+    await same(client.ingestShopApp({ reviews: [] }));
+  });
+
+  it("decodes config v1, the MCP manifest, the profile, experiments and imports", async () => {
+    await same(client.getConfigSchema());
+    await same(client.getMcpManifest());
+    const exported = await same(client.exportConfigV1());
+    await same(client.validateConfigV1(exported.config));
+    await same(client.diffConfigV1(exported.config));
+    await same(client.applyConfigV1({ config: exported.config }));
+    const profile = await same(client.exportProfile());
+    const plan = await same(client.planProfile(profile.profile));
+    await same(
+      client.applyProfile({
+        profile: profile.profile,
+        expectedVersion: plan.baseVersion,
+        planHash: plan.planHash,
+      }),
+    );
+    await same(client.listExperiments(), "experiments");
+    await same(client.getExperimentLift("exp-contract"));
+    await same(client.refreshExperimentRollups());
+    await same(client.runImport({ format: "judgeme", payload: JUDGEME_CSV }));
+    await same(
+      client.createBillingSubscription({
+        planTier: "growth",
+        billingInterval: "monthly",
+        returnUrl: "https://merchant.example/return",
+      }),
+    );
+  });
+
+  it("exercised every JSON endpoint of the client", () => {
+    const every = Object.keys(createReviewsAdminClient({ baseUrl: APP }));
+    expect(every.filter((name) => !called.has(name)).toSorted()).toEqual(NOT_EXERCISED.toSorted());
+  });
+});

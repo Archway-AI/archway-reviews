@@ -1,0 +1,86 @@
+import "./styles.css";
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { createReviewsAdminClient, type ReviewsAdminClient } from "../client.ts";
+import { createShopifyEmbeddedAdminClient } from "../shopify-embedded.ts";
+import { AUTH_CALLBACK_PATH, browserAuthEnv, createStudioAuth, type StudioAuth } from "./auth.ts";
+import { parseStudioSession, type StudioSession } from "./session.ts";
+import { StudioApp } from "./StudioApp.tsx";
+import { STUDIO_VIEWS } from "./views.ts";
+
+declare global {
+  interface Window {
+    shopify?: { idToken(): Promise<string> };
+  }
+}
+
+async function loadSession(): Promise<StudioSession> {
+  const boot = document.getElementById("reviews-studio-boot")?.textContent;
+  if (boot) {
+    try {
+      return parseStudioSession(JSON.parse(boot));
+    } catch {
+      return parseStudioSession({});
+    }
+  }
+  const response = await fetch("/api/session", { headers: { accept: "application/json" } }).catch(
+    () => null,
+  );
+  return parseStudioSession(response?.ok ? await response.json() : {});
+}
+
+async function createClient(
+  session: StudioSession,
+  auth: StudioAuth | null,
+): Promise<ReviewsAdminClient> {
+  if (session.mode === "sample")
+    return (await import("./sample-data.ts")).createSampleReviewsAdminClient();
+  const bffBaseUrl = `${window.location.origin}/api`;
+  const shopify = window.shopify;
+  if (session.shopifyEmbedded && shopify)
+    return createShopifyEmbeddedAdminClient({
+      bffBaseUrl,
+      getSessionToken: () => shopify.idToken(),
+    });
+  return createReviewsAdminClient({
+    baseUrl: bffBaseUrl,
+    async getHeaders(): Promise<Record<string, string>> {
+      const token = auth?.getAccessToken();
+      return token ? { authorization: `Bearer ${token}` } : {};
+    },
+    async fetchImpl(input, init) {
+      const response = await fetch(input, init);
+      if (response.status === 401) auth?.markUnauthorized();
+      return response;
+    },
+  });
+}
+
+const session = await loadSession();
+const auth =
+  session.mode === "live" && !session.shopifyEmbedded
+    ? createStudioAuth(session.oidc, browserAuthEnv())
+    : null;
+let signInFailed = false;
+if (window.location.pathname === AUTH_CALLBACK_PATH) {
+  // Blocked storage or a failed exchange must show the sign-in screen, never a blank page.
+  const result = auth
+    ? await auth.completeSignIn().catch(() => ({ ok: false, returnTo: "/" }))
+    : { ok: false, returnTo: "/" };
+  signInFailed = !result.ok;
+  window.history.replaceState(null, "", result.returnTo);
+}
+const client = await createClient(session, auth);
+const root = document.getElementById("root");
+if (root)
+  createRoot(root).render(
+    <StrictMode>
+      <StudioApp
+        session={session}
+        client={client}
+        views={STUDIO_VIEWS}
+        {...(auth ? { auth } : {})}
+        signInFailed={signInFailed}
+      />
+    </StrictMode>,
+  );

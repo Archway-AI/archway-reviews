@@ -1,4 +1,4 @@
-import { isSafeKey } from "./content.ts";
+import { isSafeKey } from "./safe-key.ts";
 import { ReviewError } from "./errors.ts";
 import { isRecord } from "./policy.ts";
 
@@ -130,10 +130,12 @@ export function parseProductGroupInput(raw: unknown): ProductGroupInput {
   return { groupKey, scope: raw.scope, title };
 }
 
-/** Members to add in one call. A product listed twice is refused rather than silently merged. */
-export function parseProductGroupMemberInput(raw: unknown): readonly ProductGroupMemberInput[] {
+function parseMembersArray(
+  raw: unknown,
+  maxMembers: number | null,
+): readonly ProductGroupMemberInput[] {
   if (!Array.isArray(raw) || raw.length === 0) invalid("members", "required");
-  if (raw.length > MAX_GROUP_MEMBERS_PER_CALL) invalid("members", "too_many");
+  if (maxMembers !== null && raw.length > maxMembers) invalid("members", "too_many");
   const seen = new Set<string>();
   return raw.map((item: unknown, index): ProductGroupMemberInput => {
     const field = `members[${index}]`;
@@ -148,6 +150,16 @@ export function parseProductGroupMemberInput(raw: unknown): readonly ProductGrou
     if (!isOneOf(PRODUCT_GROUP_MEMBER_ROLES, role)) invalid(`${field}.role`, "unknown_role");
     return { productId, role };
   });
+}
+
+/** Members to add in one call. A product listed twice is refused rather than silently merged. */
+export function parseProductGroupMemberInput(raw: unknown): readonly ProductGroupMemberInput[] {
+  return parseMembersArray(raw, MAX_GROUP_MEMBERS_PER_CALL);
+}
+
+/** Complete member list in a declarative config document (bounded by config document limits). */
+export function parseProductGroupConfigMembers(raw: unknown): readonly ProductGroupMemberInput[] {
+  return parseMembersArray(raw, null);
 }
 
 export function rollupFromCounts(input: {

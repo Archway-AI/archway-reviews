@@ -2,31 +2,24 @@ import { createCipheriv, hkdfSync, randomBytes, randomUUID } from "node:crypto";
 import type pg from "pg";
 import { isLead, type Actor } from "../domain/actor.ts";
 import {
-  DEFAULT_INCENTIVE_PROGRAM_V1,
+  MAX_CONFIG_RESPONSE_BYTES,
   REVIEWS_CONFIG_SCHEMA_ID,
   REVIEWS_CONFIG_SCHEMA_VERSION,
+  assertConfigDocumentWithinLimits,
   assertSafeJsonStructure,
   buildReviewsConfigDocument,
-  deriveWebhookConfigKey,
   diffReviewsConfigV1,
-  hostConfigFromProfile,
-  incentiveProgramFromDomain,
   incentiveProgramToDomain,
   isPlainObject,
   parseExpectedRevisionValue,
   parseIdempotencyKeyValue,
   parsePlanHashValue,
-  requestPolicyFromProfile,
   revisionForConfigDocument,
   sha256Hex,
-  stripUrlQueryAndFragment,
   toReviewsProfileV1,
   validateReviewsConfigV1,
-  widgetsFromProfile,
   type HostSecretsConfigV1,
-  type OutboundWebhookConfigV1,
   type ProductReviewGroupConfigV1,
-  type RetailSyndicationTargetConfigV1,
   type ReviewsConfigDiffPlan,
   type ReviewsConfigDocumentV1,
   type ReviewsConfigResourcesV1,
@@ -47,18 +40,19 @@ import {
   MAX_WEBHOOK_ENDPOINTS_PER_TENANT,
   generateWebhookSigningSecret,
 } from "../domain/outbound-webhooks.ts";
-import {
-  DEFAULT_REQUEST_POLICY,
-  DEFAULT_REVIEWS_PROFILE,
-  canonicalJson,
-} from "../domain/reviews-profile.ts";
+import { canonicalJson } from "../domain/reviews-profile.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import * as configStore from "../store/config-v1.ts";
-import { withTenantTransaction, type Db } from "../store/db.ts";
+import {
+  withRepeatableReadTenantTransaction,
+  withTenantTransaction,
+  type Db,
+} from "../store/db.ts";
 import * as incentiveStore from "../store/incentives.ts";
-import { activeRequestPolicy, insertRequestPolicy } from "../store/profiles.ts";
-import { activePolicy, assertTenantActive, insertPolicy } from "../store/tenants.ts";
+import { insertRequestPolicy } from "../store/profiles.ts";
+import { assertTenantActive, insertPolicy } from "../store/tenants.ts";
 import * as webhookStore from "../store/webhooks-and-billing.ts";
+import { readCurrentConfigInTx } from "./config-limits.ts";
 import { RETAIL_SYNDICATION_CREDENTIAL_INFO } from "./retail-syndication-delivery.ts";
 import { OUTBOUND_WEBHOOK_SECRET_PURPOSE } from "./webhooks-and-billing.ts";
 
@@ -198,106 +192,6 @@ function sealSyndicationCredential(
   return { keyId, ciphertext, iv, tag: cipher.getAuthTag() };
 }
 
-function mapStoredWebhooksWithEffectiveKeys(
-  rows: readonly configStore.StoredOutboundWebhookRow[],
-): Array<{
-  readonly row: configStore.StoredOutboundWebhookRow;
-  readonly effectiveKey: string;
-  readonly config: OutboundWebhookConfigV1;
-}> {
-  const usedKeys = new Set<string>();
-  for (const row of rows) {
-    if (row.configKey) usedKeys.add(row.configKey);
-  }
-  return rows.map((row) => {
-    const cleanUrl = stripUrlQueryAndFragment(row.url);
-    const effectiveKey = row.configKey ?? deriveWebhookConfigKey(cleanUrl, usedKeys);
-    const signingSecretRef = row.signingSecretRef ?? `custody:outbound_webhook/${effectiveKey}`;
-    return {
-      row,
-      effectiveKey,
-      config: {
-        key: effectiveKey,
-        url: cleanUrl,
-        topics: row.topics,
-        enabled: row.enabled,
-        signing_secret_ref: { $secretRef: signingSecretRef },
-      },
-    };
-  });
-}
-
-async function readCurrentConfigInTx(
-  db: Db,
-  tenantId: string,
-  tenantHost: "shopify" | "commerce",
-): Promise<{
-  readonly doc: ReviewsConfigDocumentV1;
-  readonly hasProfileRevision: boolean;
-  readonly storedWebhooks: ReturnType<typeof mapStoredWebhooksWithEffectiveKeys>;
-  readonly storedSyndicationTargets: readonly configStore.StoredRetailSyndicationTargetRow[];
-}> {
-  const profileRev = await configStore.activeProfileRevisionWithRefs(db, tenantId);
-  const profile = profileRev?.profile ?? {
-    ...DEFAULT_REVIEWS_PROFILE,
-    host: { ...DEFAULT_REVIEWS_PROFILE.host, kind: tenantHost },
-    publishPolicy: (await activePolicy(db, tenantId)).config,
-    requestPolicy: (await activeRequestPolicy(db, tenantId))?.config ?? DEFAULT_REQUEST_POLICY,
-  };
-
-  const incentiveRow = await incentiveStore.getProgram(db, tenantId);
-  const incentiveConfig = incentiveRow
-    ? incentiveProgramFromDomain(incentiveRow)
-    : DEFAULT_INCENTIVE_PROGRAM_V1;
-
-  const storedGroups = await configStore.listProductGroupsWithMembers(db, tenantId);
-  const productGroups: ProductReviewGroupConfigV1[] = storedGroups.map((g) => ({
-    group_key: g.groupKey,
-    scope: g.scope,
-    title: g.title,
-    members: g.members,
-  }));
-
-  const rawWebhooks = await configStore.listOutboundWebhooksForConfig(db, tenantId);
-  const storedWebhooks = mapStoredWebhooksWithEffectiveKeys(rawWebhooks);
-
-  const storedTargets = await configStore.listRetailSyndicationTargetsForConfig(db, tenantId);
-  const retailTargets: RetailSyndicationTargetConfigV1[] = storedTargets.map((t) => {
-    const refStr =
-      t.credentialSecretRef ?? (t.hasCredential ? `custody:retail_syndication/${t.partner}` : null);
-    return {
-      partner: t.partner,
-      channel: t.channel,
-      transport: t.transport,
-      // Always strip query strings on export so presigned S3/GCS tokens never leak.
-      endpoint_url: stripUrlQueryAndFragment(t.endpointUrl),
-      partner_account_id: t.partnerAccountId,
-      auth_header_name: t.authHeaderName,
-      auth_secret_ref: refStr ? { $secretRef: refStr } : null,
-      enabled: t.enabled,
-    };
-  });
-
-  const doc = buildReviewsConfigDocument({
-    host: hostConfigFromProfile(profile.host, profileRev?.hostSecretRefs),
-    publish_policy: profile.publishPolicy,
-    request_policy: requestPolicyFromProfile(profile.requestPolicy),
-    widgets: widgetsFromProfile(profile.widgets),
-    checkout_cro: profile.checkoutCro,
-    incentive_program: incentiveConfig,
-    product_review_groups: productGroups,
-    outbound_webhooks: storedWebhooks.map((w) => w.config),
-    retail_syndication_targets: retailTargets,
-  });
-
-  return {
-    doc,
-    hasProfileRevision: Boolean(profileRev),
-    storedWebhooks,
-    storedSyndicationTargets: storedTargets,
-  };
-}
-
 function hostSecretRefsRecord(
   secrets: HostSecretsConfigV1,
 ): Record<keyof HostSecretsConfigV1, string | null> {
@@ -434,7 +328,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
   return {
     async exportConfigV1(rawTenantId, actor) {
       const tenantId = normalizeTenantIdOrThrow(rawTenantId);
-      return withTenantTransaction(pool, tenantId, async (db) => {
+      return withRepeatableReadTenantTransaction(pool, tenantId, async (db) => {
         const tenantHost = await configStore.readTenantHost(db, tenantId);
         if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
         const { doc } = await readCurrentConfigInTx(db, tenantId, tenantHost);
@@ -486,7 +380,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
           403,
         );
       }
-      return withTenantTransaction(pool, tenantId, async (db) => {
+      return withRepeatableReadTenantTransaction(pool, tenantId, async (db) => {
         const tenantHost = await configStore.readTenantHost(db, tenantId);
         if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
         const { doc } = await readCurrentConfigInTx(db, tenantId, tenantHost);
@@ -587,422 +481,318 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
       );
       const idempotencyKeySha256 = idempotencyKey ? sha256Hex(idempotencyKey) : null;
 
-      return withTenantTransaction(
-        pool,
-        tenantId,
-        async (db) => {
-          const tenantHost = dryRun
-            ? await configStore.readTenantHost(db, tenantId)
-            : await configStore.lockTenantConfig(db, tenantId);
-          if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
+      const runInTx = async (db: Db): Promise<ReviewsConfigApplyReceipt> => {
+        const tenantHost = dryRun
+          ? await configStore.readTenantHost(db, tenantId)
+          : await configStore.lockTenantConfig(db, tenantId);
+        if (!tenantHost) throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
 
-          if (!dryRun) {
-            await webhookStore.lockTenantEndpoints(db, tenantId);
-            try {
-              await assertTenantActive(db, tenantId);
-            } catch (error) {
-              if (error instanceof ReviewError && error.code === "illegal_transition") {
-                throw new ConfigV1Error(
-                  "TENANT_INACTIVE",
-                  "Cannot apply config to an uninstalled or redacting tenant",
-                  409,
-                );
-              }
-              if (error instanceof ReviewError && error.code === "not_found") {
-                throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
-              }
-              throw error;
-            }
-          }
-
-          if (idempotencyKeySha256 && !dryRun) {
-            const existingReceipt = await configStore.findConfigApplyReceipt(
-              db,
-              tenantId,
-              idempotencyKeySha256,
-            );
-            if (existingReceipt) {
-              if (existingReceipt.requestFingerprintSha256 !== fingerprint) {
-                throw new ConfigV1Error(
-                  "IDEMPOTENCY_CONFLICT",
-                  "Idempotency-Key was already used with a different apply payload",
-                  409,
-                );
-              }
-              return {
-                ...(existingReceipt.receiptJson as unknown as ReviewsConfigApplyReceipt),
-                idempotent_replay: true,
-              };
-            }
-          }
-
-          const state = await readCurrentConfigInTx(db, tenantId, tenantHost);
-          const current = isNonPerson ? redactPersonOnlySections(state.doc) : state.doc;
-          let plan: ReviewsConfigDiffPlan;
+        if (!dryRun) {
+          await webhookStore.lockTenantEndpoints(db, tenantId);
           try {
-            plan = diffReviewsConfigV1(current, raw, {
-              tenantId,
-              prune,
-              ...(options.overlay !== undefined ? { overlay: options.overlay } : {}),
-            });
+            await assertTenantActive(db, tenantId);
           } catch (error) {
-            mapValidationThrow(error);
+            if (error instanceof ReviewError && error.code === "illegal_transition") {
+              throw new ConfigV1Error(
+                "TENANT_INACTIVE",
+                "Cannot apply config to an uninstalled or redacting tenant",
+                409,
+              );
+            }
+            if (error instanceof ReviewError && error.code === "not_found") {
+              throw new ConfigV1Error("NOT_FOUND", "Tenant not found", 404);
+            }
+            throw error;
           }
+        }
 
-          if (plan.effective_desired.resources.host.kind !== tenantHost) {
-            throw new ConfigV1Error(
-              "HOST_KIND_IMMUTABLE",
-              `Tenant host kind is immutable (${tenantHost}); cannot switch to ${plan.effective_desired.resources.host.kind}`,
-              400,
-            );
-          }
-
-          if (expectedRevision !== undefined && expectedRevision !== plan.base_revision) {
-            throw new ConfigV1Error(
-              "REVISION_CONFLICT",
-              `Expected revision ${expectedRevision} does not match current revision ${plan.base_revision}`,
-              409,
-              { expected_revision: expectedRevision, current_revision: plan.base_revision },
-            );
-          }
-
-          if (expectedPlanHash !== undefined && expectedPlanHash !== plan.plan_hash) {
-            throw new ConfigV1Error(
-              "PLAN_HASH_CONFLICT",
-              `Expected plan_hash ${expectedPlanHash} does not match computed ${plan.plan_hash}`,
-              409,
-              { expected_plan_hash: expectedPlanHash, computed_plan_hash: plan.plan_hash },
-            );
-          }
-
-          if (dryRun) {
+        if (idempotencyKeySha256 && !dryRun) {
+          const existingReceipt = await configStore.findConfigApplyReceipt(
+            db,
+            tenantId,
+            idempotencyKeySha256,
+          );
+          if (existingReceipt) {
+            if (existingReceipt.requestFingerprintSha256 !== fingerprint) {
+              throw new ConfigV1Error(
+                "IDEMPOTENCY_CONFLICT",
+                "Idempotency-Key was already used with a different apply payload",
+                409,
+              );
+            }
             return {
-              schema: REVIEWS_CONFIG_SCHEMA_ID,
-              schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
-              adapted_from: plan.adapted_from,
-              dry_run: true,
-              applied: false,
-              idempotent_replay: false,
-              revision: plan.base_revision,
-              before_revision: plan.base_revision,
-              after_revision: plan.desired_revision,
-              content_sha256: current.content_sha256,
-              plan,
-              config: current,
-              rollback_snapshot: current,
+              ...(existingReceipt.receiptJson as unknown as ReviewsConfigApplyReceipt),
+              idempotent_replay: true,
             };
           }
+        }
 
-          const personActor = actor as Extract<Actor, { kind: "person" }>;
-          const now = clock.now();
-          const target = plan.effective_desired;
-          const specified = new Set(plan.specified_sections);
+        const state = await readCurrentConfigInTx(db, tenantId, tenantHost);
+        const current = isNonPerson ? redactPersonOnlySections(state.doc) : state.doc;
+        const currentSafe = assertConfigDocumentWithinLimits(current);
+        if (!currentSafe.ok) {
+          throw new ConfigV1Error("CONFIG_INVALID", currentSafe.issue.message, 400, {
+            issues: [currentSafe.issue],
+          });
+        }
+        let plan: ReviewsConfigDiffPlan;
+        try {
+          plan = diffReviewsConfigV1(current, raw, {
+            tenantId,
+            prune,
+            ...(options.overlay !== undefined ? { overlay: options.overlay } : {}),
+          });
+        } catch (error) {
+          mapValidationThrow(error);
+        }
 
-          const requirements = planRequirementsForApply(
-            current.resources,
-            target.resources,
-            specified,
+        if (plan.effective_desired.resources.host.kind !== tenantHost) {
+          throw new ConfigV1Error(
+            "HOST_KIND_IMMUTABLE",
+            `Tenant host kind is immutable (${tenantHost}); cannot switch to ${plan.effective_desired.resources.host.kind}`,
+            400,
           );
-          if (getEntitlements && requirements.length > 0) {
-            const entitlements = await getEntitlements(tenantId, db);
-            for (const requirement of requirements) {
-              if ("channel" in requirement) {
-                requireSyndicationChannel(entitlements, requirement.channel);
-              } else {
-                requireCapability(entitlements, requirement.capability);
+        }
+
+        if (expectedRevision !== undefined && expectedRevision !== plan.base_revision) {
+          throw new ConfigV1Error(
+            "REVISION_CONFLICT",
+            `Expected revision ${expectedRevision} does not match current revision ${plan.base_revision}`,
+            409,
+            { expected_revision: expectedRevision, current_revision: plan.base_revision },
+          );
+        }
+
+        if (expectedPlanHash !== undefined && expectedPlanHash !== plan.plan_hash) {
+          throw new ConfigV1Error(
+            "PLAN_HASH_CONFLICT",
+            `Expected plan_hash ${expectedPlanHash} does not match computed ${plan.plan_hash}`,
+            409,
+            { expected_plan_hash: expectedPlanHash, computed_plan_hash: plan.plan_hash },
+          );
+        }
+
+        if (dryRun) {
+          return {
+            schema: REVIEWS_CONFIG_SCHEMA_ID,
+            schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+            adapted_from: plan.adapted_from,
+            dry_run: true,
+            applied: false,
+            idempotent_replay: false,
+            revision: plan.base_revision,
+            before_revision: plan.base_revision,
+            after_revision: plan.desired_revision,
+            content_sha256: current.content_sha256,
+            plan,
+            config: current,
+            rollback_snapshot: current,
+          };
+        }
+
+        const personActor = actor as Extract<Actor, { kind: "person" }>;
+        const now = clock.now();
+        const target = plan.effective_desired;
+        const specified = new Set(plan.specified_sections);
+
+        const requirements = planRequirementsForApply(
+          current.resources,
+          target.resources,
+          specified,
+        );
+        if (getEntitlements && requirements.length > 0) {
+          const entitlements = await getEntitlements(tenantId, db);
+          for (const requirement of requirements) {
+            if ("channel" in requirement) {
+              requireSyndicationChannel(entitlements, requirement.channel);
+            } else {
+              requireCapability(entitlements, requirement.capability);
+            }
+          }
+        }
+
+        // Skip all DB writes on a no-op live apply so timestamps/revisions remain untouched.
+        if (plan.has_changes) {
+          if (
+            canonicalJson(current.resources.publish_policy) !==
+            canonicalJson(target.resources.publish_policy)
+          ) {
+            await insertPolicy(db, {
+              tenantId,
+              config: target.resources.publish_policy,
+              approvedById: personActor.id,
+              approvedByRole: personActor.role,
+              now,
+            });
+          }
+
+          if (
+            canonicalJson(current.resources.request_policy) !==
+            canonicalJson(target.resources.request_policy)
+          ) {
+            const targetProfile = toReviewsProfileV1(target);
+            await insertRequestPolicy(db, {
+              tenantId,
+              config: targetProfile.requestPolicy,
+              approvedById: personActor.id,
+              approvedByRole: personActor.role,
+              now,
+            });
+          }
+
+          const profileSectionChanged =
+            !state.hasProfileRevision ||
+            canonicalJson(current.resources.host) !== canonicalJson(target.resources.host) ||
+            canonicalJson(current.resources.publish_policy) !==
+              canonicalJson(target.resources.publish_policy) ||
+            canonicalJson(current.resources.request_policy) !==
+              canonicalJson(target.resources.request_policy) ||
+            canonicalJson(current.resources.widgets) !== canonicalJson(target.resources.widgets) ||
+            canonicalJson(current.resources.checkout_cro) !==
+              canonicalJson(target.resources.checkout_cro);
+
+          if (profileSectionChanged) {
+            await configStore.insertProfileRevisionWithRefs(db, {
+              tenantId,
+              profile: toReviewsProfileV1(target),
+              hostSecretRefs: hostSecretRefsRecord(target.resources.host.secrets),
+              approvedById: personActor.id,
+              approvedByRole: personActor.role,
+              now,
+            });
+          }
+
+          if (
+            canonicalJson(current.resources.incentive_program) !==
+            canonicalJson(target.resources.incentive_program)
+          ) {
+            await incentiveStore.upsertProgram(
+              db,
+              tenantId,
+              incentiveProgramToDomain(target.resources.incentive_program),
+              now,
+            );
+          }
+
+          if (specified.has("product_review_groups")) {
+            const desiredGroupKeys = new Set(
+              target.resources.product_review_groups.map((g) => g.group_key),
+            );
+            const currentGroupsByKey = new Map(
+              current.resources.product_review_groups.map((g) => [g.group_key, g]),
+            );
+            if (prune) {
+              for (const existing of current.resources.product_review_groups) {
+                if (!desiredGroupKeys.has(existing.group_key)) {
+                  await configStore.deleteProductGroupByKey(db, tenantId, existing.group_key);
+                }
+              }
+            }
+            for (const group of target.resources.product_review_groups) {
+              const prev = currentGroupsByKey.get(group.group_key);
+              if (!prev || canonicalJson(prev) !== canonicalJson(group)) {
+                await configStore.syncProductGroupConfig(db, tenantId, group, now);
               }
             }
           }
 
-          // Skip all DB writes on a no-op live apply so timestamps/revisions remain untouched.
-          if (plan.has_changes) {
-            if (
-              canonicalJson(current.resources.publish_policy) !==
-              canonicalJson(target.resources.publish_policy)
-            ) {
-              await insertPolicy(db, {
-                tenantId,
-                config: target.resources.publish_policy,
-                approvedById: personActor.id,
-                approvedByRole: personActor.role,
-                now,
-              });
-            }
-
-            if (
-              canonicalJson(current.resources.request_policy) !==
-              canonicalJson(target.resources.request_policy)
-            ) {
-              const targetProfile = toReviewsProfileV1(target);
-              await insertRequestPolicy(db, {
-                tenantId,
-                config: targetProfile.requestPolicy,
-                approvedById: personActor.id,
-                approvedByRole: personActor.role,
-                now,
-              });
-            }
-
-            const profileSectionChanged =
-              !state.hasProfileRevision ||
-              canonicalJson(current.resources.host) !== canonicalJson(target.resources.host) ||
-              canonicalJson(current.resources.publish_policy) !==
-                canonicalJson(target.resources.publish_policy) ||
-              canonicalJson(current.resources.request_policy) !==
-                canonicalJson(target.resources.request_policy) ||
-              canonicalJson(current.resources.widgets) !==
-                canonicalJson(target.resources.widgets) ||
-              canonicalJson(current.resources.checkout_cro) !==
-                canonicalJson(target.resources.checkout_cro);
-
-            if (profileSectionChanged) {
-              await configStore.insertProfileRevisionWithRefs(db, {
-                tenantId,
-                profile: toReviewsProfileV1(target),
-                hostSecretRefs: hostSecretRefsRecord(target.resources.host.secrets),
-                approvedById: personActor.id,
-                approvedByRole: personActor.role,
-                now,
-              });
-            }
-
-            if (
-              canonicalJson(current.resources.incentive_program) !==
-              canonicalJson(target.resources.incentive_program)
-            ) {
-              await incentiveStore.upsertProgram(
-                db,
-                tenantId,
-                incentiveProgramToDomain(target.resources.incentive_program),
-                now,
+          if (specified.has("outbound_webhooks")) {
+            if (target.resources.outbound_webhooks.length > MAX_WEBHOOK_ENDPOINTS_PER_TENANT) {
+              throw new ConfigV1Error(
+                "ENDPOINT_LIMIT_EXCEEDED",
+                `At most ${MAX_WEBHOOK_ENDPOINTS_PER_TENANT} outbound webhook endpoints are allowed`,
+                400,
               );
             }
-
-            if (specified.has("product_review_groups")) {
-              const desiredGroupKeys = new Set(
-                target.resources.product_review_groups.map((g) => g.group_key),
-              );
-              const currentGroupsByKey = new Map(
-                current.resources.product_review_groups.map((g) => [g.group_key, g]),
-              );
-              if (prune) {
-                for (const existing of current.resources.product_review_groups) {
-                  if (!desiredGroupKeys.has(existing.group_key)) {
-                    await configStore.deleteProductGroupByKey(db, tenantId, existing.group_key);
-                  }
-                }
-              }
-              for (const group of target.resources.product_review_groups) {
-                const prev = currentGroupsByKey.get(group.group_key);
-                if (!prev || canonicalJson(prev) !== canonicalJson(group)) {
-                  await configStore.syncProductGroupConfig(db, tenantId, group, now);
+            const existingByKey = new Map(
+              state.storedWebhooks.map((entry) => [entry.effectiveKey, entry]),
+            );
+            const desiredKeys = new Set(target.resources.outbound_webhooks.map((w) => w.key));
+            if (prune) {
+              for (const existing of state.storedWebhooks) {
+                if (!desiredKeys.has(existing.effectiveKey)) {
+                  await webhookStore.deleteEndpoint(db, tenantId, existing.row.id, now);
                 }
               }
             }
-
-            if (specified.has("outbound_webhooks")) {
-              if (target.resources.outbound_webhooks.length > MAX_WEBHOOK_ENDPOINTS_PER_TENANT) {
+            for (const wh of target.resources.outbound_webhooks) {
+              const existing = existingByKey.get(wh.key);
+              if (existing && canonicalJson(existing.config) === canonicalJson(wh)) {
+                continue;
+              }
+              const resolved = resolveSecret?.(tenantId, wh.signing_secret_ref);
+              if (resolved !== undefined && resolved.trim() === "") {
                 throw new ConfigV1Error(
-                  "ENDPOINT_LIMIT_EXCEEDED",
-                  `At most ${MAX_WEBHOOK_ENDPOINTS_PER_TENANT} outbound webhook endpoints are allowed`,
+                  "INVALID_CREDENTIAL",
+                  `Resolved signing secret for outbound webhook "${wh.key}" must not be empty or whitespace`,
                   400,
                 );
               }
-              const existingByKey = new Map(
-                state.storedWebhooks.map((entry) => [entry.effectiveKey, entry]),
-              );
-              const desiredKeys = new Set(target.resources.outbound_webhooks.map((w) => w.key));
-              if (prune) {
-                for (const existing of state.storedWebhooks) {
-                  if (!desiredKeys.has(existing.effectiveKey)) {
-                    await webhookStore.deleteEndpoint(db, tenantId, existing.row.id, now);
-                  }
-                }
-              }
-              for (const wh of target.resources.outbound_webhooks) {
-                const existing = existingByKey.get(wh.key);
-                if (existing && canonicalJson(existing.config) === canonicalJson(wh)) {
-                  continue;
-                }
-                const resolved = resolveSecret?.(tenantId, wh.signing_secret_ref);
-                if (resolved !== undefined && resolved.trim() === "") {
-                  throw new ConfigV1Error(
-                    "INVALID_CREDENTIAL",
-                    `Resolved signing secret for outbound webhook "${wh.key}" must not be empty or whitespace`,
-                    400,
-                  );
-                }
-                if (existing) {
-                  // Compare FULL normalized URL (not origin alone) so path changes on shared hosts
-                  // never carry an old signing secret across endpoints.
-                  const urlChanged = existing.row.url !== wh.url;
-                  const refChanged =
-                    existing.config.signing_secret_ref.$secretRef !==
-                    wh.signing_secret_ref.$secretRef;
-                  let secretReplacement:
-                    { readonly ciphertext: string; readonly keyId: string } | undefined;
-                  if (resolved !== undefined) {
-                    secretReplacement = encryptTenantText(
-                      keyring,
-                      tenantId,
-                      OUTBOUND_WEBHOOK_SECRET_PURPOSE,
-                      resolved,
-                    );
-                  } else if (urlChanged || refChanged) {
-                    secretReplacement = encryptTenantText(
-                      keyring,
-                      tenantId,
-                      OUTBOUND_WEBHOOK_SECRET_PURPOSE,
-                      generateWebhookSigningSecret(),
-                    );
-                  }
-                  await configStore.updateOutboundWebhookForConfig(
-                    db,
-                    tenantId,
-                    existing.row.id,
-                    {
-                      configKey: wh.key,
-                      url: wh.url,
-                      topics: wh.topics,
-                      enabled: wh.enabled,
-                      signingSecretRef: wh.signing_secret_ref.$secretRef,
-                      ...(secretReplacement ? { secretReplacement } : {}),
-                    },
-                    now,
-                  );
-                } else {
-                  const plaintext = resolved ?? generateWebhookSigningSecret();
-                  const encrypted = encryptTenantText(
+              if (existing) {
+                // Compare FULL normalized URL (not origin alone) so path changes on shared hosts
+                // never carry an old signing secret across endpoints.
+                const urlChanged = existing.row.url !== wh.url;
+                const refChanged =
+                  existing.config.signing_secret_ref.$secretRef !==
+                  wh.signing_secret_ref.$secretRef;
+                let secretReplacement:
+                  { readonly ciphertext: string; readonly keyId: string } | undefined;
+                if (resolved !== undefined) {
+                  secretReplacement = encryptTenantText(
                     keyring,
                     tenantId,
                     OUTBOUND_WEBHOOK_SECRET_PURPOSE,
-                    plaintext,
+                    resolved,
                   );
-                  await configStore.insertOutboundWebhookForConfig(
-                    db,
+                } else if (urlChanged || refChanged) {
+                  secretReplacement = encryptTenantText(
+                    keyring,
                     tenantId,
-                    {
-                      configKey: wh.key,
-                      url: wh.url,
-                      topics: wh.topics,
-                      enabled: wh.enabled,
-                      signingSecretRef: wh.signing_secret_ref.$secretRef,
-                      secretCiphertext: encrypted.ciphertext,
-                      secretKeyId: encrypted.keyId,
-                    },
-                    now,
+                    OUTBOUND_WEBHOOK_SECRET_PURPOSE,
+                    generateWebhookSigningSecret(),
                   );
                 }
-              }
-            }
-
-            if (specified.has("retail_syndication_targets")) {
-              const existingByPartner = new Map(
-                state.storedSyndicationTargets.map((row) => [row.partner, row]),
-              );
-              const currentTargetsByPartner = new Map(
-                current.resources.retail_syndication_targets.map((t) => [t.partner, t]),
-              );
-              const desiredPartners = new Set(
-                target.resources.retail_syndication_targets.map((t) => t.partner),
-              );
-              if (prune) {
-                for (const existing of state.storedSyndicationTargets) {
-                  if (!desiredPartners.has(existing.partner)) {
-                    const pendingRemovals = await configStore.countOpenRemovalDeliveriesForPartner(
-                      db,
-                      tenantId,
-                      existing.partner,
-                    );
-                    if (pendingRemovals > 0) {
-                      throw new ConfigV1Error(
-                        "PRUNE_BLOCKED_PENDING_REMOVAL",
-                        `Cannot prune retail syndication target "${existing.partner}" while ${pendingRemovals} GDPR removal delivery batch(es) remain undelivered`,
-                        409,
-                        { partner: existing.partner, pending_removals: pendingRemovals },
-                      );
-                    }
-                    await configStore.deleteRetailSyndicationTargetByPartner(
-                      db,
-                      tenantId,
-                      existing.partner,
-                    );
-                  }
+                const updated = await configStore.updateOutboundWebhookForConfig(
+                  db,
+                  tenantId,
+                  existing.row.id,
+                  {
+                    configKey: wh.key,
+                    url: wh.url,
+                    topics: wh.topics,
+                    enabled: wh.enabled,
+                    signingSecretRef: wh.signing_secret_ref.$secretRef,
+                    ...(secretReplacement ? { secretReplacement } : {}),
+                  },
+                  now,
+                );
+                if (!updated) {
+                  throw new ConfigV1Error(
+                    "REVISION_CONFLICT",
+                    `Outbound webhook "${wh.key}" changed concurrently during configuration apply`,
+                    409,
+                    { webhook_key: wh.key },
+                  );
                 }
-              }
-              for (const st of target.resources.retail_syndication_targets) {
-                const existing = existingByPartner.get(st.partner);
-                const prevConfig = currentTargetsByPartner.get(st.partner);
-                if (existing && prevConfig && canonicalJson(prevConfig) === canonicalJson(st)) {
-                  continue;
-                }
-                const targetId = existing?.id ?? randomUUID();
-                let credentialAction:
-                  | { readonly kind: "keep" }
-                  | { readonly kind: "clear" }
-                  | {
-                      readonly kind: "replace";
-                      readonly keyId: string;
-                      readonly ciphertext: Buffer;
-                      readonly iv: Buffer;
-                      readonly tag: Buffer;
-                    };
-                if (st.auth_secret_ref === null) {
-                  credentialAction = { kind: "clear" };
-                } else {
-                  const resolved = resolveSecret?.(tenantId, st.auth_secret_ref);
-                  if (resolved !== undefined) {
-                    if (!isHeaderValueSafe(resolved)) {
-                      throw new ConfigV1Error(
-                        "INVALID_CREDENTIAL",
-                        `Resolved credential for retail syndication partner "${st.partner}" is not a safe HTTP header value`,
-                        400,
-                      );
-                    }
-                    const sealed = sealSyndicationCredential(
-                      keyring,
-                      tenantId,
-                      targetId,
-                      st.partner,
-                      resolved,
-                    );
-                    credentialAction = { kind: "replace", ...sealed };
-                  } else if (existing) {
-                    const urlChanged = existing.endpointUrl !== st.endpoint_url;
-                    const headerChanged = existing.authHeaderName !== st.auth_header_name;
-                    const existingRef =
-                      existing.credentialSecretRef ??
-                      (existing.hasCredential
-                        ? `custody:retail_syndication/${existing.partner}`
-                        : null);
-                    const refChanged = existingRef !== st.auth_secret_ref.$secretRef;
-                    if (existing.hasCredential && (urlChanged || headerChanged || refChanged)) {
-                      throw new ConfigV1Error(
-                        "CREDENTIAL_REQUIRED_ON_CHANGE",
-                        `Retail syndication target "${st.partner}" changed endpoint, auth header, or auth_secret_ref without a resolvable credential`,
-                        400,
-                        { partner: st.partner },
-                      );
-                    }
-                    credentialAction = { kind: "keep" };
-                  } else {
-                    credentialAction = { kind: "clear" };
-                  }
-                }
-                await configStore.upsertRetailSyndicationTargetForConfig(
+              } else {
+                const plaintext = resolved ?? generateWebhookSigningSecret();
+                const encrypted = encryptTenantText(
+                  keyring,
+                  tenantId,
+                  OUTBOUND_WEBHOOK_SECRET_PURPOSE,
+                  plaintext,
+                );
+                await configStore.insertOutboundWebhookForConfig(
                   db,
                   tenantId,
                   {
-                    id: targetId,
-                    partner: st.partner,
-                    channel: st.channel,
-                    transport: st.transport,
-                    endpointUrl: st.endpoint_url,
-                    partnerAccountId: st.partner_account_id,
-                    authHeaderName: st.auth_header_name,
-                    credentialSecretRef: st.auth_secret_ref?.$secretRef ?? null,
-                    enabled: st.enabled,
-                    credentialAction,
+                    configKey: wh.key,
+                    url: wh.url,
+                    topics: wh.topics,
+                    enabled: wh.enabled,
+                    signingSecretRef: wh.signing_secret_ref.$secretRef,
+                    secretCiphertext: encrypted.ciphertext,
+                    secretKeyId: encrypted.keyId,
                   },
                   now,
                 );
@@ -1010,46 +800,183 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
             }
           }
 
-          const afterState = plan.has_changes
-            ? await readCurrentConfigInTx(db, tenantId, tenantHost)
-            : state;
-          const afterRevision = revisionForConfigDocument(afterState.doc);
-          const receipt: ReviewsConfigApplyReceipt = {
-            schema: REVIEWS_CONFIG_SCHEMA_ID,
-            schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
-            adapted_from: plan.adapted_from,
-            dry_run: false,
-            applied: plan.has_changes,
-            idempotent_replay: false,
-            revision: afterRevision,
-            before_revision: plan.base_revision,
-            after_revision: afterRevision,
-            content_sha256: afterState.doc.content_sha256,
-            plan,
-            config: afterState.doc,
-            rollback_snapshot: current,
-          };
-
-          if (idempotencyKeySha256) {
-            await configStore.insertConfigApplyReceipt(db, {
-              tenantId,
-              idempotencyKeySha256,
-              requestFingerprintSha256: fingerprint,
-              planHash: plan.plan_hash,
-              beforeRevision: plan.base_revision,
-              afterRevision,
-              afterContentSha256: afterState.doc.content_sha256,
-              actorId: personActor.id,
-              actorRole: personActor.role,
-              receiptJson: receipt as unknown as Record<string, unknown>,
-              now,
-            });
+          if (specified.has("retail_syndication_targets")) {
+            const existingByPartner = new Map(
+              state.storedSyndicationTargets.map((row) => [row.partner, row]),
+            );
+            const currentTargetsByPartner = new Map(
+              current.resources.retail_syndication_targets.map((t) => [t.partner, t]),
+            );
+            const desiredPartners = new Set(
+              target.resources.retail_syndication_targets.map((t) => t.partner),
+            );
+            if (prune) {
+              for (const existing of state.storedSyndicationTargets) {
+                if (!desiredPartners.has(existing.partner)) {
+                  const pendingRemovals = await configStore.countOpenRemovalDeliveriesForPartner(
+                    db,
+                    tenantId,
+                    existing.partner,
+                  );
+                  if (pendingRemovals > 0) {
+                    throw new ConfigV1Error(
+                      "PRUNE_BLOCKED_PENDING_REMOVAL",
+                      `Cannot prune retail syndication target "${existing.partner}" while ${pendingRemovals} GDPR removal delivery batch(es) remain undelivered`,
+                      409,
+                      { partner: existing.partner, pending_removals: pendingRemovals },
+                    );
+                  }
+                  await configStore.deleteRetailSyndicationTargetByPartner(
+                    db,
+                    tenantId,
+                    existing.partner,
+                  );
+                }
+              }
+            }
+            for (const st of target.resources.retail_syndication_targets) {
+              const existing = existingByPartner.get(st.partner);
+              const prevConfig = currentTargetsByPartner.get(st.partner);
+              if (existing && prevConfig && canonicalJson(prevConfig) === canonicalJson(st)) {
+                continue;
+              }
+              const targetId = existing?.id ?? randomUUID();
+              let credentialAction:
+                | { readonly kind: "keep" }
+                | { readonly kind: "clear" }
+                | {
+                    readonly kind: "replace";
+                    readonly keyId: string;
+                    readonly ciphertext: Buffer;
+                    readonly iv: Buffer;
+                    readonly tag: Buffer;
+                  };
+              if (st.auth_secret_ref === null) {
+                credentialAction = { kind: "clear" };
+              } else {
+                const resolved = resolveSecret?.(tenantId, st.auth_secret_ref);
+                if (resolved !== undefined) {
+                  if (!isHeaderValueSafe(resolved)) {
+                    throw new ConfigV1Error(
+                      "INVALID_CREDENTIAL",
+                      `Resolved credential for retail syndication partner "${st.partner}" is not a safe HTTP header value`,
+                      400,
+                    );
+                  }
+                  const sealed = sealSyndicationCredential(
+                    keyring,
+                    tenantId,
+                    targetId,
+                    st.partner,
+                    resolved,
+                  );
+                  credentialAction = { kind: "replace", ...sealed };
+                } else if (existing) {
+                  const urlChanged = existing.endpointUrl !== st.endpoint_url;
+                  const headerChanged = existing.authHeaderName !== st.auth_header_name;
+                  const existingRef =
+                    existing.credentialSecretRef ??
+                    (existing.hasCredential
+                      ? `custody:retail_syndication/${existing.partner}`
+                      : null);
+                  const refChanged = existingRef !== st.auth_secret_ref.$secretRef;
+                  if (existing.hasCredential && (urlChanged || headerChanged || refChanged)) {
+                    throw new ConfigV1Error(
+                      "CREDENTIAL_REQUIRED_ON_CHANGE",
+                      `Retail syndication target "${st.partner}" changed endpoint, auth header, or auth_secret_ref without a resolvable credential`,
+                      400,
+                      { partner: st.partner },
+                    );
+                  }
+                  credentialAction = { kind: "keep" };
+                } else {
+                  credentialAction = { kind: "clear" };
+                }
+              }
+              await configStore.upsertRetailSyndicationTargetForConfig(
+                db,
+                tenantId,
+                {
+                  id: targetId,
+                  partner: st.partner,
+                  channel: st.channel,
+                  transport: st.transport,
+                  endpointUrl: st.endpoint_url,
+                  partnerAccountId: st.partner_account_id,
+                  authHeaderName: st.auth_header_name,
+                  credentialSecretRef: st.auth_secret_ref?.$secretRef ?? null,
+                  enabled: st.enabled,
+                  credentialAction,
+                },
+                now,
+              );
+            }
           }
+        }
 
-          return receipt;
-        },
-        beforeCommit,
-      );
+        const afterState = plan.has_changes
+          ? await readCurrentConfigInTx(db, tenantId, tenantHost)
+          : state;
+        const afterSafe = assertConfigDocumentWithinLimits(afterState.doc);
+        if (!afterSafe.ok) {
+          throw new ConfigV1Error("CONFIG_INVALID", afterSafe.issue.message, 400, {
+            issues: [afterSafe.issue],
+          });
+        }
+        const afterRevision = revisionForConfigDocument(afterState.doc);
+        const receipt: ReviewsConfigApplyReceipt = {
+          schema: REVIEWS_CONFIG_SCHEMA_ID,
+          schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+          adapted_from: plan.adapted_from,
+          dry_run: false,
+          applied: plan.has_changes,
+          idempotent_replay: false,
+          revision: afterRevision,
+          before_revision: plan.base_revision,
+          after_revision: afterRevision,
+          content_sha256: afterState.doc.content_sha256,
+          plan,
+          config: afterState.doc,
+          rollback_snapshot: current,
+        };
+        if (Buffer.byteLength(JSON.stringify(receipt), "utf8") > MAX_CONFIG_RESPONSE_BYTES) {
+          throw new ConfigV1Error(
+            "CONFIG_INVALID",
+            `Configuration apply receipt exceeds maximum response size (${MAX_CONFIG_RESPONSE_BYTES} bytes)`,
+            400,
+            {
+              issues: [
+                {
+                  path: "$",
+                  code: "STRUCTURE_LIMIT_EXCEEDED",
+                  message: `Configuration apply receipt exceeds maximum response size (${MAX_CONFIG_RESPONSE_BYTES} bytes)`,
+                },
+              ],
+            },
+          );
+        }
+
+        if (idempotencyKeySha256) {
+          await configStore.insertConfigApplyReceipt(db, {
+            tenantId,
+            idempotencyKeySha256,
+            requestFingerprintSha256: fingerprint,
+            planHash: plan.plan_hash,
+            beforeRevision: plan.base_revision,
+            afterRevision,
+            afterContentSha256: afterState.doc.content_sha256,
+            actorId: personActor.id,
+            actorRole: personActor.role,
+            receiptJson: receipt as unknown as Record<string, unknown>,
+            now,
+          });
+        }
+
+        return receipt;
+      };
+      return dryRun
+        ? withRepeatableReadTenantTransaction(pool, tenantId, runInTx)
+        : withTenantTransaction(pool, tenantId, runInTx, beforeCommit);
     },
   };
 }

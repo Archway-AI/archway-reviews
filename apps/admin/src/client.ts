@@ -5,24 +5,109 @@ import type {
   CheckoutCroExperimentConfig,
   ProfileExport,
   ProfilePlan,
+  ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
-import type { ExperimentLiftReport } from "../../../src/domain/cro-stats.ts";
-import type { ModerationAlertRecord } from "../../../src/domain/moderation-alerts.ts";
 import type {
-  ProductGroup,
-  ProductGroupInput,
-  ProductGroupMemberInput,
+  ConfigDiffOperation,
+  ConfigValidationIssue,
+  ReviewsConfigDiffPlan,
+  ReviewsConfigDocumentV1,
+  ReviewsConfigResourceSection,
+  ReviewsConfigValidationResult,
+} from "../../../src/domain/config-v1.ts";
+import type {
+  ExperimentLiftReport,
+  VariantLiftComparison,
+  VariantLiftMetrics,
+} from "../../../src/domain/cro-stats.ts";
+import type { DecisionAction, DecisionRecord } from "../../../src/domain/decision.ts";
+import type {
+  IncentiveIssuance,
+  IssuedCouponResult,
+  RewardType,
+} from "../../../src/domain/incentives.ts";
+import type {
+  GroupStats,
+  IntegrityReason,
+  IntegrityReport,
+} from "../../../src/domain/integrity.ts";
+import {
+  MODERATION_ALERT_KINDS,
+  type ModerationAlertRecord,
+} from "../../../src/domain/moderation-alerts.ts";
+import {
+  PRODUCT_GROUP_SCOPES,
+  type ProductGroup,
+  type ProductGroupInput,
+  type ProductGroupMemberInput,
+  type ProductGroupShare,
+  type ProductGroupShareStatus,
 } from "../../../src/domain/product-groups.ts";
 import type { ReviewAttribute, SummaryOutput } from "../../../src/domain/qa-and-ai.ts";
-import type { ReplyLintResult } from "../../../src/domain/reply-lint.ts";
-import type { SyndicationChannel } from "../../../src/domain/syndication-feed.ts";
+import type { ReplyLintResult, ReplyLintRule } from "../../../src/domain/reply-lint.ts";
 import type {
-  MediaModerationAction,
-  ModerationItem,
-  ModerationMediaView,
+  GoogleSellerRatingsEligibility,
+  RetailSyndicationPartner,
+  SyndicationTransport,
+} from "../../../src/domain/retail-syndication-delivery.ts";
+import type { SyndicationChannel } from "../../../src/domain/syndication-feed.ts";
+import {
+  MEDIA_STATUSES,
+  type MediaModerationAction,
+  type ModerationItem,
+  type ModerationMediaView,
 } from "../../../src/domain/views.ts";
+import {
+  BILLING_INTERVALS,
+  PLAN_TIERS,
+  SUBSCRIPTION_STATUSES,
+  SYNDICATION_CHANNELS,
+} from "../../../src/domain/billing.ts";
+import { RULE_NAMES } from "../../../src/domain/actor.ts";
+import type { ImportSource } from "../../../src/domain/import-key.ts";
+import type { OutboundWebhookTopic } from "../../../src/domain/outbound-webhooks.ts";
+import {
+  DECIDED_STATES,
+  PUBLICATION_STATES,
+  type DecidedState,
+} from "../../../src/domain/publication.ts";
+import { isDisplayEvidence, REJECTION_REASONS } from "../../../src/domain/reasons.ts";
+import { FLAG_CHECKS, FLAG_STATUSES, SCREENING_STATES } from "../../../src/domain/screening.ts";
+import { sameId } from "../../../src/domain/uuid.ts";
+import { parseStrictIsoTimestamp } from "../../../src/domain/strict-iso-timestamp.ts";
 import { parseApiBaseUrl, pathSegment } from "../../../src/domain/base-url.ts";
+import { SHA256_HEX_PATTERN } from "../../../src/domain/config-preconditions.ts";
+import { SHOPIFY_EXTENSIONS } from "../../../src/domain/shopify-extensions.ts";
+import {
+  isCheckoutCroConfig,
+  isCheckoutExperimentList,
+} from "../../../src/domain/checkout-cro-spec.ts";
 import type { ImportReport } from "../../../src/service/importers.ts";
+import type {
+  ReviewsConfigApplyReceipt,
+  ReviewsConfigExportResult,
+} from "../../../src/service/config-v1.ts";
+import type {
+  AuditEntry,
+  DECIDED_REVIEW_LIMITS,
+  DecidedReviewView,
+  REVIEW_REPLY_LIMITS,
+  ReviewAffiliation,
+} from "../../../src/service/review-core.ts";
+import type {
+  SyndicationDeliveryStatus,
+  SyndicationDeliveryView,
+  SyndicationDispatchReport,
+  SyndicationTargetView,
+} from "../../../src/service/retail-syndication-delivery.ts";
+import type { SetupStatus } from "../../../src/service/setup-status.ts";
+import type { ShopAppIngestSummary } from "../../../src/service/shop-app-sync.ts";
+import type { SyndicationChannelStatus } from "../../../src/service/syndication-feed.ts";
+import type {
+  DecidedReviewPage,
+  DecidedReviewReplyPage,
+} from "../../../src/store/decided-reviews.ts";
+import type { OutboundWebhookDelivery } from "../../../src/store/webhooks-and-billing.ts";
 
 export const ADMIN_IMPORT_FORMATS = [
   "judgeme",
@@ -60,12 +145,15 @@ export interface ReplyResult {
 
 export interface UpsertProductGroupInput extends ProductGroupInput {
   readonly members?: readonly ProductGroupMemberInput[];
+  /** Create only: an existing group with this key answers 409 `group_already_exists`. */
+  readonly createOnly?: boolean;
 }
 
 export interface FeedTokenRotation {
   readonly channel: SyndicationChannel;
   /** The plaintext feed token, returned once at rotation. Only its hash is stored server-side. */
   readonly token: string;
+  readonly path?: string;
 }
 
 export interface ProfileApplyResult {
@@ -157,7 +245,7 @@ export interface AdminOutboundWebhookEndpoint {
 export interface AdminBillingSubscription {
   readonly planTier: "starter" | "growth" | "scale" | "enterprise";
   readonly billingInterval: "monthly" | "annual";
-  readonly status: "trial" | "active" | "past_due" | "cancelled" | "frozen";
+  readonly status: "trial" | "pending" | "active" | "past_due" | "cancelled" | "frozen";
   readonly externalSubscriptionId: string | null;
   readonly monthlyOrderLimit: number | null;
   readonly currentPeriodEnd: Date | null;
@@ -185,6 +273,149 @@ export interface AdminBillingSnapshot {
   };
 }
 
+export type AdminDecidedState = DecidedState;
+export type AdminAffiliation = ReviewAffiliation;
+export type AdminDecidedReviewPage = DecidedReviewPage;
+export type AdminReviewReplyPage = DecidedReviewReplyPage;
+export type AdminDecidedReview = DecidedReviewView;
+export type AdminDecisionRecord = DecisionRecord;
+export type AdminAuditEntry = AuditEntry;
+export type AdminIntegrityReport = IntegrityReport;
+export type AdminSetupStatus = SetupStatus;
+export type AdminIncentiveIssueResult = IssuedCouponResult;
+export type AdminOutboundWebhookDelivery = OutboundWebhookDelivery;
+export type AdminProductGroupShare = ProductGroupShare;
+export type AdminFeedChannelStatus = SyndicationChannelStatus;
+export type AdminSyndicationTarget = SyndicationTargetView;
+export type AdminSyndicationDelivery = SyndicationDeliveryView;
+export type AdminSyndicationDispatchReport = SyndicationDispatchReport;
+export type AdminGsrEligibility = GoogleSellerRatingsEligibility;
+export type AdminShopAppIngestSummary = ShopAppIngestSummary;
+export type AdminConfigValidation = ReviewsConfigValidationResult;
+export type AdminConfigDiffPlan = ReviewsConfigDiffPlan;
+export type AdminConfigExport = ReviewsConfigExportResult;
+export type AdminConfigApplyReceipt = ReviewsConfigApplyReceipt;
+
+export interface AdminDecidedReviewListOptions {
+  readonly state?: AdminDecidedState;
+  readonly productId?: string;
+  readonly rating?: 1 | 2 | 3 | 4 | 5;
+  readonly search?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export interface AdminReviewTimeline {
+  readonly reviewId: string;
+  readonly entries: readonly AdminAuditEntry[];
+}
+
+export interface AdminReviewAffiliationInput {
+  readonly affiliation: AdminAffiliation;
+  readonly reason: string;
+  readonly commandId: string;
+}
+
+export interface AdminReviewAffiliationResult {
+  readonly reviewId: string;
+  readonly affiliation: AdminAffiliation;
+}
+
+export interface AdminIntegrityWindow {
+  /** ISO-8601 instants; the backend rounds each bound out to midnight UTC. */
+  readonly from?: string;
+  readonly to?: string;
+}
+
+export interface AdminProductGroupMembersInput {
+  readonly members: readonly ProductGroupMemberInput[];
+  readonly preserveExistingRoles?: boolean;
+}
+
+export interface AdminProductGroupShareInput {
+  readonly targetTenantId: string;
+  readonly targetProductId: string;
+}
+
+export interface AdminSyndicationTargetInput {
+  readonly partner: RetailSyndicationPartner;
+  readonly channel: SyndicationChannel;
+  readonly transport: SyndicationTransport;
+  /** Omit to keep the stored URL of an existing target. Never send the redacted display value. */
+  readonly endpointUrl?: string;
+  readonly authHeaderName?: string;
+  readonly partnerAccountId?: string | null;
+  /** Omit to keep the stored credential; `null` clears it. It is never returned. */
+  readonly credential?: string | null;
+  readonly enabled?: boolean;
+  /** ISO `updatedAt` of the target being edited; a concurrent change answers 409 `stale_revision`. */
+  readonly expectedUpdatedAt?: string;
+  /** Create only: an existing target for this partner answers 409 `stale_revision`. */
+  readonly createOnly?: boolean;
+}
+
+export interface AdminSyndicationDeliveryListOptions {
+  readonly targetId?: string;
+  readonly status?: SyndicationDeliveryStatus;
+  readonly limit?: number;
+}
+
+export interface AdminSyndicationEnqueueResult {
+  readonly deliveryId: string;
+  /** True when `batchKey` was already queued; no second delivery is created. */
+  readonly duplicate: boolean;
+  readonly reviewCount: number;
+  readonly payloadSha256: string;
+}
+
+export interface AdminShopAppSyncResult {
+  readonly productId: string;
+  readonly reviewCount: number;
+  readonly skipped?: true;
+}
+
+export type AdminConfigJsonSchema = Readonly<Record<string, unknown>>;
+
+export interface AdminMcpManifest {
+  readonly schema: "archway.mcp.v1";
+  readonly server: {
+    readonly name: string;
+    readonly version: string;
+    readonly configSchema?: string;
+  };
+  readonly endpoints: Readonly<Record<string, string>>;
+  readonly resources: readonly {
+    readonly uri: string;
+    readonly name: string;
+    readonly mimeType: string;
+  }[];
+  readonly tools: readonly {
+    readonly name: string;
+    readonly description: string;
+    readonly readOnly: boolean;
+    readonly approvalRequired: boolean;
+    readonly personOnly: boolean;
+    readonly inputSchema: Readonly<Record<string, unknown>>;
+  }[];
+}
+
+export interface AdminConfigDocumentOptions {
+  readonly overlay?: Readonly<Record<string, unknown>> | null;
+}
+
+export interface AdminConfigDiffOptions extends AdminConfigDocumentOptions {
+  readonly prune?: boolean;
+}
+
+export interface AdminConfigApplyInput extends AdminConfigDiffOptions {
+  /** The backend dry-runs unless this is exactly `false`. */
+  readonly dryRun?: boolean;
+  readonly config: unknown;
+  readonly expectedRevision?: string;
+  readonly planHash?: string;
+  readonly idempotencyKey?: string;
+}
+
 export class ReviewsAdminApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -201,6 +432,75 @@ export class ReviewsAdminApiError extends Error {
 
 export interface ReviewsAdminClient {
   getModerationQueue(): Promise<readonly ModerationItem[]>;
+  getModerationItem(reviewId: string): Promise<ModerationItem>;
+  listDecidedReviews(options?: AdminDecidedReviewListOptions): Promise<AdminDecidedReviewPage>;
+  getDecidedReview(reviewId: string): Promise<AdminDecidedReview>;
+  listReviewReplies(
+    reviewId: string,
+    page?: { readonly limit?: number; readonly offset?: number },
+  ): Promise<AdminReviewReplyPage>;
+  getReviewTimeline(reviewId: string): Promise<AdminReviewTimeline>;
+  setReviewAffiliation(
+    reviewId: string,
+    input: AdminReviewAffiliationInput,
+  ): Promise<AdminReviewAffiliationResult>;
+  getIntegrityReport(options?: AdminIntegrityWindow): Promise<AdminIntegrityReport>;
+  getSetupStatus(): Promise<AdminSetupStatus>;
+  issueIncentive(reviewId: string): Promise<AdminIncentiveIssueResult>;
+  listWebhookDeliveries(options?: {
+    readonly endpointId?: string;
+    readonly limit?: number;
+  }): Promise<readonly AdminOutboundWebhookDelivery[]>;
+  addProductGroupMember(
+    groupKey: string,
+    input: AdminProductGroupMembersInput,
+  ): Promise<ProductGroup>;
+  removeProductGroupMember(
+    groupKey: string,
+    productId: string,
+  ): Promise<{ readonly removed: boolean }>;
+  createProductGroupShare(
+    groupKey: string,
+    input: AdminProductGroupShareInput,
+  ): Promise<AdminProductGroupShare>;
+  revokeProductGroupShare(
+    groupKey: string,
+    shareId: string,
+  ): Promise<{ readonly revoked: boolean }>;
+  listIncomingShares(): Promise<readonly AdminProductGroupShare[]>;
+  acceptIncomingShare(shareId: string): Promise<AdminProductGroupShare>;
+  revokeIncomingShare(shareId: string): Promise<{ readonly revoked: boolean }>;
+  listFeedStatus(): Promise<Readonly<Record<SyndicationChannel, AdminFeedChannelStatus>>>;
+  listSyndicationTargets(): Promise<readonly AdminSyndicationTarget[]>;
+  upsertSyndicationTarget(input: AdminSyndicationTargetInput): Promise<AdminSyndicationTarget>;
+  disableSyndicationTarget(
+    targetId: string,
+    expectedUpdatedAt: string,
+  ): Promise<AdminSyndicationTarget>;
+  listSyndicationDeliveries(
+    options?: AdminSyndicationDeliveryListOptions,
+  ): Promise<readonly AdminSyndicationDelivery[]>;
+  enqueueSyndicationDelivery(input: {
+    readonly targetId: string;
+    readonly batchKey: string;
+  }): Promise<AdminSyndicationEnqueueResult>;
+  dispatchSyndicationDeliveries(options?: {
+    readonly limit?: number;
+  }): Promise<AdminSyndicationDispatchReport>;
+  getGsrEligibility(): Promise<AdminGsrEligibility>;
+  syncShopApp(input: { readonly productId: string }): Promise<AdminShopAppSyncResult>;
+  ingestShopApp(input: {
+    readonly reviews: readonly unknown[];
+  }): Promise<AdminShopAppIngestSummary>;
+  getConfigSchema(): Promise<AdminConfigJsonSchema>;
+  getMcpManifest(): Promise<AdminMcpManifest>;
+  exportConfigV1(): Promise<AdminConfigExport>;
+  validateConfigV1(
+    doc: unknown,
+    options?: AdminConfigDocumentOptions,
+  ): Promise<AdminConfigValidation>;
+  diffConfigV1(doc: unknown, options?: AdminConfigDiffOptions): Promise<AdminConfigDiffPlan>;
+  applyConfigV1(input: AdminConfigApplyInput): Promise<AdminConfigApplyReceipt>;
   getModerationAlerts(options?: {
     readonly limit?: number;
     readonly activeOnly?: boolean;
@@ -208,7 +508,7 @@ export interface ReviewsAdminClient {
   decideReview(
     reviewId: string,
     input: { readonly decision: unknown; readonly commandId: string },
-  ): Promise<unknown>;
+  ): Promise<AdminDecisionRecord>;
   moderateReviewMedia(
     reviewId: string,
     mediaId: string,
@@ -218,6 +518,7 @@ export interface ReviewsAdminClient {
   fetchModerationMediaPreview(
     reviewId: string,
     mediaId: string,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<{ readonly contentType: string; readonly bytes: Uint8Array }>;
   postReply(
     reviewId: string,
@@ -230,7 +531,8 @@ export interface ReviewsAdminClient {
     },
   ): Promise<ReplyResult>;
   listQaQueue(options?: {
-    readonly state?: AdminQaQuestion["state"];
+    /** Omitted means pending. "all" returns pending, published and hidden questions. */
+    readonly state?: AdminQaQuestion["state"] | "all";
     readonly productId?: string;
     readonly limit?: number;
     readonly offset?: number;
@@ -248,7 +550,10 @@ export interface ReviewsAdminClient {
     reviewId: string,
     attributes: readonly AdminReviewAttribute[],
   ): Promise<readonly AdminReviewAttribute[]>;
-  generateAiSummary(productId: string): Promise<AdminAiSummary>;
+  generateAiSummary(
+    productId: string,
+    options?: { readonly force?: boolean },
+  ): Promise<AdminAiSummary>;
   draftAiReply(reviewId: string): Promise<AdminAiReplyDraft>;
   getIncentiveProgram(): Promise<AdminIncentiveProgram>;
   updateIncentiveProgram(program: AdminIncentiveProgramInput): Promise<AdminIncentiveProgram>;
@@ -262,12 +567,15 @@ export interface ReviewsAdminClient {
     readonly topics: readonly string[];
     readonly enabled?: boolean;
   }): Promise<{ readonly endpoint: AdminOutboundWebhookEndpoint; readonly signingSecret: string }>;
-  deleteOutboundWebhook(endpointId: string): Promise<{ readonly deleted: true }>;
+  /** Resolves `null` when a proxy answers 204 No Content. */
+  deleteOutboundWebhook(endpointId: string): Promise<{ readonly deleted: true } | null>;
   getBillingSubscription(): Promise<AdminBillingSnapshot>;
   createBillingSubscription(input: {
     readonly planTier: AdminBillingSubscription["planTier"];
     readonly billingInterval: AdminBillingSubscription["billingInterval"];
     readonly returnUrl: string;
+    /** 0 to 30 days; the backend defaults to 0. */
+    readonly trialDays?: number;
   }): Promise<{
     readonly confirmationUrl: string;
     readonly subscription: AdminBillingSubscription;
@@ -292,19 +600,805 @@ export interface ReviewsAdminClient {
   }): Promise<ProfileApplyResult>;
 }
 
-const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
-
-/** Revives `*At` and `currentPeriodEnd` ISO instants to `Date`, so decoded views match their domain types. */
+/** Revives `*At`, `at` and `currentPeriodEnd` ISO instants to `Date`; an impossible calendar date stays a string, so `isDate` rejects it. */
 function reviveDates(key: string, value: unknown): unknown {
   return typeof value === "string" &&
-    (key.endsWith("At") || key === "currentPeriodEnd") &&
-    ISO_INSTANT.test(value)
-    ? new Date(value)
+    (key.endsWith("At") || key === "at" || key === "currentPeriodEnd")
+    ? (parseStrictIsoTimestamp(value) ?? value)
     : value;
 }
 
+type Shape = (value: unknown) => boolean;
+/** One check per key of `T`, so a validator cannot skip a field its declared type has. */
+type Fields<T> = { readonly [K in keyof T]-?: Shape };
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const isString = (value: unknown): value is string => typeof value === "string";
+const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
+const isCount = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && (value as number) >= 0;
+const isNullableString = (value: unknown): value is string | null =>
+  value === null || isString(value);
+const isNumber: Shape = (value) => typeof value === "number" && Number.isFinite(value);
+const isId: Shape = (value) => isString(value) && value !== "";
+const isDate: Shape = (value) => value instanceof Date && !Number.isNaN(value.getTime());
+const isUnknown: Shape = () => true;
+const nullable =
+  (check: Shape): Shape =>
+  (value) =>
+    value === null || check(value);
+const optional =
+  (check: Shape): Shape =>
+  (value) =>
+    value === undefined || check(value);
+const oneOf =
+  (...values: readonly unknown[]): Shape =>
+  (value) =>
+    values.includes(value);
+/** Matches the members of the union `T`; the record makes the compiler check the list is complete. */
+const memberOf = <T extends string>(members: string extends T ? never : Record<T, true>): Shape =>
+  oneOf(...Object.keys(members));
+const anyOf =
+  (...checks: readonly Shape[]): Shape =>
+  (value) =>
+    checks.some((check) => check(value));
+const intIn =
+  (min: number, max: number): Shape =>
+  (value) =>
+    Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max;
+const arrayOf =
+  (item: Shape): Shape =>
+  (value) =>
+    Array.isArray(value) && value.every(item);
+const recordOf =
+  (item: Shape): Shape =>
+  (value) =>
+    isRecord(value) && Object.values(value).every(item);
+
+function hasFields(
+  value: unknown,
+  fields: Readonly<Record<string, Shape>>,
+): value is Record<string, unknown> {
+  return isRecord(value) && Object.entries(fields).every(([key, check]) => check(value[key]));
+}
+
+const shape =
+  <T>(fields: Fields<T>): Shape =>
+  (value) =>
+    hasFields(value, fields);
+const listOf =
+  (key: string, item: Shape): Shape =>
+  (value) =>
+    isRecord(value) && arrayOf(item)(value[key]);
+type Result<K extends keyof ReviewsAdminClient> = NonNullable<
+  Awaited<ReturnType<ReviewsAdminClient[K]>>
+>;
+
+const SETUP_COUNT_FIELDS = [
+  "pendingModeration",
+  "activeAlerts",
+  "publishedReviews",
+  "decidedReviews",
+  "pendingQuestions",
+  "productGroups",
+  "runningExperiments",
+  "outboundWebhooks",
+  "retailTargets",
+] as const satisfies readonly (keyof AdminSetupStatus["counts"])[];
+
+/** The tenant and host fields Studio binds a store from. */
+export function hasSetupTenant(value: unknown): value is AdminSetupStatus {
+  return hasFields(value, {
+    tenantId: (id) => isString(id) && id !== "",
+    host: (host) =>
+      hasFields(host, {
+        kind: (kind) => kind === "shopify" || kind === "commerce",
+        shopDomain: isNullableString,
+        storefrontBaseUrl: isNullableString,
+      }),
+  });
+}
+
+/** A complete setup payload: every field Studio's setup, overview and settings views read. */
+export function isAdminSetupStatus(value: unknown): value is AdminSetupStatus {
+  return (
+    hasSetupTenant(value) &&
+    hasFields(value, {
+      publicKey: isString,
+      host: (host) => hasFields(host, { deployment: isNullableString, connected: isBoolean }),
+      metafieldSync: (sync) =>
+        hasFields(sync, {
+          enabled: isBoolean,
+          syncedProducts: isCount,
+          pendingProducts: isCount,
+          failedProducts: isCount,
+          lastSyncedAt: nullable(isDate),
+        }),
+      requests: (requests) =>
+        hasFields(requests, {
+          enabled: isBoolean,
+          senderAdapter: isString,
+          senderConfigured: isBoolean,
+          delayBasis: isString,
+          delayDays: isCount,
+        }),
+      publishPolicy: (policy) =>
+        hasFields(policy, {
+          autoPublishClean: isBoolean,
+          decisionSlaHours: isCount,
+          deadlineDays: isCount,
+        }),
+      counts: (counts) =>
+        hasFields(counts, Object.fromEntries(SETUP_COUNT_FIELDS.map((key) => [key, isCount]))),
+      shopifyExtensions: (extensions) =>
+        hasFields(
+          extensions,
+          Object.fromEntries(
+            Object.entries(SHOPIFY_EXTENSIONS).map(([key, handle]) => [
+              key,
+              (field: unknown) => field === handle,
+            ]),
+          ),
+        ),
+    })
+  );
+}
+
+const isStringArray = arrayOf(isString);
+const isIdArray = arrayOf(isId);
+const isRating = intIn(1, 5);
+const isVersion = intIn(1, Number.MAX_SAFE_INTEGER);
+const DECIDED_PAGE: Pick<typeof DECIDED_REVIEW_LIMITS, "maxLimit" | "maxOffset"> = {
+  maxLimit: 100,
+  maxOffset: 10_000,
+};
+const REPLY_PAGE: Pick<typeof REVIEW_REPLY_LIMITS, "maxLimit" | "maxOffset"> = {
+  maxLimit: 50,
+  maxOffset: 10_000,
+};
+const pageOf = (item: Shape, max: { readonly maxLimit: number; readonly maxOffset: number }) =>
+  shape<AdminDecidedReviewPage>({
+    items: arrayOf(item),
+    total: isCount,
+    limit: intIn(1, max.maxLimit),
+    offset: intIn(0, max.maxOffset),
+  });
+
+const isDecidedState = oneOf(...DECIDED_STATES);
+const isPublicationState = oneOf(...PUBLICATION_STATES);
+const isScreening = oneOf(...SCREENING_STATES);
+const isSubjectKind = oneOf("product", "store");
+const isDecisionAction = memberOf<DecisionAction>({
+  publish: true,
+  reject: true,
+  unpublish: true,
+  revert: true,
+});
+const isAffiliation = memberOf<AdminAffiliation>({ none: true, employee: true, affiliated: true });
+const isRewardType = memberOf<RewardType>({
+  percentage_off: true,
+  fixed_amount_off: true,
+  free_shipping: true,
+});
+type Flag = AdminDecidedReview["flags"][number];
+const isRejectionReason = nullable(oneOf(...REJECTION_REASONS));
+const isFlag = shape<Flag>({
+  id: isId,
+  check: oneOf(...FLAG_CHECKS),
+  span: isNullableString,
+  status: oneOf(...FLAG_STATUSES),
+});
+const isMedia = shape<ModerationMediaView>({
+  id: isId,
+  kind: oneOf("image", "video"),
+  status: oneOf(...MEDIA_STATUSES),
+  width: nullable(isCount),
+  height: nullable(isCount),
+});
+const isModerationItem = shape<ModerationItem>({
+  review: shape<ModerationItem["review"]>({
+    id: isId,
+    subjectKind: isSubjectKind,
+    productId: isNullableString,
+    authorDisplayName: isNullableString,
+    state: isPublicationState,
+    submittedAt: isDate,
+    pending: shape<ModerationItem["review"]["pending"]>({
+      n: isCount,
+      title: isNullableString,
+      body: isString,
+      submittedAt: isDate,
+      screening: isScreening,
+      flags: arrayOf(isFlag),
+    }),
+    media: optional(arrayOf(isMedia)),
+  }),
+  published: nullable(
+    shape<NonNullable<ModerationItem["published"]>>({
+      n: isCount,
+      title: isNullableString,
+      body: isString,
+    }),
+  ),
+});
+const isDecisionRecord = shape<AdminDecisionRecord>({
+  id: isId,
+  reviewId: isId,
+  revisionN: isCount,
+  scope: oneOf("review", "revision"),
+  action: isDecisionAction,
+  reason: isRejectionReason,
+  evidence: isDisplayEvidence,
+  actor: shape<AdminDecisionRecord["actor"]>({
+    kind: oneOf("person", "rule", "import"),
+    id: isNullableString,
+    role: isNullableString,
+    rule: nullable(oneOf(...RULE_NAMES)),
+    policyVersion: nullable(isCount),
+  }),
+  stateBefore: isPublicationState,
+  stateAfter: isPublicationState,
+  revertsDecisionId: isNullableString,
+  commandId: isString,
+  at: isDate,
+});
+type DecidedListItem = AdminDecidedReviewPage["items"][number];
+const isDecidedListItem = shape<DecidedListItem>({
+  id: isId,
+  subjectKind: isSubjectKind,
+  productId: isNullableString,
+  authorDisplayName: isNullableString,
+  state: isDecidedState,
+  verifiedBuyer: isBoolean,
+  affiliation: isAffiliation,
+  incentiveDisclosed: isBoolean,
+  submittedAt: isDate,
+  revisionN: isCount,
+  rating: isRating,
+  title: isNullableString,
+  body: isString,
+  decision: shape<DecidedListItem["decision"]>({
+    id: isId,
+    kind: isDecisionAction,
+    reason: isRejectionReason,
+    at: isDate,
+    actorRole: isNullableString,
+  }),
+  replyCount: isCount,
+  mediaCount: isCount,
+  attributes: arrayOf(
+    shape<DecidedListItem["attributes"][number]>({
+      attributeKey: isString,
+      attributeLabel: isString,
+      valueText: isString,
+      numericScale: nullable(isNumber),
+    }),
+  ),
+  flags: arrayOf(isFlag),
+});
+const isDecidedReview = shape<AdminDecidedReview>({
+  id: isId,
+  state: isDecidedState,
+  revision: shape<AdminDecidedReview["revision"]>({
+    n: isCount,
+    title: isNullableString,
+    body: isString,
+    rating: isRating,
+  }),
+  decision: isDecisionRecord,
+  flags: arrayOf(isFlag),
+  replyCount: isCount,
+});
+const isReviewReply = shape<AdminReviewReplyPage["items"][number]>({
+  id: isId,
+  body: isString,
+  shownOnSite: isBoolean,
+  emailed: isBoolean,
+  createdAt: isDate,
+});
+const isTimeline = shape<AdminReviewTimeline>({
+  reviewId: isId,
+  entries: arrayOf(
+    anyOf(
+      shape<Extract<AdminAuditEntry, { kind: "revision" }>>({
+        kind: oneOf("revision"),
+        at: isDate,
+        n: isCount,
+        screening: isScreening,
+      }),
+      shape<Extract<AdminAuditEntry, { kind: "decision" }>>({
+        kind: oneOf("decision"),
+        at: isDate,
+        decision: isDecisionRecord,
+      }),
+      shape<Extract<AdminAuditEntry, { kind: "erased" }>>({ kind: oneOf("erased"), at: isDate }),
+    ),
+  ),
+});
+const isAlert = shape<AdminModerationAlert>({
+  id: isId,
+  kind: oneOf(...MODERATION_ALERT_KINDS),
+  reviewId: isId,
+  revisionN: isCount,
+  subjectKind: isSubjectKind,
+  productId: isNullableString,
+  screening: isScreening,
+  flagChecks: arrayOf(oneOf(...FLAG_CHECKS)),
+  submittedAt: isDate,
+  dueAt: isDate,
+  deadlineAt: isDate,
+  decisionSlaHours: isCount,
+  deadlineDays: isCount,
+  policyVersion: isCount,
+  triggeredAt: isDate,
+  active: isBoolean,
+});
+const isGroupStats = shape<GroupStats>({
+  total: isCount,
+  decided: isCount,
+  publishedShare: nullable(isNumber),
+  autoPublishShare: nullable(isNumber),
+  medianDecisionMs: nullable(isNumber),
+});
+const isIntegrityReason = memberOf<IntegrityReason>({
+  published_share_gap: true,
+  auto_publish_share_gap: true,
+  decision_time_gap: true,
+});
+const isIntegrityReport = shape<AdminIntegrityReport>({
+  low: isGroupStats,
+  high: isGroupStats,
+  gaps: shape<AdminIntegrityReport["gaps"]>({
+    publishedShare: nullable(isNumber),
+    autoPublishShare: nullable(isNumber),
+    medianDecisionMs: nullable(isNumber),
+  }),
+  sampleRecommended: isBoolean,
+  reasons: arrayOf(isIntegrityReason),
+  countsRedacted: isBoolean,
+});
+const isAffiliationResult = shape<AdminReviewAffiliationResult>({
+  reviewId: isId,
+  affiliation: isAffiliation,
+});
+const isReply = shape<ReplyResult>({
+  id: isId,
+  reviewId: optional(isId),
+  shownOnSite: isBoolean,
+  emailed: isBoolean,
+});
+const isIssuanceBase = {
+  id: isId,
+  tenantId: isId,
+  reviewId: isId,
+  rewardType: isRewardType,
+  rewardValue: isNumber,
+  currencyCode: isNullableString,
+  couponCode: isNullableString,
+  externalDiscountId: isNullableString,
+  provider: isString,
+  issuedAt: isDate,
+  expiresAt: isDate,
+  revokedAt: nullable(isDate),
+  erasedAt: nullable(isDate),
+  revocationPending: optional(isBoolean),
+} as const;
+const isIssuance = shape<IncentiveIssuance>({
+  ...isIssuanceBase,
+  state: memberOf<IncentiveIssuance["state"]>({
+    pending: true,
+    issued: true,
+    revoked: true,
+    erased: true,
+  }),
+});
+const isListedIssuance = shape<AdminIncentiveIssuance & { readonly revocationPending?: boolean }>({
+  ...isIssuanceBase,
+  state: memberOf<AdminIncentiveIssuance["state"]>({
+    issued: true,
+    revoked: true,
+    erased: true,
+  }),
+});
+const isIssueResult = anyOf(
+  shape<Extract<AdminIncentiveIssueResult, { issued: true }>>({
+    issued: oneOf(true),
+    alreadyIssued: isBoolean,
+    issuance: isIssuance,
+  }),
+  shape<Extract<AdminIncentiveIssueResult, { issued: false }>>({
+    issued: oneOf(false),
+    reason: memberOf<Extract<AdminIncentiveIssueResult, { issued: false }>["reason"]>({
+      program_disabled: true,
+      media_required: true,
+      erased: true,
+    }),
+  }),
+);
+const isIncentiveProgram = shape<AdminIncentiveProgram>({
+  enabled: isBoolean,
+  rewardType: isRewardType,
+  rewardValue: isNumber,
+  currencyCode: isNullableString,
+  minOrderCents: nullable(isCount),
+  codePrefix: isString,
+  expiresInDays: isCount,
+  requireMedia: isBoolean,
+  disclosureText: isString,
+  tenantId: isId,
+  updatedAt: isDate,
+});
+const isWebhookTopic = memberOf<OutboundWebhookTopic>({
+  "review.submitted": true,
+  "review.published": true,
+  "review.rejected": true,
+  "question.submitted": true,
+  "question.published": true,
+  "answer.published": true,
+  "checkout.experiment_converted": true,
+  "incentive.issued": true,
+  "moderation.sla_breached": true,
+  "moderation.flagged_day_3": true,
+  "moderation.flagged_day_10": true,
+});
+const isWebhookDelivery = shape<AdminOutboundWebhookDelivery>({
+  id: isId,
+  endpointId: nullable(isId),
+  eventId: isId,
+  topic: isWebhookTopic,
+  status: memberOf<AdminOutboundWebhookDelivery["status"]>({
+    pending: true,
+    delivered: true,
+    dead_letter: true,
+  }),
+  attempts: isCount,
+  nextAttemptAt: isDate,
+  lastStatusCode: nullable(isCount),
+  lastError: isNullableString,
+  createdAt: isDate,
+  deliveredAt: nullable(isDate),
+});
+const isWebhookEndpoint = shape<AdminOutboundWebhookEndpoint>({
+  id: isId,
+  url: isString,
+  topics: arrayOf(isWebhookTopic),
+  enabled: isBoolean,
+  createdAt: isDate,
+  updatedAt: isDate,
+});
+const isSubscription = shape<AdminBillingSubscription>({
+  planTier: oneOf(...PLAN_TIERS),
+  billingInterval: oneOf(...BILLING_INTERVALS),
+  status: oneOf(...SUBSCRIPTION_STATUSES),
+  externalSubscriptionId: isNullableString,
+  monthlyOrderLimit: nullable(isCount),
+  currentPeriodEnd: nullable(isDate),
+  updatedAt: nullable(isDate),
+});
+type Entitlements = AdminBillingSnapshot["entitlements"];
+const isBillingSnapshot = shape<AdminBillingSnapshot>({
+  subscription: isSubscription,
+  entitlements: shape<Entitlements>({
+    planTier: oneOf(...PLAN_TIERS),
+    status: oneOf(...SUBSCRIPTION_STATUSES),
+    active: isBoolean,
+    inGracePeriod: isBoolean,
+    monthlyOrderLimit: nullable(isCount),
+    capabilities: shape<Entitlements["capabilities"]>({
+      checkoutCro: isBoolean,
+      productGroups: isBoolean,
+      qaAndAi: isBoolean,
+      outboundWebhooks: isBoolean,
+      mcpAccess: isBoolean,
+      videoReviews: isBoolean,
+      incentiveCoupons: isBoolean,
+      syndicationChannels: arrayOf(oneOf(...SYNDICATION_CHANNELS)),
+    }),
+  }),
+});
+const isProductGroup = shape<ProductGroup>({
+  id: isId,
+  groupKey: isId,
+  scope: oneOf(...PRODUCT_GROUP_SCOPES),
+  title: isString,
+  productIds: isIdArray,
+  createdAt: isDate,
+  updatedAt: isDate,
+});
+const isShare = shape<AdminProductGroupShare>({
+  id: isId,
+  ownerTenantId: isId,
+  groupId: isId,
+  targetTenantId: isId,
+  targetProductId: isId,
+  status: memberOf<ProductGroupShareStatus>({ pending: true, accepted: true, revoked: true }),
+  acceptedAt: nullable(isDate),
+  revokedAt: nullable(isDate),
+  createdAt: isDate,
+});
+const isRevoked = shape<Result<"revokeIncomingShare">>({ revoked: isBoolean });
+const isFeedStatus = shape<AdminFeedChannelStatus>({
+  configured: isBoolean,
+  lastRotatedAt: nullable(isDate),
+  publishedReviewCount: isCount,
+});
+const isSyndicationChannelValue = memberOf<SyndicationChannel>({
+  google_v2_4: true,
+  meta_commerce: true,
+  tiktok_shop: true,
+  retail_syndication: true,
+});
+const isSyndicationTarget = shape<AdminSyndicationTarget>({
+  id: isId,
+  partner: memberOf<RetailSyndicationPartner>({
+    walmart: true,
+    target: true,
+    bazaarvoice: true,
+    powerreviews: true,
+    google_seller_ratings: true,
+    shop_app: true,
+  }),
+  channel: isSyndicationChannelValue,
+  transport: memberOf<SyndicationTransport>({
+    https_push: true,
+    signed_put: true,
+    sftp_manifest: true,
+  }),
+  endpointUrl: isString,
+  partnerAccountId: isNullableString,
+  authHeaderName: isString,
+  hasCredential: isBoolean,
+  enabled: isBoolean,
+  createdAt: isDate,
+  updatedAt: isDate,
+});
+const isTargetEnvelope = shape<{ readonly target: unknown }>({ target: isSyndicationTarget });
+const isSyndicationDelivery = shape<AdminSyndicationDelivery>({
+  id: isId,
+  targetId: isId,
+  batchKey: isString,
+  status: memberOf<SyndicationDeliveryStatus>({
+    pending: true,
+    delivered: true,
+    failed: true,
+    dead_letter: true,
+  }),
+  reviewCount: isCount,
+  payloadSha256: isString,
+  payloadBytes: isCount,
+  attempts: isCount,
+  nextAttemptAt: isDate,
+  lastHttpStatus: nullable(isCount),
+  lastError: isNullableString,
+  createdAt: isDate,
+  deliveredAt: nullable(isDate),
+});
+const isConfigSchema = oneOf("archway.reviews.config.v1" satisfies AdminConfigDiffPlan["schema"]);
+const isConfigSchemaVersion = oneOf("1" satisfies AdminConfigDiffPlan["schema_version"]);
+const isConfigSection = memberOf<ReviewsConfigResourceSection>({
+  host: true,
+  publish_policy: true,
+  request_policy: true,
+  widgets: true,
+  checkout_cro: true,
+  incentive_program: true,
+  product_review_groups: true,
+  outbound_webhooks: true,
+  retail_syndication_targets: true,
+});
+const isSha256Hex: Shape = (value) => isString(value) && SHA256_HEX_PATTERN.test(value);
+const isRedactedConfigSection = oneOf("outbound_webhooks", "retail_syndication_targets");
+const isConfigResources: Shape = (value) =>
+  isRecord(value) && Object.keys(value).every((key) => isConfigSection(key));
+const isConfigDocument = shape<ReviewsConfigDocumentV1>({
+  schema: isConfigSchema,
+  schema_version: isConfigSchemaVersion,
+  content_sha256: isSha256Hex,
+  resources: isConfigResources,
+});
+const isConfigIssue = shape<ConfigValidationIssue>({
+  path: isString,
+  code: isString,
+  message: isString,
+});
+const isConfigPlan = shape<AdminConfigDiffPlan>({
+  schema: isConfigSchema,
+  schema_version: isConfigSchemaVersion,
+  adapted_from: isNullableString,
+  base_revision: isString,
+  desired_revision: isString,
+  plan_hash: isString,
+  prune: isBoolean,
+  in_sync: isBoolean,
+  has_changes: isBoolean,
+  summary: shape<AdminConfigDiffPlan["summary"]>({
+    create: isCount,
+    update: isCount,
+    delete: isCount,
+    unchanged: isCount,
+  }),
+  risk: shape<AdminConfigDiffPlan["risk"]>({
+    level: memberOf<AdminConfigDiffPlan["risk"]["level"]>({ low: true, medium: true, high: true }),
+    reasons: isStringArray,
+  }),
+  operations: arrayOf(
+    shape<ConfigDiffOperation>({
+      resource: isString,
+      action: memberOf<ConfigDiffOperation["action"]>({
+        create: true,
+        update: true,
+        delete: true,
+        unchanged: true,
+      }),
+      before: isUnknown,
+      after: isUnknown,
+    }),
+  ),
+  unmanaged: isStringArray,
+  desired: isConfigDocument,
+  effective_desired: isConfigDocument,
+  specified_sections: arrayOf(isConfigSection),
+});
+const nullableNumber = nullable(isNumber);
+const isLiftReport = shape<ExperimentLiftReport>({
+  experimentId: isId,
+  controlVariantKey: isNullableString,
+  variants: arrayOf(
+    shape<VariantLiftMetrics>({
+      variantKey: isId,
+      sessions: isCount,
+      orders: isCount,
+      revenueCents: isNumber,
+      completionRate: isNumber,
+      revenuePerSessionCents: isNumber,
+      aovCents: isNumber,
+      liftVsControl: nullable(
+        shape<VariantLiftComparison>({
+          completionRateRelative: nullableNumber,
+          completionRateAbsolute: isNumber,
+          rpsRelative: nullableNumber,
+          rpsDeltaCents: isNumber,
+          aovRelative: nullableNumber,
+          aovDeltaCents: isNumber,
+          completionZScore: nullableNumber,
+          completionPValue: nullableNumber,
+          rpsZScore: nullableNumber,
+          rpsPValue: nullableNumber,
+          bayesianProbToBeatControl: isNumber,
+          isStatisticallySignificant: isBoolean,
+        }),
+      ),
+    }),
+  ),
+});
+const isRowIssue = shape<ImportReport["unmapped"][number]>({ rowIndex: isCount, reason: isString });
+const isImportReport = shape<ImportReport>({
+  batchId: isId,
+  source: memberOf<ImportSource>({
+    import_judgeme: true,
+    import_okendo: true,
+    import_trustpilot: true,
+    import_powerreviews: true,
+    import_yotpo: true,
+    import_loox: true,
+    import_junip: true,
+    import_klaviyo: true,
+    import_reviewsio: true,
+    shop_app: true,
+  }),
+  counts: shape<ImportReport["counts"]>({
+    total: isCount,
+    created: isCount,
+    publishedOnImport: isCount,
+    queuedForModeration: isCount,
+    merged: isCount,
+    remoderationOpened: isCount,
+    tombstoneSkipped: isCount,
+    unmapped: isCount,
+    conflicts: isCount,
+  }),
+  unmapped: arrayOf(isRowIssue),
+  conflicts: arrayOf(isRowIssue),
+  rejectedMediaUrls: isStringArray,
+});
+const isQuestion = shape<AdminQaQuestion>({
+  id: isId,
+  productId: isId,
+  authorDisplayName: isNullableString,
+  body: isString,
+  state: memberOf<AdminQaQuestion["state"]>({ pending: true, published: true, hidden: true }),
+  submittedAt: isDate,
+  publishedAt: nullable(isDate),
+});
+const isAttribute = shape<AdminReviewAttribute>({
+  attributeKey: isId,
+  attributeLabel: isString,
+  valueText: isString,
+  numericScale: optional(isNumber),
+});
+type RequestPolicy = ReviewsProfileV1["requestPolicy"];
+const isDelayBasis = memberOf<RequestPolicy["delayBasis"]>({ delivered: true, fulfilled: true });
+const isSenderAdapter = memberOf<RequestPolicy["senderAdapter"]>({
+  capture: true,
+  ses_tenant: true,
+  resend: true,
+  klaviyo_event: true,
+});
+const isFlagChecksMap: Shape = (value) =>
+  isRecord(value) &&
+  Object.keys(value).length === FLAG_CHECKS.length &&
+  FLAG_CHECKS.every((check) => Object.hasOwn(value, check) && isBoolean(value[check]));
+const isReplyLintRule = memberOf<ReplyLintRule>({
+  legal_threat: true,
+  public_accusation: true,
+  conditional_incentive: true,
+});
+const isProfileChangeOp = memberOf<ProfilePlan["changes"][number]["op"]>({
+  add: true,
+  change: true,
+  remove: true,
+});
+const isProfile = shape<ReviewsProfileV1>({
+  schemaVersion: oneOf("archway.reviews.profile.v1" satisfies ReviewsProfileV1["schemaVersion"]),
+  host: shape<ReviewsProfileV1["host"]>({
+    kind: memberOf<ReviewsProfileV1["host"]["kind"]>({ shopify: true, commerce: true }),
+    shopDomain: isNullableString,
+    deployment: isNullableString,
+    storefrontBaseUrl: isNullableString,
+    secretSlots: isRecord,
+  }),
+  publishPolicy: shape<ReviewsProfileV1["publishPolicy"]>({
+    checks: isFlagChecksMap,
+    auto_publish_clean: isBoolean,
+    decision_sla_hours: isCount,
+    deadline_days: isCount,
+  }),
+  requestPolicy: shape<ReviewsProfileV1["requestPolicy"]>({
+    enabled: isBoolean,
+    delayBasis: isDelayBasis,
+    delayDays: isCount,
+    fallbackDays: isCount,
+    reminders: isCount,
+    reminderDelayDays: isCount,
+    dedupWindowDays: isCount,
+    maxProductsPerRequest: isCount,
+    consentMode: memberOf<ReviewsProfileV1["requestPolicy"]["consentMode"]>({
+      subscribed_only: true,
+      existing_customer_optout: true,
+    }),
+    excludedProductIds: isStringArray,
+    senderName: isNullableString,
+    senderDomain: isNullableString,
+    postalAddress: isNullableString,
+    senderAdapter: isSenderAdapter,
+  }),
+  widgets: shape<ReviewsProfileV1["widgets"]>({
+    defaultSort: oneOf("most_recent" satisfies ReviewsProfileV1["widgets"]["defaultSort"]),
+    pageSize: isCount,
+    showVerifiedBadge: isBoolean,
+    showPhotos: isBoolean,
+    richSnippetsProductJsonLd: isBoolean,
+    richSnippetsStoreReviewsJsonLd: oneOf(
+      false satisfies ReviewsProfileV1["widgets"]["richSnippetsStoreReviewsJsonLd"],
+    ),
+    metafieldSyncEnabled: isBoolean,
+  }),
+  checkoutCro: isCheckoutCroConfig,
+});
+
+/** Rejects a well-formed response that describes a different review than the one requested. */
+function sameReview<T>(reviewId: string, value: T, ids: (value: T) => readonly string[]): T {
+  if (ids(value).some((id) => !sameId(id, reviewId))) {
+    throw new ReviewsAdminApiError(
+      200,
+      "invalid_response",
+      "The API returned a different review than the one requested.",
+    );
+  }
+  return value;
 }
 
 function query(options: Readonly<Record<string, string | number | undefined>> = {}): string {
@@ -320,10 +1414,16 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
   const doFetch = config.fetchImpl ?? ((input, init) => fetch(input, init));
   const seg = pathSegment;
 
+  /**
+   * Sends one JSON request. A success must carry a JSON body matching `valid`; an empty 204 is
+   * accepted only with `allowNoContent`, and then resolves `null`.
+   */
   async function call<T>(
     method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
+    valid: Shape,
     body?: unknown,
+    options: { readonly allowNoContent?: boolean } = {},
   ): Promise<T> {
     const extra = config.getHeaders ? await config.getHeaders() : {};
     const headers: Record<string, string> = { accept: "application/json", ...extra };
@@ -334,33 +1434,53 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     }
     const res = await doFetch(`${base}${path}`, init);
     const text = await res.text();
-    let parsed: unknown = null;
-    if (text) {
+    if (res.ok) {
+      if (res.status === 204 && options.allowNoContent) return null as T;
+      const invalid = (message: string) =>
+        new ReviewsAdminApiError(res.status, "invalid_response", message);
+      if (!text) throw invalid("The API returned an empty response.");
+      let parsed: unknown;
       try {
         parsed = JSON.parse(text, reviveDates);
       } catch {
-        parsed = null;
+        throw invalid("The API returned an invalid response.");
       }
+      if (!valid(parsed)) throw invalid("The API returned an unexpected response.");
+      return parsed as T;
     }
-    if (!res.ok) {
-      const code =
-        isRecord(parsed) && typeof parsed.error === "string" ? parsed.error : "http_error";
-      const detail = isRecord(parsed) ? parsed.detail : undefined;
-      throw new ReviewsAdminApiError(
-        res.status,
-        code,
-        `Archway Reviews admin API ${method} ${path} responded ${res.status} (${code})`,
-        detail,
-      );
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text, reviveDates) : null;
+    } catch {
+      // Non-JSON error body
     }
-    return parsed as T;
+    // Config v1 routes nest the error as `{ error: { code, message, details } }`.
+    const failure = isRecord(parsed) ? parsed.error : undefined;
+    const nested = isRecord(failure) ? failure : undefined;
+    const code =
+      typeof failure === "string"
+        ? failure
+        : typeof nested?.code === "string"
+          ? nested.code
+          : "http_error";
+    const detail = isRecord(parsed) ? (parsed.detail ?? nested?.details) : undefined;
+    throw new ReviewsAdminApiError(
+      res.status,
+      code,
+      `Archway Reviews admin API ${method} ${path} responded ${res.status} (${code})`,
+      detail,
+    );
   }
 
   return {
     async getModerationQueue() {
       const res = await call<
         readonly ModerationItem[] | { readonly items: readonly ModerationItem[] }
-      >("GET", "/v1/admin/moderation/queue");
+      >(
+        "GET",
+        "/v1/admin/moderation/queue",
+        anyOf(arrayOf(isModerationItem), listOf("items", isModerationItem)),
+      );
       return "items" in res ? res.items : res;
     },
     async getModerationAlerts(options = {}) {
@@ -370,24 +1490,356 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           limit: options.limit,
           activeOnly: options.activeOnly === undefined ? undefined : String(options.activeOnly),
         })}`,
+        listOf("alerts", isAlert),
       );
       return res.alerts;
     },
-    decideReview: (reviewId, input) =>
-      call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/decide`, input),
-    moderateReviewMedia: (reviewId, mediaId, action) =>
-      call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/media/${seg(mediaId)}/decide`, {
-        action,
+    getModerationItem: async (reviewId) =>
+      sameReview(
+        reviewId,
+        await call<ModerationItem>(
+          "GET",
+          `/v1/admin/moderation/items/${seg(reviewId)}`,
+          isModerationItem,
+        ),
+        (item) => [item.review.id],
+      ),
+    listDecidedReviews: (options = {}) =>
+      call(
+        "GET",
+        `/v1/admin/reviews${query({
+          state: options.state,
+          productId: options.productId,
+          rating: options.rating,
+          search: options.search,
+          limit: options.limit,
+          offset: options.offset,
+        })}`,
+        pageOf(isDecidedListItem, DECIDED_PAGE),
+      ),
+    getDecidedReview: async (reviewId) =>
+      sameReview(
+        reviewId,
+        await call<AdminDecidedReview>(
+          "GET",
+          `/v1/admin/reviews/${seg(reviewId)}`,
+          isDecidedReview,
+        ),
+        (review) => [review.id, review.decision.reviewId],
+      ),
+    listReviewReplies: (reviewId, page = {}) =>
+      call(
+        "GET",
+        `/v1/admin/reviews/${seg(reviewId)}/replies${query(page)}`,
+        pageOf(isReviewReply, REPLY_PAGE),
+      ),
+    getReviewTimeline: async (reviewId) =>
+      sameReview(
+        reviewId,
+        await call<AdminReviewTimeline>(
+          "GET",
+          `/v1/admin/reviews/${seg(reviewId)}/timeline`,
+          isTimeline,
+        ),
+        (timeline) => [
+          timeline.reviewId,
+          ...timeline.entries.flatMap((entry) =>
+            entry.kind === "decision" ? [entry.decision.reviewId] : [],
+          ),
+        ],
+      ),
+    setReviewAffiliation: (reviewId, input) =>
+      call("POST", `/v1/admin/reviews/${seg(reviewId)}/affiliation`, isAffiliationResult, input),
+    getIntegrityReport: (options = {}) =>
+      call(
+        "GET",
+        `/v1/admin/integrity${query({ from: options.from, to: options.to })}`,
+        isIntegrityReport,
+      ),
+    getSetupStatus: () => call("GET", "/v1/admin/setup", isAdminSetupStatus),
+    issueIncentive: (reviewId) =>
+      call("POST", `/v1/admin/incentives/issue/${seg(reviewId)}`, isIssueResult),
+    async listWebhookDeliveries(options = {}) {
+      const res = await call<{ readonly deliveries: readonly AdminOutboundWebhookDelivery[] }>(
+        "GET",
+        `/v1/admin/outbound-webhooks/deliveries${query({
+          endpointId: options.endpointId,
+          limit: options.limit,
+        })}`,
+        listOf("deliveries", isWebhookDelivery),
+      );
+      return res.deliveries;
+    },
+    // Group keys and Shopify GIDs may hold slashes the BFF refuses in paths, so both travel
+    // in the body or query.
+    addProductGroupMember: (groupKey, input) =>
+      call("POST", "/v1/admin/product-groups/members", isProductGroup, { groupKey, ...input }),
+    removeProductGroupMember: (groupKey, productId) =>
+      call(
+        "DELETE",
+        `/v1/admin/product-groups/members${query({ groupKey, productId })}`,
+        shape<Result<"removeProductGroupMember">>({ removed: isBoolean }),
+      ),
+    createProductGroupShare: (groupKey, input) =>
+      call("POST", "/v1/admin/product-groups/shares", isShare, { groupKey, ...input }),
+    revokeProductGroupShare: (groupKey, shareId) =>
+      call(
+        "DELETE",
+        `/v1/admin/product-groups/shares/${seg(shareId)}${query({ groupKey })}`,
+        isRevoked,
+      ),
+    async listIncomingShares() {
+      const res = await call<{ readonly shares: readonly AdminProductGroupShare[] }>(
+        "GET",
+        "/v1/admin/product-groups/incoming-shares",
+        listOf("shares", isShare),
+      );
+      return res.shares;
+    },
+    acceptIncomingShare: (shareId) =>
+      call("POST", `/v1/admin/product-groups/incoming-shares/${seg(shareId)}/accept`, isShare),
+    revokeIncomingShare: (shareId) =>
+      call("DELETE", `/v1/admin/product-groups/incoming-shares/${seg(shareId)}`, isRevoked),
+    async listFeedStatus() {
+      const res = await call<{
+        readonly channels: Readonly<Record<SyndicationChannel, AdminFeedChannelStatus>>;
+      }>(
+        "GET",
+        "/v1/admin/feeds",
+        shape<{ readonly channels: unknown }>({
+          channels: shape<Result<"listFeedStatus">>({
+            google_v2_4: isFeedStatus,
+            meta_commerce: isFeedStatus,
+            tiktok_shop: isFeedStatus,
+            retail_syndication: isFeedStatus,
+          }),
+        }),
+      );
+      return res.channels;
+    },
+    async listSyndicationTargets() {
+      const res = await call<{ readonly targets: readonly AdminSyndicationTarget[] }>(
+        "GET",
+        "/v1/admin/syndication/targets",
+        listOf("targets", isSyndicationTarget),
+      );
+      return res.targets;
+    },
+    async upsertSyndicationTarget(input) {
+      const res = await call<{ readonly target: AdminSyndicationTarget }>(
+        "PUT",
+        "/v1/admin/syndication/targets",
+        isTargetEnvelope,
+        input,
+      );
+      return res.target;
+    },
+    async disableSyndicationTarget(targetId, expectedUpdatedAt) {
+      const res = await call<{ readonly target: AdminSyndicationTarget }>(
+        "POST",
+        `/v1/admin/syndication/targets/${seg(targetId)}/disable`,
+        isTargetEnvelope,
+        { expectedUpdatedAt },
+      );
+      return res.target;
+    },
+    async listSyndicationDeliveries(options = {}) {
+      const res = await call<{ readonly deliveries: readonly AdminSyndicationDelivery[] }>(
+        "GET",
+        `/v1/admin/syndication/deliveries${query({
+          targetId: options.targetId,
+          status: options.status,
+          limit: options.limit,
+        })}`,
+        listOf("deliveries", isSyndicationDelivery),
+      );
+      return res.deliveries;
+    },
+    enqueueSyndicationDelivery: (input) =>
+      call(
+        "POST",
+        "/v1/admin/syndication/deliveries",
+        shape<AdminSyndicationEnqueueResult>({
+          deliveryId: isId,
+          duplicate: isBoolean,
+          reviewCount: isCount,
+          payloadSha256: isId,
+        }),
+        input,
+      ),
+    dispatchSyndicationDeliveries: (options) =>
+      call(
+        "POST",
+        "/v1/admin/syndication/deliveries/dispatch",
+        shape<AdminSyndicationDispatchReport>({
+          claimed: isCount,
+          delivered: isCount,
+          retried: isCount,
+          deadLettered: isCount,
+        }),
+        options?.limit === undefined ? undefined : { limit: options.limit },
+      ),
+    getGsrEligibility: () =>
+      call(
+        "GET",
+        "/v1/admin/syndication/gsr-eligibility",
+        shape<AdminGsrEligibility>({
+          eligible: isBoolean,
+          reviewCount12m: isCount,
+          averageRating: nullable(isNumber),
+          issues: isStringArray,
+        }),
+      ),
+    syncShopApp: (input) =>
+      call(
+        "POST",
+        "/v1/admin/shop-app/sync",
+        shape<AdminShopAppSyncResult>({
+          productId: isId,
+          reviewCount: isCount,
+          skipped: optional(oneOf(true)),
+        }),
+        input,
+      ),
+    ingestShopApp: (input) =>
+      call(
+        "POST",
+        "/v1/admin/shop-app/ingest",
+        shape<AdminShopAppIngestSummary>({
+          imported: isCount,
+          skippedTombstoned: isCount,
+          skippedDuplicate: isCount,
+          invalid: isCount,
+        }),
+        input,
+      ),
+    getConfigSchema: () =>
+      call(
+        "GET",
+        "/v1/config/schema.json",
+        shape<{ readonly $id: unknown; readonly type: unknown; readonly properties: unknown }>({
+          $id: isId,
+          type: oneOf("object"),
+          properties: isRecord,
+        }),
+      ),
+    getMcpManifest: () =>
+      call(
+        "GET",
+        "/mcp/manifest",
+        shape<AdminMcpManifest>({
+          schema: oneOf("archway.mcp.v1"),
+          server: shape<AdminMcpManifest["server"]>({
+            name: isString,
+            version: isString,
+            configSchema: optional(isString),
+          }),
+          endpoints: recordOf(isString),
+          resources: arrayOf(
+            shape<AdminMcpManifest["resources"][number]>({
+              uri: isString,
+              name: isString,
+              mimeType: isString,
+            }),
+          ),
+          tools: arrayOf(
+            shape<AdminMcpManifest["tools"][number]>({
+              name: isId,
+              description: isString,
+              readOnly: isBoolean,
+              approvalRequired: isBoolean,
+              personOnly: isBoolean,
+              inputSchema: isRecord,
+            }),
+          ),
+        }),
+      ),
+    exportConfigV1: () =>
+      call(
+        "GET",
+        "/v1/config/export",
+        shape<AdminConfigExport>({
+          revision: isId,
+          content_sha256: isSha256Hex,
+          config: isConfigDocument,
+          redacted_sections: optional(arrayOf(isRedactedConfigSection)),
+        }),
+      ),
+    validateConfigV1: (doc, options = {}) =>
+      call(
+        "POST",
+        "/v1/config/validate",
+        shape<AdminConfigValidation>({
+          valid: isBoolean,
+          adapted_from: isNullableString,
+          issues: arrayOf(isConfigIssue),
+          warnings: arrayOf(isConfigIssue),
+          canonical: nullable(isConfigDocument),
+          revision: isNullableString,
+          content_sha256: nullable(isSha256Hex),
+          specified_sections: arrayOf(isConfigSection),
+        }),
+        {
+          config: doc,
+          ...(options.overlay === undefined ? {} : { overlay: options.overlay }),
+        },
+      ),
+    diffConfigV1: (doc, options = {}) =>
+      call("POST", "/v1/config/diff", isConfigPlan, {
+        config: doc,
+        ...(options.overlay === undefined ? {} : { overlay: options.overlay }),
+        ...(options.prune === undefined ? {} : { prune: options.prune }),
       }),
+    applyConfigV1: (input) =>
+      call(
+        "POST",
+        "/v1/config/apply",
+        shape<AdminConfigApplyReceipt>({
+          schema: isConfigSchema,
+          schema_version: isConfigSchemaVersion,
+          adapted_from: isNullableString,
+          dry_run: isBoolean,
+          applied: isBoolean,
+          idempotent_replay: isBoolean,
+          revision: isString,
+          before_revision: isString,
+          after_revision: isString,
+          content_sha256: isSha256Hex,
+          plan: isConfigPlan,
+          config: isConfigDocument,
+          rollback_snapshot: isConfigDocument,
+        }),
+        {
+          config: input.config,
+          ...(input.overlay === undefined ? {} : { overlay: input.overlay }),
+          ...(input.dryRun === undefined ? {} : { dry_run: input.dryRun }),
+          ...(input.prune === undefined ? {} : { prune: input.prune }),
+          ...(input.expectedRevision === undefined
+            ? {}
+            : { expected_revision: input.expectedRevision }),
+          ...(input.planHash === undefined ? {} : { plan_hash: input.planHash }),
+          ...(input.idempotencyKey === undefined ? {} : { idempotency_key: input.idempotencyKey }),
+        },
+      ),
+    decideReview: (reviewId, input) =>
+      call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/decide`, isDecisionRecord, input),
+    moderateReviewMedia: (reviewId, mediaId, action) =>
+      call(
+        "POST",
+        `/v1/admin/moderation/items/${seg(reviewId)}/media/${seg(mediaId)}/decide`,
+        isMedia,
+        { action },
+      ),
     getModerationMediaPreviewUrl: (reviewId, mediaId) =>
       `${base}/v1/admin/moderation/items/${seg(reviewId)}/media/${seg(mediaId)}`,
-    async fetchModerationMediaPreview(reviewId, mediaId) {
+    async fetchModerationMediaPreview(reviewId, mediaId, options = {}) {
       const path = `/v1/admin/moderation/items/${seg(reviewId)}/media/${seg(mediaId)}`;
       const extra = config.getHeaders ? await config.getHeaders() : {};
       const res = await doFetch(`${base}${path}`, {
         method: "GET",
         headers: extra,
         redirect: "error",
+        ...(options.signal ? { signal: options.signal } : {}),
       });
       if (!res.ok) {
         let code = "http_error";
@@ -414,23 +1866,72 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       };
     },
     postReply: (reviewId, input) =>
-      call("POST", `/v1/admin/reviews/${seg(reviewId)}/replies`, input),
-    listQaQueue: (options) => call("GET", `/v1/admin/qa/questions${query(options)}`),
+      call("POST", `/v1/admin/reviews/${seg(reviewId)}/replies`, isReply, input),
+    listQaQueue: (options) =>
+      call("GET", `/v1/admin/qa/questions${query(options)}`, arrayOf(isQuestion)),
     moderateQuestion: (questionId, state) =>
-      call("POST", `/v1/admin/qa/questions/${seg(questionId)}/moderate`, { state }),
+      call("POST", `/v1/admin/qa/questions/${seg(questionId)}/moderate`, isQuestion, { state }),
     answerQuestion: (questionId, input) =>
-      call("POST", `/v1/admin/qa/questions/${seg(questionId)}/answers`, input),
+      call(
+        "POST",
+        `/v1/admin/qa/questions/${seg(questionId)}/answers`,
+        shape<AdminQaAnswer>({
+          id: isId,
+          authorKind: memberOf<AdminQaAnswer["authorKind"]>({
+            merchant: true,
+            verified_buyer: true,
+          }),
+          authorDisplayName: isNullableString,
+          body: isString,
+          createdAt: isDate,
+        }),
+        input,
+      ),
     setReviewAttributes: (reviewId, attributes) =>
-      call("PUT", `/v1/admin/reviews/${seg(reviewId)}/attributes`, { attributes }),
-    generateAiSummary: (productId) =>
-      call("POST", `/v1/admin/ai/products/${seg(productId)}/summary`),
-    draftAiReply: (reviewId) => call("POST", `/v1/admin/ai/reviews/${seg(reviewId)}/draft-reply`),
-    getIncentiveProgram: () => call("GET", "/v1/admin/incentives/program"),
-    updateIncentiveProgram: (program) => call("PUT", "/v1/admin/incentives/program", program),
+      call("PUT", `/v1/admin/reviews/${seg(reviewId)}/attributes`, arrayOf(isAttribute), {
+        attributes,
+      }),
+    generateAiSummary: (productId, options) =>
+      call(
+        "POST",
+        "/v1/admin/ai/summary",
+        shape<AdminAiSummary>({
+          summaryText: isString,
+          positiveThemes: isStringArray,
+          criticalThemes: isStringArray,
+          modelId: isString,
+          productId: isId,
+          sourceReviewCount: isCount,
+          minRatingSeen: isRating,
+          maxRatingSeen: isRating,
+          inputHash: isString,
+          generatedAt: isDate,
+        }),
+        { productId, ...(options?.force === undefined ? {} : { force: options.force }) },
+      ),
+    draftAiReply: (reviewId) =>
+      call(
+        "POST",
+        `/v1/admin/ai/reviews/${seg(reviewId)}/draft-reply`,
+        shape<AdminAiReplyDraft>({
+          draftBody: isId,
+          lint: shape<ReplyLintResult>({
+            clean: isBoolean,
+            hits: arrayOf(
+              shape<ReplyLintResult["hits"][number]>({ rule: isReplyLintRule, match: isString }),
+            ),
+          }),
+          requiresHumanApproval: oneOf(true),
+        }),
+      ),
+    getIncentiveProgram: () => call("GET", "/v1/admin/incentives/program", isIncentiveProgram),
+    updateIncentiveProgram: (program) =>
+      call("PUT", "/v1/admin/incentives/program", isIncentiveProgram, program),
     async listIncentiveIssuances(options) {
       const res = await call<{ readonly issuances: readonly AdminIncentiveIssuance[] }>(
         "GET",
         `/v1/admin/incentives/issuances${query(options)}`,
+        listOf("issuances", isListedIssuance),
       );
       return res.issuances;
     },
@@ -438,44 +1939,122 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       const res = await call<{ readonly endpoints: readonly AdminOutboundWebhookEndpoint[] }>(
         "GET",
         "/v1/admin/outbound-webhooks",
+        listOf("endpoints", isWebhookEndpoint),
       );
       return res.endpoints;
     },
-    createOutboundWebhook: (input) => call("POST", "/v1/admin/outbound-webhooks", input),
+    createOutboundWebhook: (input) =>
+      call(
+        "POST",
+        "/v1/admin/outbound-webhooks",
+        shape<Result<"createOutboundWebhook">>({
+          endpoint: isWebhookEndpoint,
+          signingSecret: isId,
+        }),
+        input,
+      ),
     deleteOutboundWebhook: (endpointId) =>
-      call("DELETE", `/v1/admin/outbound-webhooks/${seg(endpointId)}`),
-    getBillingSubscription: () => call("GET", "/v1/admin/billing/subscription"),
-    createBillingSubscription: (input) => call("POST", "/v1/admin/billing/subscribe", input),
-    getRequestHealth: () => call("GET", "/v1/admin/requests/health"),
+      call(
+        "DELETE",
+        `/v1/admin/outbound-webhooks/${seg(endpointId)}`,
+        shape<Result<"deleteOutboundWebhook">>({ deleted: oneOf(true) }),
+        undefined,
+        { allowNoContent: true },
+      ),
+    getBillingSubscription: () => call("GET", "/v1/admin/billing/subscription", isBillingSnapshot),
+    createBillingSubscription: (input) =>
+      call(
+        "POST",
+        "/v1/admin/billing/subscribe",
+        shape<Result<"createBillingSubscription">>({
+          confirmationUrl: isId,
+          subscription: isSubscription,
+        }),
+        input,
+      ),
+    getRequestHealth: () =>
+      call(
+        "GET",
+        "/v1/admin/requests/health",
+        shape<RequestHealthSnapshot>({
+          byState: recordOf(isCount),
+          byExitReason: recordOf(isCount),
+        }),
+      ),
     async listExperiments() {
       const res = await call<{ readonly experiments: readonly CheckoutCroExperimentConfig[] }>(
         "GET",
         "/v1/admin/experiments",
+        (value) => isRecord(value) && isCheckoutExperimentList(value.experiments),
       );
       return res.experiments;
     },
     getExperimentLift: (experimentId) =>
-      call("GET", `/v1/admin/experiments/${seg(experimentId)}/report`),
+      call("GET", `/v1/admin/experiments/${seg(experimentId)}/report`, isLiftReport),
     // Matches src/api/checkout-blocks.ts: POST /v1/admin/experiments/rollup.
-    refreshExperimentRollups: () => call("POST", "/v1/admin/experiments/rollup"),
-    runImport: (input) => call("POST", "/v1/admin/imports", input),
+    refreshExperimentRollups: () =>
+      call(
+        "POST",
+        "/v1/admin/experiments/rollup",
+        shape<Result<"refreshExperimentRollups">>({ upsertedRows: isCount }),
+      ),
+    runImport: (input) => call("POST", "/v1/admin/imports", isImportReport, input),
     async listProductGroups() {
       const res = await call<{ readonly groups: readonly ProductGroup[] }>(
         "GET",
         "/v1/admin/product-groups",
+        listOf("groups", isProductGroup),
       );
       return res.groups;
     },
-    upsertProductGroup: (input) => call("POST", "/v1/admin/product-groups", input),
-    rotateFeedToken: (channel) => call("POST", `/v1/admin/feeds/${seg(channel)}/rotate`),
-    exportProfile: () => call("GET", "/v1/admin/profile"),
+    upsertProductGroup: (input) => call("POST", "/v1/admin/product-groups", isProductGroup, input),
+    rotateFeedToken: (channel) =>
+      call(
+        "POST",
+        `/v1/admin/feeds/${seg(channel)}/rotate`,
+        shape<FeedTokenRotation>({
+          channel: isSyndicationChannelValue,
+          token: isId,
+          path: optional(isString),
+        }),
+      ),
+    exportProfile: () =>
+      call(
+        "GET",
+        "/v1/admin/profile",
+        shape<ProfileExport>({ tenantId: isId, version: isVersion, profile: isProfile }),
+      ),
     // Matches src/api/admin-profile.ts: POST /v1/admin/profile/diff with `{ proposal }`.
-    planProfile: (profile) => call("POST", "/v1/admin/profile/diff", { proposal: profile }),
+    planProfile: (profile) =>
+      call(
+        "POST",
+        "/v1/admin/profile/diff",
+        shape<ProfilePlan>({
+          tenantId: isId,
+          baseVersion: isVersion,
+          planHash: isId,
+          changes: arrayOf(
+            shape<ProfilePlan["changes"][number]>({
+              path: isString,
+              op: isProfileChangeOp,
+              before: isUnknown,
+              after: isUnknown,
+            }),
+          ),
+          desired: isProfile,
+        }),
+        { proposal: profile },
+      ),
     applyProfile: (input) =>
-      call("POST", "/v1/admin/profile/apply", {
-        proposal: input.profile,
-        expectedVersion: input.expectedVersion,
-        planHash: input.planHash,
-      }),
+      call(
+        "POST",
+        "/v1/admin/profile/apply",
+        shape<ProfileApplyResult>({ version: isVersion, changed: isBoolean }),
+        {
+          proposal: input.profile,
+          expectedVersion: input.expectedVersion,
+          planHash: input.planHash,
+        },
+      ),
   };
 }

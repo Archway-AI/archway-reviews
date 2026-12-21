@@ -284,9 +284,9 @@ export async function updateOutboundWebhookForConfig(
     readonly secretReplacement?: { readonly ciphertext: string; readonly keyId: string };
   },
   now: Date,
-): Promise<void> {
+): Promise<boolean> {
   if (input.secretReplacement) {
-    await db.query(
+    const result = await db.query(
       `update outbound_webhook_endpoint
        set config_key = $3, url = $4, topics = $5, enabled = $6, signing_secret_ref = $7,
            signing_secret_enc = $8, signing_secret_key_id = $9, updated_at = $10
@@ -304,8 +304,9 @@ export async function updateOutboundWebhookForConfig(
         now,
       ],
     );
+    return result.rowCount === 1;
   } else {
-    await db.query(
+    const result = await db.query(
       `update outbound_webhook_endpoint
        set config_key = $3, url = $4, topics = $5, enabled = $6, signing_secret_ref = $7,
            updated_at = $8
@@ -321,6 +322,7 @@ export async function updateOutboundWebhookForConfig(
         now,
       ],
     );
+    return result.rowCount === 1;
   }
 }
 
@@ -390,7 +392,8 @@ export async function upsertRetailSyndicationTargetForConfig(
          then retail_syndication_target.credential_tag else excluded.credential_tag end,
        credential_secret_ref = excluded.credential_secret_ref,
        enabled = excluded.enabled,
-       updated_at = excluded.updated_at`,
+       updated_at = greatest(excluded.updated_at,
+         retail_syndication_target.updated_at + interval '1 millisecond')`,
     [
       input.id,
       tenantId,

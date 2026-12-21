@@ -1,0 +1,346 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { REASON_INFO, REJECTION_REASONS } from "../../../src/domain/reasons.ts";
+import type { ModerationItem } from "../../../src/domain/views.ts";
+import type { ReviewsAdminClient } from "../src/client.ts";
+import { STUDIO_ROUTES, type StudioLocation } from "../src/studio/routes.ts";
+import { StudioProvider, type StudioRuntime } from "../src/studio/runtime.tsx";
+import { SAMPLE_STORE, type StudioSession } from "../src/studio/session.ts";
+import {
+  allowedEvidenceKinds,
+  AiSummaryCard,
+  BlindQueueList,
+  buildEvidence,
+  DecidedList,
+  decidedReviewsKey,
+  evidenceContext,
+  evidenceIssue,
+  EvidenceForm,
+  INITIAL_DECIDED_FILTERS,
+  moderationAlertsKey,
+  moderationQueueKey,
+  qaQueueKey,
+  QuestionList,
+  ReviewsView,
+  selectableFlags,
+} from "../src/studio/views/ReviewsView.tsx";
+
+const queueItems: readonly ModerationItem[] = [
+  {
+    review: {
+      id: "rev-1",
+      subjectKind: "product",
+      productId: "sku-pour-over-kettle",
+      authorDisplayName: "Jordan",
+      state: "pending",
+      submittedAt: new Date("2026-12-01T12:00:00Z"),
+      pending: {
+        n: 2,
+        title: "Spout drips",
+        body: "Call me at 555 0100 about the kettle.",
+        submittedAt: new Date("2026-12-01T12:00:00Z"),
+        screening: "flagged",
+        flags: [{ id: "flag-1", check: "personal_info", span: "555 0100", status: "open" }],
+      },
+      media: [{ id: "media-1", kind: "image", status: "pending", width: 640, height: 480 }],
+    },
+    published: { n: 1, title: "Lovely kettle", body: "Pours well." },
+  },
+  {
+    review: {
+      id: "rev-2",
+      subjectKind: "product",
+      productId: "sku-walnut-tray",
+      authorDisplayName: null,
+      state: "pending",
+      submittedAt: new Date("2026-12-02T12:00:00Z"),
+      pending: {
+        n: 1,
+        title: null,
+        body: "Sturdy tray.",
+        submittedAt: new Date("2026-12-02T12:00:00Z"),
+        screening: "clean",
+        flags: [],
+      },
+    },
+    published: null,
+  },
+];
+
+describe("blind queue", () => {
+  const html = renderToStaticMarkup(
+    <BlindQueueList items={queueItems} onPublish={() => undefined} onReject={() => undefined} />,
+  );
+
+  it("shows no stars, rating attributes, or rating words", () => {
+    expect(html).not.toContain("<svg");
+    expect(html).not.toContain("data-rating");
+    expect(html).not.toMatch(/[1-5]\s*(★|stars?)/i);
+    expect(html.toLowerCase()).not.toContain("rating");
+  });
+
+  it("shows flags, the published comparison, and decision buttons", () => {
+    expect(html).toContain("Personal information: Needs a look");
+    expect(html).toContain("Currently published");
+    expect(html).toContain("Pending edit");
+    expect(html).toContain("Publish");
+    expect(html).toContain("Reject…");
+    expect(html).toContain("Preview media");
+    expect(html).toContain("Reject media");
+  });
+
+  it("shows the empty state", () => {
+    expect(renderToStaticMarkup(<BlindQueueList items={[]} />)).toContain("Queue clear.");
+  });
+});
+
+describe("evidence rules", () => {
+  const flags = [
+    { id: "f-open", check: "personal_info" as const, status: "open" as const },
+    { id: "f-cleared", check: "personal_info" as const, status: "cleared" as const },
+    { id: "f-spam", check: "spam_links" as const, status: "open" as const },
+  ];
+  const context = evidenceContext("Spout drips", "It leaks at the seam.", flags);
+
+  it("blocks a note under 20 characters and accepts a valid one", () => {
+    expect(evidenceIssue("fake", { kind: "note", text: "too short" }, context)).toMatch(
+      /20 characters/,
+    );
+    expect(
+      evidenceIssue(
+        "fake",
+        { kind: "note", text: "Same wording as three other reviews today." },
+        context,
+      ),
+    ).toBeNull();
+  });
+
+  it("blocks a quote that is not in the review", () => {
+    expect(evidenceIssue("confidential", { kind: "span", quote: "not there" }, context)).toMatch(
+      /word for word/,
+    );
+    expect(
+      evidenceIssue("confidential", { kind: "span", quote: "leaks at the seam" }, context),
+    ).toBeNull();
+  });
+
+  it("requires an open flag that matches the reason", () => {
+    expect(evidenceIssue("personal_info", { kind: "flag", flagId: "" }, context)).toMatch(
+      /Choose a screening flag/,
+    );
+    expect(evidenceIssue("personal_info", { kind: "flag", flagId: "f-cleared" }, context)).toMatch(
+      /cleared/,
+    );
+    expect(evidenceIssue("personal_info", { kind: "flag", flagId: "f-spam" }, context)).toMatch(
+      /doesn't match/,
+    );
+    expect(evidenceIssue("personal_info", { kind: "flag", flagId: "f-open" }, context)).toBeNull();
+  });
+
+  it("offers a flag kind only for reasons that accept flags", () => {
+    for (const reason of REJECTION_REASONS) {
+      expect(allowedEvidenceKinds(reason).includes("flag")).toBe(
+        REASON_INFO[reason].flagChecks.length > 0,
+      );
+    }
+    expect(allowedEvidenceKinds("unrelated")).toEqual(["span"]);
+    expect(selectableFlags("personal_info", flags).map((flag) => flag.id)).toEqual(["f-open"]);
+  });
+
+  it("builds the evidence shape the server expects", () => {
+    expect(buildEvidence("note", { flagId: "", quote: "", note: "x" })).toEqual({
+      kind: "note",
+      text: "x",
+    });
+  });
+
+  it("renders the form with the submit button disabled until valid", () => {
+    const html = renderToStaticMarkup(
+      <EvidenceForm
+        open
+        onOpenChange={() => undefined}
+        title="Reject"
+        description=""
+        submitLabel="Reject review"
+        reviewTitle={null}
+        reviewBody="Body"
+        flags={[]}
+        pending={false}
+        onSubmit={() => undefined}
+      />,
+    );
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>Reject review<\/button>/);
+    expect(html).toContain("Abusive or obscene language");
+  });
+});
+
+const decidedItem = {
+  id: "rev-9",
+  subjectKind: "product" as const,
+  productId: "sku-ceramic-mug-12oz",
+  authorDisplayName: "Sam",
+  state: "published" as const,
+  verifiedBuyer: true,
+  affiliation: "none" as const,
+  incentiveDisclosed: false,
+  submittedAt: new Date("2026-11-20T12:00:00Z"),
+  revisionN: 1,
+  rating: 4,
+  title: "Great mug",
+  body: "Keeps coffee warm.",
+  decision: {
+    id: "dec-1",
+    kind: "publish" as const,
+    reason: null,
+    at: new Date("2026-11-21T18:00:00Z"),
+    actorRole: "lead",
+  },
+  replyCount: 0,
+  mediaCount: 0,
+  attributes: [],
+  flags: [],
+};
+
+function runtime(tab: string): StudioRuntime {
+  const session: StudioSession = {
+    storeName: SAMPLE_STORE.name,
+    storeDomain: SAMPLE_STORE.domain,
+    timezone: SAMPLE_STORE.timezone,
+    stores: [SAMPLE_STORE],
+    peerApps: [],
+    consoleUrl: null,
+    mode: "sample",
+    embedded: false,
+    shopifyEmbedded: false,
+    shopifyApiKey: null,
+    operator: { name: "Alex Doe", initials: "AD" },
+    publicKey: null,
+    publicApiUrl: null,
+    oidc: null,
+    checkoutAllowedOrigins: ["https://api.reviews.archwayai.com"],
+    customerAccountAllowedOrigins: ["https://api.reviews.archwayai.com"],
+  };
+  const location: StudioLocation = { route: "reviews", tab, focus: false, embedded: false };
+  return {
+    client: {} as unknown as ReviewsAdminClient,
+    session,
+    location,
+    navigate: () => undefined,
+    setTab: () => undefined,
+    setFocus: () => undefined,
+    notify: () => undefined,
+    confirmedSteps: new Set(),
+    setStepConfirmed: () => undefined,
+    revision: 0,
+    invalidate: () => undefined,
+  };
+}
+
+describe("decided reviews", () => {
+  it("shows stars in the decided list", () => {
+    const html = renderToStaticMarkup(
+      <DecidedList items={[decidedItem]} formatTime={() => "Nov 21, 2026"} />,
+    );
+    expect(html).toContain('data-rating="4"');
+    expect(html).toContain("Great mug");
+    expect(html).toContain("Published");
+  });
+
+  it("renders the decided tab with preloaded data and no queue data", () => {
+    const preload = new Map<string, unknown>([
+      [
+        decidedReviewsKey(INITIAL_DECIDED_FILTERS),
+        { items: [decidedItem], total: 11, limit: 10, offset: 0 },
+      ],
+    ]);
+    const html = renderToStaticMarkup(
+      <StudioProvider runtime={runtime("published")} preload={preload}>
+        <ReviewsView />
+      </StudioProvider>,
+    );
+    expect(html).toContain("Showing 1–1 of 11");
+    expect(html).toContain("Previous");
+    expect(html).toContain("Next");
+    expect(html).toContain('data-rating="4"');
+    expect(html).toContain("overflow-x-auto");
+  });
+
+  it("renders the blind queue tab with no stars even beside decided data", () => {
+    const preload = new Map<string, unknown>([
+      [moderationQueueKey(), queueItems],
+      [moderationAlertsKey(true), []],
+    ]);
+    const html = renderToStaticMarkup(
+      <StudioProvider runtime={runtime("queue")} preload={preload}>
+        <ReviewsView />
+      </StudioProvider>,
+    );
+    expect(html).toContain('data-queue-item="rev-1"');
+    expect(html).toContain("Active only");
+    expect(html).not.toContain("data-rating");
+  });
+});
+
+describe("questions and AI", () => {
+  it("renders the Q&A tab and summary controls", () => {
+    const preload = new Map<string, unknown>([
+      [
+        qaQueueKey("all", ""),
+        [
+          {
+            id: "q-1",
+            productId: "sku-walnut-tray",
+            authorDisplayName: "Pat",
+            body: "Is it food safe?",
+            state: "published",
+            submittedAt: new Date("2026-12-03T12:00:00Z"),
+            publishedAt: new Date("2026-12-03T13:00:00Z"),
+          },
+        ],
+      ],
+    ]);
+    const html = renderToStaticMarkup(
+      <StudioProvider runtime={runtime("qa")} preload={preload}>
+        <ReviewsView />
+      </StudioProvider>,
+    );
+    expect(html).toContain("Is it food safe?");
+    expect(html).toContain("Post answer");
+    expect(html).toContain("Generate summary");
+    expect(html).toContain("AI-written text can be wrong");
+  });
+
+  it("shows balanced themes and the review range", () => {
+    const html = renderToStaticMarkup(
+      <AiSummaryCard
+        productId="sku-pour-over-kettle"
+        summary={{
+          productId: "sku-pour-over-kettle",
+          summaryText: "Buyers like the pour and dislike the handle heat.",
+          positiveThemes: ["Steady pour"],
+          criticalThemes: ["Hot handle"],
+          modelId: "m",
+          sourceReviewCount: 6,
+          minRatingSeen: 2,
+          maxRatingSeen: 5,
+          inputHash: "h",
+          generatedAt: new Date("2026-12-04T00:00:00Z"),
+        }}
+      />,
+    );
+    expect(html).toContain("Steady pour");
+    expect(html).toContain("Hot handle");
+    expect(html).toContain("Based on 6 reviews (ratings 2–5)");
+    expect(html).toContain("Regenerate");
+  });
+
+  it("lists questions without crashing on an empty list", () => {
+    expect(renderToStaticMarkup(<QuestionList questions={[]} formatTime={() => "—"} />)).toContain(
+      "No questions here",
+    );
+  });
+});
+
+it("uses the route's tab ids", () => {
+  expect(STUDIO_ROUTES.reviews.tabs.map((tab) => tab.id)).toEqual(["queue", "published", "qa"]);
+});

@@ -3,6 +3,7 @@ import { requireSyndicationChannel, type GetEntitlements } from "../domain/billi
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isSyndicationChannel } from "../domain/syndication-feed.ts";
+import { parseStrictIsoTimestamp } from "../domain/strict-iso-timestamp.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { HostAdapterError } from "../service/host-rating-adapters.ts";
 import {
@@ -99,8 +100,8 @@ function errorResponse(error: unknown): Response {
 /**
  * Person-only admin routes for Wave 9b retail syndication and Shop App sync:
  * - GET  /v1/admin/syndication/targets
- * - PUT  /v1/admin/syndication/targets                       (credential never returned)
- * - POST /v1/admin/syndication/targets/:targetId/disable
+ * - PUT  /v1/admin/syndication/targets                       (credential never returned; `createOnly` refuses an existing partner)
+ * - POST /v1/admin/syndication/targets/:targetId/disable    ({ expectedUpdatedAt })
  * - GET  /v1/admin/syndication/deliveries?targetId=&status=&limit=
  * - POST /v1/admin/syndication/deliveries                    (201 new, 200 duplicate batchKey)
  * - POST /v1/admin/syndication/deliveries/dispatch           ({ limit? })
@@ -144,13 +145,30 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
           if (typeof body.channel === "string" && isSyndicationChannel(body.channel)) {
             requireSyndicationChannel(await deps.getEntitlements?.(tenantId), body.channel);
           }
-          return jsonResponse(200, { target: await matched.service.upsertTarget(tenantId, body) });
-        case "disable":
+          if (body.createOnly !== undefined && typeof body.createOnly !== "boolean") {
+            throw new ReviewError("invalid_command");
+          }
+          return jsonResponse(200, {
+            target: await matched.service.upsertTarget(tenantId, body, {
+              createOnly: body.createOnly === true,
+            }),
+          });
+        case "disable": {
           requireLead(actor);
           if (!isUuid(matched.targetId)) throw new ReviewError("not_found");
+          if (typeof body.expectedUpdatedAt !== "string") {
+            throw new ReviewError("invalid_command", { field: "expectedUpdatedAt" });
+          }
+          const expectedUpdatedAt = parseStrictIsoTimestamp(body.expectedUpdatedAt);
+          if (expectedUpdatedAt === null) {
+            throw new ReviewError("invalid_command", { field: "expectedUpdatedAt" });
+          }
           return jsonResponse(200, {
-            target: await matched.service.disableTarget(tenantId, matched.targetId),
+            target: await matched.service.disableTarget(tenantId, matched.targetId, {
+              expectedUpdatedAt,
+            }),
           });
+        }
         case "deliveries": {
           if (request.method === "GET") {
             const targetId = url.searchParams.get("targetId");

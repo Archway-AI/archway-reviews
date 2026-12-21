@@ -1,0 +1,95 @@
+@import "tailwindcss";
+@import "@archwayai/ui/tailwind.css";
+@import "@archwayai/ui/styles.css";
+@import "@archwayai/ui/shell.css";
+@import "@fontsource-variable/instrument-sans";
+@import "@fontsource-variable/geist-mono";
+
+@source "../../node_modules/@archwayai/ui/dist";
+
+@theme {
+  --font-sans: "Instrument Sans Variable", "Instrument Sans", sans-serif;
+  --font-mono: "Geist Mono Variable", "Geist Mono", monospace;
+}
+
+[data-ds-surface="app"] {
+  --font-sans: "Instrument Sans Variable", "Instrument Sans", sans-serif;
+  --font-mono: "Geist Mono Variable", "Geist Mono", monospace;
+  --ds-font-sans: var(--font-sans);
+  --ds-font-display: var(--font-sans);
+  --ds-font-mono: var(--font-mono);
+  --ds-ground: #f8f7f5;
+  --ds-background: #f8f7f5;
+  --ds-rail: #f3f2ef;
+  --ds-surface: #f3f2ef;
+  --ds-card: #ffffff;
+  --ds-subtle: #f0f0ed;
+  --ds-hover: #eae8e3;
+  --ds-foreground: #1c1917;
+  --ds-muted: #57534e;
+  --ds-dim: #78716c;
+  --ds-accent: #0f766e;
+  --ds-accent-soft: #eef9f7;
+  --ds-success: #156032;
+  --ds-success-soft: #ecf6ef;
+  --ds-warning: #8a4b08;
+  --ds-warning-soft: #fdf4e5;
+  --ds-danger: #b42318;
+  --ds-danger-soft: #fdf0ef;
+}
+
+[data-ds-surface="app"][data-ds-mode="dark"] {
+  --ds-ground: #09090b;
+  --ds-background: #09090b;
+  --ds-rail: #111114;
+  --ds-surface: #111114;
+  --ds-card: #16161a;
+  --ds-subtle: #1c1c21;
+  --ds-hover: #24242b;
+  --ds-foreground: #fafaf9;
+  --ds-muted: #d4d4d8;
+  --ds-dim: #a1a1aa;
+  --ds-accent: #5eead4;
+  --ds-brand: #5eead4;
+  --ds-on-brand: #09090b;
+  --ds-accent-soft: rgb(94 234 212 / 14%);
+  --ds-success: #86efac;
+  --ds-success-soft: rgb(134 239 172 / 14%);
+  --ds-warning: #fcd34d;
+  --ds-warning-soft: rgb(252 211 77 / 14%);
+  --ds-danger: #fda4af;
+  --ds-danger-soft: rgb(253 164 175 / 14%);
+}
+
+html,
+body {
+  max-width: 100%;
+  overflow-x: hidden;
+  background: var(--ds-ground);
+  color: var(--ds-foreground);
+  font-family: var(--font-sans);
+}
+
+[data-kpi],
+[data-kpi] *,
+table {
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+.archway-shell {
+  background: var(--ds-ground);
+}
+
+@media (min-width: 768px) {
+  .archway-shell[data-embedded="true"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .archway-shell[data-embedded="true"] .archway-shell__header,
+  .archway-shell[data-embedded="true"] .archway-shell__content {
+    grid-column: 1;
+  }
+  .archway-shell .archway-shell__panel {
+    background: var(--ds-rail);
+  }
+}

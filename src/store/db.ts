@@ -52,6 +52,30 @@ export async function withTenantTransaction<T>(
   );
 }
 
+/**
+ * Runs a read-only tenant transaction under `REPEATABLE READ` isolation so multi-table reads see
+ * one consistent MVCC snapshot without blocking behind writers holding exclusive locks.
+ */
+export async function withRepeatableReadTenantTransaction<T>(
+  pool: pg.Pool,
+  tenantId: string,
+  fn: (db: Db) => Promise<T>,
+): Promise<T> {
+  const db = await pool.connect();
+  try {
+    await db.query("begin isolation level repeatable read, read only");
+    await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
+    const result = await fn(db);
+    await db.query("commit");
+    return result;
+  } catch (error) {
+    await db.query("rollback").catch(() => {});
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+
 export function isPgError(error: unknown, code: string): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === code;
 }

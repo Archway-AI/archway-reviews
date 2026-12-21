@@ -1,0 +1,171 @@
+export interface StudioTab {
+  readonly id: string;
+  readonly label: string;
+}
+
+export interface StudioRoute {
+  readonly id: StudioRouteId;
+  readonly path: string;
+  readonly label: string;
+  readonly tabs: readonly StudioTab[];
+}
+
+export const STUDIO_ROUTE_IDS = [
+  "overview",
+  "reviews",
+  "widgets",
+  "collect",
+  "cro",
+  "catalog",
+  "activity",
+  "settings",
+] as const;
+export type StudioRouteId = (typeof STUDIO_ROUTE_IDS)[number];
+
+export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
+  overview: { id: "overview", path: "/", label: "Overview", tabs: [] },
+  reviews: {
+    id: "reviews",
+    path: "/reviews",
+    label: "Reviews",
+    tabs: [
+      { id: "queue", label: "Blind queue" },
+      { id: "published", label: "Published & decided" },
+      { id: "qa", label: "Q&A & AI" },
+    ],
+  },
+  widgets: { id: "widgets", path: "/widgets", label: "Widgets", tabs: [] },
+  collect: {
+    id: "collect",
+    path: "/collect",
+    label: "Requests",
+    tabs: [
+      { id: "requests", label: "Request schedule" },
+      { id: "incentives", label: "Incentives" },
+    ],
+  },
+  cro: {
+    id: "cro",
+    path: "/cro",
+    label: "Checkout CRO",
+    tabs: [
+      { id: "experiments", label: "Experiments & lift" },
+      { id: "blocks", label: "Checkout blocks & setup" },
+    ],
+  },
+  catalog: {
+    id: "catalog",
+    path: "/catalog",
+    label: "Syndication",
+    tabs: [
+      { id: "importers", label: "Importers" },
+      { id: "groups", label: "Product groups" },
+      { id: "syndication", label: "Feeds & retail" },
+    ],
+  },
+  activity: { id: "activity", path: "/activity", label: "Activity log", tabs: [] },
+  settings: {
+    id: "settings",
+    path: "/settings",
+    label: "Settings",
+    tabs: [
+      { id: "setup", label: "Storefront & setup" },
+      { id: "moderation", label: "Moderation policy" },
+      { id: "integrations", label: "Integrations" },
+      { id: "billing", label: "Billing" },
+      { id: "config", label: "Advanced config" },
+    ],
+  },
+};
+
+/** The rail order: product routes, then the utility routes below the separator. */
+export const PRIMARY_ROUTE_IDS = [
+  "overview",
+  "reviews",
+  "widgets",
+  "collect",
+  "cro",
+  "catalog",
+] as const satisfies readonly StudioRouteId[];
+export const UTILITY_ROUTE_IDS = [
+  "activity",
+  "settings",
+] as const satisfies readonly StudioRouteId[];
+
+/** Console deep links from the previous single-page admin keep working. */
+export const LEGACY_ROUTE_ALIASES: Readonly<
+  Record<string, { readonly route: StudioRouteId; readonly tab?: string }>
+> = {
+  overview: { route: "overview" },
+  moderation: { route: "reviews", tab: "queue" },
+  replies: { route: "reviews", tab: "published" },
+  qa: { route: "reviews", tab: "qa" },
+  ai: { route: "reviews", tab: "qa" },
+  requests: { route: "collect", tab: "requests" },
+  incentives: { route: "collect", tab: "incentives" },
+  importers: { route: "catalog", tab: "importers" },
+  groups: { route: "catalog", tab: "groups" },
+  feeds: { route: "catalog", tab: "syndication" },
+  integrations: { route: "settings", tab: "integrations" },
+  profile: { route: "settings", tab: "config" },
+};
+
+export interface StudioLocation {
+  readonly route: StudioRouteId;
+  /** A tab id valid for `route`, or null for the route's first tab. */
+  readonly tab: string | null;
+  readonly focus: boolean;
+  readonly embedded: boolean;
+}
+
+const ROUTE_BY_PATH = new Map(Object.values(STUDIO_ROUTES).map((r) => [r.path, r.id]));
+
+function validTab(route: StudioRouteId, tab: string | null | undefined): string | null {
+  if (!tab) return null;
+  return STUDIO_ROUTES[route].tabs.some((t) => t.id === tab) ? tab : null;
+}
+
+/**
+ * Resolves a browser location to a Studio route. Canonical paths win, then legacy path aliases,
+ * then a legacy `#section` fragment on the root path. Anything else opens the Overview.
+ */
+export function resolveStudioLocation(pathname: string, search = "", hash = ""): StudioLocation {
+  const params = new URLSearchParams(search);
+  const embedded = params.get("embedded") === "1";
+  const focus = params.get("focus") === "1";
+  const path = pathname.length > 1 ? pathname.replace(/\/+$/, "") || "/" : pathname || "/";
+  const canonical = ROUTE_BY_PATH.get(path);
+  if (canonical) {
+    const fragment = path === "/" && hash.startsWith("#") ? hash.slice(1) : "";
+    const alias = fragment ? LEGACY_ROUTE_ALIASES[fragment] : undefined;
+    if (alias) return { route: alias.route, tab: alias.tab ?? null, focus, embedded };
+    return { route: canonical, tab: validTab(canonical, params.get("tab")), focus, embedded };
+  }
+  const alias = Object.hasOwn(LEGACY_ROUTE_ALIASES, path.slice(1))
+    ? LEGACY_ROUTE_ALIASES[path.slice(1)]
+    : undefined;
+  if (alias) return { route: alias.route, tab: alias.tab ?? null, focus, embedded };
+  return { route: "overview", tab: null, focus, embedded };
+}
+
+/** Builds an in-app href. Embedded mode keeps `?embedded=1` so the host frame stays chrome-free. */
+export function studioHref(
+  route: StudioRouteId,
+  options: {
+    readonly tab?: string | null;
+    readonly focus?: boolean;
+    readonly embedded?: boolean;
+  } = {},
+): string {
+  const params = new URLSearchParams();
+  const tab = validTab(route, options.tab);
+  if (tab) params.set("tab", tab);
+  if (options.focus) params.set("focus", "1");
+  if (options.embedded) params.set("embedded", "1");
+  const query = params.toString();
+  return `${STUDIO_ROUTES[route].path}${query ? `?${query}` : ""}`;
+}
+
+export function activeTab(location: StudioLocation): string | null {
+  return location.tab ?? STUDIO_ROUTES[location.route].tabs[0]?.id ?? null;
+}

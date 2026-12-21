@@ -65,4 +65,5 @@ export interface ModerationAlertRecord {
   readonly deadlineDays: number;
   readonly policyVersion: number;
   readonly triggeredAt: Date;
+  readonly active: boolean;
 }

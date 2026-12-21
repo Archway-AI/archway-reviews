@@ -1,0 +1,436 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import type { ReactNode } from "react";
+import { describe, expect, it, vi } from "vitest";
+import { OUTBOUND_WEBHOOK_TOPICS } from "../../../src/domain/outbound-webhooks.ts";
+import type { ReviewsConfigDiffPlan } from "../../../src/domain/config-v1.ts";
+import type { ProfileChange } from "../../../src/domain/reviews-profile.ts";
+import type { AdminBillingSnapshot, AdminSetupStatus, ReviewsAdminClient } from "../src/client.ts";
+import { StudioProvider, type StudioRuntime } from "../src/studio/runtime.tsx";
+import type { StudioLocation } from "../src/studio/routes.ts";
+import { sampleStudioSession, type StudioSession } from "../src/studio/session.ts";
+import { type ManualSetupStep, setupProgress } from "../src/studio/setup.ts";
+import { SAMPLE_MODE_COPY } from "../src/studio/ui.tsx";
+import {
+  metafieldCoverage,
+  OverviewKpiGrid,
+  OverviewView,
+} from "../src/studio/views/OverviewView.tsx";
+import { SetupChecklist, SetupChecklistCard } from "../src/studio/views/SetupChecklist.tsx";
+import { SettingsView } from "../src/studio/views/SettingsView.tsx";
+import { BillingSummary, ConfirmationLink } from "../src/studio/views/settings/BillingPanel.tsx";
+import { ConfigDiffView, parseConfigText } from "../src/studio/views/settings/ConfigPanel.tsx";
+import {
+  FLOW_TRIGGERS,
+  IntegrationsPanel,
+  WEBHOOK_TOPICS,
+  WebhookSecretBanner,
+  webhookUrlError,
+} from "../src/studio/views/settings/IntegrationsPanel.tsx";
+import {
+  describeProfileChange,
+  ModerationPanel,
+} from "../src/studio/views/settings/ModerationPanel.tsx";
+
+const API_KEY = "client-id-123";
+
+function status(overrides: Partial<AdminSetupStatus> = {}): AdminSetupStatus {
+  return {
+    tenantId: "00000000-0000-4000-8000-000000000001",
+    publicKey: "pk_sample_fieldwork",
+    host: {
+      kind: "shopify",
+      shopDomain: "fieldwork-goods.myshopify.com",
+      storefrontBaseUrl: "https://fieldworkgoods.example.com",
+      deployment: null,
+      connected: true,
+    },
+    metafieldSync: {
+      enabled: true,
+      syncedProducts: 3,
+      pendingProducts: 1,
+      failedProducts: 0,
+      lastSyncedAt: new Date("2026-03-04T18:00:00.000Z"),
+    },
+    requests: {
+      enabled: true,
+      senderAdapter: "capture",
+      senderConfigured: true,
+      delayBasis: "delivered",
+      delayDays: 7,
+    },
+    publishPolicy: { autoPublishClean: false, decisionSlaHours: 48, deadlineDays: 14 },
+    counts: {
+      pendingModeration: 4,
+      activeAlerts: 1,
+      publishedReviews: 120,
+      decidedReviews: 9,
+      pendingQuestions: 2,
+      productGroups: 1,
+      runningExperiments: 2,
+      outboundWebhooks: 1,
+      retailTargets: 0,
+    },
+    shopifyExtensions: {
+      appEmbed: "reviews-core",
+      starRatingBlock: "star-rating",
+      productReviewsBlock: "reviews",
+      checkoutBlock: "archway-checkout-social-proof",
+      customerAccountBlock: "archway-order-reviews",
+    },
+    ...overrides,
+  };
+}
+
+const noop = () => undefined;
+
+const BOTH_CONFIRMED: ReadonlySet<ManualSetupStep> = new Set(["app_embed", "theme_blocks"]);
+
+function runtime(
+  options: {
+    readonly session?: Partial<StudioSession>;
+    readonly location?: Partial<StudioLocation>;
+    readonly confirmed?: ReadonlySet<ManualSetupStep>;
+  } = {},
+): StudioRuntime {
+  return {
+    client: {} as ReviewsAdminClient,
+    session: sampleStudioSession({ shopifyApiKey: API_KEY, ...options.session }),
+    location: { route: "overview", tab: null, focus: false, embedded: false, ...options.location },
+    navigate: vi.fn(),
+    setTab: vi.fn(),
+    setFocus: vi.fn(),
+    notify: vi.fn(),
+    confirmedSteps: options.confirmed ?? new Set(),
+    setStepConfirmed: vi.fn(),
+    revision: 0,
+    invalidate: vi.fn(),
+  };
+}
+
+function render(node: ReactNode, preload: [string, unknown][] = [], rt: StudioRuntime = runtime()) {
+  return renderToStaticMarkup(
+    <StudioProvider runtime={rt} preload={new Map(preload)}>
+      {node}
+    </StudioProvider>,
+  );
+}
+
+describe("SetupChecklistCard", () => {
+  const progress = setupProgress(status(), new Set(), API_KEY);
+
+  it("shows progress and theme editor deep links that open in a new tab", () => {
+    const html = render(
+      <SetupChecklistCard progress={progress} onToggleManual={noop} onOpenRoute={noop} />,
+    );
+    expect(html).toContain("4 of 6 done");
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('aria-valuenow="4"');
+    expect(html).toContain('aria-valuemax="6"');
+    expect(html).toContain(`activateAppId=${API_KEY}/reviews-core`);
+    expect(html).toContain(`addAppBlockId=${API_KEY}/star-rating`);
+    expect(html).toContain(`addAppBlockId=${API_KEY}/reviews&amp;target=mainSection`);
+    expect(html.match(/target="_blank" rel="noopener noreferrer"/g)).toHaveLength(3);
+    expect(html).toContain("Mark as done");
+  });
+
+  it("offers Mark as not done once a theme step is confirmed", () => {
+    const done = setupProgress(status(), BOTH_CONFIRMED, API_KEY);
+    const html = render(
+      <SetupChecklistCard progress={done} onToggleManual={noop} onOpenRoute={noop} />,
+    );
+    expect(html).toContain("Mark as not done");
+    expect(html).toContain("6 of 6 done");
+    expect(html).toContain("All set");
+  });
+
+  it("renders nothing in the Overview variant at 6/6 but still renders in Settings", () => {
+    const rt = runtime({ confirmed: BOTH_CONFIRMED });
+    const preload: [string, unknown][] = [["getSetupStatus", status()]];
+    expect(render(<SetupChecklist variant="overview" />, preload, rt)).toBe("");
+    const settings = render(<SetupChecklist variant="settings" />, preload, rt);
+    expect(settings).toContain("All set");
+    expect(settings).toContain("6 of 6 done");
+  });
+
+  it("shows the Overview checklist while setup is unfinished", () => {
+    const html = render(<SetupChecklist variant="overview" />, [["getSetupStatus", status()]]);
+    expect(html).toContain("4 of 6 done");
+    expect(html).toContain("Go to Widgets");
+  });
+});
+
+describe("Overview", () => {
+  it("renders five KPI cards with tabular numbers and no monospace", () => {
+    const html = render(<OverviewKpiGrid status={status()} />);
+    expect(html.match(/data-kpi=""/g)).toHaveLength(5);
+    expect(html).toContain("75%");
+    expect(html).toContain("tabular-nums");
+    expect(html).not.toContain("font-mono");
+    expect(html).toContain("grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5");
+  });
+
+  it("shows an honest dash with a reason when a value is missing", () => {
+    const empty = render(<OverviewKpiGrid status={null} />);
+    expect(empty.match(/data-kpi=""/g)).toHaveLength(5);
+    expect(empty.match(/data-unavailable="true"/g)).toHaveLength(5);
+    expect(empty).toContain("—");
+    const noProducts = render(
+      <OverviewKpiGrid
+        status={status({
+          metafieldSync: {
+            enabled: true,
+            syncedProducts: 0,
+            pendingProducts: 0,
+            failedProducts: 0,
+            lastSyncedAt: null,
+          },
+        })}
+      />,
+    );
+    expect(noProducts).toContain("No products synced yet");
+    expect(noProducts.match(/data-unavailable="true"/g)).toHaveLength(1);
+  });
+
+  it("computes coverage from synced over synced, pending and failed", () => {
+    const sync = {
+      enabled: true,
+      syncedProducts: 1,
+      pendingProducts: 1,
+      failedProducts: 1,
+      lastSyncedAt: null,
+    };
+    expect(metafieldCoverage(sync)?.percent).toBe(33);
+    expect(metafieldCoverage({ ...sync, enabled: false })).toBeNull();
+  });
+
+  it("shows the sample banner copy, the rating-blind pulse card and quick jumps", () => {
+    const html = render(<OverviewView />, [["getSetupStatus", status()]]);
+    expect(SAMPLE_MODE_COPY).toBe(
+      "Sample data mode. No customer emails or live storefront changes will happen.",
+    );
+    expect(html).toContain(SAMPLE_MODE_COPY);
+    expect(html).toContain("Moderators decide without seeing star ratings.");
+    expect(html).toContain("Every rating from 1 to 5 is published if it meets the policy.");
+    expect(html).toContain("48 hours");
+    expect(html).toContain("14 days");
+    for (const label of ["Open blind queue", "Answer questions", "View activity"])
+      expect(html).toContain(label);
+    expect(html).not.toContain("font-mono");
+  });
+
+  it("hides the sample banner in live mode", () => {
+    const html = render(
+      <OverviewView />,
+      [["getSetupStatus", status()]],
+      runtime({ session: { mode: "live" } }),
+    );
+    expect(html).not.toContain(SAMPLE_MODE_COPY);
+  });
+});
+
+describe("Settings", () => {
+  it("lists the five tabs and the connected store summary", () => {
+    const rt = runtime({ location: { route: "settings", tab: "setup" } });
+    const html = render(<SettingsView />, [["getSetupStatus", status()]], rt);
+    for (const label of [
+      "Storefront &amp; setup",
+      "Moderation policy",
+      "Integrations",
+      "Billing",
+      "Advanced config",
+    ])
+      expect(html).toContain(label);
+    expect(html).toContain("fieldwork-goods.myshopify.com");
+    expect(html).toContain("Connected store");
+    expect(html).not.toContain("Go to Storefront");
+  });
+
+  it("renders the moderation policy editor from the exported profile", () => {
+    const profile = {
+      tenantId: "00000000-0000-4000-8000-000000000001",
+      version: 3,
+      profile: {
+        publishPolicy: {
+          checks: { profanity: true, personal_info: true, spam_links: false, duplicate: true },
+          auto_publish_clean: false,
+          decision_sla_hours: 48,
+          deadline_days: 14,
+        },
+      },
+    };
+    const html = render(<ModerationPanel />, [["exportProfile", profile]]);
+    expect(html).toContain("Decision target (hours)");
+    expect(html).toContain('value="48"');
+    expect(html).toContain("Spam links");
+    expect(html).toContain("Review changes");
+    expect(html).toContain("integrity audit");
+  });
+
+  it("describes a profile change in plain language", () => {
+    const change: ProfileChange = {
+      path: "publishPolicy.decision_sla_hours",
+      op: "change",
+      before: 48,
+      after: 24,
+    };
+    expect(describeProfileChange(change)).toBe("Decision target (hours): 48 → 24");
+    expect(
+      describeProfileChange({
+        path: "publishPolicy.auto_publish_clean",
+        op: "change",
+        before: false,
+        after: true,
+      }),
+    ).toBe("Auto-publish clean reviews: off → on");
+  });
+});
+
+describe("Integrations", () => {
+  it("keeps the webhook topic list equal to the backend catalog", () => {
+    expect([...WEBHOOK_TOPICS]).toEqual([...OUTBOUND_WEBHOOK_TOPICS]);
+    expect(WEBHOOK_TOPICS).toHaveLength(11);
+  });
+
+  it("validates endpoint addresses inline", () => {
+    expect(webhookUrlError("")).not.toBeNull();
+    expect(webhookUrlError("http://hooks.fieldworkgoods.example.com")).toMatch(/https/);
+    expect(webhookUrlError("https://u:p@hooks.fieldworkgoods.example.com")).toMatch(/username/);
+    expect(webhookUrlError("https://hooks.fieldworkgoods.example.com/reviews")).toBeNull();
+  });
+
+  it("reveals the signing secret once, with a copy field and a dismiss button", () => {
+    const html = render(
+      <WebhookSecretBanner
+        url="https://hooks.fieldworkgoods.example.com/reviews"
+        secret="whsec_demo_secret_value"
+        onDismiss={() => undefined}
+      />,
+    );
+    expect(html.match(/whsec_demo_secret_value/g)).toHaveLength(1);
+    expect(html).toContain("shown again");
+    expect(html).toContain("Copy");
+  });
+
+  it("does not render a secret on a fresh page load, and lists endpoints, topics and Flow triggers", () => {
+    const endpoint = {
+      id: "wh_1",
+      url: "https://hooks.fieldworkgoods.example.com/reviews",
+      topics: ["review.published"],
+      enabled: true,
+      createdAt: new Date("2026-03-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-03-01T00:00:00.000Z"),
+    };
+    const html = render(<IntegrationsPanel />, [
+      ["listOutboundWebhooks", [endpoint]],
+      ['listWebhookDeliveries:{"limit":25}', []],
+      [
+        "getMcpManifest",
+        {
+          schema: "archway.mcp.v1",
+          server: { name: "archway-reviews", version: "1.0.0" },
+          endpoints: { rpc: "/mcp" },
+          resources: [],
+          tools: [
+            {
+              name: "list_reviews",
+              description: "List reviews.",
+              readOnly: true,
+              approvalRequired: false,
+              personOnly: false,
+              inputSchema: {},
+            },
+          ],
+        },
+      ],
+    ]);
+    expect(html).not.toContain("data-webhook-secret");
+    expect(html).toContain("hooks.fieldworkgoods.example.com/reviews");
+    for (const topic of WEBHOOK_TOPICS) expect(html).toContain(`>${topic}<`);
+    expect(FLOW_TRIGGERS).toHaveLength(4);
+    for (const trigger of FLOW_TRIGGERS) expect(html).toContain(trigger.name);
+    expect(html).toContain("View technical details");
+    expect(html).toContain("list_reviews");
+  });
+});
+
+const snapshot = (inGracePeriod: boolean): AdminBillingSnapshot => ({
+  subscription: {
+    planTier: "growth",
+    billingInterval: "monthly",
+    status: inGracePeriod ? "past_due" : "active",
+    externalSubscriptionId: null,
+    monthlyOrderLimit: 5000,
+    currentPeriodEnd: new Date("2026-04-01T12:00:00.000Z"),
+    updatedAt: null,
+  },
+  entitlements: {
+    planTier: "growth",
+    status: inGracePeriod ? "past_due" : "active",
+    active: true,
+    inGracePeriod,
+    monthlyOrderLimit: 5000,
+    capabilities: {
+      checkoutCro: true,
+      productGroups: true,
+      qaAndAi: false,
+      outboundWebhooks: true,
+      mcpAccess: false,
+      videoReviews: false,
+      incentiveCoupons: true,
+      syndicationChannels: [],
+    },
+  },
+});
+
+describe("Billing", () => {
+  it("shows a grace-period banner only when the plan is in grace", () => {
+    const grace = render(<BillingSummary snapshot={snapshot(true)} />);
+    expect(grace).toContain("data-billing-grace");
+    expect(grace).toContain("Your payment is past due.");
+    expect(grace).toContain("5,000");
+    expect(grace).toContain("Apr 1, 2026");
+    expect(render(<BillingSummary snapshot={snapshot(false)} />)).not.toContain(
+      "data-billing-grace",
+    );
+  });
+
+  it("shows the confirmation link top-level in embedded mode and hides unsafe links", () => {
+    const embedded = render(<ConfirmationLink url="https://admin.shopify.com/charge/1" topLevel />);
+    expect(embedded).toContain("Confirm the charge in Shopify");
+    expect(embedded).toContain('target="_top"');
+    expect(embedded).toContain('rel="noopener noreferrer"');
+    expect(
+      render(<ConfirmationLink url="https://admin.shopify.com/charge/1" topLevel={false} />),
+    ).not.toContain("target=");
+    expect(render(<ConfirmationLink url="http://admin.shopify.com/charge/1" topLevel />)).toBe("");
+    expect(render(<ConfirmationLink url="javascript:alert(1)" topLevel />)).toBe("");
+  });
+});
+
+describe("Advanced config", () => {
+  it("reports JSON errors with a line number", () => {
+    const parsed = parseConfigText('{\n  "schema": "archway.reviews.config.v1",\n  oops\n}');
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) expect(parsed.message).toMatch(/^Line 3, column \d+:/);
+    expect(parseConfigText('{"a":1}')).toEqual({ ok: true, value: { a: 1 } });
+  });
+
+  it("keeps hashes inside technical details and lists changes in plain language", () => {
+    const plan = {
+      plan_hash: "hash-abc",
+      base_revision: "rev-1",
+      has_changes: true,
+      risk: { level: "high", reasons: ["Turns off a screening check."] },
+      operations: [
+        { resource: "publish_policy", action: "update", before: {}, after: {} },
+        { resource: "widgets", action: "unchanged", before: {}, after: {} },
+      ],
+      unmanaged: ["incentive_program"],
+    } as unknown as ReviewsConfigDiffPlan;
+    const html = render(<ConfigDiffView plan={plan} />);
+    expect(html).toContain("High risk");
+    expect(html).toContain("Change: publish policy");
+    expect(html).not.toContain("Unchanged: widgets");
+    expect(html.indexOf("View technical details")).toBeLessThan(html.indexOf("hash-abc"));
+  });
+});

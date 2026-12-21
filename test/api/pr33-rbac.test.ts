@@ -220,7 +220,10 @@ describe("PR33 lead-only RBAC on privileged tenant mutations over PostgreSQL", (
       leadStatus: 200,
       setup: async (tenantId) => {
         const target = await deps.retailSyndicationDelivery.upsertTarget(tenantId, TARGET);
-        return { path: `/v1/admin/syndication/targets/${target.id}/disable`, body: {} };
+        return {
+          path: `/v1/admin/syndication/targets/${target.id}/disable`,
+          body: { expectedUpdatedAt: target.updatedAt.toISOString() },
+        };
       },
     },
     {

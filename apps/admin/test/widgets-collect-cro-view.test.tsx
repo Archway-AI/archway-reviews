@@ -1,0 +1,353 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_REVIEWS_PROFILE,
+  type CheckoutCroBlockSpec,
+  type ProfileExport,
+  type RequestPolicyConfig,
+  type StaticCheckoutBlockEntry,
+  type WidgetsConfig,
+} from "../../../src/domain/reviews-profile.ts";
+import type { ReviewsAdminClient } from "../src/client.ts";
+import type { AdminIncentiveProgram } from "../src/client.ts";
+import { StudioProvider, type StudioRuntime } from "../src/studio/runtime.tsx";
+import type { StudioRouteId } from "../src/studio/routes.ts";
+import { sampleStudioSession } from "../src/studio/session.ts";
+import { ApplyApproval } from "../src/studio/ui.tsx";
+import {
+  CollectView,
+  EQUAL_REWARD_NOTICE,
+  validateIncentive,
+} from "../src/studio/views/CollectView.tsx";
+import { CroView, experimentLiftKey, groupBlocksBySlot } from "../src/studio/views/CroView.tsx";
+import { hasErrors, isHostname, validateRequestPolicy } from "../src/studio/views/profile-edit.tsx";
+import { WidgetPreview, WidgetsView } from "../src/studio/views/WidgetsView.tsx";
+import { setupStatus } from "./setup-fixture.ts";
+
+const widgets: WidgetsConfig = { ...DEFAULT_REVIEWS_PROFILE.widgets };
+
+function runtime(route: StudioRouteId, tab: string | null = null, focus = false): StudioRuntime {
+  return {
+    client: {} as ReviewsAdminClient,
+    session: sampleStudioSession(),
+    location: { route, tab, focus, embedded: false },
+    navigate: () => {},
+    setTab: () => {},
+    setFocus: () => {},
+    notify: () => {},
+    confirmedSteps: new Set(),
+    setStepConfirmed: () => {},
+    revision: 0,
+    invalidate: () => {},
+  };
+}
+
+const count = (html: string, needle: string) => html.split(needle).length - 1;
+
+const policy: RequestPolicyConfig = {
+  ...DEFAULT_REVIEWS_PROFILE.requestPolicy,
+  senderName: "Fieldwork Goods",
+  senderDomain: "mail.fieldworkgoods.example.com",
+  postalAddress: "100 Prairie Way, Chicago, IL 60601",
+};
+
+function block(
+  id: string,
+  slot: StaticCheckoutBlockEntry["slot"],
+  spec: CheckoutCroBlockSpec,
+): StaticCheckoutBlockEntry {
+  return { id, slot, order: 0, enabled: true, block: spec };
+}
+
+const exported = (overrides: Partial<ProfileExport["profile"]> = {}): ProfileExport => ({
+  tenantId: "00000000-0000-4000-8000-000000000001",
+  version: 3,
+  profile: { ...DEFAULT_REVIEWS_PROFILE, ...overrides },
+});
+
+const setup = setupStatus({ host: { storefrontBaseUrl: null } });
+
+describe("WidgetPreview", () => {
+  it("hides the verified badge when it is switched off", () => {
+    const on = renderToStaticMarkup(
+      <WidgetPreview widgets={widgets} device="desktop" surface="reviews" />,
+    );
+    const off = renderToStaticMarkup(
+      <WidgetPreview
+        widgets={{ ...widgets, showVerifiedBadge: false }}
+        device="desktop"
+        surface="reviews"
+      />,
+    );
+    expect(on).toContain("data-preview-verified");
+    expect(off).not.toContain("data-preview-verified");
+  });
+
+  it("limits the shown reviews to the page size and keeps the critical review", () => {
+    const html = renderToStaticMarkup(
+      <WidgetPreview widgets={{ ...widgets, pageSize: 3 }} device="desktop" surface="reviews" />,
+    );
+    expect(count(html, "data-preview-review=")).toBe(3);
+    expect(html).toContain('data-rating="2"');
+    expect(html).toContain("Showing 3 of 6 reviews");
+  });
+
+  it("hides photos when switched off", () => {
+    const withPhotos = renderToStaticMarkup(
+      <WidgetPreview widgets={widgets} device="desktop" surface="reviews" />,
+    );
+    const without = renderToStaticMarkup(
+      <WidgetPreview
+        widgets={{ ...widgets, showPhotos: false }}
+        device="desktop"
+        surface="reviews"
+      />,
+    );
+    expect(withPhotos).toContain("data-preview-photo");
+    expect(without).not.toContain("data-preview-photo");
+  });
+
+  it("shows AI themes, buyer attributes and both device frames side by side", () => {
+    const html = renderToStaticMarkup(
+      <WidgetPreview widgets={widgets} device="side_by_side" surface="reviews" />,
+    );
+    expect(html).toContain("Handle gets warm");
+    expect(html).toContain("True to size");
+    expect(html).toContain('data-preview-frame="mobile"');
+    expect(html).toContain('data-preview-frame="desktop"');
+    expect(html).toContain("min-w-0");
+  });
+});
+
+describe("WidgetsView", () => {
+  const preload = new Map<string, unknown>([
+    ["exportProfile", exported()],
+    ["getSetupStatus", setup],
+  ]);
+  const html = renderToStaticMarkup(
+    <StudioProvider runtime={runtime("widgets")} preload={preload}>
+      <WidgetsView />
+    </StudioProvider>,
+  );
+
+  it("renders compliance indicators and device and focus controls", () => {
+    expect(html).toContain("Sort order locked to most recent (FTC 16 CFR 465)");
+    expect(html).toContain("Store review rich snippets off (Google policy)");
+    expect(html).toContain("Focus mode");
+    for (const label of ["Desktop", "Mobile", "Side by side"]) expect(html).toContain(label);
+    expect(html).toContain('aria-pressed="true"');
+  });
+
+  it("gives theme editor links, the customer account URL and the embed snippet", () => {
+    expect(html).toContain("fieldwork-goods.myshopify.com/admin/themes/current/editor");
+    expect(html).toContain("archway-order-reviews");
+    expect(html).toContain("https://reviews.fieldworkgoods.example.com");
+    expect(html).not.toContain("/v1/customer-account/orders");
+    expect(html).not.toContain("{orderId}");
+    expect(html).toContain("api_base_url");
+    expect(html).toContain("pk_sample_fieldwork");
+  });
+
+  it("widens the preview column in focus mode", () => {
+    const focused = renderToStaticMarkup(
+      <StudioProvider runtime={runtime("widgets", null, true)} preload={preload}>
+        <WidgetsView />
+      </StudioProvider>,
+    );
+    expect(focused).toContain("lg:grid-cols-[minmax(0,1fr)_minmax(0,3fr)]");
+  });
+});
+
+describe("approval prompt", () => {
+  it("names the store, domain and timezone", () => {
+    const html = renderToStaticMarkup(
+      <StudioProvider runtime={runtime("widgets")}>
+        <ApplyApproval summary="Apply" onApprove={() => {}} />
+      </StudioProvider>,
+    );
+    expect(html).toContain("Fieldwork Goods");
+    expect(html).toContain("fieldworkgoods.example.com");
+    expect(html).toContain("America/Chicago");
+    expect(html).toContain("Approve and apply");
+  });
+});
+
+describe("request policy validation", () => {
+  it("accepts a complete policy", () => {
+    expect(hasErrors(validateRequestPolicy({ ...policy, enabled: true }))).toBe(false);
+  });
+
+  it("rejects a sender domain that is not a hostname", () => {
+    expect(isHostname("https://mail.example.com/path")).toBe(false);
+    expect(
+      validateRequestPolicy({ ...policy, senderDomain: "not a domain" }).senderDomain,
+    ).toBeTruthy();
+  });
+
+  it("requires a postal address when enabled", () => {
+    const errors = validateRequestPolicy({ ...policy, enabled: true, postalAddress: null });
+    expect(errors.postalAddress).toContain("CAN-SPAM");
+    expect(
+      validateRequestPolicy({ ...policy, enabled: false, postalAddress: null }).postalAddress,
+    ).toBeUndefined();
+  });
+
+  it("keeps numbers in range", () => {
+    const errors = validateRequestPolicy({
+      ...policy,
+      reminders: 5,
+      maxProductsPerRequest: 0,
+      delayDays: 1.5,
+    });
+    expect(Object.keys(errors).toSorted()).toEqual([
+      "delayDays",
+      "maxProductsPerRequest",
+      "reminders",
+    ]);
+  });
+});
+
+describe("CollectView", () => {
+  const program: AdminIncentiveProgram = {
+    tenantId: "00000000-0000-4000-8000-000000000001",
+    enabled: true,
+    rewardType: "percentage_off",
+    rewardValue: 10,
+    currencyCode: null,
+    minOrderCents: null,
+    codePrefix: "THANKS",
+    expiresInDays: 30,
+    requireMedia: false,
+    disclosureText: "Reviewer received a thank-you coupon (equal reward for all ratings).",
+    updatedAt: new Date("2026-12-01T12:00:00Z"),
+  };
+
+  it("shows the equal-reward notice and recent issuances", () => {
+    const html = renderToStaticMarkup(
+      <StudioProvider
+        runtime={runtime("collect", "incentives")}
+        preload={
+          new Map<string, unknown>([
+            ["getIncentiveProgram", program],
+            [
+              "listIncentiveIssuances",
+              [
+                {
+                  id: "iss-1",
+                  tenantId: program.tenantId,
+                  reviewId: "rev-1",
+                  rewardType: "percentage_off",
+                  rewardValue: 10,
+                  currencyCode: null,
+                  couponCode: "THANKS-AB12CD",
+                  externalDiscountId: null,
+                  provider: "capture",
+                  state: "issued",
+                  issuedAt: new Date("2026-12-02T15:00:00Z"),
+                  expiresAt: new Date("2027-01-01T15:00:00Z"),
+                  revokedAt: null,
+                  erasedAt: null,
+                },
+              ],
+            ],
+          ])
+        }
+      >
+        <CollectView />
+      </StudioProvider>,
+    );
+    expect(html).toContain(EQUAL_REWARD_NOTICE);
+    expect(html).toContain("THANKS-AB12CD");
+    expect(html).toContain("10% off");
+  });
+
+  it("rejects incentive copy that ties the reward to a rating", () => {
+    const errors = validateIncentive({
+      ...program,
+      disclosureText: "Coupon for 5 star reviews only.",
+    });
+    expect(errors.disclosureText).toContain("same reward");
+    expect(hasErrors(validateIncentive(program))).toBe(false);
+  });
+
+  it("R15 P2-08 rejects unsupported currency codes like ZZZ for fixed-amount rewards", () => {
+    const unsupported = validateIncentive({
+      ...program,
+      rewardType: "fixed_amount_off",
+      rewardValue: 500,
+      currencyCode: "ZZZ",
+    });
+    expect(unsupported.currencyCode).toBeTruthy();
+
+    const supported = validateIncentive({
+      ...program,
+      rewardType: "fixed_amount_off",
+      rewardValue: 500,
+      currencyCode: "USD",
+    });
+    expect(supported.currencyCode).toBeUndefined();
+  });
+});
+
+describe("CroView", () => {
+  const blocks = [
+    block("b1", "before_express_checkout", {
+      type: "callout_banner",
+      tone: "info",
+      title: "Free returns",
+      body: "30 days",
+    }),
+    block("b2", "after_order_summary", {
+      type: "trust_grid",
+      columns: 2,
+      items: [{ icon: "truck", title: "Fast shipping", subtitle: "2-4 days" }],
+    }),
+    block("b3", "before_pay_button", { type: "control_holdout" }),
+    block("b4", "before_pay_button", {
+      type: "callout_banner",
+      tone: "success",
+      title: "Secure payment",
+      body: "Encrypted",
+    }),
+  ];
+
+  it("groups static blocks under the three checkout slots", () => {
+    const groups = groupBlocksBySlot(blocks);
+    expect(groups.map((g) => [g.slot, g.blocks.length])).toEqual([
+      ["before_express_checkout", 1],
+      ["after_order_summary", 1],
+      ["before_pay_button", 2],
+    ]);
+    const html = renderToStaticMarkup(
+      <StudioProvider
+        runtime={runtime("cro", "blocks")}
+        preload={
+          new Map<string, unknown>([
+            ["exportProfile", exported({ checkoutCro: { blocks, experiments: [] } })],
+          ])
+        }
+      >
+        <CroView />
+      </StudioProvider>,
+    );
+    expect(count(html, "data-checkout-slot=")).toBe(3);
+    expect(count(html, "data-checkout-block=")).toBe(4);
+    expect(html).toContain("Above the pay button");
+    expect(html).toContain("archway-checkout-social-proof");
+    expect(html).toContain("https://reviews.fieldworkgoods.example.com");
+    expect(html).not.toContain("/v1/checkout-blocks");
+  });
+
+  it("says so honestly when there are no experiments", () => {
+    const html = renderToStaticMarkup(
+      <StudioProvider
+        runtime={runtime("cro", "experiments")}
+        preload={new Map<string, unknown>([["listExperiments", []]])}
+      >
+        <CroView />
+      </StudioProvider>,
+    );
+    expect(html).toContain("No experiments yet");
+    expect(experimentLiftKey("exp-1")).toBe('getExperimentLift:"exp-1"');
+  });
+});

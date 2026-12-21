@@ -14,6 +14,7 @@ export type ReviewErrorCode =
   | "erasure_jobs_pending"
   | "not_erased"
   | "stale_revision"
+  | "group_already_exists"
   | "invalid_subject"
   | "flag_cited"
   | "plan_upgrade_required"
@@ -35,6 +36,7 @@ export type ReviewErrorCode =
   | "flag_cleared"
   | "quote_not_in_review"
   | "note_too_short"
+  | "note_too_long"
   // Policy & profile errors (see parsePublishPolicy / parseProfile).
   | "policy_names_forbidden_signal"
   | "policy_invalid"

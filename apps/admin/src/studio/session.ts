@@ -1,0 +1,294 @@
+import { validateExtensionBaseUrl } from "../../../../extensions/shared/api-base-url.ts";
+
+export const PEER_APP_IDS = [
+  "commerce",
+  "subscriptions",
+  "campaigns",
+  "convert",
+  "connections",
+] as const;
+export type PeerAppId = (typeof PEER_APP_IDS)[number];
+
+export const PEER_APP_LABELS: Readonly<Record<PeerAppId, string>> = {
+  commerce: "Commerce",
+  subscriptions: "Subscriptions",
+  campaigns: "Campaigns",
+  convert: "Convert",
+  connections: "Connections",
+};
+
+export interface PeerApp {
+  readonly id: PeerAppId;
+  readonly label: string;
+  /** A validated HTTPS single-sign-on handoff URL. */
+  readonly href: string;
+}
+
+export interface StudioStore {
+  readonly name: string;
+  readonly domain: string;
+  readonly timezone: string;
+}
+
+export type StudioMode = "sample" | "live";
+
+/** Public OIDC settings for Archway Console sign-in (Authorization Code + PKCE). Never a secret. */
+export interface StudioOidcConfig {
+  readonly issuer: string;
+  readonly clientId: string;
+  readonly audience: string | null;
+  readonly scopes: string;
+}
+
+export const DEFAULT_OIDC_SCOPES = "openid profile";
+
+/** Mirrors CANONICAL_API_ORIGIN in extensions/checkout-ui-extension (a test asserts equality). */
+export const CHECKOUT_CANONICAL_API_ORIGIN = "https://api.reviews.archwayai.com";
+
+/** Live standalone sessions do not know the tenant until the authenticated setup call answers. */
+export const CONNECTED_STORE_NAME = "Connected store";
+
+/**
+ * Everything the browser needs to draw the Studio chrome. It is embedded in the HTML and served by
+ * `/api/session`, so it must never carry a secret, token, or customer data.
+ */
+export interface StudioSession {
+  readonly storeName: string;
+  readonly storeDomain: string;
+  readonly timezone: string;
+  readonly stores: readonly StudioStore[];
+  readonly peerApps: readonly PeerApp[];
+  readonly consoleUrl: string | null;
+  readonly mode: StudioMode;
+  readonly embedded: boolean;
+  readonly shopifyEmbedded: boolean;
+  /** The public Shopify app client id App Bridge reads from `<meta name="shopify-api-key">`. */
+  readonly shopifyApiKey: string | null;
+  readonly operator: { readonly name: string; readonly initials: string };
+  /** The tenant's public storefront key, used in embed snippets. */
+  readonly publicKey: string | null;
+  /** Public origin of the Reviews API for storefront, checkout, and customer-account snippets. */
+  readonly publicApiUrl: string | null;
+  /** Console sign-in for standalone live Studio, or null when an edge gateway authenticates. */
+  readonly oidc: StudioOidcConfig | null;
+  /** API origins the deployed checkout extension accepts as its `api_base_url`. */
+  readonly checkoutAllowedOrigins: readonly string[];
+  /** API origins the deployed Customer Account extension accepts. Never inherits the checkout list. */
+  readonly customerAccountAllowedOrigins: readonly string[];
+}
+
+export const SAMPLE_STORE: StudioStore = {
+  name: "Fieldwork Goods",
+  domain: "fieldworkgoods.example.com",
+  timezone: "America/Chicago",
+};
+
+const SHOPIFY_SHOP = /^[a-z0-9][a-z0-9-]{0,59}\.myshopify\.com$/;
+const SHOPIFY_HOST = /^[A-Za-z0-9_-]{4,256}={0,2}$/;
+const DOMAIN =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+export function isShopifyShopDomain(value: string | null | undefined): value is string {
+  return typeof value === "string" && SHOPIFY_SHOP.test(value);
+}
+
+export function isShopifyHostParam(value: string | null | undefined): value is string {
+  return typeof value === "string" && SHOPIFY_HOST.test(value);
+}
+
+export function isStoreDomain(value: unknown): value is string {
+  return typeof value === "string" && DOMAIN.test(value);
+}
+
+export function isTimeZone(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 64) return false;
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: value }).resolvedOptions().timeZone !== "";
+  } catch {
+    return false;
+  }
+}
+
+/** An absolute HTTPS URL without credentials or fragment, or null. */
+export function safeHttpsUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 2048 || /[\s\\\p{Cc}]/u.test(value)) return null;
+  const url = URL.parse(value);
+  if (!url || url.protocol !== "https:" || url.username || url.password || url.hash) return null;
+  return url.href;
+}
+
+/** An OIDC issuer: HTTPS, or plain HTTP on localhost for tests. No credentials, query or fragment. */
+export function safeIssuerUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 2048 || /[\s\\\p{Cc}]/u.test(value)) return null;
+  const url = URL.parse(value);
+  const local = url?.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
+  if (!url || (url.protocol !== "https:" && !local)) return null;
+  if (url.username || url.password || url.search || url.hash) return null;
+  return url.href.replace(/\/+$/, "");
+}
+
+const OIDC_CLIENT_ID = /^[A-Za-z0-9._:-]{1,256}$/;
+const OIDC_SCOPES = /^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/;
+
+export function parseOidcConfig(raw: unknown): StudioOidcConfig | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  const issuer = safeIssuerUrl(record.issuer);
+  const clientId = typeof record.clientId === "string" ? record.clientId.trim() : "";
+  if (!issuer || !OIDC_CLIENT_ID.test(clientId)) return null;
+  const audience = plainText(record.audience, 512);
+  const scopes =
+    typeof record.scopes === "string" && record.scopes.length <= 512
+      ? record.scopes.trim().replace(/\s+/g, " ")
+      : "";
+  return {
+    issuer,
+    clientId,
+    audience,
+    scopes: OIDC_SCOPES.test(scopes) ? scopes : DEFAULT_OIDC_SCOPES,
+  };
+}
+
+/** HTTPS origins only (http://localhost allowed for development builds), at most 8. */
+export function parseOriginList(raw: unknown): readonly string[] {
+  const parts = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(/[\s,]+/).filter(Boolean)
+      : [];
+  const origins: string[] = [];
+  for (const part of parts.slice(0, 8)) {
+    if (typeof part !== "string") continue;
+    const url = URL.parse(part);
+    const local = url?.protocol === "http:" && url.hostname === "localhost";
+    if (!url || (url.protocol !== "https:" && !local) || url.username || url.password) continue;
+    if (url.origin !== part.replace(/\/+$/, "")) continue;
+    if (!origins.includes(url.origin)) origins.push(url.origin);
+  }
+  return origins;
+}
+
+function plainText(value: unknown, max: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed && trimmed.length <= max && !/\p{Cc}/u.test(trimmed) ? trimmed : null;
+}
+
+export function initialsOf(name: string): string {
+  const letters = name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() ?? "");
+  return letters.join("") || "?";
+}
+
+export function parseStore(raw: unknown): StudioStore | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  const name = plainText(record.name, 120);
+  if (!name || !isStoreDomain(record.domain) || !isTimeZone(record.timezone)) return null;
+  return { name, domain: record.domain, timezone: record.timezone };
+}
+
+export function parseStoreList(raw: unknown): readonly StudioStore[] {
+  return Array.isArray(raw) ? raw.map(parseStore).filter((s): s is StudioStore => s !== null) : [];
+}
+
+export function parsePeerApps(raw: unknown): readonly PeerApp[] {
+  if (!Array.isArray(raw)) return [];
+  const apps: PeerApp[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const { id, href } = entry as Record<string, unknown>;
+    const safe = safeHttpsUrl(href);
+    if (!(PEER_APP_IDS as readonly unknown[]).includes(id) || !safe) continue;
+    if (apps.some((app) => app.id === id)) continue;
+    apps.push({ id: id as PeerAppId, label: PEER_APP_LABELS[id as PeerAppId], href: safe });
+  }
+  return apps;
+}
+
+/** Parses untrusted session JSON (boot payload or `/api/session`), falling back to sample data. */
+export function parseStudioSession(raw: unknown): StudioSession {
+  const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+  const primary = parseStore({
+    name: record.storeName,
+    domain: record.storeDomain,
+    timezone: record.timezone,
+  });
+  const mode: StudioMode = record.mode === "live" ? "live" : "sample";
+  const shopifyApiKey = plainText(record.shopifyApiKey, 128);
+  const shopifyEmbedded = record.shopifyEmbedded === true && shopifyApiKey !== null;
+  // Live standalone Studio learns its tenant from the authenticated API, so the domain is unknown here.
+  const unverified: StudioStore | null =
+    mode === "live" && !shopifyEmbedded
+      ? {
+          name: plainText(record.storeName, 120) ?? CONNECTED_STORE_NAME,
+          domain: "",
+          timezone: isTimeZone(record.timezone) ? record.timezone : "UTC",
+        }
+      : null;
+  const store = primary ?? unverified ?? SAMPLE_STORE;
+  const stores = primary ? parseStoreList(record.stores) : [];
+  const operatorRecord =
+    typeof record.operator === "object" && record.operator !== null
+      ? (record.operator as Record<string, unknown>)
+      : {};
+  const operatorName = plainText(operatorRecord.name, 80) ?? "Store operator";
+  const checkoutAllowedOrigins = parseOriginList(record.checkoutAllowedOrigins);
+  const customerAccountAllowedOrigins = parseOriginList(record.customerAccountAllowedOrigins);
+  return {
+    storeName: store.name,
+    storeDomain: store.domain,
+    timezone: store.timezone,
+    stores: stores.length > 0 ? stores : [store],
+    peerApps: parsePeerApps(record.peerApps),
+    consoleUrl: safeHttpsUrl(record.consoleUrl),
+    mode,
+    embedded: record.embedded === true || shopifyEmbedded,
+    shopifyEmbedded,
+    shopifyApiKey: shopifyEmbedded ? shopifyApiKey : null,
+    operator: { name: operatorName, initials: initialsOf(operatorName) },
+    publicKey: plainText(record.publicKey, 128),
+    publicApiUrl: safeHttpsUrl(record.publicApiUrl),
+    oidc: mode === "live" && !shopifyEmbedded ? parseOidcConfig(record.oidc) : null,
+    checkoutAllowedOrigins:
+      checkoutAllowedOrigins.length > 0 ? checkoutAllowedOrigins : [CHECKOUT_CANONICAL_API_ORIGIN],
+    customerAccountAllowedOrigins:
+      customerAccountAllowedOrigins.length > 0
+        ? customerAccountAllowedOrigins
+        : [CHECKOUT_CANONICAL_API_ORIGIN],
+  };
+}
+
+/**
+ * The API base URL a setup guide may recommend: the public API URL, else the first allowed origin,
+ * and only when the extension's own validator accepts it. `value` is null when nothing qualifies.
+ */
+export function extensionApiBase(
+  publicApiUrl: string | null,
+  allowedOrigins: readonly string[],
+  { fallback = true }: { readonly fallback?: boolean } = {},
+): { readonly value: string | null; readonly unsupportedOrigin: string | null } {
+  const accepted = (url: string) => {
+    const result = validateExtensionBaseUrl(url, { allowedOrigins });
+    return result.ok ? result.baseUrl : null;
+  };
+  const own = publicApiUrl ? accepted(publicApiUrl) : null;
+  if (own) return { value: own, unsupportedOrigin: null };
+  const value = fallback
+    ? (allowedOrigins.map(accepted).find((url) => url !== null) ?? null)
+    : null;
+  const unsupportedOrigin = publicApiUrl ? (URL.parse(publicApiUrl)?.origin ?? publicApiUrl) : null;
+  return { value, unsupportedOrigin };
+}
+
+export function sampleStudioSession(overrides: Partial<StudioSession> = {}): StudioSession {
+  return {
+    ...parseStudioSession({}),
+    publicKey: "pk_sample_fieldwork",
+    publicApiUrl: "https://reviews.fieldworkgoods.example.com",
+    ...overrides,
+  };
+}

@@ -1,0 +1,1788 @@
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  SelectField,
+} from "@archwayai/ui";
+import { type ChangeEvent, type ReactNode, useReducer, useState } from "react";
+import type { ProductGroup, ProductGroupScope } from "../../../../../src/domain/product-groups.ts";
+import type {
+  GoogleSellerRatingsEligibility,
+  RetailSyndicationPartner,
+  SyndicationTransport,
+} from "../../../../../src/domain/retail-syndication-delivery.ts";
+import {
+  SYNDICATION_CHANNELS,
+  type SyndicationChannel,
+} from "../../../../../src/domain/syndication-feed.ts";
+import type { ImportReport } from "../../../../../src/service/importers.ts";
+import type { SyndicationChannelStatus } from "../../../../../src/service/syndication-feed.ts";
+import type {
+  SyndicationDeliveryStatus,
+  SyndicationDeliveryView,
+  SyndicationTargetView,
+} from "../../../../../src/service/retail-syndication-delivery.ts";
+import {
+  type AdminImportFormat,
+  type AdminSyndicationTargetInput,
+  type AdminProductGroupShare,
+  type FeedTokenRotation,
+  type UpsertProductGroupInput,
+} from "../../client.ts";
+import { ImportFormatPicker, ImporterReportPanel } from "../../index.tsx";
+import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
+import {
+  CopyField,
+  Empty,
+  Field,
+  Mono,
+  Page,
+  PageHeader,
+  ResourceView,
+  RouteTabs,
+  SectionCard,
+  TechnicalDetails,
+  inputClass,
+  useStoreTime,
+} from "../ui.tsx";
+
+export const CATALOG_RESOURCE_KEYS = {
+  productGroups: "listProductGroups",
+  incomingShares: "listIncomingShares",
+  feedStatus: "listFeedStatus",
+  syndicationTargets: "listSyndicationTargets",
+  syndicationDeliveries: "listSyndicationDeliveries",
+  gsrEligibility: "getGsrEligibility",
+} as const;
+
+export const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
+const GSR_MIN_REVIEWS = 100;
+
+export const CHANNEL_LABELS: Readonly<Record<SyndicationChannel, string>> = {
+  google_v2_4: "Google Product Reviews",
+  meta_commerce: "Meta Commerce",
+  tiktok_shop: "TikTok Shop",
+  retail_syndication: "Retail syndication",
+};
+
+const CHANNEL_HELP: Readonly<Record<SyndicationChannel, string>> = {
+  google_v2_4: "Sends your published reviews to Google Merchant Center.",
+  meta_commerce: "Sends your published reviews to Facebook and Instagram shops.",
+  tiktok_shop: "Sends your published reviews to TikTok Shop.",
+  retail_syndication: "Sends your published reviews to retail partners you connect below.",
+};
+
+const PARTNER_OPTIONS = [
+  { value: "walmart", label: "Walmart" },
+  { value: "target", label: "Target" },
+  { value: "bazaarvoice", label: "Bazaarvoice" },
+  { value: "powerreviews", label: "PowerReviews" },
+  { value: "google_seller_ratings", label: "Google Seller Ratings" },
+  { value: "shop_app", label: "Shop app" },
+] as const satisfies readonly { value: RetailSyndicationPartner; label: string }[];
+
+const TRANSPORT_OPTIONS = [
+  { value: "https_push", label: "Secure web push (HTTPS)" },
+  { value: "signed_put", label: "Signed upload" },
+  { value: "sftp_manifest", label: "File drop (SFTP manifest)" },
+] as const satisfies readonly { value: SyndicationTransport; label: string }[];
+
+const SCOPE_OPTIONS = [
+  { value: "sku_family", label: "Product family" },
+  { value: "bundle", label: "Bundle" },
+  { value: "regional_store", label: "Regional store" },
+  { value: "sister_storefront", label: "Sister storefront" },
+] as const satisfies readonly { value: ProductGroupScope; label: string }[];
+
+const CHANNEL_OPTIONS = SYNDICATION_CHANNELS.map((value) => ({
+  value,
+  label: CHANNEL_LABELS[value],
+}));
+
+function partnerLabel(partner: RetailSyndicationPartner): string {
+  return PARTNER_OPTIONS.find((option) => option.value === partner)?.label ?? partner;
+}
+
+function scopeLabel(scope: ProductGroupScope): string {
+  return SCOPE_OPTIONS.find((option) => option.value === scope)?.label ?? scope;
+}
+
+export function syndicationStatusBadge(status: SyndicationDeliveryStatus): {
+  readonly tone: "ok" | "warn" | "err" | "neutral";
+  readonly label: string;
+} {
+  if (status === "delivered") return { tone: "ok", label: "Delivered" };
+  if (status === "failed") return { tone: "warn", label: "Failed, will retry" };
+  if (status === "dead_letter") return { tone: "err", label: "Failed, gave up" };
+  return { tone: "neutral", label: "Queued" };
+}
+
+export function feedPublicUrl(publicApiUrl: string | null, rotation: FeedTokenRotation): string {
+  if (!rotation.path) return rotation.token;
+  if (!publicApiUrl) return rotation.path;
+  return `${publicApiUrl.replace(/\/+$/, "")}${rotation.path.startsWith("/") ? "" : "/"}${rotation.path}`;
+}
+
+export function validateEndpointUrl(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return "Enter the partner's endpoint URL.";
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return "Enter a full web address, like https://partner.example.com/reviews.";
+  }
+  if (url.protocol !== "https:") return "The endpoint must start with https://.";
+  if (url.hash) return "Remove the # part from the endpoint URL.";
+  return null;
+}
+
+/** Mirrors `isSafeKey` in src/domain/content.ts, which the API applies to group keys. */
+export const GROUP_KEY_PATTERN = /^[A-Za-z0-9_:./-]{1,128}$/;
+
+export function validateGroupKey(value: string): string | null {
+  if (!value) return "Enter a short key for this group.";
+  if (!GROUP_KEY_PATTERN.test(value))
+    return "Use up to 128 letters, numbers, or the characters _ : . / - with no spaces.";
+  return null;
+}
+
+function splitSkus(value: string): string[] {
+  return [...new Set(value.split(/[\s,]+/).filter((sku) => sku.length > 0))];
+}
+
+function InlineError(props: { readonly error: unknown }) {
+  if (!props.error) return null;
+  const copy = describeError(props.error);
+  return (
+    <p role="alert" className="text-sm text-ds-danger">
+      {copy.title}. {copy.description}
+    </p>
+  );
+}
+
+function ButtonRow(props: { readonly children: ReactNode }) {
+  return <div className="flex min-w-0 flex-wrap items-center gap-2">{props.children}</div>;
+}
+
+export function ImportDetailTables(props: { readonly report: ImportReport }) {
+  const { report } = props;
+  return (
+    <div className="min-w-0 space-y-3" data-import-details="">
+      <ImportRowsTable
+        title="Rows we could not match to a product"
+        rows={report.unmapped}
+        id="unmapped"
+      />
+      <ImportRowsTable title="Rows that conflicted" rows={report.conflicts} id="conflicts" />
+      {report.rejectedMediaUrls.length > 0 ? (
+        <details
+          className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card px-3 py-2 text-sm"
+          data-import-table="rejected"
+        >
+          <summary className="cursor-pointer font-medium">
+            Photo and video links we blocked ({report.rejectedMediaUrls.length})
+          </summary>
+          <p className="mt-2 text-xs text-ds-muted">
+            These links were not secure web addresses, or pointed somewhere we do not fetch from.
+            The reviews were still imported without that media.
+          </p>
+          <div className="mt-2 overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="text-xs text-ds-muted">
+                <tr>
+                  <th className="py-1 pr-3 font-medium">Link</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.rejectedMediaUrls.map((url, index) => (
+                  <tr key={`${index}-${url}`} className="border-t border-ds-line">
+                    <td className="py-1 pr-3 break-all">{url}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
+function ImportRowsTable(props: {
+  readonly id: string;
+  readonly title: string;
+  readonly rows: readonly { readonly rowIndex: number; readonly reason: string }[];
+}) {
+  if (props.rows.length === 0) return null;
+  return (
+    <details
+      className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card px-3 py-2 text-sm"
+      data-import-table={props.id}
+    >
+      <summary className="cursor-pointer font-medium">
+        {props.title} ({props.rows.length})
+      </summary>
+      <div className="mt-2 overflow-x-auto">
+        <table className="w-full text-left text-sm tabular-nums">
+          <thead className="text-xs text-ds-muted">
+            <tr>
+              <th className="py-1 pr-3 font-medium">Row</th>
+              <th className="py-1 pr-3 font-medium">Reason</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.rows.map((row) => (
+              <tr key={`${row.rowIndex}-${row.reason}`} className="border-t border-ds-line">
+                <td className="py-1 pr-3">{row.rowIndex + 1}</td>
+                <td className="py-1 pr-3 [overflow-wrap:anywhere]">{row.reason}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  );
+}
+
+/** Hands out read ids so only the newest file read may fill the import box. */
+export function createReadGate() {
+  let latest = 0;
+  return {
+    begin: () => ++latest,
+    /** Makes every read already in flight obsolete (the person pasted instead). */
+    supersede: () => void ++latest,
+    isCurrent: (id: number) => id === latest,
+  };
+}
+
+export function canRunImport(state: {
+  readonly hasFormat: boolean;
+  readonly payload: string;
+  readonly reading: boolean;
+  readonly fileError: string | null;
+}): boolean {
+  return (
+    state.hasFormat && state.payload.trim().length > 0 && !state.reading && state.fileError === null
+  );
+}
+
+function ImportersTab() {
+  const { client } = useStudio();
+  const [format, setFormat] = useState<AdminImportFormat | undefined>(undefined);
+  const [payload, setPayload] = useState("");
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [report, setReport] = useState<ImportReport | null>(null);
+  const run = useAction(client.runImport.bind(client), {
+    success: "Import finished",
+    onSuccess: setReport,
+  });
+
+  const [reading, setReading] = useState(false);
+  const [gate] = useState(createReadGate);
+
+  const onFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    if (!file) return;
+    // A newer pick (or paste) makes every older read obsolete.
+    const generation = gate.begin();
+    setPayload("");
+    setFileName(null);
+    if (file.size > MAX_IMPORT_BYTES) {
+      setReading(false);
+      setFileError(
+        "That file is larger than 5 MB. Split it into smaller files and import them one at a time.",
+      );
+      return;
+    }
+    setFileError(null);
+    setReading(true);
+    try {
+      const text = await file.text();
+      if (!gate.isCurrent(generation)) return;
+      setFileName(file.name);
+      setPayload(text);
+    } catch {
+      if (!gate.isCurrent(generation)) return;
+      setFileError("That file could not be read. Choose it again or paste its contents.");
+    } finally {
+      if (gate.isCurrent(generation)) setReading(false);
+    }
+  };
+
+  const ready = canRunImport({ hasFormat: format !== undefined, payload, reading, fileError });
+  return (
+    <>
+      <SectionCard
+        title="Import reviews from another app"
+        description="Bring reviews over from the tool you used before. Importing the same file twice does not create duplicates."
+      >
+        <ImportFormatPicker {...(format ? { selected: format } : {})} onSelect={setFormat} />
+        <Field
+          label="Upload a CSV or XML export"
+          hint="Up to 5 MB. The file stays in your browser until you run the import."
+          error={fileError}
+        >
+          {(id) => (
+            <input
+              id={id}
+              type="file"
+              accept=".csv,.xml,text/csv,application/xml"
+              className={inputClass}
+              onChange={(event) => void onFile(event)}
+            />
+          )}
+        </Field>
+        <Field
+          label="Or paste the file contents"
+          hint={fileName ? `Loaded from ${fileName}.` : "Paste the rows exactly as exported."}
+        >
+          {(id) => (
+            <textarea
+              id={id}
+              rows={6}
+              value={payload}
+              onChange={(event) => {
+                gate.supersede();
+                setReading(false);
+                setFileError(null);
+                setFileName(null);
+                setPayload(event.currentTarget.value);
+              }}
+              className={`${inputClass} font-mono text-xs`}
+            />
+          )}
+        </Field>
+        <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm text-ds-muted">
+          Imported reviews keep their original star ratings, including low ones. Nothing is hidden
+          or dropped because of its rating. Reviews that are still pending go to the blind
+          moderation queue, where nobody sees the rating until a decision is made.
+        </div>
+        <ButtonRow>
+          <Button
+            variant="primary"
+            disabled={!ready || run.disabled}
+            onClick={() => {
+              if (format) void run.run({ format, payload });
+            }}
+          >
+            {run.pending ? "Importing…" : "Run import"}
+          </Button>
+          {!ready ? (
+            <span className="text-xs text-ds-muted">
+              {reading ? "Reading the file…" : "Choose a format and add a file or pasted rows."}
+            </span>
+          ) : null}
+        </ButtonRow>
+      </SectionCard>
+      {report ? (
+        <>
+          <ImporterReportPanel report={report} {...(format ? { selectedFormat: format } : {})} />
+          <ImportDetailTables report={report} />
+          <TechnicalDetails>
+            <p className="text-xs text-ds-muted">Batch ID</p>
+            <Mono>{report.batchId}</Mono>
+          </TechnicalDetails>
+        </>
+      ) : null}
+    </>
+  );
+}
+
+export function memberRemovalNotice(result: { readonly removed: boolean }): {
+  readonly tone: "ok" | "warn";
+  readonly title: string;
+  readonly description?: string;
+} {
+  return result.removed
+    ? { tone: "ok", title: "Product removed from the group" }
+    : {
+        tone: "warn",
+        title: "Product was not removed",
+        description: "It is not in this group any more. The list has been refreshed.",
+      };
+}
+
+export function GroupCard(props: {
+  readonly group: ProductGroup;
+  readonly shares: readonly AdminProductGroupShare[];
+  readonly onShare: (share: AdminProductGroupShare) => void;
+  readonly onRevoked: (shareId: string) => void;
+}) {
+  const { client, notify } = useStudio();
+  const { group } = props;
+  const [sku, setSku] = useState("");
+  const [targetTenantId, setTargetTenantId] = useState("");
+  const [targetProductId, setTargetProductId] = useState("");
+  const add = useAction(client.addProductGroupMember.bind(client), {
+    success: "Product added to the group",
+    onSuccess: () => setSku(""),
+  });
+  const remove = useAction(client.removeProductGroupMember.bind(client), {
+    onSuccess: (result) => notify(memberRemovalNotice(result)),
+  });
+  const grant = useAction(client.createProductGroupShare.bind(client), {
+    success: "Sharing granted",
+    onSuccess: (share) => {
+      props.onShare(share);
+      setTargetProductId("");
+    },
+  });
+  const revoke = useAction(client.revokeProductGroupShare.bind(client), {
+    success: "Sharing revoked",
+  });
+  const formatTime = useStoreTime();
+
+  return (
+    <div
+      className="min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4"
+      data-group={group.groupKey}
+    >
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <p className="font-medium">{group.title}</p>
+          <p className="text-xs text-ds-muted">
+            {scopeLabel(group.scope)} · {group.productIds.length} products · {props.shares.length}{" "}
+            shared with other stores
+          </p>
+        </div>
+        <Badge tone="neutral">{scopeLabel(group.scope)}</Badge>
+      </div>
+      <ul className="flex min-w-0 flex-wrap gap-2">
+        {group.productIds.map((productId) => (
+          <li
+            key={productId}
+            className="flex min-w-0 items-center gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-2 py-1 text-xs"
+          >
+            <Mono>{productId}</Mono>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={`Remove ${productId} from ${group.title}`}
+              disabled={remove.disabled}
+              onClick={() => void remove.run(group.groupKey, productId)}
+            >
+              Remove
+            </Button>
+          </li>
+        ))}
+        {group.productIds.length === 0 ? (
+          <li className="text-sm text-ds-muted">No products in this group yet.</li>
+        ) : null}
+      </ul>
+      <form
+        className="flex min-w-0 flex-wrap items-end gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const skus = splitSkus(sku);
+          if (skus.length > 0)
+            void add.run(group.groupKey, {
+              members: skus.map((productId) => ({ productId, role: "member" })),
+              preserveExistingRoles: true,
+            });
+        }}
+      >
+        <div className="min-w-0 flex-1 basis-48">
+          <Field label="Add products (SKUs)" hint="Separate several with commas.">
+            {(id) => (
+              <input
+                id={id}
+                value={sku}
+                onChange={(event) => setSku(event.currentTarget.value)}
+                className={inputClass}
+              />
+            )}
+          </Field>
+        </div>
+        <Button
+          type="submit"
+          size="sm"
+          variant="secondary"
+          disabled={add.disabled || splitSkus(sku).length === 0}
+        >
+          Add SKU
+        </Button>
+      </form>
+      <InlineError error={add.error ?? remove.error} />
+      <TechnicalDetails label="Share with another store">
+        <p className="text-xs text-ds-muted">
+          Sharing lets another store show this product's published reviews on one of its own
+          products. You can revoke it at any time. The other store must accept before anything is
+          shown.
+        </p>
+        <form
+          className="grid min-w-0 gap-2 sm:grid-cols-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void grant.run(group.groupKey, {
+              targetTenantId: targetTenantId.trim(),
+              targetProductId: targetProductId.trim(),
+            });
+          }}
+        >
+          <Field label="Other store ID">
+            {(id) => (
+              <input
+                id={id}
+                value={targetTenantId}
+                onChange={(event) => setTargetTenantId(event.currentTarget.value)}
+                className={`${inputClass} font-mono text-xs`}
+              />
+            )}
+          </Field>
+          <Field label="Their product SKU">
+            {(id) => (
+              <input
+                id={id}
+                value={targetProductId}
+                onChange={(event) => setTargetProductId(event.currentTarget.value)}
+                className={inputClass}
+              />
+            )}
+          </Field>
+          <div>
+            <Button
+              type="submit"
+              size="sm"
+              variant="secondary"
+              disabled={grant.disabled || !targetTenantId.trim() || !targetProductId.trim()}
+            >
+              Grant sharing
+            </Button>
+          </div>
+        </form>
+        <InlineError error={grant.error} />
+        {props.shares.length > 0 ? (
+          <ul className="space-y-2">
+            {props.shares.map((share) => (
+              <li
+                key={share.id}
+                className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-ds-sm border border-ds-line bg-ds-card p-2 text-sm"
+              >
+                <span className="min-w-0">
+                  Shared with another store · <Mono>{share.targetProductId}</Mono> ·{" "}
+                  {share.status === "accepted"
+                    ? "Accepted"
+                    : share.status === "revoked"
+                      ? "Revoked"
+                      : "Waiting for them"}{" "}
+                  · {formatTime(share.createdAt)}
+                </span>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={revoke.disabled || share.status === "revoked"}
+                  onClick={async () => {
+                    const done = await revoke.run(group.groupKey, share.id);
+                    if (done) props.onRevoked(share.id);
+                  }}
+                >
+                  Revoke sharing
+                </Button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-xs text-ds-muted">
+            Sharing you grant here is listed above after you create it. Existing sharing from
+            earlier sessions is not listed yet.
+          </p>
+        )}
+        <InlineError error={revoke.error} />
+      </TechnicalDetails>
+    </div>
+  );
+}
+
+/** Creating must never overwrite a group that already holds the key. */
+export function buildGroupInput(form: {
+  readonly groupKey: string;
+  readonly scope: ProductGroupScope;
+  readonly title: string;
+  readonly members: string;
+}): UpsertProductGroupInput {
+  const skus = splitSkus(form.members);
+  return {
+    groupKey: form.groupKey,
+    scope: form.scope,
+    title: form.title.trim(),
+    createOnly: true,
+    ...(skus.length > 0
+      ? { members: skus.map((productId) => ({ productId, role: "member" as const })) }
+      : {}),
+  };
+}
+
+function CreateGroupForm() {
+  const { client } = useStudio();
+  const [groupKey, setGroupKey] = useState("");
+  const [scope, setScope] = useState<ProductGroupScope>("sku_family");
+  const [title, setTitle] = useState("");
+  const [members, setMembers] = useState("");
+  const [touched, setTouched] = useState(false);
+  const create = useAction(client.upsertProductGroup.bind(client), {
+    success: "Product group saved",
+    onSuccess: () => {
+      setGroupKey("");
+      setTitle("");
+      setMembers("");
+      setTouched(false);
+    },
+  });
+  const keyError = touched ? validateGroupKey(groupKey) : null;
+  const titleError = touched && !title.trim() ? "Enter a name for this group." : null;
+  return (
+    <SectionCard
+      title="Create a product group"
+      description="Groups let related products share reviews, like colours of the same kettle."
+    >
+      <form
+        className="grid min-w-0 gap-3 sm:grid-cols-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setTouched(true);
+          if (validateGroupKey(groupKey) || !title.trim()) return;
+          void create.run(buildGroupInput({ groupKey, scope, title, members }));
+        }}
+      >
+        <Field label="Group name" error={titleError}>
+          {(id) => (
+            <input
+              id={id}
+              value={title}
+              onChange={(event) => setTitle(event.currentTarget.value)}
+              className={inputClass}
+            />
+          )}
+        </Field>
+        <Field
+          label="Group key"
+          hint="Letters, numbers and _ : . / - only, like season/winter. It cannot be changed later."
+          error={keyError}
+        >
+          {(id) => (
+            <input
+              id={id}
+              value={groupKey}
+              onChange={(event) => setGroupKey(event.currentTarget.value)}
+              className={`${inputClass} font-mono text-xs`}
+            />
+          )}
+        </Field>
+        <Field label="Type of group">
+          {(id) => (
+            <SelectField
+              id={id}
+              options={SCOPE_OPTIONS}
+              value={scope}
+              onValueChange={(value) => setScope(value as ProductGroupScope)}
+            />
+          )}
+        </Field>
+        <Field label="Starting products (SKUs)" hint="Optional. Separate with commas.">
+          {(id) => (
+            <input
+              id={id}
+              value={members}
+              onChange={(event) => setMembers(event.currentTarget.value)}
+              className={inputClass}
+            />
+          )}
+        </Field>
+        <div className="sm:col-span-2">
+          <ButtonRow>
+            <Button type="submit" variant="primary" disabled={create.disabled}>
+              {create.pending ? "Saving…" : "Save group"}
+            </Button>
+          </ButtonRow>
+          <InlineError error={create.error} />
+        </div>
+      </form>
+    </SectionCard>
+  );
+}
+
+function IncomingShares() {
+  const { client } = useStudio();
+  const resource = useResource(CATALOG_RESOURCE_KEYS.incomingShares, () =>
+    client.listIncomingShares(),
+  );
+  const accept = useAction(client.acceptIncomingShare.bind(client), {
+    success: "Sharing accepted",
+  });
+  const revoke = useAction(client.revokeIncomingShare.bind(client), { success: "Sharing revoked" });
+  const formatTime = useStoreTime();
+  return (
+    <SectionCard
+      title="Sharing offered to you"
+      description="Other stores can offer to show their reviews on your products. Nothing is shown until you accept."
+    >
+      <ResourceView resource={resource} label="shared reviews">
+        {(shares) =>
+          shares.length === 0 ? (
+            <Empty
+              title="No sharing offers."
+              description="When another store offers to share reviews, it will appear here."
+            />
+          ) : (
+            <ul className="space-y-2">
+              {shares.map((share) => (
+                <li
+                  key={share.id}
+                  className="min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0">
+                      From another store, for your product <Mono>{share.targetProductId}</Mono> ·
+                      offered {formatTime(share.createdAt)}
+                    </span>
+                    <Badge
+                      tone={
+                        share.status === "accepted"
+                          ? "ok"
+                          : share.status === "revoked"
+                            ? "neutral"
+                            : "warn"
+                      }
+                    >
+                      {share.status === "accepted"
+                        ? "Accepted"
+                        : share.status === "revoked"
+                          ? "Revoked"
+                          : "Waiting for you"}
+                    </Badge>
+                  </div>
+                  <ButtonRow>
+                    {share.status === "pending" ? (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={accept.disabled}
+                        onClick={() => void accept.run(share.id)}
+                      >
+                        Accept
+                      </Button>
+                    ) : null}
+                    {share.status !== "revoked" ? (
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        disabled={revoke.disabled}
+                        onClick={() => void revoke.run(share.id)}
+                      >
+                        Revoke
+                      </Button>
+                    ) : null}
+                  </ButtonRow>
+                  <TechnicalDetails>
+                    <p className="text-xs text-ds-muted">Source store ID</p>
+                    <Mono>{share.ownerTenantId}</Mono>
+                    <p className="text-xs text-ds-muted">Share ID</p>
+                    <Mono>{share.id}</Mono>
+                  </TechnicalDetails>
+                </li>
+              ))}
+            </ul>
+          )
+        }
+      </ResourceView>
+      <InlineError error={accept.error ?? revoke.error} />
+    </SectionCard>
+  );
+}
+
+function GroupsTab() {
+  const { client } = useStudio();
+  const groups = useResource(CATALOG_RESOURCE_KEYS.productGroups, () => client.listProductGroups());
+  const [shares, setShares] = useState<readonly AdminProductGroupShare[]>([]);
+  return (
+    <>
+      <SectionCard
+        title="Product groups"
+        description="Reviews can be shared between products in the same group."
+      >
+        <ResourceView resource={groups} label="product groups">
+          {(list) =>
+            list.length === 0 ? (
+              <Empty
+                title="No product groups yet."
+                description="Create one below to share reviews between related products."
+              />
+            ) : (
+              <div className="space-y-3">
+                {list.map((group) => (
+                  <GroupCard
+                    key={group.id}
+                    group={group}
+                    shares={shares.filter((share) => share.groupId === group.id)}
+                    onShare={(share) => setShares((all) => [...all, share])}
+                    onRevoked={(shareId) =>
+                      setShares((all) =>
+                        all.map((share) =>
+                          share.id === shareId ? { ...share, status: "revoked" } : share,
+                        ),
+                      )
+                    }
+                  />
+                ))}
+              </div>
+            )
+          }
+        </ResourceView>
+      </SectionCard>
+      <CreateGroupForm />
+      <IncomingShares />
+    </>
+  );
+}
+
+export function FeedTokenRevealContent(props: {
+  readonly channel: SyndicationChannel;
+  readonly url: string;
+}) {
+  return (
+    <div className="min-w-0 space-y-3" data-feed-reveal="">
+      <p
+        role="alert"
+        className="rounded-ds-md border border-ds-line bg-ds-accent-soft p-3 text-sm font-medium text-ds-foreground"
+      >
+        Copy this now. For your security it won't be shown again. The previous link keeps working
+        for 7 days while you update your channel, then expires automatically.
+      </p>
+      <CopyField label={`${CHANNEL_LABELS[props.channel]} feed URL`} value={props.url} />
+    </div>
+  );
+}
+
+export function FeedTokenRevealDialog(props: {
+  readonly reveal: { readonly channel: SyndicationChannel; readonly url: string } | null;
+  readonly onClose: () => void;
+}) {
+  return (
+    <Dialog
+      open={props.reveal !== null}
+      onOpenChange={(open) => (open ? undefined : props.onClose())}
+    >
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Your new feed URL</DialogTitle>
+          <DialogDescription>
+            Paste it into the partner's dashboard to start the feed.
+          </DialogDescription>
+        </DialogHeader>
+        {props.reveal ? (
+          <FeedTokenRevealContent channel={props.reveal.channel} url={props.reveal.url} />
+        ) : null}
+        <div className="mt-4 flex justify-end">
+          <Button variant="primary" onClick={props.onClose}>
+            I've copied it
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function ChannelFeedCard(props: {
+  readonly channel: SyndicationChannel;
+  readonly status: SyndicationChannelStatus | undefined;
+  readonly rotating: boolean;
+  readonly onRotate: () => void;
+}) {
+  const formatTime = useStoreTime();
+  const { status } = props;
+  return (
+    <div
+      className="flex min-w-0 flex-col gap-3 rounded-ds-md border border-ds-line bg-ds-card p-4"
+      data-feed-channel={props.channel}
+    >
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <p className="font-medium">{CHANNEL_LABELS[props.channel]}</p>
+        <Badge tone={status?.configured ? "ok" : "neutral"}>
+          {status?.configured ? "Configured" : "Not set up"}
+        </Badge>
+      </div>
+      <p className="text-sm text-ds-muted">{CHANNEL_HELP[props.channel]}</p>
+      <dl className="grid grid-cols-2 gap-2 text-sm">
+        <div className="min-w-0">
+          <dt className="text-xs text-ds-muted">Reviews in feed</dt>
+          <dd className="font-medium tabular-nums">
+            {status ? status.publishedReviewCount.toLocaleString("en-US") : "—"}
+          </dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-xs text-ds-muted">Link last changed</dt>
+          <dd className="font-medium">
+            {status?.lastRotatedAt ? formatTime(status.lastRotatedAt) : "Never"}
+          </dd>
+        </div>
+      </dl>
+      <div>
+        <Button size="sm" variant="secondary" disabled={props.rotating} onClick={props.onRotate}>
+          {props.rotating ? "Rotating…" : "Rotate feed token"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export function GsrEligibilityCard(props: {
+  readonly eligibility: GoogleSellerRatingsEligibility;
+}) {
+  const { eligibility } = props;
+  const steps = eligibility.issues.map(gsrIssueCopy);
+  return (
+    <SectionCard
+      title="Google Seller Ratings"
+      description="Google shows a store rating in search once you have enough recent reviews."
+      badge={
+        <Badge tone={eligibility.eligible ? "ok" : "warn"}>
+          {eligibility.eligible ? "Eligible" : "Not yet eligible"}
+        </Badge>
+      }
+    >
+      <dl className="grid gap-3 sm:grid-cols-2">
+        <div className="min-w-0">
+          <dt className="text-xs text-ds-muted">Reviews in the last 12 months</dt>
+          <dd className="font-medium tabular-nums">
+            {eligibility.reviewCount12m.toLocaleString("en-US")} of {GSR_MIN_REVIEWS} needed
+          </dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-xs text-ds-muted">Average score of published reviews</dt>
+          <dd className="font-medium tabular-nums">
+            {eligibility.averageRating === null ? "—" : eligibility.averageRating.toFixed(2)}
+          </dd>
+        </div>
+      </dl>
+      {eligibility.eligible ? (
+        <p className="text-sm text-ds-muted">
+          You meet Google's requirements. Connect Google Seller Ratings as a retail partner to start
+          sending your reviews.
+        </p>
+      ) : (
+        <div className="min-w-0 space-y-1 text-sm">
+          <p className="font-medium">What to do next</p>
+          <ul className="list-disc space-y-1 pl-5 text-ds-muted">
+            {steps.map((step) => (
+              <li key={step}>{step}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </SectionCard>
+  );
+}
+
+export function gsrIssueCopy(issue: string): string {
+  if (issue === "missing_merchant_domain") return "Add your store domain in Settings.";
+  if (issue.startsWith("insufficient_reviews:"))
+    return `Collect more reviews. Google needs at least ${GSR_MIN_REVIEWS} from the last 12 months.`;
+  if (issue.startsWith("average_rating_below_minimum:"))
+    return "Your average score is below Google's minimum. Keep collecting honest reviews from more customers.";
+  if (issue.startsWith("invalid_timestamps:"))
+    return "Some reviews have dates we could not read. Contact support.";
+  if (issue.startsWith("missing_ratings:"))
+    return "Some reviews are missing a score. Contact support.";
+  return "Contact support about an unrecognised requirement.";
+}
+
+export type TargetFormState = {
+  partner: RetailSyndicationPartner;
+  channel: SyndicationChannel;
+  transport: SyndicationTransport;
+  /** A replacement URL. Blank when editing means "keep the saved endpoint". */
+  endpointUrl: string;
+  /** The saved endpoint, query redacted. Display only; it is never sent back. */
+  savedEndpointUrl: string | null;
+  enabled: boolean;
+  authHeaderName: string;
+  partnerAccountId: string;
+  credential: string;
+  /** ISO `updatedAt` of the target being edited. Sent back so a concurrent change answers 409. */
+  expectedUpdatedAt?: string;
+};
+
+const EMPTY_TARGET_FORM: TargetFormState = {
+  partner: "walmart",
+  channel: "retail_syndication",
+  transport: "https_push",
+  endpointUrl: "",
+  savedEndpointUrl: null,
+  enabled: true,
+  authHeaderName: "",
+  partnerAccountId: "",
+  credential: "",
+};
+
+/** The saved endpoint is shown redacted, so it is never part of the request. */
+export function buildTargetInput(form: TargetFormState): AdminSyndicationTargetInput {
+  const endpointUrl = form.endpointUrl.trim();
+  return {
+    partner: form.partner,
+    channel: form.channel,
+    transport: form.transport,
+    ...(endpointUrl ? { endpointUrl } : {}),
+    enabled: form.enabled,
+    ...(form.authHeaderName.trim() ? { authHeaderName: form.authHeaderName.trim() } : {}),
+    ...(form.partnerAccountId.trim() ? { partnerAccountId: form.partnerAccountId.trim() } : {}),
+    ...(form.credential ? { credential: form.credential } : {}),
+    // An edit is versioned. A new target must never overwrite a partner that already has one.
+    ...(form.expectedUpdatedAt
+      ? { expectedUpdatedAt: form.expectedUpdatedAt }
+      : { createOnly: true }),
+  };
+}
+
+/** The Add form offers only partners with no target yet; existing ones go through Edit. */
+export function addablePartners(
+  targets: readonly Pick<SyndicationTargetView, "partner">[],
+): readonly { readonly value: RetailSyndicationPartner; readonly label: string }[] {
+  const configured = new Set(targets.map((target) => target.partner));
+  return PARTNER_OPTIONS.filter((option) => !configured.has(option.value));
+}
+
+export function targetFormFor(target: SyndicationTargetView): TargetFormState {
+  return {
+    partner: target.partner,
+    channel: target.channel,
+    transport: target.transport,
+    endpointUrl: "",
+    savedEndpointUrl: target.endpointUrl,
+    enabled: target.enabled,
+    authHeaderName: target.authHeaderName,
+    partnerAccountId: target.partnerAccountId ?? "",
+    credential: "",
+    expectedUpdatedAt: new Date(target.updatedAt).toISOString(),
+  };
+}
+
+/** Disable is versioned too: a target changed since it was listed answers 409. */
+export function expectedUpdatedAtFor(target: Pick<SyndicationTargetView, "updatedAt">): string {
+  return new Date(target.updatedAt).toISOString();
+}
+
+/** Disabling a partner must not leave an open edit that could save it back on. */
+export function editingAfterDisable<E extends { readonly initial: TargetFormState }>(
+  editing: E | null,
+  partner: RetailSyndicationPartner,
+): E | null {
+  return editing && editing.initial.partner === partner ? null : editing;
+}
+
+export interface TargetEditorState {
+  /** Bumped on every open and close, so a late completion can tell whether its editor is still current. */
+  readonly nonce: number;
+  readonly editing: { readonly nonce: number; readonly initial: TargetFormState } | null;
+  readonly saving: readonly RetailSyndicationPartner[];
+  readonly disabling: RetailSyndicationPartner | null;
+}
+
+export type TargetEditorAction =
+  | { readonly type: "edit"; readonly initial: TargetFormState }
+  | { readonly type: "finish"; readonly nonce: number }
+  | {
+      readonly type: "saving";
+      readonly partner: RetailSyndicationPartner;
+      readonly active: boolean;
+    }
+  | { readonly type: "disableStart"; readonly partner: RetailSyndicationPartner }
+  | { readonly type: "disableEnd" };
+
+export const INITIAL_TARGET_EDITOR: TargetEditorState = {
+  nonce: 0,
+  editing: null,
+  saving: [],
+  disabling: null,
+};
+
+/** While a save or Disable is in flight no other change may start, and no editor may be swapped. */
+export function targetEditorBusy(state: TargetEditorState): boolean {
+  return state.saving.length > 0 || state.disabling !== null;
+}
+
+function closedEditor(state: TargetEditorState): TargetEditorState {
+  return { ...state, nonce: state.nonce + 1, editing: null };
+}
+
+export function targetEditorReducer(
+  state: TargetEditorState,
+  action: TargetEditorAction,
+): TargetEditorState {
+  switch (action.type) {
+    case "edit":
+      return targetEditorBusy(state)
+        ? state
+        : {
+            ...state,
+            nonce: state.nonce + 1,
+            editing: { nonce: state.nonce + 1, initial: action.initial },
+          };
+    case "finish":
+      return action.nonce === state.nonce ? closedEditor(state) : state;
+    case "saving": {
+      const others = state.saving.filter((partner) => partner !== action.partner);
+      return { ...state, saving: action.active ? [...others, action.partner] : others };
+    }
+    case "disableStart": {
+      const next =
+        editingAfterDisable(state.editing, action.partner) === null ? closedEditor(state) : state;
+      return { ...next, disabling: action.partner };
+    }
+    case "disableEnd":
+      return { ...state, disabling: null };
+  }
+}
+
+export function TargetRow(props: {
+  readonly target: SyndicationTargetView;
+  readonly busy: boolean;
+  readonly disableDisabled: boolean;
+  readonly onEdit: () => void;
+  readonly onDisable: () => void;
+}) {
+  const { target } = props;
+  const formatTime = useStoreTime();
+  return (
+    <li
+      className="min-w-0 space-y-2 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
+      data-target={target.partner}
+    >
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <p className="font-medium">{partnerLabel(target.partner)}</p>
+          <p className="text-xs text-ds-muted [overflow-wrap:anywhere]">
+            {CHANNEL_LABELS[target.channel]} · {target.endpointUrl}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge tone={target.enabled ? "ok" : "neutral"}>
+            {target.enabled ? "Active" : "Disabled"}
+          </Badge>
+          <Badge tone={target.hasCredential ? "ok" : "warn"}>
+            {target.hasCredential ? "Credential saved" : "No credential"}
+          </Badge>
+        </div>
+      </div>
+      <ButtonRow>
+        <Button size="sm" variant="secondary" disabled={props.busy} onClick={props.onEdit}>
+          Edit
+        </Button>
+        {target.enabled ? (
+          <Button
+            size="sm"
+            variant="danger"
+            disabled={props.disableDisabled || props.busy}
+            onClick={props.onDisable}
+          >
+            Disable
+          </Button>
+        ) : null}
+      </ButtonRow>
+      <p className="text-xs text-ds-muted">Last changed {formatTime(target.updatedAt)}</p>
+      <TechnicalDetails>
+        <p className="text-xs text-ds-muted">Target ID</p>
+        <Mono>{target.id}</Mono>
+      </TechnicalDetails>
+    </li>
+  );
+}
+
+export function TargetForm(props: {
+  readonly initial: TargetFormState;
+  readonly editing: boolean;
+  readonly onDone: () => void;
+  /** A Disable for this partner is in flight, so saving would race it. */
+  readonly blockedPartner?: RetailSyndicationPartner | null;
+  /** Another save or Disable is in flight, so this form must not start a second change. */
+  readonly locked?: boolean;
+  readonly onSavingChange?: (partner: RetailSyndicationPartner, saving: boolean) => void;
+  /** Partners the Add form may pick. Defaults to every partner. */
+  readonly partnerOptions?: readonly {
+    readonly value: RetailSyndicationPartner;
+    readonly label: string;
+  }[];
+}) {
+  const { client } = useStudio();
+  const [form, setForm] = useState<TargetFormState>(props.initial);
+  const [touched, setTouched] = useState(false);
+  const save = useAction(
+    async (input: AdminSyndicationTargetInput) => {
+      props.onSavingChange?.(input.partner, true);
+      try {
+        return await client.upsertSyndicationTarget(input);
+      } finally {
+        props.onSavingChange?.(input.partner, false);
+      }
+    },
+    {
+      success: "Delivery target saved",
+      onSuccess: () => {
+        setForm((current) => ({ ...current, credential: "" }));
+        props.onDone();
+      },
+    },
+  );
+  const set = <K extends keyof TargetFormState>(key: K, value: TargetFormState[K]) =>
+    setForm((current) => ({ ...current, [key]: value }));
+  const keepsSavedEndpoint = props.editing && form.endpointUrl.trim() === "";
+  const validateEndpoint = () =>
+    keepsSavedEndpoint ? null : validateEndpointUrl(form.endpointUrl);
+  const endpointError = touched ? validateEndpoint() : null;
+  const blocked = props.blockedPartner === form.partner;
+  const pending = save.pending || props.locked === true;
+  return (
+    <form
+      className="grid min-w-0 gap-3 sm:grid-cols-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setTouched(true);
+        if (pending || blocked || validateEndpoint()) return;
+        void save.run(buildTargetInput(form));
+      }}
+    >
+      <Field label="Retail partner">
+        {(id) => (
+          <SelectField
+            id={id}
+            options={props.editing ? PARTNER_OPTIONS : (props.partnerOptions ?? PARTNER_OPTIONS)}
+            value={form.partner}
+            disabled={props.editing || pending}
+            onValueChange={(value) => {
+              if (!pending) set("partner", value as RetailSyndicationPartner);
+            }}
+          />
+        )}
+      </Field>
+      <Field label="Feed to send">
+        {(id) => (
+          <SelectField
+            id={id}
+            options={CHANNEL_OPTIONS}
+            disabled={pending}
+            value={form.channel}
+            onValueChange={(value) => set("channel", value as SyndicationChannel)}
+          />
+        )}
+      </Field>
+      <Field label="How to deliver">
+        {(id) => (
+          <SelectField
+            id={id}
+            options={TRANSPORT_OPTIONS}
+            disabled={pending}
+            value={form.transport}
+            onValueChange={(value) => set("transport", value as SyndicationTransport)}
+          />
+        )}
+      </Field>
+      <Field
+        label={props.editing ? "New endpoint URL" : "Endpoint URL"}
+        hint={
+          props.editing
+            ? `Leave blank to keep the saved endpoint${form.savedEndpointUrl ? ` (${form.savedEndpointUrl})` : ""}. Must start with https://.`
+            : "Must start with https://."
+        }
+        error={endpointError}
+      >
+        {(id) => (
+          <input
+            id={id}
+            type="url"
+            inputMode="url"
+            value={form.endpointUrl}
+            onChange={(event) => set("endpointUrl", event.currentTarget.value)}
+            disabled={pending}
+            className={inputClass}
+          />
+        )}
+      </Field>
+      <label className="flex min-w-0 items-center gap-2 text-sm sm:col-span-2">
+        <input
+          type="checkbox"
+          checked={form.enabled}
+          disabled={pending}
+          onChange={(event) => set("enabled", event.currentTarget.checked)}
+        />
+        <span>Send reviews to this partner (Enabled)</span>
+      </label>
+      <Field label="Partner account ID" hint="Optional.">
+        {(id) => (
+          <input
+            id={id}
+            value={form.partnerAccountId}
+            onChange={(event) => set("partnerAccountId", event.currentTarget.value)}
+            disabled={pending}
+            className={inputClass}
+          />
+        )}
+      </Field>
+      <Field
+        label="Credential header name"
+        hint="Optional. Leave blank to use the standard Authorization header."
+      >
+        {(id) => (
+          <input
+            id={id}
+            value={form.authHeaderName}
+            onChange={(event) => set("authHeaderName", event.currentTarget.value)}
+            disabled={pending}
+            className={inputClass}
+          />
+        )}
+      </Field>
+      <Field
+        label="Credential"
+        hint={
+          props.editing
+            ? "Leave blank to keep the saved credential. It is never shown again."
+            : "Stored encrypted. It is never shown again."
+        }
+      >
+        {(id) => (
+          <input
+            id={id}
+            type="password"
+            autoComplete="off"
+            value={form.credential}
+            onChange={(event) => set("credential", event.currentTarget.value)}
+            disabled={pending}
+            className={inputClass}
+          />
+        )}
+      </Field>
+      <div className="sm:col-span-2">
+        <ButtonRow>
+          <Button type="submit" variant="primary" disabled={save.disabled || blocked || pending}>
+            {save.pending ? "Saving…" : props.editing ? "Update target" : "Add target"}
+          </Button>
+          {props.editing ? (
+            <Button variant="ghost" onClick={props.onDone}>
+              Cancel
+            </Button>
+          ) : null}
+        </ButtonRow>
+        <InlineError error={save.error} />
+      </div>
+    </form>
+  );
+}
+
+function AddOrEditTarget(props: {
+  readonly list: readonly SyndicationTargetView[];
+  readonly editing: { readonly nonce: number; readonly initial: TargetFormState } | null;
+  readonly addNonce: number;
+  readonly onDone: (nonce: number) => void;
+  readonly locked: boolean;
+  readonly blockedPartner: RetailSyndicationPartner | null;
+  readonly onSavingChange: (partner: RetailSyndicationPartner, saving: boolean) => void;
+}) {
+  const shared = {
+    locked: props.locked,
+    blockedPartner: props.blockedPartner,
+    onSavingChange: props.onSavingChange,
+  };
+  if (props.editing) {
+    const nonce = props.editing.nonce;
+    return (
+      <TargetForm
+        key={nonce}
+        initial={props.editing.initial}
+        editing
+        onDone={() => props.onDone(nonce)}
+        {...shared}
+      />
+    );
+  }
+  const options = addablePartners(props.list);
+  const first = options[0];
+  if (!first)
+    return (
+      <p className="text-sm text-ds-muted">
+        Every retail partner already has a target. Use Edit to change one.
+      </p>
+    );
+  return (
+    <TargetForm
+      key={`new-${props.addNonce}-${first.value}`}
+      initial={{ ...EMPTY_TARGET_FORM, partner: first.value }}
+      editing={false}
+      onDone={() => props.onDone(props.addNonce)}
+      partnerOptions={options}
+      {...shared}
+    />
+  );
+}
+
+export function DeliveriesTable(props: {
+  readonly deliveries: readonly SyndicationDeliveryView[];
+  readonly targets: readonly SyndicationTargetView[];
+}) {
+  const formatTime = useStoreTime();
+  if (props.deliveries.length === 0)
+    return (
+      <Empty
+        title="No deliveries yet."
+        description="Queue a delivery to a partner to see it here."
+      />
+    );
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[32rem] text-left text-sm tabular-nums">
+        <thead className="text-xs text-ds-muted">
+          <tr>
+            <th className="py-1 pr-3 font-medium">Queued</th>
+            <th className="py-1 pr-3 font-medium">Partner</th>
+            <th className="py-1 pr-3 font-medium">Reviews</th>
+            <th className="py-1 pr-3 font-medium">Status</th>
+            <th className="py-1 pr-3 font-medium">Details</th>
+          </tr>
+        </thead>
+        <tbody>
+          {props.deliveries.map((delivery) => {
+            const target = props.targets.find((candidate) => candidate.id === delivery.targetId);
+            const badge = syndicationStatusBadge(delivery.status);
+            return (
+              <tr key={delivery.id} className="border-t border-ds-line align-top">
+                <td className="py-2 pr-3">{formatTime(delivery.createdAt)}</td>
+                <td className="py-2 pr-3">
+                  {target ? partnerLabel(target.partner) : "Removed target"}
+                </td>
+                <td className="py-2 pr-3">{delivery.reviewCount}</td>
+                <td className="py-2 pr-3">
+                  <Badge tone={badge.tone}>{badge.label}</Badge>
+                  {delivery.lastError ? (
+                    <p className="mt-1 text-xs text-ds-muted [overflow-wrap:anywhere]">
+                      {delivery.lastError}
+                    </p>
+                  ) : null}
+                </td>
+                <td className="py-2 pr-3">
+                  <TechnicalDetails>
+                    <p className="text-xs text-ds-muted">Delivery ID</p>
+                    <Mono>{delivery.id}</Mono>
+                    <p className="text-xs text-ds-muted">Batch key</p>
+                    <Mono>{delivery.batchKey}</Mono>
+                    <p className="text-xs text-ds-muted">Payload hash (SHA-256)</p>
+                    <Mono>{delivery.payloadSha256}</Mono>
+                    <p className="text-xs text-ds-muted">Attempts: {delivery.attempts}</p>
+                  </TechnicalDetails>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function RetailTargets() {
+  const { client } = useStudio();
+  const targets = useResource(CATALOG_RESOURCE_KEYS.syndicationTargets, () =>
+    client.listSyndicationTargets(),
+  );
+  const deliveries = useResource(CATALOG_RESOURCE_KEYS.syndicationDeliveries, () =>
+    client.listSyndicationDeliveries(),
+  );
+  const [editor, dispatchEditor] = useReducer(targetEditorReducer, INITIAL_TARGET_EDITOR);
+  const [queueTarget, setQueueTarget] = useState("");
+  const [batchKey, setBatchKey] = useState(() => `manual-${new Date().toISOString().slice(0, 10)}`);
+  const [summary, setSummary] = useState<string | null>(null);
+  const disable = useAction(client.disableSyndicationTarget.bind(client), {
+    success: "Delivery target disabled",
+  });
+  const disableTarget = async (target: SyndicationTargetView) => {
+    dispatchEditor({ type: "disableStart", partner: target.partner });
+    try {
+      await disable.run(target.id, expectedUpdatedAtFor(target));
+    } finally {
+      dispatchEditor({ type: "disableEnd" });
+    }
+  };
+  const trackSaving = (partner: RetailSyndicationPartner, active: boolean) =>
+    dispatchEditor({ type: "saving", partner, active });
+  const busy = targetEditorBusy(editor);
+  const enqueue = useAction(client.enqueueSyndicationDelivery.bind(client), {
+    onSuccess: (result) =>
+      setSummary(
+        result.duplicate
+          ? "That batch was already queued, so nothing new was added."
+          : `Queued ${result.reviewCount} reviews for delivery.`,
+      ),
+  });
+  const dispatch = useAction(client.dispatchSyndicationDeliveries.bind(client), {
+    onSuccess: (report) =>
+      setSummary(
+        `Checked ${report.claimed} queued deliveries: ${report.delivered} delivered, ${report.retried} will retry, ${report.deadLettered} gave up.`,
+      ),
+  });
+
+  return (
+    <SectionCard
+      title="Retail partner delivery"
+      description="Send your published reviews straight to a retail partner. Deliveries are retried automatically."
+    >
+      <ResourceView resource={targets} label="delivery targets">
+        {(list) => (
+          <>
+            {list.length === 0 ? (
+              <Empty
+                title="No retail partners connected."
+                description="Add one below to start sending reviews."
+              />
+            ) : (
+              <ul className="space-y-2">
+                {list.map((target) => (
+                  <TargetRow
+                    key={target.id}
+                    target={target}
+                    busy={busy}
+                    disableDisabled={disable.disabled}
+                    onEdit={() => dispatchEditor({ type: "edit", initial: targetFormFor(target) })}
+                    onDisable={() => void disableTarget(target)}
+                  />
+                ))}
+              </ul>
+            )}
+            <InlineError error={disable.error} />
+            <div className="min-w-0 space-y-3 border-t border-ds-line pt-4">
+              <p className="font-medium">
+                {editor.editing ? "Update a partner" : "Add a retail partner"}
+              </p>
+              <AddOrEditTarget
+                list={list}
+                editing={editor.editing}
+                addNonce={editor.nonce}
+                onDone={(nonce) => dispatchEditor({ type: "finish", nonce })}
+                locked={busy}
+                blockedPartner={editor.disabling}
+                onSavingChange={trackSaving}
+              />
+            </div>
+            <div className="min-w-0 space-y-3 border-t border-ds-line pt-4">
+              <p className="font-medium">Send reviews</p>
+              <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+                <Field label="Partner">
+                  {(id) => (
+                    <SelectField
+                      id={id}
+                      placeholder="Choose a partner"
+                      options={list
+                        .filter((target) => target.enabled)
+                        .map((target) => ({
+                          value: target.id,
+                          label: partnerLabel(target.partner),
+                        }))}
+                      value={queueTarget}
+                      onValueChange={setQueueTarget}
+                    />
+                  )}
+                </Field>
+                <Field
+                  label="Batch name"
+                  hint="Using the same name twice never sends a batch twice."
+                >
+                  {(id) => (
+                    <input
+                      id={id}
+                      value={batchKey}
+                      onChange={(event) => setBatchKey(event.currentTarget.value)}
+                      className={inputClass}
+                    />
+                  )}
+                </Field>
+              </div>
+              <ButtonRow>
+                <Button
+                  variant="secondary"
+                  disabled={enqueue.disabled || !queueTarget || !batchKey.trim()}
+                  onClick={() =>
+                    void enqueue.run({ targetId: queueTarget, batchKey: batchKey.trim() })
+                  }
+                >
+                  Queue delivery
+                </Button>
+                <Button
+                  variant="primary"
+                  disabled={dispatch.disabled}
+                  onClick={() => void dispatch.run({})}
+                >
+                  {dispatch.pending ? "Sending…" : "Send queued deliveries"}
+                </Button>
+              </ButtonRow>
+              {summary ? (
+                <p role="status" className="text-sm text-ds-foreground">
+                  {summary}
+                </p>
+              ) : null}
+              <InlineError error={enqueue.error ?? dispatch.error} />
+            </div>
+          </>
+        )}
+      </ResourceView>
+      <div className="min-w-0 space-y-2 border-t border-ds-line pt-4">
+        <p className="font-medium">Recent deliveries</p>
+        <ResourceView resource={deliveries} label="deliveries">
+          {(rows) => (
+            <ResourceView resource={targets} label="delivery targets">
+              {(list) => <DeliveriesTable deliveries={rows} targets={list} />}
+            </ResourceView>
+          )}
+        </ResourceView>
+      </div>
+    </SectionCard>
+  );
+}
+
+function ShopAppCard() {
+  const { client } = useStudio();
+  const groups = useResource(CATALOG_RESOURCE_KEYS.productGroups, () => client.listProductGroups());
+  const [productId, setProductId] = useState("");
+  const [summary, setSummary] = useState<string | null>(null);
+  const sync = useAction(client.syncShopApp.bind(client), {
+    onSuccess: (result) =>
+      setSummary(
+        result.skipped
+          ? "Nothing was sent for that product."
+          : `Sent ${result.reviewCount} reviews for that product to Shop.`,
+      ),
+  });
+  const ingest = useAction(client.ingestShopApp.bind(client), {
+    onSuccess: (result) =>
+      setSummary(
+        `Imported ${result.imported} reviews. Skipped ${result.skippedDuplicate} duplicates, ${result.skippedTombstoned} erased by their authors, and ${result.invalid} that were not valid.`,
+      ),
+  });
+  const knownSkus =
+    groups.status === "ready" ? [...new Set(groups.data.flatMap((group) => group.productIds))] : [];
+  return (
+    <SectionCard
+      title="Shop app"
+      description="Show your reviews in Shopify's Shop app, and bring Shop reviews back into your store."
+    >
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+        <Field label="Product SKU">
+          {(id) => (
+            <>
+              <input
+                id={id}
+                list={`${id}-skus`}
+                value={productId}
+                onChange={(event) => setProductId(event.currentTarget.value)}
+                className={inputClass}
+              />
+              <datalist id={`${id}-skus`}>
+                {knownSkus.map((sku) => (
+                  <option key={sku} value={sku} />
+                ))}
+              </datalist>
+            </>
+          )}
+        </Field>
+      </div>
+      <ButtonRow>
+        <Button
+          variant="secondary"
+          disabled={sync.disabled || !productId.trim()}
+          onClick={() => void sync.run({ productId: productId.trim() })}
+        >
+          Sync product to Shop
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={ingest.disabled}
+          onClick={() => void ingest.run({ reviews: [] })}
+        >
+          Ingest Shop reviews
+        </Button>
+      </ButtonRow>
+      <p className="text-xs text-ds-muted">
+        Shop reviews arrive from the Shop integration, which sends them to your store automatically.
+        This button sends an empty batch, so it is a safe way to check the connection and changes
+        nothing.
+      </p>
+      {summary ? (
+        <p role="status" className="text-sm">
+          {summary}
+        </p>
+      ) : null}
+      <InlineError error={sync.error ?? ingest.error} />
+    </SectionCard>
+  );
+}
+
+function SyndicationTab() {
+  const { client, session } = useStudio();
+  const feeds = useResource(CATALOG_RESOURCE_KEYS.feedStatus, () => client.listFeedStatus());
+  const gsr = useResource(CATALOG_RESOURCE_KEYS.gsrEligibility, () => client.getGsrEligibility());
+  const [reveal, setReveal] = useState<{ channel: SyndicationChannel; url: string } | null>(null);
+  const [rotatingChannel, setRotatingChannel] = useState<SyndicationChannel | null>(null);
+  const rotate = useAction(client.rotateFeedToken.bind(client), {
+    onSuccess: (rotation) =>
+      setReveal({ channel: rotation.channel, url: feedPublicUrl(session.publicApiUrl, rotation) }),
+  });
+  const rotateChannel = async (channel: SyndicationChannel) => {
+    setRotatingChannel(channel);
+    await rotate.run(channel);
+    setRotatingChannel(null);
+  };
+  return (
+    <>
+      <SectionCard
+        title="Channel feeds"
+        description="Each feed is a private link that Google, Meta or TikTok reads to pick up your published reviews."
+      >
+        <ResourceView resource={feeds} label="feeds">
+          {(status) => (
+            <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+              {SYNDICATION_CHANNELS.map((channel) => (
+                <ChannelFeedCard
+                  key={channel}
+                  channel={channel}
+                  status={status[channel]}
+                  rotating={rotatingChannel === channel}
+                  onRotate={() => void rotateChannel(channel)}
+                />
+              ))}
+            </div>
+          )}
+        </ResourceView>
+        <p className="text-xs text-ds-muted">
+          Rotating makes a new private link. The previous link keeps working for 7 days while you
+          update your channel, then expires automatically. Only store leads can do this.
+        </p>
+        <InlineError error={rotate.error} />
+      </SectionCard>
+      <FeedTokenRevealDialog reveal={reveal} onClose={() => setReveal(null)} />
+      <RetailTargets />
+      <ResourceView resource={gsr} label="Google Seller Ratings">
+        {(eligibility) => <GsrEligibilityCard eligibility={eligibility} />}
+      </ResourceView>
+      <ShopAppCard />
+    </>
+  );
+}
+
+export function CatalogView() {
+  return (
+    <Page>
+      <PageHeader
+        title="Syndication"
+        description="Bring reviews in, group related products, and send your reviews to Google, Meta, TikTok and retail partners."
+      />
+      <RouteTabs
+        panels={{
+          importers: <ImportersTab />,
+          groups: <GroupsTab />,
+          syndication: <SyndicationTab />,
+        }}
+      />
+    </Page>
+  );
+}

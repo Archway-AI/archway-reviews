@@ -1,28 +1,33 @@
 import { createHmac } from "node:crypto";
 import { escapeXml } from "./google-feed.ts";
-import { isRecord } from "./policy.ts";
-import { err, ok, type Result } from "./result.ts";
-import { validateHttpsMediaUrl } from "./ssrf.ts";
 import {
-  isSyndicationChannel,
+  RETAIL_SYNDICATION_PARTNERS,
+  SYNDICATION_TRANSPORTS,
+  isRetailSyndicationPartner,
+  isSyndicationTransport,
+  validateSyndicationTargetInput,
+  type RetailSyndicationPartner,
+  type SyndicationTargetInput,
+  type SyndicationTargetInputError,
+  type SyndicationTransport,
+} from "./retail-syndication-input.ts";
+import {
   retailSyndicationExporter,
   safeJson,
-  type SyndicationChannel,
   type SyndicationReviewRecord,
 } from "./syndication-feed.ts";
 
-export const RETAIL_SYNDICATION_PARTNERS = [
-  "walmart",
-  "target",
-  "bazaarvoice",
-  "powerreviews",
-  "google_seller_ratings",
-  "shop_app",
-] as const;
-export type RetailSyndicationPartner = (typeof RETAIL_SYNDICATION_PARTNERS)[number];
-
-export const SYNDICATION_TRANSPORTS = ["https_push", "signed_put", "sftp_manifest"] as const;
-export type SyndicationTransport = (typeof SYNDICATION_TRANSPORTS)[number];
+export {
+  RETAIL_SYNDICATION_PARTNERS,
+  SYNDICATION_TRANSPORTS,
+  isRetailSyndicationPartner,
+  isSyndicationTransport,
+  validateSyndicationTargetInput,
+  type RetailSyndicationPartner,
+  type SyndicationTargetInput,
+  type SyndicationTargetInputError,
+  type SyndicationTransport,
+};
 
 /** A delivery is attempted at most this many times before it becomes `dead_letter`. */
 export const DELIVERY_MAX_ATTEMPTS = 6;
@@ -36,143 +41,6 @@ export const GOOGLE_SELLER_RATINGS_MIN_AVERAGE = 3.5;
 export const GOOGLE_SELLER_RATINGS_WINDOW_MS = 365 * 86_400_000;
 
 const MAX_BATCH_KEY_LENGTH = 200;
-const MAX_PARTNER_ACCOUNT_ID_LENGTH = 200;
-const MAX_ENDPOINT_URL_LENGTH = 2048;
-const MAX_CREDENTIAL_LENGTH = 4096;
-const AUTH_HEADER_NAME = /^[a-z0-9-]{1,64}$/;
-const RESERVED_HEADERS = new Set([
-  "host",
-  "content-length",
-  "content-type",
-  "transfer-encoding",
-  "connection",
-  "user-agent",
-  "x-archway-syndication-timestamp",
-  "x-archway-payload-sha256",
-  "x-archway-batch-key",
-  "x-archway-signature",
-]);
-
-export function isRetailSyndicationPartner(value: unknown): value is RetailSyndicationPartner {
-  return (
-    typeof value === "string" && (RETAIL_SYNDICATION_PARTNERS as readonly string[]).includes(value)
-  );
-}
-
-export function isSyndicationTransport(value: unknown): value is SyndicationTransport {
-  return typeof value === "string" && (SYNDICATION_TRANSPORTS as readonly string[]).includes(value);
-}
-
-export interface SyndicationTargetInput {
-  readonly partner: RetailSyndicationPartner;
-  readonly channel: SyndicationChannel;
-  readonly transport: SyndicationTransport;
-  /** HTTPS only. For `sftp_manifest` this is the HTTPS manifest handoff endpoint. */
-  readonly endpointUrl: string;
-  readonly authHeaderName: string;
-  readonly partnerAccountId: string | null;
-  /** Omit to keep the stored credential on the same origin and header. Pass `null` to clear it. */
-  readonly credential: string | null | undefined;
-  readonly enabled: boolean;
-}
-
-export type SyndicationTargetInputError =
-  | "invalid_input"
-  | "invalid_partner"
-  | "invalid_channel"
-  | "invalid_transport"
-  | "invalid_endpoint_url"
-  | `endpoint_${string}`
-  | "invalid_auth_header_name"
-  | "invalid_partner_account_id"
-  | "invalid_credential"
-  | "invalid_enabled";
-
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f) return true;
-  }
-  return false;
-}
-
-function isHeaderValueSafe(value: string): boolean {
-  if (value.length === 0 || value.trim() !== value) return false;
-  for (let i = 0; i < value.length; i++) {
-    const c = value.charCodeAt(i);
-    if (c < 0x20 || c > 0x7e) return false;
-  }
-  return true;
-}
-
-export function validateSyndicationTargetInput(
-  raw: unknown,
-): Result<SyndicationTargetInput, SyndicationTargetInputError> {
-  if (!isRecord(raw)) return err("invalid_input");
-  if (!isRetailSyndicationPartner(raw.partner)) return err("invalid_partner");
-  if (typeof raw.channel !== "string" || !isSyndicationChannel(raw.channel)) {
-    return err("invalid_channel");
-  }
-  if (!isSyndicationTransport(raw.transport)) return err("invalid_transport");
-  if (
-    typeof raw.endpointUrl !== "string" ||
-    raw.endpointUrl.length === 0 ||
-    raw.endpointUrl.length > MAX_ENDPOINT_URL_LENGTH
-  ) {
-    return err("invalid_endpoint_url");
-  }
-  const checked = validateHttpsMediaUrl(raw.endpointUrl);
-  if (!checked.ok) return err(`endpoint_${checked.reason}` as const);
-  if (checked.url.hash) return err("endpoint_fragment_not_allowed");
-
-  let authHeaderName = "authorization";
-  if (raw.authHeaderName !== undefined) {
-    if (typeof raw.authHeaderName !== "string") return err("invalid_auth_header_name");
-    authHeaderName = raw.authHeaderName.toLowerCase();
-    if (!AUTH_HEADER_NAME.test(authHeaderName) || RESERVED_HEADERS.has(authHeaderName)) {
-      return err("invalid_auth_header_name");
-    }
-  }
-
-  let partnerAccountId: string | null = null;
-  if (raw.partnerAccountId !== undefined && raw.partnerAccountId !== null) {
-    if (
-      typeof raw.partnerAccountId !== "string" ||
-      raw.partnerAccountId.trim().length === 0 ||
-      raw.partnerAccountId.length > MAX_PARTNER_ACCOUNT_ID_LENGTH ||
-      hasControlChars(raw.partnerAccountId)
-    ) {
-      return err("invalid_partner_account_id");
-    }
-    partnerAccountId = raw.partnerAccountId.trim();
-  }
-
-  let credential: string | null | undefined;
-  if (raw.credential === null) credential = null;
-  else if (raw.credential !== undefined) {
-    if (
-      typeof raw.credential !== "string" ||
-      raw.credential.length > MAX_CREDENTIAL_LENGTH ||
-      !isHeaderValueSafe(raw.credential)
-    ) {
-      return err("invalid_credential");
-    }
-    credential = raw.credential;
-  }
-
-  if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") return err("invalid_enabled");
-
-  return ok({
-    partner: raw.partner,
-    channel: raw.channel,
-    transport: raw.transport,
-    endpointUrl: checked.url.href,
-    authHeaderName,
-    partnerAccountId,
-    credential,
-    enabled: raw.enabled ?? true,
-  });
-}
 
 export const ERASE_BATCH_PREFIX = "erase:";
 export const SHOP_REDACT_BATCH_PREFIX = "shop-redact:";

@@ -89,7 +89,9 @@ import {
 import { createReviewCore } from "../service/review-core.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
+import { createSetupStatusService } from "../service/setup-status.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
+import { resolveInstalledShopifyTenant } from "../store/checkout-cro.ts";
 import {
   createCloudflareStreamAdapter,
   createMuxAdapter,
@@ -618,6 +620,16 @@ export function composeReviewsApp(
       ? { consoleOidcOptions: { fetchJwks: adapters.fetchConsoleJwks } }
       : {}),
     ...(consoleS2s ? { consoleS2s } : {}),
+    ...(shopify && config.shopifyAdminSession
+      ? {
+          shopifyAdmin: {
+            clientId: shopify.clientId,
+            clientSecret: shopify.clientSecret,
+            role: config.shopifyAdminSession.role,
+            resolveTenant: (shopDomain: string) => resolveInstalledShopifyTenant(pool, shopDomain),
+          },
+        }
+      : {}),
   });
   const common = { pool, clock, keyring };
   const custody = adapters.custody ?? createPostgresTokenCustody({ pool, keyring, clock });
@@ -1162,6 +1174,7 @@ export function composeReviewsApp(
           custody,
           hosts: oauthHosts,
           ...(commerce?.orgId ? { commerceOrgId: commerce.orgId } : {}),
+          ...(config.shopifyAppRedirectUrl ? { appRedirectUrl: config.shopifyAppRedirectUrl } : {}),
         })
       : undefined;
   const collection = createCollectionService({
@@ -1195,6 +1208,10 @@ export function composeReviewsApp(
   });
   const productGroups = createProductGroupService({ pool, clock });
   const syndicationFeed = createSyndicationFeedService({ pool, clock, getEntitlements });
+  const setupStatus = createSetupStatusService({
+    pool,
+    ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider.provider } : {}),
+  });
   const retailSyndicationDelivery = createRetailSyndicationDeliveryService({
     ...common,
     syndicationFeed,
@@ -1241,6 +1258,7 @@ export function composeReviewsApp(
     importer,
     productGroups,
     syndicationFeed,
+    setupStatus,
     qaAndAi,
     incentives,
     outboundWebhooks,

@@ -66,6 +66,7 @@ describe("validateSyndicationTargetInput", () => {
         partnerAccountId: "seller-42",
         credential: "tok_abc",
         enabled: true,
+        expectedUpdatedAt: null,
       },
     });
   });

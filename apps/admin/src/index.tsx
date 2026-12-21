@@ -407,7 +407,10 @@ export function CheckoutCroLiftDashboard(props: {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <CardTitle className="break-words">
-              Checkout CRO Lift ·{" "}
+              Checkout CRO Lift{" "}
+              <span aria-hidden="true" className="mx-1">
+                ·
+              </span>{" "}
               <span className="font-mono break-all">{props.report.experimentId}</span>
             </CardTitle>
             <CardDescription className="[overflow-wrap:anywhere]">
@@ -826,8 +829,9 @@ export function SyndicationFeedsPanel(props: {
       <CardHeader>
         <CardTitle>Syndication Feeds</CardTitle>
         <CardDescription>
-          Low-star reviews are never dropped from any channel (16 CFR 465). Rotating a token
-          invalidates the previous feed URL.
+          Low-star reviews are never dropped from any channel (16 CFR 465). After you rotate a
+          token, the previous link keeps working for 7 days while you update your channel, then
+          expires automatically.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-2">

@@ -41,8 +41,10 @@ import {
   type SyndicationReviewRecord,
 } from "../domain/syndication-feed.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
+import { lockTenantConfig } from "../store/config-v1.ts";
 import { requiredRow, withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
+import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import {
   DEFAULT_REMOVAL_PAGE_SIZE,
   enqueueEraseRemoval,
@@ -632,14 +634,27 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
   }
 
   return {
-    /** Creates or replaces the tenant's target for a partner. The credential is sealed. */
-    async upsertTarget(rawTenantId: string, rawInput: unknown): Promise<SyndicationTargetView> {
+    /**
+     * Creates or replaces the tenant's target for a partner. The credential is sealed.
+     * With `createOnly`, an existing target for the partner answers `stale_revision`.
+     */
+    async upsertTarget(
+      rawTenantId: string,
+      rawInput: unknown,
+      options: { readonly createOnly?: boolean } = {},
+    ): Promise<SyndicationTargetView> {
       const tenantId = canonicalUuid(rawTenantId);
       const parsed = validateSyndicationTargetInput(rawInput);
-      if (!parsed.ok) throw new ReviewError("invalid_content", { reason: parsed.error });
+      if (!parsed.ok) {
+        if (parsed.error === "invalid_expected_updated_at") {
+          throw new ReviewError("invalid_command", { field: "expectedUpdatedAt" });
+        }
+        throw new ReviewError("invalid_content", { reason: parsed.error });
+      }
       const input = parsed.value;
       const now = clock.now();
       return run(tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
         await assertTenantActive(db, tenantId);
         await db.query(
           `select pg_advisory_xact_lock(hashtextextended($1::text || ':retail_target:' || $2, 0))`,
@@ -650,19 +665,32 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           endpointUrl: string;
           authHeaderName: string;
           hasCredential: boolean;
+          updatedAt: Date;
         }>(
           `select id, endpoint_url as "endpointUrl", auth_header_name as "authHeaderName",
-             credential_ciphertext is not null as "hasCredential"
+             credential_ciphertext is not null as "hasCredential", updated_at as "updatedAt"
            from retail_syndication_target
            where tenant_id = $1 and partner = $2 for update`,
           [tenantId, input.partner],
         );
         const stored = existing.rows[0];
+        if (options.createOnly === true && stored !== undefined) {
+          throw new ReviewError("stale_revision");
+        }
+        if (
+          input.expectedUpdatedAt !== null &&
+          stored?.updatedAt.getTime() !== input.expectedUpdatedAt.getTime()
+        ) {
+          throw new ReviewError("stale_revision");
+        }
+        const endpointUrl = input.endpointUrl ?? stored?.endpointUrl;
+        if (endpointUrl === undefined) {
+          throw new ReviewError("invalid_content", { reason: "invalid_endpoint_url" });
+        }
         if (
           stored?.hasCredential &&
           input.credential === undefined &&
-          (stored.endpointUrl !== input.endpointUrl ||
-            stored.authHeaderName !== input.authHeaderName)
+          (stored.endpointUrl !== endpointUrl || stored.authHeaderName !== input.authHeaderName)
         ) {
           throw new ReviewError("invalid_content", {
             reason: "credential_required_on_endpoint_change",
@@ -694,7 +722,8 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
              credential_tag = case when $15
                then retail_syndication_target.credential_tag else excluded.credential_tag end,
              enabled = excluded.enabled,
-             updated_at = excluded.updated_at
+             updated_at = greatest(excluded.updated_at,
+               retail_syndication_target.updated_at + interval '1 millisecond')
            returning ${TARGET_COLUMNS}`,
           [
             targetId,
@@ -702,7 +731,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             input.partner,
             input.channel,
             input.transport,
-            input.endpointUrl,
+            endpointUrl,
             input.partnerAccountId,
             input.authHeaderName,
             sealed?.keyId ?? null,
@@ -714,7 +743,9 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             keepCredential,
           ],
         );
-        return toView(requiredRow(rows));
+        const view = toView(requiredRow(rows));
+        await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_content" });
+        return view;
       });
     },
 
@@ -729,15 +760,39 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       });
     },
 
-    async disableTarget(tenantId: string, targetId: string): Promise<SyndicationTargetView> {
+    async disableTarget(
+      tenantId: string,
+      targetId: string,
+      options: { readonly expectedUpdatedAt: Date },
+    ): Promise<SyndicationTargetView> {
+      if (
+        !(options?.expectedUpdatedAt instanceof Date) ||
+        Number.isNaN(options.expectedUpdatedAt.getTime())
+      ) {
+        throw new ReviewError("invalid_command", { field: "expectedUpdatedAt" });
+      }
       if (!isUuid(targetId)) throw new ReviewError("not_found");
       const row = await run(tenantId, async (db) => {
+        if (!(await lockTenantConfig(db, tenantId))) return undefined;
+        if (!(await lockTenantLifecycle(db, tenantId))) return undefined;
+        const current = await db.query<{ updatedAt: Date }>(
+          `select updated_at as "updatedAt" from retail_syndication_target
+           where tenant_id = $1 and id = $2 for update`,
+          [tenantId, targetId],
+        );
+        const stored = current.rows[0];
+        if (!stored) return undefined;
+        if (stored.updatedAt.getTime() !== options.expectedUpdatedAt.getTime()) {
+          throw new ReviewError("stale_revision");
+        }
         const { rows } = await db.query<TargetRow>(
-          `update retail_syndication_target set enabled = false, updated_at = $3
+          `update retail_syndication_target set enabled = false,
+             updated_at = greatest($3::timestamptz, updated_at + interval '1 millisecond')
            where tenant_id = $1 and id = $2
            returning ${TARGET_COLUMNS}`,
           [tenantId, targetId, clock.now()],
         );
+        await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_content" });
         return rows[0];
       });
       if (!row) throw new ReviewError("not_found");
@@ -805,6 +860,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
       const { payloadSha256, payloadBytes } = digest(payload);
       const now = clock.now();
       return run(tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
         await assertTenantActive(db, tenantId);
         const inserted = await db.query<{ id: string }>(
           `insert into retail_syndication_delivery (id, tenant_id, target_id, delivery_kind,
@@ -916,7 +972,8 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         if (free.rowCount !== 1) return false;
         if (options.enableTargetForRemoval === true) {
           await db.query(
-            `update retail_syndication_target set enabled = true, updated_at = $3
+            `update retail_syndication_target set enabled = true,
+               updated_at = greatest($3::timestamptz, updated_at + interval '1 millisecond')
              where tenant_id = $1 and id = $2`,
             [tenantId, targetId, now],
           );

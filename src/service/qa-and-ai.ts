@@ -295,7 +295,7 @@ export function createQaAndAiService({
         limit = 50,
         offset = 0,
       }: {
-        state?: "pending" | "published" | "hidden";
+        state?: "pending" | "published" | "hidden" | "all";
         productId?: string;
         limit?: number;
         offset?: number;
@@ -303,7 +303,7 @@ export function createQaAndAiService({
       actor: Actor,
     ) {
       person(actor);
-      if (state !== "pending" && state !== "published" && state !== "hidden") {
+      if (state !== "pending" && state !== "published" && state !== "hidden" && state !== "all") {
         throw new ReviewError("invalid_command");
       }
       checkPage(limit, offset);

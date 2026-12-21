@@ -3,21 +3,31 @@
   "version": "0.1.0",
   "private": true,
   "license": "Apache-2.0",
-  "description": "Archway Reviews Admin UI built on @archwayai/ui (blind moderation queue, replies, request health card, Checkout CRO lift dashboard, importer, and reviews-profile.json diff/apply)",
+  "description": "Archway Reviews Studio: unified standalone and Shopify-embedded merchant admin built on @archwayai/ui",
   "type": "module",
   "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "start": "node src/studio/server.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run"
   },
   "dependencies": {
     "@archwayai/ui": "^0.11.5",
+    "@fontsource-variable/geist-mono": "^5.2.5",
+    "@fontsource-variable/instrument-sans": "^5.2.5",
     "lucide-react": "0.577.0",
     "react": "19.3.0",
     "react-dom": "19.3.0"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4.1.8",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
-    "typescript": "5.9.3"
+    "@vitejs/plugin-react": "^4.5.2",
+    "happy-dom": "21.0.4",
+    "tailwindcss": "^4.1.8",
+    "typescript": "5.9.3",
+    "vite": "^6.3.5"
   }
 }

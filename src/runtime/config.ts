@@ -194,6 +194,24 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       invalid(name);
     return originOnly ? url.origin : value;
   }
+  function appRedirectUrl(): string | undefined {
+    const name = "SHOPIFY_APP_REDIRECT_URL";
+    if (env[name] === undefined) return undefined;
+    const value = required(name);
+    const url = URL.parse(value);
+    if (
+      !url ||
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      value.includes("?") ||
+      value.includes("#")
+    )
+      invalid(name);
+    return url.href;
+  }
   function checkProviderKeys(name: string, keys: Record<string, readonly string[]>) {
     for (const [owner, settings] of Object.entries(keys)) {
       if (owner === env[name]) continue;
@@ -476,6 +494,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     env.SHOPIFY_CLIENT_ID !== undefined || env.SHOPIFY_CLIENT_SECRET !== undefined
       ? hostConfig("SHOPIFY")
       : undefined;
+  const shopifyAppRedirectUrl = appRedirectUrl();
   const commerce = [
     "COMMERCE_CLIENT_ID",
     "COMMERCE_CLIENT_SECRET",
@@ -542,6 +561,16 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     if (value === "false") return false;
     return value === "true" ? true : invalid(name);
   }
+  // HS256 admin sessions are opt-in: SHOPIFY_CLIENT_ID alone may exist only for extensions or OIDC.
+  const shopifyAdminRole = env.SHOPIFY_ADMIN_SESSION_ROLE ?? "moderator";
+  if (shopifyAdminRole !== "moderator" && shopifyAdminRole !== "lead")
+    invalid("SHOPIFY_ADMIN_SESSION_ROLE");
+  const shopifyAdminSession: { readonly role: "moderator" | "lead" } | undefined = flag(
+    "SHOPIFY_ADMIN_SESSION_AUTH_ENABLED",
+  )
+    ? { role: shopifyAdminRole }
+    : undefined;
+  if (shopifyAdminSession && !shopify) invalid("SHOPIFY_ADMIN_SESSION_AUTH_ENABLED");
   if (!flag("ALLOW_IN_MEMORY_MEDIA") && !media && production)
     invalid("MEDIA_S3_* (or ALLOW_IN_MEMORY_MEDIA=true)");
   const httpWorkers = number("HTTP_WORKERS", 1, 32);
@@ -576,6 +605,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       ? { sesWebhookSecret: secret("SES_WEBHOOK_SECRET") }
       : {}),
     ...(shopify ? { shopify } : {}),
+    ...(shopifyAppRedirectUrl ? { shopifyAppRedirectUrl } : {}),
+    ...(shopifyAdminSession ? { shopifyAdminSession } : {}),
     ...(commerce ? { commerce } : {}),
     ...(env.ADMIN_HMAC_SECRET !== undefined
       ? { adminHmacSecret: secret("ADMIN_HMAC_SECRET") }

@@ -38,9 +38,11 @@ import {
 } from "../domain/outbound-webhooks.ts";
 import { redactUrlQuery, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { lockTenantConfig } from "../store/config-v1.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { assertTenantActive, lockTenantStateWithGeneration } from "../store/tenants.ts";
 import * as store from "../store/webhooks-and-billing.ts";
+import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
   HostAdapterError,
@@ -294,6 +296,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
             capability: "outboundWebhooks",
           });
         }
+        await lockTenantConfig(db, tenantId);
         await assertTenantActive(db, tenantId);
         await store.lockTenantEndpoints(db, tenantId);
         if ((await store.countEndpoints(db, tenantId)) >= MAX_WEBHOOK_ENDPOINTS_PER_TENANT) {
@@ -302,7 +305,7 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
             limit: MAX_WEBHOOK_ENDPOINTS_PER_TENANT,
           });
         }
-        return store.insertEndpoint(
+        const inserted = await store.insertEndpoint(
           db,
           tenantId,
           {
@@ -314,6 +317,8 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
           },
           clock.now(),
         );
+        await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_content" });
+        return inserted;
       });
       return { endpoint, signingSecret };
     },
@@ -321,9 +326,10 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     async deleteEndpoint(tenantId: string, endpointId: string, actor: Actor) {
       requireLead(actor);
       if (!isUuid(endpointId)) throw new ReviewError("not_found");
-      const deleted = await run(tenantId, (db) =>
-        store.deleteEndpoint(db, tenantId, endpointId, clock.now()),
-      );
+      const deleted = await run(tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
+        return store.deleteEndpoint(db, tenantId, endpointId, clock.now());
+      });
       if (!deleted) throw new ReviewError("not_found");
       return { deleted: true as const, id: endpointId };
     },

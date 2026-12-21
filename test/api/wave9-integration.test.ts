@@ -263,7 +263,9 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     const putText = await put.text();
     expect(putText).not.toContain(PARTNER_SECRET);
     expect(putText).not.toContain("presigned-secret");
-    const { target } = JSON.parse(putText) as { target: { id: string; hasCredential: boolean } };
+    const { target } = JSON.parse(putText) as {
+      target: { id: string; hasCredential: boolean; updatedAt: string };
+    };
     expect(target).toMatchObject({ hasCredential: true, enabled: true });
 
     const listed = await app(admin("GET", targetsPath, tenant.id));
@@ -293,7 +295,12 @@ describe("Wave 9 wiring over PostgreSQL", () => {
     expect((await app(admin("GET", `${deliveriesPath}?limit=abc`, tenant.id))).status).toBe(400);
 
     const disabled = await app(
-      admin("POST", `${targetsPath}/${target.id}/disable`, tenant.id, "{}"),
+      admin(
+        "POST",
+        `${targetsPath}/${target.id}/disable`,
+        tenant.id,
+        JSON.stringify({ expectedUpdatedAt: target.updatedAt }),
+      ),
     );
     expect(disabled.status).toBe(200);
     expect(await disabled.json()).toMatchObject({ target: { id: target.id, enabled: false } });

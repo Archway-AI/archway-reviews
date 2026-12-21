@@ -4,6 +4,8 @@ import { requireLead, type Actor } from "../domain/actor.ts";
 import {
   bodyHash,
   isSafeKey,
+  MAX_BODY_CHARS,
+  MAX_TITLE_CHARS,
   parseAuthorDisplayName,
   parseReviewContent,
   type ReviewContent,
@@ -16,6 +18,8 @@ import {
 } from "../domain/decision.ts";
 import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { lockTenantConfig } from "../store/config-v1.ts";
+import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import { feedTransition, type FeedEvent } from "../domain/feed.ts";
 import {
   computeIntegrityFromGroups,
@@ -46,11 +50,17 @@ import {
 } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
 import {
+  DECIDED_STATES,
   publicationTransition,
   type PublicationEvent,
   type PublicationState,
 } from "../domain/publication.ts";
-import { checkEvidence, feedEventForRemoval } from "../domain/reasons.ts";
+import {
+  checkEvidence,
+  clipText,
+  displayEvidence,
+  feedEventForRemoval,
+} from "../domain/reasons.ts";
 import {
   flagTransition,
   runScreening,
@@ -61,13 +71,29 @@ import {
   parseMediaModerationCommand,
   type BlindRevisionView,
   type DecidedRevisionView,
+  type FlagView,
   type MediaStatus,
   type ModerationItem,
   type ModerationMediaView,
   type PublishedContextView,
 } from "../domain/views.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
-import { isPgError, withTenantTransaction, withTransaction, type Db } from "../store/db.ts";
+import {
+  isPgError,
+  withRepeatableReadTenantTransaction,
+  withTenantTransaction,
+  withTransaction,
+  type Db,
+} from "../store/db.ts";
+import {
+  decidedReviewPage,
+  decidedReviewReplyCount,
+  decidedReviewReplyPage,
+  MAX_DECIDED_RESPONSE_BYTES,
+  type DecidedReviewFilter,
+  type DecidedReviewPage,
+  type DecidedReviewReplyPage,
+} from "../store/decided-reviews.ts";
 import {
   decisionByCommandId,
   decisionById,
@@ -80,6 +106,7 @@ import {
   enqueue,
   listOutbox,
   markDone,
+  ERASURE_BLOCKING_JOB_SQL,
   openJobsForReview,
   type OutboxCause,
   type OutboxJob,
@@ -95,6 +122,9 @@ import {
   adminMediaBlobRef,
   queueRow,
   queueRows,
+  MAX_QUEUE_ITEMS,
+  MAX_QUEUE_RESPONSE_BYTES,
+  takeWithinByteBudget,
   erasedAt,
   integrityGroupStats,
   overdueCandidates,
@@ -242,6 +272,14 @@ export function isReviewAffiliation(value: unknown): value is ReviewAffiliation 
   return (REVIEW_AFFILIATIONS as readonly unknown[]).includes(value);
 }
 
+/** Room left for the route's envelope inside the decided-response budget (the BFF caps at 2 MiB). */
+const DETAIL_BYTE_BUDGET = MAX_DECIDED_RESPONSE_BYTES - 256;
+
+const shownDecision = (decision: DecisionRecord): DecisionRecord => ({
+  ...decision,
+  evidence: displayEvidence(decision.evidence),
+});
+
 export type AuditEntry =
   | { readonly kind: "revision"; readonly at: Date; readonly n: number; readonly screening: string }
   | { readonly kind: "decision"; readonly at: Date; readonly decision: DecisionRecord }
@@ -253,6 +291,58 @@ export interface DecidedReviewView {
   /** The revision the decision covered. It has a rating because it has been decided. */
   readonly revision: DecidedRevisionView;
   readonly decision: DecisionRecord;
+  /** Screening flags of the decided revision only, never of a pending edit. */
+  readonly flags: readonly FlagView[];
+  /** Reply bodies are paged through `listReviewReplies`, never embedded. */
+  readonly replyCount: number;
+}
+
+export interface ReviewReplyListOptions {
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export const REVIEW_REPLY_LIMITS = { defaultLimit: 20, maxLimit: 50, maxOffset: 10_000 } as const;
+
+export type DecidedReviewListOptions = Partial<DecidedReviewFilter>;
+
+export const DECIDED_REVIEW_LIMITS = {
+  defaultLimit: 25,
+  maxLimit: 100,
+  maxOffset: 10_000,
+  maxSearchChars: 120,
+} as const;
+
+function checkedDecidedReviewFilter(options: DecidedReviewListOptions): DecidedReviewFilter {
+  const { limit = DECIDED_REVIEW_LIMITS.defaultLimit, offset = 0, ...filters } = options;
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > DECIDED_REVIEW_LIMITS.maxLimit ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    offset > DECIDED_REVIEW_LIMITS.maxOffset ||
+    (filters.search !== undefined &&
+      filters.search.length > DECIDED_REVIEW_LIMITS.maxSearchChars) ||
+    (filters.state !== undefined && !DECIDED_STATES.includes(filters.state)) ||
+    (filters.rating !== undefined && ![1, 2, 3, 4, 5].includes(filters.rating))
+  )
+    throw new ReviewError("invalid_command");
+  return { ...filters, limit, offset };
+}
+
+function checkedReplyPage(options: ReviewReplyListOptions): { limit: number; offset: number } {
+  const { limit = REVIEW_REPLY_LIMITS.defaultLimit, offset = 0 } = options;
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > REVIEW_REPLY_LIMITS.maxLimit ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    offset > REVIEW_REPLY_LIMITS.maxOffset
+  )
+    throw new ReviewError("invalid_command");
+  return { limit, offset };
 }
 
 export type DecideActor = Exclude<Actor, { readonly kind: "rule" }>;
@@ -379,7 +469,7 @@ export interface ReviewCore {
   ): Promise<string[]>;
   tombstoneHits(tenantId: string, probe: TombstoneProbe): Promise<TombstoneHits>;
 
-  moderationQueue(tenantId: string): Promise<ModerationItem[]>;
+  moderationQueue(tenantId: string, limit?: number): Promise<ModerationItem[]>;
   moderationItem(tenantId: string, reviewId: string): Promise<ModerationItem>;
   /** Person-only, rating-blind per-media reject/restore without rejecting the entire review. */
   moderateMedia(
@@ -395,6 +485,16 @@ export interface ReviewCore {
     mediaId: string,
   ): Promise<AdminMediaBlobRef | null>;
   decidedReview(tenantId: string, reviewId: string): Promise<DecidedReviewView>;
+  /** Published, rejected and unpublished reviews only; never pending, received or erased. */
+  listDecidedReviews(
+    tenantId: string,
+    options?: DecidedReviewListOptions,
+  ): Promise<DecidedReviewPage>;
+  listReviewReplies(
+    tenantId: string,
+    reviewId: string,
+    options?: ReviewReplyListOptions,
+  ): Promise<DecidedReviewReplyPage>;
   auditTimeline(tenantId: string, reviewId: string): Promise<AuditEntry[]>;
   integrityReport(
     tenantId: string,
@@ -959,6 +1059,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     const { id: approvedById, role: approvedByRole } = actor;
     const change = "policy" in request ? { config: checkedPolicy(request.policy) } : request;
     return ttx(tenantId, async (db) => {
+      if (!(await lockTenantConfig(db, tenantId))) throw new ReviewError("not_found");
       if (!(await lockTenant(db, tenantId))) throw new ReviewError("not_found");
       let config: PublishPolicyConfig;
       if ("proposal" in change) {
@@ -1011,6 +1112,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           });
         }
       }
+      await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "policy_invalid" });
       return { version, changed: true };
     });
   }
@@ -1076,7 +1178,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async exportProfile(tenantId) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
-      return withTenantTransaction(
+      return withRepeatableReadTenantTransaction(
         pool,
         tenantId,
         async (db) => (await profileState(db, tenantId, false)).current,
@@ -1084,7 +1186,16 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     },
 
     async planProfile(tenantId, raw) {
-      return diffProfile(await core.exportProfile(tenantId), raw);
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
+      return withRepeatableReadTenantTransaction(pool, tenantId, async (db) => {
+        const { current } = await profileState(db, tenantId, false);
+        const plan = diffProfile(current, raw);
+        await assertTenantConfigWithinLimitsInTx(db, tenantId, {
+          profileOverride: plan.desired,
+          errorCode: "profile_invalid",
+        });
+        return plan;
+      });
     },
 
     async applyProfile(tenantId, proposal, expected, actor) {
@@ -1094,6 +1205,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         pool,
         tenantId,
         async (db) => {
+          if (!(await lockTenantConfig(db, tenantId))) throw new ReviewError("not_found");
           const { host, current, needsBackfill } = await profileState(db, tenantId, true);
           if (expected?.tenantId !== tenantId) throw new ReviewError("command_conflict");
           const plan = diffProfile(current, proposal);
@@ -1163,6 +1275,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             approvedById: actor.id,
             approvedByRole: actor.role,
             now,
+          });
+          await assertTenantConfigWithinLimitsInTx(db, tenantId, {
+            profileOverride: plan.desired,
+            errorCode: "profile_invalid",
           });
           return { version, changed: true };
         },
@@ -1474,7 +1590,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if (review.state !== "erased") throw new ReviewError("not_erased");
         const now = clock.now();
         if (
-          (await openJobsForReview(db, reviewId)) > 0 ||
+          (await openJobsForReview(db, tenantId, reviewId)) > 0 ||
           (await hasLeasedDeliveryForReview(db, tenantId, reviewId, now))
         ) {
           throw new ReviewError("erasure_jobs_pending");
@@ -1858,7 +1974,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              and r.scrubbed_at is null
              and not exists (
                select 1 from outbox o
-               where o.tenant_id = r.tenant_id and o.review_id = r.id and o.done_at is null
+               where o.tenant_id = r.tenant_id and o.review_id = r.id
+                 and ${ERASURE_BLOCKING_JOB_SQL}
              )
            order by r.updated_at asc
            limit $2`,
@@ -1956,10 +2073,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         ? ttx(tenantId, (db) => tombstoneHits(db, tenantId, probe))
         : Promise.resolve({ importKey: false, refs: [] }),
 
-    async moderationQueue(tenantId) {
+    async moderationQueue(tenantId, limit = MAX_QUEUE_ITEMS) {
       if (!isUuid(tenantId)) return [];
-      const rows = await ttx(tenantId, (db) => queueRows(db, tenantId));
-      return rows.map(toModerationItem);
+      const rows = await ttx(tenantId, (db) =>
+        queueRows(db, tenantId, Math.min(MAX_QUEUE_ITEMS, limit)),
+      );
+      return takeWithinByteBudget(rows.map(toModerationItem), MAX_QUEUE_RESPONSE_BYTES, limit);
     },
 
     async moderationItem(tenantId, reviewId) {
@@ -2135,8 +2254,49 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             : (review.publishedRevision ?? effective.revisionN);
         const revision = await revisionWithRating(db, reviewId, n);
         if (!revision) throw new ReviewError("not_found");
-        return { id: review.id, state: review.state, revision, decision: effective };
+        const flags = await flagsFor(db, reviewId, n);
+        const replyCount = await decidedReviewReplyCount(db, tenantId, reviewId);
+        const view = {
+          id: review.id,
+          state: review.state,
+          revision: {
+            ...revision,
+            title: revision.title === null ? null : clipText(revision.title, MAX_TITLE_CHARS),
+            body: clipText(revision.body, MAX_BODY_CHARS),
+          },
+          decision: shownDecision(effective),
+          replyCount,
+        };
+        const shownFlags = flags.map((flag) => ({
+          ...flag,
+          span: flag.span === null ? null : clipText(flag.span, MAX_BODY_CHARS),
+        }));
+        return {
+          ...view,
+          flags: takeWithinByteBudget(
+            shownFlags,
+            DETAIL_BYTE_BUDGET - Buffer.byteLength(JSON.stringify(view)),
+            Infinity,
+          ),
+        };
       });
+    },
+
+    async listReviewReplies(tenantId, reviewId, options = {}) {
+      const page = checkedReplyPage(options);
+      if (!isUuid(tenantId) || !isUuid(reviewId)) throw new ReviewError("not_found");
+      return ttx(tenantId, async (db) => {
+        const review = await reviewForDecidedView(db, tenantId, reviewId);
+        if (!review || review.state === "erased") throw new ReviewError("not_found");
+        if (!(DECIDED_STATES as readonly string[]).includes(review.state))
+          throw new ReviewError("review_undecided");
+        return decidedReviewReplyPage(db, tenantId, reviewId, page);
+      });
+    },
+
+    async listDecidedReviews(tenantId, options = {}) {
+      const filter = checkedDecidedReviewFilter(options);
+      return ttx(tenantId, (db) => decidedReviewPage(db, tenantId, filter));
     },
 
     async auditTimeline(tenantId, reviewId) {
@@ -2158,11 +2318,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         ...decisions.map((decision): AuditEntry => ({
           kind: "decision",
           at: decision.at,
-          decision,
+          decision: shownDecision(decision),
         })),
         ...(erased ? [{ kind: "erased", at: erased } as AuditEntry] : []),
       ];
-      return entries.toSorted((a, b) => a.at.getTime() - b.at.getTime());
+      const newestFirst = entries.toSorted((a, b) => a.at.getTime() - b.at.getTime()).toReversed();
+      return takeWithinByteBudget(newestFirst, DETAIL_BYTE_BUDGET, Infinity).toReversed();
     },
 
     async integrityReport(tenantId, window, options) {

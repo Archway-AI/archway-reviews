@@ -193,7 +193,12 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
         if (!auth) return jsonResponse(401, { error: "unauthorized" });
         if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
         const stateParam = url.searchParams.get("state") ?? "pending";
-        if (stateParam !== "pending" && stateParam !== "published" && stateParam !== "hidden") {
+        if (
+          stateParam !== "pending" &&
+          stateParam !== "published" &&
+          stateParam !== "hidden" &&
+          stateParam !== "all"
+        ) {
           throw new ReviewError("invalid_command");
         }
         const productIdParam = url.searchParams.get("productId") ?? undefined;
@@ -211,6 +216,34 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
             },
             auth.actor,
           ),
+        );
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
+
+    if (request.method === "POST" && pathname === "/v1/admin/ai/summary") {
+      // Slash-safe form for ids such as Shopify GIDs: `{ productId, force? }` in the body.
+      try {
+        const auth = await deps.authenticate(request);
+        if (!auth) return jsonResponse(401, { error: "unauthorized" });
+        const { tenantId, actor } = auth;
+        if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+        if (!summarizeProvider) return notFound();
+        requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
+        const body = await readJsonBody(request);
+        const productId = body?.productId;
+        if (typeof productId !== "string" || !productId || productId.includes("\0")) {
+          throw new ReviewError("invalid_command", { field: "productId" });
+        }
+        if (body?.force !== undefined && typeof body.force !== "boolean") {
+          throw new ReviewError("invalid_command", { field: "force" });
+        }
+        return jsonResponse(
+          200,
+          await qaAndAi.generateProductSummary(tenantId, productId, summarizeProvider, actor, {
+            force: body?.force === true,
+          }),
         );
       } catch (error) {
         return reviewErrorResponse(error);

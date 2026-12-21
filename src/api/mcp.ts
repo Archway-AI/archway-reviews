@@ -26,6 +26,7 @@ import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../servic
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
+import { MAX_QUEUE_ITEMS, MAX_QUEUE_RESPONSE_BYTES } from "../store/reads.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
 import { IMPORT_FORMATS, isImportFormat, runImport } from "./admin-moderation.ts";
@@ -521,7 +522,9 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
         auth.actor.kind === "agent" ? redactModerationItemForAgent(item) : item;
       switch (toolName) {
         case "reviews_moderation_queue":
-          return untrusted((await deps.core.moderationQueue(auth.tenantId)).map(forActor));
+          return untrustedQueueWithinBudget(
+            (await deps.core.moderationQueue(auth.tenantId)).map(forActor),
+          );
 
         case "reviews_moderation_item": {
           if (typeof args.reviewId !== "string") {
@@ -667,10 +670,7 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
         case "reviews_product_group_upsert": {
           const groups = productGroups();
           const { members, ...group } = args;
-          const saved = await groups.upsertGroup(auth.tenantId, group);
-          return members === undefined
-            ? saved
-            : groups.addMembers(auth.tenantId, saved.groupKey, members);
+          return groups.upsertGroup(auth.tenantId, group, members);
         }
 
         case "reviews_product_group_rollup": {
@@ -983,6 +983,37 @@ const MCP_SERVER_INFO = { name: "archway-reviews", version: "0.1.0" } as const;
 
 type JsonRpcId = string | number | null;
 
+/** Largest accepted serialized JSON-RPC id, reserved in full by response budgets. */
+export const MAX_JSONRPC_ID_BYTES = 1024;
+
+const toolCallResult = (result: unknown) => ({
+  content: [{ type: "text", text: JSON.stringify(result ?? null) }],
+  structuredContent: result,
+});
+
+/**
+ * Longest queue prefix whose worst-case MCP response fits `MAX_QUEUE_RESPONSE_BYTES`: the JSON-RPC
+ * `tools/call` envelope (escaped text copy plus structuredContent) with the largest accepted id.
+ * The legacy `{ ok, result }` envelope is strictly smaller.
+ */
+function untrustedQueueWithinBudget(items: readonly ModerationItem[]) {
+  const envelope = (count: number) => untrusted(items.slice(0, count));
+  const fits = (count: number) =>
+    MAX_JSONRPC_ID_BYTES +
+      Buffer.byteLength(
+        JSON.stringify({ jsonrpc: "2.0", id: null, result: toolCallResult(envelope(count)) }),
+      ) <=
+    MAX_QUEUE_RESPONSE_BYTES;
+  let lo = 0;
+  let hi = Math.min(items.length, MAX_QUEUE_ITEMS);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid;
+    else hi = mid - 1;
+  }
+  return envelope(lo);
+}
+
 const JSONRPC_INVALID_REQUEST = -32600;
 const JSONRPC_METHOD_NOT_FOUND = -32601;
 const JSONRPC_INVALID_PARAMS = -32602;
@@ -1029,10 +1060,11 @@ async function handleJsonRpc(
   const hasId = "id" in body;
   const rawId = body.id;
   if (
-    hasId &&
-    rawId !== null &&
-    typeof rawId !== "string" &&
-    !(typeof rawId === "number" && Number.isFinite(rawId))
+    (hasId &&
+      rawId !== null &&
+      typeof rawId !== "string" &&
+      !(typeof rawId === "number" && Number.isFinite(rawId))) ||
+    Buffer.byteLength(JSON.stringify(rawId ?? null)) > MAX_JSONRPC_ID_BYTES
   ) {
     return jsonRpcError(null, JSONRPC_INVALID_REQUEST, "Invalid Request");
   }
@@ -1114,10 +1146,7 @@ async function handleJsonRpc(
       try {
         // Same callTool path as the legacy endpoint, so moderation reads stay rating-blind.
         const result = await mcp.callTool(auth, tool.name, args);
-        return jsonRpcResult(id, {
-          content: [{ type: "text", text: JSON.stringify(result ?? null) }],
-          structuredContent: result,
-        });
+        return jsonRpcResult(id, toolCallResult(result));
       } catch (error) {
         if (error instanceof ReviewError) {
           return jsonRpcError(id, reviewErrorCode(error), error.code, { detail: error.detail });

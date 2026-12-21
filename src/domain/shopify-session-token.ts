@@ -8,7 +8,16 @@ interface SessionTokenOptions {
   clockSkewSec?: number;
   /** When true, rejects tokens whose `iss` URL path starts with `/admin` (prevents Admin token replay on buyer endpoints). */
   rejectAdminIssuer?: boolean;
+  /** When true, requires an Admin `iss` (`/admin` path), a `sub`, and an `iat` within `maxLifetimeSec` of `exp`. */
+  requireAdminIssuer?: boolean;
+  maxLifetimeSec?: number;
 }
+
+const DEFAULT_MAX_LIFETIME_SEC = 600;
+const SUBJECT = /^[\x21-\x7e]{1,128}$/;
+
+const isAdminPath = (pathname: string): boolean =>
+  pathname === "/admin" || pathname.startsWith("/admin/");
 
 export type ShopifySessionTokenResult =
   | {
@@ -71,9 +80,14 @@ export function verifyShopifySessionToken(
     nowSec = Math.floor(Date.now() / 1000),
     clockSkewSec = 10,
     rejectAdminIssuer = false,
+    requireAdminIssuer = false,
+    maxLifetimeSec = DEFAULT_MAX_LIFETIME_SEC,
   }: SessionTokenOptions,
 ): ShopifySessionTokenResult {
   if (
+    (rejectAdminIssuer && requireAdminIssuer) ||
+    !Number.isSafeInteger(maxLifetimeSec) ||
+    maxLifetimeSec <= 0 ||
     !clientId ||
     !clientSecret ||
     !Number.isFinite(nowSec) ||
@@ -140,15 +154,29 @@ export function verifyShopifySessionToken(
       ) {
         return { ok: false, reason: "invalid_issuer" };
       }
-      if (
-        rejectAdminIssuer &&
-        (parsedIss.pathname === "/admin" || parsedIss.pathname.startsWith("/admin/"))
-      ) {
+      if (rejectAdminIssuer && isAdminPath(parsedIss.pathname)) {
+        return { ok: false, reason: "invalid_issuer_context" };
+      }
+      if (requireAdminIssuer && !isAdminPath(parsedIss.pathname)) {
         return { ok: false, reason: "invalid_issuer_context" };
       }
       iss = claims.iss;
     }
     const sub = Object.hasOwn(claims, "sub") && typeof claims.sub === "string" ? claims.sub : null;
+    if (requireAdminIssuer) {
+      if (iss === null) return { ok: false, reason: "invalid_issuer_context" };
+      if (sub === null || !SUBJECT.test(sub)) return { ok: false, reason: "invalid_subject" };
+      const { iat } = claims;
+      if (
+        !Object.hasOwn(claims, "iat") ||
+        typeof iat !== "number" ||
+        !Number.isSafeInteger(iat) ||
+        exp - iat <= 0 ||
+        exp - iat > maxLifetimeSec
+      ) {
+        return { ok: false, reason: "invalid_lifetime" };
+      }
+    }
     return { ok: true, shopDomain, dest, iss, sub, exp };
   } catch {
     return { ok: false, reason: "malformed" };

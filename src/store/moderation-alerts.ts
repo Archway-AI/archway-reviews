@@ -40,7 +40,8 @@ const ALERT_COLUMNS = `a.id, a.kind, a.review_id as "reviewId", a.revision_n as 
     order by 1) as "flagChecks",
   v.submitted_at as "submittedAt", a.due_at as "dueAt", a.deadline_at as "deadlineAt",
   a.decision_sla_hours as "decisionSlaHours", a.deadline_days as "deadlineDays",
-  a.policy_version as "policyVersion", a.triggered_at as "triggeredAt"`;
+  a.policy_version as "policyVersion", a.triggered_at as "triggeredAt",
+  (a.revision_n = r.current_revision and ${AWAITING}) as active`;
 
 const ALERT_JOINS = `join review r on r.id = a.review_id
   join review_revision v on v.review_id = a.review_id and v.n = a.revision_n

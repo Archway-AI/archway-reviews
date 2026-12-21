@@ -1,3 +1,4 @@
+import { CANONICAL_API_ORIGIN, validateExtensionBaseUrl } from "../../shared/api-base-url.ts";
 import type {
   CheckoutBlockRenderRequest,
   RenderedCheckoutBlock,
@@ -18,26 +19,15 @@ interface RenderResponse {
   cartAttributes: { checkout_experiments?: string };
 }
 
-const CANONICAL_API_ORIGIN = "https://api.reviews.archwayai.com";
+export { CANONICAL_API_ORIGIN };
 
 function apiBaseUrlFor(
   apiBaseUrl: string,
   allowLocalhost: boolean,
   allowedOrigins: readonly string[] | undefined,
 ): URL | null {
-  let url: URL;
-  try {
-    url = new URL(apiBaseUrl);
-  } catch {
-    return null;
-  }
-  const local = allowLocalhost && url.protocol === "http:" && url.hostname === "localhost";
-  if ((!local && url.protocol !== "https:") || url.username || url.password) return null;
-  if (url.search || url.hash) return null;
-  if (!(allowedOrigins ?? (local ? [url.origin] : [CANONICAL_API_ORIGIN])).includes(url.origin)) {
-    return null;
-  }
-  return url;
+  const result = validateExtensionBaseUrl(apiBaseUrl, { allowLocalhost, allowedOrigins });
+  return result.ok ? new URL(result.baseUrl) : null;
 }
 
 export async function fetchShopifyCheckoutBlocks({

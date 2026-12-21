@@ -45,5 +45,6 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm boundaries:check
+      - run: pnpm build:admin
       - run: pnpm test
       - run: pnpm test:admin
