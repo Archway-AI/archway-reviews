@@ -1,7 +1,7 @@
 import type pg from "pg";
 import { hasNul, isSafeKey } from "../domain/content.ts";
-import type { GetMediaBlob } from "../service/media-storage.ts";
-import { BadCursor, createPublicReads } from "../service/public-reads.ts";
+import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.ts";
+import { BadCursor, createPublicReads, type PublicReads } from "../service/public-reads.ts";
 import type { RequestRateGate } from "./rate-limit.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 
@@ -51,8 +51,10 @@ const SAFE_PUBLIC_MEDIA_MIMES = new Set([
 
 export function createPublicReadHandler(deps: {
   pool: pg.Pool;
+  reads?: PublicReads;
   mediaCacheMaxAgeSec?: number;
   getMediaBlob?: GetMediaBlob;
+  getMediaBlobStream?: GetMediaBlobStream;
   publicBaseUrl?: string;
   videoProcessorConfigured?: boolean;
   /** Refuses a client IP over the shared public read limit, before any database read. */
@@ -64,7 +66,7 @@ export function createPublicReadHandler(deps: {
       ? rawMaxAge
       : 300;
   const videoProcessorConfigured = deps.videoProcessorConfigured ?? false;
-  const reads = createPublicReads(deps.pool, { videoProcessorConfigured });
+  const reads = deps.reads ?? createPublicReads(deps.pool, { videoProcessorConfigured });
   const basePrefix = deps.publicBaseUrl ? trimTrailingSlashes(deps.publicBaseUrl) : "";
 
   return async (request) => {
@@ -92,28 +94,57 @@ export function createPublicReadHandler(deps: {
 
     if (route === "media") {
       const mediaId = decode(parts[3]);
-      if (mediaId === undefined || !deps.getMediaBlob) return notFound();
+      if (mediaId === undefined || (!deps.getMediaBlob && !deps.getMediaBlobStream)) {
+        return notFound();
+      }
       const item = await reads.publishedMediaBlobRef(tenantId, mediaId);
       if (!item || (videoProcessorConfigured && item.kind === "video")) return notFound();
-      const blob = await deps.getMediaBlob(item.storageKey);
+      if (deps.getMediaBlobStream) {
+        const streamed = await deps.getMediaBlobStream(item.storageKey);
+        if (!streamed) return notFound();
+        const mimeType =
+          (item.mimeType && SAFE_PUBLIC_MEDIA_MIMES.has(item.mimeType) ? item.mimeType : null) ??
+          (SAFE_PUBLIC_MEDIA_MIMES.has(streamed.mimeType) ? streamed.mimeType : null) ??
+          (item.kind === "video" ? "video/mp4" : "image/jpeg");
+        return new Response(streamed.stream, {
+          status: 200,
+          headers: {
+            "content-type": mimeType,
+            "content-disposition": "inline",
+            "cache-control": `public, max-age=${mediaCacheMaxAgeSec}, s-maxage=3600`,
+            "surrogate-key": `media:${item.id} review:${item.reviewId}`,
+            "cache-tag": `media:${item.id},review:${item.reviewId}`,
+            "content-security-policy": "default-src 'none'; sandbox",
+            "cross-origin-resource-policy": "cross-origin",
+            "x-content-type-options": "nosniff",
+            ...(streamed.contentLength !== undefined
+              ? { "content-length": String(streamed.contentLength) }
+              : {}),
+          },
+        });
+      }
+      const blob = await deps.getMediaBlob!(item.storageKey);
       if (!blob) return notFound();
       const mimeType =
         (item.mimeType && SAFE_PUBLIC_MEDIA_MIMES.has(item.mimeType) ? item.mimeType : null) ??
         (SAFE_PUBLIC_MEDIA_MIMES.has(blob.mimeType) ? blob.mimeType : null) ??
         (item.kind === "video" ? "video/mp4" : "image/jpeg");
-      return new Response(new Uint8Array(blob.bytes), {
-        status: 200,
-        headers: {
-          "content-type": mimeType,
-          "content-disposition": "inline",
-          "cache-control": `public, max-age=${mediaCacheMaxAgeSec}, s-maxage=3600`,
-          "surrogate-key": `media:${item.id} review:${item.reviewId}`,
-          "cache-tag": `media:${item.id},review:${item.reviewId}`,
-          "content-security-policy": "default-src 'none'; sandbox",
-          "cross-origin-resource-policy": "cross-origin",
-          "x-content-type-options": "nosniff",
+      return new Response(
+        Buffer.from(blob.bytes.buffer, blob.bytes.byteOffset, blob.bytes.byteLength),
+        {
+          status: 200,
+          headers: {
+            "content-type": mimeType,
+            "content-disposition": "inline",
+            "cache-control": `public, max-age=${mediaCacheMaxAgeSec}, s-maxage=3600`,
+            "surrogate-key": `media:${item.id} review:${item.reviewId}`,
+            "cache-tag": `media:${item.id},review:${item.reviewId}`,
+            "content-security-policy": "default-src 'none'; sandbox",
+            "cross-origin-resource-policy": "cross-origin",
+            "x-content-type-options": "nosniff",
+          },
         },
-      });
+      );
     }
 
     if (route === "reviews") {

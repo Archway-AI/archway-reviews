@@ -178,11 +178,33 @@ async function recordSyncReceipt(
   );
 }
 
+function throttleRetryMs(error: unknown): number | null {
+  if (!error || typeof error !== "object") return null;
+  const candidate = error as { throttled?: unknown; retryAfterMs?: unknown };
+  if (candidate.throttled !== true && typeof candidate.retryAfterMs !== "number") return null;
+  const ms =
+    typeof candidate.retryAfterMs === "number" &&
+    Number.isFinite(candidate.retryAfterMs) &&
+    candidate.retryAfterMs > 0
+      ? candidate.retryAfterMs
+      : 5_000;
+  return Math.min(300_000, Math.max(1_000, Math.ceil(ms)));
+}
+
 export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSyncService {
   const { pool, clock, core } = deps;
   const serialized = createProductQueue();
   const pendingDrains = new Map<string, { afterId: string; throughId: string }>();
   const pendingCacheDrains = new Map<string, { afterId: string; throughId: string }>();
+  const throttledUntil = new Map<string, number>();
+
+  function isTenantThrottled(tenantId: string): boolean {
+    const until = throttledUntil.get(tenantId);
+    if (until === undefined) return false;
+    if (clock.now().getTime() < until) return true;
+    throttledUntil.delete(tenantId);
+    return false;
+  }
 
   /**
    * Whether a host write for the installation `expected` is still wanted: the tenant is still at
@@ -214,13 +236,22 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
     expected: TenantStateWithGeneration | undefined,
     openJobIds?: readonly string[],
   ): Promise<{ readonly payload: HostMetafieldWritePayload; readonly synced: boolean }> {
-    return serialized(tenantId, productId, () =>
-      withTenantTransaction(pool, tenantId, async (db) => {
+    return serialized(tenantId, productId, async () => {
+      const confirmSend = async (db?: Pick<Db, "query">) => {
+        const ask = async (client: Pick<Db, "query">) =>
+          (await checkOutboxStillWanted(tenantId, expected, openJobIds, client)) &&
+          (await activeProfileRevision(client, tenantId))?.profile.widgets.metafieldSyncEnabled !==
+            false;
+        return db ? ask(db) : withTenantTransaction(pool, tenantId, ask);
+      };
+
+      // Tx 1: read current rating snapshot under advisory lock and release the DB connection
+      // BEFORE executing the external Shopify/Commerce HTTP call.
+      const prepared = await withTenantTransaction(pool, tenantId, async (db) => {
         await db.query(
           `select pg_advisory_xact_lock(hashtextextended($1::text || ':rating_sync:' || $2, 0))`,
           [tenantId, productId],
         );
-        const now = clock.now();
         const summary = await productSummary(db, tenantId, productId);
         const payload: HostMetafieldWritePayload = {
           tenantId,
@@ -228,25 +259,34 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
           ratingJson: shopifyRatingJson(summary.average),
           ratingCount: summary.count,
         };
-        const { writeHostMetafields } = deps;
-        if (!writeHostMetafields) return { payload, synced: true };
-        // Asked right before each host request, so a sync switched off during a wait stops the write.
-        const confirmSend = async () =>
-          (await checkOutboxStillWanted(tenantId, expected, openJobIds, db)) &&
-          (await activeProfileRevision(db, tenantId))?.profile.widgets.metafieldSyncEnabled !==
-            false;
-        if (!(await confirmSend())) return { payload, synced: false };
+        if (!deps.writeHostMetafields) return { payload, shouldSend: false, noWriter: true };
+        const wanted = await confirmSend(db);
+        return { payload, shouldSend: wanted, noWriter: false };
+      });
+      if (prepared.noWriter) return { payload: prepared.payload, synced: true };
+      if (!prepared.shouldSend) return { payload: prepared.payload, synced: false };
 
-        if ((await writeHostMetafields(payload, { confirmSend })) === false) {
-          return { payload, synced: false };
-        }
+      if (
+        (await deps.writeHostMetafields!(prepared.payload, {
+          confirmSend: () => confirmSend(),
+        })) === false
+      ) {
+        return { payload: prepared.payload, synced: false };
+      }
+
+      // Tx 2: verify installation generation has not changed during the HTTP call and record receipt.
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await db.query(
+          `select pg_advisory_xact_lock(hashtextextended($1::text || ':rating_sync:' || $2, 0))`,
+          [tenantId, productId],
+        );
         if (!sameInstallation(expected, await lockTenantStateWithGeneration(db, tenantId))) {
-          return { payload, synced: false };
+          return { payload: prepared.payload, synced: false };
         }
-        await recordSyncReceipt(db, payload, now);
-        return { payload, synced: true };
-      }),
-    );
+        await recordSyncReceipt(db, prepared.payload, clock.now());
+        return { payload: prepared.payload, synced: true };
+      });
+    });
   }
 
   async function syncProductRating(
@@ -285,20 +325,27 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
           : page;
         const doneIds: string[] = [];
 
-        /** `fn` resolves to false when it skipped the group, whose jobs then stay open. */
+        /** `fn` resolves to false when it skipped the group, whose jobs then stay open. Returns true if throttled. */
         async function runGroup(
           group: readonly OutboxJob[],
           fn: (ids: readonly string[]) => Promise<boolean>,
-        ) {
-          if (group.length === 0) return;
+        ): Promise<boolean> {
+          if (group.length === 0) return false;
           const ids = group.map((job) => job.id);
           try {
             if (await fn(ids)) doneIds.push(...ids);
+            return false;
           } catch (error) {
             failures.push(error);
             await withTenantTransaction(pool, tenantId, (db) =>
               recordOutboxFailure(db, tenantId, ids),
             ).catch(() => undefined);
+            const retryMs = throttleRetryMs(error);
+            if (retryMs !== null) {
+              throttledUntil.set(tenantId, clock.now().getTime() + retryMs);
+              return true;
+            }
+            return false;
           }
         }
         async function runTagBatches(
@@ -363,15 +410,16 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
           purgeCdn,
           revalidateStorefront,
         } = deps;
-        if (writeHostMetafields) {
+        if (writeHostMetafields && !isTenantThrottled(tenantId)) {
           for (const [productId, group] of byProduct("sync_rating")) {
-            await runGroup(
+            const throttled = await runGroup(
               group,
               async (ids) => (await syncForInstallation(tenantId, productId, expected, ids)).synced,
             );
+            if (throttled) break;
           }
         }
-        if (writeWidgetMetafield || onProductSynced) {
+        if ((writeWidgetMetafield || onProductSynced) && !isTenantThrottled(tenantId)) {
           for (const [productId, all] of byProduct("rewrite_widget_metafield")) {
             const changed = all.filter(
               (job) => job.cause === "erase" || job.cause === "publish_revision",
@@ -379,7 +427,7 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
             const synced = changed.length > 0 ? onProductSynced : undefined;
             const confirmOpen = (ids: readonly string[]) => (db?: Db) =>
               checkOutboxStillWanted(tenantId, expected, ids, db);
-            await runGroup(writeWidgetMetafield ? all : changed, async (ids) => {
+            const throttled = await runGroup(writeWidgetMetafield ? all : changed, async (ids) => {
               const confirmSend = confirmOpen(ids);
               if (!(await confirmSend())) return false;
               const written = await writeWidgetMetafield?.({ tenantId, productId, confirmSend });
@@ -390,6 +438,7 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
               if ((await synced(tenantId, productId, confirmChanged)) === false) return false;
               return confirmChanged();
             });
+            if (throttled) break;
           }
         }
         if (purgeCdn) {

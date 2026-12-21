@@ -1160,10 +1160,12 @@ export interface S2sNonceStore {
   consume(nonce: string, ttlMs: number): Promise<boolean> | boolean;
 }
 
+const NONCE_HEAD_EVICT_BUDGET = 16;
+
 export function createMemoryNonceStore(
   options: { readonly maxEntries?: number; readonly nowMs?: () => number } = {},
 ): S2sNonceStore {
-  const maxEntries = options.maxEntries ?? 10_000;
+  const maxEntries = options.maxEntries ?? 100_000;
   if (!Number.isSafeInteger(maxEntries) || maxEntries < 1)
     throw new RangeError("maxEntries must be a positive safe integer");
   const now = options.nowMs ?? Date.now;
@@ -1173,9 +1175,24 @@ export function createMemoryNonceStore(
       if (!Number.isFinite(ttlMs) || ttlMs <= 0) return false;
       const current = now();
       if (!Number.isFinite(current)) return false;
-      for (const [entry, expiry] of seen) if (expiry <= current) seen.delete(entry);
       const existing = seen.get(nonce);
-      if ((existing !== undefined && existing > current) || seen.size >= maxEntries) return false;
+      if (existing !== undefined) {
+        if (existing > current) return false;
+        seen.delete(nonce);
+      }
+      // Amortized O(1) FIFO head eviction for equal-TTL traffic; full sweep only under saturation.
+      let evicted = 0;
+      for (const [entry, expiry] of seen) {
+        if (expiry > current || evicted >= NONCE_HEAD_EVICT_BUDGET) break;
+        seen.delete(entry);
+        evicted += 1;
+      }
+      if (seen.size >= maxEntries) {
+        for (const [entry, expiry] of seen) {
+          if (expiry <= current) seen.delete(entry);
+        }
+        if (seen.size >= maxEntries) return false;
+      }
       seen.set(nonce, current + ttlMs);
       return true;
     },

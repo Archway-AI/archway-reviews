@@ -17,11 +17,17 @@ import {
 import type { AdminAuthContext } from "./admin-profile.ts";
 import type { RequestRateGate } from "./rate-limit.ts";
 
+const READ_PUBLIC_KEY_PATTERN = /^pk_[A-Za-z0-9_-]{4,64}$/;
+
 export interface ProductGroupsHandlerDeps {
   readonly pool: pg.Pool;
   readonly productGroups: ProductGroupService;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
   readonly getEntitlements?: GetEntitlements;
+  /** Optional shared cached lookup for public keys; defaults to direct active-tenant DB lookup. */
+  readonly resolveActiveTenant?: (
+    publicKey: string,
+  ) => Promise<{ readonly id: string } | undefined>;
   /** Refuses a client IP over the shared public read limit, before any database read. */
   readonly limitPublicRead?: RequestRateGate;
 }
@@ -110,8 +116,12 @@ export function createProductGroupsHandler(
     if (limited) return limited;
     const publicKey = decodePathSegment(rawKey ?? "");
     const productId = decodePathSegment(rawProduct ?? "");
-    if (!publicKey || !productId) return jsonResponse(404, NOT_FOUND);
-    const tenant = await findActiveTenantByPublicKey(pool, publicKey);
+    if (!publicKey || !productId || !READ_PUBLIC_KEY_PATTERN.test(publicKey)) {
+      return jsonResponse(404, NOT_FOUND);
+    }
+    const tenant = deps.resolveActiveTenant
+      ? await deps.resolveActiveTenant(publicKey)
+      : await findActiveTenantByPublicKey(pool, publicKey);
     if (!tenant) return jsonResponse(404, NOT_FOUND);
 
     try {

@@ -785,6 +785,24 @@ export async function findReviewByOrderAndProduct(
   return rows[0];
 }
 
+export async function findReviewsByOrderAndProducts(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+  productIds: readonly string[],
+): Promise<ReadonlyMap<string, { readonly id: string; readonly state: string }>> {
+  if (productIds.length === 0) return new Map();
+  const uniqueIds = [...new Set(productIds)];
+  const { rows } = await db.query<{ productId: string; id: string; state: string }>(
+    `select distinct on (product_id) product_id as "productId", id, state
+     from review
+     where tenant_id = $1 and order_id = $2 and product_id = any($3::text[]) and state <> 'erased'
+     order by product_id, created_at asc`,
+    [tenantId, orderId, uniqueIds],
+  );
+  return new Map(rows.map((row) => [row.productId, { id: row.id, state: row.state }]));
+}
+
 export async function countMediaForReview(
   db: Pick<Db, "query">,
   tenantId: string,

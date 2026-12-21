@@ -7,7 +7,7 @@ import { verifyShopifySessionToken } from "../domain/shopify-session-token.ts";
 import type { IncentiveService } from "../service/incentives.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import {
-  findReviewByOrderAndProduct,
+  findReviewsByOrderAndProducts,
   findTenantIdByHostShop,
   readRequestOrder,
 } from "../store/requests.ts";
@@ -138,9 +138,29 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
         ) {
           return null;
         }
+        const boundedItems = order.items.slice(0, 50);
+        const existingByProduct = await findReviewsByOrderAndProducts(
+          db,
+          tenantId,
+          orderId,
+          boundedItems.map((item) => item.productId),
+        );
+        let cachedLinkToken: string | undefined;
+        const linkTokenForOrder = () => {
+          cachedLinkToken ??= mintCollectionLinkToken(
+            deps.keyring,
+            {
+              tenantId,
+              orderId,
+              requestId: deterministicOrderRequestUuid(tenantId, orderId),
+            },
+            nowSec,
+          );
+          return cachedLinkToken;
+        };
         const items = [];
-        for (const item of order.items.slice(0, 50)) {
-          const existing = await findReviewByOrderAndProduct(db, tenantId, orderId, item.productId);
+        for (const item of boundedItems) {
+          const existing = existingByProduct.get(item.productId);
           if (existing && existing.state !== "erased") {
             items.push({
               productId: item.productId,
@@ -149,15 +169,7 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
                 existing.state === "published" ? ("published" as const) : ("submitted" as const),
             });
           } else {
-            const linkToken = mintCollectionLinkToken(
-              deps.keyring,
-              {
-                tenantId,
-                orderId,
-                requestId: deterministicOrderRequestUuid(tenantId, orderId),
-              },
-              nowSec,
-            );
+            const linkToken = linkTokenForOrder();
             items.push({
               productId: item.productId,
               title: item.title,

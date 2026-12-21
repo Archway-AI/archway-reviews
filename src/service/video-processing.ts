@@ -810,11 +810,14 @@ export function createVideoProcessingService({
 
     async eraseVideoAssetsForReview(tenantId: string, reviewId: string) {
       if (![tenantId, reviewId].every(isUuid)) throw new ReviewError("not_found");
-      return withTenantTransaction(pool, tenantId, async (db) => {
-        let deleted = 0;
-        let pending = 0;
-        if (!(await lockParentReview(db, tenantId, reviewId))) return { deleted, pending };
-        const { rows } = await db.query<VideoReference & { mediaId: string }>(
+      // Tx 1: read pending references and release the DB connection BEFORE external provider HTTP calls.
+      const rows = await withTenantTransaction(pool, tenantId, async (db) => {
+        const parent = await db.query(
+          "select 1 from public.review where tenant_id = $1 and id = $2",
+          [tenantId, reviewId],
+        );
+        if (parent.rowCount === 0) return [];
+        const { rows: found } = await db.query<VideoReference & { mediaId: string }>(
           `select media_id as "mediaId", provider,
                   case when external_asset_id is not null then 'asset' else 'upload' end as "refKind",
                   coalesce(external_asset_id, external_upload_id) as "externalRefId"
@@ -823,13 +826,30 @@ export function createVideoProcessingService({
            order by media_id`,
           [tenantId, reviewId],
         );
-        for (const row of rows) {
-          let remoteDeleted = true;
-          try {
-            await deleteRemoteReference(row);
-          } catch {
-            remoteDeleted = false;
-          }
+        return found;
+      });
+      if (rows.length === 0) return { deleted: 0, pending: 0 };
+
+      const outcomes: {
+        readonly row: VideoReference & { mediaId: string };
+        readonly remoteDeleted: boolean;
+      }[] = [];
+      for (const row of rows) {
+        let remoteDeleted = true;
+        try {
+          await deleteRemoteReference(row);
+        } catch {
+          remoteDeleted = false;
+        }
+        outcomes.push({ row, remoteDeleted });
+      }
+
+      // Tx 2: persist deletion state and queue retries under the parent review lock.
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        let deleted = 0;
+        let pending = 0;
+        if (!(await lockParentReview(db, tenantId, reviewId))) return { deleted, pending };
+        for (const { row, remoteDeleted } of outcomes) {
           const now = clock.now();
           await db.query(
             `update public.review_media_video_asset

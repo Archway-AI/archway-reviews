@@ -51,7 +51,8 @@ export async function readJsonBody(request: Request): Promise<Record<string, unk
   try {
     const parsed: unknown = await request.json();
     return isRecord(parsed) ? parsed : null;
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;
     return null;
   }
 }

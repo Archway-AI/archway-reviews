@@ -408,7 +408,8 @@ export function createDetailedAdminAuthenticator(options: AdminOptions) {
       )
         return authFailure(401, "nonce_replayed");
       return { ok: true, context: identity };
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;
       // Malformed credentials and unavailable verification keys both deny access.
       return UNAUTHORIZED;
     }

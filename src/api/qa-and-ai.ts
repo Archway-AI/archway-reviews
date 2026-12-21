@@ -27,6 +27,10 @@ interface PublicQaAndAiHandlerDeps {
   readonly pool: pg.Pool;
   readonly qaAndAi: QaAndAiService;
   readonly clock?: Clock;
+  /** Optional shared cached lookup for public read routes. */
+  readonly resolveActiveTenant?: (
+    publicKey: string,
+  ) => Promise<{ readonly id: string } | undefined>;
   /** Max public question submissions per IP+shop per 60s window. Default 10. */
   readonly publicRateLimitPerMinute?: number;
   /** Max public question posts per IP per 60s window, counted first. Default 30. 0 disables. */
@@ -110,7 +114,13 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
     const publicKey = decodePathSegment(match[1] ?? "");
     const productId = decodePathSegment(match[2] ?? "");
     if (!publicKey || publicKey.includes("\0")) return notFound();
-    if (match[3] === "questions" && !isPublicKeySyntax(publicKey)) return notFound();
+    if (
+      match[3] === "questions"
+        ? !isPublicKeySyntax(publicKey)
+        : !/^pk_[A-Za-z0-9_-]{4,64}$/.test(publicKey)
+    ) {
+      return notFound();
+    }
     if (!productId || !isSafeKey(productId)) return jsonResponse(400, { error: "invalid_command" });
 
     try {
@@ -149,7 +159,9 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
         );
       }
 
-      const tenant = await findActiveTenantByPublicKey(pool, publicKey);
+      const tenant = deps.resolveActiveTenant
+        ? await deps.resolveActiveTenant(publicKey)
+        : await findActiveTenantByPublicKey(pool, publicKey);
       if (!tenant) return notFound();
       switch (match[3]) {
         case "qa":

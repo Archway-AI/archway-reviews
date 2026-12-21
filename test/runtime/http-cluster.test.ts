@@ -221,7 +221,7 @@ describe("rate questions the primary accepts", () => {
   it("accepts the two windows and the limit bounds", () => {
     expect(isRateQuestion(question)).toBe(true);
     expect(isRateQuestion({ ...question, window: "exact", limitPerMinute: 1 })).toBe(true);
-    expect(isRateQuestion({ ...question, limitPerMinute: 100_000 })).toBe(true);
+    expect(isRateQuestion({ ...question, limitPerMinute: 1_000_000 })).toBe(true);
     expect(isRateQuestion({ ...question, id: Number.MAX_SAFE_INTEGER })).toBe(true);
   });
 
@@ -231,7 +231,7 @@ describe("rate questions the primary accepts", () => {
     { id: Number.MAX_SAFE_INTEGER + 1 },
     { id: "0" },
     { limitPerMinute: 0 },
-    { limitPerMinute: 100_001 },
+    { limitPerMinute: 1_000_001 },
     { limitPerMinute: 10.5 },
     { limitPerMinute: Number.NaN },
     { window: "sliding" },

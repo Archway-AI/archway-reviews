@@ -349,6 +349,20 @@ export function keyedRateLimiterAll(
   return (keys) => decide(checksFor(keys));
 }
 
+const RATE_LIMITER_UNAVAILABLE = JSON.stringify({ error: "service_unavailable" });
+
+function rateLimiterUnavailableResponse(): Response {
+  return new Response(RATE_LIMITER_UNAVAILABLE, {
+    status: 503,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "retry-after": "1",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
 function clientIpRateGate(
   scope: string,
   limitPerMinute: number,
@@ -358,8 +372,12 @@ function clientIpRateGate(
   const limit = keyedRateLimiter(scope, limitPerMinute, shared, now);
   if (!limit) return undefined;
   return async (request) => {
-    const result = await limit(clientIpFromRequest(request));
-    return result.allowed ? null : rateLimitedResponse(result.retryAfterSec);
+    try {
+      const result = await limit(clientIpFromRequest(request));
+      return result.allowed ? null : rateLimitedResponse(result.retryAfterSec);
+    } catch {
+      return rateLimiterUnavailableResponse();
+    }
   };
 }
 

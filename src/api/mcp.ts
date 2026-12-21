@@ -473,15 +473,62 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
         (deps.configV1 || !CONFIG_V1_TOOLS.has(tool.name)),
     );
 
-  async function entitlementsWithMcpAccess(tenantId: string) {
-    const entitlements = await deps.getEntitlements?.(tenantId);
-    requireCapability(entitlements, "mcpAccess");
-    return entitlements;
+  const authorizedForRequest = new WeakMap<
+    object,
+    Promise<Awaited<ReturnType<NonNullable<ReviewsMcpServerDeps["getEntitlements"]>>> | undefined>
+  >();
+
+  async function entitlementsWithMcpAccess(auth: { readonly tenantId: string }) {
+    const existing = authorizedForRequest.get(auth);
+    if (existing) return existing;
+    const pending = (async () => {
+      const entitlements = await deps.getEntitlements?.(auth.tenantId);
+      requireCapability(entitlements, "mcpAccess");
+      return entitlements;
+    })();
+    authorizedForRequest.set(auth, pending);
+    pending.catch(() => {
+      if (authorizedForRequest.get(auth) === pending) authorizedForRequest.delete(auth);
+    });
+    return pending;
+  }
+
+  const IMPORT_TOOLS = new Set(["reviews_import_csv", "reviews_import_batch"]);
+  const HEAVY_READ_TOOLS = new Set([
+    "reviews_moderation_queue",
+    "reviews_integrity_report",
+    "reviews_config_export",
+    "reviews_config_diff",
+    "reviews_config_apply",
+  ]);
+  const activeTenantConcurrency = new Map<string, number>();
+
+  async function withToolConcurrency<T>(
+    tenantId: string,
+    toolName: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const isImport = IMPORT_TOOLS.has(toolName);
+    const limit = isImport ? 1 : HEAVY_READ_TOOLS.has(toolName) ? 4 : 0;
+    if (limit === 0) return fn();
+    const bucket = `${tenantId}:${isImport ? "import" : "heavy"}`;
+    const active = activeTenantConcurrency.get(bucket) ?? 0;
+    if (active >= limit) {
+      throw new ReviewError("rate_limited", { reason: "concurrency_limit" });
+    }
+    activeTenantConcurrency.set(bucket, active + 1);
+    try {
+      return await fn();
+    } finally {
+      const next = (activeTenantConcurrency.get(bucket) ?? 1) - 1;
+      if (next <= 0) activeTenantConcurrency.delete(bucket);
+      else activeTenantConcurrency.set(bucket, next);
+    }
   }
 
   return {
     async authorize(auth) {
-      await entitlementsWithMcpAccess(auth.tenantId);
+      await entitlementsWithMcpAccess(auth);
     },
 
     listTools,
@@ -508,7 +555,7 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
       : {}),
 
     async callTool(auth, toolName, args) {
-      const entitlements = await entitlementsWithMcpAccess(auth.tenantId);
+      const entitlements = await entitlementsWithMcpAccess(auth);
       const tool = REVIEWS_MCP_TOOLS.find((candidate) => candidate.name === toolName);
       if (!tool) throw new ReviewError("not_found", { tool: toolName });
       if (tool.personOnly && auth.actor.kind !== "person") {
@@ -520,450 +567,475 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
       if (!listTools().includes(tool)) throw new ReviewError("not_found", { tool: toolName });
       const forActor = (item: ModerationItem) =>
         auth.actor.kind === "agent" ? redactModerationItemForAgent(item) : item;
-      switch (toolName) {
-        case "reviews_moderation_queue":
-          return untrustedQueueWithinBudget(
-            (await deps.core.moderationQueue(auth.tenantId)).map(forActor),
-          );
+      return withToolConcurrency(auth.tenantId, toolName, async () => {
+        switch (toolName) {
+          case "reviews_moderation_queue":
+            return untrustedQueueWithinBudget(
+              (await deps.core.moderationQueue(auth.tenantId)).map(forActor),
+            );
 
-        case "reviews_moderation_item": {
-          if (typeof args.reviewId !== "string") {
-            throw new ReviewError("invalid_command", { field: "reviewId" });
+          case "reviews_moderation_item": {
+            if (typeof args.reviewId !== "string") {
+              throw new ReviewError("invalid_command", { field: "reviewId" });
+            }
+            return untrusted(
+              forActor(await deps.core.moderationItem(auth.tenantId, args.reviewId)),
+            );
           }
-          return untrusted(forActor(await deps.core.moderationItem(auth.tenantId, args.reviewId)));
-        }
 
-        case "reviews_moderation_alerts": {
-          if (!deps.core.listModerationAlerts) {
-            throw new ReviewError("not_found", { tool: toolName });
+          case "reviews_moderation_alerts": {
+            if (!deps.core.listModerationAlerts) {
+              throw new ReviewError("not_found", { tool: toolName });
+            }
+            assertAllowedMcpArgs(args, MODERATION_ALERTS_ARG_KEYS);
+            const { limit, activeOnly } = args;
+            if (
+              limit !== undefined &&
+              (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 500)
+            ) {
+              throw new ReviewError("invalid_command", { field: "limit" });
+            }
+            if (activeOnly !== undefined && typeof activeOnly !== "boolean") {
+              throw new ReviewError("invalid_command", { field: "activeOnly" });
+            }
+            return {
+              alerts: await deps.core.listModerationAlerts(auth.tenantId, {
+                ...(limit !== undefined ? { limit } : {}),
+                ...(activeOnly !== undefined ? { activeOnly } : {}),
+              }),
+            };
           }
-          assertAllowedMcpArgs(args, MODERATION_ALERTS_ARG_KEYS);
-          const { limit, activeOnly } = args;
-          if (
-            limit !== undefined &&
-            (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 500)
-          ) {
-            throw new ReviewError("invalid_command", { field: "limit" });
-          }
-          if (activeOnly !== undefined && typeof activeOnly !== "boolean") {
-            throw new ReviewError("invalid_command", { field: "activeOnly" });
-          }
-          return {
-            alerts: await deps.core.listModerationAlerts(auth.tenantId, {
-              ...(limit !== undefined ? { limit } : {}),
-              ...(activeOnly !== undefined ? { activeOnly } : {}),
-            }),
-          };
-        }
 
-        case "reviews_moderation_decide": {
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          if (typeof args.reviewId !== "string" || typeof args.commandId !== "string") {
-            throw new ReviewError("invalid_command", { field: "reviewId|commandId" });
-          }
-          return deps.core.decide(
-            auth.tenantId,
-            args.reviewId,
-            args.command,
-            auth.actor,
-            args.commandId,
-          );
-        }
-
-        case "reviews_moderation_media_decide": {
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          if (typeof args.reviewId !== "string" || typeof args.mediaId !== "string") {
-            throw new ReviewError("invalid_command", { field: "reviewId|mediaId" });
-          }
-          const { reviewId: _r, mediaId: _m, ...command } = args;
-          return deps.core.moderateMedia(
-            auth.tenantId,
-            args.reviewId,
-            args.mediaId,
-            command,
-            auth.actor,
-          );
-        }
-
-        case "reviews_reply_post": {
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          if (
-            typeof args.reviewId !== "string" ||
-            typeof args.body !== "string" ||
-            typeof args.shownOnSite !== "boolean" ||
-            typeof args.emailed !== "boolean"
-          ) {
-            throw new ReviewError("invalid_command", { field: "reply" });
-          }
-          return deps.replies.postReply(
-            auth.tenantId,
-            args.reviewId,
-            {
-              body: args.body,
-              shownOnSite: args.shownOnSite,
-              emailed: args.emailed,
-              ...(typeof args.recipientEmail === "string"
-                ? { recipientEmail: args.recipientEmail }
-                : {}),
-              ...(typeof args.leadOverride === "boolean"
-                ? { leadOverride: args.leadOverride }
-                : {}),
-            },
-            auth.actor,
-          );
-        }
-
-        case "reviews_profile_export":
-          return deps.core.exportProfile(auth.tenantId);
-
-        case "reviews_profile_diff":
-          return deps.core.planProfile(auth.tenantId, args.proposal);
-
-        case "reviews_profile_apply": {
-          if (typeof args.expectedVersion !== "number" || typeof args.planHash !== "string") {
-            throw new ReviewError("profile_invalid", {
-              issues: ["expectedVersion and planHash are required"],
-            });
-          }
-          await requireProfileCapabilities(deps.core, auth.tenantId, args.proposal, entitlements);
-          return deps.core.applyProfile(
-            auth.tenantId,
-            args.proposal,
-            {
-              tenantId: auth.tenantId,
-              baseVersion: args.expectedVersion,
-              planHash: args.planHash,
-            },
-            auth.actor,
-          );
-        }
-
-        case "reviews_cro_experiments_list":
-          return deps.cro.listExperiments(auth.tenantId);
-
-        case "reviews_cro_experiment_report": {
-          if (typeof args.experimentId !== "string") {
-            throw new ReviewError("invalid_command", { field: "experimentId" });
-          }
-          return deps.cro.experimentLiftReport(auth.tenantId, args.experimentId);
-        }
-
-        case "reviews_requests_health":
-          return deps.requests.healthCard(auth.tenantId);
-
-        case "reviews_import_csv":
-        case "reviews_import_batch": {
-          const format = args.format ?? args.source;
-          const payload = args.payload ?? args.csv;
-          if (!isImportFormat(format)) {
-            throw new ReviewError("invalid_command", { field: "format", formats: IMPORT_FORMATS });
-          }
-          if (typeof payload !== "string") {
-            throw new ReviewError("invalid_command", { field: "payload" });
-          }
-          return runImport(deps.importer, auth.tenantId, format, payload);
-        }
-
-        case "reviews_product_groups_list":
-          return productGroups().listGroups(auth.tenantId);
-
-        case "reviews_product_group_upsert": {
-          const groups = productGroups();
-          const { members, ...group } = args;
-          return groups.upsertGroup(auth.tenantId, group, members);
-        }
-
-        case "reviews_product_group_rollup": {
-          if (typeof args.productId !== "string") {
-            throw new ReviewError("invalid_command", { field: "productId" });
-          }
-          return productGroups().rollup(auth.tenantId, args.productId);
-        }
-
-        case "reviews_syndication_token_rotate": {
-          if (!deps.syndicationFeed) throw new ReviewError("not_found", { tool: toolName });
-          if (typeof args.channel !== "string" || !isSyndicationChannel(args.channel)) {
-            throw new ReviewError("invalid_command", { field: "channel" });
-          }
-          requireSyndicationChannel(entitlements, args.channel);
-          return deps.syndicationFeed.rotateChannelToken(auth.tenantId, args.channel);
-        }
-
-        case "reviews_qa_list": {
-          if (
-            typeof args.productId !== "string" ||
-            (args.limit !== undefined && typeof args.limit !== "number") ||
-            (args.offset !== undefined && typeof args.offset !== "number")
-          ) {
-            throw new ReviewError("invalid_command", { field: "productId|limit|offset" });
-          }
-          return untrusted(
-            await qaAndAi().listPublishedQa(auth.tenantId, args.productId, {
-              ...(args.limit !== undefined ? { limit: args.limit } : {}),
-              ...(args.offset !== undefined ? { offset: args.offset } : {}),
-            }),
-          );
-        }
-
-        case "reviews_qa_queue": {
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          const state = args.state ?? "pending";
-          if (
-            (state !== "pending" && state !== "published" && state !== "hidden") ||
-            (args.productId !== undefined && typeof args.productId !== "string") ||
-            (args.limit !== undefined && typeof args.limit !== "number") ||
-            (args.offset !== undefined && typeof args.offset !== "number")
-          ) {
-            throw new ReviewError("invalid_command", {
-              field: "state|productId|limit|offset",
-            });
-          }
-          return untrusted(
-            await qaAndAi().listAdminQuestions(
+          case "reviews_moderation_decide": {
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            if (typeof args.reviewId !== "string" || typeof args.commandId !== "string") {
+              throw new ReviewError("invalid_command", { field: "reviewId|commandId" });
+            }
+            return deps.core.decide(
               auth.tenantId,
+              args.reviewId,
+              args.command,
+              auth.actor,
+              args.commandId,
+            );
+          }
+
+          case "reviews_moderation_media_decide": {
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            if (typeof args.reviewId !== "string" || typeof args.mediaId !== "string") {
+              throw new ReviewError("invalid_command", { field: "reviewId|mediaId" });
+            }
+            const { reviewId: _r, mediaId: _m, ...command } = args;
+            return deps.core.moderateMedia(
+              auth.tenantId,
+              args.reviewId,
+              args.mediaId,
+              command,
+              auth.actor,
+            );
+          }
+
+          case "reviews_reply_post": {
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            if (
+              typeof args.reviewId !== "string" ||
+              typeof args.body !== "string" ||
+              typeof args.shownOnSite !== "boolean" ||
+              typeof args.emailed !== "boolean"
+            ) {
+              throw new ReviewError("invalid_command", { field: "reply" });
+            }
+            return deps.replies.postReply(
+              auth.tenantId,
+              args.reviewId,
               {
-                state,
-                ...(args.productId !== undefined ? { productId: args.productId } : {}),
-                ...(args.limit !== undefined ? { limit: args.limit } : {}),
-                ...(args.offset !== undefined ? { offset: args.offset } : {}),
+                body: args.body,
+                shownOnSite: args.shownOnSite,
+                emailed: args.emailed,
+                ...(typeof args.recipientEmail === "string"
+                  ? { recipientEmail: args.recipientEmail }
+                  : {}),
+                ...(typeof args.leadOverride === "boolean"
+                  ? { leadOverride: args.leadOverride }
+                  : {}),
               },
               auth.actor,
-            ),
-          );
-        }
-
-        case "reviews_qa_moderate": {
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          if (
-            typeof args.questionId !== "string" ||
-            (args.state !== "published" && args.state !== "hidden")
-          ) {
-            throw new ReviewError("invalid_command", { field: "questionId|state" });
+            );
           }
-          return qaAndAi().moderateQuestion(auth.tenantId, args.questionId, args.state, auth.actor);
-        }
 
-        case "reviews_qa_answer": {
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          if (
-            typeof args.questionId !== "string" ||
-            typeof args.body !== "string" ||
-            (args.authorDisplayName !== undefined && typeof args.authorDisplayName !== "string") ||
-            (args.leadOverride !== undefined && typeof args.leadOverride !== "boolean")
-          ) {
-            throw new ReviewError("invalid_command", {
-              field: "questionId|body|authorDisplayName|leadOverride",
+          case "reviews_profile_export":
+            return deps.core.exportProfile(auth.tenantId);
+
+          case "reviews_profile_diff":
+            return deps.core.planProfile(auth.tenantId, args.proposal);
+
+          case "reviews_profile_apply": {
+            if (typeof args.expectedVersion !== "number" || typeof args.planHash !== "string") {
+              throw new ReviewError("profile_invalid", {
+                issues: ["expectedVersion and planHash are required"],
+              });
+            }
+            await requireProfileCapabilities(deps.core, auth.tenantId, args.proposal, entitlements);
+            return deps.core.applyProfile(
+              auth.tenantId,
+              args.proposal,
+              {
+                tenantId: auth.tenantId,
+                baseVersion: args.expectedVersion,
+                planHash: args.planHash,
+              },
+              auth.actor,
+            );
+          }
+
+          case "reviews_cro_experiments_list":
+            return deps.cro.listExperiments(auth.tenantId);
+
+          case "reviews_cro_experiment_report": {
+            if (typeof args.experimentId !== "string") {
+              throw new ReviewError("invalid_command", { field: "experimentId" });
+            }
+            return deps.cro.experimentLiftReport(auth.tenantId, args.experimentId);
+          }
+
+          case "reviews_requests_health":
+            return deps.requests.healthCard(auth.tenantId);
+
+          case "reviews_import_csv":
+          case "reviews_import_batch": {
+            const format = args.format ?? args.source;
+            const payload = args.payload ?? args.csv;
+            if (!isImportFormat(format)) {
+              throw new ReviewError("invalid_command", {
+                field: "format",
+                formats: IMPORT_FORMATS,
+              });
+            }
+            if (typeof payload !== "string") {
+              throw new ReviewError("invalid_command", { field: "payload" });
+            }
+            return runImport(deps.importer, auth.tenantId, format, payload);
+          }
+
+          case "reviews_product_groups_list":
+            return productGroups().listGroups(auth.tenantId);
+
+          case "reviews_product_group_upsert": {
+            const groups = productGroups();
+            const { members, ...group } = args;
+            return groups.upsertGroup(auth.tenantId, group, members);
+          }
+
+          case "reviews_product_group_rollup": {
+            if (typeof args.productId !== "string") {
+              throw new ReviewError("invalid_command", { field: "productId" });
+            }
+            return productGroups().rollup(auth.tenantId, args.productId);
+          }
+
+          case "reviews_syndication_token_rotate": {
+            if (!deps.syndicationFeed) throw new ReviewError("not_found", { tool: toolName });
+            if (typeof args.channel !== "string" || !isSyndicationChannel(args.channel)) {
+              throw new ReviewError("invalid_command", { field: "channel" });
+            }
+            requireSyndicationChannel(entitlements, args.channel);
+            return deps.syndicationFeed.rotateChannelToken(auth.tenantId, args.channel);
+          }
+
+          case "reviews_qa_list": {
+            if (
+              typeof args.productId !== "string" ||
+              (args.limit !== undefined && typeof args.limit !== "number") ||
+              (args.offset !== undefined && typeof args.offset !== "number")
+            ) {
+              throw new ReviewError("invalid_command", { field: "productId|limit|offset" });
+            }
+            return untrusted(
+              await qaAndAi().listPublishedQa(auth.tenantId, args.productId, {
+                ...(args.limit !== undefined ? { limit: args.limit } : {}),
+                ...(args.offset !== undefined ? { offset: args.offset } : {}),
+              }),
+            );
+          }
+
+          case "reviews_qa_queue": {
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            const state = args.state ?? "pending";
+            if (
+              (state !== "pending" && state !== "published" && state !== "hidden") ||
+              (args.productId !== undefined && typeof args.productId !== "string") ||
+              (args.limit !== undefined && typeof args.limit !== "number") ||
+              (args.offset !== undefined && typeof args.offset !== "number")
+            ) {
+              throw new ReviewError("invalid_command", {
+                field: "state|productId|limit|offset",
+              });
+            }
+            return untrusted(
+              await qaAndAi().listAdminQuestions(
+                auth.tenantId,
+                {
+                  state,
+                  ...(args.productId !== undefined ? { productId: args.productId } : {}),
+                  ...(args.limit !== undefined ? { limit: args.limit } : {}),
+                  ...(args.offset !== undefined ? { offset: args.offset } : {}),
+                },
+                auth.actor,
+              ),
+            );
+          }
+
+          case "reviews_qa_moderate": {
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            if (
+              typeof args.questionId !== "string" ||
+              (args.state !== "published" && args.state !== "hidden")
+            ) {
+              throw new ReviewError("invalid_command", { field: "questionId|state" });
+            }
+            return qaAndAi().moderateQuestion(
+              auth.tenantId,
+              args.questionId,
+              args.state,
+              auth.actor,
+            );
+          }
+
+          case "reviews_qa_answer": {
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            if (
+              typeof args.questionId !== "string" ||
+              typeof args.body !== "string" ||
+              (args.authorDisplayName !== undefined &&
+                typeof args.authorDisplayName !== "string") ||
+              (args.leadOverride !== undefined && typeof args.leadOverride !== "boolean")
+            ) {
+              throw new ReviewError("invalid_command", {
+                field: "questionId|body|authorDisplayName|leadOverride",
+              });
+            }
+            return qaAndAi().answerQuestion(
+              auth.tenantId,
+              args.questionId,
+              {
+                body: args.body,
+                authorKind: "merchant",
+                ...(args.authorDisplayName !== undefined
+                  ? { authorDisplayName: args.authorDisplayName }
+                  : {}),
+                ...(args.leadOverride !== undefined ? { leadOverride: args.leadOverride } : {}),
+              },
+              auth.actor,
+            );
+          }
+
+          case "reviews_attributes_summary": {
+            if (typeof args.productId !== "string") {
+              throw new ReviewError("invalid_command", { field: "productId" });
+            }
+            return untrusted(
+              await qaAndAi().getProductAttributeSummary(auth.tenantId, args.productId),
+            );
+          }
+
+          case "reviews_ai_summary_get": {
+            if (typeof args.productId !== "string") {
+              throw new ReviewError("invalid_command", { field: "productId" });
+            }
+            return untrusted(await qaAndAi().getProductAiSummary(auth.tenantId, args.productId));
+          }
+
+          case "reviews_ai_summary_generate": {
+            if (!deps.aiSummarizeProvider) throw new ReviewError("not_found", { tool: toolName });
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            if (typeof args.productId !== "string") {
+              throw new ReviewError("invalid_command", { field: "productId" });
+            }
+            if (args.force !== undefined && typeof args.force !== "boolean") {
+              throw new ReviewError("invalid_command", { field: "force" });
+            }
+            return qaAndAi().generateProductSummary(
+              auth.tenantId,
+              args.productId,
+              deps.aiSummarizeProvider,
+              auth.actor,
+              { force: args.force === true },
+            );
+          }
+
+          case "reviews_ai_reply_draft": {
+            if (!deps.aiDraftProvider) throw new ReviewError("not_found", { tool: toolName });
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            if (typeof args.reviewId !== "string") {
+              throw new ReviewError("invalid_command", { field: "reviewId" });
+            }
+            return qaAndAi().draftReplyForReview(
+              auth.tenantId,
+              args.reviewId,
+              deps.aiDraftProvider,
+              auth.actor,
+            );
+          }
+
+          case "reviews_incentive_program_get":
+            return incentives().getProgram(auth.tenantId);
+
+          case "reviews_incentive_program_set":
+            return incentives().upsertProgram(auth.tenantId, args, auth.actor);
+
+          case "reviews_incentive_issue": {
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            if (typeof args.reviewId !== "string") {
+              throw new ReviewError("invalid_command", { field: "reviewId" });
+            }
+            return incentives().issueForReview(auth.tenantId, args.reviewId);
+          }
+
+          case "reviews_outbound_webhooks_list": {
+            if (!deps.outboundWebhooks) throw new ReviewError("not_found", { tool: toolName });
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            return deps.outboundWebhooks.listEndpoints(auth.tenantId, auth.actor);
+          }
+
+          case "reviews_billing_subscription_get": {
+            if (!deps.billing) throw new ReviewError("not_found", { tool: toolName });
+            return deps.billing.getSubscription(auth.tenantId);
+          }
+
+          case "reviews_config_export": {
+            if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
+            assertAllowedMcpArgs(args, CONFIG_V1_EXPORT_ARG_KEYS);
+            return deps.configV1.exportConfigV1(auth.tenantId, auth.actor);
+          }
+
+          case "reviews_config_validate": {
+            if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
+            assertAllowedMcpArgs(args, CONFIG_V1_VALIDATE_ARG_KEYS);
+            if (!Object.hasOwn(args, "config")) {
+              throw new ReviewError("invalid_command", { field: "config" });
+            }
+            if (
+              args.overlay !== undefined &&
+              args.overlay !== null &&
+              !isPlainObject(args.overlay)
+            ) {
+              throw new ReviewError("invalid_command", { field: "overlay" });
+            }
+            const overlay = isPlainObject(args.overlay) ? args.overlay : null;
+            return deps.configV1.validateConfigV1(args.config, { overlay });
+          }
+
+          case "reviews_config_diff": {
+            if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
+            assertAllowedMcpArgs(args, CONFIG_V1_DIFF_ARG_KEYS);
+            if (!Object.hasOwn(args, "config")) {
+              throw new ReviewError("invalid_command", { field: "config" });
+            }
+            if (
+              args.overlay !== undefined &&
+              args.overlay !== null &&
+              !isPlainObject(args.overlay)
+            ) {
+              throw new ReviewError("invalid_command", { field: "overlay" });
+            }
+            if (args.prune !== undefined && typeof args.prune !== "boolean") {
+              throw new ReviewError("invalid_command", { field: "prune" });
+            }
+            const overlay = isPlainObject(args.overlay) ? args.overlay : null;
+            return deps.configV1.diffConfigV1(auth.tenantId, args.config, {
+              overlay,
+              prune: args.prune === true,
+              actor: auth.actor,
             });
           }
-          return qaAndAi().answerQuestion(
-            auth.tenantId,
-            args.questionId,
-            {
-              body: args.body,
-              authorKind: "merchant",
-              ...(args.authorDisplayName !== undefined
-                ? { authorDisplayName: args.authorDisplayName }
-                : {}),
-              ...(args.leadOverride !== undefined ? { leadOverride: args.leadOverride } : {}),
-            },
-            auth.actor,
-          );
-        }
 
-        case "reviews_attributes_summary": {
-          if (typeof args.productId !== "string") {
-            throw new ReviewError("invalid_command", { field: "productId" });
-          }
-          return untrusted(
-            await qaAndAi().getProductAttributeSummary(auth.tenantId, args.productId),
-          );
-        }
+          case "reviews_config_apply": {
+            if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
+            assertAllowedMcpArgs(args, CONFIG_V1_APPLY_ARG_KEYS);
+            if (!Object.hasOwn(args, "config")) {
+              throw new ReviewError("invalid_command", { field: "config" });
+            }
+            if (
+              args.overlay !== undefined &&
+              args.overlay !== null &&
+              !isPlainObject(args.overlay)
+            ) {
+              throw new ReviewError("invalid_command", { field: "overlay" });
+            }
+            if (args.dry_run !== undefined && typeof args.dry_run !== "boolean") {
+              throw new ReviewError("invalid_command", { field: "dry_run" });
+            }
+            if (args.confirm !== undefined && typeof args.confirm !== "boolean") {
+              throw new ReviewError("invalid_command", { field: "confirm" });
+            }
+            if (args.prune !== undefined && typeof args.prune !== "boolean") {
+              throw new ReviewError("invalid_command", { field: "prune" });
+            }
+            const dryRun = args.dry_run !== false;
+            if (!dryRun) requireLead(auth.actor);
+            const confirm = args.confirm === true;
 
-        case "reviews_ai_summary_get": {
-          if (typeof args.productId !== "string") {
-            throw new ReviewError("invalid_command", { field: "productId" });
-          }
-          return qaAndAi().getProductAiSummary(auth.tenantId, args.productId);
-        }
+            let expectedRevision: string | undefined;
+            if (Object.hasOwn(args, "expected_revision") && args.expected_revision !== undefined) {
+              const parsed = parseExpectedRevisionValue(args.expected_revision);
+              if (!parsed.ok) {
+                throw new ReviewError("invalid_command", {
+                  code: "INVALID_PRECONDITION",
+                  field: "expected_revision",
+                  message: parsed.message,
+                });
+              }
+              expectedRevision = parsed.value;
+            }
 
-        case "reviews_ai_summary_generate": {
-          if (!deps.aiSummarizeProvider) throw new ReviewError("not_found", { tool: toolName });
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          if (typeof args.productId !== "string") {
-            throw new ReviewError("invalid_command", { field: "productId" });
-          }
-          if (args.force !== undefined && typeof args.force !== "boolean") {
-            throw new ReviewError("invalid_command", { field: "force" });
-          }
-          return qaAndAi().generateProductSummary(
-            auth.tenantId,
-            args.productId,
-            deps.aiSummarizeProvider,
-            auth.actor,
-            { force: args.force === true },
-          );
-        }
+            let planHash: string | undefined;
+            if (Object.hasOwn(args, "plan_hash") && args.plan_hash !== undefined) {
+              const parsed = parsePlanHashValue(args.plan_hash);
+              if (!parsed.ok) {
+                throw new ReviewError("invalid_command", {
+                  code: "INVALID_PRECONDITION",
+                  field: "plan_hash",
+                  message: parsed.message,
+                });
+              }
+              planHash = parsed.value;
+            }
 
-        case "reviews_ai_reply_draft": {
-          if (!deps.aiDraftProvider) throw new ReviewError("not_found", { tool: toolName });
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          if (typeof args.reviewId !== "string") {
-            throw new ReviewError("invalid_command", { field: "reviewId" });
-          }
-          return qaAndAi().draftReplyForReview(
-            auth.tenantId,
-            args.reviewId,
-            deps.aiDraftProvider,
-            auth.actor,
-          );
-        }
+            let idempotencyKey: string | undefined;
+            if (Object.hasOwn(args, "idempotency_key") && args.idempotency_key !== undefined) {
+              const parsed = parseIdempotencyKeyValue(args.idempotency_key);
+              if (!parsed.ok) {
+                throw new ReviewError("invalid_command", {
+                  code: "INVALID_PRECONDITION",
+                  field: "idempotency_key",
+                  message: parsed.message,
+                });
+              }
+              idempotencyKey = parsed.value;
+            }
 
-        case "reviews_incentive_program_get":
-          return incentives().getProgram(auth.tenantId);
-
-        case "reviews_incentive_program_set":
-          return incentives().upsertProgram(auth.tenantId, args, auth.actor);
-
-        case "reviews_incentive_issue": {
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          if (typeof args.reviewId !== "string") {
-            throw new ReviewError("invalid_command", { field: "reviewId" });
-          }
-          return incentives().issueForReview(auth.tenantId, args.reviewId);
-        }
-
-        case "reviews_outbound_webhooks_list": {
-          if (!deps.outboundWebhooks) throw new ReviewError("not_found", { tool: toolName });
-          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          return deps.outboundWebhooks.listEndpoints(auth.tenantId, auth.actor);
-        }
-
-        case "reviews_billing_subscription_get": {
-          if (!deps.billing) throw new ReviewError("not_found", { tool: toolName });
-          return deps.billing.getSubscription(auth.tenantId);
-        }
-
-        case "reviews_config_export": {
-          if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
-          assertAllowedMcpArgs(args, CONFIG_V1_EXPORT_ARG_KEYS);
-          return deps.configV1.exportConfigV1(auth.tenantId, auth.actor);
-        }
-
-        case "reviews_config_validate": {
-          if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
-          assertAllowedMcpArgs(args, CONFIG_V1_VALIDATE_ARG_KEYS);
-          if (!Object.hasOwn(args, "config")) {
-            throw new ReviewError("invalid_command", { field: "config" });
-          }
-          if (args.overlay !== undefined && args.overlay !== null && !isPlainObject(args.overlay)) {
-            throw new ReviewError("invalid_command", { field: "overlay" });
-          }
-          const overlay = isPlainObject(args.overlay) ? args.overlay : null;
-          return deps.configV1.validateConfigV1(args.config, { overlay });
-        }
-
-        case "reviews_config_diff": {
-          if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
-          assertAllowedMcpArgs(args, CONFIG_V1_DIFF_ARG_KEYS);
-          if (!Object.hasOwn(args, "config")) {
-            throw new ReviewError("invalid_command", { field: "config" });
-          }
-          if (args.overlay !== undefined && args.overlay !== null && !isPlainObject(args.overlay)) {
-            throw new ReviewError("invalid_command", { field: "overlay" });
-          }
-          if (args.prune !== undefined && typeof args.prune !== "boolean") {
-            throw new ReviewError("invalid_command", { field: "prune" });
-          }
-          const overlay = isPlainObject(args.overlay) ? args.overlay : null;
-          return deps.configV1.diffConfigV1(auth.tenantId, args.config, {
-            overlay,
-            prune: args.prune === true,
-            actor: auth.actor,
-          });
-        }
-
-        case "reviews_config_apply": {
-          if (!deps.configV1) throw new ReviewError("not_found", { tool: toolName });
-          assertAllowedMcpArgs(args, CONFIG_V1_APPLY_ARG_KEYS);
-          if (!Object.hasOwn(args, "config")) {
-            throw new ReviewError("invalid_command", { field: "config" });
-          }
-          if (args.overlay !== undefined && args.overlay !== null && !isPlainObject(args.overlay)) {
-            throw new ReviewError("invalid_command", { field: "overlay" });
-          }
-          if (args.dry_run !== undefined && typeof args.dry_run !== "boolean") {
-            throw new ReviewError("invalid_command", { field: "dry_run" });
-          }
-          if (args.confirm !== undefined && typeof args.confirm !== "boolean") {
-            throw new ReviewError("invalid_command", { field: "confirm" });
-          }
-          if (args.prune !== undefined && typeof args.prune !== "boolean") {
-            throw new ReviewError("invalid_command", { field: "prune" });
-          }
-          const dryRun = args.dry_run !== false;
-          if (!dryRun) requireLead(auth.actor);
-          const confirm = args.confirm === true;
-
-          let expectedRevision: string | undefined;
-          if (Object.hasOwn(args, "expected_revision") && args.expected_revision !== undefined) {
-            const parsed = parseExpectedRevisionValue(args.expected_revision);
-            if (!parsed.ok) {
+            if (!dryRun && (!confirm || planHash === undefined || expectedRevision === undefined)) {
               throw new ReviewError("invalid_command", {
-                code: "INVALID_PRECONDITION",
-                field: "expected_revision",
-                message: parsed.message,
+                reason: "approval_gate_required",
+                message:
+                  "Live reviews_config_apply requires dry_run: false, confirm: true, expected_revision, and plan_hash",
               });
             }
-            expectedRevision = parsed.value;
-          }
-
-          let planHash: string | undefined;
-          if (Object.hasOwn(args, "plan_hash") && args.plan_hash !== undefined) {
-            const parsed = parsePlanHashValue(args.plan_hash);
-            if (!parsed.ok) {
-              throw new ReviewError("invalid_command", {
-                code: "INVALID_PRECONDITION",
-                field: "plan_hash",
-                message: parsed.message,
-              });
-            }
-            planHash = parsed.value;
-          }
-
-          let idempotencyKey: string | undefined;
-          if (Object.hasOwn(args, "idempotency_key") && args.idempotency_key !== undefined) {
-            const parsed = parseIdempotencyKeyValue(args.idempotency_key);
-            if (!parsed.ok) {
-              throw new ReviewError("invalid_command", {
-                code: "INVALID_PRECONDITION",
-                field: "idempotency_key",
-                message: parsed.message,
-              });
-            }
-            idempotencyKey = parsed.value;
-          }
-
-          if (!dryRun && (!confirm || planHash === undefined || expectedRevision === undefined)) {
-            throw new ReviewError("invalid_command", {
-              reason: "approval_gate_required",
-              message:
-                "Live reviews_config_apply requires dry_run: false, confirm: true, expected_revision, and plan_hash",
+            const overlay = isPlainObject(args.overlay) ? args.overlay : null;
+            return deps.configV1.applyConfigV1(auth.tenantId, auth.actor, args.config, {
+              overlay,
+              dryRun,
+              prune: args.prune === true,
+              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+              ...(planHash !== undefined ? { planHash } : {}),
+              ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
             });
           }
-          const overlay = isPlainObject(args.overlay) ? args.overlay : null;
-          return deps.configV1.applyConfigV1(auth.tenantId, auth.actor, args.config, {
-            overlay,
-            dryRun,
-            prune: args.prune === true,
-            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-            ...(planHash !== undefined ? { planHash } : {}),
-            ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-          });
-        }
 
-        default:
-          throw new ReviewError("not_found", { tool: toolName });
-      }
+          default:
+            throw new ReviewError("not_found", { tool: toolName });
+        }
+      });
     },
   };
 }
@@ -997,21 +1069,23 @@ const toolCallResult = (result: unknown) => ({
  * The legacy `{ ok, result }` envelope is strictly smaller.
  */
 function untrustedQueueWithinBudget(items: readonly ModerationItem[]) {
-  const envelope = (count: number) => untrusted(items.slice(0, count));
-  const fits = (count: number) =>
+  const cap = Math.min(items.length, MAX_QUEUE_ITEMS);
+  let totalBytes =
     MAX_JSONRPC_ID_BYTES +
-      Buffer.byteLength(
-        JSON.stringify({ jsonrpc: "2.0", id: null, result: toolCallResult(envelope(count)) }),
-      ) <=
-    MAX_QUEUE_RESPONSE_BYTES;
-  let lo = 0;
-  let hi = Math.min(items.length, MAX_QUEUE_ITEMS);
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (fits(mid)) lo = mid;
-    else hi = mid - 1;
+    Buffer.byteLength(
+      JSON.stringify({ jsonrpc: "2.0", id: null, result: toolCallResult(untrusted([])) }),
+    );
+  let count = 0;
+  for (let i = 0; i < cap; i += 1) {
+    const raw = JSON.stringify(items[i]);
+    const escaped = JSON.stringify(raw);
+    const comma = count > 0 ? 2 : 0;
+    const itemBytes = Buffer.byteLength(raw) + (Buffer.byteLength(escaped) - 2) + comma;
+    if (totalBytes + itemBytes > MAX_QUEUE_RESPONSE_BYTES) break;
+    totalBytes += itemBytes;
+    count += 1;
   }
-  return envelope(lo);
+  return untrusted(items.slice(0, count));
 }
 
 const JSONRPC_INVALID_REQUEST = -32600;
@@ -1210,7 +1284,8 @@ export function createMcpHttpHandler(deps: {
     let body: unknown;
     try {
       body = await request.json();
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;
       return respond(400, { error: "invalid_json" });
     }
     if (isRecord(body) && isJsonRpcRequest(body)) {
