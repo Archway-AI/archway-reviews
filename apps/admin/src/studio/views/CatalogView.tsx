@@ -8,7 +8,15 @@ import {
   DialogTitle,
   SelectField,
 } from "@archwayai/ui";
-import { type ChangeEvent, type ReactNode, useReducer, useState } from "react";
+import { FileText, Upload, X } from "lucide-react";
+import {
+  type ChangeEvent,
+  type DragEvent,
+  type ReactNode,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import type { ProductGroup, ProductGroupScope } from "../../../../../src/domain/product-groups.ts";
 import type {
   GoogleSellerRatingsEligibility,
@@ -33,7 +41,7 @@ import {
   type FeedTokenRotation,
   type UpsertProductGroupInput,
 } from "../../client.ts";
-import { ImportFormatPicker, ImporterReportPanel } from "../../index.tsx";
+import { IMPORT_FORMAT_OPTIONS, ImporterReportPanel } from "../../index.tsx";
 import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
 import {
   CopyField,
@@ -271,13 +279,121 @@ export function canRunImport(state: {
   );
 }
 
+const IMPORT_SELECT_OPTIONS = IMPORT_FORMAT_OPTIONS.map((option) => ({
+  value: option.format,
+  label: option.label,
+}));
+
+function importFormatLabel(format: AdminImportFormat): string {
+  return IMPORT_FORMAT_OPTIONS.find((option) => option.format === format)?.label ?? format;
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function parseCsvHeader(text: string): ReadonlySet<string> {
+  const cleaned = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const firstLine = cleaned.split(/\r?\n/).find((line) => line.trim().length > 0) ?? "";
+  const headers: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  for (let i = 0; i < firstLine.length; i += 1) {
+    const ch = firstLine[i]!;
+    if (inQuotes) {
+      if (ch === '"' && firstLine[i + 1] === '"') {
+        field += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      headers.push(field.trim().toLowerCase());
+      field = "";
+    } else {
+      field += ch;
+    }
+  }
+  headers.push(field.trim().toLowerCase());
+  return new Set(headers.filter((h) => h.length > 0));
+}
+
+export function detectImportFormat(text: string, fileName?: string): AdminImportFormat | undefined {
+  const trimmed = text.trimStart();
+  if (fileName?.toLowerCase().endsWith(".xml") || trimmed.startsWith("<")) {
+    return "powerreviews_xml";
+  }
+  if (!trimmed) return undefined;
+  const headers = parseCsvHeader(trimmed);
+  if (headers.has("page_id") || (headers.has("headline") && headers.has("comments"))) {
+    return "powerreviews_csv";
+  }
+  if (
+    headers.has("review_score") ||
+    headers.has("review_content") ||
+    headers.has("comment_content") ||
+    headers.has("published_image_url")
+  ) {
+    return "yotpo";
+  }
+  if (
+    headers.has("datecreated") ||
+    headers.has("isverifiedbuyer") ||
+    (headers.has("reviewid") && headers.has("replyispublic"))
+  ) {
+    return "okendo";
+  }
+  if (headers.has("consumer_name") || headers.has("consumer_email")) {
+    return "trustpilot";
+  }
+  if (
+    headers.has("picture_urls") ||
+    headers.has("curated") ||
+    (headers.has("review_date") && headers.has("reviewer_name"))
+  ) {
+    return "judgeme";
+  }
+  if (headers.has("store_review_id") || headers.has("product_review_id")) {
+    return "reviewsio";
+  }
+  if (
+    headers.has("public_reply") ||
+    headers.has("replied_at") ||
+    headers.has("public_reply_created_at")
+  ) {
+    return "klaviyo";
+  }
+  if (
+    headers.has("merchant_reply") ||
+    (headers.has("customer_name") && headers.has("customer_email"))
+  ) {
+    return "junip";
+  }
+  if (headers.has("nickname") && (headers.has("img") || headers.has("verified_purchase"))) {
+    return "loox";
+  }
+  return undefined;
+}
+
 function ImportersTab() {
   const { client } = useStudio();
   const [format, setFormat] = useState<AdminImportFormat | undefined>(undefined);
+  const [formatSource, setFormatSource] = useState<"manual" | "detected" | null>(null);
   const [payload, setPayload] = useState("");
-  const [fileName, setFileName] = useState<string | null>(null);
+  const [fileInfo, setFileInfo] = useState<{ readonly name: string; readonly size: number } | null>(
+    null,
+  );
   const [fileError, setFileError] = useState<string | null>(null);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [report, setReport] = useState<ImportReport | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const run = useAction(client.runImport.bind(client), {
     success: "Import finished",
     onSuccess: setReport,
@@ -286,13 +402,10 @@ function ImportersTab() {
   const [reading, setReading] = useState(false);
   const [gate] = useState(createReadGate);
 
-  const onFile = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.currentTarget.files?.[0];
-    if (!file) return;
-    // A newer pick (or paste) makes every older read obsolete.
+  const loadFile = async (file: File) => {
     const generation = gate.begin();
     setPayload("");
-    setFileName(null);
+    setFileInfo(null);
     if (file.size > MAX_IMPORT_BYTES) {
       setReading(false);
       setFileError(
@@ -305,8 +418,15 @@ function ImportersTab() {
     try {
       const text = await file.text();
       if (!gate.isCurrent(generation)) return;
-      setFileName(file.name);
+      setFileInfo({ name: file.name, size: file.size });
       setPayload(text);
+      if (formatSource !== "manual") {
+        const detected = detectImportFormat(text, file.name);
+        if (detected) {
+          setFormat(detected);
+          setFormatSource("detected");
+        }
+      }
     } catch {
       if (!gate.isCurrent(generation)) return;
       setFileError("That file could not be read. Choose it again or paste its contents.");
@@ -315,54 +435,184 @@ function ImportersTab() {
     }
   };
 
+  const onFile = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    if (file) void loadFile(file);
+  };
+
+  const onDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragging(false);
+    const file = event.dataTransfer.files?.[0];
+    if (file) void loadFile(file);
+  };
+
+  const clearFile = () => {
+    gate.supersede();
+    setReading(false);
+    setFileInfo(null);
+    setFileError(null);
+    setPayload("");
+    if (formatSource === "detected") {
+      setFormat(undefined);
+      setFormatSource(null);
+    }
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
   const ready = canRunImport({ hasFormat: format !== undefined, payload, reading, fileError });
+  const formatHint =
+    format && formatSource === "detected"
+      ? `Detected ${importFormatLabel(format)} from file header. Change if needed.`
+      : "Pick the app your CSV or XML export came from.";
+
   return (
     <>
       <SectionCard
         title="Import reviews from another app"
         description="Bring reviews over from the tool you used before. Importing the same file twice does not create duplicates."
       >
-        <ImportFormatPicker {...(format ? { selected: format } : {})} onSelect={setFormat} />
-        <Field
-          label="Upload a CSV or XML export"
-          hint="Up to 5 MB. The file stays in your browser until you run the import."
-          error={fileError}
-        >
-          {(id) => (
-            <input
-              id={id}
-              type="file"
-              accept=".csv,.xml,text/csv,application/xml"
-              className={inputClass}
-              onChange={(event) => void onFile(event)}
-            />
-          )}
-        </Field>
-        <Field
-          label="Or paste the file contents"
-          hint={fileName ? `Loaded from ${fileName}.` : "Paste the rows exactly as exported."}
-        >
-          {(id) => (
-            <textarea
-              id={id}
-              rows={6}
-              value={payload}
-              onChange={(event) => {
-                gate.supersede();
-                setReading(false);
-                setFileError(null);
-                setFileName(null);
-                setPayload(event.currentTarget.value);
-              }}
-              className={`${inputClass} font-mono text-xs`}
-            />
-          )}
-        </Field>
-        <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-subtle p-3 text-sm text-ds-muted">
-          Imported reviews keep their original star ratings, including low ones. Nothing is hidden
-          or dropped because of its rating. Reviews that are still pending go to the blind
-          moderation queue, where nobody sees the rating until a decision is made.
+        <div className="max-w-sm" data-import-format-select="">
+          <Field label="Source app" hint={formatHint}>
+            {(id) => (
+              <SelectField
+                id={id}
+                placeholder="Choose an app export"
+                options={IMPORT_SELECT_OPTIONS}
+                value={format ?? ""}
+                onValueChange={(value) => {
+                  setFormat(value as AdminImportFormat);
+                  setFormatSource("manual");
+                }}
+              />
+            )}
+          </Field>
         </div>
+
+        <Field label="Export file" error={fileError}>
+          {(id) => (
+            <div
+              data-import-dropzone=""
+              onDragOver={(event) => {
+                event.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={onDrop}
+              className={`min-w-0 rounded-ds-md border border-dashed px-4 py-5 transition-colors ${
+                dragging
+                  ? "border-ds-accent bg-ds-hover"
+                  : "border-ds-line-strong bg-ds-subtle hover:border-ds-muted"
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                id={id}
+                type="file"
+                accept=".csv,.xml,text/csv,application/xml"
+                className="sr-only"
+                onChange={onFile}
+              />
+              {fileInfo ? (
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <FileText aria-hidden="true" className="size-4 shrink-0 text-ds-muted" />
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-ds-foreground">
+                        {fileInfo.name}
+                      </p>
+                      <p className="text-xs text-ds-muted tabular-nums">
+                        {formatFileSize(fileInfo.size)} · Ready to import
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      Change file
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      aria-label="Clear selected file"
+                      onClick={clearFile}
+                    >
+                      <X aria-hidden="true" className="size-4" />
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <label
+                  htmlFor={id}
+                  className="flex cursor-pointer flex-col items-center gap-1.5 text-center"
+                >
+                  <Upload aria-hidden="true" className="size-4 text-ds-muted" />
+                  <span className="text-sm font-medium text-ds-foreground">
+                    Drop a CSV or XML file, or browse
+                  </span>
+                  <span className="text-xs text-ds-muted">
+                    Up to 5 MB. Stays in your browser until you run the import.
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
+        </Field>
+
+        <div>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-expanded={pasteOpen}
+            onClick={() => setPasteOpen((open) => !open)}
+          >
+            {pasteOpen ? "Hide paste box" : "Paste CSV or XML instead"}
+          </Button>
+          {pasteOpen ? (
+            <div className="mt-2">
+              <Field
+                label="Paste file contents"
+                hint="Paste the exported CSV or XML rows directly."
+              >
+                {(id) => (
+                  <textarea
+                    id={id}
+                    rows={6}
+                    value={payload}
+                    onChange={(event) => {
+                      const next = event.currentTarget.value;
+                      gate.supersede();
+                      setReading(false);
+                      setFileError(null);
+                      setFileInfo(null);
+                      setPayload(next);
+                      if (formatSource !== "manual") {
+                        const detected = detectImportFormat(next);
+                        if (detected) {
+                          setFormat(detected);
+                          setFormatSource("detected");
+                        }
+                      }
+                    }}
+                    className={`${inputClass} font-mono text-xs`}
+                  />
+                )}
+              </Field>
+            </div>
+          ) : null}
+        </div>
+
+        <p className="text-xs text-ds-muted">
+          Original star ratings are kept as exported. Pending reviews enter the blind moderation
+          queue.
+        </p>
+
         <ButtonRow>
           <Button
             variant="primary"
@@ -375,7 +625,7 @@ function ImportersTab() {
           </Button>
           {!ready ? (
             <span className="text-xs text-ds-muted">
-              {reading ? "Reading the file…" : "Choose a format and add a file or pasted rows."}
+              {reading ? "Reading the file…" : "Choose a source app and add a file to run."}
             </span>
           ) : null}
         </ButtonRow>
