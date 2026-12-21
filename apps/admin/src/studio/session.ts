@@ -65,6 +65,8 @@ export interface StudioSession {
   /** The public Shopify app client id App Bridge reads from `<meta name="shopify-api-key">`. */
   readonly shopifyApiKey: string | null;
   readonly operator: { readonly name: string; readonly initials: string };
+  /** Validated mount prefix when proxied under a host path (for example `/modules/reviews`), or `""`. */
+  readonly basePath?: string;
   /** The tenant's public storefront key, used in embed snippets. */
   readonly publicKey: string | null;
   /** Public origin of the Reviews API for storefront, checkout, and customer-account snippets. */
@@ -129,6 +131,15 @@ export function safeIssuerUrl(value: unknown): string | null {
 
 const OIDC_CLIENT_ID = /^[A-Za-z0-9._:-]{1,256}$/;
 const OIDC_SCOPES = /^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/;
+const MOUNT_BASE_PATH = /^\/[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/i;
+
+/** Accepts empty string or a clean slash-prefixed mount path (no trailing slash, query, or dots). */
+export function parseBasePath(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed || trimmed.length > 128) return "";
+  return MOUNT_BASE_PATH.test(trimmed) ? trimmed : "";
+}
 
 export function parseOidcConfig(raw: unknown): StudioOidcConfig | null {
   if (typeof raw !== "object" || raw === null) return null;
@@ -249,6 +260,7 @@ export function parseStudioSession(raw: unknown): StudioSession {
     embedded: record.embedded === true || shopifyEmbedded,
     shopifyEmbedded,
     shopifyApiKey: shopifyEmbedded ? shopifyApiKey : null,
+    basePath: parseBasePath(record.basePath),
     operator: { name: operatorName, initials: initialsOf(operatorName) },
     publicKey: plainText(record.publicKey, 128),
     publicApiUrl: safeHttpsUrl(record.publicApiUrl),

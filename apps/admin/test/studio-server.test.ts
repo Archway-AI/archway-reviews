@@ -600,6 +600,61 @@ describe("Studio shell", () => {
     expect(shopify).toContain("<ui-nav-menu>");
     expect(shopify).toContain('<a href="/" rel="home">Overview</a>');
     expect(shopify).not.toContain("data-embedded-nav");
+
+    const mountedShopify = renderShell({
+      session: sampleStudioSession({
+        shopifyEmbedded: true,
+        shopifyApiKey: "client-id",
+        embedded: true,
+        basePath: "/modules/reviews",
+      }),
+      status,
+    });
+    expect(mountedShopify).toContain('<a href="/" rel="home">Overview</a>');
+    expect(mountedShopify).toContain('<a href="/modules/reviews">Reviews overview</a>');
+    expect(mountedShopify).toContain('<a href="/modules/reviews/widgets">Widgets</a>');
+  });
+
+  it("supports trusted reverse-proxy mount prefix without reflecting arbitrary headers", async () => {
+    expect(resolveStudioLocation("/modules/reviews", "", "", "/modules/reviews").route).toBe(
+      "overview",
+    );
+    expect(
+      resolveStudioLocation("/modules/reviews/widgets", "?tab=install", "", "/modules/reviews"),
+    ).toMatchObject({ route: "widgets", tab: "install" });
+    expect(studioHref("overview", { basePath: "/modules/reviews" })).toBe("/modules/reviews");
+    expect(studioHref("widgets", { tab: "install", basePath: "/modules/reviews" })).toBe(
+      "/modules/reviews/widgets?tab=install",
+    );
+
+    const untrusted = handler({});
+    const untrustedRes = await get(untrusted, "/?shop=demo.myshopify.com&host=YWRtaW4", {
+      headers: { "x-forwarded-prefix": "/modules/reviews" },
+    });
+    const untrustedHtml = await untrustedRes.text();
+    expect(untrustedHtml).toContain('src="/assets/index-abc123.js"');
+    expect(untrustedHtml).not.toContain("/modules/reviews/assets/");
+
+    const trusted = handler({ STUDIO_TRUST_PROXY: "true", SHOPIFY_API_KEY: "client-id" });
+    const spoofedRes = await get(trusted, "/?shop=demo.myshopify.com&host=YWRtaW4", {
+      headers: { "x-forwarded-prefix": "/evil/path" },
+    });
+    expect(await spoofedRes.text()).not.toContain("/evil/path");
+
+    const proxiedRes = await get(trusted, "/?shop=demo.myshopify.com&host=YWRtaW4", {
+      headers: { "x-forwarded-prefix": "/modules/reviews" },
+    });
+    const proxiedHtml = await proxiedRes.text();
+    expect(proxiedHtml).toContain('href="/modules/reviews/assets/index-def456.css"');
+    expect(proxiedHtml).toContain('src="/modules/reviews/assets/index-abc123.js"');
+    expect(proxiedHtml).toContain('"basePath":"/modules/reviews"');
+
+    const sessionRes = await get(trusted, "/api/session", {
+      headers: { "x-forwarded-prefix": "/modules/reviews" },
+    });
+    expect((await sessionRes.json()) as { basePath: string }).toMatchObject({
+      basePath: "/modules/reviews",
+    });
   });
 
   it("collapses the rail and offers a way back in focus mode", () => {

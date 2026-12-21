@@ -19,6 +19,7 @@ import {
   isShopifyHostParam,
   isShopifyShopDomain,
   isTimeZone,
+  parseBasePath,
   parseOidcConfig,
   parseOriginList,
   parsePeerApps,
@@ -84,6 +85,18 @@ const FORWARDED_REQUEST_HEADERS = [
 const PROXY_METHODS = new Set(["GET", "POST", "PUT", "DELETE"]);
 const APP_BRIDGE_SRC = "https://cdn.shopify.com/shopifycloud/app-bridge.js";
 const FRAME_ANCESTOR = /^(?:https:\/\/(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?|'self')$/;
+export const DEFAULT_TRUSTED_MOUNT_PREFIX = "/modules/reviews";
+
+/**
+ * Only reflects a reverse-proxy mount prefix when `STUDIO_TRUST_PROXY=true` AND the forwarded
+ * header matches the configured allowlisted prefix (default `/modules/reviews`).
+ */
+export function mountPrefixFor(request: Request, env: StudioEnv): string {
+  if (!flag(env, "STUDIO_TRUST_PROXY")) return "";
+  const allowed = parseBasePath(env.REVIEWS_STUDIO_MOUNT_PREFIX) || DEFAULT_TRUSTED_MOUNT_PREFIX;
+  const forwarded = parseBasePath(request.headers.get("x-forwarded-prefix"));
+  return forwarded === allowed ? forwarded : "";
+}
 
 const CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".js": "text/javascript; charset=utf-8",
@@ -196,7 +209,7 @@ function frameModeFor(url: URL, env: StudioEnv): FrameMode {
 }
 
 /** Builds the non-secret session for this request. Server credentials never enter it. */
-export function buildStudioSession(url: URL, env: StudioEnv): StudioSession {
+export function buildStudioSession(url: URL, env: StudioEnv, basePath = ""): StudioSession {
   const frame = frameModeFor(url, env);
   const live = upstreamBase(env) !== null;
   const timezone = isTimeZone(env.REVIEWS_STORE_TIMEZONE) ? env.REVIEWS_STORE_TIMEZONE : "UTC";
@@ -222,6 +235,7 @@ export function buildStudioSession(url: URL, env: StudioEnv): StudioSession {
     embedded: frame.kind !== "standalone",
     shopifyEmbedded: frame.kind === "shopify",
     shopifyApiKey: frame.kind === "shopify" ? env.SHOPIFY_API_KEY : null,
+    basePath: parseBasePath(basePath),
     operator: { name: operatorName, initials: initialsOf(operatorName) },
     publicKey: env.REVIEWS_PUBLIC_KEY ?? (live ? null : "pk_sample_fieldwork"),
     publicApiUrl:
@@ -294,8 +308,13 @@ export function renderStudioHtml(session: StudioSession, assets: ClientAssets): 
           `<script src="${APP_BRIDGE_SRC}"></script>`,
         ]
       : []),
-    ...assets.styles.map((href) => `<link rel="stylesheet" href="${escapeHtml(href)}">`),
-    ...assets.scripts.map((src) => `<script type="module" src="${escapeHtml(src)}"></script>`),
+    ...assets.styles.map(
+      (href) => `<link rel="stylesheet" href="${escapeHtml(`${session.basePath ?? ""}${href}`)}">`,
+    ),
+    ...assets.scripts.map(
+      (src) =>
+        `<script type="module" src="${escapeHtml(`${session.basePath ?? ""}${src}`)}"></script>`,
+    ),
   ];
   return [
     "<!doctype html>",
@@ -593,9 +612,10 @@ export function createReviewsStudioHandler(
         ...(ready ? {} : { error: "client_not_built" }),
       });
     }
+    const basePath = mountPrefixFor(request, env);
     if (pathname === "/api/session") {
       if (request.method !== "GET") return json(405, { error: "method_not_allowed" });
-      return json(200, buildStudioSession(url, env));
+      return json(200, buildStudioSession(url, env, basePath));
     }
     if (pathname === "/api/auth/token") return exchangeAuthCode(request, env, fetchImpl);
     if (pathname.startsWith("/api/v1/") || pathname === "/api/mcp/manifest")
@@ -615,7 +635,7 @@ export function createReviewsStudioHandler(
     const built = await clientAssets();
     if (!built) return json(503, { error: "client_not_built" });
     const frame = frameModeFor(url, env);
-    const session = buildStudioSession(url, env);
+    const session = buildStudioSession(url, env, basePath);
     return new Response(request.method === "HEAD" ? null : renderStudioHtml(session, built), {
       headers: {
         ...SECURITY_HEADERS,
