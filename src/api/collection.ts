@@ -1,13 +1,24 @@
 import { createHash } from "node:crypto";
 import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { hasControlChars } from "../domain/content.ts";
 import { MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, detectMediaKind } from "../domain/media-upload.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
 import type { RequestService } from "../service/requests.ts";
 import { decodePathSegment } from "./admin-moderation.ts";
-import { clientIpFromRequest, rateLimiterFor, type SharedRateLimit } from "./rate-limit.ts";
+import { isUuid } from "../domain/uuid.ts";
+import { isPublicKeySyntax } from "./path.ts";
+import {
+  clientIpFromRequest,
+  keyedRateLimiter,
+  keyedRateLimiterAll,
+  publicWriteIpLimiter,
+  rateLimitedResponse,
+  rateLimiterFor,
+  type SharedRateLimit,
+} from "./rate-limit.ts";
 
 export interface CollectionHandlerDeps {
   readonly collection: CollectionService;
@@ -15,8 +26,18 @@ export interface CollectionHandlerDeps {
   readonly qaAndAi?: Pick<QaAndAiService, "answerQuestion">;
   /** Max public on-site review posts per IP+shop per 60s window. Default 10. */
   readonly publicRateLimitPerMinute?: number;
+  /** Max public on-site review posts per IP per 60s window, counted first. Default 30. 0 disables. */
+  readonly publicIpRateLimitPerMinute?: number;
+  /** Looks up an active tenant, so the per-shop budget is keyed on a real tenant id. */
+  readonly resolveActiveTenant?: (
+    publicKey: string,
+  ) => Promise<{ readonly id: string } | undefined>;
   /** Holds the public review limit across worker processes. Default: this process only. */
   readonly sharedRateLimit?: SharedRateLimit;
+  /** Max media uploads per client IP per minute. Default 30. 0 disables. */
+  readonly mediaUploadPerIpPerMinute?: number;
+  /** Max media uploads per collection link per minute. Default 20. 0 disables. */
+  readonly mediaUploadPerLinkPerMinute?: number;
   readonly onHoneypotHit?: (meta: { readonly publicKey: string; readonly ip: string }) => void;
   readonly canUploadVideo?: (tenantId: string) => Promise<boolean>;
   readonly getEntitlements?: GetEntitlements;
@@ -180,7 +201,7 @@ function mapError(error: unknown): Response {
  * running total exceeds it. Returns `null` when the body is over the limit.
  */
 const MEDIA_UPLOAD_PATH = /^\/v1\/collect\/[^/]+\/(?:reviews\/[^/]+\/)?media\/?$/;
-const VIDEO_SNIFF_BYTES = 64 * 1024;
+const MEDIA_SNIFF_BYTES = 4096;
 
 export function isMediaUploadPath(pathname: string): boolean {
   return MEDIA_UPLOAD_PATH.test(pathname);
@@ -202,15 +223,27 @@ async function readUntil(body: PartialBody, byteCount: number): Promise<void> {
 }
 
 async function sniffMediaKind(body: PartialBody): Promise<ReturnType<typeof detectMediaKind>> {
-  while (body.reader && body.total < VIDEO_SNIFF_BYTES) {
+  const header = new Uint8Array(MEDIA_SNIFF_BYTES);
+  let filled = 0;
+  for (const chunk of body.chunks) {
+    filled += copyHeader(header, filled, chunk);
+  }
+  while (body.reader && filled < MEDIA_SNIFF_BYTES) {
     const { done, value } = await body.reader.read();
     if (done) break;
     body.chunks.push(value);
     body.total += value.byteLength;
-    const kind = detectMediaKind(joinChunks(body, VIDEO_SNIFF_BYTES));
+    filled += copyHeader(header, filled, value);
+    const kind = detectMediaKind(header.subarray(0, filled));
     if (kind !== "unknown") return kind;
   }
-  return detectMediaKind(joinChunks(body, VIDEO_SNIFF_BYTES));
+  return detectMediaKind(header.subarray(0, filled));
+}
+
+function copyHeader(header: Uint8Array, filled: number, chunk: Uint8Array): number {
+  const take = Math.min(chunk.byteLength, header.byteLength - filled);
+  if (take > 0) header.set(chunk.subarray(0, take), filled);
+  return Math.max(take, 0);
 }
 
 function joinChunks(body: PartialBody, limit = body.total): Uint8Array {
@@ -222,6 +255,17 @@ function joinChunks(body: PartialBody, limit = body.total): Uint8Array {
     offset += chunk.byteLength;
   }
   return out;
+}
+
+const MAX_PRODUCT_ID_LENGTH = 128;
+
+function isProductId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= MAX_PRODUCT_ID_LENGTH &&
+    !hasControlChars(value)
+  );
 }
 
 async function readJson(request: Request): Promise<Record<string, unknown> | null> {
@@ -248,6 +292,25 @@ export function createCollectionHandler(
   const allowRate = rateLimiterFor(
     "public-reviews",
     deps.publicRateLimitPerMinute ?? 10,
+    deps.sharedRateLimit,
+  );
+  const limitAnswers = keyedRateLimiter(
+    "collect-answers",
+    deps.publicRateLimitPerMinute ?? 10,
+    deps.sharedRateLimit,
+  );
+
+  const allowMediaUpload = keyedRateLimiterAll(
+    [
+      { scope: "collect-media-ip", limitPerMinute: deps.mediaUploadPerIpPerMinute ?? 30 },
+      { scope: "collect-media-link", limitPerMinute: deps.mediaUploadPerLinkPerMinute ?? 20 },
+    ],
+    deps.sharedRateLimit,
+  );
+
+  const allowIp = publicWriteIpLimiter(
+    "public-reviews-ip",
+    deps.publicIpRateLimitPerMinute ?? 30,
     deps.sharedRateLimit,
   );
 
@@ -295,7 +358,7 @@ export function createCollectionHandler(
         const body = await readJson(request);
         if (
           !body ||
-          typeof body.productId !== "string" ||
+          !isProductId(body.productId) ||
           typeof body.rating !== "number" ||
           typeof body.body !== "string"
         ) {
@@ -323,6 +386,8 @@ export function createCollectionHandler(
         parts[3] === "questions" &&
         parts[5] === "answers"
       ) {
+        const limited = await limitAnswers?.(clientIpFromRequest(request));
+        if (limited && !limited.allowed) return rateLimitedResponse(limited.retryAfterSec);
         const token = pathSegment(parts[2]);
         const questionId = pathSegment(parts[4]);
         const buyer = await deps.collection.resolveVerifiedBuyerByToken(token);
@@ -341,17 +406,24 @@ export function createCollectionHandler(
           body.authorDisplayName !== undefined
             ? body.authorDisplayName
             : (buyer.authorDisplayName ?? undefined);
-        const answer = await deps.qaAndAi.answerQuestion(
-          buyer.tenantId,
-          questionId,
-          {
-            body: body.body,
-            authorKind: "verified_buyer",
-            ...(authorDisplayName !== undefined ? { authorDisplayName } : {}),
-          },
-          { kind: "person", id: buyer.customerId, role: "verified_buyer" },
-        );
-        return respond(201, answer);
+        try {
+          const answer = await deps.qaAndAi.answerQuestion(
+            buyer.tenantId,
+            questionId,
+            {
+              body: body.body,
+              authorKind: "verified_buyer",
+              ...(authorDisplayName !== undefined ? { authorDisplayName } : {}),
+            },
+            { kind: "person", id: buyer.customerId, role: "verified_buyer" },
+          );
+          return respond(201, answer);
+        } catch (error) {
+          if (error instanceof ReviewError && error.code === "rate_limited") {
+            return respond(429, { error: "rate_limited" });
+          }
+          throw error;
+        }
       }
 
       // POST /v1/collect/:token/reviews/:reviewId/media or /v1/collect/:token/media?reviewId=...
@@ -366,12 +438,22 @@ export function createCollectionHandler(
         const reviewId = isNestedMedia
           ? pathSegment(parts[4])
           : (url.searchParams.get("reviewId") ?? "");
-        if (!reviewId) return respond(400, { error: "invalid_content" });
-        // Refuse forged, expired, or revoked links before buffering any upload bytes.
-        const { tenantId } = await deps.collection.assertLinkActive(token);
+        if (allowMediaUpload) {
+          const linkKey = createHash("sha256").update(token).digest("base64url");
+          const rate = await allowMediaUpload([clientIpFromRequest(request), linkKey]);
+          if (!rate.allowed) return rateLimitedResponse(rate.retryAfterSec);
+        }
+        if (!isUuid(reviewId)) return respond(400, { error: "invalid_content" });
         const contentType =
           request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
         const declaredVideo = contentType.startsWith("video/");
+        const sniffs = contentType === "" || contentType === "application/octet-stream";
+        // Refuse forged links, foreign or published reviews, and full quotas before reading any body bytes.
+        const { tenantId } = await deps.collection.preflightMediaUpload(
+          token,
+          reviewId,
+          declaredVideo ? "video" : sniffs ? "any" : "image",
+        );
         const videoRefused = async () =>
           deps.canUploadVideo !== undefined && !(await deps.canUploadVideo(tenantId));
         const upgradeRequired = () =>
@@ -384,9 +466,15 @@ export function createCollectionHandler(
           return response;
         };
         let isVideo = declaredVideo;
-        if (contentType === "" || contentType === "application/octet-stream") {
+        if (sniffs) {
           isVideo = (await sniffMediaKind(body)) === "video";
           if (isVideo && (await videoRefused())) return refuse(upgradeRequired());
+          await deps.collection
+            .preflightMediaUpload(token, reviewId, isVideo ? "video" : "image")
+            .catch(async (error: unknown) => {
+              await body.reader?.cancel().catch(() => {});
+              throw error;
+            });
         }
         const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
         if (Number(request.headers.get("content-length") ?? "") > maxBytes) {
@@ -419,10 +507,14 @@ export function createCollectionHandler(
         parts[0] === "v1" &&
         parts[2] === "reviews"
       ) {
-        const publicKey = pathSegment(parts[1]);
         const ip = clientIpFromRequest(request);
+        if (allowIp && !(await allowIp(ip))) return respond(429, { error: "rate_limited" });
 
-        if (!(await allowRate(`${publicKey}:${ip}`))) {
+        const publicKey = pathSegment(parts[1]);
+        if (!isPublicKeySyntax(publicKey)) return respond(404, { error: "not_found" });
+        const tenant = await deps.resolveActiveTenant?.(publicKey);
+        if (deps.resolveActiveTenant && !tenant) return respond(404, { error: "not_found" });
+        if (!(await allowRate(`${tenant?.id ?? publicKey}:${ip}`))) {
           return respond(429, { error: "rate_limited" });
         }
 
@@ -436,7 +528,7 @@ export function createCollectionHandler(
         }
 
         if (
-          typeof body.productId !== "string" ||
+          !isProductId(body.productId) ||
           typeof body.rating !== "number" ||
           typeof body.body !== "string"
         ) {

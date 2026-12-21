@@ -118,6 +118,7 @@ async function createUgcHarness() {
   });
 
   const deps = composeReviewsApp(w.pool, config, w.clock, {
+    confirmOrderOwnership: async () => true,
     mailProvider: {
       provider: "capture",
       async sendRaw(payload) {
@@ -1196,11 +1197,14 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
     const h = await createUgcHarness();
     try {
       const status = await new Promise<number | undefined>((resolve, reject) => {
-        const upload = request(`${h.baseUrl}/v1/collect/invalid/reviews/1/media/`, {
-          method: "POST",
-          headers: { "content-length": 1024, "content-type": "image/png" },
-          signal: AbortSignal.timeout(4000),
-        });
+        const upload = request(
+          `${h.baseUrl}/v1/collect/invalid/reviews/00000000-0000-4000-8000-000000000001/media/`,
+          {
+            method: "POST",
+            headers: { "content-length": 1024, "content-type": "image/png" },
+            signal: AbortSignal.timeout(4000),
+          },
+        );
         upload.on("error", reject);
         upload.on("response", (res) => {
           res.on("error", reject);

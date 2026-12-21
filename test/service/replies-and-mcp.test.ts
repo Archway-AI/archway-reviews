@@ -1,14 +1,35 @@
 import { CaptureMailProvider } from "@archwayai/sender-port";
+import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createMcpHttpHandler, createReviewsMcpServer } from "../../src/api/mcp.ts";
+import { emailHmac } from "../../src/domain/email.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
+import { createCollectionService } from "../../src/service/collection.ts";
 import { createImportService } from "../../src/service/importers.ts";
 import { createReplyService } from "../../src/service/replies.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { escapeReplyHtml } from "../../src/service/replies.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
+
+const emailedReply = (recipientEmail: string) => ({
+  body: "We sent a replacement.",
+  shownOnSite: false,
+  emailed: true,
+  recipientEmail,
+});
+
+const order = (orderId: string, customerId: string | null, email: string) => ({
+  orderId,
+  customerId,
+  email,
+  hasMarketingConsent: true,
+  isTestOrder: false,
+  items: [{ lineItemId: `li-${orderId}`, productId: "prod-1", title: "Mug", imageUrl: null }],
+});
 
 describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-blind MCP server", () => {
   let w: World;
@@ -34,6 +55,8 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       pool: w.pool,
       clock: w.clock,
       sender: requests.sender,
+      keyring,
+      senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
     });
 
     const { reviewId } = await w.core.submitReview(tenantId, reviewInput());
@@ -223,7 +246,13 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
       appBaseUrl: "https://reviews.example.com",
     });
-    const replies = createReplyService({ pool: w.pool, clock: w.clock, sender: requests.sender });
+    const replies = createReplyService({
+      pool: w.pool,
+      clock: w.clock,
+      sender: requests.sender,
+      keyring,
+      senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+    });
     const { reviewId } = await w.core.submitReview(tenantId, reviewInput());
     await w.decide(tenantId, reviewId, { action: "publish" }, lead, `pub-${shop}`);
     const replyCount = async () =>
@@ -235,7 +264,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
           )
         ).rows[0]!.n,
       );
-    return { tenantId, reviewId, capture, requests, replies, replyCount };
+    return { tenantId, reviewId, capture, requests, replies, replyCount, keyring };
   }
 
   it("[7.2] locks the parent review so a reply racing an erasure is refused", async () => {
@@ -269,7 +298,7 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
   });
 
   it("[7.5] emailed replies require a sender, escape HTML, and roll back when delivery is refused", async () => {
-    const { tenantId, reviewId, capture, requests, replyCount } =
+    const { tenantId, reviewId, capture, requests, replyCount, keyring } =
       await replyWorld("reply-email.example.com");
     const noSender = createReplyService({ pool: w.pool, clock: w.clock });
     await expect(
@@ -287,7 +316,13 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
     ).rejects.toMatchObject({ code: "invalid_command", detail: { reason: "sender_unconfigured" } });
     expect(await replyCount()).toBe(0);
 
-    const replies = createReplyService({ pool: w.pool, clock: w.clock, sender: requests.sender });
+    const replies = createReplyService({
+      pool: w.pool,
+      clock: w.clock,
+      sender: requests.sender,
+      keyring,
+      senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+    });
     await replies.postReply(
       tenantId,
       reviewId,
@@ -311,11 +346,20 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       source: "test",
       occurredAt: w.clock.now().toISOString(),
     });
+    const bouncedReview = (
+      await w.core.submitReview(
+        tenantId,
+        reviewInput({
+          author: { customerId: "cust-2", displayName: "Bo", email: "bounced@example.com" },
+          order: { orderId: "order-2", lineItemId: "li-2" },
+        }),
+      )
+    ).reviewId;
     const before = await replyCount();
     await expect(
       replies.postReply(
         tenantId,
-        reviewId,
+        bouncedReview,
         {
           body: "We sent a replacement.",
           shownOnSite: false,
@@ -532,5 +576,425 @@ describe("Unit R5: two-flag replies with FTC 465.7(a) lint and governed rating-b
       arguments: { reviewId, body: "Hi", shownOnSite: true, emailed: false },
     });
     expect(legacyRefused.status).toBe(403);
+  });
+
+  describe("emailed reply hardening", () => {
+    it("refuses to relay to an address that is neither the review author nor the order email", async () => {
+      const { tenantId, reviewId, capture, replies, replyCount } =
+        await replyWorld("reply-relay.example.com");
+      await expect(
+        replies.postReply(tenantId, reviewId, emailedReply("victim@example.org"), moderator),
+      ).rejects.toMatchObject({
+        code: "invalid_content",
+        detail: { reason: "recipient_not_review_author" },
+      });
+      expect(await replyCount()).toBe(0);
+      expect(capture.sent).toHaveLength(0);
+    });
+
+    it("allows the linked order's encrypted email when the review author hash is absent", async () => {
+      const { tenantId, reviewId, capture, requests, replies } = await replyWorld(
+        "reply-order-email.example.com",
+      );
+      await requests.recordOrderCreated(tenantId, {
+        orderId: "order-1",
+        customerId: "cust-1",
+        email: "Buyer.Order@Example.com",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [],
+      });
+      await w.pool.query(
+        "update review set author_email_hmac = null, author_email_key_id = null where id = $1",
+        [reviewId],
+      );
+      await replies.postReply(
+        tenantId,
+        reviewId,
+        emailedReply("buyer.order@example.com"),
+        moderator,
+      );
+      expect(capture.sent).toHaveLength(1);
+    });
+
+    it("honours the legacy suppression table before sending", async () => {
+      const { tenantId, reviewId, capture, keyring, replies, replyCount } = await replyWorld(
+        "reply-legacy-suppression.example.com",
+      );
+      const hashed = emailHmac(keyring, tenantId, "sam@example.com");
+      await w.pool.query(
+        `insert into suppression (tenant_id, email_hmac, email_key_id, reason, at)
+         values ($1, $2, $3, 'unsubscribe', $4)`,
+        [tenantId, hashed.hmac, hashed.keyId, w.clock.now()],
+      );
+      await expect(
+        replies.postReply(tenantId, reviewId, emailedReply("sam@example.com"), moderator),
+      ).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "reply_not_delivered" },
+      });
+      expect(await replyCount()).toBe(0);
+      expect(capture.sent).toHaveLength(0);
+    });
+
+    it("honours a customer-only legacy unsubscribe for the review author's email", async () => {
+      const { tenantId, reviewId, capture, replies, replyCount } = await replyWorld(
+        "reply-legacy-customer-author.example.com",
+      );
+      await w.pool.query(
+        `insert into suppression (tenant_id, customer_id, reason, at)
+         values ($1, 'cust-1', 'unsubscribe', $2)`,
+        [tenantId, w.clock.now()],
+      );
+      await expect(
+        replies.postReply(tenantId, reviewId, emailedReply("sam@example.com"), moderator),
+      ).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "reply_not_delivered", status: "suppressed" },
+      });
+      expect(await replyCount()).toBe(0);
+      expect(capture.sent).toHaveLength(0);
+    });
+
+    it("honours a customer-only legacy unsubscribe for the linked order's email", async () => {
+      const { tenantId, reviewId, capture, requests, replies, replyCount } = await replyWorld(
+        "reply-legacy-customer-order.example.com",
+      );
+      await requests.recordOrderCreated(tenantId, {
+        orderId: "order-1",
+        customerId: "cust-order-1",
+        email: "buyer.order@example.com",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [],
+      });
+      await w.pool.query(
+        "update review set author_email_hmac = null, author_email_key_id = null where id = $1",
+        [reviewId],
+      );
+      await w.pool.query(
+        `insert into suppression (tenant_id, customer_id, reason, at)
+         values ($1, 'cust-order-1', 'unsubscribe', $2)`,
+        [tenantId, w.clock.now()],
+      );
+      await expect(
+        replies.postReply(tenantId, reviewId, emailedReply("buyer.order@example.com"), moderator),
+      ).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "reply_not_delivered", status: "suppressed" },
+      });
+      expect(await replyCount()).toBe(0);
+      expect(capture.sent).toHaveLength(0);
+    });
+
+    it("dispatches after the transaction commits, holding no review lock", async () => {
+      const { tenantId, reviewId, keyring, replyCount } = await replyWorld(
+        "reply-dispatch-outside.example.com",
+      );
+      let lockedDuringSend = true;
+      let repliesVisibleDuringSend = 0;
+      const sender = {
+        async send() {
+          const probe = await w.pool.connect();
+          try {
+            await probe.query("begin");
+            await probe.query("set local lock_timeout = '300ms'");
+            await probe.query("select 1 from review where id = $1 for update", [reviewId]);
+            lockedDuringSend = false;
+            repliesVisibleDuringSend = Number(
+              (
+                await probe.query<{ n: string }>(
+                  "select count(*)::text as n from reply where review_id = $1",
+                  [reviewId],
+                )
+              ).rows[0]!.n,
+            );
+          } finally {
+            await probe.query("rollback").catch(() => {});
+            probe.release();
+          }
+          return { ok: true, status: "sent", deliveryId: "d1", provider: "capture" } as never;
+        },
+      };
+      const replies = createReplyService({
+        pool: w.pool,
+        clock: w.clock,
+        sender,
+        keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+      });
+      await replies.postReply(tenantId, reviewId, emailedReply("sam@example.com"), moderator);
+      expect(lockedDuringSend).toBe(false);
+      expect(repliesVisibleDuringSend).toBe(1);
+      expect(await replyCount()).toBe(1);
+    });
+
+    it("keeps an emailed on-site reply off the storefront until the send is accepted", async () => {
+      const { tenantId, reviewId, keyring } = await replyWorld("reply-show-after-send.example.com");
+      const shownCount = async () =>
+        Number(
+          (
+            await w.pool.query<{ n: string }>(
+              "select count(*)::text as n from reply where review_id = $1 and shown_on_site",
+              [reviewId],
+            )
+          ).rows[0]!.n,
+        );
+      let shownDuringSend = -1;
+      const accepting = createReplyService({
+        pool: w.pool,
+        clock: w.clock,
+        sender: {
+          async send() {
+            shownDuringSend = await shownCount();
+            return { ok: true, status: "sent", deliveryId: "d1", provider: "capture" } as never;
+          },
+        },
+        keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+      });
+      const posted = await accepting.postReply(
+        tenantId,
+        reviewId,
+        { ...emailedReply("sam@example.com"), shownOnSite: true },
+        moderator,
+      );
+      expect(shownDuringSend).toBe(0);
+      expect(posted.shownOnSite).toBe(true);
+      expect(await shownCount()).toBe(1);
+    });
+
+    for (const [name, lifecycleChange] of [
+      ["an uninstall", ["now()"]],
+      ["an uninstall and reinstall", ["now()", "null"]],
+    ] as const) {
+      it(`keeps an emailed on-site reply off the storefront when ${name} lands during the send`, async () => {
+        const { tenantId, reviewId, keyring } = await replyWorld(
+          `reply-lifecycle-${lifecycleChange.length}.example.com`,
+        );
+        const outboxCount = async () =>
+          Number(
+            (
+              await w.pool.query<{ n: string }>(
+                "select count(*)::text as n from outbox where review_id = $1",
+                [reviewId],
+              )
+            ).rows[0]!.n,
+          );
+        const outboxBefore = await outboxCount();
+        const replies = createReplyService({
+          pool: w.pool,
+          clock: w.clock,
+          sender: {
+            async send() {
+              for (const uninstalledAt of lifecycleChange) {
+                await w.pool.query(
+                  `update tenant set uninstalled_at = ${uninstalledAt} where id = $1`,
+                  [tenantId],
+                );
+              }
+              return { ok: true, status: "sent", deliveryId: "d1", provider: "capture" } as never;
+            },
+          },
+          keyring,
+          senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+        });
+        await expect(
+          replies.postReply(
+            tenantId,
+            reviewId,
+            { ...emailedReply("sam@example.com"), shownOnSite: true },
+            moderator,
+          ),
+        ).rejects.toMatchObject({
+          code: "illegal_transition",
+          detail: { reason: "tenant_inactive" },
+        });
+        const { rows } = await w.pool.query<{ emailed: boolean; shownOnSite: boolean }>(
+          `select emailed, shown_on_site as "shownOnSite" from reply where review_id = $1`,
+          [reviewId],
+        );
+        expect(rows).toEqual([{ emailed: true, shownOnSite: false }]);
+        expect(await outboxCount()).toBe(outboxBefore);
+      });
+    }
+
+    it("withdraws the committed reply when the sender throws", async () => {
+      const { tenantId, reviewId, keyring, replyCount } = await replyWorld(
+        "reply-send-throws.example.com",
+      );
+      const replies = createReplyService({
+        pool: w.pool,
+        clock: w.clock,
+        sender: { send: () => Promise.reject(new Error("provider down")) },
+        keyring,
+        senderHmacSecret: "reply-sender-secret-32bytes!!!!!",
+      });
+      await expect(
+        replies.postReply(tenantId, reviewId, emailedReply("sam@example.com"), moderator),
+      ).rejects.toThrow("provider down");
+      expect(await replyCount()).toBe(0);
+    });
+
+    it("refuses to edit a reply once the tenant is uninstalled", async () => {
+      const { tenantId, reviewId, replies } = await replyWorld("reply-edit-inactive.example.com");
+      const reply = await replies.postReply(
+        tenantId,
+        reviewId,
+        { body: "Thanks so much!", shownOnSite: true, emailed: false },
+        moderator,
+      );
+      await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        tenantId,
+        w.clock.now(),
+      ]);
+      await expect(
+        replies.editReply(tenantId, reply.id, "Thanks, edited!", moderator),
+      ).rejects.toMatchObject({
+        code: "illegal_transition",
+        detail: { reason: "tenant_inactive" },
+      });
+    });
+  });
+
+  describe("emailed replies as reviews_app when the author email matches the linked order", () => {
+    let app: pg.Pool;
+    beforeAll(async () => {
+      app = await reviewsAppPool(w.pool);
+    });
+    afterAll(() => app.end());
+
+    async function appWorld(shop: string) {
+      const { id: tenantId } = await w.tenant(shop);
+      const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+      const core = createReviewCore({ pool: app, clock: w.clock, keyring });
+      const capture = new CaptureMailProvider();
+      const senderHmacSecret = "reply-sender-secret-32bytes!!!!!";
+      const requests = createRequestService({
+        pool: app,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: capture,
+        senderHmacSecret,
+        appBaseUrl: "https://reviews.example.com",
+      });
+      const replies = createReplyService({
+        pool: app,
+        clock: w.clock,
+        sender: requests.sender,
+        keyring,
+        senderHmacSecret,
+      });
+      const counts = async () => ({
+        sent: capture.sent.length,
+        replies: (
+          await w.pool.query<{ n: number }>(
+            "select count(*)::int as n from reply where tenant_id = $1",
+            [tenantId],
+          )
+        ).rows[0]!.n,
+      });
+      const authorCustomerId = async (reviewId: string) =>
+        (
+          await w.pool.query<{ id: string | null }>(
+            "select author_customer_id as id from review where id = $1",
+            [reviewId],
+          )
+        ).rows[0]!.id;
+      return { tenantId, keyring, core, requests, replies, counts, authorCustomerId };
+    }
+
+    it("honours a consent withdrawal by the customer later linked to a guest collection-form order", async () => {
+      const { tenantId, keyring, core, requests, replies, counts, authorCustomerId } =
+        await appWorld("reply-guest-consent.example.com");
+      await requests.recordOrderCreated(tenantId, order("guest-1", null, "guest@example.com"));
+      await requests.handleFulfillmentDelivered(tenantId, "guest-1");
+      const collection = createCollectionService({ pool: app, clock: w.clock, keyring, core });
+      const { reviewId } = await collection.submitByToken(
+        requests.mintLinkForOrder(tenantId, "guest-1")!,
+        { productId: "prod-1", rating: 5, body: "Lovely mug" },
+      );
+      expect(await authorCustomerId(reviewId)).toBeNull();
+      await requests.recordOrderCreated(
+        tenantId,
+        order("guest-1", "cust-guest", "guest@example.com"),
+      );
+
+      await replies.postReply(tenantId, reviewId, emailedReply("guest@example.com"), moderator);
+      expect(await counts()).toEqual({ sent: 1, replies: 1 });
+
+      await requests.handleCustomerConsentUpdate(tenantId, "cust-guest", false, null);
+      await expect(
+        replies.postReply(tenantId, reviewId, emailedReply("guest@example.com"), moderator),
+      ).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "reply_not_delivered", status: "suppressed" },
+      });
+      expect(await counts()).toEqual({ sent: 1, replies: 1 });
+    });
+
+    it("honours a legacy customer-only unsubscribe for the order linked to an imported review", async () => {
+      const { tenantId, keyring, core, requests, replies, counts, authorCustomerId } =
+        await appWorld("reply-import-legacy.example.com");
+      await requests.recordOrderCreated(tenantId, order("imp-1", "cust-imp", "buyer@example.com"));
+      const importer = createImportService({
+        pool: app,
+        clock: w.clock,
+        keyring,
+        core,
+        resolveProductId: () => "prod-1",
+      });
+      const report = await importer.importNormalizedRows(tenantId, {
+        source: "import_okendo",
+        fileHash: "reply-import-legacy",
+        rows: [
+          {
+            source: "import_okendo",
+            sourceId: null,
+            subjectKind: "product",
+            productId: "prod-1",
+            productHandle: null,
+            sku: null,
+            title: null,
+            body: "Imported review body",
+            rating: 4,
+            submittedAt: new Date("2026-12-01T10:00:00.000Z"),
+            authorName: "Rae",
+            authorEmail: "buyer@example.com",
+            sourceStatus: "published",
+            replyBody: null,
+            replyDate: null,
+            replyIsPublic: false,
+            imageUrls: [],
+            vendorVerifiedClaim: false,
+            orderId: "imp-1",
+          },
+        ],
+      });
+      expect(report.counts.created).toBe(1);
+      const { rows } = await w.pool.query<{ id: string }>(
+        "select id from review where tenant_id = $1",
+        [tenantId],
+      );
+      const reviewId = rows[0]!.id;
+      expect(await authorCustomerId(reviewId)).toBeNull();
+
+      await replies.postReply(tenantId, reviewId, emailedReply("buyer@example.com"), moderator);
+      expect(await counts()).toEqual({ sent: 1, replies: 1 });
+
+      await w.pool.query(
+        `insert into suppression (tenant_id, customer_id, reason, at)
+         values ($1, 'cust-imp', 'unsubscribe', $2)`,
+        [tenantId, w.clock.now()],
+      );
+      await expect(
+        replies.postReply(tenantId, reviewId, emailedReply("buyer@example.com"), moderator),
+      ).rejects.toMatchObject({
+        code: "invalid_command",
+        detail: { reason: "reply_not_delivered", status: "suppressed" },
+      });
+      expect(await counts()).toEqual({ sent: 1, replies: 1 });
+    });
   });
 });

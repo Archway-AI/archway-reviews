@@ -15,6 +15,7 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 // ---------------------------------------------------------------------------------------------
 // Catalog product resolver
@@ -140,7 +141,7 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
       typeof deps.storefrontBaseUrl === "string"
         ? deps.storefrontBaseUrl
         : await deps.storefrontBaseUrl(tenantId);
-    return raw.replace(/\/+$/, "");
+    return trimTrailingSlashes(raw);
   }
 
   async function resolveProducts(

@@ -427,6 +427,11 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
     if (sealed.deployment !== host.deployment) return failure(401, "deployment_mismatch");
     if (sealed.shop !== shop.value) return failure(401, "shop_mismatch");
     if (sealed.state !== state || consumed.peek(sealed.nonce)) return failure(401, "unknown_state");
+    const hmacValid = await host
+      .api(shop.value)
+      ?.utils.validateHmac(url.searchParams)
+      .catch(() => false);
+    if (!hmacValid) return failure(401, "invalid_callback");
     const sessionId = sealed.nonce;
     const states = consumeOnce({
       state,

@@ -9,12 +9,14 @@ import {
   defaultResolveHostIps,
   selectPinnedIp,
 } from "./pinned-https.ts";
+import { cancelBody, readBoundedJson } from "./bounded-response.ts";
 import type { HostMetafieldWritePayload, RatingSyncServiceDeps } from "./rating-sync.ts";
 
 export const DEFAULT_ADMIN_API_VERSION = "2026-10";
 export const DEFAULT_PRODUCT_GID_PREFIX = "gid://shopify/Product/";
 export const DEFAULT_HOST_TIMEOUT_MS = 15_000;
 export const MAX_REVALIDATE_TAGS = 20;
+const MAX_HOST_RESPONSE_BYTES = 1024 * 1024;
 
 export const RATING_NAMESPACE = "reviews";
 export const WIDGET_NAMESPACE = "$app:archway_reviews";
@@ -94,16 +96,16 @@ export async function postAdminGraphql<T>(
     body: JSON.stringify({ query, variables }),
   });
   if (!response.ok) {
+    await cancelBody(response);
     throw new HostAdapterError("http_error", `Admin GraphQL returned HTTP ${response.status}`, {
       status: response.status,
     });
   }
-  let body: { data?: unknown; errors?: unknown };
-  try {
-    body = (await response.json()) as { data?: unknown; errors?: unknown };
-  } catch {
+  const parsed = await readBoundedJson(response, MAX_HOST_RESPONSE_BYTES);
+  if (parsed === null || typeof parsed !== "object") {
     throw new HostAdapterError("invalid_response", "Admin GraphQL returned invalid JSON");
   }
+  const body = parsed as { data?: unknown; errors?: unknown };
   if (Array.isArray(body.errors) && body.errors.length > 0) {
     throw new HostAdapterError("graphql_errors", "Admin GraphQL returned errors", body.errors);
   }
@@ -384,14 +386,17 @@ export function createStorefrontRevalidationAdapter(
     if (deps.allowPrivateEndpoint ?? target.allowPrivateEndpoint) {
       const endpoint = parseWebEndpoint(target.revalidateUrl, true);
       if (!endpoint) throw new HostAdapterError("invalid_endpoint", "Invalid revalidation URL");
-      return (body: string) =>
-        fetchImpl(endpoint.href, {
+      return async (body: string) => {
+        const response = await fetchImpl(endpoint.href, {
           method: "POST",
           redirect: "error",
           signal: AbortSignal.timeout(timeoutMs),
           headers,
           body,
         });
+        await cancelBody(response);
+        return { status: response.status };
+      };
     }
     const checked = validateHttpsMediaUrl(target.revalidateUrl);
     if (!checked.ok || checked.url.hash) {

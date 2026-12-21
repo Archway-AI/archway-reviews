@@ -391,7 +391,7 @@ describe("trusted proxy hops", () => {
   it("counts trusted hops from the right, ignoring any untrusted prefix", () => {
     const chain = "203.0.113.5, 2001:db8::1, 192.0.2.2";
     expect(resolveClientIp(peer, chain, 1)).toBe("192.0.2.2");
-    expect(resolveClientIp(peer, chain, 2)).toBe("2001:db8::1");
+    expect(resolveClientIp(peer, chain, 2)).toBe("2001:db8:0:0::/64");
     expect(resolveClientIp(peer, chain, 3)).toBe("203.0.113.5");
   });
   it("falls back to the socket address on incomplete or invalid chains", () => {
@@ -977,9 +977,111 @@ it.each([
     { COMMERCE_CLIENT_ID: "example", COMMERCE_CLIENT_SECRET: randomSecret() },
     "COMMERCE_API_ORIGIN",
   ],
+  [{ ...env, COMMERCE_SHOP_DOMAIN: "not a shop" }, "COMMERCE_SHOP_DOMAIN"],
+  [{ ...env, COMMERCE_SHOP_CREDENTIALS_JSON: "[]" }, "COMMERCE_SHOP_CREDENTIALS_JSON"],
+  [
+    {
+      ...env,
+      COMMERCE_SHOP_CREDENTIALS_JSON: JSON.stringify({
+        "Store.myshopify.com": { clientId: "a", clientSecret: randomSecret() },
+      }),
+    },
+    "COMMERCE_SHOP_CREDENTIALS_JSON",
+  ],
+  [
+    {
+      ...env,
+      COMMERCE_SHOP_CREDENTIALS_JSON: JSON.stringify({
+        "a.myshopify.com": { clientId: "a", clientSecret: "REPLACE_WITH_SECRET" },
+      }),
+    },
+    "COMMERCE_SHOP_CREDENTIALS_JSON",
+  ],
+  [
+    {
+      ...env,
+      COMMERCE_SHOP_DOMAIN: "a.myshopify.com",
+      COMMERCE_SHOP_CREDENTIALS_JSON: JSON.stringify({
+        "b.myshopify.com": { clientId: "b", clientSecret: env.COMMERCE_CLIENT_SECRET },
+      }),
+    },
+    "COMMERCE_SHOP_CREDENTIALS_JSON",
+  ],
 ] as const)("rejects incomplete or invalid settings for $1", (overrides, name) => {
   expect(() => parseRuntimeConfig({ ...base, ...overrides })).toThrow(name);
 });
+
+const shopSecret = randomSecret();
+it.each([
+  [
+    "COMMERCE_SHOP_DOMAIN",
+    { COMMERCE_SHOP_DOMAIN: "store.myshopify.com" },
+    env.COMMERCE_CLIENT_SECRET,
+  ],
+  [
+    "COMMERCE_SHOP_CREDENTIALS_JSON",
+    {
+      COMMERCE_SHOP_CREDENTIALS_JSON: JSON.stringify({
+        "store.myshopify.com": { clientId: "store-client", clientSecret: shopSecret },
+      }),
+    },
+    shopSecret,
+  ],
+] as const)(
+  "records Commerce orders signed with per-shop credentials from %s",
+  async (_name, overrides, secret) => {
+    const world = await createWorld();
+    try {
+      const deps = composeReviewsApp(
+        world.pool,
+        parseRuntimeConfig({ ...env, ...overrides }),
+        world.clock,
+      );
+      const app = createReviewsAppHandler(deps);
+      const store = await deps.core.createTenant({
+        host: "commerce",
+        shopKey: "store.myshopify.com",
+      });
+      const other = await deps.core.createTenant({
+        host: "commerce",
+        shopKey: "other.myshopify.com",
+      });
+      const deliver = (shopDomain: string, key: string) => {
+        const { body, headers } = signedWebhook({
+          secret: key,
+          shopDomain,
+          topic: "orders/create",
+          body: { id: 42, line_items: [] },
+        });
+        return app(
+          new Request(`${base.APP_BASE_URL}/v1/webhooks/commerce`, {
+            method: "POST",
+            body,
+            headers,
+          }),
+        );
+      };
+      const orders = async () =>
+        (
+          await world.pool.query<{ tenant_id: string; order_id: string }>(
+            "select tenant_id, order_id from review_request_order",
+          )
+        ).rows;
+
+      expect((await deliver("other.myshopify.com", secret)).status).toBe(401);
+      expect((await deliver("store.myshopify.com", randomSecret())).status).toBe(401);
+      expect(await orders()).toEqual([]);
+
+      const response = await deliver("store.myshopify.com", secret);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ outcome: "processed" });
+      expect(await orders()).toEqual([{ tenant_id: store.id, order_id: "42" }]);
+      expect(other.id).not.toBe(store.id);
+    } finally {
+      await world.close();
+    }
+  },
+);
 
 it.each(["configured", "injected"])(
   "routes signed host and SES webhooks with a %s mail provider",
@@ -988,14 +1090,19 @@ it.each(["configured", "injected"])(
     try {
       const send = vi
         .spyOn(globalThis, "fetch")
-        .mockResolvedValue(Response.json({ id: "resend-1" }));
+        .mockImplementation(async (input) =>
+          String(input).includes("/graphql.json")
+            ? Response.json({ data: { order: { id: "gid://shopify/Order/42" } } })
+            : Response.json({ id: "resend-1" }),
+        );
       const injected = source === "injected";
-      const deps = composeReviewsApp(
-        world.pool,
-        parseRuntimeConfig(env),
-        world.clock,
-        injected ? { mailProvider: new CaptureMailProvider() } : {},
-      );
+      const deps = composeReviewsApp(world.pool, parseRuntimeConfig(env), world.clock, {
+        resolveShopSession: async () => ({
+          graphqlEndpoint: "https://shop.myshopify.com/admin/api/{version}/graphql.json",
+          accessToken: randomSecret(),
+        }),
+        ...(injected ? { mailProvider: new CaptureMailProvider() } : {}),
+      });
       const app = createReviewsAppHandler(deps);
       const shopify = await deps.core.createTenant({
         host: "shopify",
@@ -1038,13 +1145,17 @@ it.each(["configured", "injected"])(
             headers,
           }),
         );
-        expect(response.status).toBe(200);
-        expect(await response.json()).toEqual({ outcome: "processed" });
+        if (host === "shopify") {
+          expect(response.status).toBe(200);
+          expect(await response.json()).toEqual({ outcome: "processed" });
+        } else {
+          expect(response.status).toBe(404);
+        }
         const result = await world.pool.query(
           "select order_id from review_request_order where tenant_id = $1",
           [tenant.id],
         );
-        expect(result.rows).toEqual([{ order_id: "42" }]);
+        expect(result.rows).toEqual(host === "shopify" ? [{ order_id: "42" }] : []);
       }
       const body = JSON.stringify({
         publicKey: shopify.publicKey,
@@ -1359,9 +1470,20 @@ it("persists send idempotency across app restarts under PG18 FORCE RLS for Resen
   }
 });
 
+const rejectUnexpectedDbAccess = () => Promise.reject(new Error("Unexpected database access"));
+
+function unusedPool(): pg.Pool {
+  return {
+    query: rejectUnexpectedDbAccess,
+    connect: rejectUnexpectedDbAccess,
+    on: () => {},
+    end: async () => {},
+  } as unknown as pg.Pool;
+}
+
 describe("request body caps before authentication", () => {
   it("allows a large import or MCP body only when the request presents a well-formed admin credential", async () => {
-    const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
+    const pool = unusedPool();
     const http = createNodeReviewsServer({
       ...composeReviewsApp(pool, parseRuntimeConfig(base), new TestClock()),
       port: 0,
@@ -1419,12 +1541,16 @@ function postStatus(port: number, forwardedFor: string | string[]) {
 }
 
 async function withServer(trustProxyHops: string, run: (port: number) => Promise<void>) {
-  const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
+  const world = await createWorld();
   const http = createNodeReviewsServer({
     ...composeReviewsApp(
-      pool,
-      parseRuntimeConfig({ ...base, TRUST_PROXY_HOPS: trustProxyHops }),
-      new TestClock(),
+      world.pool,
+      parseRuntimeConfig({
+        ...base,
+        TRUST_PROXY_HOPS: trustProxyHops,
+        PUBLIC_WRITE_IP_RATE_LIMIT_PER_MINUTE: "10",
+      }),
+      world.clock,
     ),
     port: 0,
     host: "127.0.0.1",
@@ -1433,7 +1559,7 @@ async function withServer(trustProxyHops: string, run: (port: number) => Promise
     await run((await http.start()).port);
   } finally {
     await http.close();
-    await pool.end();
+    await world.close();
   }
 }
 
@@ -1441,16 +1567,18 @@ describe("client address behind trusted proxies", () => {
   it("rate limits public posts by the client address that the trusted proxy appended", async () => {
     await withServer("1", async (port) => {
       for (let i = 0; i < 10; i++) {
-        expect(await postStatus(port, ["198.51.100.66", "198.51.100.7"])).toBe(400);
+        expect(await postStatus(port, ["198.51.100.66", "198.51.100.7"])).toBe(404);
       }
       expect(await postStatus(port, ["203.0.113.1", "198.51.100.7"])).toBe(429);
-      expect(await postStatus(port, "203.0.113.9")).toBe(400);
+      expect(await postStatus(port, "203.0.113.9")).toBe(404);
     });
   });
 
   it("ignores a spoofed X-Forwarded-For and uses the socket address when no proxy is trusted", async () => {
     await withServer("0", async (port) => {
-      for (let i = 0; i < 10; i++) expect(await postStatus(port, "198.51.100.7")).toBe(400);
+      for (let i = 0; i < 10; i++) {
+        expect(await postStatus(port, "198.51.100.7")).toBe(404);
+      }
       expect(await postStatus(port, "203.0.113.9")).toBe(429);
     });
   });
@@ -1679,7 +1807,7 @@ describe("Node HTTP adapter", () => {
   });
 
   it("streams feed exports through pipeline without buffering the full body via Response.bytes()", async () => {
-    const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
+    const pool = unusedPool();
     const appDeps = composeReviewsApp(pool, parseRuntimeConfig(base), new TestClock());
     const xml = `<?xml version="1.0" encoding="UTF-8"?><feed>${"x".repeat(4096)}</feed>`;
     const http = createNodeReviewsServer({
@@ -1695,7 +1823,9 @@ describe("Node HTTP adapter", () => {
     const agent = new HttpAgent({ keepAlive: true, maxSockets: 1 });
     try {
       const { port } = await http.start();
-      const feed = await exchange(port, agent, { path: "/v1/feeds/google/tok_stream_check" });
+      const feed = await exchange(port, agent, {
+        path: "/v1/feeds/google/gfeed_abcdefghijklmnopqrstuvwxyz012345",
+      });
       expect(feed.status).toBe(200);
       expect(feed.body).toBe(xml);
       expect(feed.headers["transfer-encoding"]).toBe("chunked");
@@ -1869,12 +1999,13 @@ describe("database role preflight", () => {
         ...hotReads.map((read) => `Database role ${role} lacks execute on ${read}.`),
         `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
         `Database role ${role} lacks select, insert, update or delete on product_rating_sync_state.`,
+        `Database role ${role} lacks select, insert, update or delete on shop_app_sync_lease.`,
         `Database role ${role} lacks select, insert or delete on moderation_alert.`,
         `Database role ${role} lacks usage on sequence product_ai_summary_generation_seq.`,
       ]);
       await client.query("reset role");
       await client.query(
-        `grant select, insert, update, delete on product_rating_sync_state to ${role}`,
+        `grant select, insert, update, delete on product_rating_sync_state, shop_app_sync_lease to ${role}`,
       );
       await client.query(`grant select, insert, delete on moderation_alert to ${role}`);
       await client.query(`grant usage on sequence product_ai_summary_generation_seq to ${role}`);

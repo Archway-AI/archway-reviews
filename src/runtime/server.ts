@@ -8,6 +8,8 @@ import {
   parseTenantKey,
   shopifyHost,
   type RefreshError,
+  type ShopDomain,
+  type TenantKey,
   type TokenCustody,
 } from "@archwayai/host-kit";
 import type { SenderPort } from "@archwayai/sender-port";
@@ -53,7 +55,7 @@ import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
 import { createReviewsConfigService } from "../service/config-v1.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
-import { createHostWebhookBridge } from "../service/host-bridge.ts";
+import { createHostWebhookBridge, type HostWebhookBridgeDeps } from "../service/host-bridge.ts";
 import {
   createHostGraphqlRatingAdapter,
   createStorefrontRevalidationAdapter,
@@ -213,6 +215,46 @@ function shouldBufferResponse(response: Response, path: string): boolean {
   return BOUNDED_RESPONSE_TYPES.some((prefix) => type.startsWith(prefix));
 }
 
+/** Leaves `req` paused until the consumer pulls, so a refused upload reads none of its bytes. */
+function pausedRequestBody(req: IncomingMessage): ReadableStream<Uint8Array> {
+  req.pause();
+  let detach: (() => void) | undefined;
+  return new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        return new Promise<void>((resolve) => {
+          const step = () => {
+            detach?.();
+            const chunk: Buffer | null = req.read();
+            if (chunk) controller.enqueue(chunk);
+            else if (req.readableEnded) controller.close();
+            else if (req.destroyed) controller.error(req.errored ?? new Error("Request aborted"));
+            else {
+              const fail = (error: Error) => {
+                detach?.();
+                controller.error(error);
+                resolve();
+              };
+              req.once("readable", step).once("end", step).once("close", step).once("error", fail);
+              detach = () => {
+                req.off("readable", step).off("end", step).off("close", step).off("error", fail);
+                detach = undefined;
+              };
+              return;
+            }
+            resolve();
+          };
+          step();
+        });
+      },
+      cancel() {
+        detach?.();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
 async function toRequest(
   req: IncomingMessage,
   origin: string,
@@ -254,7 +296,7 @@ async function toRequest(
     return new Request(origin + path, {
       method,
       headers,
-      body: Readable.toWeb(req) as ReadableStream<Uint8Array>,
+      body: pausedRequestBody(req),
       duplex: "half",
     } as RequestInit);
   }
@@ -437,6 +479,7 @@ interface Adapters {
   couponProvider?: CouponProvider;
   billingProvider?: BillingProvider;
   resolveShopSession?: ResolveShopSession;
+  confirmOrderOwnership?: HostWebhookBridgeDeps["confirmOrderOwnership"];
   custody?: TokenCustody;
   outboundWebhookTransport?: WebhookTransport;
   outboundWebhookResolveHostIps?: OutboundWebhookServiceDeps["resolveHostIps"];
@@ -593,14 +636,26 @@ export function composeReviewsApp(
   const commerceAdapter =
     commerce &&
     (() => {
-      const { clientId, scopes, apiOrigin } = commerce;
+      const { clientId, scopes, apiOrigin, shopCredentials } = commerce;
       const clientSecret = new Secret(commerce.clientSecret);
       const router = getHostFetchRouter();
       const clientConfig = { appOrigin: appBaseUrl, scopes, router };
-      const host = commerceHost({
+      const hostConfig = {
         ...clientConfig,
         origin: apiOrigin,
         deployment: new URL(apiOrigin).host,
+      };
+      if (shopCredentials) {
+        const credentials = new Map(
+          [...shopCredentials].map(([shop, c]) => [
+            shop,
+            { clientId: c.clientId, clientSecret: new Secret(c.clientSecret) },
+          ]),
+        );
+        return commerceHost({ ...hostConfig, credentialsFor: (shop) => credentials.get(shop) });
+      }
+      const host = commerceHost({
+        ...hostConfig,
         credentialsFor: () => ({ clientId, clientSecret }),
       });
       const client = shopifyHost({ ...clientConfig, clientId, clientSecret });
@@ -612,6 +667,20 @@ export function composeReviewsApp(
         shopProof: "header_only" as const,
       };
     })();
+  function commerceTenantKey(shop: ShopDomain): TenantKey | null {
+    if (!commerce || !commerceAdapter) return null;
+    const clientId = commerce.shopCredentials
+      ? commerce.shopCredentials.get(shop)?.clientId
+      : commerce.clientId;
+    if (!clientId) return null;
+    const key = parseTenantKey({
+      kind: "stopgap",
+      host: "commerce",
+      deployment: commerceAdapter.deployment,
+      clientId,
+    });
+    return key.ok ? key.value : null;
+  }
   const hosts = {
     ...(shopify
       ? {
@@ -677,35 +746,29 @@ export function composeReviewsApp(
 
   async function deleteHostGrant(tenantId: string): Promise<boolean> {
     const install = await withTenantTransaction(pool, tenantId, async (db) => {
-      const res = await db.query<{ host: string; deployment: string }>(
-        "select host, deployment from host_install where tenant_id = $1 limit 1",
+      const res = await db.query<{ host: string; deployment: string; shopDomain: string }>(
+        `select host, deployment, shop_domain as "shopDomain"
+         from host_install where tenant_id = $1 limit 1`,
         [tenantId],
       );
       return res.rows[0] ?? null;
     });
     if (!install) return true;
-    let key;
+    let key: TenantKey | null;
     if (install.host === "commerce") {
-      if (!commerce || !hosts.commerce) return true;
-      key = parseTenantKey({
-        kind: "stopgap",
-        host: "commerce",
-        deployment: hosts.commerce.deployment,
-        clientId: commerce.clientId,
-      });
+      const shop = parseShopDomain(install.shopDomain);
+      key = shop.ok ? commerceTenantKey(shop.value) : null;
     } else {
-      key = parseTenantKey({
+      const parsed = parseTenantKey({
         kind: "shop",
         host: "shopify",
         deployment: SHOPIFY_DEPLOYMENT,
         shopId: install.deployment,
       });
+      key = parsed.ok ? parsed.value : null;
     }
-    if (!key.ok) return true;
-    return deletePreRedactionGrant({ pool, custody }, tenantId, {
-      tenant: key.value,
-      app: "reviews",
-    });
+    if (!key) return true;
+    return deletePreRedactionGrant({ pool, custody }, tenantId, { tenant: key, app: "reviews" });
   }
 
   const shopifyFlow =
@@ -805,7 +868,7 @@ export function composeReviewsApp(
         })
         .catch(() => {});
       if (shopifyFlow && event.kind === "review.submitted") {
-        await shopifyFlow
+        void shopifyFlow
           .dispatch(event.tenantId, {
             handle: "review-submitted",
             productId: event.productId,
@@ -814,7 +877,7 @@ export function composeReviewsApp(
             verifiedBuyer: event.verifiedBuyer,
             incentiveDisclosed: event.incentiveDisclosed,
           })
-          .catch(() => {});
+          .catch(() => console.error("Shopify Flow review trigger failed"));
       } else if (shopifyFlow && event.kind === "review.published") {
         await shopifyFlow
           .dispatch(event.tenantId, {
@@ -943,14 +1006,13 @@ export function composeReviewsApp(
         })
         .catch(() => {});
       if (shopifyFlow && event.kind === "question.submitted") {
-        await shopifyFlow
+        void shopifyFlow
           .dispatch(event.tenantId, {
             handle: "question-submitted",
             productId: event.productId,
             questionId: event.questionId,
-            questionText: event.body,
           })
-          .catch(() => {});
+          .catch(() => console.error("Shopify Flow question trigger failed"));
       }
     },
   });
@@ -1045,6 +1107,9 @@ export function composeReviewsApp(
     ...(videoProcessing ? { videoProcessing } : {}),
     billing,
     resolveShopSession,
+    ...(adapters.confirmOrderOwnership
+      ? { confirmOrderOwnership: adapters.confirmOrderOwnership }
+      : {}),
     billingTestMode: config.billingTestMode,
     custody,
     deliveries: createPostgresDeliveryLog({ pool, clock }),
@@ -1054,12 +1119,12 @@ export function composeReviewsApp(
     ...(hosts.shopify && !adapters.webhooks?.shopify
       ? { shopify: createHostWebhookBridge({ ...bridge, host: hosts.shopify }) }
       : {}),
-    ...(commerceAdapter && !adapters.webhooks?.commerce
+    ...(commerceAdapter?.shopProof === "signature" && !adapters.webhooks?.commerce
       ? {
           commerce: createHostWebhookBridge({
             ...bridge,
             host: commerceAdapter,
-            resolveTenantKey: async (tenantId) => {
+            resolveTenantKey: async (tenantId, shop) => {
               const hasInstall = await withTenantTransaction(pool, tenantId, async (db) => {
                 const res = await db.query(
                   `select 1 from host_install where tenant_id = $1 and host = 'commerce' limit 1`,
@@ -1067,14 +1132,7 @@ export function composeReviewsApp(
                 );
                 return res.rows.length > 0;
               });
-              if (!hasInstall || !commerce) return null;
-              const parsed = parseTenantKey({
-                kind: "stopgap",
-                host: "commerce",
-                deployment: commerceAdapter.deployment,
-                clientId: commerce.clientId,
-              });
-              return parsed.ok ? parsed.value : null;
+              return hasInstall ? commerceTenantKey(shop) : null;
             },
           }),
         }
@@ -1109,6 +1167,7 @@ export function composeReviewsApp(
   const collection = createCollectionService({
     ...services,
     putMediaBlob: storage.putMediaBlob,
+    deleteMediaBlob: storage.deleteMediaBlob,
     getEntitlements,
     ...(videoProcessing ? { videoProcessing } : {}),
   });
@@ -1131,6 +1190,7 @@ export function composeReviewsApp(
     : undefined;
   const replies = createReplyService({
     ...services,
+    senderHmacSecret,
     ...(guardedReplySender ? { sender: guardedReplySender } : {}),
   });
   const productGroups = createProductGroupService({ pool, clock });
@@ -1200,6 +1260,9 @@ export function composeReviewsApp(
     trustProxyHops: config.trustProxyHops,
     publicReadRateLimitPerMinute: config.publicReadRateLimitPerMinute,
     adminRateLimitPerMinute: config.adminRateLimitPerMinute,
+    publicEndpointRateLimitPerMinute: config.publicEndpointRateLimitPerMinute,
+    checkoutRenderRateLimitPerMinute: config.checkoutRenderRateLimitPerMinute,
+    publicWriteIpRateLimitPerMinute: config.publicWriteIpRateLimitPerMinute,
     getMediaBlob: storage.getMediaBlob,
     publicBaseUrl: appBaseUrl,
     ...aiProviders,
@@ -1317,6 +1380,7 @@ export async function databaseRoleProblems(
     rolbypassrls: boolean;
     granted: (boolean | null)[];
     syncState: boolean | null;
+    syncLease: boolean | null;
     moderationAlert: boolean | null;
     summarySequence: boolean | null;
   }>(
@@ -1330,6 +1394,10 @@ export async function databaseRoleProblems(
           has_table_privilege(current_user, to_regclass('public.product_rating_sync_state'), p.name)
         )
         from unnest(array['select', 'insert', 'update', 'delete']) as p(name)) as "syncState",
+       (select bool_and(
+          has_table_privilege(current_user, to_regclass('public.shop_app_sync_lease'), p.name)
+        )
+        from unnest(array['select', 'insert', 'update', 'delete']) as p(name)) as "syncLease",
        (select bool_and(
           has_table_privilege(current_user, to_regclass('public.moderation_alert'), p.name)
         )
@@ -1353,6 +1421,11 @@ export async function databaseRoleProblems(
   if (row.syncState !== true) {
     problems.push(
       `Database role ${row.role} lacks select, insert, update or delete on product_rating_sync_state.`,
+    );
+  }
+  if (row.syncLease !== true) {
+    problems.push(
+      `Database role ${row.role} lacks select, insert, update or delete on shop_app_sync_lease.`,
     );
   }
   if (row.moderationAlert !== true) {
@@ -1431,6 +1504,11 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
         })
       : null;
     const address = await http.start();
+    if (config.commerce && !config.commerce.shopCredentials) {
+      console.warn(
+        "Commerce webhooks are off. Set COMMERCE_SHOP_DOMAIN or COMMERCE_SHOP_CREDENTIALS_JSON to receive them.",
+      );
+    }
     if (worker) {
       if (!mailConfigured) console.warn("Mail delivery unconfigured. Request jobs remain queued.");
       if (!config.media) console.warn("Media storage is in memory and will reset on restart.");

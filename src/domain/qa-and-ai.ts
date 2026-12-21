@@ -111,7 +111,10 @@ export function validateAnswerBody(
   options?: { readonly leadOverride?: boolean },
 ): string {
   const body = safeText(raw, 2, 2000, true);
-  if (authorKind === "verified_buyer") return body;
+  if (authorKind === "verified_buyer") {
+    rejectMarkupLinksAndPhones(body, true);
+    return body;
+  }
   if (authorKind !== "merchant") invalid("invalid_author_kind");
   const lint = lintMerchantReply(body);
   if (!lint.clean && !(isLead(actor) && options?.leadOverride === true)) {
@@ -195,11 +198,15 @@ function aiText(
   kind: "summary" | "draft" | "model" = "summary",
 ): string {
   const text = safeText(raw, min, max, kind === "draft");
+  rejectMarkupLinksAndPhones(text, kind !== "model");
+  return text;
+}
+
+function rejectMarkupLinksAndPhones(text: string, checkPhones: boolean): void {
   const normalized = foldForChecks(text);
   if (HTML.test(normalized)) invalid("html_not_allowed");
   if (LINK.test(normalized)) invalid("url_not_allowed");
-  if (kind !== "model" && PHONE.test(normalized)) invalid("phone_not_allowed");
-  return text;
+  if (checkPhones && PHONE.test(normalized)) invalid("phone_not_allowed");
 }
 
 function validateThemes(raw: unknown, count: number): string[] {

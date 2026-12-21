@@ -10,6 +10,7 @@ import {
   reviewErrorResponse,
 } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export interface AdminWebhooksAndBillingHandlerDeps {
   readonly outboundWebhooks: OutboundWebhookService;
@@ -56,7 +57,7 @@ export function createAdminWebhooksAndBillingHandler(deps: AdminWebhooksAndBilli
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    const matched = route(request.method, url.pathname.replace(/\/+$/, ""));
+    const matched = route(request.method, trimTrailingSlashes(url.pathname));
     if (!matched) return notFound();
     try {
       const auth = await deps.authenticate(request);

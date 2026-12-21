@@ -22,6 +22,28 @@ export type SanitizeImageResult =
       readonly error: "empty_file" | "file_too_large" | "unsupported_media_type" | "corrupt_image";
     };
 
+export const MAX_IMAGE_SEGMENTS = 4096;
+
+/** Output never exceeds input for any sanitizer, so one input-sized buffer bounds all copying. */
+class BoundedOutput {
+  readonly buffer: Uint8Array;
+  length = 0;
+  constructor(capacity: number) {
+    this.buffer = new Uint8Array(capacity);
+  }
+  write(chunk: Uint8Array): void {
+    this.buffer.set(chunk, this.length);
+    this.length += chunk.byteLength;
+  }
+  writeMarker(marker: number): void {
+    this.buffer[this.length++] = 0xff;
+    this.buffer[this.length++] = marker;
+  }
+  finish(): Uint8Array {
+    return this.buffer.subarray(0, this.length);
+  }
+}
+
 function isJpeg(bytes: Uint8Array): boolean {
   return bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
 }
@@ -82,7 +104,9 @@ function endOfEntropyData(bytes: Uint8Array, start: number): number {
 }
 
 function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
-  const out: Uint8Array[] = [bytes.subarray(0, 2)]; // SOI
+  const out = new BoundedOutput(bytes.length);
+  out.write(bytes.subarray(0, 2)); // SOI
+  let segments = 0;
   let pos = 2;
   let width: number | null = null;
   let height: number | null = null;
@@ -95,17 +119,18 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
     while (pos < bytes.length && bytes[pos] === 0xff) pos++;
     if (pos >= bytes.length) break;
     const marker = bytes[pos++]!;
+    if (++segments > MAX_IMAGE_SEGMENTS) return { ok: false, error: "corrupt_image" };
 
     // EOI: stop here and discard anything appended after it (polyglot payloads, trailing data).
     if (marker === 0xd9) {
-      out.push(new Uint8Array([0xff, 0xd9]));
+      out.writeMarker(0xd9);
       sawEoi = true;
       if (pos < bytes.length) strippedMetadata = true;
       break;
     }
     // Standalone restart / TEM markers have no length field
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      out.push(new Uint8Array([0xff, marker]));
+      out.writeMarker(marker);
       continue;
     }
     if (pos + 2 > bytes.length) return { ok: false, error: "corrupt_image" };
@@ -119,7 +144,8 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
       const dataEnd = endOfEntropyData(bytes, dataStart);
       if (dataEnd < 0) return { ok: false, error: "corrupt_image" };
       sawSos = true;
-      out.push(new Uint8Array([0xff, marker]), bytes.subarray(pos, dataEnd));
+      out.writeMarker(marker);
+      out.write(bytes.subarray(pos, dataEnd));
       pos = dataEnd;
       continue;
     }
@@ -146,7 +172,8 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
     if (isMetadataSegment) {
       strippedMetadata = true;
     } else {
-      out.push(new Uint8Array([0xff, marker]), bytes.subarray(pos, pos + segLen));
+      out.writeMarker(marker);
+      out.write(bytes.subarray(pos, pos + segLen));
     }
     pos += segLen;
   }
@@ -155,13 +182,7 @@ function sanitizeJpeg(bytes: Uint8Array): SanitizeImageResult {
     return { ok: false, error: "corrupt_image" };
   }
 
-  const total = out.reduce((acc, chunk) => acc + chunk.byteLength, 0);
-  const sanitized = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of out) {
-    sanitized.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const sanitized = out.finish();
 
   return {
     ok: true,
@@ -179,7 +200,9 @@ const PNG_KEEP_CHUNKS = new Set(["IHDR", "PLTE", "tRNS", "IDAT", "IEND", "gAMA",
 
 function sanitizePng(bytes: Uint8Array): SanitizeImageResult {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const out: Uint8Array[] = [bytes.subarray(0, 8)];
+  const out = new BoundedOutput(bytes.length);
+  out.write(bytes.subarray(0, 8));
+  let chunkCount = 0;
   let pos = 8;
   let width: number | null = null;
   let height: number | null = null;
@@ -187,6 +210,7 @@ function sanitizePng(bytes: Uint8Array): SanitizeImageResult {
   let sawIend = false;
 
   while (pos + 12 <= bytes.length) {
+    if (++chunkCount > MAX_IMAGE_SEGMENTS) return { ok: false, error: "corrupt_image" };
     const length = view.getUint32(pos, false);
     const type = String.fromCharCode(
       bytes[pos + 4]!,
@@ -203,7 +227,7 @@ function sanitizePng(bytes: Uint8Array): SanitizeImageResult {
     }
 
     if (PNG_KEEP_CHUNKS.has(type)) {
-      out.push(bytes.subarray(pos, pos + chunkTotal));
+      out.write(bytes.subarray(pos, pos + chunkTotal));
     } else {
       strippedMetadata = true;
     }
@@ -219,13 +243,7 @@ function sanitizePng(bytes: Uint8Array): SanitizeImageResult {
     return { ok: false, error: "corrupt_image" };
   }
 
-  const total = out.reduce((acc, chunk) => acc + chunk.byteLength, 0);
-  const sanitized = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of out) {
-    sanitized.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const sanitized = out.finish();
 
   return {
     ok: true,
@@ -244,7 +262,9 @@ const WEBP_IMAGE_CHUNKS = new Set(["VP8 ", "VP8L", "ANMF"]);
 
 function sanitizeWebp(bytes: Uint8Array): SanitizeImageResult {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const chunks: Uint8Array[] = [];
+  const out = new BoundedOutput(bytes.length);
+  out.write(bytes.subarray(0, 12));
+  let chunkCount = 0;
   let pos = 12;
   let width: number | null = null;
   let height: number | null = null;
@@ -252,6 +272,7 @@ function sanitizeWebp(bytes: Uint8Array): SanitizeImageResult {
   let sawImageChunk = false;
 
   while (pos + 8 <= bytes.length) {
+    if (++chunkCount > MAX_IMAGE_SEGMENTS) return { ok: false, error: "corrupt_image" };
     const fourcc = String.fromCharCode(
       bytes[pos]!,
       bytes[pos + 1]!,
@@ -267,12 +288,13 @@ function sanitizeWebp(bytes: Uint8Array): SanitizeImageResult {
     } else {
       if (WEBP_IMAGE_CHUNKS.has(fourcc)) sawImageChunk = true;
       const sliceEnd = Math.min(bytes.length, pos + 8 + padded);
-      const copy = new Uint8Array(bytes.subarray(pos, sliceEnd));
+      const dest = out.length;
+      out.write(bytes.subarray(pos, sliceEnd));
       if (fourcc === "VP8X" && chunkSize >= 10) {
         // Clear ICCP (bit 5), EXIF (bit 3) and XMP (bit 2) flags in VP8X header byte
-        copy[8] = copy[8]! & ~0x2c;
-        width = 1 + (copy[12]! | (copy[13]! << 8) | (copy[14]! << 16));
-        height = 1 + (copy[15]! | (copy[16]! << 8) | (copy[17]! << 16));
+        out.buffer[dest + 8] = bytes[pos + 8]! & ~0x2c;
+        width = 1 + (bytes[pos + 12]! | (bytes[pos + 13]! << 8) | (bytes[pos + 14]! << 16));
+        height = 1 + (bytes[pos + 15]! | (bytes[pos + 16]! << 8) | (bytes[pos + 17]! << 16));
       } else if (fourcc === "VP8 " && chunkSize >= 10 && width === null) {
         const w = view.getUint16(pos + 14, true) & 0x3fff;
         const h = view.getUint16(pos + 16, true) & 0x3fff;
@@ -285,7 +307,6 @@ function sanitizeWebp(bytes: Uint8Array): SanitizeImageResult {
         width = 1 + (bits & 0x3fff);
         height = 1 + ((bits >>> 14) & 0x3fff);
       }
-      chunks.push(copy);
     }
     pos += 8 + padded;
   }
@@ -301,15 +322,8 @@ function sanitizeWebp(bytes: Uint8Array): SanitizeImageResult {
     return { ok: false, error: "corrupt_image" };
   }
 
-  const bodyBytes = chunks.reduce((acc, c) => acc + c.byteLength, 0);
-  const sanitized = new Uint8Array(12 + bodyBytes);
-  sanitized.set(bytes.subarray(0, 12), 0);
-  new DataView(sanitized.buffer).setUint32(4, 4 + bodyBytes, true);
-  let offset = 12;
-  for (const chunk of chunks) {
-    sanitized.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const sanitized = out.finish();
+  new DataView(sanitized.buffer, sanitized.byteOffset).setUint32(4, sanitized.byteLength - 8, true);
 
   return {
     ok: true,

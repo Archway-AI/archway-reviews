@@ -42,7 +42,10 @@ describe("POST /v1/checkout-blocks/render (CHECKOUTBLOCKS1 signed contract)", ()
     });
     const init = {
       method: "POST",
-      headers: { "x-archway-timestamp": String(w.clock.now().getTime() / 1000) },
+      headers: {
+        "x-archway-timestamp": String(w.clock.now().getTime() / 1000),
+        "x-archway-signature": `v1=${"0".repeat(64)}`,
+      },
       body,
       duplex: "half" as const,
     };

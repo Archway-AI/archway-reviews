@@ -51,6 +51,7 @@ import {
 import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
 import type { SyndicationFeedService } from "./syndication-feed.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export const RETAIL_SYNDICATION_CREDENTIAL_INFO = "archway-reviews:v1:retail-syndication-cred";
 export const DEFAULT_SYNDICATION_TIMEOUT_MS = 15_000;
@@ -265,7 +266,7 @@ async function feedContext(db: Db, tenantId: string): Promise<FeedContext> {
   const prof = await activeProfileRevision(db, tenantId);
   const host = prof?.profile.host;
   const storefrontBase =
-    host?.storefrontBaseUrl?.replace(/\/+$/, "") ||
+    trimTrailingSlashes(host?.storefrontBaseUrl) ||
     (host?.shopDomain ? `https://${host.shopDomain}` : "https://store.example.com");
   const merchantDomain =
     host?.shopDomain ??
@@ -660,7 +661,7 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         if (
           stored?.hasCredential &&
           input.credential === undefined &&
-          (new URL(stored.endpointUrl).origin !== new URL(input.endpointUrl).origin ||
+          (stored.endpointUrl !== input.endpointUrl ||
             stored.authHeaderName !== input.authHeaderName)
         ) {
           throw new ReviewError("invalid_content", {

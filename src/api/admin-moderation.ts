@@ -3,6 +3,7 @@ import { requireLead } from "../domain/actor.ts";
 import { redactModerationItemForAgent } from "../domain/agent-views.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
+import { hasNul } from "../domain/content.ts";
 import { isRecord } from "../domain/policy.ts";
 import { streamCsvRecords } from "../domain/streaming-import.ts";
 import {
@@ -20,6 +21,7 @@ import {
   type ReviewCore,
 } from "../service/review-core.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 const SAFE_ADMIN_MEDIA_MIMES = new Set([
   "image/jpeg",
@@ -76,7 +78,8 @@ function isoParam(value: string | null): number | undefined {
 /** A malformed escape is a path nobody has: null, so callers answer 404 rather than 500. */
 export function decodePathSegment(segment: string): string | null {
   try {
-    return decodeURIComponent(segment);
+    const decoded = decodeURIComponent(segment);
+    return hasNul(decoded) ? null : decoded;
   } catch {
     return null;
   }
@@ -221,7 +224,7 @@ export function createAdminModerationHandler(
     if (!auth) return jsonResponse(401, { error: "unauthorized" });
 
     const url = new URL(request.url);
-    const rest = url.pathname.replace(/\/+$/, "").replace(/^\/v1\/admin\//, "");
+    const rest = trimTrailingSlashes(url.pathname).replace(/^\/v1\/admin\//, "");
     const mediaRoute = /^moderation\/items\/([^/]+)\/media\/([^/]+)(\/decide)?$/.exec(rest);
     if (mediaRoute) {
       const reviewId = decodePathSegment(mediaRoute[1] ?? "");

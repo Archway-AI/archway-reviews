@@ -64,6 +64,8 @@ interface Answer {
   createdAt: Date;
 }
 
+export const MAX_BUYER_ANSWERS_PER_QUESTION = 3;
+
 export async function insertAnswer(
   db: Db,
   tenant: string,
@@ -74,11 +76,23 @@ export async function insertAnswer(
   body: string,
   now: Date,
 ) {
+  if (kind === "verified_buyer") {
+    await db.query(`select 1 from product_question where tenant_id = $1 and id = $2 for update`, [
+      tenant,
+      id,
+    ]);
+  }
   const { rows } = await db.query<Answer>(
     `insert into product_answer
      (tenant_id, question_id, author_kind, author_id, author_display_name, body, state, created_at)
      select q.tenant_id, q.id, $3, $4, $5, $6, 'published', $7 from product_question q
      where q.tenant_id = $1 and q.id = $2 and q.state = 'published'
+     and ($3 = 'merchant' or (
+       select count(*) from product_answer prior
+       where prior.tenant_id = q.tenant_id and prior.question_id = q.id
+         and prior.author_kind = 'verified_buyer' and prior.author_id = $4
+         and prior.state <> 'erased'
+     ) < ${MAX_BUYER_ANSWERS_PER_QUESTION})
      and ($3 = 'merchant' or exists (
        select 1 from review r where r.tenant_id = q.tenant_id and r.product_id = q.product_id
        and r.author_customer_id = $4 and r.app_verification_status = 'verified_buyer' and r.state <> 'erased'
@@ -94,8 +108,26 @@ export async function insertAnswer(
      returning id, author_kind as "authorKind", author_display_name as "authorDisplayName", body, created_at as "createdAt"`,
     [tenant, id, kind, author, name, body, now],
   );
-  if (!rows[0]) throw new ReviewError("not_found");
+  if (!rows[0]) {
+    if (
+      kind === "verified_buyer" &&
+      (await buyerAnswerCount(db, tenant, id, author)) >= MAX_BUYER_ANSWERS_PER_QUESTION
+    ) {
+      throw new ReviewError("rate_limited", { reason: "answer_limit" });
+    }
+    throw new ReviewError("not_found");
+  }
   return rows[0];
+}
+
+async function buyerAnswerCount(db: Db, tenant: string, id: string, author: string) {
+  const { rows } = await db.query<{ n: number }>(
+    `select count(*)::int as n from product_answer
+     where tenant_id = $1 and question_id = $2 and author_kind = 'verified_buyer'
+       and author_id = $3 and state <> 'erased'`,
+    [tenant, id, author],
+  );
+  return rows[0]?.n ?? 0;
 }
 
 /**

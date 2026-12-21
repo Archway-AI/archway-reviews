@@ -192,13 +192,21 @@ export async function insertScreening(
     `insert into screening_result (tenant_id, review_id, revision_n, state, at) values ($1,$2,$3,$4,$5)`,
     [input.tenantId, input.reviewId, input.n, input.state, input.now],
   );
-  for (const finding of input.findings) {
-    await db.query(
-      `insert into screening_flag (tenant_id, review_id, revision_n, check_kind, span, created_at)
-       values ($1,$2,$3,$4,$5,$6)`,
-      [input.tenantId, input.reviewId, input.n, finding.check, finding.span, input.now],
-    );
-  }
+  if (input.findings.length === 0) return;
+  await db.query(
+    `insert into screening_flag (tenant_id, review_id, revision_n, check_kind, span, created_at)
+     select $1, $2, $3, f.check_kind::flag_check, f.span, $6
+       from unnest($4::text[], $5::text[]) with ordinality as f(check_kind, span, ord)
+      order by f.ord`,
+    [
+      input.tenantId,
+      input.reviewId,
+      input.n,
+      input.findings.map((finding) => finding.check),
+      input.findings.map((finding) => finding.span),
+      input.now,
+    ],
+  );
 }
 
 export async function flagsFor(db: Db, reviewId: string, n: number): Promise<FlagView[]> {

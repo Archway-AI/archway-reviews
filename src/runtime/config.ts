@@ -1,4 +1,4 @@
-import { parseDeployment } from "@archwayai/host-kit";
+import { parseDeployment, parseShopDomain, type ShopDomain } from "@archwayai/host-kit";
 import { isIP } from "node:net";
 import {
   assertUnambiguousAdminAuthMode,
@@ -60,8 +60,57 @@ const VIDEO_ENV_KEYS = {
   ],
 } as const;
 
+function distinct(values: readonly string[]): boolean {
+  return new Set(values).size === values.length;
+}
+
 function invalid(name: string): never {
   throw new Error(`Invalid or missing ${name}`);
+}
+
+function ipv6Groups(address: string): number[] | undefined {
+  let text = address.split("%")[0] ?? "";
+  const lastColon = text.lastIndexOf(":");
+  const tail = text.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const octets = tail.split(".").map(Number);
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255))
+      return undefined;
+    const [a = 0, b = 0, c = 0, d = 0] = octets;
+    text = `${text.slice(0, lastColon + 1)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return undefined;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const rest = halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - head.length - rest.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return undefined;
+  const zeros = Array<string>(halves.length === 2 ? missing : 0).fill("0");
+  const values = [...head, ...zeros, ...rest].map((group) => Number.parseInt(group, 16));
+  return values.length === 8 && values.every((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff)
+    ? values
+    : undefined;
+}
+
+/**
+ * The key a client's rate budget is counted under. An IPv4-mapped IPv6 address is its IPv4
+ * address. Any other IPv6 address except loopback is its lowercase `/64` prefix, because one
+ * host owns a whole `/64` and could otherwise rotate addresses to dodge a limit.
+ */
+function canonicalClientIp(address: string): string {
+  if (isIP(address) !== 6) return address;
+  const groups = ipv6Groups(address);
+  if (!groups) return address;
+  const upper = groups.slice(0, 5);
+  if (upper.every((n) => n === 0) && groups[5] === 0xffff) {
+    const [high = 0, low = 0] = groups.slice(6);
+    return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+  }
+  if (groups.slice(0, 7).every((n) => n === 0) && groups[7] === 1) return "::1";
+  return `${groups
+    .slice(0, 4)
+    .map((n) => n.toString(16))
+    .join(":")}::/64`;
 }
 
 export function resolveClientIp(
@@ -70,20 +119,20 @@ export function resolveClientIp(
   trustProxyHops = 0,
 ): string {
   if (!remoteAddress || !isIP(remoteAddress)) return "unknown";
+  const peer = canonicalClientIp(remoteAddress);
   if (
     !xForwardedFor ||
     !Number.isInteger(trustProxyHops) ||
     trustProxyHops < 1 ||
     trustProxyHops > MAX_PROXY_HOPS
   )
-    return remoteAddress;
+    return peer;
   const addresses = xForwardedFor
     .split(",")
     .slice(-trustProxyHops)
     .map((ip) => ip.trim());
-  if (addresses.length !== trustProxyHops || addresses.some((ip) => !isIP(ip)))
-    return remoteAddress;
-  return addresses[0] ?? remoteAddress;
+  if (addresses.length !== trustProxyHops || addresses.some((ip) => !isIP(ip))) return peer;
+  return canonicalClientIp(addresses[0] ?? remoteAddress);
 }
 
 function parseKeyring(json: string, primary: string) {
@@ -292,6 +341,45 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     if (scopes.some((scope) => !scope)) invalid(name);
     return { clientId, clientSecret, scopes };
   }
+  function commerceShopCredentials(shared: { clientId: string; clientSecret: string }) {
+    const entries: [ShopDomain, { clientId: string; clientSecret: string }][] = [];
+    if (env.COMMERCE_SHOP_DOMAIN !== undefined) {
+      const shop = parseShopDomain(required("COMMERCE_SHOP_DOMAIN"));
+      if (!shop.ok) invalid("COMMERCE_SHOP_DOMAIN");
+      entries.push([shop.value, shared]);
+    }
+    const name = "COMMERCE_SHOP_CREDENTIALS_JSON";
+    if (env[name] !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(env[name]);
+      } catch {
+        invalid(name);
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) invalid(name);
+      const isCredential = (value: unknown): value is string =>
+        typeof value === "string" &&
+        value !== "" &&
+        value.trim() === value &&
+        !/[\r\n]/.test(value) &&
+        !PLACEHOLDER_SECRET.test(value);
+      for (const [domain, value] of Object.entries(parsed)) {
+        const shop = parseShopDomain(domain);
+        if (!shop.ok || shop.value !== domain || !value || typeof value !== "object") invalid(name);
+        const { clientId, clientSecret } = value as Record<string, unknown>;
+        if (!isCredential(clientId) || !isCredential(clientSecret)) invalid(name);
+        entries.push([shop.value, { clientId, clientSecret }]);
+      }
+    }
+    if (entries.length === 0) return undefined;
+    if (
+      !distinct(entries.map(([shop]) => shop)) ||
+      !distinct(entries.map(([, c]) => c.clientId)) ||
+      !distinct(entries.map(([, c]) => c.clientSecret))
+    )
+      invalid(`${name} (each shop needs its own client id and secret)`);
+    return new Map(entries) as ReadonlyMap<ShopDomain, { clientId: string; clientSecret: string }>;
+  }
   function resendWebhookSecrets() {
     if (env.RESEND_WEBHOOK_SECRET === undefined) return undefined;
     const secrets = required("RESEND_WEBHOOK_SECRET")
@@ -393,12 +481,19 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     "COMMERCE_CLIENT_SECRET",
     "COMMERCE_API_ORIGIN",
     "COMMERCE_ORG_ID",
+    "COMMERCE_SHOP_DOMAIN",
+    "COMMERCE_SHOP_CREDENTIALS_JSON",
   ].some((name) => env[name] !== undefined)
-    ? {
-        ...hostConfig("COMMERCE"),
-        apiOrigin: webUrl("COMMERCE_API_ORIGIN", true),
-        ...(env.COMMERCE_ORG_ID !== undefined ? { orgId: required("COMMERCE_ORG_ID") } : {}),
-      }
+    ? (() => {
+        const shared = hostConfig("COMMERCE");
+        const shopCredentials = commerceShopCredentials(shared);
+        return {
+          ...shared,
+          apiOrigin: webUrl("COMMERCE_API_ORIGIN", true),
+          ...(env.COMMERCE_ORG_ID !== undefined ? { orgId: required("COMMERCE_ORG_ID") } : {}),
+          ...(shopCredentials ? { shopCredentials } : {}),
+        };
+      })()
     : undefined;
   if (commerce && !parseDeployment("commerce", new URL(commerce.apiOrigin).host).ok)
     invalid("COMMERCE_API_ORIGIN");
@@ -494,6 +589,24 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     httpWorkers,
     publicReadRateLimitPerMinute: number("PUBLIC_READ_RATE_LIMIT_PER_MINUTE", 600, 100_000, 0),
     adminRateLimitPerMinute: number("ADMIN_RATE_LIMIT_PER_MINUTE", 600, 100_000, 0),
+    publicEndpointRateLimitPerMinute: number(
+      "PUBLIC_ENDPOINT_RATE_LIMIT_PER_MINUTE",
+      1200,
+      100_000,
+      0,
+    ),
+    checkoutRenderRateLimitPerMinute: number(
+      "CHECKOUT_RENDER_RATE_LIMIT_PER_MINUTE",
+      12_000,
+      1_000_000,
+      0,
+    ),
+    publicWriteIpRateLimitPerMinute: number(
+      "PUBLIC_WRITE_IP_RATE_LIMIT_PER_MINUTE",
+      30,
+      100_000,
+      0,
+    ),
     aiGenerationRateLimitPerMinute,
     aiGenerationTenantRateLimitPerMinute: number(
       "AI_GENERATION_TENANT_RATE_LIMIT_PER_MINUTE",

@@ -11,6 +11,7 @@ import {
   findTenantIdByHostShop,
   readRequestOrder,
 } from "../store/requests.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export interface CustomerAccountReviewsHandlerDeps {
   readonly pool: pg.Pool;
@@ -76,7 +77,7 @@ async function installedShopifyTenant(pool: pg.Pool, shopDomain: string): Promis
  */
 export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviewsHandlerDeps) {
   const origins = new Set(["https://extensions.shopifycdn.com", ...(deps.allowedOrigins ?? [])]);
-  const cleanBase = deps.appBaseUrl.replace(/\/+$/, "");
+  const cleanBase = trimTrailingSlashes(deps.appBaseUrl);
   const isHttpsBase = /^https:\/\//i.test(cleanBase);
 
   return async (request: Request): Promise<Response> => {
@@ -92,7 +93,7 @@ export function createCustomerAccountReviewsHandler(deps: CustomerAccountReviews
     if (origin && origins.has(origin)) headers.set("access-control-allow-origin", origin);
     const respond = (status: number, body: unknown) => Response.json(body, { status, headers });
 
-    const pathname = new URL(request.url).pathname.replace(/\/+$/, "");
+    const pathname = trimTrailingSlashes(new URL(request.url).pathname);
     const match = /^\/v1\/customer-account\/orders\/([^/]+)\/reviews$/.exec(pathname);
     if (!match || (request.method !== "GET" && request.method !== "OPTIONS")) {
       return respond(404, { error: "not_found" });

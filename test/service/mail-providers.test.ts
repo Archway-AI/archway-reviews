@@ -86,4 +86,33 @@ describe("mail headers", () => {
     }
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+  it.each([
+    ["toEmail", "a@example.com,b@example.com"],
+    ["toEmail", "Eve <eve@example.com>"],
+    ["toEmail", "eve@example.com\r\nBcc: x@example.com"],
+    ["fromEmail", "Spoof <reviews@example.com>"],
+    ["fromEmail", "reviews@example.com;x@example.com"],
+    ["replyTo", "a@example.com b@example.com"],
+    ["replyTo", "support@example.com\nBcc: x@example.com"],
+  ])(
+    "rejects a non-single-address %s of %j before either provider sends mail",
+    async (field, value) => {
+      const fetchImpl = vi.fn<typeof fetch>();
+      const providers = [
+        createResendMailProvider({ apiKey: randomSecret(), fetchImpl }),
+        createSesMailProvider({
+          region: "us-east-1",
+          accessKeyId: "test",
+          secretAccessKey: randomSecret(),
+          fetchImpl,
+        }),
+      ];
+      for (const provider of providers) {
+        await expect(provider.sendRaw({ ...payload, [field]: value })).rejects.toThrow(
+          "Invalid mail address",
+        );
+      }
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
 });

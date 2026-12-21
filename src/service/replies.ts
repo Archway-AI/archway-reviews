@@ -1,13 +1,15 @@
-import type { SenderPort } from "@archwayai/sender-port";
+import { deriveWorkspaceEmailHmac, type SenderPort } from "@archwayai/sender-port";
 import type pg from "pg";
 import { isLead, type Actor } from "../domain/actor.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { isSingleEmailAddress } from "../domain/email.ts";
+import { emailHmac, isSingleEmailAddress, normalizeEmail } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { assertTenantActive } from "../store/tenants.ts";
+import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
+import { assertTenantActive, lockTenantStateWithGeneration } from "../store/tenants.ts";
 import { enqueue } from "../store/outbox.ts";
 
 export interface ReplyRecord {
@@ -33,6 +35,9 @@ export interface ReplyServiceDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly sender?: Pick<SenderPort, "send">;
+  /** Both are required to email a reply: they bind the recipient to the review and its suppressions. */
+  readonly keyring?: Keyring;
+  readonly senderHmacSecret?: string;
 }
 
 export interface ReplyService {
@@ -81,23 +86,83 @@ export function escapeReplyHtml(text: string): string {
   return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch);
 }
 
-async function lockLiveReview(
-  db: Db,
-  tenantId: string,
-  reviewId: string,
-): Promise<{ readonly productId: string | null }> {
-  const { rows } = await db.query<{ state: string; productId: string | null }>(
-    `select state, product_id as "productId" from review
+interface LockedReview {
+  readonly productId: string | null;
+  readonly authorEmailHmac: string | null;
+  readonly authorCustomerId: string | null;
+  readonly orderId: string | null;
+}
+
+async function lockActiveTenantGeneration(db: Db, tenantId: string): Promise<string> {
+  const tenant = await lockTenantStateWithGeneration(db, tenantId);
+  if (!tenant) throw new ReviewError("not_found");
+  if (tenant.state !== "active") {
+    throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+  }
+  return tenant.lifecycleGeneration;
+}
+
+async function lockLiveReview(db: Db, tenantId: string, reviewId: string): Promise<LockedReview> {
+  const { rows } = await db.query<LockedReview & { state: string }>(
+    `select state, product_id as "productId", author_email_hmac as "authorEmailHmac",
+            author_customer_id as "authorCustomerId", order_id as "orderId"
+     from review
      where tenant_id = $1 and id = $2 for update`,
     [tenantId, reviewId],
   );
   const review = rows[0];
   if (!review || review.state === "erased") throw new ReviewError("not_found");
-  return { productId: review.productId };
+  return review;
+}
+
+async function assertRecipientMayBeEmailed(
+  db: Db,
+  keyring: Keyring,
+  senderHmacSecret: string,
+  tenantId: string,
+  review: LockedReview,
+  recipient: string,
+): Promise<void> {
+  const hashes = keyring
+    .keyIds()
+    .map((keyId) => emailHmac(keyring, tenantId, recipient, keyId).hmac);
+  const customerIds = new Set<string>();
+  let allowed = review.authorEmailHmac !== null && hashes.includes(review.authorEmailHmac);
+  if (allowed && review.authorCustomerId) customerIds.add(review.authorCustomerId);
+  if (review.orderId) {
+    const order = await readRequestOrder(db, tenantId, review.orderId);
+    if (order?.recipientEmailEnc && order.recipientEmailEncKeyId && order.revokedAt === null) {
+      const orderEmail = decryptTenantText(
+        keyring,
+        tenantId,
+        "order_pii",
+        order.recipientEmailEncKeyId,
+        order.recipientEmailEnc,
+      );
+      if (normalizeEmail(orderEmail) === normalizeEmail(recipient)) {
+        allowed = true;
+        if (order.customerId) customerIds.add(order.customerId);
+      }
+    }
+  }
+  if (!allowed) throw new ReviewError("invalid_content", { reason: "recipient_not_review_author" });
+
+  const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, recipient);
+  const candidates = customerIds.size === 0 ? [null] : [...customerIds];
+  for (const hash of hashes) {
+    for (const customerId of candidates) {
+      if (await isSuppressedInDb(db, tenantId, hash, customerId, senderHash)) {
+        throw new ReviewError("invalid_command", {
+          reason: "reply_not_delivered",
+          status: "suppressed",
+        });
+      }
+    }
+  }
 }
 
 export function createReplyService(deps: ReplyServiceDeps): ReplyService {
-  const { pool, clock, sender } = deps;
+  const { pool, clock, sender, keyring, senderHmacSecret } = deps;
 
   return {
     async postReply(tenantId, reviewId, input, actor) {
@@ -110,14 +175,26 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       if (input.emailed && !isSingleEmailAddress(input.recipientEmail!)) {
         throw new ReviewError("invalid_content", { reason: "invalid_recipient_email" });
       }
-      if (input.emailed && !sender) {
+      if (input.emailed && (!sender || !keyring || !senderHmacSecret)) {
         throw new ReviewError("invalid_command", { reason: "sender_unconfigured" });
       }
       const now = clock.now();
+      const emailing = input.emailed && sender !== undefined;
 
-      return withTenantTransaction(pool, tenantId, async (db) => {
-        await assertTenantActive(db, tenantId);
+      let lifecycleGeneration: string | undefined;
+      const reply = await withTenantTransaction(pool, tenantId, async (db) => {
+        lifecycleGeneration = await lockActiveTenantGeneration(db, tenantId);
         const review = await lockLiveReview(db, tenantId, reviewId);
+        if (input.emailed) {
+          await assertRecipientMayBeEmailed(
+            db,
+            keyring!,
+            senderHmacSecret!,
+            tenantId,
+            review,
+            input.recipientEmail!,
+          );
+        }
 
         const { rows } = await db.query<ReplyRecord>(
           `insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at)
@@ -125,11 +202,11 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
            returning
              id, review_id as "reviewId", shown_on_site as "shownOnSite", emailed, body,
              author_id as "authorId", posted_at as "postedAt", edited_at as "editedAt"`,
-          [tenantId, reviewId, input.shownOnSite, input.emailed, body, actor.id, now],
+          [tenantId, reviewId, input.shownOnSite && !emailing, input.emailed, body, actor.id, now],
         );
-        const reply = rows[0]!;
+        const inserted = rows[0]!;
 
-        if (input.shownOnSite) {
+        if (input.shownOnSite && !emailing) {
           await enqueue(db, {
             tenantId,
             reviewId,
@@ -139,30 +216,65 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
             now,
           });
         }
+        return inserted;
+      });
 
-        if (input.emailed && input.recipientEmail && sender) {
-          const result = await sender.send({
-            idempotencyKey: `reply:${reply.id}`,
-            workspaceId: tenantId,
-            tenantKey: tenantId,
-            stream: "support",
-            toEmail: input.recipientEmail,
-            fromName: "Store Support",
-            fromEmail: "support@reviews.archwayai.com",
-            subject: "A reply to your review",
-            html: `<p>${escapeReplyHtml(body)}</p>`,
-            text: body,
-            metadata: { sourceApp: "reviews" },
-          });
-          if (!result.ok || (result.status !== "sent" && result.status !== "queued")) {
-            throw new ReviewError("invalid_command", {
-              reason: "reply_not_delivered",
-              status: result.status,
-              ...(result.suppressReason ? { suppressReason: result.suppressReason } : {}),
-            });
-          }
+      if (!input.emailed || !input.recipientEmail || !sender) return reply;
+
+      const withdraw = (cause: unknown) =>
+        withTenantTransaction(pool, tenantId, (db) =>
+          db.query("delete from reply where tenant_id = $1 and id = $2", [tenantId, reply.id]),
+        ).then(
+          () => cause,
+          () => cause,
+        );
+
+      let result: Awaited<ReturnType<typeof sender.send>>;
+      try {
+        result = await sender.send({
+          idempotencyKey: `reply:${reply.id}`,
+          workspaceId: tenantId,
+          tenantKey: tenantId,
+          stream: "support",
+          toEmail: input.recipientEmail,
+          fromName: "Store Support",
+          fromEmail: "support@reviews.archwayai.com",
+          subject: "A reply to your review",
+          html: `<p>${escapeReplyHtml(body)}</p>`,
+          text: body,
+          metadata: { sourceApp: "reviews" },
+        });
+      } catch (error) {
+        throw await withdraw(error);
+      }
+      if (!result.ok || (result.status !== "sent" && result.status !== "queued")) {
+        throw await withdraw(
+          new ReviewError("invalid_command", {
+            reason: "reply_not_delivered",
+            status: result.status,
+            ...(result.suppressReason ? { suppressReason: result.suppressReason } : {}),
+          }),
+        );
+      }
+      if (!input.shownOnSite) return reply;
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        if ((await lockActiveTenantGeneration(db, tenantId)) !== lifecycleGeneration) {
+          throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
         }
-        return reply;
+        const review = await lockLiveReview(db, tenantId, reviewId);
+        await db.query("update reply set shown_on_site = true where tenant_id = $1 and id = $2", [
+          tenantId,
+          reply.id,
+        ]);
+        await enqueue(db, {
+          tenantId,
+          reviewId,
+          productId: review.productId,
+          cause: "publish_revision",
+          decisionId: null,
+          now,
+        });
+        return { ...reply, shownOnSite: true };
       });
     },
 
@@ -173,6 +285,7 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
       const now = clock.now();
 
       return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         const parent = await db.query<{ reviewId: string }>(
           `select review_id as "reviewId" from reply where tenant_id = $1 and id = $2`,
           [tenantId, replyId],

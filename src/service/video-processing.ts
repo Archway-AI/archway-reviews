@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
@@ -21,6 +23,9 @@ import {
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { enqueue } from "../store/outbox.ts";
 import { assertTenantActive } from "../store/tenants.ts";
+import { readBoundedJson } from "./bounded-response.ts";
+import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 interface VideoUpload {
   readonly reviewId: string;
@@ -50,6 +55,7 @@ export interface VideoProcessorAdapter {
 }
 
 const PROVIDER_TIMEOUT_MS = 15_000;
+const MAX_PROVIDER_JSON_BYTES = 256 * 1024;
 
 class VideoProviderError extends Error {
   readonly status: number | undefined;
@@ -85,7 +91,7 @@ async function providerJson(response: Response): Promise<Record<string, unknown>
     await response.body?.cancel().catch(() => {});
     throw new VideoProviderError(response.status);
   }
-  const body = object(await response.json().catch(() => null));
+  const body = object(await readBoundedJson(response, MAX_PROVIDER_JSON_BYTES));
   if (!body) throw new VideoProviderError();
   return body;
 }
@@ -95,6 +101,52 @@ async function discardResponse(response: Response, allowMissing = false): Promis
   if (!response.ok && !(allowMissing && response.status === 404)) {
     throw new VideoProviderError(response.status);
   }
+}
+
+/** PUTs to the address checked at resolve time so DNS cannot later point the upload inward. */
+export function createPinnedUploadFetch(
+  resolveHostIps: typeof defaultResolveHostIps = defaultResolveHostIps,
+  requestImpl: typeof httpsRequest = httpsRequest,
+): typeof fetch {
+  return async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    const ips = await resolveHostIps(hostname).catch(() => []);
+    const pinnedIp = selectPinnedIp(ips);
+    if (url.protocol !== "https:" || !pinnedIp) throw new VideoProviderError();
+    const body =
+      init?.body instanceof Blob ? Buffer.from(await init.body.arrayBuffer()) : Buffer.alloc(0);
+    const signal = init?.signal ?? undefined;
+    const headers: Record<string, string> = {
+      host: url.host,
+      "content-length": String(body.byteLength),
+    };
+    const contentType = init?.body instanceof Blob ? init.body.type : "";
+    if (contentType) headers["content-type"] = contentType;
+    return new Promise<Response>((resolve, reject) => {
+      const outgoing = requestImpl(
+        {
+          protocol: "https:",
+          hostname,
+          port: url.port ? Number(url.port) : 443,
+          path: `${url.pathname}${url.search}`,
+          method: "PUT",
+          ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
+          headers,
+          agent: false,
+          lookup: pinnedLookup(pinnedIp),
+          ...(signal ? { signal } : {}),
+        },
+        (response) => {
+          const status = response.statusCode ?? 0;
+          response.destroy();
+          resolve(new Response(null, { status: status >= 200 && status <= 599 ? status : 502 }));
+        },
+      );
+      outgoing.on("error", reject);
+      outgoing.end(body);
+    });
+  };
 }
 
 function assetId(value: unknown): string {
@@ -111,7 +163,7 @@ export function createCloudflareStreamAdapter(
   fetchImpl: typeof fetch = fetch,
 ): VideoProcessorAdapter {
   const config = validateCloudflareStreamConfig(options);
-  const api = (config.endpoint ?? "https://api.cloudflare.com/client/v4").replace(/\/+$/, "");
+  const api = trimTrailingSlashes(config.endpoint ?? "https://api.cloudflare.com/client/v4");
   const assets = `${api}/accounts/${config.accountId}/stream`;
   const headers = { authorization: `Bearer ${config.apiToken}` };
   return {
@@ -161,9 +213,10 @@ function parseMuxUploadState(payload: Record<string, unknown>): UploadReconcilia
 export function createMuxAdapter(
   options: unknown,
   fetchImpl: typeof fetch = fetch,
+  uploadFetch: typeof fetch = createPinnedUploadFetch(),
 ): VideoProcessorAdapter {
   const config = validateMuxConfig(options);
-  const api = (config.endpoint ?? "https://api.mux.com/video/v1").replace(/\/+$/, "");
+  const api = trimTrailingSlashes(config.endpoint ?? "https://api.mux.com/video/v1");
   const authorization = `Basic ${Buffer.from(`${config.tokenId}:${config.tokenSecret}`).toString("base64")}`;
   const uploads = `${api}/uploads`;
 
@@ -176,6 +229,9 @@ export function createMuxAdapter(
     );
     return parseMuxUploadState(payload);
   }
+
+  const uploadPut = (url: URL, init: RequestInit) =>
+    providerRequest(url.protocol === "https:" ? uploadFetch : fetchImpl, url, init);
 
   const adapter: VideoProcessorAdapter = {
     provider: "mux",
@@ -195,7 +251,7 @@ export function createMuxAdapter(
       const externalUploadId = assetId(data?.id);
       await input.onUploadCreated?.(externalUploadId);
       await discardResponse(
-        await providerRequest(fetchImpl, muxUploadUrl(data?.url, api), {
+        await uploadPut(muxUploadUrl(data?.url, api), {
           method: "PUT",
           body: uploadFile(input),
           signal,

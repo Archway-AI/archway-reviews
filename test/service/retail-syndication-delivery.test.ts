@@ -19,8 +19,10 @@ import {
 import {
   SHOP_APP_SYNC_MAX_REVIEWS,
   createShopAppSyncService,
+  type ShopAppSyncServiceDeps,
 } from "../../src/service/shop-app-sync.ts";
 import { createSyndicationFeedService } from "../../src/service/syndication-feed.ts";
+import { reviewsAppPool } from "../support/db.ts";
 import { DAY, createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
 const k1 = new Uint8Array(32).fill(7);
@@ -148,7 +150,7 @@ async function deliveryRow(id: string) {
 }
 
 describe("retail syndication targets", () => {
-  it("refuses to carry a stored credential to another origin or auth header", async () => {
+  it("refuses to carry a stored credential to another endpoint URL (path or query included) or auth header", async () => {
     const { id: tenantId } = await w.tenant("credential-move.myshopify.com");
     const svc = deliveryService(recorder());
     const kept = {
@@ -160,14 +162,11 @@ describe("retail syndication targets", () => {
     };
     await svc.upsertTarget(tenantId, { ...kept, credential: SECRET });
 
-    expect(
-      await svc.upsertTarget(tenantId, {
-        ...kept,
-        endpointUrl: "https://walmart.example.com/v2/reviews",
-      }),
-    ).toMatchObject({ hasCredential: true });
+    expect(await svc.upsertTarget(tenantId, { ...kept })).toMatchObject({ hasCredential: true });
 
     for (const change of [
+      { endpointUrl: "https://walmart.example.com/v2/reviews" },
+      { endpointUrl: "https://walmart.example.com/reviews?next=1" },
       { endpointUrl: "https://collector.example.net/reviews" },
       { authHeaderName: "x-forwarded-key" },
     ]) {
@@ -181,7 +180,7 @@ describe("retail syndication targets", () => {
       [tenantId],
     );
     expect(rows).toEqual([
-      { endpoint_url: "https://walmart.example.com/v2/reviews", auth_header_name: "x-api-key" },
+      { endpoint_url: "https://walmart.example.com/reviews", auth_header_name: "x-api-key" },
     ]);
 
     const moved = { ...kept, endpointUrl: "https://collector.example.net/reviews" };
@@ -233,7 +232,7 @@ describe("retail syndication targets", () => {
       partner: "walmart",
       channel: "retail_syndication",
       transport: "signed_put",
-      endpointUrl: "https://walmart.example.com/v2",
+      endpointUrl: "https://walmart.example.com/reviews?sig=presigned-secret",
     });
     expect(again).toMatchObject({ id: view.id, hasCredential: true, transport: "signed_put" });
     expect(await svc.listTargets(tenantId)).toHaveLength(1);
@@ -1668,6 +1667,8 @@ describe("Shop App sync", () => {
     }) => unknown | Promise<unknown>,
     calls: { query: string; variables: Record<string, unknown> }[],
     withSession = true,
+    maxPayloadBytes?: number,
+    overrides: Partial<ShopAppSyncServiceDeps> = {},
   ) {
     const importer = createImportService({
       pool: w.pool,
@@ -1681,6 +1682,8 @@ describe("Shop App sync", () => {
       clock: w.clock,
       importer,
       resolveShopSession: async () => (withSession ? session : null),
+      ...(maxPayloadBytes === undefined ? {} : { maxPayloadBytes }),
+      ...overrides,
       fetchImpl: async (_url, init) => {
         if (typeof init?.body !== "string") throw new Error("expected a JSON request body");
         const body = JSON.parse(init.body) as {
@@ -1847,7 +1850,7 @@ describe("Shop App sync", () => {
     };
   }
 
-  it("serializes syncs of one product across processes, so a stale snapshot never lands last", async () => {
+  it("serializes syncs of one product in a process and holds no transaction across the host write", async () => {
     const { id: tenantId } = await w.tenant("shopapp-race.myshopify.com");
     const reviewId = await publishedProductReview(tenantId, "424242", 4, "race-4");
 
@@ -1864,22 +1867,17 @@ describe("Shop App sync", () => {
       return metafieldOk;
     };
     const a = shopApp(respond, calls);
-    const b = shopApp(respond, calls);
 
     const first = a.syncProductReviewsToShopApp(tenantId, "424242");
     await expect.poll(() => calls.length).toBe(1);
+    const open = await w.pool.query<{ n: number }>(
+      `select count(*)::int as n from pg_stat_activity
+       where datname = current_database() and state like 'idle in transaction%'`,
+    );
+    expect(open.rows[0]!.n).toBe(0);
     await w.core.eraseReview(tenantId, reviewId);
-    const second = b.syncProductReviewsToShopApp(tenantId, "424242");
-    await expect
-      .poll(async () => {
-        const { rows } = await w.pool.query<{ n: number }>(
-          `select count(*)::int as n from pg_locks l
-           join pg_database d on d.oid = l.database
-           where d.datname = current_database() and l.locktype = 'advisory' and not l.granted`,
-        );
-        return rows[0]!.n;
-      })
-      .toBe(1);
+    const second = a.syncProductReviewsToShopApp(tenantId, "424242");
+    await new Promise((resolve) => setTimeout(resolve, 50));
     expect(calls).toHaveLength(1);
     releaseFirst();
 
@@ -1895,6 +1893,219 @@ describe("Shop App sync", () => {
     ]);
     expect(sameProcess.map((r) => r.reviewCount)).toEqual([0, 0]);
     expect(maxInFlight).toBe(1);
+  });
+
+  it("orders one product's writes across separate workers and holds no connection during the host write", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-workers.myshopify.com");
+    await publishedProductReview(tenantId, "434343", 4, "workers-1");
+    const syncPool = new pg.Pool({ connectionString: w.pool.options.connectionString, max: 4 });
+    try {
+      let releaseFirst!: () => void;
+      const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
+      const calls: GraphqlCall[] = [];
+      const completed: number[] = [];
+      const respond = async (body: GraphqlCall) => {
+        if (calls.length === 1) await firstHeld;
+        completed.push(writtenValue(body).summary.reviewCount);
+        return metafieldOk;
+      };
+      const a = shopApp(respond, calls, true, undefined, { pool: syncPool });
+      const b = shopApp(respond, calls, true, undefined, { pool: syncPool });
+
+      const first = a.syncProductReviewsToShopApp(tenantId, "434343");
+      await expect.poll(() => calls.length).toBe(1);
+      expect(syncPool.totalCount - syncPool.idleCount).toBe(0);
+
+      await publishedProductReview(tenantId, "434343", 5, "workers-2");
+      const second = b.syncProductReviewsToShopApp(tenantId, "434343");
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(calls).toHaveLength(1);
+      releaseFirst();
+
+      expect(await first).toEqual({ productId: "434343", reviewCount: 1 });
+      expect(await second).toEqual({ productId: "434343", reviewCount: 2 });
+      expect(completed).toEqual([1, 2]);
+    } finally {
+      await syncPool.end();
+    }
+  });
+
+  it("releases the product lease when the host write fails", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-lease-error.myshopify.com");
+    await publishedProductReview(tenantId, "454545", 3, "lease-error");
+    const failing = shopApp(() => ({ errors: [{ message: "throttled" }] }), []);
+    await expect(failing.syncProductReviewsToShopApp(tenantId, "454545")).rejects.toMatchObject({
+      code: "graphql_errors",
+    });
+    const calls: GraphqlCall[] = [];
+    const next = shopApp(() => metafieldOk, calls, true, undefined, { leaseWaitMs: 50 });
+    expect(await next.syncProductReviewsToShopApp(tenantId, "454545")).toEqual({
+      productId: "454545",
+      reviewCount: 1,
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("waits out another worker's live lease and reclaims it once it expires", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-lease-expiry.myshopify.com");
+    await publishedProductReview(tenantId, "464646", 5, "lease-expiry");
+    await w.pool.query(
+      `insert into shop_app_sync_lease (tenant_id, product_id, lease_token, leased_until)
+       values ($1, '464646', gen_random_uuid(), now() + interval '1 minute')`,
+      [tenantId],
+    );
+    const calls: GraphqlCall[] = [];
+    const svc = shopApp(() => metafieldOk, calls, true, undefined, { leaseWaitMs: 50 });
+    await expect(svc.syncProductReviewsToShopApp(tenantId, "464646")).rejects.toMatchObject({
+      code: "lease_busy",
+    });
+    expect(calls).toEqual([]);
+
+    await w.pool.query(
+      `update shop_app_sync_lease set leased_until = now() - interval '1 second'
+       where tenant_id = $1`,
+      [tenantId],
+    );
+    expect(await svc.syncProductReviewsToShopApp(tenantId, "464646")).toEqual({
+      productId: "464646",
+      reviewCount: 1,
+    });
+    expect(calls).toHaveLength(1);
+    const lease = await w.pool.query(
+      "select lease_token, leased_until from shop_app_sync_lease where tenant_id = $1",
+      [tenantId],
+    );
+    expect(lease.rows).toEqual([]);
+  });
+
+  it.each([
+    [
+      "a held row lock",
+      "select 1 from shop_app_sync_lease where tenant_id = $1 and product_id = '474747' for update",
+    ],
+    [
+      "an uncommitted delete",
+      "delete from shop_app_sync_lease where tenant_id = $1 and product_id = '474747'",
+    ],
+  ])(
+    "starts a fresh lease once a claim delayed by %s gets the row, and still writes in order",
+    async (_, hold) => {
+      const leaseMs = 3000;
+      const { id: tenantId } = await w.tenant();
+      await publishedProductReview(tenantId, "474747", 4, "delay-1");
+      await w.pool.query(
+        `insert into shop_app_sync_lease (tenant_id, product_id, lease_token, leased_until)
+       values ($1, '474747', gen_random_uuid(), now() - interval '1 second')`,
+        [tenantId],
+      );
+      const leaseLeftMs = async () =>
+        (
+          await w.pool.query<{ ms: number }>(
+            `select (extract(epoch from (leased_until - clock_timestamp())) * 1000)::float8 as ms
+           from shop_app_sync_lease where tenant_id = $1 and product_id = '474747'`,
+            [tenantId],
+          )
+        ).rows[0]!.ms;
+      const poolA = await reviewsAppPool(w.pool, 1);
+      const poolB = await reviewsAppPool(w.pool, 1);
+      const holder = await w.pool.connect();
+      try {
+        let releaseFirst!: () => void;
+        const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
+        const calls: GraphqlCall[] = [];
+        const completed: number[] = [];
+        const leftAtClaim: number[] = [];
+        const leftAtHost: number[] = [];
+        const respond = async (body: GraphqlCall) => {
+          if (calls.length === 1) {
+            leftAtHost.push(await leaseLeftMs());
+            expect(poolA.totalCount - poolA.idleCount).toBe(0);
+            await firstHeld;
+          }
+          completed.push(writtenValue(body).summary.reviewCount);
+          return metafieldOk;
+        };
+        const timing = { leaseMs, hostDeadlineMs: 2000 };
+        const a = shopApp(respond, calls, true, undefined, {
+          ...timing,
+          pool: poolA,
+          resolveShopSession: async () => {
+            leftAtClaim.push(await leaseLeftMs());
+            return session;
+          },
+        });
+        const b = shopApp(respond, calls, true, undefined, { ...timing, pool: poolB });
+
+        await holder.query("begin");
+        await holder.query(hold, [tenantId]);
+        const first = a.syncProductReviewsToShopApp(tenantId, "474747");
+        await expect
+          .poll(async () => {
+            const { rows } = await w.pool.query<{ n: number }>(
+              `select count(*)::int as n from pg_stat_activity
+             where datname = current_database() and wait_event_type = 'Lock'`,
+            );
+            return rows[0]!.n;
+          })
+          .toBe(1);
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        await holder.query("commit");
+
+        await expect.poll(() => leftAtHost.length).toBe(1);
+        expect(leftAtClaim[0]).toBeGreaterThan(leaseMs - 500);
+        expect(leftAtHost[0]).toBeGreaterThan(leaseMs - 500);
+
+        await publishedProductReview(tenantId, "474747", 5, "delay-2");
+        const second = b.syncProductReviewsToShopApp(tenantId, "474747");
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(calls).toHaveLength(1);
+        releaseFirst();
+
+        expect(await first).toEqual({ productId: "474747", reviewCount: 1 });
+        expect(await second).toEqual({ productId: "474747", reviewCount: 2 });
+        expect(completed).toEqual([1, 2]);
+      } finally {
+        await holder.query("rollback").catch(() => {});
+        holder.release();
+        await poolA.end();
+        await poolB.end();
+      }
+    },
+  );
+
+  it("refuses the host write when the lease is lost or cannot cover the host deadline", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-lease-short.myshopify.com");
+    await publishedProductReview(tenantId, "484848", 4, "short-1");
+    const calls: GraphqlCall[] = [];
+    const short = shopApp(() => metafieldOk, calls, true, undefined, { leaseMs: 900 });
+    await expect(short.syncProductReviewsToShopApp(tenantId, "484848")).rejects.toMatchObject({
+      code: "timeout",
+    });
+    const lost = shopApp(() => metafieldOk, calls, true, undefined, {
+      resolveShopSession: async () => {
+        await w.pool.query("delete from shop_app_sync_lease where tenant_id = $1", [tenantId]);
+        return session;
+      },
+    });
+    await expect(lost.syncProductReviewsToShopApp(tenantId, "484848")).rejects.toMatchObject({
+      code: "lease_lost",
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses to write a metafield payload over the byte cap and sends nothing", async () => {
+    const { id: tenantId } = await w.tenant("shopapp-cap.myshopify.com");
+    await publishedProductReview(tenantId, "616161", 5, "sa-cap");
+    const calls: GraphqlCall[] = [];
+    const svc = shopApp(() => metafieldOk, calls, true, 200);
+    await expect(svc.syncProductReviewsToShopApp(tenantId, "616161")).rejects.toMatchObject({
+      code: "payload_too_large",
+    });
+    expect(calls).toEqual([]);
+    expect(
+      await shopApp(() => metafieldOk, calls).syncProductReviewsToShopApp(tenantId, "616161"),
+    ).toEqual({ productId: "616161", reviewCount: 1 });
+    expect(calls).toHaveLength(1);
   });
 
   it("sends nothing to the shop_app_sync metafield when confirmSend refuses the write", async () => {

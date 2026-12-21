@@ -13,6 +13,7 @@ import {
 } from "../domain/product-groups.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { isPgError, withTenantTransaction } from "../store/db.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 import {
   acceptProductGroupShare,
   addProductGroupMembers,
@@ -134,9 +135,10 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
     async upsertGroup(tenantId, raw) {
       requireTenant(tenantId);
       const input = parseProductGroupInput(raw);
-      return withTenantTransaction(pool, tenantId, (db) =>
-        upsertProductGroup(db, tenantId, input, clock.now()),
-      );
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        return upsertProductGroup(db, tenantId, input, clock.now());
+      });
     },
 
     async addMembers(tenantId, groupKey, rawMembers) {
@@ -144,6 +146,7 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
       const key = parseGroupKey(groupKey);
       const members = parseProductGroupMemberInput(rawMembers);
       return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         if (!(await addProductGroupMembers(db, tenantId, key, members, clock.now()))) {
           throw new ReviewError("not_found");
         }
@@ -155,9 +158,10 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
       requireTenant(tenantId);
       const key = parseGroupKey(groupKey);
       const product = parseProductId(productId);
-      const removed = await withTenantTransaction(pool, tenantId, (db) =>
-        removeProductGroupMember(db, tenantId, key, product),
-      );
+      const removed = await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        return removeProductGroupMember(db, tenantId, key, product);
+      });
       return { removed };
     },
 
@@ -169,9 +173,10 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
     async grantShare(ownerTenantId, rawTarget) {
       const target = parseShareTarget(ownerTenantId, rawTarget);
       try {
-        const share = await withTenantTransaction(pool, ownerTenantId, (db) =>
-          grantProductGroupShare(db, { ownerTenantId, ...target, now: clock.now() }),
-        );
+        const share = await withTenantTransaction(pool, ownerTenantId, async (db) => {
+          await assertTenantActive(db, ownerTenantId);
+          return grantProductGroupShare(db, { ownerTenantId, ...target, now: clock.now() });
+        });
         if (!share) throw new ReviewError("not_found");
         return share;
       } catch (error) {
@@ -182,9 +187,10 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
 
     async revokeShare(ownerTenantId, rawTarget) {
       const target = parseShareTarget(ownerTenantId, rawTarget);
-      const revoked = await withTenantTransaction(pool, ownerTenantId, (db) =>
-        revokeProductGroupShare(db, { ownerTenantId, ...target }),
-      );
+      const revoked = await withTenantTransaction(pool, ownerTenantId, async (db) => {
+        await assertTenantActive(db, ownerTenantId);
+        return revokeProductGroupShare(db, { ownerTenantId, ...target });
+      });
       return { revoked };
     },
 
@@ -198,9 +204,10 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
     async acceptShare(targetTenantId, shareId) {
       requireTenant(targetTenantId);
       if (!isUuid(shareId)) throw new ReviewError("not_found");
-      const accepted = await withTenantTransaction(pool, targetTenantId, (db) =>
-        acceptProductGroupShare(db, targetTenantId, shareId, clock.now()),
-      );
+      const accepted = await withTenantTransaction(pool, targetTenantId, async (db) => {
+        await assertTenantActive(db, targetTenantId);
+        return acceptProductGroupShare(db, targetTenantId, shareId, clock.now());
+      });
       if (!accepted) throw new ReviewError("not_found");
       return accepted;
     },
@@ -208,9 +215,10 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
     async revokeIncomingShare(targetTenantId, shareId) {
       requireTenant(targetTenantId);
       if (!isUuid(shareId)) throw new ReviewError("not_found");
-      const revoked = await withTenantTransaction(pool, targetTenantId, (db) =>
-        revokeIncomingProductGroupShare(db, targetTenantId, shareId, clock.now()),
-      );
+      const revoked = await withTenantTransaction(pool, targetTenantId, async (db) => {
+        await assertTenantActive(db, targetTenantId);
+        return revokeIncomingProductGroupShare(db, targetTenantId, shareId, clock.now());
+      });
       return { revoked };
     },
 

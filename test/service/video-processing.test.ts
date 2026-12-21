@@ -270,7 +270,11 @@ describe("Postgres video processing", () => {
       const video = createVideoProcessingService({
         pool: app,
         clock: w.clock,
-        adapter: createMuxAdapter({ tokenId: randomUUID(), tokenSecret: "test-token" }, fetchImpl),
+        adapter: createMuxAdapter(
+          { tokenId: randomUUID(), tokenSecret: "test-token" },
+          fetchImpl,
+          fetchImpl,
+        ),
       });
       await expect(video.submitMediaForProcessing(tenantId, media)).rejects.toThrow(
         "video_provider_http_503",

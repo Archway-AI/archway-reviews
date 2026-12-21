@@ -486,6 +486,7 @@ describe("Shopify extensions", () => {
     }) as typeof fetch;
     const result = await fetchCustomerOrderReviewStatus({
       apiBaseUrl: "https://reviews.example/api/",
+      allowedOrigins: ["https://reviews.example"],
       sessionToken: "tok",
       orderId: "123",
       fetchImpl,
@@ -537,6 +538,7 @@ describe("Shopify extensions", () => {
     ];
     const result = await fetchCustomerOrderReviewStatus({
       apiBaseUrl: origin,
+      allowedOrigins: [origin],
       sessionToken: "tok",
       orderId: "123",
       fetchImpl: (async () =>
@@ -553,6 +555,30 @@ describe("Shopify extensions", () => {
     expect(result.ok && result.items.map((item) => [item.productId, item.reviewUrl])).toEqual([
       ...kept.map((path) => [path, origin + path]),
       ...dropped.map((path) => [path, undefined]),
+    ]);
+  });
+
+  it("sends the session token only to the canonical origin unless the build allowlists another", async () => {
+    const urls: string[] = [];
+    const fetchImpl = (async (input: string | URL) => {
+      urls.push(String(input));
+      return okResponse({ incentiveOffered: false, items: [] });
+    }) as typeof fetch;
+    const base = { sessionToken: "tok", orderId: "123", fetchImpl };
+    expect(
+      (await fetchCustomerOrderReviewStatus({ ...base, apiBaseUrl: "https://evil.example" })).ok,
+    ).toBe(false);
+    expect(urls).toEqual([]);
+    expect(
+      (
+        await fetchCustomerOrderReviewStatus({
+          ...base,
+          apiBaseUrl: "https://api.reviews.archwayai.com",
+        })
+      ).ok,
+    ).toBe(true);
+    expect(urls).toEqual([
+      "https://api.reviews.archwayai.com/v1/customer-account/orders/123/reviews",
     ]);
   });
 

@@ -56,6 +56,14 @@ interface CustomerConsentPayload {
   } | null;
 }
 
+const ORDER_OWNERSHIP_QUERY = `query ArchwayOrderOwnership($id: ID!) {
+  order(id: $id) { id }
+}`;
+
+interface OrderOwnershipPayload {
+  readonly order?: { readonly id?: string | null } | null;
+}
+
 const ACTIVE_SUBSCRIPTIONS_QUERY = `query ArchwayVerifyActiveSubscriptions {
   currentAppInstallation {
     activeSubscriptions {
@@ -95,6 +103,8 @@ export interface HostWebhookBridgeDeps {
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
   readonly billing?: Pick<BillingService, "recordSubscriptionUpdate">;
   readonly resolveShopSession?: ResolveShopSession;
+  /** Replaces the Admin API order lookup that binds a Shopify order delivery to its shop. */
+  readonly confirmOrderOwnership?: (tenantId: string, orderId: string) => Promise<boolean>;
   readonly billingTestMode?: boolean;
   readonly fetchImpl?: typeof fetch;
   readonly apiVersion?: string;
@@ -132,6 +142,7 @@ const RETRYABLE_WEBHOOK_CODES = [
   "host_status_unknown",
   "tenant_not_uninstalled",
   "billing_session_unavailable",
+  "order_session_unavailable",
 ] as const;
 type RetryableWebhookCode = (typeof RETRYABLE_WEBHOOK_CODES)[number];
 
@@ -377,6 +388,46 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
     return parsed.ok ? parsed.value : null;
   }
 
+  /**
+   * Shopify signs the body but not the shop header, and a header-only host proof does not bind the
+   * payload to a shop. A new order is acted on only after the resolved tenant's own host confirms
+   * it. Later order events only touch orders already recorded for the tenant, and Shopify order
+   * ids are global, so a recorded row is the binding and needs no Admin API call (which would also
+   * miss orders older than the `read_orders` 60-day window). Without a wired session resolver
+   * (unit wiring) new Shopify orders pass unchecked.
+   */
+  async function orderBelongsToTenant(
+    event: { readonly claimed: { readonly proof: string } },
+    tenantId: string,
+    orderId: string,
+    stage: "new" | "recorded" = "new",
+  ): Promise<boolean> {
+    if (hostKind !== "shopify") return event.claimed.proof === "signature";
+    if (stage === "recorded") {
+      const { rowCount } = await withTenantTransaction(deps.pool, tenantId, (db) =>
+        db.query(`select 1 from review_request_order where tenant_id = $1 and order_id = $2`, [
+          tenantId,
+          orderId,
+        ]),
+      );
+      return (rowCount ?? 0) > 0;
+    }
+    if (deps.confirmOrderOwnership) return deps.confirmOrderOwnership(tenantId, orderId);
+    if (!deps.resolveShopSession) return true;
+    if (!/^[1-9]\d*$/.test(orderId)) return false;
+    const session = await deps.resolveShopSession(tenantId);
+    if (!session) throw new RetryableWebhookError("order_session_unavailable");
+    const id = `gid://shopify/Order/${orderId}`;
+    const data = await postAdminGraphql<OrderOwnershipPayload>(
+      fetchImpl,
+      session,
+      apiVersion,
+      ORDER_OWNERSHIP_QUERY,
+      { id },
+    );
+    return data.order?.id === id;
+  }
+
   const receiver = createWebhookReceiver({
     host: deps.host,
     app: "reviews",
@@ -532,6 +583,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const body = parseJsonObject(event.rawBody);
         if (!body || !isOrderPayload(body)) return;
         const orderId = String(body.id);
+        if (!(await orderBelongsToTenant(event, tenantId, orderId))) return;
         const customer = isRecord(body.customer) ? body.customer : null;
         const customerId =
           customer && customer.id !== undefined && customer.id !== null
@@ -591,7 +643,9 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           body.fulfillment_status === "fulfilled" ||
           (Array.isArray(body.fulfillments) && body.fulfillments.length > 0);
         if (!isFulfilledPayload) return;
-        await deps.requests.handleOrderFulfilled(tenantId, String(body.id));
+        const orderId = String(body.id);
+        if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
+        await deps.requests.handleOrderFulfilled(tenantId, orderId);
       },
 
       "orders/cancelled": async (event) => {
@@ -603,7 +657,9 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           body.cancel_reason != null ||
           body.financial_status === "voided";
         if (!isCancelledPayload) return;
-        await deps.requests.handleOrderCancelled(tenantId, String(body.id));
+        const orderId = String(body.id);
+        if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
+        await deps.requests.handleOrderCancelled(tenantId, orderId);
       },
 
       "fulfillments/update": async (event) => {
@@ -612,7 +668,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (!body || body.shipment_status !== "delivered") return;
         const orderId =
           body.order_id !== undefined && body.order_id !== null ? String(body.order_id) : "";
-        if (!orderId) return;
+        if (!orderId || !(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
       },
 
@@ -622,7 +678,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (!body || body.status !== "delivered") return;
         const orderId =
           body.order_id !== undefined && body.order_id !== null ? String(body.order_id) : "";
-        if (!orderId) return;
+        if (!orderId || !(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
       },
 

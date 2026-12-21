@@ -1,6 +1,7 @@
 import type { MailProviderDispatch, MailProviderSendPayload } from "@archwayai/sender-port";
 import { randomUUID } from "node:crypto";
 import { signAwsV4Request } from "../domain/aws-sigv4.ts";
+import { isSingleEmailAddress } from "../domain/email.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { isRecord } from "../domain/policy.ts";
 import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
@@ -20,6 +21,17 @@ const RESERVED_HEADERS = new Set([
 
 function clean(value: string) {
   return value.replaceAll("\0", "").replace(/[\r\n]/g, "");
+}
+
+function addrSpec(value: string) {
+  if (!isSingleEmailAddress(value)) throw new Error("Invalid mail address");
+  return value;
+}
+
+function validateAddresses(payload: MailProviderSendPayload) {
+  addrSpec(payload.toEmail);
+  addrSpec(payload.fromEmail);
+  if (payload.replyTo) addrSpec(payload.replyTo);
 }
 
 function quotedName(name: string) {
@@ -82,6 +94,7 @@ export function createResendMailProvider(options: {
   return {
     provider: "resend",
     async sendRaw(payload) {
+      validateAddresses(payload);
       const body = JSON.stringify({
         from: `${quotedName(clean(payload.fromName))} <${clean(payload.fromEmail)}>`,
         to: [clean(payload.toEmail)],
@@ -133,6 +146,7 @@ function displayName(name: string) {
 }
 
 function rawMime(payload: MailProviderSendPayload, now: Date) {
+  validateAddresses(payload);
   const boundary = `reviews-${randomUUID()}`;
   const subject = clean(payload.subject);
   function part(type: string, content: string) {

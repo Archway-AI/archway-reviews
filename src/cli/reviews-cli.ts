@@ -29,6 +29,7 @@ import {
   validateReviewsConfigV1,
   type ReviewsConfigDocumentV1,
 } from "../domain/config-v1.ts";
+import { parseApiBaseUrl } from "../domain/base-url.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { auditReviewsPermissions, verifyReviewsAgentPack } from "./agent-pack.ts";
 
@@ -448,7 +449,7 @@ function remoteBaseUrl(
   env: Readonly<Record<string, string | undefined>>,
 ): string | undefined {
   const raw = stringFlag(flags, "url") ?? env.REVIEWS_URL;
-  return raw?.trim() ? raw.trim().replace(/\/+$/, "") : undefined;
+  return raw?.trim() ? parseApiBaseUrl(raw) : undefined;
 }
 
 function authHeaders(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
@@ -486,6 +487,8 @@ function mapHttpErrorToCli(status: number, body: unknown, compact: boolean): Cli
   return errorEnvelope(CLI_EXIT_CODES.VALIDATION_OR_AUDIT, code, message, compact, { details });
 }
 
+const CLI_FETCH_TIMEOUT_MS = 15_000;
+
 async function fetchJson(
   fetchImpl: typeof fetch,
   url: string,
@@ -494,7 +497,11 @@ async function fetchJson(
 ): Promise<{ ok: true; body: unknown; response: Response } | { ok: false; result: CliResult }> {
   let response: Response;
   try {
-    response = await fetchImpl(url, init);
+    response = await fetchImpl(url, {
+      ...init,
+      redirect: "error",
+      signal: AbortSignal.timeout(CLI_FETCH_TIMEOUT_MS),
+    });
   } catch (error) {
     return {
       ok: false,
@@ -680,6 +687,20 @@ export async function runReviewsCli(
   }
 
   const [cmd, sub, arg1] = parsed.positionals;
+  if (cmd === "config") {
+    try {
+      remoteBaseUrl(parsed.flags, env);
+    } catch (error) {
+      return finish(
+        errorEnvelope(
+          CLI_EXIT_CODES.DRIFT_OR_USAGE,
+          "INVALID_ARGUMENTS",
+          error instanceof Error ? error.message : "Invalid API base URL",
+          compact,
+        ),
+      );
+    }
+  }
 
   if (cmd === "permissions" && sub === "audit") {
     if (!arg1) {
@@ -1337,7 +1358,19 @@ export async function handleStdioMcpRequest(
     };
   }
   const params = isPlainObject(rawReq.params) ? rawReq.params : {};
-  const baseUrl = env.REVIEWS_URL?.trim() ? env.REVIEWS_URL.trim().replace(/\/+$/, "") : undefined;
+  let baseUrl: string | undefined;
+  try {
+    baseUrl = env.REVIEWS_URL?.trim() ? parseApiBaseUrl(env.REVIEWS_URL) : undefined;
+  } catch (error) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: {
+        code: -32603,
+        message: error instanceof Error ? error.message : "Invalid REVIEWS_URL",
+      },
+    };
+  }
   const statePath = env.REVIEWS_CONFIG_FILE?.trim() || undefined;
   const remote = baseUrl ? { fetchImpl, baseUrl, env } : undefined;
 

@@ -1,4 +1,8 @@
+import { cancelBody, readBoundedJson } from "./bounded-response.ts";
 import type { RatingSyncServiceDeps } from "./rating-sync.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
+
+const MAX_PURGE_RESPONSE_BYTES = 1024 * 1024;
 
 export type CdnPurgeConfig = (
   | { readonly provider: "cloudflare"; readonly zoneId: string; readonly apiToken: string }
@@ -39,9 +43,9 @@ export function createCdnPurgeAdapter(config: CdnPurgeAdapterDeps) {
   validateCdnPurgeConfig(config);
   const fetchImpl = config.fetchImpl ?? fetch;
   const cf = config.provider === "cloudflare";
-  const endpoint = (
-    config.endpoint ?? (cf ? "https://api.cloudflare.com/client/v4" : "https://api.fastly.com")
-  ).replace(/\/+$/, "");
+  const endpoint = trimTrailingSlashes(
+    config.endpoint ?? (cf ? "https://api.cloudflare.com/client/v4" : "https://api.fastly.com"),
+  );
   const url = cf
     ? `${endpoint}/zones/${config.zoneId}/purge_cache`
     : `${endpoint}/service/${config.serviceId}/purge`;
@@ -78,10 +82,13 @@ export function createCdnPurgeAdapter(config: CdnPurgeAdapterDeps) {
       } catch {
         throw new Error(`${config.provider} purge request failed`);
       }
-      if (!response.ok)
+      if (!response.ok) {
+        await cancelBody(response);
         throw new Error(`${config.provider} purge returned HTTP ${response.status}`);
-      if (cf) {
-        const body: unknown = await response.json().catch(() => null);
+      }
+      if (!cf) await cancelBody(response);
+      else {
+        const body = await readBoundedJson(response, MAX_PURGE_RESPONSE_BYTES);
         if (!body || typeof body !== "object" || !("success" in body) || body.success !== true)
           throw new Error("Cloudflare purge was not confirmed");
       }

@@ -1,3 +1,4 @@
+import { trimTrailingSlashes } from "./base-url.ts";
 export const CONSOLE_APP_SCHEMA_ID = "archway.console-app.v1";
 
 export const CONSOLE_APP_CATEGORIES = [
@@ -213,7 +214,7 @@ function parseCanonicalUrl(raw: unknown, allowLoopbackHttp: boolean): URL | null
 }
 
 function endpointBase(url: URL): string {
-  const path = url.pathname.replace(/\/+$/, "");
+  const path = trimTrailingSlashes(url.pathname);
   return path ? `${url.origin}${path}` : url.origin;
 }
 

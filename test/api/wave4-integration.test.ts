@@ -62,6 +62,7 @@ describe("Wave 4 unified router, MCP, Shopify checkout attribution and GDPR Q&A 
     try {
       const config = parseRuntimeConfig(baseEnv);
       const deps = composeReviewsApp(w.pool, config, w.clock, {
+        confirmOrderOwnership: async () => true,
         aiSummarizeProvider: async (reviews) => ({
           modelId: "test-balanced-model",
           summaryText: `Customers across ${reviews.length} reviews praise quality while noting minor shipping delays.`,

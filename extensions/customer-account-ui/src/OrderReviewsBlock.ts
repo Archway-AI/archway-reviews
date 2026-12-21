@@ -41,16 +41,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const CANONICAL_API_ORIGIN = "https://api.reviews.archwayai.com";
+
 function apiBaseUrlFor(
   apiBaseUrl: string,
   allowLocalhost: boolean,
   allowedOrigins: readonly string[] | undefined,
 ): URL | null {
-  const url = new URL(apiBaseUrl);
+  let url: URL;
+  try {
+    url = new URL(apiBaseUrl);
+  } catch {
+    return null;
+  }
   const local = allowLocalhost && url.protocol === "http:" && url.hostname === "localhost";
   if ((!local && url.protocol !== "https:") || url.username || url.password) return null;
   if (url.search || url.hash) return null;
-  if (allowedOrigins && !allowedOrigins.includes(url.origin)) return null;
+  if (!(allowedOrigins ?? (local ? [url.origin] : [CANONICAL_API_ORIGIN])).includes(url.origin)) {
+    return null;
+  }
   return url;
 }
 
@@ -235,7 +244,10 @@ async function getSessionTokenBounded(budgetMs: number): Promise<string | null> 
   }
 }
 
-export default function orderReviewsBlock(options?: { readonly budgetMs?: number }) {
+export default function orderReviewsBlock(options?: {
+  readonly budgetMs?: number;
+  readonly allowedOrigins?: readonly string[];
+}) {
   const budgetMs = Math.min(options?.budgetMs ?? ORDER_REVIEWS_BUDGET_MS, ORDER_REVIEWS_BUDGET_MS);
   let revision = 0;
   async function refresh(current: number) {
@@ -258,6 +270,7 @@ export default function orderReviewsBlock(options?: { readonly budgetMs?: number
       sessionToken,
       orderId: orderId.replace("gid://shopify/Order/", ""),
       timeoutMs: remainingMs,
+      ...(options?.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}),
     });
     if (current !== revision) return;
     document.body.replaceChildren(

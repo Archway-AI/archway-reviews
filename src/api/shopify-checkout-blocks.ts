@@ -8,6 +8,7 @@ import { ReviewError } from "../domain/errors.ts";
 import { verifyShopifySessionToken } from "../domain/shopify-session-token.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import { resolveInstalledShopifyTenant } from "../store/checkout-cro.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export interface ShopifyCheckoutBlocksHandlerDeps {
   cro: CheckoutCroService;
@@ -61,7 +62,7 @@ export function createShopifyCheckoutBlocksHandler(deps: ShopifyCheckoutBlocksHa
     const respond = (status: number, body: unknown) => Response.json(body, { status, headers });
     const unauthorized = () => respond(401, { error: "unauthorized" });
     if (
-      new URL(request.url).pathname.replace(/\/+$/, "") !== "/v1/checkout-blocks/shopify-render" ||
+      trimTrailingSlashes(new URL(request.url).pathname) !== "/v1/checkout-blocks/shopify-render" ||
       (request.method !== "POST" && request.method !== "OPTIONS")
     ) {
       return respond(404, { error: "not_found" });

@@ -14,7 +14,8 @@ import pg from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as requestStore from "../../src/store/requests.ts";
 import { verifyCollectionLinkToken } from "../../src/domain/collection-link.ts";
-import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { emailHmac } from "../../src/domain/email.ts";
+import { derivedKeyring, encryptTenantText } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
 import { receiveEmailOptOut } from "../../src/service/email-opt-out.ts";
@@ -844,6 +845,69 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     w.clock.advance(8 * DAY);
     await requests.processDueJobs("after-unsubscribe");
     expect(capture.sent).toHaveLength(2);
+  });
+
+  it("stores no address for a multi-recipient or display-name order email", async () => {
+    const { id: tenantId } = await w.tenant();
+    const requests = hardeningRequests(new CaptureMailProvider());
+    const malformed = [
+      "a@example.com,b@example.com",
+      "Eve <eve@example.com>",
+      "eve@example.com\r\nBcc: x@example.com",
+    ];
+    for (const [i, email] of malformed.entries()) {
+      await requests.recordOrderCreated(tenantId, {
+        orderId: `bad-${i}`,
+        email,
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [],
+      });
+    }
+    await seedDelivered(requests, tenantId, "good", "  Good@Example.com ");
+    const { rows } = await w.pool.query<{
+      orderId: string;
+      emailHmac: string | null;
+      enc: string | null;
+    }>(
+      `select order_id as "orderId", email_hmac as "emailHmac", recipient_email_enc as enc
+       from review_request_order where tenant_id = $1 order by order_id`,
+      [tenantId],
+    );
+    expect(rows.filter((r) => r.orderId.startsWith("bad-"))).toEqual(
+      malformed.map((_, i) => ({ orderId: `bad-${i}`, emailHmac: null, enc: null })),
+    );
+    const good = rows.find((r) => r.orderId === "good");
+    expect(good?.emailHmac).toEqual(expect.any(String));
+    expect(good?.enc).toEqual(expect.any(String));
+  });
+
+  it("never hands a stored multi-recipient address to the invitation sender", async () => {
+    const { id: tenantId } = await w.tenant();
+    await enableRequests(tenantId);
+    const capture = new CaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    const email = "a@example.com,b@example.com";
+    const hashed = emailHmac(hardeningKeyring, tenantId, email);
+    const encrypted = encryptTenantText(hardeningKeyring, tenantId, "order_pii", email);
+    await requestStore.upsertRequestOrder(w.pool, {
+      tenantId,
+      orderId: "smuggled",
+      customerId: "buyer",
+      emailHmac: hashed.hmac,
+      emailKeyId: hashed.keyId,
+      recipientEmailEnc: encrypted.ciphertext,
+      recipientEmailEncKeyId: encrypted.keyId,
+      authorDisplayName: null,
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [{ lineItemId: "li-1", productId: "prod-1", title: "Book", imageUrl: null }],
+      now: w.clock.now(),
+    });
+    await requests.handleFulfillmentDelivered(tenantId, "smuggled");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("smuggled-worker");
+    expect(capture.sent).toHaveLength(0);
   });
 
   it("does not retarget a scheduled invitation to a replacement address", async () => {

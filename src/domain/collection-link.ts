@@ -101,9 +101,11 @@ export function verifyCollectionLinkToken(
     return { ok: false, error: "invalid_claims" };
   }
 
+  if (parsed.exp <= nowSec) return { ok: false, error: "expired_token" };
+
   let key: Uint8Array;
   try {
-    key = keyring.tenantKey(parsed.t, parsed.k, "collection_link");
+    key = keyring.tenantKey(parsed.t, parsed.k, "collection_link", { cache: false });
   } catch {
     return { ok: false, error: "unknown_key" };
   }
@@ -114,8 +116,7 @@ export function verifyCollectionLinkToken(
   if (a.length !== b.length || !timingSafeEqual(a, b)) {
     return { ok: false, error: "invalid_signature" };
   }
-  if (parsed.exp <= nowSec) return { ok: false, error: "expired_token" };
-
+  keyring.rememberTenantKey?.(parsed.t, parsed.k, "collection_link", key);
   return {
     ok: true,
     tenantId: parsed.t,

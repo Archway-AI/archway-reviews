@@ -30,6 +30,7 @@ import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
 import { IMPORT_FORMATS, isImportFormat, runImport } from "./admin-moderation.ts";
 import { requireProfileCapabilities, type AdminAuthContext } from "./admin-profile.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 export interface McpToolDefinition {
   readonly name: string;
@@ -1160,7 +1161,7 @@ export function createMcpHttpHandler(deps: {
     if (!auth) return respond(401, { error: "unauthorized" });
 
     const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "");
+    const path = trimTrailingSlashes(url.pathname);
 
     if (request.method === "GET" && path === "/v1/mcp/tools") {
       try {

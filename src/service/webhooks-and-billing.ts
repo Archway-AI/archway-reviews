@@ -53,6 +53,7 @@ import {
   selectPinnedIp,
   type PinnedHttpsTransport,
 } from "./pinned-https.ts";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 /** Key purpose for endpoint signing secrets stored encrypted at rest via tenant keyring. */
 export const OUTBOUND_WEBHOOK_SECRET_PURPOSE: KeyPurpose = "outbound_webhook_secret";
@@ -569,9 +570,8 @@ export function createShopifyBillingProvider(deps: {
 export function createMemoryBillingProvider(
   options: { readonly confirmationBaseUrl?: string } = {},
 ): BillingProvider & { readonly requests: CreateSubscriptionRequest[] } {
-  const base = (options.confirmationBaseUrl ?? "https://billing.invalid/confirm").replace(
-    /\/+$/,
-    "",
+  const base = trimTrailingSlashes(
+    options.confirmationBaseUrl ?? "https://billing.invalid/confirm",
   );
   const requests: CreateSubscriptionRequest[] = [];
   return {

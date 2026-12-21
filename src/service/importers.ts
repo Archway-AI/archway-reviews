@@ -1,7 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import type pg from "pg";
-import { bodyHash, parseReviewContent, type ReviewContent } from "../domain/content.ts";
+import {
+  bodyHash,
+  hasControlChars,
+  parseAuthorDisplayName,
+  parseReviewContent,
+  type ReviewContent,
+} from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
@@ -35,6 +41,7 @@ import {
   streamReviewsIoCsv,
 } from "../domain/importers-expanded.ts";
 import type { Keyring } from "../domain/keyring.ts";
+import { lintMerchantReply } from "../domain/reply-lint.ts";
 import { publicationTransition, type PublicationState } from "../domain/publication.ts";
 import {
   runScreening,
@@ -134,6 +141,16 @@ export function csvImportHashes(
     fileHash: sha256Hex(csvText),
     legacyFileHashes: [sha256Hex(`${CSV_IMPORT_FORMATS[format].hashScope}:${csvText}`)],
   };
+}
+
+const MAX_REPLY_CHARS = 5000;
+
+function isImportableReply(reply: string): boolean {
+  return (
+    reply.length <= MAX_REPLY_CHARS &&
+    !hasControlChars(reply, true) &&
+    lintMerchantReply(reply).clean
+  );
 }
 
 export interface CsvStreamImportInput {
@@ -335,21 +352,25 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       const candidateKeySet = new Set<string>();
       const refMap = new Map<string, { source: string; sourceId: string }>();
 
-      for (const row of slice) {
+      for (const sliceRow of slice) {
         const i = total++;
         if (i % IMPORT_ROWS_PER_TICK === 0) await setImmediate();
         const parsedContent = parseReviewContent({
-          title: row.title,
-          body: row.body,
-          rating: row.rating,
+          title: sliceRow.title,
+          body: sliceRow.body,
+          rating: sliceRow.rating,
         });
-        if (!parsedContent.ok) {
+        const parsedName = parseAuthorDisplayName(sliceRow.authorName);
+        const replyBody = sliceRow.replyBody?.trim() || null;
+        const replyOk = replyBody === null || isImportableReply(replyBody);
+        if (!parsedContent.ok || !parsedName.ok || !replyOk) {
           unmappedCount++;
           if (unmapped.length < MAX_IMPORT_REPORT_DETAILS) {
             unmapped.push({ rowIndex: i, reason: "invalid_content" });
           }
           continue;
         }
+        const row: NormalizedImportRow = { ...sliceRow, authorName: parsedName.value, replyBody };
 
         for (const mediaUrl of row.imageUrls) {
           const check = validateHttpsMediaUrl(mediaUrl);

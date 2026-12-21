@@ -14,8 +14,21 @@ export type KeyPurpose =
 export interface Keyring {
   /** The key id new values are made with for this tenant. A tenant can rotate alone. */
   currentKeyId(tenantId: string): string;
-  /** Throws when the key id is not held. */
-  tenantKey(tenantId: string, keyId: string, purpose: KeyPurpose): Uint8Array;
+  /**
+   * Throws when the key id is not held. A key is cached for reuse unless `cache` is false, which
+   * a caller holding an unauthenticated tenant id must pass so it cannot evict real tenants' keys.
+   */
+  tenantKey(
+    tenantId: string,
+    keyId: string,
+    purpose: KeyPurpose,
+    options?: { readonly cache?: boolean },
+  ): Uint8Array;
+  /**
+   * Admits a key already derived with `cache: false` into the reuse cache. Call it only after the
+   * key has authenticated a value, so unauthenticated input never reaches the cache.
+   */
+  rememberTenantKey?(tenantId: string, keyId: string, purpose: KeyPurpose, key: Uint8Array): void;
   /** Every key id held, current and retired, so a value made under an old key can still be matched. */
   readonly keyIds: () => readonly string[];
 }
@@ -53,10 +66,17 @@ export function derivedKeyring(
   }
   const derivedCache = new Map<string, Uint8Array>();
   const heldKeyIds = Object.freeze(Object.keys(immutableMasters));
+  function cacheDerived(cacheKey: string, derived: Uint8Array): void {
+    if (derivedCache.size >= MAX_CACHED_KEYS) {
+      const oldest = derivedCache.keys().next().value;
+      if (oldest !== undefined) derivedCache.delete(oldest);
+    }
+    derivedCache.set(cacheKey, derived);
+  }
   return {
     currentKeyId: (tenantId) => overrides[keyringTenant(tenantId)] ?? currentKeyId,
     keyIds: () => heldKeyIds,
-    tenantKey(rawTenantId, keyId, purpose) {
+    tenantKey(rawTenantId, keyId, purpose, derive) {
       const tenantId = keyringTenant(rawTenantId);
       const master = immutableMasters[keyId];
       if (!master) throw new Error(`unknown key id: ${keyId}`);
@@ -78,12 +98,14 @@ export function derivedKeyring(
           32,
         ),
       );
-      if (derivedCache.size >= MAX_CACHED_KEYS) {
-        const oldest = derivedCache.keys().next().value;
-        if (oldest !== undefined) derivedCache.delete(oldest);
-      }
-      derivedCache.set(cacheKey, derived);
+      if (derive?.cache === false) return derived;
+      cacheDerived(cacheKey, derived);
       return derived.slice();
+    },
+    rememberTenantKey(rawTenantId, keyId, purpose, key) {
+      if (!(keyId in immutableMasters)) return;
+      const cacheKey = `${keyId}\0${purpose}\0${keyringTenant(rawTenantId)}`;
+      if (!derivedCache.has(cacheKey)) cacheDerived(cacheKey, key.slice());
     },
   };
 }

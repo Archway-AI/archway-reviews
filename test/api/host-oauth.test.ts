@@ -87,8 +87,10 @@ function fixture({
       currentAppInstallation: { accessScopes: [{ handle: "read_orders" }] },
     },
   }));
+  const validateHmac = vi.fn(async (_query: URLSearchParams) => true);
   const api = {
     auth: { begin, callback },
+    utils: { validateHmac },
     clients: {
       Graphql: class {
         request = graphql;
@@ -168,6 +170,7 @@ function fixture({
     handler,
     begin,
     callback,
+    validateHmac,
     graphql,
     query,
     queryTenant,
@@ -225,6 +228,31 @@ describe("standalone host OAuth", () => {
     }
     expect(callback).not.toHaveBeenCalled();
     expect(queryTenant).not.toHaveBeenCalled();
+  });
+
+  it("verifies the host signature on the callback before any database read", async () => {
+    const { install, finish, callback, validateHmac, queryTenant, query, pool } = fixture({
+      priorState: "installed",
+    });
+    const cookie = cookieFor(await install());
+    validateHmac.mockResolvedValueOnce(false);
+    const forged = await finish(cookie);
+    expect(forged.status).toBe(401);
+    expect(await forged.json()).toEqual({ error: "invalid_callback" });
+    validateHmac.mockRejectedValueOnce(new Error("Query does not contain an HMAC value."));
+    const missing = await finish(cookie);
+    expect(missing.status).toBe(401);
+    expect(await missing.json()).toEqual({ error: "invalid_callback" });
+    expect(callback).not.toHaveBeenCalled();
+    expect(queryTenant).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+    expect(pool.connect).not.toHaveBeenCalled();
+
+    const accepted = await finish(cookie);
+    expect(accepted.status).toBe(200);
+    expect(validateHmac).toHaveBeenCalledTimes(3);
+    expect(validateHmac.mock.calls[2]?.[0]?.get("code")).toBe("fake-code");
+    expect(queryTenant).toHaveBeenCalled();
   });
 
   it.each([
