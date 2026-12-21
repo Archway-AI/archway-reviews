@@ -2450,5 +2450,28 @@ describe("sample data: checkout configuration", () => {
       expectedRevision: validatedExport.revision!,
     });
     expect(dry.dry_run).toBe(true);
+
+    // RC-4b compatibility: Studio accepts "campaigns" in both profile and config-v1 request policy.
+    const campaignsDoc = {
+      ...afterExport.config,
+      resources: {
+        ...afterExport.config.resources,
+        request_policy: {
+          ...afterExport.config.resources.request_policy,
+          sender_adapter: "campaigns",
+        },
+      },
+    };
+    const campaignsValidated = await client.validateConfigV1(campaignsDoc);
+    expect(campaignsValidated.valid).toBe(true);
+    const campaignsPlan = await client.diffConfigV1(campaignsDoc);
+    const campaignsApplied = await client.applyConfigV1({
+      config: campaignsDoc,
+      dryRun: false,
+      expectedRevision: campaignsPlan.base_revision,
+      planHash: campaignsPlan.plan_hash,
+    });
+    expect(campaignsApplied.applied).toBe(true);
+    expect((await client.exportProfile()).profile.requestPolicy.senderAdapter).toBe("campaigns");
   });
 });

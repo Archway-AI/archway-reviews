@@ -148,6 +148,7 @@ function ExcludedProductsField(props: {
 
 const SENDER_OPTIONS = [
   { value: "capture", label: "Capture only (no email leaves the system)" },
+  { value: "campaigns", label: "Archway Campaigns" },
   { value: "ses_tenant", label: "Amazon SES" },
   { value: "resend", label: "Resend" },
   { value: "klaviyo_event", label: "Klaviyo event" },

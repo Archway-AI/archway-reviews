@@ -1244,7 +1244,9 @@ export function composeReviewsApp(
   const syndicationFeed = createSyndicationFeedService({ pool, clock, getEntitlements });
   const setupStatus = createSetupStatusService({
     pool,
-    ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider.provider } : {}),
+    ...(effectiveMailProvider
+      ? { mailProvider: expectedSenderAdapter ?? effectiveMailProvider.provider }
+      : {}),
   });
   const retailSyndicationDelivery = createRetailSyndicationDeliveryService({
     ...common,

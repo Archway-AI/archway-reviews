@@ -1454,6 +1454,9 @@ it.each([
       await deps.requests.handleFulfillmentDelivered(tenant.id, "ord-cap-1");
       await deps.requests.processDueJobs("w-1", 10);
       expect(fetchSpy).toHaveBeenCalledTimes(0);
+      await expect(deps.setupStatus?.setupStatus(tenant.id)).resolves.toMatchObject({
+        requests: { senderAdapter: "capture", senderConfigured: false },
+      });
 
       const { reviewId } = await deps.core.submitReview(
         tenant.id,
@@ -1508,6 +1511,9 @@ it.each([
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       await expect(deps.requests.healthCard(tenant.id)).resolves.toMatchObject({
         byState: { sent: 1 },
+      });
+      await expect(deps.setupStatus?.setupStatus(tenant.id)).resolves.toMatchObject({
+        requests: { senderAdapter: adapter, senderConfigured: true },
       });
 
       if (adapter === "campaigns") {

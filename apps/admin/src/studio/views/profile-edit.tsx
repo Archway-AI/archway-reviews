@@ -71,6 +71,7 @@ const VALUE_LABELS: Readonly<Record<string, string>> = {
   subscribed_only: "Subscribed customers only",
   existing_customer_optout: "Existing customers unless they opt out",
   capture: "Capture only (no email leaves the system)",
+  campaigns: "Archway Campaigns",
   ses_tenant: "Amazon SES",
   resend: "Resend",
   klaviyo_event: "Klaviyo event",
