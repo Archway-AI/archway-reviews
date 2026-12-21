@@ -126,6 +126,30 @@ import { createPrimaryRateLimit, startHttpCluster } from "./http-cluster.ts";
 const GRANT_GONE: ReadonlySet<RefreshError> = new Set(["no_token", "refresh_token_expired"]);
 const MAX_BODY = 12 * 1024 * 1024;
 const MAX_JSON_BODY = 1024 * 1024;
+const SHUTDOWN_DRAIN_MS = 20_000;
+
+class PayloadTooLargeError extends Error {
+  override readonly name = "PayloadTooLargeError";
+  constructor() {
+    super("payload_too_large");
+  }
+}
+
+function byteCappedRequestBody(req: IncomingMessage, maxBytes: number): ReadableStream<Uint8Array> {
+  let seen = 0;
+  return pausedRequestBody(req).pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        seen += chunk.byteLength;
+        if (seen > maxBytes) {
+          controller.error(new PayloadTooLargeError());
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+}
 
 let hostFetchRouter: ReturnType<typeof createFetchRouter> | undefined;
 const commerceAdminOrigin = new AsyncLocalStorage<string>();
@@ -289,14 +313,25 @@ async function toRequest(
     resolveClientIp(req.socket.remoteAddress, headers.get("x-forwarded-for"), trustProxyHops),
   );
   async function tooLarge() {
-    if (!req.readableEnded) {
-      const ended = once(req, "end", { signal: AbortSignal.timeout(1000) });
+    const rawLen = headers.get("content-length");
+    const declared = rawLen !== null ? Number(rawLen) : Number.NaN;
+    if (
+      !req.readableEnded &&
+      (rawLen === null || (Number.isFinite(declared) && declared <= MAX_VIDEO_BYTES))
+    ) {
+      const ended = once(req, "end", { signal: AbortSignal.timeout(200) });
       req.resume();
       await ended.catch(() => undefined);
     }
     return new Response(null, { status: 413, headers: { connection: "close" } });
   }
   const method = req.method ?? "GET";
+  if (method === "GET" || method === "HEAD") {
+    if (!declaresNoBody(req) && headers.get("content-length") !== "0") {
+      return new Response(null, { status: 400, headers: { connection: "close" } });
+    }
+    return new Request(origin + path, { method, headers });
+  }
   if (method === "POST" && isMediaUploadPath(pathname)) {
     if (Number(headers.get("content-length")) > MAX_VIDEO_BYTES) return tooLarge();
     return new Request(origin + path, {
@@ -306,12 +341,19 @@ async function toRequest(
       duplex: "half",
     } as RequestInit);
   }
-  const maxBody =
-    isLargeBodyRoute(pathname) && presentsWellFormedAdminCredential(headers, now)
-      ? MAX_BODY
-      : MAX_JSON_BODY;
+  const largeAdminRoute =
+    isLargeBodyRoute(pathname) && presentsWellFormedAdminCredential(headers, now);
+  const maxBody = largeAdminRoute ? MAX_BODY : MAX_JSON_BODY;
   if (Number(headers.get("content-length")) > maxBody) return tooLarge();
-  if (declaresNoBody(req)) return new Request(origin + path, { method, headers });
+  if (largeAdminRoute) {
+    // Stream large admin/MCP/import payloads lazily so rate limits and auth run before buffering.
+    return new Request(origin + path, {
+      method,
+      headers,
+      body: byteCappedRequestBody(req, maxBody),
+      duplex: "half",
+    } as RequestInit);
+  }
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -319,7 +361,6 @@ async function toRequest(
     if (size > maxBody) return tooLarge();
     chunks.push(chunk);
   }
-  if (size && (method === "GET" || method === "HEAD")) return new Response(null, { status: 400 });
   return new Request(origin + path, {
     method,
     headers,
@@ -351,6 +392,31 @@ export function createNodeReviewsServer(deps: ServerDeps) {
   const app = createReviewsAppHandler(deps);
   const metadata = createProtectedResourceHandler(deps.protectedResource);
   const origin = new URL(deps.protectedResource.resourceUrl).origin;
+  const readyCacheTtlMs = deps.readyCacheTtlMs ?? 0;
+  let readyCache: { readonly ok: boolean; readonly expiresAt: number } | null = null;
+  let readyInFlight: Promise<boolean> | null = null;
+  async function probeReady(): Promise<boolean> {
+    const nowMs = Date.now();
+    if (readyCacheTtlMs > 0 && readyCache && nowMs < readyCache.expiresAt) return readyCache.ok;
+    if (readyInFlight) return readyInFlight;
+    const probe = deps.pool
+      .query("SELECT 1")
+      .then(() => {
+        if (readyCacheTtlMs > 0) readyCache = { ok: true, expiresAt: Date.now() + readyCacheTtlMs };
+        return true;
+      })
+      .catch(() => {
+        if (readyCacheTtlMs > 0) {
+          readyCache = { ok: false, expiresAt: Date.now() + Math.min(readyCacheTtlMs, 500) };
+        }
+        return false;
+      })
+      .finally(() => {
+        if (readyInFlight === probe) readyInFlight = null;
+      });
+    readyInFlight = probe;
+    return probe;
+  }
   async function dispatch(request: Request, path: string) {
     if (request.method === "OPTIONS" && isPublicStorefrontRead(path)) {
       return new Response(null, {
@@ -367,15 +433,11 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     }
     if (path === "/.well-known/oauth-protected-resource") return metadata(request);
     if (request.method === "GET" && (path === "/readyz" || path === "/api/ready")) {
-      try {
-        await deps.pool.query("SELECT 1");
-        return Response.json({ ok: true }, { headers: { "cache-control": "no-store" } });
-      } catch {
-        return Response.json(
-          { ok: false },
-          { status: 503, headers: { "cache-control": "no-store" } },
-        );
-      }
+      const ok = await probeReady();
+      return Response.json(
+        { ok },
+        { status: ok ? 200 : 503, headers: { "cache-control": "no-store" } },
+      );
     }
     return app(request);
   }
@@ -399,10 +461,25 @@ export function createNodeReviewsServer(deps: ServerDeps) {
   }
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const input = await toRequest(req, origin, deps.clock.now(), deps.trustProxyHops);
-    const { path, response, allowAnyOrigin } =
-      input instanceof Request
-        ? await route(input)
-        : { path: "", response: input, allowAnyOrigin: false };
+    let routed: { path: string; response: Response; allowAnyOrigin: boolean };
+    if (input instanceof Request) {
+      try {
+        routed = await route(input);
+      } catch (error) {
+        if (error instanceof Error && error.name === "PayloadTooLargeError") {
+          routed = {
+            path: "",
+            response: new Response(null, { status: 413, headers: { connection: "close" } }),
+            allowAnyOrigin: false,
+          };
+        } else {
+          throw error;
+        }
+      }
+    } else {
+      routed = { path: "", response: input, allowAnyOrigin: false };
+    }
+    const { path, response, allowAnyOrigin } = routed;
     const unreadStream = !req.readableEnded && !(input instanceof Request && declaresNoBody(req));
     res.statusCode = response.status;
     response.headers.forEach((value, name) => res.setHeader(name, value));
@@ -422,18 +499,20 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     }
     const cookies = response.headers.getSetCookie();
     if (cookies.length) res.setHeader("set-cookie", cookies);
+    const declaredLen = Number(req.headers["content-length"]);
     if (
       unreadStream &&
       response.status >= 400 &&
       input instanceof Request &&
       input.body &&
       !input.body.locked &&
-      Number(req.headers["content-length"]) <= MAX_VIDEO_BYTES
+      Number.isFinite(declaredLen) &&
+      declaredLen <= MAX_BODY
     ) {
-      // Send the rejection now, then discard in-flight upload bytes before closing the socket.
+      // Send the rejection now, then briefly drain loopback/small in-flight bytes before closing.
       res.flushHeaders();
       await input.body
-        .pipeTo(new WritableStream(), { signal: AbortSignal.timeout(1000), preventCancel: true })
+        .pipeTo(new WritableStream(), { signal: AbortSignal.timeout(150), preventCancel: true })
         .catch(() => undefined);
     }
     if (!response.body) res.end();
@@ -465,9 +544,15 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     async close() {
       if (server.listening) {
         server.closeIdleConnections();
-        await new Promise<void>((resolve, reject) =>
-          server.close((err) => (err ? reject(err) : resolve())),
-        );
+        const force = setTimeout(() => server.closeAllConnections(), SHUTDOWN_DRAIN_MS);
+        force.unref();
+        try {
+          await new Promise<void>((resolve, reject) =>
+            server.close((err) => (err ? reject(err) : resolve())),
+          );
+        } finally {
+          clearTimeout(force);
+        }
       }
     },
   };
@@ -1318,6 +1403,7 @@ export function composeReviewsApp(
     checkoutRenderRateLimitPerMinute: config.checkoutRenderRateLimitPerMinute,
     publicWriteIpRateLimitPerMinute: config.publicWriteIpRateLimitPerMinute,
     getMediaBlob: storage.getMediaBlob,
+    ...("getMediaBlobStream" in storage ? { getMediaBlobStream: storage.getMediaBlobStream } : {}),
     publicBaseUrl: appBaseUrl,
     ...aiProviders,
     ...(shopify
@@ -1355,6 +1441,7 @@ export function composeReviewsApp(
     },
     ...(commerce
       ? {
+          commerceCheckoutSigningSecret: commerce.clientSecret,
           async resolveCommerceCheckoutTenant(request: Request) {
             const clientId = request.headers.get("x-archway-client-id")?.trim();
             const orgId = request.headers.get("x-archway-org-id")?.trim();
@@ -1530,6 +1617,11 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
   const pool = new pg.Pool({
     connectionString: config.databaseUrl,
     connectionTimeoutMillis: 5000,
+    idleTimeoutMillis: 30_000,
+    statement_timeout: 8_000,
+    query_timeout: 10_000,
+    lock_timeout: 3_000,
+    idle_in_transaction_session_timeout: 15_000,
     max: config.databasePoolMax,
   });
   pool.on("error", () => console.error("Idle database connection failed"));
@@ -1539,7 +1631,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       ...(cluster.isWorker ? { sharedRateLimit: createPrimaryRateLimit() } : {}),
       ...adapters,
     });
-    const http = createNodeReviewsServer(deps);
+    const http = createNodeReviewsServer({ ...deps, readyCacheTtlMs: 2_000 });
     const mailConfigured = adapters.mailProvider ?? config.mail;
     const worker = config.backgroundWorker
       ? createReviewsWorkerRunner({
@@ -1622,8 +1714,11 @@ export async function startClusterFromEnv(
   const pool = new pg.Pool({
     connectionString: config.databaseUrl,
     connectionTimeoutMillis: 5000,
+    statement_timeout: 8_000,
+    query_timeout: 10_000,
     max: 1,
   });
+  pool.on("error", () => console.error("Cluster primary database connection failed"));
   try {
     await checkDatabaseRole(pool, config, adapters);
   } finally {

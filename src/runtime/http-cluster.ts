@@ -30,7 +30,7 @@ interface RateAnswer {
 export const MAX_PENDING_RATE_QUESTIONS = 1024;
 export const MAX_RATE_CHECKS = 8;
 const RATE_ANSWER_TIMEOUT_MS = 2_000;
-const MAX_LIMIT_PER_MINUTE = 100_000;
+const MAX_LIMIT_PER_MINUTE = 1_000_000;
 const MAX_RETRY_AFTER_SEC = 61;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -217,6 +217,20 @@ export async function startHttpCluster(options: HttpClusterOptions): Promise<Htt
     );
     worker.on("message", (message: unknown) => {
       if (!isRateQuestion(message) && !isRateAllQuestion(message)) {
+        if (
+          isRecord(message) &&
+          (message.type === "reviews.rate" || message.type === "reviews.rate.all") &&
+          isIntegerIn(message.id, 0, Number.MAX_SAFE_INTEGER)
+        ) {
+          const refused: RateAnswer = {
+            type: "reviews.rate.answer",
+            id: message.id,
+            allowed: false,
+            retryAfterSec: 1,
+          };
+          if (worker.isConnected()) worker.send(refused, ignoreSendError);
+          return;
+        }
         return options.onMessage?.(index, message);
       }
       const answer: RateAnswer = {

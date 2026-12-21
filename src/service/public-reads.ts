@@ -145,40 +145,63 @@ function formatRow(
 }
 
 export const PUBLIC_KEY_CACHE_TTL_MS = 60_000;
+const PUBLIC_KEY_PATTERN = /^pk_[A-Za-z0-9_-]{4,64}$/;
 
 export function createPublicReads(
   pool: pg.Pool,
   config: {
     /** How long a resolved key is served from memory. `0` reads the tenant on every call. */
     readonly cacheTtlMs?: number;
+    /** Optional short negative-cache TTL for unknown `pk_*` keys. Defaults to `0` (disabled). */
+    readonly negativeCacheTtlMs?: number;
     readonly now?: () => number;
     readonly videoProcessorConfigured?: boolean;
   } = {},
 ): PublicReads {
   const cacheTtlMs = config.cacheTtlMs ?? PUBLIC_KEY_CACHE_TTL_MS;
+  const negativeCacheTtlMs = config.negativeCacheTtlMs ?? 0;
   const now = config.now ?? Date.now;
   const videoProcessorConfigured = config.videoProcessorConfigured ?? false;
-  const keyToTenant = new Map<string, { readonly tenantId: string; readonly expiresAt: number }>();
+  const keyToTenant = new Map<
+    string,
+    { readonly tenantId: string | null; readonly expiresAt: number }
+  >();
+  const inFlight = new Map<string, Promise<string | null>>();
 
   return {
     async tenantForKey(publicKey) {
-      const cached = keyToTenant.get(publicKey);
-      if (cached !== undefined) {
-        keyToTenant.delete(publicKey);
-        if (now() < cached.expiresAt) {
-          keyToTenant.set(publicKey, cached);
-          return cached.tenantId;
+      if (!PUBLIC_KEY_PATTERN.test(publicKey)) return null;
+      const current = now();
+      if (cacheTtlMs > 0 || negativeCacheTtlMs > 0) {
+        const cached = keyToTenant.get(publicKey);
+        if (cached !== undefined) {
+          keyToTenant.delete(publicKey);
+          if (current < cached.expiresAt) {
+            keyToTenant.set(publicKey, cached);
+            return cached.tenantId;
+          }
         }
       }
-      const found = (await findActiveTenantByPublicKey(pool, publicKey))?.id ?? null;
-      if (found !== null && cacheTtlMs > 0) {
-        if (keyToTenant.size >= MAX_CACHED_PUBLIC_KEYS) {
-          const oldest = keyToTenant.keys().next().value;
-          if (oldest !== undefined) keyToTenant.delete(oldest);
+      const existing = inFlight.get(publicKey);
+      if (existing) return existing;
+      const lookup = (async () => {
+        const found = (await findActiveTenantByPublicKey(pool, publicKey))?.id ?? null;
+        const ttl = found !== null ? cacheTtlMs : negativeCacheTtlMs;
+        if (ttl > 0) {
+          if (keyToTenant.size >= MAX_CACHED_PUBLIC_KEYS) {
+            const oldest = keyToTenant.keys().next().value;
+            if (oldest !== undefined) keyToTenant.delete(oldest);
+          }
+          keyToTenant.set(publicKey, { tenantId: found, expiresAt: now() + ttl });
         }
-        keyToTenant.set(publicKey, { tenantId: found, expiresAt: now() + cacheTtlMs });
+        return found;
+      })();
+      inFlight.set(publicKey, lookup);
+      try {
+        return await lookup;
+      } finally {
+        if (inFlight.get(publicKey) === lookup) inFlight.delete(publicKey);
       }
-      return found;
     },
 
     async review(tenantId, reviewId, mediaUrlFor) {

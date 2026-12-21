@@ -127,6 +127,8 @@ export function createCheckoutBlocksHandler(
 export interface CommerceCheckoutBlocksHandlerDeps {
   readonly cro: CheckoutCroService;
   readonly resolveTenant: (request: Request) => Promise<CheckoutBlockTenantBinding | null>;
+  /** When configured, verifies HMAC before hitting Postgres via `resolveTenant`. */
+  readonly signingSecret?: string;
   readonly clock?: Clock;
   /** Maximum clock skew in seconds. Default 300. */
   readonly timestampToleranceSec?: number;
@@ -173,9 +175,6 @@ export function createCommerceCheckoutBlocksHandler(
       return respond(401, { error: "invalid_signature" });
     }
 
-    const binding = await deps.resolveTenant(request);
-    if (!binding) return respond(401, { error: "unauthorized" });
-
     const reader = request.body?.getReader();
     if (!reader) return respond(400, { error: "invalid_body" });
     const chunks: Uint8Array[] = [];
@@ -199,7 +198,19 @@ export function createCommerceCheckoutBlocksHandler(
     if (!size) return respond(400, { error: "invalid_body" });
 
     const rawBytes = Buffer.concat(chunks, size);
-    if (!verifyCheckoutBlockSignature(rawBytes, sig, binding.signingSecret, tsHeader)) {
+    if (deps.signingSecret !== undefined) {
+      if (!verifyCheckoutBlockSignature(rawBytes, sig, deps.signingSecret, tsHeader)) {
+        return respond(401, { error: "invalid_signature" });
+      }
+    }
+
+    const binding = await deps.resolveTenant(request);
+    if (!binding) return respond(401, { error: "unauthorized" });
+
+    if (
+      deps.signingSecret === undefined &&
+      !verifyCheckoutBlockSignature(rawBytes, sig, binding.signingSecret, tsHeader)
+    ) {
       return respond(401, { error: "invalid_signature" });
     }
 

@@ -18,6 +18,7 @@ export async function withTransaction<T>(
   beforeCommit?: () => void | Promise<void>,
 ): Promise<T> {
   const db = await pool.connect();
+  let rollbackError: unknown;
   try {
     await db.query("begin");
     const result = await fn(db);
@@ -25,10 +26,18 @@ export async function withTransaction<T>(
     await db.query("commit");
     return result;
   } catch (error) {
-    await db.query("rollback").catch(() => {});
+    try {
+      await db.query("rollback");
+    } catch (rbErr) {
+      rollbackError = rbErr;
+    }
     throw error;
   } finally {
-    db.release();
+    if (rollbackError !== undefined) {
+      db.release(rollbackError instanceof Error ? rollbackError : new Error("rollback_failed"));
+    } else {
+      db.release();
+    }
   }
 }
 
@@ -62,6 +71,7 @@ export async function withRepeatableReadTenantTransaction<T>(
   fn: (db: Db) => Promise<T>,
 ): Promise<T> {
   const db = await pool.connect();
+  let rollbackError: unknown;
   try {
     await db.query("begin isolation level repeatable read, read only");
     await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
@@ -69,10 +79,18 @@ export async function withRepeatableReadTenantTransaction<T>(
     await db.query("commit");
     return result;
   } catch (error) {
-    await db.query("rollback").catch(() => {});
+    try {
+      await db.query("rollback");
+    } catch (rbErr) {
+      rollbackError = rbErr;
+    }
     throw error;
   } finally {
-    db.release();
+    if (rollbackError !== undefined) {
+      db.release(rollbackError instanceof Error ? rollbackError : new Error("rollback_failed"));
+    } else {
+      db.release();
+    }
   }
 }
 

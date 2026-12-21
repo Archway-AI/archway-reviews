@@ -34,12 +34,79 @@ export type ResolveShopSession = (tenantId: string) => Promise<HostShopSession |
 export class HostAdapterError extends Error {
   readonly code: string;
   readonly details: unknown;
-  constructor(code: string, message: string, details?: unknown) {
+  readonly throttled: boolean;
+  readonly retryAfterMs: number | undefined;
+  constructor(
+    code: string,
+    message: string,
+    details?: unknown,
+    options?: { readonly throttled?: boolean; readonly retryAfterMs?: number },
+  ) {
     super(message);
     this.name = "HostAdapterError";
     this.code = code;
     this.details = details;
+    this.throttled = options?.throttled === true;
+    this.retryAfterMs = options?.retryAfterMs;
   }
+}
+
+const DEFAULT_THROTTLE_RETRY_MS = 5_000;
+const MIN_THROTTLE_RETRY_MS = 1_000;
+const MAX_THROTTLE_RETRY_MS = 300_000;
+
+function clampRetryAfterMs(ms: number): number {
+  if (!Number.isFinite(ms)) return DEFAULT_THROTTLE_RETRY_MS;
+  return Math.min(MAX_THROTTLE_RETRY_MS, Math.max(MIN_THROTTLE_RETRY_MS, Math.ceil(ms)));
+}
+
+function parseRetryAfterMs(header: string | null): number {
+  if (!header) return DEFAULT_THROTTLE_RETRY_MS;
+  const trimmed = header.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return clampRetryAfterMs(Number(trimmed) * 1000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return clampRetryAfterMs(dateMs - Date.now());
+  }
+  return DEFAULT_THROTTLE_RETRY_MS;
+}
+
+function parseGraphqlThrottleRetryMs(
+  errors: readonly unknown[],
+  extensions: unknown,
+): number | null {
+  const isThrottled = errors.some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const ext = (entry as { extensions?: { code?: unknown } }).extensions;
+    if (typeof ext?.code === "string" && ext.code.toUpperCase() === "THROTTLED") return true;
+    const msg = (entry as { message?: unknown }).message;
+    return typeof msg === "string" && /\bthrottled\b/i.test(msg);
+  });
+  if (!isThrottled) return null;
+  if (extensions && typeof extensions === "object") {
+    const cost = (extensions as { cost?: unknown }).cost;
+    if (cost && typeof cost === "object") {
+      const requested = (cost as { requestedQueryCost?: unknown }).requestedQueryCost;
+      const throttle = (cost as { throttleStatus?: unknown }).throttleStatus;
+      if (throttle && typeof throttle === "object") {
+        const currentlyAvailable = (throttle as { currentlyAvailable?: unknown })
+          .currentlyAvailable;
+        const restoreRate = (throttle as { restoreRate?: unknown }).restoreRate;
+        if (
+          typeof requested === "number" &&
+          typeof currentlyAvailable === "number" &&
+          typeof restoreRate === "number" &&
+          restoreRate > 0 &&
+          requested > currentlyAvailable
+        ) {
+          return clampRetryAfterMs(((requested - currentlyAvailable) / restoreRate) * 1000);
+        }
+      }
+    }
+  }
+  return DEFAULT_THROTTLE_RETRY_MS;
 }
 
 interface GraphqlUserError {
@@ -96,18 +163,32 @@ export async function postAdminGraphql<T>(
     body: JSON.stringify({ query, variables }),
   });
   if (!response.ok) {
+    const retryAfter =
+      response.status === 429 ? parseRetryAfterMs(response.headers.get("retry-after")) : undefined;
     await cancelBody(response);
-    throw new HostAdapterError("http_error", `Admin GraphQL returned HTTP ${response.status}`, {
-      status: response.status,
-    });
+    throw new HostAdapterError(
+      response.status === 429 ? "throttled" : "http_error",
+      `Admin GraphQL returned HTTP ${response.status}`,
+      {
+        status: response.status,
+        ...(retryAfter !== undefined ? { retryAfterMs: retryAfter } : {}),
+      },
+      retryAfter !== undefined ? { throttled: true, retryAfterMs: retryAfter } : undefined,
+    );
   }
   const parsed = await readBoundedJson(response, MAX_HOST_RESPONSE_BYTES);
   if (parsed === null || typeof parsed !== "object") {
     throw new HostAdapterError("invalid_response", "Admin GraphQL returned invalid JSON");
   }
-  const body = parsed as { data?: unknown; errors?: unknown };
+  const body = parsed as { data?: unknown; errors?: unknown; extensions?: unknown };
   if (Array.isArray(body.errors) && body.errors.length > 0) {
-    throw new HostAdapterError("graphql_errors", "Admin GraphQL returned errors", body.errors);
+    const retryAfterMs = parseGraphqlThrottleRetryMs(body.errors, body.extensions);
+    throw new HostAdapterError(
+      "graphql_errors",
+      "Admin GraphQL returned errors",
+      body.errors,
+      retryAfterMs !== null ? { throttled: true, retryAfterMs } : undefined,
+    );
   }
   if (!body.data || typeof body.data !== "object") {
     throw new HostAdapterError("invalid_response", "Admin GraphQL response has no data");

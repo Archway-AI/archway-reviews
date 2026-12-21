@@ -7,8 +7,9 @@ import type { ReviewsConfigService } from "../service/config-v1.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
-import type { GetMediaBlob } from "../service/media-storage.ts";
+import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
+import { createPublicReads } from "../service/public-reads.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
@@ -74,6 +75,8 @@ export interface ReviewsAppRouterDeps {
   readonly resolveCommerceCheckoutTenant?: (
     request: Request,
   ) => Promise<CheckoutBlockTenantBinding | null>;
+  /** Optional static Commerce signing secret; verifies HMAC before Postgres tenant lookup. */
+  readonly commerceCheckoutSigningSecret?: string;
   readonly webhooks?: Omit<WebhooksHandlerDeps, "requests" | "clock">;
   readonly hostOAuth?: ReturnType<typeof createHostOAuthHandler>;
   /** Enables `POST /v1/admin/reviews/:reviewId/replies`. */
@@ -141,12 +144,15 @@ export interface ReviewsAppRouterDeps {
     "pool" | "clock" | "incentives"
   >;
   readonly getMediaBlob?: GetMediaBlob;
+  readonly getMediaBlobStream?: GetMediaBlobStream;
   readonly publicBaseUrl?: string;
   readonly mediaCacheMaxAgeSec?: number;
   readonly videoProcessorConfigured?: boolean;
   readonly canUploadVideo?: (tenantId: string) => Promise<boolean>;
   /** Readiness probe; defaults to `select 1` on `pool`. */
   readonly checkReady?: () => Promise<boolean>;
+  /** TTL in ms for caching settled `/readyz` results (single-flight always applies). Default 0. */
+  readonly readyCacheTtlMs?: number;
   /** RFC 9728 metadata served at `/.well-known/oauth-protected-resource` when set. */
   readonly protectedResourceMetadata?: () => unknown;
 }
@@ -162,7 +168,14 @@ export function isAdminSurface(method: string, pathname: string): boolean {
   );
 }
 
-type PublicEndpointFamily = "collect" | "unsubscribe" | "feeds" | "auth" | "checkout-render";
+type PublicEndpointFamily =
+  | "collect"
+  | "unsubscribe"
+  | "feeds"
+  | "auth"
+  | "checkout-render"
+  | "customer-account"
+  | "webhooks";
 
 const PUBLIC_ENDPOINT_FAMILIES: readonly PublicEndpointFamily[] = [
   "collect",
@@ -170,6 +183,8 @@ const PUBLIC_ENDPOINT_FAMILIES: readonly PublicEndpointFamily[] = [
   "feeds",
   "auth",
   "checkout-render",
+  "customer-account",
+  "webhooks",
 ];
 
 function publicEndpointFamily(path: string): PublicEndpointFamily | null {
@@ -177,7 +192,15 @@ function publicEndpointFamily(path: string): PublicEndpointFamily | null {
   if (path.startsWith("/v1/unsubscribe/")) return "unsubscribe";
   if (path.startsWith("/v1/feeds/")) return "feeds";
   if (path.startsWith("/v1/auth/")) return "auth";
-  if (path === "/v1/checkout-blocks/render") return "checkout-render";
+  if (
+    path === "/v1/checkout-blocks/render" ||
+    path === "/v1/checkout-blocks/shopify-render" ||
+    path === "/v1/checkout-blocks/commerce-render"
+  ) {
+    return "checkout-render";
+  }
+  if (path.startsWith("/v1/customer-account/orders/")) return "customer-account";
+  if (path.startsWith("/v1/webhooks/")) return "webhooks";
   return null;
 }
 
@@ -229,10 +252,22 @@ export function createReviewsAppHandler(
     deps.sharedRateLimit,
     () => deps.clock.now().getTime(),
   );
+  const publicReads = createPublicReads(deps.pool, {
+    videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
+    now: () => deps.clock.now().getTime(),
+  });
+  const resolveCachedActiveTenant = async (
+    publicKey: string,
+  ): Promise<{ readonly id: string } | undefined> => {
+    const id = await publicReads.tenantForKey(publicKey);
+    return id ? { id } : undefined;
+  };
   const publicRead = createPublicReadHandler({
     pool: deps.pool,
+    reads: publicReads,
     ...readLimited,
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
+    ...(deps.getMediaBlobStream ? { getMediaBlobStream: deps.getMediaBlobStream } : {}),
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
     ...(deps.mediaCacheMaxAgeSec !== undefined
       ? { mediaCacheMaxAgeSec: deps.mediaCacheMaxAgeSec }
@@ -248,6 +283,9 @@ export function createReviewsAppHandler(
     ? createCommerceCheckoutBlocksHandler({
         cro: deps.cro,
         resolveTenant: deps.resolveCommerceCheckoutTenant,
+        ...(deps.commerceCheckoutSigningSecret !== undefined
+          ? { signingSecret: deps.commerceCheckoutSigningSecret }
+          : {}),
         clock: deps.clock,
       })
     : null;
@@ -296,6 +334,7 @@ export function createReviewsAppHandler(
         pool: deps.pool,
         productGroups: deps.productGroups,
         authenticate: authenticateAdmin,
+        resolveActiveTenant: resolveCachedActiveTenant,
         ...entitled,
         ...readLimited,
       })
@@ -324,6 +363,7 @@ export function createReviewsAppHandler(
         pool: deps.pool,
         qaAndAi: deps.qaAndAi,
         clock: deps.clock,
+        resolveActiveTenant: resolveCachedActiveTenant,
         ...writeIpLimited,
         ...entitled,
         ...rateLimited,
@@ -372,12 +412,41 @@ export function createReviewsAppHandler(
         ...(deps.incentives ? { incentives: deps.incentives } : {}),
       })
     : null;
-  const checkReady =
+  const checkReadyRaw =
     deps.checkReady ??
     (async () => {
       await deps.pool.query("select 1");
       return true;
     });
+  const readyCacheTtlMs = deps.readyCacheTtlMs ?? 0;
+  let readyCache: { readonly ok: boolean; readonly expiresAt: number } | null = null;
+  let readyInFlight: Promise<boolean> | null = null;
+  const checkReady = async (): Promise<boolean> => {
+    const nowMs = Date.now();
+    if (readyCacheTtlMs > 0 && readyCache && nowMs < readyCache.expiresAt) return readyCache.ok;
+    if (readyInFlight) return readyInFlight;
+    const probe = checkReadyRaw()
+      .then((ok) => {
+        if (readyCacheTtlMs > 0) {
+          readyCache = {
+            ok,
+            expiresAt: Date.now() + (ok ? readyCacheTtlMs : Math.min(readyCacheTtlMs, 500)),
+          };
+        }
+        return ok;
+      })
+      .catch(() => {
+        if (readyCacheTtlMs > 0) {
+          readyCache = { ok: false, expiresAt: Date.now() + Math.min(readyCacheTtlMs, 500) };
+        }
+        return false;
+      })
+      .finally(() => {
+        if (readyInFlight === probe) readyInFlight = null;
+      });
+    readyInFlight = probe;
+    return probe;
+  };
   const webhooks = createWebhooksHandler({
     ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
     ...deps.webhooks,

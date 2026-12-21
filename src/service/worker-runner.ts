@@ -74,18 +74,27 @@ export interface ReviewsWorkerDeps {
   > &
     Partial<Pick<VideoProcessingService, "reconcileQueuedUploads">>;
   readonly onError?: (event: { stage: Stage; at: Date }) => void;
+  /** Wall-clock budget per tick in milliseconds. Remaining tenants resume on the next tick. Default 45000. */
+  readonly tickBudgetMs?: number;
+  /** Wall-clock source for `tickBudgetMs` checks. Defaults to `Date.now`. */
+  readonly wallNowMs?: () => number;
 }
 
 const TENANTS_PER_TICK = 100;
 const REQUESTS_PER_TICK = 50;
+const DEFAULT_TICK_BUDGET_MS = 45_000;
 
 export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
   const workerId = randomUUID();
+  const tickBudgetMs = deps.tickBudgetMs ?? DEFAULT_TICK_BUDGET_MS;
+  const wallNowMs = deps.wallNowMs ?? Date.now;
   let cursor: string | null = null;
   let timer: NodeJS.Timeout | undefined;
   let pending: Promise<WorkerTickSummary> | undefined;
 
   async function tick(): Promise<WorkerTickSummary> {
+    const tickStartMs = wallNowMs();
+    const budgetExceeded = () => tickBudgetMs > 0 && wallNowMs() - tickStartMs >= tickBudgetMs;
     const summary: WorkerTickSummary = {
       tenantsProcessed: 0,
       deadlinesPublished: 0,
@@ -165,9 +174,15 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
     );
     if (!page) return summary;
     const tenants = page.rows.slice(0, TENANTS_PER_TICK);
-    cursor = page.rows.length > TENANTS_PER_TICK ? (tenants.at(-1)?.id ?? null) : null;
+    const hasMorePages = page.rows.length > TENANTS_PER_TICK;
+    let lastProcessedId: string | null = cursor;
+    let exitedEarly = false;
 
     for (const { id, tenantUninstalled, redactPending, redacted } of tenants) {
+      if (budgetExceeded()) {
+        exitedEarly = true;
+        break;
+      }
       if (redacted && !((await attempt("tenants", () => hasPendingCleanup(id))) ?? true)) continue;
       const hostActive = await attempt("install", () =>
         withTenantTransaction(deps.pool, id, async (db) => {
@@ -303,11 +318,13 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       if (incentives) {
         await attempt("incentiveRevocations", () => incentives.retryPendingRevocations(id));
       }
+      lastProcessedId = id;
     }
+    cursor = exitedEarly ? lastProcessedId : hasMorePages ? (tenants.at(-1)?.id ?? null) : null;
     return summary;
   }
 
-  function runTick() {
+  function runTick(): Promise<WorkerTickSummary> {
     pending ??= tick().finally(() => {
       pending = undefined;
     });

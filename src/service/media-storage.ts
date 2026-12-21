@@ -12,6 +12,11 @@ export type MediaStoragePutInput = Parameters<PutMediaBlob>[0];
 export type GetMediaBlob = (
   storageKey: string,
 ) => Promise<{ readonly mimeType: string; readonly bytes: Uint8Array } | null>;
+export type GetMediaBlobStream = (storageKey: string) => Promise<{
+  readonly mimeType: string;
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly contentLength?: number;
+} | null>;
 export type DeleteMediaBlob = (storageKey: string) => Promise<void>;
 
 const DEFAULT_IN_MEMORY_MAX_BYTES = 100 * 1024 * 1024;
@@ -110,6 +115,36 @@ export function createS3MediaStorage({ clock, fetchImpl = fetch, ...config }: S3
       response.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
     return { mimeType, bytes };
   };
+  const getMediaBlobStream: GetMediaBlobStream = async (storageKey) => {
+    const { url, headers } = signS3GetRequest({
+      ...config,
+      key: storageKey,
+      now: clock.now(),
+    });
+    const response = await fetchImpl(url, {
+      method: "GET",
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (response.status === 404) {
+      await response.body?.cancel();
+      return null;
+    }
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error(`S3 download failed (HTTP ${response.status})`);
+    }
+    const mimeType =
+      response.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
+    const rawLen = response.headers.get("content-length");
+    const parsedLen = rawLen && /^\d+$/.test(rawLen) ? Number(rawLen) : undefined;
+    return {
+      mimeType,
+      stream: response.body,
+      ...(parsedLen !== undefined ? { contentLength: parsedLen } : {}),
+    };
+  };
   const deleteMediaBlob: DeleteMediaBlob = async (storageKey) => {
     const { url, headers } = signS3DeleteRequest({
       ...config,
@@ -127,5 +162,5 @@ export function createS3MediaStorage({ clock, fetchImpl = fetch, ...config }: S3
       throw new Error(`S3 delete failed (HTTP ${response.status})`);
     }
   };
-  return { putMediaBlob, getMediaBlob, deleteMediaBlob };
+  return { putMediaBlob, getMediaBlob, getMediaBlobStream, deleteMediaBlob };
 }
