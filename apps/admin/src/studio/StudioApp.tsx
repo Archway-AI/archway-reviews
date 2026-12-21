@@ -248,7 +248,7 @@ function useCommands(setupIncomplete: boolean): readonly Command[] {
       for (const tab of def.tabs)
         sections.push({
           id: `go:${route}:${tab.id}`,
-          label: `${def.label} › ${tab.label}`,
+          label: `${def.label} / ${tab.label}`,
           group: "Sections",
           run: () => navigate(route, { tab: tab.id }),
         });
@@ -439,7 +439,7 @@ function RailLink(props: {
         >
           <Icon className="size-4 shrink-0" aria-hidden="true" />
           <span className="archway-shell__label min-w-0 flex-1 truncate">{def.label}</span>
-          {typeof props.count === "number" ? (
+          {typeof props.count === "number" && props.count > 0 ? (
             <span
               data-rail-count=""
               className="archway-shell__rail-hidden text-xs tabular-nums text-ds-muted"
@@ -973,9 +973,8 @@ export function UnauthenticatedScreen() {
   return (
     <AuthScreen title="You're not signed in" gate="unauthenticated">
       <p className="text-sm text-ds-muted">
-        The Reviews service didn't accept this session. Reload to sign in again through your
-        organization's sign-in page. If this keeps happening, ask your Archway admin to check
-        Studio's sign-in setup.
+        Your session was rejected. Reload to sign in again, or ask an admin to check your Console
+        sign-in settings.
       </p>
       <Button
         variant="primary"

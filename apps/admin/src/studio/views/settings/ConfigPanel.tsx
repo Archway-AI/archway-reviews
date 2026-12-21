@@ -191,7 +191,7 @@ export function ConfigTextarea(props: {
       spellCheck={false}
       readOnly={props.applying}
       aria-invalid={props.invalid}
-      className={`block w-full min-w-0 rounded-ds-sm border border-ds-line bg-ds-card p-3 font-mono text-xs leading-relaxed text-ds-foreground ${props.focus ? "h-[70vh]" : "h-96"}`}
+      className={`block w-full min-w-0 rounded-ds-sm border border-ds-line-strong bg-ds-card p-3 font-mono text-xs leading-relaxed text-ds-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ds-foreground ${props.focus ? "h-[70vh]" : "h-96"}`}
       value={props.value}
       onChange={(event) => props.onChange(event.target.value)}
     />
@@ -302,8 +302,8 @@ function ConfigEditor(props: { readonly initial: string }) {
 
   const editor = (
     <SectionCard
-      title="Configuration file"
-      description="The full store configuration as JSON. Validate and compare before you apply anything."
+      title="Store config JSON"
+      description="Validate and preview changes before applying."
       actions={
         focus ? null : (
           <Button size="sm" variant="secondary" onClick={() => setFocus(true)}>

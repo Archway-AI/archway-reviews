@@ -96,7 +96,7 @@ export function DecidedList(props: {
                 className="cursor-pointer border-t border-ds-line align-top hover:bg-ds-subtle"
                 onClick={() => props.onOpen?.(item)}
               >
-                <td className="py-2 pr-3">
+                <td className="py-2 pr-3 whitespace-nowrap">
                   <RatingStars rating={item.rating} />
                 </td>
                 <td className="min-w-0 py-2 pr-3 [overflow-wrap:anywhere]">
@@ -114,16 +114,20 @@ export function DecidedList(props: {
                     <p className="text-xs text-ds-muted">{excerpt(item.body)}</p>
                   ) : null}
                 </td>
-                <td className="py-2 pr-3 [overflow-wrap:anywhere]">
+                <td className="min-w-[7rem] py-2 pr-3 [overflow-wrap:normal]">
                   {item.authorDisplayName ?? "Anonymous"}
                 </td>
-                <td className="py-2 pr-3 [overflow-wrap:anywhere]">
+                <td className="max-w-[13rem] py-2 pr-3 font-mono text-xs text-ds-muted [overflow-wrap:anywhere]">
                   {item.productId ?? "Whole store"}
                 </td>
-                <td className="py-2 pr-3">
-                  <Badge tone={STATE_TONES[item.state]}>{STATE_LABELS[item.state]}</Badge>
+                <td className="py-2 pr-3 whitespace-nowrap">
+                  <Badge className="whitespace-nowrap" tone={STATE_TONES[item.state]}>
+                    {STATE_LABELS[item.state]}
+                  </Badge>
                 </td>
-                <td className="py-2 tabular-nums">{props.formatTime(item.decision.at)}</td>
+                <td className="py-2 whitespace-nowrap text-xs text-ds-muted tabular-nums">
+                  {props.formatTime(item.decision.at)}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -173,7 +177,7 @@ export function PaginationBar(props: {
   return (
     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm">
       <span className="tabular-nums text-ds-muted">
-        Showing {from}–{to} of {total}
+        Showing {from} to {to} of {total}
       </span>
       <div className="flex gap-2">
         <Button size="sm" variant="secondary" disabled={offset <= 0} onClick={props.onPrevious}>
@@ -376,7 +380,7 @@ export function DecidedTab() {
             </select>
           )}
         </Field>
-        <Field label="Product (SKU)">
+        <Field label="Product">
           {(id) => (
             <>
               <input
@@ -406,7 +410,7 @@ export function DecidedTab() {
                 value={searchDraft}
                 onChange={(event) => setSearchDraft(event.target.value)}
               />
-              <Button type="submit" size="sm" variant="secondary">
+              <Button type="submit" size="md" variant="secondary">
                 Search
               </Button>
             </div>

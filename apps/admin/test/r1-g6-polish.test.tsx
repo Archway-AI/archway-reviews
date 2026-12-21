@@ -197,3 +197,12 @@ describe("P2 #21 historical alerts", () => {
     expect(describeActivityEntry(entry!).status).toBe("Needs a decision");
   });
 });
+
+describe("consistent form field heights", () => {
+  const css = readFileSync(new URL("../src/studio/styles.css", import.meta.url), "utf8");
+  it("locks input and select controls to the same 2.25rem height and strips native select chrome", () => {
+    expect(css).toContain("input.studio-field,\nselect.studio-field {\n  height: 2.25rem;");
+    expect(css).toContain("select.studio-field {\n  appearance: none;");
+    expect(css).toContain('input.studio-field[type="number"] {\n  appearance: textfield;');
+  });
+});

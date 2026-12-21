@@ -32,8 +32,8 @@ export function HostSummaryCard(props: { readonly status: AdminSetupStatus }) {
     >
       <dl className="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <Row label="Platform">{host.kind === "shopify" ? "Shopify" : "Archway Commerce"}</Row>
-        <Row label="Shop domain">{host.shopDomain ?? "—"}</Row>
-        <Row label="Storefront URL">{host.storefrontBaseUrl ?? "—"}</Row>
+        <Row label="Shop domain">{host.shopDomain ?? "-"}</Row>
+        <Row label="Storefront URL">{host.storefrontBaseUrl ?? "-"}</Row>
         <Row label="Metafield sync">{metafieldSync.enabled ? "On" : "Off"}</Row>
         <Row label="Products synced">
           <span className="tabular-nums">{metafieldSync.syncedProducts}</span>

@@ -27,7 +27,12 @@ import {
   isHostname,
   validateRequestPolicy,
 } from "../src/studio/views/profile-edit.tsx";
-import { WidgetPreview, WidgetsView } from "../src/studio/views/WidgetsView.tsx";
+import {
+  buildEmbedSnippet,
+  buildHydrationSnippet,
+  WidgetPreview,
+  WidgetsView,
+} from "../src/studio/views/WidgetsView.tsx";
 import { setupStatus } from "./setup-fixture.ts";
 
 const widgets: WidgetsConfig = { ...DEFAULT_REVIEWS_PROFILE.widgets };
@@ -130,28 +135,66 @@ describe("WidgetsView", () => {
     ["exportProfile", exported()],
     ["getSetupStatus", setup],
   ]);
-  const html = renderToStaticMarkup(
+  const displayHtml = renderToStaticMarkup(
     <StudioProvider runtime={runtime("widgets")} preload={preload}>
       <WidgetsView />
     </StudioProvider>,
   );
+  const installHtml = renderToStaticMarkup(
+    <StudioProvider runtime={runtime("widgets", "install")} preload={preload}>
+      <WidgetsView />
+    </StudioProvider>,
+  );
 
-  it("renders compliance indicators and device and focus controls", () => {
-    expect(html).toContain("Sort order locked to most recent (FTC 16 CFR 465)");
-    expect(html).toContain("Store review rich snippets off (Google policy)");
-    expect(html).toContain("Focus mode");
-    for (const label of ["Desktop", "Mobile", "Side by side"]) expect(html).toContain(label);
-    expect(html).toContain('aria-pressed="true"');
+  it("renders Display tab with compliance indicators, device switcher, focus mode, and no install clutter", () => {
+    expect(displayHtml).toContain("Sorted newest first so every rating gets equal placement.");
+    expect(displayHtml).toContain("Store-wide review rich snippets stay off per Google policy.");
+    expect(displayHtml).toContain("Focus mode");
+    for (const label of ["Desktop", "Mobile", "Side by side"]) expect(displayHtml).toContain(label);
+    expect(displayHtml).toContain('aria-pressed="true"');
+    expect(displayHtml).not.toContain("archway-order-reviews");
+    expect(displayHtml).not.toContain("hydrateReviewsWidgets");
   });
 
-  it("gives theme editor links, the customer account URL and the embed snippet", () => {
-    expect(html).toContain("fieldwork-goods.myshopify.com/admin/themes/current/editor");
-    expect(html).toContain("archway-order-reviews");
-    expect(html).toContain("https://reviews.fieldworkgoods.example.com");
-    expect(html).not.toContain("/v1/customer-account/orders");
-    expect(html).not.toContain("{orderId}");
-    expect(html).toContain("api_base_url");
-    expect(html).toContain("pk_sample_fieldwork");
+  it("renders Install tab with theme editor links, order status setup, and HTML plus JS headless embed", () => {
+    expect(installHtml).toContain("fieldwork-goods.myshopify.com/admin/themes/current/editor");
+    expect(installHtml).toContain("archway-order-reviews");
+    expect(installHtml).toContain("https://reviews.fieldworkgoods.example.com");
+    expect(installHtml).not.toContain("/v1/customer-account/orders");
+    expect(installHtml).not.toContain("{orderId}");
+    expect(installHtml).toContain("api_base_url");
+    expect(installHtml).toContain("pk_sample_fieldwork");
+    expect(installHtml).toContain("@archwayai/reviews-widgets");
+    expect(installHtml).toContain("hydrateReviewsWidgets");
+    expect(installHtml).not.toContain("Focus mode");
+  });
+
+  it("opens the headless embed first on Archway Commerce stores", () => {
+    const commerceSetup = setupStatus({ host: { kind: "commerce", storefrontBaseUrl: null } });
+    const commerceHtml = renderToStaticMarkup(
+      <StudioProvider
+        runtime={runtime("widgets", "install")}
+        preload={
+          new Map<string, unknown>([
+            ["exportProfile", exported()],
+            ["getSetupStatus", commerceSetup],
+          ])
+        }
+      >
+        <WidgetsView />
+      </StudioProvider>,
+    );
+    expect(commerceHtml).not.toContain("View embed code");
+    expect(commerceHtml.indexOf("Headless &amp; Archway Commerce")).toBeLessThan(
+      commerceHtml.indexOf("Order status page"),
+    );
+  });
+
+  it("escapes single quotes in the embed snippet and strips trailing slashes in the loader snippet", () => {
+    expect(buildEmbedSnippet("pk_'<test>", 10)).toContain("&#39;&lt;test&gt;");
+    expect(buildHydrationSnippet("https://ms-pilot-reviews-api.archwayai.com/")).toContain(
+      'apiOrigin: "https://ms-pilot-reviews-api.archwayai.com"',
+    );
   });
 
   it("widens the preview column in focus mode", () => {

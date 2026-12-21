@@ -639,7 +639,7 @@ function CreateGroupForm() {
   return (
     <SectionCard
       title="Create a product group"
-      description="Groups let related products share reviews, like colours of the same kettle."
+      description="Share reviews across variants or related products."
     >
       <form
         className="grid min-w-0 gap-3 sm:grid-cols-2"
@@ -719,8 +719,8 @@ function IncomingShares() {
   const formatTime = useStoreTime();
   return (
     <SectionCard
-      title="Sharing offered to you"
-      description="Other stores can offer to show their reviews on your products. Nothing is shown until you accept."
+      title="Incoming shares"
+      description="Other stores can offer to share reviews on your products. Nothing appears until you accept."
     >
       <ResourceView resource={resource} label="shared reviews">
         {(shares) =>
@@ -912,7 +912,7 @@ export function ChannelFeedCard(props: {
         <div className="min-w-0">
           <dt className="text-xs text-ds-muted">Reviews in feed</dt>
           <dd className="font-medium tabular-nums">
-            {status ? status.publishedReviewCount.toLocaleString("en-US") : "—"}
+            {status ? status.publishedReviewCount.toLocaleString("en-US") : "-"}
           </dd>
         </div>
         <div className="min-w-0">
@@ -956,7 +956,7 @@ export function GsrEligibilityCard(props: {
         <div className="min-w-0">
           <dt className="text-xs text-ds-muted">Average score of published reviews</dt>
           <dd className="font-medium tabular-nums">
-            {eligibility.averageRating === null ? "—" : eligibility.averageRating.toFixed(2)}
+            {eligibility.averageRating === null ? "-" : eligibility.averageRating.toFixed(2)}
           </dd>
         </div>
       </dl>
@@ -1454,8 +1454,10 @@ export function DeliveriesTable(props: {
                   {target ? partnerLabel(target.partner) : "Removed target"}
                 </td>
                 <td className="py-2 pr-3">{delivery.reviewCount}</td>
-                <td className="py-2 pr-3">
-                  <Badge tone={badge.tone}>{badge.label}</Badge>
+                <td className="py-2 pr-3 whitespace-nowrap">
+                  <Badge className="whitespace-nowrap" tone={badge.tone}>
+                    {badge.label}
+                  </Badge>
                   {delivery.lastError ? (
                     <p className="mt-1 text-xs text-ds-muted [overflow-wrap:anywhere]">
                       {delivery.lastError}
@@ -1774,7 +1776,7 @@ export function CatalogView() {
     <Page>
       <PageHeader
         title="Syndication"
-        description="Bring reviews in, group related products, and send your reviews to Google, Meta, TikTok and retail partners."
+        description="Import reviews, group related products, and publish feeds to retail channels."
       />
       <RouteTabs
         panels={{

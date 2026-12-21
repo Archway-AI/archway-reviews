@@ -93,16 +93,17 @@ export function setupProgress(
     {
       id: "app_embed",
       title: shopify ? "Turn on the Reviews app embed" : "Add the storefront widget embed",
-      description: "Loads review widgets and rich snippets on every storefront page.",
+      description: "Loads review widgets and structured data on storefront pages.",
       done: confirmed.has("app_embed"),
       manual: true,
       links:
         shopify && links.appEmbed ? [{ label: "Open theme editor", href: links.appEmbed }] : [],
+      route: { route: "widgets", tab: "install" },
     },
     {
       id: "theme_blocks",
       title: "Add star rating and reviews blocks",
-      description: "Place the star rating badge and the product reviews section on product pages.",
+      description: "Place the rating badge and reviews list on product pages.",
       done: confirmed.has("theme_blocks"),
       manual: true,
       links: [
@@ -113,26 +114,26 @@ export function setupProgress(
           ? [{ label: "Add reviews section", href: links.reviews }]
           : []),
       ],
-      route: { route: "widgets" },
+      route: { route: "widgets", tab: "install" },
     },
     {
       id: "metafields",
       title: "Sync ratings to product metafields",
       description: status.metafieldSync.enabled
         ? `${status.metafieldSync.syncedProducts} products synced so far.`
-        : "Turn on metafield sync so themes and search can show your ratings.",
+        : "Turn on metafield sync so themes and search show your ratings.",
       done: status.metafieldSync.enabled && status.metafieldSync.syncedProducts > 0,
       manual: false,
       links: [],
-      route: { route: "widgets" },
+      route: { route: "widgets", tab: "display" },
     },
     {
       id: "requests",
       title: "Schedule review requests",
       description:
         status.requests.enabled && status.requests.senderConfigured
-          ? `Requests go out ${status.requests.delayDays} days after ${status.requests.delayBasis}.`
-          : "Turn on post-delivery requests and confirm your sender.",
+          ? `Requests send ${status.requests.delayDays} days after ${status.requests.delayBasis}.`
+          : "Turn on post-delivery requests and choose an active email sender.",
       done: status.requests.enabled && status.requests.senderConfigured,
       manual: false,
       links: [],
@@ -141,7 +142,7 @@ export function setupProgress(
     {
       id: "first_decision",
       title: "Moderate your first review",
-      description: "Publish or reject a review from the blind queue.",
+      description: "Publish or reject a review in the queue.",
       done: status.counts.decidedReviews > 0,
       manual: false,
       links: [],

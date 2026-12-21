@@ -80,7 +80,7 @@ describe("blind queue", () => {
   });
 
   it("shows flags, the published comparison, and decision buttons", () => {
-    expect(html).toContain("Personal information: Needs a look");
+    expect(html).toContain("Personal information: Open");
     expect(html).toContain("Currently published");
     expect(html).toContain("Pending edit");
     expect(html).toContain("Publish");
@@ -90,7 +90,7 @@ describe("blind queue", () => {
   });
 
   it("shows the empty state", () => {
-    expect(renderToStaticMarkup(<BlindQueueList items={[]} />)).toContain("Queue clear.");
+    expect(renderToStaticMarkup(<BlindQueueList items={[]} />)).toContain("All caught up.");
   });
 });
 
@@ -237,13 +237,14 @@ function runtime(tab: string): StudioRuntime {
 }
 
 describe("decided reviews", () => {
-  it("shows stars in the decided list", () => {
+  it("shows stars in the decided list and keeps status badges on one line", () => {
     const html = renderToStaticMarkup(
       <DecidedList items={[decidedItem]} formatTime={() => "Nov 21, 2026"} />,
     );
     expect(html).toContain('data-rating="4"');
     expect(html).toContain("Great mug");
     expect(html).toContain("Published");
+    expect(html).toMatch(/whitespace-nowrap[^>]*>Published</);
   });
 
   it("renders the decided tab with preloaded data and no queue data", () => {
@@ -258,7 +259,7 @@ describe("decided reviews", () => {
         <ReviewsView />
       </StudioProvider>,
     );
-    expect(html).toContain("Showing 1–1 of 11");
+    expect(html).toContain("Showing 1 to 1 of 11");
     expect(html).toContain("Previous");
     expect(html).toContain("Next");
     expect(html).toContain('data-rating="4"');
@@ -307,7 +308,7 @@ describe("questions and AI", () => {
     expect(html).toContain("Is it food safe?");
     expect(html).toContain("Post answer");
     expect(html).toContain("Generate summary");
-    expect(html).toContain("AI-written text can be wrong");
+    expect(html).toContain("Review and edit AI drafts before publishing.");
   });
 
   it("shows balanced themes and the review range", () => {
@@ -330,13 +331,13 @@ describe("questions and AI", () => {
     );
     expect(html).toContain("Steady pour");
     expect(html).toContain("Hot handle");
-    expect(html).toContain("Based on 6 reviews (ratings 2–5)");
+    expect(html).toContain("Based on 6 reviews, rated 2 to 5 stars.");
     expect(html).toContain("Regenerate");
   });
 
   it("lists questions without crashing on an empty list", () => {
-    expect(renderToStaticMarkup(<QuestionList questions={[]} formatTime={() => "—"} />)).toContain(
-      "No questions here",
+    expect(renderToStaticMarkup(<QuestionList questions={[]} formatTime={() => "-"} />)).toContain(
+      "No questions yet",
     );
   });
 });

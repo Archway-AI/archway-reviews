@@ -210,7 +210,7 @@ describe("Finding 12: one setup resource for the whole Studio", () => {
     expect(probe.tenant).toBe("verified");
     expect(probe.action?.blocked).toBe(false);
     expect(container.querySelector("[data-finish-setup]")?.textContent).toContain("Finish setup");
-    expect(container.textContent).toContain("Finish setting up reviews");
+    expect(container.textContent).toContain("2 steps left.");
     await act(async () => {
       expect(await probe.action?.run()).toBe("done");
     });

@@ -163,21 +163,20 @@ export function CheckoutEditorGuide(props: {
   const checked = props.publicApiUrl
     ? validateExtensionBaseUrl(props.publicApiUrl, { allowedOrigins: allowed })
     : null;
+  const originMismatch =
+    checked !== null && !checked.ok && checked.reason.includes("not one the extension accepts");
   return (
     <SectionCard
       title="Shopify Plus checkout editor setup"
-      description="Checkout blocks need Shopify Plus. Other plans can use the thank-you and order status blocks."
+      description="Checkout blocks require Shopify Plus. Other plans can use thank-you and order status blocks."
     >
       <ol className="min-w-0 list-decimal space-y-1.5 pl-5 text-sm text-ds-muted">
-        <li>In Shopify, open Settings, then Checkout, then Customize.</li>
+        <li>Open Shopify Settings, Checkout, then Customize.</li>
         <li>
-          Choose Add app block and pick{" "}
-          <span className="font-mono text-xs break-all">{CHECKOUT_EXTENSION}</span>.
+          Add the <span className="font-mono text-xs break-all">{CHECKOUT_EXTENSION}</span> app
+          block to a slot above.
         </li>
-        <li>
-          Place it in a slot above, then paste the API base URL below into the block settings.
-        </li>
-        <li>Save and open a test checkout to see the block.</li>
+        <li>Paste the API base URL into the block settings and save.</li>
       </ol>
       {api.value ? <CopyField label="API base URL" value={api.value} /> : null}
       {!api.value || (checked && !checked.ok) ? (
@@ -186,27 +185,23 @@ export function CheckoutEditorGuide(props: {
           data-checkout-origin-warning=""
           className="min-w-0 rounded-ds-md border border-ds-warning bg-ds-card p-3 text-sm [overflow-wrap:anywhere]"
         >
-          <p className="font-medium text-ds-foreground">
-            Your API URL isn't one the checkout extension accepts
-          </p>
+          <p className="font-medium text-ds-foreground">API URL not accepted by checkout block</p>
           <p className="mt-0.5 text-xs text-ds-muted">
             {props.publicApiUrl ? (
               <>
-                Your public API URL <span className="font-mono">{props.publicApiUrl}</span> cannot
-                be used. {checked && !checked.ok ? checked.reason : ""}
+                {checked && !checked.ok && !originMismatch ? `${checked.reason} ` : ""}
+                Allowed: <span className="font-mono">{allowed.join(", ")}</span>. Current URL (
+                <span className="font-mono">{props.publicApiUrl}</span>) is blocked
+                {api.value ? "; use the URL above instead." : "."}{" "}
               </>
             ) : (
-              "No API URL is set that the extension can use."
-            )}{" "}
-            The shipped checkout extension only calls{" "}
-            <span className="font-mono">{allowed.join(", ")}</span>, over HTTPS, with no username,
-            query string or fragment.{" "}
-            {api.value
-              ? "Paste the URL above. "
-              : "None of those origins is usable, so there is no URL to paste. "}
-            To use a custom origin, deploy an extension build whose{" "}
-            <span className="font-mono">allowedOrigins</span> lists it; otherwise the block stays
-            empty.
+              <>
+                Allowed: <span className="font-mono">{allowed.join(", ")}</span>. No valid HTTPS API
+                origin is configured for this block.{" "}
+              </>
+            )}
+            Add a custom origin to <span className="font-mono">allowedOrigins</span> in the
+            extension build to use it.
           </p>
         </div>
       ) : null}
@@ -223,7 +218,7 @@ function BlocksTab() {
         {(data: ProfileExport) => (
           <SectionCard
             title="Checkout blocks"
-            description="What shoppers see at each point in checkout. To change blocks, edit your config in Settings, then Advanced config."
+            description="Blocks shown at each checkout step. Edit them in Settings under Config."
           >
             <CheckoutBlocksBySlot blocks={data.profile.checkoutCro.blocks} />
           </SectionCard>
@@ -245,10 +240,8 @@ export function BayesianExplainer() {
     >
       <p className="font-medium text-ds-foreground">How to read the probability</p>
       <p className="mt-1">
-        The percentage next to each variant is the chance it beats the control, based on the orders
-        seen so far. A high number means strong evidence. A middling number means we are still
-        collecting data. It is a probability, not a promise, so wait for it to settle before you
-        pick a winner.
+        The percentage next to each variant is the chance it beats the control based on orders so
+        far. Wait for enough orders before picking a winner.
       </p>
     </div>
   );
@@ -317,7 +310,7 @@ function ExperimentsPanel(props: { readonly experiments: readonly CheckoutCroExp
     <>
       <SectionCard
         title="Experiments"
-        description={`Where it runs: ${CHECKOUT_SLOT_LABELS[current.slot] ?? current.slot}.`}
+        description={`Shown ${(CHECKOUT_SLOT_LABELS[current.slot] ?? current.slot).toLowerCase()}.`}
       >
         <ExperimentSwitcher
           experiments={props.experiments}
@@ -348,7 +341,7 @@ export function CroView() {
     <Page>
       <PageHeader
         title="Checkout CRO"
-        description="Test social proof at checkout and see what it does to orders."
+        description="Test review blocks at checkout and measure conversion lift."
       />
       <RouteTabs panels={{ experiments: <ExperimentsTab />, blocks: <BlocksTab /> }} />
     </Page>

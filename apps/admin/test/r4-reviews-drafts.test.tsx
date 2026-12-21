@@ -136,7 +136,7 @@ describe("P2-9 late replies never erase a newer draft", () => {
     gate.resolve({ ...(await sample.draftAiReply(item.id)), draftBody: "Machine wording." });
     await settle();
     expect(field.value).toBe("Machine wording.");
-    expect(container.textContent).toContain("AI draft — review before sending");
+    expect(container.textContent).toContain("AI draft, review before sending");
   });
 
   it("keeps an answer edited while it is posting", async () => {

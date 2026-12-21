@@ -1,5 +1,6 @@
 import { Badge, Button } from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
+import type { ModerationAlertKind } from "../../../../../../src/domain/moderation-alerts.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
 import type {
   FlagView,
@@ -7,10 +8,20 @@ import type {
   ModerationMediaView,
 } from "../../../../../../src/domain/views.ts";
 import type { ScreeningState } from "../../../../../../src/domain/screening.ts";
-import { type ReviewsAdminClient, ReviewsAdminApiError } from "../../../client.ts";
-import { ModerationAlertsPanel } from "../../../index.tsx";
+import {
+  type AdminModerationAlert,
+  type ReviewsAdminClient,
+  ReviewsAdminApiError,
+} from "../../../client.ts";
 import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
-import { Empty, ResourceView, SectionCard } from "../../ui.tsx";
+import {
+  Empty,
+  Mono,
+  ResourceView,
+  SectionCard,
+  TechnicalDetails,
+  useStoreTime,
+} from "../../ui.tsx";
 import { EvidenceDialog } from "./EvidenceDialog.tsx";
 import { FLAG_CHECK_LABELS } from "./evidence.ts";
 
@@ -19,16 +30,22 @@ export const moderationAlertsKey = (activeOnly: boolean): string =>
   `getModerationAlerts:${JSON.stringify({ activeOnly })}`;
 
 const SCREENING_LABELS: Readonly<Record<ScreeningState, string>> = {
-  not_run: "Screening not finished",
-  clean: "Screening clean",
-  flagged: "Flagged by screening",
-  not_applicable: "No screening needed",
+  not_run: "Checking",
+  clean: "Clean",
+  flagged: "Flagged",
+  not_applicable: "No check needed",
 };
 
 const FLAG_STATUS_LABELS: Readonly<Record<FlagView["status"], string>> = {
-  open: "Needs a look",
+  open: "Open",
   cleared: "Cleared",
   upheld: "Confirmed",
+};
+
+const ALERT_KIND_LABELS: Readonly<Record<ModerationAlertKind, string>> = {
+  decision_sla: "Overdue decision",
+  flagged_day_3: "Flagged 3 days",
+  flagged_day_10: "Flagged 10 days",
 };
 
 export interface MediaPreview {
@@ -36,8 +53,7 @@ export interface MediaPreview {
   readonly kind: "image" | "video";
 }
 
-export const QUEUE_EMPTY_COPY =
-  "Queue clear. New reviews will appear here for a rating-blind decision.";
+export const QUEUE_EMPTY_COPY = "All caught up. New reviews appear here without star ratings.";
 
 /** Presentational and strictly rating-blind: `ModerationItem` has no rating, so none can render. */
 export function BlindQueueList(props: {
@@ -427,6 +443,99 @@ interface PendingDecision {
   readonly evidenceSession: number | null;
 }
 
+function QueueAlertsCard(props: {
+  readonly alerts: readonly AdminModerationAlert[];
+  readonly activeOnly: boolean;
+  readonly onToggleActiveOnly: (activeOnly: boolean) => void;
+  readonly onSelectReview: (reviewId: string) => void;
+}) {
+  const formatTime = useStoreTime();
+  return (
+    <SectionCard
+      title="Moderation alerts"
+      description="Reviews past your decision target or still flagged after 3 or 10 days. Star ratings stay hidden."
+      badge={
+        props.alerts.length > 0 ? (
+          <Badge tone="warn">
+            {props.alerts.length} {props.alerts.length === 1 ? "alert" : "alerts"}
+          </Badge>
+        ) : null
+      }
+      actions={
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Alert history filter">
+          {[
+            { value: true, label: "Active only" },
+            { value: false, label: "All history" },
+          ].map((option) => (
+            <Button
+              key={option.label}
+              size="sm"
+              variant={props.activeOnly === option.value ? "primary" : "secondary"}
+              aria-pressed={props.activeOnly === option.value}
+              onClick={() => props.onToggleActiveOnly(option.value)}
+            >
+              {option.label}
+            </Button>
+          ))}
+        </div>
+      }
+    >
+      {props.alerts.length === 0 ? (
+        <p className="text-sm text-ds-muted">
+          {props.activeOnly
+            ? "No overdue or flagged reviews right now."
+            : "No moderation alerts recorded yet."}
+        </p>
+      ) : (
+        <ul className="min-w-0 divide-y divide-ds-line">
+          {props.alerts.map((alert) => (
+            <li
+              key={alert.id}
+              data-alert-kind={alert.kind}
+              className="min-w-0 space-y-2 py-3 first:pt-0 last:pb-0 text-sm"
+            >
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <Badge tone="warn">{ALERT_KIND_LABELS[alert.kind]}</Badge>
+                  {alert.flagChecks.map((check) => (
+                    <Badge key={check} tone="neutral" data-flag-check={check}>
+                      {FLAG_CHECK_LABELS[check] ?? check}
+                    </Badge>
+                  ))}
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => props.onSelectReview(alert.reviewId)}
+                >
+                  Inspect review
+                </Button>
+              </div>
+              <p className="text-xs text-ds-muted tabular-nums">
+                Target {alert.decisionSlaHours} hours, auto-publishes at {alert.deadlineDays} days.
+                Due {formatTime(alert.dueAt)}.
+              </p>
+              <TechnicalDetails>
+                <p className="text-xs text-ds-muted">
+                  Review <Mono>{alert.reviewId}</Mono>, revision {alert.revisionN}
+                </p>
+                {alert.productId ? (
+                  <p className="text-xs text-ds-muted">
+                    Product <Mono>{alert.productId}</Mono>
+                  </p>
+                ) : null}
+                <p className="text-xs text-ds-muted tabular-nums">
+                  Triggered {formatTime(alert.triggeredAt)}, deadline {formatTime(alert.deadlineAt)}
+                </p>
+              </TechnicalDetails>
+            </li>
+          ))}
+        </ul>
+      )}
+    </SectionCard>
+  );
+}
+
 export function QueueTab() {
   const { client, notify, setTab, revision } = useStudio();
   const queue = useResource(moderationQueueKey(), () => client.getModerationQueue());
@@ -638,7 +747,7 @@ export function QueueTab() {
         notify({
           tone: "warn",
           title: "That review is no longer in the queue",
-          description: "It has been decided. Find it under Published & decided.",
+          description: "It has been decided. Find it under Decided.",
         });
         setTab("published");
       } else {
@@ -657,10 +766,12 @@ export function QueueTab() {
   return (
     <>
       <SectionCard
-        title="Blind queue"
-        description="Decide on the words alone. Scores stay hidden until you publish or reject."
+        title="Review queue"
+        description="Star ratings stay hidden until you publish or reject a review."
         badge={
-          queue.status === "ready" ? <Badge tone="accent">{queue.data.length} waiting</Badge> : null
+          queue.status === "ready" && queue.data.length > 0 ? (
+            <Badge tone="accent">{queue.data.length} waiting</Badge>
+          ) : null
         }
       >
         {pinError || (conflictError && !conflictInDialog) ? (
@@ -711,7 +822,7 @@ export function QueueTab() {
 
       <ResourceView resource={alerts} label="moderation alerts">
         {(rows) => (
-          <ModerationAlertsPanel
+          <QueueAlertsCard
             alerts={rows}
             activeOnly={activeOnly}
             onToggleActiveOnly={setActiveOnly}

@@ -256,7 +256,7 @@ describe("Q&A pagination (P2 #18)", () => {
     const html = renderToStaticMarkup(
       <QaPagination offset={0} count={50} onPrevious={noop} onNext={noop} />,
     );
-    expect(html).toContain("Showing 1–50");
+    expect(html).toContain("Showing 1 to 50");
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Previous/);
     expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>Next/);
   });
@@ -265,7 +265,7 @@ describe("Q&A pagination (P2 #18)", () => {
     const html = renderToStaticMarkup(
       <QaPagination offset={50} count={12} onPrevious={noop} onNext={noop} />,
     );
-    expect(html).toContain("Showing 51–62");
+    expect(html).toContain("Showing 51 to 62");
     expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>Previous/);
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Next/);
   });

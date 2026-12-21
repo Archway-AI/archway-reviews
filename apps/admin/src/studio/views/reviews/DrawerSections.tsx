@@ -147,7 +147,7 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
             {page.total > page.limit || page.offset > 0 ? (
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm">
                 <span className="tabular-nums text-ds-muted">
-                  Showing {page.items.length === 0 ? 0 : page.offset + 1}–
+                  Showing {page.items.length === 0 ? 0 : page.offset + 1} to{" "}
                   {page.offset + page.items.length} of {page.total}
                 </span>
                 <div className="flex gap-2">
@@ -253,7 +253,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem }) {
   return (
     <SectionCard
       title="Reply to this review"
-      description="Replies follow FTC 16 CFR 465.7(a): no threats, accusations, or deals to change a review."
+      description="Keep replies factual. Avoid legal threats, personal accusations, or offers to change a review."
     >
       {props.item.replyCount > 0 ? (
         <ReplyHistory reviewId={props.item.id} replyCount={props.item.replyCount} />
@@ -275,7 +275,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem }) {
           />
         )}
       </Field>
-      {aiDraft ? <Badge tone="agent">AI draft — review before sending</Badge> : null}
+      {aiDraft ? <Badge tone="agent">AI draft, review before sending</Badge> : null}
       {!lint.clean ? (
         <div
           role="alert"
@@ -510,8 +510,8 @@ export function AffiliationForm(props: {
   const editingLocked = blocked || save.pending;
   return (
     <SectionCard
-      title="Insider connection"
-      description="Mark reviews written by employees or people tied to the store, so they are disclosed."
+      title="Staff or insider disclosure"
+      description="Disclose reviews from employees or anyone connected to your store."
     >
       {hold === "refreshing" ? (
         <div

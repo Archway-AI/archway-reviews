@@ -138,20 +138,20 @@ export function describeActivityEntry(entry: ActivityEntry): EntryCopy {
     if (status === "delivered")
       return {
         icon: Webhook,
-        title: `Webhook delivered: ${topicLabel(topic)}`,
+        title: `Webhook delivered for ${topicLabel(topic)}`,
         tone: "ok",
         status: "Delivered",
       };
     if (status === "dead_letter")
       return {
         icon: Webhook,
-        title: `Webhook failed: ${topicLabel(topic)}`,
+        title: `Webhook failed for ${topicLabel(topic)}`,
         tone: "err",
-        status: "Failed, gave up",
+        status: "Failed",
       };
     return {
       icon: Webhook,
-      title: `Webhook waiting to send: ${topicLabel(topic)}`,
+      title: `Webhook queued for ${topicLabel(topic)}`,
       tone: "neutral",
       status: "Queued",
     };
@@ -371,7 +371,7 @@ export function ActivityView() {
     <Page>
       <PageHeader
         title="Activity log"
-        description="Moderation alerts, webhook deliveries and retail deliveries in one place, newest first."
+        description="Recent moderation alerts, webhooks, and syndication deliveries."
       />
       <ActivityLog
         entries={entries}

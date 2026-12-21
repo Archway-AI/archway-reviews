@@ -25,7 +25,7 @@ import {
 } from "./runtime.tsx";
 
 export const SAMPLE_MODE_COPY =
-  "Sample data mode. No customer emails or live storefront changes will happen.";
+  "Sample mode. Changes stay in this preview and never reach customers.";
 
 export function SampleModeBanner() {
   const { session } = useStudio();
@@ -147,7 +147,7 @@ export function Kpi(props: {
       <span className="text-[0.8125rem] font-medium text-ds-muted [overflow-wrap:anywhere]">
         {props.label}
       </span>
-      <span className="font-sans text-2xl font-semibold tabular-nums">{missing ? "—" : shown}</span>
+      <span className="font-sans text-2xl font-semibold tabular-nums">{missing ? "-" : shown}</span>
       <span className="text-xs text-ds-dim [overflow-wrap:anywhere]">
         {missing ? (props.unavailableLabel ?? "Not available yet") : (props.caption ?? " ")}
       </span>
@@ -182,6 +182,39 @@ export function CodeBlock(props: { readonly children: string; readonly label?: s
   );
 }
 
+export function CopyableCodeBlock(props: {
+  readonly label: string;
+  readonly code: string;
+  readonly wrap?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="min-w-0 space-y-1.5">
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <span className="text-xs font-medium text-ds-foreground">{props.label}</span>
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => {
+            void navigator.clipboard?.writeText(props.code).then(() => {
+              setCopied(true);
+              setTimeout(() => setCopied(false), 2000);
+            });
+          }}
+        >
+          {copied ? "Copied" : "Copy"}
+        </Button>
+      </div>
+      <pre
+        aria-label={props.label}
+        className={`max-h-96 min-w-0 overflow-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 font-mono text-xs leading-relaxed text-ds-foreground ${props.wrap === false ? "whitespace-pre" : "whitespace-pre-wrap break-all"}`}
+      >
+        {props.code}
+      </pre>
+    </div>
+  );
+}
+
 export function CopyField(props: {
   readonly label: string;
   readonly value: string;
@@ -190,8 +223,8 @@ export function CopyField(props: {
   const id = useId();
   const [copied, setCopied] = useState(false);
   return (
-    <div className="min-w-0 space-y-1">
-      <label htmlFor={id} className="text-[0.8125rem] font-medium text-ds-foreground">
+    <div className="min-w-0 space-y-1.5">
+      <label htmlFor={id} className="block text-[0.8125rem] font-medium text-ds-foreground">
         {props.label}
       </label>
       <div className="flex min-w-0 gap-2">
@@ -199,11 +232,11 @@ export function CopyField(props: {
           id={id}
           readOnly
           value={props.value}
-          className={`min-w-0 flex-1 rounded-ds-sm border border-ds-line bg-ds-card px-2 py-1.5 text-sm ${props.mono === false ? "" : "font-mono text-xs"}`}
+          className={`${inputClass} flex-1 ${props.mono === false ? "" : "font-mono text-xs"}`}
           onFocus={(event) => event.currentTarget.select()}
         />
         <Button
-          size="sm"
+          size="md"
           variant="secondary"
           onClick={() => {
             void navigator.clipboard?.writeText(props.value).then(() => {
@@ -272,9 +305,7 @@ export function ApplyApproval(props: {
         </div>
       ) : null}
       {session.mode === "sample" ? (
-        <p className="text-xs text-ds-muted">
-          Sample data mode: this only changes the sample workspace.
-        </p>
+        <p className="text-xs text-ds-muted">Sample mode only. Your live store will not change.</p>
       ) : null}
       <Button
         variant="primary"
@@ -364,9 +395,9 @@ export function StatusBadge(props: {
 export function useStoreTime(): (at: Date | string | null | undefined) => string {
   const { session } = useStudio();
   return (at) => {
-    if (!at) return "—";
+    if (!at) return "-";
     const date = typeof at === "string" ? new Date(at) : at;
-    if (Number.isNaN(date.getTime())) return "—";
+    if (Number.isNaN(date.getTime())) return "-";
     return new Intl.DateTimeFormat("en-US", {
       timeZone: session.timezone,
       dateStyle: "medium",
@@ -384,8 +415,8 @@ export function Field(props: {
 }) {
   const id = useId();
   return (
-    <div className="min-w-0 space-y-1">
-      <label htmlFor={id} className="text-[0.8125rem] font-medium text-ds-foreground">
+    <div className="min-w-0 space-y-1.5">
+      <label htmlFor={id} className="block text-[0.8125rem] font-medium text-ds-foreground">
         {props.label}
       </label>
       {props.children(id)}
@@ -401,4 +432,4 @@ export function Field(props: {
 }
 
 export const inputClass =
-  "w-full min-w-0 rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-sm text-ds-foreground";
+  "studio-field block w-full min-w-0 rounded-ds-sm border border-ds-line-strong bg-ds-card px-3 text-sm text-ds-foreground placeholder:text-ds-dim transition-colors hover:border-ds-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ds-foreground disabled:cursor-not-allowed disabled:opacity-50";
