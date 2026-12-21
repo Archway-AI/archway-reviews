@@ -67,7 +67,7 @@ export interface RequestPolicyConfig {
   readonly senderName: string | null;
   readonly senderDomain: string | null;
   readonly postalAddress: string | null;
-  readonly senderAdapter: "capture" | "ses_tenant" | "resend" | "klaviyo_event";
+  readonly senderAdapter: "capture" | "ses_tenant" | "resend" | "klaviyo_event" | "campaigns";
 }
 
 export interface WidgetsConfig {
@@ -712,10 +712,11 @@ export function parseRequestPolicy(
     senderAdapter !== "capture" &&
     senderAdapter !== "ses_tenant" &&
     senderAdapter !== "resend" &&
-    senderAdapter !== "klaviyo_event"
+    senderAdapter !== "klaviyo_event" &&
+    senderAdapter !== "campaigns"
   ) {
     issues.push(
-      "requestPolicy.senderAdapter must be 'capture', 'ses_tenant', 'resend', or 'klaviyo_event'",
+      "requestPolicy.senderAdapter must be 'capture', 'ses_tenant', 'resend', 'klaviyo_event', or 'campaigns'",
     );
   }
 

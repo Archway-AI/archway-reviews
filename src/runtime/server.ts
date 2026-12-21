@@ -62,7 +62,11 @@ import {
   HostAdapterError,
   type ResolveShopSession,
 } from "../service/host-rating-adapters.ts";
-import { createSesMailProvider, createResendMailProvider } from "../service/mail-providers.ts";
+import {
+  createCampaignsMailProvider,
+  createResendMailProvider,
+  createSesMailProvider,
+} from "../service/mail-providers.ts";
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
 import {
   createIncentiveService,
@@ -472,7 +476,7 @@ export function createNodeReviewsServer(deps: ServerDeps) {
 interface Adapters {
   mailProvider?: NonNullable<RequestServiceDeps["mailProvider"]>;
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
-  webhooks?: NonNullable<ReviewsAppRouterDeps["webhooks"]>;
+  webhooks?: Omit<NonNullable<ReviewsAppRouterDeps["webhooks"]>, "emailOptOut">;
   resolveProductId?: ImportServiceDeps["resolveProductId"];
   aiSummarizeProvider?: SummarizeProvider;
   aiDraftProvider?: DraftProvider;
@@ -966,20 +970,37 @@ export function composeReviewsApp(
         .catch(() => {});
     },
   });
-  const { mail, sesWebhookSecret, resendWebhookSecrets } = config;
-  const effectiveMailProvider =
-    adapters.mailProvider ??
-    (mail?.provider === "ses"
-      ? createSesMailProvider({ ...mail, clock })
-      : mail
-        ? createResendMailProvider(mail)
-        : undefined);
+  const { mail, sesWebhookSecret, resendWebhookSecrets, emailOptOut } = config;
+  let effectiveMailProvider = adapters.mailProvider;
+  let transactionalMailProvider: RequestServiceDeps["transactionalMailProvider"];
+  let expectedSenderAdapter: RequestServiceDeps["expectedSenderAdapter"];
+  if (!effectiveMailProvider && mail) {
+    switch (mail.provider) {
+      case "campaigns":
+        effectiveMailProvider = createCampaignsMailProvider({
+          ...mail,
+          stream: "reviews_request",
+          hasMarketingConsent: true,
+        });
+        transactionalMailProvider = createCampaignsMailProvider({ ...mail, stream: "support" });
+        expectedSenderAdapter = "campaigns";
+        break;
+      case "ses":
+        effectiveMailProvider = createSesMailProvider({ ...mail, clock });
+        break;
+      case "resend":
+        effectiveMailProvider = createResendMailProvider(mail);
+        break;
+    }
+  }
   const requests = createRequestService({
     ...services,
     senderHmacSecret,
     appBaseUrl,
     getEntitlements,
     ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider } : {}),
+    ...(transactionalMailProvider ? { transactionalMailProvider } : {}),
+    ...(expectedSenderAdapter ? { expectedSenderAdapter } : {}),
   });
   const limitAiGeneration = keyedRateLimiterAll(
     [
@@ -1161,6 +1182,19 @@ export function composeReviewsApp(
           })
       : {}),
     ...adapters.webhooks,
+    ...(emailOptOut
+      ? {
+          emailOptOut: {
+            pool,
+            secret: emailOptOut.secret,
+            resolveOptOutBinding(_request: Request, workspace: string) {
+              const workspaceId = canonicalUuid(workspace);
+              const tenantId = emailOptOut.tenantIdsByWorkspace.get(workspaceId);
+              return tenantId ? { tenantId, workspaceId } : null;
+            },
+          },
+        }
+      : {}),
   };
   const oauthHosts = {
     ...(hosts.shopify ? { shopify: hosts.shopify } : {}),
@@ -1189,7 +1223,7 @@ export function composeReviewsApp(
     ? {
         async send(req) {
           const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
-          if (adapter !== effectiveMailProvider.provider) {
+          if (adapter !== (expectedSenderAdapter ?? effectiveMailProvider.provider)) {
             return {
               ok: false,
               deliveryId: "capture_blocked",

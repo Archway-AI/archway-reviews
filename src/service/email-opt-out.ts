@@ -8,6 +8,27 @@ import { lockTenantLifecycle } from "../store/tenants.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { applyCustomerConsentUpdate } from "../store/requests.ts";
 
+interface EmailOptOutEvent {
+  readonly schema: "archway.email.opt_out.v1";
+  readonly eventId: string;
+  readonly workspaceId: string;
+  readonly customerId: string;
+}
+
+export function isEmailOptOutEvent(event: unknown): event is EmailOptOutEvent {
+  return (
+    isRecord(event) &&
+    Object.keys(event).length === 4 &&
+    event.schema === "archway.email.opt_out.v1" &&
+    typeof event.workspaceId === "string" &&
+    isUuid(event.workspaceId) &&
+    typeof event.eventId === "string" &&
+    isUuid(event.eventId) &&
+    typeof event.customerId === "string" &&
+    isUuid(event.customerId)
+  );
+}
+
 /** Only a separately verified host customer binding can authorize withdrawal before a first order. */
 export async function receiveEmailOptOut(
   pool: pg.Pool,
@@ -18,15 +39,8 @@ export async function receiveEmailOptOut(
   if (
     !isUuid(binding.tenantId) ||
     !isUuid(binding.workspaceId) ||
-    !isRecord(event) ||
-    Object.keys(event).length !== 4 ||
-    event.schema !== "archway.email.opt_out.v1" ||
-    typeof event.workspaceId !== "string" ||
+    !isEmailOptOutEvent(event) ||
     canonicalUuid(event.workspaceId) !== canonicalUuid(binding.workspaceId) ||
-    typeof event.eventId !== "string" ||
-    !isUuid(event.eventId) ||
-    typeof event.customerId !== "string" ||
-    !isUuid(event.customerId) ||
     (binding.customerId !== undefined &&
       (typeof binding.customerId !== "string" ||
         canonicalUuid(binding.customerId) !== canonicalUuid(event.customerId)))
