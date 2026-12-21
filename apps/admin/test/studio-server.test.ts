@@ -12,8 +12,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AdminSetupStatus, ReviewsAdminClient } from "../src/client.ts";
+import { createStudioAuth } from "../src/studio/auth.ts";
 import {
   LEGACY_ROUTE_ALIASES,
   STUDIO_ROUTE_IDS,
@@ -34,8 +36,10 @@ import {
   sampleStudioSession,
   type StudioSession,
 } from "../src/studio/session.ts";
+import { themeEditorLinks } from "../src/studio/setup.ts";
 import { SETUP_STATUS_KEY, StudioApp, type StudioViews } from "../src/studio/StudioApp.tsx";
 import { STUDIO_VIEWS } from "../src/studio/views.ts";
+import { billingReturnUrl } from "../src/studio/views/settings/BillingPanel.tsx";
 
 const APP_BRIDGE_HOST = "YWRtaW4uc2hvcGlmeS5jb20vc3RvcmUvZmllbGR3b3Jr";
 const SHOP = "fieldworkgoods.myshopify.com";
@@ -739,6 +743,330 @@ describe("FTC 16 CFR 465 rating-blindness and clean-room output", () => {
     walk(root);
     for (const file of files)
       expect(readFileSync(file, "utf8"), file).not.toMatch(/Magic Story|Bali Body/);
+  });
+});
+
+describe("Wave 2 security, DDoS and mounted-path hardening", () => {
+  it("guards legacy hash prototype lookups, themeEditorLinks, billingReturnUrl and OIDC basePath", async () => {
+    expect(resolveStudioLocation("/", "", "#constructor")).toMatchObject({ route: "overview" });
+    expect(resolveStudioLocation("/", "", "#toString")).toMatchObject({ route: "overview" });
+
+    const extensions = {
+      appEmbed: "reviews-core",
+      starRatingBlock: "star-rating",
+      productReviewsBlock: "reviews",
+      checkoutBlock: "archway-checkout-social-proof",
+      customerAccountBlock: "archway-order-reviews",
+    } as const;
+    expect(themeEditorLinks("evil.example.com", extensions, "key-1")).toEqual({
+      appEmbed: null,
+      starRating: null,
+      reviews: null,
+    });
+    expect(themeEditorLinks("fieldwork.myshopify.com/evil", extensions, "key-1")).toEqual({
+      appEmbed: null,
+      starRating: null,
+      reviews: null,
+    });
+    expect(themeEditorLinks(SHOP, extensions, "key-1").appEmbed).toContain(
+      `https://${SHOP}/admin/themes/current/editor?context=apps&activateAppId=key-1/reviews-core`,
+    );
+
+    expect(
+      billingReturnUrl(
+        {
+          shopifyEmbedded: true,
+          shopifyApiKey: "client-1",
+          storeDomain: SHOP,
+          basePath: "/modules/reviews",
+        },
+        "https://studio.example.test",
+      ),
+    ).toBe(`https://${SHOP}/admin/apps/client-1/modules/reviews/settings?tab=billing`);
+    expect(
+      billingReturnUrl(
+        {
+          shopifyEmbedded: false,
+          shopifyApiKey: null,
+          storeDomain: SHOP,
+          basePath: "/modules/reviews",
+        },
+        "https://studio.example.test",
+      ),
+    ).toBe("https://studio.example.test/modules/reviews/settings?tab=billing");
+
+    const store = new Map<string, string>();
+    let redirectedTo = "";
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      Response.json({ accessToken: "tok_mounted", expiresIn: 300 }),
+    );
+    const location = {
+      origin: "https://studio.example.test",
+      pathname: "/modules/reviews/reviews",
+      search: "",
+      hash: "",
+      assign: (url: string) => {
+        redirectedTo = url;
+      },
+    };
+    const auth = createStudioAuth(
+      {
+        issuer: "https://console.archway.example",
+        clientId: "studio-client",
+        audience: "reviews-api",
+        scopes: "openid profile",
+      },
+      {
+        storage: {
+          getItem: (k) => store.get(k) ?? null,
+          setItem: (k, v) => {
+            store.set(k, v);
+          },
+          removeItem: (k) => {
+            store.delete(k);
+          },
+        },
+        location,
+        isTopLevel: () => true,
+        crypto: globalThis.crypto,
+        fetchImpl,
+        now: () => 1_700_000_000_000,
+      },
+      "/modules/reviews",
+    );
+    expect(await auth.signIn()).toBe("redirected");
+    const parsedAuth = new URL(redirectedTo);
+    expect(parsedAuth.searchParams.get("redirect_uri")).toBe(
+      "https://studio.example.test/modules/reviews/auth/callback",
+    );
+    location.pathname = "/modules/reviews/auth/callback";
+    location.search = `?code=abc123&state=${parsedAuth.searchParams.get("state")}`;
+    const completed = await auth.completeSignIn();
+    expect(completed).toEqual({ ok: true, returnTo: "/modules/reviews/reviews" });
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(
+      "https://studio.example.test/modules/reviews/api/auth/token",
+    );
+  });
+
+  it("compresses static assets with br/gzip, serves 304/HEAD and emits modulepreload", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "studio-precomp-"));
+    mkdirSync(join(dir, ".vite"), { recursive: true });
+    mkdirSync(join(dir, "assets"), { recursive: true });
+    const bigJs = `export const payload = "${"a".repeat(2048)}";`;
+    writeFileSync(
+      join(dir, ".vite", "manifest.json"),
+      JSON.stringify({
+        "index.html": {
+          file: "assets/index-main.js",
+          css: ["assets/index-main.css"],
+          imports: ["_chunk.js"],
+          isEntry: true,
+        },
+        "_chunk.js": { file: "assets/chunk-123.js" },
+      }),
+    );
+    writeFileSync(join(dir, "assets", "index-main.js"), bigJs);
+    writeFileSync(join(dir, "assets", "chunk-123.js"), "export const c = 1;");
+    writeFileSync(join(dir, "assets", "index-main.css"), "body{}");
+
+    const h = createReviewsStudioHandler({ env: {}, clientDir: dir });
+    const html = await (await get(h, "/")).text();
+    expect(html).toContain('<link rel="modulepreload" href="/assets/chunk-123.js">');
+
+    const brRes = await get(h, "/assets/index-main.js", {
+      headers: { "accept-encoding": "gzip, br" },
+    });
+    expect(brRes.status).toBe(200);
+    expect(brRes.headers.get("content-encoding")).toBe("br");
+    expect(brRes.headers.get("vary")).toBe("Accept-Encoding");
+    const etag = brRes.headers.get("etag");
+    expect(etag).toMatch(/^"[A-Za-z0-9_-]{16}"$/);
+    expect(brotliDecompressSync(Buffer.from(await brRes.arrayBuffer())).toString("utf8")).toBe(
+      bigJs,
+    );
+
+    const gzRes = await get(h, "/assets/index-main.js", {
+      headers: { "accept-encoding": "gzip" },
+    });
+    expect(gzRes.headers.get("content-encoding")).toBe("gzip");
+    expect(gunzipSync(Buffer.from(await gzRes.arrayBuffer())).toString("utf8")).toBe(bigJs);
+
+    const notModified = await get(h, "/assets/index-main.js", {
+      headers: { "if-none-match": etag ?? "" },
+    });
+    expect(notModified.status).toBe(304);
+
+    const headRes = await get(h, "/assets/index-main.js", { method: "HEAD" });
+    expect(headRes.status).toBe(200);
+    expect((await headRes.arrayBuffer()).byteLength).toBe(0);
+  });
+
+  it("enforces proxy security headers, trusted XFF forwarding and per-IP token rate limits", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (url) => {
+      if (String(url).includes("/html-leak")) {
+        return new Response("<html><script>alert(1)</script></html>", {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      if (String(url).includes("/media/m1")) {
+        return new Response(new Uint8Array([0xff, 0xd8, 0xff]), {
+          headers: { "content-type": "image/jpeg", "content-length": "3" },
+        });
+      }
+      return Response.json({ ok: true });
+    });
+    const env = {
+      REVIEWS_API_URL: "https://api.example.test",
+      STUDIO_TRUST_PROXY: "true",
+      CONSOLE_OIDC_ISSUER: "https://console.archway.example",
+      CONSOLE_OIDC_CLIENT_ID: "studio-client",
+      CONSOLE_OIDC_AUDIENCE: "reviews-api",
+    };
+    const h = handler(env, fetchImpl);
+
+    const forwarded = await get(h, "/api/v1/admin/setup", {
+      headers: { "x-forwarded-for": "198.51.100.1, 203.0.113.5" },
+    });
+    expect(forwarded.status).toBe(200);
+    expect(forwarded.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
+    expect(new Headers(fetchImpl.mock.calls[0]?.[1]?.headers).get("x-forwarded-for")).toBe(
+      "198.51.100.1, 203.0.113.5",
+    );
+
+    const htmlRefused = await get(h, "/api/v1/admin/html-leak");
+    expect(htmlRefused.status).toBe(502);
+    expect(await htmlRefused.json()).toEqual({ error: "upstream_unexpected_content_type" });
+
+    const media = await get(h, "/api/v1/admin/moderation/items/rev-1/media/m1");
+    expect(media.status).toBe(200);
+    expect(media.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+    expect((await media.arrayBuffer()).byteLength).toBe(3);
+
+    const sessionRes = await get(h, "/api/session");
+    expect(sessionRes.headers.get("vary")).toBe("Authorization, X-Forwarded-Prefix");
+
+    // Token endpoint allows 20 requests/min per rightmost XFF IP; spoofed left IP cannot bypass.
+    for (let i = 0; i < 20; i += 1) {
+      const res = await get(h, "/api/auth/token", {
+        method: "POST",
+        headers: {
+          origin: "https://studio.example.test",
+          "content-type": "application/json",
+          "x-forwarded-for": `198.51.100.${i + 1}, 203.0.113.77`,
+        },
+        body: JSON.stringify({ code: "bad" }),
+      });
+      expect(res.status).toBe(400);
+    }
+    const throttled = await get(h, "/api/auth/token", {
+      method: "POST",
+      headers: {
+        origin: "https://studio.example.test",
+        "content-type": "application/json",
+        "x-forwarded-for": "198.51.100.99, 203.0.113.77",
+      },
+      body: JSON.stringify({ code: "bad" }),
+    });
+    expect(throttled.status).toBe(429);
+    expect(Number(throttled.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+
+    const otherIp = await get(h, "/api/auth/token", {
+      method: "POST",
+      headers: {
+        origin: "https://studio.example.test",
+        "content-type": "application/json",
+        "x-forwarded-for": "203.0.113.88",
+      },
+      body: JSON.stringify({ code: "bad" }),
+    });
+    expect(otherIp.status).toBe(400);
+  });
+
+  it("enforces Node edge Host validation, GET-body refusal, server caps and chunked 413", async () => {
+    const server = startReviewsStudioServer({
+      env: {
+        REVIEWS_API_URL: "https://api.example.test",
+        CONSOLE_OIDC_ISSUER: "https://console.archway.example",
+        CONSOLE_OIDC_CLIENT_ID: "studio-client",
+        CONSOLE_OIDC_AUDIENCE: "reviews-api",
+      },
+      clientDir,
+      port: 0,
+    });
+    await new Promise<void>((resolve) => server.once("listening", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+
+    const send = (opts: {
+      path: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: string;
+    }) =>
+      new Promise<{
+        status: number;
+        body: string;
+        headers: Record<string, string | string[] | undefined>;
+      }>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port,
+            path: opts.path,
+            method: opts.method ?? "GET",
+            headers: opts.headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString("utf8"),
+                headers: res.headers,
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        if (opts.body) req.write(opts.body);
+        req.end();
+      });
+
+    try {
+      expect(server.requestTimeout).toBe(30_000);
+      expect(server.maxRequestsPerSocket).toBe(1000);
+      expect(server.maxConnections).toBe(2048);
+
+      const badHost = await send({ path: "/api/health", headers: { host: "bad host:999999" } });
+      expect(badHost.status).toBe(400);
+      expect(JSON.parse(badHost.body)).toEqual({ error: "invalid_host" });
+
+      const getBody = await send({
+        path: "/api/health",
+        method: "GET",
+        headers: { "content-length": "5" },
+        body: "hello",
+      });
+      expect(getBody.status).toBe(400);
+      expect(JSON.parse(getBody.body)).toEqual({ error: "body_not_allowed" });
+
+      const chunkedBig = await send({
+        path: "/api/auth/token",
+        method: "POST",
+        headers: {
+          origin: `http://127.0.0.1:${port}`,
+          "content-type": "application/json",
+          "transfer-encoding": "chunked",
+        },
+        body: JSON.stringify({ code: "x".repeat(20_000) }),
+      });
+      expect(chunkedBig.status).toBe(413);
+      expect(JSON.parse(chunkedBig.body)).toEqual({ error: "payload_too_large" });
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });
 

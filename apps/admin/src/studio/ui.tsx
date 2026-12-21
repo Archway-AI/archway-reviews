@@ -13,7 +13,7 @@ import {
   TabsTrigger,
 } from "@archwayai/ui";
 import { Star } from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
+import { type ReactNode, useCallback, useId, useMemo, useState } from "react";
 import { STUDIO_ROUTES, activeTab } from "./routes.ts";
 import {
   canMutate,
@@ -394,16 +394,24 @@ export function StatusBadge(props: {
 /** Formats an instant in the store's timezone, so every timestamp matches the merchant's clock. */
 export function useStoreTime(): (at: Date | string | null | undefined) => string {
   const { session } = useStudio();
-  return (at) => {
-    if (!at) return "-";
-    const date = typeof at === "string" ? new Date(at) : at;
-    if (Number.isNaN(date.getTime())) return "-";
-    return new Intl.DateTimeFormat("en-US", {
-      timeZone: session.timezone,
-      dateStyle: "medium",
-      timeStyle: "short",
-    }).format(date);
-  };
+  const formatter = useMemo(
+    () =>
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: session.timezone,
+        dateStyle: "medium",
+        timeStyle: "short",
+      }),
+    [session.timezone],
+  );
+  return useCallback(
+    (at: Date | string | null | undefined) => {
+      if (!at) return "-";
+      const date = typeof at === "string" ? new Date(at) : at;
+      if (Number.isNaN(date.getTime())) return "-";
+      return formatter.format(date);
+    },
+    [formatter],
+  );
 }
 
 /** A labelled native control row; keeps forms consistent and accessible without extra deps. */

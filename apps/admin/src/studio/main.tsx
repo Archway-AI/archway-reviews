@@ -57,16 +57,18 @@ async function createClient(
 }
 
 const session = await loadSession();
+const basePath = session.basePath ?? "";
 const auth =
   session.mode === "live" && !session.shopifyEmbedded
-    ? createStudioAuth(session.oidc, browserAuthEnv())
+    ? createStudioAuth(session.oidc, browserAuthEnv(), basePath)
     : null;
 let signInFailed = false;
-if (window.location.pathname === `${session.basePath ?? ""}${AUTH_CALLBACK_PATH}`) {
+const normalizedPathname = window.location.pathname.replace(/\/+$/, "") || "/";
+if (normalizedPathname === `${basePath}${AUTH_CALLBACK_PATH}`) {
   // Blocked storage or a failed exchange must show the sign-in screen, never a blank page.
   const result = auth
-    ? await auth.completeSignIn().catch(() => ({ ok: false, returnTo: session.basePath || "/" }))
-    : { ok: false, returnTo: session.basePath || "/" };
+    ? await auth.completeSignIn().catch(() => ({ ok: false, returnTo: basePath || "/" }))
+    : { ok: false, returnTo: basePath || "/" };
   signInFailed = !result.ok;
   window.history.replaceState(null, "", result.returnTo);
 }

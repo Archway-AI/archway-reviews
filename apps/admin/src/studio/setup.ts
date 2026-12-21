@@ -1,4 +1,5 @@
 import { safeGetItem, safeLocalStorage, safeSetItem } from "./auth.ts";
+import { isShopifyShopDomain } from "./session.ts";
 import type { SetupStatus } from "../../../../src/service/setup-status.ts";
 
 export const SETUP_STEP_IDS = [
@@ -60,7 +61,7 @@ export function themeEditorLinks(
   readonly starRating: string | null;
   readonly reviews: string | null;
 } {
-  if (!shopDomain) return { appEmbed: null, starRating: null, reviews: null };
+  if (!isShopifyShopDomain(shopDomain)) return { appEmbed: null, starRating: null, reviews: null };
   const editor = `https://${shopDomain}/admin/themes/current/editor`;
   if (!apiKey) return { appEmbed: editor, starRating: editor, reviews: editor };
   const id = encodeURIComponent(apiKey);
