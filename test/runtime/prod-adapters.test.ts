@@ -1470,9 +1470,20 @@ it("persists send idempotency across app restarts under PG18 FORCE RLS for Resen
   }
 });
 
+const rejectUnexpectedDbAccess = () => Promise.reject(new Error("Unexpected database access"));
+
+function unusedPool(): pg.Pool {
+  return {
+    query: rejectUnexpectedDbAccess,
+    connect: rejectUnexpectedDbAccess,
+    on: () => {},
+    end: async () => {},
+  } as unknown as pg.Pool;
+}
+
 describe("request body caps before authentication", () => {
   it("allows a large import or MCP body only when the request presents a well-formed admin credential", async () => {
-    const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
+    const pool = unusedPool();
     const http = createNodeReviewsServer({
       ...composeReviewsApp(pool, parseRuntimeConfig(base), new TestClock()),
       port: 0,
@@ -1530,16 +1541,16 @@ function postStatus(port: number, forwardedFor: string | string[]) {
 }
 
 async function withServer(trustProxyHops: string, run: (port: number) => Promise<void>) {
-  const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
+  const world = await createWorld();
   const http = createNodeReviewsServer({
     ...composeReviewsApp(
-      pool,
+      world.pool,
       parseRuntimeConfig({
         ...base,
         TRUST_PROXY_HOPS: trustProxyHops,
         PUBLIC_WRITE_IP_RATE_LIMIT_PER_MINUTE: "10",
       }),
-      new TestClock(),
+      world.clock,
     ),
     port: 0,
     host: "127.0.0.1",
@@ -1548,7 +1559,7 @@ async function withServer(trustProxyHops: string, run: (port: number) => Promise
     await run((await http.start()).port);
   } finally {
     await http.close();
-    await pool.end();
+    await world.close();
   }
 }
 
@@ -1556,17 +1567,17 @@ describe("client address behind trusted proxies", () => {
   it("rate limits public posts by the client address that the trusted proxy appended", async () => {
     await withServer("1", async (port) => {
       for (let i = 0; i < 10; i++) {
-        expect(await postStatus(port, ["198.51.100.66", "198.51.100.7"])).not.toBe(429);
+        expect(await postStatus(port, ["198.51.100.66", "198.51.100.7"])).toBe(404);
       }
       expect(await postStatus(port, ["203.0.113.1", "198.51.100.7"])).toBe(429);
-      expect(await postStatus(port, "203.0.113.9")).not.toBe(429);
+      expect(await postStatus(port, "203.0.113.9")).toBe(404);
     });
   });
 
   it("ignores a spoofed X-Forwarded-For and uses the socket address when no proxy is trusted", async () => {
     await withServer("0", async (port) => {
       for (let i = 0; i < 10; i++) {
-        expect(await postStatus(port, "198.51.100.7")).not.toBe(429);
+        expect(await postStatus(port, "198.51.100.7")).toBe(404);
       }
       expect(await postStatus(port, "203.0.113.9")).toBe(429);
     });
@@ -1796,7 +1807,7 @@ describe("Node HTTP adapter", () => {
   });
 
   it("streams feed exports through pipeline without buffering the full body via Response.bytes()", async () => {
-    const pool = new pg.Pool({ connectionString: base.DATABASE_URL });
+    const pool = unusedPool();
     const appDeps = composeReviewsApp(pool, parseRuntimeConfig(base), new TestClock());
     const xml = `<?xml version="1.0" encoding="UTF-8"?><feed>${"x".repeat(4096)}</feed>`;
     const http = createNodeReviewsServer({
