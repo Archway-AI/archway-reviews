@@ -25,6 +25,8 @@ export type Evidence =
 export type EvidenceKind = Evidence["kind"];
 
 export const MIN_NOTE_CHARS = 20;
+export const MAX_NOTE_CHARS = 4_000;
+export const MAX_EVIDENCE_DISPLAY_CHARS = 4_000;
 
 interface ReasonInfo {
   readonly number: number;
@@ -122,7 +124,8 @@ export type EvidenceError =
   | "flag_check_mismatch"
   | "flag_cleared"
   | "quote_not_in_review"
-  | "note_too_short";
+  | "note_too_short"
+  | "note_too_long";
 
 const squash = (text: string): string => text.replace(/\s+/g, " ").trim();
 
@@ -152,10 +155,116 @@ export function checkEvidence(
     }
     case "note": {
       if (!info.allowNote) return { ok: false, error: "evidence_kind_not_allowed" };
+      if (evidence.text.length > MAX_NOTE_CHARS) return { ok: false, error: "note_too_long" };
       if (squash(evidence.text).length < MIN_NOTE_CHARS) {
         return { ok: false, error: "note_too_short" };
       }
       return { ok: true };
     }
+  }
+}
+
+/** Cuts `text` to at most `max` UTF-16 units without splitting a surrogate pair. */
+export function clipText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
+const MARKER_KINDS: ReadonlySet<unknown> = new Set(["flag", "span", "note", "erased", "legacy"]);
+const TEXT_FIELD = { span: "quote", note: "text" } as const;
+
+const hasOnlyKeys = (record: Record<string, unknown>, allowed: readonly string[]): boolean =>
+  Object.keys(record).every((key) => allowed.includes(key));
+
+const truncationMarker = (kind: unknown): { kind?: string; truncated: true } =>
+  MARKER_KINDS.has(kind) ? { kind: kind as string, truncated: true } : { truncated: true };
+
+/**
+ * Stored evidence as shown to moderators. Rows written before notes had a maximum can hold any
+ * amount of text: a long scalar string, note or quote is clipped and marked `truncated`. Anything
+ * else that is not exactly a shape `isDisplayEvidence` accepts is replaced by a truncation marker,
+ * so `isDisplayEvidence(displayEvidence(x))` holds for every stored value.
+ */
+export function displayEvidence(evidence: unknown): unknown {
+  if (evidence === null || typeof evidence === "boolean") return evidence;
+  if (typeof evidence === "number")
+    return Number.isFinite(evidence) ? evidence : truncationMarker(undefined);
+  if (typeof evidence === "string") {
+    return evidence.length > MAX_EVIDENCE_DISPLAY_CHARS
+      ? { kind: "note", text: clipText(evidence, MAX_EVIDENCE_DISPLAY_CHARS), truncated: true }
+      : evidence;
+  }
+  if (typeof evidence !== "object" || Array.isArray(evidence)) return truncationMarker(undefined);
+  const record = evidence as Record<string, unknown>;
+  switch (record.kind) {
+    case "flag":
+      return hasOnlyKeys(record, ["kind", "flagId"]) && isShownFlagId(record.flagId)
+        ? { kind: "flag", flagId: record.flagId }
+        : truncationMarker("flag");
+    case "span":
+    case "note": {
+      const field = TEXT_FIELD[record.kind];
+      const text = record[field];
+      if (
+        !hasOnlyKeys(record, ["kind", field, "truncated"]) ||
+        typeof text !== "string" ||
+        !isTruncatedMark(record.truncated)
+      ) {
+        return truncationMarker(record.kind);
+      }
+      return text.length > MAX_EVIDENCE_DISPLAY_CHARS
+        ? {
+            kind: record.kind,
+            [field]: clipText(text, MAX_EVIDENCE_DISPLAY_CHARS),
+            truncated: true,
+          }
+        : {
+            kind: record.kind,
+            [field]: text,
+            ...(record.truncated === true && { truncated: true }),
+          };
+    }
+    case "erased":
+      return hasOnlyKeys(record, ["kind"]) ? { kind: "erased" } : truncationMarker("erased");
+    default:
+      return truncationMarker(record.kind);
+  }
+}
+
+const isShownText = (value: unknown): value is string =>
+  typeof value === "string" && value.length <= MAX_EVIDENCE_DISPLAY_CHARS;
+const isShownFlagId = (value: unknown): value is string => isShownText(value) && value !== "";
+const isTruncatedMark = (value: unknown): boolean => value === undefined || value === true;
+
+/**
+ * True for what `displayEvidence` shows: `null`, a legacy scalar, flag, span, note or erased
+ * evidence with exactly its own fields, and the truncation markers put in place of anything else.
+ */
+export function isDisplayEvidence(value: unknown): boolean {
+  if (value === null || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value === "string") return isShownText(value);
+  if (typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (record.truncated === true && hasOnlyKeys(record, ["kind", "truncated"])) {
+    return record.kind === undefined || MARKER_KINDS.has(record.kind);
+  }
+  switch (record.kind) {
+    case "flag":
+      return hasOnlyKeys(record, ["kind", "flagId"]) && isShownFlagId(record.flagId);
+    case "span":
+    case "note": {
+      const field = TEXT_FIELD[record.kind];
+      return (
+        hasOnlyKeys(record, ["kind", field, "truncated"]) &&
+        isShownText(record[field]) &&
+        isTruncatedMark(record.truncated)
+      );
+    }
+    case "erased":
+      return hasOnlyKeys(record, ["kind"]);
+    default:
+      return false;
   }
 }

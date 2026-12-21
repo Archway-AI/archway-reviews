@@ -15,6 +15,7 @@ import type { RequestService } from "../service/requests.ts";
 import type { RetailSyndicationDeliveryService } from "../service/retail-syndication-delivery.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import type { ShopAppSyncService } from "../service/shop-app-sync.ts";
+import type { SetupStatusService } from "../service/setup-status.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
@@ -81,7 +82,9 @@ export interface ReviewsAppRouterDeps {
   readonly importer?: ImportService;
   /** Enables `/v1/admin/product-groups*` and the public group rollup/reviews reads. */
   readonly productGroups?: ProductGroupService;
-  /** Enables `/v1/admin/feeds/:channel/rotate` and `/v1/feeds/:channel/:token`. */
+  /** Enables `GET /v1/admin/setup`. */
+  readonly setupStatus?: SetupStatusService;
+  /** Enables `/v1/admin/feeds`, `/v1/admin/feeds/:channel/rotate` and `/v1/feeds/:channel/:token`. */
   readonly syndicationFeed?: SyndicationFeedService;
   /** Enables `POST /v1/checkout-blocks/shopify-render` (Shopify Plus Checkout UI Extension). */
   readonly shopifyCheckout?: {
@@ -286,6 +289,7 @@ export function createReviewsAppHandler(
     ...(deps.replies ? { replies: deps.replies } : {}),
     ...(deps.importer ? { importer: deps.importer } : {}),
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
+    ...(deps.setupStatus ? { setupStatus: deps.setupStatus } : {}),
   });
   const productGroups = deps.productGroups
     ? createProductGroupsHandler({
@@ -446,7 +450,9 @@ export function createReviewsAppHandler(
     if (
       path === "/v1/admin/integrity" ||
       path.startsWith("/v1/admin/moderation/") ||
+      path === "/v1/admin/reviews" ||
       path.startsWith("/v1/admin/reviews/") ||
+      path === "/v1/admin/setup" ||
       path === "/v1/admin/requests/health" ||
       path === "/v1/admin/imports"
     ) {
@@ -467,7 +473,12 @@ export function createReviewsAppHandler(
       return productGroups(request);
     }
     if (path.startsWith("/v1/feeds/google/")) return googleFeed(request);
-    if (syndicationFeed && (path.startsWith("/v1/feeds/") || path.startsWith("/v1/admin/feeds/"))) {
+    if (
+      syndicationFeed &&
+      (path.startsWith("/v1/feeds/") ||
+        path === "/v1/admin/feeds" ||
+        path.startsWith("/v1/admin/feeds/"))
+    ) {
       return syndicationFeed(request);
     }
     if (path.startsWith("/v1/webhooks/")) return webhooks(request);

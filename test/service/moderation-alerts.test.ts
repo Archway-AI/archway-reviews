@@ -49,6 +49,7 @@ const env = {
 const config = parseRuntimeConfig(env);
 const ALERT_TOPICS = Object.values(MODERATION_ALERT_TOPIC_BY_KIND);
 const RECORD_KEYS = [
+  "active",
   "deadlineAt",
   "deadlineDays",
   "decisionSlaHours",
@@ -372,6 +373,7 @@ describe("moderation alerts", () => {
       deadlineDays: 14,
       policyVersion: 1,
       triggeredAt: w.clock.now(),
+      active: true,
     });
     expect(alerts.find((alert) => alert.reviewId === clean.reviewId)).toMatchObject({
       screening: "clean",
@@ -551,6 +553,61 @@ describe("moderation alerts", () => {
     expect(await deps.core.sweepModerationAlerts(id)).toEqual([]);
   });
 
+  it("lists each alert as active only while its revision still waits, past 100 active alerts", async () => {
+    const id = await tenant();
+    const published = await submit(id, "clean");
+    const rejected = await submit(id, "clean");
+    const revised = await submit(id, "clean");
+    w.clock.advance(48 * HOUR);
+    expect(await deps.core.sweepModerationAlerts(id)).toHaveLength(3);
+    await w.decide(id, published.reviewId, { action: "publish" }, lead, "cmd-active-publish");
+    await w.decide(
+      id,
+      rejected.reviewId,
+      { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "fine mug" } },
+      lead,
+      "cmd-active-reject",
+    );
+    await deps.core.submitRevision(id, revised.reviewId, { body: "A second try.", rating: 3 });
+
+    await w.pool.query(
+      `with pending as (
+         insert into review (tenant_id, subject_kind, source, collection_method, app_verification_status,
+           verification_method, state, current_revision, submitted_at, created_at, updated_at)
+         select $1, 'store', 'onsite', 'unsolicited', 'unverified', 'none', 'pending', 1, $2, $2, $2
+         from generate_series(1, 120)
+         returning tenant_id, id, submitted_at
+       )
+       insert into review_revision (tenant_id, review_id, n, body, body_hash, rating, submitted_at)
+       select tenant_id, id, 1, 'Waiting', 'hash', 1, submitted_at from pending`,
+      [id, new Date(w.clock.now().getTime() - 48 * HOUR)],
+    );
+    w.clock.advance(MINUTE);
+    expect(await deps.core.sweepModerationAlerts(id)).toHaveLength(120);
+
+    const all = await deps.core.listModerationAlerts(id, { limit: 500, activeOnly: false });
+    expect(all).toHaveLength(123);
+    expect(
+      all
+        .filter((alert) => !alert.active)
+        .map((alert) => alert.reviewId)
+        .toSorted(),
+    ).toEqual([published.reviewId, rejected.reviewId, revised.reviewId].toSorted());
+    expect(all.filter((alert) => alert.active)).toHaveLength(120);
+
+    const firstPage = await deps.core.listModerationAlerts(id, { activeOnly: false });
+    expect(firstPage).toHaveLength(100);
+    expect(firstPage.every((alert) => alert.active)).toBe(true);
+
+    const activePage = await deps.core.listModerationAlerts(id, { activeOnly: true });
+    expect(activePage).toHaveLength(100);
+    expect(activePage.every((alert) => alert.active)).toBe(true);
+    const activeIds = new Set(activePage.map((alert) => alert.id));
+    const pastActivePage = all.filter((alert) => !activeIds.has(alert.id));
+    expect(pastActivePage).toHaveLength(23);
+    expect(pastActivePage.filter((alert) => alert.active)).toHaveLength(20);
+  });
+
   it("stores and serves nothing about the rating, the text or the author", async () => {
     const { rows: columns } = await w.pool.query<{ name: string }>(
       `select column_name as name from information_schema.columns
@@ -600,7 +657,9 @@ describe("moderation alerts", () => {
     for (const request of sent) {
       const envelope = JSON.parse(request.body) as { data: Record<string, unknown> };
       expect(Object.keys(envelope.data).toSorted()).toEqual(
-        RECORD_KEYS.map((key) => (key === "id" ? "alertId" : key)).toSorted(),
+        RECORD_KEYS.filter((key) => key !== "active")
+          .map((key) => (key === "id" ? "alertId" : key))
+          .toSorted(),
       );
       expect(envelope.data).toMatchObject({ reviewId, flagChecks: ["spam_links"] });
       expect(signedBy(request, signingSecret, Math.floor(w.clock.now().getTime() / 1000))).toBe(

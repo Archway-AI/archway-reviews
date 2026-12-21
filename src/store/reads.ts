@@ -78,6 +78,31 @@ export async function queueRows(
   return rows;
 }
 
+/** Serialized UTF-8 budget for one moderation queue response (the Studio BFF caps it at 8 MiB). */
+export const MAX_QUEUE_RESPONSE_BYTES = 6 * 1024 * 1024;
+export const MAX_QUEUE_ITEMS = 200;
+
+/**
+ * Takes items in order while the serialized JSON array stays within `maxBytes`
+ * ("[" + items + "," separators + "]"). Always keeps the first item so a decision is never blocked.
+ */
+export function takeWithinByteBudget<T>(
+  items: readonly T[],
+  maxBytes = MAX_QUEUE_RESPONSE_BYTES,
+  limit = MAX_QUEUE_ITEMS,
+): T[] {
+  const out: T[] = [];
+  let total = 2;
+  for (const item of items) {
+    if (out.length >= limit) break;
+    const size = Buffer.byteLength(JSON.stringify(item)) + (out.length > 0 ? 1 : 0);
+    if (out.length > 0 && total + size > maxBytes) break;
+    out.push(item);
+    total += size;
+  }
+  return out;
+}
+
 export async function queueRow(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -168,6 +193,7 @@ export async function revisionWithRating(
   return rows[0];
 }
 
+/** Locks the review row so a concurrent decision commits before the caller reads decisions. */
 export async function reviewForDecidedView(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -175,7 +201,7 @@ export async function reviewForDecidedView(
 ): Promise<DecidedRow | undefined> {
   const { rows } = await db.query<DecidedRow>(
     `select id, state, published_revision as "publishedRevision", current_revision as "currentRevision",
-       product_id as "productId" from review where tenant_id = $1 and id = $2`,
+       product_id as "productId" from review where tenant_id = $1 and id = $2 for share`,
     [tenantId, reviewId],
   );
   return rows[0];

@@ -1,0 +1,747 @@
+import { Badge, Button } from "@archwayai/ui";
+import { useEffect, useRef, useState } from "react";
+import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
+import type {
+  FlagView,
+  ModerationItem,
+  ModerationMediaView,
+} from "../../../../../../src/domain/views.ts";
+import type { ScreeningState } from "../../../../../../src/domain/screening.ts";
+import { type ReviewsAdminClient, ReviewsAdminApiError } from "../../../client.ts";
+import { ModerationAlertsPanel } from "../../../index.tsx";
+import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
+import { Empty, ResourceView, SectionCard } from "../../ui.tsx";
+import { EvidenceDialog } from "./EvidenceDialog.tsx";
+import { FLAG_CHECK_LABELS } from "./evidence.ts";
+
+export const moderationQueueKey = (): string => "getModerationQueue:{}";
+export const moderationAlertsKey = (activeOnly: boolean): string =>
+  `getModerationAlerts:${JSON.stringify({ activeOnly })}`;
+
+const SCREENING_LABELS: Readonly<Record<ScreeningState, string>> = {
+  not_run: "Screening not finished",
+  clean: "Screening clean",
+  flagged: "Flagged by screening",
+  not_applicable: "No screening needed",
+};
+
+const FLAG_STATUS_LABELS: Readonly<Record<FlagView["status"], string>> = {
+  open: "Needs a look",
+  cleared: "Cleared",
+  upheld: "Confirmed",
+};
+
+export interface MediaPreview {
+  readonly url: string;
+  readonly kind: "image" | "video";
+}
+
+export const QUEUE_EMPTY_COPY =
+  "Queue clear. New reviews will appear here for a rating-blind decision.";
+
+/** Presentational and strictly rating-blind: `ModerationItem` has no rating, so none can render. */
+export function BlindQueueList(props: {
+  readonly items: readonly ModerationItem[];
+  readonly highlightId?: string | null;
+  readonly busyIds?: ReadonlySet<string>;
+  readonly previews?: Readonly<Record<string, MediaPreview>>;
+  readonly onPublish?: ((item: ModerationItem) => void) | undefined;
+  readonly onReject?: ((item: ModerationItem) => void) | undefined;
+  readonly onPreviewMedia?: (reviewId: string, media: ModerationMediaView) => void;
+  readonly onMediaDecision?:
+    ((reviewId: string, mediaId: string, action: "reject" | "restore") => void) | undefined;
+}) {
+  if (props.items.length === 0) return <Empty title={QUEUE_EMPTY_COPY} />;
+  return (
+    <ul className="min-w-0 space-y-4">
+      {props.items.map((item) => {
+        const { review, published } = item;
+        const { pending } = review;
+        const reviewKey = canonicalId(review.id);
+        const highlighted = props.highlightId != null && sameId(props.highlightId, review.id);
+        return (
+          <li
+            key={reviewKey}
+            id={`queue-item-${reviewKey}`}
+            data-queue-item={reviewKey}
+            data-highlighted={highlighted ? "true" : undefined}
+            className={`min-w-0 space-y-3 rounded-ds-md border bg-ds-card p-4 ${highlighted ? "border-ds-accent ring-2 ring-ds-accent" : "border-ds-line"}`}
+          >
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <span className="min-w-0 font-medium text-ds-foreground [overflow-wrap:anywhere]">
+                {review.authorDisplayName ?? "Anonymous"} · revision {pending.n}
+              </span>
+              <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
+                {SCREENING_LABELS[pending.screening]}
+              </Badge>
+            </div>
+
+            {published ? (
+              <div data-compare="" className="grid min-w-0 gap-3 sm:grid-cols-2">
+                <ReviewText
+                  label={`Currently published (revision ${published.n})`}
+                  title={published.title}
+                  body={published.body}
+                />
+                <ReviewText
+                  label="Pending edit"
+                  title={pending.title}
+                  body={pending.body}
+                  emphasis
+                />
+              </div>
+            ) : (
+              <ReviewText title={pending.title} body={pending.body} />
+            )}
+
+            {pending.flags.length > 0 ? (
+              <div className="flex min-w-0 flex-wrap gap-1.5" aria-label="Screening flags">
+                {pending.flags.map((flag) => (
+                  <Badge key={flag.id} tone={flag.status === "cleared" ? "neutral" : "warn"}>
+                    {FLAG_CHECK_LABELS[flag.check]}: {FLAG_STATUS_LABELS[flag.status]}
+                  </Badge>
+                ))}
+              </div>
+            ) : null}
+
+            {(review.media ?? []).length > 0 ? (
+              <div className="flex min-w-0 flex-wrap items-start gap-2">
+                {(review.media ?? []).map((media, index) => {
+                  const preview = props.previews?.[media.id];
+                  return (
+                    <div
+                      key={media.id}
+                      data-media-id={media.id}
+                      className="min-w-0 max-w-full space-y-2 rounded-ds-sm border border-ds-line p-2"
+                    >
+                      {preview?.kind === "image" ? (
+                        <img
+                          src={preview.url}
+                          alt={`Attachment ${index + 1}`}
+                          className="max-h-48 max-w-full rounded-ds-sm object-contain"
+                        />
+                      ) : null}
+                      {preview?.kind === "video" ? (
+                        <video
+                          src={preview.url}
+                          controls
+                          playsInline
+                          aria-label={`Attachment ${index + 1}`}
+                          className="max-h-48 max-w-full rounded-ds-sm"
+                        />
+                      ) : null}
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <Badge tone={media.status === "rejected" ? "warn" : "neutral"}>
+                          Attachment {index + 1} · {media.kind === "image" ? "photo" : "video"}
+                          {media.status === "rejected" ? " · rejected" : ""}
+                        </Badge>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={!props.onPreviewMedia}
+                          onClick={() => props.onPreviewMedia?.(review.id, media)}
+                        >
+                          Preview media
+                        </Button>
+                        {media.status === "rejected" ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={!props.onMediaDecision}
+                            onClick={() => props.onMediaDecision?.(review.id, media.id, "restore")}
+                          >
+                            Restore media
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={!props.onMediaDecision}
+                            onClick={() => props.onMediaDecision?.(review.id, media.id, "reject")}
+                          >
+                            Reject media
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={!props.onPublish || props.busyIds?.has(reviewKey) === true}
+                onClick={() => props.onPublish?.(item)}
+              >
+                Publish
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!props.onReject || props.busyIds?.has(reviewKey) === true}
+                onClick={() => props.onReject?.(item)}
+              >
+                Reject…
+              </Button>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function ReviewText(props: {
+  readonly label?: string;
+  readonly title: string | null;
+  readonly body: string;
+  readonly emphasis?: boolean;
+}) {
+  return (
+    <div
+      className={`min-w-0 space-y-1 rounded-ds-sm p-3 ${props.emphasis ? "bg-ds-accent-soft" : "bg-ds-subtle"}`}
+    >
+      {props.label ? <p className="text-xs font-medium text-ds-muted">{props.label}</p> : null}
+      {props.title ? (
+        <h4 className="text-sm font-semibold text-ds-foreground [overflow-wrap:anywhere]">
+          {props.title}
+        </h4>
+      ) : null}
+      <p className="text-sm whitespace-pre-wrap text-ds-foreground [overflow-wrap:anywhere]">
+        {props.body}
+      </p>
+    </div>
+  );
+}
+
+/**
+ * Owns the object URLs behind media previews. A URL is only created while the registry is open and
+ * the media is still wanted, and every URL is revoked when its media leaves the queue or the
+ * registry closes, so a slow preview fetch can never leak one.
+ */
+export class ObjectUrlRegistry {
+  private readonly urls = new Map<string, string>();
+  private wanted: ReadonlySet<string> | null = null;
+  private open = true;
+
+  /** Returns the new URL, or null when the media is no longer wanted. */
+  add(mediaId: string, blob: Blob): string | null {
+    if (!this.open || (this.wanted !== null && !this.wanted.has(mediaId))) return null;
+    const url = URL.createObjectURL(blob);
+    const previous = this.urls.get(mediaId);
+    if (previous !== undefined) URL.revokeObjectURL(previous);
+    this.urls.set(mediaId, url);
+    return url;
+  }
+
+  /** Revokes the URL of every media not in `mediaIds` and returns the ids it dropped. */
+  keepOnly(mediaIds: ReadonlySet<string>): readonly string[] {
+    this.wanted = mediaIds;
+    const dropped = [...this.urls.keys()].filter((id) => !mediaIds.has(id));
+    for (const id of dropped) {
+      URL.revokeObjectURL(this.urls.get(id) as string);
+      this.urls.delete(id);
+    }
+    return dropped;
+  }
+
+  reopen(): void {
+    this.open = true;
+  }
+
+  close(): void {
+    this.open = false;
+    for (const url of this.urls.values()) URL.revokeObjectURL(url);
+    this.urls.clear();
+  }
+}
+
+/**
+ * One abortable download per media. A newer download for the same media replaces the older one,
+ * and media that leaves the queue (or an unmounted queue) aborts whatever is still in flight.
+ */
+export class MediaFetchRegistry {
+  private readonly controllers = new Map<string, AbortController>();
+
+  begin(mediaId: string): AbortSignal {
+    this.controllers.get(mediaId)?.abort();
+    const controller = new AbortController();
+    this.controllers.set(mediaId, controller);
+    return controller.signal;
+  }
+
+  finish(mediaId: string, signal: AbortSignal): void {
+    if (this.controllers.get(mediaId)?.signal === signal) this.controllers.delete(mediaId);
+  }
+
+  keepOnly(mediaIds: ReadonlySet<string>): void {
+    for (const [id, controller] of this.controllers) {
+      if (mediaIds.has(id)) continue;
+      controller.abort();
+      this.controllers.delete(id);
+    }
+  }
+
+  abortAll(): void {
+    this.keepOnly(new Set());
+  }
+}
+
+function useMediaPreviews() {
+  const [previews, setPreviews] = useState<Readonly<Record<string, MediaPreview>>>({});
+  const registry = useRef<ObjectUrlRegistry | null>(null);
+  registry.current ??= new ObjectUrlRegistry();
+  const fetches = useRef<MediaFetchRegistry | null>(null);
+  fetches.current ??= new MediaFetchRegistry();
+  useEffect(() => {
+    const current = registry.current;
+    const pending = fetches.current;
+    current?.reopen();
+    return () => {
+      pending?.abortAll();
+      current?.close();
+    };
+  }, []);
+  const keepOnly = (mediaIds: ReadonlySet<string>) => {
+    fetches.current?.keepOnly(mediaIds);
+    const dropped = registry.current?.keepOnly(mediaIds) ?? [];
+    if (dropped.length > 0)
+      setPreviews((all) =>
+        Object.fromEntries(Object.entries(all).filter(([id]) => !dropped.includes(id))),
+      );
+  };
+  const show = (mediaId: string, bytes: Uint8Array, contentType: string) => {
+    const kind = contentType.startsWith("image/")
+      ? "image"
+      : contentType.startsWith("video/")
+        ? "video"
+        : null;
+    if (kind === null) return false;
+    const url = registry.current?.add(
+      mediaId,
+      new Blob([bytes as BlobPart], { type: contentType }),
+    );
+    if (url) setPreviews((all) => ({ ...all, [mediaId]: { url, kind } }));
+    return true;
+  };
+  return { previews, show, keepOnly, fetches: fetches.current };
+}
+
+/** The review left the pending queue: it was decided, or its pending revision was replaced. */
+export function isReviewGone(error: unknown): boolean {
+  return error instanceof ReviewsAdminApiError && (error.status === 404 || error.status === 409);
+}
+
+/** Reads the pinned review fresh from the server. "gone" means it is no longer pending. */
+export async function loadPinned(
+  client: Pick<ReviewsAdminClient, "getModerationItem">,
+  reviewId: string,
+): Promise<ModerationItem | "gone" | "error"> {
+  try {
+    return await client.getModerationItem(reviewId);
+  } catch (error) {
+    return isReviewGone(error) ? "gone" : "error";
+  }
+}
+
+export type InspectOutcome = "in_queue" | "pending" | "decided" | "error";
+
+/** Where an alert's review lives. Asks the server when the loaded queue does not list it. */
+export async function resolveInspect(
+  client: Pick<ReviewsAdminClient, "getModerationItem">,
+  queueReviewIds: ReadonlySet<string>,
+  reviewId: string,
+  onPending?: (item: ModerationItem) => void,
+): Promise<InspectOutcome> {
+  if (queueReviewIds.has(canonicalId(reviewId))) return "in_queue";
+  try {
+    const item = await client.getModerationItem(reviewId);
+    onPending?.(item);
+    return "pending";
+  } catch (error) {
+    return isReviewGone(error) ? "decided" : "error";
+  }
+}
+
+/** The loaded queue page, with an inspected pending review pinned on top when the page omits it. */
+export function withPinned(
+  items: readonly ModerationItem[],
+  pinned: ModerationItem | null,
+): readonly ModerationItem[] {
+  if (pinned === null || items.some((item) => sameId(item.review.id, pinned.review.id)))
+    return items;
+  return [pinned, ...items];
+}
+
+/**
+ * After a decision lost a race, whether the open evidence dialog may stay: only while the revision
+ * it was opened for is still the pending one. "error" means the review could not be reloaded.
+ */
+export async function dialogAfterConflict(
+  client: Pick<ReviewsAdminClient, "getModerationItem">,
+  open: ModerationItem,
+): Promise<"keep" | "close" | "error"> {
+  return reconcileConflict(client, {
+    reviewId: open.review.id,
+    expectedRevision: open.review.pending.n,
+  });
+}
+
+/** The review and revision a lost decision race left unreconciled, independent of any pin. */
+export interface ConflictedReview {
+  readonly reviewId: string;
+  readonly expectedRevision: number;
+}
+
+export async function reconcileConflict(
+  client: Pick<ReviewsAdminClient, "getModerationItem">,
+  conflict: ConflictedReview,
+): Promise<"keep" | "close" | "error"> {
+  try {
+    const result = await loadPinned(client, conflict.reviewId);
+    if (result === "error") return "error";
+    return result !== "gone" && result.review.pending.n === conflict.expectedRevision
+      ? "keep"
+      : "close";
+  } catch {
+    return "error";
+  }
+}
+
+interface EvidenceSession {
+  readonly item: ModerationItem;
+  readonly session: number;
+}
+
+/** A lost decision race, tied to the evidence session that was open when it happened. */
+interface ConflictState extends ConflictedReview {
+  readonly evidenceSession: number;
+}
+
+/** A decision in flight. `evidenceSession` is null for decisions made without the dialog. */
+interface PendingDecision {
+  readonly reviewId: string;
+  readonly evidenceSession: number | null;
+}
+
+export function QueueTab() {
+  const { client, notify, setTab, revision } = useStudio();
+  const queue = useResource(moderationQueueKey(), () => client.getModerationQueue());
+  const [activeOnly, setActiveOnly] = useState(true);
+  const alerts = useResource(moderationAlertsKey(activeOnly), () =>
+    client.getModerationAlerts({ activeOnly }),
+  );
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const [pinnedReviewId, setPinnedReviewId] = useState<string | null>(null);
+  const [fetchedPin, setFetchedPin] = useState<ModerationItem | null>(null);
+  const pinned =
+    fetchedPin && pinnedReviewId !== null && sameId(fetchedPin.review.id, pinnedReviewId)
+      ? fetchedPin
+      : null;
+  const [pinReload, setPinReload] = useState(0);
+  const [pinError, setPinError] = useState(false);
+  const [conflict, setConflict] = useState<ConflictState | null>(null);
+  const [conflictError, setConflictError] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
+  const conflictRef = useRef(conflict);
+  conflictRef.current = conflict;
+  useEffect(() => {
+    if (pinnedReviewId === null) {
+      setFetchedPin(null);
+      setPinError(false);
+      return;
+    }
+    let live = true;
+    void loadPinned(client, pinnedReviewId).then((result) => {
+      if (!live) return;
+      setPinError(result === "error");
+      if (result === "error") return;
+      if (result === "gone") {
+        setPinnedReviewId((current) => (current === pinnedReviewId ? null : current));
+        setFetchedPin(null);
+      } else {
+        setFetchedPin(result);
+      }
+    });
+    return () => {
+      live = false;
+    };
+  }, [client, pinnedReviewId, revision, pinReload]);
+  const unpinAfter =
+    (item: ModerationItem) =>
+    <R,>(result: R): R => {
+      setPinnedReviewId((current) =>
+        current !== null && sameId(current, item.review.id) ? null : current,
+      );
+      return result;
+    };
+  const [pendingDecisions, setPendingDecisions] = useState<ReadonlyMap<number, PendingDecision>>(
+    new Map(),
+  );
+  const decisionTokenRef = useRef(0);
+  const deciding = async <R,>(decision: PendingDecision, work: () => Promise<R>): Promise<R> => {
+    const token = ++decisionTokenRef.current;
+    setPendingDecisions((all) => new Map(all).set(token, decision));
+    try {
+      return await work();
+    } finally {
+      setPendingDecisions((all) => {
+        const next = new Map(all);
+        next.delete(token);
+        return next;
+      });
+    }
+  };
+  const [rejecting, setRejecting] = useState<EvidenceSession | null>(null);
+  const rejectingRef = useRef(rejecting);
+  rejectingRef.current = rejecting;
+  const evidenceSessionRef = useRef(0);
+  const openRejecting = (item: ModerationItem) =>
+    setRejecting({ item, session: ++evidenceSessionRef.current });
+  const closeRejecting = (target: EvidenceSession) =>
+    setRejecting((current) => (current?.session === target.session ? null : current));
+  /**
+   * A decision lost a race (409) or the review vanished (404). Reload the queue and the pinned
+   * review. `origin` is the evidence session that sent the decision, captured at dispatch, or null
+   * when no dialog sent it; only that session's dialog may be reconciled and closed.
+   */
+  const revalidateAfterConflict =
+    (reviewId: string, origin: EvidenceSession | null) =>
+    (error: unknown): never => {
+      if (isReviewGone(error)) revalidate(reviewId, origin);
+      throw error;
+    };
+  const reconcile = (target: ConflictState) => {
+    queue.reload();
+    setPinReload((n) => n + 1);
+    setReconciling(true);
+    void reconcileConflict(client, target).then((next) => {
+      if (conflictRef.current !== target) return;
+      setReconciling(false);
+      setConflictError(next === "error");
+      if (next === "error") return;
+      setConflict(null);
+      if (next === "close")
+        setRejecting((current) => (current?.session === target.evidenceSession ? null : current));
+    });
+  };
+  const revalidate = (reviewId: string, origin: EvidenceSession | null) => {
+    if (origin === null || rejectingRef.current?.session !== origin.session) {
+      queue.reload();
+      setPinReload((n) => n + 1);
+      return;
+    }
+    const target = {
+      reviewId,
+      expectedRevision: origin.item.review.pending.n,
+      evidenceSession: origin.session,
+    };
+    conflictRef.current = target;
+    setConflict(target);
+    reconcile(target);
+  };
+
+  const { previews, show, keepOnly, fetches } = useMediaPreviews();
+  useEffect(() => {
+    if (queue.status !== "ready") return;
+    const shown = withPinned(queue.data, pinned);
+    keepOnly(new Set(shown.flatMap((item) => (item.review.media ?? []).map((m) => m.id))));
+    // keepOnly only touches refs and state setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queue.status === "ready" ? queue.data : null, pinned]);
+
+  const publish = useAction(
+    (item: ModerationItem) =>
+      deciding({ reviewId: item.review.id, evidenceSession: null }, () =>
+        client
+          .decideReview(item.review.id, {
+            decision: { action: "publish", revision: item.review.pending.n },
+            commandId: crypto.randomUUID(),
+          })
+          .then(unpinAfter(item), revalidateAfterConflict(item.review.id, null)),
+      ),
+    { success: "Review published" },
+  );
+  const reject = useAction(
+    (target: EvidenceSession, input: { reason: string; evidence: unknown }) => {
+      const { item } = target;
+      return deciding({ reviewId: item.review.id, evidenceSession: target.session }, () =>
+        client
+          .decideReview(item.review.id, {
+            decision: {
+              action: "reject",
+              revision: item.review.pending.n,
+              reason: input.reason,
+              evidence: input.evidence,
+            },
+            commandId: crypto.randomUUID(),
+          })
+          .then(unpinAfter(item), revalidateAfterConflict(item.review.id, target))
+          .then((result) => {
+            closeRejecting(target);
+            return result;
+          }),
+      );
+    },
+    { success: "Review rejected" },
+  );
+  const preview = useReadAction(async (reviewId: string, mediaId: string, signal: AbortSignal) => {
+    try {
+      return await client.fetchModerationMediaPreview(reviewId, mediaId, { signal });
+    } catch (error) {
+      if (signal.aborted) return undefined;
+      throw error;
+    }
+  });
+  const mediaDecision = useAction(
+    (reviewId: string, mediaId: string, action: "reject" | "restore") =>
+      client
+        .moderateReviewMedia(reviewId, mediaId, action)
+        .catch(revalidateAfterConflict(reviewId, null)),
+    { success: (media) => (media.status === "rejected" ? "Media rejected" : "Media restored") },
+  );
+
+  const queueData = queue.status === "ready" ? queue.data : null;
+  useEffect(() => {
+    if (highlightId === null) return;
+    document
+      .getElementById(`queue-item-${canonicalId(highlightId)}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [highlightId, queueData, pinned]);
+
+  const inspectSeqRef = useRef(0);
+  useEffect(
+    () => () => {
+      inspectSeqRef.current += 1;
+    },
+    [],
+  );
+
+  const inspect = (reviewId: string) => {
+    const seq = ++inspectSeqRef.current;
+    const ids = new Set((queueData ?? []).map((item) => canonicalId(item.review.id)));
+    void resolveInspect(client, ids, reviewId, (item) => {
+      if (inspectSeqRef.current !== seq) return;
+      setFetchedPin(item);
+      setPinnedReviewId(canonicalId(item.review.id));
+    }).then((outcome) => {
+      if (inspectSeqRef.current !== seq) return;
+      if (outcome === "in_queue") {
+        setHighlightId(canonicalId(reviewId));
+      } else if (outcome === "pending") {
+        queue.reload();
+        setHighlightId(canonicalId(reviewId));
+      } else if (outcome === "decided") {
+        notify({
+          tone: "warn",
+          title: "That review is no longer in the queue",
+          description: "It has been decided. Find it under Published & decided.",
+        });
+        setTab("published");
+      } else {
+        notify({ tone: "err", title: "Couldn't open that review" });
+      }
+    });
+  };
+
+  const conflictInDialog = conflict !== null && rejecting?.session === conflict.evidenceSession;
+  const pending = [...pendingDecisions.values()];
+  const busyIds = new Set(pending.map((decision) => canonicalId(decision.reviewId)));
+  const rejectPending =
+    rejecting !== null &&
+    pending.some((decision) => decision.evidenceSession === rejecting.session);
+
+  return (
+    <>
+      <SectionCard
+        title="Blind queue"
+        description="Decide on the words alone. Scores stay hidden until you publish or reject."
+        badge={
+          queue.status === "ready" ? <Badge tone="accent">{queue.data.length} waiting</Badge> : null
+        }
+      >
+        {pinError || (conflictError && !conflictInDialog) ? (
+          <div
+            role="alert"
+            data-pin-error=""
+            className="mb-4 flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
+          >
+            <p className="min-w-0 text-ds-foreground">
+              We couldn't reload the review you opened. It may have been decided or changed.
+            </p>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => (conflict ? reconcile(conflict) : setPinReload((n) => n + 1))}
+            >
+              Retry
+            </Button>
+          </div>
+        ) : null}
+        <ResourceView resource={queue} label="the review queue">
+          {(items) => (
+            <BlindQueueList
+              items={withPinned(items, pinned)}
+              highlightId={highlightId}
+              busyIds={busyIds}
+              previews={previews}
+              onPublish={publish.blocked ? undefined : (item) => void publish.run(item)}
+              onReject={reject.blocked ? undefined : openRejecting}
+              onPreviewMedia={(reviewId, media) => {
+                const signal = fetches.begin(media.id);
+                void preview.run(reviewId, media.id, signal).then((result) => {
+                  fetches.finish(media.id, signal);
+                  if (result === undefined || signal.aborted) return;
+                  if (!show(media.id, result.bytes, result.contentType))
+                    notify({ tone: "warn", title: "This file type can't be previewed" });
+                });
+              }}
+              onMediaDecision={
+                mediaDecision.blocked
+                  ? undefined
+                  : (reviewId, mediaId, action) => void mediaDecision.run(reviewId, mediaId, action)
+              }
+            />
+          )}
+        </ResourceView>
+      </SectionCard>
+
+      <ResourceView resource={alerts} label="moderation alerts">
+        {(rows) => (
+          <ModerationAlertsPanel
+            alerts={rows}
+            activeOnly={activeOnly}
+            onToggleActiveOnly={setActiveOnly}
+            onSelectReview={inspect}
+          />
+        )}
+      </ResourceView>
+
+      <EvidenceDialog
+        open={rejecting !== null}
+        onOpenChange={(open) => {
+          if (!open) setRejecting(null);
+        }}
+        title="Reject this review"
+        description="Pick the reason and show the evidence."
+        submitLabel="Reject review"
+        reviewTitle={rejecting?.item.review.pending.title ?? null}
+        reviewBody={rejecting?.item.review.pending.body ?? ""}
+        flags={rejecting?.item.review.pending.flags ?? []}
+        pending={rejectPending}
+        disabled={reject.blocked}
+        conflict={
+          conflict && conflictInDialog && conflictError
+            ? { reconciling, onRetry: () => reconcile(conflict) }
+            : null
+        }
+        onSubmit={({ reason, evidence }) => {
+          if (rejecting) void reject.run(rejecting, { reason, evidence });
+        }}
+      />
+    </>
+  );
+}

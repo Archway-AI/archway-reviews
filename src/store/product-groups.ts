@@ -47,6 +47,25 @@ export async function upsertProductGroup(
   return rows[0] as ProductGroup;
 }
 
+export async function createProductGroup(
+  db: Query,
+  tenantId: string,
+  input: ProductGroupInput,
+  now: Date,
+): Promise<ProductGroup | undefined> {
+  const { rows } = await db.query<ProductGroup>(
+    `with g as (
+       insert into product_review_group (tenant_id, group_key, scope, title, created_at, updated_at)
+       values ($1, $2, $3, $4, $5, $5)
+       on conflict (tenant_id, group_key) do nothing
+       returning *
+     )
+     select ${GROUP_COLUMNS} from g`,
+    [tenantId, input.groupKey, input.scope, input.title, now],
+  );
+  return rows[0];
+}
+
 export async function findProductGroup(
   db: Query,
   tenantId: string,
@@ -60,13 +79,14 @@ export async function findProductGroup(
   return rows[0];
 }
 
-/** Adds members, or changes the role of ones already there. Returns false if no such group. */
+/** Adds members, or changes the role of ones already there unless `preserveExistingRoles`. Returns false if no such group. */
 export async function addProductGroupMembers(
   db: Query,
   tenantId: string,
   groupKey: string,
   members: readonly ProductGroupMemberInput[],
   now: Date,
+  options: { readonly preserveExistingRoles?: boolean } = {},
 ): Promise<boolean> {
   const { rows } = await db.query<{ id: string }>(
     `select id from product_review_group where tenant_id = $1 and group_key = $2 for update`,
@@ -78,7 +98,9 @@ export async function addProductGroupMembers(
     `insert into product_review_group_member (tenant_id, group_id, product_id, role, created_at)
      select $1, $2, m.product_id, m.role, $5
      from unnest($3::text[], $4::text[]) as m (product_id, role)
-     on conflict (tenant_id, group_id, product_id) do update set role = excluded.role`,
+     on conflict (tenant_id, group_id, product_id) ${
+       options.preserveExistingRoles ? "do nothing" : "do update set role = excluded.role"
+     }`,
     [tenantId, group.id, members.map((m) => m.productId), members.map((m) => m.role), now],
   );
   await db.query(

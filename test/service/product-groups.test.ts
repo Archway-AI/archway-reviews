@@ -236,6 +236,38 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
     });
   });
 
+  it("keeps existing member roles when preserveExistingRoles is set", async () => {
+    const { id: t } = await w.tenant();
+    await groups.upsertGroup(t, { groupKey: "keep", scope: "sku_family", title: "Keep" });
+    await groups.addMembers(t, "keep", [{ productId: "sku-a", role: "primary" }]);
+
+    const kept = await groups.addMembers(
+      t,
+      "keep",
+      [{ productId: "sku-a" }, { productId: "sku-b" }],
+      { preserveExistingRoles: true },
+    );
+    expect(kept.productIds).toEqual(["sku-a", "sku-b"]);
+    const roles = async () =>
+      (
+        await withTenantTransaction(w.pool, t, (db) =>
+          db.query<{ product_id: string; role: string }>(
+            `select m.product_id, m.role from product_review_group_member m
+             join product_review_group g on g.id = m.group_id and g.tenant_id = m.tenant_id
+             where g.tenant_id = $1 and g.group_key = 'keep' order by m.product_id`,
+            [t],
+          ),
+        )
+      ).rows;
+    expect(await roles()).toEqual([
+      { product_id: "sku-a", role: "primary" },
+      { product_id: "sku-b", role: "member" },
+    ]);
+
+    await groups.addMembers(t, "keep", [{ productId: "sku-a" }]);
+    expect((await roles())[0]).toEqual({ product_id: "sku-a", role: "member" });
+  });
+
   it("matches a revision-joined reference across shares, siblings and overlapping groups, and reads revisions only for the page", async () => {
     const { id: owner } = await w.tenant("parity-owner.myshopify.com");
     const { id: target } = await w.tenant("parity-target.myshopify.com");

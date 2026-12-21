@@ -158,6 +158,7 @@ describe("GET /v1/admin/moderation/alerts", () => {
     for (const alert of body.alerts) {
       expect(Object.keys(alert).filter((key) => FORBIDDEN.test(key))).toEqual([]);
       expect(Object.keys(alert).toSorted()).toEqual([
+        "active",
         "deadlineAt",
         "deadlineDays",
         "decisionSlaHours",
@@ -246,6 +247,7 @@ describe("GET /v1/admin/moderation/alerts", () => {
 });
 
 const ALERT_KEYS = [
+  "active",
   "deadlineAt",
   "deadlineDays",
   "decisionSlaHours",

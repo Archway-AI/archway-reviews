@@ -297,13 +297,36 @@ describe("retail syndication targets", () => {
       lastError: "credential_unavailable",
     });
 
-    expect(await svc.disableTarget(tenantId, other.id)).toMatchObject({ enabled: false });
+    expect(
+      await svc.disableTarget(tenantId, other.id, { expectedUpdatedAt: other.updatedAt }),
+    ).toMatchObject({ enabled: false });
     await expect(
       svc.enqueueDelivery(tenantId, other.id, { batchKey: "after-disable" }),
     ).rejects.toMatchObject({ code: "invalid_command" });
     await expect(
-      svc.disableTarget(tenantId, "00000000-0000-4000-8000-000000000000"),
+      svc.disableTarget(tenantId, "00000000-0000-4000-8000-000000000000", {
+        expectedUpdatedAt: other.updatedAt,
+      }),
     ).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("refuses to disable without a valid expectedUpdatedAt", async () => {
+    const { id: tenantId } = await w.tenant("disable-unversioned.myshopify.com");
+    const svc = deliveryService(recorder());
+    const target = await bazaarvoiceTarget(svc, tenantId);
+    for (const options of [undefined, {}, { expectedUpdatedAt: new Date("nope") }]) {
+      await expect(
+        (svc.disableTarget as (...args: unknown[]) => Promise<unknown>)(
+          tenantId,
+          target.id,
+          options,
+        ),
+      ).rejects.toMatchObject({ code: "invalid_command", detail: { field: "expectedUpdatedAt" } });
+    }
+    expect((await svc.listTargets(tenantId))[0]?.enabled).toBe(true);
+    await expect(
+      svc.disableTarget(tenantId, target.id, { expectedUpdatedAt: new Date(0) }),
+    ).rejects.toMatchObject({ code: "stale_revision" });
   });
 
   it("is FORCE RLS on both tables and invisible to NOBYPASSRLS reviews_app without app.tenant_id", async () => {
@@ -1030,7 +1053,7 @@ describe("retail syndication erasure propagation", () => {
 
       expect(await redact()).toMatchObject({ completed: false, remainingSyndicationRemovals: 1 });
       if (cause === "a disabled target") {
-        await svc.disableTarget(tenantId, target.id);
+        await svc.disableTarget(tenantId, target.id, { expectedUpdatedAt: target.updatedAt });
         expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ deadLettered: 1 });
       } else {
         for (const delay of [0, ...SYNDICATION_RETRY_DELAYS_MS]) {
@@ -1081,7 +1104,7 @@ describe("retail syndication erasure propagation", () => {
     const svc = deliveryService(recorder());
     const target = await bazaarvoiceTarget(svc, tenantId);
     const { deliveryId } = await svc.enqueueDelivery(tenantId, target.id, { batchKey: "rq" });
-    await svc.disableTarget(tenantId, target.id);
+    await svc.disableTarget(tenantId, target.id, { expectedUpdatedAt: target.updatedAt });
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ deadLettered: 1 });
 
     expect(await svc.requeueDeadLetterRemoval(tenantId, deliveryId)).toBe(false);
@@ -1095,7 +1118,7 @@ describe("retail syndication erasure propagation", () => {
     const svc = deliveryService(recorder());
     const target = await bazaarvoiceTarget(svc, tenantId);
     await w.core.eraseReview(tenantId, reviewId);
-    await svc.disableTarget(tenantId, target.id);
+    await svc.disableTarget(tenantId, target.id, { expectedUpdatedAt: target.updatedAt });
     expect(await svc.dispatchDueDeliveries(tenantId)).toMatchObject({ deadLettered: 1 });
     const [deadLetter] = await svc.listDeliveries(tenantId, { status: "dead_letter" });
     const deliveryId = deadLetter?.id ?? "";

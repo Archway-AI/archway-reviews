@@ -6,6 +6,9 @@ import { FLAG_CHECKS, type FlagCheck } from "./screening.ts";
 /** The most days a pending review may wait (D8). A longer wait is suppression in effect (§5.4). */
 export const MAX_DEADLINE_DAYS = 14;
 
+/** The longest decision target a policy may set: the auto-publish deadline in hours. */
+export const MAX_DECISION_SLA_HOURS = MAX_DEADLINE_DAYS * 24;
+
 export interface PublishPolicyConfig {
   readonly checks: Readonly<Record<FlagCheck, boolean>>;
   /** Recorded now; nothing in R1 reads it. R7b turns the auto-publish rule on. */
@@ -115,8 +118,8 @@ export function parsePublishPolicy(input: unknown): Result<PublishPolicyConfig, 
   if (typeof input.auto_publish_clean !== "boolean") {
     issues.push("auto_publish_clean must be true or false");
   }
-  if (!positiveInt(input.decision_sla_hours, MAX_DEADLINE_DAYS * 24)) {
-    issues.push(`decision_sla_hours must be a whole number from 1 to ${MAX_DEADLINE_DAYS * 24}`);
+  if (!positiveInt(input.decision_sla_hours, MAX_DECISION_SLA_HOURS)) {
+    issues.push(`decision_sla_hours must be a whole number from 1 to ${MAX_DECISION_SLA_HOURS}`);
   }
   if (!positiveInt(input.deadline_days, MAX_DEADLINE_DAYS)) {
     issues.push(`deadline_days must be a whole number from 1 to ${MAX_DEADLINE_DAYS}`);

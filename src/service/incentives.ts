@@ -13,9 +13,11 @@ import {
 } from "../domain/incentives.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { lockTenantConfig } from "../store/config-v1.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { assertTenantActive } from "../store/tenants.ts";
 import * as store from "../store/incentives.ts";
+import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
   postAdminGraphql,
@@ -394,9 +396,12 @@ export function createIncentiveService(deps: {
     async upsertProgram(tenantId: string, rawInput: unknown, actor: Actor) {
       requireLead(actor);
       const program = validateIncentiveProgramInput(rawInput);
-      return withTenantTransaction(pool, tenantId, (db) =>
-        store.upsertProgram(db, tenantId, program, clock.now()),
-      );
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
+        const saved = await store.upsertProgram(db, tenantId, program, clock.now());
+        await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_command" });
+        return saved;
+      });
     },
     async listIssuances(
       tenantId: string,

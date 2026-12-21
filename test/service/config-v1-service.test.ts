@@ -161,6 +161,18 @@ function buildFullConfigFixture(shopDomain: string) {
   };
 }
 
+function countJsonNodes(v: unknown): number {
+  let n = 0;
+  const stack: unknown[] = [v];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    n += 1;
+    if (Array.isArray(cur)) for (const x of cur) stack.push(x);
+    else if (cur && typeof cur === "object") for (const x of Object.values(cur)) stack.push(x);
+  }
+  return n;
+}
+
 describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE RLS", () => {
   let w: World;
   const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
@@ -265,7 +277,7 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
       authenticateAdmin: async (req) => authResolver?.(req) ?? null,
       resolveCheckoutTenant: async () => null,
     });
-    return { configV1, mcp, app, productGroups, incentives, outboundWebhooks, qaAndAi };
+    return { configV1, mcp, app, productGroups, incentives, outboundWebhooks, billing, qaAndAi };
   }
 
   it("round-trips all 9 domains across clean tenants with identical content_sha256, zero UUIDs, and clean rollback", async () => {
@@ -1269,5 +1281,260 @@ describe("archway.reviews.config.v1 transactional service, HTTP API, MCP & FORCE
         planHash: inactivePlan.plan_hash,
       }),
     ).rejects.toMatchObject({ status: 409, code: "TENANT_INACTIVE" });
+  });
+
+  it("R16 P2-07 & P2-08 enforce expanded config node and byte bounds across profile, webhook, and config apply paths", async () => {
+    const tenant = await w.tenant("r16-limits.myshopify.com");
+    const { configV1 } = buildStack(() => ({ tenantId: tenant.id, actor: lead }));
+
+    // 9,950 exclusions rejected on legacy profile plan/apply so rollback snapshots stay <= 10,000 nodes.
+    const exportedProfile = await w.core.exportProfile(tenant.id);
+    const overNodes = Array.from({ length: 9_950 }, (_, i) => `sku-item-${i}`);
+    await expect(
+      w.core.planProfile(tenant.id, {
+        ...exportedProfile.profile,
+        requestPolicy: { ...exportedProfile.profile.requestPolicy, excludedProductIds: overNodes },
+      }),
+    ).rejects.toMatchObject({ code: "profile_invalid" });
+
+    // Oversized canonical config (> 900 KiB) rejected before commit on validate and diff.
+    const longPrefix = "k".repeat(115);
+    const overBytes = Array.from(
+      { length: 8_200 },
+      (_, i) => `${longPrefix}-${String(i).padStart(5, "0")}`,
+    );
+    const overBytesDoc = {
+      schema: REVIEWS_CONFIG_SCHEMA_ID,
+      schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+      resources: { request_policy: { excluded_product_ids: overBytes } },
+    };
+    const checkedOverBytes = configV1.validateConfigV1(overBytesDoc);
+    expect(checkedOverBytes.valid).toBe(false);
+    expect(checkedOverBytes.issues[0]?.code).toBe("STRUCTURE_LIMIT_EXCEEDED");
+    await expect(configV1.diffConfigV1(tenant.id, overBytesDoc)).rejects.toMatchObject({
+      status: 400,
+      code: "CONFIG_INVALID",
+    });
+
+    // 9,000 x 65-char exclusion IDs fit within 900 KiB doc limit and 8 MiB receipt limit.
+    const prefix59 = "p".repeat(59);
+    const validLarge = Array.from(
+      { length: 9_000 },
+      (_, i) => `${prefix59}-${String(i).padStart(5, "0")}`,
+    );
+    const validLargeDoc = {
+      schema: REVIEWS_CONFIG_SCHEMA_ID,
+      schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+      resources: { request_policy: { excluded_product_ids: validLarge } },
+    };
+    const plan = await configV1.diffConfigV1(tenant.id, validLargeDoc);
+    const receipt = await configV1.applyConfigV1(tenant.id, lead, validLargeDoc, {
+      dryRun: false,
+      expectedRevision: plan.base_revision,
+      planHash: plan.plan_hash,
+      idempotencyKey: "r16-large-9000",
+    });
+    expect(receipt.applied).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(receipt), "utf8")).toBeLessThanOrEqual(8 * 1024 * 1024);
+    expect(configV1.validateConfigV1(receipt.rollback_snapshot).valid).toBe(true);
+  });
+
+  it("R17 P2-01..06 enforces atomic group upserts, serialization locks, policy/disable byte bounds, host slot projection, and 501-member rollbacks", async () => {
+    // P2-02: Atomic group upsert rolls back the group when combined members exceed 10,000 nodes.
+    const tenantAtomic = await w.tenant("r17-atomic.myshopify.com");
+    const { configV1, productGroups } = buildStack(() => ({
+      tenantId: tenantAtomic.id,
+      actor: lead,
+    }));
+    const exportedAtomic = await configV1.exportConfigV1(tenantAtomic.id);
+    // Count current nodes to land at exactly 9,995 nodes.
+    const baseNodes = countJsonNodes(exportedAtomic.config);
+    const padCount = 9_995 - baseNodes;
+    const padIds = Array.from({ length: padCount }, (_, i) => `p${i}`);
+    const padDoc = {
+      schema: REVIEWS_CONFIG_SCHEMA_ID,
+      schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+      resources: { request_policy: { excluded_product_ids: padIds } },
+    };
+    const padPlan = await configV1.diffConfigV1(tenantAtomic.id, padDoc);
+    await configV1.applyConfigV1(tenantAtomic.id, lead, padDoc, {
+      dryRun: false,
+      expectedRevision: padPlan.base_revision,
+      planHash: padPlan.plan_hash,
+      idempotencyKey: "r17-pad-9995",
+    });
+    expect(countJsonNodes((await configV1.exportConfigV1(tenantAtomic.id)).config)).toBe(9_995);
+
+    // P2-02: Group (5 nodes) + 1 member (3 nodes) = 10,003 > 10,000 -> must fail AND leave 0 groups persisted.
+    await expect(
+      productGroups.upsertGroup(
+        tenantAtomic.id,
+        { groupKey: "atomic-grp", scope: "bundle", title: "Atomic" },
+        [{ productId: "sku-one", role: "primary" }],
+      ),
+    ).rejects.toMatchObject({ code: "invalid_command" });
+    expect(await productGroups.listGroups(tenantAtomic.id)).toHaveLength(0);
+
+    // P2-01: Two concurrent 5-node group creations at 9,995 nodes serialize; only one succeeds (10,000), the second fails.
+    const results = await Promise.allSettled([
+      productGroups.createGroup(tenantAtomic.id, {
+        groupKey: "race-a",
+        scope: "bundle",
+        title: "Race A",
+      }),
+      productGroups.createGroup(tenantAtomic.id, {
+        groupKey: "race-b",
+        scope: "bundle",
+        title: "Race B",
+      }),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+    expect(countJsonNodes((await configV1.exportConfigV1(tenantAtomic.id)).config)).toBe(10_000);
+
+    // P2-05: At 10,000 nodes after Config v1 apply, planning a profile adding a new host secret slot fails during planProfile (not just applyProfile).
+    const curProf = await w.core.exportProfile(tenantAtomic.id);
+    await expect(
+      w.core.planProfile(tenantAtomic.id, {
+        ...curProf.profile,
+        host: {
+          ...curProf.profile.host,
+          secretSlots: {
+            ...curProf.profile.host.secretSlots,
+            revalidateSecretSlot: "NEW_REVALIDATE_SLOT",
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ code: "profile_invalid" });
+
+    // P2-04: Legacy publishPolicy at exact 921,600-byte boundary rejects increasing decision_sla_hours from 48 to 100 (+1 byte).
+    const tenantBytes = await w.tenant("r17-bytes.myshopify.com");
+    const stackBytes = buildStack(() => ({ tenantId: tenantBytes.id, actor: lead }));
+    const expBytes = await stackBytes.configV1.exportConfigV1(tenantBytes.id);
+    const targetBytes = 900 * 1024;
+    const baseLen = Buffer.byteLength(JSON.stringify(expBytes.config), "utf8");
+    const entryLen = 100;
+    const fullCount = Math.floor((targetBytes - baseLen - 10) / entryLen);
+    const byteIds = Array.from(
+      { length: fullCount },
+      (_, i) => `sku-${"a".repeat(88)}${String(i).padStart(5, "0")}`,
+    );
+    const diffCheck = await stackBytes.configV1.diffConfigV1(tenantBytes.id, {
+      schema: REVIEWS_CONFIG_SCHEMA_ID,
+      schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+      resources: { request_policy: { excluded_product_ids: byteIds } },
+    });
+    const rem = targetBytes - Buffer.byteLength(JSON.stringify(diffCheck.desired), "utf8");
+    byteIds.push(`z${"b".repeat(rem - 4)}`);
+    const exactBytesDoc = {
+      schema: REVIEWS_CONFIG_SCHEMA_ID,
+      schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+      resources: { request_policy: { excluded_product_ids: byteIds } },
+    };
+    const exactBytesPlan = await stackBytes.configV1.diffConfigV1(tenantBytes.id, exactBytesDoc);
+    await stackBytes.configV1.applyConfigV1(tenantBytes.id, lead, exactBytesDoc, {
+      dryRun: false,
+      expectedRevision: exactBytesPlan.base_revision,
+      planHash: exactBytesPlan.plan_hash,
+      idempotencyKey: "r17-exact-bytes",
+    });
+    expect(
+      Buffer.byteLength(
+        JSON.stringify((await stackBytes.configV1.exportConfigV1(tenantBytes.id)).config),
+        "utf8",
+      ),
+    ).toBe(targetBytes);
+    await expect(
+      w.core.publishPolicy(
+        tenantBytes.id,
+        {
+          checks: { profanity: true, personal_info: true, spam_links: true, duplicate: true },
+          auto_publish_clean: false,
+          decision_sla_hours: 100,
+          deadline_days: 14,
+        },
+        lead,
+      ),
+    ).rejects.toMatchObject({ code: "policy_invalid" });
+
+    // P2-06: 500 members + 1 incremental member = 501 members produces a valid re-applicable rollback snapshot.
+    const tenant501 = await w.tenant("r17-501.myshopify.com");
+    const stack501 = buildStack(() => ({ tenantId: tenant501.id, actor: lead }));
+    const first500 = Array.from({ length: 500 }, (_, i) => ({
+      productId: `sku-m-${String(i).padStart(4, "0")}`,
+      role: "member" as const,
+    }));
+    await stack501.productGroups.createGroup(
+      tenant501.id,
+      { groupKey: "large-grp", scope: "sku_family", title: "Large group" },
+      first500,
+    );
+    await stack501.productGroups.addMembers(tenant501.id, "large-grp", [
+      { productId: "sku-m-0500", role: "member" },
+    ]);
+    const widgetPatch = {
+      schema: REVIEWS_CONFIG_SCHEMA_ID,
+      schema_version: REVIEWS_CONFIG_SCHEMA_VERSION,
+      resources: { widgets: { page_size: 25 } },
+    };
+    const wPlan = await stack501.configV1.diffConfigV1(tenant501.id, widgetPatch);
+    const wReceipt = await stack501.configV1.applyConfigV1(tenant501.id, lead, widgetPatch, {
+      dryRun: false,
+      expectedRevision: wPlan.base_revision,
+      planHash: wPlan.plan_hash,
+      idempotencyKey: "r17-501-widget",
+    });
+    expect(wReceipt.rollback_snapshot.resources.product_review_groups[0]?.members).toHaveLength(
+      501,
+    );
+    expect(stack501.configV1.validateConfigV1(wReceipt.rollback_snapshot).valid).toBe(true);
+    const rbPlan = await stack501.configV1.diffConfigV1(tenant501.id, wReceipt.rollback_snapshot);
+    expect(rbPlan.has_changes).toBe(true);
+
+    // R18 P2-04 & P2-05: repeatable-read snapshot exports stay consistent without blocking, and webhook deletion serializes with config apply.
+    const tenantConc = await w.tenant("r18-concurrency.myshopify.com");
+    const stackConc = buildStack(() => ({ tenantId: tenantConc.id, actor: lead }));
+    await stackConc.billing.recordSubscriptionUpdate(tenantConc.id, {
+      planTier: "scale",
+      status: "active",
+      externalSubscriptionId: "sub_r18_concurrency",
+    });
+    const createdHook = await stackConc.outboundWebhooks.createEndpoint(
+      tenantConc.id,
+      { url: "https://hooks.example.com/r18", topics: ["review.published"] },
+      lead,
+    );
+    const beforeConc = await stackConc.configV1.exportConfigV1(tenantConc.id);
+    const disableHookDoc = {
+      ...beforeConc.config,
+      resources: {
+        ...beforeConc.config.resources,
+        outbound_webhooks: beforeConc.config.resources.outbound_webhooks.map((wh) => ({
+          ...wh,
+          enabled: false,
+        })),
+      },
+    };
+    const concPlan = await stackConc.configV1.diffConfigV1(tenantConc.id, disableHookDoc);
+    const [delResult, applyResult, exportResult] = await Promise.allSettled([
+      stackConc.outboundWebhooks.deleteEndpoint(tenantConc.id, createdHook.endpoint.id, lead),
+      stackConc.configV1.applyConfigV1(tenantConc.id, lead, disableHookDoc, {
+        dryRun: false,
+        expectedRevision: concPlan.base_revision,
+        planHash: concPlan.plan_hash,
+        idempotencyKey: "r18-webhook-race",
+      }),
+      stackConc.configV1.exportConfigV1(tenantConc.id),
+    ]);
+    expect(delResult.status).toBe("fulfilled");
+    expect(exportResult.status).toBe("fulfilled");
+    if (exportResult.status === "fulfilled") {
+      expect(stackConc.configV1.validateConfigV1(exportResult.value.config).valid).toBe(true);
+    }
+    if (applyResult.status === "fulfilled") {
+      expect(applyResult.value.after_revision).toBe(concPlan.desired_revision);
+    } else {
+      expect(applyResult.reason).toMatchObject({ status: 409, code: "REVISION_CONFLICT" });
+    }
   });
 });

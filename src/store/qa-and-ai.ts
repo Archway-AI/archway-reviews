@@ -153,13 +153,17 @@ export async function listQuestionsForAdmin(
   db: Db,
   tenant: string,
   options: {
-    readonly state: "pending" | "published" | "hidden";
+    readonly state: "pending" | "published" | "hidden" | "all";
     readonly productId?: string;
     readonly limit: number;
     readonly offset: number;
   },
 ) {
-  const params: unknown[] = [tenant, options.state];
+  const params: unknown[] = [tenant];
+  const stateFilter =
+    options.state === "all"
+      ? "state in ('pending', 'published', 'hidden')"
+      : `state = $${params.push(options.state)}`;
   const productFilter =
     options.productId !== undefined ? `and product_id = $${params.push(options.productId)}` : "";
   const limitParam = `$${params.push(options.limit)}`;
@@ -168,7 +172,7 @@ export async function listQuestionsForAdmin(
     await db.query<Question>(
       `select ${questionFields}
        from product_question
-       where tenant_id = $1 and state = $2 ${productFilter}
+       where tenant_id = $1 and ${stateFilter} ${productFilter}
        order by submitted_at desc, id limit ${limitParam} offset ${offsetParam}`,
       params,
     )

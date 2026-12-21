@@ -198,10 +198,40 @@ export async function markDone(
   );
 }
 
-export async function openJobsForReview(db: Db, reviewId: string): Promise<number> {
+/**
+ * Open outbox job `o` that blocks erasure finalization. While the active profile turns metafield
+ * sync off, `sync_rating` jobs stay open and carry only the product aggregate, so they do not block.
+ * The profile read sits in the same statement so both tables come from one snapshot.
+ */
+export const ERASURE_BLOCKING_JOB_SQL = `o.done_at is null and (o.kind <> 'sync_rating' or (
+  select p.profile->'widgets'->>'metafieldSyncEnabled'
+  from tenant_profile_revision p
+  where p.tenant_id = o.tenant_id
+  order by p.version desc
+  limit 1
+) is distinct from 'false')`;
+
+export async function openJobsForReview(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  reviewId: string,
+): Promise<number> {
   const { rows } = await db.query<{ n: string }>(
-    "select count(*) as n from outbox where review_id = $1 and done_at is null",
-    [reviewId],
+    `select count(*) as n from outbox o
+     where o.tenant_id = $1 and o.review_id = $2 and ${ERASURE_BLOCKING_JOB_SQL}`,
+    [tenantId, reviewId],
   );
   return Number((rows[0] as { n: string }).n);
+}
+
+/** Records one failed attempt, which setup status reports as a failed product. The table has no error column. */
+export async function recordOutboxFailure(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  ids: readonly string[],
+): Promise<void> {
+  await db.query(
+    "update outbox set attempts = attempts + 1 where tenant_id = $1 and id = any($2::bigint[]) and done_at is null",
+    [tenantId, ids],
+  );
 }

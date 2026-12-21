@@ -1,0 +1,974 @@
+import { Badge, Button, Checkbox, Switch } from "@archwayai/ui";
+import { useEffect, useRef, useState } from "react";
+import {
+  REVIEW_ATTRIBUTE_LIMITS,
+  validateReviewAttributes,
+} from "../../../../../../src/domain/review-attributes.ts";
+import { ReviewError } from "../../../../../../src/domain/errors.ts";
+import type { ReplyLintRule } from "../../../../../../src/domain/reply-lint.ts";
+import { lintMerchantReply } from "../../../../../../src/domain/reply-lint.ts";
+import {
+  type AdminAffiliation,
+  type AdminAuditEntry,
+  type AdminDecidedReviewPage,
+  type AdminReviewAttribute,
+  ReviewsAdminApiError,
+} from "../../../client.ts";
+import { type MetaWriteOutcome, useAction, useResource, useStudio } from "../../runtime.tsx";
+import {
+  CodeBlock,
+  Field,
+  inputClass,
+  ResourceView,
+  SectionCard,
+  TechnicalDetails,
+  useStoreTime,
+} from "../../ui.tsx";
+import { REASON_LABELS } from "./evidence.ts";
+import { OffsetRecovery } from "./OffsetRecovery.tsx";
+
+export type DecidedItem = AdminDecidedReviewPage["items"][number];
+
+export const reviewTimelineKey = (reviewId: string): string =>
+  `getReviewTimeline:${JSON.stringify(reviewId)}`;
+
+export const REPLIES_PAGE_SIZE = 20;
+
+export const reviewRepliesKey = (reviewId: string, offset: number): string =>
+  `listReviewReplies:${JSON.stringify({ reviewId, limit: REPLIES_PAGE_SIZE, offset })}`;
+
+export const LINT_COPY: Readonly<Record<ReplyLintRule, string>> = {
+  legal_threat: "This reply mentions legal action. Replies can't threaten a reviewer.",
+  public_accusation: "This reply accuses the reviewer of lying or fraud. Keep it factual.",
+  conditional_incentive:
+    "This reply offers something in return for changing or removing a review. That isn't allowed.",
+};
+
+function describeEntry(entry: AdminAuditEntry): string {
+  if (entry.kind === "revision") return `Revision ${entry.n} was submitted.`;
+  if (entry.kind === "erased") return "The reviewer's personal data was erased.";
+  const { action, reason, actor } = entry.decision;
+  const who =
+    actor.kind === "person"
+      ? "a team member"
+      : actor.kind === "rule"
+        ? "an automatic rule"
+        : "an import";
+  const why = reason ? ` for “${REASON_LABELS[reason]}”` : "";
+  switch (action) {
+    case "publish":
+      return `Published by ${who}.`;
+    case "reject":
+      return `Rejected by ${who}${why}.`;
+    case "unpublish":
+      return `Unpublished by ${who}${why}.`;
+    case "revert":
+      return `A decision was reverted by ${who}.`;
+  }
+}
+
+export function AuditTimeline(props: { readonly reviewId: string }) {
+  const { client } = useStudio();
+  const formatTime = useStoreTime();
+  const timeline = useResource(reviewTimelineKey(props.reviewId), () =>
+    client.getReviewTimeline(props.reviewId),
+  );
+  return (
+    <SectionCard title="History">
+      <ResourceView resource={timeline} label="history">
+        {({ entries }) => (
+          <ol className="min-w-0 space-y-3">
+            {entries.map((entry, index) => (
+              <li key={`${entry.kind}-${index}`} className="min-w-0 space-y-1 text-sm">
+                <p className="text-ds-foreground">{describeEntry(entry)}</p>
+                <p className="text-xs text-ds-muted tabular-nums">{formatTime(entry.at)}</p>
+                {entry.kind === "decision" ? (
+                  <TechnicalDetails>
+                    <CodeBlock label="Decision details">
+                      {JSON.stringify(
+                        {
+                          decisionId: entry.decision.id,
+                          commandId: entry.decision.commandId,
+                          revision: entry.decision.revisionN,
+                          stateBefore: entry.decision.stateBefore,
+                          stateAfter: entry.decision.stateAfter,
+                          revertsDecisionId: entry.decision.revertsDecisionId,
+                          evidence: entry.decision.evidence,
+                        },
+                        null,
+                        2,
+                      )}
+                    </CodeBlock>
+                  </TechnicalDetails>
+                ) : null}
+              </li>
+            ))}
+          </ol>
+        )}
+      </ResourceView>
+    </SectionCard>
+  );
+}
+
+export function ReplyHistory(props: { readonly reviewId: string; readonly replyCount: number }) {
+  const { client } = useStudio();
+  const formatTime = useStoreTime();
+  const [paging, setPaging] = useState<{
+    readonly offset: number;
+    readonly history: readonly number[];
+  }>({ offset: 0, history: [] });
+  const { offset } = paging;
+  const replies = useResource(reviewRepliesKey(props.reviewId, offset), () =>
+    client.listReviewReplies(props.reviewId, { limit: REPLIES_PAGE_SIZE, offset }),
+  );
+  const previous = () =>
+    setPaging(({ history }) => ({ offset: history.at(-1) ?? 0, history: history.slice(0, -1) }));
+  const firstPage = () => setPaging({ offset: 0, history: [] });
+  return (
+    <div className="min-w-0 space-y-2" data-reply-history="">
+      <p className="text-xs text-ds-muted tabular-nums">
+        {props.replyCount} {props.replyCount === 1 ? "reply" : "replies"}
+      </p>
+      <ResourceView resource={replies} label="replies">
+        {(page) => (
+          <>
+            <ul className="min-w-0 space-y-2">
+              {page.items.map((reply) => (
+                <li key={reply.id} className="min-w-0 rounded-ds-sm bg-ds-subtle p-3 text-sm">
+                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reply.body}</p>
+                  <p className="mt-1 text-xs text-ds-muted">
+                    {formatTime(reply.createdAt)} ·{" "}
+                    {reply.shownOnSite ? "Shown on site" : "Not shown on site"}
+                    {reply.emailed ? " · Emailed to buyer" : ""}
+                  </p>
+                </li>
+              ))}
+            </ul>
+            {page.total > page.limit || page.offset > 0 ? (
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm">
+                <span className="tabular-nums text-ds-muted">
+                  Showing {page.items.length === 0 ? 0 : page.offset + 1}–
+                  {page.offset + page.items.length} of {page.total}
+                </span>
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={page.offset <= 0}
+                    onClick={previous}
+                  >
+                    Previous
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={page.offset + page.limit >= page.total}
+                    onClick={() =>
+                      setPaging(({ history }) => ({
+                        offset: page.offset + Math.max(1, page.limit),
+                        history: [...history, page.offset],
+                      }))
+                    }
+                  >
+                    Next
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+          </>
+        )}
+      </ResourceView>
+      {replies.status === "error" ? (
+        <OffsetRecovery offset={offset} onPrevious={previous} onFirstPage={firstPage} />
+      ) : null}
+    </div>
+  );
+}
+
+export function ReplyComposer(props: { readonly item: DecidedItem }) {
+  const { client } = useStudio();
+  const [body, setBody] = useState("");
+  const [shownOnSite, setShownOnSite] = useState(true);
+  const [emailed, setEmailed] = useState(false);
+  const [recipientEmail, setRecipientEmail] = useState("");
+  const [override, setOverride] = useState(false);
+  const [aiDraft, setAiDraft] = useState(false);
+
+  const bodyRef = useRef(body);
+  bodyRef.current = body;
+  const submittedRef = useRef("");
+  const draftSeqRef = useRef(0);
+
+  const lint = lintMerchantReply(body);
+  const reviewed = lint.clean || override;
+  const emailOk = !emailed || /^\S+@\S+\.\S+$/.test(recipientEmail.trim());
+  const canSend = body.trim() !== "" && (shownOnSite || emailed) && emailOk && reviewed;
+
+  const send = useAction(
+    () => {
+      submittedRef.current = body;
+      return client.postReply(props.item.id, {
+        body: body.trim(),
+        shownOnSite,
+        emailed,
+        ...(emailed ? { recipientEmail: recipientEmail.trim() } : {}),
+        ...(override && !lint.clean ? { leadOverride: true } : {}),
+      });
+    },
+    {
+      success: "Reply sent",
+      onSuccess: () => {
+        if (bodyRef.current !== submittedRef.current) return;
+        setBody("");
+        setOverride(false);
+        setAiDraft(false);
+      },
+    },
+  );
+  const draft = useAction(
+    async () => {
+      const requestId = ++draftSeqRef.current;
+      const bodyAtStart = bodyRef.current;
+      const { draftBody } = await client.draftAiReply(props.item.id);
+      return {
+        draftBody,
+        fresh: () => requestId === draftSeqRef.current && bodyRef.current === bodyAtStart,
+      };
+    },
+    {
+      invalidate: false,
+      success: ({ fresh }) =>
+        fresh()
+          ? "AI draft added. Review it before sending."
+          : "AI draft discarded because the reply changed meanwhile.",
+      onSuccess: ({ draftBody, fresh }) => {
+        if (!fresh()) return;
+        setBody(draftBody);
+        setAiDraft(true);
+        setOverride(false);
+      },
+    },
+  );
+
+  return (
+    <SectionCard
+      title="Reply to this review"
+      description="Replies follow FTC 16 CFR 465.7(a): no threats, accusations, or deals to change a review."
+    >
+      {props.item.replyCount > 0 ? (
+        <ReplyHistory reviewId={props.item.id} replyCount={props.item.replyCount} />
+      ) : null}
+
+      <Field label="Your reply">
+        {(id) => (
+          <textarea
+            id={id}
+            rows={5}
+            className={inputClass}
+            value={body}
+            readOnly={send.pending || draft.pending}
+            onChange={(event) => {
+              setBody(event.target.value);
+              setAiDraft(false);
+              setOverride(false);
+            }}
+          />
+        )}
+      </Field>
+      {aiDraft ? <Badge tone="agent">AI draft — review before sending</Badge> : null}
+      {!lint.clean ? (
+        <div
+          role="alert"
+          data-reply-lint=""
+          className="min-w-0 space-y-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm"
+        >
+          {lint.hits.map((hit) => (
+            <p key={hit.rule} className="text-ds-warning">
+              {LINT_COPY[hit.rule]}
+            </p>
+          ))}
+          <label className="flex min-w-0 items-start gap-2 text-ds-foreground">
+            <Checkbox
+              checked={override}
+              onCheckedChange={(value) => setOverride(value === true)}
+              aria-label="Send anyway"
+            />
+            <span>I reviewed this warning and want to send the reply anyway.</span>
+          </label>
+        </div>
+      ) : null}
+
+      <div className="flex min-w-0 flex-wrap gap-x-6 gap-y-3">
+        <label className="flex items-center gap-2 text-sm">
+          <Switch
+            checked={shownOnSite}
+            onCheckedChange={setShownOnSite}
+            aria-label="Show publicly on site"
+          />
+          Show publicly on site
+        </label>
+        <label className="flex items-center gap-2 text-sm">
+          <Switch
+            checked={emailed}
+            onCheckedChange={setEmailed}
+            aria-label="Email privately to buyer"
+          />
+          Email privately to buyer
+        </label>
+      </div>
+      {emailed ? (
+        <Field
+          label="Buyer's email address"
+          error={emailOk ? null : "Enter a valid email address."}
+        >
+          {(id) => (
+            <input
+              id={id}
+              type="email"
+              autoComplete="off"
+              className={inputClass}
+              value={recipientEmail}
+              onChange={(event) => setRecipientEmail(event.target.value)}
+            />
+          )}
+        </Field>
+      ) : null}
+
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={draft.disabled || send.pending}
+          onClick={() => void draft.run()}
+        >
+          {draft.pending ? "Drafting…" : "Draft with AI"}
+        </Button>
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={!canSend || send.disabled || draft.pending}
+          onClick={() => void send.run()}
+        >
+          {send.pending ? "Sending…" : "Send reply"}
+        </Button>
+      </div>
+    </SectionCard>
+  );
+}
+
+const AFFILIATION_LABELS: Readonly<Record<AdminAffiliation, string>> = {
+  none: "No connection to the store",
+  employee: "Store employee",
+  affiliated: "Affiliated with the store",
+};
+
+export type MetadataHold = "refreshing" | "unavailable";
+
+export interface MetadataFetchGen {
+  readonly current: () => number;
+  readonly settled: number;
+}
+
+function isDefiniteWriteRejection(error: unknown): boolean {
+  return (
+    error instanceof ReviewsAdminApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  );
+}
+
+export function AffiliationForm(props: {
+  readonly item: DecidedItem;
+  readonly hold?: MetadataHold | null;
+  readonly listFetchGen?: MetadataFetchGen | undefined;
+  readonly onWriteStart?: ((reviewId: string) => void) | undefined;
+  readonly onWriteEnd?: ((reviewId: string, outcome: MetaWriteOutcome) => void) | undefined;
+}) {
+  const { client } = useStudio();
+  const hold = props.hold ?? null;
+  const blocked = hold !== null;
+  const [acknowledged, setAcknowledged] = useState<{
+    readonly superseded: ReadonlySet<AdminAffiliation>;
+    readonly value: AdminAffiliation;
+    readonly retireAtSettled: number | null;
+  } | null>(null);
+  const [draft, setDraft] = useState<{
+    readonly base: AdminAffiliation;
+    readonly value: AdminAffiliation;
+  } | null>(null);
+  const [reason, setReason] = useState("");
+  const settledGen = props.listFetchGen?.settled ?? null;
+  const ackRetired =
+    acknowledged !== null &&
+    acknowledged.retireAtSettled !== null &&
+    settledGen !== null &&
+    settledGen >= acknowledged.retireAtSettled;
+  useEffect(() => {
+    if (acknowledged !== null && (ackRetired || props.item.affiliation === acknowledged.value)) {
+      setAcknowledged(null);
+    }
+  }, [ackRetired, acknowledged, props.item.affiliation]);
+  const activeAck =
+    acknowledged !== null &&
+    !ackRetired &&
+    props.item.affiliation !== acknowledged.value &&
+    acknowledged.superseded.has(props.item.affiliation)
+      ? acknowledged
+      : null;
+  const serverAffiliation = activeAck ? activeAck.value : props.item.affiliation;
+  const affiliation = draft === null ? serverAffiliation : draft.value;
+  const stale = draft !== null && draft.base !== serverAffiliation;
+  const unchanged = affiliation === serverAffiliation;
+  const latestRef = useRef({
+    prop: props.item.affiliation,
+    affiliation,
+    reason,
+    currentFetchId: props.listFetchGen?.current ?? null,
+    settledGen,
+  });
+  latestRef.current = {
+    prop: props.item.affiliation,
+    affiliation,
+    reason,
+    currentFetchId: props.listFetchGen?.current ?? null,
+    settledGen,
+  };
+  const inFlightRef = useRef(false);
+  const submittedRef = useRef<{
+    readonly propAtStart: AdminAffiliation;
+    readonly supersededAtStart: ReadonlySet<AdminAffiliation>;
+    readonly affiliation: AdminAffiliation;
+    readonly reason: string;
+  } | null>(null);
+  const save = useAction(
+    async () => {
+      inFlightRef.current = true;
+      props.onWriteStart?.(props.item.id);
+      submittedRef.current = {
+        propAtStart: props.item.affiliation,
+        supersededAtStart: new Set([
+          ...(activeAck?.superseded ?? []),
+          props.item.affiliation,
+          serverAffiliation,
+        ]),
+        affiliation,
+        reason,
+      };
+      let outcome: MetaWriteOutcome = "indeterminate";
+      try {
+        const result = await client.setReviewAffiliation(props.item.id, {
+          affiliation,
+          reason: reason.trim(),
+          commandId: crypto.randomUUID(),
+        });
+        outcome = "ok";
+        return result;
+      } catch (caught) {
+        if (isDefiniteWriteRejection(caught)) outcome = "rejected";
+        throw caught;
+      } finally {
+        inFlightRef.current = false;
+        props.onWriteEnd?.(props.item.id, outcome);
+      }
+    },
+    {
+      success: "Insider status saved",
+      onSuccess: (result) => {
+        const submitted = submittedRef.current;
+        if (submitted === null) return;
+        const retireAtSettled =
+          latestRef.current.currentFetchId !== null ? latestRef.current.currentFetchId() + 1 : null;
+        setAcknowledged((prev) => {
+          const livePrev =
+            prev !== null &&
+            (prev.retireAtSettled === null ||
+              latestRef.current.settledGen === null ||
+              latestRef.current.settledGen < prev.retireAtSettled)
+              ? prev
+              : null;
+          const superseded = new Set<AdminAffiliation>(livePrev?.superseded);
+          for (const entry of submitted.supersededAtStart) superseded.add(entry);
+          if (livePrev !== null) superseded.add(livePrev.value);
+          return { superseded, value: result.affiliation, retireAtSettled };
+        });
+        if (latestRef.current.affiliation === submitted.affiliation) {
+          setDraft(null);
+        } else if (
+          latestRef.current.prop === submitted.propAtStart ||
+          submitted.supersededAtStart.has(latestRef.current.prop) ||
+          latestRef.current.prop === result.affiliation
+        ) {
+          setDraft((current) =>
+            current === null ? null : { base: result.affiliation, value: current.value },
+          );
+        }
+        if (latestRef.current.reason === submitted.reason) setReason("");
+      },
+    },
+  );
+  const editingLocked = blocked || save.pending;
+  return (
+    <SectionCard
+      title="Insider connection"
+      description="Mark reviews written by employees or people tied to the store, so they are disclosed."
+    >
+      {hold === "refreshing" ? (
+        <div
+          role="alert"
+          data-affiliation-refreshing=""
+          className="rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm text-ds-foreground"
+        >
+          Refreshing the latest insider status… Wait for the refresh to finish before saving.
+        </div>
+      ) : hold === "unavailable" ? (
+        <div
+          role="alert"
+          data-affiliation-unavailable=""
+          className="rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm text-ds-foreground"
+        >
+          This review's latest insider status isn't on the current list page. Return it to the list
+          before changing it.
+        </div>
+      ) : stale ? (
+        <div
+          role="alert"
+          data-affiliation-stale=""
+          className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm"
+        >
+          <p className="min-w-0 text-ds-foreground">
+            Insider status changed while you were editing. Load the latest value before saving.
+          </p>
+          <Button size="sm" variant="secondary" onClick={() => setDraft(null)}>
+            Load latest
+          </Button>
+        </div>
+      ) : null}
+      <Field label="Connection">
+        {(id) => (
+          <select
+            id={id}
+            className={inputClass}
+            value={affiliation}
+            disabled={editingLocked}
+            onChange={(event) => {
+              const next = event.target.value as AdminAffiliation;
+              setDraft((current) => {
+                const base = current?.base ?? serverAffiliation;
+                return !inFlightRef.current &&
+                  !save.pending &&
+                  base === serverAffiliation &&
+                  next === serverAffiliation
+                  ? null
+                  : { base, value: next };
+              });
+            }}
+          >
+            {(Object.keys(AFFILIATION_LABELS) as AdminAffiliation[]).map((value) => (
+              <option key={value} value={value}>
+                {AFFILIATION_LABELS[value]}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      <Field label="Reason for the change" hint="Required. It is kept in the history.">
+        {(id) => (
+          <textarea
+            id={id}
+            rows={2}
+            className={inputClass}
+            value={reason}
+            disabled={editingLocked}
+            onChange={(event) => setReason(event.target.value)}
+          />
+        )}
+      </Field>
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={blocked || reason.trim() === "" || unchanged || stale || save.disabled}
+        onClick={() => void save.run()}
+      >
+        {save.pending ? "Saving…" : "Save connection"}
+      </Button>
+    </SectionCard>
+  );
+}
+
+interface AttributeRow {
+  readonly key: string;
+  readonly label: string;
+  readonly value: string;
+  readonly numericScale?: number;
+}
+
+export function attributeRowsIssue(rows: readonly AttributeRow[]): string | null {
+  if (rows.length > REVIEW_ATTRIBUTE_LIMITS.maxCount) {
+    return `You can add at most ${REVIEW_ATTRIBUTE_LIMITS.maxCount} details.`;
+  }
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!REVIEW_ATTRIBUTE_LIMITS.keyPattern.test(row.key)) {
+      return "Keys start with a lowercase letter and use only lowercase letters, numbers, and underscores.";
+    }
+    if (seen.has(row.key)) return "Each key can be used once.";
+    seen.add(row.key);
+    const label = row.label.trim();
+    const value = row.value.trim();
+    if (label === "" || value === "") {
+      return "Fill in a label and a value for every row.";
+    }
+    if (label.length > REVIEW_ATTRIBUTE_LIMITS.maxLabelLength) {
+      return `Labels can be at most ${REVIEW_ATTRIBUTE_LIMITS.maxLabelLength} characters.`;
+    }
+    if (value.length > REVIEW_ATTRIBUTE_LIMITS.maxValueLength) {
+      return `Values can be at most ${REVIEW_ATTRIBUTE_LIMITS.maxValueLength} characters.`;
+    }
+  }
+  try {
+    validateReviewAttributes(rawPayloadFromRows(rows));
+  } catch (error) {
+    if (error instanceof ReviewError) {
+      const reason =
+        typeof error.detail === "object" && error.detail !== null && "reason" in error.detail
+          ? (error.detail as { readonly reason?: unknown }).reason
+          : undefined;
+      if (reason === "email_not_allowed") return "Buyer details can't include email addresses.";
+      return "Buyer details contain unsupported characters or values.";
+    }
+    throw error;
+  }
+  return null;
+}
+
+const rowsFromAttributes = (
+  attrs: readonly {
+    readonly attributeKey: string;
+    readonly attributeLabel: string;
+    readonly valueText: string;
+    readonly numericScale?: number | null;
+  }[],
+): readonly AttributeRow[] =>
+  attrs.map((attr) => ({
+    key: attr.attributeKey,
+    label: attr.attributeLabel,
+    value: attr.valueText,
+    ...(attr.numericScale === null || attr.numericScale === undefined
+      ? {}
+      : { numericScale: attr.numericScale }),
+  }));
+
+const rawPayloadFromRows = (rows: readonly AttributeRow[]): readonly AdminReviewAttribute[] =>
+  rows.map((row) => ({
+    attributeKey: row.key,
+    attributeLabel: row.label,
+    valueText: row.value,
+    ...(row.numericScale === undefined ? {} : { numericScale: row.numericScale }),
+  }));
+
+const payloadFromRows = (rows: readonly AttributeRow[]): readonly AdminReviewAttribute[] =>
+  rows.map((row) => ({
+    attributeKey: row.key,
+    attributeLabel: row.label.trim(),
+    valueText: row.value.trim(),
+    ...(row.numericScale === undefined ? {} : { numericScale: row.numericScale }),
+  }));
+
+const compareStrings = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+const compareTuples = (
+  a: readonly [string, string, string, number | null],
+  b: readonly [string, string, string, number | null],
+): number =>
+  compareStrings(a[0], b[0]) ||
+  compareStrings(a[1], b[1]) ||
+  compareStrings(a[2], b[2]) ||
+  (a[3] ?? -1) - (b[3] ?? -1);
+
+const rawRowsSignature = (rows: readonly AttributeRow[]): string =>
+  JSON.stringify(
+    rows
+      .map((row): readonly [string, string, string, number | null] => [
+        row.key,
+        row.label,
+        row.value,
+        row.numericScale ?? null,
+      ])
+      .toSorted(compareTuples),
+  );
+
+const payloadSignature = (rows: readonly AttributeRow[]): string =>
+  JSON.stringify(
+    payloadFromRows(rows)
+      .map((attr): readonly [string, string, string, number | null] => [
+        attr.attributeKey,
+        attr.attributeLabel,
+        attr.valueText,
+        attr.numericScale ?? null,
+      ])
+      .toSorted(compareTuples),
+  );
+
+export function AttributesEditor(props: {
+  readonly item: DecidedItem;
+  readonly hold?: MetadataHold | null;
+  readonly listFetchGen?: MetadataFetchGen | undefined;
+  readonly onWriteStart?: ((reviewId: string) => void) | undefined;
+  readonly onWriteEnd?: ((reviewId: string, outcome: MetaWriteOutcome) => void) | undefined;
+}) {
+  const { client } = useStudio();
+  const hold = props.hold ?? null;
+  const blocked = hold !== null;
+  const propRows = rowsFromAttributes(props.item.attributes);
+  const propRawSig = rawRowsSignature(propRows);
+  const propPayloadSig = payloadSignature(propRows);
+  const [acknowledged, setAcknowledged] = useState<{
+    readonly superseded: ReadonlySet<string>;
+    readonly rows: readonly AttributeRow[];
+    readonly rawSig: string;
+    readonly payloadSig: string;
+    readonly retireAtSettled: number | null;
+  } | null>(null);
+  const [draft, setDraft] = useState<{
+    readonly base: string;
+    readonly rows: readonly AttributeRow[];
+  } | null>(null);
+  const settledGen = props.listFetchGen?.settled ?? null;
+  const ackRetired =
+    acknowledged !== null &&
+    acknowledged.retireAtSettled !== null &&
+    settledGen !== null &&
+    settledGen >= acknowledged.retireAtSettled;
+  useEffect(() => {
+    if (acknowledged !== null && (ackRetired || propRawSig === acknowledged.rawSig)) {
+      setAcknowledged(null);
+    }
+  }, [ackRetired, acknowledged, propRawSig]);
+  const activeAck =
+    acknowledged !== null &&
+    !ackRetired &&
+    propRawSig !== acknowledged.rawSig &&
+    acknowledged.superseded.has(propRawSig)
+      ? acknowledged
+      : null;
+  const serverRows = activeAck ? activeAck.rows : propRows;
+  const serverRawSig = activeAck ? activeAck.rawSig : propRawSig;
+  const serverPayloadSig = activeAck ? activeAck.payloadSig : propPayloadSig;
+  const rows = draft === null ? serverRows : draft.rows;
+  const stale = draft !== null && draft.base !== serverRawSig;
+  const unchanged = draft === null || payloadSignature(rows) === serverPayloadSig;
+  const issue = attributeRowsIssue(rows);
+  const latestRef = useRef({
+    propRawSig,
+    rawSig: "",
+    currentFetchId: props.listFetchGen?.current ?? null,
+    settledGen,
+  });
+  latestRef.current = {
+    propRawSig,
+    rawSig: rawRowsSignature(rows),
+    currentFetchId: props.listFetchGen?.current ?? null,
+    settledGen,
+  };
+  const inFlightRef = useRef(false);
+  const submittedRef = useRef<{
+    readonly propSigAtStart: string;
+    readonly supersededAtStart: ReadonlySet<string>;
+    readonly rawSig: string;
+  } | null>(null);
+  const editRows = (mutate: (current: readonly AttributeRow[]) => readonly AttributeRow[]) =>
+    setDraft((current) => {
+      const base = current?.base ?? serverRawSig;
+      const next = mutate(current?.rows ?? serverRows);
+      return !inFlightRef.current &&
+        !save.pending &&
+        base === serverRawSig &&
+        rawRowsSignature(next) === serverRawSig
+        ? null
+        : { base, rows: next };
+    });
+  const update = (index: number, patch: Partial<AttributeRow>) =>
+    editRows((all) => all.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  const save = useAction(
+    async () => {
+      const validated = validateReviewAttributes(rawPayloadFromRows(rows));
+      inFlightRef.current = true;
+      props.onWriteStart?.(props.item.id);
+      submittedRef.current = {
+        propSigAtStart: propRawSig,
+        supersededAtStart: new Set([...(activeAck?.superseded ?? []), propRawSig, serverRawSig]),
+        rawSig: rawRowsSignature(rows),
+      };
+      let outcome: MetaWriteOutcome = "indeterminate";
+      try {
+        const saved = await client.setReviewAttributes(props.item.id, validated);
+        outcome = "ok";
+        return saved;
+      } catch (caught) {
+        if (isDefiniteWriteRejection(caught)) outcome = "rejected";
+        throw caught;
+      } finally {
+        inFlightRef.current = false;
+        props.onWriteEnd?.(props.item.id, outcome);
+      }
+    },
+    {
+      success: "Buyer details saved",
+      onSuccess: (saved) => {
+        const submitted = submittedRef.current;
+        if (submitted === null) return;
+        const ackRows = rowsFromAttributes(saved);
+        const ackRawSig = rawRowsSignature(ackRows);
+        const ackPayloadSig = payloadSignature(ackRows);
+        const retireAtSettled =
+          latestRef.current.currentFetchId !== null ? latestRef.current.currentFetchId() + 1 : null;
+        setAcknowledged((prev) => {
+          const livePrev =
+            prev !== null &&
+            (prev.retireAtSettled === null ||
+              latestRef.current.settledGen === null ||
+              latestRef.current.settledGen < prev.retireAtSettled)
+              ? prev
+              : null;
+          const superseded = new Set<string>(livePrev?.superseded);
+          for (const entry of submitted.supersededAtStart) superseded.add(entry);
+          if (livePrev !== null) superseded.add(livePrev.rawSig);
+          return {
+            superseded,
+            rows: ackRows,
+            rawSig: ackRawSig,
+            payloadSig: ackPayloadSig,
+            retireAtSettled,
+          };
+        });
+        if (latestRef.current.rawSig === submitted.rawSig) {
+          setDraft(null);
+        } else if (
+          latestRef.current.propRawSig === submitted.propSigAtStart ||
+          submitted.supersededAtStart.has(latestRef.current.propRawSig) ||
+          latestRef.current.propRawSig === ackRawSig
+        ) {
+          setDraft((current) =>
+            current === null ? null : { base: ackRawSig, rows: current.rows },
+          );
+        }
+      },
+    },
+  );
+  const editingLocked = blocked || save.pending;
+  return (
+    <SectionCard
+      title="Buyer details"
+      description="Details such as size or skin type that appear beside the review."
+    >
+      {hold === "refreshing" ? (
+        <div
+          role="alert"
+          data-attributes-refreshing=""
+          className="rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm text-ds-foreground"
+        >
+          Refreshing the latest buyer details… Wait for the refresh to finish before saving.
+        </div>
+      ) : hold === "unavailable" ? (
+        <div
+          role="alert"
+          data-attributes-unavailable=""
+          className="rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm text-ds-foreground"
+        >
+          This review's latest buyer details aren't on the current list page. Return it to the list
+          before changing them.
+        </div>
+      ) : stale ? (
+        <div
+          role="alert"
+          data-attributes-stale=""
+          className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm"
+        >
+          <p className="min-w-0 text-ds-foreground">
+            Buyer details changed while you were editing. Load the latest details before saving.
+          </p>
+          <Button size="sm" variant="secondary" onClick={() => setDraft(null)}>
+            Load latest
+          </Button>
+        </div>
+      ) : null}
+      {rows.length === 0 ? <p className="text-sm text-ds-muted">No buyer details yet.</p> : null}
+      <ul className="min-w-0 space-y-3">
+        {rows.map((row, index) => (
+          <li
+            key={index}
+            className="grid min-w-0 gap-2 rounded-ds-sm border border-ds-line p-3 sm:grid-cols-3"
+          >
+            <Field label="Key">
+              {(id) => (
+                <input
+                  id={id}
+                  className={inputClass}
+                  value={row.key}
+                  disabled={editingLocked}
+                  onChange={(event) => update(index, { key: event.target.value })}
+                />
+              )}
+            </Field>
+            <Field label="Label">
+              {(id) => (
+                <input
+                  id={id}
+                  className={inputClass}
+                  value={row.label}
+                  disabled={editingLocked}
+                  onChange={(event) => update(index, { label: event.target.value })}
+                />
+              )}
+            </Field>
+            <Field label="Value">
+              {(id) => (
+                <input
+                  id={id}
+                  className={inputClass}
+                  value={row.value}
+                  disabled={editingLocked}
+                  onChange={(event) => update(index, { value: event.target.value })}
+                />
+              )}
+            </Field>
+            <div className="sm:col-span-3">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={editingLocked}
+                onClick={() => editRows((all) => all.filter((_, i) => i !== index))}
+              >
+                Remove row
+              </Button>
+            </div>
+          </li>
+        ))}
+      </ul>
+      {issue !== null && rows.length > 0 ? (
+        <p role="alert" className="text-xs text-ds-danger">
+          {issue}
+        </p>
+      ) : null}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={editingLocked || rows.length >= REVIEW_ATTRIBUTE_LIMITS.maxCount}
+          onClick={() => editRows((all) => [...all, { key: "", label: "", value: "" }])}
+        >
+          Add detail
+        </Button>
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={blocked || issue !== null || unchanged || stale || save.disabled}
+          onClick={() => void save.run()}
+        >
+          {save.pending ? "Saving…" : "Save details"}
+        </Button>
+      </div>
+    </SectionCard>
+  );
+}

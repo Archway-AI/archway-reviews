@@ -1,7 +1,25 @@
 import { createHash } from "node:crypto";
 import { isSafeKey } from "./content.ts";
 import { ReviewError } from "./errors.ts";
-import { assertSafeJsonStructure, MAX_JSON_DEPTH, MAX_JSON_NODES } from "./json-structure.ts";
+import {
+  assertConfigDocumentWithinLimits,
+  assertSafeJsonStructure,
+  MAX_CONFIG_DOCUMENT_BYTES,
+  MAX_CONFIG_RESPONSE_BYTES,
+  MAX_JSON_DEPTH,
+  MAX_JSON_NODES,
+} from "./json-structure.ts";
+import {
+  DEPLOYMENT_SLUG_PATTERN,
+  ENV_SLOT_PATTERN,
+  PLAN_HASH_PATTERN,
+  REVISION_PATTERN,
+  SECRET_REF_PATTERN,
+  SHA256_HEX_PATTERN,
+  parseExpectedRevisionValue,
+  parseIdempotencyKeyValue,
+  parsePlanHashValue,
+} from "./config-preconditions.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   MAX_FIXED_AMOUNT_OFF_CENTS,
@@ -26,8 +44,8 @@ import {
 import {
   PRODUCT_GROUP_MEMBER_ROLES,
   PRODUCT_GROUP_SCOPES,
+  parseProductGroupConfigMembers,
   parseProductGroupInput,
-  parseProductGroupMemberInput,
   type ProductGroupMemberRole,
   type ProductGroupScope,
 } from "./product-groups.ts";
@@ -73,17 +91,24 @@ export interface SecretRef {
   readonly $secretRef: string;
 }
 
-export const SECRET_REF_PATTERN =
-  /^(?:env:[A-Za-z0-9_-]{1,128}|(?:custody|vault|doppler|connect):[A-Za-z0-9_./:-]{1,128})$/;
-export { assertSafeJsonStructure, MAX_JSON_DEPTH, MAX_JSON_NODES };
-export const ENV_SLOT_PATTERN = /^env:([A-Z][A-Z0-9_]{1,63})$/;
+export {
+  assertConfigDocumentWithinLimits,
+  assertSafeJsonStructure,
+  ENV_SLOT_PATTERN,
+  MAX_CONFIG_DOCUMENT_BYTES,
+  MAX_CONFIG_RESPONSE_BYTES,
+  MAX_JSON_DEPTH,
+  MAX_JSON_NODES,
+  PLAN_HASH_PATTERN,
+  REVISION_PATTERN,
+  SECRET_REF_PATTERN,
+  parseExpectedRevisionValue,
+  parseIdempotencyKeyValue,
+  parsePlanHashValue,
+};
 export const RESOURCE_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-export const REVISION_PATTERN = /^cfg_[0-9a-f]{16}$/;
-export const PLAN_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
-const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const DOMAIN_PATTERN =
   /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
-const DEPLOYMENT_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PROTOTYPE_POLLUTION_KEYS: ReadonlySet<string> = new Set([
   "__proto__",
   "constructor",
@@ -429,79 +454,6 @@ export function isValidSecretRef(value: unknown): value is SecretRef {
     !value.$secretRef.includes("..") &&
     scanStringForRawSecrets(value.$secretRef) === null
   );
-}
-
-export function parseExpectedRevisionValue(
-  raw: unknown,
-):
-  { readonly ok: true; readonly value: string } | { readonly ok: false; readonly message: string } {
-  if (typeof raw !== "string") {
-    return { ok: false, message: "expected_revision / If-Match must be a non-empty string" };
-  }
-  let trimmed = raw.trim();
-  if (!trimmed || trimmed === "*") {
-    return {
-      ok: false,
-      message:
-        "expected_revision / If-Match must be a concrete cfg_<16-hex> revision (not empty or '*')",
-    };
-  }
-  if (trimmed.startsWith("W/") || trimmed.startsWith("w/")) {
-    trimmed = trimmed.slice(2).trim();
-  }
-  if (trimmed.startsWith('"') || trimmed.endsWith('"')) {
-    if (!(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)) {
-      return { ok: false, message: "Malformed quoted expected_revision / If-Match value" };
-    }
-    trimmed = trimmed.slice(1, -1).trim();
-  }
-  if (!REVISION_PATTERN.test(trimmed)) {
-    return {
-      ok: false,
-      message: "expected_revision / If-Match must match cfg_<16 lowercase hex chars>",
-    };
-  }
-  return { ok: true, value: trimmed };
-}
-
-export function parsePlanHashValue(
-  raw: unknown,
-):
-  { readonly ok: true; readonly value: string } | { readonly ok: false; readonly message: string } {
-  if (typeof raw !== "string") {
-    return { ok: false, message: "plan_hash must be a string matching sha256:<64-hex>" };
-  }
-  const trimmed = raw.trim();
-  if (!PLAN_HASH_PATTERN.test(trimmed)) {
-    return { ok: false, message: "plan_hash must match sha256:<64 lowercase hex chars>" };
-  }
-  return { ok: true, value: trimmed };
-}
-
-export function parseIdempotencyKeyValue(
-  raw: unknown,
-):
-  { readonly ok: true; readonly value: string } | { readonly ok: false; readonly message: string } {
-  if (typeof raw !== "string") {
-    return { ok: false, message: "Idempotency-Key / idempotency_key must be a non-empty string" };
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > 256) {
-    return {
-      ok: false,
-      message: "Idempotency-Key / idempotency_key must be 1..256 non-whitespace characters",
-    };
-  }
-  for (let i = 0; i < trimmed.length; i++) {
-    const code = trimmed.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return {
-        ok: false,
-        message: "Idempotency-Key / idempotency_key must not contain control characters",
-      };
-    }
-  }
-  return { ok: true, value: trimmed };
 }
 
 export function stripUrlQueryAndFragment(rawUrl: string): string {
@@ -1301,14 +1253,16 @@ function parseRequestPolicyV1(
     });
     return base;
   }
+  const REQUEST_POLICY_SAFE_TEXT_KEYS = new Set([
+    "sender_name",
+    "sender_domain",
+    "postal_address",
+    "excluded_product_ids",
+  ]);
   const forbidden = findForbiddenSignals(
-    {
-      ...raw,
-      sender_name: null,
-      sender_domain: null,
-      postal_address: null,
-      excluded_product_ids: null,
-    },
+    Object.fromEntries(
+      Object.entries(raw).filter(([key]) => !REQUEST_POLICY_SAFE_TEXT_KEYS.has(key)),
+    ),
     "resources.request_policy",
   );
   if (forbidden.length > 0) {
@@ -1691,7 +1645,7 @@ function parseProductReviewGroupsV1(
         }
         if (memberBad) continue;
         try {
-          const parsedMembers = parseProductGroupMemberInput(camelMembers);
+          const parsedMembers = parseProductGroupConfigMembers(camelMembers);
           members = parsedMembers
             .map((m) => ({ product_id: m.productId, role: m.role }))
             .toSorted((a, b) => compareCodeUnits(a.product_id, b.product_id));
@@ -1874,6 +1828,15 @@ function parseRetailSyndicationTargetsV1(
       });
       continue;
     }
+    const endpointUrl = validated.value.endpointUrl;
+    if (endpointUrl === null) {
+      issues.push({
+        path: `${p}.endpoint_url`,
+        code: "INVALID_SYNDICATION_TARGET",
+        message: "Retail syndication target invalid: invalid_endpoint_url",
+      });
+      continue;
+    }
     if (seenPartners.has(validated.value.partner)) {
       issues.push({
         path: `${p}.partner`,
@@ -1885,7 +1848,7 @@ function parseRetailSyndicationTargetsV1(
     seenPartners.add(validated.value.partner);
 
     // Reject query strings carrying secret-like parameters on syndication endpoint URLs.
-    const parsedUrl = new URL(validated.value.endpointUrl);
+    const parsedUrl = new URL(endpointUrl);
     const syndSecretParam = findSecretQueryParam(parsedUrl);
     if (syndSecretParam) {
       issues.push({
@@ -1904,7 +1867,7 @@ function parseRetailSyndicationTargetsV1(
       partner: validated.value.partner,
       channel: validated.value.channel,
       transport: validated.value.transport,
-      endpoint_url: validated.value.endpointUrl,
+      endpoint_url: endpointUrl,
       partner_account_id: validated.value.partnerAccountId,
       auth_header_name: validated.value.authHeaderName,
       auth_secret_ref: authSecretRef,
@@ -2146,6 +2109,20 @@ export function validateReviewsConfigV1(
         specified_sections: [],
       };
     }
+    const mergedSafe = assertSafeJsonStructure(candidate);
+    if (!mergedSafe.ok) {
+      issues.push(mergedSafe.issue);
+      return {
+        valid: false,
+        adapted_from: null,
+        issues,
+        warnings,
+        canonical: null,
+        revision: null,
+        content_sha256: null,
+        specified_sections: [],
+      };
+    }
   } else {
     try {
       assertNoPrototypePollution(candidate);
@@ -2242,6 +2219,19 @@ export function validateReviewsConfigV1(
   }
 
   const canonical = buildReviewsConfigDocument(resources);
+  const canonicalSafe = assertConfigDocumentWithinLimits(canonical);
+  if (!canonicalSafe.ok) {
+    return {
+      valid: false,
+      adapted_from: adapted.adapted_from,
+      issues: [canonicalSafe.issue],
+      warnings,
+      canonical: null,
+      revision: null,
+      content_sha256: null,
+      specified_sections: specifiedSections,
+    };
+  }
   if (
     typeof adapted.declaredSha256 === "string" &&
     SHA256_HEX_PATTERN.test(adapted.declaredSha256) &&
@@ -2566,6 +2556,10 @@ export function diffReviewsConfigV1(
   const desired = validated.canonical;
   const specifiedSet = new Set(validated.specified_sections);
   const effectiveDesired = buildEffectiveDesired(current, desired, specifiedSet, prune);
+  const effectiveSafe = assertConfigDocumentWithinLimits(effectiveDesired);
+  if (!effectiveSafe.ok) {
+    throw new ReviewError("profile_invalid", { issues: [effectiveSafe.issue] });
+  }
   if (effectiveDesired.resources.outbound_webhooks.length > MAX_WEBHOOK_ENDPOINTS_PER_TENANT) {
     throw new ReviewError("profile_invalid", {
       issues: [

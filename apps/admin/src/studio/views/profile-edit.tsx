@@ -1,0 +1,361 @@
+import { useRef, useState } from "react";
+import type {
+  ProfileChange,
+  ProfileExport,
+  ProfilePlan,
+  RequestPolicyConfig,
+  WidgetsConfig,
+} from "../../../../../src/domain/reviews-profile.ts";
+import { ReviewsAdminApiError } from "../../client.ts";
+import { useAction, useReadAction, useResource, useStudio } from "../runtime.tsx";
+import { ApplyApproval, Mono, TechnicalDetails } from "../ui.tsx";
+import { Button } from "@archwayai/ui";
+
+export const PROFILE_EXPORT_KEY = "exportProfile";
+
+export type ProfileSectionKey = "widgets" | "requestPolicy" | "publishPolicy";
+export type ProfileSectionValue = {
+  readonly widgets: WidgetsConfig;
+  readonly requestPolicy: RequestPolicyConfig;
+  readonly publishPolicy: ProfileExport["profile"]["publishPolicy"];
+};
+
+/**
+ * A domain-scoped proposal: the schema version plus one section. The API merges it onto the live
+ * profile, so saving one section never re-sends (and overwrites) the others.
+ */
+export function sectionProposal<K extends ProfileSectionKey>(
+  exported: ProfileExport,
+  section: K,
+  value: ProfileSectionValue[K],
+): { readonly schemaVersion: ProfileExport["profile"]["schemaVersion"] } & {
+  readonly [P in K]: ProfileSectionValue[P];
+} {
+  return { schemaVersion: exported.profile.schemaVersion, [section]: value } as never;
+}
+
+export const CONFLICT_COPY =
+  "This changed since you opened it. Refresh to load the latest settings.";
+
+export function isConflict(error: unknown): boolean {
+  return error instanceof ReviewsAdminApiError && error.status === 409;
+}
+
+const PATH_LABELS: Readonly<Record<string, string>> = {
+  "widgets.pageSize": "Reviews per page",
+  "widgets.showVerifiedBadge": "Verified buyer badge",
+  "widgets.showPhotos": "Customer photos",
+  "widgets.richSnippetsProductJsonLd": "Product rich snippets",
+  "widgets.richSnippetsStoreReviewsJsonLd": "Store review rich snippets",
+  "widgets.metafieldSyncEnabled": "Sync ratings to product metafields",
+  "widgets.defaultSort": "Default sort order",
+  "requestPolicy.enabled": "Review requests",
+  "requestPolicy.delayBasis": "Send timing is counted from",
+  "requestPolicy.delayDays": "Days before the first email",
+  "requestPolicy.fallbackDays": "Fallback days",
+  "requestPolicy.reminders": "Reminders",
+  "requestPolicy.reminderDelayDays": "Days between reminders",
+  "requestPolicy.dedupWindowDays": "Days before asking the same customer again",
+  "requestPolicy.maxProductsPerRequest": "Products per email",
+  "requestPolicy.consentMode": "Who can receive emails",
+  "requestPolicy.senderAdapter": "Sending method",
+  "requestPolicy.senderName": "Sender name",
+  "requestPolicy.senderDomain": "Sender domain",
+  "requestPolicy.postalAddress": "Postal address",
+  "requestPolicy.excludedProductIds": "Products left out",
+};
+
+const VALUE_LABELS: Readonly<Record<string, string>> = {
+  delivered: "Delivery",
+  fulfilled: "Fulfilment",
+  subscribed_only: "Subscribed customers only",
+  existing_customer_optout: "Existing customers unless they opt out",
+  capture: "Capture only (no email leaves the system)",
+  ses_tenant: "Amazon SES",
+  resend: "Resend",
+  klaviyo_event: "Klaviyo event",
+  most_recent: "Most recent",
+};
+
+export function formatValue(value: unknown): string {
+  if (value === null || value === undefined) return "Not set";
+  if (typeof value === "boolean") return value ? "On" : "Off";
+  if (typeof value === "number") return value.toLocaleString("en-US");
+  if (typeof value === "string") return value === "" ? "Not set" : (VALUE_LABELS[value] ?? value);
+  if (Array.isArray(value)) return value.length === 0 ? "None" : value.map(formatValue).join(", ");
+  return JSON.stringify(value);
+}
+
+export interface PlainChange {
+  readonly path: string;
+  readonly label: string;
+  readonly before: string;
+  readonly after: string;
+}
+
+export function describeChange(change: ProfileChange): PlainChange {
+  return {
+    path: change.path,
+    label: PATH_LABELS[change.path] ?? change.path,
+    before: formatValue(change.before),
+    after: formatValue(change.after),
+  };
+}
+
+const HOSTNAME =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+export function isHostname(value: string): boolean {
+  return HOSTNAME.test(value.trim());
+}
+
+export type FieldErrors<T> = Partial<Record<keyof T, string>>;
+
+function wholeNumber(value: number, min: number, max: number): string | null {
+  if (!Number.isInteger(value)) return "Enter a whole number.";
+  if (value < min || value > max) return `Enter a number from ${min} to ${max}.`;
+  return null;
+}
+
+export function validateRequestPolicy(
+  policy: RequestPolicyConfig,
+): FieldErrors<RequestPolicyConfig> {
+  const errors: { -readonly [K in keyof RequestPolicyConfig]?: string } = {};
+  const ranges = [
+    ["delayDays", 0, 365],
+    ["fallbackDays", 0, 365],
+    ["reminders", 0, 2],
+    ["reminderDelayDays", 1, 90],
+    ["dedupWindowDays", 1, 90],
+    ["maxProductsPerRequest", 1, 7],
+  ] as const;
+  for (const [field, min, max] of ranges) {
+    const problem = wholeNumber(policy[field], min, max);
+    if (problem) errors[field] = problem;
+  }
+  const domain = policy.senderDomain?.trim() ?? "";
+  if (domain !== "" && !isHostname(domain))
+    errors.senderDomain = "Enter a domain like mail.yourstore.com, without https:// or a path.";
+  if (policy.enabled) {
+    if ((policy.postalAddress?.trim().length ?? 0) < 5)
+      errors.postalAddress =
+        "A postal address is required before you turn requests on. Email law (CAN-SPAM) requires it in every email.";
+    if ((policy.senderName?.trim().length ?? 0) === 0)
+      errors.senderName = "Add the name customers will see the email come from.";
+  }
+  return errors;
+}
+
+export function validateWidgets(widgets: WidgetsConfig): FieldErrors<WidgetsConfig> {
+  const problem = wholeNumber(widgets.pageSize, 1, 50);
+  return problem ? { pageSize: problem } : {};
+}
+
+export function hasErrors(errors: object): boolean {
+  return Object.keys(errors).length > 0;
+}
+
+export function useProfileExport() {
+  const { client } = useStudio();
+  return useResource<ProfileExport>(PROFILE_EXPORT_KEY, () => client.exportProfile());
+}
+
+export function PlanChangeList(props: { readonly plan: ProfilePlan }) {
+  if (props.plan.changes.length === 0)
+    return (
+      <p className="text-sm text-ds-muted">
+        Nothing would change. These settings are already live.
+      </p>
+    );
+  return (
+    <ul data-plan-changes="" className="min-w-0 space-y-2 text-sm">
+      {props.plan.changes.map((change) => {
+        const plain = describeChange(change);
+        return (
+          <li
+            key={change.path}
+            className="min-w-0 rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2"
+          >
+            <p className="font-medium text-ds-foreground">{plain.label}</p>
+            <p className="text-ds-muted [overflow-wrap:anywhere]">
+              <span className="line-through">{plain.before}</span> →{" "}
+              <span className="text-ds-foreground">{plain.after}</span>
+            </p>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+export interface PlannedProfile {
+  readonly draftKey: string;
+  readonly proposal: unknown;
+  readonly plan: ProfilePlan;
+}
+
+export interface PlanTicket {
+  readonly draftKey: string;
+  readonly request: number;
+}
+
+/**
+ * Decides which plan responses may land. A ticket captures the draft key and a monotonic request id
+ * before the request goes out. It is honoured only while that draft is still on screen and no newer
+ * request has started, so a late response never attaches to a draft it was not made from.
+ */
+export function createPlanGuard(initialDraftKey: string) {
+  let draftKey = initialDraftKey;
+  let request = 0;
+  return {
+    /** Call on every render with the draft on screen. A changed draft supersedes in-flight requests. */
+    track(next: string): void {
+      if (next === draftKey) return;
+      draftKey = next;
+      request += 1;
+    },
+    begin(): PlanTicket {
+      request += 1;
+      return { draftKey, request };
+    },
+    accepts(ticket: PlanTicket): boolean {
+      return ticket.request === request && ticket.draftKey === draftKey;
+    },
+    /** At approval time: is this plan still for the draft on screen? */
+    isCurrent(entry: { readonly draftKey: string }): boolean {
+      return entry.draftKey === draftKey;
+    },
+  };
+}
+
+/** A plan belongs to one draft of one loaded profile version, so a refresh never keeps an old plan. */
+export function planDraftKey(version: number, draft: string): string {
+  return `${version}:${draft}`;
+}
+
+/** Plans a profile proposal and keeps the result bound to the draft it was made from. */
+export function useProfilePlanner(version: number, draft: string) {
+  const { client } = useStudio();
+  const draftKey = planDraftKey(version, draft);
+  const [planned, setPlanned] = useState<PlannedProfile | null>(null);
+  const guard = useRef<ReturnType<typeof createPlanGuard>>(null);
+  guard.current ??= createPlanGuard(draftKey);
+  guard.current.track(draftKey);
+  const action = useReadAction(
+    async (proposal: unknown) => {
+      const ticket = guard.current!.begin();
+      const plan = await client.planProfile(proposal);
+      return { ticket, proposal, plan };
+    },
+    {
+      invalidate: false,
+      onSuccess: ({ ticket, proposal, plan }) => {
+        if (guard.current!.accepts(ticket))
+          setPlanned({ draftKey: ticket.draftKey, proposal, plan });
+      },
+    },
+  );
+  const current = planned?.draftKey === draftKey ? planned : null;
+  return {
+    planned: current,
+    planning: action.pending,
+    error: action.error,
+    plan: action.run,
+    clear: () => setPlanned(null),
+    isCurrent: (entry: PlannedProfile) => guard.current!.isCurrent(entry),
+  };
+}
+
+/** The live profile moved on after the editor loaded, so the plan was made against newer settings. */
+export function planIsStale(plan: ProfilePlan, exported: ProfileExport): boolean {
+  return plan.baseVersion !== exported.version;
+}
+
+export function ConflictNotice(props: { readonly onRefresh: () => void }) {
+  return (
+    <div
+      role="alert"
+      className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
+    >
+      <p className="text-ds-foreground">{CONFLICT_COPY}</p>
+      <Button className="mt-2" size="sm" variant="secondary" onClick={props.onRefresh}>
+        Refresh
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * Plan then approve. The plan is bound to the exact draft it was made from, so editing after a
+ * plan discards it and the merchant always approves what they see.
+ */
+export function ProfileApplyFlow<K extends ProfileSectionKey>(props: {
+  readonly exported: ProfileExport;
+  readonly section: K;
+  readonly draft: ProfileSectionValue[K];
+  readonly invalid: boolean;
+  readonly dirty: boolean;
+  readonly subject: string;
+}) {
+  const { client, invalidate } = useStudio();
+  const planner = useProfilePlanner(props.exported.version, JSON.stringify(props.draft));
+  const applyAction = useAction(
+    (entry: PlannedProfile) =>
+      client.applyProfile({
+        profile: entry.proposal,
+        expectedVersion: props.exported.version,
+        planHash: entry.plan.planHash,
+      }),
+    { success: `${props.subject} saved.`, onSuccess: () => planner.clear() },
+  );
+  const planned = planner.planned;
+  const plan = planned?.plan ?? null;
+  const stale = plan !== null && planIsStale(plan, props.exported);
+  const conflict = stale || isConflict(planner.error) || isConflict(applyAction.error);
+
+  return (
+    <div className="min-w-0 space-y-3">
+      {conflict ? <ConflictNotice onRefresh={invalidate} /> : null}
+      {plan && planned ? (
+        <>
+          <PlanChangeList plan={plan} />
+          <ApplyApproval
+            summary={
+              <p>
+                Apply the {props.subject.toLowerCase()} changes above to this store. They go live
+                right away.
+              </p>
+            }
+            pending={applyAction.pending}
+            disabled={props.invalid || stale || plan.changes.length === 0}
+            onApprove={() => {
+              if (planner.isCurrent(planned)) void applyAction.run(planned);
+            }}
+          />
+          <TechnicalDetails>
+            <p>
+              Plan hash: <Mono>{plan.planHash}</Mono>
+            </p>
+            <p>
+              Based on version <span className="tabular-nums">{plan.baseVersion}</span>
+            </p>
+          </TechnicalDetails>
+        </>
+      ) : (
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={props.invalid || !props.dirty || planner.planning}
+          onClick={() =>
+            void planner.plan(sectionProposal(props.exported, props.section, props.draft))
+          }
+        >
+          {planner.planning ? "Checking…" : "Review changes"}
+        </Button>
+      )}
+      {props.invalid ? (
+        <p className="text-xs text-ds-muted">Fix the highlighted fields to review your changes.</p>
+      ) : null}
+    </div>
+  );
+}

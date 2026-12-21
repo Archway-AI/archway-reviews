@@ -5,9 +5,11 @@ import {
   DEFAULT_OUTBOX_LIST_LIMIT,
   isInstallationOutboxWorkWanted,
   maxOpenOutboxId,
+  recordOutboxFailure,
   type OutboxJob,
   type OutboxKind,
 } from "../store/outbox.ts";
+import { activeProfileRevision } from "../store/profiles.ts";
 import { productSummary } from "../store/public.ts";
 import {
   lockTenantStateWithGeneration,
@@ -202,7 +204,9 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
   /**
    * The sync for the installation `expected`, which the caller read before any wait. `synced`
    * is false when the host write was skipped because it is no longer wanted, or when the tenant
-   * left that installation during the host write.
+   * left that installation during the host write, or when the tenant's active profile turns
+   * metafield sync off: then nothing is written or recorded and the job stays open, so turning
+   * sync back on lets the next drain write every rating that changed meanwhile.
    */
   function syncForInstallation(
     tenantId: string,
@@ -226,7 +230,11 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
         };
         const { writeHostMetafields } = deps;
         if (!writeHostMetafields) return { payload, synced: true };
-        const confirmSend = () => checkOutboxStillWanted(tenantId, expected, openJobIds, db);
+        // Asked right before each host request, so a sync switched off during a wait stops the write.
+        const confirmSend = async () =>
+          (await checkOutboxStillWanted(tenantId, expected, openJobIds, db)) &&
+          (await activeProfileRevision(db, tenantId))?.profile.widgets.metafieldSyncEnabled !==
+            false;
         if (!(await confirmSend())) return { payload, synced: false };
 
         if ((await writeHostMetafields(payload, { confirmSend })) === false) {
@@ -288,6 +296,9 @@ export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSync
             if (await fn(ids)) doneIds.push(...ids);
           } catch (error) {
             failures.push(error);
+            await withTenantTransaction(pool, tenantId, (db) =>
+              recordOutboxFailure(db, tenantId, ids),
+            ).catch(() => undefined);
           }
         }
         async function runTagBatches(

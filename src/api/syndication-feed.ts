@@ -20,6 +20,7 @@ function feedNotFound(): Response {
 /**
  * Multi-channel syndication feeds at rotating, unguessable path tokens (never query strings, so
  * tokens stay out of access logs):
+ *   GET  /v1/admin/feeds                   per-channel status; no token or token hash
  *   POST /v1/admin/feeds/:channel/rotate   lead-only; returns the new token once
  *   GET  /v1/feeds/:channel/:token         the token must belong to `:channel`, else 404
  *
@@ -35,6 +36,16 @@ export function createSyndicationFeedHandler(
     if (parts[1] === "admin") {
       const auth = await deps.authenticate(request);
       if (!auth) return jsonResponse(401, { error: "unauthorized" });
+      if (request.method === "GET" && parts.length === 3 && parts[2] === "feeds") {
+        try {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          return jsonResponse(200, {
+            channels: await deps.syndicationFeed.listChannelStatus(auth.tenantId),
+          });
+        } catch (error) {
+          return reviewErrorResponse(error);
+        }
+      }
       const channel = decodePathSegment(parts[3] ?? "");
       if (
         request.method !== "POST" ||

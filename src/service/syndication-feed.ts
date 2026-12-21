@@ -7,6 +7,7 @@ import { feedTransition } from "../domain/feed.ts";
 import {
   DEFAULT_SYNDICATION_EXPORTERS,
   insiderLabel,
+  SYNDICATION_CHANNELS,
   isSyndicationChannel,
   type SyndicationChannel,
   type SyndicationFeedExporter,
@@ -41,12 +42,22 @@ export interface SyndicationFeedService {
     readonly contentType: string;
     readonly body: string;
   } | null>;
+  /** Per-channel token presence and reach. Never returns a token or a token hash. */
+  listChannelStatus(
+    tenantId: string,
+  ): Promise<Record<SyndicationChannel, SyndicationChannelStatus>>;
   /** Keyset-paged cursor over the channel's reviews, one short transaction per page. */
   streamPublishedReviews(
     tenantId: string,
     channel: SyndicationChannel,
     pageSize?: number,
   ): AsyncIterable<SyndicationReviewRecord>;
+}
+
+export interface SyndicationChannelStatus {
+  readonly configured: boolean;
+  readonly lastRotatedAt: Date | null;
+  readonly publishedReviewCount: number;
 }
 
 interface ReviewRow {
@@ -258,6 +269,47 @@ export function createSyndicationFeedService(
           [tenantId, channel, reviews.length, now],
         );
         return { channel, contentType: exporter.contentType, body };
+      });
+    },
+
+    async listChannelStatus(tenantId) {
+      const now = clock.now();
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const { rows: tokens } = await db.query<{
+          channel: string;
+          configured: boolean;
+          lastRotatedAt: Date | null;
+        }>(
+          `select channel, bool_or(expires_at is null or expires_at > $2) as configured,
+             max(created_at) as "lastRotatedAt"
+           from feed_token where tenant_id = $1 group by channel`,
+          [tenantId, now],
+        );
+        // The same eligibility as loadReviewRows, without Google's sent_as_spam removals.
+        const {
+          rows: [counts],
+        } = await db.query<{ google: number; other: number }>(
+          `select count(*) filter (where f.state in ('not_sent', 'sent'))::int as google,
+             count(*) filter (where f.state is null or f.state in ('not_sent', 'sent'))::int as other
+           from review r
+           left join feed_entry f on f.review_id = r.id and f.tenant_id = r.tenant_id
+           where r.tenant_id = $1 and r.subject_kind = 'product' and r.product_id is not null
+             and r.state = 'published'`,
+          [tenantId],
+        );
+        const byChannel = new Map(tokens.map((row) => [row.channel, row]));
+        return Object.fromEntries(
+          SYNDICATION_CHANNELS.map((channel) => {
+            const token = byChannel.get(channel);
+            const status: SyndicationChannelStatus = {
+              configured: token?.configured ?? false,
+              lastRotatedAt: token?.lastRotatedAt ?? null,
+              publishedReviewCount:
+                (channel === "google_v2_4" ? counts?.google : counts?.other) ?? 0,
+            };
+            return [channel, status];
+          }),
+        ) as Record<SyndicationChannel, SyndicationChannelStatus>;
       });
     },
 

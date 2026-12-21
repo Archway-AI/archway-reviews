@@ -40,6 +40,7 @@ function fixture({
   now = () => grantedAt,
   commerceDeployment = "commerce.example.test",
   state = "initial",
+  appRedirectUrl,
 }: {
   host?: HostId;
   origin?: string;
@@ -50,6 +51,7 @@ function fixture({
   now?: () => Date;
   commerceDeployment?: string;
   state?: string;
+  appRedirectUrl?: string;
 } = {}) {
   const deployment = parseDeployment(host, host === "shopify" ? "shopify" : commerceDeployment);
   if (!deployment.ok) throw new Error("invalid test deployment");
@@ -155,6 +157,7 @@ function fixture({
     appBaseUrl: origin,
     hosts: { [host]: adapter },
     ...(orgId ? { commerceOrgId: orgId } : {}),
+    ...(appRedirectUrl ? { appRedirectUrl } : {}),
   });
   const path = `${origin}/v1/auth/${host}`;
   const install = (shopInput = shop) => handler(new Request(`${path}/install?shop=${shopInput}`));
@@ -187,6 +190,59 @@ function cookieFor(response: Response): string {
   if (!line) throw new Error("missing session cookie");
   return line.split(";", 1)[0]!;
 }
+
+describe("post-install redirect", () => {
+  const appRedirectUrl = "https://studio.example.test/apps/reviews";
+
+  it("sends a Shopify install to the configured app URL with the session cookies cleared", async () => {
+    const { install, finish, custody, tenant } = fixture({ appRedirectUrl });
+    const result = await finish(`${cookieFor(await install())}; shopify_app_state=initial`);
+    expect(result.status).toBe(302);
+    expect(result.headers.get("location")).toBe(
+      `${appRedirectUrl}?shop=${encodeURIComponent(shop)}&installed=1`,
+    );
+    expect(result.headers.get("cache-control")).toBe("no-store");
+    expect(result.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(result.headers.getSetCookie()).toEqual([
+      expect.stringContaining(
+        "reviews_oauth_shopify=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0",
+      ),
+      clearState,
+    ]);
+    const body = await result.text();
+    expect(body).toBe("");
+    expect(result.headers.get("location")).not.toContain(accessToken);
+    expect((await custody.get({ tenant, app: "reviews" }))?.accessToken.reveal()).toBe(accessToken);
+  });
+
+  it("forwards a valid App Bridge host and drops a malformed one", async () => {
+    const host = "YWRtaW4uc2hvcGlmeS5jb20vc3RvcmUvbWVyY2hhbnQ";
+    const valid = fixture({ appRedirectUrl });
+    const forwarded = await valid.finish(
+      `${cookieFor(await valid.install())}; shopify_app_state=initial`,
+      `&host=${host}`,
+    );
+    expect(forwarded.headers.get("location")).toBe(
+      `${appRedirectUrl}?shop=${encodeURIComponent(shop)}&host=${host}&installed=1`,
+    );
+    const invalid = fixture({ appRedirectUrl });
+    const dropped = await invalid.finish(
+      `${cookieFor(await invalid.install())}; shopify_app_state=initial`,
+      `&host=${encodeURIComponent("bad host/<x>")}`,
+    );
+    expect(dropped.headers.get("location")).toBe(
+      `${appRedirectUrl}?shop=${encodeURIComponent(shop)}&installed=1`,
+    );
+  });
+
+  it("keeps the JSON response for Commerce installs", async () => {
+    const { install, finish } = fixture({ host: "commerce", appRedirectUrl });
+    const result = await finish(`${cookieFor(await install())}; shopify_app_state=initial`);
+    expect(result.status).toBe(200);
+    expect(result.headers.get("location")).toBeNull();
+    expect(await result.json()).toMatchObject({ ok: true, host: "commerce", shop });
+  });
+});
 
 describe("standalone host OAuth", () => {
   it("redirects with a browser-accepted __Host- session cookie and forwards all host cookies", async () => {
@@ -719,7 +775,8 @@ it("refreshes expiring Shopify grants via custody CAS and shares the canonical O
         ],
       };
     }
-    if (sql.includes("from tenant")) return { rowCount: 1, rows: [activeTenant] };
+    if (sql.includes("from tenant_profile_revision")) return { rowCount: 0, rows: [] };
+    if (/\bfrom tenant\b/.test(sql)) return { rowCount: 1, rows: [activeTenant] };
     if (sql.includes("from review")) return { rowCount: 0, rows: [] };
     return { rowCount: 1, rows: [{ count: "0", average: null, histogram: [0, 0, 0, 0, 0] }] };
   });
@@ -852,7 +909,7 @@ it("refuses a stored Shopify install whose shop domain does not parse, before an
         ],
       };
     }
-    if (sql.includes("from tenant")) return { rowCount: 1, rows: [activeTenant] };
+    if (/\bfrom tenant\b/.test(sql)) return { rowCount: 1, rows: [activeTenant] };
     return { rowCount: 0, rows: [] };
   });
   const pool = Object.assign(new pg.Pool(), {

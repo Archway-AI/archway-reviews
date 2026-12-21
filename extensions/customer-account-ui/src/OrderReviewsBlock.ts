@@ -6,6 +6,8 @@
 // FTC 16 CFR 465: the block invites every buyer equally and never shows or branches on a rating,
 // so it cannot steer only happy customers toward reviewing.
 
+import { validateExtensionBaseUrl } from "../../shared/api-base-url.ts";
+
 export type OrderReviewItemStatus = "not_reviewed" | "submitted" | "published";
 
 export interface OrderReviewItem {
@@ -41,26 +43,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-const CANONICAL_API_ORIGIN = "https://api.reviews.archwayai.com";
-
 function apiBaseUrlFor(
   apiBaseUrl: string,
   allowLocalhost: boolean,
   allowedOrigins: readonly string[] | undefined,
 ): URL | null {
-  let url: URL;
-  try {
-    url = new URL(apiBaseUrl);
-  } catch {
-    return null;
-  }
-  const local = allowLocalhost && url.protocol === "http:" && url.hostname === "localhost";
-  if ((!local && url.protocol !== "https:") || url.username || url.password) return null;
-  if (url.search || url.hash) return null;
-  if (!(allowedOrigins ?? (local ? [url.origin] : [CANONICAL_API_ORIGIN])).includes(url.origin)) {
-    return null;
-  }
-  return url;
+  const result = validateExtensionBaseUrl(apiBaseUrl, { allowLocalhost, allowedOrigins });
+  return result.ok ? new URL(result.baseUrl) : null;
 }
 
 function reviewUrlFor(raw: unknown, apiOrigin: string): string | undefined {

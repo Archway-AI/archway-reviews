@@ -262,4 +262,25 @@ describe("published incentive reward caps", () => {
     expect(conforms(incentiveSchema, program)).toBe(valid);
     expect(runtimeValid(program)).toBe(valid);
   });
+
+  it("R14 P2-07 returns STRUCTURE_LIMIT_EXCEEDED when merged config + overlay exceeds 10,000 nodes", () => {
+    const bigA = Array.from({ length: 5_000 }, () => 1);
+    const bigB = Array.from({ length: 5_000 }, () => 2);
+    const result = validateReviewsConfigV1(doc({ request_policy: { reminders: bigA } }), {
+      overlay: { resources: { request_policy: { delay_days: bigB } } },
+    });
+    expect(result.valid).toBe(false);
+    expect(result.issues[0]?.code).toBe("STRUCTURE_LIMIT_EXCEEDED");
+  });
+
+  it("R15 P2-07 rejects partial configs whose expanded canonical or effective document exceeds 10,000 nodes", () => {
+    const excluded = Array.from({ length: 9_950 }, (_, i) => `sku-item-${i}`);
+    const partial = doc({ request_policy: { excluded_product_ids: excluded } });
+    const result = validateReviewsConfigV1(partial);
+    expect(result.valid).toBe(false);
+    expect(result.issues[0]?.code).toBe("STRUCTURE_LIMIT_EXCEEDED");
+
+    const defaultBase = validateReviewsConfigV1(doc({})).canonical!;
+    expect(() => diffReviewsConfigV1(defaultBase, partial)).toThrow(/10000|nodes|profile_invalid/i);
+  });
 });

@@ -1,0 +1,85 @@
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it } from "vitest";
+import type { ReviewsAdminClient } from "../src/client.ts";
+import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
+import {
+  ACTIVITY_RESOURCE_KEYS,
+  activeAlertState,
+  ActivityView,
+} from "../src/studio/views/ActivityView.tsx";
+import { deferred, mount, settle } from "./dom-harness.tsx";
+
+const sample = createSampleReviewsAdminClient({ now: () => new Date("2026-12-01T12:00:00Z") });
+
+const mounted: { unmount: () => void }[] = [];
+afterEach(() => {
+  for (const view of mounted.splice(0)) view.unmount();
+});
+
+type Alerts = Awaited<ReturnType<ReviewsAdminClient["getModerationAlerts"]>>;
+
+async function sampleAlert() {
+  const [alert] = await sample.getModerationAlerts({ activeOnly: false });
+  if (!alert) throw new Error("sample has no alerts");
+  return alert;
+}
+
+async function openActivity(refresh: Promise<Alerts>) {
+  const alert = await sampleAlert();
+  const view = mount(<ActivityView />, {
+    client: { ...sample, getModerationAlerts: async () => refresh },
+    preload: new Map<string, unknown>([
+      [ACTIVITY_RESOURCE_KEYS.alerts, [{ ...alert, active: false }]],
+    ]),
+  });
+  mounted.push(view);
+  await settle();
+  return { ...view, alert };
+}
+
+describe("P2-6 Activity never shows a false Resolved while alerts refresh", () => {
+  it("says Checking status while the refresh is in flight over a cached resolved alert", async () => {
+    const gate = deferred<Alerts>();
+    const { container, alert } = await openActivity(gate.promise);
+    expect(container.textContent).toContain("Checking status");
+    expect(container.textContent).not.toContain("Resolved");
+    gate.resolve([{ ...alert, active: false }]);
+    await settle();
+    expect(container.textContent).toContain("Resolved");
+    expect(container.textContent).not.toContain("Checking status");
+  });
+
+  it("shows the alert as needing a decision when the refresh says it is active", async () => {
+    const gate = deferred<Alerts>();
+    const { container, alert } = await openActivity(gate.promise);
+    gate.resolve([{ ...alert, active: true }]);
+    await settle();
+    expect(container.textContent).toContain("Needs a decision");
+    expect(container.textContent).not.toContain("Resolved");
+  });
+
+  it("says Status unavailable when the refresh fails over a cached resolved alert", async () => {
+    const gate = deferred<Alerts>();
+    const { container } = await openActivity(gate.promise);
+    gate.reject(new Error("offline"));
+    await settle();
+    expect(container.textContent).toContain("Status unavailable");
+    expect(container.textContent).not.toContain("Resolved");
+  });
+});
+
+describe("P2-6 activeAlertState", () => {
+  const ready = { status: "ready", refreshing: false, refreshError: null } as const;
+
+  it("is loading while refreshing and unavailable after a failed refresh", () => {
+    expect(activeAlertState({ ...ready, refreshing: true })).toBe("loading");
+    expect(activeAlertState({ ...ready, refreshError: new Error("down") })).toBe("error");
+    expect(activeAlertState({ status: "loading" })).toBe("loading");
+    expect(activeAlertState({ status: "error" })).toBe("error");
+    expect(activeAlertState({ status: "error", refreshing: true })).toBe("loading");
+  });
+
+  it("trusts each alert's flag only after a settled, error-free read", () => {
+    expect(activeAlertState(ready)).toBe("ready");
+  });
+});

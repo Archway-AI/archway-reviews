@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { REJECTION_REASONS } from "../../../src/domain/reasons.ts";
+import { DEFAULT_REVIEWS_PROFILE } from "../../../src/domain/reviews-profile.ts";
 import { ArchwayAppShell } from "@archwayai/ui";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -408,12 +409,64 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
       { status: 200, body: { id: "rep-1", reviewId: "rev/1", shownOnSite: true, emailed: false } },
       { status: 200, body: { experiments: [] } },
       { status: 200, body: { upsertedRows: 3 } },
-      { status: 200, body: { batchId: "b" } },
+      {
+        status: 200,
+        body: {
+          batchId: "b",
+          source: "import_powerreviews",
+          counts: {
+            total: 0,
+            created: 0,
+            publishedOnImport: 0,
+            queuedForModeration: 0,
+            merged: 0,
+            remoderationOpened: 0,
+            tombstoneSkipped: 0,
+            unmapped: 0,
+            conflicts: 0,
+          },
+          unmapped: [],
+          conflicts: [],
+          rejectedMediaUrls: [],
+        },
+      },
       { status: 200, body: { channel: "tiktok_shop", token: "t" } },
-      { status: 200, body: { changes: [] } },
+      {
+        status: 200,
+        body: {
+          tenantId: "t1",
+          baseVersion: 3,
+          planHash: "abc",
+          changes: [],
+          desired: DEFAULT_REVIEWS_PROFILE,
+        },
+      },
       { status: 200, body: { version: 4, changed: true } },
       { status: 200, body: { groups: [] } },
-      { status: 200, body: {} },
+      {
+        status: 200,
+        body: {
+          id: "d1",
+          reviewId: "rev-1",
+          revisionN: 1,
+          scope: "review",
+          action: "publish",
+          reason: null,
+          evidence: null,
+          actor: {
+            kind: "person",
+            id: "person-lead",
+            role: "lead",
+            rule: null,
+            policyVersion: null,
+          },
+          stateBefore: "pending",
+          stateAfter: "published",
+          revertsDecisionId: null,
+          commandId: "cmd-1",
+          at: "2026-03-04T05:06:07.000Z",
+        },
+      },
     ]);
     const client = createReviewsAdminClient({
       baseUrl: "https://bff.example.com/reviews/",
@@ -895,7 +948,7 @@ describe("Embedded admin transport", () => {
       ["POST", "qa/questions/q%2F1/moderate", { state: "published" }],
       ["POST", "qa/questions/q%2F1/answers", answerInput],
       ["PUT", "reviews/r%2F1/attributes", { attributes }],
-      ["POST", "ai/products/mug%2F1/summary", undefined],
+      ["POST", "ai/summary", { productId: "mug/1" }],
       ["POST", "ai/reviews/r%2F1/draft-reply", undefined],
       ["GET", "incentives/program", undefined],
       ["PUT", "incentives/program", programInput],
@@ -1192,6 +1245,7 @@ function alertOf(kind: AdminModerationAlert["kind"], n: number): AdminModeration
     deadlineDays: 14,
     policyVersion: 2,
     triggeredAt: new Date("2026-12-03T10:05:00.000Z"),
+    active: true,
   };
 }
 

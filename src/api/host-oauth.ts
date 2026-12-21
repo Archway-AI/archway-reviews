@@ -31,6 +31,8 @@ const SEAL_LABEL = "reviews:host-oauth:state:v1:";
 const MAX_SEALED_PAYLOAD_CHARS = 3000;
 const SEALED_VALUE = new RegExp(`^([\\w-]{1,${MAX_SEALED_PAYLOAD_CHARS}})\\.([\\w-]{43})$`);
 const NONCE = /^[\w-]{43}$/;
+/** Shopify Admin `host`: base64url of the admin origin, forwarded so App Bridge 4 can start at once. */
+const SHOPIFY_HOST_PARAM = /^[A-Za-z0-9_-]{4,256}={0,2}$/;
 
 export function createBoundedOAuthStateStore({
   now,
@@ -130,6 +132,8 @@ interface HostOAuthDeps {
   readonly hosts: Readonly<Partial<Record<HostId, HostAdapter>>>;
   /** Verified Commerce organization UUID bound to this Commerce app deployment. */
   readonly commerceOrgId?: string;
+  /** Validated `https://` URL without userinfo, query or fragment; Shopify installs land here. */
+  readonly appRedirectUrl?: string;
 }
 
 class HostOAuthError extends Error {
@@ -294,7 +298,7 @@ async function persistInstall(
 }
 
 export function createHostOAuthHandler(deps: HostOAuthDeps) {
-  const { appBaseUrl, clock, custody, hosts, keyring, pool, commerceOrgId } = deps;
+  const { appBaseUrl, appRedirectUrl, clock, custody, hosts, keyring, pool, commerceOrgId } = deps;
   if (commerceOrgId !== undefined && !isUuid(commerceOrgId)) {
     throw new Error("Invalid commerceOrgId");
   }
@@ -487,6 +491,17 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
       }
       return failure(error.status, error.code);
     }
+    const headers = responseHeaders([cookie("", 0), ...grant.setCookie]);
+    if (appRedirectUrl && hostId === "shopify") {
+      const location = new URLSearchParams({ shop: grant.shop });
+      const appBridgeHost = url.searchParams.get("host");
+      if (appBridgeHost && SHOPIFY_HOST_PARAM.test(appBridgeHost))
+        location.set("host", appBridgeHost);
+      location.set("installed", "1");
+      headers.set("location", `${appRedirectUrl}?${location}`);
+      headers.set("referrer-policy", "no-referrer");
+      return new Response(null, { status: 302, headers });
+    }
     return Response.json(
       {
         ok: true,
@@ -496,7 +511,7 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
         tokenMode: grant.tokenMode,
         grantedAt: grant.grantedAt,
       },
-      { headers: responseHeaders([cookie("", 0), ...grant.setCookie]) },
+      { headers },
     );
   };
 }

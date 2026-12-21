@@ -12,11 +12,14 @@ import {
   type SharedProductReviewItem,
 } from "../domain/product-groups.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { lockTenantConfig } from "../store/config-v1.ts";
 import { isPgError, withTenantTransaction } from "../store/db.ts";
 import { assertTenantActive } from "../store/tenants.ts";
+import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import {
   acceptProductGroupShare,
   addProductGroupMembers,
+  createProductGroup,
   findProductGroup,
   grantProductGroupShare,
   listIncomingProductGroupShares,
@@ -44,8 +47,15 @@ export interface ShareTarget {
 }
 
 export interface ProductGroupService {
-  upsertGroup(tenantId: string, raw: unknown): Promise<ProductGroup>;
-  addMembers(tenantId: string, groupKey: string, rawMembers: unknown): Promise<ProductGroup>;
+  upsertGroup(tenantId: string, raw: unknown, rawMembers?: unknown): Promise<ProductGroup>;
+  /** Creates the group and its initial members in one transaction; an existing key throws `group_already_exists`. */
+  createGroup(tenantId: string, raw: unknown, rawMembers?: unknown): Promise<ProductGroup>;
+  addMembers(
+    tenantId: string,
+    groupKey: string,
+    rawMembers: unknown,
+    options?: { readonly preserveExistingRoles?: boolean },
+  ): Promise<ProductGroup>;
   removeMember(
     tenantId: string,
     groupKey: string,
@@ -132,24 +142,59 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
   };
 
   return {
-    async upsertGroup(tenantId, raw) {
+    async upsertGroup(tenantId, raw, rawMembers) {
       requireTenant(tenantId);
       const input = parseProductGroupInput(raw);
+      const members = rawMembers !== undefined ? parseProductGroupMemberInput(rawMembers) : null;
       return withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
         await assertTenantActive(db, tenantId);
-        return upsertProductGroup(db, tenantId, input, clock.now());
+        const now = clock.now();
+        const group = await upsertProductGroup(db, tenantId, input, now);
+        if (members !== null) {
+          await addProductGroupMembers(db, tenantId, input.groupKey, members, now);
+        }
+        await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_command" });
+        return members === null
+          ? group
+          : ((await findProductGroup(db, tenantId, input.groupKey)) as ProductGroup);
       });
     },
 
-    async addMembers(tenantId, groupKey, rawMembers) {
+    async createGroup(tenantId, raw, rawMembers) {
+      requireTenant(tenantId);
+      const input = parseProductGroupInput(raw);
+      const members = rawMembers !== undefined ? parseProductGroupMemberInput(rawMembers) : [];
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
+        await assertTenantActive(db, tenantId);
+        const created = await createProductGroup(db, tenantId, input, clock.now());
+        if (!created) throw new ReviewError("group_already_exists");
+        if (members.length > 0) {
+          await addProductGroupMembers(db, tenantId, input.groupKey, members, clock.now());
+        }
+        await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_command" });
+        return members.length === 0
+          ? created
+          : ((await findProductGroup(db, tenantId, input.groupKey)) as ProductGroup);
+      });
+    },
+
+    async addMembers(tenantId, groupKey, rawMembers, options) {
       requireTenant(tenantId);
       const key = parseGroupKey(groupKey);
       const members = parseProductGroupMemberInput(rawMembers);
       return withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
         await assertTenantActive(db, tenantId);
-        if (!(await addProductGroupMembers(db, tenantId, key, members, clock.now()))) {
+        if (
+          !(await addProductGroupMembers(db, tenantId, key, members, clock.now(), {
+            preserveExistingRoles: options?.preserveExistingRoles === true,
+          }))
+        ) {
           throw new ReviewError("not_found");
         }
+        await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_command" });
         return (await findProductGroup(db, tenantId, key)) as ProductGroup;
       });
     },
@@ -159,6 +204,7 @@ export function createProductGroupService(deps: ProductGroupServiceDeps): Produc
       const key = parseGroupKey(groupKey);
       const product = parseProductId(productId);
       const removed = await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
         await assertTenantActive(db, tenantId);
         return removeProductGroupMember(db, tenantId, key, product);
       });

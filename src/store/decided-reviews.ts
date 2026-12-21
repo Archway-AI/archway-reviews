@@ -1,0 +1,248 @@
+import type { DecisionAction } from "../domain/decision.ts";
+import type { DecidedState } from "../domain/publication.ts";
+import type { RejectionReason } from "../domain/reasons.ts";
+import type { FlagView } from "../domain/views.ts";
+import type { Db } from "./db.ts";
+import { takeWithinByteBudget } from "./reads.ts";
+
+/** Serialized UTF-8 budget for a decided list page or a reply page (the Studio BFF caps both at 2 MiB). */
+export const MAX_DECIDED_RESPONSE_BYTES = 1536 * 1024;
+const PAGE_ENVELOPE_BYTES = 256;
+
+export interface DecidedReviewFilter {
+  readonly state?: DecidedState;
+  readonly productId?: string;
+  readonly rating?: 1 | 2 | 3 | 4 | 5;
+  readonly search?: string;
+  readonly limit: number;
+  readonly offset: number;
+}
+
+export interface DecidedReviewReply {
+  readonly id: string;
+  readonly body: string;
+  readonly shownOnSite: boolean;
+  readonly emailed: boolean;
+  readonly createdAt: Date;
+}
+
+export interface DecidedReviewAttribute {
+  readonly attributeKey: string;
+  readonly attributeLabel: string;
+  readonly valueText: string;
+  readonly numericScale: number | null;
+}
+
+export interface DecidedReviewListItem {
+  readonly id: string;
+  readonly subjectKind: "product" | "store";
+  readonly productId: string | null;
+  readonly authorDisplayName: string | null;
+  readonly state: DecidedState;
+  readonly verifiedBuyer: boolean;
+  readonly affiliation: "none" | "employee" | "affiliated";
+  readonly incentiveDisclosed: boolean;
+  readonly submittedAt: Date;
+  readonly revisionN: number;
+  readonly rating: number;
+  readonly title: string | null;
+  readonly body: string;
+  readonly decision: {
+    readonly id: string;
+    readonly kind: DecisionAction;
+    readonly reason: RejectionReason | null;
+    readonly at: Date;
+    readonly actorRole: string | null;
+  };
+  readonly replyCount: number;
+  readonly mediaCount: number;
+  readonly attributes: readonly DecidedReviewAttribute[];
+  /** Screening flags of the decided revision only, never of a pending edit. */
+  readonly flags: readonly FlagView[];
+}
+
+export interface DecidedReviewPage {
+  readonly items: readonly DecidedReviewListItem[];
+  readonly total: number;
+  /** The requested limit, or the number of items returned when the byte budget cut the page short. */
+  readonly limit: number;
+  readonly offset: number;
+}
+
+export interface DecidedReviewReplyPage {
+  readonly items: readonly DecidedReviewReply[];
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+}
+
+type ItemRow = Omit<DecidedReviewListItem, "decision" | "attributes" | "flags"> & {
+  readonly decisionId: string;
+  readonly decisionKind: DecisionAction;
+  readonly decisionReason: RejectionReason | null;
+  readonly decisionAt: Date;
+  readonly decisionActorRole: string | null;
+};
+
+export const escapeLike = (value: string): string => value.replace(/[\\%_]/g, (c) => `\\${c}`);
+
+/**
+ * Only decided states, and only the decided revision's rating (16 CFR 465): the published revision
+ * for published and unpublished reviews, the rejected one for rejected reviews. A pending edit's
+ * rating is never selected, matched or filtered on.
+ */
+const DECIDED_FROM = `
+  from review r
+  join lateral (
+    select d.id, d.action, d.reason_code, d.at, d.actor_role, d.revision_n
+    from decision d
+    where d.tenant_id = r.tenant_id and d.review_id = r.id and d.scope = 'review'
+      and d.action <> 'revert'
+      and not exists (select 1 from decision x where x.reverts_decision_id = d.id)
+    order by d.seq desc limit 1
+  ) eff on true
+  join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id
+    and v.n = case when r.state = 'rejected' then eff.revision_n
+                   else coalesce(r.published_revision, eff.revision_n) end
+  where r.tenant_id = $1 and r.state in ('published', 'rejected', 'unpublished')`;
+
+function filterSql(filter: DecidedReviewFilter, params: unknown[]): string {
+  const clauses: string[] = [];
+  const param = (value: unknown) => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+  if (filter.state !== undefined)
+    clauses.push(`r.state = ${param(filter.state)}::publication_state`);
+  if (filter.productId !== undefined) clauses.push(`r.product_id = ${param(filter.productId)}`);
+  if (filter.rating !== undefined) clauses.push(`v.rating = ${param(filter.rating)}`);
+  if (filter.search !== undefined) {
+    const p = param(`%${escapeLike(filter.search)}%`);
+    clauses.push(
+      `(v.title ilike ${p} escape '\\' or v.body ilike ${p} escape '\\' or r.author_display_name ilike ${p} escape '\\')`,
+    );
+  }
+  return clauses.map((clause) => ` and ${clause}`).join("");
+}
+
+export async function decidedReviewPage(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  filter: DecidedReviewFilter,
+): Promise<DecidedReviewPage> {
+  const params: unknown[] = [tenantId];
+  const where = DECIDED_FROM + filterSql(filter, params);
+  const { rows: counted } = await db.query<{ total: number }>(
+    `select count(*)::int as total ${where}`,
+    params,
+  );
+  const { rows } = await db.query<ItemRow>(
+    `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
+       r.author_display_name as "authorDisplayName", r.state,
+       (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
+       r.affiliation::text as affiliation,
+       coalesce((r.incentive ->> 'disclosed')::boolean, false) as "incentiveDisclosed",
+       r.submitted_at as "submittedAt",
+       v.n as "revisionN", v.rating, v.title, v.body,
+       eff.id as "decisionId", eff.action as "decisionKind", eff.reason_code as "decisionReason",
+       eff.at as "decisionAt", eff.actor_role as "decisionActorRole",
+       (select count(*)::int from reply p
+         where p.tenant_id = r.tenant_id and p.review_id = r.id) as "replyCount",
+       (select count(*)::int from review_media m
+         where m.tenant_id = r.tenant_id and m.review_id = r.id) as "mediaCount"
+     ${where}
+     order by r.submitted_at desc, r.id desc
+     limit $${params.length + 1} offset $${params.length + 2}`,
+    [...params, filter.limit, filter.offset],
+  );
+  const ids = rows.map((row) => row.id);
+  const attributes = new Map<string, DecidedReviewAttribute[]>();
+  const flags = new Map<string, FlagView[]>();
+  if (ids.length > 0) {
+    const { rows: flagRows } = await db.query<FlagView & { reviewId: string }>(
+      `select f.review_id as "reviewId", f.id, f.check_kind as "check", f.span, f.status
+       from unnest($2::uuid[], $3::int[]) as page(review_id, revision_n)
+       join screening_flag f on f.tenant_id = $1 and f.review_id = page.review_id
+         and f.revision_n = page.revision_n
+       order by f.created_at, f.id`,
+      [tenantId, ids, rows.map((row) => row.revisionN)],
+    );
+    for (const { reviewId, ...flag } of flagRows) {
+      flags.set(reviewId, [...(flags.get(reviewId) ?? []), flag]);
+    }
+    const { rows: attributeRows } = await db.query<DecidedReviewAttribute & { reviewId: string }>(
+      `select review_id as "reviewId", attribute_key as "attributeKey",
+         attribute_label as "attributeLabel", value_text as "valueText",
+         numeric_scale as "numericScale"
+       from review_attribute where tenant_id = $1 and review_id = any($2::uuid[])
+       order by attribute_key`,
+      [tenantId, ids],
+    );
+    for (const { reviewId, ...attribute } of attributeRows) {
+      attributes.set(reviewId, [...(attributes.get(reviewId) ?? []), attribute]);
+    }
+  }
+  const items = takeWithinByteBudget(
+    rows.map(
+      ({ decisionId, decisionKind, decisionReason, decisionAt, decisionActorRole, ...row }) => ({
+        ...row,
+        decision: {
+          id: decisionId,
+          kind: decisionKind,
+          reason: decisionReason,
+          at: decisionAt,
+          actorRole: decisionActorRole,
+        },
+        attributes: attributes.get(row.id) ?? [],
+        flags: flags.get(row.id) ?? [],
+      }),
+    ),
+    MAX_DECIDED_RESPONSE_BYTES - PAGE_ENVELOPE_BYTES,
+    filter.limit,
+  );
+  return {
+    items,
+    total: counted[0]?.total ?? 0,
+    limit: items.length < rows.length ? items.length : filter.limit,
+    offset: filter.offset,
+  };
+}
+
+export async function decidedReviewReplyCount(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  reviewId: string,
+): Promise<number> {
+  const { rows } = await db.query<{ total: number }>(
+    `select count(*)::int as total from reply where tenant_id = $1 and review_id = $2`,
+    [tenantId, reviewId],
+  );
+  return rows[0]?.total ?? 0;
+}
+
+export async function decidedReviewReplyPage(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  reviewId: string,
+  page: { readonly limit: number; readonly offset: number },
+): Promise<DecidedReviewReplyPage> {
+  const total = await decidedReviewReplyCount(db, tenantId, reviewId);
+  const { rows } = await db.query<DecidedReviewReply>(
+    `select id, body, shown_on_site as "shownOnSite", emailed, posted_at as "createdAt"
+     from reply where tenant_id = $1 and review_id = $2
+     order by posted_at, id
+     limit $3 offset $4`,
+    [tenantId, reviewId, page.limit, page.offset],
+  );
+  const items = takeWithinByteBudget(
+    rows,
+    MAX_DECIDED_RESPONSE_BYTES - PAGE_ENVELOPE_BYTES,
+    page.limit,
+  );
+  return {
+    items,
+    total,
+    limit: items.length < rows.length ? items.length : page.limit,
+    offset: page.offset,
+  };
+}

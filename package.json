@@ -20,6 +20,8 @@
     "loadtest": "node scripts/loadtest.ts",
     "test": "vitest run",
     "test:admin": "pnpm --filter @archway-ai/reviews-admin test",
+    "build:admin": "pnpm --filter @archway-ai/reviews-admin build",
+    "start:admin": "pnpm --filter @archway-ai/reviews-admin start",
     "typecheck": "tsc --noEmit -p tsconfig.json && pnpm --filter @archway-ai/reviews-admin typecheck",
     "lint": "oxlint && prettier --check .",
     "format": "prettier --write .",

@@ -615,7 +615,7 @@ describe("PR33 billing capability entitlements over PostgreSQL", () => {
       const t = await h.tenantOn("scale");
       await h.publishedReview(t.id, `snap-${t.id}`);
       const put = await h.admin("PUT", "/v1/admin/syndication/targets", t.id, TARGET);
-      const { target } = (await put.json()) as { target: { id: string } };
+      const { target } = (await put.json()) as { target: { id: string; updatedAt: string } };
 
       await h.setPlan(t.id, "cancelled");
       for (const targetId of [target.id, target.id.toUpperCase()]) {
@@ -631,7 +631,7 @@ describe("PR33 billing capability entitlements over PostgreSQL", () => {
         "POST",
         `/v1/admin/syndication/targets/${target.id}/disable`,
         t.id,
-        {},
+        { expectedUpdatedAt: target.updatedAt },
       );
       expect(disabled.status).toBe(200);
       expect(await h.deps.retailSyndicationDelivery.listDeliveries(t.id)).toEqual([]);
@@ -1039,7 +1039,7 @@ describe("PR33 GDPR syndication removals ignore billing", () => {
     const targets = "/v1/admin/syndication/targets";
     const put = await h.admin("PUT", targets, t.id, TARGET);
     expect(put.status).toBe(200);
-    const { target } = (await put.json()) as { target: { id: string } };
+    const { target } = (await put.json()) as { target: { id: string; updatedAt: string } };
 
     await h.setPlan(t.id, "cancelled");
     expect((await h.deps.billing.getSubscription(t.id)).entitlements.active).toBe(false);
@@ -1056,7 +1056,9 @@ describe("PR33 GDPR syndication removals ignore billing", () => {
     expect(sentKeys()).toEqual([`removal#erase:${first}`]);
 
     await h.deps.core.eraseReview(t.id, second);
-    const disabled = await h.admin("POST", `${targets}/${target.id}/disable`, t.id, {});
+    const disabled = await h.admin("POST", `${targets}/${target.id}/disable`, t.id, {
+      expectedUpdatedAt: target.updatedAt,
+    });
     expect(disabled.status).toBe(200);
     await runner.runTick();
     const [deadLetter, ...others] = await h.deps.retailSyndicationDelivery.listDeliveries(t.id, {
@@ -1126,7 +1128,7 @@ describe("PR33 GDPR syndication removals ignore billing", () => {
     ]);
 
     await h.deps.core.eraseReview(t.id, second);
-    await healthy.disableTarget(t.id, walmart.id);
+    await healthy.disableTarget(t.id, walmart.id, { expectedUpdatedAt: walmart.updatedAt });
     expect(await outage.dispatchDueDeliveries(t.id)).toMatchObject({ deadLettered: 1 });
     const [deadLetter] = await healthy.listDeliveries(t.id, { status: "dead_letter" });
     expect(deadLetter?.batchKey).toBe(`erase:${second}`);

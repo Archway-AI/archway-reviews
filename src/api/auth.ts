@@ -1,6 +1,8 @@
 import { createHash, createPublicKey, verify, type JsonWebKey, type KeyObject } from "node:crypto";
 import type { Clock } from "../domain/deadline.ts";
 import { isRecord } from "../domain/policy.ts";
+import { verifyShopifySessionToken } from "../domain/shopify-session-token.ts";
+import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import {
   ADMIN_NONCE_PATTERN,
   ADMIN_SIGNATURE_PATTERN,
@@ -51,6 +53,17 @@ interface AdminOptions {
   readonly consoleOidc?: ConsoleOidcConfig;
   readonly consoleOidcOptions?: Omit<ConsoleOidcVerifierOptions, "clock">;
   readonly consoleS2s?: ConsoleS2sOptions;
+  /** Shopify Admin App Bridge session tokens (HS256, `/admin` issuer) for the embedded app. */
+  readonly shopifyAdmin?: ShopifyAdminOptions;
+}
+
+interface ShopifyAdminOptions {
+  readonly clientId: string;
+  readonly clientSecret: string;
+  readonly resolveTenant: (shopDomain: string) => Promise<string | null>;
+  readonly maxLifetimeSec?: number;
+  /** Every Shopify staff session gets this role; defaults to `moderator`. */
+  readonly role?: "moderator" | "lead";
 }
 
 const MAX_JWKS_KEYS = 100;
@@ -277,6 +290,35 @@ function bearerVerifier(config: OAuthOptions, clock: Clock) {
   };
 }
 
+function jwtAlg(token: string): unknown {
+  const head = token.split(".")[0] ?? "";
+  return parsePart(head).alg;
+}
+
+async function verifyShopifyAdmin(
+  token: string,
+  options: ShopifyAdminOptions,
+  clock: Clock,
+): Promise<AdminAuthResult> {
+  const verified = verifyShopifySessionToken(token, {
+    clientId: options.clientId,
+    clientSecret: options.clientSecret,
+    nowSec: Math.floor(clock.now().getTime() / 1000),
+    requireAdminIssuer: true,
+    maxLifetimeSec: options.maxLifetimeSec ?? 600,
+  });
+  if (!verified.ok || !verified.sub) return UNAUTHORIZED;
+  const tenantId = await options.resolveTenant(verified.shopDomain);
+  if (!tenantId || !isUuid(tenantId)) return UNAUTHORIZED;
+  return {
+    ok: true,
+    context: {
+      tenantId: canonicalUuid(tenantId),
+      actor: { kind: "person", id: `shopify:${verified.sub}`, role: options.role ?? "moderator" },
+    },
+  };
+}
+
 function known(context: AdminAuthContext | null): AdminAuthResult {
   return context ? { ok: true, context } : UNAUTHORIZED;
 }
@@ -305,6 +347,12 @@ export function createDetailedAdminAuthenticator(options: AdminOptions) {
       }
       const authorization = headers.get("authorization");
       if (authorization !== null) {
+        if (options.shopifyAdmin) {
+          const token = extractBearerToken(headers);
+          // HS256 is only ever a Shopify session token; RS256 and EdDSA fall through unchanged.
+          if (token && jwtAlg(token) === "HS256")
+            return await verifyShopifyAdmin(token, options.shopifyAdmin, options.clock);
+        }
         if (consoleOidc) {
           const token = extractBearerToken(headers);
           if (!token) return UNAUTHORIZED;
