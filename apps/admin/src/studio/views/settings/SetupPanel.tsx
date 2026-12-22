@@ -57,7 +57,12 @@ export function SetupPanel() {
       {(status) => (
         <>
           <SetupChecklistCard
-            progress={setupProgress(status, confirmedSteps, session.shopifyApiKey)}
+            progress={setupProgress(
+              status,
+              confirmedSteps,
+              session.shopifyApiKey,
+              session.publicApiUrl,
+            )}
             hideSettingsRoutes
             onToggleManual={setStepConfirmed}
             onOpenRoute={(target) => navigate(target.route, { tab: target.tab ?? null })}

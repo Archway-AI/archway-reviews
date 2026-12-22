@@ -72,23 +72,40 @@ export function themeEditorLinks(
   };
 }
 
+/**
+ * The address that installs the app on this store, or null when this deployment or this store lacks
+ * a part of it. Only the address on file is used: installing any other one would make a new store.
+ */
+function installLink(host: SetupStatus["host"], publicApiUrl: string | null): SetupLink | null {
+  if (host.connected || !publicApiUrl || !host.shopDomain) return null;
+  const api = publicApiUrl.replace(/\/+$/, "");
+  return {
+    label: host.kind === "shopify" ? "Install on Shopify" : "Install on Archway Commerce",
+    href: `${api}/v1/auth/${host.kind}/install?shop=${encodeURIComponent(host.shopDomain)}`,
+  };
+}
+
 export function setupProgress(
   status: SetupStatus,
   confirmed: ReadonlySet<ManualSetupStep>,
   apiKey: string | null,
+  publicApiUrl: string | null,
 ): SetupProgress {
   const links = themeEditorLinks(status.host.shopDomain, status.shopifyExtensions, apiKey);
   const shopify = status.host.kind === "shopify";
+  const install = installLink(status.host, publicApiUrl);
   const steps: readonly SetupStep[] = [
     {
       id: "connect",
       title: "Connect your store",
       description: status.host.connected
         ? `Connected to ${status.host.shopDomain ?? "your store"}.`
-        : "Install the app on your store so orders and products can sync.",
+        : install
+          ? "Install the app on your store so orders and products can sync."
+          : "Ask the person who set up Reviews for your organization for the install link. Orders and products sync after the app is installed.",
       done: status.host.connected,
       manual: false,
-      links: [],
+      links: install ? [install] : [],
       route: { route: "settings", tab: "setup" },
     },
     {

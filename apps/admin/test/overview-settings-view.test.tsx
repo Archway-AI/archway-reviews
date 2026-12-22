@@ -116,7 +116,7 @@ function render(node: ReactNode, preload: [string, unknown][] = [], rt: StudioRu
 }
 
 describe("SetupChecklistCard", () => {
-  const progress = setupProgress(status(), new Set(), API_KEY);
+  const progress = setupProgress(status(), new Set(), API_KEY, null);
 
   it("shows progress and theme editor deep links that open in a new tab", () => {
     const html = render(
@@ -134,7 +134,7 @@ describe("SetupChecklistCard", () => {
   });
 
   it("offers Mark as not done once a theme step is confirmed", () => {
-    const done = setupProgress(status(), BOTH_CONFIRMED, API_KEY);
+    const done = setupProgress(status(), BOTH_CONFIRMED, API_KEY, null);
     const html = render(
       <SetupChecklistCard progress={done} onToggleManual={noop} onOpenRoute={noop} />,
     );

@@ -798,7 +798,7 @@ function StudioFrame(props: {
   const [commandsOpen, setCommandsOpen] = useState(false);
   const setupData = setup.status === "ready" ? setup.data : null;
   const progress = setupData
-    ? setupProgress(setupData, confirmedSteps, session.shopifyApiKey)
+    ? setupProgress(setupData, confirmedSteps, session.shopifyApiKey, session.publicApiUrl)
     : null;
   const pendingCount = setupData ? setupData.counts.pendingModeration : null;
   const commands = useCommands(progress !== null && !progress.complete);

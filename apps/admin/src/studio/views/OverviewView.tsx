@@ -134,7 +134,12 @@ export function OverviewView() {
       <SampleModeBanner />
       <ResourceView resource={setup} label="your overview">
         {(status) => {
-          const progress = setupProgress(status, confirmedSteps, session.shopifyApiKey);
+          const progress = setupProgress(
+            status,
+            confirmedSteps,
+            session.shopifyApiKey,
+            session.publicApiUrl,
+          );
           return (
             <>
               <OverviewKpiGrid status={status} />

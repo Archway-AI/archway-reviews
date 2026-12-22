@@ -140,7 +140,12 @@ export function SetupChecklist(props: { readonly variant: "overview" | "settings
   return (
     <ResourceView resource={setup} label="setup progress">
       {(status) => {
-        const progress = setupProgress(status, confirmedSteps, session.shopifyApiKey);
+        const progress = setupProgress(
+          status,
+          confirmedSteps,
+          session.shopifyApiKey,
+          session.publicApiUrl,
+        );
         if (props.variant === "overview" && progress.complete) return null;
         return (
           <SetupChecklistCard
