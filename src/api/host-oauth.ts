@@ -19,6 +19,7 @@ import type { Keyring } from "../domain/keyring.ts";
 import { DEFAULT_PUBLISH_POLICY } from "../domain/policy.ts";
 import { DEFAULT_REQUEST_POLICY, DEFAULT_REVIEWS_PROFILE } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { resolveInstalledShopifyTenant } from "../store/checkout-cro.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { insertProfileRevision, insertRequestPolicy } from "../store/profiles.ts";
 import { findTenantIdByHostShop } from "../store/requests.ts";
@@ -295,6 +296,89 @@ async function persistInstall(
   if (await save(existingId)) return;
   const concurrentId = await resolveExistingTenantId(pool, host, shop, commerceOrgId);
   if (!concurrentId || !(await save(concurrentId))) throw new Error("could not bind host install");
+}
+
+/**
+ * Resolves the active tenant for a Shopify shop that has already been authenticated via a verified
+ * Shopify Admin App Bridge JWT, provisioning the tenant and default policies idempotently on first
+ * visit for Managed Installs (`use_legacy_install_flow = false`). Never resurrects a redacted shop.
+ */
+export async function ensureManagedShopifyTenant(
+  pool: pg.Pool,
+  shopDomain: string,
+  now: Date,
+): Promise<string | null> {
+  const parsed = parseShopDomain(shopDomain);
+  if (!parsed.ok) return null;
+  const shop = parsed.value;
+
+  const active = await resolveInstalledShopifyTenant(pool, shop);
+  if (active) return active;
+
+  async function save(
+    knownId: string | undefined,
+  ): Promise<
+    | { readonly ok: true; readonly tenantId: string }
+    | { readonly ok: false; readonly blocked: boolean }
+  > {
+    const tenantId = knownId ?? randomUUID();
+    return withTenantTransaction(pool, tenantId, async (db) => {
+      if (knownId) {
+        const current = await db.query<{
+          redact_requested_at: Date | null;
+          redacted_at: Date | null;
+        }>("select redact_requested_at, redacted_at from tenant where id = $1 for update", [
+          tenantId,
+        ]);
+        const row = current.rows[0];
+        if (!row) return { ok: false, blocked: false };
+        if (row.redact_requested_at !== null || row.redacted_at !== null) {
+          return { ok: false, blocked: true };
+        }
+        await db.query("update tenant set uninstalled_at = null where id = $1", [tenantId]);
+      } else {
+        const inserted = await db.query(
+          `insert into tenant (id, host, shop_key, public_key, created_at)
+           values ($1, 'shopify', $2, $3, $4) on conflict do nothing`,
+          [tenantId, shop, `pk_${randomBytes(18).toString("base64url")}`, now],
+        );
+        if (!inserted.rowCount) return { ok: false, blocked: false };
+        const defaults = { tenantId, approvedById: "system", approvedByRole: "default", now };
+        await insertPolicy(db, { ...defaults, config: DEFAULT_PUBLISH_POLICY });
+        await insertRequestPolicy(db, { ...defaults, config: DEFAULT_REQUEST_POLICY });
+        await insertProfileRevision(db, {
+          ...defaults,
+          profile: {
+            ...DEFAULT_REVIEWS_PROFILE,
+            host: { ...DEFAULT_REVIEWS_PROFILE.host, kind: "shopify", shopDomain: shop },
+          },
+        });
+      }
+
+      await db.query(
+        `insert into host_install
+           (tenant_id, host, deployment, shop_domain, install_state, scopes, installed_at, updated_at)
+         values ($1, 'shopify', 'default', $2, 'installed', '{}', $3, $3)
+         on conflict (tenant_id) do update set
+           host = excluded.host, shop_domain = excluded.shop_domain,
+           install_state = 'installed', uninstalled_at = null, updated_at = excluded.updated_at`,
+        [tenantId, shop, now],
+      );
+      return { ok: true, tenantId };
+    });
+  }
+
+  const existingId = await findTenantIdByHostShop(pool, "shopify", shop);
+  const first = await save(existingId);
+  if (first.ok) return first.tenantId;
+  if (first.blocked) return null;
+
+  const raced = await resolveInstalledShopifyTenant(pool, shop);
+  if (raced) return raced;
+  const retryId = await findTenantIdByHostShop(pool, "shopify", shop);
+  if (!retryId) return null;
+  const second = await save(retryId);
+  return second.ok ? second.tenantId : null;
 }
 
 export function createHostOAuthHandler(deps: HostOAuthDeps) {
