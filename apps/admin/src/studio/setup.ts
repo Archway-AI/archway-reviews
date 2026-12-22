@@ -1,6 +1,6 @@
 import { safeGetItem, safeLocalStorage, safeSetItem } from "./auth.ts";
 import { isShopifyShopDomain } from "./session.ts";
-import type { SetupStatus } from "../../../../src/service/setup-status.ts";
+import type { AdminSetupStatus } from "../client.ts";
 
 export const SETUP_STEP_IDS = [
   "connect",
@@ -54,7 +54,7 @@ export interface SetupProgress {
  */
 export function themeEditorLinks(
   shopDomain: string | null,
-  extensions: SetupStatus["shopifyExtensions"],
+  extensions: AdminSetupStatus["shopifyExtensions"],
   apiKey: string | null,
 ): {
   readonly appEmbed: string | null;
@@ -77,7 +77,10 @@ export function themeEditorLinks(
  * a part of it. Only the address on file is used: installing any other one would make a new store.
  * The install route takes *.myshopify.com addresses only, on both hosts.
  */
-function installLink(host: SetupStatus["host"], publicApiUrl: string | null): SetupLink | null {
+function installLink(
+  host: AdminSetupStatus["host"],
+  publicApiUrl: string | null,
+): SetupLink | null {
   if (host.connected || !publicApiUrl || !isShopifyShopDomain(host.shopDomain)) return null;
   const api = publicApiUrl.replace(/\/+$/, "");
   return {
@@ -87,7 +90,7 @@ function installLink(host: SetupStatus["host"], publicApiUrl: string | null): Se
 }
 
 export function setupProgress(
-  status: SetupStatus,
+  status: AdminSetupStatus,
   confirmed: ReadonlySet<ManualSetupStep>,
   apiKey: string | null,
   publicApiUrl: string | null,

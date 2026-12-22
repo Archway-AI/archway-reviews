@@ -100,7 +100,7 @@ import type {
   SyndicationDispatchReport,
   SyndicationTargetView,
 } from "../../../src/service/retail-syndication-delivery.ts";
-import type { SetupStatus } from "../../../src/service/setup-status.ts";
+import type { SetupAnswer, SetupStatus } from "../../../src/service/setup-status.ts";
 import type { ShopAppIngestSummary } from "../../../src/service/shop-app-sync.ts";
 import type { SyndicationChannelStatus } from "../../../src/service/syndication-feed.ts";
 import type {
@@ -281,7 +281,18 @@ export type AdminDecidedReview = DecidedReviewView;
 export type AdminDecisionRecord = DecisionRecord;
 export type AdminAuditEntry = AuditEntry;
 export type AdminIntegrityReport = IntegrityReport;
-export type AdminSetupStatus = SetupStatus;
+type NewerHostFact = "shopKey" | "installConfigured";
+/**
+ * `GET /v1/admin/setup`. An API older than this Studio sends no `shopKey`, `installConfigured`,
+ * `deploymentSender` or `viewerIsLead`, so Studio reads each one as possibly absent.
+ */
+export type AdminSetupStatus = Omit<SetupStatus, "host" | "requests"> &
+  Partial<Pick<SetupAnswer, "viewerIsLead">> & {
+    readonly host: Omit<SetupStatus["host"], NewerHostFact> &
+      Partial<Pick<SetupStatus["host"], NewerHostFact>>;
+    readonly requests: Omit<SetupStatus["requests"], "deploymentSender"> &
+      Partial<Pick<SetupStatus["requests"], "deploymentSender">>;
+  };
 export type AdminIncentiveIssueResult = IssuedCouponResult;
 export type AdminOutboundWebhookDelivery = OutboundWebhookDelivery;
 export type AdminProductGroupShare = ProductGroupShare;
@@ -708,7 +719,14 @@ export function isAdminSetupStatus(value: unknown): value is AdminSetupStatus {
     hasSetupTenant(value) &&
     hasFields(value, {
       publicKey: isString,
-      host: (host) => hasFields(host, { deployment: isNullableString, connected: isBoolean }),
+      viewerIsLead: optional(isBoolean),
+      host: (host) =>
+        hasFields(host, {
+          deployment: isNullableString,
+          connected: isBoolean,
+          shopKey: optional(isString),
+          installConfigured: optional(isBoolean),
+        }),
       metafieldSync: (sync) =>
         hasFields(sync, {
           enabled: isBoolean,
@@ -722,6 +740,7 @@ export function isAdminSetupStatus(value: unknown): value is AdminSetupStatus {
           enabled: isBoolean,
           senderAdapter: isString,
           senderConfigured: isBoolean,
+          deploymentSender: optional(isNullableString),
           delayBasis: isString,
           delayDays: isCount,
         }),

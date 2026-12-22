@@ -1,5 +1,5 @@
 import { setImmediate } from "node:timers/promises";
-import { requireLead } from "../domain/actor.ts";
+import { isLead, requireLead } from "../domain/actor.ts";
 import { redactModerationItemForAgent } from "../domain/agent-views.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
@@ -456,7 +456,8 @@ export function createAdminModerationHandler(
         case "GET setup": {
           if (!deps.setupStatus) break;
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
-          return jsonResponse(200, await deps.setupStatus.setupStatus(auth.tenantId));
+          const status = await deps.setupStatus.setupStatus(auth.tenantId);
+          return jsonResponse(200, { ...status, viewerIsLead: isLead(auth.actor) });
         }
 
         case "POST reviews/:id/replies": {
