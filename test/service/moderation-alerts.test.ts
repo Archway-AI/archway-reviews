@@ -1771,9 +1771,7 @@ describe("moderation alerts", () => {
   it("leaves a reinstalled shop's host jobs open when a redaction worker paused in the syndication dispatch resumes", async () => {
     const world = await createWorld();
     try {
-      const app = composeReviewsApp(world.pool, config, world.clock, {
-        ratingSync: { drainOutbox: (...args) => ratingSync.drainOutbox(...args) },
-      });
+      const app = composeReviewsApp(world.pool, config, world.clock);
       const id = (await app.core.createTenant({ host: "commerce", shopKey: "r.example.com" })).id;
       const ratings: string[] = [];
       const widgets: string[] = [];
@@ -1958,9 +1956,7 @@ describe("moderation alerts", () => {
   it("leaves the host jobs of a tenant reinstalled earlier in the same tick open for its next active tick", async () => {
     const world = await createWorld();
     try {
-      const app = composeReviewsApp(world.pool, config, world.clock, {
-        ratingSync: { drainOutbox: (...args) => ratingSync.drainOutbox(...args) },
-      });
+      const app = composeReviewsApp(world.pool, config, world.clock);
       const ids = [
         (await app.core.createTenant({ host: "commerce", shopKey: "t1.example.com" })).id,
         (await app.core.createTenant({ host: "commerce", shopKey: "t2.example.com" })).id,
@@ -2036,9 +2032,7 @@ describe("moderation alerts", () => {
   it("reads the host install after the tenant lock, so a reinstall the worker waited on keeps its host jobs open", async () => {
     const world = await createWorld();
     try {
-      const app = composeReviewsApp(world.pool, config, world.clock, {
-        ratingSync: { drainOutbox: (...args) => ratingSync.drainOutbox(...args) },
-      });
+      const app = composeReviewsApp(world.pool, config, world.clock);
       const id = (await app.core.createTenant({ host: "commerce", shopKey: "w.example.com" })).id;
       await world.pool.query(
         `insert into host_install (tenant_id, host, shop_domain, install_state, installed_at, updated_at)

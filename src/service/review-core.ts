@@ -234,9 +234,9 @@ export interface ReviewCoreDeps {
   readonly deleteMediaBlob?: (storageKey: string) => Promise<void>;
   readonly removalPageSize?: number;
   /**
-   * The outbox kinds this server has nothing to deliver with, by the shop's host. Erasing a review
-   * does not wait for them, and redacting a shop closes them. Default: none, so every open job
-   * blocks an erasure.
+   * The outbox kinds this server has nothing to deliver with, by the shop's host. An erasure does
+   * not wait for them. They stay open, because another process may have the settings to deliver
+   * them. Default: none, so every open job blocks an erasure.
    */
   readonly uncarriedOutboxKinds?: Readonly<Record<TenantRow["host"], readonly OutboxKind[]>>;
 }
@@ -1821,9 +1821,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
            set done_at = coalesce(done_at, $2)
            where tenant_id = $1
              and done_at is null
-             and (kind in ('sync_rating', 'rewrite_widget_metafield')
-                  or kind = any($3::outbox_kind[]))`,
-          [tenantId, clock.now(), await uncarriedKinds(db, tenantId)],
+             and kind in ('sync_rating', 'rewrite_widget_metafield')`,
+          [tenantId, clock.now()],
         );
         return null;
       });
@@ -1920,14 +1919,15 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              (select count(*)::int from review
               where tenant_id = $1 and (state <> 'erased' or scrubbed_at is null)) as "remainingReviews",
              (select count(*)::int from outbox
-              where tenant_id = $1 and done_at is null) as "remainingCacheJobs",
+              where tenant_id = $1 and done_at is null
+                and kind <> all($2::outbox_kind[])) as "remainingCacheJobs",
              (select count(*)::int from media_deletion_outbox
               where tenant_id = $1 and done_at is null) as "remainingMediaDeletes",
              (select count(*)::int from review_media_video_cleanup
               where tenant_id = $1 and completed_at is null)
              + (select count(*)::int from review_media_video_asset
               where tenant_id = $1 and status <> 'deleted') as "remainingVideoCleanups"`,
-          [tenantId],
+          [tenantId, await uncarriedKinds(db, tenantId)],
         );
         const remaining = counts.rows[0] ?? {
           remainingReviews: 0,

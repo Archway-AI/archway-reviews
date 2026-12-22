@@ -187,9 +187,37 @@ describe("erasure on a server that cannot deliver every outbox job", () => {
       const { tenantId } = await shopWithReviews(reviews);
       expect(await redactShop(tenantId, reviews)).toBe(true);
       expect(await stored(tenantId)).toEqual([ERASED, ERASED]);
-      expect(await openKinds(tenantId)).toEqual([]);
+      // A job stays open only for a cache that this server does not know.
+      const unsent = [
+        ...(has.cdn ? [] : ["purge_cdn"]),
+        ...(has.storefront ? [] : ["revalidate_storefront"]),
+      ];
+      expect(await openKinds(tenantId)).toEqual(unsent);
+      await reviews.worker.runTick();
+      expect(await openKinds(tenantId)).toEqual(unsent);
     },
   );
+
+  it("lets a worker that has the caches clear them after a server without them erased a shop", async () => {
+    const api = server({});
+    const { tenantId } = await shopWithReviews(api);
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+      tenantId,
+      w.clock.now(),
+    ]);
+    await api.core.requestTenantRedaction(tenantId);
+    expect(await api.core.processTenantRedaction(tenantId)).toMatchObject({
+      completed: true,
+      remainingCacheJobs: 0,
+    });
+    expect(await stored(tenantId)).toEqual([ERASED, ERASED]);
+    expect(calls).toEqual([]);
+
+    await server({ cdn: true, storefront: true }).worker.runTick();
+    expect(calls.some((url) => url.startsWith("/cdn/"))).toBe(true);
+    expect(calls.some((url) => url.startsWith("/storefront"))).toBe(true);
+    expect(await openKinds(tenantId)).toEqual([]);
+  });
 
   it("keeps a buyer's cache jobs, and runs them once the cache is set up", async () => {
     const without = server({});
@@ -234,6 +262,36 @@ describe("erasure on a server that cannot deliver every outbox job", () => {
     expect(await redactShop(tenantId, reviews)).toBe(true);
     expect(await stored(tenantId)).toEqual([ERASED, ERASED]);
   });
+
+  it("removes the name and words of a Shopify shop's buyer on a server without Shopify", async () => {
+    const reviews = server({});
+    const { tenantId, customerId } = await shopWithReviews(reviews, "shopify");
+    await reviews.core.eraseReviewsForCustomer(tenantId, customerId);
+    await reviews.worker.runTick();
+    expect(await stored(tenantId)).toEqual([ERASED, ERASED]);
+  });
+
+  it.each(["sync_rating", "rewrite_widget_metafield"])(
+    "waits for a Shopify shop's %s job on its own",
+    async (kind) => {
+      const reviews = server({ shopify: true });
+      const { tenantId, customerId } = await shopWithReviews(reviews, "shopify");
+      await reviews.core.eraseReviewsForCustomer(tenantId, customerId);
+      const finish = (sql: string) =>
+        w.pool.query(
+          `update outbox set done_at = $2 where tenant_id = $1 and done_at is null and ${sql}`,
+          [tenantId, w.clock.now()],
+        );
+      await finish(`kind <> '${kind}'`);
+      await reviews.worker.runTick();
+      expect(await openKinds(tenantId)).toEqual([kind]);
+      expect((await stored(tenantId)).map((row) => row.scrubbed)).toContain(false);
+
+      await finish(`kind = '${kind}'`);
+      await reviews.worker.runTick();
+      expect(await stored(tenantId)).toEqual([ERASED, ERASED]);
+    },
+  );
 
   it("waits until Shopify has the rewritten widget of a Shopify shop", async () => {
     const reviews = server({ shopify: true });
