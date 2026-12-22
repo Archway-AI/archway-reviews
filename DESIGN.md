@@ -1,0 +1,33 @@
+# Reviews design
+
+This app follows the [Archway app design guide](https://github.com/Archway-AI/archway-ui/blob/main/DESIGN.md). Read that first. This file holds only what is true for Reviews.
+
+`DESIGN.md` in `archway-console` lists the agreed drawings. This app's are 4.4 Reviews with Commerce and 4.2 Reviews inside Shopify.
+
+## Today, 22 December 2026
+
+- `StudioApp` draws its own rail and header. It is not in the shared frame yet.
+- A person can sign in with Console. The browser keeps the token and the app's server forwards it.
+- Widgets lists the setup steps for a shop. The request schedule has no text for a new shop.
+
+## Where it is in the code
+
+| Part                 | Path                                  |
+| -------------------- | ------------------------------------- |
+| Frame today          | `apps/admin/src/studio/StudioApp.tsx` |
+| Sign-in from Console | `apps/admin/src/studio/auth.ts`       |
+| Pages and addresses  | `apps/admin/src/studio/routes.ts`     |
+
+## The design for this app
+
+What the shared design asks of this app and not of every app. It is not a list of what exists. That is under Today.
+
+- Reviews always needs a store.
+- On a Commerce store it is drawn inside Commerce's menu, under Apps. Its own pages are tabs below the title. The frame cannot do that yet. Until it can, use the app's own menu in `AppFrame` and say so under Today. See "Apps inside Commerce" in Console's `DESIGN.md`.
+- The same Studio also opens inside Shopify admin, which has its own menu. There it draws no Archway frame.
+
+## Look at it
+
+`pnpm start` for the API and `pnpm start:admin` for the Studio.
+
+Change this file in the same pull request as the screens.
