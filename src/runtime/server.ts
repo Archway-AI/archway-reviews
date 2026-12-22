@@ -30,7 +30,7 @@ import {
   hardenNodeHttpServer,
   MAX_TOKEN_BYTES,
 } from "../api/console-auth.ts";
-import { createHostOAuthHandler } from "../api/host-oauth.ts";
+import { createHostOAuthHandler, ensureManagedShopifyTenant } from "../api/host-oauth.ts";
 import { isMediaUploadPath } from "../api/collection.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { sesFeedbackSignatureValid } from "../api/webhooks.ts";
@@ -95,7 +95,6 @@ import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
 import { createSetupStatusService } from "../service/setup-status.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
-import { resolveInstalledShopifyTenant } from "../store/checkout-cro.ts";
 import {
   createCloudflareStreamAdapter,
   createMuxAdapter,
@@ -715,7 +714,8 @@ export function composeReviewsApp(
             clientId: shopify.clientId,
             clientSecret: shopify.clientSecret,
             role: config.shopifyAdminSession.role,
-            resolveTenant: (shopDomain: string) => resolveInstalledShopifyTenant(pool, shopDomain),
+            resolveTenant: (shopDomain: string) =>
+              ensureManagedShopifyTenant(pool, shopDomain, clock.now()),
           },
         }
       : {}),
