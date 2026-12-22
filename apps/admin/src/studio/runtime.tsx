@@ -98,6 +98,9 @@ export type SetupStatusResource = SetupResource & { readonly reload: () => void 
 const invalidSetup = () =>
   new ReviewsAdminApiError(200, "invalid_response", "Setup status response was invalid.");
 
+/** The name shown until the store has a shop or storefront address. */
+export const NEW_STORE_NAME = "Your store";
+
 export function bindTenant(session: StudioSession, setup: SetupResource): TenantBinding {
   const sessionStore: StudioStore = {
     name: session.storeName,
@@ -132,14 +135,10 @@ export function bindTenant(session: StudioSession, setup: SetupResource): Tenant
   }
   const domain = (host.shopDomain ?? hostnameOf(host.storefrontBaseUrl)).toLowerCase();
   if (!domain)
-    // Authenticated but no shop or storefront yet: name the tenant itself so approval is explicit.
+    // Authenticated but no shop or storefront yet. Approval screens show the store ID instead.
     return {
       state: "verified",
-      store: {
-        name: `Tenant ${tenantId.slice(0, 8)}`,
-        domain: `tenant:${tenantId}`,
-        timezone: session.timezone,
-      },
+      store: { name: NEW_STORE_NAME, domain: "", timezone: session.timezone },
       tenantId,
     };
   const name = domain === session.storeDomain ? session.storeName : domain;

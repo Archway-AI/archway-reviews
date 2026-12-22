@@ -146,11 +146,11 @@ describe("P1 #1 mutations wait for a verified store", () => {
 });
 
 describe("P1 #2 an authenticated tenant with no shop or storefront", () => {
-  it("names the tenant instead of an empty store", () => {
+  it("calls it the merchant's store rather than showing an internal ID as its name", () => {
     expect(bindTenant(standalone, { status: "ready", data: setup({}) } as never)).toEqual({
       state: "verified",
       tenantId: TENANT_ID,
-      store: { name: "Tenant 0f8fad5b", domain: `tenant:${TENANT_ID}`, timezone: "UTC" },
+      store: { name: "Your store", domain: "", timezone: "UTC" },
     });
   });
 
@@ -161,8 +161,8 @@ describe("P1 #2 an authenticated tenant with no shop or storefront", () => {
       <ApplyApproval summary="Apply" onApprove={vi.fn()} />,
     );
     expect(html).not.toContain("Not confirmed yet");
-    expect(html).toMatch(/data-apply-store=""[^>]*>Tenant 0f8fad5b</);
-    expect(html).toContain(`tenant:${TENANT_ID}`);
+    expect(html).toMatch(/data-apply-store=""[^>]*>Your store</);
+    expect(html).toContain(`No address yet. Store ID ${TENANT_ID}`);
     expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*>Approve and apply/);
   });
 

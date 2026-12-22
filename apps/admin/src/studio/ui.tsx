@@ -284,7 +284,10 @@ export function ApplyApproval(props: {
         <div className="min-w-0">
           <dt className="text-xs text-ds-muted">Domain</dt>
           <dd data-apply-domain="" className="font-medium [overflow-wrap:anywhere]">
-            {tenant.store.domain || "Not confirmed yet"}
+            {tenant.store.domain ||
+              (tenant.state === "verified"
+                ? `No address yet. Store ID ${tenant.tenantId}`
+                : "Not confirmed yet")}
           </dd>
         </div>
         <div className="min-w-0">

@@ -125,7 +125,7 @@ export function OverviewView() {
   const { setup, session, navigate, confirmedSteps, setStepConfirmed } = useStudio();
   const tenant = useTenant();
   const subtitle =
-    tenant.state === "verified" || tenant.state === "sample"
+    (tenant.state === "verified" || tenant.state === "sample") && tenant.store.domain
       ? `Moderation, published reviews, and checkout tests for ${tenant.store.name}.`
       : "Moderation, published reviews, and checkout tests.";
   return (
