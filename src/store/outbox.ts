@@ -199,11 +199,15 @@ export async function markDone(
 }
 
 /**
- * Open outbox job `o` that blocks erasure finalization. While the active profile turns metafield
- * sync off, `sync_rating` jobs stay open and carry only the product aggregate, so they do not block.
- * The profile read sits in the same statement so both tables come from one snapshot.
+ * Open outbox job `o` that blocks erasure finalization. Bind `$3` to the `OutboxKind[]` this
+ * server has nothing to deliver with: such a job would block forever, so it does not block. While
+ * the active profile turns metafield sync off, `sync_rating` jobs stay open and carry only the
+ * product aggregate, so they do not block either. The profile read sits in the same statement so
+ * both tables come from one snapshot.
  */
-export const ERASURE_BLOCKING_JOB_SQL = `o.done_at is null and (o.kind <> 'sync_rating' or (
+export const ERASURE_BLOCKING_JOB_SQL = `o.done_at is null
+and o.kind <> all($3::outbox_kind[])
+and (o.kind <> 'sync_rating' or (
   select p.profile->'widgets'->>'metafieldSyncEnabled'
   from tenant_profile_revision p
   where p.tenant_id = o.tenant_id
@@ -215,11 +219,12 @@ export async function openJobsForReview(
   db: Pick<Db, "query">,
   tenantId: string,
   reviewId: string,
+  uncarriedKinds: readonly OutboxKind[] = [],
 ): Promise<number> {
   const { rows } = await db.query<{ n: string }>(
     `select count(*) as n from outbox o
      where o.tenant_id = $1 and o.review_id = $2 and ${ERASURE_BLOCKING_JOB_SQL}`,
-    [tenantId, reviewId],
+    [tenantId, reviewId, uncarriedKinds],
   );
   return Number((rows[0] as { n: string }).n);
 }

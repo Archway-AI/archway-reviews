@@ -111,6 +111,7 @@ import {
 } from "../service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { OUTBOX_KINDS, type OutboxKind } from "../store/outbox.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   findActiveTenantByPublicKey,
@@ -923,8 +924,28 @@ export function composeReviewsApp(
         ...(videoWebhookSecrets ? { webhookSecrets: videoWebhookSecrets } : {}),
       })
     : undefined;
+  // Must match what `configuredRatingSync` below can deliver. An injected sync may deliver any kind,
+  // so with one every open job blocks an erasure.
+  const uncarriedFor = (host: "shopify" | "commerce") => {
+    const writesMetafields = host === "shopify" && Boolean(shopify);
+    const carried: Record<OutboxKind, boolean> = {
+      sync_rating: writesMetafields,
+      rewrite_widget_metafield: writesMetafields,
+      purge_cdn: Boolean(config.cdnPurge),
+      revalidate_storefront: Boolean(config.storefrontRevalidate),
+    };
+    return OUTBOX_KINDS.filter((kind) => !carried[kind]);
+  };
   const core = createReviewCore({
     ...common,
+    ...(adapters.ratingSync
+      ? {}
+      : {
+          uncarriedOutboxKinds: {
+            shopify: uncarriedFor("shopify"),
+            commerce: uncarriedFor("commerce"),
+          },
+        }),
     deleteMediaBlob: storage.deleteMediaBlob,
     onModerationAlertInTx: async (db, tenantId, alert) => {
       await outboundWebhooks.enqueueEventInTx(db, tenantId, {
