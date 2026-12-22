@@ -72,8 +72,11 @@ export function themeEditorLinks(
   };
 }
 
-/** Whom a member asks: only a lead can connect the store, choose a plan or approve a change. */
-export const ASK_A_LEAD = "Ask an owner or admin of your organization";
+/**
+ * Whom a member asks: only a lead can connect the store, choose a plan or approve a change. "Store
+ * lead" is true for a Console sign-in and for one from Shopify Admin, which has no organization.
+ */
+export const ASK_A_LEAD = "Ask a store lead";
 
 /** True only when the API says so. An API that does not say leaves the person as they were: a lead. */
 export function isMember(status: AdminSetupStatus): boolean {

@@ -384,7 +384,7 @@ function PlanNote(props: { readonly status: AdminSetupStatus; readonly chosen: b
           : "A plan cannot be changed here yet.",
       },
       member: {
-        title: "Only an owner or admin can change the plan",
+        title: "Only a store lead can change the plan",
         body: `${ASK_A_LEAD} to ${props.status.host.connected ? change : "connect the store first"}.`,
       },
       not_connected: {

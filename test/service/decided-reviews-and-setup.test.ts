@@ -425,6 +425,17 @@ describe("decided reviews, setup status and feed status through the RLS-bound ap
 
   it.each([
     ["with Shopify credentials and Resend", { ...shopifyApp, ...resend }, true, "resend"],
+    [
+      "with SES, which the sender list calls ses_tenant",
+      {
+        MAIL_PROVIDER: "ses",
+        SES_REGION: "us-east-1",
+        SES_ACCESS_KEY_ID: "RIGKEYID",
+        SES_SECRET_ACCESS_KEY: secret,
+      },
+      false,
+      "ses_tenant",
+    ],
     ["with neither", {}, false, null],
   ])("composes a setup answer %s", async (_case, extra, installConfigured, deploymentSender) => {
     const config = parseRuntimeConfig({

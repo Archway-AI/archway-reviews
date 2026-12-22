@@ -20,7 +20,7 @@ const mounted: (() => void)[] = [];
 afterEach(() => mounted.splice(0).forEach((unmount) => unmount()));
 
 const API = "https://api.reviews.example.test";
-const ASK = "Ask an owner or admin of your organization";
+const ASK = "Ask a store lead";
 const SHOP = "kiln-and-co.myshopify.com";
 
 /** Renders `node` for a live store whose setup status is `status`. */
@@ -495,11 +495,7 @@ describe("billing", () => {
       offline,
       "Your store is not connected | Connect your store before you change your plan.",
     ],
-    [
-      "a member",
-      member,
-      `Only an owner or admin can change the plan | ${ASK} to change your plan.`,
-    ],
+    ["a member", member, `Only a store lead can change the plan | ${ASK} to change your plan.`],
   ])("says why %s has no form for a saved plan", async (_case, status, text) => {
     const { container } = await billing(status, chosen);
     expect(noteText(container)).toBe(text);
