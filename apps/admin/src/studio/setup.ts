@@ -75,9 +75,10 @@ export function themeEditorLinks(
 /**
  * The address that installs the app on this store, or null when this deployment or this store lacks
  * a part of it. Only the address on file is used: installing any other one would make a new store.
+ * The install route takes *.myshopify.com addresses only, on both hosts.
  */
 function installLink(host: SetupStatus["host"], publicApiUrl: string | null): SetupLink | null {
-  if (host.connected || !publicApiUrl || !host.shopDomain) return null;
+  if (host.connected || !publicApiUrl || !isShopifyShopDomain(host.shopDomain)) return null;
   const api = publicApiUrl.replace(/\/+$/, "");
   return {
     label: host.kind === "shopify" ? "Install on Shopify" : "Install on Archway Commerce",
