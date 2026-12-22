@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AdminSetupStatus } from "../src/client.ts";
+import { type AdminSetupStatus, ReviewsAdminApiError } from "../src/client.ts";
 import { parseStudioSession } from "../src/studio/session.ts";
-import { SETUP_STATUS_KEY } from "../src/studio/runtime.tsx";
+import { describeError, SETUP_STATUS_KEY } from "../src/studio/runtime.tsx";
 import { SetupPanel } from "../src/studio/views/settings/SetupPanel.tsx";
 import { mount, runtimeFor, settle } from "./dom-harness.tsx";
 import { setupStatus } from "./setup-fixture.ts";
@@ -68,5 +68,15 @@ describe("installing from the setup checklist", () => {
       setupStatus({ host: { connected: true, shopDomain: "kiln-and-co.myshopify.com" } }),
     );
     expect(connectStep(container).querySelector("a")).toBeNull();
+  });
+});
+
+describe("a sign-in with no store selected", () => {
+  it("says organization, and that a new sign-in is what picks the store up", () => {
+    const copy = describeError(new ReviewsAdminApiError(403, "store_selection_required", ""));
+    expect(copy.title).toBe("Choose a store first");
+    expect(copy.description).toContain("your organization");
+    expect(copy.description).toContain("sign out and sign in again");
+    expect(copy.description).not.toContain("workspace");
   });
 });

@@ -625,7 +625,8 @@ export function describeError(error: unknown): ErrorCopy {
     if (error.code === "store_selection_required")
       return {
         title: "Choose a store first",
-        description: "Pick the store for this workspace in Archway Console, then reload.",
+        description:
+          "Pick a store for your organization in Archway Console, then sign out and sign in again.",
       };
     if (error.code === "actor_not_allowed" || error.status === 403)
       return {
