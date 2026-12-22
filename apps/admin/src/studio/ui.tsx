@@ -70,6 +70,33 @@ export function Page(props: { readonly children: ReactNode; readonly wide?: bool
   );
 }
 
+/**
+ * Said once on a page that has nothing of the store's own yet: what is true, and one next step.
+ * Callers show it only after the data loaded, so a failed load never reads as an empty store.
+ */
+export function FirstRunNote(props: {
+  readonly title: string;
+  readonly children: ReactNode;
+  readonly action?: { readonly label: string; readonly onClick: () => void };
+}) {
+  return (
+    <div
+      data-first-run=""
+      className="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-card px-4 py-3"
+    >
+      <div className="min-w-0">
+        <p className="text-sm font-medium text-ds-foreground">{props.title}</p>
+        <p className="mt-0.5 text-sm text-ds-muted">{props.children}</p>
+      </div>
+      {props.action ? (
+        <Button size="sm" variant="secondary" onClick={props.action.onClick}>
+          {props.action.label}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
 /** In-page tabs bound to the `?tab=` query, so each tab is a shareable deep link. */
 export function RouteTabs(props: { readonly panels: Readonly<Record<string, ReactNode>> }) {
   const { location, setTab } = useStudio();

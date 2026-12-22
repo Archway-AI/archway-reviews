@@ -8,7 +8,14 @@ import type {
 } from "../../../client.ts";
 import { useAction, useResource, useStudio } from "../../runtime.tsx";
 import { safeHttpsUrl, type StudioSession } from "../../session.ts";
-import { Field, inputClass, ResourceView, SectionCard, useStoreTime } from "../../ui.tsx";
+import {
+  Field,
+  FirstRunNote,
+  inputClass,
+  ResourceView,
+  SectionCard,
+  useStoreTime,
+} from "../../ui.tsx";
 
 type Tier = AdminBillingSubscription["planTier"];
 type Interval = AdminBillingSubscription["billingInterval"];
@@ -356,6 +363,12 @@ export function BillingPanel() {
     <ResourceView resource={resource} label="billing">
       {(snapshot) => (
         <>
+          {/* No saved subscription: the plan shown is the default one, not a choice. */}
+          {snapshot.subscription.updatedAt === null ? (
+            <FirstRunNote title="You have not chosen a plan">
+              Your store is on the Starter free trial. Choose a plan below when you are ready.
+            </FirstRunNote>
+          ) : null}
           <BillingSummary snapshot={snapshot} />
           <PlanForm current={snapshot.subscription} />
         </>

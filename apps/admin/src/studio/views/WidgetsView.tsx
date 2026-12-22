@@ -9,6 +9,7 @@ import { activeTab } from "../routes.ts";
 import { type Resource, useStudio } from "../runtime.tsx";
 import { themeEditorLinks } from "../setup.ts";
 import {
+  FirstRunNote,
   CopyableCodeBlock,
   CopyField,
   Field,
@@ -663,6 +664,26 @@ function InstallTab(props: {
   );
 }
 
+/** A store with no published review sees only sample reviews here, so say so and say what next. */
+function NoReviewsYet() {
+  const { setup, navigate } = useStudio();
+  if (setup.status !== "ready" || setup.data.counts.publishedReviews > 0) return null;
+  const { host, counts } = setup.data;
+  const action = !host.connected
+    ? { label: "Connect your store", onClick: () => navigate("settings", { tab: "setup" }) }
+    : counts.pendingModeration > 0
+      ? { label: "Open the review queue", onClick: () => navigate("reviews", { tab: "queue" }) }
+      : {
+          label: "Add widgets to your store",
+          onClick: () => navigate("widgets", { tab: "install" }),
+        };
+  return (
+    <FirstRunNote title="No published reviews yet" action={action}>
+      Your storefront has no reviews to show. The preview below uses sample reviews.
+    </FirstRunNote>
+  );
+}
+
 function DisplayTab(props: { readonly exported: ProfileExport; readonly device: PreviewDevice }) {
   const { location } = useStudio();
   const saved = props.exported.profile.widgets;
@@ -671,43 +692,49 @@ function DisplayTab(props: { readonly exported: ProfileExport; readonly device: 
   const errors = validateWidgets(draft);
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   return (
-    <div
-      className={`grid min-w-0 gap-6 ${location.focus ? "lg:grid-cols-[minmax(0,1fr)_minmax(0,3fr)]" : "lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]"}`}
-    >
-      <div className="min-w-0">
-        <SectionCard title="Widget settings" description="Changes show in the preview right away.">
-          <WidgetSettingsEditor draft={draft} onChange={setDraft} errors={errors} />
-          <ProfileApplyFlow
-            exported={props.exported}
-            section="widgets"
-            draft={draft}
-            invalid={hasErrors(errors)}
-            dirty={dirty}
-            subject="Widget settings"
-          />
-        </SectionCard>
+    <>
+      <NoReviewsYet />
+      <div
+        className={`grid min-w-0 gap-6 ${location.focus ? "lg:grid-cols-[minmax(0,1fr)_minmax(0,3fr)]" : "lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]"}`}
+      >
+        <div className="min-w-0">
+          <SectionCard
+            title="Widget settings"
+            description="Changes show in the preview right away."
+          >
+            <WidgetSettingsEditor draft={draft} onChange={setDraft} errors={errors} />
+            <ProfileApplyFlow
+              exported={props.exported}
+              section="widgets"
+              draft={draft}
+              invalid={hasErrors(errors)}
+              dirty={dirty}
+              subject="Widget settings"
+            />
+          </SectionCard>
+        </div>
+        <div className="min-w-0 space-y-3 lg:sticky lg:top-4 lg:self-start">
+          <SectionCard
+            title="Storefront preview"
+            description="Live preview using sample reviews."
+            badge={
+              <Badge tone="neutral">
+                <ShieldCheck aria-hidden="true" className="mr-1 inline size-3" />
+                Published reviews only
+              </Badge>
+            }
+          >
+            <Segmented
+              label="Preview section"
+              options={PREVIEW_SURFACES}
+              value={surface}
+              onChange={setSurface}
+            />
+            <WidgetPreview widgets={draft} device={props.device} surface={surface} />
+          </SectionCard>
+        </div>
       </div>
-      <div className="min-w-0 space-y-3 lg:sticky lg:top-4 lg:self-start">
-        <SectionCard
-          title="Storefront preview"
-          description="Live preview using sample reviews."
-          badge={
-            <Badge tone="neutral">
-              <ShieldCheck aria-hidden="true" className="mr-1 inline size-3" />
-              Published reviews only
-            </Badge>
-          }
-        >
-          <Segmented
-            label="Preview section"
-            options={PREVIEW_SURFACES}
-            value={surface}
-            onChange={setSurface}
-          />
-          <WidgetPreview widgets={draft} device={props.device} surface={surface} />
-        </SectionCard>
-      </div>
-    </div>
+    </>
   );
 }
 

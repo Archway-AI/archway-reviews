@@ -8,6 +8,7 @@ import { useAction, useResource, useStudio } from "../../runtime.tsx";
 import {
   ApplyApproval,
   Field,
+  FirstRunNote,
   inputClass,
   ResourceView,
   SectionCard,
@@ -443,11 +444,25 @@ function IntegrityAuditCard() {
   );
 }
 
+/** Before the first review, the rules on screen are the ones it will meet. */
+function RulesBeforeFirstReview() {
+  const { setup } = useStudio();
+  if (setup.status !== "ready") return null;
+  const { pendingModeration, publishedReviews, decidedReviews } = setup.data.counts;
+  if (pendingModeration + publishedReviews + decidedReviews > 0) return null;
+  return (
+    <FirstRunNote title="No reviews yet">
+      These rules apply from your first review. Keep them as they are or change them below.
+    </FirstRunNote>
+  );
+}
+
 export function ModerationPanel() {
   const { client } = useStudio();
   const resource = useResource(PROFILE_KEY, () => client.exportProfile());
   return (
     <>
+      <RulesBeforeFirstReview />
       <ResourceView resource={resource} label="moderation policy">
         {(exported) => <PolicyEditor key={exported.version} exported={exported} />}
       </ResourceView>

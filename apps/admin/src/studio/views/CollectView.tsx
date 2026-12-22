@@ -19,6 +19,7 @@ import {
   ApplyApproval,
   Empty,
   Field,
+  FirstRunNote,
   inputClass,
   Page,
   PageHeader,
@@ -340,6 +341,29 @@ function RequestPolicyEditor(props: { readonly exported: ProfileExport }) {
   );
 }
 
+function RequestsOffNote() {
+  const { setup, navigate } = useStudio();
+  if (setup.status !== "ready" || setup.data.requests.enabled) return null;
+  const { connected } = setup.data.host;
+  return (
+    <FirstRunNote
+      title="Review requests are off"
+      {...(connected
+        ? {}
+        : {
+            action: {
+              label: "Connect your store",
+              onClick: () => navigate("settings", { tab: "setup" }),
+            },
+          })}
+    >
+      {connected
+        ? "No customer is asked for a review. To start, turn requests on below, add your postal address, and choose Review changes."
+        : "No customer is asked for a review. Orders reach Reviews after your store is connected."}
+    </FirstRunNote>
+  );
+}
+
 function RequestsTab() {
   const { client } = useStudio();
   const health = useResource<RequestHealthSnapshot>(REQUEST_HEALTH_KEY, () =>
@@ -348,6 +372,7 @@ function RequestsTab() {
   const exported = useProfileExport();
   return (
     <>
+      <RequestsOffNote />
       <ResourceView resource={health} label="request health">
         {(data) => <RequestHealthCard byState={data.byState} byExitReason={data.byExitReason} />}
       </ResourceView>
