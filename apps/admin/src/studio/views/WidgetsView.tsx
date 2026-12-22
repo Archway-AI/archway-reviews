@@ -7,7 +7,7 @@ import { CHECKOUT_CANONICAL_API_ORIGIN, extensionApiBase } from "../session.ts";
 import type { AdminSetupStatus } from "../../client.ts";
 import { activeTab } from "../routes.ts";
 import { type Resource, useStudio } from "../runtime.tsx";
-import { themeEditorLinks } from "../setup.ts";
+import { ASK_A_LEAD, isMember, themeEditorLinks } from "../setup.ts";
 import {
   FirstRunNote,
   CopyableCodeBlock,
@@ -669,17 +669,21 @@ function NoReviewsYet() {
   const { setup, navigate } = useStudio();
   if (setup.status !== "ready" || setup.data.counts.publishedReviews > 0) return null;
   const { host, counts } = setup.data;
-  const action = !host.connected
-    ? { label: "Connect your store", onClick: () => navigate("settings", { tab: "setup" }) }
-    : counts.pendingModeration > 0
-      ? { label: "Open the review queue", onClick: () => navigate("reviews", { tab: "queue" }) }
-      : {
-          label: "Add widgets to your store",
-          onClick: () => navigate("widgets", { tab: "install" }),
-        };
+  const askToConnect = !host.connected && isMember(setup.data);
+  const action = askToConnect
+    ? null
+    : !host.connected
+      ? { label: "Connect your store", onClick: () => navigate("settings", { tab: "setup" }) }
+      : counts.pendingModeration > 0
+        ? { label: "Open the review queue", onClick: () => navigate("reviews", { tab: "queue" }) }
+        : {
+            label: "Add widgets to your store",
+            onClick: () => navigate("widgets", { tab: "install" }),
+          };
   return (
-    <FirstRunNote title="No published reviews yet" action={action}>
+    <FirstRunNote title="No published reviews yet" {...(action ? { action } : {})}>
       Your storefront has no reviews to show. The preview below uses sample reviews.
+      {askToConnect ? ` ${ASK_A_LEAD} to connect the store.` : ""}
     </FirstRunNote>
   );
 }

@@ -14,6 +14,7 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
+import { hasNoReviews } from "../../setup.ts";
 import {
   Empty,
   Mono,
@@ -54,6 +55,8 @@ export interface MediaPreview {
 }
 
 export const QUEUE_EMPTY_COPY = "All caught up. New reviews appear here without star ratings.";
+export const QUEUE_NO_REVIEWS_COPY =
+  "No reviews yet. New reviews appear here without star ratings.";
 
 /** Presentational and strictly rating-blind: `ModerationItem` has no rating, so none can render. */
 export function BlindQueueList(props: {
@@ -66,8 +69,11 @@ export function BlindQueueList(props: {
   readonly onPreviewMedia?: (reviewId: string, media: ModerationMediaView) => void;
   readonly onMediaDecision?:
     ((reviewId: string, mediaId: string, action: "reject" | "restore") => void) | undefined;
+  /** The store has never had a review, so an empty queue is not work caught up on. */
+  readonly noReviewsYet?: boolean;
 }) {
-  if (props.items.length === 0) return <Empty title={QUEUE_EMPTY_COPY} />;
+  if (props.items.length === 0)
+    return <Empty title={props.noReviewsYet ? QUEUE_NO_REVIEWS_COPY : QUEUE_EMPTY_COPY} />;
   return (
     <ul className="min-w-0 space-y-4">
       {props.items.map((item) => {
@@ -537,7 +543,7 @@ function QueueAlertsCard(props: {
 }
 
 export function QueueTab() {
-  const { client, notify, setTab, revision } = useStudio();
+  const { client, notify, setTab, revision, setup } = useStudio();
   const queue = useResource(moderationQueueKey(), () => client.getModerationQueue());
   const [activeOnly, setActiveOnly] = useState(true);
   const alerts = useResource(moderationAlertsKey(activeOnly), () =>
@@ -795,6 +801,7 @@ export function QueueTab() {
         <ResourceView resource={queue} label="the review queue">
           {(items) => (
             <BlindQueueList
+              noReviewsYet={setup.status === "ready" && hasNoReviews(setup.data.counts)}
               items={withPinned(items, pinned)}
               highlightId={highlightId}
               busyIds={busyIds}
