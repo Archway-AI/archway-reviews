@@ -51,13 +51,24 @@ const FORMATS: Readonly<Record<AnalyticsUnit, typeof DAY>> = {
   year: { tick: date({ year: "numeric" }), label: date({ year: "numeric" }) },
 };
 
+const MONDAY = 1;
+const DAY_MS = 86_400_000;
+
+/** The range can start in the middle of a week. That column names the days it holds. */
+function weekLabel(startAt: Date, next: Date | undefined): string {
+  const label = DAY.label.format(startAt);
+  if (startAt.getUTCDay() === MONDAY || !next) return `Week of ${label}`;
+  const last = DAY.label.format(next.getTime() - DAY_MS);
+  return last === label ? label : `${label} to ${last}`;
+}
+
 export function timelineColumns({ unit, timeline }: ReviewAnalytics): readonly Column[] {
-  return timeline.map(({ startAt, count }) => {
-    const label = FORMATS[unit].label.format(startAt);
-    return {
-      tick: FORMATS[unit].tick.format(startAt),
-      label: unit === "week" ? `Week of ${label}` : label,
-      count,
-    };
-  });
+  return timeline.map(({ startAt, count }, index) => ({
+    tick: FORMATS[unit].tick.format(startAt),
+    label:
+      unit === "week"
+        ? weekLabel(startAt, timeline[index + 1]?.startAt)
+        : FORMATS[unit].label.format(startAt),
+    count,
+  }));
 }
