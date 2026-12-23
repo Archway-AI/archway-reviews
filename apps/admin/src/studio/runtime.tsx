@@ -653,7 +653,7 @@ export function describeError(error: unknown): ErrorCopy {
     if (stillImporting(error))
       return {
         title: "This file is still being imported",
-        description: "Wait a minute. Then run the same file again, and it goes on from there.",
+        description: "Run the same file again in 15 minutes. It goes on from where it stopped.",
       };
     if (error.status === 409)
       return {
