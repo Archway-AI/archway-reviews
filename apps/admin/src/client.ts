@@ -85,6 +85,7 @@ import {
 import type {
   ImportHistoryEntry,
   ImportPart,
+  ImportPicturesReport,
   ImportReport,
 } from "../../../src/service/importers.ts";
 import type {
@@ -593,6 +594,12 @@ export interface ReviewsAdminClient {
     readonly payload: string;
     readonly part?: ImportPart;
   }): Promise<ImportReport>;
+  /** Copies the pictures of reviews that `runImport` brought in. Goes on at `next`. */
+  copyImportPictures(input: {
+    readonly format: AdminImportFormat;
+    readonly payload: string;
+    readonly from: number;
+  }): Promise<ImportPicturesReport>;
   listImports(): Promise<readonly ImportHistoryEntry[]>;
   listProductGroups(): Promise<readonly ProductGroup[]>;
   upsertProductGroup(input: UpsertProductGroupInput): Promise<ProductGroup>;
@@ -1312,6 +1319,12 @@ const isImportReport = shape<ImportReport>({
   conflicts: arrayOf(isRowIssue),
   rejectedMediaUrls: isStringArray,
 });
+const isImportPicturesReport = shape<ImportPicturesReport>({
+  next: nullable(isCount),
+  added: isCount,
+  refused: isCount,
+  failed: isCount,
+});
 const isImportHistoryEntry = shape<ImportHistoryEntry>({
   batchId: isId,
   source: memberOf<ImportHistoryEntry["source"]>({
@@ -2027,6 +2040,8 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         shape<Result<"refreshExperimentRollups">>({ upsertedRows: isCount }),
       ),
     runImport: (input) => call("POST", "/v1/admin/imports", isImportReport, input),
+    copyImportPictures: (input) =>
+      call("POST", "/v1/admin/imports/pictures", isImportPicturesReport, input),
     async listImports() {
       const res = await call<{ readonly imports: readonly ImportHistoryEntry[] }>(
         "GET",

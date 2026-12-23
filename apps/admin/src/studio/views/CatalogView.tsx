@@ -60,8 +60,9 @@ import {
   useStoreTime,
 } from "../ui.tsx";
 import { describeImport, ImportProgress, ImportResult } from "./importing/ImportResult.tsx";
-import { importJobStore, useImportJob } from "./importing/job.ts";
+import { importJobStore, useImportJob, type ImportOutcome } from "./importing/job.ts";
 import { countCsvRows, importedBefore, importParts, splitCsv } from "./importing/parts.ts";
+import { copyPictures } from "./importing/pictures.ts";
 import { SourceAppSelect, sourceVendor } from "./importing/SourceAppSelect.tsx";
 
 export const CATALOG_RESOURCE_KEYS = {
@@ -184,7 +185,9 @@ function ButtonRow(props: { readonly children: ReactNode }) {
   return <div className="flex min-w-0 flex-wrap items-center gap-2">{props.children}</div>;
 }
 
-export function ImportDetailTables(props: { readonly report: ImportReport }) {
+export function ImportDetailTables(props: {
+  readonly report: Pick<ImportReport, "unmapped" | "conflicts" | "rejectedMediaUrls">;
+}) {
   const { report } = props;
   return (
     <div className="min-w-0 space-y-3" data-import-details="">
@@ -390,6 +393,25 @@ export function detectImportFormat(text: string, fileName?: string): AdminImport
   return undefined;
 }
 
+/** What a file comes to when an earlier run brought in every row. */
+const allHere = (rows: number): Omit<ImportOutcome, "pictures"> => ({
+  batchId: null,
+  counts: {
+    total: rows,
+    created: 0,
+    publishedOnImport: 0,
+    queuedForModeration: 0,
+    merged: rows,
+    remoderationOpened: 0,
+    tombstoneSkipped: 0,
+    unmapped: 0,
+    conflicts: 0,
+  },
+  unmapped: [],
+  conflicts: [],
+  rejectedMediaUrls: [],
+});
+
 /** The rest of a file goes up from this tab, so closing it would stop the import halfway. */
 const askBeforeLeaving = (event: BeforeUnloadEvent) => event.preventDefault();
 
@@ -420,7 +442,8 @@ function ImportersTab() {
   const run = useAction(
     async (source: AdminImportFormat, text: string) => {
       const isXml = source === "powerreviews_xml";
-      const file = { format: source, rowsInFile: isXml ? null : countCsvRows(text) };
+      const total = isXml ? 0 : countCsvRows(text);
+      const file = { format: source, rowsInFile: isXml ? null : total };
       let rowsDone = 0;
       const before = store.get();
       const signal = store.begin();
@@ -429,16 +452,39 @@ function ImportersTab() {
       window.addEventListener("beforeunload", askBeforeLeaving);
       signal.addEventListener("abort", mayLeave);
       try {
-        const report = await importParts(
-          isXml ? [{ payload: text, rows: 0 }] : splitCsv(text),
-          ({ payload: rows, part }) =>
-            client.runImport({ format: source, payload: rows, ...(part ? { part } : {}) }),
-          (done) => {
-            rowsDone = done;
-            store.set({ status: "running", ...file, rowsDone });
-          },
-          signal,
-        );
+        let imported: Omit<ImportOutcome, "pictures">;
+        let ranBefore: unknown = null;
+        try {
+          imported = await importParts(
+            isXml ? [{ payload: text, rows: 0 }] : splitCsv(text),
+            ({ payload: rows, part }) =>
+              client.runImport({ format: source, payload: rows, ...(part ? { part } : {}) }),
+            (done) => {
+              rowsDone = done;
+              store.set({ status: "running", ...file, rowsDone });
+            },
+            signal,
+          );
+        } catch (error) {
+          if (isXml || !importedBefore(error)) throw error;
+          imported = allHere(total);
+          ranBefore = error;
+        }
+        // An earlier run may have ended before the pictures, so rows that were here count too.
+        const mayHavePictures =
+          !isXml && ((imported.counts.mediaNotImported ?? 0) > 0 || imported.counts.merged > 0);
+        const pictures = mayHavePictures
+          ? await copyPictures(
+              text,
+              ({ payload: rows }, from) =>
+                client.copyImportPictures({ format: source, payload: rows, from }),
+              (done, picturesAdded) =>
+                store.set({ status: "running", ...file, rowsDone: done, picturesAdded }),
+              signal,
+            )
+          : null;
+        if (ranBefore !== null && !pictures?.added) throw ranBefore;
+        const report = { ...imported, pictures };
         store.set({ status: "finished", ...file, report });
         return report;
       } catch (error) {
@@ -457,7 +503,7 @@ function ImportersTab() {
         const { title, summary } = describeImport(report, sourceVendor(format), null);
         const { created, merged } = report.counts;
         notify({
-          tone: report.counts.created > 0 ? "ok" : "warn",
+          tone: created > 0 || (report.pictures?.added ?? 0) > 0 ? "ok" : "warn",
           title,
           description:
             created + merged > 0 ? summary : "Open Import under Syndication to see the reasons.",
@@ -559,10 +605,12 @@ function ImportersTab() {
           }}
         />
         <ImportDetailTables report={job.report} />
-        <TechnicalDetails>
-          <p className="text-xs text-ds-muted">Batch ID</p>
-          <Mono>{job.report.batchId}</Mono>
-        </TechnicalDetails>
+        {job.report.batchId === null ? null : (
+          <TechnicalDetails>
+            <p className="text-xs text-ds-muted">Batch ID</p>
+            <Mono>{job.report.batchId}</Mono>
+          </TechnicalDetails>
+        )}
       </>
     );
 
@@ -577,7 +625,7 @@ function ImportersTab() {
     <>
       <SectionCard
         title="Import reviews from another app"
-        description="Bring reviews over from the tool you used before. Importing the same file twice does not create duplicates."
+        description="Bring reviews and their pictures over from the tool you used before. Importing the same file twice does not create duplicates."
       >
         <div ref={formRef} className="max-w-sm" data-import-format-select="">
           <Field label="Source app" hint={formatHint}>

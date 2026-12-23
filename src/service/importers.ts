@@ -68,7 +68,7 @@ const IMPORT_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const VERIFY_ORDER_CONCURRENCY = 16;
 const MAX_IMPORT_REPORT_DETAILS = 500;
 
-const CSV_IMPORT_FORMATS = {
+export const CSV_IMPORT_FORMATS = {
   judgeme_csv: {
     source: "import_judgeme",
     hashScope: "judgeme",
@@ -181,12 +181,25 @@ export interface ImportReport {
     readonly tombstoneSkipped: number;
     readonly unmapped: number;
     readonly conflicts: number;
-    /** Usable picture links in the file. No picture is copied yet. Absent in older batches. */
+    /**
+     * Usable picture links in the file. This run copies none, `ImportPictures` does that after it.
+     * Absent in older batches.
+     */
     readonly mediaNotImported?: number;
   };
   readonly unmapped: readonly { readonly rowIndex: number; readonly reason: string }[];
   readonly conflicts: readonly { readonly rowIndex: number; readonly reason: string }[];
   readonly rejectedMediaUrls: readonly string[];
+}
+
+export interface ImportPicturesReport {
+  /** The row to go on from, or null once every row was looked at. */
+  readonly next: number | null;
+  readonly added: number;
+  /** The other app's server answered, and said no. */
+  readonly refused: number;
+  /** Gone, broken, too large, or more than a review holds. */
+  readonly failed: number;
 }
 
 /** Where one request belongs in a longer file. Counted in records below the header. */
@@ -285,6 +298,21 @@ function sha256Hex(value: string): string {
 
 function productHashKey(productId: string | null, hash: string): string {
   return `${productId === null ? "\x01null" : `\x02${productId}`}\0${hash}`;
+}
+
+/** What tells one imported review from another. `index` stands in for a writer without a name. */
+export function importKeyInput(
+  row: Pick<NormalizedImportRow, "authorEmail" | "authorName" | "submittedAt">,
+  productId: string | null,
+  body: string,
+  index: number,
+) {
+  return {
+    emailOrName: row.authorEmail?.trim() || row.authorName?.trim() || `anon-${index}`,
+    productMatchKey: productId ?? "store",
+    submittedAt: row.submittedAt,
+    body,
+  };
 }
 
 interface PreparedRow {
@@ -441,15 +469,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           }
         }
 
-        const actorSeed = row.authorEmail?.trim() || row.authorName?.trim() || `anon-${i}`;
-        const productMatchKey = resolvedProductId ?? "store";
         const bodySha256 = bodyHash(parsedContent.value.body);
-        const keyInput = {
-          emailOrName: actorSeed,
-          productMatchKey,
-          submittedAt: row.submittedAt,
-          body: parsedContent.value.body,
-        };
+        const keyInput = importKeyInput(row, resolvedProductId, parsedContent.value.body, i);
         const { importKey } = deriveImportKey(keyring, tenantId, keyInput, { bodySha256 });
         const keyCandidates = importKeyWindow(keyring, tenantId, keyInput, retainedKeys, {
           bodySha256,

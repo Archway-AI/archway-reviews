@@ -113,7 +113,7 @@ export const stillImporting = (error: unknown): boolean =>
 const RETRY_MS = 2_000;
 const RETRIES = 30;
 
-const pause = (ms: number, signal: AbortSignal | undefined) =>
+export const pause = (ms: number, signal: AbortSignal | undefined) =>
   new Promise<void>((resolve) => {
     const timer = setTimeout(resolve, ms);
     signal?.addEventListener("abort", () => {

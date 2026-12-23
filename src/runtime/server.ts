@@ -67,6 +67,8 @@ import {
   createResendMailProvider,
   createSesMailProvider,
 } from "../service/mail-providers.ts";
+import { createRemoteMediaImporter } from "../service/catalog-and-media-import.ts";
+import { createImportPictures, PICTURE_FETCH_TIMEOUT_MS } from "../service/import-pictures.ts";
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
 import {
   createIncentiveService,
@@ -1155,11 +1157,20 @@ export function composeReviewsApp(
       }
     },
   });
-  const importer = createImportService({
-    ...services,
+  const importMatching: Pick<ImportServiceDeps, "retainedKeyIds" | "resolveProductId"> = {
     retainedKeyIds: () => keyring.keyIds(),
     resolveProductId:
       adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
+  };
+  const importer = createImportService({ ...services, ...importMatching });
+  const importPictures = createImportPictures({
+    ...services,
+    ...importMatching,
+    media: createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      timeoutMs: PICTURE_FETCH_TIMEOUT_MS,
+    }),
+    deleteMediaBlob: storage.deleteMediaBlob,
   });
   const shopAppSync =
     shopify || adapters.resolveShopSession
@@ -1398,6 +1409,7 @@ export function composeReviewsApp(
     feed,
     replies,
     importer,
+    importPictures,
     productGroups,
     syndicationFeed,
     setupStatus,

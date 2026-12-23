@@ -166,7 +166,7 @@ function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
   if (batch.status === "failed" || batch.counts === null)
     return { icon: FileText, title: `Import from ${vendor} failed`, tone: "err", status: "Failed" };
   const { title, summary } = describeImport(
-    { counts: batch.counts, rejectedMediaUrls: [] },
+    { counts: batch.counts, rejectedMediaUrls: [], pictures: null },
     vendor,
     null,
   );

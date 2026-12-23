@@ -1,0 +1,204 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createRemoteMediaImporter } from "../../src/service/catalog-and-media-import.ts";
+import { createImportPictures } from "../../src/service/import-pictures.ts";
+import { createImportService } from "../../src/service/importers.ts";
+import { createInMemoryMediaStorage } from "../../src/service/media-storage.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { createWorld, type World } from "../support/world.ts";
+
+/** The smallest JPEG the checks accept. The width tells one picture from another. */
+const jpeg = (width: number) =>
+  new Uint8Array([
+    0xff,
+    0xd8,
+    0xff,
+    0xc0,
+    0x00,
+    0x0b,
+    0x08,
+    0x00,
+    0x0c,
+    0x00,
+    width,
+    0x01,
+    0x01,
+    0x11,
+    0x00,
+    0xff,
+    0xda,
+    0x00,
+    0x08,
+    0x01,
+    0x01,
+    0x00,
+    0x00,
+    0x3f,
+    0x00,
+    0xab,
+    0xff,
+    0xd9,
+  ]);
+
+const picture = (n: number) => `https://pictures.example.com/${n}.jpg`;
+const HEADER =
+  "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,picture_urls,curated";
+const row = (body: string, pictures: readonly string[], curated = "ok") =>
+  `T,${body},5,2026-12-01 10:00:00 UTC,Ada,${body}@example.com,p1,"${pictures.join(",")}",${curated}`;
+const file = (...rows: string[]) => [HEADER, ...rows].join("\n");
+
+describe("pictures of imported reviews", () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await createWorld();
+  });
+  afterAll(() => w.close());
+
+  async function setup(name: string, answer?: (n: number) => Response | Promise<Response>) {
+    const { id: tenantId } = await w.tenant(name);
+    const storage = createInMemoryMediaStorage();
+    const fetched: number[] = [];
+    const stored: string[] = [];
+    const deleted: string[] = [];
+    const matching = {
+      pool: w.pool,
+      clock: w.clock,
+      keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+      resolveProductId: ({ productId }: { productId: string | null }) => productId,
+    };
+    const pictures = (startFetchesForMs?: number) =>
+      createImportPictures({
+        ...matching,
+        ...(startFetchesForMs === undefined ? {} : { startFetchesForMs }),
+        media: createRemoteMediaImporter({
+          putMediaBlob: async (input) => {
+            stored.push(input.storageKey);
+            await storage.putMediaBlob(input);
+          },
+          resolveHostIps: async () => ["93.184.216.34"],
+          fetchImpl: async (url) => {
+            const n = Number(/(\d+)\.jpg$/.exec(String(url))![1]);
+            fetched.push(n);
+            return (await answer?.(n)) ?? new Response(jpeg(n));
+          },
+        }),
+        deleteMediaBlob: async (key) => {
+          deleted.push(key);
+          await storage.deleteMediaBlob(key);
+        },
+      });
+    const read = <T>(sql: string) =>
+      withTenantTransaction(
+        w.pool,
+        tenantId,
+        async (db) => (await db.query<T & object>(sql, [tenantId])).rows,
+      );
+    return {
+      tenantId,
+      fetched,
+      stored,
+      deleted,
+      read,
+      import: (payload: string) =>
+        createImportService({ ...matching, core: w.core }).importJudgemeCsv(tenantId, payload),
+      copy: (payload: string, from = 0, startFetchesForMs?: number) =>
+        pictures(startFetchesForMs).copyPictures(tenantId, {
+          source: "judgeme_csv",
+          payload,
+          from,
+        }),
+      media: () =>
+        read<{ width: number; status: string; state: string }>(
+          `select m.width, m.status::text, r.state::text from review_media m
+           join review r on r.id = m.review_id where m.tenant_id = $1 order by m.width`,
+        ),
+    };
+  }
+
+  it("shows them with a published review, and holds them back with a waiting one", async () => {
+    const s = await setup("pictures-state.example.com");
+    const payload = file(
+      row("live", [picture(1), picture(2)]),
+      row("hidden", [picture(3)], "spam"),
+    );
+    await s.import(payload);
+    const before = await s.read("select id from outbox where tenant_id = $1");
+
+    expect(await s.copy(payload)).toEqual({ next: null, added: 3, refused: 0, failed: 0 });
+    expect(await s.media()).toEqual([
+      { width: 1, status: "published", state: "published" },
+      { width: 2, status: "published", state: "published" },
+      { width: 3, status: "pending", state: "pending" },
+    ]);
+    const jobs = await s.read<{ kind: string }>(
+      "select kind::text from outbox where tenant_id = $1 order by id",
+    );
+    expect(jobs.slice(before.length).map(({ kind }) => kind)).toEqual([
+      "rewrite_widget_metafield",
+      "sync_rating",
+      "purge_cdn",
+      "revalidate_storefront",
+    ]);
+  });
+
+  it("adds nothing twice, and fetches again only where a picture is missing", async () => {
+    let gone = true;
+    const s = await setup("pictures-again.example.com", (n) =>
+      n === 2 && gone ? new Response(null, { status: 404 }) : new Response(jpeg(n)),
+    );
+    const payload = file(row("full", [picture(1)]), row("half", [picture(2), picture(3)]));
+    await s.import(payload);
+    expect(await s.copy(payload)).toMatchObject({ added: 2, failed: 1 });
+
+    gone = false;
+    s.fetched.length = 0;
+    expect(await s.copy(payload)).toEqual({ next: null, added: 1, refused: 0, failed: 0 });
+    expect(s.fetched.toSorted()).toEqual([2, 3]);
+    expect((await s.media()).map(({ width }) => width)).toEqual([1, 2, 3]);
+    // The second copy of picture 3 was not needed, so its bytes are gone again.
+    expect(s.deleted).toHaveLength(1);
+    expect(s.stored).toHaveLength(4);
+  });
+
+  it("stops in time and says where to go on", async () => {
+    const s = await setup("pictures-time.example.com");
+    const payload = file(
+      row("none", []),
+      ...[1, 2, 3].map((n) => row(`r${n}`, [picture(n), picture(n + 10), picture(n + 20)])),
+    );
+    await s.import(payload);
+    const first = await s.copy(payload, 0, 0);
+    expect(first).toEqual({ next: 3, added: 6, refused: 0, failed: 0 });
+    expect(await s.copy(payload, first.next!, 0)).toMatchObject({ next: null, added: 3 });
+    expect(await s.media()).toHaveLength(9);
+  });
+
+  it("counts what the other app refuses, what is gone and what a review cannot hold", async () => {
+    const s = await setup("pictures-refused.example.com", (n) =>
+      n === 1 ? new Response(null, { status: 403 }) : new Response(jpeg(n)),
+    );
+    const payload = file(row("many", [1, 2, 3, 4, 5, 6, 7].map(picture)));
+    await s.import(payload);
+    expect(await s.copy(payload)).toEqual({ next: null, added: 4, refused: 1, failed: 2 });
+  });
+
+  it("gives an erased review no picture, also when it is erased meanwhile", async () => {
+    let reviewId = "";
+    const s = await setup("pictures-erased.example.com", async (n) => {
+      await w.core.eraseReview(s.tenantId, reviewId);
+      return new Response(jpeg(n));
+    });
+    const payload = file(row("gone", [picture(1)]));
+    await s.import(payload);
+    const [review] = await s.read<{ id: string }>("select id from review where tenant_id = $1");
+    reviewId = review!.id;
+    expect(await s.copy(payload)).toMatchObject({ added: 0 });
+    expect(await s.media()).toEqual([]);
+    expect(s.stored).toHaveLength(1);
+    expect(s.deleted).toEqual(s.stored);
+
+    s.fetched.length = 0;
+    expect(await s.copy(payload)).toMatchObject({ next: null, added: 0 });
+    expect(s.fetched).toEqual([]);
+  });
+});

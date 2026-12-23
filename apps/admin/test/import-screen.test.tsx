@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ImportReport } from "../../../src/service/importers.ts";
-import { ReviewsAdminApiError } from "../src/client.ts";
+import type { ImportPicturesReport, ImportReport } from "../../../src/service/importers.ts";
+import { ReviewsAdminApiError, type ReviewsAdminClient } from "../src/client.ts";
 import { describeError } from "../src/studio/runtime.tsx";
 import { buildActivityEntries, describeActivityEntry } from "../src/studio/views/ActivityView.tsx";
 import { CatalogView } from "../src/studio/views/CatalogView.tsx";
@@ -13,6 +13,7 @@ import {
   joinImportParts,
   splitCsv,
 } from "../src/studio/views/importing/parts.ts";
+import { copyPictures } from "../src/studio/views/importing/pictures.ts";
 import { byText, deferred, mount, runtimeFor, settle } from "./dom-harness.tsx";
 
 const mounted: { unmount: () => void }[] = [];
@@ -54,9 +55,21 @@ function report(counts: Partial<ImportReport["counts"]> = {}): ImportReport {
   };
 }
 
-function open(runImport: (input: unknown) => Promise<ImportReport>) {
+const withoutPictures = (counts?: Partial<ImportReport["counts"]>) => ({
+  ...report(counts),
+  pictures: null,
+});
+
+const olderServer = () => Promise.reject(new ReviewsAdminApiError(404, "not_found", "x"));
+
+const NO_PICTURES = { next: null, added: 0, refused: 0, failed: 0 };
+
+function open(
+  runImport: (input: unknown) => Promise<ImportReport>,
+  copyImportPictures: ReviewsAdminClient["copyImportPictures"] = async () => NO_PICTURES,
+) {
   const runtime = {
-    ...runtimeFor({ runImport }),
+    ...runtimeFor({ runImport, copyImportPictures }),
     location: { route: "catalog", tab: "importers", focus: false, embedded: false },
   } as const;
   const view = mount(<CatalogView />, { runtime });
@@ -335,7 +348,7 @@ describe("the import screen", () => {
 
   it("says what was left out and hides what did not happen", () => {
     const some = describeImport(
-      report({
+      withoutPictures({
         total: 2460,
         created: 2454,
         publishedOnImport: 2454,
@@ -348,16 +361,73 @@ describe("the import screen", () => {
     expect(some.title).toBe("2,454 reviews imported from Judge.me");
     expect(some.notes).toEqual([
       "6 rows repeat a review that is already here, so they were not added again.",
-      "182 pictures were not copied. Reviews cannot bring pictures over yet.",
+      "182 pictures were not copied. Only a CSV file brings pictures over.",
       "1 row holds no review we could read, so it was left out.",
     ]);
-    expect(describeImport(report(), "Okendo", 2).notes).toEqual([]);
+    expect(describeImport(withoutPictures(), "Okendo", 2).notes).toEqual([]);
     expect(
-      describeImport(report({ created: 0, publishedOnImport: 0, merged: 2 }), "Okendo", 2),
+      describeImport(withoutPictures({ created: 0, publishedOnImport: 0, merged: 2 }), "Okendo", 2),
     ).toMatchObject({ title: "Nothing new to import" });
     expect(
-      describeImport(report({ publishedOnImport: 0, queuedForModeration: 2 }), "Okendo", 2).summary,
+      describeImport(withoutPictures({ publishedOnImport: 0, queuedForModeration: 2 }), "Okendo", 2)
+        .summary,
     ).toBe("They wait for your decision before going live.");
+  });
+
+  it("copies the pictures after the reviews and shows how far it is", async () => {
+    const rest = deferred<ImportPicturesReport>();
+    const copy = vi
+      .fn<ReviewsAdminClient["copyImportPictures"]>()
+      .mockResolvedValueOnce({ next: 1, added: 3, refused: 0, failed: 0 })
+      .mockReturnValueOnce(rest.promise);
+    const { root } = open(async () => report({ mediaNotImported: 6 }), copy);
+    await addFile(root, OKENDO);
+    await click(root, "Run import");
+    expect(root.querySelector('[role="status"]')?.textContent).toContain(
+      "Copying pictures from Okendo1 of 2 rows checked, 3 pictures copiedThe reviews are in.",
+    );
+    expect(copy.mock.calls.map(([{ from }]) => from)).toEqual([0, 1]);
+    await act(async () => rest.resolve({ next: null, added: 1, refused: 1, failed: 1 }));
+    expect(byText(root, "h2", "2 reviews imported from Okendo")).toBeTruthy();
+    expect(
+      [...root.querySelectorAll("[data-import-notes] li")].map((li) => li.textContent),
+    ).toEqual([
+      "4 pictures were copied.",
+      "Okendo refused 1 picture.",
+      "1 picture could not be copied. They may be gone, and a review holds up to 5.",
+    ]);
+  });
+
+  it("adds the missing pictures of a file whose reviews are here already", async () => {
+    const copy = vi
+      .fn<ReviewsAdminClient["copyImportPictures"]>()
+      .mockResolvedValueOnce({ ...NO_PICTURES, added: 2 });
+    const { root, runtime } = open(() => Promise.reject(ALREADY_IN), copy);
+    await addFile(root, OKENDO);
+    await click(root, "Run import");
+    expect(byText(root, "h2", "2 pictures added from Okendo")).toBeTruthy();
+    expect(root.textContent).toContain("Now their pictures are too.");
+    expect(root.querySelector("[data-import-notes]")).toBeNull();
+
+    await click(root, "Import another file");
+    await addFile(root, OKENDO);
+    copy.mockResolvedValueOnce(NO_PICTURES);
+    await click(root, "Run import");
+    expect(runtime.notify).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "This file is already imported" }),
+    );
+  });
+
+  it("stops asking for pictures when the other app hands over none", async () => {
+    const refuse = vi.fn(async () => ({ next: 5, added: 0, refused: 12, failed: 0 }));
+    const signal = new AbortController().signal;
+    expect(await copyPictures(OKENDO, refuse, () => {}, signal)).toMatchObject({
+      ended: "refused",
+    });
+    expect(refuse).toHaveBeenCalledTimes(2);
+    expect(await copyPictures(OKENDO, olderServer, () => {}, signal)).toMatchObject({
+      ended: "unsupported",
+    });
   });
 
   it("explains a file that was imported before", () => {

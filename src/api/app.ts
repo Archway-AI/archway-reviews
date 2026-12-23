@@ -5,6 +5,7 @@ import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { ReviewsConfigService } from "../service/config-v1.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
+import type { ImportPictures } from "../service/import-pictures.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
 import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.ts";
@@ -83,6 +84,8 @@ export interface ReviewsAppRouterDeps {
   readonly replies?: ReplyService;
   /** Enables `/v1/admin/imports`. */
   readonly importer?: ImportService;
+  /** Enables `/v1/admin/imports/pictures`. */
+  readonly importPictures?: ImportPictures;
   /** Enables `/v1/admin/product-groups*` and the public group rollup/reviews reads. */
   readonly productGroups?: ProductGroupService;
   /** Enables `GET /v1/admin/setup`. */
@@ -326,6 +329,7 @@ export function createReviewsAppHandler(
     authenticate: authenticateAdmin,
     ...(deps.replies ? { replies: deps.replies } : {}),
     ...(deps.importer ? { importer: deps.importer } : {}),
+    ...(deps.importPictures ? { importPictures: deps.importPictures } : {}),
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
     ...(deps.setupStatus ? { setupStatus: deps.setupStatus } : {}),
   });
@@ -523,7 +527,8 @@ export function createReviewsAppHandler(
       path.startsWith("/v1/admin/reviews/") ||
       path === "/v1/admin/setup" ||
       path === "/v1/admin/requests/health" ||
-      path === "/v1/admin/imports"
+      path === "/v1/admin/imports" ||
+      path === "/v1/admin/imports/pictures"
     ) {
       return adminModeration(request);
     }

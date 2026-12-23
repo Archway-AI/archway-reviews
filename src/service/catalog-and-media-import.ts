@@ -470,7 +470,11 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
       const response = await fetchFollowingSafeRedirects(rawUrl);
       if (!response.ok) {
         await discardBody(response);
-        throw new MediaImportError("http_error", `Remote media returned HTTP ${response.status}`);
+        throw new MediaImportError(
+          "http_error",
+          `Remote media returned HTTP ${response.status}`,
+          String(response.status),
+        );
       }
       const raw = await readCapped(response, maxBytes);
       const checked = inspectAndSanitizeImage(raw);
