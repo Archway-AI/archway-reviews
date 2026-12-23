@@ -800,6 +800,7 @@ describe("Wave 2 security, DDoS and mounted-path hardening", () => {
       assign: (url: string) => {
         redirectedTo = url;
       },
+      replace: vi.fn(),
     };
     const auth = createStudioAuth(
       {

@@ -508,7 +508,20 @@ function StudioFrame(props: {
               label: themeMode === "dark" ? "Use light mode" : "Use dark mode",
               onSelect: toggleTheme,
             },
-            ...(signedIn ? [{ label: "Sign out", onSelect: () => auth.signOut() }] : []),
+            ...(signedIn
+              ? [
+                  {
+                    label: "Sign out",
+                    onSelect: () => {
+                      auth.signOut();
+                      // Studio signs in by itself for a store in the address, also on a reload.
+                      const url = new URL(window.location.href);
+                      url.searchParams.delete("store_id");
+                      window.history.replaceState(null, "", url);
+                    },
+                  },
+                ]
+              : []),
           ]}
         >
           {session.mode === "sample" ? (
@@ -553,7 +566,7 @@ export interface StudioAppProps {
   /** Console sign-in for standalone live Studio. Omit in sample mode and inside Shopify. */
   readonly auth?: StudioAuth;
   /** The last `/auth/callback` did not produce a token. */
-  readonly signInFailed?: boolean;
+  readonly signInFailed?: "unfinished" | "store";
 }
 
 const NO_AUTH_SUBSCRIBE = () => () => {};
@@ -603,7 +616,7 @@ export const STORAGE_BLOCKED_COPY =
 
 export function SignInScreen(props: {
   readonly auth: StudioAuth;
-  readonly failed?: boolean;
+  readonly failed?: "unfinished" | "store";
   readonly expired?: boolean;
 }) {
   const [framed, setFramed] = useState(false);
@@ -616,9 +629,23 @@ export function SignInScreen(props: {
           ? "Your session ended. Sign in again to keep working on your store's reviews."
           : "Use your Archway Console account to open your store's Reviews Studio."}
       </p>
-      {props.failed ? (
+      {props.failed === "unfinished" ? (
         <p role="alert" data-sign-in-error="" className="text-sm text-ds-danger">
           Sign-in didn't finish. Try again.
+        </p>
+      ) : null}
+      {props.failed === "store" ? (
+        <p role="alert" data-sign-in-error="store" className="text-sm text-ds-danger">
+          Archway Console didn't open this store. Reviews must be on for it, and you must be an
+          owner or admin.{" "}
+          {props.auth.oidc ? (
+            <a
+              href={new URL("/stores", props.auth.oidc.issuer).href}
+              className="font-medium text-ds-accent underline"
+            >
+              Choose another store
+            </a>
+          ) : null}
         </p>
       ) : null}
       {storageBlocked ? (
@@ -694,7 +721,7 @@ export function StudioApp(props: StudioAppProps) {
     return (
       <SignInScreen
         auth={props.auth}
-        failed={props.signInFailed === true}
+        {...(props.signInFailed ? { failed: props.signInFailed } : {})}
         expired={status === "unauthorized"}
       />
     );

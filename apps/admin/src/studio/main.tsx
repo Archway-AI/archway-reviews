@@ -5,7 +5,7 @@ import { createReviewsAdminClient, type ReviewsAdminClient } from "../client.ts"
 import { createShopifyEmbeddedAdminClient } from "../shopify-embedded.ts";
 import { AUTH_CALLBACK_PATH, browserAuthEnv, createStudioAuth, type StudioAuth } from "./auth.ts";
 import { parseStudioSession, type StudioSession } from "./session.ts";
-import { StudioApp } from "./StudioApp.tsx";
+import { StudioApp, type StudioAppProps } from "./StudioApp.tsx";
 import { STUDIO_VIEWS } from "./views.ts";
 
 declare global {
@@ -62,19 +62,25 @@ const auth =
   session.mode === "live" && !session.shopifyEmbedded
     ? createStudioAuth(session.oidc, browserAuthEnv(), basePath)
     : null;
-let signInFailed = false;
+let signInFailed: StudioAppProps["signInFailed"];
+let leaving = false;
 const normalizedPathname = window.location.pathname.replace(/\/+$/, "") || "/";
 if (normalizedPathname === `${basePath}${AUTH_CALLBACK_PATH}`) {
   // Blocked storage or a failed exchange must show the sign-in screen, never a blank page.
   const result = auth
-    ? await auth.completeSignIn().catch(() => ({ ok: false, returnTo: basePath || "/" }))
-    : { ok: false, returnTo: basePath || "/" };
-  signInFailed = !result.ok;
+    ? await auth
+        .completeSignIn()
+        .catch(() => ({ ok: false, returnTo: basePath || "/", reason: undefined }))
+    : { ok: false, returnTo: basePath || "/", reason: undefined };
+  if (!result.ok) signInFailed = result.reason ?? "unfinished";
   window.history.replaceState(null, "", result.returnTo);
+} else if (auth?.needsNamedStore()) {
+  // Console opened Studio for this store, so its sign-in starts without another click.
+  leaving = (await auth.signIn({ replace: true }).catch(() => null)) === "redirected";
 }
 const client = await createClient(session, auth);
 const root = document.getElementById("root");
-if (root)
+if (root && !leaving)
   createRoot(root).render(
     <StrictMode>
       <StudioApp
@@ -82,7 +88,7 @@ if (root)
         client={client}
         views={STUDIO_VIEWS}
         {...(auth ? { auth } : {})}
-        signInFailed={signInFailed}
+        {...(signInFailed ? { signInFailed } : {})}
       />
     </StrictMode>,
   );

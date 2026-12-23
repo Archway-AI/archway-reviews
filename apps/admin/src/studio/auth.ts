@@ -75,15 +75,29 @@ export interface StudioAuth {
   /** Records a 401 from the API: the stored token, if any, is dropped. */
   markUnauthorized(): void;
   /** Redirects to Console. Returns "framed" when Studio is not the top-level window. */
-  signIn(): Promise<"redirected" | "framed" | "unavailable">;
-  /** Finishes sign-in on `/auth/callback`. Returns the in-app path to continue at. */
-  completeSignIn(): Promise<{ readonly ok: boolean; readonly returnTo: string }>;
+  signIn(options?: {
+    readonly replace?: boolean;
+  }): Promise<"redirected" | "framed" | "unavailable">;
+  /** The address names a store and this tab is not signed in for it. */
+  needsNamedStore(): boolean;
+  /**
+   * Finishes sign-in on `/auth/callback`. Returns the in-app path to continue at.
+   * `reason: "store"` means Console did not grant the store that sign-in asked for.
+   */
+  completeSignIn(): Promise<{
+    readonly ok: boolean;
+    readonly returnTo: string;
+    readonly reason?: "store";
+  }>;
   signOut(): void;
 }
 
 export interface StudioAuthEnv {
   readonly storage: StudioStorage | null;
-  readonly location: Pick<Location, "origin" | "pathname" | "search" | "hash" | "assign">;
+  readonly location: Pick<
+    Location,
+    "origin" | "pathname" | "search" | "hash" | "assign" | "replace"
+  >;
   readonly isTopLevel: () => boolean;
   readonly crypto: Pick<Crypto, "getRandomValues" | "subtle">;
   readonly fetchImpl: typeof fetch;
@@ -99,6 +113,7 @@ interface PendingSignIn {
   readonly state: string;
   readonly codeVerifier: string;
   readonly returnTo: string;
+  readonly storeId?: string;
 }
 
 export function base64Url(bytes: Uint8Array): string {
@@ -120,10 +135,27 @@ export async function createPkcePair(
   return { codeVerifier, codeChallenge: base64Url(new Uint8Array(digest)) };
 }
 
-/** `store:<uuid>` when Console launched Studio with `?store_id=<uuid>`. */
-export function storeScopeHint(search: string): string | null {
+/** The store Console named in the address it opened Studio with. */
+function storeInAddress(search: string): string | null {
   const storeId = new URLSearchParams(search).get("store_id");
-  return storeId && UUID.test(storeId) ? `store:${storeId.toLowerCase()}` : null;
+  return storeId && UUID.test(storeId) ? storeId.toLowerCase() : null;
+}
+
+/** Only compared with the address. The API verifies the token before it trusts any of it. */
+function storeInToken(accessToken: string): string | null {
+  try {
+    const payload = (accessToken.split(".")[1] ?? "").replaceAll("-", "+").replaceAll("_", "/");
+    const storeId = (JSON.parse(atob(payload)) as { store_id?: unknown }).store_id;
+    return typeof storeId === "string" ? storeId.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** For an identity provider without resource indicators, which reads the store from the scope. */
+export function storeScopeHint(search: string): string | null {
+  const storeId = storeInAddress(search);
+  return storeId ? `store:${storeId}` : null;
 }
 
 export function authorizeUrl(
@@ -132,6 +164,7 @@ export function authorizeUrl(
     readonly redirectUri: string;
     readonly state: string;
     readonly codeChallenge: string;
+    readonly storeId?: string | null;
     readonly storeScope: string | null;
   },
 ): string {
@@ -145,6 +178,7 @@ export function authorizeUrl(
     state: input.state,
     code_challenge: input.codeChallenge,
     code_challenge_method: "S256",
+    ...(input.storeId ? { store_id: input.storeId } : {}),
     ...(oidc.resource
       ? { resource: oidc.resource }
       : oidc.audience
@@ -221,16 +255,26 @@ export function createStudioAuth(
       unauthorized = true;
       emit();
     },
-    async signIn() {
+    needsNamedStore() {
+      if (!oidc?.resource) return false;
+      const named = storeInAddress(env.location.search);
+      const token = getAccessToken();
+      return named !== null && (token === null || storeInToken(token) !== named);
+    },
+    async signIn(options) {
       if (!oidc) return "unavailable";
+      // A sign-in that fails must not leave the person in the store they came from.
+      clear();
       // Identity providers refuse to render in frames, and a framed redirect would strand the user.
       if (!env.isTopLevel()) return "framed";
       if (!env.storage) throw new StorageUnavailableError();
       const { codeVerifier, codeChallenge } = await createPkcePair(env.crypto);
       const state = randomToken(env.crypto, 16);
+      const storeId = oidc.resource ? storeInAddress(env.location.search) : null;
       const pending: PendingSignIn = {
         state,
         codeVerifier,
+        ...(storeId ? { storeId } : {}),
         returnTo: safeReturnTo(
           env.location.pathname + env.location.search + env.location.hash,
           prefix,
@@ -238,14 +282,15 @@ export function createStudioAuth(
       };
       if (!safeSetItem(env.storage, PENDING_KEY, JSON.stringify(pending)))
         throw new StorageUnavailableError();
-      env.location.assign(
-        authorizeUrl(oidc, {
-          redirectUri: env.location.origin + callbackPath,
-          state,
-          codeChallenge,
-          storeScope: oidc.resource ? null : storeScopeHint(env.location.search),
-        }),
-      );
+      const href = authorizeUrl(oidc, {
+        redirectUri: env.location.origin + callbackPath,
+        state,
+        codeChallenge,
+        storeId,
+        storeScope: oidc.resource ? null : storeScopeHint(env.location.search),
+      });
+      if (options?.replace) env.location.replace(href);
+      else env.location.assign(href);
       return "redirected";
     },
     async completeSignIn() {
@@ -276,6 +321,8 @@ export function createStudioAuth(
       const expiresIn = body?.expiresIn;
       if (typeof accessToken !== "string" || typeof expiresIn !== "number")
         return { ok: false, returnTo };
+      if (pending.storeId && storeInToken(accessToken) !== pending.storeId)
+        return { ok: false, returnTo, reason: "store" };
       const stored: StoredToken = { accessToken, expiresAt: env.now() + expiresIn * 1000 };
       // A token that cannot be kept would loop the user through sign-in, so report failure.
       if (!safeSetItem(env.storage, TOKEN_KEY, JSON.stringify(stored)))
