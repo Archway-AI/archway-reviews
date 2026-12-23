@@ -203,7 +203,7 @@ export function RequestPolicyForm(props: {
         />
         <NumberField
           label="Reminders"
-          hint="0 to 2 follow-up emails."
+          hint="0 to 2 follow-up emails. Only for customers who opened the review form."
           value={draft.reminders}
           min={0}
           max={2}
