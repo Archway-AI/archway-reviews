@@ -18,6 +18,7 @@ import {
 } from "../store/tenants.ts";
 import { createProductQueue } from "./product-queue.ts";
 import type { ReviewCore } from "./review-core.ts";
+import { createShadowRatingSyncCallbacks } from "./shadow-fence.ts";
 
 export const REVALIDATE_TAG_CHUNK_SIZE = 20;
 const MAX_DRAIN_PAGES = 5;
@@ -73,6 +74,11 @@ export interface RatingSyncServiceDeps {
     productId: string,
     confirmSend?: (db?: Db) => Promise<boolean>,
   ) => Promise<boolean | void>;
+  /** When enabled, fences all host metafield, Shop App sync, CDN purge, and revalidation writes through the shadow sink. */
+  readonly shadowMode?: boolean;
+  readonly shadowSinkUrl?: string;
+  readonly shadowFetch?: typeof fetch;
+  readonly shadowLog?: (line: string) => void;
 }
 
 export interface RatingSyncService {
@@ -191,7 +197,17 @@ function throttleRetryMs(error: unknown): number | null {
   return Math.min(300_000, Math.max(1_000, Math.ceil(ms)));
 }
 
-export function createRatingSyncService(deps: RatingSyncServiceDeps): RatingSyncService {
+export function createRatingSyncService(rawDeps: RatingSyncServiceDeps): RatingSyncService {
+  const deps: RatingSyncServiceDeps = rawDeps.shadowMode
+    ? {
+        ...rawDeps,
+        ...createShadowRatingSyncCallbacks({
+          ...(rawDeps.shadowSinkUrl ? { sinkUrl: rawDeps.shadowSinkUrl } : {}),
+          ...(rawDeps.shadowFetch ? { fetchImpl: rawDeps.shadowFetch } : {}),
+          ...(rawDeps.shadowLog ? { log: rawDeps.shadowLog } : {}),
+        }),
+      }
+    : rawDeps;
   const { pool, clock, core } = deps;
   const serialized = createProductQueue();
   const pendingDrains = new Map<string, { afterId: string; throughId: string }>();
