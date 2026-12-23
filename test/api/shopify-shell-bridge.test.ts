@@ -363,4 +363,256 @@ describe("Reviews dedicated Shopify shell S2S bridge", () => {
       await w.close();
     }
   });
+
+  it("handles order-event webhooks (paid, fulfilled, delivered, cancelled), enforces domain-reuse + inactive-shop guards, and rejects malformed payloads", async () => {
+    const w = await createWorld();
+    const appPool = await reviewsAppPool(w.pool);
+    try {
+      const config = parseRuntimeConfig(baseEnv);
+      const deps = composeReviewsApp(appPool, config, w.clock);
+      const app = createReviewsAppHandler(deps);
+      const nowMs = w.clock.now().getTime();
+
+      const tenantA = await ensureManagedShopifyTenant(
+        appPool,
+        "orders-alpha.myshopify.com",
+        w.clock.now(),
+      );
+      expect(tenantA).toBeTruthy();
+
+      // Rejects invalid topic and invalid JSON body.
+      expect(
+        (
+          await app(
+            signedBridgeRequest(
+              "order-event",
+              {
+                shopDomain: "orders-alpha.myshopify.com",
+                shopId: "5001",
+                topic: "orders/delete",
+                body: "{}",
+              },
+              { nowMs },
+            ),
+          )
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await app(
+            signedBridgeRequest(
+              "order-event",
+              {
+                shopDomain: "orders-alpha.myshopify.com",
+                shopId: "5001",
+                topic: "orders/paid",
+                body: "not-json",
+              },
+              { nowMs },
+            ),
+          )
+        ).status,
+      ).toBe(400);
+
+      // Unknown shop skips cleanly.
+      const unknownRes = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "unknown-orders.myshopify.com",
+            shopId: "9090",
+            topic: "orders/paid",
+            body: JSON.stringify({ id: 1, order_number: 1001, line_items: [] }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(unknownRes.status).toBe(200);
+      expect(await unknownRes.json()).toEqual({ status: "skipped_unknown_shop" });
+
+      // 1. orders/paid records order context + binds shopId -> '5001'.
+      const paidRes = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "orders/paid",
+            body: JSON.stringify({
+              id: 88001,
+              order_number: 1001,
+              email: "alice@example.com",
+              buyer_accepts_marketing: true,
+              customer: { id: 301, first_name: "Alice", email: "alice@example.com" },
+              line_items: [{ id: 11, product_id: 551, title: "Camp Mug" }],
+            }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(paidRes.status).toBe(200);
+      expect(await paidRes.json()).toEqual({
+        status: "accepted",
+        tenantId: tenantA,
+        orderId: "88001",
+      });
+
+      // Domain-reuse guard: different shopId claiming orders-alpha.myshopify.com must not reach tenantA.
+      const domainReuseRes = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "9999",
+            topic: "orders/cancelled",
+            body: JSON.stringify({ id: 88001, cancelled_at: "2026-12-23T19:00:00Z" }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(domainReuseRes.status).toBe(200);
+      expect(await domainReuseRes.json()).toEqual({ status: "skipped_unknown_shop" });
+
+      // Non-delivered fulfillments/update is ignored without scheduling.
+      const transitRes = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "fulfillments/update",
+            body: JSON.stringify({ order_id: 88001, shipment_status: "in_transit" }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(transitRes.status).toBe(200);
+      expect(await transitRes.json()).toEqual({ status: "ignored", tenantId: tenantA });
+
+      // Delivered fulfillments/update schedules a review request for order 88001.
+      const deliveredRes = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "fulfillments/update",
+            body: JSON.stringify({ order_id: 88001, shipment_status: "delivered" }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(deliveredRes.status).toBe(200);
+      expect(await deliveredRes.json()).toEqual({
+        status: "accepted",
+        tenantId: tenantA,
+        orderId: "88001",
+      });
+
+      const reqAfterDelivered = await withTenantTransaction(appPool, tenantA!, async (db) => {
+        const { rows } = await db.query<{ state: string }>(
+          "select state::text as state from request where tenant_id = $1 and order_id = '88001'",
+          [tenantA!],
+        );
+        return rows;
+      });
+      expect(reqAfterDelivered).toHaveLength(1);
+      expect(reqAfterDelivered[0]?.state).toBe("scheduled");
+
+      // 2. Standalone orders/fulfilled seeds the order context and schedules a fallback request,
+      //    then orders/cancelled exits it cleanly with order_cancelled.
+      const fulfilledRes = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "orders/fulfilled",
+            body: JSON.stringify({
+              id: 88002,
+              order_number: 1002,
+              fulfillment_status: "fulfilled",
+              email: "bob@example.com",
+              buyer_accepts_marketing: true,
+              customer: { id: 302, first_name: "Bob", email: "bob@example.com" },
+              line_items: [{ id: 12, product_id: 552, title: "Thermos" }],
+            }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(fulfilledRes.status).toBe(200);
+      expect(await fulfilledRes.json()).toEqual({
+        status: "accepted",
+        tenantId: tenantA,
+        orderId: "88002",
+      });
+
+      const cancelRes = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "orders/cancelled",
+            body: JSON.stringify({
+              id: 88002,
+              cancelled_at: "2026-12-23T20:00:00Z",
+              cancel_reason: "customer",
+            }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(cancelRes.status).toBe(200);
+      expect(await cancelRes.json()).toEqual({
+        status: "accepted",
+        tenantId: tenantA,
+        orderId: "88002",
+      });
+
+      const reqAfterCancel = await withTenantTransaction(appPool, tenantA!, async (db) => {
+        const { rows } = await db.query<{ state: string; exit_reason: string | null }>(
+          "select state::text as state, exit_reason from request where tenant_id = $1 and order_id = '88002'",
+          [tenantA!],
+        );
+        return rows;
+      });
+      expect(reqAfterCancel[0]?.state).toBe("not_requested");
+      expect(reqAfterCancel[0]?.exit_reason).toBe("order_cancelled");
+
+      // 3. Uninstalled tenant skips order events cleanly instead of throwing.
+      await app(
+        signedBridgeRequest(
+          "uninstall",
+          { shopDomain: "orders-alpha.myshopify.com", shopId: "5001" },
+          { nowMs },
+        ),
+      );
+      const afterUninstall = await app(
+        signedBridgeRequest(
+          "order-event",
+          {
+            shopDomain: "orders-alpha.myshopify.com",
+            shopId: "5001",
+            topic: "orders/paid",
+            body: JSON.stringify({
+              id: 88003,
+              order_number: 1003,
+              line_items: [{ id: 13, product_id: 553, title: "Kettle" }],
+            }),
+          },
+          { nowMs },
+        ),
+      );
+      expect(afterUninstall.status).toBe(200);
+      expect(await afterUninstall.json()).toEqual({
+        status: "skipped_inactive_shop",
+        tenantId: tenantA,
+      });
+    } finally {
+      await appPool.end();
+      await w.close();
+    }
+  });
 });
