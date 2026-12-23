@@ -23,6 +23,7 @@ import {
   postAdminGraphql,
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
+import { createShadowCouponProvider } from "./shadow-fence.ts";
 
 interface CouponInput {
   tenantId: string;
@@ -331,6 +332,10 @@ export function createIncentiveService(deps: {
   pool: pg.Pool;
   clock: Clock;
   couponProvider?: CouponProvider;
+  shadowMode?: boolean;
+  shadowSinkUrl?: string;
+  shadowFetch?: typeof fetch;
+  shadowLog?: (line: string) => void;
   getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
   onCouponIssued?: (event: {
     readonly tenantId: string;
@@ -341,13 +346,14 @@ export function createIncentiveService(deps: {
     readonly currencyCode: string | null;
   }) => void | Promise<void>;
 }) {
-  const {
-    pool,
-    clock,
-    couponProvider: provider = createMemoryCouponProvider(),
-    getEntitlements,
-    onCouponIssued,
-  } = deps;
+  const { pool, clock, getEntitlements, onCouponIssued } = deps;
+  const provider: CouponProvider = deps.shadowMode
+    ? createShadowCouponProvider({
+        ...(deps.shadowSinkUrl ? { sinkUrl: deps.shadowSinkUrl } : {}),
+        ...(deps.shadowFetch ? { fetchImpl: deps.shadowFetch } : {}),
+        ...(deps.shadowLog ? { log: deps.shadowLog } : {}),
+      })
+    : (deps.couponProvider ?? createMemoryCouponProvider());
   /** Per-(tenant, review) serialization tail so concurrent issuance calls never double-create remotely. */
   const reviewQueues = new Map<string, Promise<unknown>>();
   function serialized<T>(key: string, fn: () => Promise<T>): Promise<T> {

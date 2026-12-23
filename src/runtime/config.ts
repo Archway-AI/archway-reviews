@@ -19,6 +19,7 @@ import {
 import type { AiProviderConfig, AiProviderName } from "../service/ai-providers.ts";
 import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purge.ts";
 import { DEFAULT_ADMIN_API_VERSION, parseWebEndpoint } from "../service/host-rating-adapters.ts";
+import { parseShadowSinkUrl } from "../service/shadow-fence.ts";
 
 const MAX_PROXY_HOPS = 10;
 const STANDALONE_ADMIN_AUTH_ENV_KEYS = [
@@ -287,11 +288,30 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
         invalid("CDN_PURGE_PROVIDER");
     }
   }
+  function shadowBool(name: string): boolean {
+    const raw = env[name];
+    if (raw === undefined) return false;
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === "1" || normalized === "true") return true;
+    if (normalized === "0" || normalized === "false") return false;
+    invalid(name);
+  }
+  const shadowMode = shadowBool("REVIEWS_SHADOW_MODE");
+  const shadowSinkUrl =
+    env.REVIEWS_SHADOW_SINK_URL !== undefined
+      ? (parseShadowSinkUrl(required("REVIEWS_SHADOW_SINK_URL")) ??
+        invalid("REVIEWS_SHADOW_SINK_URL"))
+      : undefined;
   function mailConfig() {
     checkProviderKeys("MAIL_PROVIDER", MAIL_ENV_KEYS);
     switch (env.MAIL_PROVIDER) {
       case undefined:
         return undefined;
+      case "shadow_sink":
+        return {
+          provider: "shadow_sink" as const,
+          ...(shadowSinkUrl !== undefined ? { sinkUrl: shadowSinkUrl } : {}),
+        };
       case "resend":
         return { provider: "resend" as const, apiKey: credential("RESEND_API_KEY") };
       case "campaigns": {
@@ -641,10 +661,19 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   if (shopifyAdminSession && !shopify) invalid("SHOPIFY_ADMIN_SESSION_AUTH_ENABLED");
   if (!flag("ALLOW_IN_MEMORY_MEDIA") && !media && production)
     invalid("MEDIA_S3_* (or ALLOW_IN_MEMORY_MEDIA=true)");
+  const shopifyShellSecret =
+    env.REVIEWS_SHOPIFY_SHELL_SECRET !== undefined
+      ? secret("REVIEWS_SHOPIFY_SHELL_SECRET")
+      : undefined;
+  if (shopifyShellSecret && /\s/.test(shopifyShellSecret)) {
+    invalid("REVIEWS_SHOPIFY_SHELL_SECRET");
+  }
   const httpWorkers = number("HTTP_WORKERS", 1, 32);
   if (consoleS2s && httpWorkers > 1) invalid("CONSOLE_S2S_SECRET (requires HTTP_WORKERS=1)");
   if (production && env.ADMIN_HMAC_SECRET !== undefined && httpWorkers > 1)
     invalid("ADMIN_HMAC_SECRET (requires HTTP_WORKERS=1 in production)");
+  if (production && shopifyShellSecret && httpWorkers > 1)
+    invalid("REVIEWS_SHOPIFY_SHELL_SECRET (requires HTTP_WORKERS=1 in production)");
   const aiGenerationRateLimitPerMinute = number(
     "AI_GENERATION_RATE_LIMIT_PER_MINUTE",
     30,
@@ -665,6 +694,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     trustProxyHops: number("TRUST_PROXY_HOPS", 0, MAX_PROXY_HOPS, 0),
     mediaCacheMaxAgeSec: number("MEDIA_CACHE_MAX_AGE_SEC", 300, 3600, 0),
     shopifyApiVersion,
+    shadowMode,
+    ...(shadowSinkUrl !== undefined ? { shadowSinkUrl } : {}),
     ...(cdnPurge ? { cdnPurge } : {}),
     ...(storefrontRevalidate ? { storefrontRevalidate } : {}),
     ...(mail ? { mail } : {}),
@@ -676,6 +707,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       ? { sesWebhookSecret: secret("SES_WEBHOOK_SECRET") }
       : {}),
     ...(shopify ? { shopify } : {}),
+    ...(shopifyShellSecret ? { shopifyShellSecret } : {}),
     ...(shopifyAppRedirectUrl ? { shopifyAppRedirectUrl } : {}),
     ...(shopifyAdminSession ? { shopifyAdminSession } : {}),
     ...(commerce ? { commerce } : {}),
