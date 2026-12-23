@@ -241,6 +241,17 @@ export function columnValue(
   return present.length === 0 ? undefined : (present.map((c) => record[c]).find(Boolean) ?? "");
 }
 
+/** The status of a row. If an export has two status columns, the one that holds it back counts. */
+export function statusValue(
+  record: Readonly<Record<string, string | undefined>>,
+  ...columns: readonly string[]
+): string | undefined {
+  const heldBack = columns.find(
+    (column) => record[column] && normalizeStatus(record[column]) !== "published",
+  );
+  return heldBack ? record[heldBack] : columnValue(record, ...columns);
+}
+
 /**
  * An export without a status column holds published reviews. An empty status or one we do not know
  * waits for moderation, because a published row goes live without it.
@@ -285,7 +296,7 @@ export const normalizeJudgemeRecord: CsvRecordNormalizer = (r) => {
     submittedAt: parseDateSafe(r.review_date || r.date),
     authorName: r.reviewer_name || r.name || null,
     authorEmail: r.reviewer_email || r.email || null,
-    sourceStatus: normalizeStatus(columnValue(r, "status", "curated")),
+    sourceStatus: normalizeStatus(statusValue(r, "status", "curated")),
     replyBody: r.reply || null,
     replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
     replyIsPublic: true,
@@ -323,7 +334,7 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = (r) => {
     replyBody: r.reply || null,
     replyDate:
       r.replydatecreated || r.replydate ? parseDateSafe(r.replydatecreated || r.replydate) : null,
-    replyIsPublic: isPublicReply(columnValue(r, "replyispublic")),
+    replyIsPublic: isPublicReply(columnValue(r, "replyispublic", "reply_is_public")),
     imageUrls: parseUrls(r.imageurls || r.image_urls),
     vendorVerifiedClaim: (r.isverifiedbuyer ?? "").toLowerCase() === "true",
   };
@@ -469,7 +480,7 @@ const YOTPO_SITE_REVIEWS_PRODUCT_ID = "yotpo_site_reviews";
 export const normalizeYotpoRecord: CsvRecordNormalizer = (r) => {
   const productId = r.product_id || "";
   const published = columnValue(r, "published");
-  const reviewStatus = columnValue(r, "review_status", "status");
+  const reviewStatus = statusValue(r, "review_status", "status");
   const statusDecides =
     !published || (!!reviewStatus && normalizeStatus(reviewStatus) !== "published");
   const status = statusDecides

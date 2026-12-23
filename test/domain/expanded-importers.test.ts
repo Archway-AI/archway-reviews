@@ -338,6 +338,21 @@ describe("a status or reply setting that is not clear", () => {
   });
 
   it.each([
+    ["Judge.me", parseJudgemeCsv, "body,rating,status,curated"],
+    ["Junip", parseJunipCsv, "body,rating,state,status"],
+    ["Klaviyo", parseKlaviyoCsv, "content,rating,state,status"],
+  ])("holds a %s review back when one of two status columns does", (_app, parse, header) => {
+    expect(parse(`${header}\nBad,1,published,spam\n`)[0]?.sourceStatus).toBe("hidden");
+    expect(parse(`${header}\nBad,1,rejected,published\n`)[0]?.sourceStatus).toBe("rejected");
+    expect(parse(`${header}\nGood,5,,published\n`)[0]?.sourceStatus).toBe("published");
+  });
+
+  it("reads Okendo's reply setting with spaces in its name too", () => {
+    const csv = "body,rating,reply,Reply Is Public\nGood,5,For the team,false\n";
+    expect(parseOkendoCsv(csv)[0]?.replyIsPublic).toBe(false);
+  });
+
+  it.each([
     ["true", "", "published"],
     ["1", "", "published"],
     ["true", "Approved", "published"],
