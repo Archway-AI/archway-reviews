@@ -102,7 +102,7 @@ const REPLY_OPTIONS = [
   { value: "with", label: "Replied" },
 ];
 
-const opensToReply = (item: AdminDecidedReview): boolean =>
+const opensToReply = (item: AdminDecidedReviewPage["items"][number]): boolean =>
   item.state === "published" && item.replyCount === 0;
 
 export function DecidedList(props: {
