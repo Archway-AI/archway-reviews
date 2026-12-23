@@ -11,9 +11,18 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type pg from "pg";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { IncentiveService } from "../service/incentives.ts";
+import {
+  extractCheckoutAttribution,
+  extractDeliveredOrderId,
+  extractOrderCreatedInput,
+  isCancelledOrderPayload,
+  isFulfilledOrderPayload,
+  isOrderPayload,
+} from "../service/order-webhook-payload.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
 import type { RatingSyncService } from "../service/rating-sync.ts";
 import type { RequestService } from "../service/requests.ts";
@@ -24,8 +33,18 @@ import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
 
 export const REVIEWS_SHOPIFY_SHELL_CONTEXT = "reviews-shopify-shell-v1";
 export const REVIEWS_SHOPIFY_SHELL_PREFIX = "/v1/host/shopify/shell";
+export const REVIEWS_SHOPIFY_SHELL_ORDER_TOPICS = [
+  "orders/create",
+  "orders/paid",
+  "orders/fulfilled",
+  "orders/cancelled",
+  "fulfillments/update",
+  "fulfillment_events/create",
+] as const;
+export type ReviewsShopifyShellOrderTopic = (typeof REVIEWS_SHOPIFY_SHELL_ORDER_TOPICS)[number];
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_ORDER_EVENT_BODY_BYTES = 256 * 1024;
 const TOLERANCE_SECONDS = 300;
 const MAX_NONCES = 50_000;
 const MAX_ORDERS = 10_000;
@@ -85,9 +104,9 @@ function respond(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: SECURITY_HEADERS });
 }
 
-async function readBoundedBytes(request: Request): Promise<Uint8Array | null> {
+async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array | null> {
   const declared = request.headers.get("content-length");
-  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > MAX_BODY_BYTES)) {
+  if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > maxBytes)) {
     return null;
   }
   if (!request.body) return new Uint8Array();
@@ -99,7 +118,7 @@ async function readBoundedBytes(request: Request): Promise<Uint8Array | null> {
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         await reader.cancel().catch(() => {});
         return null;
       }
@@ -109,6 +128,22 @@ async function readBoundedBytes(request: Request): Promise<Uint8Array | null> {
   } finally {
     reader.releaseLock();
   }
+}
+
+function isReviewsOrderTopic(raw: unknown): raw is ReviewsShopifyShellOrderTopic {
+  return (
+    typeof raw === "string" &&
+    (REVIEWS_SHOPIFY_SHELL_ORDER_TOPICS as readonly string[]).includes(raw)
+  );
+}
+
+function isTenantInactiveError(error: unknown): boolean {
+  return (
+    error instanceof ReviewError &&
+    error.code === "illegal_transition" &&
+    isRecord(error.detail) &&
+    error.detail.reason === "tenant_inactive"
+  );
 }
 
 function parseShopIdentity(body: Record<string, unknown>): {
@@ -206,7 +241,8 @@ export function createShopifyShellBridgeHandler(
       action !== "uninstall" &&
       action !== "redact-shop" &&
       action !== "redact-customer" &&
-      action !== "data-request"
+      action !== "data-request" &&
+      action !== "order-event"
     ) {
       return respond(404, { error: "not_found" });
     }
@@ -228,7 +264,10 @@ export function createShopifyShellBridgeHandler(
       return respond(401, { error: "stale_timestamp" });
     }
 
-    const rawBytes = await readBoundedBytes(request);
+    const rawBytes = await readBoundedBytes(
+      request,
+      action === "order-event" ? MAX_ORDER_EVENT_BODY_BYTES : MAX_BODY_BYTES,
+    );
     if (!rawBytes) return respond(413, { error: "payload_too_large" });
 
     const expected = signReviewsShopifyShellRequest(deps.secret, {
@@ -260,6 +299,82 @@ export function createShopifyShellBridgeHandler(
 
     const identity = parseShopIdentity(parsed);
     if (!identity) return respond(400, { error: "invalid_request" });
+
+    if (action === "order-event") {
+      const topic = parsed.topic;
+      if (!isReviewsOrderTopic(topic) || typeof parsed.body !== "string") {
+        return respond(400, { error: "invalid_request" });
+      }
+      let orderBody: unknown;
+      try {
+        orderBody = JSON.parse(parsed.body);
+      } catch {
+        return respond(400, { error: "invalid_order_body" });
+      }
+      if (!isRecord(orderBody)) {
+        return respond(400, { error: "invalid_order_body" });
+      }
+
+      const tenantId = await resolveTenantId(deps.pool, identity.shopId, identity.shopDomain);
+      if (!tenantId) return respond(200, { status: "skipped_unknown_shop" });
+      await bindShopIdIfDefault(deps.pool, tenantId, identity.shopId, deps.clock.now());
+
+      const isActive = await withTenantTransaction(deps.pool, tenantId, async (db) => {
+        const { rows } = await db.query<{ active: boolean }>(
+          "select uninstalled_at is null and redact_requested_at is null and redacted_at is null as active from tenant where id = $1",
+          [tenantId],
+        );
+        return rows[0]?.active === true;
+      });
+      if (!isActive) return respond(200, { status: "skipped_inactive_shop", tenantId });
+
+      try {
+        if (topic === "orders/create" || topic === "orders/paid") {
+          if (!isOrderPayload(orderBody)) return respond(200, { status: "ignored", tenantId });
+          const orderInput = extractOrderCreatedInput(orderBody);
+          await deps.requests.recordOrderCreated(tenantId, orderInput);
+          const attribution = extractCheckoutAttribution(orderBody, orderInput.orderId);
+          if (attribution) {
+            await deps.cro.recordOrderAttribution(tenantId, attribution);
+          }
+          return respond(200, { status: "accepted", tenantId, orderId: orderInput.orderId });
+        }
+
+        if (topic === "orders/fulfilled") {
+          if (!isFulfilledOrderPayload(orderBody)) {
+            return respond(200, { status: "ignored", tenantId });
+          }
+          const orderId = String(orderBody.id);
+          // Seed the order context idempotently when Shopify sends the full order payload so orders
+          // placed right before Reviews was turned on still schedule review requests on fulfillment.
+          if (isOrderPayload(orderBody)) {
+            const orderInput = extractOrderCreatedInput(orderBody);
+            await deps.requests.recordOrderCreated(tenantId, orderInput);
+          }
+          await deps.requests.handleOrderFulfilled(tenantId, orderId);
+          return respond(200, { status: "accepted", tenantId, orderId });
+        }
+
+        if (topic === "orders/cancelled") {
+          if (!isCancelledOrderPayload(orderBody)) {
+            return respond(200, { status: "ignored", tenantId });
+          }
+          const orderId = String(orderBody.id);
+          await deps.requests.handleOrderCancelled(tenantId, orderId);
+          return respond(200, { status: "accepted", tenantId, orderId });
+        }
+
+        const orderId = extractDeliveredOrderId(topic, orderBody);
+        if (!orderId) return respond(200, { status: "ignored", tenantId });
+        await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
+        return respond(200, { status: "accepted", tenantId, orderId });
+      } catch (error) {
+        if (isTenantInactiveError(error)) {
+          return respond(200, { status: "skipped_inactive_shop", tenantId });
+        }
+        throw error;
+      }
+    }
 
     if (action === "uninstall") {
       const tenantId = await resolveTenantId(deps.pool, identity.shopId, identity.shopDomain);
