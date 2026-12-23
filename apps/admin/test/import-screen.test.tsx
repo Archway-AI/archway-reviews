@@ -558,6 +558,14 @@ describe("the import screen", () => {
         "Rows 3 to 5 of the file. All of them are published.",
       ],
     ]);
+    const useless = report({ created: 0, publishedOnImport: 0, unmapped: 1 }).counts;
+    expect(listed({ ...piece(4), counts: useless })).toEqual([
+      [
+        "Nothing imported",
+        "No reviews were imported from Okendo",
+        "Row 5 of the file. Nothing there could be used.",
+      ],
+    ]);
     expect(listed(piece(2, "failed"), piece(0))).toEqual([
       [
         "Not finished",

@@ -182,21 +182,26 @@ function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
       tone: "warn",
       status: "Not finished",
     };
+  // The log lists only the newest imports, so the first parts of a long file can be missing here.
+  const firstRow = (batch.part?.offset ?? 0) + 1;
+  const lastRow = rowsIn.toLocaleString("en-US");
+  const rows =
+    firstRow === 1
+      ? ""
+      : firstRow === rowsIn
+        ? `Row ${lastRow} of the file. `
+        : `Rows ${firstRow.toLocaleString("en-US")} to ${lastRow} of the file. `;
   if (created + merged === 0)
     return {
       ...entry,
-      detail:
-        total === 0
+      detail: rows
+        ? `${rows}Nothing there could be used.`
+        : total === 0
           ? "No reviews were found in the file."
           : "None of the rows in the file could be used.",
       tone: "warn",
       status: "Nothing imported",
     };
-  // The log lists only the newest imports, so the first parts of a long file can be missing here.
-  const rows =
-    batch.part && batch.part.offset > 0
-      ? `Rows ${(batch.part.offset + 1).toLocaleString("en-US")} to ${rowsIn.toLocaleString("en-US")} of the file. `
-      : "";
   return { ...entry, detail: `${rows}${summary}`, tone: "ok", status: "Done" };
 }
 
