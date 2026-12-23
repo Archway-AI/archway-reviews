@@ -43,8 +43,8 @@ const jpeg = (width: number) =>
 const picture = (n: number) => `https://pictures.example.com/${n}.jpg`;
 const HEADER =
   "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,picture_urls,curated";
-const row = (body: string, pictures: readonly string[], curated = "ok") =>
-  `T,${body},5,2026-12-01 10:00:00 UTC,Ada,${body}@example.com,p1,"${pictures.join(",")}",${curated}`;
+const row = (body: string, pictures: readonly string[], curated = "ok", product = "p1") =>
+  `T,${body},5,2026-12-01 10:00:00 UTC,Ada,${body}@example.com,${product},"${pictures.join(",")}",${curated}`;
 const file = (...rows: string[]) => [HEADER, ...rows].join("\n");
 
 describe("pictures of imported reviews", () => {
@@ -64,7 +64,8 @@ describe("pictures of imported reviews", () => {
       pool: w.pool,
       clock: w.clock,
       keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
-      resolveProductId: ({ productId }: { productId: string | null }) => productId,
+      resolveProductId: ({ productId }: { productId: string | null }) =>
+        productId === "unknown" ? null : productId,
     };
     const pictures = (startFetchesForMs?: number) =>
       createImportPictures({
@@ -180,6 +181,27 @@ describe("pictures of imported reviews", () => {
     const payload = file(row("many", [1, 2, 3, 4, 5, 6, 7].map(picture)));
     await s.import(payload);
     expect(await s.copy(payload)).toEqual({ next: null, added: 4, refused: 1, failed: 2 });
+  });
+
+  it("counts what a review cannot hold once, also next to pictures it had before", async () => {
+    const s = await setup("pictures-room.example.com");
+    await s.import(file(row("full", [])));
+    expect(await s.copy(file(row("full", [1, 2, 3].map(picture))))).toMatchObject({ added: 3 });
+
+    const more = file(row("full", [4, 5, 6, 7, 8, 9].map(picture)));
+    expect(await s.copy(more)).toEqual({ next: null, added: 2, refused: 0, failed: 4 });
+    expect(await s.copy(more)).toEqual({ next: null, added: 0, refused: 0, failed: 0 });
+    expect(s.deleted).toHaveLength(3);
+  });
+
+  it("does not give a review of the store the pictures of a product it does not know", async () => {
+    const s = await setup("pictures-unknown.example.com");
+    await s.import(file(row("same", [], "ok", "")));
+    expect(await s.copy(file(row("same", [picture(1)], "ok", "unknown")))).toMatchObject({
+      added: 0,
+    });
+    expect(s.fetched).toEqual([]);
+    expect(await s.copy(file(row("same", [picture(1)], "ok", "")))).toMatchObject({ added: 1 });
   });
 
   it("gives an erased review no picture, also when it is erased meanwhile", async () => {

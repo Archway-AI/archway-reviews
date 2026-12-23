@@ -33,22 +33,26 @@ export async function copyPictures(
   for (const part of splitCsv(text, PICTURE_PART_ROWS, PICTURE_PART_BYTES)) {
     for (let from: number | null = 0, tries = 1; from !== null;) {
       signal.throwIfAborted();
+      let report: ImportPicturesReport;
       try {
-        const report = await send(part, from);
-        sum = {
-          added: sum.added + report.added,
-          refused: sum.refused + report.refused,
-          failed: sum.failed + report.failed,
-        };
-        from = report.next;
-        tries = 1;
+        report = await send(part, from);
       } catch (error) {
+        signal.throwIfAborted();
         if (error instanceof ReviewsAdminApiError && error.status === 404)
           return { ...sum, ended: "unsupported" };
         if (++tries > TRIES) return { ...sum, ended: "stopped" };
         await pause(RETRY_MS, signal);
         continue;
       }
+      signal.throwIfAborted();
+      sum = {
+        added: sum.added + report.added,
+        refused: sum.refused + report.refused,
+        failed: sum.failed + report.failed,
+      };
+      if (report.next !== null && report.next <= from) return { ...sum, ended: "stopped" };
+      from = report.next;
+      tries = 1;
       if (sum.added === 0 && sum.refused >= GIVE_UP_AFTER_REFUSED)
         return { ...sum, ended: "refused" };
       onProgress(done + (from ?? part.rows), sum.added);

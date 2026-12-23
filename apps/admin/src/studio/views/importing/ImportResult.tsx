@@ -23,15 +23,11 @@ function describePictures(
       : [];
   const { added, refused, failed, ended } = pictures;
   if (ended === "unsupported")
-    return total > 0
-      ? [
-          `${count(total, "picture was", "pictures were")} not copied. The server needs its next release for that.`,
-        ]
-      : [];
+    return ["Pictures in this file were not copied. The server needs its next release for that."];
   return [
     added > 0 ? `${count(added, "picture was", "pictures were")} copied.` : null,
     ended === "refused"
-      ? `${vendor} does not hand over its pictures to us, so none were copied.`
+      ? `${vendor} does not hand over its pictures, so copying stopped. Import the same file again to try once more.`
       : refused > 0
         ? `${vendor} refused ${count(refused, "picture", "pictures")}.`
         : null,
@@ -43,6 +39,10 @@ function describePictures(
       : null,
   ].filter((note) => note !== null);
 }
+
+/** False when a second run of the same file has something to say about its pictures. */
+export const gotEverything = (pictures: NonNullable<ImportOutcome["pictures"]>): boolean =>
+  pictures.ended === "done" && pictures.refused === 0 && pictures.failed === 0;
 
 /** What happened to every row, in words, leaving out whatever did not happen. */
 export function describeImport(
@@ -57,10 +57,13 @@ export function describeImport(
   const { created, publishedOnImport: published, queuedForModeration: waiting } = counts;
   const unread = rowsInFile === null ? 0 : Math.max(0, rowsInFile - counts.total);
   const onlyPictures = created === 0 && counts.merged > 0 && (pictures?.added ?? 0) > 0;
+  const allPictures = pictures !== null && gotEverything(pictures);
   const summary =
     created === 0
       ? onlyPictures
-        ? "The reviews were already here. Now their pictures are too."
+        ? allPictures
+          ? "The reviews were already here. Now their pictures are too."
+          : "The reviews were already here. Now some of their pictures are too."
         : counts.merged > 0
           ? "These reviews were already here. Nothing was added twice."
           : "None of the rows could be used. The reasons are below."
@@ -214,6 +217,11 @@ export function ImportResult(props: {
               onClick={props.onSeePublished}
             >
               See published reviews
+            </Button>
+          ) : null}
+          {counts.created === 0 && counts.merged > 0 ? (
+            <Button variant="secondary" onClick={props.onSeeQueue}>
+              See waiting reviews
             </Button>
           ) : null}
           <Button variant="secondary" onClick={props.onAgain}>

@@ -437,8 +437,38 @@ describe("the import screen", () => {
     );
   });
 
+  it("says why a second run of the same file brought no pictures, or only some", async () => {
+    const copy = vi.fn<ReviewsAdminClient["copyImportPictures"]>();
+    const { root } = open(() => Promise.reject(ALREADY_IN), copy);
+    const notes = () =>
+      [...root.querySelectorAll("[data-import-notes] li")].map((li) => li.textContent);
+    const runAgain = async () => {
+      await addFile(root, OKENDO);
+      await click(root, "Run import");
+      await settle();
+    };
+
+    copy.mockImplementationOnce(olderServer);
+    await runAgain();
+    expect(byText(root, "h2", "Nothing new to import")).toBeTruthy();
+    expect(notes()).toEqual([
+      "Pictures in this file were not copied. The server needs its next release for that.",
+    ]);
+    expect(byText(root, "button", "See waiting reviews")).toBeTruthy();
+
+    await click(root, "Import another file");
+    copy.mockResolvedValueOnce({ ...NO_PICTURES, added: 1, failed: 1 });
+    await runAgain();
+    expect(root.textContent).toContain("Now some of their pictures are too.");
+  });
+
   it("stops asking for pictures when the other app hands over none", async () => {
-    const refuse = vi.fn(async () => ({ next: 5, added: 0, refused: 12, failed: 0 }));
+    const refuse = vi.fn(async (_: unknown, from: number) => ({
+      next: from + 5,
+      added: 0,
+      refused: 12,
+      failed: 0,
+    }));
     const signal = new AbortController().signal;
     expect(await copyPictures(OKENDO, refuse, () => {}, signal)).toMatchObject({
       ended: "refused",
@@ -447,6 +477,25 @@ describe("the import screen", () => {
     expect(await copyPictures(OKENDO, olderServer, () => {}, signal)).toMatchObject({
       ended: "unsupported",
     });
+  });
+
+  it("stops when the server does not get ahead", async () => {
+    const stuck = vi.fn(async () => ({ next: 0, added: 1, refused: 0, failed: 0 }));
+    const signal = new AbortController().signal;
+    expect(await copyPictures(OKENDO, stuck, () => {}, signal)).toMatchObject({ ended: "stopped" });
+    expect(stuck).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["answers", async () => NO_PICTURES],
+    ["fails", olderServer],
+  ])("does not finish when the person signs out while the last request %s", async (_, answer) => {
+    const run = new AbortController();
+    const send = async () => {
+      run.abort();
+      return answer();
+    };
+    await expect(copyPictures(OKENDO, send, () => {}, run.signal)).rejects.toThrow();
   });
 
   it("explains a file that was imported before", () => {

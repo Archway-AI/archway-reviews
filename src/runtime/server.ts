@@ -180,7 +180,11 @@ function isLargeBodyRoute(pathname: string): boolean {
   let end = pathname.length;
   while (end > 1 && pathname[end - 1] === "/") end--;
   const normalizedPath = pathname.slice(0, end);
-  return normalizedPath === "/v1/mcp" || normalizedPath === "/v1/admin/imports";
+  return (
+    normalizedPath === "/v1/mcp" ||
+    normalizedPath === "/v1/admin/imports" ||
+    normalizedPath === "/v1/admin/imports/pictures"
+  );
 }
 
 const BEARER_JWT = /^Bearer +[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/i;

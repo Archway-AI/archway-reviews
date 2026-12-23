@@ -27,8 +27,8 @@ import { discardMediaBlob, type DeleteMediaBlob } from "./media-storage.ts";
 
 /** Pictures fetched at once. Each can take 10 MB of memory. */
 const PICTURES_AT_ONCE = 6;
-/** No new fetch starts after this, so the answer is there before the Studio's 15 seconds end. */
-const START_FETCHES_FOR_MS = 6_000;
+/** No new fetch starts this long after the request came in. The Studio waits 15 seconds. */
+const START_FETCHES_FOR_MS = 5_000;
 /** The longest a single fetch may take, for the same reason. */
 export const PICTURE_FETCH_TIMEOUT_MS = 5_000;
 const REFUSED = new Set(["401", "403", "429", "451"]);
@@ -105,11 +105,14 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
       const { body } = content.value;
       const author = { ...row, authorName: name.value };
       // Without a name or an address the key holds the row number, which differs between parts.
-      const named = Boolean(author.authorEmail?.trim() || author.authorName?.trim());
+      // Without a product it would be the key of a review of the store.
+      const hasKey =
+        Boolean(author.authorEmail?.trim() || author.authorName?.trim()) &&
+        (row.subjectKind !== "product" || productId !== null);
       rows.push({
         index,
         ref: row.sourceId ? { source: row.source, sourceId: row.sourceId } : null,
-        keys: named
+        keys: hasKey
           ? importKeyWindow(
               keyring,
               tenantId,
@@ -167,6 +170,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
   /** Attaches what was fetched, and drops what the review has already or cannot hold. */
   async function attach(tenantId: string, reviewId: string, pictures: readonly ImportedMedia[]) {
     const kept = new Set<string>();
+    let noRoom = 0;
     try {
       await withTenantTransaction(pool, tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
@@ -188,8 +192,11 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         const published = review.state === "published";
         for (const picture of pictures) {
           if (known.has(picture.sha256)) continue;
-          if (have.rows.length + kept.size >= MAX_IMAGES_PER_REVIEW) break;
           known.add(picture.sha256);
+          if (have.rows.length + kept.size >= MAX_IMAGES_PER_REVIEW) {
+            noRoom++;
+            continue;
+          }
           await insertSanitizedMedia(db, {
             ...picture,
             tenantId,
@@ -219,11 +226,12 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         if (!kept.has(storageKey)) await discardMediaBlob(deps, tenantId, storageKey);
       }
     }
-    return kept.size;
+    return { added: kept.size, noRoom };
   }
 
   return {
     async copyPictures(tenantId, input) {
+      const startedAt = performance.now();
       await withTenantTransaction(pool, tenantId, (db) => assertTenantActive(db, tenantId));
       const rows = await readRows(tenantId, input);
       if (rows.length === 0) return { next: null, added: 0, refused: 0, failed: 0 };
@@ -237,7 +245,6 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
       });
 
       const report = { added: 0, refused: 0, failed: 0 };
-      const startedAt = performance.now();
       let at = 0;
       while (at < work.length) {
         if (at > 0 && performance.now() - startedAt >= startFetchesForMs)
@@ -247,8 +254,8 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           const row = work[at]!;
           const missing = row.pictures < row.wanted.length ? row.wanted.length : 0;
           if (slice.length > 0 && held + missing > PICTURES_AT_ONCE) break;
-          report.failed += row.tooMany;
           if (missing === 0) continue;
+          report.failed += row.tooMany;
           held += missing;
           slice.push(row);
         }
@@ -275,7 +282,9 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           }
           if (pictures.length === 0) continue;
           try {
-            report.added += await attach(tenantId, id, pictures);
+            const { added, noRoom } = await attach(tenantId, id, pictures);
+            report.added += added;
+            report.failed += noRoom;
           } catch (error) {
             problem ??= { error };
           }

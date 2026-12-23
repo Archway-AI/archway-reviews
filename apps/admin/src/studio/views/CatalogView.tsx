@@ -59,7 +59,12 @@ import {
   inputClass,
   useStoreTime,
 } from "../ui.tsx";
-import { describeImport, ImportProgress, ImportResult } from "./importing/ImportResult.tsx";
+import {
+  describeImport,
+  gotEverything,
+  ImportProgress,
+  ImportResult,
+} from "./importing/ImportResult.tsx";
 import { importJobStore, useImportJob, type ImportOutcome } from "./importing/job.ts";
 import { countCsvRows, importedBefore, importParts, splitCsv } from "./importing/parts.ts";
 import { copyPictures } from "./importing/pictures.ts";
@@ -483,7 +488,8 @@ function ImportersTab() {
               signal,
             )
           : null;
-        if (ranBefore !== null && !pictures?.added) throw ranBefore;
+        if (ranBefore !== null && (!pictures || (pictures.added === 0 && gotEverything(pictures))))
+          throw ranBefore;
         const report = { ...imported, pictures };
         store.set({ status: "finished", ...file, report });
         return report;
