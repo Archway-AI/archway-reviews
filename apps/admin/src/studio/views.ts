@@ -1,5 +1,6 @@
 import type { StudioViews } from "./StudioApp.tsx";
 import { ActivityView } from "./views/ActivityView.tsx";
+import { AnalyticsView } from "./views/AnalyticsView.tsx";
 import { CatalogView } from "./views/CatalogView.tsx";
 import { CollectView } from "./views/CollectView.tsx";
 import { CroView } from "./views/CroView.tsx";
@@ -15,6 +16,7 @@ export const STUDIO_VIEWS: StudioViews = {
   collect: CollectView,
   cro: CroView,
   catalog: CatalogView,
+  analytics: AnalyticsView,
   activity: ActivityView,
   settings: SettingsView,
 };

@@ -7,12 +7,14 @@ import type { AdminAuthContext } from "../../src/api/admin-profile.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { createSyndicationFeedHandler } from "../../src/api/syndication-feed.ts";
 import type { Actor } from "../../src/domain/actor.ts";
+import type { ReviewAnalytics } from "../../src/domain/analytics.ts";
 import { ReviewError } from "../../src/domain/errors.ts";
 import { DEFAULT_PUBLISH_POLICY } from "../../src/domain/policy.ts";
 import { DEFAULT_REVIEWS_PROFILE } from "../../src/domain/reviews-profile.ts";
 import { signShopifySessionToken } from "../../src/domain/shopify-session-token.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import type { AnalyticsService } from "../../src/service/analytics.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { createSetupStatusService, type SetupStatus } from "../../src/service/setup-status.ts";
 import type { SyndicationChannelStatus } from "../../src/service/syndication-feed.ts";
@@ -65,14 +67,26 @@ function setup(actor: Actor | null = lead) {
   const listReviewReplies = vi.fn(async () => emptyReplyPage);
   const auditTimeline = vi.fn(async () => [{ kind: "revision", at: new Date(0), n: 1 }] as never);
   const setupStatus = vi.fn(async () => ({ tenantId }) as SetupStatus);
+  const analytics = vi.fn<AnalyticsService["analytics"]>(
+    async () => ({ range: "30d" }) as ReviewAnalytics,
+  );
   const handler = createAdminModerationHandler({
     core: { listDecidedReviews, decidedReview, listReviewReplies, auditTimeline } as never,
     requests: { healthCard: vi.fn() } as never,
     setupStatus: { setupStatus },
+    analytics: { analytics },
     authenticate: async () => (actor ? { tenantId, actor } : null),
   });
   const get = (path: string) => handler(new Request(APP + path));
-  return { get, listDecidedReviews, decidedReview, listReviewReplies, auditTimeline, setupStatus };
+  return {
+    get,
+    listDecidedReviews,
+    decidedReview,
+    listReviewReplies,
+    auditTimeline,
+    setupStatus,
+    analytics,
+  };
 }
 
 describe("GET /v1/admin/reviews", () => {
@@ -241,6 +255,7 @@ describe("person-only reads", () => {
     `/v1/admin/reviews/${reviewId}/replies`,
     `/v1/admin/reviews/${reviewId}/timeline`,
     "/v1/admin/setup",
+    "/v1/admin/analytics",
   ];
 
   it.each(paths)("refuses an agent at %s", async (path) => {
@@ -254,8 +269,21 @@ describe("person-only reads", () => {
       mocks.listReviewReplies,
       mocks.auditTimeline,
       mocks.setupStatus,
+      mocks.analytics,
     ])
       expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("reads analytics for the last 30 days unless another range is named", async () => {
+    const { get, analytics } = setup(moderator);
+    expect((await get("/v1/admin/analytics")).status).toBe(200);
+    expect((await get("/v1/admin/analytics?range=12m")).status).toBe(200);
+    expect(analytics.mock.calls).toEqual([
+      [tenantId, "30d"],
+      [tenantId, "12m"],
+    ]);
+    expect((await get("/v1/admin/analytics?range=7d")).status).toBe(400);
+    expect(analytics).toHaveBeenCalledTimes(2);
   });
 
   it.each(paths)("refuses an unauthenticated caller at %s", async (path) => {

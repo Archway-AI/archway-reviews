@@ -25,6 +25,7 @@ const ICONS: Readonly<Record<StudioRouteId, FrameIconName>> = {
   collect: "mail",
   cro: "chart",
   catalog: "route",
+  analytics: "trend",
   activity: "clock",
   settings: "gear",
 };
