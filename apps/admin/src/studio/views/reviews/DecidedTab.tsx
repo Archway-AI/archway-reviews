@@ -117,7 +117,7 @@ const SOURCE_LABELS: Readonly<Record<string, string>> = {
   import_reviewsio: "Imported from REVIEWS.io",
 };
 
-const opensToReply = (item: AdminDecidedReview): boolean =>
+const opensToReply = (item: AdminDecidedReviewPage["items"][number]): boolean =>
   item.state === "published" && item.replyCount === 0;
 
 export function DecidedList(props: {

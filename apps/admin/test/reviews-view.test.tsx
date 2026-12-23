@@ -296,6 +296,9 @@ describe("decided reviews", () => {
     expect(replied).toContain("Thank you!");
     expect(replied).toMatch(/>Open<\/button>/);
     expect(row({ replyCount: 0, latestReply: null })).toMatch(/>Reply<\/button>/);
+    expect(row({ replyCount: 0, latestReply: null })).toContain(
+      'aria-label="Reply to the review by ',
+    );
   });
 
   it("asks for published reviews first and passes every filter on", () => {
