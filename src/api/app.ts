@@ -1,6 +1,7 @@
 import type pg from "pg";
 import type { GetEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
+import type { CanonicalImportService } from "../service/canonical-import.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { ReviewsConfigService } from "../service/config-v1.ts";
@@ -22,6 +23,7 @@ import type { VideoProcessingService } from "../service/video-processing.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
 import { createAdminModerationHandler, jsonResponse } from "./admin-moderation.ts";
 import { createAdminProfileHandler, type AdminAuthContext } from "./admin-profile.ts";
+import { createCanonicalImportHandler } from "./canonical-import.ts";
 import {
   createAdminExperimentsHandler,
   createCheckoutBlocksHandler,
@@ -85,6 +87,8 @@ export interface ReviewsAppRouterDeps {
   readonly replies?: ReplyService;
   /** Enables `POST /v1/admin/imports`. */
   readonly importer?: ImportService;
+  /** Enables `POST /v1/import/canonical-ndjson` (`archway.migration.v1` backfill). */
+  readonly canonicalImporter?: CanonicalImportService;
   /** Enables `/v1/admin/product-groups*` and the public group rollup/reviews reads. */
   readonly productGroups?: ProductGroupService;
   /** Enables `GET /v1/admin/setup`. */
@@ -165,6 +169,7 @@ export function isAdminSurface(method: string, pathname: string): boolean {
   return (
     path.startsWith("/v1/admin/") ||
     path.startsWith("/v1/config/") ||
+    path === "/v1/import/canonical-ndjson" ||
     path === "/v1/mcp" ||
     path.startsWith("/v1/mcp/")
   );
@@ -333,6 +338,12 @@ export function createReviewsAppHandler(
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
     ...(deps.setupStatus ? { setupStatus: deps.setupStatus } : {}),
   });
+  const canonicalImport = deps.canonicalImporter
+    ? createCanonicalImportHandler({
+        canonicalImporter: deps.canonicalImporter,
+        authenticate: authenticateAdmin,
+      })
+    : null;
   const productGroups = deps.productGroups
     ? createProductGroupsHandler({
         pool: deps.pool,
@@ -519,6 +530,9 @@ export function createReviewsAppHandler(
         /^\/v1\/admin\/reviews\/[^/]+\/attributes$/.test(path))
     ) {
       return adminQaAndAi(request);
+    }
+    if (canonicalImport && path === "/v1/import/canonical-ndjson") {
+      return canonicalImport(request);
     }
     if (
       path === "/v1/admin/integrity" ||

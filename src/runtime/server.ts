@@ -51,6 +51,7 @@ import {
 } from "../domain/s2s-auth.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { createAiProviders, type AiFetch } from "../service/ai-providers.ts";
+import { createCanonicalImportService } from "../service/canonical-import.ts";
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
@@ -186,7 +187,11 @@ function isLargeBodyRoute(pathname: string): boolean {
   let end = pathname.length;
   while (end > 1 && pathname[end - 1] === "/") end--;
   const normalizedPath = pathname.slice(0, end);
-  return normalizedPath === "/v1/mcp" || normalizedPath === "/v1/admin/imports";
+  return (
+    normalizedPath === "/v1/mcp" ||
+    normalizedPath === "/v1/admin/imports" ||
+    normalizedPath === "/v1/import/canonical-ndjson"
+  );
 }
 
 const BEARER_JWT = /^Bearer +[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/i;
@@ -379,7 +384,7 @@ async function toRequest(
 function isPublicStorefrontRead(path: string): boolean {
   return (
     path.startsWith("/v1/public/") ||
-    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
+    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
       path,
     )
   );
@@ -1212,6 +1217,7 @@ export function composeReviewsApp(
     resolveProductId:
       adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
   });
+  const canonicalImporter = createCanonicalImportService({ ...common });
   const shopAppSync =
     shopify || adapters.resolveShopSession
       ? createShopAppSyncService({
@@ -1466,6 +1472,7 @@ export function composeReviewsApp(
     feed,
     replies,
     importer,
+    canonicalImporter,
     productGroups,
     syndicationFeed,
     setupStatus,
