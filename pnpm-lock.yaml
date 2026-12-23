@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@archwayai/host-kit':
-        specifier: 0.1.0
-        version: 0.1.0
+        specifier: 0.2.2
+        version: 0.2.2
       '@archwayai/sender-port':
-        specifier: 0.1.1
-        version: 0.1.1
+        specifier: 0.2.0
+        version: 0.2.0
       '@archwayai/workflow-kit':
         specifier: 0.1.0
         version: 0.1.0
@@ -94,8 +94,12 @@ packages:
     resolution: {integrity: sha512-FrcNcP2eCdbi3f8V2pd7MricB4K2jfZJn/y7Tj7KPjzC8+SpOEibj/0hZORiBqN20adQ8+f8Ib38j2U6uyiFhQ==}
     engines: {node: '>=24.11.0'}
 
-  '@archwayai/sender-port@0.1.1':
-    resolution: {integrity: sha512-1qBXZQurkEalgKksboSaNLR3a5DwGGtXsuEYeZ5KLGtqXE8SYdyMcj821rZHXh+hW0aKjdhu+bxd0nD4pHMNRg==}
+  '@archwayai/host-kit@0.2.2':
+    resolution: {integrity: sha512-kvPab9ive+OyL71qBFKv4vJUQAfMehFQDRtz6VJU/9PXsQw7cVl86NDR9qU25aMCN+JX9vScSSX3Ejvkt503PA==}
+    engines: {node: '>=24.11.0'}
+
+  '@archwayai/sender-port@0.2.0':
+    resolution: {integrity: sha512-7Jn40+8MevpVWZr2klkADL7OcpEQvNYEx4aAiCCpZ/5YvhyRZ30NBaTo4F/Z+d7BMdXXJy4YVEEX57xSaX6Pwg==}
     engines: {node: '>=24.11.0'}
 
   '@archwayai/ui@0.11.5':
@@ -2247,7 +2251,11 @@ snapshots:
     dependencies:
       '@shopify/shopify-api': 15.1.4
 
-  '@archwayai/sender-port@0.1.1': {}
+  '@archwayai/host-kit@0.2.2':
+    dependencies:
+      '@shopify/shopify-api': 15.1.4
+
+  '@archwayai/sender-port@0.2.0': {}
 
   '@archwayai/ui@0.11.5(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(lucide-react@0.577.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
