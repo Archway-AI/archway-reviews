@@ -86,7 +86,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
   },
 };
 
-/** The rail order: product routes, then the utility routes below the separator. */
+/** The menu order: product routes, then the utility routes. */
 export const PRIMARY_ROUTE_IDS = [
   "overview",
   "reviews",

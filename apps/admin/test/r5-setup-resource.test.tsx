@@ -198,7 +198,9 @@ describe("Finding 12: one setup resource for the whole Studio", () => {
     await settle();
     expect(probe.tenant).toBe("unverified");
     expect(probe.action?.blocked).toBe(true);
-    expect(container.querySelector("[data-finish-setup]")).toBeNull();
+    const menu = () => container.querySelector(".aui-frame__menu")?.textContent;
+    expect(menu()).toContain("Overview");
+    expect(menu()).not.toContain("Finish setup");
 
     expect(fetchImpl).toHaveBeenCalledOnce();
 
@@ -209,7 +211,7 @@ describe("Finding 12: one setup resource for the whole Studio", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(probe.tenant).toBe("verified");
     expect(probe.action?.blocked).toBe(false);
-    expect(container.querySelector("[data-finish-setup]")?.textContent).toContain("Finish setup");
+    expect(menu()).toContain("Finish setup");
     expect(container.textContent).toContain("2 steps left.");
     await act(async () => {
       expect(await probe.action?.run()).toBe("done");

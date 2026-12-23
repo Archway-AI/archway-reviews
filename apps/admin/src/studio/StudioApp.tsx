@@ -6,42 +6,11 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
-  Sidebar,
-  SidebarContent,
-  SidebarFooter,
-  SidebarHeader,
-  SidebarMenu,
-  SidebarMenuButton,
-  SidebarMenuItem,
-  SidebarProvider,
-  SidebarTrigger,
-  useSidebar,
 } from "@archwayai/ui";
 import { THEME_STORAGE_KEY } from "@archwayai/ui/persistence";
-import {
-  Activity,
-  AppWindow,
-  ArrowLeft,
-  ArrowUpRight,
-  BarChart3,
-  ChevronDown,
-  ChevronRight,
-  Home,
-  LayoutGrid,
-  ListChecks,
-  LogIn,
-  LogOut,
-  Mail,
-  MessageSquareText,
-  Moon,
-  Search,
-  Settings,
-  Share2,
-  Sun,
-} from "lucide-react";
+import { ArrowLeft, LogIn, Moon, Search, Sun } from "lucide-react";
 import {
   type ComponentType,
-  type MouseEvent,
   type ReactNode,
   createContext,
   useCallback,
@@ -69,9 +38,9 @@ import {
   studioHref,
 } from "./routes.ts";
 import {
-  type NavigateOptions,
   type Notice,
   RefreshBanner,
+  useLinkHandler,
   StudioProvider,
   type StudioRuntime,
   type TenantBinding,
@@ -79,13 +48,14 @@ import {
   useStudio,
   useTenant,
 } from "./runtime.tsx";
+import { useConsoleFrame } from "./console-frame.ts";
+import { ReviewsFrame } from "./ReviewsFrame.tsx";
 import type { StudioSession } from "./session.ts";
 import {
   type ManualSetupStep,
   applyConfirmation,
   type ConfirmationState,
   syncConfirmations,
-  type SetupProgress,
   setupProgress,
 } from "./setup.ts";
 
@@ -101,17 +71,6 @@ declare module "react" {
 export type StudioViews = Readonly<Record<StudioRouteId, ComponentType>>;
 
 export { SETUP_STATUS_KEY } from "./runtime.tsx";
-
-const ROUTE_ICONS: Readonly<Record<StudioRouteId, ComponentType<{ className?: string }>>> = {
-  overview: Home,
-  reviews: MessageSquareText,
-  widgets: LayoutGrid,
-  collect: Mail,
-  cro: BarChart3,
-  catalog: Share2,
-  activity: Activity,
-  settings: Settings,
-};
 
 /** Focus mode returns to the page it was opened from. */
 const FOCUS_BACK: Partial<Record<StudioRouteId, string>> = {
@@ -169,26 +128,6 @@ function ModeBadge({ session }: { readonly session: StudioSession }) {
   );
 }
 
-/** Intercepts plain left clicks on in-app links so navigation stays client-side. */
-function useLinkHandler(navigate: StudioRuntime["navigate"]) {
-  return useCallback(
-    (route: StudioRouteId, options?: NavigateOptions) => (event: MouseEvent<HTMLAnchorElement>) => {
-      if (
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.shiftKey ||
-        event.altKey
-      )
-        return;
-      event.preventDefault();
-      navigate(route, options);
-    },
-    [navigate],
-  );
-}
-
 /**
  * The active store is bound to the authenticated API context, so it is plain text, never a switcher.
  * Live sessions show the store the authenticated setup payload names.
@@ -207,25 +146,6 @@ function StoreLabel() {
 }
 
 const AuthContext = createContext<StudioAuth | null>(null);
-
-function SignOutButton() {
-  const auth = useContext(AuthContext);
-  const status = useAuthStatus(auth);
-  if (!auth?.oidc || status !== "signed-in") return null;
-  return (
-    <Button
-      size="sm"
-      variant="ghost"
-      data-sign-out=""
-      aria-label="Sign out"
-      className="ml-auto shrink-0"
-      onClick={() => auth.signOut()}
-    >
-      <LogOut aria-hidden="true" className="size-4" />
-      <span className="archway-shell__label">Sign out</span>
-    </Button>
-  );
-}
 
 interface Command {
   readonly id: string;
@@ -414,267 +334,6 @@ function QuickJumpButton({ onOpen }: { readonly onOpen: () => void }) {
   );
 }
 
-function RailLink(props: {
-  readonly route: StudioRouteId;
-  readonly active: boolean;
-  readonly count?: number | null;
-  readonly indent?: boolean;
-}) {
-  const { session, location, navigate } = useStudio();
-  const { setOpenMobile } = useSidebar();
-  const onClick = useLinkHandler((route, options) => {
-    setOpenMobile(false);
-    navigate(route, options);
-  });
-  const def = STUDIO_ROUTES[props.route];
-  const Icon = ROUTE_ICONS[props.route];
-  return (
-    <SidebarMenuItem>
-      <SidebarMenuButton asChild isActive={props.active} tooltip={def.label}>
-        <a
-          href={studioHref(props.route, {
-            embedded: location.embedded,
-            basePath: session.basePath ?? "",
-          })}
-          aria-current={props.active ? "page" : undefined}
-          data-rail-route={props.route}
-          onClick={onClick(props.route)}
-          className={props.indent ? "pl-4" : undefined}
-        >
-          <Icon className="size-4 shrink-0" aria-hidden="true" />
-          <span className="archway-shell__label min-w-0 flex-1 truncate">{def.label}</span>
-          {typeof props.count === "number" && props.count > 0 ? (
-            <span
-              data-rail-count=""
-              className="archway-shell__rail-hidden text-xs tabular-nums text-ds-muted"
-            >
-              {props.count}
-            </span>
-          ) : null}
-        </a>
-      </SidebarMenuButton>
-    </SidebarMenuItem>
-  );
-}
-
-function FinishSetupCue({ progress }: { readonly progress: SetupProgress | null }) {
-  const { navigate } = useStudio();
-  const { setOpenMobile } = useSidebar();
-  if (!progress || progress.complete) return null;
-  return (
-    <SidebarMenuItem>
-      <SidebarMenuButton
-        data-finish-setup=""
-        tooltip="Finish setup"
-        onClick={() => {
-          setOpenMobile(false);
-          navigate("settings", { tab: "setup" });
-        }}
-      >
-        <ListChecks className="size-4 shrink-0 text-ds-accent" aria-hidden="true" />
-        <span className="archway-shell__label min-w-0 flex-1 truncate">
-          Finish setup ({progress.completed}/{progress.total})
-        </span>
-      </SidebarMenuButton>
-    </SidebarMenuItem>
-  );
-}
-
-function ExternalRailLink(props: {
-  readonly href: string;
-  readonly label: string;
-  readonly icon: ComponentType<{ className?: string }>;
-  readonly peer?: string;
-}) {
-  const Icon = props.icon;
-  return (
-    <SidebarMenuItem>
-      <SidebarMenuButton asChild tooltip={props.label}>
-        <a
-          href={props.href}
-          rel="noopener"
-          {...(props.peer ? { "data-peer-app": props.peer } : {})}
-        >
-          <Icon className="size-4 shrink-0" aria-hidden="true" />
-          <span className="archway-shell__label min-w-0 flex-1 truncate">{props.label}</span>
-          {props.peer ? (
-            <ChevronRight
-              className="archway-shell__rail-hidden size-3.5 text-ds-dim"
-              aria-hidden="true"
-            />
-          ) : null}
-        </a>
-      </SidebarMenuButton>
-    </SidebarMenuItem>
-  );
-}
-
-export function StudioRail(props: {
-  readonly progress: SetupProgress | null;
-  readonly pendingCount: number | null;
-}) {
-  const { session, location } = useStudio();
-  const multiApp = session.peerApps.length > 0;
-  const reviewsLinks = PRIMARY_ROUTE_IDS.map((route) => (
-    <RailLink
-      key={route}
-      route={route}
-      active={location.route === route}
-      count={route === "reviews" ? props.pendingCount : null}
-      indent={multiApp}
-    />
-  ));
-  return (
-    <Sidebar>
-      <SidebarHeader>
-        <span className="archway-shell__label truncate text-xs font-medium tracking-wide text-ds-muted uppercase">
-          {multiApp ? "Archway" : "Reviews"}
-        </span>
-      </SidebarHeader>
-      <SidebarContent>
-        <nav
-          aria-label="Studio"
-          data-rail={multiApp ? "multi-app" : "single-app"}
-          className="min-w-0"
-        >
-          <SidebarMenu>
-            {multiApp && session.consoleUrl ? (
-              <ExternalRailLink href={session.consoleUrl} label="Home" icon={Home} />
-            ) : null}
-            {multiApp ? (
-              <li className="min-w-0" data-rail-group="reviews">
-                <span className="archway-shell__label flex items-center gap-1.5 px-2.5 pt-2 pb-1 text-xs font-semibold text-ds-foreground">
-                  <ChevronDown className="size-3.5" aria-hidden="true" />
-                  Reviews
-                </span>
-                <ul className="archway-shell__menu">
-                  {reviewsLinks}
-                  <FinishSetupCue progress={props.progress} />
-                </ul>
-              </li>
-            ) : (
-              <>
-                {reviewsLinks}
-                <FinishSetupCue progress={props.progress} />
-              </>
-            )}
-            {multiApp
-              ? session.peerApps.map((app) => (
-                  <ExternalRailLink
-                    key={app.id}
-                    href={app.href}
-                    label={app.label}
-                    icon={AppWindow}
-                    peer={app.id}
-                  />
-                ))
-              : null}
-            {multiApp && session.consoleUrl ? (
-              <ExternalRailLink
-                href={
-                  new URL(
-                    "apps",
-                    session.consoleUrl.endsWith("/")
-                      ? session.consoleUrl
-                      : `${session.consoleUrl}/`,
-                  ).href
-                }
-                label="Apps"
-                icon={LayoutGrid}
-              />
-            ) : null}
-          </SidebarMenu>
-          <div role="separator" className="mx-2.5 my-2 border-t border-ds-line" />
-          <SidebarMenu>
-            {UTILITY_ROUTE_IDS.map((route) => (
-              <RailLink key={route} route={route} active={location.route === route} />
-            ))}
-          </SidebarMenu>
-        </nav>
-      </SidebarContent>
-      <SidebarFooter>
-        <div data-operator="" className="flex min-w-0 items-center gap-2 px-1 py-1">
-          <span
-            aria-hidden="true"
-            className="grid size-7 shrink-0 place-items-center rounded-full bg-ds-accent-soft text-xs font-semibold text-ds-accent"
-          >
-            {session.operator.initials}
-          </span>
-          <span className="archway-shell__label min-w-0 truncate text-sm text-ds-foreground">
-            {session.operator.name}
-          </span>
-          <SignOutButton />
-        </div>
-      </SidebarFooter>
-    </Sidebar>
-  );
-}
-
-function Breadcrumb({ location }: { readonly location: StudioLocation }) {
-  const def = STUDIO_ROUTES[location.route];
-  return (
-    <nav aria-label="Breadcrumb" className="hidden min-w-0 md:block">
-      <ol className="flex min-w-0 items-center gap-1.5 text-sm">
-        <li className="text-ds-muted">Reviews</li>
-        <li aria-hidden="true" className="text-ds-dim">
-          /
-        </li>
-        <li
-          aria-current="page"
-          data-breadcrumb={location.route}
-          className="truncate font-medium text-ds-foreground"
-        >
-          {def.label}
-        </li>
-      </ol>
-    </nav>
-  );
-}
-
-function StandaloneHeader(props: { readonly onOpenCommands: () => void }) {
-  const { session, location, setFocus } = useStudio();
-  const back = location.focus ? FOCUS_BACK[location.route] : undefined;
-  return (
-    <header className="archway-shell__header" data-studio-header="standalone">
-      <div className="archway-shell__header-left">
-        {back ? (
-          <Button size="sm" variant="ghost" data-focus-back="" onClick={() => setFocus(false)}>
-            <ArrowLeft aria-hidden="true" className="size-4" />
-            {back}
-          </Button>
-        ) : (
-          <>
-            <SidebarTrigger aria-label="Toggle sidebar" />
-            <span className="hidden shrink-0 sm:inline-flex" aria-hidden="true">
-              <ArchwayMark />
-            </span>
-            <StoreLabel />
-            <span aria-hidden="true" className="hidden text-ds-dim md:inline">
-              ·
-            </span>
-            <Breadcrumb location={location} />
-          </>
-        )}
-      </div>
-      <div className="archway-shell__header-right">
-        <ModeBadge session={session} />
-        <QuickJumpButton onOpen={props.onOpenCommands} />
-        {session.consoleUrl ? (
-          <a
-            href={session.consoleUrl}
-            className="hidden items-center gap-1 rounded-ds-sm px-2 py-1 text-sm text-ds-muted hover:bg-ds-hover hover:text-ds-foreground lg:inline-flex"
-            data-console-link=""
-          >
-            Archway Console
-            <ArrowUpRight aria-hidden="true" className="size-3.5" />
-          </a>
-        ) : null}
-        <ThemeToggle />
-      </div>
-    </header>
-  );
-}
-
 export function EmbeddedNav() {
   const { session, location, navigate } = useStudio();
   const onClick = useLinkHandler(navigate);
@@ -794,7 +453,6 @@ function StudioFrame(props: {
   readonly dismiss: (id: number) => void;
 }) {
   const { session, location, setup, confirmedSteps } = useStudio();
-  const { setRail } = useSidebar();
   const [commandsOpen, setCommandsOpen] = useState(false);
   const setupData = setup.status === "ready" ? setup.data : null;
   const progress = setupData
@@ -802,10 +460,15 @@ function StudioFrame(props: {
     : null;
   const pendingCount = setupData ? setupData.counts.pendingModeration : null;
   const commands = useCommands(progress !== null && !progress.complete);
-
-  useEffect(() => {
-    if (location.focus) setRail(true);
-  }, [location.focus, setRail]);
+  const auth = useContext(AuthContext);
+  const authStatus = useAuthStatus(auth);
+  const [themeMode, toggleTheme] = useThemeMode();
+  const signedIn = auth?.oidc != null && authStatus === "signed-in";
+  const consoleFrame = useConsoleFrame({
+    consoleUrl: session.embedded ? null : session.consoleUrl,
+    token: signedIn ? auth.getAccessToken() : null,
+    basePath: session.basePath ?? "",
+  });
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -820,33 +483,62 @@ function StudioFrame(props: {
 
   const View = props.views[location.route];
   const openCommands = () => setCommandsOpen(true);
+  const page = (
+    <>
+      <RefreshBanner />
+      <View />
+    </>
+  );
+  const notices = <NoticeRegion notices={props.notices} dismiss={props.dismiss} />;
+  const dialog = (
+    <CommandDialog open={commandsOpen} onOpenChange={setCommandsOpen} commands={commands} />
+  );
+  if (!session.embedded)
+    return (
+      <>
+        <ReviewsFrame
+          console={consoleFrame}
+          host={setupData?.host.kind === "commerce" ? "archway" : "shopify"}
+          progress={progress}
+          pendingCount={pendingCount}
+          focusBackLabel={location.focus ? FOCUS_BACK[location.route] : undefined}
+          onOpenCommands={openCommands}
+          accountItems={[
+            {
+              label: themeMode === "dark" ? "Use light mode" : "Use dark mode",
+              onSelect: toggleTheme,
+            },
+            ...(signedIn ? [{ label: "Sign out", onSelect: () => auth.signOut() }] : []),
+          ]}
+        >
+          {session.mode === "sample" ? (
+            <p className="mb-4">
+              <ModeBadge session={session} />
+            </p>
+          ) : null}
+          {page}
+        </ReviewsFrame>
+        {dialog}
+        {notices}
+      </>
+    );
   return (
     <div
       className="archway-shell"
-      data-studio-mode={
-        session.shopifyEmbedded ? "shopify" : session.embedded ? "embedded" : "standalone"
-      }
-      data-embedded={session.embedded ? "true" : undefined}
+      data-studio-mode={session.shopifyEmbedded ? "shopify" : "embedded"}
+      data-embedded="true"
       data-focus={location.focus ? "true" : undefined}
-      {...(location.focus ? { "data-rail": "true" } : {})}
     >
       <a href="#studio-main" className="archway-shell__skip">
         Skip to main content
       </a>
-      {session.embedded ? null : <StudioRail progress={progress} pendingCount={pendingCount} />}
-      {session.embedded ? (
-        <UtilityHeader onOpenCommands={openCommands} />
-      ) : (
-        <StandaloneHeader onOpenCommands={openCommands} />
-      )}
+      <UtilityHeader onOpenCommands={openCommands} />
       <main id="studio-main" className="archway-shell__content min-w-0" data-route={location.route}>
-        {session.shopifyEmbedded ? <ShopifyNavMenu /> : null}
-        {session.embedded && !session.shopifyEmbedded ? <EmbeddedNav /> : null}
-        <RefreshBanner />
-        <View />
+        {session.shopifyEmbedded ? <ShopifyNavMenu /> : <EmbeddedNav />}
+        {page}
       </main>
-      <CommandDialog open={commandsOpen} onOpenChange={setCommandsOpen} commands={commands} />
-      <NoticeRegion notices={props.notices} dismiss={props.dismiss} />
+      {dialog}
+      {notices}
     </div>
   );
 }
@@ -1122,9 +814,7 @@ function StudioWorkspace(props: StudioAppProps) {
   return (
     <StudioProvider runtime={runtime} {...(props.preload ? { preload: props.preload } : {})}>
       <ConfirmationKeyBridge onKey={setConfirmationKey} />
-      <SidebarProvider currentPath={STUDIO_ROUTES[location.route].path}>
-        <StudioFrame views={props.views} notices={notices} dismiss={dismiss} />
-      </SidebarProvider>
+      <StudioFrame views={props.views} notices={notices} dismiss={dismiss} />
     </StudioProvider>
   );
 }
