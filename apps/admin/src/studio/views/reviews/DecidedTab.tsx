@@ -102,6 +102,9 @@ const REPLY_OPTIONS = [
   { value: "with", label: "Replied" },
 ];
 
+const opensToReply = (item: AdminDecidedReview): boolean =>
+  item.state === "published" && item.replyCount === 0;
+
 export function DecidedList(props: {
   readonly items: readonly DecidedItem[];
   readonly formatTime: (at: Date | string | null | undefined) => string;
@@ -174,13 +177,13 @@ export function DecidedList(props: {
             <Button
               size="sm"
               variant="secondary"
-              aria-label={`Open the review by ${item.authorDisplayName ?? "Anonymous"}`}
+              aria-label={`${opensToReply(item) ? "Reply to" : "Open"} the review by ${item.authorDisplayName ?? "Anonymous"}`}
               onClick={(event) => {
                 event.stopPropagation();
                 props.onOpen?.(item);
               }}
             >
-              {item.state === "published" && item.replyCount === 0 ? "Reply" : "Open"}
+              {opensToReply(item) ? "Reply" : "Open"}
             </Button>
           </div>
         </li>
