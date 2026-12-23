@@ -268,8 +268,8 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           })),
         };
       });
-      // A reminder goes only to a customer who came this far. The form opens without it too.
-      await withTenantTransaction(pool, tenantId, (db) =>
+      // A reminder goes only to a customer who came this far. The form does not wait for this note.
+      void withTenantTransaction(pool, tenantId, (db) =>
         markRequestEngagement(db, tenantId, orderId, "clicked", clock.now()),
       ).catch(() => console.error("The click on a review request could not be recorded"));
       return view;

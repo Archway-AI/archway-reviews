@@ -800,20 +800,29 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     const form = (pool: pg.Pool) =>
       createCollectionService({ pool, clock: w.clock, keyring: hardeningKeyring, core: w.core });
 
-    // The form opens even when the click cannot be written.
+    // The form opens while the click still waits for a connection, and also when it gets none.
+    const connection = Promise.withResolvers<never>();
     let connections = 0;
-    const failing: pg.Pool = Object.create(w.pool, {
+    const busy: pg.Pool = Object.create(w.pool, {
       connect: {
-        value: () =>
-          ++connections > 1 ? Promise.reject(new Error("no connection")) : w.pool.connect(),
+        value: () => (++connections > 1 ? connection.promise : w.pool.connect()),
       },
     });
     const complaint = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(await form(failing).loadFormByToken(token)).toMatchObject({ orderId: "ord-click" });
-    expect(complaint).toHaveBeenCalledOnce();
+    expect(await form(busy).loadFormByToken(token)).toMatchObject({ orderId: "ord-click" });
+    expect(complaint).not.toHaveBeenCalled();
+    connection.reject(new Error("no connection"));
+    await vi.waitFor(() => expect(complaint).toHaveBeenCalledOnce());
     complaint.mockRestore();
 
     await form(w.pool).loadFormByToken(token);
+    await vi.waitFor(async () => {
+      const { rowCount } = await w.pool.query(
+        "select 1 from request where tenant_id = $1 and clicked_at is not null",
+        [tenantId],
+      );
+      expect(rowCount).toBe(1);
+    });
     w.clock.advance(7 * DAY);
     await requests.processDueJobs("worker-click");
     expect(sentTo()).toEqual(["opened@example.com", "opened@example.com", "quiet@example.com"]);
