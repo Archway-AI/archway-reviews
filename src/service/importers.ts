@@ -180,11 +180,25 @@ export interface ImportReport {
     readonly tombstoneSkipped: number;
     readonly unmapped: number;
     readonly conflicts: number;
+    /** Usable picture links in the file. No picture is copied yet. Absent in older batches. */
+    readonly mediaNotImported?: number;
   };
   readonly unmapped: readonly { readonly rowIndex: number; readonly reason: string }[];
   readonly conflicts: readonly { readonly rowIndex: number; readonly reason: string }[];
   readonly rejectedMediaUrls: readonly string[];
 }
+
+/** One import a person ran, as kept in `import_batch`. Counts exist only once it completed. */
+export interface ImportHistoryEntry {
+  readonly batchId: string;
+  readonly source: Exclude<ImportSource, "shop_app">;
+  readonly status: "running" | "failed" | "completed";
+  readonly counts: ImportReport["counts"] | null;
+  readonly startedAt: Date;
+  readonly finishedAt: Date | null;
+}
+
+const IMPORT_HISTORY_LIMIT = 50;
 
 export interface ImportServiceDeps {
   readonly pool: pg.Pool;
@@ -208,6 +222,8 @@ export interface ImportServiceDeps {
 }
 
 export interface ImportService {
+  /** The newest imports of this store. Leaves out the Shop app sync, which nobody starts by hand. */
+  listImports(tenantId: string): Promise<readonly ImportHistoryEntry[]>;
   importJudgemeCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importOkendoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importTrustpilotCsv(tenantId: string, csvText: string): Promise<ImportReport>;
@@ -341,6 +357,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     let remoderationOpened = 0;
     let tombstoneSkipped = 0;
     let unmappedCount = 0;
+    let mediaNotImported = 0;
     const unmapped: { rowIndex: number; reason: string }[] = [];
     const conflicts: { rowIndex: number; reason: string }[] = [];
     const rejectedMediaUrls: string[] = [];
@@ -382,7 +399,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
         for (const mediaUrl of row.imageUrls) {
           const check = validateHttpsMediaUrl(mediaUrl);
-          if (!check.ok && rejectedMediaUrls.length < MAX_IMPORT_REPORT_DETAILS) {
+          if (check.ok) mediaNotImported++;
+          else if (rejectedMediaUrls.length < MAX_IMPORT_REPORT_DETAILS) {
             rejectedMediaUrls.push(mediaUrl);
           }
         }
@@ -956,6 +974,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         tombstoneSkipped,
         unmapped: unmappedCount,
         conflicts: conflicts.length,
+        mediaNotImported,
       };
 
       await withTenantTransaction(pool, tenantId, async (db) => {
@@ -1002,6 +1021,20 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
   }
 
   return {
+    listImports: (tenantId) =>
+      withTenantTransaction(pool, tenantId, async (db) => {
+        const { rows } = await db.query<ImportHistoryEntry>(
+          `select id as "batchId", source, status::text as status,
+                  case when status = 'completed' then counts end as counts,
+                  created_at as "startedAt", finished_at as "finishedAt"
+           from import_batch
+           where tenant_id = $1 and source <> 'shop_app'
+           order by created_at desc, id
+           limit $2`,
+          [tenantId, IMPORT_HISTORY_LIMIT],
+        );
+        return rows;
+      }),
     importJudgemeCsv: (tenantId, csvText) =>
       importWholeCsv(tenantId, "judgeme_csv", csvText, [parseJudgemeCsv(csvText)]),
     importOkendoCsv: (tenantId, csvText) =>

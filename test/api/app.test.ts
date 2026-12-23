@@ -410,6 +410,11 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
       body: { format: "okendo", payload: okendo },
     });
     expect(rerun.status).toBe(409);
+    const listed = await call("/v1/admin/imports", { as: "lead", tenant });
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toMatchObject({
+      imports: [{ source: "import_okendo", status: "completed", counts: { created: 2 } }],
+    });
 
     const xml = `<reviews><review><review_id>prx-1</review_id><page_id>prod-2</page_id><rating>1</rating><comments>Spine split</comments><created_date>2026-11-03T10:00:00Z</created_date><status>approved</status></review></reviews>`;
     const prXml = await call("/v1/admin/imports", {

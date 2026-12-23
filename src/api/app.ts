@@ -81,7 +81,7 @@ export interface ReviewsAppRouterDeps {
   readonly hostOAuth?: ReturnType<typeof createHostOAuthHandler>;
   /** Enables `POST /v1/admin/reviews/:reviewId/replies`. */
   readonly replies?: ReplyService;
-  /** Enables `POST /v1/admin/imports`. */
+  /** Enables `/v1/admin/imports`. */
   readonly importer?: ImportService;
   /** Enables `/v1/admin/product-groups*` and the public group rollup/reviews reads. */
   readonly productGroups?: ProductGroupService;

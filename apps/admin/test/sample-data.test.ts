@@ -1062,6 +1062,7 @@ describe("sample data: every client method", () => {
     getExperimentLift: (c) => c.getExperimentLift("exp-trust-grid"),
     refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
     runImport: (c) => c.runImport({ format: "okendo", payload: "id,body\n1,Nice" }),
+    listImports: (c) => c.listImports(),
     listProductGroups: (c) => c.listProductGroups(),
     upsertProductGroup: (c) =>
       c.upsertProductGroup({ groupKey: "tray-family", scope: "sku_family", title: "Trays" }),

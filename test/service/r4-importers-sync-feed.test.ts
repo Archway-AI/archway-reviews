@@ -116,6 +116,12 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       code: "illegal_transition",
     });
     expect(await imported(leavingId)).toEqual({ reviews: 0, batches: ["failed"] });
+    expect(await importer.listImports(leavingId)).toMatchObject([
+      { source: "import_judgeme", status: "failed", counts: null },
+    ]);
+    expect(await importer.listImports(tenantId)).toMatchObject([
+      { source: "import_judgeme", status: "completed", counts: { created: 2 } },
+    ]);
 
     const apiRun = await importer.importNormalizedRows(tenantId, {
       source: "import_judgeme",

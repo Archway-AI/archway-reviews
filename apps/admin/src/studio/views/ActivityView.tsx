@@ -1,6 +1,7 @@
 import { Badge, Button } from "@archwayai/ui";
-import { BellRing, Send, Webhook, type LucideIcon } from "lucide-react";
+import { BellRing, FileText, Send, Webhook, type LucideIcon } from "lucide-react";
 import { useState } from "react";
+import type { ImportHistoryEntry } from "../../../../../src/service/importers.ts";
 import type {
   AdminModerationAlert,
   AdminOutboundWebhookDelivery,
@@ -9,9 +10,11 @@ import type {
 import { describeError, type ErrorCopy, useResource, useStudio } from "../runtime.tsx";
 import { Empty, Mono, Page, PageHeader, TechnicalDetails, useStoreTime } from "../ui.tsx";
 import { syndicationStatusBadge } from "./CatalogView.tsx";
+import { describeImport } from "./importing/ImportResult.tsx";
+import { joinImportParts } from "./importing/parts.ts";
 import { moderationAlertsKey } from "./reviews/QueueTab.tsx";
 
-export type ActivityKind = "alert" | "webhook" | "syndication";
+export type ActivityKind = "alert" | "import" | "webhook" | "syndication";
 export type ActivityFilter = "all" | ActivityKind;
 export type ActiveAlertsState = "loading" | "error" | "ready";
 
@@ -22,6 +25,12 @@ export type ActivityEntry =
       readonly at: Date;
       readonly alert: AdminModerationAlert;
       readonly activeState: ActiveAlertsState;
+    }
+  | {
+      readonly kind: "import";
+      readonly id: string;
+      readonly at: Date;
+      readonly batch: ImportHistoryEntry;
     }
   | {
       readonly kind: "webhook";
@@ -38,6 +47,7 @@ export type ActivityEntry =
 
 export const ACTIVITY_RESOURCE_KEYS = {
   alerts: moderationAlertsKey(false),
+  imports: "listImports",
   webhooks: "listWebhookDeliveries",
   syndication: "listSyndicationDeliveries",
 } as const;
@@ -45,6 +55,7 @@ export const ACTIVITY_RESOURCE_KEYS = {
 export const ACTIVITY_FILTERS: readonly { readonly id: ActivityFilter; readonly label: string }[] =
   [
     { id: "all", label: "All" },
+    { id: "import", label: "Imports" },
     { id: "alert", label: "Moderation alerts" },
     { id: "webhook", label: "Webhook deliveries" },
     { id: "syndication", label: "Syndication deliveries" },
@@ -52,6 +63,7 @@ export const ACTIVITY_FILTERS: readonly { readonly id: ActivityFilter; readonly 
 
 const EMPTY_COPY: Readonly<Record<ActivityFilter, string>> = {
   all: "No activity yet.",
+  import: "No imports yet.",
   alert: "No moderation alerts yet.",
   webhook: "No webhook deliveries yet.",
   syndication: "No syndication deliveries yet.",
@@ -70,6 +82,7 @@ export function buildActivityEntries(
   webhooks: readonly AdminOutboundWebhookDelivery[],
   syndication: readonly AdminSyndicationDelivery[],
   activeState: ActiveAlertsState = "loading",
+  imports: readonly ImportHistoryEntry[] = [],
 ): ActivityEntry[] {
   const entries: ActivityEntry[] = [
     ...alerts.map((alert): ActivityEntry => ({
@@ -78,6 +91,12 @@ export function buildActivityEntries(
       at: toDate(alert.triggeredAt),
       alert,
       activeState,
+    })),
+    ...joinImportParts(imports).map((batch): ActivityEntry => ({
+      kind: "import",
+      id: batch.batchId,
+      at: toDate(batch.finishedAt ?? batch.startedAt),
+      batch,
     })),
     ...webhooks.map((delivery): ActivityEntry => ({
       kind: "webhook",
@@ -115,9 +134,48 @@ interface EntryCopy {
   readonly title: string;
   readonly tone: "ok" | "warn" | "err" | "neutral";
   readonly status: string;
+  readonly detail?: string;
+}
+
+const IMPORT_VENDORS: Readonly<Record<ImportHistoryEntry["source"], string>> = {
+  import_judgeme: "Judge.me",
+  import_okendo: "Okendo",
+  import_trustpilot: "Trustpilot",
+  import_powerreviews: "PowerReviews",
+  import_yotpo: "Yotpo",
+  import_loox: "Loox",
+  import_junip: "Junip",
+  import_klaviyo: "Klaviyo",
+  import_reviewsio: "REVIEWS.io",
+};
+
+function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
+  const vendor = IMPORT_VENDORS[batch.source];
+  if (batch.status === "running")
+    return {
+      icon: FileText,
+      title: `Import from ${vendor} started`,
+      tone: "neutral",
+      status: "Not finished",
+    };
+  if (batch.status === "failed" || batch.counts === null)
+    return { icon: FileText, title: `Import from ${vendor} failed`, tone: "err", status: "Failed" };
+  const { title, summary } = describeImport(
+    { counts: batch.counts, rejectedMediaUrls: [] },
+    vendor,
+    null,
+  );
+  return {
+    icon: FileText,
+    title: batch.counts.created > 0 ? title : `${title} from ${vendor}`,
+    detail: summary,
+    tone: "ok",
+    status: "Done",
+  };
 }
 
 export function describeActivityEntry(entry: ActivityEntry): EntryCopy {
+  if (entry.kind === "import") return describeImportEntry(entry.batch);
   if (entry.kind === "alert") {
     const { kind } = entry.alert;
     const title =
@@ -168,6 +226,13 @@ export function describeActivityEntry(entry: ActivityEntry): EntryCopy {
 
 function EntryTechnicalDetails(props: { readonly entry: ActivityEntry }) {
   const { entry } = props;
+  if (entry.kind === "import")
+    return (
+      <TechnicalDetails>
+        <p className="text-xs text-ds-muted">Batch ID</p>
+        <Mono>{entry.batch.batchId}</Mono>
+      </TechnicalDetails>
+    );
   if (entry.kind === "alert")
     return (
       <TechnicalDetails>
@@ -231,6 +296,7 @@ export function ActivityEntryRow(props: { readonly entry: ActivityEntry }) {
           <p className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{copy.title}</p>
           <Badge tone={copy.tone}>{copy.status}</Badge>
         </div>
+        {copy.detail ? <p className="text-sm text-ds-muted">{copy.detail}</p> : null}
         <p className="text-xs text-ds-muted">{formatTime(props.entry.at)}</p>
         <EntryTechnicalDetails entry={props.entry} />
       </div>
@@ -247,6 +313,7 @@ export interface ActivitySourceError {
 }
 
 const SOURCE_LABELS: Readonly<Record<ActivityKind, string>> = {
+  import: "Imports",
   alert: "Moderation alerts",
   webhook: "Webhook deliveries",
   syndication: "Syndication deliveries",
@@ -334,6 +401,7 @@ export function ActivityView() {
   const alerts = useResource(ACTIVITY_RESOURCE_KEYS.alerts, () =>
     client.getModerationAlerts({ activeOnly: false }),
   );
+  const imports = useResource(ACTIVITY_RESOURCE_KEYS.imports, () => client.listImports());
   const webhooks = useResource(ACTIVITY_RESOURCE_KEYS.webhooks, () =>
     client.listWebhookDeliveries(),
   );
@@ -346,6 +414,7 @@ export function ActivityView() {
     webhooks.status === "ready" ? webhooks.data : [],
     syndication.status === "ready" ? syndication.data : [],
     activeAlertState(alerts),
+    imports.status === "ready" ? imports.data : [],
   );
   const errors: ActivitySourceError[] = [];
   if (alerts.status === "error")
@@ -357,6 +426,8 @@ export function ActivityView() {
       copy: describeError(alerts.refreshError),
       onRetry: alerts.reload,
     });
+  if (imports.status === "error")
+    errors.push({ kind: "import", copy: describeError(imports.error), onRetry: imports.reload });
   if (webhooks.status === "error")
     errors.push({ kind: "webhook", copy: describeError(webhooks.error), onRetry: webhooks.reload });
   if (syndication.status === "error")
@@ -365,13 +436,15 @@ export function ActivityView() {
       copy: describeError(syndication.error),
       onRetry: syndication.reload,
     });
-  const loading = [alerts, webhooks, syndication].some((source) => source.status === "loading");
+  const loading = [alerts, imports, webhooks, syndication].some(
+    (source) => source.status === "loading",
+  );
 
   return (
     <Page>
       <PageHeader
         title="Activity log"
-        description="Recent moderation alerts, webhooks, and syndication deliveries."
+        description="Recent imports, moderation alerts, webhooks, and syndication deliveries."
       />
       <ActivityLog
         entries={entries}

@@ -263,6 +263,7 @@ export interface AdminModerationHandlerDeps {
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
  *   GET  /v1/admin/requests/health
  *   GET  /v1/admin/setup
+ *   GET  /v1/admin/imports
  *   POST /v1/admin/imports                                            { format, payload }
  *
  * Queue, item and alert reads are the core's rating-blind views (16 CFR 465). Review reads show a
@@ -520,6 +521,11 @@ export function createAdminModerationHandler(
 
         case "GET requests/health":
           return jsonResponse(200, await deps.requests.healthCard(auth.tenantId));
+
+        case "GET imports": {
+          if (!deps.importer) break;
+          return jsonResponse(200, { imports: await deps.importer.listImports(auth.tenantId) });
+        }
 
         case "POST imports": {
           if (!deps.importer) break;
