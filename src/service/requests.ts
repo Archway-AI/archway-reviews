@@ -58,6 +58,7 @@ import {
 import { assertTenantActive, lockTenantState } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sender-stores.ts";
+import { createShadowSinkMailProvider } from "./shadow-fence.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 const WORKFLOW_SEND_REVIEW_REQUEST = "reviews.send_request";
@@ -160,6 +161,12 @@ export interface RequestServiceDeps {
   readonly mailProvider?: MailProviderDispatch;
   readonly transactionalMailProvider?: MailProviderDispatch;
   readonly expectedSenderAdapter?: RequestPolicyConfig["senderAdapter"];
+  /** Bypass tenant `senderAdapter` equality check (used by Shadow Mode / `MAIL_PROVIDER=shadow_sink`). */
+  readonly bypassSenderAdapterCheck?: boolean;
+  readonly shadowMode?: boolean;
+  readonly shadowSinkUrl?: string;
+  readonly shadowFetch?: typeof fetch;
+  readonly shadowLog?: (line: string) => void;
   readonly idempotencyStore?: SendIdempotencyStore;
   readonly feedbackDedupeStore?: FeedbackDedupeStore;
   readonly senderHmacSecret: string;
@@ -252,9 +259,17 @@ class RequestDeliverability extends InMemoryTenantDeliverabilityStore {
 
 export function createRequestService(deps: RequestServiceDeps): RequestService {
   const { pool, clock, keyring, senderHmacSecret, appBaseUrl, getEntitlements } = deps;
-  const mailProvider = deps.mailProvider ?? new CaptureMailProvider();
-  const transactionalMailProvider = deps.transactionalMailProvider ?? mailProvider;
+  const shadowMail = deps.shadowMode
+    ? createShadowSinkMailProvider({
+        ...(deps.shadowSinkUrl ? { sinkUrl: deps.shadowSinkUrl } : {}),
+        ...(deps.shadowFetch ? { fetchImpl: deps.shadowFetch } : {}),
+        ...(deps.shadowLog ? { log: deps.shadowLog } : {}),
+      })
+    : undefined;
+  const mailProvider = shadowMail ?? deps.mailProvider ?? new CaptureMailProvider();
+  const transactionalMailProvider = shadowMail ?? deps.transactionalMailProvider ?? mailProvider;
   const expectedSenderAdapter = deps.expectedSenderAdapter ?? mailProvider.provider;
+  const bypassSenderAdapterCheck = Boolean(deps.shadowMode || deps.bypassSenderAdapterCheck);
   const suppressions = createPgSuppressionStore(pool);
   const deliverability = new RequestDeliverability({
     now: () => clock.now().getTime(),
@@ -440,7 +455,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
           }
         }
-        if (policy.senderAdapter !== expectedSenderAdapter) return failWith("paused");
+        if (!bypassSenderAdapterCheck && policy.senderAdapter !== expectedSenderAdapter)
+          return failWith("paused");
         if (order.cancelledAt !== null) return failWith("order_cancelled");
         if (!order.recipientEmailEnc || !order.recipientEmailEncKeyId || !order.emailHmac) {
           return failWith("no_email");
@@ -521,7 +537,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendOutcome = await ctx.step(
       "dispatch_mail",
       async () => {
-        if (policy.senderAdapter !== expectedSenderAdapter) {
+        if (!bypassSenderAdapterCheck && policy.senderAdapter !== expectedSenderAdapter) {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {

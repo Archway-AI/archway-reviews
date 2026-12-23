@@ -31,6 +31,7 @@ import {
   MAX_TOKEN_BYTES,
 } from "../api/console-auth.ts";
 import { createHostOAuthHandler, ensureManagedShopifyTenant } from "../api/host-oauth.ts";
+import { createShopifyShellBridgeHandler } from "../api/shopify-shell-bridge.ts";
 import { isMediaUploadPath } from "../api/collection.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { sesFeedbackSignatureValid } from "../api/webhooks.ts";
@@ -50,6 +51,7 @@ import {
 } from "../domain/s2s-auth.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { createAiProviders, type AiFetch } from "../service/ai-providers.ts";
+import { createCanonicalImportService } from "../service/canonical-import.ts";
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
@@ -93,6 +95,13 @@ import {
   type SyndicationHttpTransport,
 } from "../service/retail-syndication-delivery.ts";
 import { createReviewCore } from "../service/review-core.ts";
+import {
+  SHADOW_RESOLVE_HOST_IPS,
+  createShadowCouponProvider,
+  createShadowSinkMailProvider,
+  createShadowSyndicationTransport,
+  createShadowWebhookTransport,
+} from "../service/shadow-fence.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
 import { createSetupStatusService } from "../service/setup-status.ts";
@@ -183,7 +192,8 @@ function isLargeBodyRoute(pathname: string): boolean {
   return (
     normalizedPath === "/v1/mcp" ||
     normalizedPath === "/v1/admin/imports" ||
-    normalizedPath === "/v1/admin/imports/pictures"
+    normalizedPath === "/v1/admin/imports/pictures" ||
+    normalizedPath === "/v1/import/canonical-ndjson"
   );
 }
 
@@ -377,7 +387,7 @@ async function toRequest(
 function isPublicStorefrontRead(path: string): boolean {
   return (
     path.startsWith("/v1/public/") ||
-    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
+    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
       path,
     )
   );
@@ -588,6 +598,8 @@ interface Adapters {
   /** Holds per-IP public limits across worker processes. Default: per process. */
   sharedRateLimit?: SharedRateLimit;
   fetchConsoleJwks?: (url: string) => Promise<unknown>;
+  shadowFetch?: typeof fetch;
+  shadowLog?: (line: string) => void;
 }
 
 function extractResendTenantHint(rawBody: Uint8Array): {
@@ -879,9 +891,24 @@ export function composeReviewsApp(
     return deletePreRedactionGrant({ pool, custody }, tenantId, { tenant: key, app: "reviews" });
   }
 
+  const shadowMode = config.shadowMode;
+  const shadowSinkOptions = {
+    ...(config.shadowSinkUrl ? { sinkUrl: config.shadowSinkUrl } : {}),
+    ...(adapters.shadowFetch ? { fetchImpl: adapters.shadowFetch } : {}),
+    ...(adapters.shadowLog ? { log: adapters.shadowLog } : {}),
+  };
+  const shadowServiceFlags = shadowMode
+    ? {
+        shadowMode: true as const,
+        ...(config.shadowSinkUrl ? { shadowSinkUrl: config.shadowSinkUrl } : {}),
+        ...(adapters.shadowFetch ? { shadowFetch: adapters.shadowFetch } : {}),
+        ...(adapters.shadowLog ? { shadowLog: adapters.shadowLog } : {}),
+      }
+    : {};
+
   const shopifyFlow =
-    shopify || adapters.resolveShopSession
-      ? createShopifyFlowDispatcher({ resolveShopSession })
+    shadowMode || shopify || adapters.resolveShopSession
+      ? createShopifyFlowDispatcher({ resolveShopSession, ...shadowServiceFlags })
       : null;
 
   const tenantSecret = (id: string) =>
@@ -903,12 +930,19 @@ export function composeReviewsApp(
     pool,
     clock,
     keyring,
-    ...(adapters.outboundWebhookTransport
-      ? { transportImpl: adapters.outboundWebhookTransport }
-      : {}),
-    ...(adapters.outboundWebhookResolveHostIps
-      ? { resolveHostIps: adapters.outboundWebhookResolveHostIps }
-      : {}),
+    ...(shadowMode
+      ? {
+          transportImpl: createShadowWebhookTransport(shadowSinkOptions),
+          resolveHostIps: SHADOW_RESOLVE_HOST_IPS,
+        }
+      : {
+          ...(adapters.outboundWebhookTransport
+            ? { transportImpl: adapters.outboundWebhookTransport }
+            : {}),
+          ...(adapters.outboundWebhookResolveHostIps
+            ? { resolveHostIps: adapters.outboundWebhookResolveHostIps }
+            : {}),
+        }),
   });
   const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
   const { video } = config;
@@ -933,6 +967,7 @@ export function composeReviewsApp(
   // Must match what `configuredRatingSync` below can deliver. An injected sync may deliver any kind,
   // so with one every open job blocks an erasure.
   const uncarriedFor = (host: "shopify" | "commerce") => {
+    if (shadowMode) return [] as OutboxKind[];
     const writesMetafields = host === "shopify" && Boolean(shopify);
     const carried: Record<OutboxKind, boolean> = {
       sync_rating: writesMetafields,
@@ -1056,15 +1091,17 @@ export function composeReviewsApp(
       }
     },
   });
-  const couponProvider =
-    adapters.couponProvider ??
-    (shopify
-      ? createSessionShopifyCouponProvider({ resolveShopSession })
-      : createUnavailableCouponProvider());
+  const couponProvider = shadowMode
+    ? createShadowCouponProvider(shadowSinkOptions)
+    : (adapters.couponProvider ??
+      (shopify
+        ? createSessionShopifyCouponProvider({ resolveShopSession })
+        : createUnavailableCouponProvider()));
   const incentives = createIncentiveService({
     pool,
     clock,
     couponProvider,
+    ...shadowServiceFlags,
     getEntitlements,
     onCouponIssued: async (event) => {
       await outboundWebhooks
@@ -1086,8 +1123,22 @@ export function composeReviewsApp(
   let effectiveMailProvider = adapters.mailProvider;
   let transactionalMailProvider: RequestServiceDeps["transactionalMailProvider"];
   let expectedSenderAdapter: RequestServiceDeps["expectedSenderAdapter"];
-  if (!effectiveMailProvider && mail) {
+  let bypassSenderAdapterCheck = false;
+  if (shadowMode) {
+    effectiveMailProvider = createShadowSinkMailProvider(shadowSinkOptions);
+    transactionalMailProvider = effectiveMailProvider;
+    bypassSenderAdapterCheck = true;
+  } else if (!effectiveMailProvider && mail) {
     switch (mail.provider) {
+      case "shadow_sink":
+        effectiveMailProvider = createShadowSinkMailProvider({
+          ...(mail.sinkUrl ? { sinkUrl: mail.sinkUrl } : {}),
+          ...(adapters.shadowFetch ? { fetchImpl: adapters.shadowFetch } : {}),
+          ...(adapters.shadowLog ? { log: adapters.shadowLog } : {}),
+        });
+        transactionalMailProvider = effectiveMailProvider;
+        bypassSenderAdapterCheck = true;
+        break;
       case "campaigns":
         effectiveMailProvider = createCampaignsMailProvider({
           ...mail,
@@ -1113,6 +1164,8 @@ export function composeReviewsApp(
     ...(effectiveMailProvider ? { mailProvider: effectiveMailProvider } : {}),
     ...(transactionalMailProvider ? { transactionalMailProvider } : {}),
     ...(expectedSenderAdapter ? { expectedSenderAdapter } : {}),
+    ...(bypassSenderAdapterCheck ? { bypassSenderAdapterCheck: true } : {}),
+    ...shadowServiceFlags,
   });
   const limitAiGeneration = keyedRateLimiterAll(
     [
@@ -1176,6 +1229,7 @@ export function composeReviewsApp(
     }),
     deleteMediaBlob: storage.deleteMediaBlob,
   });
+  const canonicalImporter = createCanonicalImportService({ ...common });
   const shopAppSync =
     shopify || adapters.resolveShopSession
       ? createShopAppSyncService({
@@ -1212,6 +1266,14 @@ export function composeReviewsApp(
     }
   }
   function configuredRatingSync() {
+    if (shadowMode) {
+      return createRatingSyncService({
+        pool,
+        clock,
+        core,
+        ...shadowServiceFlags,
+      });
+    }
     const { cdnPurge, storefrontRevalidate, shopifyApiVersion } = config;
     if (!shopify && !cdnPurge && !storefrontRevalidate) return undefined;
     const reads = createPublicReads(pool, { videoProcessorConfigured: Boolean(videoProcessing) });
@@ -1343,14 +1405,16 @@ export function composeReviewsApp(
   const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
     ? {
         async send(req) {
-          const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
-          if (adapter !== (expectedSenderAdapter ?? effectiveMailProvider.provider)) {
-            return {
-              ok: false,
-              deliveryId: "capture_blocked",
-              provider: effectiveMailProvider.provider,
-              status: "rejected",
-            };
+          if (!bypassSenderAdapterCheck) {
+            const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
+            if (adapter !== (expectedSenderAdapter ?? effectiveMailProvider.provider)) {
+              return {
+                ok: false,
+                deliveryId: "capture_blocked",
+                provider: effectiveMailProvider.provider,
+                status: "rejected",
+              };
+            }
           }
           return requests.sender.send(req);
         },
@@ -1374,12 +1438,19 @@ export function composeReviewsApp(
     syndicationFeed,
     getEntitlements,
     onEntitlementsError: () => console.error("Syndication plan lookup failed"),
-    ...(adapters.retailSyndicationTransport
-      ? { transportImpl: adapters.retailSyndicationTransport }
-      : {}),
-    ...(adapters.retailSyndicationResolveHostIps
-      ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }
-      : {}),
+    ...(shadowMode
+      ? {
+          transportImpl: createShadowSyndicationTransport(shadowSinkOptions),
+          resolveHostIps: SHADOW_RESOLVE_HOST_IPS,
+        }
+      : {
+          ...(adapters.retailSyndicationTransport
+            ? { transportImpl: adapters.retailSyndicationTransport }
+            : {}),
+          ...(adapters.retailSyndicationResolveHostIps
+            ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }
+            : {}),
+        }),
   });
   const configV1 = createReviewsConfigService({
     pool,
@@ -1414,6 +1485,7 @@ export function composeReviewsApp(
     replies,
     importer,
     importPictures,
+    canonicalImporter,
     productGroups,
     syndicationFeed,
     setupStatus,
@@ -1459,6 +1531,23 @@ export function composeReviewsApp(
       : {}),
     mcp,
     ...(hostOAuth ? { hostOAuth } : {}),
+    ...(config.shopifyShellSecret
+      ? {
+          shopifyShellBridge: createShopifyShellBridgeHandler({
+            secret: config.shopifyShellSecret,
+            pool,
+            clock,
+            core,
+            requests,
+            cro,
+            qaAndAi,
+            incentives,
+            ...(videoProcessing ? { videoProcessing } : {}),
+            ...(ratingSync ? { ratingSync } : {}),
+            deleteHostGrant,
+          }),
+        }
+      : {}),
     ...(Object.keys(webhooks).length ? { webhooks } : {}),
     host: config.host,
     port: config.port,
@@ -1513,6 +1602,7 @@ const TENANT_LOOKUP_FUNCTIONS = [
   "resolve_feed_token(text, text, timestamptz)",
   "resolve_installed_commerce_tenant(text, uuid)",
   "resolve_installed_shopify_tenant(text)",
+  "resolve_shopify_tenant_by_identity(text, text)",
 ];
 const REVIEW_POLICY_FUNCTION = "shared_readable_products()";
 const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";
@@ -1669,7 +1759,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       ...adapters,
     });
     const http = createNodeReviewsServer({ ...deps, readyCacheTtlMs: 2_000 });
-    const mailConfigured = adapters.mailProvider ?? config.mail;
+    const mailConfigured = Boolean(config.shadowMode || adapters.mailProvider || config.mail);
     const worker = config.backgroundWorker
       ? createReviewsWorkerRunner({
           pool,
