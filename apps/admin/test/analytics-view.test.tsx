@@ -31,6 +31,13 @@ const data: ReviewAnalytics = {
 const render = (overrides: Partial<ReviewAnalytics> = {}) =>
   renderToStaticMarkup(<AnalyticsCards data={{ ...data, ...overrides }} />);
 
+const weekLabels = (...days: number[]) =>
+  timelineColumns({
+    ...data,
+    unit: "week",
+    timeline: days.map((day) => ({ startAt: new Date(Date.UTC(2026, 11, day)), count: 1 })),
+  }).map(({ label }) => label);
+
 describe("Analytics", () => {
   it("shows the numbers of a store that only imported its reviews", () => {
     const html = render();
@@ -88,7 +95,11 @@ describe("Analytics", () => {
     const at = { startAt: new Date("2026-12-01T00:00:00Z"), count: 1 };
     const labels = (unit: ReviewAnalytics["unit"]) =>
       timelineColumns({ ...data, unit, timeline: [at] })[0]?.label;
-    expect(labels("week")).toBe("Week of December 1, 2026");
+    expect(weekLabels(4, 7)).toEqual([
+      "December 4, 2026 to December 6, 2026",
+      "Week of December 7, 2026",
+    ]);
+    expect(weekLabels(6, 7)[0]).toBe("December 6, 2026");
     expect(labels("month")).toBe("December 2026");
     expect(labels("year")).toBe("2026");
   });

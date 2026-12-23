@@ -132,6 +132,24 @@ describe("review analytics through the RLS-bound app role", () => {
     expect((await read("all")).requests).toEqual({ sent: 4, reviewed: 2, previousSent: null });
   });
 
+  it("compares with the same part of the range before, and leaves out what is dated after now", async () => {
+    const tenant = (await w.tenant("analytics-edges.myshopify.com")).id;
+    const now = w.clock.now().getTime();
+    const hour = DAY_MS / 24;
+    await review(tenant, { rating: 5, writtenAt: new Date(now + 2 * DAY_MS) });
+    expect((await read("all", tenant)).timeline.length).toBeGreaterThan(0);
+    await review(tenant, { rating: 4, writtenAt: new Date(now - 30 * DAY_MS - hour) });
+    await review(tenant, { rating: 1, writtenAt: new Date(now - 30 * DAY_MS + 1) });
+    const data = await read("30d", tenant);
+    expect(data.received).toEqual({ count: 0, previous: 1 });
+    expect(data.published).toMatchObject({ count: 0, previousAverage: 4 });
+    expect(data.topProducts).toEqual([]);
+    const all = await read("all", tenant);
+    expect(sum(all)).toBe(all.received.count);
+    const weeks = await read("90d", tenant);
+    expect(weeks.timeline[0]?.startAt).toEqual(weeks.sinceAt);
+  });
+
   it("answers for a store without a review or a request", async () => {
     for (const range of ["30d", "all"] as const) {
       expect(await read(range, empty)).toMatchObject({

@@ -42,22 +42,31 @@ export interface ReviewAnalytics {
 export const isAnalyticsRange = (value: unknown): value is AnalyticsRange =>
   (ANALYTICS_RANGES as readonly unknown[]).includes(value);
 
-/** The first moment of the range and of the range before it, on UTC days. */
-export function analyticsWindow(
-  range: AnalyticsRange,
-  now: Date,
-): { readonly since: Date; readonly previousSince: Date } | null {
+export interface AnalyticsWindow {
+  readonly since: Date;
+  readonly previousSince: Date;
+  readonly previousUntil: Date;
+}
+
+/**
+ * The range starts on a UTC day and ends now, so its last day is not over yet. The range before it
+ * ends at the same point of its own last day, or every morning would look like a drop.
+ */
+export function analyticsWindow(range: AnalyticsRange, now: Date): AnalyticsWindow | null {
   if (range === "all") return null;
   const [year, month, day] = [now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()];
+  const timeOfDay = now.getTime() - Date.UTC(year, month, day);
   if (range === "12m") {
     return {
       since: new Date(Date.UTC(year, month - 11, 1)),
       previousSince: new Date(Date.UTC(year, month - 23, 1)),
+      previousUntil: new Date(Date.UTC(year - 1, month, day) + timeOfDay),
     };
   }
   const days = range === "30d" ? 30 : 90;
   return {
     since: new Date(Date.UTC(year, month, day - days + 1)),
     previousSince: new Date(Date.UTC(year, month, day - 2 * days + 1)),
+    previousUntil: new Date(Date.UTC(year, month, day - days) + timeOfDay),
   };
 }

@@ -5463,6 +5463,13 @@ const REQUEST_HEALTH: RequestHealthSnapshot = {
   byExitReason: { no_consent: 5, recent_request: 3, already_reviewed: 2, no_email: 1 },
 };
 
+const SAMPLE_REQUESTS: Readonly<Record<AnalyticsRange, ReviewAnalytics["requests"]>> = {
+  "30d": { sent: 78, reviewed: 17, previousSent: 64 },
+  "90d": { sent: 214, reviewed: 51, previousSent: 188 },
+  "12m": { sent: 790, reviewed: 196, previousSent: 610 },
+  all: { sent: 1_340, reviewed: 322, previousSent: null },
+};
+
 function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnalytics {
   const at = now();
   const window = analyticsWindow(range, at);
@@ -5481,7 +5488,7 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
         : reviews.reduce((sum, review) => sum + review.decided.rating, 0) / reviews.length,
   });
   const isBefore = ({ submittedAt }: ReviewRecord) =>
-    window !== null && submittedAt < window.since && submittedAt >= window.previousSince;
+    window !== null && submittedAt < window.previousUntil && submittedAt >= window.previousSince;
   const current = published.filter((review) => inRange(review.submittedAt));
   const stars = (n: number) => current.filter((review) => review.decided.rating === n).length;
   const unit = range === "30d" ? "day" : range === "90d" ? "week" : "month";
@@ -5512,9 +5519,9 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
       stars: [stars(1), stars(2), stars(3), stars(4), stars(5)],
     },
     overall: rate(published),
-    requests: { sent: 78, reviewed: 17, previousSent: window ? 64 : null },
+    requests: SAMPLE_REQUESTS[range],
     timeline: slots.map((startAt, index) => ({
-      startAt,
+      startAt: since !== null && startAt < since ? since : startAt,
       count: written.filter(
         ({ submittedAt }) =>
           inRange(submittedAt) &&
