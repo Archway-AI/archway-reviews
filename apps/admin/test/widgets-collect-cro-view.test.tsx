@@ -20,7 +20,12 @@ import {
   RequestPolicyForm,
   validateIncentive,
 } from "../src/studio/views/CollectView.tsx";
-import { CroView, experimentLiftKey, groupBlocksBySlot } from "../src/studio/views/CroView.tsx";
+import {
+  CroView,
+  describeBlock,
+  experimentLiftKey,
+  groupBlocksBySlot,
+} from "../src/studio/views/CroView.tsx";
 import {
   formatValue,
   hasErrors,
@@ -400,6 +405,17 @@ describe("CroView", () => {
     expect(html).not.toContain("/v1/checkout-blocks");
   });
 
+  it("shows a rating banner as shoppers read it, not as a template", () => {
+    const banner = {
+      type: "rating_banner",
+      scoreMode: "live",
+      labelTemplate: "Rated {score} from {count} reviews",
+    } as const satisfies Partial<CheckoutCroBlockSpec>;
+    expect(describeBlock(banner as CheckoutCroBlockSpec).detail).toBe(
+      'For example "Rated 4.8 from 120 reviews"',
+    );
+  });
+
   it("says so honestly when there are no experiments", () => {
     const html = renderToStaticMarkup(
       <StudioProvider
@@ -410,6 +426,7 @@ describe("CroView", () => {
       </StudioProvider>,
     );
     expect(html).toContain("No experiments yet");
+    expect(html).toContain("Open config");
     expect(experimentLiftKey("exp-1")).toBe('getExperimentLift:"exp-1"');
   });
 });

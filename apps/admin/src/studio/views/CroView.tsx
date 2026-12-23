@@ -1,4 +1,4 @@
-import { Badge } from "@archwayai/ui";
+import { Badge, EmptyState } from "@archwayai/ui";
 import { useId, useState } from "react";
 import type {
   CheckoutCroBlockSpec,
@@ -11,7 +11,6 @@ import { CheckoutCroLiftDashboard } from "../../index.tsx";
 import { useAction, useResource, useStudio } from "../runtime.tsx";
 import {
   CopyField,
-  Empty,
   inputClass,
   Page,
   PageHeader,
@@ -77,7 +76,10 @@ export function describeBlock(block: CheckoutCroBlockSpec): {
 } {
   switch (block.type) {
     case "rating_banner":
-      return { kind: "Rating banner", detail: block.labelTemplate };
+      return {
+        kind: "Rating banner",
+        detail: `For example "${block.labelTemplate.replaceAll("{score}", "4.8").replaceAll("{count}", "120")}"`,
+      };
     case "trust_grid":
       return {
         kind: "Trust grid",
@@ -295,15 +297,19 @@ export function ExperimentSwitcher(props: {
 }
 
 function ExperimentsPanel(props: { readonly experiments: readonly CheckoutCroExperimentConfig[] }) {
+  const { navigate } = useStudio();
   const [selected, setSelected] = useState<string | null>(null);
   const current =
     props.experiments.find((experiment) => experiment.experimentId === selected) ??
     props.experiments[0];
   if (!current)
     return (
-      <Empty
+      <EmptyState
+        className="min-w-0"
         title="No experiments yet"
-        description="Experiments compare checkout blocks against a control. Add one in your config, and its results appear here."
+        description="An experiment shows a checkout block to some shoppers and not to others, and compares what they buy. You add one in the config file of this store."
+        primaryLabel="Open config"
+        onPrimary={() => navigate("settings", { tab: "config" })}
       />
     );
   return (
