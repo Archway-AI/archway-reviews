@@ -470,13 +470,13 @@ export const normalizeYotpoRecord: CsvRecordNormalizer = (r) => {
   const productId = r.product_id || "";
   const published = columnValue(r, "published");
   const reviewStatus = columnValue(r, "review_status", "status");
-  const refused = ["rejected", "hidden"].includes(normalizeStatus(reviewStatus));
-  const status =
-    !published || refused
-      ? (reviewStatus ?? published)
-      : isTruthy(published)
-        ? "published"
-        : "hidden";
+  const statusDecides =
+    !published || (!!reviewStatus && normalizeStatus(reviewStatus) !== "published");
+  const status = statusDecides
+    ? (reviewStatus ?? published)
+    : isTruthy(published)
+      ? "published"
+      : "hidden";
   const row = toNormalizedRow(
     "import_yotpo",
     {

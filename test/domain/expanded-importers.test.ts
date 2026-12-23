@@ -340,7 +340,9 @@ describe("a status or reply setting that is not clear", () => {
   it.each([
     ["true", "", "published"],
     ["1", "", "published"],
+    ["true", "Approved", "published"],
     ["true", "Rejected", "rejected"],
+    ["true", "Escalated", "pending"],
     ["0", "", "hidden"],
     ["no", "Approved", "hidden"],
     ["", "", "pending"],
