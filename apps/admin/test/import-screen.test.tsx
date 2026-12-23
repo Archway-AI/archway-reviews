@@ -269,6 +269,64 @@ describe("the import screen", () => {
     expect(fresh.container.textContent).toContain("Drop a CSV or XML file, or browse");
   });
 
+  it("tells the person once, on the page they are on", async () => {
+    const pending = deferred<ImportReport>();
+    const first = open(() => pending.promise);
+    await addFile(first.root, OKENDO);
+    await click(first.root, "Run import");
+    mounted.pop()!.unmount();
+    mounted.push(mount(<CatalogView />, { runtime: first.runtime }));
+    await act(async () => pending.resolve(report()));
+    expect(first.runtime.notify).not.toHaveBeenCalled();
+
+    const nothing = deferred<ImportReport>();
+    const other = open(() => nothing.promise);
+    await addFile(other.root, OKENDO);
+    await click(other.root, "Run import");
+    mounted.splice(0).forEach((view) => view.unmount());
+    await act(async () => nothing.resolve(report({ total: 0, created: 0, publishedOnImport: 0 })));
+    expect(other.runtime.notify).toHaveBeenCalledWith(
+      expect.objectContaining({ description: "Open Import under Syndication to see the reasons." }),
+    );
+  });
+
+  it("sends nothing more after the person signs out", async () => {
+    vi.useFakeTimers();
+    try {
+      const run = new AbortController();
+      const send = vi.fn(async () => report());
+      const parts = [
+        { payload: "1", rows: 2 },
+        { payload: "2", rows: 2 },
+      ];
+      await expect(importParts(parts, send, () => run.abort(), run.signal)).rejects.toThrow();
+      expect(send).toHaveBeenCalledTimes(1);
+
+      const later = new AbortController();
+      const busy = vi.fn(async () => Promise.reject(STILL_RUNNING));
+      const waiting = expect(importParts(parts, busy, () => {}, later.signal)).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(100);
+      later.abort();
+      await waiting;
+      expect(busy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not say an import stopped when all of the file is in", async () => {
+    const { root } = open(() => Promise.reject(ALREADY_IN));
+    await addFile(root, OKENDO);
+    await click(root, "Run import");
+    await settle();
+    expect(root.textContent).not.toContain("The import stopped");
+  });
+
+  it("sends a file that holds only a very long header line as it is", () => {
+    const text = `${"a,".repeat(20)}b\n`;
+    expect(splitCsv(text, 2, 10)).toEqual([{ payload: text, rows: 0 }]);
+  });
+
   it("counts records, not lines", () => {
     expect(countCsvRows('body,rating\r\n"two\nlines, ""quoted""",5\r\n\r\nplain,4')).toBe(2);
     expect(countCsvRows("body,rating\n")).toBe(0);
@@ -336,7 +394,11 @@ describe("the import screen", () => {
 
   it("lists the parts of one file as one import and says when some are missing", () => {
     const at = new Date("2026-12-23T18:00:00Z");
-    const piece = (offset: number, status: "completed" | "failed" = "completed", of = 5) =>
+    const piece = (
+      offset: number,
+      status: "completed" | "failed" | "running" = "completed",
+      of = 5,
+    ) =>
       ({
         batchId: `${of}-${offset}-${status}`,
         source: "import_okendo",
@@ -357,6 +419,13 @@ describe("the import screen", () => {
         "2 reviews imported from Okendo",
         "2 of 5 rows are in. Run the same file again to add the rest.",
       ],
+    ]);
+    expect(listed(piece(2, "running"), piece(0))).toEqual([
+      ["Not finished", "Import from Okendo started", "2 of 5 rows are in."],
+    ]);
+    expect(listed(piece(4), piece(2), whole, piece(0)).map(([status]) => status)).toEqual([
+      "Done",
+      "Done",
     ]);
     expect(listed(whole, whole)).toHaveLength(2);
     expect(listed(piece(0), piece(4), piece(2), piece(0))).toHaveLength(2);

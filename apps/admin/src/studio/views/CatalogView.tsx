@@ -61,7 +61,7 @@ import {
 } from "../ui.tsx";
 import { describeImport, ImportProgress, ImportResult } from "./importing/ImportResult.tsx";
 import { importJobStore, useImportJob } from "./importing/job.ts";
-import { countCsvRows, importParts, splitCsv } from "./importing/parts.ts";
+import { countCsvRows, importedBefore, importParts, splitCsv } from "./importing/parts.ts";
 import { SourceAppSelect, sourceVendor } from "./importing/SourceAppSelect.tsx";
 
 export const CATALOG_RESOURCE_KEYS = {
@@ -414,14 +414,7 @@ function ImportersTab() {
     backToForm.current = false;
     formRef.current?.querySelector("button")?.focus();
   }, [job.status]);
-  const shown = useRef(true);
-  useEffect(() => {
-    shown.current = true;
-    return () => {
-      shown.current = false;
-      if (store.get().status === "finished") store.set({ status: "idle" });
-    };
-  }, [store]);
+  useEffect(() => store.openPage(), [store]);
   const [keptFormat, setKeptFormat] = useState<AdminImportFormat | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const run = useAction(
@@ -429,8 +422,12 @@ function ImportersTab() {
       const isXml = source === "powerreviews_xml";
       const file = { format: source, rowsInFile: isXml ? null : countCsvRows(text) };
       let rowsDone = 0;
+      const before = store.get();
+      const signal = store.begin();
+      const mayLeave = () => window.removeEventListener("beforeunload", askBeforeLeaving);
       store.set({ status: "running", ...file, rowsDone });
       window.addEventListener("beforeunload", askBeforeLeaving);
+      signal.addEventListener("abort", mayLeave);
       try {
         const report = await importParts(
           isXml ? [{ payload: text, rows: 0 }] : splitCsv(text),
@@ -440,25 +437,30 @@ function ImportersTab() {
             rowsDone = done;
             store.set({ status: "running", ...file, rowsDone });
           },
+          signal,
         );
         store.set({ status: "finished", ...file, report });
         return report;
       } catch (error) {
-        store.set(rowsDone > 0 ? { status: "stopped", ...file, rowsDone } : { status: "idle" });
+        if (signal.aborted || importedBefore(error)) store.set({ status: "idle" });
+        else if (rowsDone > 0) store.set({ status: "stopped", ...file, rowsDone });
+        else store.set(before.status === "stopped" ? before : { status: "idle" });
         throw error;
       } finally {
-        window.removeEventListener("beforeunload", askBeforeLeaving);
+        mayLeave();
       }
     },
     {
       onSuccess: (report) => {
         if (report.counts.total > 0) startOver();
-        if (shown.current || !format) return;
+        if (store.isPageOpen() || !format) return;
         const { title, summary } = describeImport(report, sourceVendor(format), null);
+        const { created, merged } = report.counts;
         notify({
           tone: report.counts.created > 0 ? "ok" : "warn",
           title,
-          description: summary,
+          description:
+            created + merged > 0 ? summary : "Open Import under Syndication to see the reasons.",
         });
       },
     },
@@ -787,7 +789,7 @@ function ImportersTab() {
       </SectionCard>
       {job.status === "finished" ? (
         <p role="alert" className="text-sm text-ds-danger">
-          No reviews were found in this file. Check that the source app is right and that the first
+          No reviews were found in the file. Check that the source app is right and that the first
           line still has the original column names. Then you can run the same file again.
         </p>
       ) : null}

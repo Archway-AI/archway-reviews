@@ -58,6 +58,7 @@ import {
   syncConfirmations,
   setupProgress,
 } from "./setup.ts";
+import { importJobStore } from "./views/importing/job.ts";
 
 declare module "react" {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -756,6 +757,8 @@ function StudioWorkspace(props: StudioAppProps) {
   );
   const { notices, notify, dismiss } = useNotices();
   const embedded = props.session.embedded && !props.session.shopifyEmbedded;
+  const { client } = props;
+  useEffect(() => () => importJobStore(client).stop(), [client]);
 
   useEffect(() => {
     if (props.initialLocation) return;

@@ -43,7 +43,8 @@ export function splitCsv(text: string, size = PART_ROWS, bytes = PART_BYTES): re
   const of = Math.max(0, ends.length - 1);
   const encoder = new TextEncoder();
   const byteLength = (from: number, to: number) => encoder.encode(text.slice(from, to)).length;
-  if (of <= size && byteLength(0, text.length) <= bytes) return [{ payload: text, rows: of }];
+  if (of === 0 || (of <= size && byteLength(0, text.length) <= bytes))
+    return [{ payload: text, rows: of }];
   const headerEnd = ends[0]!;
   const parts: FilePart[] = [];
   let first = 1;
@@ -112,6 +113,15 @@ export const stillImporting = (error: unknown): boolean =>
 const RETRY_MS = 2_000;
 const RETRIES = 30;
 
+const pause = (ms: number, signal: AbortSignal | undefined) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+
 /**
  * Sends the parts one after another. A part that is already in counts as reviews that were here,
  * so running a file again after a failure goes on from where it stopped.
@@ -120,6 +130,7 @@ export async function importParts(
   parts: readonly FilePart[],
   send: (part: FilePart) => Promise<ImportReport>,
   onDone: (rows: number) => void,
+  signal?: AbortSignal,
 ): Promise<ImportReport> {
   let sum: ImportReport | null = null;
   let here = 0;
@@ -127,12 +138,13 @@ export async function importParts(
   let known: unknown;
   for (const part of parts) {
     for (let tries = 0; ; tries++) {
+      signal?.throwIfAborted();
       try {
         const report = await send(part);
         sum = sum ? addReports(sum, report) : report;
       } catch (error) {
         if (stillImporting(error) && tries < RETRIES) {
-          await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+          await pause(RETRY_MS, signal);
           continue;
         }
         if (!importedBefore(error)) throw error;
@@ -164,7 +176,12 @@ function joinParts(earlier: ImportHistoryEntry, later: ImportHistoryEntry): Impo
   const { counts: a, part: from } = earlier;
   const { counts: b, part: to } = later;
   if (!a || !from) return { ...later, startedAt: earlier.startedAt };
-  if (!b || !to) return { ...earlier, finishedAt: later.finishedAt };
+  if (!b || !to)
+    return {
+      ...earlier,
+      status: later.status === "running" ? "running" : earlier.status,
+      finishedAt: later.finishedAt,
+    };
   return {
     ...later,
     batchId: `${earlier.batchId}, ${later.batchId}`,
@@ -174,15 +191,18 @@ function joinParts(earlier: ImportHistoryEntry, later: ImportHistoryEntry): Impo
   };
 }
 
-/** Shows the parts of one file as the one import the person started. Newest first, as listed. */
+/**
+ * Shows the parts of one file as the one import the person started. Newest first, as listed.
+ * Another import can lie between two parts, when the person ran a file again later.
+ */
 export function joinImportParts(
   imports: readonly ImportHistoryEntry[],
 ): readonly ImportHistoryEntry[] {
   const joined: ImportHistoryEntry[] = [];
   for (const entry of imports) {
-    const later = joined.at(-1);
-    if (later && belongsBefore(entry, later)) joined[joined.length - 1] = joinParts(entry, later);
-    else joined.push(entry);
+    const at = joined.findLastIndex((later) => belongsBefore(entry, later));
+    if (at < 0) joined.push(entry);
+    else joined[at] = joinParts(entry, joined[at]!);
   }
   return joined;
 }

@@ -151,10 +151,15 @@ const IMPORT_VENDORS: Readonly<Record<ImportHistoryEntry["source"], string>> = {
 
 function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
   const vendor = IMPORT_VENDORS[batch.source];
+  const rowsIn = batch.part && batch.counts ? batch.part.offset + batch.part.rows : 0;
+  const progress = batch.part
+    ? `${rowsIn.toLocaleString("en-US")} of ${batch.part.of.toLocaleString("en-US")} rows are in.`
+    : "";
   if (batch.status === "running")
     return {
       icon: FileText,
       title: `Import from ${vendor} started`,
+      ...(rowsIn > 0 ? { detail: progress } : {}),
       tone: "neutral",
       status: "Not finished",
     };
@@ -170,17 +175,13 @@ function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
     icon: FileText,
     title: created > 0 ? title : `${title} from ${vendor}`,
   };
-  if (batch.part && batch.part.offset + batch.part.rows < batch.part.of) {
-    const [rowsIn, rows] = [batch.part.offset + batch.part.rows, batch.part.of].map((n) =>
-      n.toLocaleString("en-US"),
-    );
+  if (batch.part && rowsIn < batch.part.of)
     return {
       ...entry,
-      detail: `${rowsIn} of ${rows} rows are in. Run the same file again to add the rest.`,
+      detail: `${progress} Run the same file again to add the rest.`,
       tone: "warn",
       status: "Not finished",
     };
-  }
   if (created + merged === 0)
     return {
       ...entry,
