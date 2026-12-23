@@ -42,9 +42,12 @@ importers:
 
   apps/admin:
     dependencies:
+      '@archwayai/console-kit':
+        specifier: 0.1.1
+        version: 0.1.1
       '@archwayai/ui':
-        specifier: ^0.11.5
-        version: 0.11.5(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(lucide-react@0.577.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: ^0.12.0
+        version: 0.12.0(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(lucide-react@0.577.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@fontsource-variable/geist-mono':
         specifier: ^5.2.5
         version: 5.3.1
@@ -90,6 +93,10 @@ importers:
 
 packages:
 
+  '@archwayai/console-kit@0.1.1':
+    resolution: {integrity: sha512-yrY/cBrk76cdUeuRdVUt2xDtq6kdl2O3SWZ+7oEU/TggD41CenlUV4QCADIEPYgBhVCIDwN5k8ujvPZfc6UvcA==}
+    engines: {node: '>=24.11.0'}
+
   '@archwayai/host-kit@0.1.0':
     resolution: {integrity: sha512-FrcNcP2eCdbi3f8V2pd7MricB4K2jfZJn/y7Tj7KPjzC8+SpOEibj/0hZORiBqN20adQ8+f8Ib38j2U6uyiFhQ==}
     engines: {node: '>=24.11.0'}
@@ -98,8 +105,8 @@ packages:
     resolution: {integrity: sha512-1qBXZQurkEalgKksboSaNLR3a5DwGGtXsuEYeZ5KLGtqXE8SYdyMcj821rZHXh+hW0aKjdhu+bxd0nD4pHMNRg==}
     engines: {node: '>=24.11.0'}
 
-  '@archwayai/ui@0.11.5':
-    resolution: {integrity: sha512-BbdPMR8mvlQWMN59GFwuaGdY+k+s9Q95Wqcf4ERtVOlPIZVwiBfb34M/giHBaWNyW3uOdEwXIv/r+Mm6cDiY2w==}
+  '@archwayai/ui@0.12.0':
+    resolution: {integrity: sha512-gQ99mWm6MvSsZtWq1JiBlC3rtiOrziI9aFk7cov3YaQQaF4tqngaJ/eSFeM5CWv+Ilq62u333o4k3axDOlsgRg==}
     engines: {node: '>=22.6.0', pnpm: '>=10.0.0'}
     peerDependencies:
       lucide-react: '>=0.445 <2'
@@ -2243,13 +2250,15 @@ packages:
 
 snapshots:
 
+  '@archwayai/console-kit@0.1.1': {}
+
   '@archwayai/host-kit@0.1.0':
     dependencies:
       '@shopify/shopify-api': 15.1.4
 
   '@archwayai/sender-port@0.1.1': {}
 
-  '@archwayai/ui@0.11.5(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(lucide-react@0.577.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+  '@archwayai/ui@0.12.0(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(lucide-react@0.577.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
       clsx: 2.1.1
       radix-ui: 1.9.0(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)

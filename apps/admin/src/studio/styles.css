@@ -141,7 +141,4 @@ textarea.studio-field {
   .archway-shell[data-embedded="true"] .archway-shell__content {
     grid-column: 1;
   }
-  .archway-shell .archway-shell__panel {
-    background: var(--ds-rail);
-  }
 }

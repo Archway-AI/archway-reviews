@@ -14,6 +14,7 @@ import {
   themePrePaintScriptSha256,
 } from "@archwayai/ui/persistence";
 import { MAX_CONFIG_RESPONSE_BYTES } from "../../../../src/domain/json-structure.ts";
+import { fetchConsoleFrame } from "@archwayai/console-kit/frame-client";
 import { LEGACY_ROUTE_ALIASES, STUDIO_ROUTES } from "./routes.ts";
 import {
   CONNECTED_STORE_NAME,
@@ -832,6 +833,25 @@ export function createReviewsStudioHandler(
       if (!rl.allowed)
         return json(429, { error: "rate_limited" }, { "retry-after": String(rl.retryAfterSec) });
       return proxy(request, pathname.slice("/api".length), url.search, env, fetchImpl);
+    }
+    if (pathname === "/api/console/frame") {
+      if (request.method !== "GET") return json(405, { error: "method_not_allowed" });
+      const rl = checkRate("console-frame", clientKey(request), 600);
+      if (!rl.allowed)
+        return json(429, { error: "rate_limited" }, { "retry-after": String(rl.retryAfterSec) });
+      const { consoleUrl } = buildStudioSession(url, env, basePath);
+      const token = /^Bearer ([\x21-\x7e]{1,8192})$/i.exec(
+        request.headers.get("authorization") ?? "",
+      )?.[1];
+      const frame =
+        consoleUrl && token
+          ? await fetchConsoleFrame({
+              consoleUrl: new URL(consoleUrl).origin,
+              accessToken: token,
+              fetch: fetchImpl,
+            })
+          : null;
+      return json(200, { frame }, { vary: varyHeader });
     }
     if (pathname.startsWith("/api/")) return json(404, { error: "not_found" });
 

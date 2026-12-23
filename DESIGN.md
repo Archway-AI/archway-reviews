@@ -6,17 +6,20 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 
 ## Today, 22 December 2026
 
-- `StudioApp` draws its own rail and header. It is not in the shared frame yet.
+- In its own window, every page is in the shared frame, with or without Console. Without Console the frame gets `console="none"`.
+- On a Commerce store it uses its own menu in the shared frame. It is not a tab inside Commerce's menu yet.
+- Inside Shopify admin or another host it draws no Archway frame.
 - A person can sign in with Console. The browser keeps the token and the app's server forwards it.
 - Widgets lists the setup steps for a shop. The request schedule has no text for a new shop.
 
 ## Where it is in the code
 
-| Part                 | Path                                  |
-| -------------------- | ------------------------------------- |
-| Frame today          | `apps/admin/src/studio/StudioApp.tsx` |
-| Sign-in from Console | `apps/admin/src/studio/auth.ts`       |
-| Pages and addresses  | `apps/admin/src/studio/routes.ts`     |
+| Part                 | Path                                     |
+| -------------------- | ---------------------------------------- |
+| Frame                | `apps/admin/src/studio/ReviewsFrame.tsx` |
+| What Console knows   | `apps/admin/src/studio/console-frame.ts` |
+| Sign-in from Console | `apps/admin/src/studio/auth.ts`          |
+| Pages and addresses  | `apps/admin/src/studio/routes.ts`        |
 
 ## The design for this app
 

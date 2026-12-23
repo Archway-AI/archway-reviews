@@ -1,5 +1,6 @@
 import {
   createContext,
+  type MouseEvent,
   type ReactNode,
   useCallback,
   useContext,
@@ -686,4 +687,24 @@ export function useNotices(): {
     [dismiss],
   );
   return { notices, notify, dismiss };
+}
+
+/** Intercepts plain left clicks on in-app links so navigation stays client-side. */
+export function useLinkHandler(navigate: StudioRuntime["navigate"]) {
+  return useCallback(
+    (route: StudioRouteId, options?: NavigateOptions) => (event: MouseEvent<HTMLAnchorElement>) => {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      )
+        return;
+      event.preventDefault();
+      navigate(route, options);
+    },
+    [navigate],
+  );
 }

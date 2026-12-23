@@ -13,7 +13,15 @@ import {
   TabsTrigger,
 } from "@archwayai/ui";
 import { Star } from "lucide-react";
-import { type ReactNode, useCallback, useId, useMemo, useState } from "react";
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useId,
+  useMemo,
+  useState,
+} from "react";
 import { STUDIO_ROUTES, activeTab } from "./routes.ts";
 import {
   canMutate,
@@ -41,15 +49,22 @@ export function SampleModeBanner() {
   );
 }
 
+/** True inside Console's frame, which draws the page's h1 and pads the page. */
+export const InFrame = createContext(false);
+
 export function PageHeader(props: {
   readonly title: string;
   readonly description?: string;
   readonly actions?: ReactNode;
 }) {
+  const inFrame = useContext(InFrame);
+  if (inFrame && !props.description && !props.actions) return null;
   return (
     <div className="flex min-w-0 flex-wrap items-end justify-between gap-3">
       <div className="min-w-0">
-        <h1 className="text-xl font-semibold tracking-tight text-ds-foreground">{props.title}</h1>
+        {inFrame ? null : (
+          <h1 className="text-xl font-semibold tracking-tight text-ds-foreground">{props.title}</h1>
+        )}
         {props.description ? (
           <p className="mt-1 text-sm text-ds-muted [overflow-wrap:anywhere]">{props.description}</p>
         ) : null}
@@ -61,9 +76,10 @@ export function PageHeader(props: {
 
 /** Page body wrapper: consistent padding and a hard stop on horizontal overflow. */
 export function Page(props: { readonly children: ReactNode; readonly wide?: boolean }) {
+  const padding = useContext(InFrame) ? "" : "p-4 sm:p-6";
   return (
     <div
-      className={`mx-auto min-w-0 space-y-6 p-4 sm:p-6 ${props.wide ? "max-w-none" : "max-w-6xl"} [overflow-wrap:anywhere]`}
+      className={`mx-auto min-w-0 space-y-6 ${padding} ${props.wide ? "max-w-none" : "max-w-6xl"} [overflow-wrap:anywhere]`}
     >
       {props.children}
     </div>

@@ -491,30 +491,26 @@ describe("Studio shell", () => {
 
   it("lands single-app merchants in Reviews with no Console hub or peer apps", () => {
     const html = renderShell({ status });
-    expect(html).toContain('data-rail="single-app"');
-    const routes = [...html.matchAll(/data-rail-route="([a-z]+)"/g)].map((m) => m[1]);
-    expect(routes).toEqual([
-      "overview",
-      "reviews",
-      "widgets",
-      "collect",
-      "cro",
-      "catalog",
-      "activity",
-      "settings",
-    ]);
-    expect(html).not.toContain("data-peer-app");
-    expect(html).not.toMatch(/>Home<|>Apps</);
-    expect(html).toContain('data-breadcrumb="overview"');
-    expect(html).toMatch(/data-store-name=""[^>]*>Fieldwork Goods</);
-    expect(html).not.toContain("data-store-switcher");
+    for (const path of [
+      "/",
+      "/reviews",
+      "/widgets",
+      "/collect",
+      "/cro",
+      "/catalog",
+      "/activity",
+      "/settings",
+    ])
+      expect(html).toContain(`href="${path}"`);
+    expect(html).not.toMatch(/>Home<|>Apps<|>Other apps</);
+    expect(html).toMatch(/<h1[^>]*>Overview</);
+    expect(html).toContain("Fieldwork Goods");
     expect(html).toContain('data-workspace-mode="sample"');
-    expect(html).toContain('data-operator=""');
     expect(html).toContain('data-stub-view="overview"');
     expect(html).not.toMatch(/Operator|Eve\b/);
   });
 
-  it("shows Home, a Reviews group, only the provided peer apps, and Apps for multi-app merchants", () => {
+  it("lists the other apps this deployment names when Console does not", () => {
     const session = parseStudioSession({
       ...sampleStudioSession(),
       consoleUrl: "https://console.archway.example/",
@@ -526,16 +522,11 @@ describe("Studio shell", () => {
       ],
     });
     const html = renderShell({ session, status });
-    expect(html).toContain('data-rail="multi-app"');
-    expect(html).toContain('data-rail-group="reviews"');
-    expect([...html.matchAll(/data-peer-app="([a-z]+)"/g)].map((m) => m[1])).toEqual([
-      "commerce",
-      "campaigns",
-    ]);
-    expect(html).toContain('href="https://console.archway.example/"');
-    expect(html).toContain('href="https://console.archway.example/apps"');
+    expect(html).toContain("Other apps");
+    expect(html).toContain('href="https://commerce.archway.example/sso"');
+    expect(html).toContain('href="https://campaigns.archway.example/sso"');
+    expect(html).not.toContain("https://x.example");
     expect(html).not.toContain("javascript:");
-    expect(html).toContain('data-console-link=""');
   });
 
   it("shows the active store as plain text even with several stores", () => {
@@ -555,15 +546,14 @@ describe("Studio shell", () => {
       ],
     });
     const html = renderShell({ session, status });
-    expect(html).not.toContain("data-store-switcher");
     expect(html).not.toContain("<select");
-    expect(html).toMatch(/data-store-name=""[^>]*>Fieldwork Goods</);
+    expect(html).toContain("Fieldwork Goods");
+    expect(html).not.toContain("Northwind Ceramics");
   });
 
   it("shows the Finish setup cue with progress until all six steps are done", () => {
     const html = renderShell({ status });
     expect(html).toMatch(/Finish setup \(\d\/6\)/);
-    expect(html).toContain('data-rail-count=""');
     const storage = new Map([
       [
         "archway-reviews:setup-confirmed",
@@ -575,20 +565,20 @@ describe("Studio shell", () => {
       setItem: (key: string, value: string) => storage.set(key, value),
     });
     try {
-      expect(renderShell({ status: completeStatus(status) })).not.toContain("data-finish-setup");
-      expect(renderShell({ status })).toContain("data-finish-setup");
+      expect(renderShell({ status: completeStatus(status) })).not.toContain("Finish setup");
+      expect(renderShell({ status })).toContain("Finish setup");
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it("omits the rail in embedded modes and keeps embedded links chrome-free", () => {
+  it("leaves the shared menu out of embedded modes and keeps embedded links chrome-free", () => {
     const embedded = renderShell({
       session: sampleStudioSession({ embedded: true }),
       status,
       location: { route: "reviews", embedded: true },
     });
-    expect(embedded).not.toContain("archway-shell__panel");
+    expect(embedded).not.toContain("aui-frame");
     expect(embedded).toContain('data-embedded-nav=""');
     expect(embedded).toContain('href="/reviews?embedded=1"');
     expect(embedded).not.toContain("<ui-nav-menu>");
@@ -600,7 +590,7 @@ describe("Studio shell", () => {
       }),
       status,
     });
-    expect(shopify).not.toContain("archway-shell__panel");
+    expect(shopify).not.toContain("aui-frame");
     expect(shopify).toContain("<ui-nav-menu>");
     expect(shopify).toContain('<a href="/" rel="home">Overview</a>');
     expect(shopify).not.toContain("data-embedded-nav");
@@ -661,9 +651,8 @@ describe("Studio shell", () => {
     });
   });
 
-  it("collapses the rail and offers a way back in focus mode", () => {
+  it("offers a way back in focus mode", () => {
     const widgets = renderShell({ status, location: { route: "widgets", focus: true } });
-    expect(widgets).toContain('data-rail="true"');
     expect(widgets).toContain("Back to Widgets");
     const settings = renderShell({
       status,
