@@ -28,8 +28,8 @@
     "boundaries:check": "node scripts/check-boundaries.ts"
   },
   "dependencies": {
-    "@archwayai/host-kit": "0.1.0",
-    "@archwayai/sender-port": "0.1.1",
+    "@archwayai/host-kit": "0.2.2",
+    "@archwayai/sender-port": "0.2.0",
     "@archwayai/workflow-kit": "0.1.0",
     "pg": "8.20.0"
   },
