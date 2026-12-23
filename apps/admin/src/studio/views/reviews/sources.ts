@@ -14,3 +14,7 @@ export const SOURCE_LABELS: Readonly<Record<string, string>> = {
   import_klaviyo: "Imported from Klaviyo",
   import_reviewsio: "Imported from REVIEWS.io",
 };
+
+/** Reviews does not know product names. Shopify's IDs are long addresses that end in a number. */
+export const shortProductId = (productId: string): string =>
+  productId.replace(/^gid:\/\/shopify\/Product\//, "");

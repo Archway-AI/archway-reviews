@@ -20,7 +20,7 @@ import {
   useStoreTime,
 } from "../../ui.tsx";
 import type { DecidedItem } from "./DrawerSections.tsx";
-import { SOURCE_LABELS } from "./sources.ts";
+import { shortProductId, SOURCE_LABELS } from "./sources.ts";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
 import { type DrawerHold, ReviewDrawer } from "./ReviewDrawer.tsx";
 
@@ -129,7 +129,7 @@ export function DecidedList(props: {
                 />
               ) : null}
             </p>
-            <p>{item.productId ? `Product ${item.productId}` : "Whole store"}</p>
+            <p>{item.productId ? `Product ${shortProductId(item.productId)}` : "Whole store"}</p>
             {item.source && SOURCE_LABELS[item.source] ? <p>{SOURCE_LABELS[item.source]}</p> : null}
           </div>
           <div className="min-w-0 space-y-1.5 [overflow-wrap:anywhere]">
