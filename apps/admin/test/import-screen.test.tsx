@@ -452,7 +452,7 @@ describe("the import screen", () => {
     await runAgain();
     expect(byText(root, "h2", "Nothing new to import")).toBeTruthy();
     expect(notes()).toEqual([
-      "Pictures in this file were not copied. The server needs its next release for that.",
+      "If this file holds pictures, they were not copied. The server needs its next release for that.",
     ]);
     expect(byText(root, "button", "See waiting reviews")).toBeTruthy();
 

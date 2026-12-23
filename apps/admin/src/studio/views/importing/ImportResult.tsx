@@ -23,7 +23,11 @@ function describePictures(
       : [];
   const { added, refused, failed, ended } = pictures;
   if (ended === "unsupported")
-    return ["Pictures in this file were not copied. The server needs its next release for that."];
+    return [
+      total > 0
+        ? "The pictures were not copied. The server needs its next release for that."
+        : "If this file holds pictures, they were not copied. The server needs its next release for that.",
+    ];
   return [
     added > 0 ? `${count(added, "picture was", "pictures were")} copied.` : null,
     ended === "refused"
