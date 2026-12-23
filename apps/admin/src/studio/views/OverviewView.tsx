@@ -20,6 +20,8 @@ import { SetupChecklistCard } from "./SetupChecklist.tsx";
 
 type Open = (route: StudioRouteId, options?: NavigateOptions) => void;
 
+type PublishPolicy = AdminSetupStatus["publishPolicy"];
+
 interface AttentionItem {
   readonly text: string;
   readonly action: string;
@@ -33,17 +35,17 @@ const say = (n: number, one: string, many: string) =>
 /** What waits for a person, most pressing first. */
 export function attentionItems({
   counts,
+  host,
   metafieldSync,
 }: AdminSetupStatus): readonly AttentionItem[] {
   const items: AttentionItem[] = [];
   if (counts.pendingModeration > 0)
     items.push({
-      text:
-        say(
-          counts.pendingModeration,
-          "review waits for your decision",
-          "reviews wait for your decision",
-        ) + (counts.activeAlerts > 0 ? `, ${counts.activeAlerts} overdue` : ""),
+      text: say(
+        counts.pendingModeration,
+        "review waits for your decision",
+        "reviews wait for your decision",
+      ),
       action: "Open queue",
       route: "reviews",
       tab: "queue",
@@ -59,7 +61,7 @@ export function attentionItems({
       route: "reviews",
       tab: "qa",
     });
-  if (metafieldSync.enabled && metafieldSync.failedProducts > 0)
+  if (host.kind === "shopify" && metafieldSync.enabled && metafieldSync.failedProducts > 0)
     items.push({
       text: `Shopify did not take the rating of ${say(metafieldSync.failedProducts, "product", "products")}`,
       action: "Check widgets",
@@ -69,14 +71,19 @@ export function attentionItems({
   return items;
 }
 
+/** The deadline publishes a flagged review too, and it counts from the last edit. */
+export function deadlineText({ decisionSlaHours, deadlineDays }: PublishPolicy): string {
+  const target =
+    decisionSlaHours < deadlineDays * 24
+      ? `Aim to decide within ${say(decisionSlaHours, "hour", "hours")}. `
+      : "";
+  return `${target}A review nobody decides on goes live on its own after ${say(deadlineDays, "day", "days")}. Star ratings stay hidden until you decide.`;
+}
+
 export function AttentionCard(props: { readonly status: AdminSetupStatus; readonly onOpen: Open }) {
   const items = attentionItems(props.status);
-  const { decisionSlaHours, deadlineDays } = props.status.publishPolicy;
   return (
-    <SectionCard
-      title="Needs you"
-      description={`Decide on a review within ${decisionSlaHours} hours. After ${deadlineDays} days it goes live on its own. Star ratings stay hidden until you decide, and every honest review goes live if it meets your policy.`}
-    >
+    <SectionCard title="Needs you" description={deadlineText(props.status.publishPolicy)}>
       {items.length === 0 ? (
         <p className="text-sm text-ds-foreground">Nothing needs you right now.</p>
       ) : (

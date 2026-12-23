@@ -11,7 +11,12 @@ import type { StudioLocation } from "../src/studio/routes.ts";
 import { sampleStudioSession, type StudioSession } from "../src/studio/session.ts";
 import { type ManualSetupStep, setupProgress } from "../src/studio/setup.ts";
 import { SAMPLE_MODE_COPY } from "../src/studio/ui.tsx";
-import { AttentionCard, attentionItems, OverviewView } from "../src/studio/views/OverviewView.tsx";
+import {
+  AttentionCard,
+  attentionItems,
+  deadlineText,
+  OverviewView,
+} from "../src/studio/views/OverviewView.tsx";
 import { SetupChecklist, SetupChecklistCard } from "../src/studio/views/SetupChecklist.tsx";
 import { SettingsView } from "../src/studio/views/SettingsView.tsx";
 import { BillingSummary, ConfirmationLink } from "../src/studio/views/settings/BillingPanel.tsx";
@@ -188,10 +193,15 @@ describe("Overview", () => {
     const { counts, metafieldSync } = status();
     const failed = { ...metafieldSync, failedProducts: 1 };
     expect(attentionItems(status({ metafieldSync: failed })).map((item) => item.text)).toEqual([
-      "4 reviews wait for your decision, 1 overdue",
+      "4 reviews wait for your decision",
       "2 questions wait for an answer",
       "Shopify did not take the rating of 1 product",
     ]);
+    const commerce = status({
+      metafieldSync: failed,
+      host: { ...status().host, kind: "commerce" },
+    });
+    expect(attentionItems(commerce).map((item) => item.action)).not.toContain("Check widgets");
     const calm = status({
       counts: { ...counts, pendingModeration: 0, activeAlerts: 0, pendingQuestions: 0 },
       metafieldSync: { ...failed, enabled: false },
@@ -209,11 +219,20 @@ describe("Overview", () => {
     );
     expect(html).toContain(SAMPLE_MODE_COPY);
     expect(html).toContain("Star ratings stay hidden until you decide");
-    expect(html).toContain("every honest review goes live if it meets your policy.");
-    expect(html).toContain("48 hours");
-    expect(html).toContain("14 days");
+    expect(html).toContain("Aim to decide within 48 hours.");
+    expect(html).toContain("goes live on its own after 14 days.");
     for (const label of ["Open queue", "Open questions", "See all reviews", "See analytics"])
       expect(html).toContain(label);
+  });
+
+  it("names no decision target that lies after the deadline", () => {
+    const { publishPolicy } = status();
+    expect(deadlineText({ ...publishPolicy, decisionSlaHours: 48, deadlineDays: 1 })).toBe(
+      "A review nobody decides on goes live on its own after 1 day. Star ratings stay hidden until you decide.",
+    );
+    expect(deadlineText({ ...publishPolicy, decisionSlaHours: 1, deadlineDays: 1 })).toContain(
+      "Aim to decide within 1 hour. ",
+    );
   });
 
   it("hides the sample banner in live mode", () => {
