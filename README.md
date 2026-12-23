@@ -18,3 +18,7 @@ Each run creates and drops its own database and login role (member of `reviews_a
 - A moderation alert is recorded by the background worker, so it lags by up to `WORKER_INTERVAL_MS` plus tick time, multiplied by the number of 100-tenant pages (at most 200 alerts recorded and 20 webhook deliveries sent per tenant per tick). Changing `decision_sla_hours` applies only to reviews that have not yet alerted.
 - `erasure_tombstone` stores three items for an erased review: its review ID, the keyed hash of its import key, and each vendor reference as raw vendor source and source ID. Because vendor source IDs are not hashed, keep the table on the privacy counsel list.
 - Never remove a key ID from `KEYRING_JSON`. Erased imports match under the key that hashed them.
+
+## Design
+
+[DESIGN.md](DESIGN.md) says how Reviews uses the shared Archway frame, sign-in and design rules. Read it before you change a screen.
