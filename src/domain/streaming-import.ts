@@ -1,4 +1,5 @@
 import { ReviewError } from "./errors.ts";
+import { csvColumn } from "./import-key.ts";
 
 const MAX_CSV_COLUMNS = 256;
 const MAX_CSV_FIELD_BYTES = 128 * 1024;
@@ -126,7 +127,7 @@ export async function* streamCsvRecords(
     rowBytes = 0;
     if (!values.some((value) => value !== "")) return;
     if (!headers) {
-      headers = Object.freeze(values.map((value) => value.toLowerCase()));
+      headers = Object.freeze(values.map(csvColumn));
       return;
     }
     const record = Object.fromEntries(headers.map((name, index) => [name, values[index] ?? ""]));

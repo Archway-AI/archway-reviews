@@ -118,6 +118,11 @@ const MAX_CSV_FIELD_CHARS = 128 * 1024;
 const MAX_CSV_ROW_BYTES = 1_048_576;
 const DEFAULT_CSV_TOTAL_BYTES = 16 * 1024 * 1024;
 
+/** `Review Status` and `review_status` name the same column. */
+export function csvColumn(header: string): string {
+  return header.trim().toLowerCase().replaceAll(" ", "_");
+}
+
 /**
  * Minimal RFC 4180 CSV reader handling quoted fields, embedded commas and newlines, escaped `""`
  * and a UTF-8 BOM. Yields one record per data row, keyed by trimmed, lower-cased header, so
@@ -155,7 +160,7 @@ export function* csvRecords(
       if (cells.length > MAX_CSV_COLUMNS) {
         throw new ReviewError("invalid_content", { reason: "csv_too_many_columns" });
       }
-      headers = cells.map((h) => h.trim().toLowerCase());
+      headers = cells.map(csvColumn);
       return;
     }
     const rec: Record<string, string> = {};
@@ -208,7 +213,7 @@ export function* csvRecords(
   yield* flush();
 }
 
-/** Every data row of a CSV export, keyed by trimmed, lower-cased header. */
+/** Every data row of a CSV export, keyed by `csvColumn`. */
 export function parseCsv(csvText: string): Record<string, string>[] {
   return [...csvRecords(csvText)];
 }
@@ -227,13 +232,23 @@ function parseUrls(raw: string | undefined): string[] {
     .filter((u) => u.length > 0);
 }
 
+/** The first of these columns with a value; undefined when the export has none of them. */
+export function columnValue(
+  record: Readonly<Record<string, string | undefined>>,
+  ...columns: readonly string[]
+): string | undefined {
+  const present = columns.filter((column) => Object.hasOwn(record, column));
+  return present.length === 0 ? undefined : (present.map((c) => record[c]).find(Boolean) ?? "");
+}
+
 /**
- * An export without a status column holds published reviews. A status we do not know waits for
- * moderation, because a published row goes live without it.
+ * An export without a status column holds published reviews. An empty status or one we do not know
+ * waits for moderation, because a published row goes live without it.
  */
 function normalizeStatus(raw: string | undefined): NormalizedImportRow["sourceStatus"] {
-  const s = (raw ?? "").trim().toLowerCase();
-  if (["", "published", "featured", "ok", "approved", "active"].includes(s)) return "published";
+  if (raw === undefined) return "published";
+  const s = raw.trim().toLowerCase();
+  if (["published", "featured", "ok", "approved", "active"].includes(s)) return "published";
   if (s === "archived") return "archived";
   if (s === "rejected") return "rejected";
   if (s === "hidden" || s === "spam" || s === "flagged" || s === "unpublished") return "hidden";
@@ -245,7 +260,7 @@ function clampRating(raw: string | undefined): number {
   return Number.isInteger(n) && n >= 1 && n <= 5 ? n : 0;
 }
 
-/** One CSV record, keyed by trimmed, lower-cased header, to a row; null drops the record. */
+/** One CSV record, keyed by `csvColumn`, to a row; null drops the record. */
 export type CsvRecordNormalizer = (
   record: Readonly<Record<string, string>>,
 ) => NormalizedImportRow | null;
@@ -270,7 +285,7 @@ export const normalizeJudgemeRecord: CsvRecordNormalizer = (r) => {
     submittedAt: parseDateSafe(r.review_date || r.date),
     authorName: r.reviewer_name || r.name || null,
     authorEmail: r.reviewer_email || r.email || null,
-    sourceStatus: normalizeStatus(r.status || r.curated),
+    sourceStatus: normalizeStatus(columnValue(r, "status", "curated")),
     replyBody: r.reply || null,
     replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
     replyIsPublic: true,
@@ -304,11 +319,11 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = (r) => {
     submittedAt: parseDateSafe(r.datecreated || r.date_created),
     authorName: r.name || null,
     authorEmail: r.email || null,
-    sourceStatus: normalizeStatus(r.status),
+    sourceStatus: normalizeStatus(columnValue(r, "status")),
     replyBody: r.reply || null,
     replyDate:
       r.replydatecreated || r.replydate ? parseDateSafe(r.replydatecreated || r.replydate) : null,
-    replyIsPublic: (r.replyispublic ?? "true").toLowerCase() !== "false",
+    replyIsPublic: isPublicReply(columnValue(r, "replyispublic")),
     imageUrls: parseUrls(r.imageurls || r.image_urls),
     vendorVerifiedClaim: (r.isverifiedbuyer ?? "").toLowerCase() === "true",
   };
@@ -339,7 +354,7 @@ export const normalizeTrustpilotRecord: CsvRecordNormalizer = (r) => {
     submittedAt: parseDateSafe(r.created_at || r.date),
     authorName: r.consumer_name || r.name || null,
     authorEmail: r.consumer_email || r.email || null,
-    sourceStatus: normalizeStatus(r.status),
+    sourceStatus: normalizeStatus(columnValue(r, "status")),
     replyBody: r.reply || r.company_reply || null,
     replyDate: r.reply_date ? parseDateSafe(r.reply_date) : null,
     replyIsPublic: true,
@@ -354,7 +369,12 @@ export function parseTrustpilotCsv(csvText: string): NormalizedImportRow[] {
 
 function isTruthy(raw: string | undefined): boolean {
   const s = (raw ?? "").trim().toLowerCase();
-  return s === "true" || s === "yes" || s === "y" || s === "1" || s === "verified";
+  return ["true", "t", "yes", "y", "1", "verified"].includes(s);
+}
+
+/** Without such a column every reply was public. An unclear value keeps the reply off the site. */
+function isPublicReply(raw: string | undefined): boolean {
+  return raw === undefined || isTruthy(raw) || raw.trim().toLowerCase() === "public";
 }
 
 export interface VendorFields {
@@ -369,7 +389,8 @@ export interface VendorFields {
   readonly authorEmail: string;
   readonly submittedAt: string;
   readonly verified: string;
-  readonly status: string;
+  /** Undefined when the export has no status column. */
+  readonly status: string | undefined;
   readonly replyBody: string;
   readonly replyDate: string;
   readonly mediaUrls: readonly string[];
@@ -426,7 +447,7 @@ export const normalizePowerReviewsRecord: CsvRecordNormalizer = (r) =>
       authorEmail: r.email || "",
       submittedAt: r.created_date || r.created_at || "",
       verified: r.is_verified_buyer || r.verified_buyer || "",
-      status: r.status ?? "",
+      status: columnValue(r, "status"),
       replyBody: r.merchant_response || "",
       replyDate: r.merchant_response_date || "",
       mediaUrls: parseUrls(r.media_urls),
@@ -445,18 +466,17 @@ const YOTPO_SITE_REVIEWS_PRODUCT_ID = "yotpo_site_reviews";
  * Yotpo CSV export. Yotpo documents headers such as `Review Score` and `Reviewer Display Name`;
  * older exports have `review_score` and `display_name`.
  */
-export const normalizeYotpoRecord: CsvRecordNormalizer = (record) => {
-  const r: Record<string, string | undefined> = Object.fromEntries(
-    Object.entries(record).map(([header, value]) => [header.replaceAll(" ", "_"), value]),
-  );
+export const normalizeYotpoRecord: CsvRecordNormalizer = (r) => {
   const productId = r.product_id || "";
-  const published = (r.published ?? "").trim().toLowerCase();
+  const published = columnValue(r, "published");
+  const reviewStatus = columnValue(r, "review_status", "status");
+  const refused = ["rejected", "hidden"].includes(normalizeStatus(reviewStatus));
   const status =
-    published === "true"
-      ? "published"
-      : published === "false"
-        ? "hidden"
-        : r.review_status || r.status || "";
+    !published || refused
+      ? (reviewStatus ?? published)
+      : isTruthy(published)
+        ? "published"
+        : "hidden";
   const row = toNormalizedRow(
     "import_yotpo",
     {
@@ -479,8 +499,7 @@ export const normalizeYotpoRecord: CsvRecordNormalizer = (record) => {
     productId.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID ||
       /^site[ _]review$/i.test(r.review_type ?? ""),
   );
-  const replyIsPublic = !/^(false|0|no|private)$/i.test((r.comment_public ?? "").trim());
-  return row && { ...row, replyIsPublic };
+  return row && { ...row, replyIsPublic: isPublicReply(columnValue(r, "comment_public")) };
 };
 
 export function parseYotpoCsv(csvText: string): NormalizedImportRow[] {
@@ -740,7 +759,9 @@ export function parsePowerReviewsXml(xmlText: string): NormalizedImportRow[] {
         authorEmail: xmlChildText(review, "email"),
         submittedAt: xmlChildText(review, "created_date", "created_at"),
         verified: xmlChildText(review, "is_verified_buyer", "verified_buyer"),
-        status: xmlChildText(review, "status"),
+        status: review.children.some((c) => c.name === "status")
+          ? xmlChildText(review, "status")
+          : undefined,
         replyBody: xmlChildText(review, "merchant_response"),
         replyDate: xmlChildText(review, "merchant_response_date"),
         mediaUrls,
