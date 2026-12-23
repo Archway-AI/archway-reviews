@@ -53,6 +53,7 @@ begin
     public.resolve_feed_token(text, text, timestamptz),
     public.resolve_installed_commerce_tenant(text, uuid),
     public.resolve_installed_shopify_tenant(text),
+    public.resolve_shopify_tenant_by_identity(text, text),
     public.resolve_video_asset_tenant(text, text),
     public.shared_readable_products()
     to reviews_app;

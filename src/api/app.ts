@@ -78,6 +78,8 @@ export interface ReviewsAppRouterDeps {
   /** Optional static Commerce signing secret; verifies HMAC before Postgres tenant lookup. */
   readonly commerceCheckoutSigningSecret?: string;
   readonly webhooks?: Omit<WebhooksHandlerDeps, "requests" | "clock">;
+  /** Enables dedicated S2S `/v1/host/shopify/shell/*` lifecycle & GDPR bridge. */
+  readonly shopifyShellBridge?: (request: Request) => Promise<Response>;
   readonly hostOAuth?: ReturnType<typeof createHostOAuthHandler>;
   /** Enables `POST /v1/admin/reviews/:reviewId/replies`. */
   readonly replies?: ReplyService;
@@ -200,7 +202,9 @@ function publicEndpointFamily(path: string): PublicEndpointFamily | null {
     return "checkout-render";
   }
   if (path.startsWith("/v1/customer-account/orders/")) return "customer-account";
-  if (path.startsWith("/v1/webhooks/")) return "webhooks";
+  if (path.startsWith("/v1/webhooks/") || path.startsWith("/v1/host/shopify/shell/")) {
+    return "webhooks";
+  }
   return null;
 }
 
@@ -549,6 +553,9 @@ export function createReviewsAppHandler(
         path.startsWith("/v1/admin/feeds/"))
     ) {
       return syndicationFeed(request);
+    }
+    if (deps.shopifyShellBridge && path.startsWith("/v1/host/shopify/shell/")) {
+      return deps.shopifyShellBridge(request);
     }
     if (path.startsWith("/v1/webhooks/")) return webhooks(request);
     if (

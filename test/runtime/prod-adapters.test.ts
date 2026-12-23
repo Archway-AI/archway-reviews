@@ -2217,6 +2217,7 @@ describe("database role preflight", () => {
         `Database role ${role} lacks execute on resolve_feed_token(text, text, timestamptz).`,
         `Database role ${role} lacks execute on resolve_installed_commerce_tenant(text, uuid).`,
         `Database role ${role} lacks execute on resolve_installed_shopify_tenant(text).`,
+        `Database role ${role} lacks execute on resolve_shopify_tenant_by_identity(text, text).`,
         `Database role ${role} lacks execute on shared_readable_products().`,
         ...hotReads.map((read) => `Database role ${role} lacks execute on ${read}.`),
         `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
@@ -2234,6 +2235,7 @@ describe("database role preflight", () => {
       await client.query(
         `grant execute on function resolve_feed_token(text, text, timestamptz),
            resolve_installed_commerce_tenant(text, uuid), resolve_installed_shopify_tenant(text),
+           resolve_shopify_tenant_by_identity(text, text),
            shared_readable_products(), ${hotReads.join(", ")} to ${role}`,
       );
       await client.query(`set role ${role}`);

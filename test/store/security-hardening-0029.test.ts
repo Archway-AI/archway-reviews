@@ -152,7 +152,7 @@ describe("migration 0029 security hardening", () => {
         ` ${"n".repeat(101)}`,
       ]);
 
-      expect((await migrate(upgrade)).applied).toEqual([MIGRATION_0029]);
+      expect((await migrate(upgrade)).applied[0]).toBe(MIGRATION_0029);
       expect((await migrate(upgrade)).applied).toEqual([]);
       await upgrade.query(readFileSync(join(MIGRATIONS_DIR, MIGRATION_0029), "utf8"));
       const stored = await upgrade.query<{ name: string }>(
