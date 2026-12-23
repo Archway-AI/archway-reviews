@@ -57,10 +57,12 @@ export function analyticsWindow(range: AnalyticsRange, now: Date): AnalyticsWind
   const [year, month, day] = [now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()];
   const timeOfDay = now.getTime() - Date.UTC(year, month, day);
   if (range === "12m") {
+    const since = Date.UTC(year, month - 11, 1);
     return {
-      since: new Date(Date.UTC(year, month - 11, 1)),
+      since: new Date(since),
       previousSince: new Date(Date.UTC(year, month - 23, 1)),
-      previousUntil: new Date(Date.UTC(year - 1, month, day) + timeOfDay),
+      // A year before February 29 is March 1, which belongs to the range itself.
+      previousUntil: new Date(Math.min(Date.UTC(year - 1, month, day) + timeOfDay, since)),
     };
   }
   const days = range === "30d" ? 30 : 90;

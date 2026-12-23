@@ -65,7 +65,7 @@ export function AnalyticsCards({ data }: { readonly data: ReviewAnalytics }) {
         <Empty
           title={`No reviews${inPeriod}`}
           description={
-            data.overall.count > 0
+            data.overall.count > 0 && range !== "all"
               ? "Choose a longer period to see older reviews."
               : "Import your old reviews or send your first requests."
           }
