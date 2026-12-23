@@ -306,7 +306,8 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = (r) => {
     authorEmail: r.email || null,
     sourceStatus: normalizeStatus(r.status),
     replyBody: r.reply || null,
-    replyDate: r.replydate ? parseDateSafe(r.replydate) : null,
+    replyDate:
+      r.replydatecreated || r.replydate ? parseDateSafe(r.replydatecreated || r.replydate) : null,
     replyIsPublic: (r.replyispublic ?? "true").toLowerCase() !== "false",
     imageUrls: parseUrls(r.imageurls || r.image_urls),
     vendorVerifiedClaim: (r.isverifiedbuyer ?? "").toLowerCase() === "true",

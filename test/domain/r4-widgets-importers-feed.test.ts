@@ -241,6 +241,19 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
       )[0]?.sourceStatus,
     ).toBe("pending");
 
+    const okendoExport = parseOkendoCsv(
+      [
+        "body,dateCreated,email,handle,isVerifiedBuyer,name,productId,rating,reply,replyDateCreated,replyIsPublic,status",
+        "Lovely mug,2026-11-02T10:00:00Z,a@example.com,mug,true,Ada,111,5,Thank you,2026-11-04T09:30:00Z,true,approved",
+      ].join("\n"),
+    );
+    expect(okendoExport[0]).toMatchObject({
+      sourceStatus: "published",
+      replyBody: "Thank you",
+      replyDate: new Date("2026-11-04T09:30:00Z"),
+      replyIsPublic: true,
+    });
+
     const okRows = parseOkendoCsv(
       [
         "name,email,body,rating,dateCreated,handle,isVerifiedBuyer,reply,replyIsPublic,status",
