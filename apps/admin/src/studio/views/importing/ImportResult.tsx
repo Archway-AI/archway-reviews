@@ -61,7 +61,8 @@ export function describeImport(
   const { created, publishedOnImport: published, queuedForModeration: waiting } = counts;
   const unread = rowsInFile === null ? 0 : Math.max(0, rowsInFile - counts.total);
   const onlyPictures = created === 0 && counts.merged > 0 && (pictures?.added ?? 0) > 0;
-  const allPictures = pictures !== null && gotEverything(pictures);
+  const allPictures =
+    pictures !== null && gotEverything(pictures) && rejectedMediaUrls.length === 0;
   const summary =
     created === 0
       ? onlyPictures

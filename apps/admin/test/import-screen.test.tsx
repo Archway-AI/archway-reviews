@@ -437,6 +437,18 @@ describe("the import screen", () => {
     );
   });
 
+  it("does not claim every picture when a link was blocked", () => {
+    const copied = {
+      ...withoutPictures({ created: 0, publishedOnImport: 0, merged: 1 }),
+      pictures: { added: 1, refused: 0, failed: 0, ended: "done" },
+    } as const;
+    expect(describeImport(copied, "Okendo", 1).summary).toContain("Now their pictures are too.");
+    expect(
+      describeImport({ ...copied, rejectedMediaUrls: ["http://a.example/1.jpg"] }, "Okendo", 1)
+        .summary,
+    ).toContain("Now some of their pictures are too.");
+  });
+
   it("says why a second run of the same file brought no pictures, or only some", async () => {
     const copy = vi.fn<ReviewsAdminClient["copyImportPictures"]>();
     const { root } = open(() => Promise.reject(ALREADY_IN), copy);
