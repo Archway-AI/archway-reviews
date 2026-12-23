@@ -12,6 +12,7 @@ import {
   BlindQueueList,
   buildEvidence,
   DecidedList,
+  decidedOptions,
   decidedReviewsKey,
   evidenceContext,
   evidenceIssue,
@@ -170,7 +171,7 @@ describe("evidence rules", () => {
       />,
     );
     expect(html).toMatch(/<button[^>]*disabled[^>]*>Reject review<\/button>/);
-    expect(html).toContain("Abusive or obscene language");
+    expect(html).toContain("Choose a reason…");
   });
 });
 
@@ -236,6 +237,14 @@ function runtime(tab: string): StudioRuntime {
   };
 }
 
+const row = (item: Partial<Parameters<typeof DecidedList>[0]["items"][number]>) =>
+  renderToStaticMarkup(
+    <DecidedList
+      items={[{ ...decidedItem, ...item }]}
+      formatTime={(at) => new Date(at ?? 0).toISOString().slice(0, 10)}
+    />,
+  );
+
 describe("decided reviews", () => {
   it("shows stars in the decided list and keeps status badges on one line", () => {
     const html = renderToStaticMarkup(
@@ -264,6 +273,46 @@ describe("decided reviews", () => {
     expect(html).toContain("Next");
     expect(html).toContain('data-rating="4"');
     expect(html).toContain("overflow-x-auto");
+  });
+
+  it("shows the whole review, its own date and your latest reply in the row", () => {
+    const body = "Sturdy pages. ".repeat(20).trim();
+    const submittedAt = new Date("2026-11-02T10:00:00Z");
+    const replied = row({
+      body,
+      submittedAt,
+      source: "import_judgeme",
+      replyCount: 1,
+      latestReply: {
+        body: "Thank you!",
+        shownOnSite: false,
+        createdAt: new Date("2026-11-03T10:00:00Z"),
+      },
+    });
+    expect(replied).toContain(body);
+    expect(replied).toContain("2026-11-02");
+    expect(replied).toContain("Imported from Judge.me");
+    expect(replied).toContain("Your reply, not on your site");
+    expect(replied).toContain("Thank you!");
+    expect(replied).toMatch(/>Open<\/button>/);
+    expect(row({ replyCount: 0, latestReply: null })).toMatch(/>Reply<\/button>/);
+  });
+
+  it("asks for published reviews first and passes every filter on", () => {
+    expect(decidedOptions(INITIAL_DECIDED_FILTERS)).toEqual({
+      state: "published",
+      limit: 25,
+      offset: 0,
+    });
+    expect(
+      decidedOptions({
+        ...INITIAL_DECIDED_FILTERS,
+        state: "all",
+        rating: 1,
+        subject: "store",
+        reply: "without",
+      }),
+    ).toEqual({ rating: 1, subject: "store", replied: false, limit: 25, offset: 0 });
   });
 
   it("renders the blind queue tab with no stars even beside decided data", () => {
