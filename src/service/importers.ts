@@ -320,6 +320,9 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
     const batchId = await withTenantTransaction(pool, tenantId, async (db) => {
       await assertTenantActive(db, tenantId);
+      await db.query(`select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`, [
+        tenantId,
+      ]);
       const fileHashes = [input.fileHash, ...(input.legacyFileHashes ?? [])];
       // An import that read no reviews is not done, so the same file can be tried again.
       await db.query(
