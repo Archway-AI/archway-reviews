@@ -322,6 +322,25 @@ describe("the import screen", () => {
       later.abort();
       await waiting;
       expect(busy).toHaveBeenCalledTimes(1);
+
+      const last = new AbortController();
+      const leaves = vi.fn(async () => {
+        last.abort();
+        return report();
+      });
+      const onDone = vi.fn();
+      await expect(
+        importParts([{ payload: "1", rows: 2 }], leaves, onDone, last.signal),
+      ).rejects.toThrow();
+      expect(onDone).not.toHaveBeenCalled();
+
+      const gone = new AbortController();
+      const refused = vi.fn(async () => {
+        gone.abort();
+        throw STILL_RUNNING;
+      });
+      // No time passes here, so this hangs if the wait starts after the person has left.
+      await expect(importParts(parts, refused, onDone, gone.signal)).rejects.toThrow();
     } finally {
       vi.useRealTimers();
     }
@@ -482,6 +501,13 @@ describe("the import screen", () => {
 
     expect(listed(piece(4), piece(2), piece(2, "failed"), piece(0))).toEqual([
       ["Done", "6 reviews imported from Okendo", "All of them are published."],
+    ]);
+    expect(listed(piece(4), piece(2))).toEqual([
+      [
+        "Done",
+        "4 reviews imported from Okendo",
+        "Rows 3 to 5 of the file. All of them are published.",
+      ],
     ]);
     expect(listed(piece(2, "failed"), piece(0))).toEqual([
       [

@@ -192,7 +192,12 @@ function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
       tone: "warn",
       status: "Nothing imported",
     };
-  return { ...entry, detail: summary, tone: "ok", status: "Done" };
+  // The log lists only the newest imports, so the first parts of a long file can be missing here.
+  const rows =
+    batch.part && batch.part.offset > 0
+      ? `Rows ${(batch.part.offset + 1).toLocaleString("en-US")} to ${rowsIn.toLocaleString("en-US")} of the file. `
+      : "";
+  return { ...entry, detail: `${rows}${summary}`, tone: "ok", status: "Done" };
 }
 
 export function describeActivityEntry(entry: ActivityEntry): EntryCopy {

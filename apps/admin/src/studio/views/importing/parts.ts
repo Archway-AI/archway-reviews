@@ -115,6 +115,7 @@ const RETRIES = 30;
 
 export const pause = (ms: number, signal: AbortSignal | undefined) =>
   new Promise<void>((resolve) => {
+    if (signal?.aborted) return resolve();
     const timer = setTimeout(resolve, ms);
     signal?.addEventListener("abort", () => {
       clearTimeout(timer);
@@ -153,6 +154,7 @@ export async function importParts(
       }
       break;
     }
+    signal?.throwIfAborted();
     done += part.rows;
     onDone(done);
   }
