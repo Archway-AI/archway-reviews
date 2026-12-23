@@ -110,6 +110,7 @@ import {
   openJobsForReview,
   type OutboxCause,
   type OutboxJob,
+  type OutboxKind,
 } from "../store/outbox.ts";
 import { listModerationAlerts, recordDueModerationAlerts } from "../store/moderation-alerts.ts";
 import {
@@ -232,6 +233,12 @@ export interface ReviewCoreDeps {
   /** Optional post-commit object-storage deletion hook called by `finalizeErasure`. */
   readonly deleteMediaBlob?: (storageKey: string) => Promise<void>;
   readonly removalPageSize?: number;
+  /**
+   * The outbox kinds this server has nothing to deliver with, by the shop's host. An erasure does
+   * not wait for them. They stay open, because another process may have the settings to deliver
+   * them. Default: none, so every open job blocks an erasure.
+   */
+  readonly uncarriedOutboxKinds?: Readonly<Record<TenantRow["host"], readonly OutboxKind[]>>;
 }
 
 export interface SubmitReviewInput {
@@ -1031,6 +1038,14 @@ async function profileState(db: Db, tenantId: string, lock: boolean) {
 export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
   const { pool, clock, keyring } = deps;
   const removalPageSize = deps.removalPageSize ?? DEFAULT_REMOVAL_PAGE_SIZE;
+  async function uncarriedKinds(db: Db, tenantId: string): Promise<readonly OutboxKind[]> {
+    if (!deps.uncarriedOutboxKinds) return [];
+    const { rows } = await db.query<Pick<TenantRow, "host">>(
+      "select host from tenant where id = $1",
+      [tenantId],
+    );
+    return rows[0] ? deps.uncarriedOutboxKinds[rows[0].host] : [];
+  }
   const tx = <T>(fn: (db: Db) => Promise<T>): Promise<T> =>
     withTransaction(pool, fn, deps.beforeCommit);
   const ttx = <T>(tenantId: string, fn: (db: Db) => Promise<T>): Promise<T> => {
@@ -1589,8 +1604,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
         const now = clock.now();
+        const uncarried = await uncarriedKinds(db, tenantId);
         if (
-          (await openJobsForReview(db, tenantId, reviewId)) > 0 ||
+          (await openJobsForReview(db, tenantId, reviewId, uncarried)) > 0 ||
           (await hasLeasedDeliveryForReview(db, tenantId, reviewId, now))
         ) {
           throw new ReviewError("erasure_jobs_pending");
@@ -1903,14 +1919,15 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              (select count(*)::int from review
               where tenant_id = $1 and (state <> 'erased' or scrubbed_at is null)) as "remainingReviews",
              (select count(*)::int from outbox
-              where tenant_id = $1 and done_at is null) as "remainingCacheJobs",
+              where tenant_id = $1 and done_at is null
+                and kind <> all($2::outbox_kind[])) as "remainingCacheJobs",
              (select count(*)::int from media_deletion_outbox
               where tenant_id = $1 and done_at is null) as "remainingMediaDeletes",
              (select count(*)::int from review_media_video_cleanup
               where tenant_id = $1 and completed_at is null)
              + (select count(*)::int from review_media_video_asset
               where tenant_id = $1 and status <> 'deleted') as "remainingVideoCleanups"`,
-          [tenantId],
+          [tenantId, await uncarriedKinds(db, tenantId)],
         );
         const remaining = counts.rows[0] ?? {
           remainingReviews: 0,
@@ -1979,7 +1996,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
              )
            order by r.updated_at asc
            limit $2`,
-          [tenantId, limit],
+          [tenantId, limit, await uncarriedKinds(db, tenantId)],
         );
         return rows.map((row) => row.id);
       });

@@ -1867,7 +1867,9 @@ describe("moderation alerts", () => {
   it("resumes a cache-only drain from its own cursor, past 2,500 older stuck jobs, without moving the full drain's cursor", async () => {
     const world = await createWorld();
     try {
-      const app = composeReviewsApp(world.pool, config, world.clock);
+      const app = composeReviewsApp(world.pool, config, world.clock, {
+        ratingSync: { drainOutbox: (...args) => ratingSync.drainOutbox(...args) },
+      });
       const id = (await app.core.createTenant({ host: "commerce", shopKey: "c.example.com" })).id;
       const purged: string[][] = [];
       const revalidated: string[][] = [];
