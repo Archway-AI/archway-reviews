@@ -801,17 +801,20 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       createCollectionService({ pool, clock: w.clock, keyring: hardeningKeyring, core: w.core });
 
     // The form opens while the click still waits for a connection, and also when it gets none.
-    const connection = Promise.withResolvers<never>();
+    const gate = new AbortController();
+    const connection = new Promise<never>((_, reject) => {
+      gate.signal.addEventListener("abort", () => reject(new Error("no connection")));
+    });
     let connections = 0;
     const busy: pg.Pool = Object.create(w.pool, {
       connect: {
-        value: () => (++connections > 1 ? connection.promise : w.pool.connect()),
+        value: () => (++connections > 1 ? connection : w.pool.connect()),
       },
     });
     const complaint = vi.spyOn(console, "error").mockImplementation(() => {});
     expect(await form(busy).loadFormByToken(token)).toMatchObject({ orderId: "ord-click" });
     expect(complaint).not.toHaveBeenCalled();
-    connection.reject(new Error("no connection"));
+    gate.abort();
     await vi.waitFor(() => expect(complaint).toHaveBeenCalledOnce());
     complaint.mockRestore();
 
