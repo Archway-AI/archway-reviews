@@ -11,7 +11,11 @@ import {
   attributeRowsIssue,
   type DecidedItem,
 } from "../src/studio/views/reviews/DrawerSections.tsx";
-import { DecidedTab } from "../src/studio/views/reviews/DecidedTab.tsx";
+import {
+  decidedReviewsKey,
+  DecidedTab,
+  INITIAL_DECIDED_FILTERS,
+} from "../src/studio/views/reviews/DecidedTab.tsx";
 import { QueueTab } from "../src/studio/views/reviews/QueueTab.tsx";
 import {
   byText,
@@ -27,6 +31,15 @@ import {
 
 const NOW = new Date("2026-12-01T12:00:00Z");
 const sample = createSampleReviewsAdminClient({ now: () => NOW });
+
+/** The shared drop-down only mirrors its value in a native select inside a form. */
+function AffiliationInForm(props: Parameters<typeof AffiliationForm>[0]) {
+  return (
+    <form>
+      <AffiliationForm {...props} />
+    </form>
+  );
+}
 
 const mounted: { unmount: () => void }[] = [];
 afterEach(() => {
@@ -50,7 +63,7 @@ describe("R12 P2-08 drawer editors sync on pristine refresh and guard stale or u
   it("syncs AffiliationForm when pristine, blocks unchanged submits, and flags stale drafts", async () => {
     const item = await baseDecidedItem();
     const setReviewAffiliation = vi.fn(sample.setReviewAffiliation);
-    const view = show(<AffiliationForm item={item} />, {
+    const view = show(<AffiliationInForm item={item} />, {
       client: { ...sample, setReviewAffiliation },
     });
     const select = () => view.container.querySelector("select") as HTMLSelectElement;
@@ -60,14 +73,14 @@ describe("R12 P2-08 drawer editors sync on pristine refresh and guard stale or u
     setValue(textareaByLabel(view.container, "Reason for the change"), "Staff review");
     expect(saveButton().disabled).toBe(true);
 
-    view.rerender(<AffiliationForm item={{ ...item, affiliation: "employee" }} />);
+    view.rerender(<AffiliationInForm item={{ ...item, affiliation: "employee" }} />);
     expect(select().value).toBe("employee");
     expect(saveButton().disabled).toBe(true);
 
     selectValue(select(), "affiliated");
     expect(saveButton().disabled).toBe(false);
 
-    view.rerender(<AffiliationForm item={{ ...item, affiliation: "none" }} />);
+    view.rerender(<AffiliationInForm item={{ ...item, affiliation: "none" }} />);
     expect(select().value).toBe("affiliated");
     expect(view.container.querySelector("[data-affiliation-stale]")).not.toBeNull();
     expect(saveButton().disabled).toBe(true);
@@ -271,7 +284,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     expect(openDrawer().querySelector("[data-affiliation-unavailable]")).toBeNull();
 
     pageItems = [];
-    selectValue(view.container.querySelector("select") as HTMLSelectElement, "rejected");
+    click(view.container.querySelector('[data-decided-state="rejected"]') as HTMLElement);
     await settle();
     await settle();
     expect(openDrawer().querySelector("[data-attributes-unavailable]")).not.toBeNull();
@@ -372,7 +385,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
         affiliation: input.affiliation,
       }),
     );
-    const view = show(<AffiliationForm item={initial} />, {
+    const view = show(<AffiliationInForm item={initial} />, {
       client: { ...sample, setReviewAffiliation },
     });
     const select = () => view.container.querySelector("select") as HTMLSelectElement;
@@ -422,7 +435,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     // Reopen on cached page data while the list refresh is still in-flight.
     const cache = new Map<string, unknown>([
       [
-        'listDecidedReviews:{"limit":10,"offset":0}',
+        decidedReviewsKey(INITIAL_DECIDED_FILTERS),
         { items: [item], total: 1, limit: 10, offset: 0 },
       ],
     ]);
@@ -798,7 +811,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
       }),
     );
     const affView = show(
-      <AffiliationForm item={initial} listFetchGen={{ current: () => affFetchId, settled: 1 }} />,
+      <AffiliationInForm item={initial} listFetchGen={{ current: () => affFetchId, settled: 1 }} />,
       { client: { ...sample, setReviewAffiliation } },
     );
     const select = () => affView.container.querySelector("select") as HTMLSelectElement;
@@ -810,7 +823,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
 
     affFetchId = 2;
     affView.rerender(
-      <AffiliationForm item={initial} listFetchGen={{ current: () => affFetchId, settled: 2 }} />,
+      <AffiliationInForm item={initial} listFetchGen={{ current: () => affFetchId, settled: 2 }} />,
     );
     await settle();
     expect(select().value).toBe("none");
@@ -868,7 +881,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
       readonly reviewId: string;
       readonly affiliation: DecidedItem["affiliation"];
     }>();
-    const affView = show(<AffiliationForm item={initial} />, {
+    const affView = show(<AffiliationInForm item={initial} />, {
       client: { ...sample, setReviewAffiliation: vi.fn(() => affGate.promise) },
     });
     const select = () => affView.container.querySelector("select") as HTMLSelectElement;
@@ -878,7 +891,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     setValue(textareaByLabel(affView.container, "Reason for the change"), "Staff");
     click(affSave());
     selectValue(select(), "none");
-    affView.rerender(<AffiliationForm item={{ ...initial, affiliation: "employee" }} />);
+    affView.rerender(<AffiliationInForm item={{ ...initial, affiliation: "employee" }} />);
     affGate.resolve({ reviewId: initial.id, affiliation: "employee" });
     await settle();
 

@@ -1408,6 +1408,11 @@ function decidedItem(review: ReviewRecord & { decided: DecidedRevision }): Decid
       actorRole: decision.actor.role,
     },
     replyCount: review.replies.length,
+    latestReply:
+      review.replies
+        .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .map(({ body, shownOnSite, createdAt }) => ({ body, shownOnSite, createdAt }))[0] ?? null,
+    source: "request_email",
     mediaCount: review.media.length,
     attributes: review.attributes,
     flags: review.decided.flags,
@@ -5477,7 +5482,7 @@ const INTEGRITY_REDACTED = {
 function listDecided(state: State, options: AdminDecidedReviewListOptions): AdminDecidedReviewPage {
   const limit = readLimit(options.limit, 25, 100);
   const offset = readOffset(options.offset);
-  const { state: wanted, rating, productId } = options;
+  const { state: wanted, rating, productId, subject, replied } = options;
   if (wanted !== undefined && !DECIDED_STATES.includes(wanted)) fail(400, "invalid_command");
   if (rating !== undefined && ![1, 2, 3, 4, 5].includes(rating)) fail(400, "invalid_command");
   const search = options.search?.trim().toLowerCase();
@@ -5486,6 +5491,8 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
     .filter((review) => wanted === undefined || review.state === wanted)
     .filter((review) => productId === undefined || review.productId === productId)
     .filter((review) => rating === undefined || review.decided.rating === rating)
+    .filter(() => subject !== "store")
+    .filter((review) => replied === undefined || review.replies.length > 0 === replied)
     .filter(
       (review) =>
         search === undefined ||
@@ -5494,10 +5501,7 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
           text?.toLowerCase().includes(search),
         ),
     )
-    .toSorted(
-      (a, b) =>
-        (effectiveDecision(b)?.at.getTime() ?? 0) - (effectiveDecision(a)?.at.getTime() ?? 0),
-    )
+    .toSorted((a, b) => b.submittedAt.getTime() - a.submittedAt.getTime())
     .map(decidedItem);
   return { items: matches.slice(offset, offset + limit), total: matches.length, limit, offset };
 }

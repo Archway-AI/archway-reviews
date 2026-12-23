@@ -5,6 +5,7 @@ import { QueueTab } from "./reviews/QueueTab.tsx";
 
 export {
   DecidedList,
+  decidedOptions,
   decidedReviewsKey,
   INITIAL_DECIDED_FILTERS,
   PaginationBar,
@@ -32,7 +33,7 @@ export function ReviewsView() {
     <Page>
       <PageHeader
         title="Reviews"
-        description="Moderate new reviews without star ratings, reply to decided reviews, and answer customer questions."
+        description="Decide on new reviews, read and answer published ones, and answer customer questions."
       />
       <RouteTabs
         panels={{

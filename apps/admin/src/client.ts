@@ -300,6 +300,8 @@ export interface AdminDecidedReviewListOptions {
   readonly state?: AdminDecidedState;
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
+  readonly subject?: "product" | "store";
+  readonly replied?: boolean;
   readonly search?: string;
   readonly limit?: number;
   readonly offset?: number;
@@ -868,6 +870,16 @@ const isDecidedListItem = shape<DecidedListItem>({
     actorRole: isNullableString,
   }),
   replyCount: isCount,
+  latestReply: optional(
+    nullable(
+      shape<NonNullable<DecidedListItem["latestReply"]>>({
+        body: isString,
+        shownOnSite: isBoolean,
+        createdAt: isDate,
+      }),
+    ),
+  ),
+  source: optional(isString),
   mediaCount: isCount,
   attributes: arrayOf(
     shape<DecidedListItem["attributes"][number]>({
@@ -1402,7 +1414,9 @@ function sameReview<T>(reviewId: string, value: T, ids: (value: T) => readonly s
   return value;
 }
 
-function query(options: Readonly<Record<string, string | number | undefined>> = {}): string {
+function query(
+  options: Readonly<Record<string, string | number | boolean | undefined>> = {},
+): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(options)) {
     if (value !== undefined) params.set(key, String(value));
@@ -1512,6 +1526,8 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           state: options.state,
           productId: options.productId,
           rating: options.rating,
+          subject: options.subject,
+          replied: options.replied,
           search: options.search,
           limit: options.limit,
           offset: options.offset,

@@ -1,4 +1,4 @@
-import { Badge, EmptyState } from "@archwayai/ui";
+import { Badge, EmptyState, SelectField } from "@archwayai/ui";
 import { useId, useState } from "react";
 import type {
   CheckoutCroBlockSpec,
@@ -9,15 +9,7 @@ import type {
 import type { ExperimentLiftReport } from "../../../../../src/domain/cro-stats.ts";
 import { CheckoutCroLiftDashboard } from "../../index.tsx";
 import { useAction, useResource, useStudio } from "../runtime.tsx";
-import {
-  CopyField,
-  inputClass,
-  Page,
-  PageHeader,
-  ResourceView,
-  RouteTabs,
-  SectionCard,
-} from "../ui.tsx";
+import { CopyField, Page, PageHeader, ResourceView, RouteTabs, SectionCard } from "../ui.tsx";
 import { validateExtensionBaseUrl } from "../../../../../extensions/shared/api-base-url.ts";
 import { CHECKOUT_CANONICAL_API_ORIGIN, extensionApiBase } from "../session.ts";
 import { useProfileExport } from "./profile-edit.tsx";
@@ -280,18 +272,16 @@ export function ExperimentSwitcher(props: {
       <label htmlFor={id} className="text-[0.8125rem] font-medium text-ds-foreground">
         Experiment
       </label>
-      <select
+      <SelectField
         id={id}
-        className={`${inputClass} sm:max-w-sm`}
+        triggerClassName="sm:max-w-sm"
+        options={props.experiments.map((experiment) => ({
+          value: experiment.experimentId,
+          label: `${experiment.name} (${STATUS_LABELS[experiment.status]})`,
+        }))}
         value={props.value}
-        onChange={(event) => props.onChange(event.currentTarget.value)}
-      >
-        {props.experiments.map((experiment) => (
-          <option key={experiment.experimentId} value={experiment.experimentId}>
-            {experiment.name} ({STATUS_LABELS[experiment.status]})
-          </option>
-        ))}
-      </select>
+        onValueChange={props.onChange}
+      />
     </div>
   );
 }

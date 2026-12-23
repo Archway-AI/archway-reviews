@@ -332,7 +332,8 @@ function checkedDecidedReviewFilter(options: DecidedReviewListOptions): DecidedR
     (filters.search !== undefined &&
       filters.search.length > DECIDED_REVIEW_LIMITS.maxSearchChars) ||
     (filters.state !== undefined && !DECIDED_STATES.includes(filters.state)) ||
-    (filters.rating !== undefined && ![1, 2, 3, 4, 5].includes(filters.rating))
+    (filters.rating !== undefined && ![1, 2, 3, 4, 5].includes(filters.rating)) ||
+    (filters.subject !== undefined && !["product", "store"].includes(filters.subject))
   )
     throw new ReviewError("invalid_command");
   return { ...filters, limit, offset };
