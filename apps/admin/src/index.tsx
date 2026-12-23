@@ -336,7 +336,7 @@ export function ModerationAlertsPanel(props: {
 
 /** Review Request Health Card showing counts by state and exit reason (DESIGN-reviews.md §4.4). */
 const REQUEST_STATE_WORDS: Readonly<Record<RequestState, string>> = {
-  waiting_for_trigger: "Waiting for delivery",
+  waiting_for_trigger: "Waiting to be scheduled",
   scheduled: "Scheduled",
   sent: "Sent",
   submitted: "Led to a review",
@@ -352,10 +352,10 @@ const EXIT_REASON_WORDS: Readonly<Record<RequestExitReason, string>> = {
   already_reviewed: "Already reviewed",
   no_email: "No email address",
   product_excluded: "Product left out",
-  no_engagement: "First email not opened",
+  no_engagement: "Review form not opened",
   order_cancelled: "Order canceled",
   test_order: "Test order",
-  paused: "Sending paused",
+  paused: "Sending on hold",
   send_failed: "Sending failed",
 };
 
@@ -390,7 +390,9 @@ export function RequestHealthCard(props: {
       </CardHeader>
       <CardContent className="space-y-4">
         {states.length === 0 ? (
-          <p className="text-sm opacity-70">No requests yet. They show up here with new orders.</p>
+          <p className="text-sm opacity-70">
+            No requests yet. They show up here once an order is fulfilled or delivered.
+          </p>
         ) : (
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             {states.map(({ name, label, count }) => (

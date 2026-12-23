@@ -6,6 +6,7 @@ import type {
   ProfileExport,
   StaticCheckoutBlockEntry,
 } from "../../../../../src/domain/reviews-profile.ts";
+import { formatReviewCount } from "../../../../../src/domain/checkout-cro.ts";
 import type { ExperimentLiftReport } from "../../../../../src/domain/cro-stats.ts";
 import { CheckoutCroLiftDashboard } from "../../index.tsx";
 import { useAction, useResource, useStudio } from "../runtime.tsx";
@@ -70,7 +71,16 @@ export function describeBlock(block: CheckoutCroBlockSpec): {
     case "rating_banner":
       return {
         kind: "Rating banner",
-        detail: `For example "${block.labelTemplate.replaceAll("{score}", "4.8").replaceAll("{count}", "120")}"`,
+        detail: `For example "${block.labelTemplate
+          .replaceAll("{score}", "4.8")
+          .replaceAll(
+            "{count}",
+            formatReviewCount(
+              Math.max(120, block.minReviewsToShow),
+              block.countFormat,
+              block.countFloorStep,
+            ),
+          )}"`,
       };
     case "trust_grid":
       return {
@@ -297,7 +307,7 @@ function ExperimentsPanel(props: { readonly experiments: readonly CheckoutCroExp
       <EmptyState
         className="min-w-0"
         title="No experiments yet"
-        description="An experiment shows a checkout block to some shoppers and not to others, and compares what they buy. You add one in the config file of this store."
+        description="An experiment shows different checkout blocks to different shoppers and compares what they buy. You add one in the config file of this store."
         primaryLabel="Open config"
         onPrimary={() => navigate("settings", { tab: "config" })}
       />

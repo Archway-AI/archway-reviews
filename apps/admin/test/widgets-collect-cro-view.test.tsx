@@ -405,14 +405,18 @@ describe("CroView", () => {
     expect(html).not.toContain("/v1/checkout-blocks");
   });
 
-  it("shows a rating banner as shoppers read it, not as a template", () => {
+  it.each([
+    [{ minReviewsToShow: 1, countFormat: "exact" }, "120"],
+    [{ minReviewsToShow: 1, countFormat: "rounded_floor_plus", countFloorStep: 100 }, "100+"],
+    [{ minReviewsToShow: 2500, countFormat: "exact" }, "2,500"],
+  ] as const)("shows a rating banner as shoppers read it (%o)", (settings, shown) => {
     const banner = {
       type: "rating_banner",
-      scoreMode: "live",
       labelTemplate: "Rated {score} from {count} reviews",
-    } as const satisfies Partial<CheckoutCroBlockSpec>;
-    expect(describeBlock(banner as CheckoutCroBlockSpec).detail).toBe(
-      'For example "Rated 4.8 from 120 reviews"',
+      ...settings,
+    } as const;
+    expect(describeBlock(banner as unknown as CheckoutCroBlockSpec).detail).toBe(
+      `For example "Rated 4.8 from ${shown} reviews"`,
     );
   });
 
