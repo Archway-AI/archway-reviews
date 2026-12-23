@@ -554,6 +554,9 @@ describe("Studio shell", () => {
   it("shows the Finish setup cue with progress until all six steps are done", () => {
     const html = renderShell({ status });
     expect(html).toMatch(/Finish setup \(\d\/6\)/);
+    // The menu says how many reviews wait beside Reviews.
+    const entry = /<a[^>]*href="\/reviews"[^>]*>(.*?)<\/a>/.exec(html)?.[1];
+    expect(entry?.replace(/<[^>]+>/g, "")).toBe(`Reviews${status.counts.pendingModeration}`);
     const storage = new Map([
       [
         "archway-reviews:setup-confirmed",

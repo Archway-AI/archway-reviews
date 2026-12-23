@@ -82,9 +82,9 @@ export function ReviewsFrame(props: {
           },
         ]
       : [];
-  // Console lists the other apps itself. Without it, show the ones this deployment names.
-  const alone = props.console === "none";
-  const otherApps: readonly FrameNavItem[] = alone
+  // Console lists the other apps itself. Without its answer, show the ones this deployment names.
+  const withoutConsole = props.console === "none" || props.console === "unavailable";
+  const otherApps: readonly FrameNavItem[] = withoutConsole
     ? session.peerApps.map((app) => ({ id: `app-${app.id}`, label: app.label, href: app.href }))
     : [];
   return (
@@ -111,7 +111,7 @@ export function ReviewsFrame(props: {
       account={{
         name: session.operator.name,
         items: [
-          ...(alone && session.consoleUrl
+          ...(typeof props.console === "string" && session.consoleUrl
             ? [{ label: "Archway Console", href: session.consoleUrl }]
             : []),
           ...props.accountItems,

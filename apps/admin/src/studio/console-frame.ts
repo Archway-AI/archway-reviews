@@ -56,8 +56,8 @@ export function useConsoleFrame(source: ConsoleFrameSource): ConsoleFrameState {
 
 /** Console sends paths in Console. The frame needs whole addresses. */
 function consoleLinks(consoleUrl: string, links: ConsoleFrame["links"]): ConsoleFrame["links"] {
-  const base = consoleUrl.replace(/\/+$/, "");
-  const join = (path: string) => `${base}${path}`;
+  const { origin } = new URL(consoleUrl);
+  const join = (path: string) => `${origin}${path}`;
   return {
     home: join(links.home),
     stores: join(links.stores),

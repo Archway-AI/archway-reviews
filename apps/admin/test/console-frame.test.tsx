@@ -192,7 +192,10 @@ describe("Reviews in the shared menu", () => {
     ["is missing the route", async () => new Response("{}", { status: 404 })],
     ["fails", async () => Promise.reject(new Error("down"))],
   ])("keeps one frame, without Console's parts, when the server %s", async (_name, respond) => {
-    const { container, frameCalls } = await open(respond);
+    const peerApps = [
+      { id: "campaigns", label: "Campaigns", href: "https://campaigns.example.test" } as const,
+    ];
+    const { container, frameCalls } = await open(respond, live({ peerApps }));
     expect(frameCalls()).toHaveLength(1);
     expect(container.querySelector(".aui-frame")).not.toBeNull();
     expect(container.querySelector("[data-rail]")).toBeNull();
@@ -203,6 +206,15 @@ describe("Reviews in the shared menu", () => {
     await openAccount(container);
     expect(button("Sign out")).toBeDefined();
     expect(button("My settings")).toBeUndefined();
+    // Console and the other apps stay within reach while Console does not answer.
+    expect(hrefs(document.body, "a[role='menuitem']")).toEqual([`${CONSOLE_URL}/`]);
+    expect(hrefs(container, ".aui-frame__menu a")).toContain("https://campaigns.example.test");
+  });
+
+  it("links to Console's own pages when its address was given with a path", async () => {
+    const { container } = await open(answer, live({ consoleUrl: `${CONSOLE_URL}/org?x=1` }));
+    await openAccount(container);
+    expect(hrefs(document.body, "a[role='menuitem']")).toEqual([`${CONSOLE_URL}/account`]);
   });
 
   it.each([
