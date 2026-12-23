@@ -31,6 +31,7 @@ import {
   MAX_TOKEN_BYTES,
 } from "../api/console-auth.ts";
 import { createHostOAuthHandler, ensureManagedShopifyTenant } from "../api/host-oauth.ts";
+import { createShopifyShellBridgeHandler } from "../api/shopify-shell-bridge.ts";
 import { isMediaUploadPath } from "../api/collection.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { sesFeedbackSignatureValid } from "../api/webhooks.ts";
@@ -378,7 +379,7 @@ async function toRequest(
 function isPublicStorefrontRead(path: string): boolean {
   return (
     path.startsWith("/v1/public/") ||
-    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
+    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
       path,
     )
   );
@@ -1510,6 +1511,23 @@ export function composeReviewsApp(
       : {}),
     mcp,
     ...(hostOAuth ? { hostOAuth } : {}),
+    ...(config.shopifyShellSecret
+      ? {
+          shopifyShellBridge: createShopifyShellBridgeHandler({
+            secret: config.shopifyShellSecret,
+            pool,
+            clock,
+            core,
+            requests,
+            cro,
+            qaAndAi,
+            incentives,
+            ...(videoProcessing ? { videoProcessing } : {}),
+            ...(ratingSync ? { ratingSync } : {}),
+            deleteHostGrant,
+          }),
+        }
+      : {}),
     ...(Object.keys(webhooks).length ? { webhooks } : {}),
     host: config.host,
     port: config.port,
@@ -1564,6 +1582,7 @@ const TENANT_LOOKUP_FUNCTIONS = [
   "resolve_feed_token(text, text, timestamptz)",
   "resolve_installed_commerce_tenant(text, uuid)",
   "resolve_installed_shopify_tenant(text)",
+  "resolve_shopify_tenant_by_identity(text, text)",
 ];
 const REVIEW_POLICY_FUNCTION = "shared_readable_products()";
 const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";
