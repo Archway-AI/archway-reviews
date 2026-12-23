@@ -286,6 +286,19 @@ describe("standalone host OAuth", () => {
     expect(queryTenant).not.toHaveBeenCalled();
   });
 
+  it("does not take a cookie with a U+00A0 before the name for its own", async () => {
+    const { install, finish, callback } = fixture();
+    const cookie = cookieFor(await install());
+    // A sibling subdomain can set this: the name does not start with __Host-, so no rule stops it.
+    const planted = await finish(`\u00A0${cookie}`);
+    expect(planted.status).toBe(401);
+    expect(await planted.json()).toEqual({ error: "invalid_session" });
+    expect(callback).not.toHaveBeenCalled();
+    // Sent beside the real cookie, it must not make the install fail.
+    const [name] = cookie.split("=");
+    expect((await finish(`\u00A0${name}=junk; ${cookie}`)).status).toBe(200);
+  });
+
   it("verifies the host signature on the callback before any database read", async () => {
     const { install, finish, callback, validateHmac, queryTenant, query, pool } = fixture({
       priorState: "installed",

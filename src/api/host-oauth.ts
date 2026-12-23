@@ -497,9 +497,11 @@ export function createHostOAuthHandler(deps: HostOAuthDeps) {
       }
     }
 
+    // Only space and tab: `trim()` also removes U+00A0, which lets a sibling subdomain's cookie
+    // pass for the `__Host-` one.
     const cookies = (request.headers.get("cookie") ?? "")
       .split(";")
-      .map((value) => value.trim())
+      .map((value) => value.replace(/^[ \t]+/, ""))
       .filter((value) => value.startsWith(`${name}=`));
     const value = cookies.length === 1 ? cookies[0]?.slice(name.length + 1) : undefined;
     const sealed = unseal(value);
