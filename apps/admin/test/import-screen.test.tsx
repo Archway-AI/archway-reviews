@@ -28,6 +28,10 @@ const ALREADY_IN = new ReviewsAdminApiError(409, "command_conflict", "x", {
   reason: "import_batch_already_completed",
 });
 
+const STILL_RUNNING = new ReviewsAdminApiError(409, "command_conflict", "x", {
+  reason: "import_batch_already_running",
+});
+
 function report(counts: Partial<ImportReport["counts"]> = {}): ImportReport {
   return {
     batchId: "batch-1",
@@ -79,6 +83,11 @@ const pickByLetter = (root: HTMLElement, key: string) =>
 const click = (root: HTMLElement, text: string) =>
   act(async () => byText(root, "button", text).click());
 
+const listed = (...imports: Parameters<typeof joinImportParts>[0]) =>
+  buildActivityEntries([], [], [], "ready", imports)
+    .map(describeActivityEntry)
+    .map(({ status, title, detail }) => [status, title, detail]);
+
 describe("the import screen", () => {
   it("shows progress, then what came in, then a blank form", async () => {
     const pending = deferred<ImportReport>();
@@ -113,7 +122,10 @@ describe("the import screen", () => {
     await addFile(root, OKENDO);
     await click(root, "Run import");
     expect(byText(root, '[role="alert"]', /No reviews were found/)).toBeTruthy();
+    expect(root.textContent).not.toContain("The import stopped");
     expect(root.textContent).toContain("reviews.csv");
+    await pickByLetter(root, "j");
+    expect(root.textContent).not.toContain("No reviews were found");
   });
 
   it("does not run a file under an app it does not come from until the person decides", async () => {
@@ -162,23 +174,99 @@ describe("the import screen", () => {
   it("splits between records and repeats the header", () => {
     expect(splitCsv("a,b\n1,2\n", 2)).toEqual([{ payload: "a,b\n1,2\n", rows: 1 }]);
     expect(splitCsv('\n a,b\r\n1,"x\ny"\r\n\r\n3,4\r\n5,6', 2)).toEqual([
-      { payload: '\n a,b\r\n1,"x\ny"\r\n\r\n3,4\r', rows: 2 },
-      { payload: "\n a,b\r\n5,6", rows: 1 },
+      {
+        payload: '\n a,b\r\n1,"x\ny"\r\n\r\n3,4\r',
+        rows: 2,
+        part: { offset: 0, rows: 2, of: 3 },
+      },
+      { payload: "\n a,b\r\n5,6", rows: 1, part: { offset: 2, rows: 1, of: 3 } },
+    ]);
+    const long = splitCsv("a\nééé\nb\nc\ndddddddddd\ne\n", 100, 9);
+    expect(long.map((part) => part.payload)).toEqual([
+      "a\nééé\nb\n",
+      "a\nc\n",
+      "a\ndddddddddd\n",
+      "a\ne\n",
     ]);
   });
 
-  it("numbers left-out rows across the whole file", async () => {
-    const row = { rowIndex: 1, reason: "product_unmatched" };
+  it("adds the parts up and keeps the row numbers of the server", async () => {
     const sum = await importParts(
       [
-        { payload: "1", rows: 3 },
-        { payload: "2", rows: 3 },
+        { payload: "1", rows: 3, part: { offset: 0, rows: 3, of: 6 } },
+        { payload: "2", rows: 3, part: { offset: 3, rows: 3, of: 6 } },
       ],
-      async () => ({ ...report({ total: 3, created: 2, unmapped: 1 }), unmapped: [row] }),
+      async ({ part }) => ({
+        ...report({ total: 3, created: 2, unmapped: 1 }),
+        unmapped: [{ rowIndex: part!.offset + 1, reason: "product_unmatched" }],
+      }),
       () => {},
     );
     expect(sum.counts).toMatchObject({ total: 6, created: 4, unmapped: 2 });
     expect(sum.unmapped.map((r) => r.rowIndex)).toEqual([1, 4]);
+  });
+
+  it("waits for a part the server still works on", async () => {
+    vi.useFakeTimers();
+    try {
+      const send = vi
+        .fn<() => Promise<ImportReport>>()
+        .mockRejectedValueOnce(STILL_RUNNING)
+        .mockRejectedValueOnce(STILL_RUNNING)
+        .mockRejectedValueOnce(ALREADY_IN)
+        .mockResolvedValueOnce(report());
+      const sum = importParts(
+        [
+          { payload: "1", rows: 2 },
+          { payload: "2", rows: 2 },
+        ],
+        send,
+        () => {},
+      );
+      await vi.runAllTimersAsync();
+      expect((await sum).counts).toMatchObject({ total: 4, created: 2, merged: 2 });
+
+      const stuck = importParts(
+        [{ payload: "1", rows: 2 }],
+        async () => Promise.reject(STILL_RUNNING),
+        () => {},
+      );
+      const refused = expect(stuck).rejects.toBe(STILL_RUNNING);
+      await vi.runAllTimersAsync();
+      await refused;
+      expect(describeError(STILL_RUNNING).title).toBe("This file is still being imported");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("goes on while the person looks at another page", async () => {
+    const pending = deferred<ImportReport>();
+    const first = open(() => pending.promise);
+    await addFile(first.root, OKENDO);
+    await click(first.root, "Run import");
+    const leave = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(leave);
+    expect(leave.defaultPrevented).toBe(true);
+    mounted.pop()!.unmount();
+
+    const back = mount(<CatalogView />, { runtime: first.runtime });
+    expect(back.container.textContent).toContain("Importing 2 rows from Okendo");
+    back.unmount();
+    await act(async () => pending.resolve(report()));
+    expect(first.runtime.notify).toHaveBeenCalledWith(
+      expect.objectContaining({ tone: "ok", title: "2 reviews imported from Okendo" }),
+    );
+    const afterwards = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(afterwards);
+    expect(afterwards.defaultPrevented).toBe(false);
+
+    const result = mount(<CatalogView />, { runtime: first.runtime });
+    expect(byText(result.container, "h2", "2 reviews imported from Okendo")).toBeTruthy();
+    result.unmount();
+    const fresh = mount(<CatalogView />, { runtime: first.runtime });
+    mounted.push(fresh);
+    expect(fresh.container.textContent).toContain("Drop a CSV or XML file, or browse");
   });
 
   it("counts records, not lines", () => {
@@ -234,10 +322,44 @@ describe("the import screen", () => {
     expect(copy("failed")).toMatchObject({ title: "Import from Okendo failed", tone: "err" });
     expect(copy("running")).toMatchObject({ status: "Not finished" });
 
-    const done = { ...batch, status: "completed", counts: report().counts } as const;
-    const minutesAgo = (n: number) => new Date(at.getTime() - n * 60_000);
-    const earlier = { ...done, startedAt: minutesAgo(9), finishedAt: minutesAgo(8) };
-    const parts = joinImportParts([done, { ...done, batchId: "a" }, earlier]);
-    expect(parts.map((entry) => entry.counts?.created)).toEqual([4, 2]);
+    expect(
+      describeActivityEntry(
+        buildActivityEntries([], [], [], "ready", [
+          { ...batch, status: "completed", counts: report({ total: 0, created: 0 }).counts },
+        ])[0]!,
+      ),
+    ).toMatchObject({
+      status: "Nothing imported",
+      detail: "No reviews were found in the file.",
+    });
+  });
+
+  it("lists the parts of one file as one import and says when some are missing", () => {
+    const at = new Date("2026-12-23T18:00:00Z");
+    const piece = (offset: number, status: "completed" | "failed" = "completed", of = 5) =>
+      ({
+        batchId: `${of}-${offset}-${status}`,
+        source: "import_okendo",
+        status,
+        counts: status === "completed" ? report().counts : null,
+        part: { offset, rows: Math.min(2, of - offset), of },
+        startedAt: at,
+        finishedAt: at,
+      }) as const;
+    const whole = { ...piece(0), part: null };
+
+    expect(listed(piece(4), piece(2), piece(2, "failed"), piece(0))).toEqual([
+      ["Done", "6 reviews imported from Okendo", "All of them are published."],
+    ]);
+    expect(listed(piece(2, "failed"), piece(0))).toEqual([
+      [
+        "Not finished",
+        "2 reviews imported from Okendo",
+        "2 of 5 rows are in. Run the same file again to add the rest.",
+      ],
+    ]);
+    expect(listed(whole, whole)).toHaveLength(2);
+    expect(listed(piece(0), piece(4), piece(2), piece(0))).toHaveLength(2);
+    expect(listed(piece(2, "completed", 9), piece(0))).toHaveLength(2);
   });
 });

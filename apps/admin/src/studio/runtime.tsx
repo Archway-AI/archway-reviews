@@ -22,7 +22,7 @@ import {
 import type { StudioLocation, StudioRouteId } from "./routes.ts";
 import { CONNECTED_STORE_NAME, type StudioSession, type StudioStore } from "./session.ts";
 import type { ManualSetupStep } from "./setup.ts";
-import { importedBefore } from "./views/importing/parts.ts";
+import { importedBefore, stillImporting } from "./views/importing/parts.ts";
 
 export type Resource<T> =
   | { readonly status: "loading" }
@@ -649,6 +649,11 @@ export function describeError(error: unknown): ErrorCopy {
       return {
         title: "This file is already imported",
         description: "Its reviews are here. Choose another file if you want to add more.",
+      };
+    if (stillImporting(error))
+      return {
+        title: "This file is still being imported",
+        description: "Wait a minute. Then run the same file again, and it goes on from there.",
       };
     if (error.status === 409)
       return {

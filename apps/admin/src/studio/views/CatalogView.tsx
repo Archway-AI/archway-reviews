@@ -59,7 +59,8 @@ import {
   inputClass,
   useStoreTime,
 } from "../ui.tsx";
-import { ImportProgress, ImportResult } from "./importing/ImportResult.tsx";
+import { describeImport, ImportProgress, ImportResult } from "./importing/ImportResult.tsx";
+import { importJobStore, useImportJob } from "./importing/job.ts";
 import { countCsvRows, importParts, splitCsv } from "./importing/parts.ts";
 import { SourceAppSelect, sourceVendor } from "./importing/SourceAppSelect.tsx";
 
@@ -389,14 +390,14 @@ export function detectImportFormat(text: string, fileName?: string): AdminImport
   return undefined;
 }
 
-interface FinishedImport {
-  readonly report: ImportReport;
-  readonly format: AdminImportFormat;
-  readonly rowsInFile: number | null;
-}
+/** The rest of a file goes up from this tab, so closing it would stop the import halfway. */
+const askBeforeLeaving = (event: BeforeUnloadEvent) => event.preventDefault();
 
 function ImportersTab() {
-  const { client, navigate } = useStudio();
+  const { client, navigate, notify } = useStudio();
+  const store = importJobStore(client);
+  const job = useImportJob(store);
+  const forget = () => store.set({ status: "idle" });
   const [format, setFormat] = useState<AdminImportFormat | undefined>(undefined);
   const [formatSource, setFormatSource] = useState<"manual" | "detected" | null>(null);
   const [payload, setPayload] = useState("");
@@ -406,31 +407,59 @@ function ImportersTab() {
   const [fileError, setFileError] = useState<string | null>(null);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [finished, setFinished] = useState<FinishedImport | null>(null);
   const formRef = useRef<HTMLDivElement | null>(null);
   const backToForm = useRef(false);
   useEffect(() => {
-    if (finished || !backToForm.current) return;
+    if (job.status !== "idle" || !backToForm.current) return;
     backToForm.current = false;
     formRef.current?.querySelector("button")?.focus();
-  }, [finished]);
+  }, [job.status]);
+  const shown = useRef(true);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+      if (store.get().status === "finished") store.set({ status: "idle" });
+    };
+  }, [store]);
   const [keptFormat, setKeptFormat] = useState<AdminImportFormat | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [rowsDone, setRowsDone] = useState(0);
   const run = useAction(
-    (source: AdminImportFormat, text: string) => {
-      setRowsDone(0);
-      return importParts(
-        source === "powerreviews_xml" ? [{ payload: text, rows: 0 }] : splitCsv(text),
-        (part) => client.runImport({ format: source, payload: part }),
-        setRowsDone,
-      );
+    async (source: AdminImportFormat, text: string) => {
+      const isXml = source === "powerreviews_xml";
+      const file = { format: source, rowsInFile: isXml ? null : countCsvRows(text) };
+      let rowsDone = 0;
+      store.set({ status: "running", ...file, rowsDone });
+      window.addEventListener("beforeunload", askBeforeLeaving);
+      try {
+        const report = await importParts(
+          isXml ? [{ payload: text, rows: 0 }] : splitCsv(text),
+          ({ payload: rows, part }) =>
+            client.runImport({ format: source, payload: rows, ...(part ? { part } : {}) }),
+          (done) => {
+            rowsDone = done;
+            store.set({ status: "running", ...file, rowsDone });
+          },
+        );
+        store.set({ status: "finished", ...file, report });
+        return report;
+      } catch (error) {
+        store.set(rowsDone > 0 ? { status: "stopped", ...file, rowsDone } : { status: "idle" });
+        throw error;
+      } finally {
+        window.removeEventListener("beforeunload", askBeforeLeaving);
+      }
     },
     {
       onSuccess: (report) => {
-        if (!format) return;
         if (report.counts.total > 0) startOver();
-        setFinished({ report, format, rowsInFile });
+        if (shown.current || !format) return;
+        const { title, summary } = describeImport(report, sourceVendor(format), null);
+        notify({
+          tone: report.counts.created > 0 ? "ok" : "warn",
+          title,
+          description: summary,
+        });
       },
     },
   );
@@ -440,9 +469,8 @@ function ImportersTab() {
 
   const loadFile = async (file: File) => {
     const generation = gate.begin();
-    setFinished(null);
+    forget();
     setKeptFormat(null);
-    setRowsDone(0);
     setPayload("");
     setFileInfo(null);
     const megabytes = maxImportMegabytes(file.name);
@@ -492,9 +520,7 @@ function ImportersTab() {
     setReading(false);
     setFileInfo(null);
     setFileError(null);
-    setFinished(null);
     setKeptFormat(null);
-    setRowsDone(0);
     setPayload("");
     if (formatSource === "detected") {
       setFormat(undefined);
@@ -517,24 +543,23 @@ function ImportersTab() {
   );
   const otherApp = format && detected && detected !== format && keptFormat !== format && detected;
 
-  if (run.pending && format)
-    return <ImportProgress format={format} rowsInFile={rowsInFile} rowsDone={rowsDone} />;
-  if (finished && finished.report.counts.total > 0)
+  if (job.status === "running") return <ImportProgress {...job} />;
+  if (job.status === "finished" && job.report.counts.total > 0)
     return (
       <>
         <ImportResult
-          {...finished}
+          {...job}
           onSeePublished={() => navigate("reviews", { tab: "published" })}
           onSeeQueue={() => navigate("reviews", { tab: "queue" })}
           onAgain={() => {
             backToForm.current = true;
-            setFinished(null);
+            forget();
           }}
         />
-        <ImportDetailTables report={finished.report} />
+        <ImportDetailTables report={job.report} />
         <TechnicalDetails>
           <p className="text-xs text-ds-muted">Batch ID</p>
-          <Mono>{finished.report.batchId}</Mono>
+          <Mono>{job.report.batchId}</Mono>
         </TechnicalDetails>
       </>
     );
@@ -559,6 +584,7 @@ function ImportersTab() {
                 id={id}
                 value={format}
                 onChange={(next) => {
+                  forget();
                   setFormat(next);
                   setFormatSource("manual");
                 }}
@@ -621,7 +647,10 @@ function ImportersTab() {
                       size="sm"
                       variant="ghost"
                       aria-label="Clear selected file"
-                      onClick={clearFile}
+                      onClick={() => {
+                        forget();
+                        clearFile();
+                      }}
                     >
                       <X aria-hidden="true" className="size-4" />
                     </Button>
@@ -669,9 +698,8 @@ function ImportersTab() {
                     onChange={(event) => {
                       const next = event.currentTarget.value;
                       gate.supersede();
-                      setFinished(null);
+                      forget();
                       setKeptFormat(null);
-                      setRowsDone(0);
                       setReading(false);
                       setFileError(null);
                       setFileInfo(null);
@@ -709,6 +737,7 @@ function ImportersTab() {
                 size="sm"
                 variant="secondary"
                 onClick={() => {
+                  forget();
                   setFormat(otherApp);
                   setFormatSource("detected");
                 }}
@@ -722,10 +751,11 @@ function ImportersTab() {
           </div>
         ) : null}
 
-        {rowsDone > 0 && rowsInFile !== null ? (
+        {job.status === "stopped" && job.rowsInFile !== null ? (
           <p role="alert" className="text-sm text-ds-foreground">
-            The import stopped after {rowsDone.toLocaleString("en-US")} of{" "}
-            {rowsInFile.toLocaleString("en-US")} rows. Run it again and it goes on from there.
+            The import stopped after {job.rowsDone.toLocaleString("en-US")} of{" "}
+            {job.rowsInFile.toLocaleString("en-US")} rows. Run the same file again and it goes on
+            from there.
           </p>
         ) : null}
 
@@ -755,7 +785,7 @@ function ImportersTab() {
           ) : null}
         </ButtonRow>
       </SectionCard>
-      {finished ? (
+      {job.status === "finished" ? (
         <p role="alert" className="text-sm text-ds-danger">
           No reviews were found in this file. Check that the source app is right and that the first
           line still has the original column names. Then you can run the same file again.

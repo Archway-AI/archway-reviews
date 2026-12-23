@@ -99,7 +99,9 @@ export function ImportProgress(props: {
             </p>
           </>
         )}
-        <p className="text-sm text-ds-muted">Keep this page open until it is done.</p>
+        <p className="text-sm text-ds-muted">
+          You can use the other pages meanwhile. Keep this browser tab open.
+        </p>
       </CardContent>
     </Card>
   );

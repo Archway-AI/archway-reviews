@@ -82,7 +82,11 @@ import {
   isCheckoutCroConfig,
   isCheckoutExperimentList,
 } from "../../../src/domain/checkout-cro-spec.ts";
-import type { ImportHistoryEntry, ImportReport } from "../../../src/service/importers.ts";
+import type {
+  ImportHistoryEntry,
+  ImportPart,
+  ImportReport,
+} from "../../../src/service/importers.ts";
 import type {
   ReviewsConfigApplyReceipt,
   ReviewsConfigExportResult,
@@ -587,6 +591,7 @@ export interface ReviewsAdminClient {
   runImport(input: {
     readonly format: AdminImportFormat;
     readonly payload: string;
+    readonly part?: ImportPart;
   }): Promise<ImportReport>;
   listImports(): Promise<readonly ImportHistoryEntry[]>;
   listProductGroups(): Promise<readonly ProductGroup[]>;
@@ -1322,6 +1327,7 @@ const isImportHistoryEntry = shape<ImportHistoryEntry>({
   }),
   status: memberOf<ImportHistoryEntry["status"]>({ running: true, failed: true, completed: true }),
   counts: nullable(isImportCounts),
+  part: optional(nullable(shape<ImportPart>({ offset: isCount, rows: isCount, of: isCount }))),
   startedAt: isDate,
   finishedAt: nullable(isDate),
 });

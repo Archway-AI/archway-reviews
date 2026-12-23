@@ -1,11 +1,14 @@
-import type { ImportHistoryEntry, ImportReport } from "../../../../../../src/service/importers.ts";
+import type {
+  ImportHistoryEntry,
+  ImportPart,
+  ImportReport,
+} from "../../../../../../src/service/importers.ts";
 import { ReviewsAdminApiError } from "../../../client.ts";
 
 /** One request must finish within the Studio's 15 seconds, so a long file goes up in parts. */
 export const PART_ROWS = 2_000;
-
-/** Parts of one file follow each other at once; two files a person picks do not. */
-const SAME_FILE_GAP_MS = 60_000;
+/** Quotes and line breaks can double in the request, which may hold 12 MiB. */
+const PART_BYTES = 5 * 1024 * 1024;
 
 /** Where each record ends. A quoted field may hold line breaks, so lines are not records. */
 function recordEnds(text: string): number[] {
@@ -30,22 +33,37 @@ export const countCsvRows = (text: string): number => Math.max(0, recordEnds(tex
 export interface FilePart {
   readonly payload: string;
   readonly rows: number;
+  /** Absent when the file goes up in one piece. */
+  readonly part?: ImportPart;
 }
 
 /** A short file stays byte for byte what it was, so the server still knows it from last time. */
-export function splitCsv(text: string, size = PART_ROWS): readonly FilePart[] {
+export function splitCsv(text: string, size = PART_ROWS, bytes = PART_BYTES): readonly FilePart[] {
   const ends = recordEnds(text);
-  const rows = Math.max(0, ends.length - 1);
-  if (rows <= size) return [{ payload: text, rows }];
-  const header = text.slice(0, ends[0]);
+  const of = Math.max(0, ends.length - 1);
+  const encoder = new TextEncoder();
+  const byteLength = (from: number, to: number) => encoder.encode(text.slice(from, to)).length;
+  if (of <= size && byteLength(0, text.length) <= bytes) return [{ payload: text, rows: of }];
+  const headerEnd = ends[0]!;
   const parts: FilePart[] = [];
-  for (let first = 1; first < ends.length; first += size) {
-    const last = Math.min(first + size, ends.length) - 1;
+  let first = 1;
+  let held = 0;
+  const close = (next: number) => {
+    const rows = next - first;
     parts.push({
-      payload: header + text.slice(ends[first - 1], ends[last]),
-      rows: last - first + 1,
+      payload: text.slice(0, headerEnd) + text.slice(ends[first - 1], ends[next - 1]),
+      rows,
+      part: { offset: first - 1, rows, of },
     });
+    first = next;
+    held = 0;
+  };
+  for (let record = 1; record <= of; record++) {
+    const length = byteLength(ends[record - 1]!, ends[record]!);
+    if (record > first && (record - first === size || held + length > bytes)) close(record);
+    held += length;
   }
+  close(ends.length);
   return parts;
 }
 
@@ -67,26 +85,32 @@ function addCounts(a: Counts, b: Counts): Counts {
 }
 
 function addReports(a: ImportReport, b: ImportReport): ImportReport {
-  const later = <T extends { readonly rowIndex: number }>(row: T): T => ({
-    ...row,
-    rowIndex: row.rowIndex + a.counts.total,
-  });
   return {
     batchId: `${a.batchId}, ${b.batchId}`,
     source: a.source,
     counts: addCounts(a.counts, b.counts),
-    unmapped: [...a.unmapped, ...b.unmapped.map(later)],
-    conflicts: [...a.conflicts, ...b.conflicts.map(later)],
+    unmapped: [...a.unmapped, ...b.unmapped],
+    conflicts: [...a.conflicts, ...b.conflicts],
     rejectedMediaUrls: [...a.rejectedMediaUrls, ...b.rejectedMediaUrls],
   };
 }
 
-export const importedBefore = (error: unknown): boolean =>
+const hasReason = (error: unknown, reason: string): boolean =>
   error instanceof ReviewsAdminApiError &&
   typeof error.detail === "object" &&
   error.detail !== null &&
   "reason" in error.detail &&
-  error.detail.reason === "import_batch_already_completed";
+  error.detail.reason === reason;
+
+export const importedBefore = (error: unknown): boolean =>
+  hasReason(error, "import_batch_already_completed");
+
+/** The server still works on this part, for example after the request for it timed out. */
+export const stillImporting = (error: unknown): boolean =>
+  hasReason(error, "import_batch_already_running");
+
+const RETRY_MS = 2_000;
+const RETRIES = 30;
 
 /**
  * Sends the parts one after another. A part that is already in counts as reviews that were here,
@@ -94,7 +118,7 @@ export const importedBefore = (error: unknown): boolean =>
  */
 export async function importParts(
   parts: readonly FilePart[],
-  send: (payload: string) => Promise<ImportReport>,
+  send: (part: FilePart) => Promise<ImportReport>,
   onDone: (rows: number) => void,
 ): Promise<ImportReport> {
   let sum: ImportReport | null = null;
@@ -102,13 +126,20 @@ export async function importParts(
   let done = 0;
   let known: unknown;
   for (const part of parts) {
-    try {
-      const report = await send(part.payload);
-      sum = sum ? addReports(sum, report) : report;
-    } catch (error) {
-      if (!importedBefore(error)) throw error;
-      known = error;
-      here += part.rows;
+    for (let tries = 0; ; tries++) {
+      try {
+        const report = await send(part);
+        sum = sum ? addReports(sum, report) : report;
+      } catch (error) {
+        if (stillImporting(error) && tries < RETRIES) {
+          await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+          continue;
+        }
+        if (!importedBefore(error)) throw error;
+        known = error;
+        here += part.rows;
+      }
+      break;
     }
     done += part.rows;
     onDone(done);
@@ -122,26 +153,35 @@ export async function importParts(
       };
 }
 
+/** Whether `earlier` is the part before `later`, or a failed try at the same part. */
+function belongsBefore(earlier: ImportHistoryEntry, later: ImportHistoryEntry): boolean {
+  const [a, b] = [earlier.part, later.part];
+  if (!a || !b || earlier.source !== later.source || a.of !== b.of) return false;
+  return a.offset + a.rows === b.offset || (a.offset === b.offset && earlier.counts === null);
+}
+
+function joinParts(earlier: ImportHistoryEntry, later: ImportHistoryEntry): ImportHistoryEntry {
+  const { counts: a, part: from } = earlier;
+  const { counts: b, part: to } = later;
+  if (!a || !from) return { ...later, startedAt: earlier.startedAt };
+  if (!b || !to) return { ...earlier, finishedAt: later.finishedAt };
+  return {
+    ...later,
+    batchId: `${earlier.batchId}, ${later.batchId}`,
+    counts: addCounts(a, b),
+    part: { ...from, rows: from.rows + to.rows },
+    startedAt: earlier.startedAt,
+  };
+}
+
 /** Shows the parts of one file as the one import the person started. Newest first, as listed. */
 export function joinImportParts(
   imports: readonly ImportHistoryEntry[],
 ): readonly ImportHistoryEntry[] {
   const joined: ImportHistoryEntry[] = [];
   for (const entry of imports) {
-    const next = joined.at(-1);
-    if (
-      next?.counts &&
-      entry.counts &&
-      next.source === entry.source &&
-      entry.finishedAt &&
-      Math.abs(next.startedAt.getTime() - entry.finishedAt.getTime()) < SAME_FILE_GAP_MS
-    )
-      joined[joined.length - 1] = {
-        ...next,
-        batchId: `${entry.batchId}, ${next.batchId}`,
-        counts: addCounts(entry.counts, next.counts),
-        startedAt: entry.startedAt,
-      };
+    const later = joined.at(-1);
+    if (later && belongsBefore(entry, later)) joined[joined.length - 1] = joinParts(entry, later);
     else joined.push(entry);
   }
   return joined;

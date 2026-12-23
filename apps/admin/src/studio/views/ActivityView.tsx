@@ -165,13 +165,33 @@ function describeImportEntry(batch: ImportHistoryEntry): EntryCopy {
     vendor,
     null,
   );
-  return {
+  const { created, merged, total } = batch.counts;
+  const entry = {
     icon: FileText,
-    title: batch.counts.created > 0 ? title : `${title} from ${vendor}`,
-    detail: summary,
-    tone: "ok",
-    status: "Done",
+    title: created > 0 ? title : `${title} from ${vendor}`,
   };
+  if (batch.part && batch.part.offset + batch.part.rows < batch.part.of) {
+    const [rowsIn, rows] = [batch.part.offset + batch.part.rows, batch.part.of].map((n) =>
+      n.toLocaleString("en-US"),
+    );
+    return {
+      ...entry,
+      detail: `${rowsIn} of ${rows} rows are in. Run the same file again to add the rest.`,
+      tone: "warn",
+      status: "Not finished",
+    };
+  }
+  if (created + merged === 0)
+    return {
+      ...entry,
+      detail:
+        total === 0
+          ? "No reviews were found in the file."
+          : "None of the rows in the file could be used.",
+      tone: "warn",
+      status: "Nothing imported",
+    };
+  return { ...entry, detail: summary, tone: "ok", status: "Done" };
 }
 
 export function describeActivityEntry(entry: ActivityEntry): EntryCopy {

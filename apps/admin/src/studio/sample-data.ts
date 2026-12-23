@@ -5855,6 +5855,7 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         source: importSource(input.format),
         status: "completed",
         counts: report.counts,
+        part: input.part ?? null,
         startedAt: at,
         finishedAt: at,
       });

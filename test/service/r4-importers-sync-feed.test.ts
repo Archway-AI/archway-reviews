@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createGoogleFeedHandler } from "../../src/api/google-feed.ts";
@@ -122,6 +123,40 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(await importer.listImports(tenantId)).toMatchObject([
       { source: "import_judgeme", status: "completed", counts: { created: 2 } },
     ]);
+
+    const { id: partsId } = await w.tenant("importer-parts.example.com");
+    const sendPart = (offset: number, text: string) =>
+      importer.importCsvStream(partsId, {
+        source: "junip_csv",
+        chunks: [text],
+        fileHash: createHash("sha256").update(text).digest("hex"),
+        part: { offset, rows: 2, of: 4 },
+      });
+    const anonymous = "body,rating,created_at\nGreat,5,2026-11-01\n";
+    await sendPart(0, `${anonymous}Fine,4,2026-11-01\n`);
+    const second = await sendPart(2, `${anonymous}${"x".repeat(100_000)},4,2026-11-01\n`);
+    expect(second.counts).toMatchObject({ created: 1, merged: 0 });
+    expect(second.counts).not.toHaveProperty("part");
+    expect(second.unmapped).toEqual([{ rowIndex: 3, reason: "invalid_content" }]);
+    const history = await importer.listImports(partsId);
+    expect(history.map((entry) => entry.part?.offset).toSorted()).toEqual([0, 2]);
+    expect(history[0]?.counts).not.toHaveProperty("part");
+
+    await w.pool.query(
+      "update import_batch set status = 'running', finished_at = null where tenant_id = $1",
+      [partsId],
+    );
+    await expect(sendPart(0, `${anonymous}Fine,4,2026-11-01\n`)).rejects.toMatchObject({
+      code: "command_conflict",
+    });
+    await w.pool.query(
+      "update import_batch set created_at = created_at - interval '16 minutes' where tenant_id = $1",
+      [partsId],
+    );
+    expect((await sendPart(0, `${anonymous}Fine,4,2026-11-01\n`)).counts).toMatchObject({
+      created: 0,
+      merged: 2,
+    });
 
     const apiRun = await importer.importNormalizedRows(tenantId, {
       source: "import_judgeme",
