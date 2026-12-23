@@ -1,143 +1,219 @@
 import { Button } from "@archwayai/ui";
 import type { AdminSetupStatus } from "../../client.ts";
-import { type NavigateOptions, useStudio, useTenant } from "../runtime.tsx";
-import { setupProgress } from "../setup.ts";
+import { type NavigateOptions, useResource, useStudio } from "../runtime.tsx";
 import type { StudioRouteId } from "../routes.ts";
-import { Kpi, Page, PageHeader, ResourceView, SampleModeBanner, SectionCard } from "../ui.tsx";
+import { setupProgress } from "../setup.ts";
+import {
+  Empty,
+  Kpi,
+  Page,
+  PageHeader,
+  ResourceView,
+  SampleModeBanner,
+  SectionCard,
+  useStoreTime,
+} from "../ui.tsx";
+import { changeText, stars } from "./analytics/words.ts";
+import { analyticsKey } from "./AnalyticsView.tsx";
+import { DecidedList } from "./reviews/DecidedTab.tsx";
 import { SetupChecklistCard } from "./SetupChecklist.tsx";
 
-export function metafieldCoverage(
-  sync: AdminSetupStatus["metafieldSync"] | null | undefined,
-): { readonly percent: number; readonly synced: number; readonly total: number } | null {
-  if (!sync?.enabled) return null;
-  const total = sync.syncedProducts + sync.pendingProducts + sync.failedProducts;
-  if (total <= 0 || sync.syncedProducts <= 0) return null;
-  return {
-    percent: Math.round((sync.syncedProducts / total) * 100),
-    synced: sync.syncedProducts,
-    total,
-  };
+type Open = (route: StudioRouteId, options?: NavigateOptions) => void;
+
+interface AttentionItem {
+  readonly text: string;
+  readonly action: string;
+  readonly route: StudioRouteId;
+  readonly tab: string;
 }
 
-export function OverviewKpiGrid(props: { readonly status: AdminSetupStatus | null }) {
-  const counts = props.status?.counts;
-  const sync = props.status?.metafieldSync;
-  const showProductSync = props.status === null || props.status.host.kind === "shopify";
-  const coverage = metafieldCoverage(sync);
-  const syncUnavailable =
-    sync?.enabled && sync.pendingProducts > 0
-      ? `${sync.pendingProducts} waiting to sync`
-      : "No products synced yet";
+const say = (n: number, one: string, many: string) =>
+  `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
+
+/** What waits for a person, most pressing first. */
+export function attentionItems({
+  counts,
+  metafieldSync,
+}: AdminSetupStatus): readonly AttentionItem[] {
+  const items: AttentionItem[] = [];
+  if (counts.pendingModeration > 0)
+    items.push({
+      text:
+        say(
+          counts.pendingModeration,
+          "review waits for your decision",
+          "reviews wait for your decision",
+        ) + (counts.activeAlerts > 0 ? `, ${counts.activeAlerts} overdue` : ""),
+      action: "Open queue",
+      route: "reviews",
+      tab: "queue",
+    });
+  if (counts.pendingQuestions > 0)
+    items.push({
+      text: say(
+        counts.pendingQuestions,
+        "question waits for an answer",
+        "questions wait for an answer",
+      ),
+      action: "Open questions",
+      route: "reviews",
+      tab: "qa",
+    });
+  if (metafieldSync.enabled && metafieldSync.failedProducts > 0)
+    items.push({
+      text: `Shopify did not take the rating of ${say(metafieldSync.failedProducts, "product", "products")}`,
+      action: "Check widgets",
+      route: "widgets",
+      tab: "display",
+    });
+  return items;
+}
+
+export function AttentionCard(props: { readonly status: AdminSetupStatus; readonly onOpen: Open }) {
+  const items = attentionItems(props.status);
+  const { decisionSlaHours, deadlineDays } = props.status.publishPolicy;
   return (
-    <div
-      className={`grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 ${showProductSync ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}
+    <SectionCard
+      title="Needs you"
+      description={`Decide on a review within ${decisionSlaHours} hours. After ${deadlineDays} days it goes live on its own. Star ratings stay hidden until you decide, and every honest review goes live if it meets your policy.`}
     >
+      {items.length === 0 ? (
+        <p className="text-sm text-ds-foreground">Nothing needs you right now.</p>
+      ) : (
+        <ul className="divide-y divide-ds-line">
+          {items.map((item) => (
+            <li
+              key={item.action}
+              className="flex min-w-0 flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
+            >
+              <span className="min-w-0 text-sm font-medium text-ds-foreground">{item.text}</span>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => props.onOpen(item.route, { tab: item.tab })}
+              >
+                {item.action}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </SectionCard>
+  );
+}
+
+/** Three of the four numbers come from analytics, which an older server does not have. */
+export function OverviewNumbers({ status }: { readonly status: AdminSetupStatus }) {
+  const { client } = useStudio();
+  const analytics = useResource(analyticsKey("30d"), () => client.getAnalytics("30d"));
+  const data = analytics.status === "ready" ? analytics.data : null;
+  const missing = analytics.status === "loading" ? "Loading…" : "Not available yet";
+  return (
+    <div className="grid min-w-0 grid-cols-2 gap-3 lg:grid-cols-4">
+      <Kpi label="Published reviews" value={status.counts.publishedReviews} caption="Live now" />
       <Kpi
-        label="Needs decision"
-        value={counts?.pendingModeration}
-        caption="Ratings hidden until decided"
-        unavailableLabel="Not available yet"
+        label="Average rating"
+        value={data && data.overall.average !== null ? stars(data.overall.average) : null}
+        caption="All published reviews"
+        unavailableLabel={data ? "Nothing published yet" : missing}
       />
       <Kpi
-        label="Overdue"
-        value={counts?.activeAlerts}
-        caption="Past your decision target"
-        unavailableLabel="Not available yet"
+        label="New in 30 days"
+        value={data?.received.count}
+        {...(data
+          ? { caption: changeText(data.range, data.received.count, data.received.previous) }
+          : {})}
+        unavailableLabel={missing}
       />
       <Kpi
-        label="Published"
-        value={counts?.publishedReviews}
-        caption="Live on your storefront"
-        unavailableLabel="Not available yet"
-      />
-      {showProductSync ? (
-        <Kpi
-          label="Product sync"
-          value={coverage ? `${coverage.percent}%` : null}
-          {...(coverage ? { caption: `${coverage.synced} of ${coverage.total} synced` } : {})}
-          unavailableLabel={syncUnavailable}
-        />
-      ) : null}
-      <Kpi
-        label="Checkout tests"
-        value={counts?.runningExperiments}
-        caption="Running at checkout"
-        unavailableLabel="Not available yet"
+        label="Requests sent in 30 days"
+        value={data?.requests.sent}
+        {...(data
+          ? {
+              caption:
+                data.requests.sent === 0
+                  ? "None sent"
+                  : `${data.requests.reviewed.toLocaleString("en-US")} led to a review`,
+            }
+          : {})}
+        unavailableLabel={missing}
       />
     </div>
   );
 }
 
-export function ModerationPulseCard(props: {
-  readonly status: AdminSetupStatus;
-  readonly onOpen: (route: StudioRouteId, options?: NavigateOptions) => void;
-}) {
-  const { publishPolicy, counts } = props.status;
+const LATEST = 3;
+
+function LatestReviews({ onOpen }: { readonly onOpen: Open }) {
+  const { client } = useStudio();
+  const formatTime = useStoreTime();
+  const latest = useResource("listDecidedReviews:latest", () =>
+    client.listDecidedReviews({ state: "published", limit: LATEST }),
+  );
   return (
     <SectionCard
-      title="Moderation"
-      description="Moderators review text without seeing star ratings. Every honest review goes live if it meets your policy."
-    >
-      <dl className="grid min-w-0 gap-3 sm:grid-cols-3">
-        <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Decision target</dt>
-          <dd className="text-sm font-medium tabular-nums text-ds-foreground">
-            {publishPolicy.decisionSlaHours} hours
-          </dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Auto-publish after</dt>
-          <dd className="text-sm font-medium tabular-nums text-ds-foreground">
-            {publishPolicy.deadlineDays} days
-          </dd>
-        </div>
-        <div className="min-w-0">
-          <dt className="text-xs text-ds-muted">Questions waiting</dt>
-          <dd className="text-sm font-medium tabular-nums text-ds-foreground">
-            {counts.pendingQuestions}
-          </dd>
-        </div>
-      </dl>
-      <div className="flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          variant="primary"
-          onClick={() => props.onOpen("reviews", { tab: "queue" })}
-        >
-          Open queue
-        </Button>
+      title="Latest reviews"
+      actions={
         <Button
           size="sm"
           variant="secondary"
-          onClick={() => props.onOpen("reviews", { tab: "qa" })}
+          onClick={() => onOpen("reviews", { tab: "published" })}
         >
-          Questions
+          See all reviews
         </Button>
-        <Button size="sm" variant="secondary" onClick={() => props.onOpen("activity")}>
-          Activity
-        </Button>
-      </div>
+      }
+    >
+      <ResourceView resource={latest} label="your latest reviews">
+        {(page) =>
+          page.items.length > 0 ? (
+            <DecidedList items={page.items} formatTime={formatTime} />
+          ) : (
+            <div className="space-y-3">
+              <Empty
+                title="No published reviews yet"
+                description="Bring reviews over from the app you used before, or send your first requests."
+              />
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button size="sm" onClick={() => onOpen("catalog", { tab: "importers" })}>
+                  Import reviews
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => onOpen("collect", { tab: "requests" })}
+                >
+                  Set up requests
+                </Button>
+              </div>
+            </div>
+          )
+        }
+      </ResourceView>
     </SectionCard>
   );
 }
 
 export function OverviewView() {
   const { setup, session, navigate, confirmedSteps, setStepConfirmed } = useStudio();
-  const tenant = useTenant();
-  const subtitle =
-    tenant.state === "verified" || tenant.state === "sample"
-      ? `Moderation, published reviews, and checkout tests for ${tenant.store.name}.`
-      : "Moderation, published reviews, and checkout tests.";
   return (
     <Page>
-      <PageHeader title="Overview" description={subtitle} />
+      <PageHeader
+        title="Overview"
+        description="How your reviews are doing and what needs you."
+        actions={
+          <Button size="sm" variant="secondary" onClick={() => navigate("analytics")}>
+            See analytics
+          </Button>
+        }
+      />
       <SampleModeBanner />
       <ResourceView resource={setup} label="your overview">
         {(status) => {
           const progress = setupProgress(status, confirmedSteps, session.shopifyApiKey);
           return (
             <>
-              <OverviewKpiGrid status={status} />
+              <OverviewNumbers status={status} />
+              <AttentionCard status={status} onOpen={navigate} />
               {progress.complete ? null : (
                 <SetupChecklistCard
                   progress={progress}
@@ -145,7 +221,7 @@ export function OverviewView() {
                   onOpenRoute={(target) => navigate(target.route, { tab: target.tab ?? null })}
                 />
               )}
-              <ModerationPulseCard status={status} onOpen={navigate} />
+              <LatestReviews onOpen={navigate} />
             </>
           );
         }}
