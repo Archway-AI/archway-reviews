@@ -6,7 +6,7 @@ import type {
   ProfileExport,
   StaticCheckoutBlockEntry,
 } from "../../../../../src/domain/reviews-profile.ts";
-import { formatReviewCount } from "../../../../../src/domain/checkout-cro.ts";
+import { formatReviewCount } from "../../../../../src/domain/checkout-cro-spec.ts";
 import type { ExperimentLiftReport } from "../../../../../src/domain/cro-stats.ts";
 import { CheckoutCroLiftDashboard } from "../../index.tsx";
 import { useAction, useResource, useStudio } from "../runtime.tsx";
