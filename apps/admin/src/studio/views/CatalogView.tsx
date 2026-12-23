@@ -321,7 +321,7 @@ function parseCsvHeader(text: string): ReadonlySet<string> {
     }
   }
   headers.push(field.trim().toLowerCase());
-  return new Set(headers.filter((h) => h.length > 0));
+  return new Set(headers.filter((h) => h.length > 0).map((h) => h.replaceAll(" ", "_")));
 }
 
 export function detectImportFormat(text: string, fileName?: string): AdminImportFormat | undefined {
@@ -359,7 +359,11 @@ export function detectImportFormat(text: string, fileName?: string): AdminImport
   ) {
     return "judgeme";
   }
-  if (headers.has("store_review_id") || headers.has("product_review_id")) {
+  if (
+    headers.has("store_review_id") ||
+    headers.has("product_review_id") ||
+    (headers.has("branch") && headers.has("rating") && headers.has("review"))
+  ) {
     return "reviewsio";
   }
   if (
@@ -395,7 +399,7 @@ function ImportersTab() {
   const [report, setReport] = useState<ImportReport | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const run = useAction(client.runImport.bind(client), {
-    success: "Import finished",
+    success: ({ counts }) => (counts.total > 0 ? "Import finished" : "No reviews were imported"),
     onSuccess: setReport,
   });
 
@@ -630,7 +634,12 @@ function ImportersTab() {
           ) : null}
         </ButtonRow>
       </SectionCard>
-      {report ? (
+      {report?.counts.total === 0 ? (
+        <p role="alert" className="text-sm text-ds-danger">
+          No reviews were found in this file. Check that the source app is right and that the first
+          line still has the original column names. Then you can run the same file again.
+        </p>
+      ) : report ? (
         <>
           <ImporterReportPanel report={report} {...(format ? { selectedFormat: format } : {})} />
           <ImportDetailTables report={report} />

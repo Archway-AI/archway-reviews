@@ -227,14 +227,17 @@ function parseUrls(raw: string | undefined): string[] {
     .filter((u) => u.length > 0);
 }
 
+/**
+ * An export without a status column holds published reviews. A status we do not know waits for
+ * moderation, because a published row goes live without it.
+ */
 function normalizeStatus(raw: string | undefined): NormalizedImportRow["sourceStatus"] {
   const s = (raw ?? "").trim().toLowerCase();
-  if (s === "published" || s === "ok" || s === "approved" || s === "active") return "published";
+  if (["", "published", "featured", "ok", "approved", "active"].includes(s)) return "published";
   if (s === "archived") return "archived";
   if (s === "rejected") return "rejected";
-  if (s === "pending") return "pending";
   if (s === "hidden" || s === "spam" || s === "flagged" || s === "unpublished") return "hidden";
-  return "published";
+  return "pending";
 }
 
 function clampRating(raw: string | undefined): number {
@@ -437,33 +440,46 @@ export function parsePowerReviewsCsv(csvText: string): NormalizedImportRow[] {
 /** Yotpo marks site (store) reviews with this product ID in its exports. */
 const YOTPO_SITE_REVIEWS_PRODUCT_ID = "yotpo_site_reviews";
 
-/** Yotpo CSV export (`review_score`, `review_content`, `display_name`, `published`, ...). */
-export const normalizeYotpoRecord: CsvRecordNormalizer = (r) => {
+/**
+ * Yotpo CSV export. Yotpo documents headers such as `Review Score` and `Reviewer Display Name`;
+ * older exports have `review_score` and `display_name`.
+ */
+export const normalizeYotpoRecord: CsvRecordNormalizer = (record) => {
+  const r: Record<string, string | undefined> = Object.fromEntries(
+    Object.entries(record).map(([header, value]) => [header.replaceAll(" ", "_"), value]),
+  );
   const productId = r.product_id || "";
   const published = (r.published ?? "").trim().toLowerCase();
   const status =
-    published === "true" ? "published" : published === "false" ? "hidden" : (r.status ?? "");
-  return toNormalizedRow(
+    published === "true"
+      ? "published"
+      : published === "false"
+        ? "hidden"
+        : r.review_status || r.status || "";
+  const row = toNormalizedRow(
     "import_yotpo",
     {
       sourceId: r.review_id || "",
       productId,
       productHandle: r.product_handle || "",
-      sku: r.sku || "",
+      sku: r.product_sku || r.sku || "",
       rating: r.review_score || r.rating || "",
       title: r.review_title || r.title || "",
       body: r.review_content || r.body || "",
-      authorName: r.display_name || r.author_name || "",
-      authorEmail: r.email || "",
-      submittedAt: r.date || r.created_at || "",
-      verified: r.verified_buyer || "",
+      authorName: r.reviewer_display_name || r.display_name || r.author_name || "",
+      authorEmail: r.reviewer_email || r.email || "",
+      submittedAt: r.review_creation_date || r.date || r.created_at || "",
+      verified: r.verified_buyer || String(/^verified[ _]buyer$/i.test(r.reviewer_type ?? "")),
       status,
       replyBody: r.comment_content || "",
-      replyDate: r.comment_created_at || "",
-      mediaUrls: parseUrls(r.published_image_url),
+      replyDate: r.comment_date || r.comment_created_at || "",
+      mediaUrls: parseUrls(r.published_image_url || r.published_image_urls),
     },
-    productId.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID,
+    productId.toLowerCase() === YOTPO_SITE_REVIEWS_PRODUCT_ID ||
+      /^site[ _]review$/i.test(r.review_type ?? ""),
   );
+  const replyIsPublic = !/^(false|0|no|private)$/i.test((r.comment_public ?? "").trim());
+  return row && { ...row, replyIsPublic };
 };
 
 export function parseYotpoCsv(csvText: string): NormalizedImportRow[] {
