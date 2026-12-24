@@ -22,7 +22,13 @@ import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { emailHmac, isSingleEmailAddress } from "../domain/email.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
-import { requestTransition, type RequestExitReason } from "../domain/request.ts";
+import {
+  REQUEST_STEPS,
+  nextRequestStep,
+  requestTransition,
+  type RequestExitReason,
+  type RequestStep,
+} from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, withTransaction, type Db } from "../store/db.ts";
@@ -41,8 +47,10 @@ import {
   isSuppressedInDb,
   lockInvitationAddress,
   isTenantUninstalled,
+  listRequestsForOrder,
   markOrderTimestamp,
   markRequestEngagement,
+  markRequestEngagementByMessageId,
   markTenantUninstalled,
   readRequestHealth,
   readRequestOrder,
@@ -54,6 +62,7 @@ import {
   updateRequestState,
   upsertRequestOrder,
   type OrderLineItemMeta,
+  type RequestEngagement,
 } from "../store/requests.ts";
 import { assertTenantActive, lockTenantState } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
@@ -62,6 +71,12 @@ import { createShadowSinkMailProvider } from "./shadow-fence.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 const WORKFLOW_SEND_REVIEW_REQUEST = "reviews.send_request";
+
+const REQUEST_SUBJECTS: Readonly<Record<RequestStep, (fromName: string) => string>> = {
+  first: (fromName) => `How was your order from ${fromName}?`,
+  reminder: (fromName) => `Quick reminder: share your review with ${fromName}`,
+  reminder_2: (fromName) => `Last reminder: how was your order from ${fromName}?`,
+};
 const DAY_MS = 86_400_000;
 const MAX_CACHED_ORDER_REQUESTS = 4096;
 
@@ -222,11 +237,16 @@ export interface RequestService {
   }>;
   /** Persists `app/uninstalled` and cancels every pending or scheduled request for the tenant. */
   handleAppUninstalled(tenantId: string): Promise<void>;
-  recordEngagement(
+  recordEngagement(tenantId: string, orderId: string, kind: RequestEngagement): Promise<void>;
+  /**
+   * Records a provider delivery, open or click event against the request email it names, at any
+   * step. Returns false when no request of this tenant carries that provider message id.
+   */
+  recordEngagementByMessageId(
     tenantId: string,
-    orderId: string,
-    kind: "delivered" | "opened" | "clicked",
-  ): Promise<void>;
+    providerMessageId: string,
+    kind: RequestEngagement,
+  ): Promise<boolean>;
   handleOneClickUnsubscribe(
     token: string,
   ): Promise<
@@ -408,7 +428,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     tenantId: string;
     orderId: string;
     requestId: string;
-    step: "first" | "reminder";
+    step: RequestStep;
   }>(WORKFLOW_SEND_REVIEW_REQUEST, async (input, ctx) => {
     const { tenantId, orderId, requestId, step } = input;
     const now = clock.now();
@@ -516,15 +536,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           if (recent) return failWith("recent_request");
           await claimRequestSend(db, tenantId, requestId, now);
         } else {
-          const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
-          if (!firstReq || firstReq.state === "submitted") {
-            return failWith("already_reviewed");
-          }
-          if (firstReq.state === "bounced" || firstReq.state === "complained") {
+          // A reminder goes to every buyer who has not reviewed and can still be mailed. Opens
+          // and clicks are never required: privacy proxies (Apple MPP) hide or fake them.
+          const earlier = (await listRequestsForOrder(db, tenantId, orderId)).filter(
+            (row) => REQUEST_STEPS.indexOf(row.step) < REQUEST_STEPS.indexOf(step),
+          );
+          if (!earlier.some((row) => row.step === "first")) return failWith("already_reviewed");
+          if (earlier.some((row) => row.state === "submitted")) return failWith("already_reviewed");
+          if (earlier.some((row) => row.state === "bounced" || row.state === "complained")) {
             return failWith("suppressed");
-          }
-          if (firstReq.openedAt === null && firstReq.clickedAt === null) {
-            return failWith("no_engagement");
           }
         }
 
@@ -623,10 +643,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           toEmail,
           fromName,
           fromEmail: `reviews@${fromDomain}`,
-          subject:
-            step === "first"
-              ? `How was your order from ${fromName}?`
-              : `Quick reminder: share your review with ${fromName}`,
+          subject: REQUEST_SUBJECTS[step](fromName),
           html: `<p>Share your review in one tap: <a href="${escapeHtml(collectUrl)}">Review your order</a></p><p>${escapeHtml(policy.postalAddress ?? "")}</p>`,
           text: `Share your review in one tap: ${collectUrl}\n\n${policy.postalAddress ?? ""}`,
           unsubscribeToken,
@@ -693,24 +710,27 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           });
         }
 
-        if (step === "first" && policy.reminders >= 1) {
-          const remStart = requestTransition("none", "create_reminder");
-          if (remStart.ok) {
-            const reminderAt = new Date(now.getTime() + policy.reminderDelayDays * DAY_MS);
-            const remRow = await insertRequestRow(db, {
-              tenantId,
-              orderId,
-              lineItemIds: req.lineItemIds,
-              policyVersion: req.policyVersion,
-              step: "reminder",
-              state: remStart.to,
-              exitReason: null,
-              scheduledAt: reminderAt,
-              emailHmac: req.emailHmac,
-              emailKeyId: req.emailKeyId,
-            });
-            return { reminderRequestId: remRow.id, reminderAtIso: reminderAt.toISOString() };
-          }
+        const nextStep = nextRequestStep(step, policy.reminders);
+        const remStart = requestTransition("none", "create_reminder");
+        if (nextStep && remStart.ok) {
+          const reminderAt = new Date(now.getTime() + policy.reminderDelayDays * DAY_MS);
+          const remRow = await insertRequestRow(db, {
+            tenantId,
+            orderId,
+            lineItemIds: req.lineItemIds,
+            policyVersion: req.policyVersion,
+            step: nextStep,
+            state: remStart.to,
+            exitReason: null,
+            scheduledAt: reminderAt,
+            emailHmac: req.emailHmac,
+            emailKeyId: req.emailKeyId,
+          });
+          return {
+            reminderRequestId: remRow.id,
+            reminderStep: nextStep,
+            reminderAtIso: reminderAt.toISOString(),
+          };
         }
         return null;
       });
@@ -722,12 +742,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await runner.start({
         workspaceId: tenantId,
         workflowName: WORKFLOW_SEND_REVIEW_REQUEST,
-        idempotencyKey: `req:${reminderToSchedule.reminderRequestId}:reminder`,
+        idempotencyKey: `req:${reminderToSchedule.reminderRequestId}:${reminderToSchedule.reminderStep}`,
         input: {
           tenantId,
           orderId,
           requestId: reminderToSchedule.reminderRequestId,
-          step: "reminder",
+          step: reminderToSchedule.reminderStep,
         },
         runAt: new Date(reminderToSchedule.reminderAtIso),
       });
@@ -778,7 +798,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const now = clock.now();
       await withTenantTransaction(pool, tenantId, async (db) => {
         await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
-        for (const step of ["first", "reminder"] as const) {
+        for (const step of REQUEST_STEPS) {
           const req = await findRequestByOrderStep(db, tenantId, orderId, step);
           if (req && (req.state === "waiting_for_trigger" || req.state === "scheduled")) {
             const next = requestTransition(req.state, "eligibility_failed");
@@ -967,6 +987,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     async recordEngagement(tenantId, orderId, kind) {
       await withTenantTransaction(pool, tenantId, (db) =>
         markRequestEngagement(db, tenantId, orderId, kind, clock.now()),
+      );
+    },
+
+    async recordEngagementByMessageId(tenantId, providerMessageId, kind) {
+      if (!isUuid(tenantId) || !providerMessageId.trim()) return false;
+      return withTenantTransaction(pool, tenantId, (db) =>
+        markRequestEngagementByMessageId(db, tenantId, providerMessageId, kind, clock.now()),
       );
     },
 

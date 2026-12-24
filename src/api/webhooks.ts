@@ -5,6 +5,7 @@ import type pg from "pg";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
+import { isRecord } from "../domain/policy.ts";
 import { isEmailOptOutEvent, receiveEmailOptOut } from "../service/email-opt-out.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
@@ -26,7 +27,9 @@ interface EmailOptOutWebhookDeps {
 export interface WebhooksHandlerDeps {
   readonly shopify?: WebhookReceiver;
   readonly commerce?: WebhookReceiver;
-  readonly requests: Pick<RequestService, "sender">;
+  /** `recordEngagementByMessageId` stamps provider delivery, open and click events on requests. */
+  readonly requests: Pick<RequestService, "sender"> &
+    Partial<Pick<RequestService, "recordEngagementByMessageId">>;
   readonly resendSecrets?: readonly string[];
   readonly resolveMailWorkspaceId?: (
     request: Request,
@@ -113,6 +116,54 @@ function respond(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: HEADERS });
 }
 
+interface EngagementEvent {
+  readonly kind: "opened" | "clicked";
+  readonly providerMessageId: string;
+}
+
+function jsonObject(rawBody: Uint8Array): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBody));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `email.opened` / `email.clicked` from a Resend body whose signature was already verified. */
+function resendEngagement(rawBody: Uint8Array): EngagementEvent | null {
+  const body = jsonObject(rawBody);
+  const kind =
+    body?.type === "email.opened" ? "opened" : body?.type === "email.clicked" ? "clicked" : null;
+  const data = body && isRecord(body.data) ? body.data : null;
+  const id = data?.email_id;
+  return kind && typeof id === "string" && id.length > 0 ? { kind, providerMessageId: id } : null;
+}
+
+/** SES v2 event publishing `Open` / `Click` from an authenticated body. */
+function sesEngagement(rawBody: Uint8Array): EngagementEvent | null {
+  const body = jsonObject(rawBody);
+  const type = body?.eventType ?? body?.notificationType;
+  const kind = type === "Open" ? "opened" : type === "Click" ? "clicked" : null;
+  const mail = body && isRecord(body.mail) ? body.mail : null;
+  const id = mail?.messageId;
+  return kind && typeof id === "string" && id.length > 0 ? { kind, providerMessageId: id } : null;
+}
+
+async function recordEngagement(
+  deps: WebhooksHandlerDeps,
+  tenantId: string,
+  event: EngagementEvent,
+): Promise<Response> {
+  const recorded =
+    (await deps.requests.recordEngagementByMessageId?.(
+      tenantId,
+      event.providerMessageId,
+      event.kind,
+    )) ?? false;
+  return respond(200, { ok: true, kind: event.kind, recorded });
+}
+
 function emailOptOutSignatureValid(
   secret: string,
   rawBody: Uint8Array,
@@ -180,6 +231,8 @@ async function receiveEmailOptOutRequest(
  *   POST /v1/webhooks/mail/resend    -> `@archwayai/sender-port` Standard Webhooks feedback parser
  *   POST /v1/webhooks/mail/ses       -> `@archwayai/sender-port` SES v2 feedback parser, after an
  *                                       HMAC `X-Archway-Ses-Signature` or `verifySesFeedback` check
+ *   Both mail routes also stamp delivery, open (`email.opened` / `Open`) and click
+ *   (`email.clicked` / `Click`) times on the request with that provider message id.
  *   POST /v1/webhooks/video/cloudflare_stream, /v1/webhooks/video/mux
  *                                    -> signed video provider status events (`videoProcessing`)
  */
@@ -224,9 +277,23 @@ export function createWebhooksHandler(
         secrets: deps.resendSecrets,
         ...(deps.clock ? { nowSec: Math.floor(deps.clock.now().getTime() / 1000) } : {}),
       });
-      if (!verified.ok) return respond(401, { error: verified.reason });
+      // sender-port checks the signature before the event type, so `unsupported_event_type` is
+      // only ever returned for a body that passed verification.
+      const engagement =
+        !verified.ok && verified.reason === "unsupported_event_type"
+          ? resendEngagement(rawBody)
+          : null;
+      if (!verified.ok && !engagement) return respond(401, { error: verified.reason });
       const workspaceId = await deps.resolveMailWorkspaceId(request, rawBody);
       if (!workspaceId) return respond(401, { error: "unknown_workspace" });
+      if (!verified.ok) return recordEngagement(deps, workspaceId, engagement!);
+      if (verified.event.kind === "delivery") {
+        await deps.requests.recordEngagementByMessageId?.(
+          workspaceId,
+          verified.event.providerMessageId,
+          "delivered",
+        );
+      }
       for (const email of verified.event.recipients) {
         await deps.requests.sender.handleFeedback({
           workspaceId,
@@ -251,7 +318,19 @@ export function createWebhooksHandler(
       const workspaceId = await deps.resolveMailWorkspaceId(request, rawBody);
       if (!workspaceId) return respond(401, { error: "unknown_workspace" });
       const parsed = parseSesEventPayload(rawBody);
-      if (!parsed.ok) return respond(400, { error: parsed.reason });
+      if (!parsed.ok) {
+        const engagement =
+          parsed.reason === "unsupported_event_type" ? sesEngagement(rawBody) : null;
+        if (!engagement) return respond(400, { error: parsed.reason });
+        return recordEngagement(deps, workspaceId, engagement);
+      }
+      if (parsed.event.kind === "delivery") {
+        await deps.requests.recordEngagementByMessageId?.(
+          workspaceId,
+          parsed.event.providerMessageId,
+          "delivered",
+        );
+      }
       for (const email of parsed.event.recipients) {
         await deps.requests.sender.handleSesFeedback({
           workspaceId,
