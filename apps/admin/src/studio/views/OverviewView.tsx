@@ -35,7 +35,7 @@ export function OverviewKpiGrid(props: { readonly status: AdminSetupStatus | nul
       <Kpi
         label="Needs decision"
         value={counts?.pendingModeration}
-        caption="Ratings hidden until decided"
+        caption="Ratings hidden until reviewed"
         unavailableLabel="Not available yet"
       />
       <Kpi

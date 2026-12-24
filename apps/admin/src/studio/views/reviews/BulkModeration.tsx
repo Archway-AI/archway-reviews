@@ -118,7 +118,7 @@ export function BulkOutcomeNotice(props: {
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <p className="font-medium text-ds-foreground">
           {succeeded} {action === "publish" ? "published" : "rejected"}
-          {failed.length > 0 ? `, ${failed.length} not decided` : ""}
+          {failed.length > 0 ? `, ${failed.length} not applied` : ""}
         </p>
         <Button size="sm" variant="ghost" onClick={props.onDismiss}>
           Dismiss
