@@ -108,4 +108,41 @@ describe("queue item that waits only on media", () => {
     expect(box("rev-photo")).toBeNull();
     expect(box("rev-pending")).not.toBeNull();
   });
+
+  it("offers no Approve media on a review that is still pending", () => {
+    const withPhoto: ModerationItem = {
+      ...pendingReview,
+      review: { ...pendingReview.review, media: photoOnly.review.media },
+    };
+    const view = mount(<BlindQueueList items={[withPhoto]} onMediaDecision={vi.fn()} />);
+    mounted.push(view);
+    expect(labels(view.container, "rev-pending")).toEqual([
+      "Preview media",
+      "Reject media",
+      "Publish",
+      "Reject…",
+    ]);
+  });
+
+  it("selects and clears all with a media-only item on the page", async () => {
+    const view = mount(<QueueTab />, {
+      client: { ...sample, getModerationQueue: async () => [photoOnly, pendingReview] },
+    });
+    mounted.push(view);
+    await settle();
+    const allBox = () =>
+      view.container.querySelector<HTMLElement>('[data-bulk-bar] [role="checkbox"]')!;
+    const rowBox = () =>
+      view.container.querySelector<HTMLElement>(
+        '[data-queue-item="rev-pending"] [role="checkbox"]',
+      )!;
+
+    click(allBox());
+    await settle();
+    expect(allBox().getAttribute("aria-checked")).toBe("true");
+    expect(rowBox().getAttribute("aria-checked")).toBe("true");
+    click(allBox());
+    await settle();
+    expect(rowBox().getAttribute("aria-checked")).toBe("false");
+  });
 });
