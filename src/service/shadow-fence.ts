@@ -1,10 +1,11 @@
 import type { MailProviderDispatch, MailProviderSendPayload } from "@archwayai/sender-port";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { isRecord } from "../domain/policy.ts";
 import { cancelBody, readBoundedJson } from "./bounded-response.ts";
 import type { CouponProvider } from "./incentives.ts";
 import type { RatingSyncServiceDeps } from "./rating-sync.ts";
+import type { SftpTransportAdapter } from "./sftp-transport.ts";
 import type { SyndicationHttpTransport } from "./retail-syndication-delivery.ts";
 import type { WebhookTransport } from "./webhooks-and-billing.ts";
 
@@ -273,6 +274,25 @@ export function createShadowWebhookTransport(options: ShadowSinkOptions = {}): W
       },
     });
     return { status: 200 };
+  };
+}
+
+/** Records an SFTP upload's destination and the payload's size and digest. Never the key or body. */
+export function createShadowSftpTransport(options: ShadowSinkOptions = {}): SftpTransportAdapter {
+  return async (request) => {
+    await recordShadowAction({
+      ...options,
+      action: "retail_syndication_sftp",
+      payload: {
+        hostAlias: request.hostAlias,
+        port: request.port,
+        username: request.username,
+        remoteDir: request.remoteDir,
+        fileName: request.fileName,
+        bodyBytes: Buffer.byteLength(request.body, "utf8"),
+        bodySha256: createHash("sha256").update(request.body, "utf8").digest("hex"),
+      },
+    });
   };
 }
 

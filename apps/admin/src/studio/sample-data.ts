@@ -123,6 +123,7 @@ import {
   type AdminDecidedState,
   type AdminFeedChannelStatus,
   type AdminGsrEligibility,
+  type AdminSyndicationAnalytics,
   type AdminImportFormat,
   type AdminIncentiveIssuance,
   type AdminIncentiveProgram,
@@ -1254,6 +1255,7 @@ function seedCommerce(state: State, now: Date): void {
       partnerAccountId: "fieldwork-goods",
       authHeaderName: "authorization",
       hasCredential: true,
+      sftp: null,
       enabled: true,
       createdAt: ago(24 * 18),
       updatedAt: ago(24 * 18),
@@ -2421,6 +2423,16 @@ function upsertTarget(ctx: Ctx, input: AdminSyndicationTargetInput): AdminSyndic
     ...(input.partnerAccountId !== undefined ? { partnerAccountId: input.partnerAccountId } : {}),
     ...(input.authHeaderName !== undefined ? { authHeaderName: input.authHeaderName } : {}),
     ...(input.credential !== undefined ? { credential: input.credential } : {}),
+    ...(input.sftpHost !== undefined ? { sftpHost: input.sftpHost } : {}),
+    ...(input.sftpPort !== undefined ? { sftpPort: input.sftpPort } : {}),
+    ...(input.sftpUsername !== undefined ? { sftpUsername: input.sftpUsername } : {}),
+    ...(input.sftpRemotePath !== undefined ? { sftpRemotePath: input.sftpRemotePath } : {}),
+    ...(input.sftpHostKeySha256 !== undefined
+      ? { sftpHostKeySha256: input.sftpHostKeySha256 }
+      : {}),
+    ...(input.sftpHostPublicKey !== undefined
+      ? { sftpHostPublicKey: input.sftpHostPublicKey }
+      : {}),
     ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
     ...(input.expectedUpdatedAt !== undefined
       ? { expectedUpdatedAt: input.expectedUpdatedAt }
@@ -2441,10 +2453,17 @@ function upsertTarget(ctx: Ctx, input: AdminSyndicationTargetInput): AdminSyndic
       fail(409, "stale_revision");
     }
   }
+  const sftp = parsed.sftp;
+  if (sftp !== null && parsed.credential === undefined && current?.sftp == null) {
+    fail(422, "invalid_content", { reason: "sftp_private_key_required" });
+  }
   const endpointUrl =
-    parsed.endpointUrl === null
-      ? (current?.endpointUrl ?? fail(422, "invalid_content", { field: "endpointUrl" }))
-      : redactQuery(new URL(parsed.endpointUrl));
+    sftp !== null
+      ? `sftp://${sftp.host.includes(":") ? `[${sftp.host}]` : sftp.host}:${sftp.port}${sftp.remotePath}`
+      : parsed.endpointUrl === null
+        ? ((current?.sftp == null ? current?.endpointUrl : undefined) ??
+          fail(422, "invalid_content", { field: "endpointUrl" }))
+        : redactQuery(new URL(parsed.endpointUrl));
   const hasCredential =
     parsed.credential === undefined
       ? (current?.hasCredential ?? false)
@@ -2458,6 +2477,16 @@ function upsertTarget(ctx: Ctx, input: AdminSyndicationTargetInput): AdminSyndic
     partnerAccountId: parsed.partnerAccountId,
     authHeaderName: parsed.authHeaderName,
     hasCredential,
+    sftp:
+      sftp === null
+        ? null
+        : {
+            host: sftp.host,
+            port: sftp.port,
+            username: sftp.username,
+            remotePath: sftp.remotePath,
+            hostKeySha256: sftp.hostKeySha256,
+          },
     enabled: parsed.enabled,
     createdAt: current?.createdAt ?? at,
     updatedAt: current === undefined ? at : advancedUpdatedAt(at, current.updatedAt),
@@ -2546,7 +2575,7 @@ function dispatchDeliveries(
       ...delivery,
       status: ok ? "delivered" : "failed",
       attempts: delivery.attempts + 1,
-      lastHttpStatus: ok ? 202 : null,
+      lastHttpStatus: ok && target?.transport !== "sftp_direct" ? 202 : null,
       lastError: ok ? null : "target_disabled",
       deliveredAt: ok ? at : null,
     };
@@ -2569,6 +2598,55 @@ function gsrEligibility(state: State): AdminGsrEligibility {
     averageRating: average,
     issues,
   };
+}
+
+function syndicationAnalytics(state: State, now: Date, days = 30): AdminSyndicationAnalytics {
+  if (!Number.isSafeInteger(days) || days < 1 || days > 365) {
+    fail(400, "invalid_command", { field: "days" });
+  }
+  const since = now.getTime() - days * DAY_MS;
+  const inWindow = (delivery: AdminSyndicationDelivery) => delivery.createdAt.getTime() >= since;
+  return out({
+    windowDays: days,
+    generatedAt: now,
+    partners: state.targets.map((target) => {
+      const own = state.deliveries.filter((delivery) => delivery.targetId === target.id);
+      const windowed = own.filter(inWindow);
+      const count = (status: AdminSyndicationDelivery["status"]) =>
+        windowed.filter((delivery) => delivery.status === status).length;
+      const deliveries = {
+        delivered: count("delivered"),
+        failed: count("failed"),
+        deadLetter: count("dead_letter"),
+        pending: count("pending"),
+      };
+      const attempted = deliveries.delivered + deliveries.failed + deliveries.deadLetter;
+      const delivered = own
+        .filter((delivery) => delivery.status === "delivered" && delivery.deliveredAt !== null)
+        .toSorted((a, b) => (b.deliveredAt?.getTime() ?? 0) - (a.deliveredAt?.getTime() ?? 0));
+      return {
+        targetId: target.id,
+        partner: target.partner,
+        channel: target.channel,
+        transport: target.transport,
+        enabled: target.enabled,
+        deliveries,
+        successRate: attempted === 0 ? null : deliveries.delivered / attempted,
+        reviewsSyndicated: delivered[0]?.reviewCount ?? null,
+        removalBatchesDelivered: 0,
+        lastSuccessfulSyncAt: delivered[0]?.deliveredAt ?? null,
+      };
+    }),
+    feeds: FEED_CHANNELS.map((channel) => {
+      const rotated = state.feedRotatedAt.get(channel) ?? null;
+      return {
+        channel,
+        pullCount: rotated === null ? 0 : 4,
+        reviewsLastPull: rotated === null ? null : publishedFor(state).length,
+        lastPulledAt: rotated === null ? null : new Date(now.getTime() - 3 * HOUR_MS),
+      };
+    }),
+  });
 }
 
 function feedStatus(state: State): Readonly<Record<SyndicationChannel, AdminFeedChannelStatus>> {
@@ -4323,7 +4401,9 @@ function stateReadOnlyResources(state: State): ReadOnlyResources {
         signing_secret_ref: { $secretRef: "env:SAMPLE_WEBHOOK_SIGNING" },
       }))
       .toSorted((a, b) => compareCodeUnits(a.key, b.key)),
+    // `sftp_direct` targets are admin-API-only: config never carries them.
     retail_syndication_targets: state.targets
+      .filter((target) => target.transport !== "sftp_direct")
       .map((target) => ({
         partner: target.partner,
         channel: target.channel,
@@ -5715,6 +5795,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async getGsrEligibility() {
       return gsrEligibility(state);
+    },
+    async getSyndicationAnalytics(days) {
+      return syndicationAnalytics(state, ctx.now(), days);
     },
     async syncShopApp(input) {
       if (!SAMPLE_PRODUCTS.some((product) => product.id === input.productId))

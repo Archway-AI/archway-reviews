@@ -164,6 +164,7 @@ describe("P1 #4 delivery target edits", () => {
     partnerAccountId: null,
     authHeaderName: "Authorization",
     hasCredential: true,
+    sftp: null,
     enabled: true,
     createdAt: new Date("2026-01-01T00:00:00Z"),
     updatedAt: new Date("2026-03-04T05:06:07.089Z"),

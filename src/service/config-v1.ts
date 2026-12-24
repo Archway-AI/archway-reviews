@@ -893,7 +893,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
                   credentialAction = { kind: "clear" };
                 }
               }
-              await configStore.upsertRetailSyndicationTargetForConfig(
+              const written = await configStore.upsertRetailSyndicationTargetForConfig(
                 db,
                 tenantId,
                 {
@@ -910,6 +910,14 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
                 },
                 now,
               );
+              if (!written) {
+                throw new ConfigV1Error(
+                  "SYNDICATION_TARGET_ADMIN_API_ONLY",
+                  `Retail syndication partner "${st.partner}" has an sftp_direct target, which config cannot change; use the admin API`,
+                  409,
+                  { partner: st.partner },
+                );
+              }
             }
           }
         }

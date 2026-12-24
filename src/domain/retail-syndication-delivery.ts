@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 import { escapeXml } from "./google-feed.ts";
+import { specificIncentiveDisclosure } from "./incentive-disclosure.ts";
 import {
   RETAIL_SYNDICATION_PARTNERS,
   SYNDICATION_TRANSPORTS,
@@ -7,6 +8,7 @@ import {
   isSyndicationTransport,
   validateSyndicationTargetInput,
   type RetailSyndicationPartner,
+  type SftpTargetSettings,
   type SyndicationTargetInput,
   type SyndicationTargetInputError,
   type SyndicationTransport,
@@ -24,6 +26,7 @@ export {
   isSyndicationTransport,
   validateSyndicationTargetInput,
   type RetailSyndicationPartner,
+  type SftpTargetSettings,
   type SyndicationTargetInput,
   type SyndicationTargetInputError,
   type SyndicationTransport,
@@ -86,9 +89,12 @@ function reviewerName(r: SyndicationReviewRecord): string {
 }
 
 function disclosures(r: SyndicationReviewRecord) {
+  const disclosureText = specificIncentiveDisclosure(r.incentiveDisclosure);
   return {
     incentivized: r.isIncentivized,
     incentiveDisclosed: r.isIncentivized,
+    // Only a specific text (free product) is added, so a coupon review keeps its payload.
+    ...(disclosureText ? { disclosureText } : {}),
     insiderLabel: r.insiderLabel ?? null,
   };
 }
@@ -171,6 +177,7 @@ function bazaarvoiceXml(
       `      <VerifiedPurchaser>${r.isVerifiedPurchase ? "true" : "false"}</VerifiedPurchaser>`,
       `      <IncentivizedReview>${d.incentivized ? "true" : "false"}</IncentivizedReview>`,
       `      <IncentiveDisclosed>${d.incentiveDisclosed ? "true" : "false"}</IncentiveDisclosed>`,
+      ...(d.disclosureText ? [`      ${xmlTag("IncentiveDisclosure", d.disclosureText)}`] : []),
       ...(d.insiderLabel ? [`      ${xmlTag("InsiderLabel", d.insiderLabel)}`] : []),
       ...(r.merchantReply
         ? [

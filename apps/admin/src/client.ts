@@ -95,6 +95,7 @@ import type {
   ReviewAffiliation,
 } from "../../../src/service/review-core.ts";
 import type {
+  SyndicationAnalytics,
   SyndicationDeliveryStatus,
   SyndicationDeliveryView,
   SyndicationDispatchReport,
@@ -290,6 +291,7 @@ export type AdminSyndicationTarget = SyndicationTargetView;
 export type AdminSyndicationDelivery = SyndicationDeliveryView;
 export type AdminSyndicationDispatchReport = SyndicationDispatchReport;
 export type AdminGsrEligibility = GoogleSellerRatingsEligibility;
+export type AdminSyndicationAnalytics = SyndicationAnalytics;
 export type AdminShopAppIngestSummary = ShopAppIngestSummary;
 export type AdminConfigValidation = ReviewsConfigValidationResult;
 export type AdminConfigDiffPlan = ReviewsConfigDiffPlan;
@@ -347,6 +349,16 @@ export interface AdminSyndicationTargetInput {
   readonly partnerAccountId?: string | null;
   /** Omit to keep the stored credential; `null` clears it. It is never returned. */
   readonly credential?: string | null;
+  /**
+   * `sftp_direct` only (and required then, except the port): the pinned destination. There is no
+   * `endpointUrl` for it, and `credential` is the OpenSSH or PEM private key text.
+   */
+  readonly sftpHost?: string;
+  readonly sftpPort?: number;
+  readonly sftpUsername?: string;
+  readonly sftpRemotePath?: string;
+  readonly sftpHostKeySha256?: string;
+  readonly sftpHostPublicKey?: string;
   readonly enabled?: boolean;
   /** ISO `updatedAt` of the target being edited; a concurrent change answers 409 `stale_revision`. */
   readonly expectedUpdatedAt?: string;
@@ -488,6 +500,8 @@ export interface ReviewsAdminClient {
     readonly limit?: number;
   }): Promise<AdminSyndicationDispatchReport>;
   getGsrEligibility(): Promise<AdminGsrEligibility>;
+  /** Partner delivery health and feed pull counts over the last `days` days (1..365, default 30). */
+  getSyndicationAnalytics(days?: number): Promise<AdminSyndicationAnalytics>;
   syncShopApp(input: { readonly productId: string }): Promise<AdminShopAppSyncResult>;
   ingestShopApp(input: {
     readonly reviews: readonly unknown[];
@@ -1146,16 +1160,69 @@ const isSyndicationTarget = shape<AdminSyndicationTarget>({
     https_push: true,
     signed_put: true,
     sftp_manifest: true,
+    sftp_direct: true,
   }),
   endpointUrl: isString,
   partnerAccountId: isNullableString,
   authHeaderName: isString,
   hasCredential: isBoolean,
+  sftp: nullable(
+    shape<NonNullable<AdminSyndicationTarget["sftp"]>>({
+      host: isId,
+      port: intIn(1, 65535),
+      username: isId,
+      remotePath: isString,
+      hostKeySha256: isId,
+    }),
+  ),
   enabled: isBoolean,
   createdAt: isDate,
   updatedAt: isDate,
 });
 const isTargetEnvelope = shape<{ readonly target: unknown }>({ target: isSyndicationTarget });
+const isSyndicationAnalytics = shape<AdminSyndicationAnalytics>({
+  windowDays: intIn(1, 365),
+  generatedAt: isDate,
+  partners: arrayOf(
+    shape<AdminSyndicationAnalytics["partners"][number]>({
+      targetId: isId,
+      partner: memberOf<RetailSyndicationPartner>({
+        walmart: true,
+        target: true,
+        bazaarvoice: true,
+        powerreviews: true,
+        google_seller_ratings: true,
+        shop_app: true,
+      }),
+      channel: isSyndicationChannelValue,
+      transport: memberOf<SyndicationTransport>({
+        https_push: true,
+        signed_put: true,
+        sftp_manifest: true,
+        sftp_direct: true,
+      }),
+      enabled: isBoolean,
+      deliveries: shape<AdminSyndicationAnalytics["partners"][number]["deliveries"]>({
+        delivered: isCount,
+        failed: isCount,
+        deadLetter: isCount,
+        pending: isCount,
+      }),
+      successRate: nullable(isNumber),
+      reviewsSyndicated: nullable(isCount),
+      removalBatchesDelivered: isCount,
+      lastSuccessfulSyncAt: nullable(isDate),
+    }),
+  ),
+  feeds: arrayOf(
+    shape<AdminSyndicationAnalytics["feeds"][number]>({
+      channel: isSyndicationChannelValue,
+      pullCount: isCount,
+      reviewsLastPull: nullable(isCount),
+      lastPulledAt: nullable(isDate),
+    }),
+  ),
+});
 const isSyndicationDelivery = shape<AdminSyndicationDelivery>({
   id: isId,
   targetId: isId,
@@ -1691,6 +1758,8 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           issues: isStringArray,
         }),
       ),
+    getSyndicationAnalytics: (days) =>
+      call("GET", `/v1/admin/syndication/analytics${query({ days })}`, isSyndicationAnalytics),
     syncShopApp: (input) =>
       call(
         "POST",

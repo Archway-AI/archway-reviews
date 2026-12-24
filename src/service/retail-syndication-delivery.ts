@@ -17,6 +17,7 @@ import {
 } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { incentiveDisclosureLabel, isIncentivizedReview } from "../domain/incentive-disclosure.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import {
   ERASE_BATCH_PREFIX,
@@ -34,6 +35,7 @@ import {
   type RetailSyndicationPartner,
   type SyndicationTransport,
 } from "../domain/retail-syndication-delivery.ts";
+import { validateSftpHost } from "../domain/retail-syndication-input.ts";
 import { redactUrlQuery, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import {
   insiderLabel,
@@ -52,6 +54,12 @@ import {
 } from "../store/retail-syndication.ts";
 import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 import { defaultResolveHostIps, pinnedLookup, selectPinnedIp } from "./pinned-https.ts";
+import {
+  SftpTransportError,
+  createOpenSshSftpAdapter,
+  sftpFileName,
+  type SftpTransportAdapter,
+} from "./sftp-transport.ts";
 import type { SyndicationFeedService } from "./syndication-feed.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 
@@ -181,6 +189,12 @@ interface TargetRow {
   readonly credentialIv: Buffer | null;
   readonly credentialTag: Buffer | null;
   readonly enabled: boolean;
+  readonly sftpHost: string | null;
+  readonly sftpPort: number | null;
+  readonly sftpUsername: string | null;
+  readonly sftpRemotePath: string | null;
+  readonly sftpHostKeySha256: string | null;
+  readonly sftpHostPublicKey: string | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
@@ -189,7 +203,19 @@ const TARGET_COLUMNS = `id, partner, channel, transport, endpoint_url as "endpoi
   partner_account_id as "partnerAccountId", auth_header_name as "authHeaderName",
   key_id as "keyId", credential_ciphertext as "credentialCiphertext",
   credential_iv as "credentialIv", credential_tag as "credentialTag", enabled,
+  sftp_host as "sftpHost", sftp_port as "sftpPort", sftp_username as "sftpUsername",
+  sftp_remote_path as "sftpRemotePath", sftp_host_key_sha256 as "sftpHostKeySha256",
+  sftp_host_public_key as "sftpHostPublicKey",
   created_at as "createdAt", updated_at as "updatedAt"`;
+
+/** The pinned destination of an `sftp_direct` target. Never the private key. */
+export interface SyndicationTargetSftpView {
+  readonly host: string;
+  readonly port: number;
+  readonly username: string;
+  readonly remotePath: string;
+  readonly hostKeySha256: string;
+}
 
 /** A target as callers see it: never the credential, never a presigned query string. */
 export interface SyndicationTargetView {
@@ -201,12 +227,27 @@ export interface SyndicationTargetView {
   readonly partnerAccountId: string | null;
   readonly authHeaderName: string;
   readonly hasCredential: boolean;
+  readonly sftp: SyndicationTargetSftpView | null;
   readonly enabled: boolean;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
 
 function toView(row: TargetRow): SyndicationTargetView {
+  const sftp =
+    row.sftpHost !== null &&
+    row.sftpPort !== null &&
+    row.sftpUsername !== null &&
+    row.sftpRemotePath !== null &&
+    row.sftpHostKeySha256 !== null
+      ? {
+          host: row.sftpHost,
+          port: row.sftpPort,
+          username: row.sftpUsername,
+          remotePath: row.sftpRemotePath,
+          hostKeySha256: row.sftpHostKeySha256,
+        }
+      : null;
   return {
     id: row.id,
     partner: row.partner,
@@ -216,6 +257,7 @@ function toView(row: TargetRow): SyndicationTargetView {
     partnerAccountId: row.partnerAccountId,
     authHeaderName: row.authHeaderName,
     hasCredential: row.credentialCiphertext !== null,
+    sftp,
     enabled: row.enabled,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -250,6 +292,43 @@ const DELIVERY_COLUMNS = `id, target_id as "targetId", batch_key as "batchKey", 
   payload_bytes as "payloadBytes", attempts, next_attempt_at as "nextAttemptAt",
   last_http_status as "lastHttpStatus", last_error as "lastError", created_at as "createdAt",
   delivered_at as "deliveredAt"`;
+
+const DEFAULT_ANALYTICS_DAYS = 30;
+const MAX_ANALYTICS_DAYS = 365;
+
+export interface SyndicationPartnerAnalytics {
+  readonly targetId: string;
+  readonly partner: RetailSyndicationPartner;
+  readonly channel: SyndicationChannel;
+  readonly transport: SyndicationTransport;
+  readonly enabled: boolean;
+  readonly deliveries: {
+    readonly delivered: number;
+    readonly failed: number;
+    readonly deadLetter: number;
+    readonly pending: number;
+  };
+  /** delivered / (delivered + failed + dead-lettered) in the window; `null` with none of those. */
+  readonly successRate: number | null;
+  /** Reviews in the latest delivered snapshot, whenever it was sent. */
+  readonly reviewsSyndicated: number | null;
+  readonly removalBatchesDelivered: number;
+  readonly lastSuccessfulSyncAt: Date | null;
+}
+
+export interface SyndicationFeedAnalytics {
+  readonly channel: SyndicationChannel;
+  readonly pullCount: number;
+  readonly reviewsLastPull: number | null;
+  readonly lastPulledAt: Date | null;
+}
+
+export interface SyndicationAnalytics {
+  readonly windowDays: number;
+  readonly generatedAt: Date;
+  readonly partners: readonly SyndicationPartnerAnalytics[];
+  readonly feeds: readonly SyndicationFeedAnalytics[];
+}
 
 export interface SyndicationDispatchReport {
   readonly claimed: number;
@@ -326,7 +405,14 @@ async function loadStoreReviews(
 }
 
 type DeliveryOutcome =
-  | { ok: true; status: number; reviewCount: number; payloadSha256: string; payloadBytes: number }
+  | {
+      ok: true;
+      /** The HTTP status; `null` for an SFTP upload, which has none. */
+      status: number | null;
+      reviewCount: number;
+      payloadSha256: string;
+      payloadBytes: number;
+    }
   | ReturnType<typeof fail>
   | "deferred"
   | null;
@@ -364,6 +450,8 @@ export interface RetailSyndicationDeliveryDeps {
   /** Test seam for the HTTP leg; the SSRF and DNS checks still run before it is called. */
   readonly transportImpl?: SyndicationHttpTransport;
   readonly httpsRequestImpl?: typeof nodeHttpsRequest;
+  /** Test seam for the SFTP leg; the host and DNS checks still run before it is called. */
+  readonly sftpTransport?: SftpTransportAdapter;
   readonly resolveHostIps?: (hostname: string) => Promise<readonly string[]>;
   readonly timeoutMs?: number;
   /** How long one `dispatchDueDeliveries` call may keep starting deliveries for its tenant. */
@@ -381,6 +469,7 @@ export type RetailSyndicationDeliveryService = ReturnType<
 export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDeliveryDeps) {
   const { pool, keyring, clock, syndicationFeed } = deps;
   const transport = deps.transportImpl ?? createPinnedSyndicationTransport(deps.httpsRequestImpl);
+  const sftpTransport = deps.sftpTransport ?? createOpenSshSftpAdapter();
   const resolveHostIps = deps.resolveHostIps ?? defaultResolveHostIps;
   const maxTickMs = deps.maxTickMs ?? DEFAULT_SYNDICATION_MAX_TICK_MS;
 
@@ -447,7 +536,8 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
           rating: r.rating,
           isVerifiedPurchase: r.verified,
           collectionMethod: r.collectionMethod,
-          isIncentivized: r.incentive?.disclosed === true,
+          isIncentivized: isIncentivizedReview(r.incentive),
+          incentiveDisclosure: incentiveDisclosureLabel(r.incentive),
           isSpam: false,
           insiderLabel: insiderLabel(r.affiliation),
         });
@@ -544,6 +634,95 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     };
   }
 
+  /** The SFTP leg: same host re-check, DNS pin and claim as HTTP, then an upload to the pinned host key. */
+  async function attemptSftp(
+    tenantId: string,
+    target: TargetRow,
+    batchKey: string,
+    payload: PartnerPayload,
+    claimForSend: () => Promise<number | null>,
+  ): Promise<DeliveryOutcome> {
+    const { payloadSha256, payloadBytes } = digest(payload);
+    const { sftpHost, sftpPort, sftpUsername, sftpRemotePath, sftpHostPublicKey } = target;
+    if (
+      sftpHost === null ||
+      sftpPort === null ||
+      sftpUsername === null ||
+      sftpRemotePath === null ||
+      sftpHostPublicKey === null
+    ) {
+      return fail("sftp_target_incomplete");
+    }
+    const host = validateSftpHost(sftpHost);
+    if (!host.ok) {
+      return fail(
+        `ssrf_rejected:${host.error.startsWith("sftp_host_") ? host.error.slice(10) : "invalid_host"}`,
+      );
+    }
+    let ips: readonly string[];
+    try {
+      ips = await resolveHostIps(host.value);
+    } catch {
+      return fail("ssrf_rejected:dns_error");
+    }
+    const pinnedIp = selectPinnedIp(ips);
+    if (!pinnedIp) return fail("ssrf_rejected:private_ip");
+
+    let privateKey: string;
+    if (
+      target.keyId &&
+      target.credentialCiphertext &&
+      target.credentialIv &&
+      target.credentialTag
+    ) {
+      try {
+        privateKey = openCredential(keyring, tenantId, target.id, target.partner, {
+          keyId: target.keyId,
+          ciphertext: target.credentialCiphertext,
+          iv: target.credentialIv,
+          tag: target.credentialTag,
+        });
+      } catch {
+        return fail("credential_unavailable");
+      }
+    } else {
+      return fail("credential_unavailable");
+    }
+
+    const fileName = sftpFileName({
+      partner: target.partner,
+      batchKey,
+      timestampSec: Math.floor(clock.now().getTime() / 1000),
+      contentType: payload.contentType,
+    });
+    const sendTimeoutMs = await claimForSend();
+    if (sendTimeoutMs === null) return null;
+    try {
+      await sftpTransport({
+        hostAlias: host.value,
+        pinnedIp,
+        port: sftpPort,
+        username: sftpUsername,
+        remoteDir: sftpRemotePath,
+        fileName,
+        hostPublicKey: sftpHostPublicKey,
+        privateKey,
+        body: payload.body,
+        timeoutMs: sendTimeoutMs,
+      });
+      return {
+        ok: true,
+        status: null,
+        reviewCount: payload.reviewCount,
+        payloadSha256,
+        payloadBytes,
+      };
+    } catch (error) {
+      const code = error instanceof SftpTransportError ? error.code : "sftp_failed";
+      return fail(code === "sftp_failed" ? code : `sftp_${code}`);
+    }
+  }
+
   async function attempt(
     tenantId: string,
     target: TargetRow,
@@ -552,6 +731,9 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
     claimForSend: () => Promise<number | null>,
   ): Promise<DeliveryOutcome> {
     const { payloadSha256, payloadBytes } = digest(payload);
+    if (target.transport === "sftp_direct") {
+      return attemptSftp(tenantId, target, batchKey, payload, claimForSend);
+    }
     const checked = validateHttpsMediaUrl(target.endpointUrl);
     if (!checked.ok) return fail(`ssrf_rejected:${checked.reason}`);
     const hostname = checked.url.hostname.replace(/^\[|\]$/g, "");
@@ -663,12 +845,19 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         const existing = await db.query<{
           id: string;
           endpointUrl: string;
+          transport: SyndicationTransport;
           authHeaderName: string;
           hasCredential: boolean;
           updatedAt: Date;
+          sftpHost: string | null;
+          sftpPort: number | null;
+          sftpUsername: string | null;
+          sftpHostKeySha256: string | null;
         }>(
-          `select id, endpoint_url as "endpointUrl", auth_header_name as "authHeaderName",
-             credential_ciphertext is not null as "hasCredential", updated_at as "updatedAt"
+          `select id, endpoint_url as "endpointUrl", transport, auth_header_name as "authHeaderName",
+             credential_ciphertext is not null as "hasCredential", updated_at as "updatedAt",
+             sftp_host as "sftpHost", sftp_port as "sftpPort", sftp_username as "sftpUsername",
+             sftp_host_key_sha256 as "sftpHostKeySha256"
            from retail_syndication_target
            where tenant_id = $1 and partner = $2 for update`,
           [tenantId, input.partner],
@@ -683,14 +872,39 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         ) {
           throw new ReviewError("stale_revision");
         }
-        const endpointUrl = input.endpointUrl ?? stored?.endpointUrl;
+        const { sftp } = input;
+        // An SFTP target's stored display URL is never an HTTPS target's endpoint, and back.
+        const keptEndpoint =
+          stored !== undefined && (stored.transport === "sftp_direct") === (sftp !== null)
+            ? stored.endpointUrl
+            : undefined;
+        const endpointUrl =
+          sftp !== null
+            ? `sftp://${sftp.host.includes(":") ? `[${sftp.host}]` : sftp.host}:${sftp.port}${sftp.remotePath}`
+            : (input.endpointUrl ?? keptEndpoint);
         if (endpointUrl === undefined) {
           throw new ReviewError("invalid_content", { reason: "invalid_endpoint_url" });
         }
+        const sftpUnchanged =
+          sftp !== null &&
+          stored?.transport === "sftp_direct" &&
+          stored.sftpHost === sftp.host &&
+          stored.sftpPort === sftp.port &&
+          stored.sftpUsername === sftp.username &&
+          stored.sftpHostKeySha256 === sftp.hostKeySha256;
+        if (
+          sftp !== null &&
+          input.credential === undefined &&
+          !(stored?.transport === "sftp_direct" && stored.hasCredential)
+        ) {
+          throw new ReviewError("invalid_content", { reason: "sftp_private_key_required" });
+        }
+        const destinationChanged =
+          sftp !== null ? !sftpUnchanged : stored?.endpointUrl !== endpointUrl;
         if (
           stored?.hasCredential &&
           input.credential === undefined &&
-          (stored.endpointUrl !== endpointUrl || stored.authHeaderName !== input.authHeaderName)
+          (destinationChanged || stored.authHeaderName !== input.authHeaderName)
         ) {
           throw new ReviewError("invalid_content", {
             reason: "credential_required_on_endpoint_change",
@@ -705,12 +919,21 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         const { rows } = await db.query<TargetRow>(
           `insert into retail_syndication_target (id, tenant_id, partner, channel, transport,
              endpoint_url, partner_account_id, auth_header_name, key_id, credential_ciphertext,
-             credential_iv, credential_tag, enabled, created_at, updated_at)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)
+             credential_iv, credential_tag, enabled, created_at, updated_at,
+             sftp_host, sftp_port, sftp_username, sftp_remote_path, sftp_host_key_sha256,
+             sftp_host_public_key)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14,
+             $16, $17, $18, $19, $20, $21)
            on conflict (tenant_id, partner) do update set
              channel = excluded.channel,
              transport = excluded.transport,
              endpoint_url = excluded.endpoint_url,
+             sftp_host = excluded.sftp_host,
+             sftp_port = excluded.sftp_port,
+             sftp_username = excluded.sftp_username,
+             sftp_remote_path = excluded.sftp_remote_path,
+             sftp_host_key_sha256 = excluded.sftp_host_key_sha256,
+             sftp_host_public_key = excluded.sftp_host_public_key,
              partner_account_id = excluded.partner_account_id,
              auth_header_name = excluded.auth_header_name,
              key_id = case when $15 then retail_syndication_target.key_id else excluded.key_id end,
@@ -741,6 +964,12 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
             input.enabled,
             now,
             keepCredential,
+            sftp?.host ?? null,
+            sftp?.port ?? null,
+            sftp?.username ?? null,
+            sftp?.remotePath ?? null,
+            sftp?.hostKeySha256 ?? null,
+            sftp?.hostPublicKey ?? null,
           ],
         );
         const view = toView(requiredRow(rows));
@@ -1183,6 +1412,79 @@ export function createRetailSyndicationDeliveryService(deps: RetailSyndicationDe
         ).catch(() => {});
       }
       return report;
+    },
+
+    /**
+     * Reach and health per partner target and per pull feed. Window counts cover deliveries
+     * created, and feed pulls exported, in the last `days` days; the latest-sync figures do not.
+     * One tenant transaction, two aggregate queries.
+     */
+    async syndicationAnalytics(
+      tenantId: string,
+      options: { readonly days?: number } = {},
+    ): Promise<SyndicationAnalytics> {
+      const days = options.days ?? DEFAULT_ANALYTICS_DAYS;
+      if (!Number.isSafeInteger(days) || days < 1 || days > MAX_ANALYTICS_DAYS) {
+        throw new ReviewError("invalid_command", { field: "days" });
+      }
+      const generatedAt = clock.now();
+      const since = new Date(generatedAt.getTime() - days * 86_400_000);
+      return run(tenantId, async (db) => {
+        const partners = await db.query<Omit<SyndicationPartnerAnalytics, "successRate">>(
+          `select t.id as "targetId", t.partner, t.channel, t.transport, t.enabled,
+             jsonb_build_object(
+               'delivered', count(d.id) filter (where d.status = 'delivered' and d.created_at >= $2),
+               'failed', count(d.id) filter (where d.status = 'failed' and d.created_at >= $2),
+               'deadLetter', count(d.id) filter (where d.status = 'dead_letter' and d.created_at >= $2),
+               'pending', count(d.id) filter (where d.status = 'pending' and d.created_at >= $2)
+             ) as deliveries,
+             (array_agg(d.review_count order by d.delivered_at desc, d.id desc)
+               filter (where d.status = 'delivered' and d.delivery_kind = 'snapshot'))[1]
+               as "reviewsSyndicated",
+             count(d.id) filter (where d.status = 'delivered' and d.delivery_kind = 'removal'
+               and d.created_at >= $2)::int as "removalBatchesDelivered",
+             max(d.delivered_at) as "lastSuccessfulSyncAt"
+           from retail_syndication_target t
+           left join retail_syndication_delivery d
+             on d.tenant_id = t.tenant_id and d.target_id = t.id
+           where t.tenant_id = $1
+           group by t.id
+           order by t.partner`,
+          [tenantId, since],
+        );
+        const pulls = await db.query<SyndicationFeedAnalytics>(
+          `select channel,
+             count(*) filter (where exported_at >= $2)::int as "pullCount",
+             (array_agg(review_count order by exported_at desc))[1] as "reviewsLastPull",
+             max(exported_at) as "lastPulledAt"
+           from syndication_export_log
+           where tenant_id = $1
+           group by channel`,
+          [tenantId, since],
+        );
+        const pullByChannel = new Map(pulls.rows.map((row) => [row.channel, row]));
+        return {
+          windowDays: days,
+          generatedAt,
+          partners: partners.rows.map((row) => {
+            const attempted =
+              row.deliveries.delivered + row.deliveries.failed + row.deliveries.deadLetter;
+            return {
+              ...row,
+              successRate: attempted === 0 ? null : row.deliveries.delivered / attempted,
+            };
+          }),
+          feeds: SYNDICATION_CHANNELS.map(
+            (channel) =>
+              pullByChannel.get(channel) ?? {
+                channel,
+                pullCount: 0,
+                reviewsLastPull: null,
+                lastPulledAt: null,
+              },
+          ),
+        };
+      });
     },
 
     async evaluateGoogleSellerRatings(tenantId: string): Promise<GoogleSellerRatingsEligibility> {

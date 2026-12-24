@@ -1009,6 +1009,7 @@ describe("sample data: every client method", () => {
       c.enqueueSyndicationDelivery({ targetId: "tgt-1", batchKey: "k1" }),
     dispatchSyndicationDeliveries: (c) => c.dispatchSyndicationDeliveries({ limit: 5 }),
     getGsrEligibility: (c) => c.getGsrEligibility(),
+    getSyndicationAnalytics: (c) => c.getSyndicationAnalytics(30),
     syncShopApp: (c) => c.syncShopApp({ productId: "sku-pour-over-kettle" }),
     ingestShopApp: (c) =>
       c.ingestShopApp({ reviews: [{ rating: 5, body: "Good" }, { rating: 9 }, "bad"] }),

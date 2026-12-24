@@ -101,9 +101,11 @@ import {
   SHADOW_RESOLVE_HOST_IPS,
   createShadowCouponProvider,
   createShadowSinkMailProvider,
+  createShadowSftpTransport,
   createShadowSyndicationTransport,
   createShadowWebhookTransport,
 } from "../service/shadow-fence.ts";
+import type { SftpTransportAdapter } from "../service/sftp-transport.ts";
 import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
@@ -593,6 +595,7 @@ interface Adapters {
   outboundWebhookTransport?: WebhookTransport;
   outboundWebhookResolveHostIps?: OutboundWebhookServiceDeps["resolveHostIps"];
   retailSyndicationTransport?: SyndicationHttpTransport;
+  retailSyndicationSftpTransport?: SftpTransportAdapter;
   retailSyndicationResolveHostIps?: RetailSyndicationDeliveryDeps["resolveHostIps"];
   /** Replaces the configured Cloudflare Stream or Mux adapter; enables video processing alone. */
   videoAdapter?: VideoProcessorAdapter;
@@ -1494,11 +1497,15 @@ export function composeReviewsApp(
     ...(shadowMode
       ? {
           transportImpl: createShadowSyndicationTransport(shadowSinkOptions),
+          sftpTransport: createShadowSftpTransport(shadowSinkOptions),
           resolveHostIps: SHADOW_RESOLVE_HOST_IPS,
         }
       : {
           ...(adapters.retailSyndicationTransport
             ? { transportImpl: adapters.retailSyndicationTransport }
+            : {}),
+          ...(adapters.retailSyndicationSftpTransport
+            ? { sftpTransport: adapters.retailSyndicationSftpTransport }
             : {}),
           ...(adapters.retailSyndicationResolveHostIps
             ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }

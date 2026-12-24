@@ -1,0 +1,274 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  SftpTransportError,
+  buildSftpArgs,
+  createOpenSshSftpAdapter,
+  sftpFileName,
+  type SftpExecFile,
+  type SftpUploadRequest,
+} from "../../src/service/sftp-transport.ts";
+import { FAKE_PRIVATE_KEY, makeHostKey } from "../support/sftp-host-key.ts";
+
+const KEY = makeHostKey();
+const KEY_BLOB = KEY.line.split(" ")[1];
+
+function request(overrides: Partial<SftpUploadRequest> = {}): SftpUploadRequest {
+  return {
+    hostAlias: "sftp.partner.example.com",
+    pinnedIp: "93.184.216.34",
+    port: 2222,
+    username: "archway",
+    remoteDir: "/inbound/reviews",
+    fileName: "walmart-batch-1-1700000000.json",
+    hostPublicKey: KEY.line,
+    privateKey: FAKE_PRIVATE_KEY,
+    body: '{"reviews":[]}',
+    timeoutMs: 12_000,
+    ...overrides,
+  };
+}
+
+interface Call {
+  file: string;
+  args: readonly string[];
+  options: { timeout: number; env: Readonly<Record<string, string>>; windowsHide: boolean };
+  /** File contents at call time; the directory is gone afterwards. */
+  files: Record<string, string>;
+  modes: Record<string, number>;
+  dirMode: number;
+}
+
+function recorder(fail?: (call: Call) => unknown) {
+  const calls: Call[] = [];
+  const exec: SftpExecFile = async (file, args, options) => {
+    const valueOf = (flag: string) => args[args.indexOf(flag) + 1] as string;
+    const paths = {
+      batch: valueOf("-b"),
+      key: valueOf("-i"),
+      knownHosts: (args.find((a) => a.startsWith("UserKnownHostsFile=")) as string).split(
+        "=",
+      )[1] as string,
+    };
+    const dir = dirname(paths.batch);
+    const files: Record<string, string> = {};
+    const modes: Record<string, number> = {};
+    for (const [name, path] of Object.entries(paths)) {
+      files[name] = readFileSync(path, "utf8");
+      modes[name] = statSync(path).mode & 0o777;
+    }
+    files.payload = readFileSync(`${dir}/payload`, "utf8");
+    const call: Call = { file, args, options, files, modes, dirMode: statSync(dir).mode & 0o777 };
+    calls.push(call);
+    const outcome = fail?.(call);
+    if (outcome !== undefined) throw outcome;
+    return undefined;
+  };
+  return { calls, exec };
+}
+
+describe("buildSftpArgs", () => {
+  const args = buildSftpArgs({
+    batchPath: "/t/batch",
+    keyPath: "/t/id",
+    knownHostsPath: "/t/known_hosts",
+    username: "archway",
+    pinnedIp: "93.184.216.34",
+    port: 2222,
+    hostKeyType: "ssh-ed25519",
+    timeoutMs: 12_000,
+  });
+
+  it("is the exact hardened argument vector, destination last", () => {
+    expect(args).toEqual([
+      "-F",
+      "/dev/null",
+      "-b",
+      "/t/batch",
+      "-i",
+      "/t/id",
+      "-P",
+      "2222",
+      "-o",
+      "BatchMode=yes",
+      "-o",
+      "StrictHostKeyChecking=yes",
+      "-o",
+      "UserKnownHostsFile=/t/known_hosts",
+      "-o",
+      "GlobalKnownHostsFile=/dev/null",
+      "-o",
+      "HostKeyAlias=archway-sftp-target",
+      "-o",
+      "CheckHostIP=no",
+      "-o",
+      "HostKeyAlgorithms=ssh-ed25519",
+      "-o",
+      "IdentitiesOnly=yes",
+      "-o",
+      "IdentityAgent=none",
+      "-o",
+      "PasswordAuthentication=no",
+      "-o",
+      "KbdInteractiveAuthentication=no",
+      "-o",
+      "ProxyCommand=none",
+      "-o",
+      "ProxyJump=none",
+      "-o",
+      "ControlMaster=no",
+      "-o",
+      "ControlPath=none",
+      "-o",
+      "ForwardAgent=no",
+      "-o",
+      "ConnectTimeout=12",
+      "-o",
+      "LogLevel=ERROR",
+      "archway@93.184.216.34",
+    ]);
+  });
+
+  it("brackets an IPv6 destination and rounds the connect timeout up", () => {
+    const v6 = buildSftpArgs({
+      batchPath: "/b",
+      keyPath: "/k",
+      knownHostsPath: "/h",
+      username: "u",
+      pinnedIp: "2606:2800:220:1::1",
+      port: 22,
+      hostKeyType: "ssh-rsa",
+      timeoutMs: 1500,
+    });
+    expect(v6.at(-1)).toBe("u@[2606:2800:220:1::1]");
+    expect(v6).toContain("ConnectTimeout=2");
+    expect(v6).toContain("HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256,ssh-rsa");
+  });
+});
+
+describe("OpenSSH sftp adapter", () => {
+  it("runs sftp without a shell, on the pinned IP, with a private temp dir and the pinned key only", async () => {
+    const { calls, exec } = recorder();
+    await createOpenSshSftpAdapter({ execFileImpl: exec, sftpPath: "/usr/bin/sftp" })(request());
+    const [call] = calls;
+    expect(calls).toHaveLength(1);
+    expect(call?.file).toBe("/usr/bin/sftp");
+    expect(call?.options).toEqual({
+      timeout: 12_000,
+      env: { PATH: "/usr/bin:/bin" },
+      windowsHide: true,
+    });
+    expect(call?.args.at(-1)).toBe("archway@93.184.216.34");
+    expect(call?.args.join(" ")).not.toContain("sftp.partner.example.com");
+    expect(call?.args).toContain("-P");
+    expect(call?.args).toContain("2222");
+    expect(call?.dirMode).toBe(0o700);
+    expect(call?.modes).toEqual({ batch: 0o600, key: 0o600, knownHosts: 0o600 });
+    expect(call?.files.knownHosts).toBe(`archway-sftp-target ssh-ed25519 ${KEY_BLOB}\n`);
+    expect(call?.files.key).toBe(FAKE_PRIVATE_KEY);
+    expect(call?.files.payload).toBe('{"reviews":[]}');
+  });
+
+  it("uploads to a .part name and renames it, quoting every path", async () => {
+    const { calls, exec } = recorder();
+    await createOpenSshSftpAdapter({ execFileImpl: exec })(request());
+    const lines = calls[0]?.files.batch?.trimEnd().split("\n");
+    const final = "/inbound/reviews/walmart-batch-1-1700000000.json";
+    expect(lines).toHaveLength(2);
+    expect(lines?.[0]).toMatch(new RegExp(`^put "/[^"]+/payload" "${final}\\.part"$`));
+    expect(lines?.[1]).toBe(`rename "${final}.part" "${final}"`);
+  });
+
+  it("joins a root remote path without a double slash and adds a newline to a bare key", async () => {
+    const { calls, exec } = recorder();
+    await createOpenSshSftpAdapter({ execFileImpl: exec })(
+      request({ remoteDir: "/", privateKey: FAKE_PRIVATE_KEY.trimEnd() }),
+    );
+    expect(calls[0]?.files.batch).toContain('"/walmart-batch-1-1700000000.json.part"');
+    expect(calls[0]?.files.key).toBe(FAKE_PRIVATE_KEY);
+  });
+
+  it("writes a ssh-rsa known_hosts line for an rsa-sha2 pinned key", async () => {
+    const rsa = makeHostKey("ssh-rsa");
+    const { calls, exec } = recorder();
+    await createOpenSshSftpAdapter({ execFileImpl: exec })(
+      request({ hostPublicKey: `rsa-sha2-256 ${rsa.line.split(" ")[1]}` }),
+    );
+    expect(calls[0]?.files.knownHosts).toBe(
+      `archway-sftp-target ssh-rsa ${rsa.line.split(" ")[1]}\n`,
+    );
+    expect(calls[0]?.args).toContain("HostKeyAlgorithms=rsa-sha2-256");
+  });
+
+  it("removes the temp dir after success and after failure", async () => {
+    const dirs: string[] = [];
+    const ok = recorder((call) => {
+      dirs.push(dirname(call.args[call.args.indexOf("-b") + 1] as string));
+      return undefined;
+    });
+    await createOpenSshSftpAdapter({ execFileImpl: ok.exec })(request());
+    const bad = recorder((call) => {
+      dirs.push(dirname(call.args[call.args.indexOf("-b") + 1] as string));
+      return Object.assign(new Error("boom"), { stderr: "Connection refused" });
+    });
+    await expect(createOpenSshSftpAdapter({ execFileImpl: bad.exec })(request())).rejects.toThrow(
+      SftpTransportError,
+    );
+    expect(dirs).toHaveLength(2);
+    for (const dir of dirs) expect(existsSync(dir)).toBe(false);
+  });
+
+  it.each([
+    ["Host key verification failed.", {}, "host_key_rejected"],
+    ["WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", {}, "host_key_rejected"],
+    ["archway@93.184.216.34: Permission denied (publickey).", {}, "auth_failed"],
+    ["", { killed: true, signal: "SIGTERM" }, "timeout"],
+    ["Connection closed", {}, "sftp_failed"],
+    ["", {}, "sftp_failed"],
+  ])("maps stderr %j with %j to %s", async (stderr, extra, code) => {
+    const { exec } = recorder(() =>
+      Object.assign(new Error("exit 255 /secret/path"), { stderr, ...extra }),
+    );
+    const rejection = await createOpenSshSftpAdapter({ execFileImpl: exec })(request()).catch(
+      (e: unknown) => e,
+    );
+    expect(rejection).toBeInstanceOf(SftpTransportError);
+    expect((rejection as SftpTransportError).code).toBe(code);
+    expect(String(rejection)).not.toContain("/secret/path");
+    expect(String(rejection)).not.toContain(stderr || "never");
+  });
+
+  it("refuses an unsafe remote directory or file name before touching the disk", async () => {
+    const { calls, exec } = recorder();
+    const adapter = createOpenSshSftpAdapter({ execFileImpl: exec });
+    await expect(adapter(request({ remoteDir: '/a"b' }))).rejects.toMatchObject({
+      code: "sftp_failed",
+    });
+    await expect(adapter(request({ fileName: "../x.json" }))).rejects.toMatchObject({
+      code: "sftp_failed",
+    });
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("sftpFileName", () => {
+  it("is <partner>-<batch>-<ts>.<ext> with only safe characters", () => {
+    expect(
+      sftpFileName({
+        partner: "walmart",
+        batchKey: "removal#2026/06 ../x;y",
+        timestampSec: 1_700_000_000.9,
+        contentType: "application/xml; charset=utf-8",
+      }),
+    ).toBe("walmart-removal_2026_06_.._x_y-1700000000.xml");
+    const json = sftpFileName({
+      partner: "target",
+      batchKey: "b".repeat(300),
+      timestampSec: 5,
+      contentType: "application/json",
+    });
+    expect(json).toMatch(/^target-b{100}-5\.json$/);
+    expect(json).toMatch(/^[A-Za-z0-9._-]+$/);
+  });
+});
