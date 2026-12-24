@@ -544,12 +544,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
             return "suppressed" as const;
           }
-          return { order, firstReq, program: await getProgram(db, tenantId) };
+          return {
+            order,
+            firstReq,
+            program: await getProgram(db, tenantId),
+            locale: (await activeProfileRevision(db, tenantId))?.profile.widgets.defaultLocale,
+          };
         });
         if (typeof loaded === "string") {
           return { ok: false as const, reason: loaded };
         }
-        const { order, firstReq, program } = loaded;
+        const { order, firstReq, program, locale } = loaded;
         if (
           !order ||
           order.revokedAt !== null ||
@@ -585,7 +590,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           { tenantId, requestId: firstRequestId, orderId },
           nowSec,
         );
-        const collectUrl = `${trimTrailingSlashes(appBaseUrl)}/v1/collect/${linkToken}`;
+        // The links carry the email's language, so the form and unsubscribe page match the email.
+        const langQuery = locale ? `lang=${locale}` : "";
+        const collectUrl = `${trimTrailingSlashes(appBaseUrl)}/v1/collect/${linkToken}${langQuery && `?${langQuery}`}`;
 
         const workspaceKey = deriveWorkspaceHmacKey(senderHmacSecret, tenantId);
         const senderEmailHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, toEmail);
@@ -612,7 +619,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               ? program.disclosureText
               : null,
           postalAddress: policy.postalAddress,
-          unsubscribeUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe/one-click?token=${encodeURIComponent(unsubscribeToken)}`,
+          unsubscribeUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe/one-click?token=${encodeURIComponent(unsubscribeToken)}${langQuery && `&${langQuery}`}`,
+          ...(locale ? { locale } : {}),
         });
         const invitationSender = new UnifiedSenderService({
           ...senderOptions,

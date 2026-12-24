@@ -3,6 +3,16 @@ import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { hasControlChars } from "../domain/content.ts";
 import {
+  FORM_STRINGS,
+  formatMessage,
+  formatPlural,
+  localeDirection,
+  negotiateLocale,
+  normalizeLanguageTag,
+  type Locale,
+} from "../domain/locales.ts";
+import { serializeSafeJsonLd } from "../domain/rich-snippets.ts";
+import {
   DEFAULT_EMAIL_TEMPLATE,
   PREVIEW_COLLECT_PATH,
   SAMPLE_EMAIL_ITEMS,
@@ -102,11 +112,12 @@ function cspHash(source: string): string {
 
 const IMAGE_TYPES: readonly AllowedImageMime[] = ["image/jpeg", "image/png", "image/webp"];
 const VIDEO_TYPES: readonly AllowedVideoMime[] = ["video/mp4", "video/webm", "video/quicktime"];
-const RATING_WORDS = ["Poor", "Fair", "Okay", "Good", "Excellent"] as const;
+const STAR_COUNT = 5;
 const PAGE_FONT = `-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif`;
 
 /** Fills stars 1..n for the value the script writes to `data-show` (hover, else the checked one). */
-const STAR_FILL_RULES = RATING_WORDS.map(
+const STAR_FILL_RULES = Array.from(
+  { length: STAR_COUNT },
   (_, i) => `.stars[data-show="${i + 1}"] .star-row label:nth-of-type(-n+${i + 1})`,
 ).join(",");
 
@@ -148,7 +159,8 @@ ${STAR_FILL_RULES}{color:var(--star)}
 .field input[type=text],.field textarea{display:block;width:100%;padding:12px 14px;border:1.5px solid var(--line);border-radius:10px;background:#FFFFFF;color:inherit;font:inherit}
 .field input[type=text]:focus,.field textarea:focus{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:0}
 .field textarea{min-height:140px;resize:vertical}
-.count{display:block;margin-top:4px;color:var(--muted);font-size:13px;text-align:right}
+.count{display:block;margin-top:4px;color:var(--muted);font-size:13px;direction:ltr;text-align:right}
+[dir=rtl] .count{text-align:left}
 .drop{padding:20px 16px;border:2px dashed var(--line);border-radius:12px;background:#FAFAF9;color:var(--body);text-align:center}
 .drop[data-over="1"]{border-color:var(--accent);background:#FFFFFF}
 .drop p{margin:0}
@@ -160,7 +172,7 @@ ${STAR_FILL_RULES}{color:var(--star)}
 .media-list:empty{display:none}
 .media-list li{position:relative;aspect-ratio:1;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--canvas)}
 .media-list img,.media-list video{display:block;width:100%;height:100%;object-fit:cover}
-.rm{position:absolute;top:4px;right:4px;width:28px;height:28px;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.65);color:#FFFFFF;font-size:18px;line-height:28px;cursor:pointer}
+.rm{position:absolute;inset-block-start:4px;inset-inline-end:4px;width:28px;height:28px;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.65);color:#FFFFFF;font-size:18px;line-height:28px;cursor:pointer}
 .rm:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
 .reward{margin:0 0 16px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:#FAFAF9;color:var(--body);font-size:14px}
 .reward strong{display:block;color:var(--ink)}
@@ -174,7 +186,7 @@ ${STAR_FILL_RULES}{color:var(--star)}
 .done-view{text-align:center}
 .done-view:focus{outline:none}
 .tick{width:56px;height:56px;margin:4px auto 12px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font-size:28px;line-height:56px}
-.uploads{margin:16px 0;padding:0;list-style:none;text-align:left}
+.uploads{margin:16px 0;padding:0;list-style:none;text-align:start}
 .uploads li{display:grid;gap:4px;padding:8px 0;border-top:1px solid var(--line);font-size:14px;overflow-wrap:anywhere}
 .uploads progress{width:100%;height:8px;accent-color:var(--accent)}
 .note{margin:12px 0 0;color:var(--body);font-size:14px}
@@ -218,28 +230,17 @@ const FORM_SCRIPT = `(function () {
   var rewardMediaNote = byId("reward-media-note");
   var accepted = fileInput.accept.split(",");
   var limits = {
-    image: { count: Number(cfg.maxImages), bytes: Number(cfg.maxImageBytes), noun: "photo" },
-    video: { count: Number(cfg.maxVideos), bytes: Number(cfg.maxVideoBytes), noun: "video" }
+    image: { count: Number(cfg.maxImages), bytes: Number(cfg.maxImageBytes) },
+    video: { count: Number(cfg.maxVideos), bytes: Number(cfg.maxVideoBytes) }
   };
-  var SUBMIT_ERRORS = {
-    400: "Please check your review: choose a rating and keep each field within its limit.",
-    401: "This review link is not valid. Please open the link in your email again.",
-    404: "This order can no longer be reviewed.",
-    410: "This review link has expired.",
-    429: "You have sent this review several times today. Please try again tomorrow.",
-    0: "We could not reach the server. Check your connection and try again.",
-    other: "We could not send your review. Please try again."
-  };
-  var UPLOAD_ERRORS = {
-    400: "This file could not be read.",
-    402: "This store does not accept videos.",
-    409: "This review can no longer take photos or videos.",
-    413: "This file is too large.",
-    415: "This file type is not supported.",
-    429: "Too many uploads right now. Please wait a minute.",
-    0: "The upload stopped. Check your connection.",
-    other: "This file could not be added."
-  };
+  // Every shopper-facing message comes from the page's JSON blob, in the page language.
+  var msg = JSON.parse(byId("form-i18n").textContent);
+  var SUBMIT_ERRORS = msg.submitErrors;
+  var UPLOAD_ERRORS = msg.uploadErrors;
+  function fmt(text, values) {
+    Object.keys(values).forEach(function (key) { text = text.split("{" + key + "}").join(values[key]); });
+    return text;
+  }
   var picked = [];
   var reviewed = {};
   var busy = false;
@@ -283,10 +284,10 @@ const FORM_SCRIPT = `(function () {
     each(list, function (file) {
       var kind = kindOf(file);
       var limit = kind ? limits[kind] : null;
-      if (kind === "video" && limit.count === 0) note("This store accepts photos only.");
-      else if (!limit || accepted.indexOf(file.type) < 0) note(file.name + ": this file type is not supported.");
-      else if (file.size > limit.bytes) note(file.name + " is larger than " + megabytes(limit.bytes) + ".");
-      else if (countOf(kind) >= limit.count) note("You can add up to " + limit.count + " " + limit.noun + (limit.count === 1 ? "" : "s") + ".");
+      if (kind === "video" && limit.count === 0) note(msg.photosOnly);
+      else if (!limit || accepted.indexOf(file.type) < 0) note(fmt(msg.unsupportedType, { name: file.name }));
+      else if (file.size > limit.bytes) note(fmt(msg.tooLarge, { name: file.name, size: megabytes(limit.bytes) }));
+      else if (countOf(kind) >= limit.count) note(kind === "video" ? msg.limitVideos : msg.limitPhotos);
       else picked.push({ file: file, kind: kind, url: URL.createObjectURL(file) });
     });
     mediaError.textContent = problems.join(" ");
@@ -311,7 +312,7 @@ const FORM_SCRIPT = `(function () {
       remove.type = "button";
       remove.className = "rm";
       remove.textContent = "\\u00d7";
-      remove.setAttribute("aria-label", "Remove " + m.file.name);
+      remove.setAttribute("aria-label", fmt(msg.removeFile, { name: m.file.name }));
       remove.addEventListener("click", function () {
         URL.revokeObjectURL(m.url);
         picked.splice(i, 1);
@@ -393,24 +394,24 @@ const FORM_SCRIPT = `(function () {
       var bar = document.createElement("progress");
       bar.max = 1;
       bar.value = 0;
-      var msg = document.createElement("span");
-      msg.textContent = "Waiting\\u2026";
+      var state = document.createElement("span");
+      state.textContent = msg.waiting;
       li.appendChild(name);
       li.appendChild(bar);
-      li.appendChild(msg);
+      li.appendChild(state);
       uploads.appendChild(li);
       chain = chain.then(function () {
-        msg.textContent = "Uploading\\u2026";
+        state.textContent = msg.uploading;
         return send(reviewId, m.file, bar).then(function (code) {
           URL.revokeObjectURL(m.url);
           if (code >= 200 && code < 300) {
             added++;
             bar.value = 1;
-            msg.textContent = "Added";
-            msg.dataset.tone = "ok";
+            state.textContent = msg.added;
+            state.dataset.tone = "ok";
           } else {
-            msg.textContent = (UPLOAD_ERRORS[code] || UPLOAD_ERRORS.other) + " Your review was still sent.";
-            msg.dataset.tone = "error";
+            state.textContent = (UPLOAD_ERRORS[code] || UPLOAD_ERRORS.other) + " " + msg.stillSent;
+            state.dataset.tone = "error";
           }
         });
       });
@@ -426,13 +427,13 @@ const FORM_SCRIPT = `(function () {
     var product = selectedProduct();
     var n = rating();
     if (!product) return say(SUBMIT_ERRORS.other, "error");
-    if (!n) { say("Choose a star rating.", "error"); ratings[0].focus(); return; }
-    if (!body.value.trim()) { say("Write a few words about this item.", "error"); body.focus(); return; }
+    if (!n) { say(msg.chooseRating, "error"); ratings[0].focus(); return; }
+    if (!body.value.trim()) { say(msg.writeBody, "error"); body.focus(); return; }
     var payload = { productId: product.value, rating: n, title: headline.value.trim() || null, body: body.value };
     if (displayName.value.trim()) payload.authorDisplayName = displayName.value.trim();
     busy = true;
     submitBtn.disabled = true;
-    say("Sending your review\\u2026");
+    say(msg.sending);
     fetch(cfg.submitUrl, {
       method: "POST",
       credentials: "omit",
@@ -483,6 +484,26 @@ interface HostedFormPage {
   readonly view: Omit<CollectionFormView, "orderId">;
   readonly endpoints: { readonly submit: string; readonly mediaBase: string } | null;
   readonly query: URLSearchParams;
+  readonly locale: Locale;
+}
+
+/**
+ * Escapes `template` around one `{slot}` and puts trusted markup in its place, so a translation
+ * can place the product title where its grammar needs it. A template without the slot ends with it.
+ */
+function withSlot(template: string, slot: string, slotHtml: string): string {
+  const token = `{${slot}}`;
+  const [before = "", ...rest] = template.split(token);
+  return `${escapeHtml(before)}${slotHtml}${escapeHtml(rest.join(token))}`;
+}
+
+/** The locale for a page: `?lang=` first, then `Accept-Language`, then the tenant default. */
+function pageLocale(request: Request, url: URL, fallback?: Locale): Locale {
+  return negotiateLocale({
+    explicit: url.searchParams.get("lang"),
+    acceptLanguage: request.headers.get("accept-language"),
+    ...(fallback ? { fallback } : {}),
+  });
 }
 
 const PREVIEW_FORM_VIEW: Omit<CollectionFormView, "orderId"> = {
@@ -521,7 +542,9 @@ function megabytes(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))} MB`;
 }
 
-function renderHostedForm({ view, endpoints, query }: HostedFormPage): HtmlPage {
+function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): HtmlPage {
+  const s = FORM_STRINGS[locale];
+  const dir = localeDirection(locale);
   const accent = isEmailAccentColor(view.accentColor)
     ? view.accentColor
     : DEFAULT_EMAIL_TEMPLATE.accentColor;
@@ -539,112 +562,127 @@ function renderHostedForm({ view, endpoints, query }: HostedFormPage): HtmlPage 
   const preview = endpoints === null;
 
   const brand = view.logoUrl
-    ? `<img src="${escapeHtml(view.logoUrl)}" alt="${escapeHtml(storeName ?? "Store logo")}" height="40">`
-    : `<span>${escapeHtml(storeName ?? "Your review")}</span>`;
+    ? `<img src="${escapeHtml(view.logoUrl)}" alt="${escapeHtml(storeName ?? s.logoAlt)}" height="40">`
+    : `<span>${escapeHtml(storeName ?? s.brandFallback)}</span>`;
 
   const productCards = items
     .map((item) => {
       const thumb = item.imageUrl
         ? `<img class="thumb" src="${escapeHtml(item.imageUrl)}" alt="" width="56" height="56">`
         : `<span class="thumb thumb-empty" aria-hidden="true">${escapeHtml([...item.title.trim()][0]?.toUpperCase() ?? "?")}</span>`;
-      return `<label class="product"><input class="vh" type="radio" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; Reviewed</span></span></label>`;
+      return `<label class="product"><input class="vh" type="radio" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; ${escapeHtml(s.reviewed)}</span></span></label>`;
     })
     .join("\n");
 
-  const starInputs = RATING_WORDS.map((word, i) => {
-    const n = i + 1;
-    return `<input class="vh" type="radio" id="rating-${n}" name="rating" value="${n}"${n === rating ? " checked" : ""}><label for="rating-${n}" data-caption="${word}"><span aria-hidden="true">&#9733;</span><span class="vh">${n} star${n === 1 ? "" : "s"}, ${word}</span></label>`;
-  }).join("");
+  const starInputs = s.ratingWords
+    .map((word, i) => {
+      const n = i + 1;
+      const label = formatPlural(locale, s.starLabel, n, { word });
+      return `<input class="vh" type="radio" id="rating-${n}" name="rating" value="${n}"${n === rating ? " checked" : ""}><label for="rating-${n}" data-caption="${escapeHtml(word)}"><span aria-hidden="true">&#9733;</span><span class="vh">${escapeHtml(label)}</span></label>`;
+    })
+    .join("");
 
-  const mediaHint = `Up to ${MAX_IMAGES_PER_REVIEW} photos (JPEG, PNG or WebP, ${megabytes(MAX_IMAGE_BYTES)} each)${
-    view.allowVideo
-      ? ` and ${MAX_VIDEOS_PER_REVIEW} video${MAX_VIDEOS_PER_REVIEW === 1 ? "" : "s"} (MP4, WebM or MOV, up to ${megabytes(MAX_VIDEO_BYTES)})`
-      : ""
-  }.`;
+  const photoHint = formatPlural(locale, s.photosHint, MAX_IMAGES_PER_REVIEW, {
+    size: megabytes(MAX_IMAGE_BYTES),
+  });
+  const mediaHint = view.allowVideo
+    ? formatMessage(s.mediaHintBoth, {
+        photos: photoHint,
+        videos: formatPlural(locale, s.videosHint, MAX_VIDEOS_PER_REVIEW, {
+          size: megabytes(MAX_VIDEO_BYTES),
+        }),
+      })
+    : formatMessage(s.mediaHintPhotos, { photos: photoHint });
+
+  // Counts are fixed per page, so the plural is chosen here and the script gets final text.
+  const clientMessages = {
+    ...s.client,
+    limitPhotos: formatPlural(locale, s.client.limitPhotos, MAX_IMAGES_PER_REVIEW),
+    limitVideos: formatPlural(locale, s.client.limitVideos, MAX_VIDEOS_PER_REVIEW),
+  };
 
   const rewardBanner = reward
-    ? `<aside class="reward" aria-label="About our thank-you reward"><strong>About our thank-you reward</strong><p>${escapeHtml(reward)}</p>${
-        view.incentiveRequiresMedia
-          ? "<p>To get the reward, add a photo or video to your review.</p>"
-          : ""
+    ? `<aside class="reward" aria-label="${escapeHtml(s.rewardTitle)}"><strong>${escapeHtml(s.rewardTitle)}</strong><p>${escapeHtml(reward)}</p>${
+        view.incentiveRequiresMedia ? `<p>${escapeHtml(s.rewardNeedsMedia)}</p>` : ""
       }</aside>`
     : "";
   const rewardNotes = reward
-    ? `<p class="note">Your thank-you reward is sent after your review passes our standard checks.</p>${
+    ? `<p class="note">${escapeHtml(s.rewardSent)}</p>${
         view.incentiveRequiresMedia
-          ? `<p class="note" id="reward-media-note" data-tone="error" hidden>The reward needs a photo or video, and none was added to this review.</p>`
+          ? `<p class="note" id="reward-media-note" data-tone="error" hidden>${escapeHtml(s.rewardMediaMissing)}</p>`
           : ""
       }`
     : "";
 
   const html = `<!doctype html>
-<html lang="en">
+<html lang="${locale}" dir="${dir}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex">
-<title>${escapeHtml(storeName ? `Review your order from ${storeName}` : "Review your order")}</title>
+<title>${escapeHtml(storeName ? formatMessage(s.pageTitleWithStore, { store: storeName }) : s.pageTitle)}</title>
 <style>${style}</style>
 </head>
 <body>
 <main class="wrap">
 <header class="brand">${brand}</header>
-${preview ? `<p class="banner" role="note">Preview: submissions are turned off</p>` : ""}
+${preview ? `<p class="banner" role="note">${escapeHtml(s.previewBanner)}</p>` : ""}
 <section id="form-view" class="panel" aria-labelledby="form-title">
-<h1 id="form-title">How was your order?</h1>
-<p class="lede">Share your honest experience to help other shoppers.</p>
+<h1 id="form-title">${escapeHtml(s.heading)}</h1>
+<p class="lede">${escapeHtml(s.lede)}</p>
 <form id="review-form" novalidate data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-requires-media="${reward && view.incentiveRequiresMedia ? "1" : "0"}" data-preview="${preview ? "1" : "0"}">
 <fieldset class="products">
-<legend>${items.length > 1 ? "Choose an item to review" : "Your item"}</legend>
+<legend>${escapeHtml(items.length > 1 ? s.chooseItem : s.yourItem)}</legend>
 ${productCards}
 </fieldset>
 <fieldset class="stars" id="stars" data-show="${rating ?? ""}">
-<legend>Your rating</legend>
+<legend>${escapeHtml(s.ratingLegend)}</legend>
 <div class="star-row" id="star-row">${starInputs}</div>
-<p class="caption" id="rating-caption" data-empty="Tap a star to rate" aria-live="polite">${rating ? RATING_WORDS[rating - 1] : "Tap a star to rate"}</p>
+<p class="caption" id="rating-caption" data-empty="${escapeHtml(s.ratingPrompt)}" aria-live="polite">${escapeHtml(rating ? s.ratingWords[rating - 1]! : s.ratingPrompt)}</p>
 </fieldset>
 <div class="field">
-<label class="label" for="headline">Headline <span class="opt">(optional)</span></label>
+<label class="label" for="headline">${escapeHtml(s.headlineLabel)} <span class="opt">${escapeHtml(s.optional)}</span></label>
 <input type="text" id="headline" name="title" maxlength="200" autocomplete="off">
 </div>
 <div class="field">
-<label class="label" for="body">Your review</label>
-<textarea id="body" name="body" maxlength="5000" rows="6" required aria-describedby="body-count" placeholder="What did you like or dislike? How did you use it?"></textarea>
+<label class="label" for="body">${escapeHtml(s.bodyLabel)}</label>
+<textarea id="body" name="body" maxlength="5000" rows="6" required aria-describedby="body-count" placeholder="${escapeHtml(s.bodyPlaceholder)}"></textarea>
 <span class="count" id="body-count">0 / 5000</span>
 </div>
 <div class="field">
-<span class="label" id="media-label">${view.allowVideo ? "Photos or video" : "Photos"} <span class="opt">(optional)</span></span>
+<span class="label" id="media-label">${escapeHtml(view.allowVideo ? s.mediaLabelPhotosVideo : s.mediaLabelPhotos)} <span class="opt">${escapeHtml(s.optional)}</span></span>
 <div class="drop" id="drop">
-<p>Drag ${view.allowVideo ? "photos or a video" : "photos"} here</p>
+<p>${escapeHtml(view.allowVideo ? s.dropPhotosVideo : s.dropPhotos)}</p>
 <input class="vh" type="file" id="media-input" accept="${accept}" multiple aria-labelledby="media-label media-pick">
-<label class="pick" id="media-pick" for="media-input">Choose files</label>
-<p class="hint">${mediaHint}</p>
+<label class="pick" id="media-pick" for="media-input">${escapeHtml(s.chooseFiles)}</label>
+<p class="hint">${escapeHtml(mediaHint)}</p>
 </div>
 <p class="err" id="media-error" role="alert" hidden></p>
-<ul class="media-list" id="media-list" aria-label="Selected files"></ul>
+<ul class="media-list" id="media-list" aria-label="${escapeHtml(s.selectedFilesLabel)}"></ul>
 </div>
 <div class="field">
-<label class="label" for="display-name">Display name <span class="opt">(optional)</span></label>
+<label class="label" for="display-name">${escapeHtml(s.displayNameLabel)} <span class="opt">${escapeHtml(s.optional)}</span></label>
 <input type="text" id="display-name" name="authorDisplayName" maxlength="100" autocomplete="nickname">
-<p class="hint">Shown with your review.</p>
+<p class="hint">${escapeHtml(s.displayNameHint)}</p>
 </div>
 ${rewardBanner}
-<button class="submit" type="submit" id="submit-btn"${preview ? " disabled" : ""}>Submit review</button>
+<button class="submit" type="submit" id="submit-btn"${preview ? " disabled" : ""}>${escapeHtml(s.submit)}</button>
 <p class="status" id="status" role="status" aria-live="polite"></p>
-<noscript><p class="status">Turn on JavaScript to send your review.</p></noscript>
+<noscript><p class="status">${escapeHtml(s.noscript)}</p></noscript>
 </form>
 </section>
 <section id="done-view" class="panel done-view" tabindex="-1" aria-labelledby="done-title" hidden>
 <div class="tick" aria-hidden="true">&#10003;</div>
-<h2 id="done-title">Thank you for your review</h2>
-<p class="lede">Your review of <strong id="done-product"></strong> was sent.</p>
-<ul class="uploads" id="uploads" aria-label="Photo and video uploads" hidden></ul>
+<h2 id="done-title">${escapeHtml(s.doneTitle)}</h2>
+<p class="lede">${withSlot(s.doneBody, "product", `<strong id="done-product"></strong>`)}</p>
+<ul class="uploads" id="uploads" aria-label="${escapeHtml(s.uploadsLabel)}" hidden></ul>
 ${rewardNotes}
-<button class="submit" type="button" id="next-btn" hidden>Review the next item: <span id="next-title"></span></button>
-<p class="note" id="all-done" hidden>You have reviewed every item in this order.</p>
+<button class="submit" type="button" id="next-btn" hidden>${withSlot(s.nextItem, "title", `<span id="next-title"></span>`)}</button>
+<p class="note" id="all-done" hidden>${escapeHtml(s.allDone)}</p>
 </section>
 </main>
+<script type="application/json" id="form-i18n">${serializeSafeJsonLd(clientMessages)}</script>
 <script>${FORM_SCRIPT}</script>
 </body>
 </html>`;
@@ -673,30 +711,21 @@ const UNSUBSCRIBE_CSP = [
   "frame-ancestors 'none'",
 ].join("; ");
 
-const UNSUBSCRIBE_COPY = {
-  confirm: {
-    title: "Unsubscribe from review requests?",
-    body: "You will stop getting emails that ask you to review your orders from this store.",
-  },
-  done: {
-    title: "You are unsubscribed",
-    body: "You will not get more review request emails from this store.",
-  },
-  invalid: {
-    title: "This link does not work",
-    body: "The unsubscribe link is not valid or has expired. Open the newest email and try again.",
-  },
-} as const;
+type UnsubscribeState = "confirm" | "done" | "invalid";
 
 /** No script. `confirm` posts back to `action`, so only a deliberate click unsubscribes. */
-function unsubscribePage(state: keyof typeof UNSUBSCRIBE_COPY, action: string): HtmlPage {
-  const copy = UNSUBSCRIBE_COPY[state];
+function unsubscribePage(state: UnsubscribeState, action: string, locale: Locale): HtmlPage {
+  const strings = FORM_STRINGS[locale].unsubscribe;
+  const copy = {
+    title: escapeHtml(strings[`${state}Title`]),
+    body: escapeHtml(strings[`${state}Body`]),
+  };
   const form =
     state === "confirm"
-      ? `<form method="post" action="${escapeHtml(action)}"><input type="hidden" name="List-Unsubscribe" value="One-Click"><button type="submit">Unsubscribe</button></form>`
+      ? `<form method="post" action="${escapeHtml(action)}"><input type="hidden" name="List-Unsubscribe" value="One-Click"><button type="submit">${escapeHtml(strings.button)}</button></form>`
       : "";
   const html = `<!doctype html>
-<html lang="en">
+<html lang="${locale}" dir="${localeDirection(locale)}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -818,6 +847,24 @@ function isProductId(value: unknown): value is string {
   );
 }
 
+const LANGUAGE_PROBLEM = "language must be a BCP-47 language tag";
+
+/**
+ * The optional `language` of a submit body. Absent stays absent; a non-string or malformed value
+ * is refused, never guessed. A tag such as "pt-BR" is stored as its 2-letter language, "pt".
+ */
+function parseSubmitLanguage(
+  raw: unknown,
+): { readonly ok: true; readonly language?: string } | { readonly ok: false } {
+  if (raw === undefined) return { ok: true };
+  const language = normalizeLanguageTag(raw);
+  return language === null ? { ok: false } : { ok: true, language };
+}
+
+function invalidLanguage(): Response {
+  return respond(400, { error: "invalid_content", detail: LANGUAGE_PROBLEM });
+}
+
 async function readJson(request: Request): Promise<Record<string, unknown> | null> {
   try {
     const parsed: unknown = await request.json();
@@ -886,6 +933,7 @@ export function createCollectionHandler(
               view: PREVIEW_FORM_VIEW,
               endpoints: null,
               query: url.searchParams,
+              locale: pageLocale(request, url),
             }),
           );
         }
@@ -899,6 +947,7 @@ export function createCollectionHandler(
               view,
               endpoints: { submit: `${base}/submit`, mediaBase: `${base}/reviews` },
               query: url.searchParams,
+              locale: pageLocale(request, url, view.defaultLocale),
             }),
           );
         }
@@ -923,6 +972,8 @@ export function createCollectionHandler(
         ) {
           return respond(400, { error: "invalid_content" });
         }
+        const lang = parseSubmitLanguage(body.language);
+        if (!lang.ok) return invalidLanguage();
         const res = await deps.collection.submitByToken(token, {
           productId: body.productId,
           rating: body.rating,
@@ -931,6 +982,7 @@ export function createCollectionHandler(
           ...(typeof body.authorDisplayName === "string"
             ? { authorDisplayName: body.authorDisplayName }
             : {}),
+          ...(lang.language ? { language: lang.language } : {}),
         });
         return respond(res.created ? 201 : 200, res);
       }
@@ -1057,12 +1109,16 @@ export function createCollectionHandler(
           parts[2] === "one-click" ? (url.searchParams.get("token") ?? "") : pathSegment(parts[2]);
         const action = `${url.pathname}${url.search}`;
         // A GET never unsubscribes: mail scanners prefetch links. It only offers the button.
-        if (request.method === "GET") return htmlResponse(200, unsubscribePage("confirm", action));
+        // `?lang=` stays in `action`, so the confirmation and the result page share one language.
+        const locale = pageLocale(request, url);
+        if (request.method === "GET") {
+          return htmlResponse(200, unsubscribePage("confirm", action, locale));
+        }
         const res = await deps.requests.handleOneClickUnsubscribe(token);
         if (wantsHtml(request)) {
           return htmlResponse(
             res.ok ? 200 : 400,
-            unsubscribePage(res.ok ? "done" : "invalid", action),
+            unsubscribePage(res.ok ? "done" : "invalid", action, locale),
           );
         }
         return res.ok ? respond(200, { unsubscribed: true }) : respond(400, { error: res.error });
@@ -1102,6 +1158,8 @@ export function createCollectionHandler(
         ) {
           return respond(400, { error: "invalid_content" });
         }
+        const lang = parseSubmitLanguage(body.language);
+        if (!lang.ok) return invalidLanguage();
 
         const created = await deps.collection.submitOnsite(publicKey, {
           productId: body.productId,
@@ -1112,6 +1170,7 @@ export function createCollectionHandler(
             ? { authorDisplayName: body.authorDisplayName }
             : {}),
           ...(typeof body.email === "string" ? { email: body.email } : {}),
+          ...(lang.language ? { language: lang.language } : {}),
         });
         return respond(201, created);
       }

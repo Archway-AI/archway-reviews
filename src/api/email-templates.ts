@@ -15,6 +15,7 @@ import {
   type RenderedEmail,
 } from "../domain/email-template.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { SUPPORTED_LOCALES, isLocale } from "../domain/locales.ts";
 import { isRecord } from "../domain/policy.ts";
 import {
   CampaignsMailSuppressedError,
@@ -145,11 +146,16 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
     useItems: boolean,
   ): Promise<Rendered | Response> {
     const issues: string[] = [];
-    const policy = (await deps.core.exportProfile(tenantId)).profile.requestPolicy;
+    const { requestPolicy: policy, widgets } = (await deps.core.exportProfile(tenantId)).profile;
     const saved: EmailTemplateConfig | undefined = policy.emailTemplate;
     const template = parseEmailTemplate(body.emailTemplate, saved, "emailTemplate", issues);
     const step = body.step ?? "first";
     if (step !== "first" && step !== "reminder") issues.push('step must be "first" or "reminder"');
+    // An explicit `locale` previews that language; otherwise the tenant's default locale applies.
+    if (body.locale !== undefined && !isLocale(body.locale)) {
+      issues.push(`locale must be one of ${SUPPORTED_LOCALES.join(", ")}`);
+    }
+    const locale = isLocale(body.locale) ? body.locale : widgets.defaultLocale;
     const items = useItems ? parseItems(body.items, issues) : undefined;
     if (issues.length > 0) return invalidContent(issues);
 
@@ -170,6 +176,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       incentiveDisclosure,
       postalAddress: policy.postalAddress,
       unsubscribeUrl: null,
+      ...(locale ? { locale } : {}),
     });
     return {
       email,
