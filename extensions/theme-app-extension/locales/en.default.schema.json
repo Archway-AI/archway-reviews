@@ -1,0 +1,41 @@
+{
+  "names": {
+    "reviews": "Archway Product Reviews",
+    "star_rating": "Archway Star Rating",
+    "core": "Archway Reviews Core"
+  },
+  "settings": {
+    "heading": {
+      "label": "Heading",
+      "info": "Leave blank to use the default heading."
+    },
+    "star_color": {
+      "label": "Star color"
+    },
+    "accent_color": {
+      "label": "Accent color",
+      "info": "Used for badges, theme pills and answer highlights."
+    },
+    "show_ai_summary": {
+      "label": "Show AI review summary"
+    },
+    "show_attributes": {
+      "label": "Show buyer attributes"
+    },
+    "show_qa": {
+      "label": "Show questions and answers"
+    },
+    "show_histogram": {
+      "label": "Show rating breakdown"
+    },
+    "show_rating_value": {
+      "label": "Show average rating number"
+    },
+    "show_count": {
+      "label": "Show review count"
+    },
+    "hide_when_empty": {
+      "label": "Hide when there are no reviews"
+    }
+  }
+}
