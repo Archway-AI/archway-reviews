@@ -1524,7 +1524,8 @@ describe("PR #16 security audit hardening suite", () => {
     const masterB64 = Buffer.alloc(32, 9).toString("base64");
     expect(() =>
       parseRuntimeConfig({
-        DATABASE_URL: process.env.TEST_DATABASE_URL!,
+        DATABASE_URL:
+          process.env.TEST_DATABASE_URL ?? "postgres://postgres@localhost:5432/postgres",
         APP_BASE_URL: "https://reviews.example.com",
         KEYRING_JSON: JSON.stringify({ k1: masterB64 }),
         KEYRING_PRIMARY_KEY_ID: "k1",
@@ -1534,7 +1535,7 @@ describe("PR #16 security audit hardening suite", () => {
     ).toThrow(/CHECKOUT_SIGNING_SECRET/);
 
     const config = parseRuntimeConfig({
-      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+      DATABASE_URL: process.env.TEST_DATABASE_URL ?? "postgres://postgres@localhost:5432/postgres",
       HOST: "127.0.0.1",
       PORT: "3000",
       APP_BASE_URL: "http://127.0.0.1:3000",
