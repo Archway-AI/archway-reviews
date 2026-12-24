@@ -6,13 +6,16 @@ import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
 import {
+  acceptsArchwayContext,
   createKlaviyoEventMailProvider,
   KLAVIYO_API_REVISION,
   KlaviyoEventError,
 } from "../../src/service/mail-providers.ts";
 import type { PinnedHttpsRequest } from "../../src/service/pinned-https.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { createReplyService } from "../../src/service/replies.ts";
 import { createRequestService } from "../../src/service/requests.ts";
-import { createWorld, DAY, lead, type World } from "../support/world.ts";
+import { createWorld, DAY, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
 const PUBLIC_IP = "93.184.216.34";
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
@@ -261,6 +264,68 @@ describe("W0-A klaviyo_event sender adapter", () => {
       );
       expect(rows.map((r) => r.state)).toEqual(["sent", "sent"]);
       expect(rows[0]!.provider_message_id).toBe(`klaviyo:${first.unique_id}`);
+    });
+
+    it("emails a reply as an Archway Review Reply Posted event", async () => {
+      const tenantId = await tenantWithAdapter("klaviyo_event");
+      const k = klaviyo([202]);
+      const senderHmacSecret = "sender-hmac-secret-32bytes-test!";
+      const requests = createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        mailProvider: k.provider,
+        expectedSenderAdapter: "klaviyo_event",
+        senderHmacSecret,
+        appBaseUrl: "https://reviews.example.com",
+      });
+      const { reviewId } = await w.core.submitReview(
+        tenantId,
+        reviewInput({
+          author: { customerId: "cust-reply", displayName: "Sam", email: "sam@example.com" },
+        }),
+      );
+      const replies = createReplyService({
+        pool: w.pool,
+        clock: w.clock,
+        sender: requests.sender,
+        keyring,
+        senderHmacSecret,
+        contextHeaders: acceptsArchwayContext(k.provider),
+      });
+
+      const reply = await replies.postReply(
+        tenantId,
+        reviewId,
+        {
+          body: "Sorry about the chip.\nA replacement ships today.",
+          shownOnSite: true,
+          emailed: true,
+          recipientEmail: "sam@example.com",
+        },
+        moderator,
+      );
+
+      expect(reply).toMatchObject({ emailed: true, shownOnSite: true });
+      expect(k.calls).toHaveLength(1);
+      const attributes = bodyOf(k.calls[0]!).data.attributes;
+      expect(attributes.metric.data.attributes.name).toBe("Archway Review Reply Posted");
+      expect(attributes.profile.data.attributes.email).toBe("sam@example.com");
+      expect(attributes.properties).toMatchObject({
+        review_id: reviewId,
+        reply_id: reply.id,
+        reply_body: "Sorry about the chip. A replacement ships today.",
+        subject: "A reply to your review",
+        source_app: "reviews",
+      });
+      const { rows } = await withTenantTransaction(w.pool, tenantId, (db) =>
+        db.query<{ state: string }>(
+          "select record->>'state' as state from mail_send_idempotency where scoped_key like $1",
+          [`%reply:${reply.id}%`],
+        ),
+      );
+      expect(rows).toEqual([{ state: "completed" }]);
     });
 
     it("never hands Archway context headers to a non-Klaviyo provider", async () => {

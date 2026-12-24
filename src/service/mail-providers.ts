@@ -345,7 +345,7 @@ export function createSesMailProvider(options: {
  * Structured context for senders that start a flow instead of delivering the rendered email
  * (Klaviyo). Only those providers ever receive these headers; SMTP-style providers never do.
  */
-export type ArchwayMailEvent = "review_requested" | "coupon_issued";
+export type ArchwayMailEvent = "review_requested" | "coupon_issued" | "reply_posted";
 const EVENT_HEADER = "x-archway-event";
 const PROPERTY_HEADER_PREFIX = "x-archway-prop-";
 const contextProviders = new WeakSet<MailProviderDispatch>();
@@ -370,6 +370,7 @@ export function archwayContextHeaders(
 const KLAVIYO_METRICS: Readonly<Record<ArchwayMailEvent, string>> = {
   review_requested: "Archway Review Requested",
   coupon_issued: "Archway Review Coupon Issued",
+  reply_posted: "Archway Review Reply Posted",
 };
 export const KLAVIYO_API_REVISION = "2024-10-15";
 const DEFAULT_KLAVIYO_ORIGIN = "https://a.klaviyo.com";

@@ -11,6 +11,7 @@ import { withTenantTransaction, type Db } from "../store/db.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
 import { assertTenantActive, lockTenantStateWithGeneration } from "../store/tenants.ts";
 import { enqueue } from "../store/outbox.ts";
+import { archwayContextHeaders } from "./mail-providers.ts";
 
 export interface ReplyRecord {
   readonly id: string;
@@ -38,6 +39,8 @@ export interface ReplyServiceDeps {
   /** Both are required to email a reply: they bind the recipient to the review and its suppressions. */
   readonly keyring?: Keyring;
   readonly senderHmacSecret?: string;
+  /** True when the transactional provider reads Archway context headers (Klaviyo). */
+  readonly contextHeaders?: boolean;
 }
 
 export interface ReplyService {
@@ -243,6 +246,16 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           subject: "A reply to your review",
           html: `<p>${escapeReplyHtml(body)}</p>`,
           text: body,
+          ...(deps.contextHeaders
+            ? {
+                headers: archwayContextHeaders("reply_posted", {
+                  review_id: reviewId,
+                  reply_id: reply.id,
+                  // Header values are one line; keep the words apart.
+                  reply_body: body.replace(/\s*\r?\n\s*/g, " "),
+                }),
+              }
+            : {}),
           metadata: { sourceApp: "reviews" },
         });
       } catch (error) {

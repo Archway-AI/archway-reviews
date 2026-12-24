@@ -1631,6 +1631,8 @@ export function composeReviewsApp(
         },
       }
     : undefined;
+  const transactionalContextHeaders =
+    !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider);
   const incentiveAutomation = createIncentiveAutomation({
     pool,
     clock,
@@ -1638,13 +1640,13 @@ export function composeReviewsApp(
     senderHmacSecret,
     incentives,
     ...(guardedReplySender ? { sender: guardedReplySender } : {}),
-    contextHeaders:
-      !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider),
+    contextHeaders: transactionalContextHeaders,
   });
   const replies = createReplyService({
     ...services,
     senderHmacSecret,
     ...(guardedReplySender ? { sender: guardedReplySender } : {}),
+    contextHeaders: transactionalContextHeaders,
   });
   const productGroups = createProductGroupService({ pool, clock });
   const syndicationFeed = createSyndicationFeedService({
