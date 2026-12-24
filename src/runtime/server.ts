@@ -114,6 +114,11 @@ import {
 import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
+import { createShopifyFlowActionService } from "../service/shopify-flow-actions.ts";
+import { createShopifyFlowActionsHandler } from "../api/shopify-flow-actions.ts";
+import { createIntegrationDeliveryService } from "../service/integration-delivery.ts";
+import { prepareLoyaltyAward } from "../service/loyalty-incentives.ts";
+import type { PinnedHttpsTransport } from "../service/pinned-https.ts";
 import { createSetupStatusService } from "../service/setup-status.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import {
@@ -131,6 +136,7 @@ import {
   type WebhookTransport,
 } from "../service/webhooks-and-billing.ts";
 import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/worker-runner.ts";
+import { resolveInstalledShopifyTenantWithGeneration } from "../store/checkout-cro.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { OUTBOX_KINDS, type OutboxKind } from "../store/outbox.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
@@ -603,6 +609,9 @@ interface Adapters {
   custody?: TokenCustody;
   outboundWebhookTransport?: WebhookTransport;
   outboundWebhookResolveHostIps?: OutboundWebhookServiceDeps["resolveHostIps"];
+  /** Replaces the DNS-pinned HTTPS leg of ecosystem integrations (Klaviyo, helpdesks, loyalty). */
+  integrationTransport?: PinnedHttpsTransport;
+  integrationResolveHostIps?: (hostname: string) => Promise<readonly string[]>;
   retailSyndicationTransport?: SyndicationHttpTransport;
   retailSyndicationResolveHostIps?: RetailSyndicationDeliveryDeps["resolveHostIps"];
   /** Replaces the configured Cloudflare Stream or Mux adapter; enables video processing alone. */
@@ -957,6 +966,35 @@ export function composeReviewsApp(
             : {}),
         }),
   });
+  // Klaviyo, helpdesk and loyalty deliveries. Shadow mode swaps in the recording transport and
+  // the synthetic DNS answer inside the service, so no adapter can reach a live endpoint then.
+  const integrations = createIntegrationDeliveryService({
+    pool,
+    clock,
+    keyring,
+    senderHmacSecret,
+    studioBaseUrl: config.studioBaseUrl ?? null,
+    handlers: { "loyalty.award": prepareLoyaltyAward },
+    ...(shadowMode
+      ? shadowServiceFlags
+      : {
+          ...(adapters.integrationTransport
+            ? { transportImpl: adapters.integrationTransport }
+            : {}),
+          ...(adapters.integrationResolveHostIps
+            ? { resolveHostIps: adapters.integrationResolveHostIps }
+            : {}),
+        }),
+  });
+  /** Post-commit only: a failure here is logged and never reaches the caller. */
+  const enqueueIntegrations = (
+    tenantId: string,
+    event: Parameters<typeof integrations.enqueueForEvent>[1],
+  ) => {
+    void integrations
+      .enqueueForEvent(tenantId, event)
+      .catch(() => console.error("Integration delivery enqueue failed"));
+  };
   const storage = media ? createS3MediaStorage({ ...media, clock }) : createInMemoryMediaStorage();
   const { video } = config;
   const videoAdapter =
@@ -1123,6 +1161,27 @@ export function composeReviewsApp(
           },
         })
         .catch(() => {});
+      // Runs after the review commit. Helpdesk tickets go out only for published reviews, and
+      // nothing here can hold, delay or undo the review itself.
+      if (event.kind === "review.submitted") {
+        enqueueIntegrations(event.tenantId, {
+          kind: "review.submitted",
+          reviewId: event.reviewId,
+          productId: event.productId,
+          verifiedBuyer: event.verifiedBuyer,
+          incentiveDisclosed: event.incentiveDisclosed,
+        });
+      } else if (event.kind === "review.published") {
+        enqueueIntegrations(event.tenantId, {
+          kind: "review.published",
+          reviewId: event.reviewId,
+          decisionId: event.decisionId,
+          productId: event.productId,
+          verifiedBuyer: event.verifiedBuyer,
+          incentiveDisclosed: event.incentiveDisclosed,
+          hasMedia: event.hasMedia,
+        });
+      }
       if (event.kind === "review.submitted" && event.verifiedBuyer) {
         await incentiveAutomation
           .enqueue(event.tenantId, event.reviewId, "submitted")
@@ -1313,6 +1372,14 @@ export function composeReviewsApp(
                 },
         })
         .catch(() => {});
+      if (event.kind === "question.submitted") {
+        enqueueIntegrations(event.tenantId, {
+          kind: "question.submitted",
+          questionId: event.questionId,
+          productId: event.productId,
+          ...(event.email !== undefined ? { email: event.email } : {}),
+        });
+      }
       if (shopifyFlow && event.kind === "question.submitted") {
         void shopifyFlow
           .dispatch(event.tenantId, {
@@ -1399,6 +1466,28 @@ export function composeReviewsApp(
       return erased;
     },
   };
+  // Flow actions are merchant workflows. Each runs through the same service a person would use,
+  // so consent, suppression, the rating-blind incentive rules and the shadow fence still apply.
+  const flowActionsHandler = shopify
+    ? createShopifyFlowActionsHandler({
+        clientSecret: shopify.clientSecret,
+        resolveTenant: async (shopDomain) =>
+          (await resolveInstalledShopifyTenantWithGeneration(pool, shopDomain))?.tenantId ?? null,
+        pool,
+        clock,
+        actions: createShopifyFlowActionService({
+          pool,
+          clock,
+          requests,
+          incentives,
+          qaAndAi,
+          // No model call from an automated workflow while shadow mode is on; the action then
+          // answers `ai_provider_unavailable`.
+          ...(aiSummarizeProvider && !shadowMode ? { summarizeProvider: aiSummarizeProvider } : {}),
+          log: (line) => console.warn(line),
+        }),
+      })
+    : undefined;
   const importer = createImportService({
     ...services,
     retainedKeyIds: () => keyring.keyIds(),
@@ -1753,6 +1842,8 @@ export function composeReviewsApp(
     incentiveAutomation,
     checkTestSendAdapter,
     outboundWebhooks,
+    integrations,
+    ...(flowActionsHandler ? { shopifyFlowActions: flowActionsHandler } : {}),
     billing,
     getEntitlements,
     ...(adapters.sharedRateLimit ? { sharedRateLimit: adapters.sharedRateLimit } : {}),
@@ -2030,6 +2121,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
           requests: mailConfigured ? deps.requests : null,
           incentiveAutomation: deps.incentiveAutomation,
           outboundWebhooks: deps.outboundWebhooks,
+          ...(deps.integrations ? { integrationDeliveries: deps.integrations } : {}),
           incentives: deps.incentives,
           retailSyndicationDelivery: deps.retailSyndicationDelivery,
           ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),

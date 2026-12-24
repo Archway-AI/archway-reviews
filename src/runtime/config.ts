@@ -731,6 +731,9 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     ...(shopify ? { shopify } : {}),
     ...(shopifyShellSecret ? { shopifyShellSecret } : {}),
     ...(shopifyShellUrl ? { shopifyShellUrl } : {}),
+    ...(env.STUDIO_BASE_URL !== undefined
+      ? { studioBaseUrl: webUrl("STUDIO_BASE_URL", true) }
+      : {}),
     ratingSyncScope,
     ...(shopifyAppRedirectUrl ? { shopifyAppRedirectUrl } : {}),
     ...(shopifyAdminSession ? { shopifyAdminSession } : {}),

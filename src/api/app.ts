@@ -6,6 +6,7 @@ import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { ReviewsConfigService } from "../service/config-v1.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
+import type { IntegrationDeliveryService } from "../service/integration-delivery.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
 import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.ts";
@@ -32,6 +33,8 @@ import {
   type CheckoutBlockTenantBinding,
 } from "./checkout-blocks.ts";
 import { createCollectionHandler } from "./collection.ts";
+import { createAdminIntegrationsHandler } from "./ecosystem-integrations.ts";
+import { FLOW_ACTIONS_PATH_PREFIX } from "./shopify-flow-actions.ts";
 import { applyAdminResponseHeaders, UNAUTHORIZED, type AdminAuthResult } from "./console-auth.ts";
 import { createConfigV1HttpHandler } from "./config-v1.ts";
 import {
@@ -112,6 +115,13 @@ export interface ReviewsAppRouterDeps {
   /** Holds `POST /v1/admin/requests/test-send` to the tenant's `senderAdapter`. */
   readonly checkTestSendAdapter?: (tenantId: string) => Promise<SenderAdapterCheck>;
   readonly outboundWebhooks?: OutboundWebhookService;
+  /** Enables `/v1/admin/integrations*` (Klaviyo, helpdesks, loyalty, Flow action runs). */
+  readonly integrations?: IntegrationDeliveryService;
+  /**
+   * Enables `POST /v1/shopify/flow/actions/:handle`. The handler checks the Shopify HMAC itself,
+   * so the route is public.
+   */
+  readonly shopifyFlowActions?: (request: Request) => Promise<Response>;
   readonly billing?: BillingService;
   readonly getEntitlements?: GetEntitlements;
   /** Holds per-IP public limits across worker processes. Default: per process. */
@@ -212,7 +222,11 @@ function publicEndpointFamily(path: string): PublicEndpointFamily | null {
     return "checkout-render";
   }
   if (path.startsWith("/v1/customer-account/orders/")) return "customer-account";
-  if (path.startsWith("/v1/webhooks/") || path.startsWith("/v1/host/shopify/shell/")) {
+  if (
+    path.startsWith("/v1/webhooks/") ||
+    path.startsWith("/v1/host/shopify/shell/") ||
+    path.startsWith(FLOW_ACTIONS_PATH_PREFIX)
+  ) {
     return "webhooks";
   }
   return null;
@@ -409,6 +423,12 @@ export function createReviewsAppHandler(
         ...entitled,
       })
     : null;
+  const adminIntegrations = deps.integrations
+    ? createAdminIntegrationsHandler({
+        integrations: deps.integrations,
+        authenticate: authenticateAdmin,
+      })
+    : null;
   const adminIncentives = deps.incentives
     ? createAdminIncentivesHandler({
         incentives: deps.incentives,
@@ -531,6 +551,15 @@ export function createReviewsAppHandler(
     }
     if (path.startsWith("/v1/admin/experiments")) return adminExperiments(request);
     if (path === "/v1/mcp" || path === "/v1/mcp/tools") return mcp(request);
+    if (
+      adminIntegrations &&
+      (path === "/v1/admin/integrations" || path.startsWith("/v1/admin/integrations/"))
+    ) {
+      return adminIntegrations(request);
+    }
+    if (deps.shopifyFlowActions && path.startsWith(FLOW_ACTIONS_PATH_PREFIX)) {
+      return deps.shopifyFlowActions(request);
+    }
     if (adminIncentives && path.startsWith("/v1/admin/incentives/")) {
       return adminIncentives(request);
     }
