@@ -327,13 +327,28 @@ export function emailTemplateFromV1(t: EmailTemplateConfigV1): EmailTemplateConf
   };
 }
 
-/** Renames known snake_case keys to camelCase and keeps unknown ones, so the parser reports them. */
-function emailTemplateKeysToProfile(raw: unknown): unknown {
+const EMAIL_TEMPLATE_SNAKE_TO_CAMEL = new Map<string, string>(
+  Object.entries(EMAIL_TEMPLATE_V1_KEYS).map(([camel, snake]) => [snake, camel]),
+);
+
+/**
+ * Reports every key that is not a Config v1 snake_case key (a camelCase `subjectTemplate` too) and
+ * renames only the known ones, so an unknown key never reaches the profile parser as a valid one.
+ */
+function emailTemplateKeysToProfile(raw: unknown, issues: ConfigValidationIssue[]): unknown {
   if (!isPlainObject(raw)) return raw;
-  const toCamel = new Map<string, string>(
-    Object.entries(EMAIL_TEMPLATE_V1_KEYS).map(([camel, snake]) => [snake, camel]),
+  checkAllowedKeys(
+    raw,
+    new Set(EMAIL_TEMPLATE_SNAKE_TO_CAMEL.keys()),
+    "resources.request_policy.email_template",
+    issues,
   );
-  return Object.fromEntries(Object.entries(raw).map(([key, v]) => [toCamel.get(key) ?? key, v]));
+  return Object.fromEntries(
+    Object.entries(raw).flatMap(([key, v]) => {
+      const camel = EMAIL_TEMPLATE_SNAKE_TO_CAMEL.get(key);
+      return camel ? [[camel, v]] : [];
+    }),
+  );
 }
 
 export interface WidgetsConfigV1 {
@@ -1353,7 +1368,7 @@ function parseRequestPolicyV1(
   for (const [snake, camelKey] of Object.entries(REQUEST_POLICY_SNAKE_TO_CAMEL)) {
     if (Object.hasOwn(raw, snake) && raw[snake] !== undefined) {
       camel[camelKey] =
-        camelKey === "emailTemplate" ? emailTemplateKeysToProfile(raw[snake]) : raw[snake];
+        camelKey === "emailTemplate" ? emailTemplateKeysToProfile(raw[snake], issues) : raw[snake];
     }
   }
   try {

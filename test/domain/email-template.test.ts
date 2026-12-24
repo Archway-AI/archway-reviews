@@ -332,6 +332,31 @@ describe("emailTemplate in the profile and config v1", () => {
     }
   });
 
+  it("refuses camelCase email_template keys, alone or beside their snake_case twin", () => {
+    const base = createDefaultReviewsConfigV1();
+    const withTemplate = (email_template: unknown) => ({
+      ...base,
+      resources: {
+        ...base.resources,
+        request_policy: { ...base.resources.request_policy, email_template },
+      },
+    });
+    for (const bad of [
+      { ctaLabel: "Review now" },
+      { subjectTemplate: "Hi {{storeName}}" },
+      { cta_label: "Review now", ctaLabel: "Review later" },
+    ]) {
+      const result = validateReviewsConfigV1(withTemplate(bad));
+      expect(result.valid).toBe(false);
+      expect(result.issues).toContainEqual(
+        expect.objectContaining({
+          code: "UNKNOWN_KEY",
+          path: expect.stringMatching(/^resources\.request_policy\.email_template\.[a-z]+[A-Z]/),
+        }),
+      );
+    }
+  });
+
   it("publishes matching JSON schemas for both documents", () => {
     const profileSchema = readSchema("reviews-profile.v1.schema.json");
     const configSchema = readSchema("reviews-config.v1.schema.json");
