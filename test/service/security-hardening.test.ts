@@ -1522,9 +1522,12 @@ describe("PR #16 security audit hardening suite", () => {
     ).toBe(403);
 
     const masterB64 = Buffer.alloc(32, 9).toString("base64");
+    // Local runs start their own Postgres and leave TEST_DATABASE_URL unset. Only the shape matters.
+    const databaseUrl =
+      process.env.TEST_DATABASE_URL ?? "postgres://postgres@127.0.0.1:5432/postgres";
     expect(() =>
       parseRuntimeConfig({
-        DATABASE_URL: process.env.TEST_DATABASE_URL!,
+        DATABASE_URL: databaseUrl,
         APP_BASE_URL: "https://reviews.example.com",
         KEYRING_JSON: JSON.stringify({ k1: masterB64 }),
         KEYRING_PRIMARY_KEY_ID: "k1",
@@ -1534,7 +1537,7 @@ describe("PR #16 security audit hardening suite", () => {
     ).toThrow(/CHECKOUT_SIGNING_SECRET/);
 
     const config = parseRuntimeConfig({
-      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+      DATABASE_URL: databaseUrl,
       HOST: "127.0.0.1",
       PORT: "3000",
       APP_BASE_URL: "http://127.0.0.1:3000",
