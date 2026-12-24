@@ -79,9 +79,12 @@ async function saveTopicSet(
   await store.saveTopics(db, tenant, product, topics, inputHash, generationSeq, now);
 }
 export type DraftProvider = (review: SummaryReview) => Promise<string>;
-/** Counts one model call against the actor key and the tenant key together, or against neither. */
+/**
+ * Counts one model call against the actor key and the tenant key together, or against neither.
+ * A system call has no actor, so it passes only the tenant key.
+ */
 export type AiGenerationLimiter = (
-  keys: readonly [actor: string, tenant: string],
+  keys: readonly [actor: string, tenant: string] | readonly [tenant: string],
 ) =>
   | { readonly allowed: boolean; readonly retryAfterSec: number }
   | Promise<{ readonly allowed: boolean; readonly retryAfterSec: number }>;
@@ -126,6 +129,11 @@ export type QaLifecycleEvent =
       readonly questionId: string;
       readonly productId: string;
       readonly body: string;
+      /**
+       * The asker's address, in memory only: the question stores just its HMAC. Integrations
+       * seal it on the pending delivery and drop it once that delivery finishes.
+       */
+      readonly email?: string;
     }
   | {
       readonly kind: "question.published";
@@ -158,12 +166,16 @@ export function createQaAndAiService({
   function run<T>(tenant: string, fn: (db: Db) => Promise<T>) {
     return withTenantTransaction(pool, tenant, fn);
   }
-  async function spendAiBudget(tenant: string, actor: Extract<Actor, { kind: "person" }>) {
+  async function spendAiBudget(
+    tenant: string,
+    actor: Extract<Actor, { kind: "person" | "system" }>,
+  ) {
     if (!limitAiGeneration) return;
-    const result = await limitAiGeneration([
-      `ai:actor:${tenant}:${actor.id}`,
-      `ai:tenant:${tenant}`,
-    ]);
+    const result = await limitAiGeneration(
+      actor.kind === "person"
+        ? [`ai:actor:${tenant}:${actor.id}`, `ai:tenant:${tenant}`]
+        : [`ai:tenant:${tenant}`],
+    );
     if (!result.allowed)
       throw new ReviewError("rate_limited", { retryAfterSec: result.retryAfterSec });
   }
@@ -293,6 +305,7 @@ export function createQaAndAiService({
             questionId: created.id,
             productId: created.productId,
             body: created.body,
+            ...(input.email !== undefined ? { email: input.email } : {}),
           }),
         ).catch(() => {});
       }
@@ -450,6 +463,7 @@ export function createQaAndAiService({
           db,
           tenant,
           keys.map(({ key }) => emailHmac(keyring, tenant, email, key).hmac),
+          clock.now(),
         );
       });
     },
@@ -473,7 +487,7 @@ export function createQaAndAiService({
       actor: Actor,
       { force = false }: { force?: boolean } = {},
     ): Promise<StoredSummary> {
-      person(actor);
+      if (actor.kind !== "system") person(actor);
       if (force) requireLead(actor);
       return withSummaryActivity(tenant, product, async (activity) => {
         let savesBeforeRead = activity.saves;

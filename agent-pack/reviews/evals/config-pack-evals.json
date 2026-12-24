@@ -53,6 +53,30 @@
       "expectedCode": "INVALID_SECRET_REF"
     },
     {
+      "id": "reject-integration-credential-without-secret-ref",
+      "kind": "config_validate",
+      "input": {
+        "schema": "archway.reviews.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "ecosystem_integrations": [
+            {
+              "kind": "zendesk",
+              "enabled": true,
+              "settings": {
+                "trigger_on": "low_rating_published",
+                "subdomain": "northwind-goods",
+                "api_user_email": "cx@northwind-goods.example"
+              },
+              "credential_ref": "env:ZENDESK_API_TOKEN"
+            }
+          ]
+        }
+      },
+      "expectedValid": false,
+      "expectedCode": "INVALID_SECRET_REF"
+    },
+    {
       "id": "reject-ftc-rating-gated-policy",
       "kind": "config_validate",
       "input": {

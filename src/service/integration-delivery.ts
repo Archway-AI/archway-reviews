@@ -1,0 +1,660 @@
+// The ecosystem integration delivery engine: connector admin, post-commit enqueue, and the
+// durable dispatcher that sends each queued delivery once through the SSRF guard, DNS pinning
+// and the shadow fence, with lease-fenced retries to dead_letter.
+//
+// FTC 16 CFR 465: nothing here can hold, delay or gate publication. `enqueueForEvent` runs only
+// after the review event committed, in its own transaction, and every send happens later on
+// the worker. A failing or hanging integration never reaches the review's own write.
+import { deriveWorkspaceEmailHmac } from "@archwayai/sender-port";
+import type { request as nodeHttpsRequest } from "node:https";
+import type pg from "pg";
+import { requireLead, type Actor } from "../domain/actor.ts";
+import type { Clock } from "../domain/deadline.ts";
+import {
+  INTEGRATION_CREDENTIAL_PURPOSE,
+  isAcceptableIntegrationCredential,
+  isIntegrationKind,
+  parseIntegrationSettings,
+  planIntegrationDeliveries,
+  type IntegrationAction,
+  type IntegrationEvent,
+  type IntegrationKind,
+  type IntegrationSettings,
+  type IntegrationSettingsByKind,
+  type LoyaltySettings,
+  type PlannableConnector,
+} from "../domain/ecosystem-integrations.ts";
+import { isSingleEmailAddress } from "../domain/email.ts";
+import { ReviewError } from "../domain/errors.ts";
+import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
+import { nextWebhookRetryAt } from "../domain/outbound-webhooks.ts";
+import { isRecord } from "../domain/policy.ts";
+import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
+import { lockTenantConfig } from "../store/config-v1.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
+import * as store from "../store/ecosystem-integrations.ts";
+import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
+import { assertTenantActive, readTenantStateWithGeneration } from "../store/tenants.ts";
+import { helpdeskTestCall, helpdeskTicketHandler, signedArchwayCall } from "./helpdesk-routing.ts";
+import type {
+  DeliveryHandler,
+  DeliveryHttpCall,
+  DeliveryPreparation,
+  ReviewSubject,
+} from "./integration-handlers.ts";
+import { klaviyoEventHandler, klaviyoProfileHandler, klaviyoTestCall } from "./klaviyo-sync.ts";
+import {
+  createPinnedHttpsTransport,
+  defaultResolveHostIps,
+  selectPinnedIp,
+  type PinnedHttpsTransport,
+} from "./pinned-https.ts";
+import { SHADOW_RESOLVE_HOST_IPS, createShadowIntegrationTransport } from "./shadow-fence.ts";
+
+export const DEFAULT_INTEGRATION_TIMEOUT_MS = 10_000;
+export const DEFAULT_INTEGRATION_DISPATCH_LIMIT = 20;
+export const MAX_INTEGRATION_DISPATCH_LIMIT = 500;
+/** A claimed row is hidden from other dispatchers this long; it must exceed the HTTP timeout. */
+export const INTEGRATION_LEASE_MS = 60_000;
+const DISPATCH_CONCURRENCY = 8;
+const MAX_CLAIM_BATCH = 24;
+const LOYALTY_USER_AGENT = "ArchwayReviews-Loyalty/1";
+
+export interface IntegrationDeliveryServiceDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+  readonly keyring: Keyring;
+  /** Workspace HMAC secret of the sender, to match suppressed addresses. */
+  readonly senderHmacSecret: string;
+  /** Studio origin for ticket links. Null leaves the link out. */
+  readonly studioBaseUrl?: string | null;
+  /** Test seam for the HTTP leg; SSRF and DNS checks still run before it is called. */
+  readonly transportImpl?: PinnedHttpsTransport;
+  readonly httpsRequestImpl?: typeof nodeHttpsRequest;
+  readonly resolveHostIps?: (hostname: string) => Promise<readonly string[]>;
+  readonly timeoutMs?: number;
+  /** REVIEWS_SHADOW_MODE: record every call instead of sending it. */
+  readonly shadowMode?: boolean;
+  readonly shadowSinkUrl?: string;
+  readonly shadowFetch?: typeof fetch;
+  readonly shadowLog?: (line: string) => void;
+  /** Extra or replacement handlers, such as `loyalty.award`. */
+  readonly handlers?: Partial<Record<IntegrationAction, DeliveryHandler>>;
+}
+
+/** The Studio projection of a connector. Never carries the credential. */
+export interface AdminIntegrationConnector {
+  readonly id: string;
+  readonly kind: IntegrationKind;
+  readonly enabled: boolean;
+  readonly settings: IntegrationSettings;
+  readonly credentialSet: boolean;
+  readonly credentialSecretRef: string | null;
+  readonly updatedAt: string;
+}
+
+export interface ConnectionTestResult {
+  readonly ok: boolean;
+  readonly statusCode: number | null;
+  readonly error: string | null;
+  readonly shadow: boolean;
+}
+
+export interface IntegrationDispatchReport {
+  readonly claimed: number;
+  readonly delivered: number;
+  readonly retried: number;
+  readonly skipped: number;
+  readonly deadLettered: number;
+}
+
+type ReviewPublished = Extract<IntegrationEvent, { kind: "review.published" }>;
+type QuestionSubmitted = Extract<IntegrationEvent, { kind: "question.submitted" }>;
+
+/** A committed event as the caller knows it. The published rating is read here, after commit. */
+export type IntegrationEventInput =
+  | Extract<IntegrationEvent, { kind: "review.submitted" }>
+  | Omit<ReviewPublished, "publishedRating">
+  | (QuestionSubmitted & { readonly email?: string | null });
+
+/** What one send attempt came to, before it is turned into a stored outcome. */
+type SendResult =
+  | { readonly kind: "status"; readonly status: number }
+  | { readonly kind: "refused"; readonly error: string }
+  | { readonly kind: "failed"; readonly error: "timeout" | "network_error" };
+
+const DEFAULT_HANDLERS: Partial<Record<IntegrationAction, DeliveryHandler>> = {
+  "klaviyo.event": klaviyoEventHandler,
+  "klaviyo.profile": klaviyoProfileHandler,
+  "helpdesk.ticket": helpdeskTicketHandler,
+};
+
+/** The one request that proves each kind's settings and credential work. */
+const TEST_CALLS: {
+  readonly [K in IntegrationKind]: (
+    settings: IntegrationSettingsByKind[K],
+    credential: string,
+    now: Date,
+  ) => DeliveryHttpCall;
+} = {
+  klaviyo: (_settings, credential) => klaviyoTestCall(credential),
+  zendesk: (settings, credential, now) => helpdeskTestCall("zendesk", settings, credential, now),
+  gorgias: (settings, credential, now) => helpdeskTestCall("gorgias", settings, credential, now),
+  archway_helpdesk: (settings, credential, now) =>
+    helpdeskTestCall("archway_helpdesk", settings, credential, now),
+  loyalty: (settings: LoyaltySettings, credential, now) =>
+    signedArchwayCall({
+      url: settings.endpointUrl,
+      secret: credential,
+      eventId: `connection-test:${now.getTime()}`,
+      topic: "connection.test",
+      userAgent: LOYALTY_USER_AGENT,
+      now,
+      payload: { type: "connection.test" },
+    }),
+};
+
+const BODY_KEYS = new Set(["enabled", "settings", "credential"]);
+
+function person(actor: Actor): asserts actor is Extract<Actor, { kind: "person" }> {
+  if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+}
+
+function boundedInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new ReviewError("invalid_command", { field: "limit" });
+  }
+  return value;
+}
+
+function kindOrNotFound(kind: string): IntegrationKind {
+  if (!isIntegrationKind(kind)) throw new ReviewError("not_found");
+  return kind;
+}
+
+function project(row: store.StoredIntegrationConnector): AdminIntegrationConnector {
+  return {
+    id: row.id,
+    kind: row.kind,
+    enabled: row.enabled,
+    settings: row.settings,
+    credentialSet: row.hasCredential,
+    credentialSecretRef: row.credentialSecretRef,
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+const skipped = (reason: string) => ({ status: "skipped", reason }) as const;
+
+function retryOrDeadLetter(
+  row: store.ClaimedIntegrationDelivery,
+  statusCode: number | null,
+  error: string,
+  now: Date,
+): store.DeliveryOutcome {
+  const nextAttemptAt = nextWebhookRetryAt(row.attempts + 1, now);
+  return nextAttemptAt
+    ? { status: "pending", nextAttemptAt, statusCode, error }
+    : { status: "dead_letter", statusCode, error };
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status >= 500 || status === 408 || status === 429;
+}
+
+/** The fixed error code of a non-2xx answer. Never a response body. */
+function statusError(status: number): string {
+  return status >= 300 && status < 400 ? "redirect_refused" : `http_${status}`;
+}
+
+export type IntegrationDeliveryService = ReturnType<typeof createIntegrationDeliveryService>;
+
+export function createIntegrationDeliveryService(deps: IntegrationDeliveryServiceDeps) {
+  const { pool, clock, keyring, senderHmacSecret } = deps;
+  const shadow = deps.shadowMode === true;
+  const transport: PinnedHttpsTransport = shadow
+    ? createShadowIntegrationTransport({
+        ...(deps.shadowSinkUrl ? { sinkUrl: deps.shadowSinkUrl } : {}),
+        ...(deps.shadowFetch ? { fetchImpl: deps.shadowFetch } : {}),
+        ...(deps.shadowLog ? { log: deps.shadowLog } : {}),
+      })
+    : (deps.transportImpl ?? createPinnedHttpsTransport(deps.httpsRequestImpl));
+  const resolveHostIps = shadow
+    ? SHADOW_RESOLVE_HOST_IPS
+    : (deps.resolveHostIps ?? defaultResolveHostIps);
+  const timeoutMs = Math.min(
+    deps.timeoutMs ?? DEFAULT_INTEGRATION_TIMEOUT_MS,
+    INTEGRATION_LEASE_MS / 2,
+  );
+  const studioBaseUrl = deps.studioBaseUrl ?? null;
+  const handlers = { ...DEFAULT_HANDLERS, ...deps.handlers };
+
+  function run<T>(tenantId: string, fn: (db: Db) => Promise<T>) {
+    return withTenantTransaction(pool, tenantId, fn);
+  }
+
+  function connectionResult(statusCode: number | null, error: string | null): ConnectionTestResult {
+    return { ok: error === null, statusCode, error, shadow };
+  }
+
+  /** One HTTP call through the SSRF guard, a pinned public IP and the transport. */
+  async function send(call: DeliveryHttpCall): Promise<SendResult> {
+    const checked = validateHttpsMediaUrl(call.url);
+    if (!checked.ok) return { kind: "refused", error: `ssrf_rejected:${checked.reason}` };
+    const hostname = checked.url.hostname.replace(/^\[|\]$/g, "");
+    let ips: readonly string[];
+    try {
+      ips = await resolveHostIps(hostname);
+    } catch {
+      // A DNS failure is usually transient, so it is retried with backoff, not dead-lettered.
+      return { kind: "failed", error: "network_error" };
+    }
+    const pinnedIp = selectPinnedIp(ips);
+    if (!pinnedIp) return { kind: "refused", error: "ssrf_rejected:private_ip" };
+    try {
+      const { status } = await transport({
+        url: checked.url,
+        pinnedIp,
+        method: call.method,
+        headers: call.headers,
+        body: call.body,
+        timeoutMs,
+      });
+      return { kind: "status", status };
+    } catch (error) {
+      const name = error instanceof Error ? error.name : "";
+      const timedOut =
+        name === "TimeoutError" ||
+        name === "AbortError" ||
+        (error instanceof Error && error.message === "timeout");
+      return { kind: "failed", error: timedOut ? "timeout" : "network_error" };
+    }
+  }
+
+  function decryptOrNull(tenantId: string, purpose: "order_pii", sealed: store.SealedCredential) {
+    try {
+      return decryptTenantText(keyring, tenantId, purpose, sealed.keyId, sealed.ciphertext);
+    } catch {
+      return null;
+    }
+  }
+
+  async function isAddressSuppressed(
+    db: Db,
+    tenantId: string,
+    email: string,
+    hmac: {
+      readonly emailHmac: string | null;
+      readonly customerId: string | null;
+    },
+  ) {
+    const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, email);
+    return isSuppressedInDb(db, tenantId, hmac.emailHmac, hmac.customerId, senderHash);
+  }
+
+  /** The reviewer as a delivery may know them now, resolved like the coupon email. */
+  async function loadReviewSubject(
+    db: Db,
+    tenantId: string,
+    reviewId: string,
+  ): Promise<ReviewSubject | null> {
+    const { rows } = await db.query<{
+      state: string;
+      productId: string | null;
+      orderId: string | null;
+      customerId: string | null;
+      verifiedBuyer: boolean;
+    }>(
+      `select state, product_id as "productId", order_id as "orderId",
+         author_customer_id as "customerId",
+         app_verification_status = 'verified_buyer' as "verifiedBuyer"
+       from review where tenant_id = $1 and id = $2`,
+      [tenantId, reviewId],
+    );
+    const review = rows[0];
+    if (!review) return null;
+    const subject = { reviewId, ...review, erased: review.state === "erased" };
+    const none = { ...subject, email: null, suppressed: false };
+    if (subject.erased || !review.orderId) return none;
+    const order = await readRequestOrder(db, tenantId, review.orderId);
+    if (!order || order.revokedAt || !order.recipientEmailEnc || !order.recipientEmailEncKeyId) {
+      return none;
+    }
+    const email = decryptOrNull(tenantId, "order_pii", {
+      ciphertext: order.recipientEmailEnc,
+      keyId: order.recipientEmailEncKeyId,
+    });
+    if (!email || !isSingleEmailAddress(email)) return none;
+    if (await isAddressSuppressed(db, tenantId, email, order)) {
+      return { ...subject, email: null, suppressed: true };
+    }
+    return { ...subject, email, suppressed: false };
+  }
+
+  /** Reads live state and asks the action's handler for its call. Reads only. */
+  async function prepare(
+    tenantId: string,
+    row: store.ClaimedIntegrationDelivery,
+    handler: DeliveryHandler,
+    credential: string,
+    now: Date,
+  ): Promise<DeliveryPreparation> {
+    return run(tenantId, async (db) => {
+      let subjectEmail = row.subjectEmail
+        ? decryptOrNull(tenantId, "order_pii", row.subjectEmail)
+        : null;
+      if (
+        subjectEmail !== null &&
+        (!isSingleEmailAddress(subjectEmail) ||
+          (await isAddressSuppressed(db, tenantId, subjectEmail, {
+            emailHmac: null,
+            customerId: null,
+          })))
+      ) {
+        subjectEmail = null;
+      }
+      return handler({
+        db,
+        tenantId,
+        delivery: row,
+        credential,
+        subjectEmail,
+        now,
+        studioBaseUrl,
+        loadReviewSubject: (reviewId) => loadReviewSubject(db, tenantId, reviewId),
+      });
+    });
+  }
+
+  /** One claimed row to its outcome, or null when the lease cannot cover a send. */
+  async function attempt(
+    tenantId: string,
+    row: store.ClaimedIntegrationDelivery,
+  ): Promise<store.DeliveryOutcome | null> {
+    if (!row.connectorEnabled) return skipped("connector_disabled");
+    const handler = handlers[row.action];
+    if (!handler) return skipped("no_handler");
+    if (!row.credential) return skipped("credential_missing");
+    let credential: string;
+    try {
+      credential = decryptTenantText(
+        keyring,
+        tenantId,
+        INTEGRATION_CREDENTIAL_PURPOSE,
+        row.credential.keyId,
+        row.credential.ciphertext,
+      );
+    } catch {
+      return retryOrDeadLetter(row, null, "credential_unavailable", clock.now());
+    }
+
+    let prepared: DeliveryPreparation;
+    try {
+      prepared = await prepare(tenantId, row, handler, credential, clock.now());
+    } catch {
+      return retryOrDeadLetter(row, null, "handler_error", clock.now());
+    }
+    if (prepared.kind === "skip") return skipped(prepared.reason);
+    // Too little lease left to cover the timeout: leave the row for the next claim.
+    if (clock.now().getTime() + timeoutMs >= row.leaseUntil.getTime()) return null;
+
+    const sent = await send(prepared.call);
+    const now = clock.now();
+    switch (sent.kind) {
+      case "refused":
+        return { status: "dead_letter", statusCode: null, error: sent.error };
+      case "failed":
+        return retryOrDeadLetter(row, null, sent.error, now);
+      case "status": {
+        const { status } = sent;
+        if (status >= 200 && status < 300) return { status: "delivered", statusCode: status };
+        if (status >= 400 && status < 500 && !isRetryableStatus(status)) {
+          return { status: "dead_letter", statusCode: status, error: statusError(status) };
+        }
+        return retryOrDeadLetter(row, status, statusError(status), now);
+      }
+    }
+  }
+
+  /** The planned rows for one committed event, read in its own tenant transaction. */
+  async function planForEvent(
+    db: Db,
+    tenantId: string,
+    input: IntegrationEventInput,
+  ): Promise<number> {
+    const tenant = await readTenantStateWithGeneration(db, tenantId);
+    if (tenant?.state !== "active") return 0;
+    // Settings were parsed for their kind when saved, so the stored pair is correlated.
+    const connectors = (await store.listConnectors(db, tenantId))
+      .filter((connector) => connector.enabled)
+      .map(
+        ({ id, kind, enabled, settings }) =>
+          ({ id, kind, enabled, settings }) as PlannableConnector,
+      );
+    if (connectors.length === 0) return 0;
+
+    let event: IntegrationEvent;
+    if (input.kind === "review.published") {
+      const { rows } = await db.query<{ state: string; rating: number | null }>(
+        `select r.state, v.rating from review r
+         left join review_revision v on v.review_id = r.id and v.n = r.published_revision
+         where r.tenant_id = $1 and r.id = $2`,
+        [tenantId, input.reviewId],
+      );
+      const review = rows[0];
+      if (!review || review.state === "erased") return 0;
+      event = { ...input, publishedRating: review.state === "published" ? review.rating : null };
+    } else if (input.kind === "question.submitted") {
+      const { email: _email, ...question } = input;
+      event = question;
+    } else {
+      event = input;
+    }
+
+    const planned = planIntegrationDeliveries(event, connectors);
+    if (planned.length === 0) return 0;
+    const now = clock.now();
+    const email = input.kind === "question.submitted" ? (input.email ?? null) : null;
+    if (email === null || !isSingleEmailAddress(email)) {
+      return store.enqueueDeliveries(db, tenantId, planned, now);
+    }
+    // Only the Klaviyo rows need the asker's address; every other row is queued without it.
+    const klaviyo = planned.filter((row) => row.connectorKind === "klaviyo");
+    const others = planned.filter((row) => row.connectorKind !== "klaviyo");
+    const sealed =
+      klaviyo.length > 0 ? encryptTenantText(keyring, tenantId, "order_pii", email) : null;
+    return (
+      (await store.enqueueDeliveries(db, tenantId, klaviyo, now, sealed)) +
+      (await store.enqueueDeliveries(db, tenantId, others, now))
+    );
+  }
+
+  return {
+    async listConnectors(tenantId: string, actor: Actor): Promise<AdminIntegrationConnector[]> {
+      person(actor);
+      return (await run(tenantId, (db) => store.listConnectors(db, tenantId))).map(project);
+    },
+
+    /**
+     * Creates or replaces one connector. `credential`: absent keeps the stored one, null clears
+     * it, a string replaces it. The credential is sealed before the transaction and never
+     * returned.
+     */
+    async saveConnector(
+      tenantId: string,
+      rawKind: string,
+      rawBody: unknown,
+      actor: Actor,
+    ): Promise<AdminIntegrationConnector> {
+      requireLead(actor);
+      const kind = kindOrNotFound(rawKind);
+      if (!isRecord(rawBody)) throw new ReviewError("invalid_command", { field: "body" });
+      for (const key of Object.keys(rawBody)) {
+        if (!BODY_KEYS.has(key)) throw new ReviewError("invalid_command", { field: key });
+      }
+      if (typeof rawBody.enabled !== "boolean") {
+        throw new ReviewError("invalid_command", { field: "enabled" });
+      }
+      const enabled = rawBody.enabled;
+      const settings = parseIntegrationSettings(kind, rawBody.settings);
+      const raw = rawBody.credential;
+      let credential: store.CredentialChange;
+      if (raw === undefined) credential = { action: "keep" };
+      else if (raw === null) credential = { action: "clear" };
+      else if (isAcceptableIntegrationCredential(raw)) {
+        credential = {
+          action: "replace",
+          sealed: encryptTenantText(keyring, tenantId, INTEGRATION_CREDENTIAL_PURPOSE, raw),
+          secretRef: null,
+        };
+      } else throw new ReviewError("invalid_command", { field: "credential" });
+
+      const saved = await run(tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
+        await store.lockTenantConnectors(db, tenantId);
+        await assertTenantActive(db, tenantId);
+        return store.upsertConnector(
+          db,
+          tenantId,
+          { kind, enabled, settings, credential },
+          clock.now(),
+        );
+      });
+      return project(saved);
+    },
+
+    async deleteConnector(tenantId: string, rawKind: string, actor: Actor) {
+      requireLead(actor);
+      const kind = kindOrNotFound(rawKind);
+      const deleted = await run(tenantId, async (db) => {
+        await lockTenantConfig(db, tenantId);
+        await store.lockTenantConnectors(db, tenantId);
+        return store.deleteConnector(db, tenantId, kind);
+      });
+      if (!deleted) throw new ReviewError("not_found");
+      return { deleted: true as const, kind };
+    },
+
+    /** One live request with the stored settings and credential. Never returns a body. */
+    async testConnection(
+      tenantId: string,
+      rawKind: string,
+      actor: Actor,
+    ): Promise<ConnectionTestResult> {
+      requireLead(actor);
+      const kind = kindOrNotFound(rawKind);
+      const loaded = await run(tenantId, async (db) => ({
+        connector: await store.getConnector(db, tenantId, kind),
+        sealed: await store.getConnectorCredential(db, tenantId, kind),
+      }));
+      if (!loaded.connector) return connectionResult(null, "not_configured");
+      if (!loaded.sealed) return connectionResult(null, "credential_missing");
+      let credential: string;
+      try {
+        credential = decryptTenantText(
+          keyring,
+          tenantId,
+          INTEGRATION_CREDENTIAL_PURPOSE,
+          loaded.sealed.keyId,
+          loaded.sealed.ciphertext,
+        );
+      } catch {
+        return connectionResult(null, "credential_unavailable");
+      }
+      const build = TEST_CALLS[kind] as (
+        settings: IntegrationSettings,
+        credential: string,
+        now: Date,
+      ) => DeliveryHttpCall;
+      const sent = await send(build(loaded.connector.settings, credential, clock.now()));
+      if (sent.kind !== "status") return connectionResult(null, sent.error);
+      const ok = sent.status >= 200 && sent.status < 300;
+      return connectionResult(sent.status, ok ? null : statusError(sent.status));
+    },
+
+    async listDeliveries(
+      tenantId: string,
+      options: { readonly kind?: string; readonly limit?: number },
+      actor: Actor,
+    ) {
+      person(actor);
+      const limit = boundedInt(options.limit, 1, 200, 50);
+      const kind = options.kind ?? null;
+      if (kind !== null && !isIntegrationKind(kind)) {
+        throw new ReviewError("invalid_command", { field: "kind" });
+      }
+      return run(tenantId, (db) => store.listDeliveries(db, tenantId, { kind, limit }));
+    },
+
+    async listFlowActionRuns(tenantId: string, options: { readonly limit?: number }, actor: Actor) {
+      person(actor);
+      const limit = boundedInt(options.limit, 1, 200, 25);
+      return run(tenantId, (db) => store.listFlowActionRuns(db, tenantId, limit));
+    },
+
+    /**
+     * Post-commit: queues what the event's enabled connectors should hear. Resolves to zero for
+     * an inactive tenant, a vanished review or no connectors. Call it after the commit and do
+     * not await it on the request path; it rejects only on an infrastructure failure.
+     */
+    async enqueueForEvent(
+      tenantId: string,
+      event: IntegrationEventInput,
+    ): Promise<{ enqueued: number }> {
+      return { enqueued: await run(tenantId, (db) => planForEvent(db, tenantId, event)) };
+    },
+
+    async dispatchDue(
+      tenantId: string,
+      options: { readonly limit?: number } = {},
+    ): Promise<IntegrationDispatchReport> {
+      const totalLimit = boundedInt(
+        options.limit,
+        1,
+        MAX_INTEGRATION_DISPATCH_LIMIT,
+        DEFAULT_INTEGRATION_DISPATCH_LIMIT,
+      );
+      const report = { claimed: 0, delivered: 0, retried: 0, skipped: 0, deadLettered: 0 };
+      const counter = {
+        delivered: "delivered",
+        pending: "retried",
+        skipped: "skipped",
+        dead_letter: "deadLettered",
+      } as const;
+
+      while (report.claimed < totalLimit) {
+        const batchSize = Math.min(totalLimit - report.claimed, MAX_CLAIM_BATCH);
+        const claimedAt = clock.now();
+        const leaseUntil = new Date(claimedAt.getTime() + INTEGRATION_LEASE_MS);
+        const rows = await run(tenantId, (db) =>
+          store.claimDueDeliveries(db, tenantId, claimedAt, batchSize, leaseUntil),
+        );
+        if (rows.length === 0) break;
+        report.claimed += rows.length;
+
+        let cursor = 0;
+        const workers = Array.from(
+          { length: Math.min(DISPATCH_CONCURRENCY, rows.length) },
+          async () => {
+            while (true) {
+              const row = rows[cursor++];
+              if (!row) break;
+              const outcome = await attempt(tenantId, row);
+              if (outcome === null) continue;
+              const recorded = await run(tenantId, (db) =>
+                store.recordOutcome(db, tenantId, row.id, row.leaseUntil, outcome, clock.now()),
+              );
+              if (recorded) report[counter[outcome.status]] += 1;
+            }
+          },
+        );
+        const settled = await Promise.allSettled(workers);
+        const failure = settled.find((result) => result.status === "rejected");
+        if (failure) throw failure.reason;
+        if (rows.length < batchSize) break;
+      }
+      return report;
+    },
+  };
+}

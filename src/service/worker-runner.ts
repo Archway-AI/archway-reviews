@@ -5,6 +5,7 @@ import { withTenantTransaction } from "../store/db.ts";
 import { clearExpiredRecipientEmails } from "../store/requests.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
 import type { IncentiveAutomation, IncentiveService } from "./incentives.ts";
+import type { IntegrationDeliveryService } from "./integration-delivery.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
 import type { RetailSyndicationDeliveryService } from "./retail-syndication-delivery.ts";
@@ -20,6 +21,7 @@ export interface WorkerTickSummary {
   incentivesProcessed?: number;
   croRollupRows: number;
   outboundWebhooksAttempted?: number;
+  integrationDeliveriesClaimed?: number;
   retailSyndicationClaimed?: number;
   videoCleanupsProcessed?: number;
   recipientEmailsCleared?: number;
@@ -41,6 +43,7 @@ type Stage =
   | "mediaDeletion"
   | "tenantRedaction"
   | "outboundWebhooks"
+  | "integrationDeliveries"
   | "retailSyndication"
   | "videoCleanup"
   | "videoReconcile"
@@ -74,6 +77,8 @@ export interface ReviewsWorkerDeps {
    */
   readonly deleteHostGrant?: (tenantId: string) => Promise<boolean>;
   readonly outboundWebhooks?: Pick<OutboundWebhookService, "dispatchDueDeliveries">;
+  /** Klaviyo, helpdesk and loyalty deliveries, sent for active tenants only. */
+  readonly integrationDeliveries?: Pick<IntegrationDeliveryService, "dispatchDue">;
   readonly incentives?: Pick<IncentiveService, "retryPendingRevocations"> &
     Partial<Pick<IncentiveService, "eraseForReview">>;
   readonly retailSyndicationDelivery?: Pick<
@@ -239,6 +244,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       const {
         ratingSync,
         outboundWebhooks,
+        integrationDeliveries,
         incentives,
         retailSyndicationDelivery,
         videoProcessing,
@@ -267,6 +273,15 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
           if (res && res.claimed > 0) {
             summary.outboundWebhooksAttempted =
               (summary.outboundWebhooksAttempted ?? 0) + res.claimed;
+          }
+        }
+        if (integrationDeliveries) {
+          const res = await attempt("integrationDeliveries", () =>
+            integrationDeliveries.dispatchDue(id),
+          );
+          if (res && res.claimed > 0) {
+            summary.integrationDeliveriesClaimed =
+              (summary.integrationDeliveriesClaimed ?? 0) + res.claimed;
           }
         }
         if (videoProcessing?.reconcileQueuedUploads) {

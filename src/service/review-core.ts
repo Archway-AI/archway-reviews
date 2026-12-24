@@ -124,6 +124,10 @@ import {
   stopTenantDeliveries,
 } from "../store/webhooks-and-billing.ts";
 import {
+  deleteTenantIntegrations,
+  scrubDeliveriesForErasure as scrubIntegrationDeliveriesForErasure,
+} from "../store/ecosystem-integrations.ts";
+import {
   adminMediaBlobRef,
   queueRow,
   queueRows,
@@ -1084,6 +1088,8 @@ async function erase(
     review.id,
   ]);
   await scrubDeliveriesForErasure(db, review.tenantId, { reviewIds: [review.id] }, now);
+  // Stop queued Klaviyo and helpdesk sends now, not only at finalize.
+  await scrubIntegrationDeliveriesForErasure(db, review.tenantId, { reviewIds: [review.id] }, now);
 }
 
 const SHOPPER_SIGNAL_TABLES = [
@@ -1829,6 +1835,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           );
         }
         await scrubDeliveriesForErasure(db, tenantId, { reviewIds: [reviewId] }, now);
+        await scrubIntegrationDeliveriesForErasure(db, tenantId, { reviewIds: [reviewId] }, now);
         await writeTombstones(db, reviewId, now);
         const tenant = await db.query<{ redacting: boolean }>(
           "select redact_requested_at is not null as redacting from tenant where id = $1",
@@ -2116,6 +2123,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           await db.query("delete from outbound_webhook_delivery where tenant_id = $1", [tenantId]);
           await db.query("delete from outbound_webhook_endpoint where tenant_id = $1", [tenantId]);
         }
+        // Integration rows block no erasure: claims skip a redacting tenant and every outcome is
+        // fenced by its lease, so they go as soon as the reviews they point at are gone.
+        if (remaining.remainingReviews === 0) await deleteTenantIntegrations(db, tenantId);
         if (remaining.remainingReviews === 0 && remainingSyndicationRemovals === 0) {
           await db.query("delete from retail_syndication_delivery where tenant_id = $1", [
             tenantId,

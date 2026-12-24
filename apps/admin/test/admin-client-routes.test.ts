@@ -1283,6 +1283,13 @@ const EVERY_JSON_CALL = {
     c.createCustomQuestion({ kind: "single_choice", attributeKey: "k", label: "K", options: [] }),
   updateCustomQuestion: (c) => c.updateCustomQuestion("q", { enabled: true }),
   deleteCustomQuestion: (c) => c.deleteCustomQuestion("q"),
+  listIntegrations: (c) => c.listIntegrations(),
+  saveIntegration: (c) =>
+    c.saveIntegration("klaviyo", { enabled: true, settings: { syncProfileAttributes: true } }),
+  deleteIntegration: (c) => c.deleteIntegration("klaviyo"),
+  testIntegration: (c) => c.testIntegration("klaviyo"),
+  listIntegrationDeliveries: (c) => c.listIntegrationDeliveries(),
+  listFlowActionRuns: (c) => c.listFlowActionRuns(),
   getBillingSubscription: (c) => c.getBillingSubscription(),
   createBillingSubscription: (c) =>
     c.createBillingSubscription({
@@ -1318,14 +1325,13 @@ describe("R7 P2-06 empty successes never bypass validation", () => {
     expect(await failure(run, 200, {})).toMatchObject(invalid);
   });
 
-  it.each(JSON_CALLS.filter(([name]) => name !== "deleteOutboundWebhook"))(
-    "%s rejects HTTP 204",
-    async (_name, run) => {
-      const error = await failure(run, 204, null);
-      expect(error).toBeInstanceOf(ReviewsAdminApiError);
-      expect(error).toMatchObject({ status: 204, code: "invalid_response" });
-    },
-  );
+  it.each(
+    JSON_CALLS.filter(([name]) => name !== "deleteOutboundWebhook" && name !== "deleteIntegration"),
+  )("%s rejects HTTP 204", async (_name, run) => {
+    const error = await failure(run, 204, null);
+    expect(error).toBeInstanceOf(ReviewsAdminApiError);
+    expect(error).toMatchObject({ status: 204, code: "invalid_response" });
+  });
 
   it("lets only the void deleteOutboundWebhook resolve null for HTTP 204", async () => {
     expect(await harness(204, null).client.deleteOutboundWebhook("e1")).toBeNull();
