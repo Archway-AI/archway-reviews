@@ -17,6 +17,7 @@ import type { RequestService } from "../service/requests.ts";
 import type { RetailSyndicationDeliveryService } from "../service/retail-syndication-delivery.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import type { ShopAppSyncService } from "../service/shop-app-sync.ts";
+import { createStoreReviews } from "../service/store-reviews.ts";
 import type { SetupStatusService } from "../service/setup-status.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
@@ -53,6 +54,7 @@ import {
   publicReadRateGate,
   type SharedRateLimit,
 } from "./rate-limit.ts";
+import { createStoreReviewsHandler } from "./store-reviews.ts";
 import { createSyndicationFeedHandler } from "./syndication-feed.ts";
 import { createAdminWebhooksAndBillingHandler } from "./webhooks-and-billing.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
@@ -282,6 +284,16 @@ export function createReviewsAppHandler(
       ? { mediaCacheMaxAgeSec: deps.mediaCacheMaxAgeSec }
       : {}),
     videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
+  });
+  const storeReviews = createStoreReviewsHandler({
+    reads: publicReads,
+    storeReviews: createStoreReviews(deps.pool, deps.core, {
+      videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
+    }),
+    publicIpRateLimitPerMinute: deps.publicWriteIpRateLimitPerMinute ?? 30,
+    ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+    ...readLimited,
+    ...rateLimited,
   });
   const checkoutBlocks = createCheckoutBlocksHandler({
     cro: deps.cro,
@@ -579,6 +591,7 @@ export function createReviewsAppHandler(
     ) {
       return collection(request);
     }
+    if (/^\/v1\/[^/]+\/store-reviews$/.test(path)) return storeReviews(request);
     return publicRead(request);
   }
 

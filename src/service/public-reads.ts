@@ -56,13 +56,13 @@ export const DEFAULT_PAGE = 10;
 
 export class BadCursor extends Error {}
 
-function encodeCursor(row: PublicRow): string {
+export function encodeCursor(row: PublicRow): string {
   return Buffer.from(JSON.stringify({ t: row.submittedAt.toISOString(), id: row.id })).toString(
     "base64url",
   );
 }
 
-function decodeCursor(cursor: string): { submittedAt: Date; id: string } {
+export function decodeCursor(cursor: string): { submittedAt: Date; id: string } {
   try {
     const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as {
       t?: unknown;
@@ -121,7 +121,7 @@ function formatMedia(
   ];
 }
 
-function formatRow(
+export function formatRow(
   row: PublicRowWithExtras,
   mediaUrlFor: ((mediaId: string) => string) | undefined,
   videoProcessorConfigured: boolean,

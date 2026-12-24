@@ -126,6 +126,56 @@ export async function productPageBundle(
   };
 }
 
+export interface StoreRatingSummary extends RatingSummary {
+  readonly verifiedCount: number;
+}
+
+/** Published store reviews, newest first. Product reviews never appear. */
+export async function publishedStoreReviews(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  page: { limit: number; after?: { submittedAt: Date; id: string } | undefined },
+): Promise<PublicRowWithExtras[]> {
+  const { rows } = await db.query<PublicRowWithExtras>(
+    `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", v.rating, v.title, v.body,
+       r.author_display_name as "authorName", (r.app_verification_status = 'verified_buyer') as verified,
+       r.affiliation, r.incentive, r.language, r.submitted_at as "submittedAt",
+       rpl.replies, med.media
+     from review r
+     join review_revision v on v.review_id = r.id and v.n = r.published_revision
+     ${LATERAL_EXTRAS}
+     where r.tenant_id = $1 and r.state = 'published' and r.subject_kind = 'store'
+       and ($2::timestamptz is null or (r.submitted_at, r.id) < ($2::timestamptz, $3::uuid))
+     order by r.submitted_at desc, r.id desc limit $4`,
+    [tenantId, page.after?.submittedAt ?? null, page.after?.id ?? null, page.limit],
+  );
+  return rows;
+}
+
+/**
+ * Published store reviews only. `store_rating_summary` counts every published review, product
+ * ones included, so the store's own rating is counted here.
+ */
+export async function storeSummary(
+  db: Pick<Db, "query">,
+  tenantId: string,
+): Promise<StoreRatingSummary> {
+  const { rows } = await db.query<{ histogram: number[]; verified: number }>(
+    `select array[
+         count(*) filter (where published_rating = 1)::int,
+         count(*) filter (where published_rating = 2)::int,
+         count(*) filter (where published_rating = 3)::int,
+         count(*) filter (where published_rating = 4)::int,
+         count(*) filter (where published_rating = 5)::int
+       ] as histogram,
+       count(*) filter (where app_verification_status = 'verified_buyer')::int as verified
+     from review
+     where tenant_id = $1 and state = 'published' and subject_kind = 'store'`,
+    [tenantId],
+  );
+  return { ...summaryFromHistogram(rows[0]?.histogram), verifiedCount: rows[0]?.verified ?? 0 };
+}
+
 export async function publishedReview(
   db: Pick<Db, "query">,
   tenantId: string,
