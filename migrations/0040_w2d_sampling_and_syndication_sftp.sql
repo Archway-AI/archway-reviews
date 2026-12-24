@@ -23,7 +23,8 @@ create table public.sampling_campaign (
   tenant_id uuid not null references public.tenant (id),
   name text not null check (length(name) between 1 and 120),
   product_ids text[] not null check (cardinality(product_ids) between 1 and 50),
-  -- Shown beside every review the campaign collects. Linted for neutrality by the service.
+  -- Shown in the invitation email and on the review form, linted for neutrality. Every review
+  -- surface shows the fixed free-product disclosure from the review incentive.
   disclosure_text text not null check (length(disclosure_text) between 8 and 240),
   invite_delay_days int not null default 7 check (invite_delay_days between 0 and 60),
   status text not null check (status in ('draft', 'active', 'completed', 'cancelled')),

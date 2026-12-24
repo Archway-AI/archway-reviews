@@ -172,7 +172,8 @@ function classify(error: unknown): SftpTransportErrorCode {
   ) {
     return "host_key_rejected";
   }
-  if (/Permission denied/i.test(stderr)) return "auth_failed";
+  // "Permission denied (publickey)" is an SSH login refusal; a remote write refusal is not.
+  if (/Permission denied \(/i.test(stderr)) return "auth_failed";
   return "sftp_failed";
 }
 

@@ -249,7 +249,6 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
           if (sent && sent.invited > 0) {
             summary.samplingInvitesSent = (summary.samplingInvitesSent ?? 0) + sent.invited;
           }
-          await attempt("samplingRetention", () => sampling.scrubExpiredRecipients(id));
         }
       } else {
         if (redactPending && deps.core.processTenantRedaction) {
@@ -338,6 +337,9 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       if (incentives) {
         await attempt("incentiveRevocations", () => incentives.retryPendingRevocations(id));
       }
+      // Retention runs for every tenant, like request emails: an uninstalled tenant waiting for
+      // shop/redact must not keep sampling addresses past 90 days.
+      if (sampling) await attempt("samplingRetention", () => sampling.scrubExpiredRecipients(id));
       const now = deps.clock.now();
       const today = now.toISOString().slice(0, 10);
       if (emailsClearedOn.get(id) !== today) {

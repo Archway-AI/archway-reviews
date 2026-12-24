@@ -223,6 +223,7 @@ describe("OpenSSH sftp adapter", () => {
     ["Host key verification failed.", {}, "host_key_rejected"],
     ["WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", {}, "host_key_rejected"],
     ["archway@93.184.216.34: Permission denied (publickey).", {}, "auth_failed"],
+    ['remote open("/in/x.part"): Permission denied', {}, "sftp_failed"],
     ["", { killed: true, signal: "SIGTERM" }, "timeout"],
     ["Connection closed", {}, "sftp_failed"],
     ["", {}, "sftp_failed"],

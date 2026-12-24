@@ -413,6 +413,38 @@ describe("sampling retention, isolation and erasure", () => {
     expect((await state()).rows).toHaveLength(0);
   });
 
+  it("keeps a late-shipped address until its invite goes out", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 60);
+    await sampling.enrollRecipients(tenantId, campaign.id, [
+      { email: "late@example.com", productId: "prod-s" },
+    ]);
+    w.clock.advance(40 * DAY);
+    const [row] = await sampling.listRecipients(tenantId, campaign.id);
+    await sampling.markShipped(tenantId, campaign.id, [row!.id]);
+
+    // Day 100: 100 days after enrollment but only 60 after shipping.
+    w.clock.advance(60 * DAY);
+    expect(await sampling.scrubExpiredRecipients(tenantId)).toMatchObject({ scrubbed: 0 });
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ invited: 1 });
+    expect(mail.sent[0]?.toEmail).toBe("late@example.com");
+  });
+
+  it("refuses to ship a recipient whose address was scrubbed", async () => {
+    const { tenantId, sampling } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    await sampling.enrollRecipients(tenantId, campaign.id, [
+      { email: "never-shipped@example.com", productId: "prod-s" },
+    ]);
+    w.clock.advance(91 * DAY);
+    expect(await sampling.scrubExpiredRecipients(tenantId)).toMatchObject({ scrubbed: 1 });
+    const [row] = await sampling.listRecipients(tenantId, campaign.id);
+    expect(await sampling.markShipped(tenantId, campaign.id, [row!.id])).toEqual({
+      shipped: 0,
+      skipped: 1,
+    });
+  });
+
   it("keeps one tenant's campaigns and roster out of another's reads", async () => {
     const a = await setup();
     const b = await setup();

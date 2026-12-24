@@ -245,6 +245,7 @@ export async function shipRecipients(
        status = 'shipped', shipped_at = $4, invite_due_at = $5,
        shipment_reference = coalesce($6, shipment_reference), updated_at = $4
      where tenant_id = $1 and campaign_id = $2 and id = any($3::uuid[]) and status = 'enrolled'
+       and email_scrubbed_at is null
      returning id`,
     [
       tenantId,
@@ -492,7 +493,9 @@ export async function markSubmitted(
 
 /**
  * Scrubs the ciphertext of every recipient whose last event is older than `scrubBefore`, and
- * deletes every row enrolled before `deleteBefore`. Returns both counts.
+ * deletes every row enrolled before `deleteBefore`. Returns both counts. Shipping restarts the
+ * clock, and the invite delay (at most 60 days) is shorter than the 90-day scrub, so a shipped
+ * recipient is always invited before the address goes. A scrubbed recipient cannot be shipped.
  */
 export async function scrubExpired(
   db: Q,
@@ -510,7 +513,7 @@ export async function scrubExpired(
        email_enc = null, email_enc_key_id = null, email_scrubbed_at = $2, invite_due_at = null,
        updated_at = $2
      where tenant_id = $1 and email_scrubbed_at is null
-       and coalesce(submitted_at, opted_out_at, invited_at, enrolled_at) < $3`,
+       and coalesce(submitted_at, opted_out_at, invited_at, shipped_at, enrolled_at) < $3`,
     [tenantId, now, scrubBefore],
   );
   return { scrubbed: scrubbed.rowCount ?? 0, deleted: deleted.rowCount ?? 0 };
