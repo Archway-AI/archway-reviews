@@ -203,7 +203,10 @@ export async function deleteCustomQuestionsForTenant(db: Db, tenantId: string): 
   await db.query("delete from custom_question_definition where tenant_id = $1", [tenantId]);
 }
 
-/** The review the link's order wrote, locked for the answer write. Erased reviews never match. */
+/**
+ * The review the link's order wrote, locked for the answer write. Only pending and published
+ * reviews take answers; rejected, unpublished and erased ones never match.
+ */
 export async function lockOrderReview(
   db: Db,
   tenantId: string,
@@ -212,7 +215,7 @@ export async function lockOrderReview(
 ): Promise<{ productId: string | null } | undefined> {
   const { rows } = await db.query<{ productId: string | null }>(
     `select product_id as "productId" from review
-     where tenant_id = $1 and id = $2 and order_id = $3 and state <> 'erased'
+     where tenant_id = $1 and id = $2 and order_id = $3 and state in ('pending', 'published')
      for update`,
     [tenantId, reviewId, orderId],
   );

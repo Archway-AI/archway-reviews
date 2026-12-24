@@ -8,6 +8,8 @@ import {
   questionLimitReason,
   type CustomQuestionDefinition,
 } from "../../src/domain/custom-questions.ts";
+import { ReviewError } from "../../src/domain/errors.ts";
+import { validateReviewAttributes } from "../../src/domain/review-attributes.ts";
 
 const fit = {
   kind: "scale_1_5",
@@ -41,6 +43,13 @@ function issues(raw: unknown) {
   const parsed = parseCustomQuestionCreate(raw);
   return parsed.ok ? [] : parsed.error;
 }
+
+const longest = (seed: string, length: number) => seed.padEnd(length, "x");
+const row = (valueText: string, attributeKey = "fit") => [
+  { attributeKey, attributeLabel: "Fit", valueText },
+];
+const list = (...choices: string[]) => JSON.stringify(choices);
+const twenty = (letter: string) => letter.repeat(20);
 
 describe("parseCustomQuestionCreate", () => {
   it("fills the documented defaults", () => {
@@ -282,6 +291,64 @@ describe("parseAnswers", () => {
     expect(one({ used_for: "Gym" })).toEqual([
       { attributeKey: "used_for", code: "invalid_value_type" },
     ]);
+  });
+
+  it("stores only rows the admin attribute rule takes back unchanged, at every limit", () => {
+    // Quotes and backslashes double in JSON, so this multi_choice answer is far past 80 characters.
+    const options = ["a", "b", "c", "d", "e"].map((letter) => longest(`${letter}"\\`, 40));
+    const definitions = [
+      created({
+        ...fit,
+        attributeKey: longest("9-", 49),
+        label: longest("Fit ", 60),
+        lowLabel: longest("Low ", 36),
+        midLabel: longest("Mid ", 36),
+        highLabel: longest("High ", 36),
+      }),
+      created({ ...uses, attributeKey: "picks", options, maxSelections: 5 }),
+      created({ ...uses, attributeKey: "contact-ish", options: ["a@b", "c.com"] }),
+      created({ ...skin, options: [longest("Dry ", 40), "Oily"] }),
+    ];
+    for (const scaleAnswer of [1, 2, 3, 4, 5]) {
+      const parsed = parseAnswers(
+        definitions,
+        {
+          [longest("9-", 49)]: scaleAnswer,
+          picks: options,
+          "contact-ish": ["a@b", "c.com"],
+          "skin-type": longest("Dry ", 40),
+        },
+        0,
+      );
+      if (!parsed.ok) throw new Error(JSON.stringify(parsed.error));
+      expect(parsed.value.find((stored) => stored.attributeKey === "picks")?.valueText.length).toBe(
+        2 + 5 * 44 + 4,
+      );
+      expect(validateReviewAttributes(parsed.value)).toEqual(parsed.value);
+    }
+  });
+
+  it("admits no more than custom questions can store", () => {
+    expect(() =>
+      validateReviewAttributes(row(list(...["a", "b", "c", "d", "e"].map(twenty)))),
+    ).not.toThrow();
+    for (const valueText of [
+      "x".repeat(81),
+      list(...["a", "b", "c", "d", "e", "f"].map(twenty)),
+      list(twenty("a"), twenty("b"), twenty("c"), "d".repeat(41)),
+      list(twenty("a"), twenty("b"), twenty("c"), twenty("a"), twenty("e")),
+      ` ${list(...["a", "b", "c", "d", "e"].map(twenty))}`,
+      JSON.stringify(["a", "b", "c", "d", "e"].map(twenty), null, 1),
+      list(twenty("a"), twenty("b"), twenty("c"), "write to me at sam@example.com"),
+    ]) {
+      expect(() => validateReviewAttributes(row(valueText))).toThrow(ReviewError);
+    }
+    for (const key of ["Fit", "-fit", "_fit", "fit.size", "f".repeat(50)]) {
+      expect(() => validateReviewAttributes(row("Small", key))).toThrow(ReviewError);
+    }
+    expect(validateReviewAttributes(row("Small", "9-fit_rating"))).toEqual(
+      row("Small", "9-fit_rating"),
+    );
   });
 
   it("keeps the review at 10 rows, counting the rows a submit leaves alone", () => {

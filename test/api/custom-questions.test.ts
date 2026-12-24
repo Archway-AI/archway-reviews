@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { AdminAuthContext } from "../../src/api/admin-profile.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
 import { createReviewsMcpServer, type ReviewsMcpServer } from "../../src/api/mcp.ts";
+import { createAdminQaAndAiHandler } from "../../src/api/qa-and-ai.ts";
 import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
@@ -10,6 +11,7 @@ import { createCollectionService } from "../../src/service/collection.ts";
 import { createCustomQuestionService } from "../../src/service/custom-questions.ts";
 import { createGoogleFeedService } from "../../src/service/google-feed.ts";
 import { createImportService } from "../../src/service/importers.ts";
+import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createReplyService } from "../../src/service/replies.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
@@ -345,6 +347,128 @@ describe("custom questions over HTTP and MCP", () => {
     expect((await collect(otherToken, reviewId, { answers: { fit: 3 } })).status).toBe(404);
     expect((await collect(token, randomUUID(), { answers: { fit: 3 } })).status).toBe(404);
     expect((await collect(token, reviewId, null, "GET")).status).toBe(404);
+  });
+
+  async function storedRows(reviewId: string) {
+    const { rows } = await w.pool.query<{
+      attributeKey: string;
+      attributeLabel: string;
+      valueText: string;
+      numericScale: number | null;
+    }>(
+      `select attribute_key as "attributeKey", attribute_label as "attributeLabel",
+         value_text as "valueText", numeric_scale as "numericScale"
+       from review_attribute where review_id = $1 order by attribute_key`,
+      [reviewId],
+    );
+    return rows;
+  }
+
+  it("404s answers for an inactive tenant or a review that left pending and published", async () => {
+    const { id: tenantId } = await w.tenant();
+    await admin(tenantId, "lead", "POST", "", fit);
+    const token = await orderLink(tenantId, "ord-refused");
+    const unpublished = await publishedReview(tenantId, "ord-refused", 2);
+    await w.decide(
+      tenantId,
+      unpublished,
+      { action: "unpublish", reason: "unrelated", evidence: { kind: "span", quote: "walk" } },
+      lead,
+      `unpub-${unpublished}`,
+    );
+    const live = await publishedReview(tenantId, "ord-refused", 4);
+
+    const refusedState = await collect(token, unpublished, { answers: { fit: 3 } });
+    expect(refusedState.status).toBe(404);
+    expect(await refusedState.json()).toEqual({ error: "not_found" });
+
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+      tenantId,
+      w.clock.now(),
+    ]);
+    const uninstalled = await collect(token, live, { answers: { fit: 3 } });
+    expect(uninstalled.status).toBe(404);
+    expect(await uninstalled.json()).toEqual({ error: "not_found" });
+    expect(await storedRows(unpublished)).toEqual([]);
+    expect(await storedRows(live)).toEqual([]);
+  });
+
+  it("takes stored custom answers back through the admin attribute PUT unchanged", async () => {
+    const { id: tenantId } = await w.tenant();
+    // Quotes double in JSON, so the stored answer is longer than a plain value may be.
+    const uses = [
+      'Commuting "to work" daily',
+      'Weekend trips "away" by car',
+      'Long "rainy" walks with the dog',
+    ];
+    for (const question of [
+      { ...fit, attributeKey: "fit-feel" },
+      {
+        kind: "profile_attribute",
+        attributeKey: "skin-type",
+        label: "Skin type",
+        options: ["Dry", "Combination"],
+      },
+      {
+        kind: "multi_choice",
+        attributeKey: "used-for",
+        label: "Used for",
+        options: [...uses, "Gym"],
+      },
+    ]) {
+      expect((await admin(tenantId, "lead", "POST", "", question)).status).toBe(201);
+    }
+    const token = await orderLink(tenantId, "ord-roundtrip");
+    const reviewId = await publishedReview(tenantId, "ord-roundtrip", 5);
+    const answered = await collect(token, reviewId, {
+      answers: { "fit-feel": 4, "skin-type": "combination", "used-for": uses },
+    });
+    expect(answered.status).toBe(200);
+
+    const before = await storedRows(reviewId);
+    expect(before).toEqual([
+      {
+        attributeKey: "fit-feel",
+        attributeLabel: "Fit",
+        valueText: "True to Size – Runs Large",
+        numericScale: 4,
+      },
+      {
+        attributeKey: "skin-type",
+        attributeLabel: "Skin type",
+        valueText: "Combination",
+        numericScale: null,
+      },
+      {
+        attributeKey: "used-for",
+        attributeLabel: "Used for",
+        valueText: JSON.stringify(uses),
+        numericScale: null,
+      },
+    ]);
+    expect(JSON.stringify(uses).length).toBeGreaterThan(80);
+
+    const attributes = before.map(({ numericScale, ...row }) =>
+      numericScale === null ? row : { ...row, numericScale },
+    );
+    const qaAdmin = createAdminQaAndAiHandler({
+      qaAndAi: createQaAndAiService({ pool: w.pool, keyring, clock: w.clock }),
+      authenticate: testAuth,
+    });
+    const put = await qaAdmin(
+      new Request(`${BASE}/v1/admin/reviews/${reviewId}/attributes`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-test-tenant": tenantId,
+          "x-test-auth": "lead",
+        },
+        body: JSON.stringify({ attributes }),
+      }),
+    );
+    expect(put.status).toBe(200);
+    expect(await put.json()).toEqual(attributes);
+    expect(await storedRows(reviewId)).toEqual(before);
   });
 
   it("exposes two read tools over MCP only when the service is wired", async () => {

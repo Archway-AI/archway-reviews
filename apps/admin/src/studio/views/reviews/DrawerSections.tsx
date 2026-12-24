@@ -1,6 +1,7 @@
 import { Badge, Button, Checkbox, Switch } from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
 import {
+  isChoiceList,
   REVIEW_ATTRIBUTE_LIMITS,
   validateReviewAttributes,
 } from "../../../../../../src/domain/review-attributes.ts";
@@ -711,7 +712,7 @@ export function attributeRowsIssue(rows: readonly AttributeRow[]): string | null
   const seen = new Set<string>();
   for (const row of rows) {
     if (!REVIEW_ATTRIBUTE_LIMITS.keyPattern.test(row.key)) {
-      return "Keys start with a lowercase letter and use only lowercase letters, numbers, and underscores.";
+      return "Keys start with a lowercase letter or number and use only lowercase letters, numbers, hyphens, and underscores.";
     }
     if (seen.has(row.key)) return "Each key can be used once.";
     seen.add(row.key);
@@ -723,7 +724,7 @@ export function attributeRowsIssue(rows: readonly AttributeRow[]): string | null
     if (label.length > REVIEW_ATTRIBUTE_LIMITS.maxLabelLength) {
       return `Labels can be at most ${REVIEW_ATTRIBUTE_LIMITS.maxLabelLength} characters.`;
     }
-    if (value.length > REVIEW_ATTRIBUTE_LIMITS.maxValueLength) {
+    if (value.length > REVIEW_ATTRIBUTE_LIMITS.maxValueLength && !isChoiceList(value)) {
       return `Values can be at most ${REVIEW_ATTRIBUTE_LIMITS.maxValueLength} characters.`;
     }
   }

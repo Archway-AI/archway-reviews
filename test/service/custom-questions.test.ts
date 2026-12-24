@@ -402,6 +402,66 @@ describe("custom question service", () => {
       ).rejects.toMatchObject({ code: "actor_not_allowed" });
     });
 
+    it("takes answers on pending and published reviews only, and writes nothing on the others", async () => {
+      const tenantId = await tenantWithQuestions();
+      const token = await seedOrder(tenantId, "ord-states");
+      const answers = { "skin-type": "Dry" };
+      const evidence = { kind: "span", quote: "tea" } as const;
+
+      const pending = await orderReview(tenantId, "ord-states");
+      const published = await orderReview(tenantId, "ord-states", { publish: true });
+      const rejected = await orderReview(tenantId, "ord-states");
+      await w.decide(
+        tenantId,
+        rejected,
+        { action: "reject", reason: "unrelated", evidence },
+        lead,
+        `r-${rejected}`,
+      );
+      const unpublished = await orderReview(tenantId, "ord-states", { publish: true });
+      await w.decide(
+        tenantId,
+        unpublished,
+        { action: "unpublish", reason: "unrelated", evidence },
+        lead,
+        `u-${unpublished}`,
+      );
+      const erased = await orderReview(tenantId, "ord-states");
+      await w.core.eraseReview(tenantId, erased);
+
+      for (const reviewId of [rejected, unpublished, erased]) {
+        await expect(
+          questions.submitAnswersByToken(token, reviewId, answers),
+        ).rejects.toMatchObject({ code: "not_found" });
+        expect(await storedAttributes(reviewId)).toEqual([]);
+      }
+      for (const reviewId of [pending, published]) {
+        await expect(
+          questions.submitAnswersByToken(token, reviewId, answers),
+        ).resolves.toMatchObject({ attributes: [{ attributeKey: "skin-type", valueText: "Dry" }] });
+        expect(await storedAttributes(reviewId)).toEqual([
+          { key: "skin-type", value: "Dry", scale: null },
+        ]);
+      }
+    });
+
+    it("refuses an uninstalled tenant and a tenant awaiting redaction, and writes nothing", async () => {
+      for (const redact of [false, true]) {
+        const tenantId = await tenantWithQuestions();
+        const token = await seedOrder(tenantId, `ord-gone-${redact}`);
+        const reviewId = await orderReview(tenantId, `ord-gone-${redact}`, { publish: true });
+        await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+          tenantId,
+          w.clock.now(),
+        ]);
+        if (redact) expect(await w.core.requestTenantRedaction(tenantId)).toBe(true);
+        await expect(
+          questions.submitAnswersByToken(token, reviewId, { "skin-type": "Dry" }),
+        ).rejects.toMatchObject({ code: "not_found" });
+        expect(await storedAttributes(reviewId)).toEqual([]);
+      }
+    });
+
     it("replaces the question keys and keeps every other key, within 10 rows", async () => {
       const tenantId = await tenantWithQuestions();
       const token = await seedOrder(tenantId, "ord-replace");

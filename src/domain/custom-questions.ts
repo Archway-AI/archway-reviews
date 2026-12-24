@@ -1,6 +1,7 @@
 import { findForbiddenSignals, isRecord } from "./policy.ts";
 import { err, ok, type Result } from "./result.ts";
 import {
+  choiceListText,
   containsEmail,
   REVIEW_ATTRIBUTE_LIMITS,
   type ReviewAttribute,
@@ -20,17 +21,22 @@ export const CUSTOM_QUESTION_KINDS = [
 export type CustomQuestionKind = (typeof CUSTOM_QUESTION_KINDS)[number];
 export type CustomQuestionScope = "store" | "products";
 
+/**
+ * The key, label and choice limits come from `REVIEW_ATTRIBUTE_LIMITS`, so every answer stored is
+ * a row the admin attribute PUT takes back unchanged. A scale answer stores at most two scale
+ * labels joined by " – ", 75 characters, within `maxValueLength`.
+ */
 export const CUSTOM_QUESTION_LIMITS = {
   maxEnabled: 25,
   maxTotal: 100,
-  keyPattern: /^[a-z0-9][a-z0-9_-]{0,48}$/,
-  maxLabel: 60,
+  keyPattern: REVIEW_ATTRIBUTE_LIMITS.keyPattern,
+  maxLabel: REVIEW_ATTRIBUTE_LIMITS.maxLabelLength,
   maxHelpText: 200,
   maxScaleLabel: 36,
   minOptions: 2,
   maxOptions: 12,
-  maxOption: 40,
-  maxSelections: 5,
+  maxOption: REVIEW_ATTRIBUTE_LIMITS.maxChoiceLength,
+  maxSelections: REVIEW_ATTRIBUTE_LIMITS.maxChoices,
   maxSortOrder: 10_000,
   maxProductIds: 500,
   maxProductId: 512,
@@ -462,7 +468,7 @@ function readAnswer(
         picked.add(option);
       }
       const inOrder = question.options.filter((option) => picked.has(option));
-      return { ...stored, valueText: JSON.stringify(inOrder) };
+      return { ...stored, valueText: choiceListText(inOrder) };
     }
   }
 }
