@@ -8,6 +8,11 @@
   enums and integers. They are still escaped, and a CSS var is written only when its name
   starts `--ar-` and its value holds none of `;`, `(`, `)`, `{`, `}`. The stylesheet that reads
   the vars is in reviews-core.liquid.
+  Progressive enhancement: the server-rendered section and its JSON-LD sit inside <archway-reviews>. Until
+  the app embed loads archway-reviews.js, the shopper sees this HTML. After it loads, the element replaces
+  it with the interactive widget and keeps the JSON-LD. The element reads the public key and API origin
+  from the app embed's #archway-reviews-config script. We never set `jsonld` here: the SSR prints it.
+  An empty product stays visible while the write-a-review form is on, so the first review can be written.
 {% endcomment %}
 {%- assign payload = product.metafields['$app:archway_reviews'].widget_data.value -%}
 
@@ -44,12 +49,27 @@
 {%- assign has_content = has_reviews -%}
 {%- if block.settings.show_qa != false and published_questions != blank -%}{%- assign has_content = true -%}{%- endif -%}
 {%- assign render_block = true -%}
-{%- if has_content == false and block.settings.hide_when_empty != false and request.design_mode != true -%}{%- assign render_block = false -%}{%- endif -%}
+{%- if has_content == false and block.settings.hide_when_empty != false and block.settings.show_write_review == false and request.design_mode != true -%}{%- assign render_block = false -%}{%- endif -%}
 
 {%- if render_block -%}
   {%- assign default_heading = 'reviews.heading' | t -%}
   {%- assign heading = block.settings.heading | default: default_heading -%}
 
+  <archway-reviews
+    product-id="{{ product.id | escape }}"
+    product-name="{{ product.title | escape }}"
+    product-url="{{ product.url | escape }}"
+    theme="{{ block.settings.theme_mode | escape }}"
+    star-style="{{ block.settings.star_style | escape }}"
+    show-histogram="{{ block.settings.show_histogram | escape }}"
+    show-ai-summary="{{ block.settings.show_ai_summary | escape }}"
+    show-attributes="{{ block.settings.show_attributes | escape }}"
+    show-qa="{{ block.settings.show_qa | escape }}"
+    show-media-strip="{{ block.settings.show_media_strip | escape }}"
+    show-write-review="{{ block.settings.show_write_review | escape }}"
+    show-group="{{ block.settings.show_group | escape }}"
+    page-size="{{ block.settings.page_size | default: 10 | escape }}"
+  >
   <section
     class="archway-reviews-section"
     id="archway-reviews"
@@ -347,6 +367,7 @@
       </script>
     {%- endif -%}
   {%- endif -%}
+  </archway-reviews>
 {%- endif -%}
 
 {% schema %}
@@ -399,9 +420,59 @@
     },
     {
       "type": "checkbox",
+      "id": "show_media_strip",
+      "label": "t:settings.show_media_strip.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_write_review",
+      "label": "t:settings.show_write_review.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_group",
+      "label": "t:settings.show_group.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
       "id": "hide_when_empty",
       "label": "t:settings.hide_when_empty.label",
+      "info": "t:settings.hide_when_empty.info",
       "default": true
+    },
+    {
+      "type": "range",
+      "id": "page_size",
+      "label": "t:settings.page_size.label",
+      "min": 3,
+      "max": 30,
+      "step": 1,
+      "default": 10
+    },
+    {
+      "type": "select",
+      "id": "theme_mode",
+      "label": "t:settings.theme_mode.label",
+      "options": [
+        { "value": "light", "label": "t:settings.theme_mode.options__1.label" },
+        { "value": "dark", "label": "t:settings.theme_mode.options__2.label" },
+        { "value": "auto", "label": "t:settings.theme_mode.options__3.label" }
+      ],
+      "default": "light"
+    },
+    {
+      "type": "select",
+      "id": "star_style",
+      "label": "t:settings.star_style.label",
+      "options": [
+        { "value": "star", "label": "t:settings.star_style.options__1.label" },
+        { "value": "heart", "label": "t:settings.star_style.options__2.label" },
+        { "value": "circle", "label": "t:settings.star_style.options__3.label" }
+      ],
+      "default": "star"
     }
   ]
 }

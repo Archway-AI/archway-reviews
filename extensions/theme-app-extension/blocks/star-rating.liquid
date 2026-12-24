@@ -10,11 +10,24 @@
 {%- endcapture -%}
 {%- assign hide_empty = false -%}
 {%- if block.settings.hide_when_empty != false and request.design_mode != true -%}{%- assign hide_empty = true -%}{%- endif -%}
+{%- comment -%}
+  Progressive enhancement: the server-rendered stars sit inside <archway-star-badge>. It already has the
+  rating and count, so it makes no network call; it only redraws them with the shopper's star style and
+  theme once archway-reviews.js loads. Without the script, the SSR stars stay as they are.
+{%- endcomment -%}
+{%- assign badge_align = block.settings.alignment | default: 'left' -%}
+{%- assign badge_justify = 'flex-start' -%}
+{%- if badge_align == 'center' -%}{%- assign badge_justify = 'center' -%}{%- elsif badge_align == 'right' -%}{%- assign badge_justify = 'flex-end' -%}{%- endif -%}
+{%- capture badge_common -%}
+  product-id="{{ product.id | escape }}" hide-empty="{{ block.settings.hide_when_empty | escape }}" show-count="{{ block.settings.show_count | escape }}" show-value="{{ block.settings.show_rating_value | escape }}" theme="{{ block.settings.theme_mode | escape }}" star-style="{{ block.settings.star_style | escape }}" style="display: flex; justify-content: {{ badge_justify | escape }}; text-align: {{ badge_align | escape }};"
+{%- endcapture -%}
 {% if rating_count > 0 and rating_obj %}
   {% assign scale_max = rating_obj.scale_max | default: 5 | round %}
   {% assign filled_stars = rating_obj.rating | round %}
   {%- assign label_rating = rating_obj.rating | plus: 0 -%}
   {%- assign label_scale = rating_obj.scale_max | default: 5 | plus: 0 -%}
+  {%- assign badge_rating = rating_obj.rating | times: 5.0 | divided_by: label_scale | round: 2 -%}
+  <archway-star-badge {{ badge_common }} rating="{{ badge_rating | escape }}" count="{{ rating_count | escape }}">
   <div class="archway-star-rating" data-rating="{{ rating_obj.rating | escape }}" data-count="{{ rating_count | escape }}" style="{{ star_style }}" {{ block.shopify_attributes }}>
     <span class="archway-stars" aria-label="{{ 'star_rating.stars_label' | t: rating: label_rating, scale: label_scale }}">
       {%- for star in (1..scale_max) -%}
@@ -24,10 +37,13 @@
     {% if block.settings.show_rating_value != false %}<span class="archway-rating-value">{{ rating_obj.rating | escape }}</span>{% endif %}
     {% if block.settings.show_count != false %}<span class="archway-rating-count">({{ 'reviews.count' | t: count: rating_count }})</span>{% endif %}
   </div>
+  </archway-star-badge>
 {% elsif hide_empty == false %}
+  <archway-star-badge {{ badge_common }}>
   <div class="archway-star-rating" data-count="0" style="{{ star_style }}" {{ block.shopify_attributes }}>
     <span class="archway-rating-count">{{ 'star_rating.no_reviews' | t }}</span>
   </div>
+  </archway-star-badge>
 {% endif %}
 
 {% schema %}
@@ -58,6 +74,39 @@
       "id": "hide_when_empty",
       "label": "t:settings.hide_when_empty.label",
       "default": true
+    },
+    {
+      "type": "select",
+      "id": "alignment",
+      "label": "t:settings.alignment.label",
+      "options": [
+        { "value": "left", "label": "t:settings.alignment.options__1.label" },
+        { "value": "center", "label": "t:settings.alignment.options__2.label" },
+        { "value": "right", "label": "t:settings.alignment.options__3.label" }
+      ],
+      "default": "left"
+    },
+    {
+      "type": "select",
+      "id": "theme_mode",
+      "label": "t:settings.theme_mode.label",
+      "options": [
+        { "value": "light", "label": "t:settings.theme_mode.options__1.label" },
+        { "value": "dark", "label": "t:settings.theme_mode.options__2.label" },
+        { "value": "auto", "label": "t:settings.theme_mode.options__3.label" }
+      ],
+      "default": "light"
+    },
+    {
+      "type": "select",
+      "id": "star_style",
+      "label": "t:settings.star_style.label",
+      "options": [
+        { "value": "star", "label": "t:settings.star_style.options__1.label" },
+        { "value": "heart", "label": "t:settings.star_style.options__2.label" },
+        { "value": "circle", "label": "t:settings.star_style.options__3.label" }
+      ],
+      "default": "star"
     }
   ]
 }

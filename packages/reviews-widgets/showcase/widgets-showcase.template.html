@@ -1,0 +1,749 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Archway Reviews widgets showcase</title>
+    <!--
+      Generated page. Edit packages/reviews-widgets/showcase/widgets-showcase.template.html, then run
+      `pnpm --filter @archwayai/reviews-widgets build`. The widget bundle and the demo data are inlined,
+      and all API calls go to an in-memory mock, so this page works from file:// with no network.
+    -->
+    <style>
+      :root {
+        --page-bg: #f6f3ec;
+        --page-surface: #fffdf8;
+        --page-ink: #1d2b2a;
+        --page-muted: #5d6b69;
+        --page-line: #ddd7c9;
+        --page-accent: #0f6b62;
+        color-scheme: light;
+      }
+      html[data-theme="dark"] {
+        --page-bg: #111918;
+        --page-surface: #172321;
+        --page-ink: #eaf1ef;
+        --page-muted: #98aaa6;
+        --page-line: #2b3b38;
+        --page-accent: #52c2b2;
+        color-scheme: dark;
+      }
+      @media (prefers-color-scheme: dark) {
+        html[data-theme="auto"] {
+          --page-bg: #111918;
+          --page-surface: #172321;
+          --page-ink: #eaf1ef;
+          --page-muted: #98aaa6;
+          --page-line: #2b3b38;
+          --page-accent: #52c2b2;
+          color-scheme: dark;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--page-bg);
+        color: var(--page-ink);
+        font:
+          16px/1.55 system-ui,
+          -apple-system,
+          "Segoe UI",
+          Roboto,
+          sans-serif;
+      }
+      a {
+        color: var(--page-accent);
+      }
+      h1,
+      h2,
+      h3 {
+        line-height: 1.2;
+        margin: 0;
+      }
+
+      /* ---- Page chrome (not part of the widgets) ---- */
+      .bar {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        background: color-mix(in srgb, var(--page-bg) 92%, transparent);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--page-line);
+      }
+      .bar-inner,
+      main,
+      footer {
+        width: min(1120px, 100% - 2rem);
+        margin-inline: auto;
+      }
+      .bar-inner {
+        display: grid;
+        gap: 0.75rem;
+        padding: 0.9rem 0;
+      }
+      .brand {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0.25rem 0.75rem;
+      }
+      .brand h1 {
+        font-size: 1.25rem;
+        letter-spacing: -0.01em;
+      }
+      .brand p {
+        margin: 0;
+        color: var(--page-muted);
+        font-size: 0.9rem;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.6rem 1.25rem;
+        font-size: 0.875rem;
+      }
+      .control {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+      }
+      .control > span {
+        color: var(--page-muted);
+      }
+      .seg {
+        display: inline-flex;
+        border: 1px solid var(--page-line);
+        border-radius: 999px;
+        overflow: hidden;
+        background: var(--page-surface);
+      }
+      .seg button {
+        border: 0;
+        background: transparent;
+        color: var(--page-ink);
+        padding: 0.35rem 0.8rem;
+        font: inherit;
+        cursor: pointer;
+      }
+      .seg button[aria-pressed="true"] {
+        background: var(--page-accent);
+        color: var(--page-bg);
+      }
+      .controls input[type="color"] {
+        width: 2rem;
+        height: 2rem;
+        padding: 0;
+        border: 1px solid var(--page-line);
+        border-radius: 50%;
+        background: none;
+        cursor: pointer;
+      }
+      .controls select {
+        font: inherit;
+        padding: 0.3rem 0.5rem;
+        border-radius: 8px;
+        border: 1px solid var(--page-line);
+        background: var(--page-surface);
+        color: var(--page-ink);
+      }
+      .link-btn {
+        font: inherit;
+        border: 0;
+        background: none;
+        color: var(--page-accent);
+        text-decoration: underline;
+        cursor: pointer;
+        padding: 0;
+      }
+
+      main {
+        display: grid;
+        gap: 3.5rem;
+        padding: 2rem 0 4rem;
+      }
+      .section-head {
+        display: grid;
+        gap: 0.35rem;
+        margin-bottom: 1.1rem;
+      }
+      .section-head h2 {
+        font-size: clamp(1.35rem, 1.1rem + 1vw, 1.8rem);
+        letter-spacing: -0.015em;
+      }
+      .section-head p {
+        margin: 0;
+        color: var(--page-muted);
+        max-width: 62ch;
+      }
+      .tag {
+        justify-self: start;
+        font:
+          600 0.72rem/1 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
+        color: var(--page-accent);
+        border: 1px solid var(--page-accent);
+        border-radius: 999px;
+        padding: 0.3rem 0.6rem;
+      }
+
+      /* Collection grid */
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+        gap: 1rem;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .card {
+        display: grid;
+        gap: 0.5rem;
+        padding: 0.6rem 0.6rem 0.8rem;
+        border: 1px solid var(--page-line);
+        border-radius: 14px;
+        background: var(--page-surface);
+      }
+      .swatch {
+        aspect-ratio: 4 / 3;
+        border-radius: 10px;
+        background:
+          radial-gradient(circle at 30% 30%, hsl(var(--h) 80% 88% / 0.9), transparent 55%),
+          linear-gradient(135deg, hsl(var(--h) 55% 52%), hsl(calc(var(--h) + 40) 60% 36%));
+      }
+      .card h3 {
+        font-size: 0.95rem;
+      }
+      .callout {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem 1rem;
+        margin-top: 1rem;
+        padding: 0.7rem 0.9rem;
+        border-radius: 12px;
+        border: 1px dashed var(--page-accent);
+        font-size: 0.9rem;
+      }
+      .callout strong {
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Product page */
+      .pdp-top {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.6rem 1rem;
+        margin-bottom: 1rem;
+      }
+      .pdp-top h3 {
+        font-size: 1.25rem;
+      }
+      .ssr {
+        padding: 1rem;
+        border: 1px solid var(--page-line);
+        border-radius: 12px;
+        background: var(--page-surface);
+      }
+      .ssr h2 {
+        font-size: 1.2rem;
+        margin-bottom: 0.4rem;
+      }
+      .ssr article {
+        padding-top: 0.6rem;
+        margin-top: 0.6rem;
+        border-top: 1px solid var(--page-line);
+      }
+      .ssr p {
+        margin: 0.2rem 0;
+      }
+      .pill-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+      }
+      .open-lightbox {
+        font: inherit;
+        font-weight: 600;
+        padding: 0.65rem 1.2rem;
+        border-radius: 999px;
+        border: 1px solid var(--page-accent);
+        background: var(--page-accent);
+        color: var(--page-bg);
+        cursor: pointer;
+      }
+
+      footer {
+        padding: 0 0 3rem;
+        color: var(--page-muted);
+        font-size: 0.85rem;
+      }
+      #call-log {
+        margin: 0.5rem 0 0;
+        padding: 0.8rem;
+        max-height: 11rem;
+        overflow: auto;
+        border-radius: 10px;
+        border: 1px solid var(--page-line);
+        background: var(--page-surface);
+        font:
+          0.78rem/1.5 ui-monospace,
+          SFMono-Regular,
+          Menlo,
+          monospace;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      @media (max-width: 520px) {
+        .controls {
+          gap: 0.5rem 0.9rem;
+        }
+        main {
+          gap: 2.5rem;
+        }
+      }
+    </style>
+
+    <!--
+      HOSTILE HOST STYLESHEET (on purpose). These rules fight the widgets from the outside. They apply
+      to plain elements inside the widget zones (the .zone wrappers) while the "Hostile host styles"
+      box is ticked. Widgets live in shadow roots, so their buttons, inputs, headings and layout must
+      not change. The server-rendered fallback is ordinary light DOM, so it does get mangled until the
+      element upgrades. Only inherited properties, such as the font, cross into a widget, and the
+      --ar-* tokens override those.
+    -->
+    <style id="hostile-host-styles">
+      main.hostile
+        .zone
+        :where(
+          button,
+          input,
+          select,
+          textarea,
+          h1,
+          h2,
+          h3,
+          h4,
+          p,
+          li,
+          span,
+          a,
+          div,
+          article,
+          section
+        ) {
+        font-family: Georgia, "Times New Roman", serif;
+      }
+      main.hostile .zone :where(button, [role="button"]) {
+        background: red !important;
+        color: yellow !important;
+        border: 3px dotted lime !important;
+        border-radius: 0 !important;
+      }
+      main.hostile .zone :where(h1, h2, h3, h4, p, article) {
+        text-transform: uppercase !important;
+        letter-spacing: 0.08em !important;
+        color: hotpink !important;
+        margin: 0 0 12px 24px !important;
+      }
+    </style>
+  </head>
+
+  <body>
+    <header class="bar">
+      <div class="bar-inner">
+        <div class="brand">
+          <h1>Archway Reviews widgets</h1>
+          <p>Seven shadow-DOM elements, one script, demo data only.</p>
+        </div>
+        <div class="controls" role="group" aria-label="Demo controls">
+          <div class="control">
+            <span id="theme-label">Theme</span>
+            <div class="seg" role="group" aria-labelledby="theme-label">
+              <button type="button" data-theme-choice="light" aria-pressed="true">Light</button>
+              <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+              <button type="button" data-theme-choice="auto" aria-pressed="false">Auto</button>
+            </div>
+          </div>
+          <label class="control"
+            ><span>Accent</span><input id="pick-accent" type="color" value="#0f6b62"
+          /></label>
+          <label class="control"
+            ><span>Stars</span><input id="pick-star" type="color" value="#f5a623"
+          /></label>
+          <label class="control"
+            ><span>Shape</span>
+            <select id="pick-shape">
+              <option value="star">Star</option>
+              <option value="heart">Heart</option>
+              <option value="circle">Circle</option>
+            </select></label
+          >
+          <label class="control"
+            ><span>Font</span>
+            <select id="pick-font">
+              <option value="">Inherit from page</option>
+              <option value="system-ui, sans-serif">System sans</option>
+              <option value="ui-monospace, Menlo, monospace">Monospace</option>
+            </select></label
+          >
+          <label class="control"
+            ><input id="toggle-hostile" type="checkbox" checked /><span
+              >Hostile host styles</span
+            ></label
+          >
+          <button type="button" class="link-btn" id="reset">Reset</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="hostile" id="main">
+      <section aria-labelledby="h-grid">
+        <div class="section-head">
+          <span class="tag">&lt;archway-star-badge&gt;</span>
+          <h2 id="h-grid">Collection grid</h2>
+          <p>
+            Twelve badges with no rating attributes. They ask for their numbers together, so the
+            whole grid costs one request.
+          </p>
+        </div>
+        <div class="zone"><ul class="grid" id="grid"></ul></div>
+        <div class="callout" role="status">
+          <span>Ratings batch requests: <strong id="batch-count">0</strong></span>
+          <span>Total API calls: <strong id="call-count">0</strong></span>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-pdp">
+        <div class="section-head">
+          <span class="tag">&lt;archway-reviews&gt;</span>
+          <h2 id="h-pdp">Product page</h2>
+          <p>
+            The reviews list upgrades in place. The server-rendered block below shows first, and the
+            element replaces it once it loads. Sort, filter, search, vote and ask a question.
+          </p>
+        </div>
+        <div class="pill-row" role="group" aria-label="Demo product" id="product-pills"></div>
+        <div class="pdp-top">
+          <h3 id="pdp-title">Dewdrop Barrier Serum</h3>
+          <archway-star-badge
+            id="pdp-badge"
+            product-id="8101"
+            rating="3.9"
+            count="10"
+            href="#pdp"
+          ></archway-star-badge>
+        </div>
+        <div id="pdp" class="zone">
+          <archway-reviews
+            id="pdp-reviews"
+            product-id="8101"
+            product-name="Dewdrop Barrier Serum"
+            product-url="/products/dewdrop-barrier-serum"
+            page-size="5"
+            jsonld
+          >
+            <section class="ssr">
+              <h2>Customer reviews</h2>
+              <p>3.9 out of 5 stars, 10 reviews. This block is server-rendered HTML.</p>
+              <article>
+                <p><strong>Marisol T.</strong> gave 5 out of 5 stars: My dry patches are gone</p>
+                <p>
+                  Two weeks in and the flaky spots around my nose have settled. It sinks in fast and
+                  layers well under sunscreen.
+                </p>
+              </article>
+              <article>
+                <p><strong>Beatrix</strong> gave 2 out of 5 stars: Broke me out</p>
+                <p>
+                  I got small bumps along my jaw after ten days. I stopped using it and they cleared
+                  up.
+                </p>
+              </article>
+            </section>
+          </archway-reviews>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-carousel">
+        <div class="section-head">
+          <span class="tag">&lt;archway-reviews-carousel&gt;</span>
+          <h2 id="h-carousel">Carousel</h2>
+          <p>Swipe, scroll or use the arrow keys. Cards open their photos in the lightbox.</p>
+        </div>
+        <div class="zone">
+          <archway-reviews-carousel
+            product-id="8102"
+            per-view="3"
+            limit="10"
+            heading="What hoodie buyers say"
+          ></archway-reviews-carousel>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-ugc">
+        <div class="section-head">
+          <span class="tag">&lt;archway-ugc-gallery&gt;</span>
+          <h2 id="h-ugc">Customer photo gallery</h2>
+          <p>Photos and videos from reviews across the shop, in a masonry layout.</p>
+        </div>
+        <div class="zone">
+          <archway-ugc-gallery
+            scope="all"
+            limit="8"
+            columns="4"
+            layout="masonry"
+            heading="Seen in the wild"
+          ></archway-ugc-gallery>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-all">
+        <div class="section-head">
+          <span class="tag">&lt;archway-all-reviews&gt;</span>
+          <h2 id="h-all">All reviews</h2>
+          <p>Shop reviews and product reviews together, with their own filters.</p>
+        </div>
+        <div class="zone">
+          <archway-all-reviews
+            page-size="5"
+            scope="all"
+            heading="Every review from our customers"
+          ></archway-all-reviews>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-lb">
+        <div class="section-head">
+          <span class="tag">&lt;archway-media-lightbox&gt;</span>
+          <h2 id="h-lb">Lightbox</h2>
+          <p>
+            The other widgets open it for you. You can also open it from your own code with
+            <code>window.ArchwayReviews.openLightbox(items, index)</code>. This button does it for
+            every demo photo and video.
+          </p>
+        </div>
+        <button type="button" class="open-lightbox" id="open-lightbox">Open the lightbox</button>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        <code>&lt;archway-floating-tab&gt;</code> is pinned to the right edge of this page. All
+        reviews, names and photos are invented for the demo.
+      </p>
+      <details>
+        <summary>API calls to the mock server</summary>
+        <pre id="call-log" aria-live="off">No calls yet.</pre>
+      </details>
+    </footer>
+
+    <archway-floating-tab position="right" label="Reviews" product-id="8101"></archway-floating-tab>
+
+    <script>
+      /* ARCHWAY_SHOWCASE_BUNDLE */
+    </script>
+    <script>
+      (function () {
+        var TAGS =
+          "archway-star-badge, archway-reviews, archway-reviews-carousel, archway-ugc-gallery, archway-floating-tab, archway-all-reviews, archway-media-lightbox";
+        var root = document.documentElement;
+        var PRODUCTS = [
+          {
+            id: "8101",
+            name: "Dewdrop Barrier Serum",
+            url: "/products/dewdrop-barrier-serum",
+            rating: "3.9",
+            count: "10",
+          },
+          {
+            id: "8102",
+            name: "Fieldnote Heavy Hoodie",
+            url: "/products/fieldnote-heavy-hoodie",
+            rating: "3.8",
+            count: "10",
+          },
+          {
+            id: "8103",
+            name: "Lantern Hour Soy Candle",
+            url: "/products/lantern-hour-soy-candle",
+            rating: "3.8",
+            count: "9",
+          },
+        ];
+        var GRID = [
+          "Marlow tote",
+          "Oak desk tray",
+          "Linen throw",
+          "Ceramic pour-over",
+          "Field notebook",
+          "Wool socks",
+          "Brass bookmark",
+          "Tea sampler",
+          "Canvas apron",
+          "Glass carafe",
+          "Beeswax wraps",
+          "Pocket lamp",
+        ];
+
+        function each(selector, fn) {
+          Array.prototype.forEach.call(document.querySelectorAll(selector), fn);
+        }
+
+        // Collection grid: badges with only a product id.
+        var grid = document.getElementById("grid");
+        GRID.forEach(function (name, i) {
+          var li = document.createElement("li");
+          li.className = "card";
+          var swatch = document.createElement("div");
+          swatch.className = "swatch";
+          swatch.style.setProperty("--h", String((i * 31 + 12) % 360));
+          var title = document.createElement("h3");
+          title.textContent = name;
+          var badge = document.createElement("archway-star-badge");
+          badge.setAttribute("product-id", String(9001 + i));
+          badge.setAttribute("hide-empty", "false");
+          li.append(swatch, title, badge);
+          grid.append(li);
+        });
+
+        // Theme.
+        function setTheme(mode) {
+          root.setAttribute("data-theme", mode);
+          each(TAGS, function (el) {
+            el.setAttribute("theme", mode);
+          });
+          each("[data-theme-choice]", function (btn) {
+            btn.setAttribute(
+              "aria-pressed",
+              String(btn.getAttribute("data-theme-choice") === mode),
+            );
+          });
+        }
+        each("[data-theme-choice]", function (btn) {
+          btn.addEventListener("click", function () {
+            setTheme(btn.getAttribute("data-theme-choice"));
+          });
+        });
+
+        // Design tokens on :root.
+        function token(name, value) {
+          if (value) root.style.setProperty(name, value);
+          else root.style.removeProperty(name);
+        }
+        var accent = document.getElementById("pick-accent");
+        var star = document.getElementById("pick-star");
+        accent.addEventListener("input", function () {
+          token("--ar-accent", accent.value);
+        });
+        star.addEventListener("input", function () {
+          token("--ar-star-color", star.value);
+        });
+        var shape = document.getElementById("pick-shape");
+        function setShape(value) {
+          each(TAGS, function (el) {
+            el.setAttribute("star-style", value);
+          });
+        }
+        shape.addEventListener("change", function () {
+          setShape(shape.value);
+        });
+        var font = document.getElementById("pick-font");
+        font.addEventListener("change", function () {
+          token("--ar-font-family", font.value);
+        });
+        var hostile = document.getElementById("toggle-hostile");
+        var main = document.getElementById("main");
+        hostile.addEventListener("change", function () {
+          main.classList.toggle("hostile", hostile.checked);
+        });
+        document.getElementById("reset").addEventListener("click", function () {
+          ["--ar-accent", "--ar-star-color", "--ar-font-family"].forEach(function (n) {
+            token(n, "");
+          });
+          accent.value = "#0f6b62";
+          star.value = "#f5a623";
+          font.value = "";
+          shape.value = "star";
+          setShape("star");
+          setTheme("light");
+          hostile.checked = true;
+          main.classList.add("hostile");
+        });
+
+        // Product picker: rebuilds the reviews element so each product starts clean.
+        var pills = document.getElementById("product-pills");
+        function showProduct(product) {
+          document.getElementById("pdp-title").textContent = product.name;
+          var badge = document.getElementById("pdp-badge");
+          badge.setAttribute("product-id", product.id);
+          badge.setAttribute("rating", product.rating);
+          badge.setAttribute("count", product.count);
+          var holder = document.getElementById("pdp");
+          var next = document.createElement("archway-reviews");
+          next.setAttribute("product-id", product.id);
+          next.setAttribute("product-name", product.name);
+          next.setAttribute("product-url", product.url);
+          next.setAttribute("page-size", "5");
+          next.setAttribute("jsonld", "");
+          next.setAttribute("theme", root.getAttribute("data-theme"));
+          next.setAttribute("star-style", shape.value);
+          holder.replaceChildren(next);
+          each("[data-product]", function (btn) {
+            btn.setAttribute(
+              "aria-pressed",
+              String(btn.getAttribute("data-product") === product.id),
+            );
+          });
+        }
+        PRODUCTS.forEach(function (product, i) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "link-btn";
+          btn.setAttribute("data-product", product.id);
+          btn.setAttribute("aria-pressed", String(i === 0));
+          btn.textContent = product.name;
+          btn.addEventListener("click", function () {
+            showProduct(product);
+          });
+          pills.append(btn);
+        });
+
+        document.getElementById("open-lightbox").addEventListener("click", function () {
+          if (window.__archwayShowcase) window.__archwayShowcase.openLightbox(0);
+        });
+
+        // Live view of the mock API traffic.
+        var log = document.getElementById("call-log");
+        function refreshCalls() {
+          var mock = window.__archwayMock;
+          if (!mock) return;
+          var calls = mock.calls;
+          document.getElementById("call-count").textContent = String(calls.length);
+          document.getElementById("batch-count").textContent = String(
+            calls.filter(function (c) {
+              return c.path.indexOf("/ratings-batch") !== -1;
+            }).length,
+          );
+          log.textContent =
+            calls
+              .slice(-40)
+              .map(function (c) {
+                var query = c.search.toString();
+                return c.method + " " + c.path + (query ? "?" + query : "");
+              })
+              .join("\n") || "No calls yet.";
+        }
+        setInterval(refreshCalls, 400);
+        refreshCalls();
+      })();
+    </script>
+  </body>
+</html>

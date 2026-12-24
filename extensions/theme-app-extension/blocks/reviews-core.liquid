@@ -1,11 +1,16 @@
 {% comment %}
-  Archway Reviews — App Embed Core (shared stylesheet)
-  Every rule is scoped under `.archway-reviews-*`, `.archway-star*`, `.archway-histogram*`,
-  `.archway-media-strip` or `.archway-reviews-tab`. No element-only or global selectors.
-  Block colors come from `--archway-star-color` and `--archway-accent-color`, which each block sets
-  on its own element. The Studio theme sets the `--ar-*` vars on the reviews section. For the auto
-  color scheme, the dark palette from `payload.config.theme.autoDarkCssVars` applies under
-  prefers-color-scheme: dark. `!important` lets it win over the inline light vars.
+  Archway Reviews — App Embed Core (shared stylesheet, widget script and page config)
+  Every rule in the first style tag is scoped under `.archway-reviews-*`, `.archway-star-rating`,
+  `.archway-reviews-section` or one of the seven `archway-*` custom element tags. No other
+  element-only or global selectors.
+  Colors for the server-rendered HTML come from `--archway-star-color` and `--archway-accent-color`,
+  which each block sets on its own element, then from the Studio theme's `--ar-*` vars on the reviews
+  section. For the auto color scheme, the dark palette from `payload.config.theme.autoDarkCssVars`
+  applies under prefers-color-scheme: dark; `!important` lets it win over the inline light vars.
+  Colors for the upgraded widgets come from the `--ar-*` tokens in the second style tag.
+  The script upgrades the blocks into shadow-DOM custom elements. Without it, the server-rendered HTML
+  stays. Merchant values go into the JSON config through `| json` plus the `<` / `>` guard, as in
+  reviews.liquid.
 {% endcomment %}
 <style>
   .archway-star-rating { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.9rem; }
@@ -135,6 +140,11 @@
   .archway-reviews-tab[data-position="left"] {
     left: 0; border-radius: 0 var(--ar-radius, 8px) var(--ar-radius, 8px) 0; transform: translateY(-50%);
   }
+
+  archway-reviews:not(:defined),
+  archway-reviews-carousel:not(:defined),
+  archway-ugc-gallery:not(:defined),
+  archway-all-reviews:not(:defined) { display: block; }
 </style>
 {% if product %}
   {% assign archway_dark_vars = product.metafields['$app:archway_reviews'].widget_data.value.config.theme.autoDarkCssVars %}
@@ -156,10 +166,179 @@
   {% endif %}
 {% endif %}
 
+{%- comment -%}json_lt and json_gt are the JSON escapes for "<" and ">", written as a backslash, "u", then the hex digits.{%- endcomment -%}
+{%- capture json_lt %}\u{{ '003c' }}{% endcapture -%}
+{%- capture json_gt %}\u{{ '003e' }}{% endcapture -%}
+{%- assign api_origin = block.settings.api_origin | strip | default: 'https://api.reviews.archwayai.com' -%}
+{%- assign tab_label = block.settings.floating_tab_label | strip | default: 'Reviews' -%}
+
+<style>
+  archway-star-badge,
+  archway-reviews,
+  archway-reviews-carousel,
+  archway-ugc-gallery,
+  archway-floating-tab,
+  archway-all-reviews,
+  archway-media-lightbox {
+    --ar-accent: {{ block.settings.accent_color | escape }};
+    --ar-star-color: {{ block.settings.star_color | escape }};
+    --ar-radius: {{ block.settings.radius | default: 10 | escape }}px;
+    {%- if block.settings.font_family != blank %}
+    --ar-font-family: {{ block.settings.font_family | escape }};
+    {%- endif %}
+    {%- if block.settings.custom_colors %}
+    --ar-star-empty: {{ block.settings.star_empty_color | escape }};
+    --ar-bg: {{ block.settings.background_color | escape }};
+    --ar-surface: {{ block.settings.surface_color | escape }};
+    --ar-border: {{ block.settings.border_color | escape }};
+    --ar-text: {{ block.settings.text_color | escape }};
+    --ar-muted: {{ block.settings.muted_color | escape }};
+    {%- endif %}
+  }
+</style>
+
+{%- if block.settings.public_key != blank -%}
+<script type="application/json" id="archway-reviews-config">
+  {
+    "publicKey": {{ block.settings.public_key | strip | json | replace: '<', json_lt | replace: '>', json_gt }},
+    "apiOrigin": {{ api_origin | json | replace: '<', json_lt | replace: '>', json_gt }},
+    "theme": {{ block.settings.theme_mode | json | replace: '<', json_lt | replace: '>', json_gt }}
+    {%- if block.settings.floating_tab_enabled -%},
+    "floatingTab": {
+      "position": {{ block.settings.floating_tab_position | json | replace: '<', json_lt | replace: '>', json_gt }},
+      "label": {{ tab_label | json | replace: '<', json_lt | replace: '>', json_gt }}
+    }
+    {%- endif %}
+  }
+</script>
+{%- endif -%}
+<script src="{{ 'archway-reviews.js' | asset_url }}" defer></script>
+
 {% schema %}
 {
   "name": "t:names.core",
   "target": "head",
-  "settings": []
+  "settings": [
+    { "type": "header", "content": "t:settings.header_connection.content" },
+    {
+      "type": "text",
+      "id": "public_key",
+      "label": "t:settings.public_key.label",
+      "info": "t:settings.public_key.info"
+    },
+    {
+      "type": "text",
+      "id": "api_origin",
+      "label": "t:settings.api_origin.label",
+      "info": "t:settings.api_origin.info",
+      "default": "https://api.reviews.archwayai.com"
+    },
+    { "type": "header", "content": "t:settings.header_appearance.content" },
+    {
+      "type": "select",
+      "id": "theme_mode",
+      "label": "t:settings.theme_mode.label",
+      "options": [
+        { "value": "light", "label": "t:settings.theme_mode.options__1.label" },
+        { "value": "dark", "label": "t:settings.theme_mode.options__2.label" },
+        { "value": "auto", "label": "t:settings.theme_mode.options__3.label" }
+      ],
+      "default": "light"
+    },
+    {
+      "type": "text",
+      "id": "font_family",
+      "label": "t:settings.font_family.label",
+      "info": "t:settings.font_family.info"
+    },
+    {
+      "type": "color",
+      "id": "accent_color",
+      "label": "t:settings.accent_color.label",
+      "default": "#2c6ecb"
+    },
+    {
+      "type": "color",
+      "id": "star_color",
+      "label": "t:settings.star_color.label",
+      "default": "#f5a623"
+    },
+    {
+      "type": "range",
+      "id": "radius",
+      "label": "t:settings.radius.label",
+      "min": 0,
+      "max": 24,
+      "step": 1,
+      "unit": "px",
+      "default": 10
+    },
+    {
+      "type": "checkbox",
+      "id": "custom_colors",
+      "label": "t:settings.custom_colors.label",
+      "info": "t:settings.custom_colors.info",
+      "default": false
+    },
+    {
+      "type": "color",
+      "id": "star_empty_color",
+      "label": "t:settings.star_empty_color.label",
+      "default": "#d9d9de"
+    },
+    {
+      "type": "color",
+      "id": "background_color",
+      "label": "t:settings.background_color.label",
+      "default": "#ffffff"
+    },
+    {
+      "type": "color",
+      "id": "surface_color",
+      "label": "t:settings.surface_color.label",
+      "default": "#f6f6f8"
+    },
+    {
+      "type": "color",
+      "id": "border_color",
+      "label": "t:settings.border_color.label",
+      "default": "#e3e3e8"
+    },
+    {
+      "type": "color",
+      "id": "text_color",
+      "label": "t:settings.text_color.label",
+      "default": "#1c1c21"
+    },
+    {
+      "type": "color",
+      "id": "muted_color",
+      "label": "t:settings.muted_color.label",
+      "default": "#5f6170"
+    },
+    { "type": "header", "content": "t:settings.header_floating_tab.content" },
+    {
+      "type": "checkbox",
+      "id": "floating_tab_enabled",
+      "label": "t:settings.floating_tab_enabled.label",
+      "default": false
+    },
+    {
+      "type": "select",
+      "id": "floating_tab_position",
+      "label": "t:settings.floating_tab_position.label",
+      "options": [
+        { "value": "right", "label": "t:settings.floating_tab_position.options__1.label" },
+        { "value": "left", "label": "t:settings.floating_tab_position.options__2.label" }
+      ],
+      "default": "right"
+    },
+    {
+      "type": "text",
+      "id": "floating_tab_label",
+      "label": "t:settings.floating_tab_label.label",
+      "default": "Reviews"
+    }
+  ]
 }
 {% endschema %}

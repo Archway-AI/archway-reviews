@@ -1,0 +1,191 @@
+// Safe DOM builders. Text always goes through text nodes and attributes through setAttribute, so
+// no review field can ever become markup. URL attributes pass `safeUrl` first. Nothing in the
+// elements uses innerHTML.
+
+import type { StarShape } from "./types.ts";
+
+export type Child = Node | string | number | null | undefined | false | readonly Child[];
+type AttrValue = string | number | boolean | null | undefined;
+type Listener = (event: Event) => void;
+export type Attrs = Readonly<Record<string, AttrValue | Listener>>;
+
+const URL_ATTRS = new Set(["src", "href", "poster"]);
+
+/**
+ * Allows https URLs and same-origin paths everywhere, plus `data:image/*` for `<img src>` and
+ * `poster` (an image never runs script). Returns null for anything else.
+ */
+export function safeUrl(
+  url: string | null | undefined,
+  kind: "media" | "image" | "link",
+): string | null {
+  if (!url || /[\\\p{Cc}\s]/u.test(url)) return null;
+  if (url.startsWith("/") && !url.startsWith("//")) return url;
+  if (kind === "image" && /^data:image\/(?:png|jpe?g|webp|gif|avif|svg\+xml)[;,]/i.test(url)) {
+    return url;
+  }
+  if (!/^https:\/\/[^/]/i.test(url)) return null;
+  // `URL.canParse` needs Safari 17 / Chrome 120, so ask the constructor instead.
+  try {
+    return new URL(url).protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+export function append(parent: Node, child: Child): void {
+  if (child === null || child === undefined || child === false) return;
+  if (Array.isArray(child)) {
+    for (const item of child as readonly Child[]) append(parent, item);
+  } else if (typeof child === "string" || typeof child === "number") {
+    parent.appendChild(document.createTextNode(String(child)));
+  } else {
+    parent.appendChild(child as Node);
+  }
+}
+
+function setAttrs(el: Element, attrs: Attrs | null | undefined): void {
+  if (!attrs) return;
+  for (const [name, value] of Object.entries(attrs)) {
+    if (typeof value === "function") {
+      el.addEventListener(name.slice(2).toLowerCase(), value);
+    } else if (value === true) {
+      el.setAttribute(name, "");
+    } else if (value !== false && value !== null && value !== undefined) {
+      const text = String(value);
+      if (URL_ATTRS.has(name)) {
+        const kind =
+          name === "href"
+            ? "link"
+            : el.localName === "img" || name === "poster"
+              ? "image"
+              : "media";
+        const url = safeUrl(text, kind);
+        if (url !== null) el.setAttribute(name, url);
+      } else {
+        el.setAttribute(name, text);
+      }
+    }
+  }
+}
+
+/** `h("p", { class: "x", onClick }, "text", child)`. Keys starting with `on` add listeners. */
+export function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs?: Attrs | null,
+  ...children: Child[]
+): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  setAttrs(el, attrs);
+  for (const child of children) append(el, child);
+  return el;
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+export function svg(
+  tag: string,
+  attrs: Readonly<Record<string, string>>,
+  ...children: Element[]
+): SVGElement {
+  const el = document.createElementNS(SVG_NS, tag) as SVGElement;
+  for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
+  for (const child of children) el.appendChild(child);
+  return el;
+}
+
+const SHAPES: Readonly<Record<StarShape, string>> = {
+  star: "M12 2.6l2.9 6.1 6.6.8-4.9 4.6 1.3 6.6L12 17.4l-5.9 3.3 1.3-6.6-4.9-4.6 6.6-.8z",
+  heart:
+    "M12 20.7l-1.3-1.2C5.6 14.9 2.4 12 2.4 8.4 2.4 5.6 4.6 3.4 7.3 3.4c1.8 0 3.6.9 4.7 2.3 1.1-1.4 2.9-2.3 4.7-2.3 2.7 0 4.9 2.2 4.9 5 0 3.6-3.2 6.5-8.3 11.1z",
+  circle: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18z",
+};
+
+/** `flip` is `ar-flip` (mirror) or `ar-turn` (180°), so one path serves both directions. */
+export function icon(path: string, size = 16, flip = ""): SVGElement {
+  return svg(
+    "svg",
+    {
+      viewBox: "0 0 24 24",
+      width: String(size),
+      height: String(size),
+      "aria-hidden": "true",
+      focusable: "false",
+      ...(flip ? { class: flip } : {}),
+    },
+    svg("path", { d: path, fill: "currentColor" }),
+  );
+}
+
+export const ICONS = {
+  chevronLeft: "M15.4 5.4L14 4l-8 8 8 8 1.4-1.4L8.8 12z",
+  close:
+    "M18.3 7.1l-1.4-1.4L12 10.6 7.1 5.7 5.7 7.1l4.9 4.9-4.9 4.9 1.4 1.4 4.9-4.9 4.9 4.9 1.4-1.4-4.9-4.9z",
+  thumbUp:
+    "M2 21h3V9H2zm20-11a2 2 0 0 0-2-2h-6.3l1-4.6v-.3c0-.4-.2-.8-.4-1.1L13.2 1 6.6 7.6c-.4.4-.6.9-.6 1.4V19a2 2 0 0 0 2 2h9c.8 0 1.5-.5 1.8-1.2l3-7.1c.1-.2.2-.5.2-.7z",
+  play: "M8 5v14l11-7z",
+  check: "M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z",
+} as const;
+
+/**
+ * Visual rating: five empty shapes with a filled copy clipped to `value / 5` on top. The wrapper
+ * carries the accessible label; the shapes are hidden from assistive tech.
+ */
+export function stars(
+  value: number | null,
+  options: { size?: number; shape?: StarShape } = {},
+): HTMLSpanElement {
+  const size = options.size ?? 16;
+  const shape = SHAPES[options.shape ?? "star"];
+  const rating = value === null ? 0 : Math.min(5, Math.max(0, value));
+  const row = (cls: string) =>
+    h(
+      "span",
+      { class: cls, "aria-hidden": "true" },
+      [1, 2, 3, 4, 5].map(() => icon(shape, size)),
+    );
+  const fill = row("ar-stars-fill");
+  fill.style.width = `${(rating / 5) * 100}%`;
+  return h(
+    "span",
+    {
+      class: "ar-stars",
+      part: "stars",
+      role: "img",
+      "aria-label": `${rating.toFixed(rating % 1 ? 1 : 0)} out of 5 stars`,
+    },
+    row("ar-stars-empty"),
+    fill,
+  );
+}
+
+export function formatDate(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString("en-US", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+/**
+ * Keeps Tab inside a modal. From the last node (or with nothing focused) Tab wraps to the first;
+ * Shift+Tab does the reverse.
+ */
+export function wrapTab(
+  event: KeyboardEvent,
+  nodes: readonly HTMLElement[],
+  active: Element | null,
+): void {
+  const edge = nodes[event.shiftKey ? 0 : nodes.length - 1];
+  if (edge && (!active || active === edge)) {
+    event.preventDefault();
+    nodes[event.shiftKey ? nodes.length - 1 : 0]?.focus();
+  }
+}
+
+export function plural(n: number, one: string, other: string): string {
+  return `${n.toLocaleString("en-US")} ${n === 1 ? one : other}`;
+}

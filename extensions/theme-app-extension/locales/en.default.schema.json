@@ -2,12 +2,60 @@
   "names": {
     "reviews": "Archway Product Reviews",
     "star_rating": "Archway Star Rating",
-    "core": "Archway Reviews Core"
+    "core": "Archway Reviews Core",
+    "reviews_carousel": "Archway Reviews Carousel",
+    "ugc_gallery": "Archway Photo Gallery",
+    "all_reviews": "Archway All Reviews"
   },
   "settings": {
+    "header_connection": {
+      "content": "Connection"
+    },
+    "header_appearance": {
+      "content": "Appearance"
+    },
+    "header_floating_tab": {
+      "content": "Floating reviews tab"
+    },
+    "public_key": {
+      "label": "Public key",
+      "info": "Find it in Archway under Settings, then Storefront. The widgets stay as plain HTML until you add it."
+    },
+    "api_origin": {
+      "label": "API origin",
+      "info": "Leave the default unless Archway support tells you otherwise."
+    },
     "heading": {
       "label": "Heading",
       "info": "Leave blank to use the default heading."
+    },
+    "theme_mode": {
+      "label": "Color mode",
+      "options__1": {
+        "label": "Light"
+      },
+      "options__2": {
+        "label": "Dark"
+      },
+      "options__3": {
+        "label": "Match the shopper's device"
+      }
+    },
+    "star_style": {
+      "label": "Rating shape",
+      "options__1": {
+        "label": "Stars"
+      },
+      "options__2": {
+        "label": "Hearts"
+      },
+      "options__3": {
+        "label": "Circles"
+      }
+    },
+    "font_family": {
+      "label": "Font family",
+      "info": "A CSS font stack, for example Georgia, serif. Leave blank to use your theme's font."
     },
     "star_color": {
       "label": "Star color"
@@ -15,6 +63,46 @@
     "accent_color": {
       "label": "Accent color",
       "info": "Used for badges, theme pills and answer highlights."
+    },
+    "radius": {
+      "label": "Corner radius"
+    },
+    "custom_colors": {
+      "label": "Use the custom colors below",
+      "info": "Off keeps the built-in light and dark palettes."
+    },
+    "star_empty_color": {
+      "label": "Empty star color"
+    },
+    "background_color": {
+      "label": "Background color"
+    },
+    "surface_color": {
+      "label": "Surface color"
+    },
+    "border_color": {
+      "label": "Border color"
+    },
+    "text_color": {
+      "label": "Text color"
+    },
+    "muted_color": {
+      "label": "Secondary text color"
+    },
+    "floating_tab_enabled": {
+      "label": "Show the floating reviews tab"
+    },
+    "floating_tab_position": {
+      "label": "Tab position",
+      "options__1": {
+        "label": "Right edge"
+      },
+      "options__2": {
+        "label": "Left edge"
+      }
+    },
+    "floating_tab_label": {
+      "label": "Tab label"
     },
     "show_ai_summary": {
       "label": "Show AI review summary"
@@ -28,6 +116,18 @@
     "show_histogram": {
       "label": "Show rating breakdown"
     },
+    "show_media_strip": {
+      "label": "Show the photo and video strip"
+    },
+    "show_write_review": {
+      "label": "Show the write a review form"
+    },
+    "show_group": {
+      "label": "Show reviews from related products"
+    },
+    "page_size": {
+      "label": "Reviews per page"
+    },
     "show_rating_value": {
       "label": "Show average rating number"
     },
@@ -35,7 +135,53 @@
       "label": "Show review count"
     },
     "hide_when_empty": {
-      "label": "Hide when there are no reviews"
+      "label": "Hide when there are no reviews",
+      "info": "Stays visible while the write a review form is on, so shoppers can leave the first review."
+    },
+    "alignment": {
+      "label": "Alignment",
+      "options__1": {
+        "label": "Left"
+      },
+      "options__2": {
+        "label": "Center"
+      },
+      "options__3": {
+        "label": "Right"
+      }
+    },
+    "scope": {
+      "label": "Which reviews",
+      "options__1": {
+        "label": "This product"
+      },
+      "options__2": {
+        "label": "Shop reviews"
+      },
+      "options__3": {
+        "label": "Shop and product reviews"
+      }
+    },
+    "per_view": {
+      "label": "Cards per view"
+    },
+    "limit": {
+      "label": "Number of items"
+    },
+    "media_only": {
+      "label": "Only reviews with photos or video"
+    },
+    "columns": {
+      "label": "Columns"
+    },
+    "layout": {
+      "label": "Layout",
+      "options__1": {
+        "label": "Grid"
+      },
+      "options__2": {
+        "label": "Masonry"
+      }
     }
   }
 }

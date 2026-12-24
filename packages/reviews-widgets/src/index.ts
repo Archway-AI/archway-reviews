@@ -346,8 +346,13 @@ export function renderProductQaHtml(questions: readonly WidgetQaItem[]): string 
   return `<section class="archway-qa"><h3>Questions and answers</h3>${items.join("")}</section>`;
 }
 
+/** The fields an FAQPage reads. A `WidgetQaItem` fits; so does a parsed storefront question. */
+export type WidgetFaqItem = Pick<WidgetQaItem, "state" | "body"> & {
+  readonly answers: readonly { readonly body: string }[];
+};
+
 /** Script-safe FAQPage JSON text. Omit the script when there are no published answers. */
-export function buildProductQaJsonLd(questions: readonly WidgetQaItem[]): string {
+export function buildProductQaJsonLd(questions: readonly WidgetFaqItem[]): string {
   const mainEntity = questions
     .filter((q) => q.state === "published" && q.answers.length > 0)
     .map((q) => ({
