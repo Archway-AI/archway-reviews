@@ -13,6 +13,7 @@ import {
   type ImportReport,
   type ImportService,
 } from "../service/importers.ts";
+import { BulkReasonRefusal, bulkDecide } from "../service/bulk-moderation.ts";
 import type { GetMediaBlob } from "../service/media-storage.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
@@ -241,7 +242,7 @@ export interface AdminModerationHandlerDeps {
   readonly setupStatus?: Pick<SetupStatusService, "setupStatus">;
   readonly clock?: Clock;
   readonly requests: Pick<RequestService, "healthCard">;
-  readonly replies?: Pick<ReplyService, "postReply">;
+  readonly replies?: Pick<ReplyService, "postReply" | "editReply">;
   readonly importer?: ImportService;
   readonly getMediaBlob?: GetMediaBlob;
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
@@ -255,11 +256,13 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/moderation/items/:reviewId/media/:mediaId
  *   POST /v1/admin/moderation/items/:reviewId/media/:mediaId/decide   { action: "reject" | "restore" }
  *   POST /v1/admin/moderation/items/:reviewId/decide                  { decision, commandId }
+ *   POST /v1/admin/moderation/bulk-decide        { action, reason?, commandId, items: [{ reviewId, expectedRevision, evidence? }] }
  *   GET  /v1/admin/reviews?state=&productId=&rating=&search=&limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId/timeline
  *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed }
+ *   PATCH /v1/admin/reviews/:reviewId/replies/:replyId                { body, leadOverride? }
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
  *   GET  /v1/admin/requests/health
  *   GET  /v1/admin/setup
@@ -268,7 +271,8 @@ export interface AdminModerationHandlerDeps {
  * Queue, item and alert reads are the core's rating-blind views (16 CFR 465). Review reads show a
  * rating only for decided reviews and are person-only. Every mutation is
  * person-only, and the decision body goes to `core.decide` / `core.moderateMedia` unread, so its
- * closed reasons and unknown-field refusal (a `rating` included) stay the only gate.
+ * closed reasons and unknown-field refusal (a `rating` included) stay the only gate. Bulk decide
+ * refuses unknown fields at the top level and per item, then calls `core.decide` once per review.
  */
 export function createAdminModerationHandler(
   deps: AdminModerationHandlerDeps,
@@ -329,6 +333,32 @@ export function createAdminModerationHandler(
           return jsonResponse(200, updated);
         }
         return jsonResponse(404, { error: "not_found" });
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
+
+    const replyRoute = /^reviews\/([^/]+)\/replies\/([^/]+)$/.exec(rest);
+    if (replyRoute) {
+      const reviewId = decodePathSegment(replyRoute[1] ?? "");
+      const replyId = decodePathSegment(replyRoute[2] ?? "");
+      if (request.method !== "PATCH" || !deps.replies || reviewId === null || replyId === null)
+        return jsonResponse(404, { error: "not_found" });
+      try {
+        if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+        const body = await readJsonBody(request);
+        if (
+          !body ||
+          typeof body.body !== "string" ||
+          (body.leadOverride !== undefined && typeof body.leadOverride !== "boolean")
+        ) {
+          throw new ReviewError("invalid_command", { expected: "{ body, leadOverride? }" });
+        }
+        const reply = await deps.replies.editReply(auth.tenantId, replyId, body.body, auth.actor, {
+          reviewId,
+          ...(body.leadOverride === undefined ? {} : { leadOverride: body.leadOverride }),
+        });
+        return jsonResponse(200, reply);
       } catch (error) {
         return reviewErrorResponse(error);
       }
@@ -408,6 +438,12 @@ export function createAdminModerationHandler(
             body.commandId,
           );
           return jsonResponse(200, { ...record, evidence: displayEvidence(record.evidence) });
+        }
+
+        case "POST moderation/bulk-decide": {
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          const body = await readJsonBody(request);
+          return jsonResponse(200, await bulkDecide(deps.core, auth.tenantId, body, auth.actor));
         }
 
         case "GET reviews": {
@@ -539,6 +575,9 @@ export function createAdminModerationHandler(
       }
       return jsonResponse(404, { error: "not_found" });
     } catch (error) {
+      if (error instanceof BulkReasonRefusal) {
+        return jsonResponse(400, { error: error.code, detail: error.detail });
+      }
       return reviewErrorResponse(error);
     }
   };

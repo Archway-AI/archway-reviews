@@ -52,7 +52,8 @@ export interface ReplyService {
     replyId: string,
     body: string,
     actor: Actor,
-    options?: { readonly leadOverride?: boolean },
+    /** With `reviewId`, a reply on another review is `not_found`. */
+    options?: { readonly leadOverride?: boolean; readonly reviewId?: string },
   ): Promise<ReplyRecord>;
   listReplies(tenantId: string, reviewId: string): Promise<ReplyRecord[]>;
 }
@@ -290,7 +291,13 @@ export function createReplyService(deps: ReplyServiceDeps): ReplyService {
           `select review_id as "reviewId" from reply where tenant_id = $1 and id = $2`,
           [tenantId, replyId],
         );
-        if (!parent.rows[0]) throw new ReviewError("not_found");
+        if (
+          !parent.rows[0] ||
+          (options?.reviewId !== undefined &&
+            parent.rows[0].reviewId !== options.reviewId.toLowerCase())
+        ) {
+          throw new ReviewError("not_found");
+        }
         const review = await lockLiveReview(db, tenantId, parent.rows[0].reviewId);
         const existing = await db.query<{
           emailed: boolean;
