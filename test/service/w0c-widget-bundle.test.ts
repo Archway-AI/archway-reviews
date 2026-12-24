@@ -633,6 +633,33 @@ describe("widget refresh triggers and the bundle at the host write", () => {
     ]);
   });
 
+  it("queues a refresh to scrub erased Q&A on a product with no published review left", async () => {
+    const { id } = await w.tenant();
+    const hidden = await publish(id, "p-gdpr-hidden", 5, "gdpr-hidden");
+    const gone = await publish(id, "p-gdpr-gone", 5, "gdpr-gone");
+    await publishedQuestion(id, "p-gdpr-hidden", "pat@example.com");
+    await publishedQuestion(id, "p-gdpr-gone", "pat@example.com");
+    await w.decide(
+      id,
+      hidden,
+      { action: "unpublish", reason: "unrelated", evidence: { kind: "span", quote: "Body" } },
+      lead,
+      "unpub-gdpr-hidden",
+    );
+    await w.pool.query("update review set state = 'erased', erased_at = $2 where id = $1", [
+      gone,
+      w.clock.now(),
+    ]);
+    await closeAllJobs(id);
+
+    await deps.qaAndAi.eraseQaForEmail(id, "pat@example.com");
+    const jobs = await refreshJobs(id);
+    expect(jobs.map((j) => [j.product_id, j.review_id, j.payload.refresh])).toEqual([
+      ["p-gdpr-gone", gone, "qa_erased"],
+      ["p-gdpr-hidden", hidden, "qa_erased"],
+    ]);
+  });
+
   it("queues refreshes for reviewed products when the widget settings change, and none when they do not", async () => {
     const { id } = await w.tenant();
     await publish(id, "p-set-a", 5);

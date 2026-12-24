@@ -138,10 +138,12 @@ function shopifyRatingJson(average: number | null): string | null {
  *
  * The outbox row needs a review, so the job hangs on the product's most recently published one,
  * with cause `publish`: a drain then runs only `writeWidgetMetafield`, not the Shop App rewrite.
- * Like any other job, it closes when the drain confirms the write, so it never holds back an
- * erasure for good. A product with no published review gets no job, and neither does one that
- * already has an open `rewrite_widget_metafield` job. Two concurrent calls can both pass that
- * check; the drain handles the pair as one group. Returns the number of jobs queued.
+ * For named products the job may hang on an unpublished or erased review when none is published,
+ * so erasing or hiding Q&A on such a product still scrubs the metafield. Like any other job, it
+ * closes when the drain confirms the write, so it never holds back an erasure for good. A product
+ * with no such review gets no job, and neither does one that already has an open
+ * `rewrite_widget_metafield` job. Two concurrent calls can both pass that check; the drain handles
+ * the pair as one group. Returns the number of jobs queued.
  *
  * With `allReviewedProducts`, the `limit` products with the most recent publication come first.
  */
@@ -159,10 +161,12 @@ export async function enqueueWidgetRefresh(
     `with latest as (
        select distinct on (r.product_id) r.product_id, r.id as review_id, r.published_at
        from review r
-       where r.tenant_id = $1::uuid and r.state = 'published' and r.subject_kind = 'product'
-         and r.product_id is not null
-         and ($2::text[] is null or r.product_id = any($2::text[]))
-       order by r.product_id, r.published_at desc nulls last, r.id desc
+       where r.tenant_id = $1::uuid and r.subject_kind = 'product' and r.product_id is not null
+         and (($2::text[] is null and r.state = 'published')
+           or ($2::text[] is not null and r.product_id = any($2::text[])
+             and r.state in ('published', 'unpublished', 'erased')))
+       order by r.product_id, (r.state = 'published') desc, r.published_at desc nulls last,
+         r.id desc
      ), chosen as (
        select l.product_id, l.review_id, l.published_at from latest l
        where not exists (
