@@ -74,7 +74,8 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
  * Web-standard HTTP handler for the shop's own reviews (`subject_kind = 'store'`):
  *   GET  /v1/:publicKey/store-reviews   (published page, summary and cursor; CDN-cacheable)
  *   POST /v1/:publicKey/store-reviews   (on-site form with IP and IP+shop limits and a honeypot)
- * The purge key `store` is the one the rating-sync outbox emits when a store review changes.
+ * The purge key `store:<tenantId>` (`storeCacheTag`) is the one the rating-sync outbox emits when
+ * a store review changes.
  */
 export function createStoreReviewsHandler(
   deps: StoreReviewsHandlerDeps,
