@@ -11,7 +11,8 @@ import {
 } from "../index.ts";
 import type { ReviewsApi } from "./api.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
-import { CARD_CSS, reviewCard, thumbnailUrl } from "./card.ts";
+import { appendNew, cardActions } from "./all-reviews.ts";
+import { CARD_CSS, mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
 import { h, icon, ICONS, plural, stars } from "./dom.ts";
 import { openLightbox } from "./lightbox.ts";
 import { buildQa, QA_CSS } from "./qa.ts";
@@ -118,7 +119,7 @@ const CSS = `
 .ar-tab{min-height:44px;padding:.4rem 1rem;border:0;border-bottom:3px solid transparent;background:none;font-weight:600;color:var(--_muted);white-space:nowrap}
 .ar-tab[aria-selected=true]{color:var(--_text);border-bottom-color:var(--_accent)}
 .ar-list{display:grid;gap:.8rem}
-.ar-more{justify-self:center}
+[part=load-more]{justify-self:center}
 `;
 
 type Ui = {
@@ -196,6 +197,10 @@ export class ArchwayReviews extends ArchwayElement {
   attributeChangedCallback(_name: string, before: string | null, after: string | null): void {
     if (this.started && before !== after) void this.load();
   }
+
+  override readonly reload = () => {
+    if (this.started) void this.load();
+  };
 
   private on(name: string, fallback = true): boolean {
     return boolAttr(this, name, fallback);
@@ -283,10 +288,8 @@ export class ArchwayReviews extends ArchwayElement {
         cursor: more ? nextCursor : null,
       });
       if (seq !== this.seq) return;
-      const seen = new Set(this.s.reviews.map((r) => r.id));
-      const fresh = page.reviews.filter((r) => !seen.has(r.id) && seen.add(r.id));
       this.set({
-        reviews: [...this.s.reviews, ...fresh],
+        reviews: appendNew(this.s.reviews, page.reviews),
         nextCursor: page.nextCursor,
         list: "idle",
       });
@@ -360,16 +363,7 @@ export class ArchwayReviews extends ArchwayElement {
     });
     const status = h("p", { class: "ar-muted", "aria-live": "polite" });
     const list = h("div", { class: "ar-list", part: "list" });
-    const more = h(
-      "button",
-      {
-        type: "button",
-        class: "ar-btn ar-more",
-        part: "load-more",
-        onClick: () => void this.fetchList(true),
-      },
-      "Show more reviews",
-    );
+    const more = moreButton("Show more reviews", false, () => void this.fetchList(true));
     const reviewsPanel = h(
       "div",
       {
@@ -390,6 +384,7 @@ export class ArchwayReviews extends ArchwayElement {
             api,
             productId: id,
             questions: this.s.questions,
+            showVerified: this.s.config.showVerifiedBadge,
             onAsked: () => this.emit("question-submitted", { productId: id }),
           }),
         )
@@ -401,7 +396,7 @@ export class ArchwayReviews extends ArchwayElement {
       h(
         "div",
         { class: "ar-hub", role: "region", "aria-label": "Customer reviews" },
-        h("div", { class: "ar-sum-wrap", part: "summary" }, sum),
+        h("div", { part: "summary" }, sum),
         this.aiCard(),
         this.on("show-attributes") ? attrs : null,
         this.strip(),
@@ -456,23 +451,11 @@ export class ArchwayReviews extends ArchwayElement {
         role: "group",
         "aria-label": "Customer photos and videos",
       },
-      mediaStrip.map((item, index) => {
-        const src = thumbnailUrl(item.media);
-        return h(
-          "button",
-          {
-            type: "button",
-            class: "ar-thumb",
-            "aria-label": `Open ${item.media.kind === "video" ? "video" : "photo"} ${index + 1} of ${mediaStrip.length}`,
-            onClick: () =>
-              openLightbox(mediaStrip, index, { showVerified: config.showVerifiedBadge, shape }),
-          },
-          src ? h("img", { src, alt: "", loading: "lazy", decoding: "async" }) : null,
-          item.media.kind === "video"
-            ? h("span", { class: "ar-thumb-play" }, icon(ICONS.play, 22))
-            : null,
-        );
-      }),
+      mediaStrip.map((item, index) =>
+        mediaThumb(item.media, `${index + 1} of ${mediaStrip.length}`, () =>
+          openLightbox(mediaStrip, index, { showVerified: config.showVerifiedBadge, shape }),
+        ),
+      ),
     );
   }
 
@@ -502,6 +485,8 @@ export class ArchwayReviews extends ArchwayElement {
     const api = this.api;
     const shape = starShape(this);
     const { config } = this.s;
+    const actions =
+      api && cardActions(api, () => this.s.reviews, config, shape, { vote: true, report: true });
     for (const review of reviews) {
       let card = this.cards.get(review.id);
       if (!card) {
@@ -509,20 +494,7 @@ export class ArchwayReviews extends ArchwayElement {
           showVerified: config.showVerifiedBadge,
           showMedia: config.showPhotos,
           shape,
-          actions: {
-            vote: (r, direction) => api?.vote(r.id, direction) ?? Promise.resolve(null),
-            report: (r, reason) => api?.report(r.id, reason) ?? Promise.resolve(),
-            openMedia: (r, index) => {
-              const items = mediaItems(this.s.reviews);
-              const at = items.findIndex(
-                (it) => it.review.id === r.id && it.media.id === r.media[index]?.id,
-              );
-              openLightbox(items, Math.max(0, at), {
-                showVerified: config.showVerifiedBadge,
-                shape,
-              });
-            },
-          },
+          ...(actions ? { actions } : {}),
         });
         this.cards.set(review.id, card);
       }
@@ -550,20 +522,7 @@ export class ArchwayReviews extends ArchwayElement {
     }
     if (list === "error") {
       nodes.push(
-        h(
-          "div",
-          { class: "ar-error", role: "alert" },
-          h("p", null, "We could not load reviews."),
-          h(
-            "button",
-            {
-              type: "button",
-              class: "ar-btn",
-              onClick: () => void this.fetchList(reviews.length > 0),
-            },
-            "Try again",
-          ),
-        ),
+        retryNotice("We could not load reviews.", () => void this.fetchList(reviews.length > 0)),
       );
     }
     ui.list.replaceChildren(...nodes);

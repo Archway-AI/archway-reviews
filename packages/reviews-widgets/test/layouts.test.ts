@@ -9,6 +9,7 @@ import type { ArchwayMediaLightbox } from "../src/elements/lightbox.ts";
 import { createMockApi, type MockApi, type MockReview } from "../src/elements/mock-api.ts";
 import { ArchwayStarBadge, STAR_BADGE_TAG } from "../src/elements/star-badge.ts";
 import { ArchwayUgcGallery, UGC_GALLERY_TAG } from "../src/elements/ugc-gallery.ts";
+import { overlapping } from "./overlap.ts";
 
 const KEY = "pk_test";
 const XSS = `<img src=x onerror="alert(1)"><script>alert(2)</script>`;
@@ -266,7 +267,7 @@ describe("<archway-reviews-carousel>", () => {
     expect(slides[0]?.textContent).toContain("Employee");
     expect(slides[0]?.textContent).toContain("Incentivized Review");
     expect(mock.calls[0]?.search.get("limit")).toBe("12");
-    expect(mock.calls[0]?.search.has("sort")).toBe(false);
+    expect(mock.calls[0]?.search.get("sort")).toBe("most_recent");
   });
 
   it("moves one card with Previous, Next and the arrow keys, and disables the ends", async () => {
@@ -355,6 +356,36 @@ describe("<archway-reviews-carousel>", () => {
     expect(root(el).textContent).toContain("Blue Hat");
   });
 
+  it("holds the target card while its own smooth scroll runs, so quick presses add up", async () => {
+    setup(carouselReviews());
+    const el = mountEl<ArchwayReviewsCarousel>(CAROUSEL_TAG, {
+      "product-id": "p1",
+      "per-view": "1",
+    });
+    await settle();
+    const slides = all(el, "[part=slide]") as HTMLElement[];
+    slides.forEach((slide, i) => Object.defineProperty(slide, "offsetLeft", { value: i * 100 }));
+    const track = one<HTMLElement>(el, "[part=track]");
+    const next = one<HTMLButtonElement>(el, "[part=next]");
+    const scrolled = (left: number) => {
+      track.scrollLeft = left;
+      track.dispatchEvent(new Event("scroll"));
+    };
+
+    next.click();
+    expect(el.index).toBe(1);
+    scrolled(0); // the smooth scroll has only just left card 0
+    expect(el.index).toBe(1);
+    next.click();
+    scrolled(40);
+    next.click();
+    expect(el.index).toBe(3);
+
+    await settle(220); // scrolling stopped: the shopper's own swipe is followed again
+    scrolled(100);
+    expect(el.index).toBe(1);
+  });
+
   it("hides itself when there are no reviews and opens the lightbox from a card photo", async () => {
     setup([]);
     const empty = mountEl(CAROUSEL_TAG, { "product-id": "p1" });
@@ -422,6 +453,18 @@ describe("<archway-ugc-gallery>", () => {
     expect(mock.calls.at(-1)?.search.get("cursor")).toBe("2");
     expect(all(el, "[part=tile]")).toHaveLength(4);
     expect(more.hidden).toBe(true);
+    (all(el, "[part=tile]")[3] as HTMLButtonElement).click();
+    expect(lightbox().currentIndex).toBe(3);
+  });
+
+  it("does not repeat a tile when pages overlap", async () => {
+    setup(wallReviews(), overlapping);
+    const el = mountEl(UGC_GALLERY_TAG, { "product-id": "p1", limit: "2" });
+    await settle();
+    expect(all(el, "[part=tile]")).toHaveLength(3);
+    one<HTMLButtonElement>(el, "[part=load-more]").click();
+    await settle();
+    expect(all(el, "[part=tile]")).toHaveLength(4);
     (all(el, "[part=tile]")[3] as HTMLButtonElement).click();
     expect(lightbox().currentIndex).toBe(3);
   });
@@ -504,7 +547,72 @@ describe("<archway-floating-tab>", () => {
   });
 });
 
+describe("<archway-floating-tab> paging", () => {
+  it("does not repeat a card when pages overlap", async () => {
+    setup(tabReviews(), overlapping);
+    const el = mountEl<ArchwayFloatingTab>(FLOATING_TAB_TAG, { "product-id": "p1" });
+    await settle();
+    one<HTMLButtonElement>(el, "[part=tab]").click();
+    one<HTMLButtonElement>(el, "[part=load-more]").click();
+    await settle();
+    const ids = all(el, "[part=list] .ar-card").map((c) => c.id);
+    expect(ids).toHaveLength(12);
+    expect(new Set(ids).size).toBe(12);
+  });
+});
+
 describe("<archway-all-reviews>", () => {
+  it("does not repeat a card when pages overlap", async () => {
+    setup(pageReviews(), overlapping);
+    const el = mountEl(ALL_REVIEWS_TAG, { "page-size": "5" });
+    await settle();
+    const more = one<HTMLButtonElement>(el, "[part=load-more]");
+    more.click();
+    await settle();
+    more.click();
+    await settle();
+    const ids = all(el, "[part=list] .ar-card").map((c) => c.id);
+    expect(ids).toHaveLength(12);
+    expect(new Set(ids).size).toBe(12);
+  });
+
+  it("offers Try again after a failed load more, and after a failed filter", async () => {
+    let failMore = true;
+    let failMedia = true;
+    setup(pageReviews(), (inner) => async (input, init) => {
+      const url = String(input);
+      if (failMore && url.includes("cursor=")) {
+        failMore = false;
+        return new Response("{}", { status: 500 });
+      }
+      if (failMedia && url.includes("media=true")) {
+        failMedia = false;
+        return new Response("{}", { status: 500 });
+      }
+      return inner(input, init);
+    });
+    const el = mountEl(ALL_REVIEWS_TAG, { "page-size": "5" });
+    await settle();
+    const retry = () => one<HTMLButtonElement>(el, "[part=list] .ar-error button");
+
+    one<HTMLButtonElement>(el, "[part=load-more]").click();
+    await settle();
+    expect(one(el, "[part=list] .ar-error").textContent).toContain("Could not load reviews.");
+    expect(all(el, "[part=list] .ar-card")).toHaveLength(5);
+    retry().click();
+    await settle();
+    expect(all(el, "[part=list] .ar-error")).toHaveLength(0);
+    expect(all(el, "[part=list] .ar-card")).toHaveLength(10);
+
+    one<HTMLButtonElement>(el, "[part=chip]").click();
+    await settle();
+    expect(all(el, "[part=list] .ar-card")).toHaveLength(0);
+    retry().click();
+    await settle();
+    expect(all(el, "[part=list] .ar-error")).toHaveLength(0);
+    expect(all(el, "[part=list] .ar-card")).toHaveLength(3);
+  });
+
   it("asks for the all scope with the default sort and shows the header and histogram", async () => {
     const mock = setup(pageReviews());
     const el = mountEl(ALL_REVIEWS_TAG, { "page-size": "5" });
@@ -513,7 +621,7 @@ describe("<archway-all-reviews>", () => {
     expect(first?.path).toBe(`/v1/${KEY}/reviews`);
     expect(first?.search.get("scope")).toBe("all");
     expect(first?.search.get("limit")).toBe("5");
-    expect(first?.search.has("sort")).toBe(false);
+    expect(first?.search.get("sort")).toBe("most_recent");
     expect(first?.search.has("media")).toBe(false);
     expect(root(el).textContent).toContain("Happy customers");
     expect(root(el).textContent).toContain("12 reviews");
@@ -575,7 +683,7 @@ describe("<archway-all-reviews>", () => {
   it("drops a stale response that arrives after a newer query", async () => {
     setup(pageReviews(), (inner) => async (input, init) => {
       const url = String(input);
-      if (url.includes("media=true") && !url.includes("sort=")) await settle(80);
+      if (url.includes("media=true") && url.includes("sort=most_recent")) await settle(80);
       return inner(input, init);
     });
     const el = mountEl(ALL_REVIEWS_TAG, { "page-size": "5" });

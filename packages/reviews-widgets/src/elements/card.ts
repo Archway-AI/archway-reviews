@@ -3,7 +3,7 @@
 // `showVerified` (the merchant's verified-badge toggle) is the only badge switch.
 
 import { formatDate, h, icon, ICONS, safeUrl, stars } from "./dom.ts";
-import type { Review, StarShape, VoteCounts, VoteDirection } from "./types.ts";
+import type { Review, ReviewMedia, StarShape, VoteCounts, VoteDirection } from "./types.ts";
 
 export const REPORT_REASONS: readonly { readonly value: string; readonly label: string }[] = [
   { value: "spam", label: "Spam or advertising" },
@@ -50,6 +50,7 @@ export const CARD_CSS = `
 .ar-card-foot{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;font-size:.82rem;color:var(--_muted)}
 .ar-vote{display:inline-flex;align-items:center;gap:.3rem;min-height:32px;padding:.15rem .6rem;border:1px solid var(--_border);border-radius:999px;background:var(--_bg);color:var(--_muted)}
 .ar-vote[aria-pressed=true]{color:var(--_accent);border-color:var(--_accent)}
+.ar-vote[aria-disabled=true]{opacity:.55;cursor:default}
 .ar-link{border:0;background:none;padding:.25rem;color:var(--_muted);text-decoration:underline;font-size:.8rem}
 .ar-report{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;width:100%}
 .ar-report select{min-height:32px;border:1px solid var(--_border);border-radius:6px;background:var(--_bg)}
@@ -95,6 +96,53 @@ export function thumbnailUrl(media: Review["media"][number]): string | null {
   return safeUrl(media.kind === "video" ? (media.posterUrl ?? null) : media.url, "image");
 }
 
+/** The reviewer's profile answers on one line, or null when there are none. */
+export function profileLine(review: Review): HTMLElement | null {
+  return review.reviewerAttributes.length
+    ? h(
+        "p",
+        { class: "ar-card-profile", part: "review-profile" },
+        review.reviewerAttributes.map((a) => `${a.label}: ${a.value}`).join(" · "),
+      )
+    : null;
+}
+
+/** A photo or video thumbnail button. `label` finishes "Open photo …" / "Open video …". */
+export function mediaThumb(media: ReviewMedia, label: string, onClick: () => void): HTMLElement {
+  const src = thumbnailUrl(media);
+  return h(
+    "button",
+    {
+      type: "button",
+      class: "ar-thumb",
+      part: "media-thumb",
+      "aria-label": `Open ${media.kind === "video" ? "video" : "photo"} ${label}`,
+      onClick,
+    },
+    src ? h("img", { src, alt: "", loading: "lazy", decoding: "async" }) : null,
+    media.kind === "video" ? h("span", { class: "ar-thumb-play" }, icon(ICONS.play, 22)) : null,
+  );
+}
+
+/** The "Show more" button every list ends with. */
+export function moreButton(label: string, hidden: boolean, onClick: () => void): HTMLButtonElement {
+  return h(
+    "button",
+    { type: "button", class: "ar-btn", part: "load-more", hidden, onClick },
+    label,
+  );
+}
+
+/** An inline failure message with a retry button, shared by every list. */
+export function retryNotice(message: string, retry: () => void): HTMLElement {
+  return h(
+    "div",
+    { class: "ar-error", role: "alert" },
+    h("p", null, message),
+    h("button", { type: "button", class: "ar-btn", onClick: retry }, "Try again"),
+  );
+}
+
 function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HTMLElement {
   let counts: VoteCounts = {
     helpfulCount: review.helpfulCount,
@@ -109,14 +157,17 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
       h("span", { class: "ar-num" }, counts.helpfulCount),
     );
     down.replaceChildren(
-      icon(ICONS.thumbDown, 14),
+      icon(ICONS.thumbUp, 14, "ar-turn"),
       h("span", { class: "ar-num" }, counts.unhelpfulCount),
     );
     up.setAttribute("aria-label", `Helpful (${counts.helpfulCount})`);
     down.setAttribute("aria-label", `Not helpful (${counts.unhelpfulCount})`);
     up.setAttribute("aria-pressed", String(voted === "up"));
     down.setAttribute("aria-pressed", String(voted === "down"));
-    up.disabled = down.disabled = voted !== undefined;
+    // `aria-disabled`, not `disabled`: a disabled button drops keyboard focus to <body>.
+    // `cast` still refuses a second vote.
+    up.setAttribute("aria-disabled", String(voted !== undefined));
+    down.setAttribute("aria-disabled", String(voted !== undefined));
   };
   const cast = async (direction: VoteDirection) => {
     if (votedReviews.has(review.id)) return;
@@ -137,7 +188,7 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
   paint();
   return h(
     "span",
-    { class: "ar-votes", role: "group", "aria-label": "Was this review helpful?" },
+    { role: "group", "aria-label": "Was this review helpful?" },
     "Helpful?",
     " ",
     up,
@@ -147,7 +198,7 @@ function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HT
 }
 
 function reportControl(review: Review, report: NonNullable<CardActions["report"]>): HTMLElement {
-  const wrap = h("span", { class: "ar-report-wrap" });
+  const wrap = h("span");
   const open = () => {
     const select = h(
       "select",
@@ -208,13 +259,7 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
         formatDate(review.submittedAt),
       ),
     ),
-    review.reviewerAttributes.length
-      ? h(
-          "p",
-          { class: "ar-card-profile", part: "review-profile" },
-          review.reviewerAttributes.map((a) => `${a.label}: ${a.value}`).join(" · "),
-        )
-      : null,
+    profileLine(review),
     options.showProduct && review.productTitle
       ? h(
           "span",
@@ -229,23 +274,11 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
       ? h(
           "div",
           { class: "ar-thumbs", part: "review-media" },
-          media.map((item, index) => {
-            const src = thumbnailUrl(item);
-            return h(
-              "button",
-              {
-                type: "button",
-                class: "ar-thumb",
-                part: "media-thumb",
-                "aria-label": `Open ${item.kind === "video" ? "video" : "photo"} ${index + 1} of ${media.length} from ${authorName(review)}`,
-                onClick: () => actions?.openMedia?.(review, index),
-              },
-              src ? h("img", { src, alt: "", loading: "lazy", decoding: "async" }) : null,
-              item.kind === "video"
-                ? h("span", { class: "ar-thumb-play" }, icon(ICONS.play, 22))
-                : null,
-            );
-          }),
+          media.map((item, index) =>
+            mediaThumb(item, `${index + 1} of ${media.length} from ${authorName(review)}`, () =>
+              actions?.openMedia?.(review, index),
+            ),
+          ),
         )
       : null,
     review.replies.map((reply) =>

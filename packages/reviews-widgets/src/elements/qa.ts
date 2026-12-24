@@ -20,6 +20,8 @@ export interface QaContext {
   readonly api: ReviewsApi;
   readonly productId: string;
   readonly questions: readonly Question[];
+  /** The merchant's verified-badge toggle. A buyer answer shows no badge when it is off. */
+  readonly showVerified: boolean;
   onAsked(): void;
 }
 
@@ -58,11 +60,15 @@ export function buildQa(ctx: QaContext): HTMLElement {
                       a.authorDisplayName?.trim() ||
                         (a.authorKind === "merchant" ? "Store" : "Anonymous"),
                     ),
-                    h(
-                      "span",
-                      { class: "ar-badge ar-badge-verified" },
-                      a.authorKind === "merchant" ? "Store" : "Verified Buyer",
-                    ),
+                    // Only an explicit `verified_buyer` earns the badge (FTC 16 CFR 465).
+                    a.authorKind === "merchant" ||
+                      (a.authorKind === "verified_buyer" && ctx.showVerified)
+                      ? h(
+                          "span",
+                          { class: "ar-badge ar-badge-verified" },
+                          a.authorKind === "merchant" ? "Store" : "Verified Buyer",
+                        )
+                      : null,
                   ),
                   h("p", null, a.body),
                 ),

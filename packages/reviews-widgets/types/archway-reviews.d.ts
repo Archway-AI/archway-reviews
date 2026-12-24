@@ -79,9 +79,11 @@ declare global {
   }
 
   interface Window {
+    /** Optional config read on load; set it before the script runs. */
+    ArchwayReviewsConfig?: { publicKey?: string; apiOrigin?: string };
     ArchwayReviews?: {
       readonly version: string;
-      /** Sets page-wide defaults for headless storefronts. */
+      /** Sets page-wide defaults for headless storefronts and reloads connected elements. */
       readonly configure: (config: { publicKey?: string; apiOrigin?: string }) => void;
       /** Opens the lightbox on a list of photos and videos. */
       readonly openLightbox: (items: readonly ArchwayMediaItem[], index: number) => unknown;

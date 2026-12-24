@@ -4,8 +4,8 @@
 // natively (Safari, iOS); other browsers fall back to the MP4 source.
 
 import { ArchwayElement, define } from "./base.ts";
-import { CARD_CSS, authorName, disclosureBadges } from "./card.ts";
-import { formatDate, h, icon, ICONS, safeUrl, stars } from "./dom.ts";
+import { CARD_CSS, authorName, disclosureBadges, profileLine } from "./card.ts";
+import { append, formatDate, h, icon, ICONS, safeUrl, stars, wrapTab } from "./dom.ts";
 import type { MediaItem, StarShape } from "./types.ts";
 
 export const LIGHTBOX_TAG = "archway-media-lightbox";
@@ -13,6 +13,8 @@ export const LIGHTBOX_TAG = "archway-media-lightbox";
 export interface LightboxOptions {
   readonly showVerified?: boolean;
   readonly shape?: StarShape;
+  /** Gets focus back on close. Defaults to the focused element, looking inside shadow roots. */
+  readonly opener?: HTMLElement;
 }
 
 const CSS = `
@@ -21,6 +23,7 @@ const CSS = `
 .ar-lb-panel{position:relative;display:grid;grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);width:min(1100px,100%);max-height:100%;overflow:hidden;border-radius:var(--_radius);background:var(--_bg);color:var(--_text)}
 .ar-lb-stage{position:relative;display:grid;place-items:center;min-height:320px;background:#000}
 .ar-lb-stage img,.ar-lb-stage video{display:block;max-width:100%;max-height:min(82vh,820px);object-fit:contain}
+.ar-lb-c{display:contents}
 .ar-lb-side{display:grid;align-content:start;gap:.6rem;padding:1.25rem;overflow:auto;max-height:min(86vh,860px)}
 .ar-lb-close{position:absolute;top:.6rem;right:.6rem;z-index:2}
 .ar-lb-nav{position:absolute;top:50%;transform:translateY(-50%);z-index:1;background:rgba(255,255,255,.92);color:#111;border:0}
@@ -39,12 +42,37 @@ const CSS = `
 }
 `;
 
+/** The focused element, looking through open shadow roots (the page sees only the outer host). */
+function deepActive(doc: Document): HTMLElement | null {
+  let el = doc.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  return el instanceof HTMLElement ? el : null;
+}
+
+/** The `theme` of the nearest `archway-*` element around `node`, looking out through shadow roots. */
+function themeOf(node: Node | null): string | null {
+  for (let n = node; n; n = n.parentNode ?? (n as ShadowRoot).host) {
+    if (n instanceof Element && n.localName.startsWith("archway-")) return n.getAttribute("theme");
+  }
+  return null;
+}
+
+/** The pieces that survive stepping to another item, so focus and the live count stay put. */
+interface View {
+  readonly media: HTMLElement;
+  readonly info: HTMLElement;
+  readonly count: HTMLElement | null;
+  readonly prev: HTMLElement | null;
+  readonly next: HTMLElement | null;
+}
+
 export class ArchwayMediaLightbox extends ArchwayElement {
   protected readonly css = CARD_CSS + CSS;
   private items: readonly MediaItem[] = [];
   private index = 0;
   private options: LightboxOptions = {};
   private opener: HTMLElement | null = null;
+  private view: View | null = null;
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
 
   get isOpen(): boolean {
@@ -57,13 +85,17 @@ export class ArchwayMediaLightbox extends ArchwayElement {
 
   open(items: readonly MediaItem[], index = 0, options: LightboxOptions = {}): void {
     if (items.length === 0) return;
-    const active = this.ownerDocument.activeElement;
-    this.opener = active instanceof HTMLElement ? active : null;
+    this.opener = options.opener ?? deepActive(this.ownerDocument);
+    // A dark store gets a dark panel: take the theme from the widget that opened us.
+    const theme = themeOf(this.opener);
+    if (theme) this.setAttribute("theme", theme);
+    else this.removeAttribute("theme");
     this.items = items;
     this.options = options;
     this.index = Math.min(items.length - 1, Math.max(0, index));
     this.ownerDocument.addEventListener("keydown", this.onKey);
-    this.render();
+    this.build();
+    this.show();
     this.root.querySelector<HTMLElement>(".ar-lb-close")?.focus();
     this.emit("lightbox-open", { reviewId: this.items[this.index]?.review.id, index: this.index });
   }
@@ -71,6 +103,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
   close(): void {
     if (!this.isOpen) return;
     this.items = [];
+    this.view = null;
     this.ownerDocument.removeEventListener("keydown", this.onKey);
     this.mount();
     this.opener?.focus();
@@ -79,10 +112,13 @@ export class ArchwayMediaLightbox extends ArchwayElement {
   }
 
   go(step: number): void {
-    if (this.items.length < 2) return;
+    const view = this.view;
+    if (!view || this.items.length < 2) return;
     this.index = (this.index + step + this.items.length) % this.items.length;
-    this.render();
-    this.root.querySelector<HTMLElement>(step < 0 ? ".ar-lb-prev" : ".ar-lb-next")?.focus();
+    // Replacing a playing <video> drops focus; a focused button is never replaced.
+    const lost = !this.root.activeElement;
+    this.show();
+    if (lost) (step < 0 ? view.prev : view.next)?.focus();
   }
 
   disconnectedCallback(): void {
@@ -91,36 +127,20 @@ export class ArchwayMediaLightbox extends ArchwayElement {
 
   private handleKey(event: KeyboardEvent): void {
     if (!this.isOpen) return;
-    if (event.key === "Escape") {
+    const { key } = event;
+    if (key === "Escape") {
       event.preventDefault();
       this.close();
-    } else if (event.key === "ArrowLeft") {
+    } else if (key === "ArrowLeft" || key === "ArrowRight") {
+      // Keyboard users seek inside a video with the arrows, so leave those keys to it.
+      if (event.composedPath().some((node) => node instanceof HTMLVideoElement)) return;
       event.preventDefault();
-      this.go(-1);
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      this.go(1);
-    } else if (event.key === "Tab") {
-      this.trapFocus(event);
-    }
-  }
-
-  private trapFocus(event: KeyboardEvent): void {
-    const focusable = [
-      ...this.root.querySelectorAll<HTMLElement>(
+      this.go(key === "ArrowLeft" ? -1 : 1);
+    } else if (key === "Tab") {
+      const focusable = this.root.querySelectorAll<HTMLElement>(
         "button, a[href], video[controls], [tabindex]:not([tabindex='-1'])",
-      ),
-    ].filter((el) => !el.hasAttribute("disabled"));
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    if (!first || !last) return;
-    const active = this.root.activeElement;
-    if (event.shiftKey && (active === first || !active)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && (active === last || !active)) {
-      event.preventDefault();
-      first.focus();
+      );
+      wrapTab(event, [...focusable], this.root.activeElement);
     }
   }
 
@@ -154,12 +174,27 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     return video;
   }
 
-  private render(): void {
-    const item = this.items[this.index];
-    if (!item) return;
-    const { review } = item;
+  /** Builds the dialog once per open. `show` then fills the parts that change per item. */
+  private build(): void {
     const many = this.items.length > 1;
-    const productUrl = safeUrl(review.productUrl, "link");
+    const nav = (cls: string, label: string, flip: string, step: number) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: `ar-icon-btn ar-lb-nav ${cls}`,
+          "aria-label": label,
+          onClick: () => this.go(step),
+        },
+        icon(ICONS.chevronLeft, 22, flip),
+      );
+    const media = h("div", { class: "ar-lb-c" });
+    const info = h("div", { class: "ar-lb-c" });
+    const prev = many ? nav("ar-lb-prev", "Previous", "", -1) : null;
+    const next = many ? nav("ar-lb-next", "Next", "ar-flip", 1) : null;
+    // One live region for the whole open dialog, so a changed count is announced.
+    const count = many ? h("span", { class: "ar-lb-count ar-num", "aria-live": "polite" }) : null;
+    this.view = { media, info, count, prev, next };
     this.mount(
       h(
         "div",
@@ -178,35 +213,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
             "aria-modal": "true",
             "aria-label": "Review media",
           },
-          h(
-            "div",
-            { class: "ar-lb-stage" },
-            this.stage(item),
-            many
-              ? h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "ar-icon-btn ar-lb-nav ar-lb-prev",
-                    "aria-label": "Previous",
-                    onClick: () => this.go(-1),
-                  },
-                  icon(ICONS.chevronLeft, 22),
-                )
-              : null,
-            many
-              ? h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "ar-icon-btn ar-lb-nav ar-lb-next",
-                    "aria-label": "Next",
-                    onClick: () => this.go(1),
-                  },
-                  icon(ICONS.chevronRight, 22),
-                )
-              : null,
-          ),
+          h("div", { class: "ar-lb-stage" }, media, prev, next),
           h(
             "div",
             { class: "ar-lb-side", part: "lightbox-review" },
@@ -220,47 +227,49 @@ export class ArchwayMediaLightbox extends ArchwayElement {
               },
               icon(ICONS.close, 20),
             ),
-            many
-              ? h(
-                  "span",
-                  { class: "ar-lb-count ar-num", "aria-live": "polite" },
-                  `${this.index + 1} / ${this.items.length}`,
-                )
-              : null,
-            h(
-              "div",
-              { class: "ar-lb-head" },
-              stars(review.rating, { shape: this.options.shape ?? "star" }),
-              h("strong", null, authorName(review)),
-            ),
-            disclosureBadges(review, this.options.showVerified !== false),
-            review.reviewerAttributes.length
-              ? h(
-                  "p",
-                  { class: "ar-card-profile" },
-                  review.reviewerAttributes.map((a) => `${a.label}: ${a.value}`).join(" · "),
-                )
-              : null,
-            review.title ? h("h3", { class: "ar-lb-title" }, review.title) : null,
-            h("p", { class: "ar-lb-body" }, review.body),
-            h(
-              "time",
-              { class: "ar-muted", datetime: review.submittedAt },
-              formatDate(review.submittedAt),
-            ),
-            review.productTitle
-              ? h(
-                  "p",
-                  { class: "ar-lb-product" },
-                  productUrl
-                    ? h("a", { href: productUrl, part: "lightbox-product" }, review.productTitle)
-                    : review.productTitle,
-                )
-              : null,
+            count,
+            info,
           ),
         ),
       ),
     );
+  }
+
+  private show(): void {
+    const item = this.items[this.index];
+    const view = this.view;
+    if (!item || !view) return;
+    const { review } = item;
+    const productUrl = safeUrl(review.productUrl, "link");
+    if (view.count) view.count.textContent = `${this.index + 1} / ${this.items.length}`;
+    view.media.replaceChildren(this.stage(item));
+    view.info.replaceChildren();
+    append(view.info, [
+      h(
+        "div",
+        { class: "ar-lb-head" },
+        stars(review.rating, { shape: this.options.shape ?? "star" }),
+        h("strong", null, authorName(review)),
+      ),
+      disclosureBadges(review, this.options.showVerified !== false),
+      profileLine(review),
+      review.title ? h("h3", { class: "ar-lb-title" }, review.title) : null,
+      h("p", { class: "ar-lb-body" }, review.body),
+      h(
+        "time",
+        { class: "ar-muted", datetime: review.submittedAt },
+        formatDate(review.submittedAt),
+      ),
+      review.productTitle
+        ? h(
+            "p",
+            { class: "ar-lb-product" },
+            productUrl
+              ? h("a", { href: productUrl, part: "lightbox-product" }, review.productTitle)
+              : review.productTitle,
+          )
+        : null,
+    ]);
   }
 }
 

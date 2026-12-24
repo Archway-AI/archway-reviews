@@ -4,7 +4,7 @@
 
 import type { ListOptions, ReviewsApi } from "./api.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
-import { CARD_CSS, reviewCard, type CardActions } from "./card.ts";
+import { CARD_CSS, moreButton, retryNotice, reviewCard, type CardActions } from "./card.ts";
 import { h, plural, stars } from "./dom.ts";
 import { openLightbox } from "./lightbox.ts";
 import {
@@ -49,6 +49,12 @@ export function loadPage(
   return scope === "product" && productId
     ? api.productReviews(productId, options)
     : api.scopedReviews(scope === "product" ? "all" : scope, options);
+}
+
+/** `existing` plus the `incoming` reviews it does not hold yet, so overlapping pages never repeat. */
+export function appendNew(existing: readonly Review[], incoming: readonly Review[]): Review[] {
+  const seen = new Set(existing.map((r) => r.id));
+  return [...existing, ...incoming.filter((r) => !seen.has(r.id) && seen.add(r.id))];
 }
 
 /** Runs `fn` once per microtask, so several attribute changes cause one reload. */
@@ -143,17 +149,17 @@ export class ArchwayAllReviews extends ArchwayElement {
   private cursor: string | null = null;
   private config: DisplayConfig = DEFAULT_DISPLAY;
   private shell: Shell | null = null;
-  private readonly refresh = once(() => {
+  override readonly reload = once(() => {
     this.query = DEFAULT_QUERY;
     void this.load("init");
   });
 
   connectedCallback(): void {
-    this.refresh();
+    this.reload();
   }
 
   attributeChangedCallback(): void {
-    if (this.isConnected) this.refresh();
+    if (this.isConnected) this.reload();
   }
 
   private async load(mode: "init" | "query" | "more"): Promise<void> {
@@ -180,9 +186,10 @@ export class ArchwayAllReviews extends ArchwayElement {
       if (run !== this.run) return;
       this.config = page.config;
       this.cursor = page.nextCursor;
-      this.reviews = mode === "more" ? [...this.reviews, ...page.reviews] : [...page.reviews];
+      const prior = mode === "more" ? this.reviews : [];
+      this.reviews = appendNew(prior, page.reviews);
       if (mode === "init") this.build(page.summary);
-      this.paint(api, page.reviews, mode !== "more");
+      this.paint(api, this.reviews.slice(prior.length), mode !== "more");
     } catch {
       if (run !== this.run) return;
       if (mode === "init" || !this.shell) {
@@ -190,11 +197,7 @@ export class ArchwayAllReviews extends ArchwayElement {
         return;
       }
       this.shell.more.disabled = false;
-      const note = h(
-        "p",
-        { class: "ar-error", role: "alert" },
-        "Could not load reviews. Try again.",
-      );
+      const note = retryNotice("Could not load reviews.", () => void this.load(mode));
       if (mode === "query") this.shell.list.replaceChildren(note);
       else this.shell.list.append(note);
     }
@@ -289,17 +292,7 @@ export class ArchwayAllReviews extends ArchwayElement {
       }),
     );
     const list = h("div", { class: "ar-list", part: "list" });
-    const more = h(
-      "button",
-      {
-        type: "button",
-        class: "ar-btn",
-        part: "load-more",
-        hidden: true,
-        onClick: () => void this.load("more"),
-      },
-      "Show more reviews",
-    );
+    const more = moreButton("Show more reviews", true, () => void this.load("more"));
     const status = h("p", { class: "ar-sr", role: "status" });
     this.shell = { list, more, status };
     this.mount(

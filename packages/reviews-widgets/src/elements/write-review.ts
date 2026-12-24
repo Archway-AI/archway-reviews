@@ -4,11 +4,13 @@
 // Ask-a-Question form reuses.
 
 import { MEDIA_LIMITS, type ReviewsApi } from "./api.ts";
-import { h, icon, ICONS, stars } from "./dom.ts";
+import { h, icon, ICONS, stars, wrapTab } from "./dom.ts";
 import type { CustomQuestion, Star, StarShape } from "./types.ts";
 
 export const FORM_CSS = `
 .ar-ov{position:fixed;inset:0;z-index:2147483000;display:grid;place-items:center;padding:clamp(0px,3vw,24px);background:var(--_overlay)}
+dialog.ar-ov{width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;color:inherit}
+dialog.ar-ov::backdrop{background:none}
 .ar-dlg{position:relative;display:grid;gap:1rem;width:min(560px,100%);max-height:100%;overflow:auto;padding:1.25rem;border-radius:var(--_radius);background:var(--_bg);color:var(--_text);box-shadow:0 12px 40px rgba(0,0,0,.35)}
 .ar-dlg h2{margin:0;font-size:1.2rem;padding-right:2.5rem}
 .ar-x{position:absolute;top:.6rem;right:.6rem}
@@ -234,6 +236,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
   const send = h("button", { type: "submit", class: "ar-btn ar-btn-primary" }, "Submit review");
 
   const paintFiles = () => {
+    for (const url of urls.splice(0)) URL.revokeObjectURL(url);
     fileList.replaceChildren(
       ...files.map((file) => {
         const preview = file.type.startsWith("image/") && typeof URL.createObjectURL === "function";
@@ -289,14 +292,22 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
   });
 
   const heading = h("h2", { id: "ar-wr-h" }, "Write a review");
-  const dialog = h("div", {
-    class: "ar-dlg",
+  // A native modal <dialog> sits in the top layer, so an ancestor with `transform` (a theme's
+  // slide-in animation) cannot clip it and Esc arrives as `cancel`. Without `showModal`, the
+  // same markup is a fixed overlay that we trap focus in ourselves.
+  const native = typeof document.createElement("dialog").showModal === "function";
+  const label = {
     part: "write-review-dialog",
     role: "dialog",
     "aria-modal": "true",
     "aria-labelledby": "ar-wr-h",
-  });
-  const overlay = h("div", { class: "ar-ov" }, dialog);
+  };
+  const dialog = h("div", { class: "ar-dlg", ...(native ? {} : label) });
+  const overlay: HTMLElement = h(
+    native ? "dialog" : "div",
+    { class: "ar-ov", ...(native ? label : {}) },
+    dialog,
+  );
   const closeButton = h(
     "button",
     { type: "button", class: "ar-icon-btn ar-x", "aria-label": "Close" },
@@ -326,24 +337,19 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
           'button,input,select,textarea,a[href]:not([tabindex="-1"])',
         ),
       ).filter((el) => !el.matches(':disabled,[tabindex="-1"][type=text],[hidden]'));
-      const tabbable = nodes.filter((el) => el.getAttribute("tabindex") !== "-1");
-      const first = tabbable[0];
-      const last = tabbable[tabbable.length - 1];
       const active = activeIn(host);
-      if (!first || !last) return;
-      if (!active || !dialog.contains(active)) {
-        event.preventDefault();
-        first.focus();
-      } else if (event.shiftKey && active === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
+      wrapTab(
+        event,
+        nodes.filter((el) => el.getAttribute("tabindex") !== "-1"),
+        active && dialog.contains(active) ? active : null,
+      );
     }
   }
   overlay.addEventListener("keydown", onKey);
+  overlay.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    close();
+  });
   document.addEventListener("keydown", onKey);
   overlay.addEventListener("click", (event) => {
     if (event.target === overlay) close();
@@ -362,8 +368,14 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     })
     .catch(() => undefined);
 
+  let sending = false;
   async function submit() {
-    await questionsReady;
+    if (sending) return;
+    // Lock before the first await, so a second click or Enter cannot start another send.
+    sending = true;
+    send.disabled = true;
+    // Wait briefly for the custom questions. If they failed or hang, the shopper still submits.
+    await Promise.race([questionsReady, new Promise((resolve) => setTimeout(resolve, 3000))]);
     const checks: [Field, string | null][] = [
       [ratingField, rating ? null : "Choose a star rating."],
       [bodyField, body.value.trim() ? null : "Write your review."],
@@ -386,9 +398,11 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
       f.error(message);
       if (message && !first) first = f;
     }
-    if (first) return focusFirst(first.control);
+    if (first) {
+      sending = send.disabled = false;
+      return focusFirst(first.control);
+    }
 
-    send.disabled = true;
     send.textContent = "Sending…";
     formAlert.replaceChildren();
     let result;
@@ -406,7 +420,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
         website: trap.input.value,
       });
     } catch {
-      send.disabled = false;
+      sending = send.disabled = false;
       send.textContent = "Submit review";
       formAlert.replaceChildren(
         h(
@@ -482,6 +496,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     form,
   );
   host.append(overlay);
+  if (native) (overlay as HTMLDialogElement).showModal();
   focusFirst(pick.el);
   return close;
 }

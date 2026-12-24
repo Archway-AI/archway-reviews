@@ -8,7 +8,13 @@
 //      "floatingTab":{"position":"right","label":"Reviews"}}
 //   </script>
 
-import { ArchwayElement, defineArchwayElements, openLightbox } from "./elements/index.ts";
+import {
+  ArchwayElement,
+  ELEMENTS,
+  defineArchwayElements,
+  openLightbox,
+  readPageConfig,
+} from "./elements/index.ts";
 
 declare global {
   interface Window {
@@ -21,21 +27,14 @@ declare global {
 }
 
 function readFloatingTab(): Record<string, string> | null {
-  try {
-    const raw = document.getElementById("archway-reviews-config")?.textContent;
-    const config: unknown = raw ? JSON.parse(raw) : null;
-    if (typeof config !== "object" || config === null) return null;
-    const { floatingTab, theme } = config as Record<string, unknown>;
-    if (typeof floatingTab !== "object" || floatingTab === null) return null;
-    const { position, label } = floatingTab as Record<string, unknown>;
-    return {
-      position: position === "left" ? "left" : "right",
-      ...(typeof label === "string" && label ? { label } : {}),
-      ...(theme === "dark" || theme === "auto" ? { theme } : {}),
-    };
-  } catch {
-    return null;
-  }
+  const { floatingTab, theme } = readPageConfig(document);
+  if (typeof floatingTab !== "object" || floatingTab === null) return null;
+  const { position, label } = floatingTab as Record<string, unknown>;
+  return {
+    position: position === "left" ? "left" : "right",
+    ...(typeof label === "string" && label ? { label } : {}),
+    ...(theme === "dark" || theme === "auto" ? { theme } : {}),
+  };
 }
 
 function addFloatingTab(): void {
@@ -56,8 +55,11 @@ if (document.readyState === "loading") {
 
 window.ArchwayReviews ??= {
   version: "0.2.0",
+  // Elements upgrade before page code can call this, so each connected one loads again.
   configure(config) {
     ArchwayElement.defaults = { ...ArchwayElement.defaults, ...config };
+    const tags = ELEMENTS.map(([tag]) => tag).join();
+    document.querySelectorAll<ArchwayElement>(tags).forEach((el) => el.reload?.());
   },
   openLightbox,
 };

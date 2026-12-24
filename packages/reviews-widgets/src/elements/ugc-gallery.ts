@@ -2,9 +2,9 @@
 // disclosure badges at all times (never only on hover), and opens the shared lightbox.
 
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
-import { authorName, disclosureBadges, thumbnailUrl } from "./card.ts";
+import { authorName, disclosureBadges, moreButton, thumbnailUrl } from "./card.ts";
 import { h, icon, ICONS, stars } from "./dom.ts";
-import { loadPage, once, resolveScope } from "./all-reviews.ts";
+import { appendNew, loadPage, once, resolveScope } from "./all-reviews.ts";
 import { openLightbox } from "./lightbox.ts";
 import {
   DEFAULT_DISPLAY,
@@ -58,14 +58,14 @@ export class ArchwayUgcGallery extends ArchwayElement {
   private config: DisplayConfig = DEFAULT_DISPLAY;
   private wall: HTMLElement | null = null;
   private more: HTMLButtonElement | null = null;
-  private readonly refresh = once(() => void this.load());
+  override readonly reload = once(() => void this.load());
 
   connectedCallback(): void {
-    this.refresh();
+    this.reload();
   }
 
   attributeChangedCallback(): void {
-    if (this.isConnected) this.refresh();
+    if (this.isConnected) this.reload();
   }
 
   private fetch(api: ReviewsApi, scope: Scope, cursor: string | null) {
@@ -104,17 +104,7 @@ export class ArchwayUgcGallery extends ArchwayElement {
     const masonry = this.getAttribute("layout") === "masonry";
     this.wall = h("div", { class: masonry ? "ar-wall ar-masonry" : "ar-wall", part: "gallery" });
     this.wall.append(...items.map((item, i) => this.tile(item, i, masonry)));
-    this.more = h(
-      "button",
-      {
-        type: "button",
-        class: "ar-btn",
-        part: "load-more",
-        hidden: this.cursor === null,
-        onClick: () => void this.loadMore(api),
-      },
-      "Load more",
-    );
+    this.more = moreButton("Load more", this.cursor === null, () => void this.loadMore(api));
     this.mount(
       h(
         "section",
@@ -177,11 +167,12 @@ export class ArchwayUgcGallery extends ArchwayElement {
     try {
       const page = await this.fetch(api, resolveScope(this), cursor);
       if (run !== this.run) return;
+      const before = this.reviews.length;
       const offset = mediaItems(this.reviews).length;
-      this.reviews = [...this.reviews, ...page.reviews];
+      this.reviews = appendNew(this.reviews, page.reviews);
       this.cursor = page.nextCursor;
       wall.append(
-        ...mediaItems(page.reviews).map((item, i) =>
+        ...mediaItems(this.reviews.slice(before)).map((item, i) =>
           this.tile(item, offset + i, wall.classList.contains("ar-masonry")),
         ),
       );

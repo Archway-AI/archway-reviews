@@ -1,7 +1,7 @@
 // Data shapes shared by every storefront element. The API client parses responses into these
 // types at the network boundary, so element code trusts them.
 
-import type { WidgetAiSummary, WidgetAttributeSummary, WidgetQaItem } from "../index.ts";
+import type { WidgetAiSummary, WidgetAttributeSummary, WidgetFaqItem } from "../index.ts";
 
 export type Star = 1 | 2 | 3 | 4 | 5;
 export const STARS: readonly Star[] = [5, 4, 3, 2, 1];
@@ -125,15 +125,19 @@ export interface Question {
   readonly authorDisplayName: string | null;
   readonly createdAt: string | null;
   readonly answers: readonly {
-    readonly authorKind: "merchant" | "verified_buyer";
+    /** `shopper` is any answer the API did not mark as the store or a verified buyer. */
+    readonly authorKind: "merchant" | "verified_buyer" | "shopper";
     readonly authorDisplayName: string | null;
     readonly body: string;
   }[];
 }
 
-/** Lets the SSR FAQPage helper consume parsed questions. */
-export function toQaItem(question: Question): WidgetQaItem {
-  return { ...question, state: "published" };
+/**
+ * Feeds the FAQPage helper. FAQ text carries no author badge, so only the fields it reads go
+ * across. That keeps a `shopper` answer from being relabelled `verified_buyer` to fit the SSR type.
+ */
+export function toQaItem(question: Question): WidgetFaqItem {
+  return { state: "published", body: question.body, answers: question.answers };
 }
 
 export interface GroupRollup {

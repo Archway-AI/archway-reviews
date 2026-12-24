@@ -22,7 +22,8 @@ const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const REPO_ROOT = join(PACKAGE_DIR, "..", "..");
 
 /** The storefront IIFE must stay under this many gzip bytes. */
-export const IIFE_GZIP_BUDGET = 25 * 1024;
+// "25 KB" read strictly (decimal), so the bundle passes under either reading.
+export const IIFE_GZIP_BUDGET = 25_000;
 
 const THEME_ASSET = "extensions/theme-app-extension/assets/archway-reviews.js";
 const SHOWCASE_HTML = "examples/widgets-showcase.html";
@@ -57,6 +58,8 @@ function readVersion(): string {
   return manifest.version;
 }
 
+export const BROWSER_TARGETS = ["chrome100", "edge100", "firefox100", "safari15.4"] as const;
+
 async function bundle(entry: string, format: "esm" | "iife", banner?: string): Promise<string> {
   const result = await build({
     entryPoints: [join(PACKAGE_DIR, entry)],
@@ -64,7 +67,9 @@ async function bundle(entry: string, format: "esm" | "iife", banner?: string): P
     write: false,
     minify: true,
     format,
-    target: "es2020",
+    // Browsers with native custom elements, shadow DOM and class fields. Naming versions, not a
+    // spec year, lets esbuild down-level only what these browsers lack.
+    target: [...BROWSER_TARGETS],
     platform: "browser",
     legalComments: "none",
     logLevel: "silent",

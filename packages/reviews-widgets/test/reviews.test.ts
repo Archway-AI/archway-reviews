@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArchwayElement, define } from "../src/elements/base.ts";
+import { overlapping } from "./overlap.ts";
 import { resetVotes } from "../src/elements/card.ts";
 import {
   createMockApi,
@@ -139,10 +140,10 @@ describe("progressive upgrade", () => {
 });
 
 describe("summary, list and filters", () => {
-  it("sends no sort by default and shows 1-star reviews", async () => {
+  it("sends the default sort explicitly and shows 1-star reviews", async () => {
     setup();
     const el = await ready({ "page-size": "10" });
-    expect(lastList().has("sort")).toBe(false);
+    expect(lastList().get("sort")).toBe("most_recent");
     expect(lastList().get("limit")).toBe("10");
     expect(q(el, "[part=summary]")?.textContent).toContain("3.0");
     expect(q(el, "[part=summary]")?.textContent).toContain("Based on 3 reviews");
@@ -275,6 +276,17 @@ describe("summary, list and filters", () => {
     more.click();
     await until(() => cardCount(el) === 5);
     expect(q(el, "[part=load-more]")?.hasAttribute("hidden")).toBe(true);
+  });
+
+  it("does not repeat a card when load more pages overlap", async () => {
+    setup({ reviews: ["r1", "r2", "r3", "r4", "r5"].map((id) => review(id)) });
+    ArchwayElement.defaults = { ...ArchwayElement.defaults, fetchImpl: overlapping(mock.fetch) };
+    const el = await ready({ "page-size": "2" });
+    q<HTMLButtonElement>(el, "[part=load-more]")!.click();
+    await until(() => cardCount(el) >= 3);
+    await wait(30);
+    const ids = qa(el, ".ar-card").map((c) => c.id);
+    expect(ids).toEqual(["review-r1", "review-r2", "review-r3", "review-r4"]);
   });
 
   it("drops a slow response for an old query", async () => {
@@ -497,6 +509,50 @@ describe("tabs and Q&A", () => {
     expect(text).toContain("Runs a bit small.");
   });
 
+  it("badges only the store and explicit verified buyers, and honors the badge toggle (FTC)", async () => {
+    const mixed = {
+      p1: [
+        {
+          id: "q1",
+          body: "Does it run small?",
+          authorDisplayName: "Ana",
+          answers: [
+            { authorKind: "merchant", authorDisplayName: "Shop", body: "True to size." },
+            { authorKind: "verified_buyer", authorDisplayName: "Lee", body: "A bit small." },
+            { authorDisplayName: "Kim", body: "No kind sent." },
+            { authorKind: "shopper", authorDisplayName: null, body: "Plain shopper." },
+          ],
+        },
+      ],
+    };
+    setup({ questions: mixed });
+    const on = await ready();
+    expect(qa(on, ".ar-ans")).toHaveLength(4);
+    expect(qa(on, ".ar-ans .ar-badge").map((b) => b.textContent)).toEqual([
+      "Store",
+      "Verified Buyer",
+    ]);
+    expect(qa(on, ".ar-ans strong").map((n) => n.textContent)).toEqual([
+      "Shop",
+      "Lee",
+      "Kim",
+      "Anonymous",
+    ]);
+    on.remove();
+
+    setup({
+      questions: mixed,
+      config: {
+        showVerifiedBadge: false,
+        showPhotos: true,
+        pageSize: 5,
+        richSnippetsProductJsonLd: true,
+      },
+    });
+    const off = await ready();
+    expect(qa(off, ".ar-ans .ar-badge").map((b) => b.textContent)).toEqual(["Store"]);
+  });
+
   it("shows No questions yet when there are none", async () => {
     setup();
     const el = await ready();
@@ -715,6 +771,211 @@ describe("write a review", () => {
     form.dispatchEvent(new Event("submit", { cancelable: true }));
     await until(() => (q(el, ".ar-dlg")?.textContent ?? "").includes("Thank you!"));
     expect(q(el, ".ar-dlg")!.textContent).toContain("Some photos or videos could not be uploaded.");
+  });
+});
+
+const optionalQuestion = {
+  p1: [{ id: "cq2", label: "Value", type: "scale", required: false, options: [] }],
+};
+
+const slowQuestions = (delay: number | "never"): typeof fetch =>
+  (async (input, init) => {
+    if (String(input).includes("/custom-questions")) {
+      if (delay === "never") return new Promise<Response>(() => undefined);
+      await wait(delay);
+    }
+    return mock.fetch(input, init);
+  }) as typeof fetch;
+
+/** Opens the Write-a-Review modal and fills every required field except the custom questions. */
+async function openForm(el: ArchwayReviews): Promise<HTMLFormElement> {
+  const opener = q<HTMLButtonElement>(el, "[part=write-review]")!;
+  opener.focus();
+  opener.click();
+  await until(() => !!q(el, "[role=dialog]"));
+  q(el, "[role=radio][aria-label^='4 star']")!.click();
+  const form = q<HTMLFormElement>(el, ".ar-dlg form")!;
+  const set = (sel: string, value: string) => {
+    form.querySelector<HTMLInputElement>(sel)!.value = value;
+  };
+  set("textarea", "Love these.");
+  set("input[autocomplete=name]", "Pat");
+  set("input[type=email]", "pat@example.com");
+  return form;
+}
+
+const submit = (form: HTMLFormElement) =>
+  form.dispatchEvent(new Event("submit", { cancelable: true }));
+
+/** Replaces `HTMLDialogElement.prototype.showModal` and returns a function that puts it back. */
+function stubShowModal(impl: unknown): () => void {
+  const proto = HTMLDialogElement.prototype;
+  const saved = Object.getOwnPropertyDescriptor(proto, "showModal");
+  Object.defineProperty(proto, "showModal", { value: impl, configurable: true, writable: true });
+  return () => {
+    if (saved) Object.defineProperty(proto, "showModal", saved);
+    else delete (proto as { showModal?: unknown }).showModal;
+  };
+}
+
+describe("write a review: one send, top layer, blob URLs", () => {
+  it("sends a review once however often Submit is pressed while questions load", async () => {
+    setup({ customQuestions: optionalQuestion }, slowQuestions(120));
+    const el = await ready();
+    const form = await openForm(el);
+    const send = form.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    submit(form);
+    expect(send.disabled).toBe(true); // locked before the first await
+    submit(form);
+    send.click();
+    submit(form);
+    await until(() => mock.submittedReviews.length >= 1);
+    await wait(250);
+    expect(mock.submittedReviews).toHaveLength(1);
+  });
+
+  it("still submits when the custom questions hang, after a short wait", async () => {
+    setup({ customQuestions: optionalQuestion }, slowQuestions("never"));
+    const el = await ready();
+    const form = await openForm(el);
+    const send = form.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      submit(form);
+      submit(form);
+      expect(send.disabled).toBe(true);
+      await vi.advanceTimersByTimeAsync(3100);
+    } finally {
+      vi.useRealTimers();
+    }
+    await until(() => mock.submittedReviews.length === 1);
+    await wait(30);
+    expect(mock.submittedReviews).toHaveLength(1);
+  });
+
+  it("still submits when the custom questions fail, and re-enables Submit after a bad form", async () => {
+    setup({ customQuestions: optionalQuestion }, (async (input, init) =>
+      String(input).includes("/custom-questions")
+        ? new Response("{}", { status: 500 })
+        : mock.fetch(input, init)) as typeof fetch);
+    const el = await ready();
+    const form = await openForm(el);
+    const send = form.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    form.querySelector<HTMLInputElement>("input[type=email]")!.value = "";
+    submit(form);
+    await until(() => qa(el, "[role=alert]").length > 0);
+    expect(send.disabled).toBe(false);
+    expect(mock.submittedReviews).toHaveLength(0);
+    form.querySelector<HTMLInputElement>("input[type=email]")!.value = "pat@example.com";
+    submit(form);
+    await until(() => mock.submittedReviews.length === 1);
+  });
+
+  it("opens a native modal dialog, closes it on cancel and returns focus", async () => {
+    const shown: Element[] = [];
+    const restore = stubShowModal(function (this: HTMLDialogElement) {
+      shown.push(this);
+      this.setAttribute("open", "");
+    });
+    try {
+      setup();
+      const el = await ready();
+      const opener = q<HTMLButtonElement>(el, "[part=write-review]")!;
+      opener.focus();
+      opener.click();
+      const native = q<HTMLDialogElement>(el, "dialog.ar-ov")!;
+      expect(shown).toEqual([native]);
+      expect(native.getAttribute("role")).toBe("dialog");
+      expect(native.getAttribute("aria-modal")).toBe("true");
+      expect(native.getAttribute("part")).toBe("write-review-dialog");
+      expect(q(el, `#${native.getAttribute("aria-labelledby")}`)?.textContent).toBe(
+        "Write a review",
+      );
+      expect(q(el, "div.ar-ov")).toBeNull();
+
+      const cancel = new Event("cancel", { cancelable: true });
+      native.dispatchEvent(cancel);
+      expect(cancel.defaultPrevented).toBe(true);
+      expect(q(el, "dialog")).toBeNull();
+      expect(el.shadowRoot!.activeElement).toBe(opener);
+    } finally {
+      restore();
+    }
+  });
+
+  it("falls back to a fixed overlay with its own focus trap when there is no showModal", async () => {
+    const restore = stubShowModal(undefined);
+    try {
+      setup();
+      const el = await ready();
+      const opener = q<HTMLButtonElement>(el, "[part=write-review]")!;
+      opener.focus();
+      opener.click();
+      expect(q(el, "dialog")).toBeNull();
+      const dialog = q(el, "div.ar-ov > [role=dialog]")!;
+      expect(dialog.getAttribute("aria-modal")).toBe("true");
+      const last = qa<HTMLButtonElement>(el, ".ar-dlg button").at(-1)!;
+      last.focus();
+      const tab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+      last.dispatchEvent(tab);
+      expect(tab.defaultPrevented).toBe(true);
+      dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      expect(q(el, ".ar-ov")).toBeNull();
+      expect(el.shadowRoot!.activeElement).toBe(opener);
+    } finally {
+      restore();
+    }
+  });
+
+  it("revokes each preview blob URL when the files change and when the dialog closes", async () => {
+    const created: string[] = [];
+    const revoked: string[] = [];
+    const saved = {
+      create: Object.getOwnPropertyDescriptor(URL, "createObjectURL"),
+      revoke: Object.getOwnPropertyDescriptor(URL, "revokeObjectURL"),
+    };
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value: () => {
+        created.push(`blob:test/${created.length}`);
+        return created.at(-1);
+      },
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value: (url: string) => revoked.push(url),
+    });
+    try {
+      setup();
+      const el = await ready();
+      const form = await openForm(el);
+      const input = form.querySelector<HTMLInputElement>("input[type=file]")!;
+      const pick = (...names: string[]) => {
+        const files = names.map((n) => new File(["x"], n, { type: "image/png" }));
+        Object.defineProperty(input, "files", { value: files, configurable: true });
+        input.dispatchEvent(new Event("change"));
+      };
+      pick("a.png");
+      expect(created).toEqual(["blob:test/0"]);
+      pick("a.png", "b.png");
+      expect(created).toHaveLength(3);
+      expect(revoked).toEqual(["blob:test/0"]);
+      q(el, ".ar-dlg")!.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      );
+      expect(q(el, ".ar-ov")).toBeNull();
+      expect(revoked.toSorted()).toEqual(created.toSorted());
+    } finally {
+      for (const [name, descriptor] of [
+        ["createObjectURL", saved.create],
+        ["revokeObjectURL", saved.revoke],
+      ] as const) {
+        if (descriptor) Object.defineProperty(URL, name, descriptor);
+        else delete (URL as unknown as Record<string, unknown>)[name];
+      }
+    }
   });
 });
 

@@ -3,10 +3,11 @@
 // inside, and focus returns to the tab.
 
 import { ArchwayElement, starShape } from "./base.ts";
-import { CARD_CSS, reviewCard } from "./card.ts";
-import { h, icon, ICONS, plural } from "./dom.ts";
+import { CARD_CSS, moreButton, reviewCard } from "./card.ts";
+import { h, icon, ICONS, plural, wrapTab } from "./dom.ts";
 import {
   SUMMARY_CSS,
+  appendNew,
   cardActions,
   loadPage,
   once,
@@ -56,14 +57,14 @@ export class ArchwayFloatingTab extends ArchwayElement {
   private list: HTMLElement | null = null;
   private more: HTMLButtonElement | null = null;
   private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
-  private readonly refresh = once(() => void this.load());
+  override readonly reload = once(() => void this.load());
 
   get isOpen(): boolean {
     return this.opened;
   }
 
   connectedCallback(): void {
-    this.refresh();
+    this.reload();
   }
 
   disconnectedCallback(): void {
@@ -73,7 +74,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
 
   attributeChangedCallback(name: string): void {
     if (!this.isConnected) return;
-    if (name === "product-id" || !this.page) this.refresh();
+    if (name === "product-id" || !this.page) this.reload();
     else this.render();
   }
 
@@ -138,9 +139,10 @@ export class ArchwayFloatingTab extends ArchwayElement {
         cursor,
       });
       if (run !== this.run) return;
-      this.reviews = [...this.reviews, ...page.reviews];
+      const before = this.reviews.length;
+      this.reviews = appendNew(this.reviews, page.reviews);
       this.cursor = page.nextCursor;
-      this.list?.append(...page.reviews.map((r) => this.card(api, page, r)));
+      this.list?.append(...this.reviews.slice(before).map((r) => this.card(api, page, r)));
       more.hidden = this.cursor === null;
       more.disabled = false;
     } catch {
@@ -190,17 +192,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
 
   private drawer(api: ReviewsApi, side: string, label: string) {
     const { page } = this;
-    this.more = h(
-      "button",
-      {
-        type: "button",
-        class: "ar-btn",
-        part: "load-more",
-        hidden: this.cursor === null,
-        onClick: () => void this.loadMore(),
-      },
-      "Show more reviews",
-    );
+    this.more = moreButton("Show more reviews", this.cursor === null, () => void this.loadMore());
     this.list = h(
       "div",
       { class: "ar-dlist", part: "list" },
@@ -270,17 +262,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
           "button, a[href], select, [tabindex]:not([tabindex='-1'])",
         ),
       ].filter((el) => !el.hasAttribute("disabled") && !el.closest("[hidden]") && el !== this.tab);
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (!first || !last) return;
-      const active = this.root.activeElement;
-      if (event.shiftKey && (active === first || !active)) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && (active === last || !active)) {
-        event.preventDefault();
-        first.focus();
-      }
+      wrapTab(event, focusable, this.root.activeElement);
     }
   }
 }

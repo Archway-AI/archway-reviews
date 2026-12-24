@@ -2,6 +2,7 @@
 // at once with no network call (server-rendered path). Otherwise every badge on the page asks the
 // batcher, so a 48-product grid makes one ratings-batch request.
 
+import { once } from "./all-reviews.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
 import { requestRating } from "./batch.ts";
 import { h, plural, safeUrl, stars } from "./dom.ts";
@@ -19,24 +20,18 @@ export class ArchwayStarBadge extends ArchwayElement {
   static readonly observedAttributes = ["product-id", "rating", "count"];
   protected readonly css = CSS;
   private run = 0;
-  private queued = false;
+
+  /** One load per microtask, so three attribute changes do not make three loads. */
+  override readonly reload = once(() => {
+    if (this.isConnected) void this.load();
+  });
 
   connectedCallback(): void {
-    this.refresh();
+    this.reload();
   }
 
   attributeChangedCallback(): void {
-    this.refresh();
-  }
-
-  /** One load per microtask, so three attribute changes do not make three loads. */
-  private refresh(): void {
-    if (this.queued || !this.isConnected) return;
-    this.queued = true;
-    queueMicrotask(() => {
-      this.queued = false;
-      void this.load();
-    });
+    this.reload();
   }
 
   private async load(): Promise<void> {

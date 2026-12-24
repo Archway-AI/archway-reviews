@@ -25,7 +25,7 @@ export function defineArchwayElements(): void {
   for (const [name, ctor] of ELEMENTS) define(name, ctor);
 }
 
-export { ArchwayElement, CANONICAL_API_ORIGIN } from "./base.ts";
+export { ArchwayElement, CANONICAL_API_ORIGIN, readPageConfig } from "./base.ts";
 export { ApiError, createApi, type ApiConfig, type ReviewsApi } from "./api.ts";
 export { openLightbox } from "./lightbox.ts";
 export {

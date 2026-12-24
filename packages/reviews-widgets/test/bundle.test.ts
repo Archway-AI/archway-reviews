@@ -22,8 +22,8 @@ describe("widgets bundle", () => {
 
   it("keeps the storefront script under 25 KB gzipped", () => {
     expect(result.iifeGzipBytes).toBeGreaterThan(1000);
-    expect(result.iifeGzipBytes).toBeLessThan(25 * 1024);
-    expect(IIFE_GZIP_BUDGET).toBe(25 * 1024);
+    expect(result.iifeGzipBytes).toBeLessThan(25_000);
+    expect(IIFE_GZIP_BUDGET).toBe(25_000);
   });
 
   it.each(COMMITTED_OUTPUTS)("the committed %s matches a fresh build", (path) => {

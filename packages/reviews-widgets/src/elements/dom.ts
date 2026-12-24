@@ -24,11 +24,16 @@ export function safeUrl(
   if (kind === "image" && /^data:image\/(?:png|jpe?g|webp|gif|avif|svg\+xml)[;,]/i.test(url)) {
     return url;
   }
-  if (/^https:\/\/[^/]/i.test(url) && URL.canParse(url)) return url;
-  return null;
+  if (!/^https:\/\/[^/]/i.test(url)) return null;
+  // `URL.canParse` needs Safari 17 / Chrome 120, so ask the constructor instead.
+  try {
+    return new URL(url).protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
 }
 
-function append(parent: Node, child: Child): void {
+export function append(parent: Node, child: Child): void {
   if (child === null || child === undefined || child === false) return;
   if (Array.isArray(child)) {
     for (const item of child as readonly Child[]) append(parent, item);
@@ -96,7 +101,8 @@ const SHAPES: Readonly<Record<StarShape, string>> = {
   circle: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18z",
 };
 
-export function icon(path: string, size = 16): SVGElement {
+/** `flip` is `ar-flip` (mirror) or `ar-turn` (180°), so one path serves both directions. */
+export function icon(path: string, size = 16, flip = ""): SVGElement {
   return svg(
     "svg",
     {
@@ -105,6 +111,7 @@ export function icon(path: string, size = 16): SVGElement {
       height: String(size),
       "aria-hidden": "true",
       focusable: "false",
+      ...(flip ? { class: flip } : {}),
     },
     svg("path", { d: path, fill: "currentColor" }),
   );
@@ -112,16 +119,11 @@ export function icon(path: string, size = 16): SVGElement {
 
 export const ICONS = {
   chevronLeft: "M15.4 5.4L14 4l-8 8 8 8 1.4-1.4L8.8 12z",
-  chevronRight: "M8.6 5.4L10 4l8 8-8 8-1.4-1.4 6.6-6.6z",
   close:
     "M18.3 7.1l-1.4-1.4L12 10.6 7.1 5.7 5.7 7.1l4.9 4.9-4.9 4.9 1.4 1.4 4.9-4.9 4.9 4.9 1.4-1.4-4.9-4.9z",
   thumbUp:
     "M2 21h3V9H2zm20-11a2 2 0 0 0-2-2h-6.3l1-4.6v-.3c0-.4-.2-.8-.4-1.1L13.2 1 6.6 7.6c-.4.4-.6.9-.6 1.4V19a2 2 0 0 0 2 2h9c.8 0 1.5-.5 1.8-1.2l3-7.1c.1-.2.2-.5.2-.7z",
-  thumbDown:
-    "M22 3h-3v12h3zM2 14a2 2 0 0 0 2 2h6.3l-1 4.6v.3c0 .4.2.8.4 1.1l1.1 1 6.6-6.6c.4-.4.6-.9.6-1.4V5a2 2 0 0 0-2-2H7c-.8 0-1.5.5-1.8 1.2l-3 7.1c-.1.2-.2.5-.2.7z",
   play: "M8 5v14l11-7z",
-  search:
-    "M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 14 15.5l.3.3v.8l5 5 1.5-1.5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z",
   check: "M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z",
 } as const;
 
@@ -166,6 +168,22 @@ export function formatDate(iso: string): string {
     day: "numeric",
     timeZone: "UTC",
   });
+}
+
+/**
+ * Keeps Tab inside a modal. From the last node (or with nothing focused) Tab wraps to the first;
+ * Shift+Tab does the reverse.
+ */
+export function wrapTab(
+  event: KeyboardEvent,
+  nodes: readonly HTMLElement[],
+  active: Element | null,
+): void {
+  const edge = nodes[event.shiftKey ? 0 : nodes.length - 1];
+  if (edge && (!active || active === edge)) {
+    event.preventDefault();
+    nodes[event.shiftKey ? nodes.length - 1 : 0]?.focus();
+  }
 }
 
 export function plural(n: number, one: string, other: string): string {

@@ -41,9 +41,11 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
   private next: HTMLButtonElement | null = null;
   private first = 0;
   private shown = 1;
+  private moving = false;
+  private idle: ReturnType<typeof setTimeout> | undefined;
   private watcher: ResizeObserver | null = null;
   private readonly onResize = () => this.measure();
-  private readonly refresh = once(() => void this.load());
+  override readonly reload = once(() => void this.load());
 
   /** Index of the first fully visible card. */
   get index(): number {
@@ -62,17 +64,18 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     } else {
       window.addEventListener("resize", this.onResize);
     }
-    this.refresh();
+    this.reload();
   }
 
   disconnectedCallback(): void {
     this.watcher?.disconnect();
     this.watcher = null;
+    clearTimeout(this.idle);
     window.removeEventListener("resize", this.onResize);
   }
 
   attributeChangedCallback(): void {
-    if (this.isConnected) this.refresh();
+    if (this.isConnected) this.reload();
   }
 
   private async load(): Promise<void> {
@@ -119,7 +122,7 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
         }),
       ),
     );
-    const button = (part: string, label: string, path: string, step: number) =>
+    const button = (part: string, label: string, flip: string, step: number) =>
       h(
         "button",
         {
@@ -129,10 +132,10 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
           "aria-label": label,
           onClick: () => this.goTo(this.first + step),
         },
-        icon(path, 20),
+        icon(ICONS.chevronLeft, 20, flip),
       );
-    this.prev = button("prev", "Previous reviews", ICONS.chevronLeft, -1);
-    this.next = button("next", "Next reviews", ICONS.chevronRight, 1);
+    this.prev = button("prev", "Previous reviews", "", -1);
+    this.next = button("next", "Next reviews", "ar-flip", 1);
     this.track = h(
       "div",
       { class: "ar-track", part: "track", onScroll: () => this.sync() },
@@ -189,11 +192,25 @@ export class ArchwayReviewsCarousel extends ArchwayElement {
     if (slide && lead) {
       this.track?.scrollTo?.({ left: slide.offsetLeft - lead.offsetLeft, behavior: "smooth" });
     }
+    this.hold();
     this.update();
+  }
+
+  /** While our own smooth scroll runs, `sync` must not round back to the old card. */
+  private hold(): void {
+    this.moving = true;
+    clearTimeout(this.idle);
+    this.idle = setTimeout(() => {
+      this.moving = false;
+    }, 150);
   }
 
   /** Follows the shopper's own swipe or scroll. */
   private sync(): void {
+    if (this.moving) {
+      this.hold();
+      return;
+    }
     const [a, b] = this.slides;
     const step = a && b ? b.offsetLeft - a.offsetLeft : 0;
     if (step <= 0 || !this.track) return;

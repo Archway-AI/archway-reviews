@@ -5,13 +5,23 @@
 //   1. `public-key` and `api-origin` attributes on the element;
 //   2. `<script type="application/json" id="archway-reviews-config">{"publicKey","apiOrigin"}</script>`
 //      (written by the Shopify `reviews-core` app embed);
-//   3. `ArchwayElement.defaults` (set by tests, the showcase, or headless storefronts).
+//   3. `window.ArchwayReviewsConfig = { publicKey, apiOrigin }`, set before the script loads;
+//   4. `ArchwayElement.defaults` (set by tests, the showcase, or headless storefronts).
 
 import { createApi, type ApiConfig, type ReviewsApi } from "./api.ts";
-import type { Child } from "./dom.ts";
+import { append, type Child } from "./dom.ts";
 import type { StarShape } from "./types.ts";
 
+declare global {
+  interface Window {
+    ArchwayReviewsConfig?: { publicKey?: string; apiOrigin?: string };
+  }
+}
+
 export const CANONICAL_API_ORIGIN = "https://api.reviews.archwayai.com";
+
+const DARK_TOKENS = `--_bg:var(--ar-bg,#16161a);--_surface:var(--ar-surface,#212127);--_border:var(--ar-border,#34343d);
+  --_text:var(--ar-text,#f1f1f4);--_muted:var(--ar-muted,#a4a6b4);--_star-empty:var(--ar-star-empty,#4a4a55)`;
 
 /**
  * Public theme tokens (`--ar-*`) feed private ones (`--_*`). Dark mode swaps only the defaults,
@@ -35,14 +45,8 @@ export const BASE_CSS = `
   display:block;font-family:var(--_font);color:var(--_text);line-height:1.5;box-sizing:border-box
 }
 :host([hidden]){display:none!important}
-:host([theme=dark]){
-  --_bg:var(--ar-bg,#16161a);--_surface:var(--ar-surface,#212127);--_border:var(--ar-border,#34343d);
-  --_text:var(--ar-text,#f1f1f4);--_muted:var(--ar-muted,#a4a6b4);--_star-empty:var(--ar-star-empty,#4a4a55)
-}
-@media (prefers-color-scheme:dark){:host([theme=auto]){
-  --_bg:var(--ar-bg,#16161a);--_surface:var(--ar-surface,#212127);--_border:var(--ar-border,#34343d);
-  --_text:var(--ar-text,#f1f1f4);--_muted:var(--ar-muted,#a4a6b4);--_star-empty:var(--ar-star-empty,#4a4a55)
-}}
+:host([theme=dark]){${DARK_TOKENS}}
+@media (prefers-color-scheme:dark){:host([theme=auto]){${DARK_TOKENS}}}
 *,*::before,*::after{box-sizing:inherit}
 [hidden]{display:none!important}
 button,input,select,textarea{font:inherit;color:inherit}
@@ -58,6 +62,8 @@ button{cursor:pointer}
 .ar-btn-primary{background:var(--_accent);border-color:var(--_accent);color:var(--_accent-text)}
 .ar-btn-primary:hover{filter:brightness(1.08);border-color:var(--_accent)}
 .ar-btn:disabled{opacity:.55;cursor:default}
+.ar-flip{transform:scaleX(-1)}
+.ar-turn{transform:rotate(180deg)}
 .ar-icon-btn{display:inline-grid;place-items:center;width:40px;height:40px;border-radius:999px;border:1px solid var(--_border);background:var(--_bg)}
 .ar-muted{color:var(--_muted)}
 .ar-num{font-variant-numeric:tabular-nums}
@@ -94,21 +100,20 @@ export function starShape(el: Element): StarShape {
   return value === "heart" || value === "circle" ? value : "star";
 }
 
-function pageConfig(doc: Document): Partial<ApiConfig> {
-  const raw = doc.getElementById("archway-reviews-config")?.textContent;
-  if (!raw) return {};
+/** The page JSON config as an untyped record; `{}` when it is missing or not valid JSON. */
+export function readPageConfig(doc: Document): Record<string, unknown> {
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null) return {};
-    const { publicKey, apiOrigin } = parsed as Record<string, unknown>;
-    return {
-      ...(typeof publicKey === "string" && publicKey ? { publicKey } : {}),
-      ...(typeof apiOrigin === "string" && apiOrigin ? { apiOrigin } : {}),
-    };
+    const parsed: unknown = JSON.parse(
+      doc.getElementById("archway-reviews-config")?.textContent ?? "",
+    );
+    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
   } catch {
     return {};
   }
 }
+
+const text = (value: unknown): string | undefined =>
+  typeof value === "string" && value ? value : undefined;
 
 export abstract class ArchwayElement extends HTMLElement {
   /** Page-wide fallback config for headless storefronts, tests and the showcase. */
@@ -127,12 +132,18 @@ export abstract class ArchwayElement extends HTMLElement {
 
   /** The API client, or null when no public key is configured (the element then keeps its SSR). */
   get api(): ReviewsApi | null {
-    const page = pageConfig(this.ownerDocument);
+    const page = readPageConfig(this.ownerDocument);
+    const preset = window.ArchwayReviewsConfig;
     const defaults = ArchwayElement.defaults;
-    const publicKey = this.getAttribute("public-key") || page.publicKey || defaults.publicKey;
+    const publicKey =
+      this.getAttribute("public-key") ||
+      text(page.publicKey) ||
+      text(preset?.publicKey) ||
+      defaults.publicKey;
     const apiOrigin =
       this.getAttribute("api-origin") ||
-      page.apiOrigin ||
+      text(page.apiOrigin) ||
+      text(preset?.apiOrigin) ||
       defaults.apiOrigin ||
       CANONICAL_API_ORIGIN;
     if (!publicKey) return null;
@@ -152,16 +163,15 @@ export abstract class ArchwayElement extends HTMLElement {
     const style = document.createElement("style");
     style.textContent = BASE_CSS + this.css;
     this.root.replaceChildren(style);
-    const append = (child: Child): void => {
-      if (child === null || child === undefined || child === false) return;
-      if (Array.isArray(child)) for (const c of child as readonly Child[]) append(c);
-      else
-        this.root.appendChild(
-          typeof child === "object" ? (child as Node) : document.createTextNode(String(child)),
-        );
-    };
-    for (const child of children) append(child);
+    append(this.root, children);
   }
+
+  /**
+   * Loads again from the current config; `configure()` calls it on every connected element. An
+   * element that loads from the network sets it (once per microtask), so a burst of calls is one
+   * fetch.
+   */
+  declare readonly reload?: () => void;
 
   /** Fires a composed, bubbling `archway:<name>` event so storefront analytics can listen. */
   protected emit(name: string, detail: unknown): void {

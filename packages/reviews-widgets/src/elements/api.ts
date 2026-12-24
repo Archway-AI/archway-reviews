@@ -280,7 +280,10 @@ function parseQuestion(value: unknown): Question | null {
       const answerBody = str(answer.body);
       if (answerBody === null) return null;
       return {
-        authorKind: answer.authorKind === "merchant" ? "merchant" : "verified_buyer",
+        authorKind:
+          answer.authorKind === "merchant" || answer.authorKind === "verified_buyer"
+            ? answer.authorKind
+            : "shopper",
         authorDisplayName: str(answer.authorDisplayName),
         body: answerBody,
       };
@@ -376,8 +379,9 @@ function querySearch(options: ListOptions): URLSearchParams {
   const params = new URLSearchParams();
   params.set("limit", String(limit));
   if (cursor) params.set("cursor", cursor);
-  // Only non-default values go on the wire so the default page stays one shared cache entry.
-  if (query.sort !== "most_recent") params.set("sort", query.sort);
+  // The sort is always explicit (FTC 16 CFR 465): the default order never rests on a server default.
+  params.set("sort", query.sort);
+  // Other filters only go on the wire when set.
   if (query.rating !== null) params.set("rating", String(query.rating));
   if (query.withMedia) params.set("media", "true");
   if (query.verifiedOnly) params.set("verified", "true");
