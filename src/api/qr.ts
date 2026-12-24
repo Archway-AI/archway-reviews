@@ -36,6 +36,17 @@ function notFound(): Response {
   });
 }
 
+function badRequest(): Response {
+  return new Response(JSON.stringify({ error: "invalid_path" }), {
+    status: 400,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
 export interface PublicQrHandlerDeps {
   readonly pool: pg.Pool;
   readonly resolveActiveTenant: (publicKey: string) => Promise<{ readonly id: string } | undefined>;
@@ -55,6 +66,12 @@ export function createPublicQrHandler(deps: PublicQrHandlerDeps) {
     const publicKey = decodePathSegment(match[1] ?? "");
     const subject = decodePathSegment(match[2] ?? "");
     if (!publicKey || !subject || (subject !== "store" && !isSafeKey(subject))) return notFound();
+    // A code the admin API issues carries a valid `p` only on a product link. Anything else is a
+    // hand-made link, so refuse it rather than redirect to the storefront root.
+    const storefrontPath = url.searchParams.get("p");
+    if (storefrontPath !== null && (subject === "store" || !isStorefrontPath(storefrontPath))) {
+      return badRequest();
+    }
     const tenant = await deps.resolveActiveTenant(publicKey);
     if (!tenant) return notFound();
     const revision = await withTenantTransaction(deps.pool, tenant.id, (db) =>

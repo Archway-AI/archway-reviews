@@ -25,16 +25,28 @@ const STOREFRONT_PATH_FORBIDDEN = /[\p{Cc}\p{Cf}\s\\?#]|%2f|%5c/iu;
 /**
  * Whether `path` is a page path on the storefront's own origin, such as `/products/mug`. It starts
  * with `/`, so it has no scheme; it has no `//`, so it names no other host. It has no `\`, `?`,
- * `#`, encoded slash, whitespace or control character, and is at most 200 characters. The admin
- * API, the scan redirect and Studio all apply this one rule.
+ * `#`, encoded slash, encoded dot, `.` or `..` segment, whitespace or control character, and is at
+ * most 200 characters. The admin API, the scan redirect and Studio all apply this one rule.
  */
 export function isStorefrontPath(path: string): boolean {
   return (
     path.length <= STOREFRONT_PATH_MAX &&
     path.startsWith("/") &&
     !path.includes("//") &&
-    !STOREFRONT_PATH_FORBIDDEN.test(path)
+    !STOREFRONT_PATH_FORBIDDEN.test(path) &&
+    path.slice(1).split("/").every(isPlainSegment)
   );
+}
+
+/** A segment that is not `.` or `..`, however it is escaped. A malformed escape is refused. */
+function isPlainSegment(segment: string): boolean {
+  if (/%2e/i.test(segment)) return false;
+  try {
+    const decoded = decodeURIComponent(segment);
+    return decoded !== "." && decoded !== "..";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -89,13 +101,15 @@ export function storefrontRoot(
 /**
  * The redirect for a scan: the storefront page the link's `p` names, else the storefront root,
  * then the scan's own UTM parameters and the review anchor. `p` is checked again with
- * `isStorefrontPath` and joined to the root's origin; nothing else from the request reaches the
- * redirect, so it always stays on the storefront's origin.
+ * `isStorefrontPath` and joined under the root's own path, so a storefront at `/shop` keeps every
+ * landing page under `/shop`. Nothing else from the request reaches the redirect.
  */
 export function qrRedirectUrl(root: URL, params: URLSearchParams): string {
   const path = params.get("p");
   const url =
-    path !== null && isStorefrontPath(path) ? new URL(`${root.origin}${path}`) : new URL(root.href);
+    path !== null && isStorefrontPath(path)
+      ? new URL(`${root.origin}${trimTrailingSlashes(root.pathname)}${path}`)
+      : new URL(root.href);
   for (const key of UTM_KEYS) {
     const value = params.get(key);
     if (value !== null && UTM_VALUE.test(value)) url.searchParams.set(key, value);

@@ -10,6 +10,7 @@ import {
   versionBits,
 } from "../../src/domain/qr.ts";
 import {
+  isStorefrontPath,
   qrFilename,
   qrRedirectUrl,
   qrTargetUrl,
@@ -444,5 +445,35 @@ describe("QR links", () => {
     expect(href).toBe(
       "https://shop.example.com/?utm_source=qr&utm_medium=packaging#archway-reviews",
     );
+  });
+
+  it("refuses dot segments however they are escaped", () => {
+    for (const path of [
+      "/products/../../admin",
+      "/products/./x",
+      "/..",
+      "/products/%2e%2e/admin",
+      "/products/%2E%2E/admin",
+      "/products/%2e/x",
+      "/products/.%2e/x",
+      "/products/%zz",
+    ]) {
+      expect(isStorefrontPath(path), path).toBe(false);
+    }
+    for (const path of ["/", "/products/mug", "/products/a.b", "/products/..x", "/a%41b"]) {
+      expect(isStorefrontPath(path), path).toBe(true);
+    }
+  });
+
+  it("keeps a landing page under a storefront subpath", () => {
+    const root = storefrontRoot({
+      storefrontBaseUrl: "https://brand.example.com/shop",
+      shopDomain: null,
+    })!;
+    const href = qrRedirectUrl(root, new URLSearchParams("p=/products/x"));
+    expect(href).toBe("https://brand.example.com/shop/products/x#archway-reviews");
+    expect(
+      qrRedirectUrl(root, new URLSearchParams("p=/")).startsWith("https://brand.example.com/shop/"),
+    ).toBe(true);
   });
 });

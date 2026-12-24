@@ -38,6 +38,7 @@ describe("review QR codes", () => {
   let w: World;
   let app: (request: Request) => Promise<Response>;
   let tenant: { id: string; publicKey: string };
+  let subpath: { id: string; publicKey: string };
   let shopOnly: { id: string; publicKey: string };
   let bare: { id: string; publicKey: string };
 
@@ -56,6 +57,20 @@ describe("review QR codes", () => {
       tenant.id,
       profile,
       await w.core.planProfile(tenant.id, profile),
+      lead,
+    );
+    subpath = await w.tenant("qr-subpath.myshopify.com");
+    const subpathProfile = {
+      ...DEFAULT_REVIEWS_PROFILE,
+      host: {
+        ...DEFAULT_REVIEWS_PROFILE.host,
+        storefrontBaseUrl: "https://brand.example.com/shop",
+      },
+    };
+    await w.core.applyProfile(
+      subpath.id,
+      subpathProfile,
+      await w.core.planProfile(subpath.id, subpathProfile),
       lead,
     );
     shopOnly = await w.tenant("qr-shop.myshopify.com");
@@ -148,6 +163,10 @@ describe("review QR codes", () => {
     "/%2F%2Fevil.com",
     "/%5cevil.com",
     `/${"a".repeat(200)}`,
+    "/products/../../admin",
+    "/products/%2e%2e/admin",
+    "/products/%2E%2E/admin",
+    "/products/%zz",
   ];
 
   it("answers 400 for a page path that is not a path on the storefront", async () => {
@@ -166,14 +185,29 @@ describe("review QR codes", () => {
     expect(await longest.json()).toEqual({ error: "qr_too_long" });
   });
 
-  it("refuses to follow a scan's page path off the storefront", async () => {
+  it("answers 400 to a scan whose page path is not a storefront path", async () => {
     for (const path of BAD_PATHS) {
       const res = await scan(`/v1/${tenant.publicKey}/qr/mug?p=${encodeURIComponent(path)}&${UTM}`);
-      expect(res.status).toBe(302);
-      expect(res.headers.get("location"), JSON.stringify(path)).toBe(
-        `${STOREFRONT}/?${UTM}#archway-reviews`,
-      );
+      expect(res.status, JSON.stringify(path)).toBe(400);
+      expect(res.headers.get("location")).toBeNull();
     }
+    // Raw, unencoded dot segments reach the handler as written.
+    const raw = await scan(`/v1/${tenant.publicKey}/qr/mug?p=/products/%2e%2e/admin&${UTM}`);
+    expect(raw.status).toBe(400);
+  });
+
+  it("answers 400 to a store scan that carries a page path", async () => {
+    const res = await scan(`/v1/${tenant.publicKey}/qr/store?p=/account/logout&${UTM}`);
+    expect(res.status).toBe(400);
+    expect(res.headers.get("location")).toBeNull();
+  });
+
+  it("keeps a scan under the storefront's subpath", async () => {
+    const res = await scan(`/v1/${subpath.publicKey}/qr/mug?p=/products/x&${UTM}`);
+    expect(res.status).toBe(302);
+    expect(res.headers.get("location")).toBe(
+      `https://brand.example.com/shop/products/x?${UTM}#archway-reviews`,
+    );
   });
 
   it("serves the SVG file itself with an SVG content type", async () => {
