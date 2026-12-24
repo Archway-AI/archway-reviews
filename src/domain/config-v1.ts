@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isSafeKey } from "./content.ts";
 import { ReviewError } from "./errors.ts";
+import { SUPPORTED_LOCALES, type Locale } from "./locales.ts";
 import {
   assertConfigDocumentWithinLimits,
   assertSafeJsonStructure,
@@ -359,6 +360,8 @@ export interface WidgetsConfigV1 {
   readonly rich_snippets_product_json_ld: boolean;
   readonly rich_snippets_store_reviews_json_ld: false;
   readonly metafield_sync_enabled: boolean;
+  readonly auto_translate?: boolean;
+  readonly default_locale?: Locale;
 }
 
 export interface IncentiveProgramConfigV1 {
@@ -736,6 +739,8 @@ export function widgetsFromProfile(w: WidgetsConfig): WidgetsConfigV1 {
     rich_snippets_product_json_ld: w.richSnippetsProductJsonLd,
     rich_snippets_store_reviews_json_ld: w.richSnippetsStoreReviewsJsonLd,
     metafield_sync_enabled: w.metafieldSyncEnabled,
+    ...(w.autoTranslate !== undefined ? { auto_translate: w.autoTranslate } : {}),
+    ...(w.defaultLocale !== undefined ? { default_locale: w.defaultLocale } : {}),
   };
 }
 
@@ -748,6 +753,8 @@ export function widgetsToProfile(w: WidgetsConfigV1): WidgetsConfig {
     richSnippetsProductJsonLd: w.rich_snippets_product_json_ld,
     richSnippetsStoreReviewsJsonLd: w.rich_snippets_store_reviews_json_ld,
     metafieldSyncEnabled: w.metafield_sync_enabled,
+    ...(w.auto_translate !== undefined ? { autoTranslate: w.auto_translate } : {}),
+    ...(w.default_locale !== undefined ? { defaultLocale: w.default_locale } : {}),
   };
 }
 
@@ -1412,6 +1419,8 @@ const WIDGETS_SNAKE_TO_CAMEL: Readonly<Record<string, keyof WidgetsConfig>> = {
   rich_snippets_product_json_ld: "richSnippetsProductJsonLd",
   rich_snippets_store_reviews_json_ld: "richSnippetsStoreReviewsJsonLd",
   metafield_sync_enabled: "metafieldSyncEnabled",
+  auto_translate: "autoTranslate",
+  default_locale: "defaultLocale",
 };
 
 function parseWidgetsV1(
@@ -2865,6 +2874,8 @@ export function getReviewsConfigJsonSchema() {
               rich_snippets_product_json_ld: { type: "boolean" },
               rich_snippets_store_reviews_json_ld: { const: false },
               metafield_sync_enabled: { type: "boolean" },
+              auto_translate: { type: "boolean" },
+              default_locale: { enum: [...SUPPORTED_LOCALES] },
             },
           },
           checkout_cro: {

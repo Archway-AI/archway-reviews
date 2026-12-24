@@ -109,7 +109,30 @@
         "showPhotos": { "type": "boolean" },
         "richSnippetsProductJsonLd": { "type": "boolean" },
         "richSnippetsStoreReviewsJsonLd": { "const": false },
-        "metafieldSyncEnabled": { "type": "boolean" }
+        "metafieldSyncEnabled": { "type": "boolean" },
+        "autoTranslate": { "type": "boolean" },
+        "defaultLocale": {
+          "enum": [
+            "en",
+            "es",
+            "fr",
+            "de",
+            "it",
+            "pt",
+            "nl",
+            "sv",
+            "da",
+            "no",
+            "fi",
+            "pl",
+            "ja",
+            "ko",
+            "zh",
+            "ar",
+            "he",
+            "tr"
+          ]
+        }
       }
     },
     "checkoutCro": {

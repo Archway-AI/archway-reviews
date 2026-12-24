@@ -239,6 +239,31 @@
             },
             "metafield_sync_enabled": {
               "type": "boolean"
+            },
+            "auto_translate": {
+              "type": "boolean"
+            },
+            "default_locale": {
+              "enum": [
+                "en",
+                "es",
+                "fr",
+                "de",
+                "it",
+                "pt",
+                "nl",
+                "sv",
+                "da",
+                "no",
+                "fi",
+                "pl",
+                "ja",
+                "ko",
+                "zh",
+                "ar",
+                "he",
+                "tr"
+              ]
             }
           }
         },

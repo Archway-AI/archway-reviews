@@ -3,6 +3,7 @@ import { isSafeKey } from "./content.ts";
 import { parseEmailTemplate, type EmailTemplateConfig } from "./email-template.ts";
 import { ReviewError } from "./errors.ts";
 import { assertSafeJsonStructure, MAX_JSON_DEPTH } from "./json-structure.ts";
+import { isLocale, SUPPORTED_LOCALES, type Locale } from "./locales.ts";
 import {
   DEFAULT_PUBLISH_POLICY,
   findForbiddenSignals,
@@ -81,6 +82,13 @@ export interface WidgetsConfig {
   readonly richSnippetsProductJsonLd: boolean;
   readonly richSnippetsStoreReviewsJsonLd: false;
   readonly metafieldSyncEnabled: boolean;
+  /**
+   * Show shoppers cached AI translations of reviews in their language, and translate missing ones
+   * in the background. Absent means off, so older profiles are unchanged.
+   */
+  readonly autoTranslate?: boolean;
+  /** Storefront, hosted-form and email locale when the shopper's language is unknown. Absent means "en". */
+  readonly defaultLocale?: Locale;
 }
 
 export interface RatingBannerBlockSpec {
@@ -785,6 +793,8 @@ function parseWidgetsConfig(raw: unknown, base: WidgetsConfig, issues: string[])
       "richSnippetsProductJsonLd",
       "richSnippetsStoreReviewsJsonLd",
       "metafieldSyncEnabled",
+      "autoTranslate",
+      "defaultLocale",
     ],
     "widgets.",
     issues,
@@ -825,6 +835,14 @@ function parseWidgetsConfig(raw: unknown, base: WidgetsConfig, issues: string[])
   if (typeof metafieldSyncEnabled !== "boolean") {
     issues.push("widgets.metafieldSyncEnabled must be boolean");
   }
+  const autoTranslate = raw.autoTranslate === undefined ? base.autoTranslate : raw.autoTranslate;
+  if (autoTranslate !== undefined && typeof autoTranslate !== "boolean") {
+    issues.push("widgets.autoTranslate must be boolean");
+  }
+  const defaultLocale = raw.defaultLocale === undefined ? base.defaultLocale : raw.defaultLocale;
+  if (defaultLocale !== undefined && !isLocale(defaultLocale)) {
+    issues.push(`widgets.defaultLocale must be one of ${SUPPORTED_LOCALES.join(", ")}`);
+  }
   return {
     defaultSort: "most_recent",
     pageSize,
@@ -833,6 +851,8 @@ function parseWidgetsConfig(raw: unknown, base: WidgetsConfig, issues: string[])
     richSnippetsProductJsonLd: Boolean(richSnippetsProductJsonLd),
     richSnippetsStoreReviewsJsonLd: false,
     metafieldSyncEnabled: Boolean(metafieldSyncEnabled),
+    ...(typeof autoTranslate === "boolean" ? { autoTranslate } : {}),
+    ...(isLocale(defaultLocale) ? { defaultLocale } : {}),
   };
 }
 
