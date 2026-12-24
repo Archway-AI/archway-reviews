@@ -82,8 +82,26 @@ export interface ParsedOrderCreatedInput {
   readonly email: string | null;
   readonly displayName: string | null;
   readonly hasMarketingConsent: boolean;
+  readonly phone: string | null;
+  readonly hasSmsConsent: boolean;
   readonly isTestOrder: boolean;
   readonly items: readonly OrderLineItemMeta[];
+}
+
+/**
+ * Shopify's explicit SMS marketing consent belongs to the customer's phone, so only
+ * `customer.phone` is read. The order-level phone may be another number and never stands in. A
+ * payload without the field (Archway Commerce today) yields no phone and no consent.
+ */
+function extractSmsContact(customer: Record<string, unknown> | null): {
+  readonly phone: string | null;
+  readonly hasSmsConsent: boolean;
+} {
+  const consent = isRecord(customer?.sms_marketing_consent) ? customer.sms_marketing_consent : null;
+  return {
+    phone: typeof customer?.phone === "string" ? customer.phone : null,
+    hasSmsConsent: consent?.state === "subscribed",
+  };
 }
 
 export function extractOrderCreatedInput(
@@ -110,6 +128,7 @@ export function extractOrderCreatedInput(
     email,
     displayName,
     hasMarketingConsent: body.buyer_accepts_marketing === true,
+    ...extractSmsContact(customer),
     isTestOrder: body.test === true,
     items: parseOrderLineItems(body),
   };

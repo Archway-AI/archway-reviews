@@ -96,6 +96,28 @@
             "showProductThumbnails": { "type": "boolean" },
             "showQuickStarLinks": { "type": "boolean" }
           }
+        },
+        "sms": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "SMS review requests. Omit or set null for the defaults (off). Quiet hours must cover 21:00 through 08:00. The opt-out line is added automatically. Provider credentials come from environment variables, never from this config.",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "provider": {
+              "type": "string",
+              "enum": ["capture", "twilio", "campaigns", "shadow_sink"]
+            },
+            "senderNumber": { "type": ["string", "null"], "pattern": "^\\+[1-9][0-9]{6,14}$" },
+            "quietHoursStart": { "type": "string", "pattern": "^(1[89]|20):[0-5][0-9]$|^21:00$" },
+            "quietHoursEnd": { "type": "string", "pattern": "^0[89]:[0-5][0-9]$|^10:00$" },
+            "timeZone": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "messageTemplate": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 320,
+              "description": "May use {{storeName}} and {{link}}. {{link}} is required."
+            }
+          }
         }
       }
     },
@@ -109,7 +131,28 @@
         "showPhotos": { "type": "boolean" },
         "richSnippetsProductJsonLd": { "type": "boolean" },
         "richSnippetsStoreReviewsJsonLd": { "const": false },
-        "metafieldSyncEnabled": { "type": "boolean" }
+        "metafieldSyncEnabled": { "type": "boolean" },
+        "theme": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "Storefront widget look. Omit or set null for the defaults. Colors are #RRGGBB.",
+          "properties": {
+            "accentColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "starColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "starStyle": { "type": "string", "enum": ["stars", "rounded", "trustpilot"] },
+            "layout": { "type": "string", "enum": ["list", "grid", "cards"] },
+            "colorScheme": { "type": "string", "enum": ["light", "dark", "auto"] },
+            "fontFamily": { "type": "string", "enum": ["inherit", "system", "serif"] },
+            "borderRadiusPx": { "type": "integer", "minimum": 0, "maximum": 24 },
+            "showHistogram": { "type": "boolean" },
+            "showAiSummary": { "type": "boolean" },
+            "showAttributes": { "type": "boolean" },
+            "showQa": { "type": "boolean" },
+            "showMediaStrip": { "type": "boolean" },
+            "floatingTabEnabled": { "type": "boolean" },
+            "floatingTabPosition": { "type": "string", "enum": ["left", "right"] }
+          }
+        }
       }
     },
     "checkoutCro": {

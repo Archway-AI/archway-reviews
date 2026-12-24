@@ -421,6 +421,15 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     expect(sent.subject.startsWith("[Test] ")).toBe(true);
   });
 
+  it("decodes the store and product QR codes", async () => {
+    const store = await same(client.getStoreQrCode());
+    expect(store.filename).toBe("archway-reviews-qr-store.svg");
+    expect(store.targetUrl).toMatch(/\/qr\/store\?utm_source=qr&utm_medium=packaging$/);
+    const product = await same(client.getProductQrCode("mug"));
+    expect(product.filename).toBe("archway-reviews-qr-mug.svg");
+    expect(product.svg.startsWith("<svg ")).toBe(true);
+  });
+
   it("decodes config v1, the MCP manifest, the profile, experiments and imports", async () => {
     await same(client.getConfigSchema());
     await same(client.getMcpManifest());

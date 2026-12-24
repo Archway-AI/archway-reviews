@@ -170,6 +170,16 @@ describe("GDPR redaction completeness", () => {
            values ($1, 'google_v2_4', 3, $2)`,
           [tenant.id, w.clock.now()],
         );
+        await w.pool.query(
+          `insert into sms_suppression (tenant_id, phone_hmac, reason, source)
+           values ($1, $2, 'stop', 'twilio_inbound')`,
+          [tenant.id, "c".repeat(64)],
+        );
+        await w.pool.query(
+          `insert into sms_send_idempotency (tenant_id, idempotency_key, phone_hmac, state, provider)
+           values ($1, 'sms:ord-1:first', $2, 'sent', 'twilio')`,
+          [tenant.id, "c".repeat(64)],
+        );
         await billing.recordSubscriptionUpdate(tenant.id, { planTier: "growth", status: "ACTIVE" });
         await groups.upsertGroup(tenant.id, { groupKey: "fam", scope: "sku_family", title: "Fam" });
         await groups.addMembers(tenant.id, "fam", [{ productId: "p-a" }, { productId: "p-b" }]);
@@ -292,6 +302,16 @@ describe("GDPR redaction completeness", () => {
             "select count(*)::int as n from tenant_billing_subscription where tenant_id = $1",
             [tenantId],
           ),
+          smsSuppression: await count(
+            w.pool,
+            "select count(*)::int as n from sms_suppression where tenant_id = $1",
+            [tenantId],
+          ),
+          smsSends: await count(
+            w.pool,
+            "select count(*)::int as n from sms_send_idempotency where tenant_id = $1",
+            [tenantId],
+          ),
         };
       };
       expect(await perTenant(gone.id)).toEqual({
@@ -305,6 +325,8 @@ describe("GDPR redaction completeness", () => {
         ratingSyncState: 0,
         exports: 0,
         billing: 0,
+        smsSuppression: 0,
+        smsSends: 0,
       });
       expect(await perTenant(kept.id)).toEqual({
         workflowRuns: 1,
@@ -317,6 +339,8 @@ describe("GDPR redaction completeness", () => {
         ratingSyncState: 1,
         exports: 1,
         billing: 1,
+        smsSuppression: 1,
+        smsSends: 1,
       });
 
       const { rows: shares } = await w.pool.query<{
@@ -549,6 +573,51 @@ describe("GDPR redaction completeness", () => {
         [id, `${id}:pending-%`],
       );
       expect(sends).toEqual([{ key: `${id}:pending-other` }]);
+    });
+
+    it("nulls the phone ciphertext and SMS consent and drops the SMS send records, keeping opt-outs", async () => {
+      const { id } = await w.tenant();
+      const withPhone = { phone: "+15550100001", hasSmsConsent: true };
+      await requests.recordOrderCreated(
+        id,
+        orderInput("ord-sms", { customerId: "cust-sms", ...withPhone }),
+      );
+      await requests.recordOrderCreated(id, orderInput("ord-sms-live", withPhone));
+      for (const key of ["sms:ord-sms:first", "sms:ord-sms:reminder", "sms:ord-sms-live:first"]) {
+        await w.pool.query(
+          `insert into sms_send_idempotency (tenant_id, idempotency_key, phone_hmac, state, provider)
+           values ($1, $2, $3, 'sent', 'capture')`,
+          [id, key, "d".repeat(64)],
+        );
+      }
+      await w.pool.query(
+        `insert into sms_suppression (tenant_id, phone_hmac, reason, source)
+         values ($1, $2, 'stop', 'twilio_inbound')`,
+        [id, "d".repeat(64)],
+      );
+
+      await requests.handleCustomerRedact(id, "cust-sms", "ord-sms@example.com");
+
+      const { rows: orders } = await w.pool.query(
+        `select order_id, recipient_phone_enc is not null as phone,
+           recipient_phone_enc_key_id is not null as key, has_sms_consent as consent
+         from review_request_order where tenant_id = $1 order by order_id`,
+        [id],
+      );
+      expect(orders).toEqual([
+        { order_id: "ord-sms", phone: false, key: false, consent: false },
+        { order_id: "ord-sms-live", phone: true, key: true, consent: true },
+      ]);
+      const { rows: sends } = await w.pool.query(
+        "select idempotency_key from sms_send_idempotency where tenant_id = $1",
+        [id],
+      );
+      expect(sends).toEqual([{ idempotency_key: "sms:ord-sms-live:first" }]);
+      expect(
+        await count(w.pool, "select count(*)::int as n from sms_suppression where tenant_id = $1", [
+          id,
+        ]),
+      ).toBe(1);
     });
 
     it("keeps a scrubbed order scrubbed when orders/create is replayed, and still updates a live order", async () => {

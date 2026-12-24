@@ -49,6 +49,7 @@ import { createAdminIncentivesHandler } from "./incentives.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
 import { createPublicReadHandler } from "./public-read.ts";
+import { createAdminQrHandler, createPublicQrHandler, PUBLIC_QR_ROUTE } from "./qr.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
 import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
@@ -462,6 +463,16 @@ export function createReviewsAppHandler(
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
     ...(deps.checkTestSendAdapter ? { checkSenderAdapter: deps.checkTestSendAdapter } : {}),
   });
+  const adminQr = createAdminQrHandler({
+    pool: deps.pool,
+    authenticate: authenticateAdmin,
+    ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+  });
+  const publicQr = createPublicQrHandler({
+    pool: deps.pool,
+    resolveActiveTenant: resolveCachedActiveTenant,
+    ...readLimited,
+  });
   const adminWebhooksAndBilling =
     deps.outboundWebhooks && deps.billing
       ? createAdminWebhooksAndBillingHandler({
@@ -574,6 +585,7 @@ export function createReviewsAppHandler(
     if (path === "/v1/admin/requests/email-preview" || path === "/v1/admin/requests/test-send") {
       return adminEmailTemplates(request);
     }
+    if (path.startsWith("/v1/admin/qr/")) return adminQr(request);
     if (
       adminWebhooksAndBilling &&
       (path === "/v1/admin/outbound-webhooks" ||
@@ -662,6 +674,7 @@ export function createReviewsAppHandler(
       return collection(request);
     }
     if (/^\/v1\/[^/]+\/store-reviews$/.test(path)) return storeReviews(request);
+    if (PUBLIC_QR_ROUTE.test(path)) return publicQr(request);
     return publicRead(request);
   }
 

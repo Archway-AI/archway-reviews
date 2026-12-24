@@ -1,4 +1,7 @@
 import type { ConfigValidationIssue } from "../../../../src/domain/config-v1.ts";
+import type { SmsSettingsConfigV1, WidgetThemeConfigV1 } from "../../../../src/domain/config-v1.ts";
+import { parseSmsSettings } from "../../../../src/domain/sms-settings.ts";
+import { parseWidgetTheme } from "../../../../src/domain/widget-theme.ts";
 import type {
   ConfigDiffOperation,
   ConfigDiffRisk,
@@ -64,6 +67,15 @@ import {
   findForbiddenSignals,
   type PublishPolicyConfig,
 } from "../../../../src/domain/policy.ts";
+import { renderQrSvg } from "../../../../src/domain/qr.ts";
+import {
+  isStorefrontPath,
+  QR_TITLE,
+  qrFilename,
+  qrTargetUrl,
+  type QrSubject,
+  storefrontRoot,
+} from "../../../../src/domain/qr-link.ts";
 import { validateSyndicationTargetInput } from "../../../../src/domain/retail-syndication-input.ts";
 import { validateReviewAttributes } from "../../../../src/domain/review-attributes.ts";
 import { isSafeKey } from "../../../../src/domain/safe-key.ts";
@@ -144,6 +156,7 @@ import {
   type AdminOutboundWebhookDelivery,
   type AdminOutboundWebhookEndpoint,
   type AdminProductGroupShare,
+  type AdminQrCode,
   type AdminQaAnswer,
   type AdminQaListedAnswer,
   type AdminQaQuestion,
@@ -183,6 +196,7 @@ const MUG = "sku-ceramic-mug-12oz";
 const TRAY = "sku-walnut-tray";
 const SHOP_DOMAIN = "fieldworkgoods.myshopify.com";
 const STOREFRONT_URL = "https://fieldworkgoods.example.com";
+const SAMPLE_PUBLIC_KEY = "pk_sample_fieldwork";
 const SAMPLE_MAIL_PROVIDER = "resend";
 const NORTHWIND_TENANT_ID = "9d2b6e14-3a58-4f07-b1c9-6e0a7d3c2f18";
 const HOUR_MS = 3_600_000;
@@ -1528,7 +1542,7 @@ function setupStatus(ctx: Ctx): AdminSetupStatus {
   const synced = widgets.metafieldSyncEnabled ? state.syncedProducts : 0;
   return out({
     tenantId: SAMPLE_TENANT_ID,
-    publicKey: "pk_sample_fieldwork",
+    publicKey: SAMPLE_PUBLIC_KEY,
     host: {
       kind: host.kind,
       shopDomain: host.shopDomain,
@@ -3120,6 +3134,7 @@ const REQUEST_POLICY_SAFE_PROFILE_KEYS = new Set([
   "postalAddress",
   "excludedProductIds",
   "emailTemplate",
+  "sms",
 ]);
 const REQUEST_POLICY_SAFE_CONFIG_KEYS = new Set([
   "sender_name",
@@ -3127,6 +3142,7 @@ const REQUEST_POLICY_SAFE_CONFIG_KEYS = new Set([
   "postal_address",
   "excluded_product_ids",
   "email_template",
+  "sms",
 ]);
 
 const HOST_PROFILE_KEYS = [
@@ -3163,6 +3179,7 @@ const REQUEST_POLICY_PROFILE_KEYS = [
   "postalAddress",
   "senderAdapter",
   "emailTemplate",
+  "sms",
 ] as const;
 const WIDGETS_PROFILE_KEYS = [
   "defaultSort",
@@ -3172,6 +3189,7 @@ const WIDGETS_PROFILE_KEYS = [
   "richSnippetsProductJsonLd",
   "richSnippetsStoreReviewsJsonLd",
   "metafieldSyncEnabled",
+  "theme",
 ] as const;
 const INCENTIVE_PROFILE_KEYS = [
   "enabled",
@@ -3499,6 +3517,11 @@ function parseRequestPolicy(
   for (const message of templateIssues) {
     issues.push({ path: "requestPolicy.emailTemplate", code: "invalid_value", message });
   }
+  const smsIssues: string[] = [];
+  const sms = parseSmsSettings(raw.sms, base.sms, "requestPolicy.sms", smsIssues);
+  for (const message of smsIssues) {
+    issues.push({ path: "requestPolicy.sms", code: "invalid_value", message });
+  }
 
   return {
     enabled,
@@ -3525,6 +3548,7 @@ function parseRequestPolicy(
       "campaigns",
     ]),
     ...(emailTemplate ? { emailTemplate } : {}),
+    ...(sms ? { sms } : {}),
   };
 }
 
@@ -3545,6 +3569,11 @@ function parseWidgets(
       message: "Store review snippets are not supported.",
     });
   }
+  const themeIssues: string[] = [];
+  const theme = parseWidgetTheme(raw.theme, base.theme, "widgets.theme", themeIssues);
+  for (const message of themeIssues) {
+    issues.push({ path: "widgets.theme", code: "invalid_value", message });
+  }
   return {
     defaultSort: read.choice(raw, "defaultSort", base.defaultSort, ["most_recent"]),
     pageSize: read.int(raw, "pageSize", base.pageSize, 1, 50),
@@ -3557,6 +3586,7 @@ function parseWidgets(
     ),
     richSnippetsStoreReviewsJsonLd: false,
     metafieldSyncEnabled: read.bool(raw, "metafieldSyncEnabled", base.metafieldSyncEnabled),
+    ...(theme ? { theme } : {}),
   };
 }
 
@@ -4400,6 +4430,23 @@ function captureTestRequestEmail(
   return { sent: true, status: "sent", provider: "capture", subject: `[Test] ${email.subject}` };
 }
 
+/** Mirrors GET /v1/admin/qr/store and /v1/admin/qr/products/:productId. */
+function sampleQrCode(state: State, subject: QrSubject, path?: string): AdminQrCode {
+  if (subject.kind === "product" && !isSafeKey(subject.productId)) {
+    fail(400, "invalid_command", { field: "productId" });
+  }
+  if (path !== undefined && (subject.kind !== "product" || !isStorefrontPath(path))) {
+    fail(400, "invalid_command", { field: "path" });
+  }
+  if (!storefrontRoot(state.profile.host)) fail(409, "storefront_not_configured");
+  const targetUrl = qrTargetUrl(SAMPLE_API_URL, SAMPLE_PUBLIC_KEY, subject, path ?? null);
+  return {
+    targetUrl,
+    svg: renderQrSvg(targetUrl, { title: QR_TITLE }),
+    filename: qrFilename(subject),
+  };
+}
+
 function profileExport(state: State): ProfileExport {
   return out({ tenantId: SAMPLE_TENANT_ID, version: state.profileVersion, profile: state.profile });
 }
@@ -4531,6 +4578,7 @@ const REQUEST_POLICY_CONFIG_KEYS = [
   "postal_address",
   "sender_adapter",
   "email_template",
+  "sms",
 ] as const;
 /** Profile (camelCase) key to config (snake_case) key for `request_policy.email_template`. */
 const EMAIL_TEMPLATE_CONFIG_KEYS: Readonly<Record<keyof EmailTemplateConfig, string>> = {
@@ -4581,6 +4629,7 @@ const WIDGETS_CONFIG_KEYS = [
   "rich_snippets_product_json_ld",
   "rich_snippets_store_reviews_json_ld",
   "metafield_sync_enabled",
+  "theme",
 ] as const;
 const INCENTIVE_CONFIG_KEYS = [
   "enabled",
@@ -4914,6 +4963,7 @@ function configResources(
       postal_address: rp.postalAddress,
       sender_adapter: rp.senderAdapter,
       ...(rp.emailTemplate ? { email_template: emailTemplateToConfig(rp.emailTemplate) } : {}),
+      ...(rp.sms ? { sms: snakeKeys(rp.sms) as unknown as SmsSettingsConfigV1 } : {}),
     },
     widgets: {
       default_sort: w.defaultSort,
@@ -4923,6 +4973,7 @@ function configResources(
       rich_snippets_product_json_ld: w.richSnippetsProductJsonLd,
       rich_snippets_store_reviews_json_ld: false,
       metafield_sync_enabled: w.metafieldSyncEnabled,
+      ...(w.theme ? { theme: snakeKeys(w.theme) as unknown as WidgetThemeConfigV1 } : {}),
     },
     checkout_cro: profile.checkoutCro,
     incentive_program: incentive,
@@ -4964,6 +5015,16 @@ function camelKeys(raw: Rec): Rec {
   return Object.fromEntries(
     Object.entries(raw).map(([key, value]) => [
       key.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase()),
+      value,
+    ]),
+  );
+}
+
+/** Shallow camelCase to snake_case rename for the flat `theme` and `sms` objects. */
+function snakeKeys(raw: object): Rec {
+  return Object.fromEntries(
+    Object.entries(raw).map(([key, value]) => [
+      key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
       value,
     ]),
   );
@@ -5541,16 +5602,19 @@ function parseConfig(
         issues,
       );
       const camelPolicy = camelKeys(resources.request_policy);
-      requestPolicyShape =
-        resources.request_policy.email_template === undefined
-          ? camelPolicy
+      const sms = resources.request_policy.sms;
+      requestPolicyShape = {
+        ...camelPolicy,
+        ...(resources.request_policy.email_template === undefined
+          ? {}
           : {
-              ...camelPolicy,
               emailTemplate: emailTemplateFromConfig(
                 resources.request_policy.email_template,
                 issues,
               ),
-            };
+            }),
+        ...(isRecord(sms) ? { sms: camelKeys(sms) } : {}),
+      };
     }
   }
 
@@ -5564,7 +5628,11 @@ function parseConfig(
       });
     } else {
       rejectUnknownKeys(resources.widgets, WIDGETS_CONFIG_KEYS, "resources.widgets", issues);
-      widgetsShape = camelKeys(resources.widgets);
+      const theme = resources.widgets.theme;
+      widgetsShape = {
+        ...camelKeys(resources.widgets),
+        ...(isRecord(theme) ? { theme: camelKeys(theme) } : {}),
+      };
     }
   }
 
@@ -6415,6 +6483,12 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async sendTestRequestEmail(input) {
       return captureTestRequestEmail(state, input);
+    },
+    async getStoreQrCode() {
+      return sampleQrCode(state, { kind: "store" });
+    },
+    async getProductQrCode(productId, path) {
+      return sampleQrCode(state, { kind: "product", productId }, path);
     },
     async listExperiments() {
       return out(state.profile.checkoutCro.experiments);

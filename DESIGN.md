@@ -11,7 +11,9 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 - Inside Shopify admin or another host it draws no Archway frame.
 - A person can sign in with Console. The browser keeps the token and the app's server forwards it.
 - Widgets lists the setup steps for a shop. The request schedule has no text for a new shop.
+- Widgets is a visual theme customizer. It previews the storefront widget live at desktop, mobile and side by side, and saves through Plan then Approve.
 - Requests has an Email template tab. It edits the request email, previews it in a sandboxed frame at desktop and mobile widths, and sends a test email.
+- Collect has a QR codes section that previews and downloads printable SVG codes for the store or a product.
 
 ## Where it is in the code
 

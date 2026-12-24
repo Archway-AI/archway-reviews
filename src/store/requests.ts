@@ -19,6 +19,10 @@ export interface ReviewRequestOrderRow {
   readonly recipientEmailEncKeyId: string | null;
   readonly authorDisplayName: string | null;
   readonly hasMarketingConsent: boolean;
+  /** Encrypted like the email, and cleared when the SMS flow ends (migration 0036). */
+  readonly recipientPhoneEnc: string | null;
+  readonly recipientPhoneEncKeyId: string | null;
+  readonly hasSmsConsent: boolean;
   readonly isTestOrder: boolean;
   readonly cancelledAt: Date | null;
   readonly fulfilledAt: Date | null;
@@ -58,6 +62,10 @@ async function lockCustomerConsent(db: Pick<Db, "query">, tenantId: string, cust
   );
 }
 
+/**
+ * Only the insert stores a phone. A replay keeps the stored phone while it still carries SMS
+ * consent and clears it otherwise, so a phone the SMS flow or a withdrawal cleared never returns.
+ */
 export async function upsertRequestOrder(
   db: Pick<Db, "query">,
   input: {
@@ -70,6 +78,9 @@ export async function upsertRequestOrder(
     readonly recipientEmailEncKeyId: string | null;
     readonly authorDisplayName: string | null;
     readonly hasMarketingConsent: boolean;
+    readonly recipientPhoneEnc?: string | null;
+    readonly recipientPhoneEncKeyId?: string | null;
+    readonly hasSmsConsent?: boolean;
     readonly isTestOrder: boolean;
     readonly items: readonly OrderLineItemMeta[];
     readonly now: Date;
@@ -80,9 +91,15 @@ export async function upsertRequestOrder(
     `insert into review_request_order (
        tenant_id, order_id, customer_id, email_hmac, email_key_id,
        recipient_email_enc, recipient_email_enc_key_id, author_display_name,
-       has_marketing_consent, is_test_order, items, created_at, updated_at
-     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $12)
+       has_marketing_consent, is_test_order, items, created_at, updated_at,
+       recipient_phone_enc, recipient_phone_enc_key_id, has_sms_consent
+     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $12, $13, $14, $15)
      on conflict (tenant_id, order_id) do update set
+       recipient_phone_enc = case when excluded.has_sms_consent
+         then review_request_order.recipient_phone_enc end,
+       recipient_phone_enc_key_id = case when excluded.has_sms_consent
+         then review_request_order.recipient_phone_enc_key_id end,
+       has_sms_consent = excluded.has_sms_consent,
        customer_id = coalesce(excluded.customer_id, review_request_order.customer_id),
        email_hmac = coalesce(excluded.email_hmac, review_request_order.email_hmac),
        email_key_id = coalesce(excluded.email_key_id, review_request_order.email_key_id),
@@ -107,6 +124,9 @@ export async function upsertRequestOrder(
       input.isTestOrder,
       JSON.stringify(input.items),
       input.now,
+      input.hasSmsConsent ? (input.recipientPhoneEnc ?? null) : null,
+      input.hasSmsConsent ? (input.recipientPhoneEncKeyId ?? null) : null,
+      input.hasSmsConsent ?? false,
     ],
   );
 }
@@ -128,6 +148,9 @@ export async function readRequestOrder(
        recipient_email_enc_key_id as "recipientEmailEncKeyId",
        author_display_name as "authorDisplayName",
        has_marketing_consent as "hasMarketingConsent",
+       recipient_phone_enc as "recipientPhoneEnc",
+       recipient_phone_enc_key_id as "recipientPhoneEncKeyId",
+       has_sms_consent as "hasSmsConsent",
        is_test_order as "isTestOrder",
        cancelled_at as "cancelledAt",
        fulfilled_at as "fulfilledAt",
@@ -238,6 +261,26 @@ export async function applyCustomerConsentUpdate(
   await updateCustomerConsentOnOrders(db, tenantId, customerId, subscribed, now);
 }
 
+/**
+ * A customer withdrew SMS consent: no order of theirs may be texted, so every one loses its SMS
+ * consent and its stored phone. Takes the customer consent lock that order intake takes.
+ */
+export async function withdrawCustomerSmsConsent(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  customerId: string,
+  now: Date,
+): Promise<void> {
+  await lockCustomerConsent(db, tenantId, customerId);
+  await db.query(
+    `update review_request_order
+     set has_sms_consent = false, recipient_phone_enc = null, recipient_phone_enc_key_id = null,
+         updated_at = $3
+     where tenant_id = $1 and customer_id = $2`,
+    [tenantId, customerId, now],
+  );
+}
+
 async function updateCustomerConsentOnOrders(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -294,9 +337,9 @@ const RECIPIENT_EMAIL_KEEP_DAYS = 90;
 const RECIPIENT_EMAIL_MAX_DAYS = 365;
 
 /**
- * Deletes stored buyer addresses that no review email needs any more, and returns how many. An address goes 90 days
- * after the order's last email (or after the order, when none was sent) once no email is due, and always after 365
- * days. The keyed hash stays: suppression and the repeat-request check use it.
+ * Deletes stored buyer addresses and phones that no review request needs any more, and returns how many orders it
+ * cleared. They go 90 days after the order's last email (or after the order, when none was sent) once no email is
+ * due, and always after 365 days. The keyed hash stays: suppression and the repeat-request check use it.
  */
 export async function clearExpiredRecipientEmails(
   db: Pick<Db, "query">,
@@ -307,10 +350,12 @@ export async function clearExpiredRecipientEmails(
   const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000);
   const { rowCount } = await db.query(
     `update review_request_order
-     set recipient_email_enc = null, recipient_email_enc_key_id = null
+     set recipient_email_enc = null, recipient_email_enc_key_id = null,
+         recipient_phone_enc = null, recipient_phone_enc_key_id = null
      where tenant_id = $1 and order_id in (
        select o.order_id from review_request_order o
-       where o.tenant_id = $1 and o.recipient_email_enc is not null
+       where o.tenant_id = $1
+         and (o.recipient_email_enc is not null or o.recipient_phone_enc is not null)
          and (
            o.created_at < $3
            or (
@@ -364,6 +409,9 @@ export async function scrubRequestOrdersForCustomer(
          email_key_id = null,
          recipient_email_enc = null,
          recipient_email_enc_key_id = null,
+         recipient_phone_enc = null,
+         recipient_phone_enc_key_id = null,
+         has_sms_consent = false,
          author_display_name = null,
          has_marketing_consent = false,
          revoked_at = coalesce(revoked_at, $3),

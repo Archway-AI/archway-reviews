@@ -20,6 +20,7 @@ import type { AiProviderConfig, AiProviderName } from "../service/ai-providers.t
 import { validateCdnPurgeConfig, type CdnPurgeConfig } from "../service/cdn-purge.ts";
 import { DEFAULT_ADMIN_API_VERSION, parseWebEndpoint } from "../service/host-rating-adapters.ts";
 import { parseShadowSinkUrl } from "../service/shadow-fence.ts";
+import type { SmsRuntimeConfig } from "../service/sms-providers.ts";
 
 const MAX_PROXY_HOPS = 10;
 const STANDALONE_ADMIN_AUTH_ENV_KEYS = [
@@ -45,6 +46,11 @@ const MAIL_ENV_KEYS = {
     "SES_WEBHOOK_SECRET",
   ],
 } as const;
+const TWILIO_SENDER_BINDINGS_ENV_KEY = "TWILIO_SENDER_BINDINGS_JSON";
+const SMS_ENV_KEYS = {
+  twilio: ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", TWILIO_SENDER_BINDINGS_ENV_KEY],
+} as const;
+const E164 = /^\+[1-9]\d{6,14}$/;
 const CDN_ENV_KEYS = {
   cloudflare: ["CDN_CLOUDFLARE_ZONE_ID", "CDN_CLOUDFLARE_API_TOKEN", "CDN_CLOUDFLARE_ENDPOINT"],
   fastly: ["CDN_FASTLY_SERVICE_ID", "CDN_FASTLY_API_KEY", "CDN_FASTLY_ENDPOINT"],
@@ -202,6 +208,36 @@ function parseWorkspaceBindings(json: string): {
   return { tenantIdsByWorkspace, workspaceIdsByTenant };
 }
 
+/**
+ * Tenant UUID to the E.164 numbers that tenant may send from on the shared Twilio account. Every
+ * tenant has at least one number, and no number belongs to two tenants.
+ */
+function parseTwilioSenderBindings(json: string): ReadonlyMap<string, ReadonlySet<string>> {
+  const name = TWILIO_SENDER_BINDINGS_ENV_KEY;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    invalid(name);
+  }
+  if (!isRecord(parsed) || Object.keys(parsed).length === 0) invalid(name);
+  const bindings = new Map<string, ReadonlySet<string>>();
+  const owners = new Set<string>();
+  for (const [tenantId, numbers] of Object.entries(parsed)) {
+    if (!isUuid(tenantId) || !Array.isArray(numbers) || numbers.length === 0) invalid(name);
+    const tenant = canonicalUuid(tenantId);
+    if (bindings.has(tenant)) invalid(name);
+    const own = new Set<string>();
+    for (const number of numbers) {
+      if (typeof number !== "string" || !E164.test(number) || owners.has(number)) invalid(name);
+      owners.add(number);
+      own.add(number);
+    }
+    bindings.set(tenant, own);
+  }
+  return bindings;
+}
+
 export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   const production = env.NODE_ENV === "production";
   function required(name: string) {
@@ -354,6 +390,41 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       }
       default:
         invalid("MAIL_PROVIDER");
+    }
+  }
+  function smsConfig(): SmsRuntimeConfig | undefined {
+    checkProviderKeys("SMS_PROVIDER", SMS_ENV_KEYS);
+    switch (env.SMS_PROVIDER) {
+      case undefined:
+        return undefined;
+      case "capture":
+        return { provider: "capture" };
+      case "shadow_sink":
+        return {
+          provider: "shadow_sink",
+          ...(shadowSinkUrl !== undefined ? { sinkUrl: shadowSinkUrl } : {}),
+        };
+      case "twilio": {
+        const accountSid = credential("TWILIO_ACCOUNT_SID");
+        const authToken = credential("TWILIO_AUTH_TOKEN");
+        if (!/^AC[0-9a-fA-F]{32}$/.test(accountSid)) invalid("TWILIO_ACCOUNT_SID");
+        if (!/^[0-9a-fA-F]{32}$/.test(authToken)) invalid("TWILIO_AUTH_TOKEN");
+        const senderBindings = parseTwilioSenderBindings(required(TWILIO_SENDER_BINDINGS_ENV_KEY));
+        return { provider: "twilio", accountSid, authToken, senderBindings };
+      }
+      case "campaigns":
+        // Shares the Campaigns origin, key and workspace bindings with MAIL_PROVIDER=campaigns.
+        if (mail?.provider !== "campaigns")
+          invalid("SMS_PROVIDER (campaigns needs MAIL_PROVIDER=campaigns)");
+        return {
+          provider: "campaigns",
+          baseUrl: mail.baseUrl,
+          adminKey: mail.adminKey,
+          allowLoopbackHttp: mail.allowLoopbackHttp,
+          workspaceIdsByTenant: mail.workspaceIdsByTenant,
+        };
+      default:
+        invalid("SMS_PROVIDER");
     }
   }
   function emailOptOutConfig() {
@@ -583,6 +654,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   const workspaceBindings =
     workspaceBindingsJson === undefined ? undefined : parseWorkspaceBindings(workspaceBindingsJson);
   const mail = mailConfig();
+  const sms = smsConfig();
   const emailOptOut = emailOptOutConfig();
   const ai = aiConfig();
   const video = videoConfig();
@@ -721,6 +793,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     ...(cdnPurge ? { cdnPurge } : {}),
     ...(storefrontRevalidate ? { storefrontRevalidate } : {}),
     ...(mail ? { mail } : {}),
+    ...(sms ? { sms } : {}),
     ...(emailOptOut ? { emailOptOut } : {}),
     ...(ai ? { ai } : {}),
     ...(video ? { video } : {}),

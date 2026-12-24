@@ -4,6 +4,10 @@
   through `| escape` in HTML and `| json` (plus the `<` / `>` guard) in JSON-LD (DESIGN-reviews.md §3.1, §3.4).
   Older payloads carry only reviews, summary and nextCursor. A missing `config` means every toggle is on.
   The insider label and the "Incentivized review" label are FTC 16 CFR 465 disclosures. No toggle hides them.
+  `payload.config.theme` is the merchant's Studio theme. Its values are validated hex colors,
+  enums and integers. They are still escaped, and a CSS var is written only when its name
+  starts `--ar-` and its value holds none of `;`, `(`, `)`, `{`, `}`. The stylesheet that reads
+  the vars is in reviews-core.liquid.
 {% endcomment %}
 {%- assign payload = product.metafields['$app:archway_reviews'].widget_data.value -%}
 
@@ -13,6 +17,25 @@
 {%- if payload.config.showVerifiedBadge == false -%}{%- assign show_verified = false -%}{%- endif -%}
 {%- if payload.config.showPhotos == false -%}{%- assign show_photos = false -%}{%- endif -%}
 {%- if payload.config.richSnippetsProductJsonLd == false -%}{%- assign show_product_jsonld = false -%}{%- endif -%}
+
+{% assign theme = payload.config.theme %}
+{% assign layout = 'list' %}
+{% if theme.layout == 'grid' or theme.layout == 'cards' %}{% assign layout = theme.layout %}{% endif %}
+{% assign star_style = 'stars' %}
+{% if theme.starStyle == 'rounded' or theme.starStyle == 'trustpilot' %}{% assign star_style = theme.starStyle %}{% endif %}
+{% assign color_scheme = 'light' %}
+{% if theme.colorScheme == 'dark' or theme.colorScheme == 'auto' %}{% assign color_scheme = theme.colorScheme %}{% endif %}
+{% capture theme_style %}
+  {%- for pair in theme.cssVars -%}
+    {%- assign var_prefix = pair[0] | slice: 0, 5 -%}
+    {%- assign var_value = pair[1] | append: '' -%}
+    {%- if var_prefix == '--ar-' -%}
+      {%- unless var_value contains ';' or var_value contains '(' or var_value contains ')' or var_value contains '{' or var_value contains '}' -%}
+        {{- pair[0] | escape }}: {{ var_value | escape }};
+      {%- endunless -%}
+    {%- endif -%}
+  {%- endfor -%}
+{% endcapture %}
 
 {%- assign review_count = payload.summary.count | default: 0 | plus: 0 -%}
 {%- assign has_reviews = false -%}
@@ -29,9 +52,13 @@
 
   <section
     class="archway-reviews-section"
+    id="archway-reviews"
     data-product-id="{{ product.id | escape }}"
+    data-layout="{{ layout | escape }}"
+    data-star-style="{{ star_style | escape }}"
+    data-color-scheme="{{ color_scheme | escape }}"
     {{ block.shopify_attributes }}
-    style="{% if block.settings.star_color != blank and block.settings.star_color.alpha != 0 %}--archway-star-color: {{ block.settings.star_color | escape }};{% endif %}{% if block.settings.accent_color != blank and block.settings.accent_color.alpha != 0 %}--archway-accent-color: {{ block.settings.accent_color | escape }};{% endif %}"
+    style="{{ theme_style | strip }}{% if block.settings.star_color != blank and block.settings.star_color.alpha != 0 %}--archway-star-color: {{ block.settings.star_color | escape }};{% endif %}{% if block.settings.accent_color != blank and block.settings.accent_color.alpha != 0 %}--archway-accent-color: {{ block.settings.accent_color | escape }};{% endif %}"
   >
     <h2 class="archway-reviews-heading">{{ heading | escape }}</h2>
 
@@ -50,7 +77,7 @@
       </div>
     {% endif %}
 
-    {% if block.settings.show_histogram != false and review_count > 0 %}
+    {% if block.settings.show_histogram != false and theme.showHistogram != false and review_count > 0 %}
       {%- assign histogram = payload.summary.histogram -%}
       {%- assign hist_total = 0 -%}
       {%- for star in (1..5) -%}
@@ -82,7 +109,7 @@
       {%- endif -%}
     {% endif %}
 
-    {% if block.settings.show_ai_summary != false and payload.aiSummary %}
+    {% if block.settings.show_ai_summary != false and theme.showAiSummary != false and payload.aiSummary %}
       <section class="archway-ai-summary">
         <h3>{{ 'reviews.ai_summary.heading' | t }}</h3>
         {%- assign ai_count = payload.aiSummary.sourceReviewCount | plus: 0 -%}
@@ -91,17 +118,17 @@
         <p class="tabular-nums">{{ 'reviews.ai_summary.basis' | t: count: ai_count, low: ai_low, high: ai_high }}</p>
         <p>{{ payload.aiSummary.summaryText | escape }}</p>
         <h4>{{ 'reviews.ai_summary.positive_themes' | t }}</h4>
-        {% for theme in payload.aiSummary.positiveThemes %}
-          <span class="archway-theme">{{ theme | escape }}</span>
+        {% for summary_theme in payload.aiSummary.positiveThemes %}
+          <span class="archway-theme">{{ summary_theme | escape }}</span>
         {% else %}{{ 'reviews.ai_summary.none' | t }}{% endfor %}
         <h4>{{ 'reviews.ai_summary.critical_themes' | t }}</h4>
-        {% for theme in payload.aiSummary.criticalThemes %}
-          <span class="archway-theme">{{ theme | escape }}</span>
+        {% for summary_theme in payload.aiSummary.criticalThemes %}
+          <span class="archway-theme">{{ summary_theme | escape }}</span>
         {% else %}{{ 'reviews.ai_summary.none' | t }}{% endfor %}
       </section>
     {% endif %}
 
-    {% if block.settings.show_attributes != false and payload.attributes != blank %}
+    {% if block.settings.show_attributes != false and theme.showAttributes != false and payload.attributes != blank %}
       <section class="archway-attributes tabular-nums">
         <h3>{{ 'reviews.attributes.heading' | t }}</h3>
         {% for attribute in payload.attributes %}
@@ -120,18 +147,40 @@
       </section>
     {% endif %}
 
+    {% if show_photos and theme.showMediaStrip %}
+      {% assign strip_count = 0 %}
+      {% capture media_strip %}
+        {%- for rev in payload.reviews -%}
+          {%- for media in rev.media -%}
+            {%- if strip_count >= 8 or media.kind != 'image' or media.url == blank -%}{%- continue -%}{%- endif -%}
+            {%- assign strip_encoded = media.url | url_encode -%}
+            {%- if strip_encoded contains '%5C' or strip_encoded contains '%09' or strip_encoded contains '%0A' or strip_encoded contains '%0D' -%}{%- continue -%}{%- endif -%}
+            {%- assign strip_scheme = media.url | slice: 0, 8 | downcase -%}
+            {%- assign strip_first = media.url | slice: 0 -%}
+            {%- assign strip_prefix = media.url | slice: 0, 2 -%}
+            {%- if strip_scheme == 'https://' or strip_first == '/' and strip_prefix != '//' -%}
+              <a href="#review-{{ rev.id | escape }}"><img loading="lazy" src="{{ media.url | escape }}" alt="Customer review photo"></a>
+              {%- assign strip_count = strip_count | plus: 1 -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endfor -%}
+      {% endcapture %}
+      {% if strip_count > 0 %}<div class="archway-media-strip">{{ media_strip }}</div>{% endif %}
+    {% endif %}
+
     {% if has_reviews == false %}
       <p class="archway-reviews-empty">{{ 'reviews.empty' | t }}</p>
     {% endif %}
 
     {% assign media_fields = 'url,playbackUrl,posterUrl' | split: ',' %}
+    <div class="archway-review-list">
     {% for rev in payload.reviews %}
       {%- assign rating_int = rev.rating | round | at_least: 1 | at_most: 5 -%}
       <article id="review-{{ rev.id | escape }}" class="archway-review-card">
         <header>
-          <span class="archway-review-rating archway-review-stars" aria-label="{{ 'reviews.stars_label' | t: rating: rating_int }}">
+          <span class="archway-review-rating archway-review-stars archway-stars" role="img" aria-label="{{ 'reviews.stars_label' | t: rating: rating_int }}">
             {%- for i in (1..5) -%}
-              {%- if i <= rating_int -%}★{%- else -%}☆{%- endif -%}
+              <span class="archway-star{% if i <= rating_int %} is-filled{% endif %}" aria-hidden="true">{% if i <= rating_int or star_style != 'stars' %}★{% else %}☆{% endif %}</span>
             {%- endfor -%}
           </span>
           <strong>{% if rev.authorName != blank %}{{ rev.authorName | escape }}{% else %}{{ 'reviews.anonymous' | t }}{% endif %}</strong>
@@ -191,8 +240,9 @@
         {% endfor %}
       </article>
     {% endfor %}
+    </div>
 
-    {% if block.settings.show_qa != false and published_questions != blank %}
+    {% if block.settings.show_qa != false and theme.showQa != false and published_questions != blank %}
       <section class="archway-qa">
         <h3>{{ 'reviews.qa.heading' | t }}</h3>
         {% for question in published_questions %}
@@ -213,6 +263,12 @@
           </article>
         {% endfor %}
       </section>
+    {% endif %}
+
+    {% if theme.floatingTabEnabled %}
+      {% assign tab_side = 'right' %}
+      {% if theme.floatingTabPosition == 'left' %}{% assign tab_side = 'left' %}{% endif %}
+      <a class="archway-reviews-tab" data-position="{{ tab_side | escape }}" href="#archway-reviews">Reviews</a>
     {% endif %}
   </section>
 

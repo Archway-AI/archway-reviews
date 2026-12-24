@@ -1535,4 +1535,78 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
     );
     expect(suppressions.rows).toEqual([{ reason: "host_consent" }]);
   });
+
+  it("drops SMS consent and the stored phone on every order of a customer who withdraws SMS consent", async () => {
+    const shop = "sms-consent.myshopify.com";
+    const { id: tenantId } = await w.tenant(shop);
+    const requests = hardeningRequests(new CaptureMailProvider());
+    const bridge = bridgeFor(shop, requests);
+    const customerId = "706405506930370";
+    const otherCustomerId = "706405506930371";
+    for (const [orderId, customer] of [
+      ["sms-a", customerId],
+      ["sms-b", customerId],
+      ["sms-other", otherCustomerId],
+    ] as const) {
+      await requests.recordOrderCreated(tenantId, {
+        orderId,
+        customerId: customer,
+        phone: "+15550100001",
+        hasSmsConsent: true,
+        hasMarketingConsent: false,
+        isTestOrder: false,
+        items: [],
+      });
+    }
+    const state = async () =>
+      (
+        await w.pool.query(
+          `select order_id as "orderId", has_sms_consent as consent,
+             recipient_phone_enc is not null as phone, recipient_phone_enc_key_id is not null as key
+           from review_request_order where tenant_id = $1 order by order_id`,
+          [tenantId],
+        )
+      ).rows;
+    const kept = { consent: true, phone: true, key: true };
+    const dropped = { consent: false, phone: false, key: false };
+    async function deliver(body: Record<string, unknown>) {
+      const delivery = signedWebhook({
+        secret: SHOPIFY_SECRET,
+        topic: "customers_marketing_consent/update",
+        shopDomain: shop,
+        webhookId: randomUUID(),
+        triggeredAt: w.clock.now(),
+        body,
+      });
+      const response = await bridge.receive({ rawBody: delivery.body, headers: delivery.headers });
+      expect(response.status).toBe(200);
+    }
+
+    // Neither an opt-in nor an email-consent body sent under this topic changes anything.
+    await deliver({ id: Number(customerId), sms_marketing_consent: { state: "subscribed" } });
+    await deliver({ customer_id: customerId, email_marketing_consent: { state: "unsubscribed" } });
+    await deliver({ customer_id: customerId, state: "unsubscribed" });
+    expect(await state()).toEqual([
+      { orderId: "sms-a", ...kept },
+      { orderId: "sms-b", ...kept },
+      { orderId: "sms-other", ...kept },
+    ]);
+
+    await deliver({
+      id: Number(customerId),
+      phone: "+15550100001",
+      sms_marketing_consent: { state: "unsubscribed", opt_in_level: "single_opt_in" },
+    });
+    expect(await state()).toEqual([
+      { orderId: "sms-a", ...dropped },
+      { orderId: "sms-b", ...dropped },
+      { orderId: "sms-other", ...kept },
+    ]);
+
+    await deliver({
+      customer_id: otherCustomerId,
+      sms_marketing_consent: { state: "not_subscribed" },
+    });
+    expect((await state()).at(-1)).toEqual({ orderId: "sms-other", ...dropped });
+  });
 });

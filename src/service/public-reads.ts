@@ -37,6 +37,11 @@ import {
   type RatingSummary,
   type ReviewSubject,
 } from "../store/public.ts";
+import {
+  publicWidgetTheme,
+  resolveWidgetTheme,
+  type PublicWidgetTheme,
+} from "../domain/widget-theme.ts";
 import { isUuid } from "./review-core.ts";
 
 export interface PublicReview {
@@ -76,6 +81,8 @@ export interface PublicPageConfig {
   readonly showVerifiedBadge: boolean;
   readonly showPhotos: boolean;
   readonly richSnippetsProductJsonLd: boolean;
+  /** The storefront widget look (`widgets.theme`), defaults when the profile sets none. */
+  readonly theme: PublicWidgetTheme;
 }
 
 export interface PublicPage {
@@ -314,6 +321,7 @@ const pageConfig = (widgets: WidgetsConfig): PublicPageConfig => ({
   showVerifiedBadge: widgets.showVerifiedBadge,
   showPhotos: widgets.showPhotos,
   richSnippetsProductJsonLd: widgets.richSnippetsProductJsonLd,
+  theme: publicWidgetTheme(resolveWidgetTheme(widgets.theme)),
 });
 
 export const PUBLIC_KEY_CACHE_TTL_MS = 60_000;

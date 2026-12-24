@@ -101,6 +101,7 @@ import { createPublicReads } from "../service/public-reads.ts";
 import { createRatingSyncService, enqueueWidgetRefresh } from "../service/rating-sync.ts";
 import { createReplyService } from "../service/replies.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
+import { createSmsProvider, type SmsProvider } from "../service/sms-providers.ts";
 import {
   createRetailSyndicationDeliveryService,
   type RetailSyndicationDeliveryDeps,
@@ -596,7 +597,11 @@ export function createNodeReviewsServer(deps: ServerDeps) {
 interface Adapters {
   mailProvider?: NonNullable<RequestServiceDeps["mailProvider"]>;
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
-  webhooks?: Omit<NonNullable<ReviewsAppRouterDeps["webhooks"]>, "emailOptOut">;
+  webhooks?: Omit<NonNullable<ReviewsAppRouterDeps["webhooks"]>, "emailOptOut" | "twilioSms">;
+  /** Replaces the SMS transport that SMS_PROVIDER selects. */
+  smsProvider?: SmsProvider;
+  /** Replaces the DNS-pinned HTTPS transport of the Twilio SMS provider. */
+  twilioFetch?: AiFetch;
   resolveProductId?: ImportServiceDeps["resolveProductId"];
   aiSummarizeProvider?: SummarizeProvider;
   aiDraftProvider?: DraftProvider;
@@ -1274,6 +1279,14 @@ export function composeReviewsApp(
         break;
     }
   }
+  const smsProvider =
+    adapters.smsProvider ??
+    createSmsProvider(config.sms, {
+      shadowMode,
+      shadow: shadowSinkOptions,
+      hmacSecret: senderHmacSecret,
+      ...(adapters.twilioFetch ? { twilioFetch: adapters.twilioFetch } : {}),
+    });
   const requests = createRequestService({
     ...services,
     senderHmacSecret,
@@ -1283,6 +1296,11 @@ export function composeReviewsApp(
     ...(transactionalMailProvider ? { transactionalMailProvider } : {}),
     ...(expectedSenderAdapter ? { expectedSenderAdapter } : {}),
     ...(bypassSenderAdapterCheck ? { bypassSenderAdapterCheck: true } : {}),
+    ...(smsProvider ? { smsProvider } : {}),
+    ...(smsProvider?.name === "shadow_sink" ? { bypassSmsProviderCheck: true } : {}),
+    ...(config.sms?.provider === "twilio"
+      ? { twilioSenderBindings: config.sms.senderBindings }
+      : {}),
     ...shadowServiceFlags,
   });
   const limitAiGeneration = keyedRateLimiterAll(
@@ -1566,6 +1584,12 @@ export function composeReviewsApp(
           },
         }
       : {}),
+    twilioSms: {
+      pool,
+      appBaseUrl,
+      senderHmacSecret,
+      ...(config.sms?.provider === "twilio" ? { authToken: config.sms.authToken } : {}),
+    },
   };
   const oauthHosts = {
     ...(hosts.shopify ? { shopify: hosts.shopify } : {}),

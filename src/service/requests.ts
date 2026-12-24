@@ -64,6 +64,7 @@ import {
   applyCustomerConsentUpdate,
   updateRequestState,
   upsertRequestOrder,
+  withdrawCustomerSmsConsent,
   type OrderLineItemMeta,
   type RequestEngagement,
 } from "../store/requests.ts";
@@ -71,7 +72,15 @@ import { assertTenantActive, lockTenantState } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sender-stores.ts";
 import { createShadowSinkMailProvider } from "./shadow-fence.ts";
+import {
+  CaptureSmsProvider,
+  createShadowSinkSmsProvider,
+  type SmsProvider,
+} from "./sms-providers.ts";
+import { registerSmsRequestWorkflow, smsIdempotencyKey } from "./sms-requests.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+import { normalizePhoneE164 } from "../domain/sms.ts";
+import { clearOrderPhone, deleteSmsSendsForOrders } from "../store/sms.ts";
 
 const WORKFLOW_SEND_REVIEW_REQUEST = "reviews.send_request";
 
@@ -150,6 +159,10 @@ export interface OrderCreatedInput {
   readonly email?: string | null;
   readonly displayName?: string | null;
   readonly hasMarketingConsent: boolean;
+  /** Raw host phone. Stored only encrypted, only with SMS consent, and only if it normalizes. */
+  readonly phone?: string | null;
+  /** Explicit SMS marketing consent. Email consent never stands in for it. */
+  readonly hasSmsConsent?: boolean;
   readonly isTestOrder: boolean;
   readonly items: readonly OrderLineItemMeta[];
 }
@@ -175,6 +188,12 @@ export interface RequestServiceDeps {
   readonly onMessagingEvent?: (event: CanonicalMessagingEvent) => void | Promise<void>;
   /** Optional billing entitlement resolver enforcing `monthlyOrderLimit` on review requests. */
   readonly getEntitlements?: (tenantId: string) => Promise<TenantEntitlements>;
+  /** SMS transport. Default: in-memory capture. Shadow Mode always uses the shadow sink. */
+  readonly smsProvider?: SmsProvider;
+  /** Bypass the tenant `sms.provider` equality check (`SMS_PROVIDER=shadow_sink`). */
+  readonly bypassSmsProviderCheck?: boolean;
+  /** `TWILIO_SENDER_BINDINGS_JSON`: which sender numbers each tenant may use on Twilio. */
+  readonly twilioSenderBindings?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export interface RequestService {
@@ -190,6 +209,8 @@ export interface RequestService {
     subscribed: boolean,
     consentAt: Date | null,
   ): Promise<void>;
+  /** Clears SMS consent and the stored phone on every order of this customer. */
+  handleCustomerSmsConsentWithdrawn(tenantId: string, customerId: string): Promise<void>;
   /**
    * Revokes every collection link for a redacted customer's orders (and any listed order) and
    * recovers the recipient emails before `handleCustomerRedact` scrubs them, so email-only reviews
@@ -300,6 +321,25 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     leaseRenewalIntervalMs: 0,
   });
 
+  const sms = registerSmsRequestWorkflow({
+    pool,
+    clock,
+    keyring,
+    runner,
+    provider: deps.shadowMode
+      ? createShadowSinkSmsProvider({
+          ...(deps.shadowSinkUrl ? { sinkUrl: deps.shadowSinkUrl } : {}),
+          ...(deps.shadowFetch ? { fetchImpl: deps.shadowFetch } : {}),
+          ...(deps.shadowLog ? { log: deps.shadowLog } : {}),
+          hmacSecret: senderHmacSecret,
+        })
+      : (deps.smsProvider ?? new CaptureSmsProvider()),
+    bypassProviderCheck: Boolean(deps.shadowMode || deps.bypassSmsProviderCheck),
+    senderHmacSecret,
+    appBaseUrl,
+    ...(deps.twilioSenderBindings ? { twilioSenderBindings: deps.twilioSenderBindings } : {}),
+  });
+
   const orderFirstRequestId = new Map<string, string>();
   function cacheOrderFirstRequestId(key: string, value: string): void {
     if (orderFirstRequestId.has(key)) orderFirstRequestId.delete(key);
@@ -345,6 +385,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         basis === "delivered" ? "delivered_at" : "fulfilled_at",
         now,
       );
+      // A phone no SMS flow will use is not kept, not even encrypted.
+      const smsWanted = sms.wants(config, order);
+      if (!smsWanted) await clearOrderPhone(db, tenantId, orderId);
 
       let req = await findRequestByOrderStep(db, tenantId, orderId, "first");
       if (!req) {
@@ -366,7 +409,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       cacheOrderFirstRequestId(`${tenantId}:${orderId}`, req.id);
 
       if (req.state === "scheduled" && req.scheduledAt !== null) {
-        return { requestId: req.id, sendAt: req.scheduledAt };
+        return { requestId: req.id, sendAt: req.scheduledAt, smsWanted };
       }
       if (req.state !== "waiting_for_trigger") return null;
 
@@ -379,7 +422,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         exitReason: null,
         scheduledAt: sendAt,
       });
-      return { requestId: req.id, sendAt };
+      return { requestId: req.id, sendAt, smsWanted };
     });
 
     if (!scheduled) return;
@@ -395,6 +438,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       },
       runAt: scheduled.sendAt,
     });
+    if (scheduled.smsWanted) await sms.startFirst(tenantId, orderId, scheduled.sendAt);
   }
 
   runner.register<{
@@ -768,6 +812,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const encrypted = email
         ? encryptTenantText(keyring, tenantId, "order_pii", email.toLowerCase())
         : undefined;
+      const hasSmsConsent = input.hasSmsConsent === true;
+      const phone = hasSmsConsent && input.phone ? normalizePhoneE164(input.phone) : null;
+      const phoneEnc = phone ? encryptTenantText(keyring, tenantId, "order_pii", phone) : undefined;
 
       await withTenantTransaction(pool, tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
@@ -781,6 +828,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           recipientEmailEncKeyId: encrypted?.keyId ?? null,
           authorDisplayName: input.displayName ?? null,
           hasMarketingConsent: input.hasMarketingConsent,
+          recipientPhoneEnc: phoneEnc?.ciphertext ?? null,
+          recipientPhoneEncKeyId: phoneEnc?.keyId ?? null,
+          hasSmsConsent,
           isTestOrder: input.isTestOrder,
           items: input.items,
           now,
@@ -798,6 +848,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const now = clock.now();
       await withTenantTransaction(pool, tenantId, async (db) => {
         await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
+        // A cancelled order is never texted, so its phone is not kept.
+        await clearOrderPhone(db, tenantId, orderId);
         for (const step of REQUEST_STEPS) {
           const req = await findRequestByOrderStep(db, tenantId, orderId, step);
           if (req && (req.state === "waiting_for_trigger" || req.state === "scheduled")) {
@@ -821,6 +873,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const state = await lockTenantState(db, tenantId);
         if (state !== "active" && !(state === "uninstalled" && !subscribed)) return;
         await applyCustomerConsentUpdate(db, tenantId, customerId, subscribed, now, consentAt);
+      });
+    },
+
+    async handleCustomerSmsConsentWithdrawn(tenantId, customerId) {
+      const now = clock.now();
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        const state = await lockTenantState(db, tenantId);
+        if (state !== "active" && state !== "uninstalled") return;
+        await withdrawCustomerSmsConsent(db, tenantId, customerId, now);
       });
     },
 
@@ -907,6 +968,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           orderIds: allOrderIds,
           emailHmacs: allHmacs,
         });
+        await deleteSmsSendsForOrders(
+          db,
+          tenantId,
+          allOrderIds.flatMap((id) => [
+            smsIdempotencyKey(id, "first"),
+            smsIdempotencyKey(id, "reminder"),
+          ]),
+        );
         if (allOrderIds.length > 0) {
           await db.query(
             `delete from workflow_runs

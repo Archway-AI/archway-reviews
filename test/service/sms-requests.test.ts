@@ -1,0 +1,477 @@
+import { CaptureMailProvider } from "@archwayai/sender-port";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { verifyCollectionLinkToken } from "../../src/domain/collection-link.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { SMS_OPT_OUT_LINE } from "../../src/domain/sms-settings.ts";
+import { normalizePhoneE164, phoneHmac } from "../../src/domain/sms.ts";
+import { extractOrderCreatedInput } from "../../src/service/order-webhook-payload.ts";
+import { createRequestService } from "../../src/service/requests.ts";
+import { CaptureSmsProvider, createTwilioSmsProvider } from "../../src/service/sms-providers.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { clearExpiredRecipientEmails } from "../../src/store/requests.ts";
+import { upsertSmsSuppression } from "../../src/store/sms.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import { createWorld, DAY, lead, type World } from "../support/world.ts";
+
+const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+const SENDER_SECRET = "sms-sender-hmac-secret-32-bytes!";
+const SENDER_NUMBER = "+15550001111";
+const PHONE = "+1 (555) 010-0001";
+const PHONE_E164 = "+15550100001";
+const HOUR = 60 * 60 * 1000;
+
+function smsPolicy(overrides: Record<string, unknown> = {}, sms: Record<string, unknown> = {}) {
+  return {
+    schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+    requestPolicy: {
+      enabled: true,
+      delayBasis: "delivered",
+      delayDays: 7,
+      fallbackDays: 14,
+      reminders: 1,
+      reminderDelayDays: 3,
+      dedupWindowDays: 7,
+      consentMode: "subscribed_only",
+      senderName: "Test Store",
+      senderDomain: "mail.test-store.example.com",
+      postalAddress: "100 Main St, Austin, TX 78701",
+      senderAdapter: "capture",
+      sms: {
+        enabled: true,
+        provider: "capture",
+        senderNumber: SENDER_NUMBER,
+        quietHoursStart: "21:00",
+        quietHoursEnd: "09:00",
+        timeZone: "America/New_York",
+        messageTemplate: "{{storeName}}: how was your order? Share your honest review: {{link}}",
+        ...sms,
+      },
+      ...overrides,
+    },
+  };
+}
+
+describe("Shopify order intake", () => {
+  const base = { id: 1001, line_items: [] };
+  it.each([
+    [
+      { customer: { phone: "+15550100001", sms_marketing_consent: { state: "subscribed" } } },
+      "+15550100001",
+      true,
+    ],
+    // Shopify's SMS consent belongs to the customer's phone, never to the order's phone.
+    [
+      { phone: "+15550100002", customer: { sms_marketing_consent: { state: "subscribed" } } },
+      null,
+      true,
+    ],
+    [
+      { phone: "+15550100002", customer: { sms_marketing_consent: { state: "unsubscribed" } } },
+      null,
+      false,
+    ],
+    [{ phone: "+15550100002", customer: { phone: "+15550100003" } }, "+15550100003", false],
+    [{ phone: "+15550100002" }, null, false],
+  ])("%o gives phone %s and SMS consent %s", (extra, phone, hasSmsConsent) => {
+    expect(extractOrderCreatedInput({ ...base, ...extra })).toMatchObject({ phone, hasSmsConsent });
+  });
+});
+
+describe("SMS review requests", () => {
+  let w: World;
+  let sms: CaptureSmsProvider;
+  let requests: ReturnType<typeof createRequestService>;
+
+  beforeEach(async () => {
+    w = await createWorld();
+    // 15:00 in New York and 10:00 in Honolulu, so delivered + 7 days is open in every US zone.
+    w.clock.set("2027-01-04T20:00:00.000Z");
+    sms = new CaptureSmsProvider();
+    requests = createRequestService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      mailProvider: new CaptureMailProvider(),
+      smsProvider: sms,
+      senderHmacSecret: SENDER_SECRET,
+      appBaseUrl: "https://reviews.example.com",
+    });
+  });
+  afterEach(() => w.close());
+
+  async function tenantWith(policy = smsPolicy()): Promise<string> {
+    const { id } = await w.tenant();
+    await w.core.applyProfile(id, policy, await w.core.planProfile(id, policy), lead);
+    return id;
+  }
+
+  async function order(
+    tenantId: string,
+    orderId: string,
+    extra: Partial<Parameters<typeof requests.recordOrderCreated>[1]> = {},
+  ) {
+    await requests.recordOrderCreated(tenantId, {
+      orderId,
+      customerId: null,
+      email: null,
+      phone: PHONE,
+      hasSmsConsent: true,
+      hasMarketingConsent: false,
+      isTestOrder: false,
+      items: [
+        { lineItemId: `li-${orderId}`, productId: `prod-${orderId}`, title: "Mug", imageUrl: null },
+      ],
+      ...extra,
+    });
+  }
+
+  async function phoneCipher(tenantId: string, orderId: string): Promise<string | null> {
+    const { rows } = await w.pool.query<{ enc: string | null }>(
+      "select recipient_phone_enc as enc from review_request_order where tenant_id = $1 and order_id = $2",
+      [tenantId, orderId],
+    );
+    return rows[0]?.enc ?? null;
+  }
+
+  const sentTo = (tenantId: string) => sms.sent.filter((m) => m.tenantId === tenantId);
+
+  it("sends one text with the collect link and the STOP line to a phone-only order, then the reminder, then drops the phone", async () => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-1");
+    expect(await phoneCipher(tenantId, "o-1")).toEqual(expect.any(String));
+    expect(await phoneCipher(tenantId, "o-1")).not.toContain("5550100001");
+    await requests.handleFulfillmentDelivered(tenantId, "o-1");
+
+    w.clock.advance(7 * DAY - HOUR);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(0);
+
+    w.clock.advance(HOUR);
+    await requests.processDueJobs("w");
+    await requests.processDueJobs("w");
+    const [first, ...rest] = sentTo(tenantId);
+    expect(rest).toHaveLength(0);
+    expect(first).toMatchObject({
+      to: PHONE_E164,
+      from: SENDER_NUMBER,
+      idempotencyKey: "sms:o-1:first",
+    });
+    expect(first!.body.startsWith("Test Store: how was your order?")).toBe(true);
+    expect(first!.body.endsWith(`\n${SMS_OPT_OUT_LINE}`)).toBe(true);
+    const token = /\/v1\/collect\/(\S+)/.exec(first!.body)?.[1];
+    const claims = verifyCollectionLinkToken(keyring, token ?? "", w.clock.now().getTime() / 1000);
+    expect(claims).toMatchObject({ ok: true, tenantId, orderId: "o-1" });
+
+    const { rows: stored } = await w.pool.query(
+      `select r.input_json, s.output_json from workflow_runs r
+       left join workflow_steps s on s.run_id = r.run_id where r.workspace_id = $1`,
+      [tenantId],
+    );
+    expect(JSON.stringify(stored)).not.toContain("5550100001");
+    expect(JSON.stringify(stored)).not.toContain("Test Store:");
+    // The reminder still needs the phone.
+    expect(await phoneCipher(tenantId, "o-1")).toEqual(expect.any(String));
+
+    w.clock.advance(3 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId).map((m) => m.idempotencyKey)).toEqual([
+      "sms:o-1:first",
+      "sms:o-1:reminder",
+    ]);
+    expect(await phoneCipher(tenantId, "o-1")).toBeNull();
+    const { rows: sends } = await w.pool.query(
+      `select idempotency_key, state, phone_hmac from sms_send_idempotency
+       where tenant_id = $1 order by idempotency_key`,
+      [tenantId],
+    );
+    const hmac = phoneHmac(SENDER_SECRET, tenantId, normalizePhoneE164(PHONE)!);
+    expect(sends).toEqual([
+      { idempotency_key: "sms:o-1:first", state: "sent", phone_hmac: hmac },
+      { idempotency_key: "sms:o-1:reminder", state: "sent", phone_hmac: hmac },
+    ]);
+  });
+
+  it("skips the reminder once the order has a review, and drops the phone", async () => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-rev");
+    await requests.handleFulfillmentDelivered(tenantId, "o-rev");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(1);
+
+    await w.core.submitReview(tenantId, {
+      subject: { kind: "product", productId: "prod-o-rev" },
+      content: { body: "Holds coffee well.", rating: 2 },
+      author: { displayName: "Sam" },
+      order: { orderId: "o-rev", lineItemId: "li-o-rev" },
+    });
+    w.clock.advance(3 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(1);
+    expect(await phoneCipher(tenantId, "o-rev")).toBeNull();
+  });
+
+  it("never texts without explicit SMS consent, even under existing_customer_optout", async () => {
+    const tenantId = await tenantWith(smsPolicy({ consentMode: "existing_customer_optout" }));
+    await order(tenantId, "o-no", {
+      hasSmsConsent: false,
+      hasMarketingConsent: true,
+      email: "buyer@example.com",
+    });
+    expect(await phoneCipher(tenantId, "o-no")).toBeNull();
+
+    // Consent withdrawn between scheduling and sending.
+    await order(tenantId, "o-late");
+    await requests.handleFulfillmentDelivered(tenantId, "o-no");
+    await requests.handleFulfillmentDelivered(tenantId, "o-late");
+    await order(tenantId, "o-late", { hasSmsConsent: false });
+    // A stored phone without the consent flag is still never texted.
+    await order(tenantId, "o-flag");
+    await requests.handleFulfillmentDelivered(tenantId, "o-flag");
+    await w.pool.query(
+      "update review_request_order set has_sms_consent = false where tenant_id = $1 and order_id = 'o-flag'",
+      [tenantId],
+    );
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(0);
+    expect(await phoneCipher(tenantId, "o-late")).toBeNull();
+    expect(await phoneCipher(tenantId, "o-flag")).toBeNull();
+  });
+
+  it("never texts a suppressed phone", async () => {
+    const tenantId = await tenantWith();
+    await withTenantTransaction(w.pool, tenantId, (db) =>
+      upsertSmsSuppression(db, {
+        tenantId,
+        phoneHmac: phoneHmac(SENDER_SECRET, tenantId, normalizePhoneE164(PHONE)!),
+        reason: "stop",
+        source: "test",
+        at: w.clock.now(),
+      }),
+    );
+    await order(tenantId, "o-sup");
+    await requests.handleFulfillmentDelivered(tenantId, "o-sup");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(0);
+    expect(await phoneCipher(tenantId, "o-sup")).toBeNull();
+  });
+
+  it("defers a text due at 22:00 in the store zone until 09:00 in Honolulu, the last US zone", async () => {
+    const tenantId = await tenantWith();
+    w.clock.set("2027-01-05T03:00:00.000Z"); // 22:00 in New York
+    await order(tenantId, "o-night");
+    await requests.handleFulfillmentDelivered(tenantId, "o-night");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(0);
+    const { rows } = await w.pool.query<{ status: string; wakeAt: Date }>(
+      `select status, wake_at as "wakeAt" from workflow_runs
+       where workspace_id = $1 and idempotency_key = 'sms:o-night:first'`,
+      [tenantId],
+    );
+    // 09:00 in New York is 04:00 in Honolulu, where a +1 buyer may be.
+    expect(rows[0]).toEqual({ status: "sleeping", wakeAt: new Date("2027-01-12T19:00:00.000Z") });
+
+    w.clock.set("2027-01-12T18:59:00.000Z");
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(0);
+    w.clock.set("2027-01-12T19:00:00.000Z");
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(1);
+  });
+
+  it("never resends after a crashed attempt left a dispatching row", async () => {
+    const tenantId = await tenantWith(smsPolicy({ reminders: 0 }));
+    await order(tenantId, "o-crash");
+    await requests.handleFulfillmentDelivered(tenantId, "o-crash");
+    await w.pool.query(
+      `insert into sms_send_idempotency (tenant_id, idempotency_key, phone_hmac, state, provider, created_at)
+       values ($1, 'sms:o-crash:first', $2, 'dispatching', 'capture', $3)`,
+      [tenantId, "b".repeat(64), new Date(w.clock.now().getTime() - 30 * DAY)],
+    );
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(0);
+    const { rows } = await w.pool.query<{ output: unknown }>(
+      `select output_json as output from workflow_runs
+       where workspace_id = $1 and idempotency_key = 'sms:o-crash:first'`,
+      [tenantId],
+    );
+    expect(rows[0]?.output).toEqual({ action: "exit", reason: "interrupted" });
+  });
+
+  it("texts one phone once per dedup window across orders", async () => {
+    const tenantId = await tenantWith(smsPolicy({ reminders: 0 }));
+    await order(tenantId, "o-a");
+    await order(tenantId, "o-b");
+    await requests.handleFulfillmentDelivered(tenantId, "o-a");
+    await requests.handleFulfillmentDelivered(tenantId, "o-b");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(1);
+    expect(await phoneCipher(tenantId, "o-a")).toBeNull();
+    expect(await phoneCipher(tenantId, "o-b")).toBeNull();
+  });
+
+  it("never brings back a phone the flow cleared when the order webhook is replayed", async () => {
+    const tenantId = await tenantWith(smsPolicy({}, { enabled: false }));
+    await order(tenantId, "o-replay");
+    await requests.handleFulfillmentDelivered(tenantId, "o-replay");
+    expect(await phoneCipher(tenantId, "o-replay")).toBeNull();
+    await order(tenantId, "o-replay");
+    expect(await phoneCipher(tenantId, "o-replay")).toBeNull();
+  });
+
+  it("keeps the first stored phone on a replay with consent and drops it without", async () => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-keep");
+    const stored = await phoneCipher(tenantId, "o-keep");
+    expect(stored).toEqual(expect.any(String));
+    await order(tenantId, "o-keep", { phone: "+15550100099" });
+    expect(await phoneCipher(tenantId, "o-keep")).toBe(stored);
+    await order(tenantId, "o-keep", { hasSmsConsent: false });
+    expect(await phoneCipher(tenantId, "o-keep")).toBeNull();
+    await order(tenantId, "o-keep");
+    expect(await phoneCipher(tenantId, "o-keep")).toBeNull();
+  });
+
+  it("drops the phone when the order is cancelled", async () => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-cancel");
+    expect(await phoneCipher(tenantId, "o-cancel")).toEqual(expect.any(String));
+    await requests.handleOrderCancelled(tenantId, "o-cancel");
+    expect(await phoneCipher(tenantId, "o-cancel")).toBeNull();
+  });
+
+  it("drops stale phones in the recipient retention sweep, phone-only orders included", async () => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-stale");
+    await order(tenantId, "o-stale-email", { email: "buyer@example.com" });
+    await order(tenantId, "o-fresh");
+    await w.pool.query(
+      `update review_request_order set created_at = $2
+       where tenant_id = $1 and order_id in ('o-stale', 'o-stale-email')`,
+      [tenantId, new Date(w.clock.now().getTime() - 366 * DAY)],
+    );
+    const cleared = await withTenantTransaction(w.pool, tenantId, (db) =>
+      clearExpiredRecipientEmails(db, tenantId, w.clock.now(), 100),
+    );
+    expect(cleared).toBe(2);
+    const { rows } = await w.pool.query(
+      `select order_id, recipient_phone_enc is not null as phone,
+         recipient_phone_enc_key_id is not null as phone_key, recipient_email_enc is not null as email
+       from review_request_order where tenant_id = $1 order by order_id`,
+      [tenantId],
+    );
+    expect(rows).toEqual([
+      { order_id: "o-fresh", phone: true, phone_key: true, email: false },
+      { order_id: "o-stale", phone: false, phone_key: false, email: false },
+      { order_id: "o-stale-email", phone: false, phone_key: false, email: false },
+    ]);
+  });
+
+  it("keeps no phone for an order that does not normalize, or when SMS is off", async () => {
+    const tenantId = await tenantWith(smsPolicy({}, { enabled: false }));
+    await order(tenantId, "o-local", { phone: "555-0100" });
+    expect(await phoneCipher(tenantId, "o-local")).toBeNull();
+    await order(tenantId, "o-off");
+    expect(await phoneCipher(tenantId, "o-off")).toEqual(expect.any(String));
+    await requests.handleFulfillmentDelivered(tenantId, "o-off");
+    expect(await phoneCipher(tenantId, "o-off")).toBeNull();
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(0);
+  });
+
+  it("in Shadow Mode records a redacted text and never calls Twilio", async () => {
+    const twilioFetch = vi.fn(async () => Response.json({ sid: "SMx" }, { status: 201 }));
+    const lines: string[] = [];
+    const shadow = createRequestService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      smsProvider: createTwilioSmsProvider({
+        accountSid: `AC${"0".repeat(32)}`,
+        authToken: "f".repeat(32),
+        fetchImpl: twilioFetch,
+      }),
+      shadowMode: true,
+      shadowLog: (line) => lines.push(line),
+      senderHmacSecret: SENDER_SECRET,
+      appBaseUrl: "https://reviews.example.com",
+    });
+    const tenantId = await tenantWith(smsPolicy({ reminders: 0 }, { provider: "twilio" }));
+    await shadow.recordOrderCreated(tenantId, {
+      orderId: "o-shadow",
+      phone: PHONE,
+      hasSmsConsent: true,
+      hasMarketingConsent: false,
+      isTestOrder: false,
+      items: [{ lineItemId: "li-s", productId: "prod-s", title: "Mug", imageUrl: null }],
+    });
+    await shadow.handleFulfillmentDelivered(tenantId, "o-shadow");
+    w.clock.advance(7 * DAY);
+    await shadow.processDueJobs("w");
+
+    expect(twilioFetch).not.toHaveBeenCalled();
+    const records = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    const record = records.find((r) => r.action === "sms_send");
+    expect(record).toMatchObject({
+      event: "reviews_shadow_fenced",
+      tenantId,
+      idempotencyKey: "sms:o-shadow:first",
+      phoneHmacPrefix: expect.stringMatching(/^[0-9a-f]{12}$/),
+      bodyLength: expect.any(Number),
+    });
+    expect(lines.join("\n")).not.toContain("5550100001");
+    expect(lines.join("\n")).not.toContain("how was your order");
+  });
+
+  it("forces row level security on both SMS tables and hides other tenants' rows from reviews_app", async () => {
+    const { rows } = await w.pool.query(
+      `select relname, relrowsecurity, relforcerowsecurity from pg_class
+       where relname in ('sms_suppression', 'sms_send_idempotency') order by relname`,
+    );
+    expect(rows).toEqual([
+      { relname: "sms_send_idempotency", relrowsecurity: true, relforcerowsecurity: true },
+      { relname: "sms_suppression", relrowsecurity: true, relforcerowsecurity: true },
+    ]);
+
+    const mine = await w.tenant();
+    const theirs = await w.tenant();
+    const hmac = "a".repeat(64);
+    for (const id of [mine.id, theirs.id]) {
+      await w.pool.query(
+        `insert into sms_suppression (tenant_id, phone_hmac, reason, source) values ($1, $2, 'stop', 't')`,
+        [id, hmac],
+      );
+      await w.pool.query(
+        `insert into sms_send_idempotency (tenant_id, idempotency_key, phone_hmac, state, provider)
+         values ($1, 'sms:o:first', $2, 'sent', 'capture')`,
+        [id, hmac],
+      );
+    }
+    const app = await reviewsAppPool(w.pool);
+    try {
+      const role = await app.query(
+        "select rolbypassrls from pg_roles where rolname = current_user",
+      );
+      expect(role.rows).toEqual([{ rolbypassrls: false }]);
+      const seen = await withTenantTransaction(app, mine.id, async (db) => {
+        const sup = await db.query("select tenant_id from sms_suppression");
+        const sends = await db.query("select tenant_id from sms_send_idempotency");
+        return [...sup.rows, ...sends.rows].map((r: { tenant_id: string }) => r.tenant_id);
+      });
+      expect(seen).toEqual([mine.id, mine.id]);
+      const unscoped = await app.query("select count(*)::int as n from sms_suppression");
+      expect(unscoped.rows).toEqual([{ n: 0 }]);
+    } finally {
+      await app.end();
+    }
+  });
+});

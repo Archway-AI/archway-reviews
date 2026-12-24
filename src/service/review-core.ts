@@ -103,8 +103,10 @@ import {
   insertDecision,
   revisionWasRejected,
 } from "../store/decisions.ts";
+import { sameWidgetTheme } from "../domain/widget-theme.ts";
 import {
   enqueue,
+  enqueueWidgetThemeRefresh,
   listOutbox,
   markDone,
   ERASURE_BLOCKING_JOB_SQL,
@@ -1417,6 +1419,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             approvedByRole: actor.role,
             now,
           });
+          if (!sameWidgetTheme(current.profile.widgets.theme, plan.desired.widgets.theme)) {
+            await enqueueWidgetThemeRefresh(db, tenantId, now);
+          }
           await assertTenantConfigWithinLimitsInTx(db, tenantId, {
             profileOverride: plan.desired,
             errorCode: "profile_invalid",
@@ -1982,6 +1987,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from mail_feedback_dedupe where tenant_id = $1", [tenantId]);
         await db.query("delete from mail_suppression_v2 where tenant_id = $1", [tenantId]);
         await db.query("delete from suppression where tenant_id = $1", [tenantId]);
+        await db.query("delete from sms_send_idempotency where tenant_id = $1", [tenantId]);
+        await db.query("delete from sms_suppression where tenant_id = $1", [tenantId]);
         await db.query("delete from collection_submit_rate where tenant_id = $1", [tenantId]);
         await db.query("delete from request where tenant_id = $1", [tenantId]);
         await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);

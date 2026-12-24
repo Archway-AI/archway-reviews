@@ -40,7 +40,7 @@ topics = ["fulfillments/update", "fulfillment_events/create"]
 uri = "https://reviews.example.com/v1/webhooks/shopify"
 
 [[webhooks.subscriptions]]
-topics = ["customers_email_marketing_consent/update"]
+topics = ["customers_email_marketing_consent/update", "customers_marketing_consent/update"]
 uri = "https://reviews.example.com/v1/webhooks/shopify"
 
 [[webhooks.subscriptions]]

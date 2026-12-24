@@ -210,6 +210,43 @@
                   "type": "boolean"
                 }
               }
+            },
+            "sms": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "description": "SMS review requests. Omit or set null for the defaults (off). Quiet hours must cover 21:00 through 08:00. The opt-out line is added automatically. Provider credentials come from environment variables, never from this config.",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "provider": {
+                  "type": "string",
+                  "enum": ["capture", "twilio", "campaigns", "shadow_sink"]
+                },
+                "sender_number": {
+                  "type": ["string", "null"],
+                  "pattern": "^\\+[1-9][0-9]{6,14}$"
+                },
+                "quiet_hours_start": {
+                  "type": "string",
+                  "pattern": "^(1[89]|20):[0-5][0-9]$|^21:00$"
+                },
+                "quiet_hours_end": {
+                  "type": "string",
+                  "pattern": "^0[89]:[0-5][0-9]$|^10:00$"
+                },
+                "time_zone": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "message_template": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 320,
+                  "description": "May use {{storeName}} and {{link}}. {{link}} is required."
+                }
+              }
             }
           }
         },
@@ -239,6 +276,64 @@
             },
             "metafield_sync_enabled": {
               "type": "boolean"
+            },
+            "theme": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "description": "Storefront widget look. Omit or set null for the defaults. Colors are #RRGGBB.",
+              "properties": {
+                "accent_color": {
+                  "type": "string",
+                  "pattern": "^#[0-9A-Fa-f]{6}$"
+                },
+                "star_color": {
+                  "type": "string",
+                  "pattern": "^#[0-9A-Fa-f]{6}$"
+                },
+                "star_style": {
+                  "type": "string",
+                  "enum": ["stars", "rounded", "trustpilot"]
+                },
+                "layout": {
+                  "type": "string",
+                  "enum": ["list", "grid", "cards"]
+                },
+                "color_scheme": {
+                  "type": "string",
+                  "enum": ["light", "dark", "auto"]
+                },
+                "font_family": {
+                  "type": "string",
+                  "enum": ["inherit", "system", "serif"]
+                },
+                "border_radius_px": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 24
+                },
+                "show_histogram": {
+                  "type": "boolean"
+                },
+                "show_ai_summary": {
+                  "type": "boolean"
+                },
+                "show_attributes": {
+                  "type": "boolean"
+                },
+                "show_qa": {
+                  "type": "boolean"
+                },
+                "show_media_strip": {
+                  "type": "boolean"
+                },
+                "floating_tab_enabled": {
+                  "type": "boolean"
+                },
+                "floating_tab_position": {
+                  "type": "string",
+                  "enum": ["left", "right"]
+                }
+              }
             }
           }
         },

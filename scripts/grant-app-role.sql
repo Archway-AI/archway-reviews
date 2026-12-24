@@ -47,6 +47,10 @@ begin
     from reviews_app;
   -- A shopper report and its threshold alert are never rewritten. Erasure deletes them.
   revoke update on public.review_abuse_report, public.review_abuse_alert from reviews_app;
+  -- SMS opt-outs and send records. Delete exists only for shop/redact (and a redacted customer's
+  -- send records); an opt-out row is never deleted while the tenant lives.
+  grant select, insert, update, delete on public.sms_suppression, public.sms_send_idempotency
+    to reviews_app;
   -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.
   revoke insert, update, delete on public.schema_migrations from reviews_app;
   -- The tenant lookups that run before a tenant is known, and the share lookup that the review

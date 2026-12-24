@@ -241,6 +241,7 @@ function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
  * - `fulfillments/update` (acts ONLY on `shipment_status === 'delivered'`, idempotent)
  * - `fulfillment_events/create` (Shopify delivered trigger)
  * - `customers_email_marketing_consent/update` (updates marketing consent)
+ * - `customers_marketing_consent/update` (an SMS consent withdrawal clears SMS consent and phones)
  * - `customers/redact` (revokes links, erases customer + order-email reviews, scrubs order PII,
  *   writes tombstone suppressions)
  * - `customers/data_request` (compiles reviews export)
@@ -614,6 +615,23 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           subscribed,
           consentTimestamp(updatedAt),
         );
+      },
+
+      // Shopify's SMS consent topic. Only a withdrawal is acted on, and a withdrawal only takes
+      // texts away, so it needs no Admin read: a body replayed under another shop's header names a
+      // customer that shop does not have (Shopify customer ids are global). An opt-in never
+      // restores a phone; only a new order stores one.
+      "customers_marketing_consent/update": async (event) => {
+        const tenantId = resolveReviewsTenantId(event.claimed.tenant);
+        const body = parseJsonObject(event.rawBody);
+        if (!body || !isRecord(body.sms_marketing_consent)) return;
+        const state = body.sms_marketing_consent.state;
+        if (typeof state !== "string" || state === "subscribed") return;
+        const rawId = body.customer_id ?? body.id;
+        if (typeof rawId !== "string" && !Number.isSafeInteger(rawId)) return;
+        const customerId = hostCustomerId(String(rawId));
+        if (!customerId) return;
+        await deps.requests.handleCustomerSmsConsentWithdrawn(tenantId, customerId);
       },
 
       "app_subscriptions/update": async (event) => {

@@ -1,0 +1,371 @@
+import { createHmac, randomBytes } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { AiFetch } from "../../src/service/ai-providers.ts";
+import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { normalizePhoneE164, phoneHmac } from "../../src/domain/sms.ts";
+import { parseRuntimeConfig } from "../../src/runtime/config.ts";
+import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { createWorld, DAY, lead, type World } from "../support/world.ts";
+
+const secret = () => randomBytes(32).toString("base64");
+const AUTH_TOKEN = "0123456789abcdef0123456789abcdef";
+const BASE = "https://reviews.example.org";
+const env = {
+  DATABASE_URL: "postgresql://localhost/reviews",
+  APP_BASE_URL: BASE,
+  KEYRING_JSON: JSON.stringify({ primary: secret() }),
+  KEYRING_PRIMARY_KEY_ID: "primary",
+  CHECKOUT_SIGNING_SECRET: secret(),
+  SENDER_HMAC_SECRET: secret(),
+};
+const BOUND_TENANT = "11111111-1111-4111-8111-111111111111";
+const SENDER = "+15550001111";
+const twilioEnv = {
+  ...env,
+  SMS_PROVIDER: "twilio",
+  TWILIO_ACCOUNT_SID: `AC${"a".repeat(32)}`,
+  TWILIO_AUTH_TOKEN: AUTH_TOKEN,
+  TWILIO_SENDER_BINDINGS_JSON: JSON.stringify({ [BOUND_TENANT]: [SENDER] }),
+};
+
+/** Twilio's documented scheme, written out here so the route is checked against the spec. */
+function sign(url: string, params: Record<string, string>, token = AUTH_TOKEN): string {
+  const data = Object.keys(params)
+    .toSorted()
+    .reduce((acc, key) => acc + key + params[key], url);
+  return createHmac("sha1", token).update(data).digest("base64");
+}
+
+describe("SMS runtime config", () => {
+  it("parses each provider", () => {
+    expect(parseRuntimeConfig(env).sms).toBeUndefined();
+    expect(parseRuntimeConfig(twilioEnv).sms).toEqual({
+      provider: "twilio",
+      accountSid: twilioEnv.TWILIO_ACCOUNT_SID,
+      authToken: AUTH_TOKEN,
+      senderBindings: new Map([[BOUND_TENANT, new Set([SENDER])]]),
+    });
+    const upper = parseRuntimeConfig({
+      ...twilioEnv,
+      TWILIO_SENDER_BINDINGS_JSON: JSON.stringify({
+        [BOUND_TENANT.toUpperCase()]: [SENDER, "+447700900123"],
+        "22222222-2222-4222-8222-222222222222": ["+15550002222"],
+      }),
+    }).sms;
+    expect(upper).toMatchObject({
+      senderBindings: new Map([
+        [BOUND_TENANT, new Set([SENDER, "+447700900123"])],
+        ["22222222-2222-4222-8222-222222222222", new Set(["+15550002222"])],
+      ]),
+    });
+    expect(parseRuntimeConfig({ ...env, SMS_PROVIDER: "capture" }).sms).toEqual({
+      provider: "capture",
+    });
+    expect(parseRuntimeConfig({ ...env, SMS_PROVIDER: "shadow_sink" }).sms).toEqual({
+      provider: "shadow_sink",
+    });
+    const campaigns = parseRuntimeConfig({
+      ...env,
+      MAIL_PROVIDER: "campaigns",
+      SMS_PROVIDER: "campaigns",
+      CAMPAIGNS_BASE_URL: "https://campaigns.example.org",
+      CAMPAIGNS_ADMIN_KEY: secret(),
+      EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON: JSON.stringify({
+        "11111111-1111-4111-8111-111111111111": "22222222-2222-4222-8222-222222222222",
+      }),
+    }).sms;
+    expect(campaigns).toMatchObject({
+      provider: "campaigns",
+      baseUrl: "https://campaigns.example.org",
+    });
+  });
+
+  it.each([
+    [{ SMS_PROVIDER: "sinch" }, "SMS_PROVIDER"],
+    [{ SMS_PROVIDER: "twilio" }, "TWILIO_ACCOUNT_SID"],
+    [{ ...twilioEnv, TWILIO_AUTH_TOKEN: "REPLACE_WITH_TWILIO_AUTH_TOKEN" }, "TWILIO_AUTH_TOKEN"],
+    [{ ...twilioEnv, TWILIO_AUTH_TOKEN: "short" }, "TWILIO_AUTH_TOKEN"],
+    [{ ...twilioEnv, TWILIO_ACCOUNT_SID: "AC123" }, "TWILIO_ACCOUNT_SID"],
+    [{ TWILIO_AUTH_TOKEN: AUTH_TOKEN }, "unexpected TWILIO_AUTH_TOKEN"],
+    [{ SMS_PROVIDER: "campaigns" }, "MAIL_PROVIDER=campaigns"],
+    [
+      {
+        SMS_PROVIDER: "capture",
+        TWILIO_SENDER_BINDINGS_JSON: twilioEnv.TWILIO_SENDER_BINDINGS_JSON,
+      },
+      "unexpected TWILIO_SENDER_BINDINGS_JSON",
+    ],
+  ])("refuses %o", (extra, message) => {
+    expect(() => parseRuntimeConfig({ ...env, ...extra })).toThrow(message);
+  });
+
+  it.each([
+    undefined,
+    "",
+    "not json",
+    "[]",
+    "{}",
+    JSON.stringify({ [BOUND_TENANT]: [] }),
+    JSON.stringify({ [BOUND_TENANT]: SENDER }),
+    JSON.stringify({ [BOUND_TENANT]: ["5550001111"] }),
+    JSON.stringify({ [BOUND_TENANT]: [SENDER, SENDER] }),
+    JSON.stringify({ [BOUND_TENANT]: [15550001111] }),
+    JSON.stringify({ "not-a-uuid": [SENDER] }),
+    JSON.stringify({
+      "af2a31ad-ead1-4678-a80b-3e328f1c496a": [SENDER],
+      "AF2A31AD-EAD1-4678-A80B-3E328F1C496A": ["+15550002222"],
+    }),
+    JSON.stringify({
+      [BOUND_TENANT]: [SENDER],
+      "22222222-2222-4222-8222-222222222222": [SENDER],
+    }),
+  ])("refuses TWILIO_SENDER_BINDINGS_JSON=%s", (value) => {
+    expect(() => parseRuntimeConfig({ ...twilioEnv, TWILIO_SENDER_BINDINGS_JSON: value })).toThrow(
+      "Invalid or missing TWILIO_SENDER_BINDINGS_JSON",
+    );
+  });
+});
+
+describe("POST /v1/webhooks/sms/twilio", () => {
+  let world: World;
+  let tenant: { id: string; publicKey: string };
+  /** Shares the Twilio account but has no sender number bound to it. */
+  let unbound: { id: string; publicKey: string };
+  let app: ReturnType<typeof composeReviewsApp>;
+  let http: ReturnType<typeof createNodeReviewsServer>;
+  let port: number;
+  const sent: URLSearchParams[] = [];
+  let nextSid = 0;
+  const twilioFetch: AiFetch = vi.fn(async (_url, init) => {
+    sent.push(new URLSearchParams(init.body as string));
+    nextSid += 1;
+    return Response.json({ sid: `SM${String(nextSid).padStart(32, "0")}` }, { status: 201 });
+  });
+
+  beforeAll(async () => {
+    world = await createWorld();
+    // 19:30 UTC is open in UTC and in every US zone.
+    world.clock.set("2026-12-01T19:30:00.000Z");
+    tenant = await world.tenant();
+    unbound = await world.tenant();
+    const bindings = { [tenant.id]: [SENDER], [BOUND_TENANT]: ["+15550002222"] };
+    app = composeReviewsApp(
+      world.pool,
+      parseRuntimeConfig({ ...twilioEnv, TWILIO_SENDER_BINDINGS_JSON: JSON.stringify(bindings) }),
+      world.clock,
+      { twilioFetch },
+    );
+    const policy = {
+      schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+      requestPolicy: {
+        enabled: true,
+        delayDays: 1,
+        reminders: 0,
+        dedupWindowDays: 7,
+        consentMode: "subscribed_only",
+        senderName: "Example Store",
+        senderDomain: "reviews.example.org",
+        postalAddress: "123 Example St, Austin, TX 78701",
+        senderAdapter: "capture",
+        sms: {
+          enabled: true,
+          provider: "twilio",
+          senderNumber: SENDER,
+          timeZone: "UTC",
+          messageTemplate: "{{storeName}}: share your honest review: {{link}}",
+        },
+      },
+    };
+    for (const { id } of [tenant, unbound]) {
+      await app.core.applyProfile(id, policy, await app.core.planProfile(id, policy), lead);
+    }
+    http = createNodeReviewsServer({ ...app, port: 0, host: "127.0.0.1" });
+    ({ port } = await http.start());
+  });
+
+  afterAll(async () => {
+    await http?.close();
+    await world?.close();
+  });
+
+  async function post(
+    query: string,
+    params: Record<string, string>,
+    signature: string | undefined,
+    target = port,
+  ) {
+    const response = await fetch(`http://127.0.0.1:${target}/v1/webhooks/sms/twilio${query}`, {
+      method: "POST",
+      body: new URLSearchParams(params).toString(),
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        ...(signature !== undefined ? { "x-twilio-signature": signature } : {}),
+      },
+    });
+    return {
+      status: response.status,
+      type: response.headers.get("content-type"),
+      body: await response.text(),
+    };
+  }
+
+  function signedPost(params: Record<string, string>, publicKey = tenant.publicKey) {
+    const query = `?t=${publicKey}`;
+    return post(query, params, sign(`${BASE}/v1/webhooks/sms/twilio${query}`, params));
+  }
+
+  async function sendTo(orderId: string, phone: string, tenantId = tenant.id) {
+    await app.requests.recordOrderCreated(tenantId, {
+      orderId,
+      phone,
+      hasSmsConsent: true,
+      hasMarketingConsent: false,
+      isTestOrder: false,
+      items: [
+        { lineItemId: `li-${orderId}`, productId: `p-${orderId}`, title: "Mug", imageUrl: null },
+      ],
+    });
+    await app.requests.handleFulfillmentDelivered(tenantId, orderId);
+    world.clock.advance(DAY);
+    await app.requests.processDueJobs("w", 20);
+  }
+
+  async function suppression(phone: string) {
+    const hmac = phoneHmac(env.SENDER_HMAC_SECRET, tenant.id, normalizePhoneE164(phone)!);
+    return withTenantTransaction(world.pool, tenant.id, async (db) => {
+      const { rows } = await db.query(
+        "select reason, source from sms_suppression where tenant_id = $1 and phone_hmac = $2",
+        [tenant.id, hmac],
+      );
+      return rows[0];
+    });
+  }
+
+  const stop = { MessageSid: "SM9", From: "+15550100007", To: "+15550001111", Body: "Stop please" };
+
+  it("answers 403 without a valid signature and 404 for an unknown tenant", async () => {
+    const query = `?t=${tenant.publicKey}`;
+    expect((await post(query, stop, undefined)).status).toBe(403);
+    expect((await post(query, stop, "AAAAAAAAAAAAAAAAAAAAAAAAAAA=")).status).toBe(403);
+    expect((await post(query, stop, sign(`${BASE}/v1/webhooks/sms/twilio`, stop))).status).toBe(
+      403,
+    );
+    expect(
+      (
+        await post(
+          query,
+          stop,
+          sign(`http://127.0.0.1:${port}/v1/webhooks/sms/twilio${query}`, stop),
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await post(
+          query,
+          stop,
+          sign(`${BASE}/v1/webhooks/sms/twilio${query}`, stop, "f".repeat(32)),
+        )
+      ).status,
+    ).toBe(403);
+    expect((await signedPost(stop, "pk_unknown_tenant")).status).toBe(404);
+    expect(await suppression(stop.From)).toBeUndefined();
+  });
+
+  it("answers 403 when no Twilio auth token is configured", async () => {
+    const plain = createNodeReviewsServer({
+      ...composeReviewsApp(world.pool, parseRuntimeConfig(env), world.clock),
+      port: 0,
+      host: "127.0.0.1",
+    });
+    try {
+      const target = (await plain.start()).port;
+      const query = `?t=${tenant.publicKey}`;
+      const result = await post(
+        query,
+        stop,
+        sign(`${BASE}/v1/webhooks/sms/twilio${query}`, stop),
+        target,
+      );
+      expect(result.status).toBe(403);
+    } finally {
+      await plain.close();
+    }
+  });
+
+  it("suppresses the sender of a STOP at once and blocks a later text", async () => {
+    const result = await signedPost(stop);
+    expect(result).toEqual({ status: 200, type: "text/xml; charset=utf-8", body: "<Response/>" });
+    expect(await suppression(stop.From)).toEqual({ reason: "stop", source: "twilio_inbound" });
+
+    const optOutType = { ...stop, From: "+15550100008", Body: "arrêt", OptOutType: "STOP" };
+    expect((await signedPost(optOutType)).status).toBe(200);
+    expect(await suppression(optOutType.From)).toEqual({
+      reason: "stop",
+      source: "twilio_inbound",
+    });
+
+    const chatter = { ...stop, From: "+15550100009", Body: "Loved the mug" };
+    expect((await signedPost(chatter)).status).toBe(200);
+    expect(await suppression(chatter.From)).toBeUndefined();
+
+    sent.length = 0;
+    await sendTo("o-stopped", "+1 555 010 0007");
+    expect(sent).toHaveLength(0);
+  });
+
+  it("records delivery status by message id, and suppresses on error 21610", async () => {
+    sent.length = 0;
+    await sendTo("o-status", "+15550100010");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.get("StatusCallback")).toBe(
+      `${BASE}/v1/webhooks/sms/twilio?t=${tenant.publicKey}`,
+    );
+    const status = async () =>
+      withTenantTransaction(world.pool, tenant.id, async (db) => {
+        const { rows } = await db.query(
+          `select provider_message_id as sid, delivery_status as status from sms_send_idempotency
+           where tenant_id = $1 and idempotency_key = 'sms:o-status:first'`,
+          [tenant.id],
+        );
+        return rows[0] as { sid: string; status: string | null };
+      });
+    const { sid } = await status();
+    expect(sid).toMatch(/^SM\d{32}$/);
+
+    const callback = {
+      MessageSid: sid,
+      MessageStatus: "delivered",
+      To: "+15550100010",
+      From: "+15550001111",
+    };
+    expect((await signedPost(callback)).status).toBe(200);
+    expect(await status()).toEqual({ sid, status: "delivered" });
+    expect(await suppression("+15550100010")).toBeUndefined();
+
+    expect(
+      (await signedPost({ ...callback, MessageStatus: "undelivered", ErrorCode: "21610" })).status,
+    ).toBe(200);
+    expect(await status()).toEqual({ sid, status: "undelivered" });
+    expect(await suppression("+15550100010")).toEqual({
+      reason: "carrier_opt_out",
+      source: "twilio_status",
+    });
+  });
+
+  it("never sends from a number bound to another tenant of the shared Twilio account", async () => {
+    sent.length = 0;
+    await sendTo("o-unbound", "+15550100011", unbound.id);
+    expect(sent).toHaveLength(0);
+    const { rows } = await world.pool.query<{ output: unknown }>(
+      `select output_json as output from workflow_runs
+       where workspace_id = $1 and idempotency_key = 'sms:o-unbound:first'`,
+      [unbound.id],
+    );
+    expect(rows).toEqual([{ output: { action: "exit", reason: "sender_not_bound" } }]);
+
+    await sendTo("o-bound", "+15550100012");
+    expect(sent.map((form) => form.get("From"))).toEqual([SENDER]);
+  });
+});

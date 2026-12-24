@@ -9,7 +9,8 @@ export const OUTBOX_KINDS = [
 ] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 
-export type OutboxCause = "publish" | "publish_revision" | "unpublish" | "revert" | "erase";
+export type OutboxCause =
+  "publish" | "publish_revision" | "unpublish" | "revert" | "erase" | "widget_theme";
 
 export interface OutboxJob {
   readonly id: string;
@@ -119,6 +120,51 @@ export async function enqueueMany(db: Db, items: readonly EnqueueOutboxInput[]):
 
 export async function enqueue(db: Db, input: EnqueueOutboxInput): Promise<void> {
   await enqueueMany(db, [input]);
+}
+
+/**
+ * After the widget theme changes: rewrite the widget metafield of every product with a published
+ * review, and refresh that product's cached public pages. An outbox row needs a review, so each
+ * product's jobs hang off its newest published review. The worker reads the active theme when it
+ * drains, so a product that still has an open `widget_theme` job of a kind gets no second one:
+ * repeat saves do not pile up rows. The `outbox_open` partial index narrows that check to the
+ * tenant's open jobs. Returns the number of products that got at least one new job.
+ */
+export async function enqueueWidgetThemeRefresh(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  now: Date,
+): Promise<number> {
+  const { rows } = await db.query<{ products: string }>(
+    `with products as (
+       select distinct on (r.product_id) r.id as review_id, r.product_id
+       from review r
+       where r.tenant_id = $1 and r.state = 'published' and r.subject_kind = 'product'
+         and r.product_id is not null
+       order by r.product_id, r.submitted_at desc, r.id desc
+     ), inserted as (
+       insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
+       select $1, p.review_id, k.kind, p.product_id, 'widget_theme',
+         jsonb_build_object('reviewId', p.review_id, 'productId', p.product_id,
+           'cause', 'widget_theme', 'decisionId', null)
+         || case when k.kind = 'purge_cdn'
+              then jsonb_build_object('surrogateKeys', jsonb_build_array('product:' || p.product_id))
+              else '{}'::jsonb end,
+         $2
+       from products p
+       cross join unnest($3::outbox_kind[]) with ordinality as k(kind, job_order)
+       where not exists (
+         select 1 from outbox o
+         where o.tenant_id = $1 and o.done_at is null and o.cause = 'widget_theme'
+           and o.product_id = p.product_id and o.kind = k.kind
+       )
+       order by p.product_id, k.job_order
+       returning product_id
+     )
+     select count(distinct product_id)::text as products from inserted`,
+    [tenantId, now, ["rewrite_widget_metafield", "purge_cdn", "revalidate_storefront"]],
+  );
+  return Number(rows[0]?.products ?? 0);
 }
 
 /** The page size of `listOutbox`. A reader pages with `afterId` to see more. */

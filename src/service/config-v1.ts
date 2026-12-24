@@ -42,6 +42,7 @@ import {
 } from "../domain/outbound-webhooks.ts";
 import { canonicalJson } from "../domain/reviews-profile.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
+import { sameWidgetTheme } from "../domain/widget-theme.ts";
 import * as configStore from "../store/config-v1.ts";
 import {
   withRepeatableReadTenantTransaction,
@@ -49,6 +50,7 @@ import {
   type Db,
 } from "../store/db.ts";
 import * as incentiveStore from "../store/incentives.ts";
+import { enqueueWidgetThemeRefresh } from "../store/outbox.ts";
 import { insertRequestPolicy } from "../store/profiles.ts";
 import { assertTenantActive, insertPolicy } from "../store/tenants.ts";
 import * as webhookStore from "../store/webhooks-and-billing.ts";
@@ -652,14 +654,23 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
               canonicalJson(target.resources.checkout_cro);
 
           if (profileSectionChanged) {
+            const targetProfile = toReviewsProfileV1(target);
             await configStore.insertProfileRevisionWithRefs(db, {
               tenantId,
-              profile: toReviewsProfileV1(target),
+              profile: targetProfile,
               hostSecretRefs: hostSecretRefsRecord(target.resources.host.secrets),
               approvedById: personActor.id,
               approvedByRole: personActor.role,
               now,
             });
+            if (
+              !sameWidgetTheme(
+                toReviewsProfileV1(current).widgets.theme,
+                targetProfile.widgets.theme,
+              )
+            ) {
+              await enqueueWidgetThemeRefresh(db, tenantId, now);
+            }
           }
 
           if (

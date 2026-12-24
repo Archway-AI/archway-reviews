@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { DEFAULT_WIDGET_THEME, publicWidgetTheme } from "../../src/domain/widget-theme.ts";
 import {
   REVIEWS_CONFIG_SCHEMA_ID,
   REVIEWS_CONFIG_SCHEMA_VERSION,
@@ -110,6 +111,7 @@ describe("widget payload budget", () => {
       showVerifiedBadge: true,
       showPhotos: true,
       richSnippetsProductJsonLd: true,
+      theme: publicWidgetTheme(DEFAULT_WIDGET_THEME),
     },
   };
 
@@ -289,6 +291,7 @@ describe("product widget bundle and widget-aware public page", () => {
       showVerifiedBadge: true,
       showPhotos: true,
       richSnippetsProductJsonLd: true,
+      theme: publicWidgetTheme(DEFAULT_WIDGET_THEME),
     });
     expect(bundle.aiSummary).toEqual({
       summaryText: summary.summaryText,

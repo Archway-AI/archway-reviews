@@ -22,10 +22,13 @@ import type {
   ProfileExport,
   RequestPolicyConfig,
 } from "../../../../../src/domain/reviews-profile.ts";
+import { isStorefrontPath, STOREFRONT_PATH_MAX } from "../../../../../src/domain/qr-link.ts";
+import { isSafeKey } from "../../../../../src/domain/safe-key.ts";
 import {
   type AdminIncentiveIssuance,
   type AdminIncentiveProgram,
   type AdminIncentiveProgramInput,
+  type AdminQrCode,
   type RequestEmailStep,
   type RequestEmailTestSendResult,
   type RequestHealthSnapshot,
@@ -33,12 +36,14 @@ import {
 } from "../../client.ts";
 import { RequestHealthCard } from "../../index.tsx";
 import { activeTab } from "../routes.ts";
-import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
+import { describeError, useAction, useReadAction, useResource, useStudio } from "../runtime.tsx";
 import {
   ApplyApproval,
+  CopyField,
   Empty,
   Field,
   inputClass,
+  Mono,
   Page,
   PageHeader,
   ResourceView,
@@ -1197,6 +1202,178 @@ function IncentivesTab() {
   );
 }
 
+export const QR_HELPER_COPY = "Print this on packaging or in store. It opens your review page.";
+
+type QrKind = "store" | "product";
+
+const QR_KINDS = [
+  { id: "store", label: "Store" },
+  { id: "product", label: "Product" },
+] as const satisfies readonly { readonly id: QrKind; readonly label: string }[];
+
+/** A data URL for an `<img>`: the SVG never enters the page's DOM, so it cannot run script. */
+export function svgDataUrl(svg: string): string {
+  let binary = "";
+  for (const byte of new TextEncoder().encode(svg)) binary += String.fromCharCode(byte);
+  return `data:image/svg+xml;base64,${btoa(binary)}`;
+}
+
+function downloadSvg(code: AdminQrCode): void {
+  const url = URL.createObjectURL(new Blob([code.svg], { type: "image/svg+xml" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = code.filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+export function qrError(error: unknown): string {
+  if (error instanceof ReviewsAdminApiError) {
+    if (error.status === 409)
+      return "Add your storefront URL or shop domain in Settings first, so the code has a page to open.";
+    if (error.status === 400) return "Check the product ID and page path, then try again.";
+    if (error.status === 422)
+      return "That product ID and page path are too long for a printable code.";
+  }
+  const copy = describeError(error);
+  return `${copy.title}. ${copy.description}`;
+}
+
+function QrTab() {
+  const { client } = useStudio();
+  const [kind, setKind] = useState<QrKind>("store");
+  const [productId, setProductId] = useState("");
+  const [code, setCode] = useState<AdminQrCode | null>(null);
+  const [pagePath, setPagePath] = useState("");
+  const generate = useReadAction(
+    (subject: { readonly kind: QrKind; readonly productId: string; readonly path: string }) =>
+      subject.kind === "store"
+        ? client.getStoreQrCode()
+        : client.getProductQrCode(subject.productId, subject.path || undefined),
+    { onSuccess: setCode },
+  );
+  const id = productId.trim();
+  const idError = kind === "product" && id !== "" && !isSafeKey(id);
+  const path = pagePath.trim();
+  const pathError = kind === "product" && path !== "" && !isStorefrontPath(path);
+  const choose = (next: QrKind) => {
+    setKind(next);
+    setCode(null);
+  };
+  return (
+    <div className="grid min-w-0 gap-6 lg:grid-cols-2">
+      <SectionCard
+        title="QR codes"
+        description="A printable code shoppers scan to share an honest review of your store or a product."
+      >
+        <Segmented label="What the code is for" options={QR_KINDS} value={kind} onChange={choose} />
+        {kind === "product" ? (
+          <Field
+            label="Product ID or SKU"
+            hint="The ID your store uses for the product."
+            error={idError ? "Use up to 128 letters, numbers and _ : . / - only." : null}
+          >
+            {(inputId) => (
+              <input
+                id={inputId}
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={128}
+                className={`${inputClass} font-mono`}
+                value={productId}
+                onChange={(event) => {
+                  setProductId(event.currentTarget.value);
+                  setCode(null);
+                }}
+              />
+            )}
+          </Field>
+        ) : null}
+        {kind === "product" ? (
+          <Field
+            label="Product page path"
+            hint="Optional. The product's page on your store, so a scan opens it at the reviews. Without it, a scan opens your home page."
+            error={
+              pathError
+                ? `Start with /, use up to ${STOREFRONT_PATH_MAX} characters, and leave out //, \\, ?, # and spaces.`
+                : null
+            }
+          >
+            {(inputId) => (
+              <input
+                id={inputId}
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={STOREFRONT_PATH_MAX}
+                placeholder="/products/your-product"
+                className={`${inputClass} font-mono`}
+                value={pagePath}
+                onChange={(event) => {
+                  setPagePath(event.currentTarget.value);
+                  setCode(null);
+                }}
+              />
+            )}
+          </Field>
+        ) : null}
+        <p className="text-sm text-ds-muted">{QR_HELPER_COPY}</p>
+        <div>
+          <Button
+            variant="ink"
+            size="md"
+            disabled={
+              generate.pending || (kind === "product" && (id === "" || idError || pathError))
+            }
+            onClick={() => {
+              setCode(null);
+              void generate.run({ kind, productId: id, path });
+            }}
+          >
+            {generate.pending ? "Generating…" : "Generate code"}
+          </Button>
+        </div>
+        {generate.error && !code ? (
+          <p
+            role="alert"
+            className="min-w-0 rounded-ds-md border border-ds-danger bg-ds-card p-3 text-sm text-ds-foreground"
+          >
+            {qrError(generate.error)}
+          </p>
+        ) : null}
+      </SectionCard>
+      <SectionCard
+        title="Preview"
+        description="The code links through Archway Reviews, so printed codes keep working if your store's address changes."
+      >
+        {code ? (
+          <div className="min-w-0 space-y-4">
+            <img
+              data-qr-preview=""
+              src={svgDataUrl(code.svg)}
+              alt={kind === "store" ? "QR code for your store" : `QR code for product ${id}`}
+              className="mx-auto block size-56 rounded-ds-sm border border-ds-line bg-white"
+            />
+            <CopyField label="Link in the code" value={code.targetUrl} />
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Button variant="secondary" size="md" onClick={() => downloadSvg(code)}>
+                Download SVG
+              </Button>
+              <Mono>{code.filename}</Mono>
+            </div>
+          </div>
+        ) : (
+          <Empty
+            title="No code yet"
+            description="Choose the store or a product, then generate a code."
+          />
+        )}
+      </SectionCard>
+    </div>
+  );
+}
+
 export function CollectView(): ReactNode {
   const { location } = useStudio();
   // The email editor sits beside a 600px preview, so that tab uses the full width.
@@ -1204,10 +1381,15 @@ export function CollectView(): ReactNode {
     <Page wide={activeTab(location) === "email"}>
       <PageHeader
         title="Requests"
-        description="Send review requests after delivery, design the email, and manage thank-you coupons."
+        description="Send review requests after delivery, design the email, print QR codes, and manage thank-you coupons."
       />
       <RouteTabs
-        panels={{ requests: <RequestsTab />, email: <EmailTab />, incentives: <IncentivesTab /> }}
+        panels={{
+          requests: <RequestsTab />,
+          email: <EmailTab />,
+          qr: <QrTab />,
+          incentives: <IncentivesTab />,
+        }}
       />
     </Page>
   );
