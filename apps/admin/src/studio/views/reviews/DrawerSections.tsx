@@ -54,7 +54,7 @@ function describeEntry(entry: AdminAuditEntry): string {
     case "reject":
       return `Rejected by ${who}${why}.`;
     case "unpublish":
-      return `Unpublished by ${who}${why}.`;
+      return `Hidden by ${who}${why}.`;
     case "revert":
       return `A decision was reverted by ${who}.`;
   }
@@ -286,7 +286,7 @@ function ReplyEditor(props: {
   );
 }
 
-export function ReplyComposer(props: { readonly item: DecidedItem }) {
+export function ReplyComposer(props: { readonly item: DecidedItem; readonly autoFocus?: boolean }) {
   const { client } = useStudio();
   const [body, setBody] = useState("");
   const [shownOnSite, setShownOnSite] = useState(true);
@@ -365,6 +365,7 @@ export function ReplyComposer(props: { readonly item: DecidedItem }) {
           <textarea
             id={id}
             rows={5}
+            autoFocus={props.autoFocus === true}
             className={inputClass}
             value={body}
             readOnly={send.pending || draft.pending}

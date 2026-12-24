@@ -342,6 +342,10 @@ describe("questions and AI", () => {
   });
 });
 
-it("uses the route's tab ids", () => {
-  expect(STUDIO_ROUTES.reviews.tabs.map((tab) => tab.id)).toEqual(["queue", "published", "qa"]);
+it("keeps the route's tab ids, with All reviews first", () => {
+  expect(STUDIO_ROUTES.reviews.tabs).toEqual([
+    { id: "published", label: "All reviews" },
+    { id: "queue", label: "Needs review" },
+    { id: "qa", label: "Q&A" },
+  ]);
 });

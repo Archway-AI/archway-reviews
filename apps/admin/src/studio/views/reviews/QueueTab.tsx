@@ -1,4 +1,4 @@
-import { Badge, Button, Checkbox } from "@archwayai/ui";
+import { Badge, Button, Checkbox, EmptyState } from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
 import type { ModerationAlertKind } from "../../../../../../src/domain/moderation-alerts.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
@@ -14,14 +14,7 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
-import {
-  Empty,
-  Mono,
-  ResourceView,
-  SectionCard,
-  TechnicalDetails,
-  useStoreTime,
-} from "../../ui.tsx";
+import { Mono, ResourceView, SectionCard, TechnicalDetails, useStoreTime } from "../../ui.tsx";
 import type { RejectionReason } from "../../../../../../src/domain/reasons.ts";
 import {
   BulkBar,
@@ -78,8 +71,19 @@ export function BlindQueueList(props: {
   /** Canonical ids of the rows picked for a bulk decision. Rows get a checkbox only with `onToggleSelected`. */
   readonly selected?: ReadonlySet<string>;
   readonly onToggleSelected?: ((item: ModerationItem) => void) | undefined;
+  /** Offered on the empty state so an empty queue is never a dead end. */
+  readonly onViewAll?: () => void;
 }) {
-  if (props.items.length === 0) return <Empty title={QUEUE_EMPTY_COPY} />;
+  if (props.items.length === 0)
+    return (
+      <EmptyState
+        className="min-w-0"
+        title={QUEUE_EMPTY_COPY}
+        {...(props.onViewAll
+          ? { primaryLabel: "View all reviews", onPrimary: props.onViewAll }
+          : {})}
+      />
+    );
   return (
     <ul className="min-w-0 space-y-4">
       {props.items.map((item) => {
@@ -767,7 +771,7 @@ export function QueueTab() {
         notify({
           tone: "warn",
           title: "That review is no longer in the queue",
-          description: "It has been decided. Find it under Decided.",
+          description: "That review was already reviewed. Find it under All reviews.",
         });
         setTab("published");
       } else {
@@ -863,11 +867,13 @@ export function QueueTab() {
   return (
     <>
       <SectionCard
-        title="Review queue"
-        description="Star ratings stay hidden until you publish or reject a review."
+        title="Needs review"
+        description="FTC compliant · Star ratings stay hidden until you publish or reject a review."
         badge={
           queue.status === "ready" && queue.data.length > 0 ? (
-            <Badge tone="accent">{queue.data.length} waiting</Badge>
+            <Badge tone="accent" className="tabular-nums">
+              {queue.data.length} waiting
+            </Badge>
           ) : null
         }
       >
@@ -878,7 +884,7 @@ export function QueueTab() {
             className="mb-4 flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-card p-3 text-sm"
           >
             <p className="min-w-0 text-ds-foreground">
-              We couldn't reload the review you opened. It may have been decided or changed.
+              We couldn't reload the review you opened. It may have been reviewed or changed.
             </p>
             <Button
               size="sm"
@@ -914,6 +920,7 @@ export function QueueTab() {
                 busyIds={busyIds}
                 selected={selected}
                 onToggleSelected={toggleSelected}
+                onViewAll={() => setTab("published")}
                 previews={previews}
                 onPublish={publish.blocked ? undefined : (item) => void publish.run(item)}
                 onReject={reject.blocked ? undefined : openRejecting}

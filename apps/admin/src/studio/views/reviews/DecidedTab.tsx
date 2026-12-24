@@ -8,11 +8,12 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
-import { useMetaWrites, useResource, useStudio } from "../../runtime.tsx";
+import { useMetaWrites, useResource, useSetupCounts, useStudio } from "../../runtime.tsx";
 import {
   Empty,
   Field,
   inputClass,
+  Kpi,
   RatingStars,
   ResourceView,
   SectionCard,
@@ -20,9 +21,15 @@ import {
 } from "../../ui.tsx";
 import type { DecidedItem } from "./DrawerSections.tsx";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
+import {
+  productLabel,
+  REVIEW_STATE_LABELS,
+  REVIEW_STATE_TONES,
+  ReviewCard,
+} from "./ReviewCard.tsx";
 import { type DrawerHold, ReviewDrawer } from "./ReviewDrawer.tsx";
 
-export const DECIDED_PAGE_SIZE = 10;
+export const DECIDED_PAGE_SIZE = 25;
 /** Mirrors DECIDED_REVIEW_LIMITS.maxOffset (kept local so the browser bundle skips server code). */
 export const DECIDED_MAX_OFFSET = 10_000;
 
@@ -58,22 +65,52 @@ export function decidedOptions(filters: DecidedFilters): AdminDecidedReviewListO
 export const decidedReviewsKey = (filters: DecidedFilters): string =>
   `listDecidedReviews:${JSON.stringify(decidedOptions(filters))}`;
 
-const STATE_LABELS: Readonly<Record<AdminDecidedState, string>> = {
-  published: "Published",
-  rejected: "Rejected",
-  unpublished: "Unpublished",
-};
-const STATE_TONES = { published: "ok", rejected: "err", unpublished: "warn" } as const;
+export type DecidedView = "cards" | "table";
 
-const excerpt = (text: string): string => (text.length > 120 ? `${text.slice(0, 117)}…` : text);
+const STATUS_CHIPS: readonly { readonly value: DecidedFilters["state"]; readonly label: string }[] =
+  [
+    { value: "all", label: "All" },
+    { value: "published", label: "Published" },
+    { value: "unpublished", label: REVIEW_STATE_LABELS.unpublished },
+    { value: "rejected", label: "Rejected" },
+  ];
+
+const excerpt = (text: string): string => (text.length > 160 ? `${text.slice(0, 157)}…` : text);
+
+/** How many filters narrow the list. An unsubmitted search draft does not count. */
+export function activeFilterCount(filters: DecidedFilters): number {
+  return [
+    filters.state !== "all",
+    filters.rating !== "all",
+    filters.productId.trim() !== "",
+    filters.search.trim() !== "",
+  ].filter(Boolean).length;
+}
 
 export function DecidedList(props: {
   readonly items: readonly DecidedItem[];
   readonly formatTime: (at: Date | string | null | undefined) => string;
   readonly onOpen?: (item: DecidedItem) => void;
+  readonly onReply?: (item: DecidedItem) => void;
+  readonly view?: DecidedView;
 }) {
   if (props.items.length === 0)
     return <Empty title="No reviews match" description="Try a different filter or search." />;
+  if ((props.view ?? "cards") === "cards")
+    return (
+      <ul className="min-w-0 space-y-3" data-review-feed="">
+        {props.items.map((item) => (
+          <li key={canonicalId(item.id)} className="min-w-0">
+            <ReviewCard
+              item={item}
+              formatTime={props.formatTime}
+              onOpen={props.onOpen}
+              onReply={props.onReply}
+            />
+          </li>
+        ))}
+      </ul>
+    );
   return (
     <>
       <div className="hidden min-w-0 overflow-x-auto md:block">
@@ -84,8 +121,8 @@ export function DecidedList(props: {
               <th className="py-2 pr-3 font-medium">Review</th>
               <th className="py-2 pr-3 font-medium">Author</th>
               <th className="py-2 pr-3 font-medium">Product</th>
-              <th className="py-2 pr-3 font-medium">State</th>
-              <th className="py-2 font-medium">Decided</th>
+              <th className="py-2 pr-3 font-medium">Status</th>
+              <th className="py-2 font-medium">Reviewed</th>
             </tr>
           </thead>
           <tbody>
@@ -97,7 +134,12 @@ export function DecidedList(props: {
                 onClick={() => props.onOpen?.(item)}
               >
                 <td className="py-2 pr-3 whitespace-nowrap">
-                  <RatingStars rating={item.rating} />
+                  <span className="inline-flex items-center gap-1.5">
+                    <RatingStars rating={item.rating} />
+                    <span className="text-xs font-semibold tabular-nums">
+                      {item.rating.toFixed(1)}
+                    </span>
+                  </span>
                 </td>
                 <td className="min-w-0 py-2 pr-3 [overflow-wrap:anywhere]">
                   <button
@@ -117,12 +159,15 @@ export function DecidedList(props: {
                 <td className="min-w-[7rem] py-2 pr-3 [overflow-wrap:normal]">
                   {item.authorDisplayName ?? "Anonymous"}
                 </td>
-                <td className="max-w-[13rem] py-2 pr-3 font-mono text-xs text-ds-muted [overflow-wrap:anywhere]">
-                  {item.productId ?? "Whole store"}
+                <td
+                  title={item.productId ?? undefined}
+                  className="max-w-[13rem] py-2 pr-3 text-xs text-ds-muted [overflow-wrap:anywhere]"
+                >
+                  {productLabel(item.productId)}
                 </td>
                 <td className="py-2 pr-3 whitespace-nowrap">
-                  <Badge className="whitespace-nowrap" tone={STATE_TONES[item.state]}>
-                    {STATE_LABELS[item.state]}
+                  <Badge className="whitespace-nowrap" tone={REVIEW_STATE_TONES[item.state]}>
+                    {REVIEW_STATE_LABELS[item.state]}
                   </Badge>
                 </td>
                 <td className="py-2 whitespace-nowrap text-xs text-ds-muted tabular-nums">
@@ -143,13 +188,15 @@ export function DecidedList(props: {
             >
               <span className="flex min-w-0 flex-wrap items-center justify-between gap-2">
                 <RatingStars rating={item.rating} />
-                <Badge tone={STATE_TONES[item.state]}>{STATE_LABELS[item.state]}</Badge>
+                <Badge tone={REVIEW_STATE_TONES[item.state]}>
+                  {REVIEW_STATE_LABELS[item.state]}
+                </Badge>
               </span>
               <span className="block text-sm font-medium text-ds-foreground [overflow-wrap:anywhere]">
                 {item.title ?? excerpt(item.body)}
               </span>
               <span className="block text-xs text-ds-muted [overflow-wrap:anywhere]">
-                {item.authorDisplayName ?? "Anonymous"} · {item.productId ?? "Whole store"}
+                {item.authorDisplayName ?? "Anonymous"} · {productLabel(item.productId)}
               </span>
               <span className="block text-xs text-ds-muted tabular-nums">
                 {props.formatTime(item.decision.at)}
@@ -199,6 +246,8 @@ export function PaginationBar(props: {
 interface DrawerSession {
   readonly item: DecidedItem;
   readonly session: number;
+  /** Opened from a card's Reply button: the drawer starts in the reply box. */
+  readonly toReply: boolean;
 }
 
 /** The outcome of reloading a drawer's review after it left the list page, for one refresh cycle. */
@@ -213,7 +262,7 @@ interface Revalidation {
 type StillDecided = AdminDecidedReview & { readonly state: AdminDecidedState };
 
 const isStillDecided = (review: AdminDecidedReview): review is StillDecided =>
-  Object.hasOwn(STATE_LABELS, review.state);
+  Object.hasOwn(REVIEW_STATE_LABELS, review.state);
 
 const isGone = (error: unknown): boolean =>
   error instanceof ReviewsAdminApiError &&
@@ -237,11 +286,63 @@ const fromReview = (item: DecidedItem, review: StillDecided): DecidedItem => ({
   replyCount: review.replyCount,
 });
 
+/** Store-wide numbers above the feed. Each shows "-" until its source loads. */
+function ReviewsSummary(props: {
+  readonly matching: number | null;
+  readonly filtered: boolean;
+  readonly matchingFailed: boolean;
+}) {
+  const { setTab } = useStudio();
+  const counts = useSetupCounts();
+  const pending = counts?.pendingModeration ?? null;
+  const questions = counts?.pendingQuestions ?? null;
+  return (
+    <div data-reviews-summary="" className="grid min-w-0 grid-cols-2 gap-3 lg:grid-cols-4">
+      <Kpi
+        label="Matching reviews"
+        value={props.matching}
+        caption={props.filtered ? "With your filters" : "Published, hidden, and rejected"}
+        unavailableLabel={props.matchingFailed ? "Couldn't load" : "Loading"}
+      />
+      <Kpi
+        label="Needs review"
+        value={pending}
+        caption={pending === 0 ? "All caught up" : "Waiting for your decision"}
+        action={
+          pending !== null && pending > 0 ? (
+            <Button size="sm" variant="secondary" onClick={() => setTab("queue")}>
+              Review now
+            </Button>
+          ) : null
+        }
+      />
+      <Kpi
+        label="Published"
+        value={counts?.publishedReviews ?? null}
+        caption="Live on your store"
+      />
+      <Kpi
+        label="Questions waiting"
+        value={questions}
+        caption="Customer Q&A"
+        action={
+          questions !== null && questions > 0 ? (
+            <Button size="sm" variant="secondary" onClick={() => setTab("qa")}>
+              Answer
+            </Button>
+          ) : null
+        }
+      />
+    </div>
+  );
+}
+
 export function DecidedTab() {
   const { client, notify } = useStudio();
   const formatTime = useStoreTime();
   const [filters, setFilters] = useState<DecidedFilters>(INITIAL_DECIDED_FILTERS);
   const [searchDraft, setSearchDraft] = useState("");
+  const [view, setView] = useState<DecidedView>("cards");
   const [history, setHistory] = useState<readonly number[]>([]);
   const [selected, setSelected] = useState<DrawerSession | null>(null);
   const metaWrites = useMetaWrites();
@@ -274,8 +375,15 @@ export function DecidedTab() {
           ),
         ]
       : [];
+  const clearFilters = () => {
+    setHistory([]);
+    setSearchDraft("");
+    setFilters(INITIAL_DECIDED_FILTERS);
+  };
+  const activeFilters = activeFilterCount(filters);
   const previousPage = () => goTo(history.at(-1) ?? 0, history.slice(0, -1));
-  const open = (item: DecidedItem) => setSelected({ item, session: ++drawerSessionRef.current });
+  const open = (item: DecidedItem, toReply = false) =>
+    setSelected({ item, session: ++drawerSessionRef.current, toReply });
   const listPage = resource.status === "ready" ? resource.data : null;
   const listed = selected && listPage?.items.find((item) => sameId(item.id, selected.item.id));
   const unlisted = selected !== null && listPage !== null && listed === undefined ? selected : null;
@@ -290,7 +398,7 @@ export function DecidedTab() {
       setRevalidation({ page: listPage, session: unlistedSession, attempt, review });
     const gone = () => {
       setSelected((cur) => (cur?.session === unlistedSession ? null : cur));
-      notify({ tone: "warn", title: "This review is no longer in Published & decided." });
+      notify({ tone: "warn", title: "This review is no longer in All reviews." });
     };
     client.getDecidedReview(unlistedId).then(
       (review) => {
@@ -330,133 +438,184 @@ export function DecidedTab() {
   const session = selected?.session;
 
   return (
-    <SectionCard
-      title="Published & decided"
-      description="Reviews you have already decided on. Ratings are shown here."
-    >
-      <form
-        className="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-4"
-        onSubmit={(event) => {
-          event.preventDefault();
-          change({ search: searchDraft });
-        }}
+    <>
+      <ReviewsSummary
+        matching={listPage?.total ?? null}
+        filtered={activeFilters > 0}
+        matchingFailed={resource.status === "error"}
+      />
+      <SectionCard
+        title="All reviews"
+        description="Browse published, hidden, and rejected reviews and reply to shoppers."
       >
-        <Field label="State">
-          {(id) => (
-            <select
-              id={id}
-              className={inputClass}
-              value={filters.state}
-              onChange={(event) => change({ state: event.target.value as DecidedFilters["state"] })}
-            >
-              <option value="all">All</option>
-              <option value="published">Published</option>
-              <option value="rejected">Rejected</option>
-              <option value="unpublished">Unpublished</option>
-            </select>
-          )}
-        </Field>
-        <Field label="Rating">
-          {(id) => (
-            <select
-              id={id}
-              className={inputClass}
-              value={String(filters.rating)}
-              onChange={(event) =>
-                change({
-                  rating:
-                    event.target.value === "all"
-                      ? "all"
-                      : (Number(event.target.value) as 1 | 2 | 3 | 4 | 5),
-                })
-              }
-            >
-              <option value="all">All</option>
-              {[1, 2, 3, 4, 5].map((n) => (
-                <option key={n} value={n}>
-                  {n} {n === 1 ? "star" : "stars"}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
-        <Field label="Product">
-          {(id) => (
-            <>
-              <input
-                id={id}
-                list={`${id}-skus`}
-                className={inputClass}
-                placeholder="All products"
-                value={filters.productId}
-                onChange={(event) => change({ productId: event.target.value })}
-              />
-              <datalist id={`${id}-skus`}>
-                {knownProducts.map((sku) => (
-                  <option key={sku} value={sku} />
-                ))}
-              </datalist>
-            </>
-          )}
-        </Field>
-        <Field label="Search">
-          {(id) => (
-            <div className="flex min-w-0 gap-2">
-              <input
-                id={id}
-                className={inputClass}
-                maxLength={120}
-                placeholder="Words in the review"
-                value={searchDraft}
-                onChange={(event) => setSearchDraft(event.target.value)}
-              />
-              <Button type="submit" size="md" variant="secondary">
-                Search
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <div role="group" aria-label="Status" className="flex min-w-0 flex-wrap gap-1.5">
+            {STATUS_CHIPS.map((chip) => (
+              <Button
+                key={chip.value}
+                size="sm"
+                variant={filters.state === chip.value ? "primary" : "secondary"}
+                aria-pressed={filters.state === chip.value}
+                data-status-chip={chip.value}
+                onClick={() => change({ state: chip.value })}
+              >
+                {chip.label}
               </Button>
+            ))}
+          </div>
+          <div role="group" aria-label="Layout" className="flex gap-1.5">
+            {(
+              [
+                { value: "cards", label: "Cards" },
+                { value: "table", label: "Compact table" },
+              ] as const
+            ).map((option) => (
+              <Button
+                key={option.value}
+                size="sm"
+                variant={view === option.value ? "primary" : "ghost"}
+                aria-pressed={view === option.value}
+                data-view-toggle={option.value}
+                onClick={() => setView(option.value)}
+              >
+                {option.label}
+              </Button>
+            ))}
+          </div>
+        </div>
+        <form
+          className="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(0,10rem)_minmax(0,1fr)_minmax(0,1.5fr)]"
+          onSubmit={(event) => {
+            event.preventDefault();
+            change({ search: searchDraft });
+          }}
+        >
+          <Field label="Rating">
+            {(id) => (
+              <select
+                id={id}
+                className={inputClass}
+                value={String(filters.rating)}
+                onChange={(event) =>
+                  change({
+                    rating:
+                      event.target.value === "all"
+                        ? "all"
+                        : (Number(event.target.value) as 1 | 2 | 3 | 4 | 5),
+                  })
+                }
+              >
+                <option value="all">All ratings</option>
+                {[5, 4, 3, 2, 1].map((n) => (
+                  <option key={n} value={n}>
+                    {n} {n === 1 ? "star" : "stars"}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+          <Field label="Product">
+            {(id) => (
+              <>
+                <input
+                  id={id}
+                  list={`${id}-skus`}
+                  className={inputClass}
+                  placeholder="All products"
+                  value={filters.productId}
+                  onChange={(event) => change({ productId: event.target.value })}
+                />
+                <datalist id={`${id}-skus`}>
+                  {knownProducts.map((sku) => (
+                    <option key={sku} value={sku}>
+                      {productLabel(sku)}
+                    </option>
+                  ))}
+                </datalist>
+              </>
+            )}
+          </Field>
+          <Field label="Search">
+            {(id) => (
+              <div className="flex min-w-0 gap-2">
+                <input
+                  id={id}
+                  className={inputClass}
+                  maxLength={120}
+                  placeholder="Search reviews, titles, or authors..."
+                  value={searchDraft}
+                  onChange={(event) => setSearchDraft(event.target.value)}
+                />
+                <Button type="submit" size="md" variant="secondary">
+                  Search
+                </Button>
+              </div>
+            )}
+          </Field>
+        </form>
+        {activeFilters > 0 ? (
+          <div
+            data-active-filters={activeFilters}
+            className="flex min-w-0 flex-wrap items-center gap-2"
+          >
+            <span className="text-sm text-ds-muted tabular-nums">
+              {activeFilters} {activeFilters === 1 ? "filter" : "filters"} on
+            </span>
+            <Button size="sm" variant="ghost" onClick={clearFilters}>
+              Clear filters
+            </Button>
+          </div>
+        ) : null}
+
+        <ResourceView resource={resource} label="reviews">
+          {(page) => (
+            <div className="min-w-0 space-y-3">
+              <DecidedList
+                items={page.items}
+                formatTime={formatTime}
+                view={view}
+                onOpen={(item) => open(item)}
+                onReply={(item) => open(item, true)}
+              />
+              <PaginationBar
+                page={{
+                  total: page.total,
+                  offset: page.offset,
+                  limit: page.limit,
+                  count: page.items.length,
+                }}
+                onPrevious={previousPage}
+                onNext={() =>
+                  goTo(page.offset + Math.max(1, page.limit), [...history, page.offset])
+                }
+              />
             </div>
           )}
-        </Field>
-      </form>
-
-      <ResourceView resource={resource} label="reviews">
-        {(page) => (
-          <div className="min-w-0 space-y-3">
-            <DecidedList items={page.items} formatTime={formatTime} onOpen={open} />
-            <PaginationBar
-              page={{
-                total: page.total,
-                offset: page.offset,
-                limit: page.limit,
-                count: page.items.length,
-              }}
-              onPrevious={previousPage}
-              onNext={() => goTo(page.offset + Math.max(1, page.limit), [...history, page.offset])}
-            />
-          </div>
-        )}
-      </ResourceView>
-      {resource.status === "error" ? (
-        <OffsetRecovery
-          offset={filters.offset}
-          onPrevious={previousPage}
-          onFirstPage={() => goTo(0, [])}
+        </ResourceView>
+        {resource.status === "error" ? (
+          <OffsetRecovery
+            offset={filters.offset}
+            onPrevious={previousPage}
+            onFirstPage={() => goTo(0, [])}
+          />
+        ) : null}
+        <ReviewDrawer
+          item={current}
+          hold={hold}
+          metadataHold={
+            unlisted !== null || resource.status !== "ready" || resource.stale
+              ? "unavailable"
+              : resource.refreshing || metaBusy
+                ? "refreshing"
+                : null
+          }
+          listFetchGen={listFetchGen}
+          onMetaWriteStart={metaWrites.start}
+          onMetaWriteEnd={metaWrites.end}
+          startInReply={selected?.toReply === true}
+          onClose={() => setSelected((cur) => (cur?.session === session ? null : cur))}
         />
-      ) : null}
-      <ReviewDrawer
-        item={current}
-        hold={hold}
-        metadataHold={
-          unlisted !== null || resource.status !== "ready" || resource.stale
-            ? "unavailable"
-            : resource.refreshing || metaBusy
-              ? "refreshing"
-              : null
-        }
-        listFetchGen={listFetchGen}
-        onMetaWriteStart={metaWrites.start}
-        onMetaWriteEnd={metaWrites.end}
-        onClose={() => setSelected((cur) => (cur?.session === session ? null : cur))}
-      />
-    </SectionCard>
+      </SectionCard>
+    </>
   );
 }

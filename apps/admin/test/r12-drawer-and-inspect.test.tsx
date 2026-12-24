@@ -11,7 +11,11 @@ import {
   attributeRowsIssue,
   type DecidedItem,
 } from "../src/studio/views/reviews/DrawerSections.tsx";
-import { DecidedTab } from "../src/studio/views/reviews/DecidedTab.tsx";
+import {
+  DecidedTab,
+  decidedReviewsKey,
+  INITIAL_DECIDED_FILTERS,
+} from "../src/studio/views/reviews/DecidedTab.tsx";
 import { QueueTab } from "../src/studio/views/reviews/QueueTab.tsx";
 import {
   byText,
@@ -422,7 +426,7 @@ describe("R13 P2-08/09 off-page drawer guard and acknowledged save baseline", ()
     // Reopen on cached page data while the list refresh is still in-flight.
     const cache = new Map<string, unknown>([
       [
-        'listDecidedReviews:{"limit":10,"offset":0}',
+        decidedReviewsKey(INITIAL_DECIDED_FILTERS),
         { items: [item], total: 1, limit: 10, offset: 0 },
       ],
     ]);
