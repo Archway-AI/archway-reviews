@@ -568,7 +568,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
     expect(JSON.stringify(written)).not.toContain("0.0");
   });
 
-  it("keeps the `store` surrogate key when purging store-review jobs", async () => {
+  it("purges store-review jobs under the tenant's own store surrogate key", async () => {
     const { id: tenantId } = await w.tenant("sync-store.myshopify.com");
     const { reviewId } = await w.core.submitReview(
       tenantId,
@@ -585,7 +585,7 @@ describe("Unit R4 service: idempotent importers, erasure tombstones, rating sync
       },
     });
     await sync.drainOutbox(tenantId);
-    expect(purged).toEqual([[`review:${reviewId}`, "store"]]);
+    expect(purged).toEqual([[`review:${reviewId}`, `store:${tenantId}`]]);
     expect(await w.core.outbox(tenantId, { open: true })).toEqual([]);
   });
 

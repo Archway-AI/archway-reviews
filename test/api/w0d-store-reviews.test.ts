@@ -334,11 +334,11 @@ describe("store reviews public API", () => {
       expect(res.headers.get("cache-control")).toBe("public, max-age=60, s-maxage=300");
       expect(res.headers.get("content-type")).toBe("application/json; charset=utf-8");
       expect(res.headers.get("x-content-type-options")).toBe("nosniff");
-      const keys = ["store", ...page.reviews.map((r) => `review:${r.id}`)];
+      const keys = [`store:${a.id}`, ...page.reviews.map((r) => `review:${r.id}`)];
       expect(res.headers.get("surrogate-key")).toBe(keys.join(" "));
       expect(res.headers.get("cache-tag")).toBe(keys.join(","));
       const empty404 = await get(empty.publicKey);
-      expect(empty404.headers.get("surrogate-key")).toBe("store");
+      expect(empty404.headers.get("surrogate-key")).toBe(`store:${empty.id}`);
     });
 
     it("only answers GET and POST on the exact path", async () => {
@@ -510,7 +510,7 @@ describe("store reviews public API", () => {
         expect(read.status).toBe(200);
         expect(read.headers.get("access-control-allow-origin")).toBe("*");
         expect(read.headers.get("cache-control")).toBe("public, max-age=60, s-maxage=300");
-        expect(read.headers.get("surrogate-key")).toMatch(/^store review:/);
+        expect(read.headers.get("surrogate-key")).toMatch(new RegExp(`^store:${a.id} review:`));
         const notFound = await fetch(`http://127.0.0.1:${port}/v1/pk_unknownunknown/store-reviews`);
         expect(notFound.status).toBe(404);
         expect(notFound.headers.get("access-control-allow-origin")).toBe("*");

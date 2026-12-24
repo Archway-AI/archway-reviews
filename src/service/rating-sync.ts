@@ -6,6 +6,7 @@ import {
   isInstallationOutboxWorkWanted,
   maxOpenOutboxId,
   recordOutboxFailure,
+  storeCacheTag,
   type OutboxCause,
   type OutboxJob,
   type OutboxKind,
@@ -234,17 +235,18 @@ function stringArray(value: unknown): string[] | null {
   return out.length > 0 ? out : null;
 }
 
-function purgeKeysFor(job: OutboxJob): string[] {
+function subjectTag(tenantId: string, job: OutboxJob): string {
+  return job.productId === null ? storeCacheTag(tenantId) : `product:${job.productId}`;
+}
+
+function purgeKeysFor(tenantId: string, job: OutboxJob): string[] {
   return (
-    stringArray(job.payload.surrogateKeys) ?? [
-      `review:${job.reviewId}`,
-      job.productId === null ? "store" : `product:${job.productId}`,
-    ]
+    stringArray(job.payload.surrogateKeys) ?? [`review:${job.reviewId}`, subjectTag(tenantId, job)]
   );
 }
 
-function revalidateTagsFor(job: OutboxJob): string[] {
-  return [`review:${job.reviewId}`, job.productId === null ? "store" : `product:${job.productId}`];
+function revalidateTagsFor(tenantId: string, job: OutboxJob): string[] {
+  return [`review:${job.reviewId}`, subjectTag(tenantId, job)];
 }
 
 /** Whether the tenant was active at both reads, with no uninstall, redaction or reinstall between. */
@@ -596,7 +598,7 @@ export function createRatingSyncService(rawDeps: RatingSyncServiceDeps): RatingS
         if (purgeCdn) {
           await runTagBatches(
             ofKind("purge_cdn"),
-            purgeKeysFor,
+            (job) => purgeKeysFor(tenantId, job),
             purgeCdn,
             purgeCdn.maxTagsPerRequest ?? Infinity,
           );
@@ -604,7 +606,7 @@ export function createRatingSyncService(rawDeps: RatingSyncServiceDeps): RatingS
         if (revalidateStorefront) {
           await runTagBatches(
             ofKind("revalidate_storefront"),
-            revalidateTagsFor,
+            (job) => revalidateTagsFor(tenantId, job),
             revalidateStorefront,
             REVALIDATE_TAG_CHUNK_SIZE,
           );

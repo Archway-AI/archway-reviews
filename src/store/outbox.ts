@@ -22,14 +22,19 @@ export interface OutboxJob {
   readonly doneAt: Date | null;
 }
 
+/** The cache tag of one tenant's store reviews. A bare "store" tag would purge every tenant's. */
+export function storeCacheTag(tenantId: string): string {
+  return `store:${tenantId}`;
+}
+
 export function jobsFor(
-  input: Omit<EnqueueOutboxInput, "tenantId" | "now">,
+  input: Omit<EnqueueOutboxInput, "now">,
 ): { kind: OutboxKind; payload: Record<string, unknown> }[] {
   const base = { reviewId: input.reviewId, productId: input.productId, cause: input.cause };
   const decision = { ...base, decisionId: input.decisionId };
   const surrogateKeys = [
     `review:${input.reviewId}`,
-    input.productId === null ? "store" : `product:${input.productId}`,
+    input.productId === null ? storeCacheTag(input.tenantId) : `product:${input.productId}`,
     ...(input.mediaId ? [`media:${input.mediaId}`] : []),
   ];
   const purge = { kind: "purge_cdn" as const, payload: { ...decision, surrogateKeys } };

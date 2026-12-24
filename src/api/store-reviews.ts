@@ -4,6 +4,7 @@ import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { BadCursor, type PublicReads } from "../service/public-reads.ts";
 import type { StoreReviewsService } from "../service/store-reviews.ts";
+import { storeCacheTag } from "../store/outbox.ts";
 import { isPublicKeySyntax } from "./path.ts";
 import {
   clientIpFromRequest,
@@ -105,7 +106,10 @@ export function createStoreReviewsHandler(
         mediaUrlFor: (mediaId) =>
           `${originPrefix}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(mediaId)}`,
       });
-      return cacheable(page, ["store", ...page.reviews.map((r) => `review:${r.id}`)]);
+      return cacheable(page, [
+        storeCacheTag(tenantId),
+        ...page.reviews.map((r) => `review:${r.id}`),
+      ]);
     } catch (error) {
       if (error instanceof BadCursor) return respond(400, { error: "bad_request" });
       throw error;
