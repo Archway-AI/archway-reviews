@@ -43,7 +43,8 @@ import {
   MODERATION_ALERT_TOPIC_BY_KIND,
   moderationAlertEventId,
 } from "../domain/moderation-alerts.ts";
-import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
+import { emailHmac } from "../domain/email.ts";
+import { DEFAULT_REQUEST_POLICY, DEFAULT_WIDGETS_CONFIG } from "../domain/reviews-profile.ts";
 import {
   ADMIN_SIGNATURE_PATTERN,
   isFreshAdminTimestamp,
@@ -52,6 +53,10 @@ import {
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { createAiProviders, type AiFetch } from "../service/ai-providers.ts";
 import { createCanonicalImportService } from "../service/canonical-import.ts";
+import {
+  createGraphqlCatalogResolver,
+  type CatalogResolver,
+} from "../service/catalog-and-media-import.ts";
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
@@ -81,10 +86,11 @@ import { createProductGroupService } from "../service/product-groups.ts";
 import {
   createQaAndAiService,
   type DraftProvider,
+  type QaAndAiService,
   type SummarizeProvider,
 } from "../service/qa-and-ai.ts";
 import { createPublicReads } from "../service/public-reads.ts";
-import { createRatingSyncService } from "../service/rating-sync.ts";
+import { createRatingSyncService, enqueueWidgetRefresh } from "../service/rating-sync.ts";
 import { createReplyService } from "../service/replies.ts";
 import { createRequestService, type RequestServiceDeps } from "../service/requests.ts";
 import {
@@ -92,7 +98,7 @@ import {
   type RetailSyndicationDeliveryDeps,
   type SyndicationHttpTransport,
 } from "../service/retail-syndication-delivery.ts";
-import { createReviewCore } from "../service/review-core.ts";
+import { createReviewCore, type ReviewCore } from "../service/review-core.ts";
 import {
   SHADOW_RESOLVE_HOST_IPS,
   createShadowCouponProvider,
@@ -123,6 +129,7 @@ import { createReviewsWorkerRunner, type ReviewsWorkerDeps } from "../service/wo
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { OUTBOX_KINDS, type OutboxKind } from "../store/outbox.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
+import { emailKeys } from "../store/qa-and-ai.ts";
 import {
   findActiveTenantByPublicKey,
   findTenantByPublicKey,
@@ -584,6 +591,8 @@ interface Adapters {
   couponProvider?: CouponProvider;
   billingProvider?: BillingProvider;
   resolveShopSession?: ResolveShopSession;
+  /** Replaces the Admin GraphQL catalog resolver the syndication feeds read product data from. */
+  catalog?: CatalogResolver;
   confirmOrderOwnership?: HostWebhookBridgeDeps["confirmOrderOwnership"];
   custody?: TokenCustody;
   outboundWebhookTransport?: WebhookTransport;
@@ -962,6 +971,9 @@ export function composeReviewsApp(
         ...(videoWebhookSecrets ? { webhookSecrets: videoWebhookSecrets } : {}),
       })
     : undefined;
+  const widgetReads = createPublicReads(pool, {
+    videoProcessorConfigured: Boolean(videoProcessing),
+  });
   const loadWidgetPayload = async (input: {
     readonly tenantId: string;
     readonly productId: string;
@@ -972,8 +984,7 @@ export function composeReviewsApp(
     );
     const publicKey = rows[0]?.public_key;
     if (!publicKey) throw new Error("Missing tenant public key for widget");
-    const reads = createPublicReads(pool, { videoProcessorConfigured: Boolean(videoProcessing) });
-    return reads.productPage(input.tenantId, input.productId, {
+    return widgetReads.productWidgetBundle(input.tenantId, input.productId, {
       mediaUrlFor: (id) =>
         `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(id)}`,
     });
@@ -1014,7 +1025,53 @@ export function composeReviewsApp(
     };
     return OUTBOX_KINDS.filter((kind) => !carried[kind]);
   };
-  const core = createReviewCore({
+  /**
+   * Queues a rewrite of the widget metafield of each product in `target`, which runs in the
+   * tenant's transaction. A failure is logged and swallowed: the change that called it has
+   * committed, and the next change or publish rewrites the metafield anyway.
+   */
+  const queueWidgetRefresh = async (
+    tenantId: string,
+    reason: string,
+    target: (db: Db) => Promise<Parameters<typeof enqueueWidgetRefresh>[2]>,
+  ): Promise<void> => {
+    try {
+      await withTenantTransaction(pool, tenantId, async (db) =>
+        enqueueWidgetRefresh(db, tenantId, await target(db), clock.now(), reason),
+      );
+    } catch {
+      console.error("Widget metafield refresh enqueue failed");
+    }
+  };
+  const widgetsOf = async (tenantId: string) =>
+    (await withTenantTransaction(pool, tenantId, (db) => activeProfileRevision(db, tenantId)))
+      ?.profile.widgets ?? DEFAULT_WIDGETS_CONFIG;
+  /**
+   * Runs a change to the tenant's profile. When it changed the widget settings, the reviewed
+   * products get a metafield rewrite, most recently published first and at most 500.
+   */
+  const refreshWidgetsIfChanged = async <T>(
+    tenantId: string,
+    apply: () => Promise<T>,
+  ): Promise<T> => {
+    const before = await widgetsOf(tenantId).then(
+      (widgets) => JSON.stringify(widgets),
+      () => undefined,
+    );
+    const result = await apply();
+    try {
+      if (before !== undefined && JSON.stringify(await widgetsOf(tenantId)) !== before) {
+        await queueWidgetRefresh(tenantId, "widget_settings_changed", async () => ({
+          allReviewedProducts: true,
+          limit: 500,
+        }));
+      }
+    } catch {
+      console.error("Widget metafield refresh enqueue failed");
+    }
+    return result;
+  };
+  const baseCore = createReviewCore({
     ...common,
     ...(adapters.ratingSync ? {} : { uncarriedOutboxKinds: uncarriedFor }),
     deleteMediaBlob: storage.deleteMediaBlob,
@@ -1086,6 +1143,14 @@ export function composeReviewsApp(
       }
     },
   });
+  // Every consumer below gets this one, so no path that applies a profile skips the refresh.
+  const core: ReviewCore = {
+    ...baseCore,
+    applyConfig: (tenantId, ...rest) =>
+      refreshWidgetsIfChanged(tenantId, () => baseCore.applyConfig(tenantId, ...rest)),
+    applyProfile: (tenantId, ...rest) =>
+      refreshWidgetsIfChanged(tenantId, () => baseCore.applyProfile(tenantId, ...rest)),
+  };
   const services = { ...common, core };
   const cro = createCheckoutCroService({
     ...services,
@@ -1208,7 +1273,7 @@ export function composeReviewsApp(
     adapters.sharedRateLimit,
     () => clock.now().getTime(),
   );
-  const qaAndAi = createQaAndAiService({
+  const baseQaAndAi = createQaAndAiService({
     ...common,
     ...(limitAiGeneration ? { limitAiGeneration } : {}),
     onQaEvent: async (event) => {
@@ -1244,6 +1309,81 @@ export function composeReviewsApp(
       }
     },
   });
+  // What the widget metafield shows (Q&A, attributes, AI summary) changes here, not through a
+  // review decision. Each change that can alter it queues a metafield rewrite for its product.
+  const refreshProducts = (tenantId: string, reason: string, products: readonly string[]) =>
+    queueWidgetRefresh(tenantId, reason, async () => products);
+  const qaAndAi: QaAndAiService = {
+    ...baseQaAndAi,
+    async moderateQuestion(...args) {
+      const question = await baseQaAndAi.moderateQuestion(...args);
+      await refreshProducts(args[0], "question_moderated", [question.productId]);
+      return question;
+    },
+    async answerQuestion(...args) {
+      const answer = await baseQaAndAi.answerQuestion(...args);
+      await queueWidgetRefresh(args[0], "answer_added", async (db) => {
+        const { rows } = await db.query<{ productId: string }>(
+          `select product_id as "productId" from product_question where tenant_id = $1 and id = $2`,
+          [args[0], args[1]],
+        );
+        return rows.map((row) => row.productId);
+      });
+      return answer;
+    },
+    async setReviewAttributes(...args) {
+      const attributes = await baseQaAndAi.setReviewAttributes(...args);
+      await queueWidgetRefresh(args[0], "attributes_changed", async (db) => {
+        const { rows } = await db.query<{ productId: string | null }>(
+          `select product_id as "productId" from review where tenant_id = $1 and id = $2`,
+          [args[0], args[1]],
+        );
+        return rows.flatMap((row) => (row.productId === null ? [] : [row.productId]));
+      });
+      return attributes;
+    },
+    async generateProductSummary(...args) {
+      const summary = await baseQaAndAi.generateProductSummary(...args);
+      await refreshProducts(args[0], "ai_summary_generated", [args[1]]);
+      return summary;
+    },
+    async eraseQaForEmail(tenant, email) {
+      // Read before the erase: afterwards nothing links the questions to the address.
+      const products = await withTenantTransaction(pool, tenant, async (db) => {
+        const hashes = (await emailKeys(db, tenant)).map(
+          ({ key }) => emailHmac(keyring, tenant, email, key).hmac,
+        );
+        const { rows } = await db.query<{ productId: string }>(
+          `select distinct product_id as "productId" from product_question
+           where tenant_id = $1 and state = 'published' and author_email_hmac = any($2::text[])`,
+          [tenant, hashes],
+        );
+        return rows.map((row) => row.productId);
+      });
+      const erased = await baseQaAndAi.eraseQaForEmail(tenant, email);
+      await refreshProducts(tenant, "qa_erased", products);
+      return erased;
+    },
+    async eraseQaForCustomer(tenant, customerId) {
+      const author = customerId.trim();
+      const products = author
+        ? await withTenantTransaction(pool, tenant, async (db) => {
+            const { rows } = await db.query<{ productId: string }>(
+              `select distinct q.product_id as "productId"
+               from product_answer a
+               join product_question q on q.tenant_id = a.tenant_id and q.id = a.question_id
+               where a.tenant_id = $1 and a.author_kind = 'verified_buyer' and a.author_id = $2
+                 and a.state = 'published' and q.state = 'published'`,
+              [tenant, author],
+            );
+            return rows.map((row) => row.productId);
+          })
+        : [];
+      const erased = await baseQaAndAi.eraseQaForCustomer(tenant, customerId);
+      await refreshProducts(tenant, "qa_erased", products);
+      return erased;
+    },
+  };
   const importer = createImportService({
     ...services,
     retainedKeyIds: () => keyring.keyIds(),
@@ -1292,6 +1432,7 @@ export function composeReviewsApp(
         pool,
         clock,
         core,
+        ratingScope: config.ratingSyncScope,
         ...shadowServiceFlags,
       });
     }
@@ -1315,6 +1456,7 @@ export function composeReviewsApp(
       pool,
       clock,
       core,
+      ratingScope: config.ratingSyncScope,
       ...host?.toRatingSyncDeps(),
       ...(cdnPurge ? { purgeCdn: createCdnPurgeAdapter(cdnPurge).toPurgeCdnCallback() } : {}),
       ...(storefront ? { revalidateStorefront: storefront.forTenant("deployment") } : {}),
@@ -1412,7 +1554,33 @@ export function composeReviewsApp(
     getEntitlements,
     ...(videoProcessing ? { videoProcessing } : {}),
   });
-  const feed = createGoogleFeedService({ ...services, getEntitlements });
+  // Real product title, handle URL, SKU, GTIN, MPN and brand for the feeds. A tenant without a
+  // Shopify install (Commerce) has no session; the feeds then fall back to the product ID.
+  const feedCatalog: CatalogResolver | undefined =
+    !shadowMode && (shopify || adapters.resolveShopSession)
+      ? (adapters.catalog ??
+        createGraphqlCatalogResolver({
+          resolveShopSession,
+          apiVersion: config.shopifyApiVersion,
+          storefrontBaseUrl: async (tenantId) => {
+            const prof = await withTenantTransaction(pool, tenantId, (db) =>
+              activeProfileRevision(db, tenantId),
+            );
+            return (
+              prof?.profile.host.storefrontBaseUrl ||
+              (prof?.profile.host.shopDomain ? `https://${prof.profile.host.shopDomain}` : "") ||
+              appBaseUrl
+            );
+          },
+        }))
+      : undefined;
+  const feedCatalogOptions = feedCatalog
+    ? {
+        catalog: feedCatalog,
+        onCatalogError: () => console.error("Feed catalog lookup failed"),
+      }
+    : {};
+  const feed = createGoogleFeedService({ ...services, getEntitlements, ...feedCatalogOptions });
   const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
     ? {
         async send(req) {
@@ -1437,7 +1605,12 @@ export function composeReviewsApp(
     ...(guardedReplySender ? { sender: guardedReplySender } : {}),
   });
   const productGroups = createProductGroupService({ pool, clock });
-  const syndicationFeed = createSyndicationFeedService({ pool, clock, getEntitlements });
+  const syndicationFeed = createSyndicationFeedService({
+    pool,
+    clock,
+    getEntitlements,
+    ...feedCatalogOptions,
+  });
   const setupStatus = createSetupStatusService({
     pool,
     ...(effectiveMailProvider
@@ -1463,12 +1636,33 @@ export function composeReviewsApp(
             : {}),
         }),
   });
-  const configV1 = createReviewsConfigService({
+  const baseConfigV1 = createReviewsConfigService({
     pool,
     clock,
     keyring,
     getEntitlements: (tenantId, db) => billing.entitlementsInTx(db, tenantId),
   });
+  // Also applies a profile revision, so it refreshes the widget metafield like `core.applyProfile`.
+  // The receipt holds the settings before and after, so no extra read or connection is needed.
+  const configV1: typeof baseConfigV1 = {
+    ...baseConfigV1,
+    async applyConfigV1(tenantId, ...rest) {
+      const receipt = await baseConfigV1.applyConfigV1(tenantId, ...rest);
+      if (
+        receipt.applied &&
+        !receipt.dry_run &&
+        !receipt.idempotent_replay &&
+        JSON.stringify(receipt.rollback_snapshot.resources.widgets) !==
+          JSON.stringify(receipt.config.resources.widgets)
+      ) {
+        await queueWidgetRefresh(tenantId, "widget_settings_changed", async () => ({
+          allReviewedProducts: true,
+          limit: 500,
+        }));
+      }
+      return receipt;
+    },
+  };
   const mcp = createReviewsMcpServer({
     core,
     cro,
