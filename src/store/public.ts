@@ -12,13 +12,16 @@ export interface PublicRow {
   readonly affiliation: "none" | "employee" | "affiliated";
   readonly incentive: { disclosed?: boolean };
   readonly language: string | null;
+  /** The published revision; a cached translation is keyed by it. */
+  readonly revision: number;
   readonly submittedAt: Date;
 }
 
 const SELECT = `
   select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", v.rating, v.title, v.body,
     r.author_display_name as "authorName", (r.app_verification_status = 'verified_buyer') as verified,
-    r.affiliation, r.incentive, r.language, r.submitted_at as "submittedAt"
+    r.affiliation, r.incentive, r.language, r.published_revision as revision,
+    r.submitted_at as "submittedAt"
   from review r join review_revision v on v.review_id = r.id and v.n = r.published_revision
   where r.tenant_id = $1 and r.state = 'published'`;
 
@@ -74,7 +77,8 @@ export async function publishedReviewWithExtras(
   const { rows } = await db.query<PublicRowWithExtras>(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", v.rating, v.title, v.body,
        r.author_display_name as "authorName", (r.app_verification_status = 'verified_buyer') as verified,
-       r.affiliation, r.incentive, r.language, r.submitted_at as "submittedAt",
+       r.affiliation, r.incentive, r.language, r.published_revision as revision,
+    r.submitted_at as "submittedAt",
        rpl.replies, med.media
      from review r
      join review_revision v on v.review_id = r.id and v.n = r.published_revision
@@ -104,17 +108,23 @@ export async function productPageBundle(
   db: Pick<Db, "query">,
   tenantId: string,
   productId: string,
-  page: { limit: number; after?: { submittedAt: Date; id: string } | undefined },
+  page: {
+    limit: number;
+    after?: { submittedAt: Date; id: string } | undefined;
+    /** Only reviews written in this ISO 639-1 language. */
+    language?: string | null | undefined;
+  },
 ): Promise<{ readonly rows: PublicRowWithExtras[]; readonly summary: RatingSummary }> {
   const { rows } = await db.query<{
     reviews: (Omit<PublicRowWithExtras, "submittedAt"> & { submittedAt: string })[];
     histogram: number[];
-  }>("select reviews, histogram from public.fetch_product_page_bundle($1, $2, $3, $4, $5)", [
+  }>("select reviews, histogram from public.fetch_product_page_bundle($1, $2, $3, $4, $5, $6)", [
     tenantId,
     productId,
     page.after?.submittedAt ?? null,
     page.after?.id ?? null,
     page.limit,
+    page.language ?? null,
   ]);
   const res = rows[0];
   return {
@@ -134,20 +144,32 @@ export interface StoreRatingSummary extends RatingSummary {
 export async function publishedStoreReviews(
   db: Pick<Db, "query">,
   tenantId: string,
-  page: { limit: number; after?: { submittedAt: Date; id: string } | undefined },
+  page: {
+    limit: number;
+    after?: { submittedAt: Date; id: string } | undefined;
+    language?: string | null | undefined;
+  },
 ): Promise<PublicRowWithExtras[]> {
   const { rows } = await db.query<PublicRowWithExtras>(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", v.rating, v.title, v.body,
        r.author_display_name as "authorName", (r.app_verification_status = 'verified_buyer') as verified,
-       r.affiliation, r.incentive, r.language, r.submitted_at as "submittedAt",
+       r.affiliation, r.incentive, r.language, r.published_revision as revision,
+    r.submitted_at as "submittedAt",
        rpl.replies, med.media
      from review r
      join review_revision v on v.review_id = r.id and v.n = r.published_revision
      ${LATERAL_EXTRAS}
      where r.tenant_id = $1 and r.state = 'published' and r.subject_kind = 'store'
        and ($2::timestamptz is null or (r.submitted_at, r.id) < ($2::timestamptz, $3::uuid))
+       and ($5::text is null or r.language = $5::text)
      order by r.submitted_at desc, r.id desc limit $4`,
-    [tenantId, page.after?.submittedAt ?? null, page.after?.id ?? null, page.limit],
+    [
+      tenantId,
+      page.after?.submittedAt ?? null,
+      page.after?.id ?? null,
+      page.limit,
+      page.language ?? null,
+    ],
   );
   return rows;
 }

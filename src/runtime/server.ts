@@ -1,3 +1,4 @@
+import { createTranslationService, type TranslateProvider } from "../service/translation.ts";
 import {
   SHOPIFY_DEPLOYMENT,
   Secret,
@@ -592,6 +593,7 @@ interface Adapters {
   resolveProductId?: ImportServiceDeps["resolveProductId"];
   aiSummarizeProvider?: SummarizeProvider;
   aiDraftProvider?: DraftProvider;
+  aiTranslateProvider?: TranslateProvider;
   /** Replaces the DNS-pinned HTTPS transport of the configured AI provider. */
   aiFetch?: AiFetch;
   couponProvider?: CouponProvider;
@@ -762,6 +764,7 @@ export function composeReviewsApp(
     : undefined;
   const aiSummarizeProvider = adapters.aiSummarizeProvider ?? configuredAi?.summarizeProvider;
   const aiDraftProvider = adapters.aiDraftProvider ?? configuredAi?.draftProvider;
+  const aiTranslateProvider = adapters.aiTranslateProvider ?? configuredAi?.translateProvider;
   const aiProviders = {
     ...(aiSummarizeProvider ? { aiSummarizeProvider } : {}),
     ...(aiDraftProvider ? { aiDraftProvider } : {}),
@@ -1288,6 +1291,16 @@ export function composeReviewsApp(
     adapters.sharedRateLimit,
     () => clock.now().getTime(),
   );
+  // Cached review translation: admin on demand, storefront in the background (widgets.autoTranslate).
+  const translations = aiTranslateProvider
+    ? createTranslationService({
+        pool,
+        provider: aiTranslateProvider,
+        ...(limitAiGeneration ? { limitAiGeneration } : {}),
+        now: () => clock.now(),
+        onBackgroundError: () => console.error("Background review translation failed"),
+      })
+    : undefined;
   const baseQaAndAi = createQaAndAiService({
     ...common,
     ...(limitAiGeneration ? { limitAiGeneration } : {}),
@@ -1776,6 +1789,7 @@ export function composeReviewsApp(
     ...("getMediaBlobStream" in storage ? { getMediaBlobStream: storage.getMediaBlobStream } : {}),
     publicBaseUrl: appBaseUrl,
     ...aiProviders,
+    ...(translations ? { translations } : {}),
     ...(shopify
       ? {
           shopifyCheckout: {
@@ -1869,6 +1883,7 @@ const REVIEW_POLICY_FUNCTION = "shared_readable_products()";
 const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";
 const HOT_PATH_FUNCTIONS = [
   "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int)",
+  "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int, text)",
   "product_feeding_groups(uuid, text)",
   "fetch_product_group_rollup(uuid, text)",
   "fetch_shared_product_reviews(uuid, text, int, int)",

@@ -19,6 +19,10 @@ import {
   type RatingSummary,
 } from "../store/public.ts";
 import { isUuid } from "./review-core.ts";
+import type { Locale } from "../domain/locales.ts";
+import type { TranslationRow } from "../store/translations.ts";
+import { detectLanguage } from "../domain/locales.ts";
+import { createTranslationService, type TranslationService } from "./translation.ts";
 
 export interface PublicReview {
   readonly id: string;
@@ -46,6 +50,15 @@ export interface PublicReview {
     posterUrl?: string;
     durationMs?: number;
   }[];
+  /**
+   * Present only when `title` and `body` are a machine translation. FTC 16 CFR 465: the page must
+   * say so (`translatedFrom`) and offer the unaltered `originalTitle` and `originalBody`.
+   */
+  readonly isTranslated?: true;
+  readonly translatedFrom?: string;
+  readonly translatedTo?: Locale;
+  readonly originalTitle?: string | null;
+  readonly originalBody?: string;
 }
 
 /** The merchant's widget settings that a storefront renderer needs. */
@@ -54,6 +67,8 @@ export interface PublicPageConfig {
   readonly showVerifiedBadge: boolean;
   readonly showPhotos: boolean;
   readonly richSnippetsProductJsonLd: boolean;
+  readonly autoTranslate?: boolean;
+  readonly defaultLocale?: Locale;
 }
 
 export interface PublicPage {
@@ -61,6 +76,16 @@ export interface PublicPage {
   readonly summary: RatingSummary;
   readonly nextCursor: string | null;
   readonly config: PublicPageConfig;
+  /** Set when some reviews on this page are being translated in the background. */
+  readonly translationPending?: true;
+}
+
+/** What a public read asks for beyond paging. */
+export interface PublicReadLanguageOptions {
+  /** Only reviews written in this ISO 639-1 language. */
+  readonly language?: string;
+  /** Show cached translations into this locale; with `widgets.autoTranslate`, queue missing ones. */
+  readonly translateTo?: Locale;
 }
 
 export interface WidgetAiSummary {
@@ -193,11 +218,16 @@ export interface PublicReads {
     tenantId: string,
     reviewId: string,
     mediaUrlFor?: (mediaId: string) => string,
+    options?: Pick<PublicReadLanguageOptions, "translateTo">,
   ): Promise<PublicReview | null>;
   productPage(
     tenantId: string,
     productId: string,
-    options: { limit?: number; cursor?: string; mediaUrlFor?: (mediaId: string) => string },
+    options: {
+      limit?: number;
+      cursor?: string;
+      mediaUrlFor?: (mediaId: string) => string;
+    } & PublicReadLanguageOptions,
   ): Promise<PublicPage>;
   /**
    * The Shopify widget metafield payload for one product, read in one tenant transaction and cut
@@ -209,6 +239,8 @@ export interface PublicReads {
     options: { mediaUrlFor?: (mediaId: string) => string },
   ): Promise<WidgetBundle>;
   publishedMediaBlobRef(tenantId: string, mediaId: string): Promise<PublishedMediaBlobRef | null>;
+  /** The tenant's widget settings, from the same short-lived cache the page reads use. */
+  widgets(tenantId: string): Promise<WidgetsConfig>;
 }
 
 const MAX_CACHED_PUBLIC_KEYS = 4096;
@@ -267,7 +299,71 @@ const pageConfig = (widgets: WidgetsConfig): PublicPageConfig => ({
   showVerifiedBadge: widgets.showVerifiedBadge,
   showPhotos: widgets.showPhotos,
   richSnippetsProductJsonLd: widgets.richSnippetsProductJsonLd,
+  ...(widgets.autoTranslate !== undefined ? { autoTranslate: widgets.autoTranslate } : {}),
+  ...(widgets.defaultLocale !== undefined ? { defaultLocale: widgets.defaultLocale } : {}),
 });
+
+/** Shows a cached translation in place of the original, with the disclosure and the original. */
+export function applyTranslation(review: PublicReview, translation: TranslationRow): PublicReview {
+  return {
+    ...review,
+    title: review.title === null ? null : translation.title,
+    body: translation.body,
+    isTranslated: true,
+    translatedFrom: translation.sourceLang,
+    translatedTo: translation.targetLang,
+    originalTitle: review.title,
+    originalBody: review.body,
+  };
+}
+
+/**
+ * Swaps in cached translations into `targetLang`. Reviews already in that language stay as they
+ * are. With `autoTranslate`, missing translations are queued and `pending` counts them.
+ */
+export async function translatePublicReviews(
+  translations: Pick<TranslationService, "cached" | "schedule">,
+  tenantId: string,
+  items: readonly {
+    readonly review: PublicReview;
+    readonly revision: number;
+    readonly language: string | null;
+  }[],
+  targetLang: Locale,
+  autoTranslate: boolean,
+): Promise<{ readonly reviews: PublicReview[]; readonly pending: number }> {
+  const candidates = items.filter((item) => item.language !== targetLang);
+  const cached = await translations.cached(
+    tenantId,
+    targetLang,
+    candidates.map((item) => ({ reviewId: item.review.id, revision: item.revision })),
+  );
+  const missing = autoTranslate
+    ? candidates.filter(
+        (item) =>
+          !cached.has(item.review.id) &&
+          (item.language ?? detectLanguage(`${item.review.title ?? ""}\n${item.review.body}`)) !==
+            targetLang,
+      )
+    : [];
+  const pending =
+    missing.length === 0
+      ? 0
+      : translations.schedule(
+          tenantId,
+          targetLang,
+          missing.map((item) => ({ reviewId: item.review.id, revision: item.revision })),
+        );
+  return {
+    reviews: items.map((item) => {
+      const translation = cached.get(item.review.id);
+      return translation && translation.sourceLang !== targetLang
+        ? applyTranslation(item.review, translation)
+        : item.review;
+    }),
+    pending,
+  };
+}
 
 export const PUBLIC_KEY_CACHE_TTL_MS = 60_000;
 const PUBLIC_KEY_PATTERN = /^pk_[A-Za-z0-9_-]{4,64}$/;
@@ -281,8 +377,11 @@ export function createPublicReads(
     readonly negativeCacheTtlMs?: number;
     readonly now?: () => number;
     readonly videoProcessorConfigured?: boolean;
+    /** Cached lookups and background queueing. Defaults to a cache-only service (no provider). */
+    readonly translations?: Pick<TranslationService, "cached" | "schedule">;
   } = {},
 ): PublicReads {
+  const translations = config.translations ?? createTranslationService({ pool });
   const cacheTtlMs = config.cacheTtlMs ?? PUBLIC_KEY_CACHE_TTL_MS;
   const negativeCacheTtlMs = config.negativeCacheTtlMs ?? 0;
   const now = config.now ?? Date.now;
@@ -344,21 +443,38 @@ export function createPublicReads(
     limit: number,
     after: { submittedAt: Date; id: string } | undefined,
     mediaUrlFor: ((mediaId: string) => string) | undefined,
+    options: PublicReadLanguageOptions = {},
   ): Promise<PublicPage> {
     const { rows, summary } = await productPageBundle(db, tenantId, productId, {
       limit: limit + 1,
       after,
+      language: options.language,
     });
     const page = rows.slice(0, limit);
     const last = page.at(-1);
+    const formatted = page.map((row) => ({
+      ...formatRow(row, mediaUrlFor, videoProcessorConfigured),
+      ...(widgets.showPhotos ? {} : { media: [] }),
+    }));
+    const translated = options.translateTo
+      ? await translatePublicReviews(
+          translations,
+          tenantId,
+          page.map((row, i) => ({
+            review: formatted[i] as PublicReview,
+            revision: row.revision,
+            language: row.language,
+          })),
+          options.translateTo,
+          widgets.autoTranslate === true,
+        )
+      : { reviews: formatted, pending: 0 };
     return {
-      reviews: page.map((row) => ({
-        ...formatRow(row, mediaUrlFor, videoProcessorConfigured),
-        ...(widgets.showPhotos ? {} : { media: [] }),
-      })),
+      reviews: translated.reviews,
       summary,
       nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
       config: pageConfig(widgets),
+      ...(translated.pending > 0 ? { translationPending: true as const } : {}),
     };
   }
 
@@ -398,19 +514,33 @@ export function createPublicReads(
       }
     },
 
-    async review(tenantId, reviewId, mediaUrlFor) {
+    async review(tenantId, reviewId, mediaUrlFor, options = {}) {
       if (!isUuid(tenantId) || !isUuid(reviewId)) return null;
       const row = await withTenantTransaction(pool, tenantId, (db) =>
         publishedReviewWithExtras(db, tenantId, reviewId),
       );
-      return row ? formatRow(row, mediaUrlFor, videoProcessorConfigured) : null;
+      if (!row) return null;
+      const review = formatRow(row, mediaUrlFor, videoProcessorConfigured);
+      if (!options.translateTo) return review;
+      const widgets = await widgetsFor(tenantId);
+      const { reviews } = await translatePublicReviews(
+        translations,
+        tenantId,
+        [{ review, revision: row.revision, language: row.language }],
+        options.translateTo,
+        widgets.autoTranslate === true,
+      );
+      return reviews[0] ?? review;
     },
 
     async productPage(tenantId, productId, options) {
       const after = options.cursor === undefined ? undefined : decodeCursor(options.cursor);
       const widgets = await widgetsFor(tenantId);
       const limit = Math.min(Math.max(options.limit ?? widgets.pageSize, 1), MAX_PAGE);
-      return readPage(pool, tenantId, productId, widgets, limit, after, options.mediaUrlFor);
+      return readPage(pool, tenantId, productId, widgets, limit, after, options.mediaUrlFor, {
+        ...(options.language !== undefined ? { language: options.language } : {}),
+        ...(options.translateTo !== undefined ? { translateTo: options.translateTo } : {}),
+      });
     },
 
     async productWidgetBundle(tenantId, productId, options) {
@@ -467,6 +597,8 @@ export function createPublicReads(
       });
       return fitWidgetBundleToBudget(bundle);
     },
+
+    widgets: widgetsFor,
 
     async publishedMediaBlobRef(tenantId, mediaId) {
       if (!isUuid(tenantId) || !isUuid(mediaId)) return null;

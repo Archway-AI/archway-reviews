@@ -148,6 +148,7 @@ const STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
   note_too_short: 422,
   note_too_long: 422,
   rate_limited: 429,
+  ai_unavailable: 502,
 };
 
 /** `ReviewError` → `{ error: code, detail? }` with 400/402/403/404/409/422/429; anything else is a 500. */

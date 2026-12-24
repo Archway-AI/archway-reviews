@@ -4,6 +4,41 @@ import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.
 import { BadCursor, createPublicReads, type PublicReads } from "../service/public-reads.ts";
 import type { RequestRateGate } from "./rate-limit.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+import { localeFromTag, normalizeLanguageTag } from "../domain/locales.ts";
+import type { PublicReadLanguageOptions } from "../service/public-reads.ts";
+
+/**
+ * `?language=` (a BCP-47 tag, filters to reviews written in it) and `?translateTo=` (a UI locale).
+ * A malformed tag is a 400. A well-formed `translateTo` outside the 18 locales asks for nothing.
+ */
+export function parseLanguageQuery(
+  params: URLSearchParams,
+): PublicReadLanguageOptions | "bad_request" {
+  const rawLanguage = params.get("language");
+  const rawTarget = params.get("translateTo");
+  const language = rawLanguage === null ? undefined : normalizeLanguageTag(rawLanguage);
+  if (language === null) return "bad_request";
+  if (rawTarget !== null && normalizeLanguageTag(rawTarget) === null) return "bad_request";
+  const translateTo = rawTarget === null ? null : localeFromTag(rawTarget);
+  return {
+    ...(language !== undefined ? { language } : {}),
+    ...(translateTo ? { translateTo } : {}),
+  };
+}
+
+export function badRequest(): Response {
+  return new Response(JSON.stringify({ error: "bad_request" }), {
+    status: 400,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+/** A page with translations still being made is cached briefly, so they show up soon. */
+export const PENDING_TRANSLATION_CACHE_CONTROL = "public, max-age=10, s-maxage=15";
 
 function decode(part: string | undefined): string | undefined {
   try {
@@ -27,12 +62,12 @@ function notFound(): Response {
   });
 }
 
-function json(body: unknown, surrogateKeys: string[]): Response {
+function json(body: unknown, surrogateKeys: string[], cacheControl?: string): Response {
   return new Response(JSON.stringify(body), {
     status: 200,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      "cache-control": "public, max-age=60, s-maxage=300",
+      "cache-control": cacheControl ?? "public, max-age=60, s-maxage=300",
       "surrogate-key": surrogateKeys.join(" "),
       "cache-tag": surrogateKeys.join(","),
       "x-content-type-options": "nosniff",
@@ -147,10 +182,20 @@ export function createPublicReadHandler(deps: {
       );
     }
 
+    const languageQuery = parseLanguageQuery(url.searchParams);
+    if (languageQuery === "bad_request") return badRequest();
+
     if (route === "reviews") {
       const reviewId = decode(parts[3]);
       const review =
-        reviewId === undefined ? null : await reads.review(tenantId, reviewId, mediaUrlFor);
+        reviewId === undefined
+          ? null
+          : await reads.review(
+              tenantId,
+              reviewId,
+              mediaUrlFor,
+              languageQuery.translateTo ? { translateTo: languageQuery.translateTo } : {},
+            );
       if (!review) return notFound();
       return json({ review }, [
         `review:${review.id}`,
@@ -167,8 +212,13 @@ export function createPublicReadHandler(deps: {
         ...(limit === null ? {} : { limit: Number.parseInt(limit, 10) || 10 }),
         ...(cursor === null ? {} : { cursor }),
         mediaUrlFor,
+        ...languageQuery,
       });
-      return json(page, [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)]);
+      return json(
+        page,
+        [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)],
+        page.translationPending ? PENDING_TRANSLATION_CACHE_CONTROL : undefined,
+      );
     } catch (error) {
       if (error instanceof BadCursor) {
         return new Response(JSON.stringify({ error: "bad_request" }), {

@@ -1,3 +1,4 @@
+import { detectLanguage } from "../domain/locales.ts";
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import {
@@ -421,7 +422,7 @@ export function createCanonicalImportService(
                values (
                  $1, $2, $3::subject_kind, $4, null, null,
                  $5, $6, $7, null, null,
-                 null, $8::review_source, 'unsolicited'::collection_method,
+                 $21, $8::review_source, 'unsolicited'::collection_method,
                  $9::verification_status, $10::verification_method,
                  $11::timestamptz, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
                  $12::publication_state, 1, $13::int,
@@ -449,6 +450,9 @@ export function createCanonicalImportService(
                 effectiveUpdatedIso,
                 item.sourceUpdatedAt?.isoMicros ?? null,
                 sourceDeletedAtIso,
+                item.content === null
+                  ? null
+                  : detectLanguage(`${item.content.title ?? ""}\n${item.content.body}`),
               ],
             );
 

@@ -19,6 +19,8 @@ export type ReviewErrorCode =
   | "flag_cited"
   | "plan_upgrade_required"
   | "rate_limited"
+  // The AI provider failed, or its output was rejected; nothing was cached or shown.
+  | "ai_unavailable"
   // Decision parse errors (see parseDecisionCommand).
   | "invalid_command"
   | "unknown_action"

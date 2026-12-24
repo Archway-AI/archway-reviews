@@ -40,6 +40,9 @@ begin
     public.tenant, public.review, public.decision, public.review_revision,
     public.review_media_video_cleanup, public.review_affiliation_change
     from reviews_app;
+  -- Cached AI review translations (`review_translation`, migration 0037) keep the default select,
+  -- insert, update and delete: review erasure and `shop/redact` must be able to delete them.
+  grant select, insert, update, delete on public.review_translation to reviews_app;
   -- Strictly append-only tables take inserts and reads only.
   revoke update, delete on
     public.config_apply_receipt, public.email_opt_out_inbox, public.publish_policy, public.request_policy,
@@ -61,6 +64,7 @@ begin
   -- it runs as reviews_app under FORCE row level security, scoped to the tenant it is called for.
   grant execute on function
     public.fetch_product_page_bundle(uuid, text, timestamptz, uuid, int),
+    public.fetch_product_page_bundle(uuid, text, timestamptz, uuid, int, text),
     public.product_feeding_groups(uuid, text),
     public.fetch_product_group_rollup(uuid, text),
     public.fetch_shared_product_reviews(uuid, text, int, int),
