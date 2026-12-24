@@ -130,7 +130,7 @@ function encodeCursorParts(submittedAtIso: string, id: string): string {
   return Buffer.from(JSON.stringify({ t: submittedAtIso, id })).toString("base64url");
 }
 
-function encodeCursor(row: PublicRow): string {
+export function encodeCursor(row: PublicRow): string {
   return encodeCursorParts(row.submittedAt.toISOString(), row.id);
 }
 
@@ -171,7 +171,7 @@ export function fitWidgetBundleToBudget(
   return build();
 }
 
-function decodeCursor(cursor: string): { submittedAt: Date; id: string } {
+export function decodeCursor(cursor: string): { submittedAt: Date; id: string } {
   try {
     const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as {
       t?: unknown;
@@ -239,7 +239,7 @@ function formatMedia(
   ];
 }
 
-function formatRow(
+export function formatRow(
   row: PublicRowWithExtras,
   mediaUrlFor: ((mediaId: string) => string) | undefined,
   videoProcessorConfigured: boolean,

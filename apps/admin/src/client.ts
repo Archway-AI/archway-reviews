@@ -72,7 +72,11 @@ import {
   PUBLICATION_STATES,
   type DecidedState,
 } from "../../../src/domain/publication.ts";
-import { isDisplayEvidence, REJECTION_REASONS } from "../../../src/domain/reasons.ts";
+import {
+  isDisplayEvidence,
+  REJECTION_REASONS,
+  type RejectionReason,
+} from "../../../src/domain/reasons.ts";
 import { FLAG_CHECKS, FLAG_STATUSES, SCREENING_STATES } from "../../../src/domain/screening.ts";
 import { sameId } from "../../../src/domain/uuid.ts";
 import { parseStrictIsoTimestamp } from "../../../src/domain/strict-iso-timestamp.ts";
@@ -83,7 +87,9 @@ import {
   isCheckoutCroConfig,
   isCheckoutExperimentList,
 } from "../../../src/domain/checkout-cro-spec.ts";
+import type { BulkDecideResult } from "../../../src/service/bulk-moderation.ts";
 import type { ImportReport } from "../../../src/service/importers.ts";
+import type { ReplyRecord } from "../../../src/service/replies.ts";
 import type {
   ReviewsConfigApplyReceipt,
   ReviewsConfigExportResult,
@@ -108,6 +114,7 @@ import type {
   DecidedReviewPage,
   DecidedReviewReplyPage,
 } from "../../../src/store/decided-reviews.ts";
+import type { AdminAnswer } from "../../../src/store/qa-and-ai.ts";
 import type { OutboundWebhookDelivery } from "../../../src/store/webhooks-and-billing.ts";
 
 export const ADMIN_IMPORT_FORMATS = [
@@ -197,6 +204,10 @@ export interface AdminQaQuestion {
   readonly state: "pending" | "published" | "hidden";
   readonly submittedAt: Date;
   readonly publishedAt: Date | null;
+  /** Listed questions only, oldest first and at most 5. Absent from older servers and from moderate. */
+  readonly answers?: readonly AdminQaListedAnswer[];
+  /** Every answer the question has, including ones `answers` leaves out. */
+  readonly answerCount?: number;
 }
 
 export interface AdminQaAnswer {
@@ -206,6 +217,35 @@ export interface AdminQaAnswer {
   readonly body: string;
   readonly createdAt: Date;
 }
+
+export type AdminQaListedAnswer = AdminAnswer;
+
+/** A review reply after an edit, as `PATCH /v1/admin/reviews/:reviewId/replies/:replyId` returns it. */
+export type AdminReply = ReplyRecord;
+
+export interface AdminBulkDecideItem {
+  readonly reviewId: string;
+  /** The pending revision the moderator saw. A newer one fails that item with `stale_revision`. */
+  readonly expectedRevision: number;
+}
+
+/** Bulk reject cites a flag per review; without `evidence` the server picks the matching one. */
+export type AdminBulkDecideInput =
+  | {
+      readonly action: "publish";
+      readonly commandId: string;
+      readonly items: readonly AdminBulkDecideItem[];
+    }
+  | {
+      readonly action: "reject";
+      readonly reason: RejectionReason;
+      readonly commandId: string;
+      readonly items: readonly (AdminBulkDecideItem & {
+        readonly evidence?: { readonly kind: "flag"; readonly flagId: string };
+      })[];
+    };
+
+export type AdminBulkDecideResult = BulkDecideResult;
 
 export type AdminReviewAttribute = ReviewAttribute;
 
@@ -537,6 +577,8 @@ export interface ReviewsAdminClient {
     reviewId: string,
     input: { readonly decision: unknown; readonly commandId: string },
   ): Promise<AdminDecisionRecord>;
+  /** Up to 50 reviews in one call. Resolves 200 with per-review results even when some fail. */
+  bulkDecide(input: AdminBulkDecideInput): Promise<AdminBulkDecideResult>;
   moderateReviewMedia(
     reviewId: string,
     mediaId: string,
@@ -558,6 +600,12 @@ export interface ReviewsAdminClient {
       readonly leadOverride?: boolean;
     },
   ): Promise<ReplyResult>;
+  /** Emailed replies answer 409 `command_conflict` with `detail.reason` "reply_emailed_immutable". */
+  editReply(
+    reviewId: string,
+    replyId: string,
+    input: { readonly body: string; readonly leadOverride?: boolean },
+  ): Promise<AdminReply>;
   listQaQueue(options?: {
     /** Omitted means pending. "all" returns pending, published and hidden questions. */
     readonly state?: AdminQaQuestion["state"] | "all";
@@ -574,6 +622,11 @@ export interface ReviewsAdminClient {
       readonly leadOverride?: boolean;
     },
   ): Promise<AdminQaAnswer>;
+  /** `body` edits merchant answers only; buyer answers can only be hidden or published. */
+  updateQaAnswer(
+    answerId: string,
+    patch: { readonly body?: string; readonly state?: "published" | "hidden" },
+  ): Promise<AdminQaListedAnswer>;
   setReviewAttributes(
     reviewId: string,
     attributes: readonly AdminReviewAttribute[],
@@ -1001,6 +1054,31 @@ const isReply = shape<ReplyResult>({
   shownOnSite: isBoolean,
   emailed: isBoolean,
 });
+const isEditedReply = shape<AdminReply>({
+  id: isId,
+  reviewId: isId,
+  shownOnSite: isBoolean,
+  emailed: isBoolean,
+  body: isString,
+  authorId: isString,
+  postedAt: isDate,
+  editedAt: nullable(isDate),
+});
+const isBulkResult = shape<AdminBulkDecideResult>({
+  succeeded: arrayOf(
+    shape<AdminBulkDecideResult["succeeded"][number]>({
+      reviewId: isId,
+      decision: isDecisionRecord,
+    }),
+  ),
+  failed: arrayOf(
+    shape<AdminBulkDecideResult["failed"][number]>({
+      reviewId: isId,
+      code: isString,
+      message: isString,
+    }),
+  ),
+});
 const isIssuanceBase = {
   id: isId,
   tenantId: isId,
@@ -1335,6 +1413,19 @@ const isImportReport = shape<ImportReport>({
   conflicts: arrayOf(isRowIssue),
   rejectedMediaUrls: isStringArray,
 });
+const isAnswerAuthorKind = memberOf<AdminQaAnswer["authorKind"]>({
+  merchant: true,
+  verified_buyer: true,
+});
+const isListedAnswer = shape<AdminQaListedAnswer>({
+  id: isId,
+  questionId: isId,
+  authorKind: isAnswerAuthorKind,
+  authorDisplayName: isNullableString,
+  body: isString,
+  state: memberOf<AdminQaListedAnswer["state"]>({ published: true, hidden: true, erased: true }),
+  createdAt: isDate,
+});
 const isQuestion = shape<AdminQaQuestion>({
   id: isId,
   productId: isId,
@@ -1343,7 +1434,17 @@ const isQuestion = shape<AdminQaQuestion>({
   state: memberOf<AdminQaQuestion["state"]>({ pending: true, published: true, hidden: true }),
   submittedAt: isDate,
   publishedAt: nullable(isDate),
+  answers: optional(arrayOf(isListedAnswer)),
+  answerCount: optional(isCount),
 });
+/** Answers and their total come together, belong to the question, and never exceed the total. */
+function isListedQuestion(value: unknown): boolean {
+  if (!isQuestion(value)) return false;
+  const { id, answers, answerCount } = value as AdminQaQuestion;
+  if (answers === undefined || answerCount === undefined)
+    return answers === undefined && answerCount === undefined;
+  return answerCount >= answers.length && answers.every((answer) => sameId(answer.questionId, id));
+}
 const isAttribute = shape<AdminReviewAttribute>({
   attributeKey: isId,
   attributeLabel: isString,
@@ -1446,6 +1547,27 @@ function sameReview<T>(reviewId: string, value: T, ids: (value: T) => readonly s
   return value;
 }
 
+/** Rejects a bulk result that reports a review the request did not send, or a mismatched decision. */
+function sameBulkReviews(
+  items: readonly AdminBulkDecideItem[],
+  result: AdminBulkDecideResult,
+): AdminBulkDecideResult {
+  const sent = (reviewId: string) => items.some((item) => sameId(item.reviewId, reviewId));
+  const reported = [
+    ...result.succeeded.map(({ reviewId, decision }) => [reviewId, decision.reviewId]),
+    ...result.failed.map(({ reviewId }) => [reviewId, reviewId]),
+  ];
+  if (
+    reported.some(([reviewId = "", decided = ""]) => !sent(reviewId) || !sameId(decided, reviewId))
+  )
+    throw new ReviewsAdminApiError(
+      200,
+      "invalid_response",
+      "The API reported a review that was not in the request.",
+    );
+  return result;
+}
+
 function query(options: Readonly<Record<string, string | number | undefined>> = {}): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(options)) {
@@ -1464,7 +1586,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
    * accepted only with `allowNoContent`, and then resolves `null`.
    */
   async function call<T>(
-    method: "GET" | "POST" | "PUT" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     valid: Shape,
     body?: unknown,
@@ -1868,6 +1990,16 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
       ),
     decideReview: (reviewId, input) =>
       call("POST", `/v1/admin/moderation/items/${seg(reviewId)}/decide`, isDecisionRecord, input),
+    bulkDecide: async (input) =>
+      sameBulkReviews(
+        input.items,
+        await call<AdminBulkDecideResult>(
+          "POST",
+          "/v1/admin/moderation/bulk-decide",
+          isBulkResult,
+          input,
+        ),
+      ),
     moderateReviewMedia: (reviewId, mediaId, action) =>
       call(
         "POST",
@@ -1912,8 +2044,19 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
     },
     postReply: (reviewId, input) =>
       call("POST", `/v1/admin/reviews/${seg(reviewId)}/replies`, isReply, input),
+    editReply: async (reviewId, replyId, input) =>
+      sameReview(
+        reviewId,
+        await call<AdminReply>(
+          "PATCH",
+          `/v1/admin/reviews/${seg(reviewId)}/replies/${seg(replyId)}`,
+          (value) => isEditedReply(value) && sameId((value as AdminReply).id, replyId),
+          input,
+        ),
+        (reply) => [reply.reviewId],
+      ),
     listQaQueue: (options) =>
-      call("GET", `/v1/admin/qa/questions${query(options)}`, arrayOf(isQuestion)),
+      call("GET", `/v1/admin/qa/questions${query(options)}`, arrayOf(isListedQuestion)),
     moderateQuestion: (questionId, state) =>
       call("POST", `/v1/admin/qa/questions/${seg(questionId)}/moderate`, isQuestion, { state }),
     answerQuestion: (questionId, input) =>
@@ -1922,15 +2065,19 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         `/v1/admin/qa/questions/${seg(questionId)}/answers`,
         shape<AdminQaAnswer>({
           id: isId,
-          authorKind: memberOf<AdminQaAnswer["authorKind"]>({
-            merchant: true,
-            verified_buyer: true,
-          }),
+          authorKind: isAnswerAuthorKind,
           authorDisplayName: isNullableString,
           body: isString,
           createdAt: isDate,
         }),
         input,
+      ),
+    updateQaAnswer: (answerId, patch) =>
+      call(
+        "PATCH",
+        `/v1/admin/qa/answers/${seg(answerId)}`,
+        (value) => isListedAnswer(value) && sameId((value as AdminQaListedAnswer).id, answerId),
+        patch,
       ),
     setReviewAttributes: (reviewId, attributes) =>
       call("PUT", `/v1/admin/reviews/${seg(reviewId)}/attributes`, arrayOf(isAttribute), {

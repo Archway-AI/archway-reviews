@@ -1,4 +1,4 @@
-import { Badge, Button } from "@archwayai/ui";
+import { Badge, Button, Checkbox } from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
 import type { ModerationAlertKind } from "../../../../../../src/domain/moderation-alerts.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
@@ -22,6 +22,15 @@ import {
   TechnicalDetails,
   useStoreTime,
 } from "../../ui.tsx";
+import type { RejectionReason } from "../../../../../../src/domain/reasons.ts";
+import {
+  BulkBar,
+  type BulkOutcome,
+  BulkOutcomeNotice,
+  BulkRejectDialog,
+  MAX_BULK_SELECTION,
+  reviewLabel,
+} from "./BulkModeration.tsx";
 import { EvidenceDialog } from "./EvidenceDialog.tsx";
 import { FLAG_CHECK_LABELS } from "./evidence.ts";
 
@@ -66,6 +75,9 @@ export function BlindQueueList(props: {
   readonly onPreviewMedia?: (reviewId: string, media: ModerationMediaView) => void;
   readonly onMediaDecision?:
     ((reviewId: string, mediaId: string, action: "reject" | "restore") => void) | undefined;
+  /** Canonical ids of the rows picked for a bulk decision. Rows get a checkbox only with `onToggleSelected`. */
+  readonly selected?: ReadonlySet<string>;
+  readonly onToggleSelected?: ((item: ModerationItem) => void) | undefined;
 }) {
   if (props.items.length === 0) return <Empty title={QUEUE_EMPTY_COPY} />;
   return (
@@ -84,7 +96,15 @@ export function BlindQueueList(props: {
             className={`min-w-0 space-y-3 rounded-ds-md border bg-ds-card p-4 ${highlighted ? "border-ds-accent ring-2 ring-ds-accent" : "border-ds-line"}`}
           >
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-              <span className="min-w-0 font-medium text-ds-foreground [overflow-wrap:anywhere]">
+              <span className="flex min-w-0 items-center gap-2 font-medium text-ds-foreground [overflow-wrap:anywhere]">
+                {props.onToggleSelected ? (
+                  <Checkbox
+                    checked={props.selected?.has(reviewKey) === true}
+                    disabled={props.busyIds?.has(reviewKey) === true}
+                    onCheckedChange={() => props.onToggleSelected?.(item)}
+                    aria-label={`Select review by ${review.authorDisplayName ?? "Anonymous"}`}
+                  />
+                ) : null}
                 {review.authorDisplayName ?? "Anonymous"} · revision {pending.n}
               </span>
               <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
@@ -756,9 +776,86 @@ export function QueueTab() {
     });
   };
 
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [capped, setCapped] = useState(false);
+  const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
+  const [bulkOutcome, setBulkOutcome] = useState<BulkOutcome | null>(null);
+  const [bulkIds, setBulkIds] = useState<ReadonlySet<string>>(new Set());
+  const shown = queueData === null ? [] : withPinned(queueData, pinned);
+  // Rows that left the queue drop out of the selection; each keeps the revision its row shows.
+  const selectedItems = shown.filter((item) => selected.has(canonicalId(item.review.id)));
+  const selectedIds = selectedItems.map((item) => canonicalId(item.review.id));
+  const toggleSelected = (item: ModerationItem) => {
+    const id = canonicalId(item.review.id);
+    if (selected.has(id)) {
+      setSelected(new Set(selectedIds.filter((other) => other !== id)));
+      setCapped(false);
+    } else if (selectedIds.length >= MAX_BULK_SELECTION) {
+      setCapped(true);
+    } else {
+      setSelected(new Set([...selectedIds, id]));
+    }
+  };
+  const selectAll = (all: boolean) => {
+    const ids = all ? shown.slice(0, MAX_BULK_SELECTION).map((i) => canonicalId(i.review.id)) : [];
+    setSelected(new Set(ids));
+    setCapped(all && shown.length > MAX_BULK_SELECTION);
+  };
+  const bulk = useAction(
+    async (
+      input:
+        | { readonly action: "publish" }
+        | { readonly action: "reject"; readonly reason: RejectionReason },
+    ) => {
+      const items = selectedItems;
+      setBulkIds(new Set(selectedIds));
+      try {
+        const result = await client.bulkDecide({
+          ...input,
+          commandId: crypto.randomUUID(),
+          items: items.map((item) => ({
+            reviewId: item.review.id,
+            expectedRevision: item.review.pending.n,
+          })),
+        });
+        return { action: input.action, items, result };
+      } finally {
+        setBulkIds(new Set());
+      }
+    },
+    {
+      onSuccess: ({ action, items, result }) => {
+        const labels = new Map(items.map((item) => [canonicalId(item.review.id), item]));
+        setBulkOutcome({
+          action,
+          succeeded: result.succeeded.length,
+          failed: result.failed.map((failure) => {
+            const item = labels.get(canonicalId(failure.reviewId));
+            return {
+              reviewId: failure.reviewId,
+              label: item ? reviewLabel(item) : "A review",
+              message: failure.message,
+            };
+          }),
+        });
+        setSelected(new Set(result.failed.map((failure) => canonicalId(failure.reviewId))));
+        setCapped(false);
+        setBulkRejectOpen(false);
+        setPinnedReviewId((current) =>
+          current !== null && result.succeeded.some(({ reviewId }) => sameId(reviewId, current))
+            ? null
+            : current,
+        );
+      },
+    },
+  );
+
   const conflictInDialog = conflict !== null && rejecting?.session === conflict.evidenceSession;
   const pending = [...pendingDecisions.values()];
-  const busyIds = new Set(pending.map((decision) => canonicalId(decision.reviewId)));
+  const busyIds = new Set([
+    ...pending.map((decision) => canonicalId(decision.reviewId)),
+    ...bulkIds,
+  ]);
   const rejectPending =
     rejecting !== null &&
     pending.some((decision) => decision.evidenceSession === rejecting.session);
@@ -792,30 +889,51 @@ export function QueueTab() {
             </Button>
           </div>
         ) : null}
+        {bulkOutcome ? (
+          <BulkOutcomeNotice outcome={bulkOutcome} onDismiss={() => setBulkOutcome(null)} />
+        ) : null}
         <ResourceView resource={queue} label="the review queue">
-          {(items) => (
-            <BlindQueueList
-              items={withPinned(items, pinned)}
-              highlightId={highlightId}
-              busyIds={busyIds}
-              previews={previews}
-              onPublish={publish.blocked ? undefined : (item) => void publish.run(item)}
-              onReject={reject.blocked ? undefined : openRejecting}
-              onPreviewMedia={(reviewId, media) => {
-                const signal = fetches.begin(media.id);
-                void preview.run(reviewId, media.id, signal).then((result) => {
-                  fetches.finish(media.id, signal);
-                  if (result === undefined || signal.aborted) return;
-                  if (!show(media.id, result.bytes, result.contentType))
-                    notify({ tone: "warn", title: "This file type can't be previewed" });
-                });
-              }}
-              onMediaDecision={
-                mediaDecision.blocked
-                  ? undefined
-                  : (reviewId, mediaId, action) => void mediaDecision.run(reviewId, mediaId, action)
-              }
-            />
+          {() => (
+            <>
+              {shown.length > 0 ? (
+                <BulkBar
+                  selected={selectedItems.length}
+                  onPage={shown.length}
+                  capped={capped}
+                  pending={bulk.pending}
+                  disabled={bulk.blocked}
+                  onSelectAll={selectAll}
+                  onPublish={() => void bulk.run({ action: "publish" })}
+                  onReject={() => setBulkRejectOpen(true)}
+                  onClear={() => selectAll(false)}
+                />
+              ) : null}
+              <BlindQueueList
+                items={shown}
+                highlightId={highlightId}
+                busyIds={busyIds}
+                selected={selected}
+                onToggleSelected={toggleSelected}
+                previews={previews}
+                onPublish={publish.blocked ? undefined : (item) => void publish.run(item)}
+                onReject={reject.blocked ? undefined : openRejecting}
+                onPreviewMedia={(reviewId, media) => {
+                  const signal = fetches.begin(media.id);
+                  void preview.run(reviewId, media.id, signal).then((result) => {
+                    fetches.finish(media.id, signal);
+                    if (result === undefined || signal.aborted) return;
+                    if (!show(media.id, result.bytes, result.contentType))
+                      notify({ tone: "warn", title: "This file type can't be previewed" });
+                  });
+                }}
+                onMediaDecision={
+                  mediaDecision.blocked
+                    ? undefined
+                    : (reviewId, mediaId, action) =>
+                        void mediaDecision.run(reviewId, mediaId, action)
+                }
+              />
+            </>
           )}
         </ResourceView>
       </SectionCard>
@@ -852,6 +970,15 @@ export function QueueTab() {
         onSubmit={({ reason, evidence }) => {
           if (rejecting) void reject.run(rejecting, { reason, evidence });
         }}
+      />
+
+      <BulkRejectDialog
+        open={bulkRejectOpen && selectedItems.length > 0}
+        onOpenChange={setBulkRejectOpen}
+        items={selectedItems}
+        pending={bulk.pending}
+        disabled={bulk.blocked}
+        onSubmit={(reason) => void bulk.run({ action: "reject", reason })}
       />
     </>
   );

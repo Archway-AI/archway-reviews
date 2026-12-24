@@ -17,6 +17,7 @@ import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isSyndicationChannel } from "../domain/syndication-feed.ts";
 import type { ModerationItem } from "../domain/views.ts";
+import { BulkReasonRefusal, bulkDecide } from "../service/bulk-moderation.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import { ConfigV1Error, type ReviewsConfigService } from "../service/config-v1.ts";
 import type { ImportService } from "../service/importers.ts";
@@ -82,6 +83,13 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     name: "reviews_moderation_decide",
     description:
       "Record a person moderation decision (publish/reject/unpublish/revert/change_reason).",
+    readOnly: false,
+    personOnly: true,
+  },
+  {
+    name: "reviews_moderation_bulk_decide",
+    description:
+      "Publish or reject up to 50 reviews, one decision each (person-only, strictly rating-blind). Reject takes a bulk reason and cites a matching flag per review.",
     readOnly: false,
     personOnly: true,
   },
@@ -619,6 +627,10 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
               args.commandId,
             );
           }
+
+          case "reviews_moderation_bulk_decide":
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            return bulkDecide(deps.core, auth.tenantId, args, auth.actor);
 
           case "reviews_moderation_media_decide": {
             if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
@@ -1237,6 +1249,9 @@ async function handleJsonRpc(
             detail: error.detail,
           });
         }
+        if (error instanceof BulkReasonRefusal) {
+          return jsonRpcError(id, JSONRPC_INVALID_PARAMS, error.code, { detail: error.detail });
+        }
         return jsonRpcError(id, JSONRPC_INTERNAL_ERROR, "internal_error");
       }
     }
@@ -1320,6 +1335,9 @@ export function createMcpHttpHandler(deps: {
           message: error.message,
           detail: error.detail,
         });
+      }
+      if (error instanceof BulkReasonRefusal) {
+        return respond(400, { ok: false, error: error.code, detail: error.detail });
       }
       return respond(500, { ok: false, error: "internal_error" });
     }

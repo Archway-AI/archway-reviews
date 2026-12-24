@@ -1024,6 +1024,12 @@ describe("sample data: every client method", () => {
         decision: { action: "publish", revision: 1 },
         commandId: "table-1",
       }),
+    bulkDecide: (c) =>
+      c.bulkDecide({
+        action: "publish",
+        commandId: "table-bulk",
+        items: [{ reviewId: "rev-q-103", expectedRevision: 1 }],
+      }),
     moderateReviewMedia: (c) => c.moderateReviewMedia("rev-d-202", "media-202-1", "reject"),
     getModerationMediaPreviewUrl: async (c) =>
       c.getModerationMediaPreviewUrl("rev-q-104", "media-104-1"),
@@ -1034,10 +1040,19 @@ describe("sample data: every client method", () => {
         shownOnSite: true,
         emailed: false,
       }),
+    editReply: async (c) => {
+      const { id } = await c.postReply("rev-d-201", {
+        body: "Thanks for the review.",
+        shownOnSite: true,
+        emailed: false,
+      });
+      return c.editReply("rev-d-201", id, { body: "Thanks so much for the review." });
+    },
     listQaQueue: (c) => c.listQaQueue({ productId: "sku-walnut-tray", limit: 5, offset: 0 }),
     moderateQuestion: (c) => c.moderateQuestion("qa-2", "hidden"),
     answerQuestion: (c) =>
       c.answerQuestion("qa-3", { body: "Glad to help.", authorDisplayName: "Team" }),
+    updateQaAnswer: (c) => c.updateQaAnswer("ans-qa-3-buyer", { state: "hidden" }),
     setReviewAttributes: (c) => c.setReviewAttributes("rev-d-201", []),
     generateAiSummary: (c) => c.generateAiSummary("sku-walnut-tray"),
     draftAiReply: (c) => c.draftAiReply("rev-d-207"),

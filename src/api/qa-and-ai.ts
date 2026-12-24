@@ -262,6 +262,45 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
       }
     }
 
+    const answerMatch = /^\/v1\/admin\/qa\/answers\/([^/]+)$/.exec(pathname);
+    if (answerMatch) {
+      if (request.method !== "PATCH") return notFound();
+      const answerId = decodePathSegment(answerMatch[1] ?? "");
+      if (!answerId || !isUuid(answerId)) return notFound();
+      try {
+        const auth = await deps.authenticate(request);
+        if (!auth) return jsonResponse(401, { error: "unauthorized" });
+        const { tenantId, actor } = auth;
+        if (actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+        requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
+        const input = await readJsonBody(request);
+        if (!input) throw new ReviewError("invalid_command");
+        if (Object.keys(input).some((key) => key !== "body" && key !== "state")) {
+          throw new ReviewError("unknown_field");
+        }
+        if (
+          (input.body !== undefined && typeof input.body !== "string") ||
+          (input.state !== undefined && input.state !== "published" && input.state !== "hidden")
+        ) {
+          throw new ReviewError("invalid_command");
+        }
+        return jsonResponse(
+          200,
+          await qaAndAi.updateAnswer(
+            tenantId,
+            answerId,
+            {
+              ...(input.body !== undefined ? { body: input.body } : {}),
+              ...(input.state !== undefined ? { state: input.state } : {}),
+            },
+            actor,
+          ),
+        );
+      } catch (error) {
+        return reviewErrorResponse(error);
+      }
+    }
+
     const match =
       /^\/v1\/admin\/(qa\/questions|reviews|ai\/products|ai\/reviews)\/([^/]+)\/([^/]+)$/.exec(
         pathname,

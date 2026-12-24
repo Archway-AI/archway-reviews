@@ -86,7 +86,7 @@ const FORWARDED_REQUEST_HEADERS = [
   "idempotency-key",
   "if-match",
 ] as const;
-const PROXY_METHODS = new Set(["GET", "POST", "PUT", "DELETE"]);
+const PROXY_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 const APP_BRIDGE_SRC = "https://cdn.shopify.com/shopifycloud/app-bridge.js";
 const FRAME_ANCESTOR = /^(?:https:\/\/(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?|'self')$/;
 export const DEFAULT_TRUSTED_MOUNT_PREFIX = "/modules/reviews";

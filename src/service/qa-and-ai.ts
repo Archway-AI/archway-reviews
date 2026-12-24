@@ -279,6 +279,51 @@ export function createQaAndAiService({
       }
       return created;
     },
+    async updateAnswer(
+      tenant: string,
+      id: string,
+      patch: { body?: string; state?: "published" | "hidden" },
+      actor: Actor,
+    ) {
+      person(actor);
+      checkId(id);
+      if (patch.body === undefined && patch.state === undefined) {
+        throw new ReviewError("invalid_command");
+      }
+      if (patch.state !== undefined && patch.state !== "published" && patch.state !== "hidden") {
+        throw new ReviewError("invalid_command");
+      }
+      const { before, updated } = await run(tenant, async (db) => {
+        const current = await store.lockAnswer(db, tenant, id);
+        if (current.state === "erased") throw new ReviewError("not_found");
+        let body: string | undefined;
+        if (patch.body !== undefined) {
+          if (current.authorKind !== "merchant") {
+            throw new ReviewError("illegal_transition", { reason: "answer_body_not_editable" });
+          }
+          body = validateAnswerBody(patch.body, "merchant", actor);
+        }
+        return {
+          before: current.state,
+          updated: await store.updateAnswer(db, tenant, id, {
+            ...(body !== undefined ? { body } : {}),
+            ...(patch.state !== undefined ? { state: patch.state } : {}),
+          }),
+        };
+      });
+      if (onQaEvent && before !== "published" && updated.state === "published") {
+        await Promise.resolve(
+          onQaEvent({
+            kind: "answer.published",
+            tenantId: tenant,
+            questionId: updated.questionId,
+            answerId: updated.id,
+            authorKind: updated.authorKind,
+          }),
+        ).catch(() => {});
+      }
+      return updated;
+    },
     async listPublishedQa(
       tenant: string,
       product: string,

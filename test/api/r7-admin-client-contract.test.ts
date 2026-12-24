@@ -298,6 +298,42 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     await same(client.draftAiReply(ids.published));
   });
 
+  it("W0d decodes bulk decide, reply edits and Q&A answer updates", async () => {
+    const reviewId = await submit("cup", "Solid cup for a fair price.");
+    const bulk = await same(
+      client.bulkDecide({
+        action: "publish",
+        commandId: randomUUID(),
+        items: [{ reviewId, expectedRevision: 1 }],
+      }),
+    );
+    expect(bulk).toMatchObject({ succeeded: [{ reviewId }], failed: [] });
+    const posted = await client.postReply(reviewId, {
+      body: "Thanks for the review.",
+      shownOnSite: true,
+      emailed: false,
+    });
+    const edited = await same(
+      client.editReply(reviewId, posted.id, { body: "Thanks so much for the review." }),
+    );
+    expect(edited).toMatchObject({ id: posted.id, body: "Thanks so much for the review." });
+    expect(edited.editedAt).toBeInstanceOf(Date);
+
+    const { id: questionId } = await deps.qaAndAi.submitQuestion(tenantId, {
+      productId: "cup",
+      body: "Can it go in the microwave?",
+    });
+    await client.moderateQuestion(questionId, "published");
+    const answer = await client.answerQuestion(questionId, { body: "Yes, it can." });
+    const listed = await same(client.listQaQueue({ state: "published", productId: "cup" }));
+    expect(listed.find((question) => question.id === questionId)).toMatchObject({
+      answerCount: 1,
+      answers: [{ id: answer.id, questionId, authorKind: "merchant", state: "published" }],
+    });
+    const hidden = await same(client.updateQaAnswer(answer.id, { state: "hidden" }));
+    expect(hidden).toMatchObject({ id: answer.id, state: "hidden" });
+  });
+
   it("decodes incentives and outbound webhooks", async () => {
     await same(
       client.updateIncentiveProgram({

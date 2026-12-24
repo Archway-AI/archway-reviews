@@ -4,8 +4,9 @@ import { lintMerchantReply } from "../../../../../../src/domain/reply-lint.ts";
 import type { AdminAiSummary, AdminQaQuestion } from "../../../client.ts";
 import { useAction, useResource, useStudio } from "../../runtime.tsx";
 import { Empty, Field, inputClass, ResourceView, SectionCard, useStoreTime } from "../../ui.tsx";
-import { LINT_COPY } from "./DrawerSections.tsx";
+import { LINT_COPY } from "./content-errors.ts";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
+import { AnswerList } from "./QaAnswers.tsx";
 
 export type QaFilter = AdminQaQuestion["state"] | "all";
 
@@ -122,7 +123,7 @@ export function QuestionList(props: {
   readonly formatTime: (at: Date | string | null | undefined) => string;
   readonly pending?: boolean;
   readonly onModerate?: (question: AdminQaQuestion, state: "published" | "hidden") => void;
-  readonly renderAnswer?: (question: AdminQaQuestion) => React.ReactNode;
+  readonly renderAnswers?: (question: AdminQaQuestion) => React.ReactNode;
 }) {
   if (props.questions.length === 0)
     return (
@@ -171,7 +172,7 @@ export function QuestionList(props: {
               </Button>
             ) : null}
           </div>
-          {question.state === "published" ? props.renderAnswer?.(question) : null}
+          {props.renderAnswers?.(question)}
         </li>
       ))}
     </ul>
@@ -377,7 +378,14 @@ export function QaTab() {
                 formatTime={formatTime}
                 pending={moderate.disabled}
                 onModerate={(question, state) => void moderate.run(question, state)}
-                renderAnswer={(question) => <MerchantAnswerComposer question={question} />}
+                renderAnswers={(question) => (
+                  <>
+                    <AnswerList question={question} />
+                    {question.state === "published" ? (
+                      <MerchantAnswerComposer question={question} />
+                    ) : null}
+                  </>
+                )}
               />
               <QaPagination
                 offset={offset}

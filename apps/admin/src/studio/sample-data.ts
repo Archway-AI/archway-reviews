@@ -80,6 +80,8 @@ import {
   checkEvidence,
   type Evidence,
   MIN_NOTE_CHARS,
+  REASON_INFO,
+  REJECTION_REASONS,
   type RejectionReason,
 } from "../../../../src/domain/reasons.ts";
 import { lintMerchantReply } from "../../../../src/domain/reply-lint.ts";
@@ -117,6 +119,8 @@ import {
   type AdminAiSummary,
   type AdminAuditEntry,
   type AdminBillingSnapshot,
+  type AdminBulkDecideInput,
+  type AdminBulkDecideResult,
   type AdminBillingSubscription,
   type AdminConfigApplyInput,
   type AdminConfigApplyReceipt,
@@ -139,7 +143,9 @@ import {
   type AdminOutboundWebhookEndpoint,
   type AdminProductGroupShare,
   type AdminQaAnswer,
+  type AdminQaListedAnswer,
   type AdminQaQuestion,
+  type AdminReply,
   type AdminReviewAttribute,
   type AdminReviewReplyPage,
   type AdminSetupStatus,
@@ -312,7 +318,7 @@ interface ProductGroupRecord {
 
 interface QuestionRecord {
   question: AdminQaQuestion;
-  answers: AdminQaAnswer[];
+  answers: AdminQaListedAnswer[];
 }
 
 type SampleAlert = Omit<AdminModerationAlert, "active">;
@@ -1082,6 +1088,7 @@ function seedQuestions(state: State, now: Date): void {
     readonly state: AdminQaQuestion["state"];
     readonly ageHours: number;
     readonly answer?: string;
+    readonly buyerAnswer?: string;
   }[] = [
     {
       id: "qa-1",
@@ -1107,6 +1114,7 @@ function seedQuestions(state: State, now: Date): void {
       state: "published",
       ageHours: 200,
       answer: "Yes. The glaze is microwave and dishwasher safe.",
+      buyerAnswer: "I heat mine in the microwave every morning. No cracks after a year.",
     },
     {
       id: "qa-4",
@@ -1139,18 +1147,34 @@ function seedQuestions(state: State, now: Date): void {
         submittedAt,
         publishedAt: published ? new Date(submittedAt.getTime() + 2 * HOUR_MS) : null,
       },
-      answers:
-        row.answer === undefined
+      answers: [
+        ...(row.answer === undefined
           ? []
           : [
               {
                 id: `ans-${row.id}`,
-                authorKind: "merchant",
+                questionId: row.id,
+                authorKind: "merchant" as const,
                 authorDisplayName: "Fieldwork Goods",
                 body: row.answer,
+                state: "published" as const,
                 createdAt: new Date(submittedAt.getTime() + 4 * HOUR_MS),
               },
-            ],
+            ]),
+        ...(row.buyerAnswer === undefined
+          ? []
+          : [
+              {
+                id: `ans-${row.id}-buyer`,
+                questionId: row.id,
+                authorKind: "verified_buyer" as const,
+                authorDisplayName: "Morgan K.",
+                body: row.buyerAnswer,
+                state: "published" as const,
+                createdAt: new Date(submittedAt.getTime() + 30 * HOUR_MS),
+              },
+            ]),
+      ],
     });
   }
 }
@@ -1779,6 +1803,114 @@ function decideReview(
   return out(record);
 }
 
+const MAX_BULK_ITEMS = 50;
+const BULK_FAILURE_COPY: Readonly<Record<string, string>> = {
+  not_found: "The review was not found.",
+  stale_revision: "The review changed after it was read. Read it again before deciding.",
+  illegal_transition: "The review is not in a state this action applies to.",
+  evidence_required: "No open or upheld flag of a check this reason accepts is on the review.",
+};
+
+/** The pending revision's flag of a check the reason accepts: an upheld one first, then an open one. */
+function bulkFlagId(
+  state: State,
+  item: AdminBulkDecideInput["items"][number],
+  reason: RejectionReason,
+): string {
+  const pending = moderationItem(requireReview(state, item.reviewId))?.review.pending;
+  if (pending?.n !== item.expectedRevision) return fail(409, "stale_revision");
+  const usable = pending.flags.filter(
+    (flag) => REASON_INFO[reason].flagChecks.includes(flag.check) && flag.status !== "cleared",
+  );
+  return (
+    (usable.find((flag) => flag.status === "upheld") ?? usable[0])?.id ??
+    fail(422, "evidence_required")
+  );
+}
+
+function bulkDecide(ctx: Ctx, input: AdminBulkDecideInput): AdminBulkDecideResult {
+  const ids = new Set(input.items.map((item) => item.reviewId));
+  if (
+    input.items.length < 1 ||
+    input.items.length > MAX_BULK_ITEMS ||
+    ids.size !== input.items.length
+  )
+    fail(400, "invalid_command", { field: "items", min: 1, max: MAX_BULK_ITEMS });
+  if (input.action === "reject" && !REASON_INFO[input.reason].bulk) {
+    fail(400, "reason_not_bulk_allowed", {
+      reason: input.reason,
+      bulkReasons: REJECTION_REASONS.filter((reason) => REASON_INFO[reason].bulk),
+    });
+  }
+  const succeeded: AdminBulkDecideResult["succeeded"][number][] = [];
+  const failed: AdminBulkDecideResult["failed"][number][] = [];
+  for (const item of input.items) {
+    try {
+      const revision = item.expectedRevision;
+      const decision =
+        input.action === "publish"
+          ? { action: "publish", revision }
+          : {
+              action: "reject",
+              revision,
+              reason: input.reason,
+              evidence: {
+                kind: "flag",
+                flagId:
+                  ("evidence" in item ? item.evidence?.flagId : undefined) ??
+                  bulkFlagId(ctx.state, item, input.reason),
+              },
+            };
+      const commandId = `${input.commandId}:${item.reviewId}`;
+      succeeded.push({
+        reviewId: item.reviewId,
+        decision: decideReview(ctx, item.reviewId, { decision, commandId }),
+      });
+    } catch (error) {
+      const code = error instanceof ReviewsAdminApiError ? error.code : "internal_error";
+      failed.push({
+        reviewId: item.reviewId,
+        code,
+        message: BULK_FAILURE_COPY[code] ?? "The decision could not be recorded.",
+      });
+    }
+  }
+  return { succeeded, failed };
+}
+
+/** Refuses text the reply rules block, with the live server's error shape. */
+function refuseLintHits(body: string, leadOverride: boolean | undefined): void {
+  const lint = lintMerchantReply(body);
+  if (!lint.clean && leadOverride !== true) {
+    fail(422, "invalid_content", { reason: "reply_lint_blocked", hits: lint.hits });
+  }
+}
+
+function editReply(
+  ctx: Ctx,
+  reviewId: string,
+  replyId: string,
+  input: Parameters<ReviewsAdminClient["editReply"]>[2],
+): AdminReply {
+  const review = requireDecided(ctx.state, reviewId);
+  const index = review.replies.findIndex((reply) => reply.id === replyId);
+  const current = review.replies[index] ?? fail(404, "not_found");
+  if (current.emailed) fail(409, "command_conflict", { reason: "reply_emailed_immutable" });
+  const body = cleanBody(input.body, 2000);
+  refuseLintHits(body, input.leadOverride);
+  review.replies[index] = { ...current, body };
+  return {
+    id: current.id,
+    reviewId,
+    shownOnSite: current.shownOnSite,
+    emailed: current.emailed,
+    body,
+    authorId: "person-sample-owner",
+    postedAt: current.createdAt,
+    editedAt: ctx.now(),
+  };
+}
+
 const PREVIEW_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180">' +
   '<rect width="240" height="180" fill="#e7e2d9"/><circle cx="120" cy="78" r="34" fill="#b8a98f"/>' +
@@ -1957,15 +2089,45 @@ function answerQuestion(
   if (entry.question.state === "hidden") fail(409, "illegal_transition");
   const body = cleanBody(input.body, 2000);
   assertReplyAllowed(body, input.leadOverride);
-  const answer: AdminQaAnswer = {
+  const answer: AdminQaListedAnswer = {
     id: nextId(ctx.state, "ans"),
+    questionId,
     authorKind: "merchant",
     authorDisplayName: input.authorDisplayName?.trim() || "Fieldwork Goods",
     body,
+    state: "published",
     createdAt: ctx.now(),
   };
   entry.answers.push(answer);
-  return out(answer);
+  const { id, authorKind, authorDisplayName, createdAt } = answer;
+  return out({ id, authorKind, authorDisplayName, body, createdAt } satisfies AdminQaAnswer);
+}
+
+function updateAnswer(
+  ctx: Ctx,
+  answerId: string,
+  patch: Parameters<ReviewsAdminClient["updateQaAnswer"]>[1],
+): AdminQaListedAnswer {
+  if (patch.body === undefined && patch.state === undefined) fail(400, "invalid_command");
+  if (patch.state !== undefined && patch.state !== "published" && patch.state !== "hidden")
+    fail(400, "invalid_command");
+  for (const entry of ctx.state.questions.values()) {
+    const index = entry.answers.findIndex((answer) => answer.id === answerId);
+    const current = entry.answers[index];
+    if (current === undefined) continue;
+    if (current.state === "erased") fail(404, "not_found");
+    let body = current.body;
+    if (patch.body !== undefined) {
+      if (current.authorKind !== "merchant")
+        fail(409, "illegal_transition", { reason: "answer_body_not_editable" });
+      body = cleanBody(patch.body, 2000);
+      refuseLintHits(body, undefined);
+    }
+    const updated: AdminQaListedAnswer = { ...current, body, state: patch.state ?? current.state };
+    entry.answers[index] = updated;
+    return out(updated);
+  }
+  return fail(404, "not_found");
 }
 
 function updateProgram(ctx: Ctx, input: AdminIncentiveProgramInput): AdminIncentiveProgram {
@@ -5566,6 +5728,9 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
   return { items: matches.slice(offset, offset + limit), total: matches.length, limit, offset };
 }
 
+/** Mirrors MAX_ADMIN_ANSWERS_PER_QUESTION in src/store/qa-and-ai.ts. */
+const MAX_LISTED_ANSWERS = 5;
+
 function listQuestions(
   state: State,
   options: Parameters<ReviewsAdminClient["listQaQueue"]>[0],
@@ -5574,7 +5739,11 @@ function listQuestions(
   const offset = readOffset(options?.offset);
   return out(
     [...state.questions.values()]
-      .map((entry) => entry.question)
+      .map(({ question, answers }) => ({
+        ...question,
+        answers: answers.slice(0, MAX_LISTED_ANSWERS),
+        answerCount: answers.length,
+      }))
       .filter((question) =>
         options?.state === "all" ? true : question.state === (options?.state ?? "pending"),
       )
@@ -5825,6 +5994,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async decideReview(reviewId, input) {
       return decideReview(ctx, reviewId, input);
     },
+    async bulkDecide(input) {
+      return bulkDecide(ctx, input);
+    },
     async moderateReviewMedia(reviewId, mediaId, action) {
       return moderateMedia(state, reviewId, mediaId, action);
     },
@@ -5838,6 +6010,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async postReply(reviewId, input) {
       return postReply(ctx, reviewId, input);
     },
+    async editReply(reviewId, replyId, input) {
+      return editReply(ctx, reviewId, replyId, input);
+    },
     async listQaQueue(options) {
       return listQuestions(state, options);
     },
@@ -5846,6 +6021,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async answerQuestion(questionId, input) {
       return answerQuestion(ctx, questionId, input);
+    },
+    async updateQaAnswer(answerId, patch) {
+      return updateAnswer(ctx, answerId, patch);
     },
     async setReviewAttributes(reviewId, attributes) {
       return out(setAttributes(state, reviewId, attributes));

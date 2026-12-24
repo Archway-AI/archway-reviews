@@ -373,12 +373,14 @@ describe("CroView", () => {
     }),
   ];
 
-  it("groups static blocks under the three checkout slots", () => {
+  it("groups static blocks under all five checkout slots", () => {
     const groups = groupBlocksBySlot(blocks);
     expect(groups.map((g) => [g.slot, g.blocks.length])).toEqual([
       ["before_express_checkout", 1],
       ["after_order_summary", 1],
       ["before_pay_button", 2],
+      ["thank_you_after_details", 0],
+      ["order_status_after_details", 0],
     ]);
     const html = renderToStaticMarkup(
       <StudioProvider
@@ -392,7 +394,7 @@ describe("CroView", () => {
         <CroView />
       </StudioProvider>,
     );
-    expect(count(html, "data-checkout-slot=")).toBe(3);
+    expect(count(html, "data-checkout-slot=")).toBe(5);
     expect(count(html, "data-checkout-block=")).toBe(4);
     expect(html).toContain("Above the pay button");
     expect(html).toContain("archway-checkout-social-proof");
@@ -404,7 +406,11 @@ describe("CroView", () => {
     const html = renderToStaticMarkup(
       <StudioProvider
         runtime={runtime("cro", "experiments")}
-        preload={new Map<string, unknown>([["listExperiments", []]])}
+        preload={
+          new Map<string, unknown>([
+            ["exportProfile", exported({ checkoutCro: { blocks: [], experiments: [] } })],
+          ])
+        }
       >
         <CroView />
       </StudioProvider>,
