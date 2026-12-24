@@ -100,6 +100,7 @@ import {
   createShadowSyndicationTransport,
   createShadowWebhookTransport,
 } from "../service/shadow-fence.ts";
+import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
 import { createSetupStatusService } from "../service/setup-status.ts";
@@ -961,11 +962,50 @@ export function composeReviewsApp(
         ...(videoWebhookSecrets ? { webhookSecrets: videoWebhookSecrets } : {}),
       })
     : undefined;
+  const loadWidgetPayload = async (input: {
+    readonly tenantId: string;
+    readonly productId: string;
+  }) => {
+    const { rows } = await pool.query<{ public_key: string }>(
+      "select public_key from tenant where id = $1",
+      [input.tenantId],
+    );
+    const publicKey = rows[0]?.public_key;
+    if (!publicKey) throw new Error("Missing tenant public key for widget");
+    const reads = createPublicReads(pool, { videoProcessorConfigured: Boolean(videoProcessing) });
+    return reads.productPage(input.tenantId, input.productId, {
+      mediaUrlFor: (id) =>
+        `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(id)}`,
+    });
+  };
+  const shellRatings =
+    config.shopifyShellUrl && config.shopifyShellSecret
+      ? createShellRatingAdapter({
+          appOrigin: config.shopifyShellUrl,
+          secret: config.shopifyShellSecret,
+          now: () => clock.now(),
+          loadWidgetPayload,
+          resolveShop: (tenantId) =>
+            withTenantTransaction(pool, tenantId, async (db) => {
+              // The deployment is `default` until the app links the store by its shop ID.
+              const { rows } = await db.query<{ shopDomain: string; shopId: string }>(
+                `select shop_domain as "shopDomain", deployment as "shopId" from host_install
+                 where tenant_id = $1 and host = 'shopify' and deployment ~ '^[0-9]+$'
+                   and install_state = 'installed' and uninstalled_at is null
+                 limit 1`,
+                [tenantId],
+              );
+              return rows[0] ?? null;
+            }),
+        })
+      : undefined;
   // Must match what `configuredRatingSync` below can deliver. An injected sync may deliver any kind,
   // so with one every open job blocks an erasure.
-  const uncarriedFor = (host: "shopify" | "commerce") => {
+  const uncarriedFor = (host: "shopify" | "commerce", tenantId: string) => {
     if (shadowMode) return [] as OutboxKind[];
-    const writesMetafields = host === "shopify" && Boolean(shopify);
+    // A store that refuses the write would otherwise keep a shopper's deletion waiting for good.
+    const writesMetafields =
+      host === "shopify" && (shellRatings ? !shellRatings.isRefused(tenantId) : Boolean(shopify));
     const carried: Record<OutboxKind, boolean> = {
       sync_rating: writesMetafields,
       rewrite_widget_metafield: writesMetafields,
@@ -976,14 +1016,7 @@ export function composeReviewsApp(
   };
   const core = createReviewCore({
     ...common,
-    ...(adapters.ratingSync
-      ? {}
-      : {
-          uncarriedOutboxKinds: {
-            shopify: uncarriedFor("shopify"),
-            commerce: uncarriedFor("commerce"),
-          },
-        }),
+    ...(adapters.ratingSync ? {} : { uncarriedOutboxKinds: uncarriedFor }),
     deleteMediaBlob: storage.deleteMediaBlob,
     onModerationAlertInTx: async (db, tenantId, alert) => {
       await outboundWebhooks.enqueueEventInTx(db, tenantId, {
@@ -1263,26 +1296,16 @@ export function composeReviewsApp(
       });
     }
     const { cdnPurge, storefrontRevalidate, shopifyApiVersion } = config;
-    if (!shopify && !cdnPurge && !storefrontRevalidate) return undefined;
-    const reads = createPublicReads(pool, { videoProcessorConfigured: Boolean(videoProcessing) });
-    const host = shopify
-      ? createHostGraphqlRatingAdapter({
-          resolveShopSession,
-          apiVersion: shopifyApiVersion,
-          async loadWidgetPayload({ tenantId, productId }) {
-            const { rows } = await pool.query<{ public_key: string }>(
-              "select public_key from tenant where id = $1",
-              [tenantId],
-            );
-            const publicKey = rows[0]?.public_key;
-            if (!publicKey) throw new Error("Missing tenant public key for widget");
-            return reads.productPage(tenantId, productId, {
-              mediaUrlFor: (id) =>
-                `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(id)}`,
-            });
-          },
-        })
-      : undefined;
+    if (!shopify && !shellRatings && !cdnPurge && !storefrontRevalidate) return undefined;
+    const host =
+      shellRatings ??
+      (shopify
+        ? createHostGraphqlRatingAdapter({
+            resolveShopSession,
+            apiVersion: shopifyApiVersion,
+            loadWidgetPayload,
+          })
+        : undefined);
     const storefront = storefrontRevalidate
       ? createStorefrontRevalidationAdapter({
           resolveTarget: async () => storefrontRevalidate,
