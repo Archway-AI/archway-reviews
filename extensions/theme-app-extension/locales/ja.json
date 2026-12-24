@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "お客様のレビュー",
+    "count": {
+      "one": "{{ count }}件のレビュー",
+      "other": "{{ count }}件のレビュー"
+    },
+    "average": "{{ average }} / 5",
+    "empty": "レビューはまだありません。",
+    "stars_label": "5つ星中{{ rating }}",
+    "anonymous": "匿名",
+    "verified_buyer": "購入確認済み",
+    "incentivized": "インセンティブを受けたレビュー",
+    "video": "動画",
+    "photo_alt": "お客様のレビュー写真",
+    "histogram": {
+      "heading": "評価の内訳",
+      "stars": {
+        "one": "{{ count }}つ星",
+        "other": "{{ count }}つ星"
+      }
+    },
+    "ai_summary": {
+      "heading": "AIによるレビューの要約",
+      "basis": {
+        "one": "{{ count }}件のレビュー · {{ low }}–{{ high }}★",
+        "other": "{{ count }}件のレビュー · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "好意的なテーマ",
+      "critical_themes": "批判的なテーマ",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "購入者の属性",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "質問と回答",
+      "merchant": "販売者"
+    },
+    "translation": {
+      "translated_from": "{{ language }}から翻訳",
+      "view_original": "原文を表示",
+      "machine_translated": "AIによる機械翻訳"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ scale }}つ星中{{ rating }}",
+    "no_reviews": "レビューはまだありません"
+  }
+}

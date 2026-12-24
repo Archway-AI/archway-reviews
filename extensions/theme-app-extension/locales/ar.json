@@ -1,0 +1,63 @@
+{
+  "reviews": {
+    "heading": "تقييمات العملاء",
+    "count": {
+      "zero": "{{ count }} تقييم",
+      "one": "تقييم واحد",
+      "two": "تقييمان",
+      "few": "{{ count }} تقييمات",
+      "many": "{{ count }} تقييمًا",
+      "other": "{{ count }} تقييم"
+    },
+    "average": "{{ average }} من 5",
+    "empty": "لا توجد تقييمات بعد.",
+    "stars_label": "{{ rating }} من 5 نجوم",
+    "anonymous": "مجهول",
+    "verified_buyer": "مشترٍ موثّق",
+    "incentivized": "تقييم مقابل حافز",
+    "video": "فيديو",
+    "photo_alt": "صورة من تقييم العميل",
+    "histogram": {
+      "heading": "توزيع التقييمات",
+      "stars": {
+        "zero": "{{ count }} نجمة",
+        "one": "نجمة واحدة",
+        "two": "نجمتان",
+        "few": "{{ count }} نجوم",
+        "many": "{{ count }} نجمة",
+        "other": "{{ count }} نجمة"
+      }
+    },
+    "ai_summary": {
+      "heading": "ملخص التقييمات بالذكاء الاصطناعي",
+      "basis": {
+        "zero": "{{ count }} تقييم · {{ low }}–{{ high }}★",
+        "one": "تقييم واحد · {{ low }}–{{ high }}★",
+        "two": "تقييمان · {{ low }}–{{ high }}★",
+        "few": "{{ count }} تقييمات · {{ low }}–{{ high }}★",
+        "many": "{{ count }} تقييمًا · {{ low }}–{{ high }}★",
+        "other": "{{ count }} تقييم · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "المواضيع الإيجابية",
+      "critical_themes": "المواضيع السلبية",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "سمات المشترين",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "الأسئلة والأجوبة",
+      "merchant": "التاجر"
+    },
+    "translation": {
+      "translated_from": "تُرجم من {{ language }}",
+      "view_original": "عرض النص الأصلي",
+      "machine_translated": "ترجمة آلية بالذكاء الاصطناعي"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} من {{ scale }} نجوم",
+    "no_reviews": "لا توجد تقييمات بعد"
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "顾客评价",
+    "count": {
+      "one": "{{ count }} 条评价",
+      "other": "{{ count }} 条评价"
+    },
+    "average": "{{ average }} / 5",
+    "empty": "暂无评价。",
+    "stars_label": "满分 5 星，{{ rating }} 星",
+    "anonymous": "匿名",
+    "verified_buyer": "已验证买家",
+    "incentivized": "获得激励的评价",
+    "video": "视频",
+    "photo_alt": "买家评价图片",
+    "histogram": {
+      "heading": "评分分布",
+      "stars": {
+        "one": "{{ count }} 星",
+        "other": "{{ count }} 星"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI 评价摘要",
+      "basis": {
+        "one": "{{ count }} 条评价 · {{ low }}–{{ high }}★",
+        "other": "{{ count }} 条评价 · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "正面主题",
+      "critical_themes": "负面主题",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "买家属性",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "问答",
+      "merchant": "商家"
+    },
+    "translation": {
+      "translated_from": "译自{{ language }}",
+      "view_original": "查看原文",
+      "machine_translated": "由 AI 机器翻译"
+    }
+  },
+  "star_rating": {
+    "stars_label": "满分 {{ scale }} 星，{{ rating }} 星",
+    "no_reviews": "暂无评价"
+  }
+}

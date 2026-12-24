@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "Reseñas de clientes",
+    "count": {
+      "one": "{{ count }} reseña",
+      "other": "{{ count }} reseñas"
+    },
+    "average": "{{ average }} de 5",
+    "empty": "Aún no hay reseñas.",
+    "stars_label": "{{ rating }} de 5 estrellas",
+    "anonymous": "Anónimo",
+    "verified_buyer": "Comprador verificado",
+    "incentivized": "Reseña con incentivo",
+    "video": "Vídeo",
+    "photo_alt": "Foto de la reseña del cliente",
+    "histogram": {
+      "heading": "Desglose de valoraciones",
+      "stars": {
+        "one": "{{ count }} estrella",
+        "other": "{{ count }} estrellas"
+      }
+    },
+    "ai_summary": {
+      "heading": "Resumen de reseñas con IA",
+      "basis": {
+        "one": "{{ count }} reseña · {{ low }}–{{ high }}★",
+        "other": "{{ count }} reseñas · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Temas positivos",
+      "critical_themes": "Temas críticos",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Atributos de los compradores",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Preguntas y respuestas",
+      "merchant": "Vendedor"
+    },
+    "translation": {
+      "translated_from": "Traducido del {{ language }}",
+      "view_original": "Ver original",
+      "machine_translated": "Traducido automáticamente por IA"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} de {{ scale }} estrellas",
+    "no_reviews": "Aún no hay reseñas"
+  }
+}

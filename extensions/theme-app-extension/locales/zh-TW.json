@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "顧客評價",
+    "count": {
+      "one": "{{ count }} 則評價",
+      "other": "{{ count }} 則評價"
+    },
+    "average": "{{ average }} / 5",
+    "empty": "尚無評價。",
+    "stars_label": "滿分 5 星，{{ rating }} 星",
+    "anonymous": "匿名",
+    "verified_buyer": "已驗證買家",
+    "incentivized": "獲得獎勵的評價",
+    "video": "影片",
+    "photo_alt": "買家評價圖片",
+    "histogram": {
+      "heading": "評分分布",
+      "stars": {
+        "one": "{{ count }} 星",
+        "other": "{{ count }} 星"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI 評價摘要",
+      "basis": {
+        "one": "{{ count }} 則評價 · {{ low }}–{{ high }}★",
+        "other": "{{ count }} 則評價 · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "正面主題",
+      "critical_themes": "負面主題",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "買家屬性",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "問答",
+      "merchant": "商家"
+    },
+    "translation": {
+      "translated_from": "譯自{{ language }}",
+      "view_original": "查看原文",
+      "machine_translated": "由 AI 機器翻譯"
+    }
+  },
+  "star_rating": {
+    "stars_label": "滿分 {{ scale }} 星，{{ rating }} 星",
+    "no_reviews": "尚無評價"
+  }
+}

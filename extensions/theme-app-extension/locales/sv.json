@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "Kundrecensioner",
+    "count": {
+      "one": "{{ count }} recension",
+      "other": "{{ count }} recensioner"
+    },
+    "average": "{{ average }} av 5",
+    "empty": "Inga recensioner än.",
+    "stars_label": "{{ rating }} av 5 stjärnor",
+    "anonymous": "Anonym",
+    "verified_buyer": "Verifierad köpare",
+    "incentivized": "Recension mot belöning",
+    "video": "Video",
+    "photo_alt": "Kundens recensionsbild",
+    "histogram": {
+      "heading": "Betygsfördelning",
+      "stars": {
+        "one": "{{ count }} stjärna",
+        "other": "{{ count }} stjärnor"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI-sammanfattning av recensioner",
+      "basis": {
+        "one": "{{ count }} recension · {{ low }}–{{ high }}★",
+        "other": "{{ count }} recensioner · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Positiva teman",
+      "critical_themes": "Kritiska teman",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Köparattribut",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Frågor och svar",
+      "merchant": "Säljare"
+    },
+    "translation": {
+      "translated_from": "Översatt från {{ language }}",
+      "view_original": "Visa original",
+      "machine_translated": "Maskinöversatt av AI"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} av {{ scale }} stjärnor",
+    "no_reviews": "Inga recensioner än"
+  }
+}

@@ -8,6 +8,8 @@
 {%- capture star_style -%}
   {%- if block.settings.star_color != blank and block.settings.star_color.alpha != 0 -%}--archway-star-color: {{ block.settings.star_color | escape }};{%- endif -%}
 {%- endcapture -%}
+{%- assign ui_primary = request.locale.iso_code | slice: 0, 2 | downcase -%}
+{%- capture ui_attrs -%}lang="{{ request.locale.iso_code | escape }}"{% if ui_primary == 'ar' or ui_primary == 'he' %} dir="rtl"{% endif -%}{%- endcapture -%}
 {%- assign hide_empty = false -%}
 {%- if block.settings.hide_when_empty != false and request.design_mode != true -%}{%- assign hide_empty = true -%}{%- endif -%}
 {% if rating_count > 0 and rating_obj %}
@@ -15,7 +17,7 @@
   {% assign filled_stars = rating_obj.rating | round %}
   {%- assign label_rating = rating_obj.rating | plus: 0 -%}
   {%- assign label_scale = rating_obj.scale_max | default: 5 | plus: 0 -%}
-  <div class="archway-star-rating" data-rating="{{ rating_obj.rating | escape }}" data-count="{{ rating_count | escape }}" style="{{ star_style }}" {{ block.shopify_attributes }}>
+  <div class="archway-star-rating" data-rating="{{ rating_obj.rating | escape }}" data-count="{{ rating_count | escape }}" style="{{ star_style }}" {{ ui_attrs }} {{ block.shopify_attributes }}>
     <span class="archway-stars" aria-label="{{ 'star_rating.stars_label' | t: rating: label_rating, scale: label_scale }}">
       {%- for star in (1..scale_max) -%}
         {%- if star <= filled_stars -%}★{%- else -%}☆{%- endif -%}
@@ -25,7 +27,7 @@
     {% if block.settings.show_count != false %}<span class="archway-rating-count">({{ 'reviews.count' | t: count: rating_count }})</span>{% endif %}
   </div>
 {% elsif hide_empty == false %}
-  <div class="archway-star-rating" data-count="0" style="{{ star_style }}" {{ block.shopify_attributes }}>
+  <div class="archway-star-rating" data-count="0" style="{{ star_style }}" {{ ui_attrs }} {{ block.shopify_attributes }}>
     <span class="archway-rating-count">{{ 'star_rating.no_reviews' | t }}</span>
   </div>
 {% endif %}

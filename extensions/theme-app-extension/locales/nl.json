@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "Klantbeoordelingen",
+    "count": {
+      "one": "{{ count }} beoordeling",
+      "other": "{{ count }} beoordelingen"
+    },
+    "average": "{{ average }} van de 5",
+    "empty": "Nog geen beoordelingen.",
+    "stars_label": "{{ rating }} van de 5 sterren",
+    "anonymous": "Anoniem",
+    "verified_buyer": "Geverifieerde koper",
+    "incentivized": "Beoordeling met tegenprestatie",
+    "video": "Video",
+    "photo_alt": "Foto bij klantbeoordeling",
+    "histogram": {
+      "heading": "Verdeling van beoordelingen",
+      "stars": {
+        "one": "{{ count }} ster",
+        "other": "{{ count }} sterren"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI-samenvatting van beoordelingen",
+      "basis": {
+        "one": "{{ count }} beoordeling · {{ low }}–{{ high }}★",
+        "other": "{{ count }} beoordelingen · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Positieve thema’s",
+      "critical_themes": "Kritische thema’s",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Kenmerken van kopers",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Vragen en antwoorden",
+      "merchant": "Verkoper"
+    },
+    "translation": {
+      "translated_from": "Vertaald uit het {{ language }}",
+      "view_original": "Origineel bekijken",
+      "machine_translated": "Automatisch vertaald door AI"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} van de {{ scale }} sterren",
+    "no_reviews": "Nog geen beoordelingen"
+  }
+}

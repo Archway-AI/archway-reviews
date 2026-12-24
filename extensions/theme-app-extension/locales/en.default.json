@@ -37,6 +37,11 @@
     "qa": {
       "heading": "Questions and answers",
       "merchant": "Merchant"
+    },
+    "translation": {
+      "translated_from": "Translated from {{ language }}",
+      "view_original": "View original",
+      "machine_translated": "Machine-translated by AI"
     }
   },
   "star_rating": {

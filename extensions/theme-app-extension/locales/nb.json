@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "Kundeanmeldelser",
+    "count": {
+      "one": "{{ count }} anmeldelse",
+      "other": "{{ count }} anmeldelser"
+    },
+    "average": "{{ average }} av 5",
+    "empty": "Ingen anmeldelser ennå.",
+    "stars_label": "{{ rating }} av 5 stjerner",
+    "anonymous": "Anonym",
+    "verified_buyer": "Verifisert kjøper",
+    "incentivized": "Anmeldelse mot belønning",
+    "video": "Video",
+    "photo_alt": "Kundens anmeldelsesbilde",
+    "histogram": {
+      "heading": "Fordeling av vurderinger",
+      "stars": {
+        "one": "{{ count }} stjerne",
+        "other": "{{ count }} stjerner"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI-oppsummering av anmeldelser",
+      "basis": {
+        "one": "{{ count }} anmeldelse · {{ low }}–{{ high }}★",
+        "other": "{{ count }} anmeldelser · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Positive temaer",
+      "critical_themes": "Kritiske temaer",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Kjøperegenskaper",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Spørsmål og svar",
+      "merchant": "Selger"
+    },
+    "translation": {
+      "translated_from": "Oversatt fra {{ language }}",
+      "view_original": "Se original",
+      "machine_translated": "Maskinoversatt av AI"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} av {{ scale }} stjerner",
+    "no_reviews": "Ingen anmeldelser ennå"
+  }
+}

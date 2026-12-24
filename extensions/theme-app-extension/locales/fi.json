@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "Asiakasarvostelut",
+    "count": {
+      "one": "{{ count }} arvostelu",
+      "other": "{{ count }} arvostelua"
+    },
+    "average": "{{ average }} / 5",
+    "empty": "Ei vielä arvosteluja.",
+    "stars_label": "{{ rating }} tähteä viidestä",
+    "anonymous": "Nimetön",
+    "verified_buyer": "Vahvistettu ostaja",
+    "incentivized": "Palkkiota vastaan annettu arvostelu",
+    "video": "Video",
+    "photo_alt": "Asiakkaan arvostelukuva",
+    "histogram": {
+      "heading": "Arvosanojen jakauma",
+      "stars": {
+        "one": "{{ count }} tähti",
+        "other": "{{ count }} tähteä"
+      }
+    },
+    "ai_summary": {
+      "heading": "Tekoälyn tekemä yhteenveto arvosteluista",
+      "basis": {
+        "one": "{{ count }} arvostelu · {{ low }}–{{ high }}★",
+        "other": "{{ count }} arvostelua · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Myönteiset teemat",
+      "critical_themes": "Kriittiset teemat",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Ostajien ominaisuudet",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Kysymykset ja vastaukset",
+      "merchant": "Myyjä"
+    },
+    "translation": {
+      "translated_from": "Käännetty (alkuperäinen kieli: {{ language }})",
+      "view_original": "Näytä alkuperäinen",
+      "machine_translated": "Tekoälyn konekääntämä"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} / {{ scale }} tähteä",
+    "no_reviews": "Ei vielä arvosteluja"
+  }
+}
