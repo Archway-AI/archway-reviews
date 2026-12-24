@@ -80,6 +80,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     tabs: [
       { id: "setup", label: "Setup" },
       { id: "moderation", label: "Moderation" },
+      { id: "questions", label: "Custom questions" },
       { id: "integrations", label: "Integrations" },
       { id: "billing", label: "Billing" },
       { id: "config", label: "Config" },

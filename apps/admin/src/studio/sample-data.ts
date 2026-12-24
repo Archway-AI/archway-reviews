@@ -154,6 +154,10 @@ import {
   type AdminSyndicationDelivery,
   type AdminSyndicationTarget,
   type AdminSyndicationTargetInput,
+  type CustomQuestion,
+  type CustomQuestionInput,
+  type CustomQuestionKind,
+  type CustomQuestionPatch,
   type FeedTokenRotation,
   type ProfileApplyResult,
   type ReplyResult,
@@ -342,6 +346,7 @@ interface State {
   issuances: AdminIncentiveIssuance[];
   webhooks: AdminOutboundWebhookEndpoint[];
   webhookDeliveries: AdminOutboundWebhookDelivery[];
+  customQuestions: CustomQuestion[];
   billing: AdminBillingSnapshot;
   groups: Map<string, ProductGroupRecord>;
   outgoingShares: AdminProductGroupShare[];
@@ -680,6 +685,7 @@ function emptyState(now: Date): State {
     issuances: [],
     webhooks: [],
     webhookDeliveries: [],
+    customQuestions: [],
     billing: seedBilling(now),
     groups: new Map(),
     outgoingShares: [],
@@ -1312,6 +1318,55 @@ function seedCommerce(state: State, now: Date): void {
   ];
 }
 
+function seedCustomQuestions(state: State, now: Date): void {
+  const at = new Date(now.getTime() - 9 * DAY_MS);
+  const common = {
+    helpText: null,
+    required: false,
+    enabled: true,
+    scope: "store",
+    productIds: [],
+    createdAt: at,
+    updatedAt: at,
+  } as const;
+  state.customQuestions = [
+    {
+      ...common,
+      id: "cq-1",
+      kind: "scale_1_5",
+      attributeKey: "apparel-fit",
+      label: "Fit",
+      helpText: "How did it fit?",
+      sortOrder: 0,
+      lowLabel: "Runs Small",
+      midLabel: "True to Size",
+      highLabel: "Runs Large",
+    },
+    {
+      ...common,
+      id: "cq-2",
+      kind: "profile_attribute",
+      attributeKey: "skin-type",
+      label: "Skin type",
+      helpText: "What is your skin type?",
+      sortOrder: 1,
+      options: ["Oily", "Dry", "Combination", "Sensitive", "Normal"],
+      displayOnReviewCard: true,
+    },
+    {
+      ...common,
+      id: "cq-3",
+      kind: "multi_choice",
+      attributeKey: "usage",
+      label: "Usage",
+      helpText: "How do you use it?",
+      sortOrder: 2,
+      options: ["Daily", "Travel", "Gifting", "Work"],
+      maxSelections: 2,
+    },
+  ];
+}
+
 function createState(now: Date): State {
   const state = emptyState(now);
   for (const spec of REVIEW_SPECS) state.reviews.set(spec.id, seedReview(state, now, spec));
@@ -1324,6 +1379,7 @@ function createState(now: Date): State {
   ].toSorted((a, b) => b.triggeredAt.getTime() - a.triggeredAt.getTime());
   seedQuestions(state, now);
   seedCommerce(state, now);
+  seedCustomQuestions(state, now);
   const issue = (reviewId: string, ageHours: number): AdminIncentiveIssuance => ({
     id: nextId(state, "iss"),
     tenantId: SAMPLE_TENANT_ID,
@@ -2249,6 +2305,218 @@ function createWebhook(
   );
   ctx.state.webhooks.push(endpoint);
   return { endpoint: out(endpoint), signingSecret: `whsec_sample_${randomHex(16)}` };
+}
+
+const QUESTION_KEY = /^[a-z0-9][a-z0-9_-]{0,48}$/;
+const MAX_ENABLED_QUESTIONS = 25;
+const MAX_QUESTIONS = 100;
+const QUESTION_COMMON_FIELDS = [
+  "label",
+  "helpText",
+  "required",
+  "enabled",
+  "sortOrder",
+  "scope",
+  "productIds",
+] as const;
+const QUESTION_KIND_FIELDS: Readonly<Record<CustomQuestionKind, readonly string[]>> = {
+  scale_1_5: ["lowLabel", "midLabel", "highLabel"],
+  single_choice: ["options"],
+  multi_choice: ["options", "maxSelections"],
+  profile_attribute: ["options", "displayOnReviewCard"],
+};
+
+interface QuestionIssue {
+  readonly field: string;
+  readonly code: string;
+}
+
+function textIssue(value: unknown, field: string, min: number, max: number): QuestionIssue[] {
+  if (value === undefined) return [{ field, code: "required" }];
+  if (typeof value !== "string") return [{ field, code: "invalid_type" }];
+  if (value.trim().length < min) return [{ field, code: "too_short" }];
+  return value.length > max ? [{ field, code: "too_long" }] : [];
+}
+
+function optionIssues(options: unknown): QuestionIssue[] {
+  if (!Array.isArray(options)) return [{ field: "options", code: "invalid_type" }];
+  const issues: QuestionIssue[] = [];
+  if (options.length < 2) issues.push({ field: "options", code: "too_few_options" });
+  if (options.length > 12) issues.push({ field: "options", code: "too_many_options" });
+  const seen = new Set<string>();
+  options.forEach((option: unknown, index) => {
+    const field = `options[${index}]`;
+    const bad = textIssue(option, field, 1, 40);
+    issues.push(...bad);
+    if (bad.length > 0) return;
+    const key = (option as string).trim().toLowerCase();
+    if (seen.has(key)) issues.push({ field, code: "duplicate_option" });
+    seen.add(key);
+  });
+  return issues;
+}
+
+function scopeIssues(scope: unknown, productIds: unknown): QuestionIssue[] {
+  if (scope !== "store" && scope !== "products") return [{ field: "scope", code: "invalid_type" }];
+  if (!Array.isArray(productIds)) return [{ field: "productIds", code: "invalid_type" }];
+  if (scope === "store")
+    return productIds.length > 0 ? [{ field: "productIds", code: "out_of_range" }] : [];
+  const issues: QuestionIssue[] = [];
+  if (productIds.length === 0) issues.push({ field: "productIds", code: "required" });
+  if (productIds.length > 500) issues.push({ field: "productIds", code: "too_many_product_ids" });
+  if (new Set(productIds).size !== productIds.length)
+    issues.push({ field: "productIds", code: "duplicate_product_id" });
+  return issues;
+}
+
+function maxSelectionsIssues(maxSelections: unknown, options: unknown): QuestionIssue[] {
+  const field = "maxSelections";
+  if (typeof maxSelections !== "number" || !Number.isInteger(maxSelections))
+    return [{ field, code: "invalid_type" }];
+  const tooMany = Array.isArray(options) && maxSelections > options.length;
+  return maxSelections < 1 || maxSelections > 5 || tooMany ? [{ field, code: "out_of_range" }] : [];
+}
+
+/** Mirrors the API's definition rules closely enough for the sample panel to show real refusals. */
+function questionIssues(candidate: Rec): QuestionIssue[] {
+  const issues: QuestionIssue[] = [
+    ...textIssue(candidate.attributeKey, "attributeKey", 1, 49),
+    ...textIssue(candidate.label, "label", 1, 60),
+    ...scopeIssues(candidate.scope, candidate.productIds),
+  ];
+  if (typeof candidate.attributeKey === "string" && !QUESTION_KEY.test(candidate.attributeKey))
+    issues.push({ field: "attributeKey", code: "invalid_pattern" });
+  if (candidate.helpText !== null)
+    issues.push(...textIssue(candidate.helpText, "helpText", 0, 200));
+  for (const field of ["required", "enabled"])
+    if (typeof candidate[field] !== "boolean") issues.push({ field, code: "invalid_type" });
+  const { sortOrder } = candidate;
+  if (typeof sortOrder !== "number" || !Number.isInteger(sortOrder))
+    issues.push({ field: "sortOrder", code: "invalid_type" });
+  else if (sortOrder < 0 || sortOrder > 10_000)
+    issues.push({ field: "sortOrder", code: "out_of_range" });
+  if (candidate.kind === "scale_1_5") {
+    for (const field of ["lowLabel", "midLabel", "highLabel"])
+      issues.push(...textIssue(candidate[field], field, 1, 36));
+  } else {
+    issues.push(...optionIssues(candidate.options));
+  }
+  if (candidate.kind === "multi_choice")
+    issues.push(...maxSelectionsIssues(candidate.maxSelections, candidate.options));
+  if (candidate.kind === "profile_attribute" && typeof candidate.displayOnReviewCard !== "boolean")
+    issues.push({ field: "displayOnReviewCard", code: "invalid_type" });
+  const wording = {
+    attributeKey: candidate.attributeKey,
+    label: candidate.label,
+    helpText: candidate.helpText,
+    options: candidate.options,
+    lowLabel: candidate.lowLabel,
+    midLabel: candidate.midLabel,
+    highLabel: candidate.highLabel,
+  };
+  for (const field of findForbiddenSignals(JSON.parse(JSON.stringify(wording)) as unknown))
+    issues.push({ field, code: "forbidden_signal" });
+  return issues;
+}
+
+function refuseQuestion(issues: readonly QuestionIssue[]): void {
+  if (issues.length > 0) fail(400, "invalid_command", { reason: "invalid_question", issues });
+}
+
+function unknownFields(body: Rec, allowed: ReadonlySet<string>): QuestionIssue[] {
+  return Object.keys(body)
+    .filter((field) => !allowed.has(field))
+    .map((field) => ({
+      field,
+      code: ["kind", "attributeKey", "id"].includes(field) ? "immutable_field" : "unknown_field",
+    }));
+}
+
+function createCustomQuestion(ctx: Ctx, input: CustomQuestionInput): CustomQuestion {
+  const body: Rec = isRecord(input) ? input : {};
+  const kind = body.kind as CustomQuestionKind;
+  if (!Object.hasOwn(QUESTION_KIND_FIELDS, kind))
+    return fail(400, "invalid_command", {
+      reason: "invalid_question",
+      issues: [{ field: "kind", code: "invalid_type" }],
+    });
+  const allowed = new Set<string>([
+    "kind",
+    "attributeKey",
+    ...QUESTION_COMMON_FIELDS,
+    ...QUESTION_KIND_FIELDS[kind],
+  ]);
+  refuseQuestion(
+    unknownFields(body, allowed).map((issue) => ({ ...issue, code: "unknown_field" })),
+  );
+  const optionCount = Array.isArray(body.options) ? body.options.length : 0;
+  const candidate: Rec = {
+    helpText: null,
+    required: false,
+    enabled: true,
+    sortOrder: 0,
+    scope: "store",
+    productIds: [],
+    ...(kind === "multi_choice" ? { maxSelections: Math.min(5, optionCount) } : {}),
+    ...(kind === "profile_attribute" ? { displayOnReviewCard: false } : {}),
+    ...body,
+  };
+  refuseQuestion(questionIssues(candidate));
+  const questions = ctx.state.customQuestions;
+  if (questions.some((question) => question.attributeKey === candidate.attributeKey))
+    fail(409, "command_conflict", { reason: "attribute_key_taken" });
+  if (questions.length >= MAX_QUESTIONS)
+    fail(400, "invalid_command", { reason: "too_many_questions" });
+  if (
+    candidate.enabled === true &&
+    questions.filter((q) => q.enabled).length >= MAX_ENABLED_QUESTIONS
+  )
+    fail(400, "invalid_command", { reason: "too_many_active_questions" });
+  const at = ctx.now();
+  const question = {
+    ...candidate,
+    id: nextId(ctx.state, "cq"),
+    createdAt: at,
+    updatedAt: at,
+  } as unknown as CustomQuestion;
+  questions.push(question);
+  return out(question);
+}
+
+function updateCustomQuestion(
+  ctx: Ctx,
+  questionId: string,
+  patch: CustomQuestionPatch,
+): CustomQuestion {
+  const questions = ctx.state.customQuestions;
+  const index = questions.findIndex((question) => question.id === questionId);
+  const current = questions[index];
+  if (current === undefined) return fail(404, "not_found");
+  const body: Rec = isRecord(patch) ? patch : {};
+  refuseQuestion(
+    unknownFields(
+      body,
+      new Set<string>([...QUESTION_COMMON_FIELDS, ...QUESTION_KIND_FIELDS[current.kind]]),
+    ),
+  );
+  const next = { ...current, ...body, updatedAt: ctx.now() } as unknown as CustomQuestion;
+  refuseQuestion(questionIssues(next as unknown as Rec));
+  if (
+    next.enabled &&
+    !current.enabled &&
+    questions.filter((question) => question.enabled).length >= MAX_ENABLED_QUESTIONS
+  )
+    fail(400, "invalid_command", { reason: "too_many_active_questions" });
+  questions[index] = next;
+  return out(next);
+}
+
+function listCustomQuestions(state: State): readonly CustomQuestion[] {
+  return out(
+    state.customQuestions.toSorted(
+      (a, b) => a.sortOrder - b.sortOrder || a.createdAt.getTime() - b.createdAt.getTime(),
+    ),
+  );
 }
 
 function createSubscription(
@@ -6117,6 +6385,21 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       state.webhooks.splice(index, 1);
       state.webhookDeliveries = state.webhookDeliveries.filter((d) => d.endpointId !== endpointId);
       return { deleted: true };
+    },
+    async listCustomQuestions() {
+      return listCustomQuestions(state);
+    },
+    async createCustomQuestion(input) {
+      return createCustomQuestion(ctx, input);
+    },
+    async updateCustomQuestion(questionId, patch) {
+      return updateCustomQuestion(ctx, questionId, patch);
+    },
+    async deleteCustomQuestion(questionId) {
+      const index = state.customQuestions.findIndex((question) => question.id === questionId);
+      if (index === -1) fail(404, "not_found");
+      state.customQuestions.splice(index, 1);
+      return { deleted: true, id: questionId };
     },
     async getBillingSubscription() {
       return out(state.billing);

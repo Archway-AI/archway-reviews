@@ -78,6 +78,7 @@ import {
   type PublishedContextView,
 } from "../domain/views.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
+import { deleteCustomQuestionsForTenant } from "../store/custom-questions.ts";
 import {
   isPgError,
   withRepeatableReadTenantTransaction,
@@ -1990,6 +1991,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         await db.query("delete from incentive_program where tenant_id = $1", [tenantId]);
         await db.query("delete from review_attribute where tenant_id = $1", [tenantId]);
+        await deleteCustomQuestionsForTenant(db, tenantId);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
         await db.query("delete from import_batch where tenant_id = $1", [tenantId]);
         await db.query(

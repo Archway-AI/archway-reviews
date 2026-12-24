@@ -1118,6 +1118,16 @@ describe("sample data: every client method", () => {
     createOutboundWebhook: (c) =>
       c.createOutboundWebhook({ url: "https://hooks.example.com/x", topics: ["review.rejected"] }),
     deleteOutboundWebhook: (c) => c.deleteOutboundWebhook("whe-1"),
+    listCustomQuestions: (c) => c.listCustomQuestions(),
+    createCustomQuestion: (c) =>
+      c.createCustomQuestion({
+        kind: "single_choice",
+        attributeKey: "colour",
+        label: "Colour",
+        options: ["Warm", "Cool"],
+      }),
+    updateCustomQuestion: (c) => c.updateCustomQuestion("cq-1", { enabled: false }),
+    deleteCustomQuestion: (c) => c.deleteCustomQuestion("cq-1"),
     getBillingSubscription: (c) => c.getBillingSubscription(),
     createBillingSubscription: (c) =>
       c.createBillingSubscription({

@@ -233,10 +233,17 @@ describe("Overview", () => {
 });
 
 describe("Settings", () => {
-  it("lists the five tabs and the connected store summary", () => {
+  it("lists the six tabs and the connected store summary", () => {
     const rt = runtime({ location: { route: "settings", tab: "setup" } });
     const html = render(<SettingsView />, [["getSetupStatus", status()]], rt);
-    for (const label of ["Setup", "Moderation", "Integrations", "Billing", "Config"])
+    for (const label of [
+      "Setup",
+      "Moderation",
+      "Custom questions",
+      "Integrations",
+      "Billing",
+      "Config",
+    ])
       expect(html).toContain(label);
     expect(html).toContain("fieldwork-goods.myshopify.com");
     expect(html).toContain("Connected store");

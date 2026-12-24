@@ -5,6 +5,7 @@ import {
   type AdminDecidedReview,
   type AdminDecidedReviewPage,
   type AdminDecisionRecord,
+  type CustomQuestion,
   type AdminModerationAlert,
   type AdminOutboundWebhookDelivery,
   type AdminOutboundWebhookEndpoint,
@@ -238,6 +239,23 @@ const WEBHOOK_DELIVERY: AdminOutboundWebhookDelivery = {
   createdAt: DATE,
   deliveredAt: null,
 };
+const QUESTION: CustomQuestion = {
+  id: "cq-1",
+  kind: "scale_1_5",
+  attributeKey: "fit",
+  label: "Fit",
+  helpText: "How did it fit?",
+  required: false,
+  enabled: true,
+  sortOrder: 0,
+  scope: "store",
+  productIds: [],
+  createdAt: DATE,
+  updatedAt: DATE,
+  lowLabel: "Runs Small",
+  midLabel: "True to Size",
+  highLabel: "Runs Large",
+};
 const WEBHOOK_ENDPOINT: AdminOutboundWebhookEndpoint = {
   id: "e1",
   url: "https://hooks.example/reviews",
@@ -433,6 +451,54 @@ const rows: readonly Row[] = [
     path: "/v1/admin/outbound-webhooks/deliveries?endpointId=e+1&limit=5",
     respond: wire({ deliveries: [WEBHOOK_DELIVERY] }),
     result: [WEBHOOK_DELIVERY],
+  },
+  {
+    name: "listCustomQuestions",
+    run: (c) => c.listCustomQuestions(),
+    method: "GET",
+    path: "/v1/admin/custom-questions",
+    respond: wire({ questions: [QUESTION] }),
+    result: [QUESTION],
+  },
+  {
+    name: "createCustomQuestion",
+    run: (c) =>
+      c.createCustomQuestion({
+        kind: "scale_1_5",
+        attributeKey: "fit",
+        label: "Fit",
+        lowLabel: "Runs Small",
+        midLabel: "True to Size",
+        highLabel: "Runs Large",
+      }),
+    method: "POST",
+    path: "/v1/admin/custom-questions",
+    body: {
+      kind: "scale_1_5",
+      attributeKey: "fit",
+      label: "Fit",
+      lowLabel: "Runs Small",
+      midLabel: "True to Size",
+      highLabel: "Runs Large",
+    },
+    respond: wire(QUESTION),
+    result: QUESTION,
+  },
+  {
+    name: "updateCustomQuestion",
+    run: (c) => c.updateCustomQuestion("q/1", { enabled: false, sortOrder: 3 }),
+    method: "PATCH",
+    path: "/v1/admin/custom-questions/q%2F1",
+    body: { enabled: false, sortOrder: 3 },
+    respond: wire({ ...QUESTION, enabled: false, sortOrder: 3 }),
+    result: { ...QUESTION, enabled: false, sortOrder: 3 },
+  },
+  {
+    name: "deleteCustomQuestion",
+    run: (c) => c.deleteCustomQuestion("q/1"),
+    method: "DELETE",
+    path: "/v1/admin/custom-questions/q%2F1",
+    respond: { deleted: true, id: "q/1" },
   },
   {
     name: "addProductGroupMember",
@@ -1042,6 +1108,11 @@ const EVERY_JSON_CALL = {
   listOutboundWebhooks: (c) => c.listOutboundWebhooks(),
   createOutboundWebhook: (c) => c.createOutboundWebhook({ url: "https://h.test", topics: [] }),
   deleteOutboundWebhook: (c) => c.deleteOutboundWebhook("e"),
+  listCustomQuestions: (c) => c.listCustomQuestions(),
+  createCustomQuestion: (c) =>
+    c.createCustomQuestion({ kind: "single_choice", attributeKey: "k", label: "K", options: [] }),
+  updateCustomQuestion: (c) => c.updateCustomQuestion("q", { enabled: true }),
+  deleteCustomQuestion: (c) => c.deleteCustomQuestion("q"),
   getBillingSubscription: (c) => c.getBillingSubscription(),
   createBillingSubscription: (c) =>
     c.createBillingSubscription({

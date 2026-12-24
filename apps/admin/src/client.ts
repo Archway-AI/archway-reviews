@@ -310,6 +310,83 @@ export interface AdminOutboundWebhookEndpoint {
   readonly updatedAt: Date;
 }
 
+export type CustomQuestionKind =
+  "scale_1_5" | "single_choice" | "multi_choice" | "profile_attribute";
+
+interface CustomQuestionCommon {
+  readonly attributeKey: string;
+  readonly label: string;
+  readonly helpText: string | null;
+  readonly required: boolean;
+  readonly enabled: boolean;
+  readonly sortOrder: number;
+  readonly scope: "store" | "products";
+  /** Empty when `scope` is "store". */
+  readonly productIds: readonly string[];
+}
+
+interface CustomQuestionRecord {
+  readonly id: string;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}
+
+/** One merchant-defined question, as `GET /v1/admin/custom-questions` returns it. */
+export type CustomQuestion = CustomQuestionCommon &
+  CustomQuestionRecord &
+  (
+    | {
+        readonly kind: "scale_1_5";
+        readonly lowLabel: string;
+        readonly midLabel: string;
+        readonly highLabel: string;
+      }
+    | { readonly kind: "single_choice"; readonly options: readonly string[] }
+    | {
+        readonly kind: "multi_choice";
+        readonly options: readonly string[];
+        readonly maxSelections: number;
+      }
+    | {
+        readonly kind: "profile_attribute";
+        readonly options: readonly string[];
+        readonly displayOnReviewCard: boolean;
+      }
+  );
+
+/** The create body. Fields the API defaults are optional; any unknown field is refused. */
+export type CustomQuestionInput = Pick<CustomQuestionCommon, "attributeKey" | "label"> &
+  Partial<Omit<CustomQuestionCommon, "attributeKey" | "label">> &
+  (
+    | {
+        readonly kind: "scale_1_5";
+        readonly lowLabel: string;
+        readonly midLabel: string;
+        readonly highLabel: string;
+      }
+    | { readonly kind: "single_choice"; readonly options: readonly string[] }
+    | {
+        readonly kind: "multi_choice";
+        readonly options: readonly string[];
+        readonly maxSelections?: number;
+      }
+    | {
+        readonly kind: "profile_attribute";
+        readonly options: readonly string[];
+        readonly displayOnReviewCard?: boolean;
+      }
+  );
+
+/** Any subset of the mutable fields. `kind`, `attributeKey` and `id` never change after create. */
+export interface CustomQuestionPatch extends Partial<Omit<CustomQuestionCommon, "attributeKey">> {
+  readonly lowLabel?: string;
+  readonly midLabel?: string;
+  readonly highLabel?: string;
+  readonly options?: readonly string[];
+  readonly maxSelections?: number;
+  readonly displayOnReviewCard?: boolean;
+}
+
 export interface AdminBillingSubscription {
   readonly planTier: "starter" | "growth" | "scale" | "enterprise";
   readonly billingInterval: "monthly" | "annual";
@@ -650,6 +727,12 @@ export interface ReviewsAdminClient {
   }): Promise<{ readonly endpoint: AdminOutboundWebhookEndpoint; readonly signingSecret: string }>;
   /** Resolves `null` when a proxy answers 204 No Content. */
   deleteOutboundWebhook(endpointId: string): Promise<{ readonly deleted: true } | null>;
+  listCustomQuestions(): Promise<readonly CustomQuestion[]>;
+  createCustomQuestion(input: CustomQuestionInput): Promise<CustomQuestion>;
+  updateCustomQuestion(questionId: string, patch: CustomQuestionPatch): Promise<CustomQuestion>;
+  deleteCustomQuestion(
+    questionId: string,
+  ): Promise<{ readonly deleted: true; readonly id: string }>;
   getBillingSubscription(): Promise<AdminBillingSnapshot>;
   createBillingSubscription(input: {
     readonly planTier: AdminBillingSubscription["planTier"];
@@ -1179,6 +1262,49 @@ const isWebhookEndpoint = shape<AdminOutboundWebhookEndpoint>({
   createdAt: isDate,
   updatedAt: isDate,
 });
+const isOptionList = arrayOf(isString);
+const isCustomQuestion = (() => {
+  const common = {
+    id: isId,
+    attributeKey: isId,
+    label: isString,
+    helpText: isNullableString,
+    required: isBoolean,
+    enabled: isBoolean,
+    sortOrder: intIn(0, 10_000),
+    scope: oneOf("store", "products"),
+    productIds: isIdArray,
+    createdAt: isDate,
+    updatedAt: isDate,
+  } as const;
+  const kind = (name: CustomQuestionKind): Shape => oneOf(name);
+  return anyOf(
+    shape<Extract<CustomQuestion, { kind: "scale_1_5" }>>({
+      ...common,
+      kind: kind("scale_1_5"),
+      lowLabel: isString,
+      midLabel: isString,
+      highLabel: isString,
+    }),
+    shape<Extract<CustomQuestion, { kind: "single_choice" }>>({
+      ...common,
+      kind: kind("single_choice"),
+      options: isOptionList,
+    }),
+    shape<Extract<CustomQuestion, { kind: "multi_choice" }>>({
+      ...common,
+      kind: kind("multi_choice"),
+      options: isOptionList,
+      maxSelections: intIn(1, 5),
+    }),
+    shape<Extract<CustomQuestion, { kind: "profile_attribute" }>>({
+      ...common,
+      kind: kind("profile_attribute"),
+      options: isOptionList,
+      displayOnReviewCard: isBoolean,
+    }),
+  );
+})();
 const isSubscription = shape<AdminBillingSubscription>({
   planTier: oneOf(...PLAN_TIERS),
   billingInterval: oneOf(...BILLING_INTERVALS),
@@ -2153,6 +2279,24 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         shape<Result<"deleteOutboundWebhook">>({ deleted: oneOf(true) }),
         undefined,
         { allowNoContent: true },
+      ),
+    async listCustomQuestions() {
+      const res = await call<{ readonly questions: readonly CustomQuestion[] }>(
+        "GET",
+        "/v1/admin/custom-questions",
+        listOf("questions", isCustomQuestion),
+      );
+      return res.questions;
+    },
+    createCustomQuestion: (input) =>
+      call("POST", "/v1/admin/custom-questions", isCustomQuestion, input),
+    updateCustomQuestion: (questionId, patch) =>
+      call("PATCH", `/v1/admin/custom-questions/${seg(questionId)}`, isCustomQuestion, patch),
+    deleteCustomQuestion: (questionId) =>
+      call(
+        "DELETE",
+        `/v1/admin/custom-questions/${seg(questionId)}`,
+        shape<Result<"deleteCustomQuestion">>({ deleted: oneOf(true), id: isId }),
       ),
     getBillingSubscription: () => call("GET", "/v1/admin/billing/subscription", isBillingSnapshot),
     createBillingSubscription: (input) =>

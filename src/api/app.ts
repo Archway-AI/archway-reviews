@@ -5,6 +5,7 @@ import type { CanonicalImportService } from "../service/canonical-import.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { ReviewsConfigService } from "../service/config-v1.ts";
+import type { CustomQuestionService } from "../service/custom-questions.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
 import type { HelpfulnessService } from "../service/helpfulness.ts";
 import type { ImportService } from "../service/importers.ts";
@@ -35,6 +36,7 @@ import {
 import { createCollectionHandler } from "./collection.ts";
 import { applyAdminResponseHeaders, UNAUTHORIZED, type AdminAuthResult } from "./console-auth.ts";
 import { createConfigV1HttpHandler } from "./config-v1.ts";
+import { createCustomQuestionsHandler } from "./custom-questions.ts";
 import {
   createCustomerAccountReviewsHandler,
   type CustomerAccountReviewsHandlerDeps,
@@ -115,6 +117,11 @@ export interface ReviewsAppRouterDeps {
   readonly qaAndAi?: QaAndAiService;
   readonly aiSummarizeProvider?: SummarizeProvider;
   readonly aiDraftProvider?: DraftProvider;
+  /**
+   * Enables `/v1/admin/custom-questions*`, the public `custom-questions` and `attribute-summary`
+   * reads, and `POST /v1/collect/:token/reviews/:reviewId/attributes`.
+   */
+  readonly customQuestions?: CustomQuestionService;
   readonly incentives?: IncentiveService;
   /** Holds `POST /v1/admin/requests/test-send` to the tenant's `senderAdapter`. */
   readonly checkTestSendAdapter?: (tenantId: string) => Promise<SenderAdapterCheck>;
@@ -430,6 +437,15 @@ export function createReviewsAppHandler(
         ...entitled,
       })
     : null;
+  const customQuestions = deps.customQuestions
+    ? createCustomQuestionsHandler({
+        pool: deps.pool,
+        customQuestions: deps.customQuestions,
+        authenticate: authenticateAdmin,
+        resolveActiveTenant: resolveCachedActiveTenant,
+        ...readLimited,
+      })
+    : null;
   const adminIncentives = deps.incentives
     ? createAdminIncentivesHandler({
         incentives: deps.incentives,
@@ -582,6 +598,17 @@ export function createReviewsAppHandler(
     }
     if (adminHelpfulness && /^\/v1\/admin\/reviews\/[^/]+\/reports$/.test(path)) {
       return adminHelpfulness(request);
+    }
+    if (
+      customQuestions &&
+      (path === "/v1/admin/custom-questions" ||
+        path.startsWith("/v1/admin/custom-questions/") ||
+        /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:custom-questions|attribute-summary)$/.test(
+          path,
+        ) ||
+        /^\/v1\/collect\/[^/]+\/reviews\/[^/]+\/attributes$/.test(path))
+    ) {
+      return customQuestions(request);
     }
     if (canonicalImport && path === "/v1/import/canonical-ndjson") {
       return canonicalImport(request);

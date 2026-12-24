@@ -86,7 +86,10 @@ const FORWARDED_REQUEST_HEADERS = [
   "idempotency-key",
   "if-match",
 ] as const;
-const PROXY_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+const PROXY_METHODS = new Set(["GET", "POST", "PUT", "DELETE"]);
+/** PATCH is not a general proxy method. Only an edit of one answer, reply or custom question may use it. */
+const PATCH_PATH =
+  /^\/v1\/admin\/(?:qa\/answers\/[^/]+|reviews\/[^/]+\/replies\/[^/]+|custom-questions\/[^/]+)$/;
 const APP_BRIDGE_SRC = "https://cdn.shopify.com/shopifycloud/app-bridge.js";
 const FRAME_ANCESTOR = /^(?:https:\/\/(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?|'self')$/;
 export const DEFAULT_TRUSTED_MOUNT_PREFIX = "/modules/reviews";
@@ -590,7 +593,9 @@ async function proxy(
 ): Promise<Response> {
   const base = upstreamBase(env);
   if (!base) return json(503, { error: "api_not_configured" });
-  if (!PROXY_METHODS.has(request.method)) return json(405, { error: "method_not_allowed" });
+  const patchAllowed = request.method === "PATCH" && PATCH_PATH.test(upstreamPath);
+  if (!PROXY_METHODS.has(request.method) && !patchAllowed)
+    return json(405, { error: "method_not_allowed" });
   if (!allowedUpstreamPath(upstreamPath)) return json(404, { error: "not_found" });
   const bearer = /^Bearer\s+\S+$/i.test(request.headers.get("authorization") ?? "");
   // Only the caller's own Bearer is forwarded. No server credential is ever attached.

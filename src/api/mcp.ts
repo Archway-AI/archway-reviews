@@ -20,6 +20,7 @@ import type { ModerationItem } from "../domain/views.ts";
 import { BulkReasonRefusal, bulkDecide } from "../service/bulk-moderation.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import { ConfigV1Error, type ReviewsConfigService } from "../service/config-v1.ts";
+import type { CustomQuestionService } from "../service/custom-questions.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
 import type { ProductGroupService } from "../service/product-groups.ts";
@@ -216,6 +217,27 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     personOnly: false,
   },
   {
+    name: "reviews_custom_questions_list",
+    description:
+      "List the merchant's custom questions (neutral buyer attributes; never gated on the star rating).",
+    readOnly: true,
+    personOnly: false,
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
+    name: "reviews_custom_attribute_summary",
+    description:
+      "Read the custom question rollup (scale histograms and option shares) over a product's published reviews.",
+    readOnly: true,
+    personOnly: false,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["productId"],
+      properties: { productId: { type: "string", minLength: 1, maxLength: 512 } },
+    },
+  },
+  {
     name: "reviews_ai_summary_get",
     description: "Read the current FTC-balanced AI review summary for a product (null if stale).",
     readOnly: true,
@@ -383,6 +405,13 @@ const QA_AND_AI_TOOLS: ReadonlySet<string> = new Set([
   "reviews_ai_summary_get",
 ]);
 
+const CUSTOM_QUESTION_TOOLS: ReadonlySet<string> = new Set([
+  "reviews_custom_questions_list",
+  "reviews_custom_attribute_summary",
+]);
+const CUSTOM_QUESTION_LIST_ARG_KEYS: ReadonlySet<string> = new Set();
+const CUSTOM_ATTRIBUTE_SUMMARY_ARG_KEYS: ReadonlySet<string> = new Set(["productId"]);
+
 const INCENTIVE_TOOLS: ReadonlySet<string> = new Set([
   "reviews_incentive_program_get",
   "reviews_incentive_program_set",
@@ -421,6 +450,7 @@ export interface ReviewsMcpServerDeps {
   readonly qaAndAi?: QaAndAiService;
   readonly aiSummarizeProvider?: SummarizeProvider;
   readonly aiDraftProvider?: DraftProvider;
+  readonly customQuestions?: CustomQuestionService;
   readonly incentives?: IncentiveService;
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
@@ -460,6 +490,11 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
     return deps.qaAndAi;
   };
 
+  const customQuestions = (): CustomQuestionService => {
+    if (!deps.customQuestions) throw new ReviewError("not_found", { tool: "custom_questions" });
+    return deps.customQuestions;
+  };
+
   const incentives = (): IncentiveService => {
     if (!deps.incentives) throw new ReviewError("not_found", { tool: "incentives" });
     return deps.incentives;
@@ -474,6 +509,7 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
         ((deps.qaAndAi && deps.aiSummarizeProvider) ||
           tool.name !== "reviews_ai_summary_generate") &&
         ((deps.qaAndAi && deps.aiDraftProvider) || tool.name !== "reviews_ai_reply_draft") &&
+        (deps.customQuestions || !CUSTOM_QUESTION_TOOLS.has(tool.name)) &&
         (deps.incentives || !INCENTIVE_TOOLS.has(tool.name)) &&
         (Boolean(deps.core.listModerationAlerts) || tool.name !== "reviews_moderation_alerts") &&
         (deps.outboundWebhooks || tool.name !== "reviews_outbound_webhooks_list") &&
@@ -848,6 +884,20 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
             return untrusted(
               await qaAndAi().getProductAttributeSummary(auth.tenantId, args.productId),
             );
+          }
+
+          case "reviews_custom_questions_list": {
+            assertAllowedMcpArgs(args, CUSTOM_QUESTION_LIST_ARG_KEYS);
+            return untrusted({ questions: await customQuestions().list(auth.tenantId) });
+          }
+
+          case "reviews_custom_attribute_summary": {
+            assertAllowedMcpArgs(args, CUSTOM_ATTRIBUTE_SUMMARY_ARG_KEYS);
+            const { productId } = args;
+            if (typeof productId !== "string" || !productId || productId.length > 512) {
+              throw new ReviewError("invalid_command", { field: "productId" });
+            }
+            return untrusted(await customQuestions().productRollup(auth.tenantId, productId));
           }
 
           case "reviews_ai_summary_get": {
