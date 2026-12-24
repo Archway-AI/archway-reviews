@@ -832,6 +832,7 @@ const CODE_PREFIX = /^[A-Z0-9]{2,12}$/;
 const MAX_PERCENT = 95;
 const MAX_FIXED_CENTS = 100_000;
 const MAX_MIN_ORDER_CENTS = 2_147_483_647;
+const MAX_LOYALTY_POINTS = 1_000_000;
 
 export function validateIncentive(
   input: AdminIncentiveProgramInput,
@@ -853,6 +854,13 @@ export function validateIncentive(
       errors.rewardValue = "Enter an amount from 0.01 to 1,000.00.";
     if (input.currencyCode === null || !isSupportedCurrencyCode(input.currencyCode))
       errors.currencyCode = "Use a supported 3-letter currency code such as USD.";
+  } else if (input.rewardType === "loyalty_points") {
+    if (
+      !Number.isInteger(input.rewardValue) ||
+      input.rewardValue < 1 ||
+      input.rewardValue > MAX_LOYALTY_POINTS
+    )
+      errors.rewardValue = "Enter a whole number of points from 1 to 1,000,000.";
   }
   if (
     input.minOrderCents !== null &&
@@ -885,6 +893,9 @@ export function rewardLabel(row: {
 }): string {
   if (row.rewardType === "free_shipping") return "Free shipping";
   if (row.rewardType === "percentage_off") return `${row.rewardValue}% off`;
+  if (row.rewardType === "loyalty_points") {
+    return `${row.rewardValue.toLocaleString("en-US")} ${row.rewardValue === 1 ? "point" : "points"}`;
+  }
   return `${new Intl.NumberFormat("en-US", { style: "currency", currency: row.currencyCode ?? "USD" }).format(row.rewardValue / 100)} off`;
 }
 
@@ -931,8 +942,16 @@ export function IncentiveForm(props: {
       ...draft,
       rewardType,
       rewardValue:
-        rewardType === "percentage_off" ? 10 : rewardType === "fixed_amount_off" ? 500 : 0,
+        rewardType === "percentage_off"
+          ? 10
+          : rewardType === "fixed_amount_off"
+            ? 500
+            : rewardType === "loyalty_points"
+              ? 100
+              : 0,
       currencyCode: rewardType === "fixed_amount_off" ? (draft.currencyCode ?? "USD") : null,
+      // A points reward has no order threshold, so the saved program must not keep one.
+      minOrderCents: rewardType === "loyalty_points" ? null : draft.minOrderCents,
     });
   return (
     <div className="min-w-0 space-y-4">
@@ -950,9 +969,21 @@ export function IncentiveForm(props: {
             { value: "percentage_off", label: "Percent off" },
             { value: "fixed_amount_off", label: "Amount off" },
             { value: "free_shipping", label: "Free shipping" },
+            { value: "loyalty_points", label: "Loyalty points" },
           ]}
           onChange={changeType}
         />
+        {draft.rewardType === "loyalty_points" ? (
+          <NumberField
+            label="Points"
+            hint="1 to 1,000,000. Every reviewer gets the same points, whatever the rating. Needs a loyalty connector under Settings, then Integrations."
+            value={draft.rewardValue}
+            min={1}
+            max={MAX_LOYALTY_POINTS}
+            error={errors.rewardValue}
+            onChange={(value) => set("rewardValue", value)}
+          />
+        ) : null}
         {draft.rewardType === "percentage_off" ? (
           <NumberField
             label="Percent off"
@@ -1001,21 +1032,25 @@ export function IncentiveForm(props: {
             </Field>
           </>
         ) : null}
-        <Field
-          label="Minimum order"
-          hint="Optional. Leave empty for no minimum."
-          error={errors.minOrderCents ?? null}
-        >
-          {(id) => (
-            <input
-              id={id}
-              inputMode="decimal"
-              className={`${inputClass} tabular-nums`}
-              defaultValue={centsToDollars(draft.minOrderCents)}
-              onChange={(event) => set("minOrderCents", dollarsToCents(event.currentTarget.value))}
-            />
-          )}
-        </Field>
+        {draft.rewardType === "loyalty_points" ? null : (
+          <Field
+            label="Minimum order"
+            hint="Optional. Leave empty for no minimum."
+            error={errors.minOrderCents ?? null}
+          >
+            {(id) => (
+              <input
+                id={id}
+                inputMode="decimal"
+                className={`${inputClass} tabular-nums`}
+                defaultValue={centsToDollars(draft.minOrderCents)}
+                onChange={(event) =>
+                  set("minOrderCents", dollarsToCents(event.currentTarget.value))
+                }
+              />
+            )}
+          </Field>
+        )}
         <Field
           label="Coupon prefix"
           hint="Codes start with this, for example THANKS."

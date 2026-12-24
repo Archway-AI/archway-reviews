@@ -1118,6 +1118,13 @@ describe("sample data: every client method", () => {
     createOutboundWebhook: (c) =>
       c.createOutboundWebhook({ url: "https://hooks.example.com/x", topics: ["review.rejected"] }),
     deleteOutboundWebhook: (c) => c.deleteOutboundWebhook("whe-1"),
+    listIntegrations: (c) => c.listIntegrations(),
+    saveIntegration: (c) =>
+      c.saveIntegration("klaviyo", { enabled: true, settings: { syncProfileAttributes: false } }),
+    deleteIntegration: (c) => c.deleteIntegration("klaviyo"),
+    testIntegration: (c) => c.testIntegration("klaviyo"),
+    listIntegrationDeliveries: (c) => c.listIntegrationDeliveries({ kind: "klaviyo", limit: 2 }),
+    listFlowActionRuns: (c) => c.listFlowActionRuns({ limit: 2 }),
     getBillingSubscription: (c) => c.getBillingSubscription(),
     createBillingSubscription: (c) =>
       c.createBillingSubscription({
@@ -2208,7 +2215,7 @@ describe("sample data: checkout configuration", () => {
 
   it("R16 P2-07 refuses alternate sample writes that would push the exported config over 10,000 nodes", async () => {
     const client = fresh();
-    const excluded = Array.from({ length: 9_817 }, (_, i) => `sku-item-${i}`);
+    const excluded = Array.from({ length: 9_807 }, (_, i) => `sku-item-${i}`);
     const partial = {
       schema: "archway.reviews.config.v1",
       schema_version: "1",

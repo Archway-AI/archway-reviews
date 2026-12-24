@@ -130,6 +130,8 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       outboundWebhookTransport: async () => ({ status: 200 }),
       retailSyndicationResolveHostIps: async () => [PUBLIC_IP],
       retailSyndicationTransport: async () => ({ status: 200 }),
+      integrationResolveHostIps: async () => [PUBLIC_IP],
+      integrationTransport: async () => ({ status: 200 }),
       aiSummarizeProvider: async () => ({
         summaryText: "Buyers say the mug keeps drinks warm and feels sturdy in hand.",
         positiveThemes: ["warmth"],
@@ -355,6 +357,26 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     const deliveries = await same(client.listWebhookDeliveries(), "deliveries");
     expect(deliveries.length).toBeGreaterThan(0);
     await same(client.deleteOutboundWebhook(endpoint!.id));
+  });
+
+  it("W2-C decodes integration connectors, the delivery log and Flow action runs", async () => {
+    const saved = await same(
+      client.saveIntegration("klaviyo", {
+        enabled: true,
+        settings: { syncProfileAttributes: true },
+        credential: "pk_contract_fixture",
+      }),
+      "connector",
+    );
+    expect(saved).toMatchObject({ kind: "klaviyo", enabled: true, credentialSet: true });
+    expect(lastBody).not.toContain("pk_contract_fixture");
+    const connectors = await same(client.listIntegrations(), "connectors");
+    expect(connectors.map((connector) => connector.kind)).toEqual(["klaviyo"]);
+    const tested = await same(client.testIntegration("klaviyo"));
+    expect(tested).toMatchObject({ ok: true, statusCode: 200, shadow: false });
+    await same(client.listIntegrationDeliveries({ kind: "klaviyo", limit: 10 }), "deliveries");
+    await same(client.listFlowActionRuns({ limit: 10 }), "runs");
+    await same(client.deleteIntegration("klaviyo"));
   });
 
   it("decodes product groups and cross-store shares on both tenants", async () => {

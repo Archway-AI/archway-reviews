@@ -2,6 +2,7 @@ import type { ConfigValidationIssue } from "../../../../src/domain/config-v1.ts"
 import type {
   ConfigDiffOperation,
   ConfigDiffRisk,
+  EcosystemIntegrationConfigV1,
   EmailTemplateConfigV1,
   IncentiveProgramConfigV1,
   OutboundWebhookConfigV1,
@@ -134,11 +135,14 @@ import {
   type AdminDecidedReviewPage,
   type AdminDecidedState,
   type AdminFeedChannelStatus,
+  type AdminFlowActionRun,
   type AdminGsrEligibility,
   type AdminImportFormat,
   type AdminIncentiveIssuance,
   type AdminIncentiveProgram,
   type AdminIncentiveProgramInput,
+  type AdminIntegrationConnector,
+  type AdminIntegrationDelivery,
   type AdminMcpManifest,
   type AdminModerationAlert,
   type AdminOutboundWebhookDelivery,
@@ -166,6 +170,12 @@ import {
   ReviewsAdminApiError,
   type UpsertProductGroupInput,
 } from "../client.ts";
+import {
+  INTEGRATION_KINDS,
+  INTEGRATION_SETTINGS_V1_KEYS,
+  validateIntegrationSettings,
+  type IntegrationKind,
+} from "../integrations.ts";
 
 export const SAMPLE_TENANT_ID = "5a3f0c1e-7b2d-4c8a-9e61-0f1e1d5a4b77";
 export const SAMPLE_PRODUCTS: readonly { readonly id: string; readonly title: string }[] = [
@@ -342,6 +352,10 @@ interface State {
   issuances: AdminIncentiveIssuance[];
   webhooks: AdminOutboundWebhookEndpoint[];
   webhookDeliveries: AdminOutboundWebhookDelivery[];
+  /** The credential is kept as a flag only: the demo never holds a secret. */
+  integrations: AdminIntegrationConnector[];
+  integrationDeliveries: AdminIntegrationDelivery[];
+  flowActionRuns: AdminFlowActionRun[];
   billing: AdminBillingSnapshot;
   groups: Map<string, ProductGroupRecord>;
   outgoingShares: AdminProductGroupShare[];
@@ -680,6 +694,9 @@ function emptyState(now: Date): State {
     issuances: [],
     webhooks: [],
     webhookDeliveries: [],
+    integrations: [],
+    integrationDeliveries: [],
+    flowActionRuns: [],
     billing: seedBilling(now),
     groups: new Map(),
     outgoingShares: [],
@@ -1268,6 +1285,121 @@ function seedCommerce(state: State, now: Date): void {
     delivery("wd-2", "moderation.sla_breached", "delivered", 1, 48, 200, null),
     delivery("wd-3", "review.published", "pending", 2, 2, 503, "Endpoint returned 503"),
     delivery("wd-4", "review.submitted", "dead_letter", 6, 240, 500, "Endpoint returned 500"),
+  ];
+  state.integrations = [
+    {
+      id: "int-klaviyo",
+      kind: "klaviyo",
+      enabled: true,
+      settings: { syncProfileAttributes: true },
+      credentialSet: true,
+      credentialSecretRef: null,
+      updatedAt: ago(24 * 12),
+    },
+  ];
+  const integrationDelivery = (
+    id: string,
+    connectorKind: IntegrationKind,
+    action: AdminIntegrationDelivery["action"],
+    status: AdminIntegrationDelivery["status"],
+    attempts: number,
+    ageHours: number,
+    lastStatusCode: number | null,
+    lastError: string | null,
+    reviewId: string | null,
+  ): AdminIntegrationDelivery => ({
+    id,
+    connectorKind,
+    action,
+    eventId: `event-${id}`,
+    status,
+    attempts,
+    lastStatusCode,
+    lastError,
+    reviewId,
+    questionId: null,
+    createdAt: ago(ageHours + 1),
+    deliveredAt: status === "delivered" ? ago(ageHours) : null,
+  });
+  state.integrationDeliveries = [
+    integrationDelivery(
+      "idl-1",
+      "klaviyo",
+      "klaviyo.event",
+      "delivered",
+      1,
+      3,
+      202,
+      null,
+      "rev-d-201",
+    ),
+    integrationDelivery(
+      "idl-2",
+      "klaviyo",
+      "klaviyo.profile",
+      "delivered",
+      1,
+      3,
+      202,
+      null,
+      "rev-d-201",
+    ),
+    integrationDelivery(
+      "idl-3",
+      "klaviyo",
+      "klaviyo.event",
+      "pending",
+      2,
+      1,
+      429,
+      "Klaviyo asked us to slow down",
+      null,
+    ),
+    integrationDelivery(
+      "idl-4",
+      "klaviyo",
+      "klaviyo.profile",
+      "skipped",
+      0,
+      30,
+      null,
+      "Reviewer has no email on file",
+      "rev-d-201",
+    ),
+    integrationDelivery(
+      "idl-5",
+      "klaviyo",
+      "klaviyo.event",
+      "dead_letter",
+      6,
+      200,
+      401,
+      "Klaviyo refused the key",
+      null,
+    ),
+  ];
+  state.flowActionRuns = [
+    {
+      actionRunId: "far-1",
+      handle: "send-review-request",
+      status: "completed",
+      result: { scheduled: true },
+      createdAt: ago(5),
+    },
+    {
+      actionRunId: "far-2",
+      handle: "issue-review-incentive",
+      status: "rejected",
+      result: { reason: "review_not_published" },
+      createdAt: ago(26),
+    },
+    {
+      actionRunId: "far-3",
+      handle: "refresh-ai-summary",
+      status: "accepted",
+      result: {},
+      createdAt: ago(50),
+    },
   ];
   state.targets = [
     {
@@ -2249,6 +2381,56 @@ function createWebhook(
   );
   ctx.state.webhooks.push(endpoint);
   return { endpoint: out(endpoint), signingSecret: `whsec_sample_${randomHex(16)}` };
+}
+
+function requireIntegrationKind(raw: string): IntegrationKind {
+  const kind = INTEGRATION_KINDS.find((known) => known === raw);
+  return kind ?? fail(404, "not_found");
+}
+
+function saveIntegration(
+  ctx: Ctx,
+  rawKind: string,
+  input: Parameters<ReviewsAdminClient["saveIntegration"]>[1],
+): AdminIntegrationConnector {
+  const kind = requireIntegrationKind(rawKind);
+  if (typeof input.enabled !== "boolean") fail(422, "invalid_content", { field: "enabled" });
+  const checked = validateIntegrationSettings(
+    kind,
+    input.settings as unknown as Record<string, unknown>,
+  );
+  if (!checked.ok) {
+    fail(422, "invalid_content", { field: `settings.${Object.keys(checked.errors)[0]}` });
+  }
+  const { credential } = input;
+  if (credential !== undefined && credential !== null) {
+    if (typeof credential !== "string" || credential.trim() === "" || credential.length > 4096) {
+      fail(422, "invalid_content", { field: "credential" });
+    }
+  }
+  const existing = ctx.state.integrations.find((connector) => connector.kind === kind);
+  const connector = {
+    id: existing?.id ?? nextId(ctx.state, "int"),
+    kind,
+    enabled: input.enabled,
+    settings: checked.settings,
+    credentialSet:
+      credential === undefined ? (existing?.credentialSet ?? false) : credential !== null,
+    credentialSecretRef: credential === undefined ? (existing?.credentialSecretRef ?? null) : null,
+    updatedAt: ctx.now(),
+  } as AdminIntegrationConnector;
+  const next = [...ctx.state.integrations.filter((item) => item.kind !== kind), connector];
+  assertSampleConfigWithinLimits(
+    configDocument(
+      configResources(
+        ctx.state.profile,
+        ctx.state.program,
+        stateReadOnlyResources({ ...ctx.state, integrations: next }),
+      ),
+    ),
+  );
+  ctx.state.integrations = next;
+  return out(connector);
 }
 
 function createSubscription(
@@ -4229,6 +4411,7 @@ const READ_ONLY_SECTIONS = [
   "product_review_groups",
   "outbound_webhooks",
   "retail_syndication_targets",
+  "ecosystem_integrations",
 ] as const satisfies readonly ReviewsConfigResourceSection[];
 
 function slotToRef(slot: string | null): { readonly $secretRef: string } | null {
@@ -4472,12 +4655,14 @@ interface ReadOnlyResources {
   readonly product_review_groups: readonly ProductReviewGroupConfigV1[];
   readonly outbound_webhooks: readonly OutboundWebhookConfigV1[];
   readonly retail_syndication_targets: readonly RetailSyndicationTargetConfigV1[];
+  readonly ecosystem_integrations: readonly EcosystemIntegrationConfigV1[];
 }
 
 const EMPTY_READ_ONLY_RESOURCES: ReadOnlyResources = {
   product_review_groups: [],
   outbound_webhooks: [],
   retail_syndication_targets: [],
+  ecosystem_integrations: [],
 };
 
 const DEFAULT_STANDALONE_PROFILE: ReviewsProfileV1 = {
@@ -4597,7 +4782,32 @@ function stateReadOnlyResources(state: State): ReadOnlyResources {
         enabled: target.enabled,
       }))
       .toSorted((a, b) => compareCodeUnits(a.partner, b.partner)),
+    ecosystem_integrations: state.integrations
+      .map((connector) => ({
+        kind: connector.kind,
+        enabled: connector.enabled,
+        settings: integrationSettingsToV1(connector.kind, connector.settings),
+        credential_ref: connector.credentialSecretRef
+          ? { $secretRef: connector.credentialSecretRef }
+          : connector.credentialSet
+            ? { $secretRef: `custody:integrations/${connector.kind}` }
+            : null,
+      }))
+      .toSorted((a, b) => INTEGRATION_KINDS.indexOf(a.kind) - INTEGRATION_KINDS.indexOf(b.kind)),
   };
+}
+
+function integrationSettingsToV1(
+  kind: IntegrationKind,
+  settings: object,
+): Readonly<Record<string, unknown>> {
+  const values = settings as Readonly<Record<string, unknown>>;
+  return Object.fromEntries(
+    Object.entries<string>(INTEGRATION_SETTINGS_V1_KEYS[kind]).map(([camel, snake]) => [
+      snake,
+      values[camel],
+    ]),
+  );
 }
 
 function configResources(
@@ -4661,6 +4871,7 @@ function configResources(
     product_review_groups: readOnly.product_review_groups,
     outbound_webhooks: readOnly.outbound_webhooks,
     retail_syndication_targets: readOnly.retail_syndication_targets,
+    ecosystem_integrations: readOnly.ecosystem_integrations,
   };
 }
 
@@ -5155,7 +5366,118 @@ function parseReadOnlySections(
       );
     }
   }
-  return { product_review_groups, outbound_webhooks, retail_syndication_targets };
+  return {
+    product_review_groups,
+    outbound_webhooks,
+    retail_syndication_targets,
+    ecosystem_integrations: parseEcosystemIntegrations(resources, base, issues),
+  };
+}
+
+const INTEGRATION_CONFIG_KEYS = ["kind", "enabled", "settings", "credential_ref"] as const;
+
+function parseEcosystemIntegrations(
+  resources: Rec,
+  base: ReadOnlyResources,
+  issues: ConfigValidationIssue[],
+): readonly EcosystemIntegrationConfigV1[] {
+  const section = "resources.ecosystem_integrations";
+  const raw = resources.ecosystem_integrations;
+  if (raw === undefined) return base.ecosystem_integrations;
+  if (!Array.isArray(raw)) {
+    issues.push({ path: section, code: "INVALID_TYPE", message: `${section} must be an array.` });
+    return base.ecosystem_integrations;
+  }
+  if (raw.length > INTEGRATION_KINDS.length) {
+    issues.push({
+      path: section,
+      code: "CONNECTOR_LIMIT_EXCEEDED",
+      message: `At most ${INTEGRATION_KINDS.length} ecosystem integrations are allowed, one per kind.`,
+    });
+    return base.ecosystem_integrations;
+  }
+  const seen = new Set<IntegrationKind>();
+  const parsed: EcosystemIntegrationConfigV1[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item: unknown = raw[i];
+    const p = `${section}[${i}]`;
+    if (!isRecord(item)) {
+      issues.push({ path: p, code: "INVALID_TYPE", message: `${p} must be an object.` });
+      continue;
+    }
+    const before = issues.length;
+    rejectUnknownKeys(item, INTEGRATION_CONFIG_KEYS, p, issues);
+    if (issues.length > before) continue;
+    const kind = INTEGRATION_KINDS.find((known) => known === item.kind);
+    if (kind === undefined) {
+      issues.push({
+        path: `${p}.kind`,
+        code: "INVALID_INTEGRATION_KIND",
+        message: `${p}.kind must be one of ${INTEGRATION_KINDS.join(", ")}.`,
+      });
+      continue;
+    }
+    if (seen.has(kind)) {
+      issues.push({
+        path: `${p}.kind`,
+        code: "DUPLICATE_KEY",
+        message: `Duplicate ecosystem_integrations kind "${kind}".`,
+      });
+      continue;
+    }
+    seen.add(kind);
+    if (typeof item.enabled !== "boolean") {
+      issues.push({
+        path: `${p}.enabled`,
+        code: "INVALID_TYPE",
+        message: `${p}.enabled must be a boolean.`,
+      });
+      continue;
+    }
+    const keys: Readonly<Record<string, string>> = INTEGRATION_SETTINGS_V1_KEYS[kind];
+    const settingsRaw = isRecord(item.settings) ? item.settings : null;
+    const unknownKey =
+      settingsRaw === null
+        ? "settings"
+        : Object.keys(settingsRaw).find((key) => !Object.values(keys).includes(key));
+    const camel = Object.fromEntries(
+      Object.entries(keys).map(([camelKey, snake]) => [camelKey, settingsRaw?.[snake]]),
+    );
+    const checked = validateIntegrationSettings(kind, camel);
+    if (unknownKey !== undefined || !checked.ok) {
+      const field = unknownKey ?? Object.keys((checked as { errors: object }).errors)[0] ?? "";
+      const path = `${p}.settings${unknownKey === "settings" ? "" : `.${keys[field] ?? field}`}`;
+      issues.push({
+        path,
+        code: "INVALID_INTEGRATION_SETTINGS",
+        message: `${path} is missing or invalid for the ${kind} integration.`,
+      });
+      continue;
+    }
+    let credentialRef: { readonly $secretRef: string } | null = null;
+    if (item.credential_ref !== undefined && item.credential_ref !== null) {
+      if (!isValidSecretRefValue(item.credential_ref)) {
+        issues.push({
+          path: `${p}.credential_ref`,
+          code: "INVALID_SECRET_REF",
+          message: `${p}.credential_ref must be null or a single-field { "$secretRef": "..." } reference.`,
+        });
+        continue;
+      }
+      credentialRef = {
+        $secretRef: (item.credential_ref as { readonly $secretRef: string }).$secretRef,
+      };
+    }
+    parsed.push({
+      kind,
+      enabled: item.enabled,
+      settings: integrationSettingsToV1(kind, checked.settings),
+      credential_ref: credentialRef,
+    });
+  }
+  return parsed.toSorted(
+    (a, b) => INTEGRATION_KINDS.indexOf(a.kind) - INTEGRATION_KINDS.indexOf(b.kind),
+  );
 }
 
 function parseConfig(
@@ -5495,6 +5817,9 @@ function diffConfig(
     ...current.resources.retail_syndication_targets.map(
       (target) => `retail_syndication_targets/${target.partner}:${target.channel}`,
     ),
+    ...current.resources.ecosystem_integrations.map(
+      (integration) => `ecosystem_integrations/${integration.kind}`,
+    ),
   ];
   const plan: ReviewsConfigDiffPlan = {
     schema: CONFIG_SCHEMA,
@@ -5657,6 +5982,7 @@ const CONFIG_JSON_SCHEMA: AdminConfigJsonSchema = {
         product_review_groups: { type: "array" },
         outbound_webhooks: { type: "array" },
         retail_syndication_targets: { type: "array" },
+        ecosystem_integrations: { type: "array" },
       },
     },
   },
@@ -6117,6 +6443,47 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       state.webhooks.splice(index, 1);
       state.webhookDeliveries = state.webhookDeliveries.filter((d) => d.endpointId !== endpointId);
       return { deleted: true };
+    },
+    async listIntegrations() {
+      return out(
+        state.integrations.toSorted(
+          (a, b) => INTEGRATION_KINDS.indexOf(a.kind) - INTEGRATION_KINDS.indexOf(b.kind),
+        ),
+      );
+    },
+    async saveIntegration(kind, input) {
+      return saveIntegration(ctx, kind, input);
+    },
+    async deleteIntegration(kind) {
+      const index = state.integrations.findIndex((connector) => connector.kind === kind);
+      if (index === -1) fail(404, "not_found");
+      state.integrations.splice(index, 1);
+      return { deleted: true };
+    },
+    async testIntegration(kind) {
+      const connector = state.integrations.find((item) => item.kind === kind);
+      if (connector === undefined) fail(404, "not_found");
+      // Sample data never calls out, so the check always passes in shadow mode.
+      return { ok: true, statusCode: null, error: null, shadow: true };
+    },
+    async listIntegrationDeliveries(options = {}) {
+      const limit = readLimit(options.limit, 50, 200);
+      return out(
+        state.integrationDeliveries
+          .filter(
+            (delivery) => options.kind === undefined || delivery.connectorKind === options.kind,
+          )
+          .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+          .slice(0, limit),
+      );
+    },
+    async listFlowActionRuns(options = {}) {
+      const limit = readLimit(options.limit, 50, 200);
+      return out(
+        state.flowActionRuns
+          .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+          .slice(0, limit),
+      );
     },
     async getBillingSubscription() {
       return out(state.billing);

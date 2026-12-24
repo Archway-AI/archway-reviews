@@ -64,6 +64,20 @@ import {
   SUBSCRIPTION_STATUSES,
   SYNDICATION_CHANNELS,
 } from "../../../src/domain/billing.ts";
+import {
+  FLOW_ACTION_HANDLES,
+  FLOW_ACTION_RUN_STATUSES,
+  HELPDESK_TRIGGERS,
+  INTEGRATION_ACTIONS,
+  INTEGRATION_DELIVERY_STATUSES,
+  INTEGRATION_KINDS,
+  LOYALTY_PROVIDERS,
+  type FlowActionHandle,
+  type IntegrationAction,
+  type IntegrationDeliveryStatus,
+  type IntegrationKind,
+  type IntegrationSettingsByKind,
+} from "./integrations.ts";
 import { RULE_NAMES } from "../../../src/domain/actor.ts";
 import type { ImportSource } from "../../../src/domain/import-key.ts";
 import type { OutboundWebhookTopic } from "../../../src/domain/outbound-webhooks.ts";
@@ -269,7 +283,7 @@ export interface AdminAiReplyDraft {
 
 export interface AdminIncentiveProgramInput {
   readonly enabled: boolean;
-  readonly rewardType: "percentage_off" | "fixed_amount_off" | "free_shipping";
+  readonly rewardType: "percentage_off" | "fixed_amount_off" | "free_shipping" | "loyalty_points";
   readonly rewardValue: number;
   readonly currencyCode: string | null;
   readonly minOrderCents: number | null;
@@ -308,6 +322,56 @@ export interface AdminOutboundWebhookEndpoint {
   readonly enabled: boolean;
   readonly createdAt: Date;
   readonly updatedAt: Date;
+}
+
+/** What a connector holds. The credential itself never comes back, only whether one is saved. */
+export type AdminIntegrationConnector = {
+  readonly [K in IntegrationKind]: {
+    readonly id: string;
+    readonly kind: K;
+    readonly enabled: boolean;
+    readonly settings: IntegrationSettingsByKind[K];
+    readonly credentialSet: boolean;
+    readonly credentialSecretRef: string | null;
+    readonly updatedAt: Date;
+  };
+}[IntegrationKind];
+
+export interface AdminSaveIntegrationInput {
+  readonly enabled: boolean;
+  readonly settings: IntegrationSettingsByKind[IntegrationKind];
+  /** Omitted keeps the saved credential, null clears it, a string replaces it. */
+  readonly credential?: string | null;
+}
+
+export interface AdminIntegrationTestResult {
+  readonly ok: boolean;
+  readonly statusCode: number | null;
+  readonly error: string | null;
+  readonly shadow: boolean;
+}
+
+export interface AdminIntegrationDelivery {
+  readonly id: string;
+  readonly connectorKind: IntegrationKind;
+  readonly action: IntegrationAction;
+  readonly eventId: string;
+  readonly status: IntegrationDeliveryStatus;
+  readonly attempts: number;
+  readonly lastStatusCode: number | null;
+  readonly lastError: string | null;
+  readonly reviewId: string | null;
+  readonly questionId: string | null;
+  readonly createdAt: Date;
+  readonly deliveredAt: Date | null;
+}
+
+export interface AdminFlowActionRun {
+  readonly actionRunId: string;
+  readonly handle: FlowActionHandle;
+  readonly status: (typeof FLOW_ACTION_RUN_STATUSES)[number];
+  readonly result: Readonly<Record<string, unknown>>;
+  readonly createdAt: Date;
 }
 
 export interface AdminBillingSubscription {
@@ -650,6 +714,19 @@ export interface ReviewsAdminClient {
   }): Promise<{ readonly endpoint: AdminOutboundWebhookEndpoint; readonly signingSecret: string }>;
   /** Resolves `null` when a proxy answers 204 No Content. */
   deleteOutboundWebhook(endpointId: string): Promise<{ readonly deleted: true } | null>;
+  listIntegrations(): Promise<readonly AdminIntegrationConnector[]>;
+  saveIntegration(
+    kind: IntegrationKind,
+    input: AdminSaveIntegrationInput,
+  ): Promise<AdminIntegrationConnector>;
+  /** Resolves `null` when a proxy answers 204 No Content. */
+  deleteIntegration(kind: IntegrationKind): Promise<{ readonly deleted: true } | null>;
+  testIntegration(kind: IntegrationKind): Promise<AdminIntegrationTestResult>;
+  listIntegrationDeliveries(options?: {
+    readonly kind?: IntegrationKind;
+    readonly limit?: number;
+  }): Promise<readonly AdminIntegrationDelivery[]>;
+  listFlowActionRuns(options?: { readonly limit?: number }): Promise<readonly AdminFlowActionRun[]>;
   getBillingSubscription(): Promise<AdminBillingSnapshot>;
   createBillingSubscription(input: {
     readonly planTier: AdminBillingSubscription["planTier"];
@@ -866,6 +943,7 @@ const isRewardType = memberOf<RewardType>({
   percentage_off: true,
   fixed_amount_off: true,
   free_shipping: true,
+  loyalty_points: true,
 });
 type Flag = AdminDecidedReview["flags"][number];
 const isRejectionReason = nullable(oneOf(...REJECTION_REASONS));
@@ -1124,6 +1202,7 @@ const isIssueResult = anyOf(
       program_disabled: true,
       media_required: true,
       erased: true,
+      loyalty_connector_missing: true,
     }),
   }),
 );
@@ -1177,6 +1256,59 @@ const isWebhookEndpoint = shape<AdminOutboundWebhookEndpoint>({
   enabled: isBoolean,
   createdAt: isDate,
   updatedAt: isDate,
+});
+const isIntegrationKind = oneOf(...INTEGRATION_KINDS);
+const isHelpdeskTrigger = oneOf(...HELPDESK_TRIGGERS);
+const INTEGRATION_SETTINGS_SHAPES: Readonly<Record<IntegrationKind, Shape>> = {
+  klaviyo: shape<IntegrationSettingsByKind["klaviyo"]>({ syncProfileAttributes: isBoolean }),
+  archway_helpdesk: shape<IntegrationSettingsByKind["archway_helpdesk"]>({
+    triggerOn: isHelpdeskTrigger,
+    endpointUrl: isString,
+  }),
+  gorgias: shape<IntegrationSettingsByKind["gorgias"]>({
+    triggerOn: isHelpdeskTrigger,
+    account: isString,
+    apiUserEmail: isString,
+  }),
+  zendesk: shape<IntegrationSettingsByKind["zendesk"]>({
+    triggerOn: isHelpdeskTrigger,
+    subdomain: isString,
+    apiUserEmail: isString,
+  }),
+  loyalty: shape<IntegrationSettingsByKind["loyalty"]>({
+    provider: oneOf(...LOYALTY_PROVIDERS),
+    endpointUrl: isString,
+  }),
+};
+const isIntegrationConnector: Shape = (value) =>
+  hasFields(value, {
+    id: isId,
+    kind: isIntegrationKind,
+    enabled: isBoolean,
+    credentialSet: isBoolean,
+    credentialSecretRef: isNullableString,
+    updatedAt: isDate,
+  }) && INTEGRATION_SETTINGS_SHAPES[value.kind as IntegrationKind](value.settings);
+const isIntegrationDelivery = shape<AdminIntegrationDelivery>({
+  id: isId,
+  connectorKind: isIntegrationKind,
+  action: oneOf(...INTEGRATION_ACTIONS),
+  eventId: isString,
+  status: oneOf(...INTEGRATION_DELIVERY_STATUSES),
+  attempts: isCount,
+  lastStatusCode: nullable(isCount),
+  lastError: isNullableString,
+  reviewId: nullable(isId),
+  questionId: nullable(isId),
+  createdAt: isDate,
+  deliveredAt: nullable(isDate),
+});
+const isFlowActionRun = shape<AdminFlowActionRun>({
+  actionRunId: isId,
+  handle: oneOf(...FLOW_ACTION_HANDLES),
+  status: oneOf(...FLOW_ACTION_RUN_STATUSES),
+  result: isRecord,
+  createdAt: isDate,
 });
 const isSubscription = shape<AdminBillingSubscription>({
   planTier: oneOf(...PLAN_TIERS),
@@ -1297,9 +1429,14 @@ const isConfigSection = memberOf<ReviewsConfigResourceSection>({
   product_review_groups: true,
   outbound_webhooks: true,
   retail_syndication_targets: true,
+  ecosystem_integrations: true,
 });
 const isSha256Hex: Shape = (value) => isString(value) && SHA256_HEX_PATTERN.test(value);
-const isRedactedConfigSection = oneOf("outbound_webhooks", "retail_syndication_targets");
+const isRedactedConfigSection = oneOf(
+  "outbound_webhooks",
+  "retail_syndication_targets",
+  "ecosystem_integrations",
+);
 const isConfigResources: Shape = (value) =>
   isRecord(value) && Object.keys(value).every((key) => isConfigSection(key));
 const isConfigDocument = shape<ReviewsConfigDocumentV1>({
@@ -2153,6 +2290,58 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         undefined,
         { allowNoContent: true },
       ),
+    async listIntegrations() {
+      const res = await call<{ readonly connectors: readonly AdminIntegrationConnector[] }>(
+        "GET",
+        "/v1/admin/integrations",
+        listOf("connectors", isIntegrationConnector),
+      );
+      return res.connectors;
+    },
+    async saveIntegration(kind, input) {
+      const res = await call<{ readonly connector: AdminIntegrationConnector }>(
+        "PUT",
+        `/v1/admin/integrations/${seg(kind)}`,
+        shape<{ readonly connector: unknown }>({ connector: isIntegrationConnector }),
+        input,
+      );
+      return res.connector;
+    },
+    deleteIntegration: (kind) =>
+      call(
+        "DELETE",
+        `/v1/admin/integrations/${seg(kind)}`,
+        shape<Result<"deleteIntegration">>({ deleted: oneOf(true) }),
+        undefined,
+        { allowNoContent: true },
+      ),
+    testIntegration: (kind) =>
+      call(
+        "POST",
+        `/v1/admin/integrations/${seg(kind)}/test`,
+        shape<AdminIntegrationTestResult>({
+          ok: isBoolean,
+          statusCode: nullable(isCount),
+          error: isNullableString,
+          shadow: isBoolean,
+        }),
+      ),
+    async listIntegrationDeliveries(options = {}) {
+      const res = await call<{ readonly deliveries: readonly AdminIntegrationDelivery[] }>(
+        "GET",
+        `/v1/admin/integrations/deliveries${query({ kind: options.kind, limit: options.limit })}`,
+        listOf("deliveries", isIntegrationDelivery),
+      );
+      return res.deliveries;
+    },
+    async listFlowActionRuns(options = {}) {
+      const res = await call<{ readonly runs: readonly AdminFlowActionRun[] }>(
+        "GET",
+        `/v1/admin/integrations/flow-action-runs${query({ limit: options.limit })}`,
+        listOf("runs", isFlowActionRun),
+      );
+      return res.runs;
+    },
     getBillingSubscription: () => call("GET", "/v1/admin/billing/subscription", isBillingSnapshot),
     createBillingSubscription: (input) =>
       call(

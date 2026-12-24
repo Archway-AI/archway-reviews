@@ -30,6 +30,8 @@ const COUPON_REFUSALS = {
   program_disabled: "Incentive coupons are turned off. Turn them on under Collect first.",
   media_required: "This program only rewards reviews with a photo or video.",
   erased: "The reviewer's data was erased, so no coupon can be issued.",
+  loyalty_connector_missing:
+    "Loyalty points are set as the reward, but no loyalty connector is on. Add one under Settings, then Integrations.",
 } as const;
 
 type DecisionKind = "unpublish" | "change_reason" | "revert";
