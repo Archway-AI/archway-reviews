@@ -56,6 +56,7 @@ import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
 import { createReviewsConfigService } from "../service/config-v1.ts";
+import { createCustomQuestionService } from "../service/custom-questions.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
 import { createHostWebhookBridge, type HostWebhookBridgeDeps } from "../service/host-bridge.ts";
 import {
@@ -1244,6 +1245,7 @@ export function composeReviewsApp(
       }
     },
   });
+  const customQuestions = createCustomQuestionService(common);
   const importer = createImportService({
     ...services,
     retainedKeyIds: () => keyring.keyIds(),
@@ -1478,6 +1480,7 @@ export function composeReviewsApp(
     productGroups,
     syndicationFeed,
     qaAndAi,
+    customQuestions,
     incentives,
     outboundWebhooks,
     billing,
@@ -1500,6 +1503,7 @@ export function composeReviewsApp(
     syndicationFeed,
     setupStatus,
     qaAndAi,
+    customQuestions,
     incentives,
     outboundWebhooks,
     billing,
