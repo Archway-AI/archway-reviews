@@ -1,5 +1,5 @@
 import type { FeedScope, ReviewCursor, ReviewFilters, ReviewSort } from "../domain/review-query.ts";
-import { toPrefixTsquery } from "../domain/review-query.ts";
+import { NO_FILTERS, toPrefixTsquery } from "../domain/review-query.ts";
 import type { Db } from "./db.ts";
 
 export interface PublicRow {
@@ -41,11 +41,17 @@ export interface PublicRowWithExtras extends PublicRow {
   readonly attributes: readonly PublicReviewAttribute[];
 }
 
-/** `r` is a published review joined to its published revision `v`. */
-const ROW_COLUMNS = `r.id, r.subject_kind as "subjectKind", r.product_id as "productId", v.rating, v.title,
-  v.body, r.author_display_name as "authorName",
+/** The columns of a published review `r` that do not need its revision. */
+const REVIEW_COLUMNS = `r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
+  r.author_display_name as "authorName",
   (r.app_verification_status = 'verified_buyer') as verified, r.affiliation, r.incentive, r.language,
   r.submitted_at as "submittedAt"`;
+
+/** Joins the published revision `v` of `r`, a row with the review's `id` and `published_revision`. */
+const JOIN_REVISION = "join review_revision v on v.review_id = r.id and v.n = r.published_revision";
+
+/** `r` is a published review joined to its published revision `v`. */
+const ROW_COLUMNS = `${REVIEW_COLUMNS}, v.rating, v.title, v.body`;
 
 const EXTRAS_COLUMNS = `rpl.replies, med.media, coalesce(hs.yes_count, 0) as "helpfulYesCount",
   coalesce(hs.no_count, 0) as "helpfulNoCount", attr.attributes`;
@@ -102,7 +108,7 @@ export async function publishedReviewWithExtras(
   const { rows } = await db.query<PublicRowWithExtras>(
     `select ${ROW_COLUMNS}, ${EXTRAS_COLUMNS}
      from review r
-     join review_revision v on v.review_id = r.id and v.n = r.published_revision
+     ${JOIN_REVISION}
      ${LATERAL_EXTRAS}
      where r.tenant_id = $1 and r.state = 'published' and r.id = $2`,
     [tenantId, reviewId],
@@ -186,7 +192,8 @@ export interface QueriedRow extends PublicRowWithExtras {
 
 /**
  * One page of the subject's published reviews that the filters keep, in the query's sort, after
- * its cursor. The page is chosen first, then only its rows get replies, media and attributes.
+ * its cursor. The page is chosen first, then only its rows get their revision's text, replies,
+ * media and attributes. Only a search reads the revision to choose the page.
  */
 export async function queryPublishedReviews(
   db: Pick<Db, "query">,
@@ -219,17 +226,19 @@ export async function queryPublishedReviews(
   const limit = params.add(query.limit);
   const { rows } = await db.query<QueriedRow>(
     `with page as (
-       select r.tenant_id, r.submitted_at, ${ROW_COLUMNS}, ${key ? key.sql : "null::int"} as "sortKey"
+       select r.tenant_id, r.submitted_at, r.published_revision, ${REVIEW_COLUMNS},
+         ${key ? key.sql : "null::int"} as "sortKey"
        from review r
-       join review_revision v on v.review_id = r.id and v.n = r.published_revision
+       ${query.filters.searchTerms ? JOIN_REVISION : ""}
        where ${where.join(" and ")}
        order by ${order(key?.sql ?? "", "r.")}
        limit ${limit}
      )
-     select r.id, r."subjectKind", r."productId", r.rating, r.title, r.body, r."authorName",
+     select r.id, r."subjectKind", r."productId", v.rating, v.title, v.body, r."authorName",
        r.verified, r.affiliation, r.incentive, r.language, r."submittedAt", r."sortKey",
        ${EXTRAS_COLUMNS}
      from page r
+     ${JOIN_REVISION}
      ${LATERAL_EXTRAS}
      order by ${order('r."sortKey"', "r.")}`,
     params.values,
@@ -249,7 +258,7 @@ export async function countPublishedReviews(
   const { rows } = await db.query<{ count: number }>(
     `select count(*)::int as count
      from review r
-     ${filters.searchTerms ? "join review_revision v on v.review_id = r.id and v.n = r.published_revision" : ""}
+     ${filters.searchTerms ? JOIN_REVISION : ""}
      where ${where}`,
     params.values,
   );
@@ -334,6 +343,29 @@ export async function productPageBundle(
     })),
     summary: summaryFromHistogram(res?.histogram),
   };
+}
+
+/** Every published review of the subject, whatever a shopper filters. One statement. */
+export async function publishedSummary(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  subject: ReviewSubject,
+): Promise<RatingSummary> {
+  const params = new Params();
+  const where = wherePublished(params, tenantId, subject, NO_FILTERS);
+  const { rows } = await db.query<{ histogram: number[] }>(
+    `select array[
+         count(*) filter (where r.published_rating = 1)::int,
+         count(*) filter (where r.published_rating = 2)::int,
+         count(*) filter (where r.published_rating = 3)::int,
+         count(*) filter (where r.published_rating = 4)::int,
+         count(*) filter (where r.published_rating = 5)::int
+       ] as histogram
+     from review r
+     where ${where}`,
+    params.values,
+  );
+  return summaryFromHistogram(rows[0]?.histogram);
 }
 
 export interface StoreRatingSummary extends RatingSummary {

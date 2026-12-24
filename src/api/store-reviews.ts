@@ -1,5 +1,6 @@
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { hasNul } from "../domain/content.ts";
+import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { BadReviewQuery } from "../domain/review-query.ts";
@@ -11,6 +12,7 @@ import {
   clientIpFromRequest,
   publicWriteIpLimiter,
   rateLimiterFor,
+  type RateLimiter,
   type RequestRateGate,
   type SharedRateLimit,
 } from "./rate-limit.ts";
@@ -27,6 +29,8 @@ export interface StoreReviewsHandlerDeps {
   readonly sharedRateLimit?: SharedRateLimit;
   readonly publicBaseUrl?: string;
   readonly onHoneypotHit?: (meta: { readonly publicKey: string; readonly ip: string }) => void;
+  /** The in-process limiters' clock. Default the system clock. */
+  readonly clock?: Clock;
 }
 
 const JSON_HEADERS = {
@@ -34,11 +38,26 @@ const JSON_HEADERS = {
   "x-content-type-options": "nosniff",
 } as const;
 
-function respond(status: number, body: unknown): Response {
+function respond(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...JSON_HEADERS, "cache-control": "no-store", "referrer-policy": "no-referrer" },
+    headers: {
+      ...JSON_HEADERS,
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      ...headers,
+    },
   });
+}
+
+/** Null when `key` may go on, else the 429, or a 503 when the limit store is down. */
+async function refusal(allow: RateLimiter | undefined, key: string): Promise<Response | null> {
+  if (!allow) return null;
+  try {
+    return (await allow(key)) ? null : respond(429, { error: "rate_limited" });
+  } catch {
+    return respond(503, { error: "service_unavailable" }, { "retry-after": "1" });
+  }
 }
 
 function decode(part: string | undefined): string | undefined {
@@ -81,15 +100,19 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
 export function createStoreReviewsHandler(
   deps: StoreReviewsHandlerDeps,
 ): (request: Request) => Promise<Response> {
+  const { clock } = deps;
+  const now = clock ? () => clock.now().getTime() : undefined;
   const allowRate = rateLimiterFor(
     "public-reviews",
     deps.publicRateLimitPerMinute ?? 10,
     deps.sharedRateLimit,
+    now,
   );
   const allowIp = publicWriteIpLimiter(
     "public-reviews-ip",
     deps.publicIpRateLimitPerMinute ?? 30,
     deps.sharedRateLimit,
+    now,
   );
   const basePrefix = deps.publicBaseUrl ? trimTrailingSlashes(deps.publicBaseUrl) : "";
 
@@ -120,10 +143,12 @@ export function createStoreReviewsHandler(
 
   async function post(request: Request, publicKey: string): Promise<Response> {
     const ip = clientIpFromRequest(request);
-    if (allowIp && !(await allowIp(ip))) return respond(429, { error: "rate_limited" });
+    const ipRefused = await refusal(allowIp, ip);
+    if (ipRefused) return ipRefused;
     const tenantId = await deps.reads.tenantForKey(publicKey);
     if (!tenantId) return respond(404, { error: "not_found" });
-    if (!(await allowRate(`${tenantId}:${ip}`))) return respond(429, { error: "rate_limited" });
+    const shopRefused = await refusal(allowRate, `${tenantId}:${ip}`);
+    if (shopRefused) return shopRefused;
 
     const body = await readJson(request);
     if (!body) return respond(400, { error: "invalid_content" });

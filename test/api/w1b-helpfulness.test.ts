@@ -200,6 +200,51 @@ describe("W1-B helpfulness votes and abuse reports", () => {
     ).toBe(404);
   });
 
+  it("answers 404 and writes nothing once the shop is uninstalled or asked to redact, even with its key still cached", async () => {
+    for (const lifecycle of ["uninstalled", "redaction_requested"] as const) {
+      const shop = await w.tenant();
+      const reviewId = await published(shop.id);
+      // The key resolved before the lifecycle changed, as a warm key cache would serve it.
+      const cached = createHelpfulnessHandler({
+        reads: { tenantForKey: async () => shop.id },
+        helpfulness,
+        voteRateLimitPerMinute: 0,
+        reportRateLimitPerMinute: 0,
+      });
+      const send = (action: "vote" | "report", body: unknown, ip: string) =>
+        cached(
+          new Request(`${APP}/v1/${shop.publicKey}/reviews/${reviewId}/${action}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-forwarded-for": ip },
+            body: JSON.stringify(body),
+          }),
+        );
+      // Two reporters now, so the next one would cross the threshold of 3.
+      for (const ip of ["10.8.0.1", "10.8.0.2"]) {
+        expect((await send("report", { reason: "spam" }, ip)).status).toBe(202);
+      }
+      await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        shop.id,
+        w.clock.now(),
+      ]);
+      if (lifecycle === "redaction_requested") {
+        expect(await w.core.requestTenantRedaction(shop.id)).toBe(true);
+      }
+      const alertsBefore = alerts.length;
+      const vote = await send("vote", { vote: "yes" }, "10.8.0.3");
+      expect(vote.status, `${lifecycle} vote`).toBe(404);
+      expect(await vote.json()).toEqual({ error: "not_found" });
+      const report = await send("report", { reason: "spam" }, "10.8.0.3");
+      expect(report.status, `${lifecycle} report`).toBe(404);
+      expect(await report.json()).toEqual({ error: "not_found" });
+      expect(alerts.length).toBe(alertsBefore);
+      expect((await rows("review_helpfulness_vote", shop.id)).length, lifecycle).toBe(0);
+      expect((await rows("review_helpfulness_summary", shop.id)).length, lifecycle).toBe(0);
+      expect((await rows("review_abuse_report", shop.id)).length, lifecycle).toBe(2);
+      expect((await rows("review_abuse_alert", shop.id)).length, lifecycle).toBe(0);
+    }
+  });
+
   it("answers 400 for a bad vote or report body", async () => {
     const reviewId = await published(a.id);
     for (const body of [{}, { vote: "maybe" }, { vote: 1 }, "yes", null]) {

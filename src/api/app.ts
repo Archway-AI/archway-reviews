@@ -302,12 +302,14 @@ export function createReviewsAppHandler(
       ? { mediaCacheMaxAgeSec: deps.mediaCacheMaxAgeSec }
       : {}),
     videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
+    clock: deps.clock,
     ...rateLimited,
   });
   const publicHelpfulness = deps.helpfulness
     ? createHelpfulnessHandler({
         reads: publicReads,
         helpfulness: deps.helpfulness,
+        clock: deps.clock,
         ...rateLimited,
       })
     : null;
@@ -324,6 +326,7 @@ export function createReviewsAppHandler(
     }),
     publicIpRateLimitPerMinute: deps.publicWriteIpRateLimitPerMinute ?? 30,
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+    clock: deps.clock,
     ...readLimited,
     ...rateLimited,
   });

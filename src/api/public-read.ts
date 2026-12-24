@@ -1,5 +1,6 @@
 import type pg from "pg";
 import { hasNul, isSafeKey } from "../domain/content.ts";
+import type { Clock } from "../domain/deadline.ts";
 import { BadReviewQuery, parseFeedScope, parseReviewQuery } from "../domain/review-query.ts";
 import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.ts";
 import {
@@ -15,6 +16,7 @@ import {
   type SharedRateLimit,
 } from "./rate-limit.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+import { storeCacheTag } from "../store/outbox.ts";
 import { readJsonBody } from "./admin-moderation.ts";
 
 function decode(part: string | undefined): string | undefined {
@@ -39,13 +41,14 @@ function notFound(): Response {
   });
 }
 
-function uncached(status: number, body: unknown): Response {
+function uncached(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
+      ...headers,
     },
   });
 }
@@ -56,11 +59,11 @@ const BAD_REQUEST = { error: "bad_request" };
  * A feed page is purged by the keys of the reviews, products and store it shows. A review newly
  * published elsewhere purges none of them, so the CDN keeps a feed page for a minute only.
  */
-function feedSurrogateKeys(reviews: readonly PublicReview[]): string[] {
+function feedSurrogateKeys(tenantId: string, reviews: readonly PublicReview[]): string[] {
   const keys = new Set(["reviews"]);
   for (const review of reviews) {
     keys.add(`review:${review.id}`);
-    if (review.subjectKind === "store") keys.add("store");
+    if (review.subjectKind === "store") keys.add(storeCacheTag(tenantId));
     else if (review.productId && isSafeKey(review.productId))
       keys.add(`product:${review.productId}`);
   }
@@ -102,6 +105,8 @@ export function createPublicReadHandler(deps: {
   /** `POST .../products/ratings-batch` calls allowed per client IP per minute. Default 120. 0 disables. */
   ratingsBatchRateLimitPerMinute?: number;
   sharedRateLimit?: SharedRateLimit;
+  /** The in-process limiter's clock. Default the system clock. */
+  clock?: Clock;
 }): (request: Request) => Promise<Response> {
   const rawMaxAge = deps.mediaCacheMaxAgeSec;
   const mediaCacheMaxAgeSec =
@@ -111,10 +116,12 @@ export function createPublicReadHandler(deps: {
   const videoProcessorConfigured = deps.videoProcessorConfigured ?? false;
   const reads = deps.reads ?? createPublicReads(deps.pool, { videoProcessorConfigured });
   const basePrefix = deps.publicBaseUrl ? trimTrailingSlashes(deps.publicBaseUrl) : "";
+  const { clock } = deps;
   const allowRatingsBatch = publicWriteIpLimiter(
     "public-ratings-batch-ip",
     deps.ratingsBatchRateLimitPerMinute ?? 120,
     deps.sharedRateLimit,
+    clock ? () => clock.now().getTime() : undefined,
   );
 
   return async (request) => {
@@ -126,8 +133,12 @@ export function createPublicReadHandler(deps: {
     const limited = await deps.limitPublicRead?.(request);
     if (limited) return limited;
     if (route === "ratings-batch" && allowRatingsBatch) {
-      if (!(await allowRatingsBatch(clientIpFromRequest(request)))) {
-        return uncached(429, { error: "rate_limited" });
+      try {
+        if (!(await allowRatingsBatch(clientIpFromRequest(request)))) {
+          return uncached(429, { error: "rate_limited" });
+        }
+      } catch {
+        return uncached(503, { error: "service_unavailable" }, { "retry-after": "1" });
       }
     }
     const publicKey = decode(parts[1]);
@@ -221,7 +232,7 @@ export function createPublicReadHandler(deps: {
       };
       if (route === "feed") {
         const page = await reads.feed(tenantId, parseFeedScope(url.searchParams), options);
-        return json(page, feedSurrogateKeys(page.reviews), 60);
+        return json(page, feedSurrogateKeys(tenantId, page.reviews), 60);
       }
       const productId = decode(parts[3]);
       if (productId === undefined || !isSafeKey(productId)) return notFound();
@@ -249,12 +260,15 @@ function routeOf(method: string, parts: readonly string[]): PublicRoute | null {
   return null;
 }
 
-/** `{ productIds }`: 1 to 100 distinct safe product ids, repeats dropped. Null for anything else. */
+/**
+ * `{ productIds }`: 1 to 100 safe product ids, repeats dropped. The cap counts the raw list, so
+ * repeats cannot smuggle a longer one past it. Null for anything else.
+ */
 async function readProductIds(request: Request): Promise<string[] | null> {
   const body = await readJsonBody(request);
   if (!body || !Array.isArray(body.productIds)) return null;
   const ids = body.productIds;
+  if (ids.length === 0 || ids.length > MAX_RATINGS_BATCH) return null;
   if (!ids.every((id): id is string => typeof id === "string" && isSafeKey(id))) return null;
-  const unique = [...new Set(ids)];
-  return unique.length >= 1 && unique.length <= MAX_RATINGS_BATCH ? unique : null;
+  return [...new Set(ids)];
 }

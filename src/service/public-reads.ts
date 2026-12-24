@@ -28,6 +28,7 @@ import {
   productSummary,
   publishedMediaItem,
   publishedReviewWithExtras,
+  publishedSummary,
   queryPublishedReviews,
   type ProductRating,
   type PublicReviewAttribute,
@@ -153,6 +154,13 @@ export interface FeedPage {
   readonly nextCursor: string | null;
 }
 
+/** A page of the tenant's feed with what a storefront widget renders around it. */
+export interface PublicFeed extends FeedPage {
+  /** Every published review in the scope. No filter, sort or cursor ever changes it. */
+  readonly summary: RatingSummary;
+  readonly config: PublicPageConfig;
+}
+
 /** A shopper's page request. Absent parts are the defaults: `most_recent`, no filter, 10. */
 export interface PageOptions {
   readonly limit?: number;
@@ -223,7 +231,7 @@ export interface PublicReads {
   /** Throws `BadReviewQuery` for a cursor that is not this sort's. */
   productPage(tenantId: string, productId: string, options: PageOptions): Promise<PublicPage>;
   /** The tenant's published reviews across products and the store, or one of the two. No search. */
-  feed(tenantId: string, scope: FeedScope, options: PageOptions): Promise<FeedPage>;
+  feed(tenantId: string, scope: FeedScope, options: PageOptions): Promise<PublicFeed>;
   /** Each listed product's live rating. A product with no published review counts 0. */
   productRatings(
     tenantId: string,
@@ -566,15 +574,25 @@ export function createPublicReads(
       const sort = options.sort ?? "most_recent";
       const after =
         options.cursor === undefined ? undefined : decodeReviewCursor(options.cursor, sort);
-      const rows = await withTenantTransaction(pool, tenantId, (db) =>
-        queryPublishedReviews(
-          db,
-          tenantId,
-          { kind: "feed", scope },
-          { sort, filters: options.filters ?? NO_FILTERS, limit: limit + 1, after },
+      const widgets = await widgetsFor(tenantId);
+      const subject: ReviewSubject = { kind: "feed", scope };
+      const { rows, summary } = await withTenantTransaction(pool, tenantId, async (db) => ({
+        rows: await queryPublishedReviews(db, tenantId, subject, {
+          sort,
+          filters: options.filters ?? NO_FILTERS,
+          limit: limit + 1,
+          after,
+        }),
+        summary: await publishedSummary(db, tenantId, subject),
+      }));
+      return {
+        ...shaped(
+          widgets,
+          formatPage(rows, limit, sort, options.mediaUrlFor, videoProcessorConfigured),
         ),
-      );
-      return formatPage(rows, limit, sort, options.mediaUrlFor, videoProcessorConfigured);
+        summary,
+        config: pageConfig(widgets),
+      };
     },
 
     async productRatings(tenantId, productIds) {

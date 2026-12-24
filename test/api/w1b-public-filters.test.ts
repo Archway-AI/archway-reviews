@@ -268,9 +268,12 @@ describe("W1-B public filters, sorts, search, feed and batch ratings", () => {
     expect(res.headers.get("cache-control")).toBe("public, max-age=60, s-maxage=60");
     const all = (await res.json()) as { reviews: Item[]; nextCursor: string | null };
     expect(names(all.reviews)).toEqual(["b1", "s1", "r4", "r3", "r2", "r1"]);
-    expect(res.headers.get("surrogate-key")?.split(" ")).toEqual(
-      expect.arrayContaining(["store", "product:mug", "product:bowl", `review:${ids.r1}`]),
+    const surrogateKeys = res.headers.get("surrogate-key")?.split(" ");
+    expect(surrogateKeys).toEqual(
+      expect.arrayContaining([`store:${a.id}`, "product:mug", "product:bowl", `review:${ids.r1}`]),
     );
+    expect(surrogateKeys).not.toContain("store");
+    expect(res.headers.get("cache-tag")?.split(",")).toContain(`store:${a.id}`);
     const cases: [string, string[]][] = [
       ["?scope=store", ["s1"]],
       ["?scope=product", ["b1", "r4", "r3", "r2", "r1"]],
@@ -284,6 +287,95 @@ describe("W1-B public filters, sorts, search, feed and batch ratings", () => {
     }
     expect((await get(`/v1/${a.publicKey}/reviews?scope=everything`)).status).toBe(400);
     expect((await get(`/v1/${a.publicKey}/reviews?q=warm`)).status).toBe(400);
+  });
+
+  it("gives every feed page the summary of its whole scope and the product page's config", async () => {
+    const feed = async (query: string) => {
+      const res = await get(`/v1/${a.publicKey}/reviews${query}`);
+      expect(res.status, query).toBe(200);
+      return (await res.json()) as {
+        reviews: Item[];
+        nextCursor: string | null;
+        summary: ProductBody["summary"];
+        config: Record<string, unknown>;
+      };
+    };
+    const expected: Record<string, ProductBody["summary"]> = {
+      all: { count: 6, average: 3.67, histogram: { "1": 1, "2": 0, "3": 1, "4": 2, "5": 2 } },
+      store: { count: 1, average: 5, histogram: { "1": 0, "2": 0, "3": 0, "4": 0, "5": 1 } },
+      product: { count: 5, average: 3.4, histogram: { "1": 1, "2": 0, "3": 1, "4": 2, "5": 1 } },
+    };
+    const { config: productConfig } = (await page()) as ProductBody & {
+      config: Record<string, unknown>;
+    };
+    expect(Object.keys(productConfig).toSorted()).toEqual([
+      "pageSize",
+      "richSnippetsProductJsonLd",
+      "showPhotos",
+      "showVerifiedBadge",
+      "theme",
+    ]);
+    for (const [scope, summary] of Object.entries(expected)) {
+      const scoped = scope === "all" ? "" : `scope=${scope}&`;
+      for (const query of [`?${scoped}`, `?${scoped}rating=5&sort=lowest_rating&limit=1`]) {
+        const body = await feed(query);
+        expect(body.summary, query).toEqual(summary);
+        expect(body.config, query).toEqual(productConfig);
+      }
+    }
+    // A later page keeps the same summary.
+    const first = await feed("?limit=2");
+    expect(first.nextCursor).not.toBeNull();
+    const next = await feed(`?limit=2&cursor=${encodeURIComponent(first.nextCursor ?? "")}`);
+    expect(next.summary).toEqual(expected.all);
+    // Another shop's feed counts only its own reviews.
+    const other = (await (await get(`/v1/${b.publicKey}/reviews`)).json()) as {
+      summary: ProductBody["summary"];
+    };
+    expect(other.summary.count).toBe(1);
+  });
+
+  it("hides feed media and says so in the config when the merchant turned photos off", async () => {
+    const shop = await w.tenant();
+    const withPhoto = await make(shop.id, "photo", mug("Pretty", "A pretty mug", 5));
+    await addMedia(withPhoto, shop.id);
+    const current = await w.core.exportProfile(shop.id);
+    const proposal = {
+      schemaVersion: current.profile.schemaVersion,
+      widgets: { ...current.profile.widgets, showPhotos: false },
+    };
+    const plan = await w.core.planProfile(shop.id, proposal);
+    await w.core.applyProfile(
+      shop.id,
+      proposal,
+      { tenantId: shop.id, baseVersion: current.version, planHash: plan.planHash },
+      lead,
+    );
+    const body = (await (await get(`/v1/${shop.publicKey}/reviews`)).json()) as {
+      reviews: { id: string; media: unknown[] }[];
+      config: { showPhotos: boolean; theme: unknown };
+    };
+    expect(body.reviews.map((r) => [r.id, r.media])).toEqual([[withPhoto, []]]);
+    expect(body.config.showPhotos).toBe(false);
+    expect(body.config.theme).toBeDefined();
+  });
+
+  it("always returns config and filteredCount on a product page, default or filtered", async () => {
+    for (const [query, filteredCount] of [
+      ["", 4],
+      ["?rating=5", 1],
+      ["?sort=highest_rating&withMedia=true", 2],
+    ] as const) {
+      const body = (await page(query)) as ProductBody & { config: Record<string, unknown> };
+      expect(body.filteredCount, query).toBe(filteredCount);
+      expect(body.config, query).toEqual({
+        pageSize: expect.any(Number),
+        showVerifiedBadge: expect.any(Boolean),
+        showPhotos: expect.any(Boolean),
+        richSnippetsProductJsonLd: expect.any(Boolean),
+        theme: expect.objectContaining({ accentColor: expect.any(String) }),
+      });
+    }
   });
 
   const post = (body: unknown, publicKey = a.publicKey) =>
@@ -314,6 +406,8 @@ describe("W1-B public filters, sorts, search, feed and batch ratings", () => {
     expect((await post({ productIds: hundred })).status).toBe(200);
     for (const bad of [
       { productIds: [...hundred, "p-100"] },
+      // The cap counts the raw list: 101 repeats of one id are refused before any dedupe.
+      { productIds: Array.from({ length: 101 }, () => "mug") },
       { productIds: [] },
       { productIds: "mug" },
       { productIds: ["bad id"] },

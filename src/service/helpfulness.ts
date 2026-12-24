@@ -14,6 +14,7 @@ import {
 import type { Keyring } from "../domain/keyring.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { lockTenantLifecycle } from "../store/tenants.ts";
 import {
   abuseReasonCounts,
   abuseReportsForReview,
@@ -46,7 +47,7 @@ export interface ReviewAbuseReports {
 }
 
 export interface HelpfulnessService {
-  /** Throws `not_found` unless the review is published in `tenantId`. */
+  /** Throws `not_found` unless the review is published in `tenantId` and the tenant is active. */
   vote(
     tenantId: string,
     reviewId: string,
@@ -54,8 +55,9 @@ export interface HelpfulnessService {
     vote: HelpfulVote,
   ): Promise<VoteResult>;
   /**
-   * Throws `not_found` unless the review is published in `tenantId`. A repeated report from the
-   * same shopper changes nothing. The review stays published whatever the count.
+   * Throws `not_found` unless the review is published in `tenantId` and the tenant is active. A
+   * repeated report from the same shopper changes nothing. The review stays published whatever
+   * the count.
    */
   report(
     tenantId: string,
@@ -90,6 +92,8 @@ export function createHelpfulness(deps: HelpfulnessDeps): HelpfulnessService {
       if (!isUuid(reviewId)) throw new ReviewError("not_found");
       const voterHmac = shopperHmac(deps.keyring, tenantId, shopper);
       const counts = await withTenantTransaction(deps.pool, tenantId, async (db) => {
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active")
+          throw new ReviewError("not_found");
         if (!(await publishedReviewSubject(db, tenantId, reviewId))) {
           throw new ReviewError("not_found");
         }
@@ -108,6 +112,8 @@ export function createHelpfulness(deps: HelpfulnessDeps): HelpfulnessService {
       if (!isUuid(reviewId)) throw new ReviewError("not_found");
       const reporterHmac = shopperHmac(deps.keyring, tenantId, shopper);
       await withTenantTransaction(deps.pool, tenantId, async (db) => {
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active")
+          throw new ReviewError("not_found");
         const subject = await publishedReviewSubject(db, tenantId, reviewId);
         if (!subject) throw new ReviewError("not_found");
         await lockAbuseReports(db, tenantId, reviewId);

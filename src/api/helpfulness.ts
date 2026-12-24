@@ -1,3 +1,4 @@
+import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
   parseAbuseReport,
@@ -15,7 +16,12 @@ import {
 } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 import { isPublicKeySyntax } from "./path.ts";
-import { clientIpFromRequest, publicWriteIpLimiter, type SharedRateLimit } from "./rate-limit.ts";
+import {
+  clientIpFromRequest,
+  publicWriteIpLimiter,
+  type RateLimiter,
+  type SharedRateLimit,
+} from "./rate-limit.ts";
 
 export interface HelpfulnessHandlerDeps {
   readonly reads: Pick<PublicReads, "tenantForKey">;
@@ -25,9 +31,11 @@ export interface HelpfulnessHandlerDeps {
   /** Abuse reports allowed per client IP per minute, counted before any read. Default 10. 0 disables. */
   readonly reportRateLimitPerMinute?: number;
   readonly sharedRateLimit?: SharedRateLimit;
+  /** The in-process limiters' clock. Default the system clock. */
+  readonly clock?: Clock;
 }
 
-function respond(status: number, body: unknown): Response {
+function respond(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -35,8 +43,24 @@ function respond(status: number, body: unknown): Response {
       "cache-control": "no-store",
       "referrer-policy": "no-referrer",
       "x-content-type-options": "nosniff",
+      ...headers,
     },
   });
+}
+
+/** Null when the client address may go on, else the 429, or a 503 when the limit store is down. */
+async function ipRefusal(
+  allow: RateLimiter | undefined,
+  request: Request,
+): Promise<Response | null> {
+  if (!allow) return null;
+  try {
+    return (await allow(clientIpFromRequest(request)))
+      ? null
+      : respond(429, { error: "rate_limited" });
+  } catch {
+    return respond(503, { error: "service_unavailable" }, { "retry-after": "1" });
+  }
 }
 
 const NOT_FOUND = { error: "not_found" };
@@ -60,16 +84,20 @@ const ACTION = /^\/v1\/([^/]+)\/reviews\/([^/]+)\/(vote|report)\/?$/;
 export function createHelpfulnessHandler(
   deps: HelpfulnessHandlerDeps,
 ): (request: Request) => Promise<Response> {
+  const { clock } = deps;
+  const now = clock ? () => clock.now().getTime() : undefined;
   const limiters = {
     vote: publicWriteIpLimiter(
       "public-vote-ip",
       deps.voteRateLimitPerMinute ?? 60,
       deps.sharedRateLimit,
+      now,
     ),
     report: publicWriteIpLimiter(
       "public-report-ip",
       deps.reportRateLimitPerMinute ?? 10,
       deps.sharedRateLimit,
+      now,
     ),
   };
 
@@ -77,10 +105,8 @@ export function createHelpfulnessHandler(
     const match = ACTION.exec(new URL(request.url).pathname);
     if (!match || request.method !== "POST") return respond(404, NOT_FOUND);
     const action = match[3] as "vote" | "report";
-    const allow = limiters[action];
-    if (allow && !(await allow(clientIpFromRequest(request)))) {
-      return respond(429, { error: "rate_limited" });
-    }
+    const refused = await ipRefusal(limiters[action], request);
+    if (refused) return refused;
     const publicKey = decodePathSegment(match[1] ?? "");
     const reviewId = decodePathSegment(match[2] ?? "");
     if (!publicKey || !isPublicKeySyntax(publicKey)) {
