@@ -1,8 +1,12 @@
+import { deriveWorkspaceEmailHmac, type SenderPort } from "@archwayai/sender-port";
+import type { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { couponEmail } from "../domain/incentive-program.ts";
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   generateCouponCode,
@@ -11,10 +15,14 @@ import {
   type IssuedCouponResult,
   type RewardType,
 } from "../domain/incentives.ts";
+import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { isRecord } from "../domain/policy.ts";
+import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
 import { withTenantTransaction } from "../store/db.ts";
+import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
+import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
 import { assertTenantActive } from "../store/tenants.ts";
 import * as store from "../store/incentives.ts";
 import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
@@ -23,6 +31,7 @@ import {
   postAdminGraphql,
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
+import { archwayContextHeaders } from "./mail-providers.ts";
 import { createShadowCouponProvider } from "./shadow-fence.ts";
 
 interface CouponInput {
@@ -644,6 +653,199 @@ export function createIncentiveService(deps: {
         }
       }
       return confirmed;
+    },
+  };
+}
+
+export const WORKFLOW_ISSUE_INCENTIVE = "reviews.issue_incentive";
+
+/** What starts an automatic issuance: the review itself, or its first photo or video. */
+export type IncentiveTrigger = "submitted" | "media_attached";
+
+export interface IncentiveAutomationDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+  readonly keyring: Keyring;
+  readonly senderHmacSecret: string;
+  /** The durable runner the request worker drains (`processDueJobs`). */
+  readonly runner: Pick<PostgresWorkflowRunner, "register" | "start">;
+  readonly incentives: Pick<IncentiveService, "issueForReview">;
+  /**
+   * The tenant-guarded sender (suppression, shadow fence, `senderAdapter` check). Without one,
+   * coupons are still issued and stay visible to the merchant, but no email goes out.
+   */
+  readonly sender?: Pick<SenderPort, "send">;
+  /** True when the transactional provider reads Archway context headers (Klaviyo). */
+  readonly contextHeaders?: boolean;
+}
+
+export interface IncentiveAutomation {
+  /** Queues a durable, idempotent issuance attempt. Never throws for an ineligible review. */
+  enqueue(tenantId: string, reviewId: string, trigger: IncentiveTrigger): Promise<void>;
+}
+
+type IssueStepResult =
+  | { readonly issued: true; readonly issuanceId: string; readonly alreadyIssued: boolean }
+  | { readonly issued: false; readonly reason: string };
+
+type EmailStepResult =
+  | { readonly emailed: true; readonly alreadyEmailed: boolean }
+  | { readonly emailed: false; readonly reason: string };
+
+function reviewErrorReason(error: ReviewError): string {
+  const detail = error.detail;
+  return isRecord(detail) && typeof detail.reason === "string" ? detail.reason : error.code;
+}
+
+/**
+ * Issues the incentive coupon and mails it, after the review commits and outside its transaction,
+ * so a slow or failing coupon provider never blocks a submission. Eligibility is the program,
+ * a verified buyer and, when the program asks, a photo or video. It never reads the rating or
+ * the text (16 CFR 465.4). `issueForReview` keeps one issuance per review, and the email is
+ * stamped `emailed_at` once, so repeated triggers converge on one coupon and one email.
+ */
+export function createIncentiveAutomation(deps: IncentiveAutomationDeps): IncentiveAutomation {
+  const { pool, clock, keyring, senderHmacSecret, runner, incentives, sender } = deps;
+
+  async function issue(tenantId: string, reviewId: string): Promise<IssueStepResult> {
+    const verified = await withTenantTransaction(pool, tenantId, async (db) => {
+      const { rows } = await db.query<{ verified: boolean }>(
+        `select app_verification_status = 'verified_buyer' as verified
+         from review where tenant_id = $1 and id = $2 and state <> 'erased'`,
+        [tenantId, reviewId],
+      );
+      return rows[0]?.verified;
+    });
+    if (verified === undefined) return { issued: false, reason: "not_found" };
+    if (!verified) return { issued: false, reason: "not_verified_buyer" };
+    try {
+      const result = await incentives.issueForReview(tenantId, reviewId);
+      if (!result.issued) return { issued: false, reason: result.reason };
+      return {
+        issued: true,
+        issuanceId: result.issuance.id,
+        alreadyIssued: result.alreadyIssued,
+      };
+    } catch (error) {
+      // A plan without coupons, a store with no coupon integration (an Archway Commerce store
+      // today), or a revoked issuance: record why and stop. The review is untouched.
+      if (error instanceof ReviewError) return { issued: false, reason: reviewErrorReason(error) };
+      throw error;
+    }
+  }
+
+  async function deliver(tenantId: string, reviewId: string): Promise<EmailStepResult> {
+    const prepared = await withTenantTransaction(pool, tenantId, async (db) => {
+      const { rows } = await db.query<{
+        issuanceId: string;
+        couponCode: string | null;
+        rewardType: RewardType;
+        rewardValue: number;
+        currencyCode: string | null;
+        expiresAt: Date;
+        emailedAt: Date | null;
+        minOrderCents: number | null;
+        orderId: string | null;
+      }>(
+        `select i.id as "issuanceId", i.coupon_code as "couponCode", i.reward_type as "rewardType",
+           i.reward_value as "rewardValue", i.currency_code as "currencyCode",
+           i.expires_at as "expiresAt", i.emailed_at as "emailedAt",
+           p.min_order_cents as "minOrderCents", r.order_id as "orderId"
+         from incentive_issuance i
+         join review r on r.tenant_id = i.tenant_id and r.id = i.review_id
+         left join incentive_program p on p.tenant_id = i.tenant_id
+         where i.tenant_id = $1 and i.review_id = $2 and i.state = 'issued'
+           and r.state <> 'erased'`,
+        [tenantId, reviewId],
+      );
+      const issuance = rows[0];
+      if (!issuance?.couponCode) return { reason: "not_issued" } as const;
+      if (issuance.emailedAt) return { reason: "already_emailed" } as const;
+      const order = issuance.orderId
+        ? await readRequestOrder(db, tenantId, issuance.orderId)
+        : undefined;
+      if (!order || order.revokedAt || !order.recipientEmailEnc || !order.recipientEmailEncKeyId) {
+        return { reason: "no_recipient" } as const;
+      }
+      const toEmail = decryptTenantText(
+        keyring,
+        tenantId,
+        "order_pii",
+        order.recipientEmailEncKeyId,
+        order.recipientEmailEnc,
+      );
+      if (!isSingleEmailAddress(toEmail)) return { reason: "no_recipient" } as const;
+      const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, toEmail);
+      if (await isSuppressedInDb(db, tenantId, order.emailHmac, order.customerId, senderHash)) {
+        return { reason: "suppressed" } as const;
+      }
+      const policy =
+        (await activeRequestPolicy(db, tenantId))?.config ??
+        (await activeProfileRevision(db, tenantId))?.profile.requestPolicy ??
+        DEFAULT_REQUEST_POLICY;
+      return { issuance: { ...issuance, couponCode: issuance.couponCode }, toEmail, policy };
+    });
+    if ("reason" in prepared) {
+      return prepared.reason === "already_emailed"
+        ? { emailed: true, alreadyEmailed: true }
+        : { emailed: false, reason: prepared.reason };
+    }
+    if (!sender) return { emailed: false, reason: "no_mail_provider" };
+
+    const { issuance, toEmail, policy } = prepared;
+    const storeName = policy.senderName ?? "our store";
+    const email = couponEmail({ storeName, ...issuance });
+    const result = await sender.send({
+      idempotencyKey: `incentive:${issuance.issuanceId}:email`,
+      workspaceId: tenantId,
+      tenantKey: tenantId,
+      stream: "transactional",
+      toEmail,
+      fromName: storeName,
+      fromEmail: `reviews@${policy.senderDomain ?? "reviews.archwayai.com"}`,
+      subject: email.subject,
+      html: email.html,
+      text: email.text,
+      ...(deps.contextHeaders
+        ? { headers: archwayContextHeaders("coupon_issued", email.properties) }
+        : {}),
+      metadata: { sourceApp: "reviews" },
+    });
+    if (!result.ok || (result.status !== "sent" && result.status !== "queued")) {
+      return { emailed: false, reason: result.suppressReason ?? result.status };
+    }
+    await withTenantTransaction(pool, tenantId, (db) =>
+      db.query(
+        `update incentive_issuance set emailed_at = $3
+         where tenant_id = $1 and review_id = $2 and emailed_at is null`,
+        [tenantId, reviewId, clock.now()],
+      ),
+    );
+    return { emailed: true, alreadyEmailed: false };
+  }
+
+  runner.register<{ tenantId: string; reviewId: string; trigger: IncentiveTrigger }>(
+    WORKFLOW_ISSUE_INCENTIVE,
+    async ({ tenantId, reviewId }, ctx) => {
+      const issued = await ctx.step("issue", () => issue(tenantId, reviewId));
+      if (!issued.issued) return issued;
+      const emailed = await ctx.step("email", () => deliver(tenantId, reviewId), {
+        sideEffect: true,
+      });
+      return { ...issued, ...emailed };
+    },
+  );
+
+  return {
+    async enqueue(tenantId, reviewId, trigger) {
+      if (!isUuid(tenantId) || !isUuid(reviewId)) return;
+      await runner.start({
+        workspaceId: tenantId,
+        workflowName: WORKFLOW_ISSUE_INCENTIVE,
+        idempotencyKey: `incentive:${reviewId}:${trigger}`,
+        input: { tenantId, reviewId, trigger },
+        runAt: clock.now(),
+      });
     },
   };
 }
