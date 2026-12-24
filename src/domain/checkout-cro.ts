@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { isSafeKey } from "./content.ts";
 import { ReviewError } from "./errors.ts";
+import { INCENTIVIZED_REVIEW_LABEL, incentiveDisclosureLabel } from "./incentive-disclosure.ts";
 import { isRecord } from "./policy.ts";
 import {
   CHECKOUT_BLOCK_SLOTS,
@@ -60,6 +61,8 @@ export interface RenderedQuoteCardBlock {
   readonly authorName: string;
   readonly verifiedBuyer: boolean;
   readonly incentiveDisclosed: boolean;
+  /** The visible incentive disclosure, for example the free-product text (16 CFR 465.5). */
+  readonly incentiveDisclosure?: string | null;
   readonly insiderLabel: string | null;
   readonly matchedProductId: string | null;
   readonly reviewId: string;
@@ -182,6 +185,8 @@ export interface QuoteCandidate {
   readonly authorName: string | null;
   readonly verifiedBuyer: boolean;
   readonly incentiveDisclosed: boolean;
+  /** The stored `review.incentive`, when the read carries it. Wins over `incentiveDisclosed`. */
+  readonly incentive?: { readonly kind?: unknown; readonly disclosed?: unknown } | null;
   readonly affiliation: "none" | "employee" | "affiliated";
 }
 
@@ -419,6 +424,9 @@ export function renderCheckoutBlockSpec(params: {
     }
     case "quote_card": {
       if (!quote) return null;
+      const incentiveDisclosure =
+        incentiveDisclosureLabel(quote.incentive) ??
+        (quote.incentiveDisclosed ? INCENTIVIZED_REVIEW_LABEL : null);
       return {
         id,
         slot,
@@ -429,7 +437,8 @@ export function renderCheckoutBlockSpec(params: {
         rating: quote.rating,
         authorName:
           quote.authorName?.trim() || (quote.verifiedBuyer ? "Verified Customer" : "Anonymous"),
-        incentiveDisclosed: quote.incentiveDisclosed,
+        incentiveDisclosed: incentiveDisclosure !== null,
+        incentiveDisclosure,
         verifiedBuyer: quote.verifiedBuyer,
         insiderLabel: quote.affiliation === "none" ? null : INSIDER_LABELS[quote.affiliation],
         matchedProductId: quote.productId,
@@ -602,6 +611,10 @@ function toCommerceExperiment(
   return { experimentId: exp.experimentId, variantKey: exp.variantKey };
 }
 
+function badgeSuffix(badges: readonly string[]): string {
+  return badges.length > 0 ? ` · ${badges.join(" · ")}` : "";
+}
+
 /**
  * Builds Commerce's `quote_card.attribution` (<= 100 plain chars) while keeping FTC 16 CFR 465
  * material-connection disclosures (`insiderLabel`, `Incentivized review`) intact even when the
@@ -610,18 +623,24 @@ function toCommerceExperiment(
 export function formatCommerceQuoteAttribution(
   block: Pick<
     RenderedQuoteCardBlock,
-    "authorName" | "verifiedBuyer" | "insiderLabel" | "incentiveDisclosed"
+    "authorName" | "verifiedBuyer" | "insiderLabel" | "incentiveDisclosed" | "incentiveDisclosure"
   >,
 ): string {
-  const requiredBadges: string[] = [];
-  if (block.verifiedBuyer) requiredBadges.push("Verified Buyer");
+  // The disclosures are required. "Verified Buyer" is not, so it yields when the exact free-product
+  // text would otherwise leave the author name less than 8 characters.
+  const disclosures: string[] = [];
   if (block.insiderLabel) {
     const cleanInsider = sanitizeCommercePlainText(block.insiderLabel, 40);
-    if (cleanInsider) requiredBadges.push(cleanInsider);
+    if (cleanInsider) disclosures.push(cleanInsider);
   }
-  if (block.incentiveDisclosed) requiredBadges.push("Incentivized review");
+  const incentiveText =
+    block.incentiveDisclosure ?? (block.incentiveDisclosed ? INCENTIVIZED_REVIEW_LABEL : null);
+  if (incentiveText) disclosures.push(incentiveText);
+  const withVerified = block.verifiedBuyer ? ["Verified Buyer", ...disclosures] : disclosures;
+  const requiredBadges =
+    [...badgeSuffix(withVerified)].length <= 100 - 8 ? withVerified : disclosures;
 
-  const suffix = requiredBadges.length > 0 ? ` · ${requiredBadges.join(" · ")}` : "";
+  const suffix = badgeSuffix(requiredBadges);
   const suffixLen = [...suffix].length;
   const maxAuthor = Math.max(8, 100 - suffixLen);
   const rawAuthor = sanitizeCommercePlainText(block.authorName || "Verified Customer", maxAuthor);

@@ -542,6 +542,10 @@ export function createIncentiveService(deps: {
           await assertTenantActive(db, tenantId);
           const review = await store.lockReview(db, tenantId, reviewId);
           if (!review || review.state === "erased") throw new ReviewError("not_found");
+          // 16 CFR 465.5: a free-product review keeps its own disclosure. A coupon would overwrite it.
+          if (review.incentiveKind === "free_product") {
+            return { done: true, result: { issued: false, reason: "free_product_review" } };
+          }
           const program = await store.getProgram(db, tenantId);
           if (!program?.enabled) {
             return { done: true, result: { issued: false, reason: "program_disabled" } };

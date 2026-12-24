@@ -47,6 +47,7 @@ import {
   resolveWidgetTheme,
   type PublicWidgetTheme,
 } from "../domain/widget-theme.ts";
+import { incentiveDisclosureLabel } from "../domain/incentive-disclosure.ts";
 import { isUuid } from "./review-core.ts";
 import type { Locale } from "../domain/locales.ts";
 import type { TranslationRow } from "../store/translations.ts";
@@ -65,6 +66,8 @@ export interface PublicReview {
   /** A clear label next to an employee or affiliate (465.5). Such a review is not rejected for it. */
   readonly insiderLabel: string | null;
   readonly incentiveDisclosed: boolean;
+  /** The visible disclosure for the incentive, for example the free-product text (16 CFR 465.5). */
+  readonly incentiveDisclosure?: string;
   readonly language: string | null;
   readonly submittedAt: string;
   readonly replies: readonly { body: string; postedAt: string }[];
@@ -330,6 +333,7 @@ export function formatRow(
   mediaUrlFor: ((mediaId: string) => string) | undefined,
   videoProcessorConfigured: boolean,
 ): PublicReview {
+  const incentiveDisclosure = incentiveDisclosureLabel(row.incentive);
   return {
     id: row.id,
     subjectKind: row.subjectKind,
@@ -340,7 +344,9 @@ export function formatRow(
     authorName: row.authorName,
     verifiedBuyer: row.verified,
     insiderLabel: row.affiliation === "none" ? null : INSIDER_LABEL[row.affiliation],
-    incentiveDisclosed: row.incentive.disclosed === true,
+    incentiveDisclosed: incentiveDisclosure !== null,
+    // Absent when there is no incentive, so a review without one keeps the fields it always had.
+    ...(incentiveDisclosure ? { incentiveDisclosure } : {}),
     language: row.language,
     submittedAt: row.submittedAt.toISOString(),
     replies: row.replies.map((r) => ({ body: r.body, postedAt: r.postedAt })),

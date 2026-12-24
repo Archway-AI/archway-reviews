@@ -16,6 +16,7 @@ import { isRecord } from "../domain/policy.ts";
 import type { AttributionService } from "../service/attribution.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { IncentiveService } from "../service/incentives.ts";
+import type { SamplingService } from "../service/sampling.ts";
 import {
   extractCheckoutAttribution,
   extractDeliveredOrderId,
@@ -98,6 +99,8 @@ export interface ShopifyShellBridgeHandlerDeps {
   readonly attribution?: Pick<AttributionService, "recordOrder" | "removeOrders">;
   readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
   readonly incentives?: Pick<IncentiveService, "eraseForReview">;
+  /** Deletes the sampling roster rows of a redacted customer's addresses. */
+  readonly sampling?: Pick<SamplingService, "eraseForEmails">;
   readonly videoProcessing?: Pick<
     VideoProcessingService,
     "eraseVideoAssetsForReview" | "drainPendingVideoCleanups"
@@ -521,6 +524,7 @@ export function createShopifyShellBridgeHandler(
       for (const id of await deps.core.eraseReviewsForOrders(tenantId, redactedOrderIds)) {
         erasedReviewIds.add(id);
       }
+      await deps.sampling?.eraseForEmails(tenantId, [...emails]);
       for (const reviewId of erasedReviewIds) {
         await deps.incentives?.eraseForReview(tenantId, reviewId);
         await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);

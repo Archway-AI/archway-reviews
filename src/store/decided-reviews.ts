@@ -178,7 +178,8 @@ export async function decidedReviewPage(
        r.author_display_name as "authorDisplayName", r.state,
        (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
        r.affiliation::text as affiliation,
-       coalesce((r.incentive ->> 'disclosed')::boolean, false) as "incentiveDisclosed",
+       (coalesce(r.incentive ->> 'kind' = 'free_product', false)
+         or coalesce((r.incentive ->> 'disclosed')::boolean, false)) as "incentiveDisclosed",
        r.submitted_at as "submittedAt",
        v.n as "revisionN", v.rating, v.title, v.body,
        eff.id as "decisionId", eff.action as "decisionKind", eff.reason_code as "decisionReason",

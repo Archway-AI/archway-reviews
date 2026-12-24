@@ -105,6 +105,7 @@ type ViewNode =
       authorName: string;
       verifiedBuyer: boolean;
       incentiveDisclosed: boolean;
+      incentiveDisclosure?: string;
       insiderLabel: string;
     };
 
@@ -151,6 +152,9 @@ export function buildShopifyCheckoutViewModel(
           authorName: plain(block.authorName),
           verifiedBuyer: block.verifiedBuyer === true,
           incentiveDisclosed: block.incentiveDisclosed,
+          ...(block.incentiveDisclosure
+            ? { incentiveDisclosure: plain(block.incentiveDisclosure) }
+            : {}),
           insiderLabel: plain(block.insiderLabel ?? ""),
         });
         break;
@@ -259,7 +263,9 @@ function renderNode(node: ViewNode): CheckoutElement {
     element("s-text", node.authorName),
   );
   if (node.verifiedBuyer) card.append(element("s-badge", "Verified buyer"));
-  if (node.incentiveDisclosed) card.append(element("s-text", "Incentivized review"));
+  if (node.incentiveDisclosed) {
+    card.append(element("s-text", node.incentiveDisclosure || "Incentivized review"));
+  }
   if (node.insiderLabel) card.append(element("s-text", node.insiderLabel));
   return card;
 }

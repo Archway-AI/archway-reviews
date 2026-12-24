@@ -91,6 +91,13 @@ import {
 } from "./integrations.ts";
 import { RULE_NAMES } from "../../../src/domain/actor.ts";
 import type { ImportSource } from "../../../src/domain/import-key.ts";
+import {
+  CAMPAIGN_STATUSES,
+  RECIPIENT_STATUSES,
+  type CampaignAction,
+} from "../../../src/domain/sampling.ts";
+import type { CampaignView } from "../../../src/service/sampling.ts";
+import type { RecipientView } from "../../../src/store/sampling.ts";
 import type { OutboundWebhookTopic } from "../../../src/domain/outbound-webhooks.ts";
 import {
   DECIDED_STATES,
@@ -127,6 +134,7 @@ import type {
   ReviewAffiliation,
 } from "../../../src/service/review-core.ts";
 import type {
+  SyndicationAnalytics,
   SyndicationDeliveryStatus,
   SyndicationDeliveryView,
   SyndicationDispatchReport,
@@ -361,6 +369,28 @@ export interface AdminIncentiveIssuance {
   readonly erasedAt: Date | null;
 }
 
+/** A sampling campaign with its funnel metrics. The average rating is display-only. */
+export type AdminSamplingCampaign = CampaignView;
+/** A roster row. It never carries an address. */
+export type AdminSamplingRecipient = RecipientView;
+export interface AdminSamplingCampaignInput {
+  readonly name: string;
+  readonly productIds: readonly string[];
+  readonly disclosureText?: string;
+  readonly inviteDelayDays?: number;
+}
+export interface AdminSamplingRecipientInput {
+  readonly email: string;
+  readonly productId: string;
+  readonly orderReference?: string;
+  readonly shipmentReference?: string;
+}
+export interface AdminSamplingEnrollResult {
+  readonly enrolled: number;
+  readonly duplicates: number;
+  readonly duplicatesInBatch: number;
+}
+
 export interface AdminOutboundWebhookEndpoint {
   readonly id: string;
   readonly url: string;
@@ -498,7 +528,7 @@ export interface AdminFlowActionRun {
 }
 
 export interface AdminBillingSubscription {
-  readonly planTier: "starter" | "growth" | "scale" | "enterprise";
+  readonly planTier: "free" | "starter" | "growth" | "scale" | "enterprise";
   readonly billingInterval: "monthly" | "annual";
   readonly status: "trial" | "pending" | "active" | "past_due" | "cancelled" | "frozen";
   readonly externalSubscriptionId: string | null;
@@ -545,6 +575,7 @@ export type AdminSyndicationTarget = SyndicationTargetView;
 export type AdminSyndicationDelivery = SyndicationDeliveryView;
 export type AdminSyndicationDispatchReport = SyndicationDispatchReport;
 export type AdminGsrEligibility = GoogleSellerRatingsEligibility;
+export type AdminSyndicationAnalytics = SyndicationAnalytics;
 export type AdminShopAppIngestSummary = ShopAppIngestSummary;
 export type AdminConfigValidation = ReviewsConfigValidationResult;
 export type AdminConfigDiffPlan = ReviewsConfigDiffPlan;
@@ -637,6 +668,16 @@ export interface AdminSyndicationTargetInput {
   readonly partnerAccountId?: string | null;
   /** Omit to keep the stored credential; `null` clears it. It is never returned. */
   readonly credential?: string | null;
+  /**
+   * `sftp_direct` only (and required then, except the port): the pinned destination. There is no
+   * `endpointUrl` for it, and `credential` is the OpenSSH or PEM private key text.
+   */
+  readonly sftpHost?: string;
+  readonly sftpPort?: number;
+  readonly sftpUsername?: string;
+  readonly sftpRemotePath?: string;
+  readonly sftpHostKeySha256?: string;
+  readonly sftpHostPublicKey?: string;
   readonly enabled?: boolean;
   /** ISO `updatedAt` of the target being edited; a concurrent change answers 409 `stale_revision`. */
   readonly expectedUpdatedAt?: string;
@@ -778,6 +819,8 @@ export interface ReviewsAdminClient {
     readonly limit?: number;
   }): Promise<AdminSyndicationDispatchReport>;
   getGsrEligibility(): Promise<AdminGsrEligibility>;
+  /** Partner delivery health and feed pull counts over the last `days` days (1..365, default 30). */
+  getSyndicationAnalytics(days?: number): Promise<AdminSyndicationAnalytics>;
   syncShopApp(input: { readonly productId: string }): Promise<AdminShopAppSyncResult>;
   ingestShopApp(input: {
     readonly reviews: readonly unknown[];
@@ -866,6 +909,26 @@ export interface ReviewsAdminClient {
     readonly limit?: number;
     readonly offset?: number;
   }): Promise<readonly AdminIncentiveIssuance[]>;
+  listSamplingCampaigns(): Promise<readonly AdminSamplingCampaign[]>;
+  getSamplingCampaign(campaignId: string): Promise<AdminSamplingCampaign>;
+  createSamplingCampaign(input: AdminSamplingCampaignInput): Promise<AdminSamplingCampaign>;
+  transitionSamplingCampaign(
+    campaignId: string,
+    action: CampaignAction,
+  ): Promise<AdminSamplingCampaign>;
+  listSamplingRecipients(
+    campaignId: string,
+    options?: { readonly limit?: number; readonly offset?: number },
+  ): Promise<readonly AdminSamplingRecipient[]>;
+  enrollSamplingRecipients(
+    campaignId: string,
+    recipients: readonly AdminSamplingRecipientInput[],
+  ): Promise<AdminSamplingEnrollResult>;
+  markSamplingShipped(
+    campaignId: string,
+    input: { readonly recipientIds: readonly string[]; readonly shipmentReference?: string },
+  ): Promise<{ readonly shipped: number; readonly skipped: number }>;
+  optOutSamplingRecipient(campaignId: string, recipientId: string): Promise<void>;
   listOutboundWebhooks(): Promise<readonly AdminOutboundWebhookEndpoint[]>;
   createOutboundWebhook(input: {
     readonly url: string;
@@ -1384,6 +1447,7 @@ const isIssueResult = anyOf(
       media_required: true,
       erased: true,
       loyalty_connector_missing: true,
+      free_product_review: true,
     }),
   }),
 );
@@ -1399,6 +1463,47 @@ const isIncentiveProgram = shape<AdminIncentiveProgram>({
   disclosureText: isString,
   tenantId: isId,
   updatedAt: isDate,
+});
+const isSamplingCampaign = shape<AdminSamplingCampaign>({
+  id: isId,
+  name: isId,
+  productIds: isIdArray,
+  disclosureText: isId,
+  inviteDelayDays: intIn(0, 60),
+  status: oneOf(...CAMPAIGN_STATUSES),
+  createdAt: isDate,
+  updatedAt: isDate,
+  activatedAt: nullable(isDate),
+  completedAt: nullable(isDate),
+  cancelledAt: nullable(isDate),
+  metrics: shape<AdminSamplingCampaign["metrics"]>({
+    enrolled: isCount,
+    shipped: isCount,
+    invited: isCount,
+    submitted: isCount,
+    optedOut: isCount,
+    completionRate: nullable(isNumber),
+    averageRating: nullable(isNumber),
+    averageRatingUse: oneOf("display_only"),
+  }),
+});
+const isSamplingRecipient = shape<AdminSamplingRecipient>({
+  id: isId,
+  campaignId: isId,
+  productId: isId,
+  orderReference: isNullableString,
+  shipmentReference: isNullableString,
+  status: oneOf(...RECIPIENT_STATUSES),
+  enrolledAt: isDate,
+  shippedAt: nullable(isDate),
+  inviteDueAt: nullable(isDate),
+  invitedAt: nullable(isDate),
+  submittedAt: nullable(isDate),
+  optedOutAt: nullable(isDate),
+  reviewId: nullable(isId),
+  inviteAttempts: isCount,
+  lastInviteError: isNullableString,
+  emailScrubbed: isBoolean,
 });
 const isWebhookTopic = memberOf<OutboundWebhookTopic>({
   "review.submitted": true,
@@ -1612,16 +1717,69 @@ const isSyndicationTarget = shape<AdminSyndicationTarget>({
     https_push: true,
     signed_put: true,
     sftp_manifest: true,
+    sftp_direct: true,
   }),
   endpointUrl: isString,
   partnerAccountId: isNullableString,
   authHeaderName: isString,
   hasCredential: isBoolean,
+  sftp: nullable(
+    shape<NonNullable<AdminSyndicationTarget["sftp"]>>({
+      host: isId,
+      port: intIn(1, 65535),
+      username: isId,
+      remotePath: isString,
+      hostKeySha256: isId,
+    }),
+  ),
   enabled: isBoolean,
   createdAt: isDate,
   updatedAt: isDate,
 });
 const isTargetEnvelope = shape<{ readonly target: unknown }>({ target: isSyndicationTarget });
+const isSyndicationAnalytics = shape<AdminSyndicationAnalytics>({
+  windowDays: intIn(1, 365),
+  generatedAt: isDate,
+  partners: arrayOf(
+    shape<AdminSyndicationAnalytics["partners"][number]>({
+      targetId: isId,
+      partner: memberOf<RetailSyndicationPartner>({
+        walmart: true,
+        target: true,
+        bazaarvoice: true,
+        powerreviews: true,
+        google_seller_ratings: true,
+        shop_app: true,
+      }),
+      channel: isSyndicationChannelValue,
+      transport: memberOf<SyndicationTransport>({
+        https_push: true,
+        signed_put: true,
+        sftp_manifest: true,
+        sftp_direct: true,
+      }),
+      enabled: isBoolean,
+      deliveries: shape<AdminSyndicationAnalytics["partners"][number]["deliveries"]>({
+        delivered: isCount,
+        failed: isCount,
+        deadLetter: isCount,
+        pending: isCount,
+      }),
+      successRate: nullable(isNumber),
+      reviewsSyndicated: nullable(isCount),
+      removalBatchesDelivered: isCount,
+      lastSuccessfulSyncAt: nullable(isDate),
+    }),
+  ),
+  feeds: arrayOf(
+    shape<AdminSyndicationAnalytics["feeds"][number]>({
+      channel: isSyndicationChannelValue,
+      pullCount: isCount,
+      reviewsLastPull: nullable(isCount),
+      lastPulledAt: nullable(isDate),
+    }),
+  ),
+});
 const isSyndicationDelivery = shape<AdminSyndicationDelivery>({
   id: isId,
   targetId: isId,
@@ -2279,6 +2437,8 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           issues: isStringArray,
         }),
       ),
+    getSyndicationAnalytics: (days) =>
+      call("GET", `/v1/admin/syndication/analytics${query({ days })}`, isSyndicationAnalytics),
     syncShopApp: (input) =>
       call(
         "POST",
@@ -2578,6 +2738,57 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         listOf("issuances", isListedIssuance),
       );
       return res.issuances;
+    },
+    async listSamplingCampaigns() {
+      const res = await call<{ readonly campaigns: readonly AdminSamplingCampaign[] }>(
+        "GET",
+        "/v1/admin/sampling/campaigns",
+        listOf("campaigns", isSamplingCampaign),
+      );
+      return res.campaigns;
+    },
+    getSamplingCampaign: (campaignId) =>
+      call("GET", `/v1/admin/sampling/campaigns/${seg(campaignId)}`, isSamplingCampaign),
+    createSamplingCampaign: (input) =>
+      call("POST", "/v1/admin/sampling/campaigns", isSamplingCampaign, input),
+    transitionSamplingCampaign: (campaignId, action) =>
+      call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/${seg(action)}`,
+        isSamplingCampaign,
+      ),
+    async listSamplingRecipients(campaignId, options) {
+      const res = await call<{ readonly recipients: readonly AdminSamplingRecipient[] }>(
+        "GET",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients${query(options)}`,
+        listOf("recipients", isSamplingRecipient),
+      );
+      return res.recipients;
+    },
+    enrollSamplingRecipients: (campaignId, recipients) =>
+      call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients`,
+        shape<AdminSamplingEnrollResult>({
+          enrolled: isCount,
+          duplicates: isCount,
+          duplicatesInBatch: isCount,
+        }),
+        { recipients },
+      ),
+    markSamplingShipped: (campaignId, input) =>
+      call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients/ship`,
+        shape<Result<"markSamplingShipped">>({ shipped: isCount, skipped: isCount }),
+        input,
+      ),
+    async optOutSamplingRecipient(campaignId, recipientId) {
+      await call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients/${seg(recipientId)}/opt-out`,
+        shape<{ readonly ok: true }>({ ok: oneOf(true) }),
+      );
     },
     async listOutboundWebhooks() {
       const res = await call<{ readonly endpoints: readonly AdminOutboundWebhookEndpoint[] }>(

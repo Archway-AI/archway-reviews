@@ -33,6 +33,7 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import type { IncentiveService } from "./incentives.ts";
+import type { SamplingService } from "./sampling.ts";
 import {
   extractCheckoutAttribution,
   extractDeliveredOrderId,
@@ -110,6 +111,8 @@ export interface HostWebhookBridgeDeps {
   readonly attribution?: Pick<AttributionService, "recordOrder" | "removeOrders">;
   readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
   readonly incentives?: Pick<IncentiveService, "eraseForReview">;
+  /** Deletes the sampling roster rows of a redacted customer's addresses. */
+  readonly sampling?: Pick<SamplingService, "eraseForEmails">;
   readonly videoProcessing?: Pick<
     VideoProcessingService,
     "eraseVideoAssetsForReview" | "drainPendingVideoCleanups"
@@ -476,6 +479,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         for (const id of await deps.core.eraseReviewsForOrders(tenantId, redactedOrderIds)) {
           erasedReviewIds.add(id);
         }
+        await deps.sampling?.eraseForEmails(tenantId, [...emails]);
         for (const reviewId of erasedReviewIds) {
           await deps.incentives?.eraseForReview(tenantId, reviewId);
           await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);

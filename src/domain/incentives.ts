@@ -52,7 +52,11 @@ export type IssuedCouponResult =
   | {
       readonly issued: false;
       readonly reason:
-        "program_disabled" | "media_required" | "erased" | "loyalty_connector_missing";
+        | "program_disabled"
+        | "media_required"
+        | "erased"
+        | "loyalty_connector_missing"
+        | "free_product_review";
     };
 
 const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";

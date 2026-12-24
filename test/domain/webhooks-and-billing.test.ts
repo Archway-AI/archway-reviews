@@ -257,7 +257,7 @@ describe("outbound webhook domain", () => {
 
 describe("billing domain", () => {
   it("lists tiers, intervals and statuses", () => {
-    expect(PLAN_TIERS).toEqual(["starter", "growth", "scale", "enterprise"]);
+    expect(PLAN_TIERS).toEqual(["free", "starter", "growth", "scale", "enterprise"]);
     expect(BILLING_INTERVALS).toEqual(["monthly", "annual"]);
     expect(SUBSCRIPTION_STATUSES).toEqual([
       "pending",
@@ -278,6 +278,7 @@ describe("billing domain", () => {
         PLAN_CATALOG[t].monthlyOrderLimit,
       ]),
     ).toEqual([
+      ["free", 0, 0, 100],
       ["starter", 49, 41, 2500],
       ["growth", 149, 125, 15000],
       ["scale", 499, 399, null],
@@ -402,7 +403,11 @@ describe("billing domain", () => {
 
   it("keeps the migration's check constraints equal to the TypeScript lists", () => {
     const sql = read("migrations/0014_outbound_webhooks_and_billing.sql");
-    expect(sql).toContain(`plan_tier in (${list(PLAN_TIERS)})`);
+    // 0014 created the paid tiers; 0040 widened the check to add `free`.
+    expect(sql).toContain(`plan_tier in (${list(PLAN_TIERS.filter((t) => t !== "free"))})`);
+    expect(read("migrations/0040_w2d_sampling_and_syndication_sftp.sql")).toContain(
+      `plan_tier in (${list(PLAN_TIERS)})`,
+    );
     expect(sql).toContain(`billing_interval in (${list(BILLING_INTERVALS)})`);
     expect(sql).toContain(`status in (${list(SUBSCRIPTION_STATUSES)})`);
     for (const table of [

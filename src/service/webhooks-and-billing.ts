@@ -726,7 +726,7 @@ export function createBillingService(deps: {
       actor: Actor,
     ) {
       requireLead(actor);
-      if (!provider) {
+      if (!provider && input.planTier !== "free") {
         throw new ReviewError("invalid_command", { reason: "billing_provider_unavailable" });
       }
       if (!isPlanTier(input.planTier)) {
@@ -747,6 +747,49 @@ export function createBillingService(deps: {
         throw new ReviewError("invalid_content", { reason: "invalid_return_url" });
       const trialDays = boundedInt(input.trialDays, 0, MAX_TRIAL_DAYS, 0);
 
+      // A $0 plan never reaches the host: there is nothing to approve and no charge to create.
+      if (priceUsd === 0) {
+        const row = await run(tenantId, async (db) => {
+          const current = await store.lockSubscription(db, tenantId);
+          // The provider has no cancel call, so a live paid charge would keep billing the
+          // merchant after the switch. Refuse until the host subscription is cancelled.
+          if (
+            current?.externalSubscriptionId &&
+            (current.status === "active" ||
+              current.status === "past_due" ||
+              current.status === "trial" ||
+              current.status === "frozen")
+          ) {
+            throw new ReviewError("invalid_content", {
+              reason: "cancel_paid_subscription_first",
+            });
+          }
+          return store.upsertSubscription(
+            db,
+            tenantId,
+            {
+              planTier,
+              billingInterval: "monthly",
+              status: "active",
+              externalSubscriptionId: null,
+              pendingExternalSubscriptionId: null,
+              monthlyOrderLimit: PLAN_CATALOG[planTier].monthlyOrderLimit,
+              currentPeriodEnd: null,
+            },
+            clock.now(),
+          );
+        });
+        if (!row) throw new ReviewError("not_found");
+        return {
+          confirmationUrl: returnUrl.url.href,
+          requested: { planTier, billingInterval, priceUsd, test: testMode, trialDays: 0 },
+          ...view(row),
+        };
+      }
+
+      if (!provider) {
+        throw new ReviewError("invalid_command", { reason: "billing_provider_unavailable" });
+      }
       const result = await provider.createSubscription({
         tenantId,
         planTier,

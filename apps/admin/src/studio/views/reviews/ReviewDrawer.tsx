@@ -34,6 +34,8 @@ const COUPON_REFUSALS = {
   erased: "The reviewer's data was erased, so no coupon can be issued.",
   loyalty_connector_missing:
     "Loyalty points are set as the reward, but no loyalty connector is on. Add one under Settings, then Integrations.",
+  free_product_review:
+    "This review was written for a free product. It keeps that disclosure, so no coupon is issued.",
 } as const;
 
 type DecisionKind = "unpublish" | "change_reason" | "revert";

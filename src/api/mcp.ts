@@ -30,6 +30,7 @@ import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../servic
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
+import type { SamplingService } from "../service/sampling.ts";
 import { MAX_QUEUE_ITEMS, MAX_QUEUE_RESPONSE_BYTES } from "../store/reads.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import type { BillingService, OutboundWebhookService } from "../service/webhooks-and-billing.ts";
@@ -281,6 +282,37 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
     personOnly: true,
   },
   {
+    name: "reviews_sampling_campaigns_list",
+    description:
+      "List product sampling (free product) campaigns with funnel metrics. The average rating is display-only and never gates anything (FTC 16 CFR 465.5).",
+    readOnly: true,
+    personOnly: false,
+  },
+  {
+    name: "reviews_sampling_campaign_create",
+    description:
+      "Create a draft sampling campaign for target products (lead-only). Takes name, productIds, optional disclosureText and inviteDelayDays. A rating or sentiment field is refused.",
+    readOnly: false,
+    personOnly: true,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["name", "productIds"],
+      properties: {
+        name: { type: "string", minLength: 1, maxLength: 120 },
+        productIds: {
+          type: "array",
+          minItems: 1,
+          maxItems: 50,
+          uniqueItems: true,
+          items: { type: "string", minLength: 1, maxLength: 255 },
+        },
+        disclosureText: { type: "string", minLength: 8, maxLength: 240 },
+        inviteDelayDays: { type: "integer", minimum: 0, maximum: 60, default: 7 },
+      },
+    },
+  },
+  {
     name: "reviews_outbound_webhooks_list",
     description:
       "List registered outbound webhook endpoints for the tenant (person-only; signing secrets are never returned).",
@@ -375,6 +407,7 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
 const ATTRIBUTION_SUMMARY_ARG_KEYS: ReadonlySet<string> = new Set(["days"]);
 
 const MODERATION_ALERTS_ARG_KEYS: ReadonlySet<string> = new Set(["limit", "activeOnly"]);
+const SAMPLING_LIST_ARG_KEYS: ReadonlySet<string> = new Set([]);
 const CONFIG_V1_EXPORT_ARG_KEYS: ReadonlySet<string> = new Set([]);
 const CONFIG_V1_VALIDATE_ARG_KEYS: ReadonlySet<string> = new Set(["config", "overlay"]);
 const CONFIG_V1_DIFF_ARG_KEYS: ReadonlySet<string> = new Set(["config", "overlay", "prune"]);
@@ -436,6 +469,11 @@ const INCENTIVE_TOOLS: ReadonlySet<string> = new Set([
   "reviews_incentive_issue",
 ]);
 
+const SAMPLING_TOOLS: ReadonlySet<string> = new Set([
+  "reviews_sampling_campaigns_list",
+  "reviews_sampling_campaign_create",
+]);
+
 const LEAD_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "reviews_profile_apply",
   "reviews_import_csv",
@@ -443,6 +481,7 @@ const LEAD_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "reviews_product_group_upsert",
   "reviews_syndication_token_rotate",
   "reviews_incentive_program_set",
+  "reviews_sampling_campaign_create",
 ]);
 
 const TOOL_CAPABILITIES: ReadonlyMap<string, BooleanCapability> = new Map<
@@ -470,6 +509,7 @@ export interface ReviewsMcpServerDeps {
   readonly aiDraftProvider?: DraftProvider;
   readonly customQuestions?: CustomQuestionService;
   readonly incentives?: IncentiveService;
+  readonly sampling?: Pick<SamplingService, "listCampaigns" | "createCampaign">;
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
   readonly configV1?: ReviewsConfigService;
@@ -530,6 +570,7 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
         ((deps.qaAndAi && deps.aiDraftProvider) || tool.name !== "reviews_ai_reply_draft") &&
         (deps.customQuestions || !CUSTOM_QUESTION_TOOLS.has(tool.name)) &&
         (deps.incentives || !INCENTIVE_TOOLS.has(tool.name)) &&
+        (deps.sampling || !SAMPLING_TOOLS.has(tool.name)) &&
         (Boolean(deps.core.listModerationAlerts) || tool.name !== "reviews_moderation_alerts") &&
         (deps.outboundWebhooks || tool.name !== "reviews_outbound_webhooks_list") &&
         (deps.billing || tool.name !== "reviews_billing_subscription_get") &&
@@ -971,6 +1012,18 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
               throw new ReviewError("invalid_command", { field: "reviewId" });
             }
             return incentives().issueForReview(auth.tenantId, args.reviewId);
+          }
+
+          case "reviews_sampling_campaigns_list": {
+            if (!deps.sampling) throw new ReviewError("not_found", { tool: toolName });
+            assertAllowedMcpArgs(args, SAMPLING_LIST_ARG_KEYS);
+            return { campaigns: await deps.sampling.listCampaigns(auth.tenantId) };
+          }
+
+          case "reviews_sampling_campaign_create": {
+            if (!deps.sampling) throw new ReviewError("not_found", { tool: toolName });
+            if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+            return deps.sampling.createCampaign(auth.tenantId, args);
           }
 
           case "reviews_outbound_webhooks_list": {

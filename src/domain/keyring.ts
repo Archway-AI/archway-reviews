@@ -11,7 +11,9 @@ export type KeyPurpose =
   | "host_token_custody"
   | "affiliation_command"
   | "shopper_signal"
-  | "integration_credential";
+  | "integration_credential"
+  | "sampling_link"
+  | "sampling_pii";
 
 export interface Keyring {
   /** The key id new values are made with for this tenant. A tenant can rotate alone. */

@@ -4,6 +4,13 @@ do $$
 declare
   t text;
 begin
+  -- Every tenant table, sampling_campaign and sampling_recipient included, relies on FORCE row
+  -- level security. A role that bypasses it would read every tenant, so refuse to grant to one.
+  if exists (
+    select 1 from pg_roles where rolname = 'reviews_app' and (rolsuper or rolbypassrls)
+  ) then
+    raise exception 'reviews_app must be NOSUPERUSER NOBYPASSRLS';
+  end if;
   execute format('grant connect on database %I to reviews_app', current_database());
   grant usage on schema public to reviews_app;
   grant usage, select on all sequences in schema public to reviews_app;

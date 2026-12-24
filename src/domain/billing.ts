@@ -3,7 +3,7 @@ import { ReviewError } from "./errors.ts";
 import { isRecord } from "./policy.ts";
 import { err, ok, type Result } from "./result.ts";
 
-export const PLAN_TIERS = ["starter", "growth", "scale", "enterprise"] as const;
+export const PLAN_TIERS = ["free", "starter", "growth", "scale", "enterprise"] as const;
 export type PlanTier = (typeof PLAN_TIERS)[number];
 
 export const BILLING_INTERVALS = ["monthly", "annual"] as const;
@@ -63,6 +63,23 @@ const ALL_ON: PlanCapabilities = {
 };
 
 export const PLAN_CATALOG: Readonly<Record<PlanTier, PlanDefinition>> = {
+  free: {
+    tier: "free",
+    name: "Free",
+    monthlyPriceUsd: 0,
+    annualMonthlyPriceUsd: 0,
+    monthlyOrderLimit: 100,
+    capabilities: {
+      checkoutCro: false,
+      productGroups: false,
+      qaAndAi: false,
+      outboundWebhooks: false,
+      mcpAccess: false,
+      videoReviews: false,
+      incentiveCoupons: false,
+      syndicationChannels: ["google_v2_4"],
+    },
+  },
   starter: {
     tier: "starter",
     name: "Starter",

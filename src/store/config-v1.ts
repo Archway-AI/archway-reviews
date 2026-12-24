@@ -368,10 +368,10 @@ export async function upsertRetailSyndicationTargetForConfig(
         };
   },
   now: Date,
-): Promise<void> {
+): Promise<boolean> {
   const keep = input.credentialAction.kind === "keep";
   const sealed = input.credentialAction.kind === "replace" ? input.credentialAction : null;
-  await db.query(
+  const result = await db.query(
     `insert into retail_syndication_target
        (id, tenant_id, partner, channel, transport, endpoint_url, partner_account_id,
         auth_header_name, key_id, credential_ciphertext, credential_iv, credential_tag,
@@ -393,7 +393,8 @@ export async function upsertRetailSyndicationTargetForConfig(
        credential_secret_ref = excluded.credential_secret_ref,
        enabled = excluded.enabled,
        updated_at = greatest(excluded.updated_at,
-         retail_syndication_target.updated_at + interval '1 millisecond')`,
+         retail_syndication_target.updated_at + interval '1 millisecond')
+     where retail_syndication_target.transport <> 'sftp_direct'`,
     [
       input.id,
       tenantId,
@@ -413,6 +414,8 @@ export async function upsertRetailSyndicationTargetForConfig(
       keep,
     ],
   );
+  // False when the partner already has an `sftp_direct` target: config never overwrites one.
+  return result.rowCount === 1;
 }
 
 export async function countOpenRemovalDeliveriesForPartner(

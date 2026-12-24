@@ -1,0 +1,675 @@
+import { randomUUID } from "node:crypto";
+import {
+  deriveWorkspaceEmailHmac,
+  deriveWorkspaceHmacKey,
+  mintUnsubscribeToken,
+  type UnifiedSenderService,
+} from "@archwayai/sender-port";
+import type pg from "pg";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
+import type { Clock } from "../domain/deadline.ts";
+import { emailHmac, isSingleEmailAddress } from "../domain/email.ts";
+import { ReviewError } from "../domain/errors.ts";
+import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
+import {
+  SAMPLING_EMAIL_RETENTION_DAYS,
+  SAMPLING_INVITE_MAX_ATTEMPTS,
+  SAMPLING_ROW_RETENTION_DAYS,
+  campaignAcceptsRecipients,
+  campaignAcceptsSubmissions,
+  campaignMetrics,
+  campaignTransition,
+  canRecipientTransition,
+  isCampaignAction,
+  validateCampaignInput,
+  validateCampaignPatch,
+  validateRecipientBatch,
+  MAX_RECIPIENTS_PER_BATCH,
+  MAX_REFERENCE_CHARS,
+  type CampaignAction,
+  type CampaignMetrics,
+  type RecipientStatus,
+  type SamplingValidation,
+} from "../domain/sampling.ts";
+import { mintSamplingToken, verifySamplingToken } from "../domain/sampling-link.ts";
+import { isUuid } from "../domain/uuid.ts";
+import { isPgError, withTenantTransaction } from "../store/db.ts";
+import { findReviewByOrderAndProduct, isSuppressedInDb } from "../store/requests.ts";
+import * as store from "../store/sampling.ts";
+import { lockTenantState } from "../store/tenants.ts";
+import type { ReviewCore } from "./review-core.ts";
+
+const DAY_MS = 86_400_000;
+const MINUTE_MS = 60_000;
+/** A claimed invite stays reserved this long. A crashed send is retried after it. */
+const INVITE_LEASE_MS = 15 * MINUTE_MS;
+/** The wait before retry 1, 2, 3 and 4. The fifth failure stops the invite. */
+const INVITE_RETRY_DELAYS_MS: readonly number[] = [
+  15 * MINUTE_MS,
+  60 * MINUTE_MS,
+  6 * 60 * MINUTE_MS,
+  24 * 60 * MINUTE_MS,
+];
+const DEFAULT_INVITES_PER_TICK = 50;
+const SIGNED_LINK_UNIQUE_INDEX = "review_signed_link_order_product_uniq";
+const MAX_PAGE = 200;
+
+export interface SamplingServiceDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+  readonly keyring: Keyring;
+  readonly sender: Pick<UnifiedSenderService, "send">;
+  readonly appBaseUrl: string;
+  readonly senderHmacSecret: string;
+  readonly core: Pick<ReviewCore, "submitReview" | "submitRevision" | "exportProfile">;
+}
+
+export interface CampaignView extends store.CampaignRow {
+  readonly metrics: CampaignMetrics;
+}
+
+export interface SampleFormView {
+  readonly productId: string;
+  readonly disclosureText: string;
+  readonly campaignName: string;
+}
+
+export interface SampleSubmitInput {
+  readonly rating: number;
+  readonly title?: string | null;
+  readonly body: string;
+  readonly authorDisplayName?: string;
+}
+
+export interface InviteDispatchSummary {
+  readonly claimed: number;
+  readonly invited: number;
+  readonly failed: number;
+  readonly suppressed: number;
+}
+
+export interface SamplingService {
+  createCampaign(tenantId: string, raw: unknown): Promise<CampaignView>;
+  updateCampaign(tenantId: string, campaignId: string, raw: unknown): Promise<CampaignView>;
+  listCampaigns(
+    tenantId: string,
+    page?: { readonly limit?: number; readonly offset?: number },
+  ): Promise<CampaignView[]>;
+  getCampaign(tenantId: string, campaignId: string): Promise<CampaignView>;
+  transition(tenantId: string, campaignId: string, action: CampaignAction): Promise<CampaignView>;
+  /** Up to 500 recipients per call. Addresses already on the roster are counted, not added. */
+  enrollRecipients(
+    tenantId: string,
+    campaignId: string,
+    raw: unknown,
+  ): Promise<{
+    readonly enrolled: number;
+    readonly duplicates: number;
+    readonly duplicatesInBatch: number;
+  }>;
+  /** Never returns an address or its ciphertext. */
+  listRecipients(
+    tenantId: string,
+    campaignId: string,
+    options?: {
+      readonly status?: RecipientStatus;
+      readonly limit?: number;
+      readonly offset?: number;
+    },
+  ): Promise<store.RecipientView[]>;
+  markShipped(
+    tenantId: string,
+    campaignId: string,
+    recipientIds: unknown,
+    shipmentReference?: unknown,
+  ): Promise<{ readonly shipped: number; readonly skipped: number }>;
+  optOut(tenantId: string, campaignId: string, recipientId: string): Promise<void>;
+  dispatchDueInvites(tenantId: string, limit?: number): Promise<InviteDispatchSummary>;
+  loadSampleForm(token: string): Promise<SampleFormView>;
+  submitSample(
+    token: string,
+    input: SampleSubmitInput,
+  ): Promise<{ readonly reviewId: string; readonly created: boolean }>;
+  scrubExpiredRecipients(
+    tenantId: string,
+  ): Promise<{ readonly scrubbed: number; readonly deleted: number }>;
+  /** `customers/redact`: deletes the roster rows held under these addresses. */
+  eraseForEmails(tenantId: string, emails: readonly string[]): Promise<number>;
+}
+
+const escapeHtml = (text: string): string =>
+  text.replace(
+    /[&<>"']/g,
+    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch] ?? ch,
+  );
+
+function unwrap<T>(result: SamplingValidation<T>): T {
+  if (result.ok) return result.value;
+  const { code, ...detail } = result.error;
+  throw new ReviewError(code, detail);
+}
+
+function requireUuid(value: unknown, field: string): string {
+  if (typeof value !== "string" || !isUuid(value)) {
+    throw new ReviewError("invalid_command", { field });
+  }
+  return value;
+}
+
+function checkedPage(page: { limit?: number; offset?: number } | undefined, fallback: number) {
+  const limit = page?.limit ?? fallback;
+  const offset = page?.offset ?? 0;
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_PAGE ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    offset > 100_000
+  ) {
+    throw new ReviewError("invalid_command", { reason: "invalid_pagination" });
+  }
+  return { limit, offset };
+}
+
+/** The key of the one review a recipient may own. The unique index on it makes a race converge. */
+const samplingOrderKey = (recipientId: string): string => `sampling:${recipientId}`;
+
+export function createSamplingService(deps: SamplingServiceDeps): SamplingService {
+  const { pool, clock, keyring, sender, senderHmacSecret, core } = deps;
+  const baseUrl = trimTrailingSlashes(deps.appBaseUrl);
+
+  async function assertActive(db: Parameters<typeof lockTenantState>[0], tenantId: string) {
+    const state = await lockTenantState(db, tenantId);
+    if (!state) throw new ReviewError("not_found");
+    if (state !== "active")
+      throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+  }
+
+  async function viewsFor(
+    db: Parameters<typeof store.readCampaignMetricInputs>[0],
+    tenantId: string,
+    campaigns: readonly store.CampaignRow[],
+  ): Promise<CampaignView[]> {
+    const inputs = await store.readCampaignMetricInputs(
+      db,
+      tenantId,
+      campaigns.map((c) => c.id),
+    );
+    return campaigns.map((campaign) => {
+      const m = inputs.get(campaign.id);
+      return {
+        ...campaign,
+        metrics: campaignMetrics(
+          m?.counts ?? { enrolled: 0, shipped: 0, invited: 0, submitted: 0, optedOut: 0 },
+          m?.ratingSum ?? 0,
+          m?.ratingCount ?? 0,
+        ),
+      };
+    });
+  }
+
+  function verifyToken(token: string) {
+    const res = verifySamplingToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
+    if (!res.ok) {
+      throw new ReviewError(
+        res.error === "expired_token" ? "stale_revision" : "actor_not_allowed",
+        {
+          reason: res.error,
+        },
+      );
+    }
+    return res;
+  }
+
+  /** A link works only for an invited or submitted recipient of a running or finished campaign. */
+  function assertLinkUsable(context: store.SubmitContext | null, productId: string) {
+    if (!context || context.productId !== productId) throw new ReviewError("not_found");
+    if (context.status !== "invited" && context.status !== "submitted") {
+      throw new ReviewError("illegal_transition", { reason: "recipient_not_invited" });
+    }
+    if (!campaignAcceptsSubmissions(context.campaignStatus)) {
+      throw new ReviewError("illegal_transition", { reason: "campaign_closed" });
+    }
+    return context;
+  }
+
+  async function sendInvite(
+    tenantId: string,
+    recipient: store.DueRecipient,
+    policy: {
+      senderName: string | null;
+      senderDomain: string | null;
+      postalAddress: string | null;
+    },
+  ): Promise<"invited" | "failed" | "suppressed"> {
+    const now = clock.now();
+    const fail = async (code: string, stop = false) => {
+      const attempt = recipient.inviteAttempts + 1;
+      const retryAt =
+        stop || attempt >= SAMPLING_INVITE_MAX_ATTEMPTS
+          ? null
+          : new Date(now.getTime() + (INVITE_RETRY_DELAYS_MS[attempt - 1] ?? DAY_MS));
+      await withTenantTransaction(pool, tenantId, (db) =>
+        store.markInviteFailed(db, tenantId, recipient.id, code, retryAt, now),
+      );
+      return "failed" as const;
+    };
+    const stopSuppressed = async () => {
+      await withTenantTransaction(pool, tenantId, (db) =>
+        store.optOutRecipient(db, tenantId, recipient.campaignId, recipient.id, now),
+      );
+      return "suppressed" as const;
+    };
+
+    let toEmail: string;
+    try {
+      toEmail = decryptTenantText(
+        keyring,
+        tenantId,
+        "sampling_pii",
+        recipient.emailEncKeyId,
+        recipient.emailEnc,
+      );
+    } catch {
+      return fail("decrypt_failed", true);
+    }
+    if (!isSingleEmailAddress(toEmail)) return fail("invalid_email", true);
+
+    const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, toEmail);
+    const suppressed = await withTenantTransaction(pool, tenantId, (db) =>
+      isSuppressedInDb(db, tenantId, recipient.emailHmac, null, senderHash),
+    );
+    if (suppressed) return stopSuppressed();
+
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const token = mintSamplingToken(
+      keyring,
+      {
+        tenantId,
+        campaignId: recipient.campaignId,
+        recipientId: recipient.id,
+        productId: recipient.productId,
+      },
+      nowSec,
+    );
+    const sampleUrl = `${baseUrl}/v1/sample/${token}`;
+    const unsubscribeToken = mintUnsubscribeToken(
+      { workspaceId: tenantId, emailHmac: senderHash, nowSec },
+      deriveWorkspaceHmacKey(senderHmacSecret, tenantId),
+    );
+    const fromName = policy.senderName ?? "Store Reviews";
+    const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
+    const postal = policy.postalAddress ?? "";
+    const neutral = "Share what you honestly think. Any rating is welcome.";
+    try {
+      const result = await sender.send({
+        idempotencyKey: `reviews:sampling:${recipient.id}`,
+        workspaceId: tenantId,
+        tenantKey: tenantId,
+        stream: "transactional",
+        toEmail,
+        fromName,
+        fromEmail: `reviews@${fromDomain}`,
+        subject: `Your honest review of the product from ${fromName}`,
+        html: `<p>${escapeHtml(recipient.disclosureText)}</p><p>${escapeHtml(neutral)} <a href="${escapeHtml(sampleUrl)}">Write your review</a></p><p>${escapeHtml(postal)}</p>`,
+        text: `${recipient.disclosureText}\n\n${neutral}\n${sampleUrl}\n\n${postal}`,
+        unsubscribeToken,
+        unsubscribeBaseUrl: `${baseUrl}/v1/unsubscribe`,
+        metadata: { sourceApp: "reviews" },
+      });
+      if (result.ok && (result.status === "sent" || result.status === "queued")) {
+        await withTenantTransaction(pool, tenantId, (db) =>
+          store.markInvited(db, tenantId, recipient.id, now),
+        );
+        return "invited";
+      }
+      const reason = result.suppressReason;
+      if (
+        reason === "unsubscribe" ||
+        reason === "hard_bounce" ||
+        reason === "spam_complaint" ||
+        reason === "erased_tombstone" ||
+        reason === "invalid_email" ||
+        reason === "manual_suppressed"
+      ) {
+        return stopSuppressed();
+      }
+      return fail(result.status === "paused_deliverability" ? "paused" : "send_failed");
+    } catch {
+      return fail("send_error");
+    }
+  }
+
+  return {
+    async createCampaign(tenantId, raw) {
+      const input = unwrap(validateCampaignInput(raw));
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertActive(db, tenantId);
+        const row = await store.insertCampaign(db, tenantId, {
+          id: randomUUID(),
+          ...input,
+          now: clock.now(),
+        });
+        return (await viewsFor(db, tenantId, [row]))[0]!;
+      });
+    },
+
+    async updateCampaign(tenantId, campaignId, raw) {
+      requireUuid(campaignId, "campaignId");
+      const patch = unwrap(validateCampaignPatch(raw));
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const current = await store.getCampaign(db, tenantId, campaignId, true);
+        if (!current) throw new ReviewError("not_found");
+        if (current.status !== "draft" && current.status !== "active") {
+          throw new ReviewError("illegal_transition", { reason: "campaign_closed" });
+        }
+        if (patch.productIds && current.status !== "draft") {
+          throw new ReviewError("illegal_transition", { reason: "products_locked" });
+        }
+        const row = await store.updateCampaign(db, tenantId, campaignId, patch, clock.now());
+        if (!row) throw new ReviewError("not_found");
+        return (await viewsFor(db, tenantId, [row]))[0]!;
+      });
+    },
+
+    async listCampaigns(tenantId, page) {
+      const { limit, offset } = checkedPage(page, 50);
+      return withTenantTransaction(pool, tenantId, async (db) =>
+        viewsFor(db, tenantId, await store.listCampaigns(db, tenantId, limit, offset)),
+      );
+    },
+
+    async getCampaign(tenantId, campaignId) {
+      requireUuid(campaignId, "campaignId");
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const row = await store.getCampaign(db, tenantId, campaignId);
+        if (!row) throw new ReviewError("not_found");
+        return (await viewsFor(db, tenantId, [row]))[0]!;
+      });
+    },
+
+    async transition(tenantId, campaignId, action) {
+      requireUuid(campaignId, "campaignId");
+      if (!isCampaignAction(action)) throw new ReviewError("unknown_action", { field: "action" });
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const current = await store.getCampaign(db, tenantId, campaignId, true);
+        if (!current) throw new ReviewError("not_found");
+        const to = campaignTransition(current.status, action);
+        if (!to || to === "draft") {
+          throw new ReviewError("illegal_transition", { from: current.status, action });
+        }
+        if (to === "active") await assertActive(db, tenantId);
+        const row = await store.setCampaignStatus(db, tenantId, campaignId, to, clock.now());
+        if (!row) throw new ReviewError("not_found");
+        return (await viewsFor(db, tenantId, [row]))[0]!;
+      });
+    },
+
+    async enrollRecipients(tenantId, campaignId, raw) {
+      requireUuid(campaignId, "campaignId");
+      if (Array.isArray(raw) && raw.length > MAX_RECIPIENTS_PER_BATCH) {
+        throw new ReviewError("invalid_command", { field: "recipients", reason: "too_many" });
+      }
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertActive(db, tenantId);
+        const campaign = await store.getCampaign(db, tenantId, campaignId, true);
+        if (!campaign) throw new ReviewError("not_found");
+        if (!campaignAcceptsRecipients(campaign.status)) {
+          throw new ReviewError("illegal_transition", { reason: "campaign_closed" });
+        }
+        const { rows, duplicatesInBatch } = unwrap(
+          validateRecipientBatch(raw, campaign.productIds),
+        );
+        const inserts = rows.map((row): store.RecipientInsert => {
+          const enc = encryptTenantText(keyring, tenantId, "sampling_pii", row.email);
+          const hashed = emailHmac(keyring, tenantId, row.email);
+          return {
+            id: randomUUID(),
+            productId: row.productId,
+            emailEnc: enc.ciphertext,
+            emailEncKeyId: enc.keyId,
+            emailHmac: hashed.hmac,
+            emailHmacKeyId: hashed.keyId,
+            orderReference: row.orderReference,
+            shipmentReference: row.shipmentReference,
+          };
+        });
+        const inserted = await store.insertRecipients(
+          db,
+          tenantId,
+          campaignId,
+          inserts,
+          clock.now(),
+        );
+        return {
+          enrolled: inserted.length,
+          duplicates: inserts.length - inserted.length,
+          duplicatesInBatch,
+        };
+      });
+    },
+
+    async listRecipients(tenantId, campaignId, options = {}) {
+      requireUuid(campaignId, "campaignId");
+      const { limit, offset } = checkedPage(options, 100);
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        if (!(await store.getCampaign(db, tenantId, campaignId))) {
+          throw new ReviewError("not_found");
+        }
+        return store.listRecipients(db, tenantId, campaignId, {
+          ...(options.status ? { status: options.status } : {}),
+          limit,
+          offset,
+        });
+      });
+    },
+
+    async markShipped(tenantId, campaignId, recipientIds, shipmentReference) {
+      requireUuid(campaignId, "campaignId");
+      if (
+        !Array.isArray(recipientIds) ||
+        recipientIds.length < 1 ||
+        recipientIds.length > MAX_RECIPIENTS_PER_BATCH
+      ) {
+        throw new ReviewError("invalid_command", { field: "recipientIds" });
+      }
+      const ids = [...new Set(recipientIds.map((id) => requireUuid(id, "recipientIds")))];
+      if (
+        shipmentReference !== undefined &&
+        shipmentReference !== null &&
+        (typeof shipmentReference !== "string" ||
+          shipmentReference.trim() === "" ||
+          shipmentReference.length > MAX_REFERENCE_CHARS ||
+          /\p{Cc}/u.test(shipmentReference))
+      ) {
+        throw new ReviewError("invalid_command", { field: "shipmentReference" });
+      }
+      const reference = typeof shipmentReference === "string" ? shipmentReference.trim() : null;
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertActive(db, tenantId);
+        const campaign = await store.getCampaign(db, tenantId, campaignId, true);
+        if (!campaign) throw new ReviewError("not_found");
+        if (campaign.status !== "active") {
+          throw new ReviewError("illegal_transition", { reason: "campaign_not_active" });
+        }
+        const now = clock.now();
+        const shipped = await store.shipRecipients(db, tenantId, campaignId, ids, {
+          shipmentReference: reference,
+          inviteDueAt: new Date(now.getTime() + campaign.inviteDelayDays * DAY_MS),
+          now,
+        });
+        return { shipped: shipped.length, skipped: ids.length - shipped.length };
+      });
+    },
+
+    async optOut(tenantId, campaignId, recipientId) {
+      requireUuid(campaignId, "campaignId");
+      requireUuid(recipientId, "recipientId");
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        const recipient = await store.getRecipientView(db, tenantId, campaignId, recipientId);
+        if (!recipient) throw new ReviewError("not_found");
+        if (!canRecipientTransition(recipient.status, "opted_out")) {
+          throw new ReviewError("illegal_transition", { from: recipient.status });
+        }
+        await store.optOutRecipient(db, tenantId, campaignId, recipientId, clock.now());
+      });
+    },
+
+    async dispatchDueInvites(tenantId, limit = DEFAULT_INVITES_PER_TICK) {
+      const now = clock.now();
+      const claimed = await withTenantTransaction(pool, tenantId, async (db) => {
+        if ((await lockTenantState(db, tenantId)) !== "active") return [];
+        return store.claimDueRecipients(
+          db,
+          tenantId,
+          now,
+          new Date(now.getTime() + INVITE_LEASE_MS),
+          limit,
+        );
+      });
+      const summary = { claimed: claimed.length, invited: 0, failed: 0, suppressed: 0 };
+      if (claimed.length === 0) return summary;
+      const { profile } = await core.exportProfile(tenantId);
+      for (const recipient of claimed) {
+        const outcome = await sendInvite(tenantId, recipient, profile.requestPolicy);
+        summary[outcome]++;
+      }
+      return summary;
+    },
+
+    async loadSampleForm(token) {
+      const claims = verifyToken(token);
+      return withTenantTransaction(pool, claims.tenantId, async (db) => {
+        const context = assertLinkUsable(
+          await store.getSubmitContext(db, claims.tenantId, claims.campaignId, claims.recipientId),
+          claims.productId,
+        );
+        return {
+          productId: context.productId,
+          disclosureText: context.disclosureText,
+          campaignName: context.campaignName,
+        };
+      });
+    },
+
+    async submitSample(token, input) {
+      const claims = verifyToken(token);
+      const { tenantId } = claims;
+      const now = clock.now();
+      const orderKey = samplingOrderKey(claims.recipientId);
+
+      const context = await withTenantTransaction(pool, tenantId, async (db) => {
+        const found = assertLinkUsable(
+          await store.getSubmitContext(db, tenantId, claims.campaignId, claims.recipientId),
+          claims.productId,
+        );
+        const existing = await findReviewByOrderAndProduct(db, tenantId, orderKey, found.productId);
+        const email =
+          found.emailEnc && found.emailEncKeyId
+            ? decryptTenantText(
+                keyring,
+                tenantId,
+                "sampling_pii",
+                found.emailEncKeyId,
+                found.emailEnc,
+              )
+            : undefined;
+        return { found, existing, email };
+      });
+
+      // A recipient who opts out or a campaign that is cancelled before the write must not collect.
+      const assertInTx = async (db: Parameters<typeof store.getSubmitContext>[0]) => {
+        assertLinkUsable(
+          await store.getSubmitContext(db, tenantId, claims.campaignId, claims.recipientId, true),
+          claims.productId,
+        );
+      };
+      const content = {
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        body: input.body,
+        rating: input.rating,
+      };
+      const reviseExisting = async (reviewId: string) => {
+        await core.submitRevision(tenantId, reviewId, content, { assertInTx });
+        return { reviewId, created: false };
+      };
+
+      let result: { reviewId: string; created: boolean };
+      if (context.existing) {
+        result = await reviseExisting(context.existing.id);
+      } else {
+        try {
+          // Any rating from 1 to 5 is stored and goes through the normal publish policy. Nothing
+          // here reads the rating. 16 CFR 465.5 requires the free product to be disclosed.
+          const created = await core.submitReview(
+            tenantId,
+            {
+              subject: { kind: "product", productId: context.found.productId },
+              content,
+              author: {
+                ...(input.authorDisplayName !== undefined
+                  ? { displayName: input.authorDisplayName }
+                  : {}),
+                ...(context.email ? { email: context.email } : {}),
+              },
+              order: { orderId: orderKey },
+              source: "sampling",
+              collectionMethod: "post_fulfillment",
+              verification: { status: "verified_reviewer", method: "signed_link", verifiedAt: now },
+              incentive: { kind: "free_product", disclosed: true },
+            },
+            { assertInTx },
+          );
+          result = { reviewId: created.reviewId, created: true };
+        } catch (error) {
+          if (
+            !isPgError(error, "23505") ||
+            (error as { constraint?: unknown }).constraint !== SIGNED_LINK_UNIQUE_INDEX
+          ) {
+            throw error;
+          }
+          const winner = await withTenantTransaction(pool, tenantId, (db) =>
+            findReviewByOrderAndProduct(db, tenantId, orderKey, context.found.productId),
+          );
+          if (!winner) throw error;
+          result = await reviseExisting(winner.id);
+        }
+      }
+
+      await withTenantTransaction(pool, tenantId, (db) =>
+        store.markSubmitted(db, tenantId, claims.recipientId, result.reviewId, clock.now()),
+      );
+      return result;
+    },
+
+    async scrubExpiredRecipients(tenantId) {
+      const now = clock.now();
+      return withTenantTransaction(pool, tenantId, (db) =>
+        store.scrubExpired(
+          db,
+          tenantId,
+          now,
+          new Date(now.getTime() - SAMPLING_EMAIL_RETENTION_DAYS * DAY_MS),
+          new Date(now.getTime() - SAMPLING_ROW_RETENTION_DAYS * DAY_MS),
+        ),
+      );
+    },
+
+    async eraseForEmails(tenantId, emails) {
+      const addresses = [...new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean))];
+      if (addresses.length === 0) return 0;
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const keyIds = new Set([
+          keyring.currentKeyId(tenantId),
+          ...(await store.distinctEmailHmacKeyIds(db, tenantId)),
+        ]);
+        const hashes = new Set<string>();
+        for (const address of addresses) {
+          for (const keyId of keyIds) hashes.add(emailHmac(keyring, tenantId, address, keyId).hmac);
+        }
+        return store.deleteRecipientsByEmailHmac(db, tenantId, [...hashes]);
+      });
+    },
+  };
+}

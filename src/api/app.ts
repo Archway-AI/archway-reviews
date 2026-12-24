@@ -21,6 +21,7 @@ import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { RetailSyndicationDeliveryService } from "../service/retail-syndication-delivery.ts";
 import type { ReviewCore } from "../service/review-core.ts";
+import type { SamplingService } from "../service/sampling.ts";
 import type { ShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createStoreReviews } from "../service/store-reviews.ts";
 import type { SetupStatusService } from "../service/setup-status.ts";
@@ -57,6 +58,7 @@ import { createPublicReadHandler } from "./public-read.ts";
 import { createAdminQrHandler, createPublicQrHandler, PUBLIC_QR_ROUTE } from "./qr.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
+import { createAdminSamplingHandler, createPublicSamplingHandler } from "./sampling.ts";
 import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import {
@@ -139,6 +141,8 @@ export interface ReviewsAppRouterDeps {
   readonly incentives?: IncentiveService;
   /** Holds `POST /v1/admin/requests/test-send` to the tenant's `senderAdapter`. */
   readonly checkTestSendAdapter?: (tenantId: string) => Promise<SenderAdapterCheck>;
+  /** Enables `/v1/admin/sampling/*` and the public `/v1/sample/:token` form and submit. */
+  readonly sampling?: SamplingService;
   readonly outboundWebhooks?: OutboundWebhookService;
   /** Enables `/v1/admin/integrations*` (Klaviyo, helpdesks, loyalty, Flow action runs). */
   readonly integrations?: IntegrationDeliveryService;
@@ -217,6 +221,7 @@ export function isAdminSurface(method: string, pathname: string): boolean {
 
 type PublicEndpointFamily =
   | "collect"
+  | "sample"
   | "unsubscribe"
   | "feeds"
   | "auth"
@@ -226,6 +231,7 @@ type PublicEndpointFamily =
 
 const PUBLIC_ENDPOINT_FAMILIES: readonly PublicEndpointFamily[] = [
   "collect",
+  "sample",
   "unsubscribe",
   "feeds",
   "auth",
@@ -236,6 +242,7 @@ const PUBLIC_ENDPOINT_FAMILIES: readonly PublicEndpointFamily[] = [
 
 function publicEndpointFamily(path: string): PublicEndpointFamily | null {
   if (path.startsWith("/v1/collect/")) return "collect";
+  if (path.startsWith("/v1/sample/")) return "sample";
   if (path.startsWith("/v1/unsubscribe/")) return "unsubscribe";
   if (path.startsWith("/v1/feeds/")) return "feeds";
   if (path.startsWith("/v1/auth/")) return "auth";
@@ -525,6 +532,16 @@ export function createReviewsAppHandler(
     resolveActiveTenant: resolveCachedActiveTenant,
     ...readLimited,
   });
+  const adminSampling = deps.sampling
+    ? createAdminSamplingHandler({ sampling: deps.sampling, authenticate: authenticateAdmin })
+    : null;
+  const publicSampling = deps.sampling
+    ? createPublicSamplingHandler({
+        sampling: deps.sampling,
+        ...writeIpLimited,
+        ...rateLimited,
+      })
+    : null;
   const adminWebhooksAndBilling =
     deps.outboundWebhooks && deps.billing
       ? createAdminWebhooksAndBillingHandler({
@@ -647,6 +664,8 @@ export function createReviewsAppHandler(
       return adminEmailTemplates(request);
     }
     if (path.startsWith("/v1/admin/qr/")) return adminQr(request);
+    if (adminSampling && path.startsWith("/v1/admin/sampling/")) return adminSampling(request);
+    if (publicSampling && path.startsWith("/v1/sample/")) return publicSampling(request);
     if (
       adminWebhooksAndBilling &&
       (path === "/v1/admin/outbound-webhooks" ||

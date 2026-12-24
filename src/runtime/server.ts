@@ -115,9 +115,12 @@ import {
   SHADOW_RESOLVE_HOST_IPS,
   createShadowCouponProvider,
   createShadowSinkMailProvider,
+  createShadowSftpTransport,
   createShadowSyndicationTransport,
   createShadowWebhookTransport,
 } from "../service/shadow-fence.ts";
+import type { SftpTransportAdapter } from "../service/sftp-transport.ts";
+import { createSamplingService } from "../service/sampling.ts";
 import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
@@ -658,6 +661,7 @@ interface Adapters {
   integrationTransport?: PinnedHttpsTransport;
   integrationResolveHostIps?: (hostname: string) => Promise<readonly string[]>;
   retailSyndicationTransport?: SyndicationHttpTransport;
+  retailSyndicationSftpTransport?: SftpTransportAdapter;
   retailSyndicationResolveHostIps?: RetailSyndicationDeliveryDeps["resolveHostIps"];
   /** Replaces the configured Cloudflare Stream or Mux adapter; enables video processing alone. */
   videoAdapter?: VideoProcessorAdapter;
@@ -1417,6 +1421,16 @@ export function composeReviewsApp(
       : {}),
     ...shadowServiceFlags,
   });
+  // The invite goes through the request service's sender, so shadow mode sends it to the sink.
+  const sampling = createSamplingService({
+    pool,
+    clock,
+    keyring,
+    core,
+    sender: requests.sender,
+    appBaseUrl,
+    senderHmacSecret,
+  });
   const limitAiGeneration = keyedRateLimiterAll(
     [
       { scope: "ai-generation-actor", limitPerMinute: config.aiGenerationRateLimitPerMinute },
@@ -1698,6 +1712,7 @@ export function composeReviewsApp(
     qaAndAi,
     incentives,
     attribution,
+    sampling,
     ...(ratingSync ? { ratingSync } : {}),
     ...(videoProcessing ? { videoProcessing } : {}),
     billing,
@@ -1899,11 +1914,15 @@ export function composeReviewsApp(
     ...(shadowMode
       ? {
           transportImpl: createShadowSyndicationTransport(shadowSinkOptions),
+          sftpTransport: createShadowSftpTransport(shadowSinkOptions),
           resolveHostIps: SHADOW_RESOLVE_HOST_IPS,
         }
       : {
           ...(adapters.retailSyndicationTransport
             ? { transportImpl: adapters.retailSyndicationTransport }
+            : {}),
+          ...(adapters.retailSyndicationSftpTransport
+            ? { sftpTransport: adapters.retailSyndicationSftpTransport }
             : {}),
           ...(adapters.retailSyndicationResolveHostIps
             ? { resolveHostIps: adapters.retailSyndicationResolveHostIps }
@@ -1969,6 +1988,7 @@ export function composeReviewsApp(
     qaAndAi,
     customQuestions,
     incentives,
+    sampling,
     outboundWebhooks,
     billing,
     configV1,
@@ -1998,6 +2018,7 @@ export function composeReviewsApp(
     incentives,
     incentiveAutomation,
     checkTestSendAdapter,
+    sampling,
     outboundWebhooks,
     integrations,
     ...(flowActionsHandler ? { shopifyFlowActions: flowActionsHandler } : {}),
@@ -2053,6 +2074,7 @@ export function composeReviewsApp(
             qaAndAi,
             incentives,
             attribution,
+            sampling,
             ...(videoProcessing ? { videoProcessing } : {}),
             ...(ratingSync ? { ratingSync } : {}),
             deleteHostGrant,
@@ -2283,6 +2305,8 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
           outboundWebhooks: deps.outboundWebhooks,
           ...(deps.integrations ? { integrationDeliveries: deps.integrations } : {}),
           incentives: deps.incentives,
+          // Without a mail provider the sender only captures, so no invite may be marked sent.
+          ...(mailConfigured && deps.sampling ? { sampling: deps.sampling } : {}),
           retailSyndicationDelivery: deps.retailSyndicationDelivery,
           ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
           ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),

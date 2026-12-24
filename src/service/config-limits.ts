@@ -126,7 +126,10 @@ export async function readCurrentConfigInTx(
   const rawWebhooks = await configStore.listOutboundWebhooksForConfig(db, tenantId);
   const storedWebhooks = mapStoredWebhooksWithEffectiveKeys(rawWebhooks);
 
-  const storedTargets = await configStore.listRetailSyndicationTargetsForConfig(db, tenantId);
+  // `sftp_direct` targets are admin-API-only: config export omits them and prune never sees them.
+  const storedTargets = (
+    await configStore.listRetailSyndicationTargetsForConfig(db, tenantId)
+  ).filter((t) => t.transport !== "sftp_direct");
   const retailTargets: RetailSyndicationTargetConfigV1[] = storedTargets.map((t) => {
     const refStr =
       t.credentialSecretRef ?? (t.hasCredential ? `custody:retail_syndication/${t.partner}` : null);

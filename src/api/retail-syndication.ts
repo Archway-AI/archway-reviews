@@ -32,7 +32,7 @@ export const MAX_ADMIN_JSON_BYTES = 1024 * 1024;
 
 type Route =
   | {
-      route: "targets" | "deliveries" | "dispatch" | "gsr";
+      route: "targets" | "deliveries" | "dispatch" | "gsr" | "analytics";
       service: RetailSyndicationDeliveryService;
     }
   | { route: "disable"; targetId: string; service: RetailSyndicationDeliveryService }
@@ -61,6 +61,8 @@ function route(
       return method === "POST" ? { route: "dispatch", service: delivery } : null;
     case "/v1/admin/syndication/gsr-eligibility":
       return method === "GET" ? { route: "gsr", service: delivery } : null;
+    case "/v1/admin/syndication/analytics":
+      return method === "GET" ? { route: "analytics", service: delivery } : null;
   }
   const match = /^\/v1\/admin\/syndication\/targets\/([^/]+)\/disable$/.exec(path);
   const targetId = match ? decodePathSegment(match[1] ?? "") : null;
@@ -106,6 +108,7 @@ function errorResponse(error: unknown): Response {
  * - POST /v1/admin/syndication/deliveries                    (201 new, 200 duplicate batchKey)
  * - POST /v1/admin/syndication/deliveries/dispatch           ({ limit? })
  * - GET  /v1/admin/syndication/gsr-eligibility
+ * - GET  /v1/admin/syndication/analytics?days=               (1..365, default 30)
  * - POST /v1/admin/shop-app/sync                              ({ productId })
  * - POST /v1/admin/shop-app/ingest                            ({ reviews })
  * A route whose service is not configured answers 404.
@@ -210,6 +213,16 @@ export function createRetailSyndicationHandler(deps: RetailSyndicationHandlerDep
         }
         case "gsr":
           return jsonResponse(200, await matched.service.evaluateGoogleSellerRatings(tenantId));
+        case "analytics": {
+          const days = intParam(url.searchParams.get("days"));
+          return jsonResponse(
+            200,
+            await matched.service.syndicationAnalytics(
+              tenantId,
+              days !== undefined ? { days } : {},
+            ),
+          );
+        }
         case "shopAppSync":
           if (typeof body.productId !== "string") throw new ReviewError("invalid_command");
           return jsonResponse(

@@ -1,0 +1,519 @@
+import { CaptureMailProvider } from "@archwayai/sender-port";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { FREE_PRODUCT_DISCLOSURE_TEXT } from "../../src/domain/sampling.ts";
+import { mintSamplingToken } from "../../src/domain/sampling-link.ts";
+import {
+  createIncentiveService,
+  createMemoryCouponProvider,
+} from "../../src/service/incentives.ts";
+import { createRequestService } from "../../src/service/requests.ts";
+import { createSamplingService, type SamplingService } from "../../src/service/sampling.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import { createWorld, DAY, lead, type World } from "../support/world.ts";
+
+const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+const SENDER_SECRET = "sampling-sender-secret-32bytes!!";
+const BASE_URL = "https://reviews.example.com";
+
+class HtmlCapture extends CaptureMailProvider {
+  readonly htmls: string[] = [];
+  override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+    this.htmls.push(payload.html);
+    return super.sendRaw(payload);
+  }
+}
+
+let w: World;
+beforeAll(async () => {
+  w = await createWorld();
+});
+afterAll(async () => {
+  await w.close();
+});
+
+async function setup() {
+  const { id: tenantId } = await w.tenant();
+  const proposal = {
+    schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+    requestPolicy: {
+      enabled: true,
+      delayBasis: "delivered",
+      delayDays: 7,
+      fallbackDays: 14,
+      reminders: 0,
+      reminderDelayDays: 7,
+      dedupWindowDays: 7,
+      consentMode: "subscribed_only",
+      senderName: "Sample Store",
+      senderDomain: "mail.sample-store.example.com",
+      postalAddress: "100 Main St, Austin, TX 78701",
+      senderAdapter: "capture",
+    },
+  };
+  await w.core.applyProfile(tenantId, proposal, await w.core.planProfile(tenantId, proposal), lead);
+  const mail = new HtmlCapture();
+  const requests = createRequestService({
+    pool: w.pool,
+    clock: w.clock,
+    keyring,
+    core: w.core,
+    mailProvider: mail,
+    senderHmacSecret: SENDER_SECRET,
+    appBaseUrl: BASE_URL,
+  });
+  const sampling: SamplingService = createSamplingService({
+    pool: w.pool,
+    clock: w.clock,
+    keyring,
+    core: w.core,
+    sender: requests.sender,
+    appBaseUrl: BASE_URL,
+    senderHmacSecret: SENDER_SECRET,
+  });
+  return { tenantId, mail, sampling };
+}
+
+async function activeCampaign(
+  sampling: SamplingService,
+  tenantId: string,
+  delay = 3,
+  productIds: readonly string[] = ["prod-s"],
+) {
+  const campaign = await sampling.createCampaign(tenantId, {
+    name: "Seeding",
+    productIds,
+    disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+    inviteDelayDays: delay,
+  });
+  return sampling.transition(tenantId, campaign.id, "activate");
+}
+
+function linkFrom(html: string): string {
+  const match = /\/v1\/sample\/([A-Za-z0-9_.-]+)/.exec(html);
+  if (!match) throw new Error("no sampling link in the invitation");
+  return match[1] as string;
+}
+
+async function enrollAndShip(
+  sampling: SamplingService,
+  tenantId: string,
+  campaignId: string,
+  emails: readonly string[],
+) {
+  await sampling.enrollRecipients(
+    tenantId,
+    campaignId,
+    emails.map((email) => ({ email, productId: "prod-s" })),
+  );
+  const roster = await sampling.listRecipients(tenantId, campaignId);
+  await sampling.markShipped(
+    tenantId,
+    campaignId,
+    roster.map((r) => r.id),
+  );
+  return roster;
+}
+
+describe("sampling campaigns", () => {
+  it("moves through the lifecycle and refuses illegal moves", async () => {
+    const { tenantId, sampling } = await setup();
+    const campaign = await sampling.createCampaign(tenantId, {
+      name: "Life",
+      productIds: ["prod-s"],
+      disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+      inviteDelayDays: 5,
+    });
+    expect(campaign.status).toBe("draft");
+    await expect(sampling.transition(tenantId, campaign.id, "complete")).rejects.toMatchObject({
+      code: "illegal_transition",
+    });
+    expect((await sampling.transition(tenantId, campaign.id, "activate")).status).toBe("active");
+    expect((await sampling.transition(tenantId, campaign.id, "complete")).status).toBe("completed");
+    await expect(sampling.transition(tenantId, campaign.id, "activate")).rejects.toMatchObject({
+      code: "illegal_transition",
+    });
+  });
+
+  it("refuses a rating gate in the campaign body", async () => {
+    const { tenantId, sampling } = await setup();
+    await expect(
+      sampling.createCampaign(tenantId, {
+        name: "Gate",
+        productIds: ["prod-s"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 5,
+        minRating: 4,
+      }),
+    ).rejects.toMatchObject({ code: "unknown_field" });
+  });
+
+  it("stores recipient addresses encrypted and never lists them", async () => {
+    const { tenantId, sampling } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId);
+    const result = await sampling.enrollRecipients(tenantId, campaign.id, [
+      { email: "Pat@Example.com", productId: "prod-s" },
+      { email: "pat@example.com", productId: "prod-s" },
+    ]);
+    expect(result).toEqual({ enrolled: 1, duplicates: 0, duplicatesInBatch: 1 });
+    const again = await sampling.enrollRecipients(tenantId, campaign.id, [
+      { email: "pat@example.com", productId: "prod-s" },
+    ]);
+    expect(again).toMatchObject({ enrolled: 0, duplicates: 1 });
+
+    const { rows } = await w.pool.query<{ email_enc: Buffer; email_hmac: string }>(
+      "select email_enc, email_hmac from sampling_recipient where tenant_id = $1",
+      [tenantId],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.email_enc.toString("utf8")).not.toContain("pat@example.com");
+    expect(rows[0]?.email_hmac).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(await sampling.listRecipients(tenantId, campaign.id))).not.toContain(
+      "pat@",
+    );
+  });
+
+  it("refuses 501 recipients in one batch and a product outside the campaign", async () => {
+    const { tenantId, sampling } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId);
+    const rows = Array.from({ length: 501 }, (_, n) => ({
+      email: `u${n}@example.com`,
+      productId: "prod-s",
+    }));
+    await expect(sampling.enrollRecipients(tenantId, campaign.id, rows)).rejects.toMatchObject({
+      code: "invalid_command",
+    });
+    await expect(
+      sampling.enrollRecipients(tenantId, campaign.id, [
+        { email: "a@example.com", productId: "elsewhere" },
+      ]),
+    ).rejects.toMatchObject({ code: "invalid_command" });
+    expect(await sampling.listRecipients(tenantId, campaign.id)).toHaveLength(0);
+  });
+});
+
+describe("sampling invitations", () => {
+  it("sends the signed link only to shipped recipients and only after the delay", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 3);
+    await sampling.enrollRecipients(tenantId, campaign.id, [
+      { email: "waiting@example.com", productId: "prod-s" },
+    ]);
+    const waitingIds = new Set(
+      (await sampling.listRecipients(tenantId, campaign.id)).map((r) => r.id),
+    );
+    await sampling.enrollRecipients(tenantId, campaign.id, [
+      { email: "shipped@example.com", productId: "prod-s" },
+    ]);
+    const shippedRow = (await sampling.listRecipients(tenantId, campaign.id)).find(
+      (r) => !waitingIds.has(r.id),
+    );
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ claimed: 0 });
+
+    await sampling.markShipped(tenantId, campaign.id, [shippedRow!.id]);
+    w.clock.advance(2 * DAY);
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ claimed: 0, invited: 0 });
+    expect(mail.sent).toHaveLength(0);
+
+    w.clock.advance(2 * DAY);
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ claimed: 1, invited: 1 });
+    expect(mail.sent).toHaveLength(1);
+    expect(mail.sent[0]?.toEmail).toBe("shipped@example.com");
+    expect(mail.htmls[0]).toContain(FREE_PRODUCT_DISCLOSURE_TEXT);
+    expect(mail.htmls[0]).toContain(`${BASE_URL}/v1/sample/`);
+
+    // The same recipient is not mailed twice.
+    w.clock.advance(DAY);
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ claimed: 0 });
+    expect(mail.sent).toHaveLength(1);
+  });
+
+  it("stops inviting a recipient who opted out", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    const [row] = await enrollAndShip(sampling, tenantId, campaign.id, ["out@example.com"]);
+    await sampling.optOut(tenantId, campaign.id, row!.id);
+    w.clock.advance(2 * DAY);
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ claimed: 0 });
+    expect(mail.sent).toHaveLength(0);
+  });
+});
+
+describe("sampling submissions", () => {
+  async function invited(
+    tenantId: string,
+    sampling: SamplingService,
+    mail: HtmlCapture,
+    email: string,
+  ) {
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    await enrollAndShip(sampling, tenantId, campaign.id, [email]);
+    w.clock.advance(2 * DAY);
+    await sampling.dispatchDueInvites(tenantId);
+    return { campaign, token: linkFrom(mail.htmls[mail.htmls.length - 1] as string) };
+  }
+
+  it("stores every rating as a verified free-product review", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    await enrollAndShip(sampling, tenantId, campaign.id, ["one@example.com", "five@example.com"]);
+    w.clock.advance(2 * DAY);
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ invited: 2 });
+    const tokens = mail.htmls.map(linkFrom);
+    const ratings = [1, 5];
+    const created: string[] = [];
+    for (const [index, token] of tokens.entries()) {
+      const form = await sampling.loadSampleForm(token);
+      expect(form.disclosureText).toBe(FREE_PRODUCT_DISCLOSURE_TEXT);
+      const result = await sampling.submitSample(token, {
+        rating: ratings[index] as number,
+        body: `Honest opinion number ${index}.`,
+      });
+      expect(result.created).toBe(true);
+      created.push(result.reviewId);
+    }
+    const { rows } = await w.pool.query<{
+      source: string;
+      incentive: unknown;
+      status: string;
+      id: string;
+    }>(
+      `select id, source, incentive, app_verification_status as status
+       from review where tenant_id = $1 order by submitted_at`,
+      [tenantId],
+    );
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.source).toBe("sampling");
+      expect(row.incentive).toEqual({ kind: "free_product", disclosed: true });
+      expect(row.status).toBe("verified_reviewer");
+    }
+    expect(rows.map((r) => r.id).toSorted()).toEqual(created.toSorted());
+
+    const metrics = (await sampling.getCampaign(tenantId, campaign.id)).metrics;
+    expect(metrics).toMatchObject({
+      invited: 2,
+      submitted: 2,
+      completionRate: 1,
+      averageRating: 3,
+      averageRatingUse: "display_only",
+    });
+  });
+
+  it("revises the same review when the link is used twice", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const { token } = await invited(tenantId, sampling, mail, "twice@example.com");
+    const first = await sampling.submitSample(token, { rating: 2, body: "First thoughts here." });
+    const second = await sampling.submitSample(token, { rating: 4, body: "Second thoughts here." });
+    expect(second.reviewId).toBe(first.reviewId);
+    expect(second.created).toBe(false);
+    const { rows } = await w.pool.query("select 1 from review where tenant_id = $1", [tenantId]);
+    expect(rows).toHaveLength(1);
+  });
+
+  it("refuses a forged link, an expired link and a link for a cancelled campaign", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const { campaign, token } = await invited(tenantId, sampling, mail, "gone@example.com");
+    await expect(sampling.loadSampleForm("not-a-token")).rejects.toMatchObject({
+      code: "actor_not_allowed",
+    });
+    const [body, sig] = token.split(".") as [string, string];
+    await expect(sampling.loadSampleForm(`${body}.${sig.slice(0, -2)}AA`)).rejects.toMatchObject({
+      code: "actor_not_allowed",
+    });
+    const [row] = await sampling.listRecipients(tenantId, campaign.id);
+    const expired = mintSamplingToken(
+      keyring,
+      {
+        tenantId,
+        campaignId: campaign.id,
+        recipientId: row!.id,
+        productId: "prod-s",
+        ttlSec: 60,
+      },
+      Math.floor(w.clock.now().getTime() / 1000) - 3600,
+    );
+    await expect(sampling.loadSampleForm(expired)).rejects.toMatchObject({
+      code: "stale_revision",
+    });
+
+    await sampling.transition(tenantId, campaign.id, "cancel");
+    await expect(
+      sampling.submitSample(token, { rating: 5, body: "Too late to count." }),
+    ).rejects.toMatchObject({ code: "illegal_transition" });
+  });
+
+  it("never issues a coupon for a free-product review", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const incentives = createIncentiveService({
+      pool: w.pool,
+      clock: w.clock,
+      couponProvider: createMemoryCouponProvider(),
+    });
+    await incentives.upsertProgram(
+      tenantId,
+      {
+        enabled: true,
+        rewardType: "percentage_off",
+        rewardValue: 10,
+        currencyCode: null,
+        minOrderCents: null,
+        codePrefix: "THANKS",
+        expiresInDays: 14,
+        requireMedia: false,
+        disclosureText: "Reviewer received a thank-you coupon.",
+      },
+      lead,
+    );
+    const { token } = await invited(tenantId, sampling, mail, "coupon@example.com");
+    const { reviewId } = await sampling.submitSample(token, {
+      rating: 5,
+      body: "Lovely, and I know it was free.",
+    });
+    expect(await incentives.issueForReview(tenantId, reviewId)).toEqual({
+      issued: false,
+      reason: "free_product_review",
+    });
+    const { rows } = await w.pool.query("select 1 from incentive_issuance where tenant_id = $1", [
+      tenantId,
+    ]);
+    expect(rows).toHaveLength(0);
+  });
+});
+
+describe("sampling retention, isolation and erasure", () => {
+  it("scrubs the address at 90 days and deletes the row at 365 days", async () => {
+    const { tenantId, sampling } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    await enrollAndShip(sampling, tenantId, campaign.id, ["old@example.com"]);
+    const state = () =>
+      w.pool.query<{ email_enc: Buffer | null; email_scrubbed_at: Date | null }>(
+        "select email_enc, email_scrubbed_at from sampling_recipient where tenant_id = $1",
+        [tenantId],
+      );
+
+    w.clock.advance(80 * DAY);
+    expect(await sampling.scrubExpiredRecipients(tenantId)).toEqual({ scrubbed: 0, deleted: 0 });
+    expect((await state()).rows[0]?.email_enc).not.toBeNull();
+
+    w.clock.advance(11 * DAY);
+    expect(await sampling.scrubExpiredRecipients(tenantId)).toMatchObject({
+      scrubbed: 1,
+      deleted: 0,
+    });
+    const scrubbed = (await state()).rows[0];
+    expect(scrubbed?.email_enc).toBeNull();
+    expect(scrubbed?.email_scrubbed_at).not.toBeNull();
+    expect((await sampling.listRecipients(tenantId, campaign.id))[0]?.emailScrubbed).toBe(true);
+
+    w.clock.advance(280 * DAY);
+    expect(await sampling.scrubExpiredRecipients(tenantId)).toMatchObject({ deleted: 1 });
+    expect((await state()).rows).toHaveLength(0);
+  });
+
+  it("keeps a late-shipped address until its invite goes out", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 60);
+    await sampling.enrollRecipients(tenantId, campaign.id, [
+      { email: "late@example.com", productId: "prod-s" },
+    ]);
+    w.clock.advance(40 * DAY);
+    const [row] = await sampling.listRecipients(tenantId, campaign.id);
+    await sampling.markShipped(tenantId, campaign.id, [row!.id]);
+
+    // Day 100: 100 days after enrollment but only 60 after shipping.
+    w.clock.advance(60 * DAY);
+    expect(await sampling.scrubExpiredRecipients(tenantId)).toMatchObject({ scrubbed: 0 });
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ invited: 1 });
+    expect(mail.sent[0]?.toEmail).toBe("late@example.com");
+  });
+
+  it("refuses to ship a recipient whose address was scrubbed", async () => {
+    const { tenantId, sampling } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    await sampling.enrollRecipients(tenantId, campaign.id, [
+      { email: "never-shipped@example.com", productId: "prod-s" },
+    ]);
+    w.clock.advance(91 * DAY);
+    expect(await sampling.scrubExpiredRecipients(tenantId)).toMatchObject({ scrubbed: 1 });
+    const [row] = await sampling.listRecipients(tenantId, campaign.id);
+    expect(await sampling.markShipped(tenantId, campaign.id, [row!.id])).toEqual({
+      shipped: 0,
+      skipped: 1,
+    });
+  });
+
+  it("keeps one tenant's campaigns and roster out of another's reads", async () => {
+    const a = await setup();
+    const b = await setup();
+    const campaign = await activeCampaign(a.sampling, a.tenantId);
+    await enrollAndShip(a.sampling, a.tenantId, campaign.id, ["iso@example.com"]);
+
+    expect(await b.sampling.listCampaigns(b.tenantId)).toEqual([]);
+    await expect(b.sampling.getCampaign(b.tenantId, campaign.id)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(b.sampling.listRecipients(b.tenantId, campaign.id)).rejects.toMatchObject({
+      code: "not_found",
+    });
+
+    const app = await reviewsAppPool(w.pool);
+    try {
+      const own = await withTenantTransaction(app, a.tenantId, (db) =>
+        db.query("select 1 from sampling_recipient"),
+      );
+      expect(own.rows).toHaveLength(1);
+      const other = await withTenantTransaction(app, b.tenantId, async (db) => ({
+        recipients: await db.query("select 1 from sampling_recipient"),
+        campaigns: await db.query("select 1 from sampling_campaign"),
+      }));
+      expect(other.recipients.rows).toHaveLength(0);
+      expect(other.campaigns.rows).toHaveLength(0);
+      const unscoped = await app.query("select 1 from sampling_recipient");
+      expect(unscoped.rows).toHaveLength(0);
+    } finally {
+      await app.end();
+    }
+  });
+
+  it("erases a customer's roster rows by address and leaves the others", async () => {
+    const { tenantId, sampling } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId);
+    await enrollAndShip(sampling, tenantId, campaign.id, ["erase@example.com", "keep@example.com"]);
+    expect(await sampling.eraseForEmails(tenantId, ["Erase@Example.com"])).toBe(1);
+    expect(await sampling.listRecipients(tenantId, campaign.id)).toHaveLength(1);
+  });
+
+  it("removes campaigns and roster rows when the shop is redacted", async () => {
+    const gone = await setup();
+    const kept = await setup();
+    for (const t of [gone, kept]) {
+      const campaign = await activeCampaign(t.sampling, t.tenantId);
+      await enrollAndShip(t.sampling, t.tenantId, campaign.id, ["shop@example.com"]);
+    }
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+      gone.tenantId,
+      w.clock.now(),
+    ]);
+    expect(await w.core.requestTenantRedaction(gone.tenantId)).toBe(true);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const open = await w.core.outbox(gone.tenantId, { open: true });
+      await w.core.markOutboxDone(
+        gone.tenantId,
+        open.map((job) => job.id),
+      );
+      const result = await w.core.processTenantRedaction(gone.tenantId, {
+        drainCacheInvalidations: async () => {},
+      });
+      if (result.completed) break;
+    }
+    const count = async (table: string, tenantId: string) =>
+      (await w.pool.query(`select 1 from ${table} where tenant_id = $1`, [tenantId])).rows.length;
+    expect(await count("sampling_recipient", gone.tenantId)).toBe(0);
+    expect(await count("sampling_campaign", gone.tenantId)).toBe(0);
+    expect(await count("sampling_recipient", kept.tenantId)).toBe(1);
+    expect(await count("sampling_campaign", kept.tenantId)).toBe(1);
+  });
+});

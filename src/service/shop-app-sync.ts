@@ -4,6 +4,11 @@ import { MAX_BODY_CHARS, MAX_TITLE_CHARS } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { ImportSource, NormalizedImportRow } from "../domain/import-key.ts";
+import {
+  incentiveDisclosureLabel,
+  isIncentivizedReview,
+  specificIncentiveDisclosure,
+} from "../domain/incentive-disclosure.ts";
 import { isRecord } from "../domain/policy.ts";
 import { insiderLabel } from "../domain/syndication-feed.ts";
 import { requiredRow, withTenantTransaction, type Db } from "../store/db.ts";
@@ -90,7 +95,7 @@ interface PublishedReviewRow {
   body: string;
   authorName: string | null;
   verified: boolean;
-  incentive: { disclosed?: boolean } | null;
+  incentive: { kind?: string; disclosed?: boolean } | null;
   affiliation: "none" | "employee" | "affiliated";
   submittedAt: Date;
 }
@@ -316,20 +321,27 @@ export function createShopAppSyncService(deps: ShopAppSyncServiceDeps) {
                   : Math.round((Number(ratingSum) / reviewCount) * 100) / 100,
               ratingHistogram: { "1": r1, "2": r2, "3": r3, "4": r4, "5": r5 },
             },
-            reviews: newest.rows.map((r) => ({
-              id: r.reviewId,
-              rating: r.rating,
-              title: r.title,
-              body: r.body,
-              author: r.authorName?.trim() || "Anonymous",
-              verifiedPurchase: r.verified,
-              submittedAt: r.submittedAt.toISOString(),
-              disclosures: {
-                incentivized: r.incentive?.disclosed === true,
-                incentiveDisclosed: r.incentive?.disclosed === true,
-                insiderLabel: insiderLabel(r.affiliation),
-              },
-            })),
+            reviews: newest.rows.map((r) => {
+              // Only a specific text (free product) is added, so a coupon review is unchanged.
+              const disclosureText = specificIncentiveDisclosure(
+                incentiveDisclosureLabel(r.incentive),
+              );
+              return {
+                id: r.reviewId,
+                rating: r.rating,
+                title: r.title,
+                body: r.body,
+                author: r.authorName?.trim() || "Anonymous",
+                verifiedPurchase: r.verified,
+                submittedAt: r.submittedAt.toISOString(),
+                disclosures: {
+                  incentivized: isIncentivizedReview(r.incentive),
+                  incentiveDisclosed: isIncentivizedReview(r.incentive),
+                  ...(disclosureText ? { disclosureText } : {}),
+                  insiderLabel: insiderLabel(r.affiliation),
+                },
+              };
+            }),
           });
 
           if (options.confirmSend && !(await options.confirmSend(db))) {

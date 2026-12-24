@@ -127,7 +127,16 @@ import type {
   ModerationMediaView,
 } from "../../../../src/domain/views.ts";
 import type { Locale } from "../../../../src/domain/locales.ts";
+import {
+  campaignMetrics,
+  campaignTransition,
+  isCampaignAction,
+  validateCampaignInput,
+  validateRecipientBatch,
+  type SamplingValidationError,
+} from "../../../../src/domain/sampling.ts";
 import type { ImportReport } from "../../../../src/service/importers.ts";
+import type { AdminSamplingCampaign, AdminSamplingRecipient } from "../client.ts";
 import {
   ADMIN_IMPORT_FORMATS,
   type AdminAffiliation,
@@ -151,6 +160,7 @@ import {
   type AdminFeedChannelStatus,
   type AdminFlowActionRun,
   type AdminGsrEligibility,
+  type AdminSyndicationAnalytics,
   type AdminImportFormat,
   type AdminIncentiveIssuance,
   type AdminIncentiveProgram,
@@ -378,6 +388,8 @@ interface State {
   integrations: AdminIntegrationConnector[];
   integrationDeliveries: AdminIntegrationDelivery[];
   flowActionRuns: AdminFlowActionRun[];
+  samplingCampaigns: AdminSamplingCampaign[];
+  samplingRecipients: AdminSamplingRecipient[];
   billing: AdminBillingSnapshot;
   groups: Map<string, ProductGroupRecord>;
   outgoingShares: AdminProductGroupShare[];
@@ -720,6 +732,8 @@ function emptyState(now: Date): State {
     integrations: [],
     integrationDeliveries: [],
     flowActionRuns: [],
+    samplingCampaigns: [],
+    samplingRecipients: [],
     billing: seedBilling(now),
     groups: new Map(),
     outgoingShares: [],
@@ -891,6 +905,7 @@ function seedBilling(now: Date): AdminBillingSnapshot {
 }
 
 const PLAN_ORDER_LIMITS: Readonly<Record<AdminBillingSubscription["planTier"], number | null>> = {
+  free: 100,
   starter: 250,
   growth: 2000,
   scale: 10_000,
@@ -900,6 +915,16 @@ const PLAN_ORDER_LIMITS: Readonly<Record<AdminBillingSubscription["planTier"], n
 const PLAN_CAPABILITIES: Readonly<
   Record<AdminBillingSubscription["planTier"], AdminBillingSnapshot["entitlements"]["capabilities"]>
 > = {
+  free: {
+    checkoutCro: false,
+    productGroups: false,
+    qaAndAi: false,
+    outboundWebhooks: false,
+    mcpAccess: false,
+    videoReviews: false,
+    incentiveCoupons: false,
+    syndicationChannels: ["google_v2_4"],
+  },
   starter: {
     checkoutCro: false,
     productGroups: false,
@@ -1434,6 +1459,7 @@ function seedCommerce(state: State, now: Date): void {
       partnerAccountId: "fieldwork-goods",
       authHeaderName: "authorization",
       hasCredential: true,
+      sftp: null,
       enabled: true,
       createdAt: ago(24 * 18),
       updatedAt: ago(24 * 18),
@@ -2447,6 +2473,33 @@ function parseHttpsUrl(raw: unknown, field: string): URL {
   return url;
 }
 
+function samplingFailure(error: SamplingValidationError): Rec {
+  return { field: error.field, ...(error.reason ? { reason: error.reason } : {}) };
+}
+
+function findCampaign(state: State, campaignId: string): AdminSamplingCampaign {
+  return state.samplingCampaigns.find((c) => c.id === campaignId) ?? fail(404, "not_found");
+}
+
+function withMetrics(state: State, campaign: AdminSamplingCampaign): AdminSamplingCampaign {
+  const rows = state.samplingRecipients.filter((r) => r.campaignId === campaign.id);
+  const count = (pick: (r: AdminSamplingRecipient) => boolean): number => rows.filter(pick).length;
+  return {
+    ...campaign,
+    metrics: campaignMetrics(
+      {
+        enrolled: rows.length,
+        shipped: count((r) => r.shippedAt !== null),
+        invited: count((r) => r.invitedAt !== null),
+        submitted: count((r) => r.submittedAt !== null),
+        optedOut: count((r) => r.optedOutAt !== null),
+      },
+      0,
+      0,
+    ),
+  };
+}
+
 function createWebhook(
   ctx: Ctx,
   input: Parameters<ReviewsAdminClient["createOutboundWebhook"]>[0],
@@ -3104,6 +3157,16 @@ function upsertTarget(ctx: Ctx, input: AdminSyndicationTargetInput): AdminSyndic
     ...(input.partnerAccountId !== undefined ? { partnerAccountId: input.partnerAccountId } : {}),
     ...(input.authHeaderName !== undefined ? { authHeaderName: input.authHeaderName } : {}),
     ...(input.credential !== undefined ? { credential: input.credential } : {}),
+    ...(input.sftpHost !== undefined ? { sftpHost: input.sftpHost } : {}),
+    ...(input.sftpPort !== undefined ? { sftpPort: input.sftpPort } : {}),
+    ...(input.sftpUsername !== undefined ? { sftpUsername: input.sftpUsername } : {}),
+    ...(input.sftpRemotePath !== undefined ? { sftpRemotePath: input.sftpRemotePath } : {}),
+    ...(input.sftpHostKeySha256 !== undefined
+      ? { sftpHostKeySha256: input.sftpHostKeySha256 }
+      : {}),
+    ...(input.sftpHostPublicKey !== undefined
+      ? { sftpHostPublicKey: input.sftpHostPublicKey }
+      : {}),
     ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
     ...(input.expectedUpdatedAt !== undefined
       ? { expectedUpdatedAt: input.expectedUpdatedAt }
@@ -3124,10 +3187,17 @@ function upsertTarget(ctx: Ctx, input: AdminSyndicationTargetInput): AdminSyndic
       fail(409, "stale_revision");
     }
   }
+  const sftp = parsed.sftp;
+  if (sftp !== null && parsed.credential === undefined && current?.sftp == null) {
+    fail(422, "invalid_content", { reason: "sftp_private_key_required" });
+  }
   const endpointUrl =
-    parsed.endpointUrl === null
-      ? (current?.endpointUrl ?? fail(422, "invalid_content", { field: "endpointUrl" }))
-      : redactQuery(new URL(parsed.endpointUrl));
+    sftp !== null
+      ? `sftp://${sftp.host.includes(":") ? `[${sftp.host}]` : sftp.host}:${sftp.port}${sftp.remotePath}`
+      : parsed.endpointUrl === null
+        ? ((current?.sftp == null ? current?.endpointUrl : undefined) ??
+          fail(422, "invalid_content", { field: "endpointUrl" }))
+        : redactQuery(new URL(parsed.endpointUrl));
   const hasCredential =
     parsed.credential === undefined
       ? (current?.hasCredential ?? false)
@@ -3141,6 +3211,16 @@ function upsertTarget(ctx: Ctx, input: AdminSyndicationTargetInput): AdminSyndic
     partnerAccountId: parsed.partnerAccountId,
     authHeaderName: parsed.authHeaderName,
     hasCredential,
+    sftp:
+      sftp === null
+        ? null
+        : {
+            host: sftp.host,
+            port: sftp.port,
+            username: sftp.username,
+            remotePath: sftp.remotePath,
+            hostKeySha256: sftp.hostKeySha256,
+          },
     enabled: parsed.enabled,
     createdAt: current?.createdAt ?? at,
     updatedAt: current === undefined ? at : advancedUpdatedAt(at, current.updatedAt),
@@ -3229,7 +3309,7 @@ function dispatchDeliveries(
       ...delivery,
       status: ok ? "delivered" : "failed",
       attempts: delivery.attempts + 1,
-      lastHttpStatus: ok ? 202 : null,
+      lastHttpStatus: ok && target?.transport !== "sftp_direct" ? 202 : null,
       lastError: ok ? null : "target_disabled",
       deliveredAt: ok ? at : null,
     };
@@ -3252,6 +3332,55 @@ function gsrEligibility(state: State): AdminGsrEligibility {
     averageRating: average,
     issues,
   };
+}
+
+function syndicationAnalytics(state: State, now: Date, days = 30): AdminSyndicationAnalytics {
+  if (!Number.isSafeInteger(days) || days < 1 || days > 365) {
+    fail(400, "invalid_command", { field: "days" });
+  }
+  const since = now.getTime() - days * DAY_MS;
+  const inWindow = (delivery: AdminSyndicationDelivery) => delivery.createdAt.getTime() >= since;
+  return out({
+    windowDays: days,
+    generatedAt: now,
+    partners: state.targets.map((target) => {
+      const own = state.deliveries.filter((delivery) => delivery.targetId === target.id);
+      const windowed = own.filter(inWindow);
+      const count = (status: AdminSyndicationDelivery["status"]) =>
+        windowed.filter((delivery) => delivery.status === status).length;
+      const deliveries = {
+        delivered: count("delivered"),
+        failed: count("failed"),
+        deadLetter: count("dead_letter"),
+        pending: count("pending"),
+      };
+      const attempted = deliveries.delivered + deliveries.failed + deliveries.deadLetter;
+      const delivered = own
+        .filter((delivery) => delivery.status === "delivered" && delivery.deliveredAt !== null)
+        .toSorted((a, b) => (b.deliveredAt?.getTime() ?? 0) - (a.deliveredAt?.getTime() ?? 0));
+      return {
+        targetId: target.id,
+        partner: target.partner,
+        channel: target.channel,
+        transport: target.transport,
+        enabled: target.enabled,
+        deliveries,
+        successRate: attempted === 0 ? null : deliveries.delivered / attempted,
+        reviewsSyndicated: delivered[0]?.reviewCount ?? null,
+        removalBatchesDelivered: 0,
+        lastSuccessfulSyncAt: delivered[0]?.deliveredAt ?? null,
+      };
+    }),
+    feeds: FEED_CHANNELS.map((channel) => {
+      const rotated = state.feedRotatedAt.get(channel) ?? null;
+      return {
+        channel,
+        pullCount: rotated === null ? 0 : 4,
+        reviewsLastPull: rotated === null ? null : publishedFor(state).length,
+        lastPulledAt: rotated === null ? null : new Date(now.getTime() - 3 * HOUR_MS),
+      };
+    }),
+  });
 }
 
 function feedStatus(state: State): Readonly<Record<SyndicationChannel, AdminFeedChannelStatus>> {
@@ -5141,7 +5270,9 @@ function stateReadOnlyResources(state: State): ReadOnlyResources {
         signing_secret_ref: { $secretRef: "env:SAMPLE_WEBHOOK_SIGNING" },
       }))
       .toSorted((a, b) => compareCodeUnits(a.key, b.key)),
+    // `sftp_direct` targets are admin-API-only: config never carries them.
     retail_syndication_targets: state.targets
+      .filter((target) => target.transport !== "sftp_direct")
       .map((target) => ({
         partner: target.partner,
         channel: target.channel,
@@ -6712,6 +6843,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async getGsrEligibility() {
       return gsrEligibility(state);
     },
+    async getSyndicationAnalytics(days) {
+      return syndicationAnalytics(state, ctx.now(), days);
+    },
     async syncShopApp(input) {
       if (!SAMPLE_PRODUCTS.some((product) => product.id === input.productId))
         fail(404, "not_found");
@@ -6825,6 +6959,136 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
           .toSorted((a, b) => b.issuedAt.getTime() - a.issuedAt.getTime())
           .slice(offset, offset + limit),
       );
+    },
+    async listSamplingCampaigns() {
+      return out(state.samplingCampaigns.map((c) => withMetrics(state, c)));
+    },
+    async getSamplingCampaign(campaignId) {
+      return out(withMetrics(state, findCampaign(state, campaignId)));
+    },
+    async createSamplingCampaign(input) {
+      const validated = validateCampaignInput(input);
+      if (!validated.ok) return fail(422, "invalid_command", samplingFailure(validated.error));
+      const at = ctx.now();
+      const campaign: AdminSamplingCampaign = {
+        id: nextId(state, "smp"),
+        name: validated.value.name,
+        productIds: [...validated.value.productIds],
+        disclosureText: validated.value.disclosureText,
+        inviteDelayDays: validated.value.inviteDelayDays,
+        status: "draft",
+        createdAt: at,
+        updatedAt: at,
+        activatedAt: null,
+        completedAt: null,
+        cancelledAt: null,
+        metrics: campaignMetrics(
+          { enrolled: 0, shipped: 0, invited: 0, submitted: 0, optedOut: 0 },
+          0,
+          0,
+        ),
+      };
+      state.samplingCampaigns.push(campaign);
+      return out(campaign);
+    },
+    async transitionSamplingCampaign(campaignId, action) {
+      const campaign = findCampaign(state, campaignId);
+      if (!isCampaignAction(action)) return fail(400, "invalid_command", { field: "action" });
+      const next = campaignTransition(campaign.status, action);
+      if (next === null) return fail(409, "illegal_transition");
+      const at = ctx.now();
+      const updated: AdminSamplingCampaign = {
+        ...campaign,
+        status: next,
+        updatedAt: at,
+        activatedAt: next === "active" ? at : campaign.activatedAt,
+        completedAt: next === "completed" ? at : campaign.completedAt,
+        cancelledAt: next === "cancelled" ? at : campaign.cancelledAt,
+      };
+      state.samplingCampaigns[state.samplingCampaigns.indexOf(campaign)] = updated;
+      return out(withMetrics(state, updated));
+    },
+    async listSamplingRecipients(campaignId, options = {}) {
+      findCampaign(state, campaignId);
+      const limit = readLimit(options.limit, 100, 500);
+      const offset = readOffset(options.offset);
+      return out(
+        state.samplingRecipients
+          .filter((r) => r.campaignId === campaignId)
+          .slice(offset, offset + limit),
+      );
+    },
+    async enrollSamplingRecipients(campaignId, recipients) {
+      const campaign = findCampaign(state, campaignId);
+      if (campaign.status !== "draft" && campaign.status !== "active") {
+        return fail(409, "illegal_transition");
+      }
+      const validated = validateRecipientBatch(recipients, campaign.productIds);
+      if (!validated.ok) return fail(422, "invalid_command", samplingFailure(validated.error));
+      const at = ctx.now();
+      let enrolled = 0;
+      for (const row of validated.value.rows) {
+        state.samplingRecipients.push({
+          id: nextId(state, "smr"),
+          campaignId,
+          productId: row.productId,
+          orderReference: row.orderReference,
+          shipmentReference: row.shipmentReference,
+          status: "enrolled",
+          enrolledAt: at,
+          shippedAt: null,
+          inviteDueAt: null,
+          invitedAt: null,
+          submittedAt: null,
+          optedOutAt: null,
+          reviewId: null,
+          inviteAttempts: 0,
+          lastInviteError: null,
+          emailScrubbed: false,
+        });
+        enrolled++;
+      }
+      return { enrolled, duplicates: 0, duplicatesInBatch: validated.value.duplicatesInBatch };
+    },
+    async markSamplingShipped(campaignId, input) {
+      const campaign = findCampaign(state, campaignId);
+      if (campaign.status !== "active") return fail(409, "illegal_transition");
+      const at = ctx.now();
+      let shipped = 0;
+      let skipped = 0;
+      for (const id of input.recipientIds) {
+        const index = state.samplingRecipients.findIndex(
+          (r) => r.id === id && r.campaignId === campaignId,
+        );
+        const recipient = state.samplingRecipients[index];
+        if (!recipient || recipient.status !== "enrolled") {
+          skipped++;
+          continue;
+        }
+        state.samplingRecipients[index] = {
+          ...recipient,
+          status: "shipped",
+          shippedAt: at,
+          inviteDueAt: new Date(at.getTime() + campaign.inviteDelayDays * DAY_MS),
+          shipmentReference: input.shipmentReference ?? recipient.shipmentReference,
+        };
+        shipped++;
+      }
+      return { shipped, skipped };
+    },
+    async optOutSamplingRecipient(campaignId, recipientId) {
+      findCampaign(state, campaignId);
+      const index = state.samplingRecipients.findIndex(
+        (r) => r.id === recipientId && r.campaignId === campaignId,
+      );
+      const recipient = state.samplingRecipients[index];
+      if (!recipient) return fail(404, "not_found");
+      state.samplingRecipients[index] = {
+        ...recipient,
+        status: "opted_out",
+        optedOutAt: ctx.now(),
+        inviteDueAt: null,
+      };
     },
     async listOutboundWebhooks() {
       return out(state.webhooks);

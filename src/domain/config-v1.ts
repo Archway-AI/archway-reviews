@@ -2104,6 +2104,14 @@ function parseRetailSyndicationTargetsV1(
       issues,
     );
     if (issues.length > before) continue;
+    if (item.transport === "sftp_direct") {
+      issues.push({
+        path: `${p}.transport`,
+        code: "INVALID_SYNDICATION_TARGET",
+        message: `${p}.transport "sftp_direct" is managed through the admin API only, not config`,
+      });
+      continue;
+    }
 
     const validated = validateSyndicationTargetInput({
       partner: item.partner,
@@ -3452,7 +3460,10 @@ export function getReviewsConfigJsonSchema() {
               properties: {
                 partner: { type: "string", enum: [...RETAIL_SYNDICATION_PARTNERS] },
                 channel: { type: "string", enum: [...SYNDICATION_CHANNELS] },
-                transport: { type: "string", enum: [...SYNDICATION_TRANSPORTS] },
+                transport: {
+                  type: "string",
+                  enum: SYNDICATION_TRANSPORTS.filter((t) => t !== "sftp_direct"),
+                },
                 endpoint_url: { type: "string", format: "uri", maxLength: 2048 },
                 partner_account_id: { type: ["string", "null"], maxLength: 200 },
                 auth_header_name: { type: "string", pattern: "^[a-z0-9-]{1,64}$" },
