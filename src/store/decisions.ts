@@ -120,7 +120,8 @@ export async function effectiveReviewDecisionId(
   const { rows } = await db.query<{ id: string }>(
     `select d.id from decision d
      where d.review_id = $1 and d.scope = 'review' and d.action <> 'revert'
-       and not exists (select 1 from decision r where r.reverts_decision_id = d.id)
+       and not exists (select 1 from decision r where r.tenant_id = d.tenant_id
+         and r.review_id = d.review_id and r.reverts_decision_id = d.id)
      order by d.seq desc limit 1`,
     [reviewId],
   );

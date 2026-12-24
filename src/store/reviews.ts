@@ -259,7 +259,8 @@ export async function flagIsCited(
   const { rowCount } = await db.query(
     `select 1 from decision d where d.review_id = $1 and d.evidence->>'kind' = 'flag'
        and d.evidence->>'flagId' = $2
-       and not exists (select 1 from decision r where r.reverts_decision_id = d.id)`,
+       and not exists (select 1 from decision r where r.tenant_id = d.tenant_id
+         and r.review_id = d.review_id and r.reverts_decision_id = d.id)`,
     [reviewId, flagId],
   );
   return (rowCount ?? 0) > 0;

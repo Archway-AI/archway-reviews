@@ -1,0 +1,312 @@
+import type pg from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { DecisionAction } from "../../src/domain/decision.ts";
+import type { DecidedState } from "../../src/domain/publication.ts";
+import type { RejectionReason } from "../../src/domain/reasons.ts";
+import type { FlagView } from "../../src/domain/views.ts";
+import {
+  decidedReviewPage,
+  type DecidedReviewAttribute,
+  type DecidedReviewFilter,
+  type DecidedReviewListItem,
+  type DecidedReviewPage,
+} from "../../src/store/decided-reviews.ts";
+import { seedDecidedReviews, seedTable } from "../support/decided-reviews-fixture.ts";
+import { createWorld, type World } from "../support/world.ts";
+
+const REVIEWS = 10_000;
+
+interface PlanNode {
+  readonly "Node Type": string;
+  readonly "Relation Name"?: string;
+  readonly "Actual Rows": number;
+  readonly "Actual Loops": number;
+  readonly Plans?: readonly PlanNode[];
+}
+
+interface Explained {
+  readonly executionMs: number;
+  readonly plan: PlanNode;
+}
+
+function executedNodes(node: PlanNode): PlanNode[] {
+  if (node["Actual Loops"] === 0) return [];
+  return [node, ...(node.Plans ?? []).flatMap(executedNodes)];
+}
+
+/**
+ * The decided list computed in memory from the raw tables: the effective decision is the latest
+ * review-scope decision that is not a revert and that no revert names; the listed revision is the
+ * published one for published and unpublished reviews and the decided one for rejected reviews.
+ */
+async function expectedPage(
+  pool: pg.Pool,
+  tenantId: string,
+  filter: DecidedReviewFilter,
+): Promise<DecidedReviewPage> {
+  const q = async <T extends pg.QueryResultRow>(sql: string) =>
+    (await pool.query<T>(sql, [tenantId])).rows;
+  const reviews = await q<{
+    id: string;
+    subjectKind: "product" | "store";
+    productId: string | null;
+    authorDisplayName: string | null;
+    state: DecidedState;
+    verifiedBuyer: boolean;
+    affiliation: "none" | "employee" | "affiliated";
+    incentiveDisclosed: boolean;
+    submittedAt: Date;
+    publishedRevision: number | null;
+  }>(
+    `select id, subject_kind as "subjectKind", product_id as "productId",
+       author_display_name as "authorDisplayName", state::text as state,
+       app_verification_status = 'verified_buyer' as "verifiedBuyer",
+       affiliation::text as affiliation,
+       coalesce((incentive ->> 'disclosed')::boolean, false) as "incentiveDisclosed",
+       submitted_at as "submittedAt", published_revision as "publishedRevision"
+     from review where tenant_id = $1 and state in ('published', 'rejected', 'unpublished')`,
+  );
+  const decisions = await q<{
+    id: string;
+    reviewId: string;
+    seq: string;
+    scope: string;
+    kind: DecisionAction;
+    reason: RejectionReason | null;
+    at: Date;
+    actorRole: string | null;
+    revisionN: number;
+    reverts: string | null;
+  }>(
+    `select id, review_id as "reviewId", seq, scope::text as scope, action::text as kind,
+       reason_code::text as reason, at, actor_role as "actorRole", revision_n as "revisionN",
+       reverts_decision_id as reverts
+     from decision where tenant_id = $1`,
+  );
+  const revisions = await q<{
+    reviewId: string;
+    n: number;
+    rating: number;
+    title: string | null;
+    body: string;
+  }>(
+    `select review_id as "reviewId", n, rating, title, body
+     from review_revision where tenant_id = $1`,
+  );
+  const counts = await q<{ reviewId: string; replies: number; media: number }>(
+    `select r.id as "reviewId",
+       (select count(*)::int from reply p where p.review_id = r.id) as replies,
+       (select count(*)::int from review_media m where m.review_id = r.id) as media
+     from review r where r.tenant_id = $1`,
+  );
+  const flags = await q<FlagView & { reviewId: string; revisionN: number }>(
+    `select review_id as "reviewId", revision_n as "revisionN", id, check_kind as "check", span,
+       status
+     from screening_flag where tenant_id = $1 order by created_at, id`,
+  );
+  const attributes = await q<DecidedReviewAttribute & { reviewId: string }>(
+    `select review_id as "reviewId", attribute_key as "attributeKey",
+       attribute_label as "attributeLabel", value_text as "valueText",
+       numeric_scale as "numericScale"
+     from review_attribute where tenant_id = $1 order by attribute_key`,
+  );
+
+  const reverted = new Set(decisions.flatMap((d) => (d.reverts ? [d.reverts] : [])));
+  const effective = new Map<string, (typeof decisions)[number]>();
+  for (const d of decisions) {
+    if (d.scope !== "review" || d.kind === "revert" || reverted.has(d.id)) continue;
+    const best = effective.get(d.reviewId);
+    if (!best || BigInt(d.seq) > BigInt(best.seq)) effective.set(d.reviewId, d);
+  }
+  const revision = new Map(revisions.map((v) => [`${v.reviewId}:${v.n}`, v]));
+  const countOf = new Map(counts.map((c) => [c.reviewId, c]));
+  const needle = filter.search?.toLowerCase();
+  const matched = reviews.flatMap((r) => {
+    const eff = effective.get(r.id);
+    if (!eff) return [];
+    const n = r.state === "rejected" ? eff.revisionN : (r.publishedRevision ?? eff.revisionN);
+    const v = revision.get(`${r.id}:${n}`);
+    if (!v) return [];
+    if (filter.state !== undefined && r.state !== filter.state) return [];
+    if (filter.productId !== undefined && r.productId !== filter.productId) return [];
+    if (filter.rating !== undefined && v.rating !== filter.rating) return [];
+    if (
+      needle !== undefined &&
+      ![v.title, v.body, r.authorDisplayName].some((s) => s?.toLowerCase().includes(needle))
+    )
+      return [];
+    const { publishedRevision: _, ...review } = r;
+    const item: DecidedReviewListItem = {
+      ...review,
+      revisionN: v.n,
+      rating: v.rating,
+      title: v.title,
+      body: v.body,
+      decision: {
+        id: eff.id,
+        kind: eff.kind,
+        reason: eff.reason,
+        at: eff.at,
+        actorRole: eff.actorRole,
+      },
+      replyCount: countOf.get(r.id)?.replies ?? 0,
+      mediaCount: countOf.get(r.id)?.media ?? 0,
+      attributes: attributes.filter((a) => a.reviewId === r.id).map(({ reviewId: _r, ...a }) => a),
+      flags: flags
+        .filter((f) => f.reviewId === r.id && f.revisionN === v.n)
+        .map(({ reviewId: _r, revisionN: _n, ...f }) => f),
+    };
+    return [item];
+  });
+  matched.sort(
+    (a, b) =>
+      b.submittedAt.getTime() - a.submittedAt.getTime() || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+  );
+  return {
+    items: matched.slice(filter.offset, filter.offset + filter.limit),
+    total: matched.length,
+    limit: filter.limit,
+    offset: filter.offset,
+  };
+}
+
+describe(`decided review list over ${REVIEWS} reviews`, () => {
+  let w: World;
+  let tenantId: string;
+
+  beforeAll(async () => {
+    w = await createWorld();
+    tenantId = (await w.tenant("decided-perf.myshopify.com")).id;
+    const otherTenantId = (await w.tenant("decided-perf-other.myshopify.com")).id;
+    await seedDecidedReviews(w.pool, tenantId, w.clock.now(), REVIEWS);
+    await seedDecidedReviews(w.pool, otherTenantId, w.clock.now(), REVIEWS * 4);
+    await w.pool.query("analyze");
+  }, 300_000);
+  afterAll(() => w.close());
+
+  async function explainPage(filter: DecidedReviewFilter): Promise<Explained[]> {
+    const explained: Explained[] = [];
+    const client = await w.pool.connect();
+    try {
+      await client.query("set statement_timeout = '600s'");
+      await decidedReviewPage(
+        {
+          async query(text: string, values?: unknown[]) {
+            const { rows } = await client.query<{
+              "QUERY PLAN": [{ Plan: PlanNode; "Execution Time": number }];
+            }>(`explain (analyze, buffers, format json) ${text}`, values);
+            const [top] = rows[0]!["QUERY PLAN"];
+            explained.push({ executionMs: top["Execution Time"], plan: top.Plan });
+            return (await client.query(text, values)) as never;
+          },
+        } as Parameters<typeof decidedReviewPage>[0],
+        tenantId,
+        filter,
+      );
+    } finally {
+      client.release();
+    }
+    return explained;
+  }
+
+  const page = { limit: 25, offset: 0 } as const;
+  const filters: readonly DecidedReviewFilter[] = [
+    page,
+    { ...page, offset: 25 },
+    { ...page, offset: 4_000 },
+    { ...page, state: "published" },
+    { ...page, state: "rejected" },
+    { ...page, state: "unpublished" },
+    { ...page, state: "published", rating: 2 },
+    { ...page, state: "rejected", rating: 3 },
+    { ...page, state: "unpublished", rating: 2, offset: 10 },
+    { ...page, rating: 5 },
+    { ...page, productId: "p-7" },
+    { ...page, productId: "p-7", state: "published", rating: 3 },
+    { ...page, search: "mug" },
+    { ...page, search: "author 42", state: "rejected" },
+    { ...page, search: "555-" },
+  ];
+
+  it.each(filters)("lists exactly what the decided-list rule selects for %j", async (filter) => {
+    const [actual, expected] = await Promise.all([
+      decidedReviewPage(w.pool, tenantId, filter),
+      expectedPage(w.pool, tenantId, filter),
+    ]);
+    expect(actual.total).toBe(expected.total);
+    expect(actual.items).toEqual(expected.items);
+    expect(actual.items.length).toBe(
+      Math.max(0, Math.min(filter.limit, expected.total - filter.offset)),
+    );
+  });
+
+  it("never matches or shows a pending edit's rating, body or flags", async () => {
+    const { rows } = await w.pool.query<{ id: string; rating1: number; rating2: number }>(
+      `select id, rating1, rating2 from ${seedTable(tenantId)}
+       where kind = 'published_edit' order by g limit 1`,
+    );
+    const edited = rows[0]!;
+    const byEditRating = await decidedReviewPage(w.pool, tenantId, {
+      state: "published",
+      rating: edited.rating2 as 1 | 2 | 3 | 4 | 5,
+      limit: 100,
+      offset: 0,
+    });
+    const all = await expectedPage(w.pool, tenantId, { limit: REVIEWS, offset: 0 });
+    expect(all.items.find((item) => item.id === edited.id)).toMatchObject({
+      revisionN: 1,
+      rating: edited.rating1,
+    });
+    for (const state of ["published", "unpublished"] as const) {
+      const search = await decidedReviewPage(w.pool, tenantId, { ...page, state, search: "555-" });
+      expect(search.total).toBe(0);
+    }
+    const totalWithEditRating = all.items.filter(
+      (item) => item.state === "published" && item.rating === edited.rating2,
+    ).length;
+    expect(byEditRating.total).toBe(totalWithEditRating);
+    expect(byEditRating.items.some((item) => item.id === edited.id)).toBe(false);
+  });
+
+  it("hides decided reviews that have no effective decision, as before", async () => {
+    const { rows } = await w.pool.query<{ n: number }>(
+      `select count(*)::int as n from review
+       where tenant_id = $1 and state in ('published', 'rejected', 'unpublished')`,
+      [tenantId],
+    );
+    const listed = await decidedReviewPage(w.pool, tenantId, page);
+    expect(listed.total).toBe(rows[0]!.n - REVIEWS / 20);
+  });
+
+  it.each(filters)("reads %j without a sequential scan of decision", async (filter) => {
+    const explained = await explainPage(filter);
+    const decisionSeqScans = explained.flatMap((e) =>
+      executedNodes(e.plan).filter(
+        (n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "decision",
+      ),
+    );
+    expect(decisionSeqScans).toEqual([]);
+  });
+
+  it("reads revisions only of the listed reviews for the default first page", async () => {
+    const [count, ...rest] = await explainPage(page);
+    const revisionRows = (plans: readonly Explained[]) =>
+      plans
+        .flatMap((e) => executedNodes(e.plan))
+        .filter((n) => n["Relation Name"] === "review_revision")
+        .reduce((sum, n) => sum + n["Actual Rows"] * n["Actual Loops"], 0);
+    expect(revisionRows([count!])).toBe(0);
+    // Each seeded review has at most two revisions.
+    expect(revisionRows(rest)).toBeLessThanOrEqual(2 * page.limit);
+  });
+
+  it("serves the default first page in under 50 ms of database time", async () => {
+    await explainPage(page);
+    const ms: number[] = [];
+    for (let run = 0; run < 5; run += 1) {
+      ms.push((await explainPage(page)).reduce((sum, e) => sum + e.executionMs, 0));
+    }
+    ms.sort((a, b) => a - b);
+    expect(ms[2]).toBeLessThan(50);
+  });
+});

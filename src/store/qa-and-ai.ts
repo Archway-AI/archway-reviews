@@ -306,7 +306,8 @@ export async function decidedReview(db: Db, tenant: string, id: string) {
      join lateral (
        select d.revision_n, d.reason_code from decision d
        where d.tenant_id = r.tenant_id and d.review_id = r.id and d.scope = 'review' and d.action <> 'revert'
-         and not exists (select 1 from decision undo where undo.reverts_decision_id = d.id)
+         and not exists (select 1 from decision undo where undo.tenant_id = d.tenant_id
+           and undo.review_id = d.review_id and undo.reverts_decision_id = d.id)
        order by d.seq desc limit 1
      ) effective on v.n = case when r.state = 'rejected' then effective.revision_n
        else coalesce(r.published_revision, effective.revision_n) end
