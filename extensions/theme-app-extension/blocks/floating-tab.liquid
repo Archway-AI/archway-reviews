@@ -1,0 +1,78 @@
+{% comment %}
+  Archway Reviews — Floating Reviews Tab Section Block
+  Mounts <archway-floating-tab>, a side-docked tab that opens a slide-over drawer of reviews. The public
+  key and API origin come from the app embed's #archway-reviews-config script. Every setting is escaped.
+  On a page with no product the tab shows all reviews. Turn off the floating tab in the app embed if you
+  use this block, or the page gets two tabs.
+  The element is position: fixed, so it has no box in the page and shows nothing without a public key.
+  In the Theme Editor (request.design_mode) a labelled wrapper keeps the block visible, and
+  `block.shopify_attributes` moves onto that wrapper. On the live storefront the attributes sit on the
+  element.
+{% endcomment %}
+{%- assign tab_side = 'right' -%}
+{%- if block.settings.side == 'left' -%}{%- assign tab_side = 'left' -%}{%- endif -%}
+{%- assign tab_label = block.settings.label | strip | default: 'Reviews' -%}
+
+{%- if request.design_mode -%}
+  {%- assign design_note = 'design_mode.floating_tab' | t -%}
+  <div class="archway-reviews-design-block" {{ block.shopify_attributes }}>
+    <p class="archway-reviews-design-note">{{ design_note | escape }}</p>
+{%- endif %}
+<archway-floating-tab
+  {% if product != blank %}product-id="{{ product.id | escape }}"{% endif %}
+  position="{{ tab_side | escape }}"
+  label="{{ tab_label | escape }}"
+  theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
+  star-style="{{ block.settings.star_style | default: 'star' | escape }}"
+  {% unless request.design_mode %}{{ block.shopify_attributes }}{% endunless %}
+></archway-floating-tab>
+{%- if request.design_mode -%}
+  </div>
+{%- endif -%}
+
+{% schema %}
+{
+  "name": "t:names.floating_tab",
+  "target": "section",
+  "settings": [
+    {
+      "type": "select",
+      "id": "side",
+      "label": "t:settings.floating_tab_position.label",
+      "options": [
+        { "value": "right", "label": "t:settings.floating_tab_position.options__1.label" },
+        { "value": "left", "label": "t:settings.floating_tab_position.options__2.label" }
+      ],
+      "default": "right"
+    },
+    {
+      "type": "text",
+      "id": "label",
+      "label": "t:settings.floating_tab_label.label",
+      "default": "Reviews"
+    },
+    {
+      "type": "select",
+      "id": "theme_mode",
+      "label": "t:settings.theme_mode.label",
+      "options": [
+        { "value": "light", "label": "t:settings.theme_mode.options__1.label" },
+        { "value": "dark", "label": "t:settings.theme_mode.options__2.label" },
+        { "value": "auto", "label": "t:settings.theme_mode.options__3.label" }
+      ],
+      "default": "light"
+    },
+    {
+      "type": "select",
+      "id": "star_style",
+      "label": "t:settings.star_style.label",
+      "options": [
+        { "value": "star", "label": "t:settings.star_style.options__1.label" },
+        { "value": "heart", "label": "t:settings.star_style.options__2.label" },
+        { "value": "circle", "label": "t:settings.star_style.options__3.label" }
+      ],
+      "default": "star"
+    }
+  ]
+}
+{% endschema %}

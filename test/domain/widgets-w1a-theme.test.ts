@@ -5,7 +5,12 @@ import { describe, expect, it } from "vitest";
 const EXT = join(import.meta.dirname, "..", "..", "extensions", "theme-app-extension");
 const read = (...parts: string[]) => readFileSync(join(EXT, ...parts), "utf8");
 
-const NEW_BLOCKS = ["reviews-carousel.liquid", "ugc-gallery.liquid", "all-reviews.liquid"] as const;
+const NEW_BLOCKS = [
+  "reviews-carousel.liquid",
+  "ugc-gallery.liquid",
+  "all-reviews.liquid",
+  "floating-tab.liquid",
+] as const;
 
 interface Schema {
   readonly target: string;
@@ -138,16 +143,17 @@ describe("widgets W1A theme extension: progressive enhancement of existing block
     expect(open).toBeGreaterThan(-1);
     expect(close).toBeGreaterThan(open);
     const tag = liquid.slice(open, liquid.indexOf("\n  >", open));
-    for (const [attribute, setting] of [
-      ["show-histogram", "show_histogram"],
-      ["show-ai-summary", "show_ai_summary"],
-      ["show-attributes", "show_attributes"],
-      ["show-qa", "show_qa"],
-      ["show-media-strip", "show_media_strip"],
-      ["show-write-review", "show_write_review"],
-      ["show-group", "show_group"],
+    // Each is the string "true" or "false", computed with != false, so an unsaved setting stays on.
+    for (const [attribute, flag] of [
+      ["show-histogram", "attr_histogram"],
+      ["show-ai-summary", "attr_ai_summary"],
+      ["show-attributes", "attr_attributes"],
+      ["show-qa", "attr_qa"],
+      ["show-media-strip", "attr_media_strip"],
+      ["show-write-review", "attr_write_review"],
+      ["show-group", "attr_group"],
     ] as const) {
-      expect(tag, attribute).toContain(`${attribute}="{{ block.settings.${setting} | escape }}"`);
+      expect(tag, attribute).toContain(`${attribute}="{{ ${flag} | escape }}"`);
     }
     for (const attribute of ["product-id", "product-name", "product-url", "theme", "star-style"]) {
       expect(tag, attribute).toMatch(new RegExp(`${attribute}="\\{\\{[^}]*\\| escape \\}\\}"`));
@@ -175,8 +181,13 @@ describe("widgets W1A theme extension: progressive enhancement of existing block
   });
 
   it("keeps an empty product visible while the write review form is on", () => {
-    expect(read("blocks", "reviews.liquid")).toContain(
-      "has_reviews == false and block.settings.hide_when_empty and block.settings.show_write_review == false",
+    const liquid = read("blocks", "reviews.liquid");
+    // Hiding needs: no content, hide_when_empty on, not the Theme Editor, and the write form off.
+    expect(liquid).toMatch(
+      /if has_content == false and block\.settings\.hide_when_empty != false and request\.design_mode != true and write_review_on == false -%\}/,
+    );
+    expect(liquid).toContain(
+      "{%- if block.settings.show_write_review != false -%}{%- assign write_review_on = true -%}{%- endif -%}",
     );
   });
 
@@ -216,6 +227,7 @@ describe("widgets W1A theme extension: new section blocks", () => {
       "archway-ugc-gallery",
       ["scope", "limit", "columns", "layout", "heading", "theme", "star-style"],
     ],
+    "floating-tab.liquid": ["archway-floating-tab", ["position", "label", "theme", "star-style"]],
     "all-reviews.liquid": [
       "archway-all-reviews",
       ["scope", "page-size", "heading", "theme", "star-style"],
@@ -229,7 +241,14 @@ describe("widgets W1A theme extension: new section blocks", () => {
     expect(liquid).toContain(`<${tag}`);
     expect(liquid).toContain(`></${tag}>`);
     expect(liquid).toContain("{{ block.shopify_attributes }}");
-    for (const attribute of attributes) expect(liquid, attribute).toContain(`${attribute}="{{`);
+    for (const attribute of attributes) {
+      // media-only is written only when the checkbox is exactly true, see the Liquid contract suite.
+      if (attribute === "media-only") {
+        expect(liquid).toContain('media-only="true"');
+        continue;
+      }
+      expect(liquid, attribute).toContain(`${attribute}="{{`);
+    }
   });
 
   it.each(NEW_BLOCKS)("%s escapes every setting and every product value", (file) => {

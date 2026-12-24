@@ -39,6 +39,14 @@
       "merchant": "Merchant"
     }
   },
+  "design_mode": {
+    "reviews": "Archway reviews preview. This product has no reviews yet. Reviews show here on your live store.",
+    "star_rating": "Archway star rating preview. It shows on your live store once this product has reviews.",
+    "reviews_carousel": "Archway reviews carousel preview. It shows on your live store once your public key is set and there are reviews.",
+    "ugc_gallery": "Archway photo gallery preview. It shows on your live store once your public key is set and reviews have photos.",
+    "all_reviews": "Archway all reviews preview. It shows on your live store once your public key is set.",
+    "floating_tab": "Archway floating reviews tab preview. The tab docks to the page edge on your live store once your public key is set."
+  },
   "star_rating": {
     "stars_label": "{{ rating }} out of {{ scale }} stars",
     "no_reviews": "No reviews yet"

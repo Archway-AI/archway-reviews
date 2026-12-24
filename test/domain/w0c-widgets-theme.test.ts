@@ -28,6 +28,7 @@ const BLOCKS = [
   "reviews-carousel.liquid",
   "ugc-gallery.liquid",
   "all-reviews.liquid",
+  "floating-tab.liquid",
 ] as const;
 
 // -------------------------------------------------------------------------------------------------
@@ -238,7 +239,11 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     expect(liquid).toContain("ld_count >= 10");
     expect(liquid).toContain("rev.subjectKind == 'store'");
     expect(liquid).toContain("rev.submittedAt | slice: 0, 10 | json");
-    expect(liquid).toContain("rev.rating | round | at_least: 1 | at_most: 5");
+    // A nil or string rating is coerced to a number before it is rounded, compared or printed.
+    expect(liquid).toContain(
+      "rev.rating | default: 0 | plus: 0 | round | at_least: 1 | at_most: 5",
+    );
+    expect(liquid).not.toMatch(/rev\.rating \| round/);
     expect(liquid).toContain('"@type": "FAQPage"');
     expect(liquid).toContain("question.answers.size > 0");
     expect(liquid).not.toMatch(/<script[^>]*>\s*\{\{ *(?:rev|question|answer)/);
@@ -279,7 +284,10 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
       const defaultTrue = parseSchema(file)
         .settings.filter((s) => s.type === "checkbox" && s.default === true)
         .map((s) => s.id as string);
-      expect(defaultTrue.length).toBeGreaterThan(0);
+      // Only these two blocks have default-true checkboxes today. The loop pins any added later.
+      if (file === "reviews.liquid" || file === "star-rating.liquid") {
+        expect(defaultTrue.length).toBeGreaterThan(0);
+      }
       for (const id of defaultTrue) {
         expect(liquid, `${file}: ${id}`).toContain(`block.settings.${id} != false`);
         // A bare truthiness check hides the feature when the setting is nil.
@@ -301,6 +309,9 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
       "show_ai_summary",
       "show_attributes",
       "show_qa",
+      "show_media_strip",
+      "show_write_review",
+      "show_group",
       "hide_when_empty",
     ]);
     expect(ids("star-rating.liquid")).toEqual([
@@ -308,6 +319,14 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
       "show_count",
       "hide_when_empty",
     ]);
+    for (const file of [
+      "reviews-carousel.liquid",
+      "ugc-gallery.liquid",
+      "all-reviews.liquid",
+      "floating-tab.liquid",
+    ]) {
+      expect(ids(file), file).toEqual([]);
+    }
   });
 
   it.each(["reviews.liquid", "star-rating.liquid"] as const)(
@@ -356,18 +375,199 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     expect(reviews).toContain(
       "block.settings.hide_when_empty != false and request.design_mode != true",
     );
-    const root = /<section\s+class="archway-reviews-section"[\s\S]*?\n {2}>/.exec(reviews)?.[0];
-    expect(root).toContain("{{ block.shopify_attributes }}");
+    // The outer <archway-reviews> host carries shopify_attributes, not the inner section.
+    const host = /<archway-reviews\n[\s\S]*?\n {2}>/.exec(reviews)?.[0];
+    expect(host).toContain("{{ block.shopify_attributes }}");
+    const section = /<section\s+class="archway-reviews-section"[\s\S]*?\n {2}>/.exec(reviews)?.[0];
+    expect(section).not.toContain("shopify_attributes");
 
     const stars = read("blocks", "star-rating.liquid");
     expect(stars).toContain(
       "block.settings.hide_when_empty != false and request.design_mode != true",
     );
     expect(stars).toContain("{% elsif hide_empty == false %}");
-    // Both the filled and the empty-state root carry shopify_attributes.
-    const roots = [...stars.matchAll(/<div class="archway-star-rating"[^>]*>/g)].map((m) => m[0]);
-    expect(roots).toHaveLength(2);
-    for (const root of roots) expect(root).toContain("{{ block.shopify_attributes }}");
+    // The outer <archway-star-badge> host carries shopify_attributes through badge_common, in both
+    // the filled and the empty state, and the element is told to hide only when hide_empty is true.
+    const common = /\{%- capture badge_common -%\}([\s\S]*?)\{%- endcapture -%\}/.exec(stars)?.[1];
+    expect(common).toContain("{{ block.shopify_attributes }}");
+    expect(common).toContain('hide-empty="{{ hide_empty | escape }}"');
+    expect(stars.match(/<archway-star-badge \{\{ badge_common \}\}/g)).toHaveLength(2);
+    expect(stars).not.toMatch(/<div class="archway-star-rating"[^>]*shopify_attributes/);
+  });
+
+  // Theme Editor: a block must never be an invisible 0px box.
+  it.each(BLOCKS)("%s branches on request.design_mode", (file) => {
+    expect(read("blocks", file)).toContain("request.design_mode");
+  });
+
+  it.each([
+    ["reviews-carousel.liquid", "archway-reviews-carousel", "design_mode.reviews_carousel"],
+    ["ugc-gallery.liquid", "archway-ugc-gallery", "design_mode.ugc_gallery"],
+    ["all-reviews.liquid", "archway-all-reviews", "design_mode.all_reviews"],
+    ["floating-tab.liquid", "archway-floating-tab", "design_mode.floating_tab"],
+  ] as const)(
+    "%s shows a labelled wrapper in the Theme Editor and carries shopify_attributes on it",
+    (file, tag, key) => {
+      const liquid = read("blocks", file);
+      expect(liquid).toContain(`'${key}' | t`);
+      expect(typeof lookup(storefrontLocale, key), key).toBe("string");
+      const wrapper = /<div class="archway-reviews-design-block"[^>]*>/.exec(liquid)?.[0];
+      expect(wrapper).toContain("{{ block.shopify_attributes }}");
+      expect(liquid).toContain(
+        '<p class="archway-reviews-design-note">{{ design_note | escape }}</p>',
+      );
+      // Outside the editor the attributes sit on the element itself, and only there.
+      expect(liquid).toContain(
+        "{% unless request.design_mode %}{{ block.shopify_attributes }}{% endunless %}",
+      );
+      expect(liquid.match(/\{\{ block\.shopify_attributes \}\}/g)).toHaveLength(2);
+      expect(liquid).toContain(`></${tag}>`);
+    },
+  );
+
+  it("shows a labelled note in the Theme Editor for an empty reviews block, a star badge and the embed", () => {
+    const reviews = read("blocks", "reviews.liquid");
+    // render_block can only turn false outside the editor.
+    expect(reviews).toMatch(/render_block = false/);
+    expect(reviews).toMatch(
+      /if has_content == false and [^%]*request\.design_mode != true[^%]*-%\}\{%- assign render_block = false/,
+    );
+    expect(reviews).toContain("{%- if request.design_mode -%}");
+    expect(reviews).toContain(
+      '<p class="archway-reviews-design-note">{{ design_note | escape }}</p>',
+    );
+    expect(typeof lookup(storefrontLocale, "design_mode.reviews")).toBe("string");
+    const stars = read("blocks", "star-rating.liquid");
+    expect(stars).toContain("'design_mode.star_rating' | t");
+    expect(typeof lookup(storefrontLocale, "design_mode.star_rating")).toBe("string");
+    // The embed sits in <head>, so the missing-key note is a body::before banner, Theme Editor only.
+    const core = read("blocks", "reviews-core.liquid");
+    expect(core).toMatch(/if request\.design_mode and public_key == blank/);
+    expect(core).toContain("body::before");
+    expect(core).toContain("add your public key");
+  });
+
+  it("carousel: media_only is exactly true or absent, per_view tops out at the element's clamp of 4", () => {
+    const liquid = read("blocks", "reviews-carousel.liquid");
+    expect(liquid).toContain(
+      '{% if block.settings.media_only == true %}media-only="true"{% endif %}',
+    );
+    expect(liquid).not.toContain('media-only=""');
+    expect(liquid).not.toMatch(/media-only="\{\{/);
+    expect(liquid).not.toMatch(/\{\{\s*block\.settings\.media_only/);
+    const perView = parseSchema("reviews-carousel.liquid").settings.find(
+      (s) => s.id === "per_view",
+    );
+    expect(perView).toMatchObject({ type: "range", min: 1, max: 4, default: 3 });
+    const carousel = readFileSync(
+      join(
+        import.meta.dirname,
+        "..",
+        "..",
+        "packages",
+        "reviews-widgets",
+        "src",
+        "elements",
+        "carousel.ts",
+      ),
+      "utf8",
+    );
+    expect(carousel).toContain('intAttr(this, "per-view", 3, 1, 4)');
+  });
+
+  it("reviews: every show-* attribute is the string true or false computed with != false", () => {
+    const liquid = read("blocks", "reviews.liquid");
+    const host = /<archway-reviews\n[\s\S]*?\n {2}>/.exec(liquid)?.[0] ?? "";
+    for (const [attribute, flag, setting] of [
+      ["show-histogram", "attr_histogram", "show_histogram"],
+      ["show-ai-summary", "attr_ai_summary", "show_ai_summary"],
+      ["show-attributes", "attr_attributes", "show_attributes"],
+      ["show-qa", "attr_qa", "show_qa"],
+      ["show-media-strip", "attr_media_strip", "show_media_strip"],
+      ["show-write-review", "attr_write_review", "show_write_review"],
+      ["show-group", "attr_group", "show_group"],
+    ] as const) {
+      expect(host, attribute).toContain(`${attribute}="{{ ${flag} | escape }}"`);
+      expect(liquid, attribute).toContain(
+        `{%- assign ${flag} = 'true' -%}{%- unless block.settings.${setting} != false -%}{%- assign ${flag} = 'false' -%}{%- endunless -%}`,
+      );
+    }
+    // Never a raw setting in an attribute: nil prints "" and the element reads "" as true.
+    expect(host).not.toMatch(/="\{\{ block\.settings\.show_/);
+    const stars = read("blocks", "star-rating.liquid");
+    for (const flag of ["attr_show_count", "attr_show_value"]) {
+      expect(stars).toContain(`="{{ ${flag} | escape }}"`);
+    }
+    expect(stars).not.toMatch(/="\{\{ block\.settings\.(?:show_|hide_)/);
+  });
+
+  it("sanitizes font_family before it reaches CSS", () => {
+    const core = read("blocks", "reviews-core.liquid");
+    expect(core).not.toMatch(/\{\{\s*block\.settings\.font_family/);
+    // The removal list covers every CSS breakout character: ; { } < > (and more).
+    const list = /assign font_bad = "([^"]*)" \| split: ','/.exec(core)?.[1] ?? "";
+    for (const ch of [";", "{", "}", "<", ">"]) expect(list.split(","), ch).toContain(ch);
+    expect(core).toContain("{%- assign font_safe = font_safe | remove: bad -%}");
+    expect(core).toContain("--ar-font-family: {{ font_safe | escape }};");
+    // The raw setting is only ever assigned into font_safe, never printed.
+    expect(core.match(/block\.settings\.font_family/g)).toHaveLength(1);
+  });
+
+  it("allowlists the exact --ar-* names the theme emits, and refuses unsafe values", () => {
+    const names = ["accent", "star", "radius", "font", "bg", "fg", "muted", "border"].map(
+      (n) => `--ar-${n}`,
+    );
+    const source = readFileSync(
+      join(import.meta.dirname, "..", "..", "src", "domain", "widget-theme.ts"),
+      "utf8",
+    );
+    for (const name of names) expect(source, name).toContain(`"${name}":`);
+    const reviews = read("blocks", "reviews.liquid");
+    expect(reviews).toContain(`assign allowed_vars = '${names.join(",")}' | split: ','`);
+    expect(reviews).toContain("{%- if allowed_vars contains pair[0] -%}");
+    expect(reviews).not.toContain("var_prefix");
+    const core = read("blocks", "reviews-core.liquid");
+    expect(core).toContain(
+      "assign dark_allowed = '--ar-bg,--ar-fg,--ar-muted,--ar-border' | split: ','",
+    );
+    expect(core).toContain("dark_allowed contains pair[0]");
+    expect(core).not.toContain("var_prefix");
+    for (const [name, liquid] of [
+      ["reviews.liquid", reviews],
+      ["reviews-core.liquid", core],
+    ] as const) {
+      expect(liquid, name).toContain(
+        "{%- unless var_value contains ';' or var_value contains '(' or var_value contains ')' or var_value contains '{' or var_value contains '}' -%}",
+      );
+    }
+  });
+
+  it("floating-tab.liquid mounts the element with its observed attributes and a side and label setting", () => {
+    const liquid = read("blocks", "floating-tab.liquid");
+    const schema = parseSchema("floating-tab.liquid");
+    expect(schema.target).toBe("section");
+    expect(schema.settings.map((s) => s.id)).toEqual(expect.arrayContaining(["side", "label"]));
+    const tag = /<archway-floating-tab[\s\S]*?\n>/.exec(liquid)?.[0] ?? "";
+    for (const attribute of ["position", "label", "theme", "star-style"]) {
+      expect(tag, attribute).toContain(`${attribute}="{{`);
+    }
+    expect(tag).toContain('product-id="{{ product.id | escape }}"');
+    expect(liquid).toContain("{%- assign tab_side = 'right' -%}");
+    expect(liquid).toContain("block.settings.label | strip | default: 'Reviews'");
+    const element = readFileSync(
+      join(
+        import.meta.dirname,
+        "..",
+        "..",
+        "packages",
+        "reviews-widgets",
+        "src",
+        "elements",
+        "floating-tab.ts",
+      ),
+      "utf8",
+    );
+    expect(element).toContain('["position", "product-id", "label"]');
   });
 });
 

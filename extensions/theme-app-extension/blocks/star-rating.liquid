@@ -2,6 +2,9 @@
   Archway Reviews — Star Rating App Block (Shopify Theme App Extension)
   Reads standard product.metafields.reviews.rating & rating_count with zero runtime app call.
   The `rating` metafield value is Shopify's Liquid rating object: `.rating`, `.scale_min`, `.scale_max`.
+  Every checkbox defaults on, so each is read with `!= false`. The element attributes are "true" or
+  "false", never an empty string. In the Theme Editor (request.design_mode) the block never hides:
+  with no rating it shows a labelled preview. `block.shopify_attributes` sits on <archway-star-badge>.
 {% endcomment %}
 {% assign rating_obj = product.metafields.reviews.rating.value %}
 {% assign rating_count = product.metafields.reviews.rating_count.value | default: 0 | plus: 0 %}
@@ -18,17 +21,20 @@
 {%- assign badge_align = block.settings.alignment | default: 'left' -%}
 {%- assign badge_justify = 'flex-start' -%}
 {%- if badge_align == 'center' -%}{%- assign badge_justify = 'center' -%}{%- elsif badge_align == 'right' -%}{%- assign badge_justify = 'flex-end' -%}{%- endif -%}
+{%- assign attr_show_count = 'true' -%}{%- unless block.settings.show_count != false -%}{%- assign attr_show_count = 'false' -%}{%- endunless -%}
+{%- assign attr_show_value = 'true' -%}{%- unless block.settings.show_rating_value != false -%}{%- assign attr_show_value = 'false' -%}{%- endunless -%}
 {%- capture badge_common -%}
-  product-id="{{ product.id | escape }}" hide-empty="{{ block.settings.hide_when_empty | escape }}" show-count="{{ block.settings.show_count | escape }}" show-value="{{ block.settings.show_rating_value | escape }}" theme="{{ block.settings.theme_mode | escape }}" star-style="{{ block.settings.star_style | escape }}" style="display: flex; justify-content: {{ badge_justify | escape }}; text-align: {{ badge_align | escape }};"
+  product-id="{{ product.id | escape }}" hide-empty="{{ hide_empty | escape }}" show-count="{{ attr_show_count | escape }}" show-value="{{ attr_show_value | escape }}" theme="{{ block.settings.theme_mode | default: 'light' | escape }}" star-style="{{ block.settings.star_style | default: 'star' | escape }}" style="display: flex; justify-content: {{ badge_justify | escape }}; text-align: {{ badge_align | escape }};" {{ block.shopify_attributes }}
 {%- endcapture -%}
 {% if rating_count > 0 and rating_obj %}
-  {% assign scale_max = rating_obj.scale_max | default: 5 | round %}
-  {% assign filled_stars = rating_obj.rating | round %}
-  {%- assign label_rating = rating_obj.rating | plus: 0 -%}
   {%- assign label_scale = rating_obj.scale_max | default: 5 | plus: 0 -%}
-  {%- assign badge_rating = rating_obj.rating | times: 5.0 | divided_by: label_scale | round: 2 -%}
+  {%- if label_scale < 1 -%}{%- assign label_scale = 5 -%}{%- endif -%}
+  {% assign scale_max = label_scale | round %}
+  {%- assign label_rating = rating_obj.rating | default: 0 | plus: 0 -%}
+  {% assign filled_stars = label_rating | round %}
+  {%- assign badge_rating = label_rating | times: 5.0 | divided_by: label_scale | round: 2 -%}
   <archway-star-badge {{ badge_common }} rating="{{ badge_rating | escape }}" count="{{ rating_count | escape }}">
-  <div class="archway-star-rating" data-rating="{{ rating_obj.rating | escape }}" data-count="{{ rating_count | escape }}" style="{{ star_style }}" {{ block.shopify_attributes }}>
+  <div class="archway-star-rating" data-rating="{{ rating_obj.rating | escape }}" data-count="{{ rating_count | escape }}" style="{{ star_style }}">
     <span class="archway-stars" aria-label="{{ 'star_rating.stars_label' | t: rating: label_rating, scale: label_scale }}">
       {%- for star in (1..scale_max) -%}
         {%- if star <= filled_stars -%}★{%- else -%}☆{%- endif -%}
@@ -40,8 +46,13 @@
   </archway-star-badge>
 {% elsif hide_empty == false %}
   <archway-star-badge {{ badge_common }}>
-  <div class="archway-star-rating" data-count="0" style="{{ star_style }}" {{ block.shopify_attributes }}>
-    <span class="archway-rating-count">{{ 'star_rating.no_reviews' | t }}</span>
+  <div class="archway-star-rating" data-count="0" style="{{ star_style }}">
+    {%- if request.design_mode -%}
+      {%- assign design_note = 'design_mode.star_rating' | t -%}
+      <span class="archway-reviews-design-note">{{ design_note | escape }}</span>
+    {%- else -%}
+      <span class="archway-rating-count">{{ 'star_rating.no_reviews' | t }}</span>
+    {%- endif -%}
   </div>
   </archway-star-badge>
 {% endif %}

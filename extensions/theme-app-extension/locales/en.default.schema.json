@@ -5,7 +5,8 @@
     "core": "Archway Reviews Core",
     "reviews_carousel": "Archway Reviews Carousel",
     "ugc_gallery": "Archway Photo Gallery",
-    "all_reviews": "Archway All Reviews"
+    "all_reviews": "Archway All Reviews",
+    "floating_tab": "Archway Floating Reviews Tab"
   },
   "settings": {
     "header_connection": {

@@ -2,15 +2,26 @@
   Archway Reviews — All Reviews Section Block
   Mounts <archway-all-reviews>, a filterable list of shop reviews, or shop and product reviews together.
   The public key and API origin come from the app embed's #archway-reviews-config script. Every setting is escaped.
+  The element mounts nothing without a public key. In the Theme Editor (request.design_mode) a labelled
+  wrapper keeps the block visible, and `block.shopify_attributes` moves onto that wrapper. On the live
+  storefront the attributes sit on the element.
 {% endcomment %}
+{%- if request.design_mode -%}
+  {%- assign design_note = 'design_mode.all_reviews' | t -%}
+  <div class="archway-reviews-design-block" {{ block.shopify_attributes }}>
+    <p class="archway-reviews-design-note">{{ design_note | escape }}</p>
+{%- endif %}
 <archway-all-reviews
-  scope="{{ block.settings.scope | escape }}"
-  page-size="{{ block.settings.page_size | escape }}"
+  scope="{{ block.settings.scope | default: 'all' | escape }}"
+  page-size="{{ block.settings.page_size | default: 10 | escape }}"
   {% if block.settings.heading != blank %}heading="{{ block.settings.heading | escape }}"{% endif %}
-  theme="{{ block.settings.theme_mode | escape }}"
-  star-style="{{ block.settings.star_style | escape }}"
-  {{ block.shopify_attributes }}
+  theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
+  star-style="{{ block.settings.star_style | default: 'star' | escape }}"
+  {% unless request.design_mode %}{{ block.shopify_attributes }}{% endunless %}
 ></archway-all-reviews>
+{%- if request.design_mode -%}
+  </div>
+{%- endif -%}
 
 {% schema %}
 {

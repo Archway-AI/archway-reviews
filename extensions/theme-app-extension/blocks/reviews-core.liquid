@@ -128,6 +128,13 @@
     border-radius: var(--ar-radius, 8px);
   }
 
+  .archway-reviews-design-block { display: block; }
+  .archway-reviews-design-note {
+    margin: 0 0 0.5rem; padding: 0.6rem 0.9rem; font-size: 0.85rem;
+    color: var(--ar-muted, #6B7280); background: var(--ar-bg, #FFFFFF);
+    border: 1px dashed var(--ar-border, #E5E7EB); border-radius: var(--ar-radius, 8px);
+  }
+
   .archway-reviews-tab {
     position: fixed; top: 50%; z-index: 2147483000; padding: 0.6rem 0.9rem;
     font-family: var(--ar-font, inherit); font-weight: 600; text-decoration: none;
@@ -146,18 +153,34 @@
   archway-ugc-gallery:not(:defined),
   archway-all-reviews:not(:defined) { display: block; }
 </style>
+{%- assign public_key = block.settings.public_key | strip -%}
+{%- if request.design_mode and public_key == blank -%}
+  {%- comment -%}
+    Theme Editor only. An app embed in <head> has no visible box, so a note on the body is the one
+    place a merchant sees that the key is missing. It is never written on the live storefront.
+  {%- endcomment -%}
+  <style>
+    body::before {
+      content: "Archway Reviews: add your public key in this app embed's settings. Until then the widgets stay as plain HTML.";
+      display: block; padding: 0.6rem 0.9rem; font: 600 0.85rem/1.4 system-ui, sans-serif;
+      color: var(--ar-bg, #FFFFFF); background: var(--ar-accent, #111827);
+    }
+  </style>
+{%- endif -%}
 {% if product %}
   {% assign archway_dark_vars = product.metafields['$app:archway_reviews'].widget_data.value.config.theme.autoDarkCssVars %}
   {% if archway_dark_vars %}
+    {%- assign dark_allowed = '--ar-bg,--ar-fg,--ar-muted,--ar-border' | split: ',' -%}
     <style>
       @media (prefers-color-scheme: dark) {
         .archway-reviews-section[data-color-scheme="auto"] {
           {%- for pair in archway_dark_vars -%}
-            {%- assign var_prefix = pair[0] | slice: 0, 5 -%}
             {%- assign var_value = pair[1] | append: '' -%}
             {%- assign var_hash = var_value | slice: 0 -%}
-            {%- if var_prefix == '--ar-' and var_hash == '#' and var_value.size == 7 -%}
-              {{ pair[0] | escape }}: {{ var_value | escape }} !important;
+            {%- if dark_allowed contains pair[0] and var_hash == '#' and var_value.size == 7 -%}
+              {%- unless var_value contains ';' or var_value contains '(' or var_value contains ')' or var_value contains '{' or var_value contains '}' -%}
+                {{ pair[0] | escape }}: {{ var_value | escape }} !important;
+              {%- endunless -%}
             {%- endif -%}
           {%- endfor -%}
         }
@@ -171,6 +194,15 @@
 {%- capture json_gt %}\u{{ '003e' }}{% endcapture -%}
 {%- assign api_origin = block.settings.api_origin | strip | default: 'https://api.reviews.archwayai.com' -%}
 {%- assign tab_label = block.settings.floating_tab_label | strip | default: 'Reviews' -%}
+{%- comment -%}
+  font_family goes into a <style> tag, where HTML entities are not decoded and a stray ; { } < > ends
+  the declaration, the rule or the tag. Drop those, quotes, parentheses, backslashes and slashes first.
+  Unquoted family names with spaces are valid CSS, so no quote is needed.
+{%- endcomment -%}
+{%- assign font_safe = block.settings.font_family | default: '' -%}
+{%- assign font_bad = ";,{,},<,>,(,),',\,/" | split: ',' -%}
+{%- for bad in font_bad -%}{%- assign font_safe = font_safe | remove: bad -%}{%- endfor -%}
+{%- assign font_safe = font_safe | remove: '"' | strip -%}
 
 <style>
   archway-star-badge,
@@ -180,19 +212,35 @@
   archway-floating-tab,
   archway-all-reviews,
   archway-media-lightbox {
+    {%- if block.settings.accent_color != blank %}
     --ar-accent: {{ block.settings.accent_color | escape }};
+    {%- endif %}
+    {%- if block.settings.star_color != blank %}
     --ar-star-color: {{ block.settings.star_color | escape }};
+    {%- endif %}
     --ar-radius: {{ block.settings.radius | default: 10 | escape }}px;
-    {%- if block.settings.font_family != blank %}
-    --ar-font-family: {{ block.settings.font_family | escape }};
+    {%- if font_safe != blank %}
+    --ar-font-family: {{ font_safe | escape }};
     {%- endif %}
     {%- if block.settings.custom_colors %}
+    {%- if block.settings.star_empty_color != blank %}
     --ar-star-empty: {{ block.settings.star_empty_color | escape }};
+    {%- endif %}
+    {%- if block.settings.background_color != blank %}
     --ar-bg: {{ block.settings.background_color | escape }};
+    {%- endif %}
+    {%- if block.settings.surface_color != blank %}
     --ar-surface: {{ block.settings.surface_color | escape }};
+    {%- endif %}
+    {%- if block.settings.border_color != blank %}
     --ar-border: {{ block.settings.border_color | escape }};
+    {%- endif %}
+    {%- if block.settings.text_color != blank %}
     --ar-text: {{ block.settings.text_color | escape }};
+    {%- endif %}
+    {%- if block.settings.muted_color != blank %}
     --ar-muted: {{ block.settings.muted_color | escape }};
+    {%- endif %}
     {%- endif %}
   }
 </style>

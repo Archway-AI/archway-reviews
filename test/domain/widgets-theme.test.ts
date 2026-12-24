@@ -207,7 +207,9 @@ describe("Shopify theme app extension theme", () => {
   });
 
   it("styles only through --ar-* vars and scopes the auto dark set", () => {
-    const colors = core.match(/(?:color|background):\s*[^;]+;/g) ?? [];
+    // A custom property definition (`--ar-star-color: ...`) is where a value enters; every other
+    // color or background declaration must read a --ar-* var.
+    const colors = core.match(/(?<![\w-])(?:background-color|color|background):\s*[^;]+;/g) ?? [];
     expect(colors.length).toBeGreaterThan(0);
     for (const declaration of colors) {
       if (declaration.includes("rgba(")) continue;

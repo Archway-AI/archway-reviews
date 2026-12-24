@@ -3,21 +3,34 @@
   Mounts <archway-reviews-carousel>. The element loads its reviews from the Archway public API, using the
   public key and API origin from the app embed's #archway-reviews-config script. Every setting is escaped.
   On a page with no product, a "this product" scope falls back to all reviews.
+  `media_only` defaults off, so the element gets `media-only="true"` only when it is exactly true. It
+  never gets an empty value, which the element would read as true.
+  The element hides itself when it has no reviews or no public key. In the Theme Editor
+  (request.design_mode) a labelled wrapper keeps the block visible, and `block.shopify_attributes` moves
+  onto that wrapper. On the live storefront the attributes sit on the element.
 {% endcomment %}
-{%- assign carousel_scope = block.settings.scope -%}
+{%- assign carousel_scope = block.settings.scope | default: 'product' -%}
 {%- if carousel_scope == 'product' and product == blank -%}{%- assign carousel_scope = 'all' -%}{%- endif -%}
 
+{%- if request.design_mode -%}
+  {%- assign design_note = 'design_mode.reviews_carousel' | t -%}
+  <div class="archway-reviews-design-block" {{ block.shopify_attributes }}>
+    <p class="archway-reviews-design-note">{{ design_note | escape }}</p>
+{%- endif %}
 <archway-reviews-carousel
   {% if carousel_scope == 'product' %}product-id="{{ product.id | escape }}"{% endif %}
   scope="{{ carousel_scope | escape }}"
-  per-view="{{ block.settings.per_view | escape }}"
-  media-only="{{ block.settings.media_only | escape }}"
-  limit="{{ block.settings.limit | escape }}"
+  per-view="{{ block.settings.per_view | default: 3 | escape }}"
+  {% if block.settings.media_only == true %}media-only="true"{% endif %}
+  limit="{{ block.settings.limit | default: 12 | escape }}"
   {% if block.settings.heading != blank %}heading="{{ block.settings.heading | escape }}"{% endif %}
-  theme="{{ block.settings.theme_mode | escape }}"
-  star-style="{{ block.settings.star_style | escape }}"
-  {{ block.shopify_attributes }}
+  theme="{{ block.settings.theme_mode | default: 'light' | escape }}"
+  star-style="{{ block.settings.star_style | default: 'star' | escape }}"
+  {% unless request.design_mode %}{{ block.shopify_attributes }}{% endunless %}
 ></archway-reviews-carousel>
+{%- if request.design_mode -%}
+  </div>
+{%- endif -%}
 
 {% schema %}
 {
@@ -46,7 +59,7 @@
       "id": "per_view",
       "label": "t:settings.per_view.label",
       "min": 1,
-      "max": 5,
+      "max": 4,
       "step": 1,
       "default": 3
     },
