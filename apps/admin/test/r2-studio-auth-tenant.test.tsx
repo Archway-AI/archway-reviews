@@ -12,6 +12,7 @@ import {
   createPkcePair,
   createStudioAuth,
   storeScopeHint,
+  withoutNamedStore,
   type StudioAuthEnv,
 } from "../src/studio/auth.ts";
 import {
@@ -503,7 +504,7 @@ describe("P1 #1 browser PKCE sign-in", () => {
 
     it("keeps a token for the store it asked for", async () => {
       const { auth, result } = await signInWith(STORE_A);
-      expect(result).toEqual({ ok: true, returnTo: `/reviews?store_id=${STORE_A}` });
+      expect(result).toEqual({ ok: true, returnTo: "/reviews" });
       expect(auth.status()).toBe("signed-in");
     });
 
@@ -514,6 +515,15 @@ describe("P1 #1 browser PKCE sign-in", () => {
       const { auth, result } = await signInWith(granted);
       expect(result).toMatchObject({ ok: false, reason: "store" });
       expect(auth.getAccessToken()).toBeNull();
+    });
+
+    it("leaves nothing in the address that would sign in again by itself", async () => {
+      expect((await signInWith(undefined)).result.returnTo).toBe("/reviews");
+      expect(
+        withoutNamedStore(
+          `https://studio.example/reviews?org_id=org&store_id=${STORE_A}&tab=new#x`,
+        ),
+      ).toBe("/reviews?tab=new#x");
     });
 
     it("does not fall back to the store it came from when sign-in fails", async () => {

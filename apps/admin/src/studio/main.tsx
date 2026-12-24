@@ -3,7 +3,13 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { createReviewsAdminClient, type ReviewsAdminClient } from "../client.ts";
 import { createShopifyEmbeddedAdminClient } from "../shopify-embedded.ts";
-import { AUTH_CALLBACK_PATH, browserAuthEnv, createStudioAuth, type StudioAuth } from "./auth.ts";
+import {
+  AUTH_CALLBACK_PATH,
+  browserAuthEnv,
+  createStudioAuth,
+  type StudioAuth,
+  withoutNamedStore,
+} from "./auth.ts";
 import { parseStudioSession, type StudioSession } from "./session.ts";
 import { StudioApp, type StudioAppProps } from "./StudioApp.tsx";
 import { STUDIO_VIEWS } from "./views.ts";
@@ -77,6 +83,8 @@ if (normalizedPathname === `${basePath}${AUTH_CALLBACK_PATH}`) {
 } else if (auth?.needsNamedStore()) {
   // Console opened Studio for this store, so its sign-in starts without another click.
   leaving = (await auth.signIn({ replace: true }).catch(() => null)) === "redirected";
+} else if (auth?.oidc?.resource) {
+  window.history.replaceState(null, "", withoutNamedStore(window.location.href));
 }
 const client = await createClient(session, auth);
 const root = document.getElementById("root");

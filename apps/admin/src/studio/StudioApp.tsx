@@ -508,20 +508,7 @@ function StudioFrame(props: {
               label: themeMode === "dark" ? "Use light mode" : "Use dark mode",
               onSelect: toggleTheme,
             },
-            ...(signedIn
-              ? [
-                  {
-                    label: "Sign out",
-                    onSelect: () => {
-                      auth.signOut();
-                      // Studio signs in by itself for a store in the address, also on a reload.
-                      const url = new URL(window.location.href);
-                      url.searchParams.delete("store_id");
-                      window.history.replaceState(null, "", url);
-                    },
-                  },
-                ]
-              : []),
+            ...(signedIn ? [{ label: "Sign out", onSelect: () => auth.signOut() }] : []),
           ]}
         >
           {session.mode === "sample" ? (
@@ -667,30 +654,33 @@ export function SignInScreen(props: {
           .
         </p>
       ) : null}
-      <Button
-        variant="primary"
-        className="w-full"
-        data-sign-in=""
-        disabled={pending}
-        onClick={() => {
-          setPending(true);
-          setStorageBlocked(false);
-          void props.auth.signIn().then(
-            (result) => {
-              if (result !== "redirected") setPending(false);
-              setFramed(result === "framed");
-            },
-            (error: unknown) => {
-              setPending(false);
-              if (error instanceof StorageUnavailableError) setStorageBlocked(true);
-              else throw error;
-            },
-          );
-        }}
-      >
-        <LogIn aria-hidden="true" className="size-4" />
-        {pending ? "Opening Archway Console…" : "Sign in with Archway Console"}
-      </Button>
+      {/* After a refusal it would open whichever store Console has current, not the one asked for. */}
+      {props.failed === "store" ? null : (
+        <Button
+          variant="primary"
+          className="w-full"
+          data-sign-in=""
+          disabled={pending}
+          onClick={() => {
+            setPending(true);
+            setStorageBlocked(false);
+            void props.auth.signIn().then(
+              (result) => {
+                if (result !== "redirected") setPending(false);
+                setFramed(result === "framed");
+              },
+              (error: unknown) => {
+                setPending(false);
+                if (error instanceof StorageUnavailableError) setStorageBlocked(true);
+                else throw error;
+              },
+            );
+          }}
+        >
+          <LogIn aria-hidden="true" className="size-4" />
+          {pending ? "Opening Archway Console…" : "Sign in with Archway Console"}
+        </Button>
+      )}
     </AuthScreen>
   );
 }

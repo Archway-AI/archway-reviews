@@ -141,6 +141,17 @@ function storeInAddress(search: string): string | null {
   return storeId && UUID.test(storeId) ? storeId.toLowerCase() : null;
 }
 
+/**
+ * The address without the store Console named. A store that stays in it would sign the person in
+ * again by itself, after a refusal and after "Sign out".
+ */
+export function withoutNamedStore(address: string): string {
+  const url = new URL(address, "http://studio.invalid");
+  url.searchParams.delete("org_id");
+  url.searchParams.delete("store_id");
+  return url.pathname + url.search + url.hash;
+}
+
 /** Only compared with the address. The API verifies the token before it trusts any of it. */
 function storeInToken(accessToken: string): string | null {
   try {
@@ -271,14 +282,12 @@ export function createStudioAuth(
       const { codeVerifier, codeChallenge } = await createPkcePair(env.crypto);
       const state = randomToken(env.crypto, 16);
       const storeId = oidc.resource ? storeInAddress(env.location.search) : null;
+      const address = env.location.pathname + env.location.search + env.location.hash;
       const pending: PendingSignIn = {
         state,
         codeVerifier,
         ...(storeId ? { storeId } : {}),
-        returnTo: safeReturnTo(
-          env.location.pathname + env.location.search + env.location.hash,
-          prefix,
-        ),
+        returnTo: safeReturnTo(storeId ? withoutNamedStore(address) : address, prefix),
       };
       if (!safeSetItem(env.storage, PENDING_KEY, JSON.stringify(pending)))
         throw new StorageUnavailableError();
