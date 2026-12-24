@@ -173,6 +173,30 @@
         },
         "enabled": true
       }
+    ],
+    "ecosystem_integrations": [
+      {
+        "kind": "klaviyo",
+        "enabled": true,
+        "settings": {
+          "sync_profile_attributes": true
+        },
+        "credential_ref": {
+          "$secretRef": "env:KLAVIYO_PRIVATE_API_KEY"
+        }
+      },
+      {
+        "kind": "zendesk",
+        "enabled": true,
+        "settings": {
+          "trigger_on": "low_rating_published",
+          "subdomain": "northwind-goods",
+          "api_user_email": "cx@northwind-goods.example"
+        },
+        "credential_ref": {
+          "$secretRef": "env:ZENDESK_API_TOKEN"
+        }
+      }
     ]
   }
 }

@@ -8,11 +8,13 @@ import {
   requestPolicyFromProfile,
   stripUrlQueryAndFragment,
   widgetsFromProfile,
+  type EcosystemIntegrationConfigV1,
   type OutboundWebhookConfigV1,
   type ProductReviewGroupConfigV1,
   type RetailSyndicationTargetConfigV1,
   type ReviewsConfigDocumentV1,
 } from "../domain/config-v1.ts";
+import { integrationSettingsToV1, type IntegrationKind } from "../domain/ecosystem-integrations.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { DEFAULT_PUBLISH_POLICY, type PublishPolicyConfig } from "../domain/policy.ts";
 import {
@@ -22,6 +24,7 @@ import {
 } from "../domain/reviews-profile.ts";
 import * as configStore from "../store/config-v1.ts";
 import type { Db } from "../store/db.ts";
+import * as integrationStore from "../store/ecosystem-integrations.ts";
 import * as incentiveStore from "../store/incentives.ts";
 import { activeRequestPolicy } from "../store/profiles.ts";
 import { activePolicy } from "../store/tenants.ts";
@@ -55,6 +58,24 @@ export function mapStoredWebhooksWithEffectiveKeys(
   });
 }
 
+/** The pointer exported for a credential that was set in Studio rather than from a `$secretRef`. */
+export function integrationCustodySecretRef(kind: IntegrationKind): string {
+  return `custody:integrations/${kind}`;
+}
+
+function integrationConfigFromStored(
+  c: integrationStore.StoredIntegrationConnector,
+): EcosystemIntegrationConfigV1 {
+  const ref =
+    c.credentialSecretRef ?? (c.hasCredential ? integrationCustodySecretRef(c.kind) : null);
+  return {
+    kind: c.kind,
+    enabled: c.enabled,
+    settings: integrationSettingsToV1(c.kind, c.settings),
+    credential_ref: ref ? { $secretRef: ref } : null,
+  };
+}
+
 async function readPublishPolicyOptional(db: Db, tenantId: string): Promise<PublishPolicyConfig> {
   const { rows } = await db.query<{ config: PublishPolicyConfig }>(
     `select config from publish_policy where tenant_id = $1 order by version desc limit 1`,
@@ -76,6 +97,7 @@ export async function readCurrentConfigInTx(
   readonly hasProfileRevision: boolean;
   readonly storedWebhooks: ReturnType<typeof mapStoredWebhooksWithEffectiveKeys>;
   readonly storedSyndicationTargets: readonly configStore.StoredRetailSyndicationTargetRow[];
+  readonly storedIntegrationConnectors: readonly integrationStore.StoredIntegrationConnector[];
 }> {
   const profileRev = await configStore.activeProfileRevisionWithRefs(db, tenantId);
   const profile = options.profileOverride ??
@@ -121,6 +143,8 @@ export async function readCurrentConfigInTx(
     };
   });
 
+  const storedIntegrationConnectors = await integrationStore.listConnectors(db, tenantId);
+
   // `insertProfileRevision` stores `host_secret_refs = null`, so a profile override must be
   // projected with `null` rather than inheriting the previous revision's secret refs.
   const hostSecretRefs = options.profileOverride ? null : profileRev?.hostSecretRefs;
@@ -134,6 +158,7 @@ export async function readCurrentConfigInTx(
     product_review_groups: productGroups,
     outbound_webhooks: storedWebhooks.map((w) => w.config),
     retail_syndication_targets: retailTargets,
+    ecosystem_integrations: storedIntegrationConnectors.map(integrationConfigFromStored),
   });
 
   return {
@@ -141,6 +166,7 @@ export async function readCurrentConfigInTx(
     hasProfileRevision: Boolean(profileRev),
     storedWebhooks,
     storedSyndicationTargets: storedTargets,
+    storedIntegrationConnectors,
   };
 }
 

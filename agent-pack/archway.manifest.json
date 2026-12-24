@@ -17,20 +17,20 @@
       "sha256": "483427fdb365273f4399049c589f2a1a7d28f7c50811a09b3ee50d2bfba42173"
     },
     "reviews/config.example.json": {
-      "bytes": 5244,
-      "sha256": "92696bea6217779368ce789a80f04a881f9374d0e1cda7cfcdfaf2b542c04b50"
+      "bytes": 5853,
+      "sha256": "def234a69a4c678e7d0b79333fe3e9940a9e366e8b26449468e935801d621d09"
     },
     "reviews/evals/config-pack-evals.json": {
-      "bytes": 3337,
-      "sha256": "3c5c7a534c5e5273dd1548fd33b9ee726edc86ed1b1c9c5fc1423726c15861dc"
+      "bytes": 4065,
+      "sha256": "e917a58add31f1c4482ff35077730c6a4c30b0593549bf64fb114179f9456d41"
     },
     "reviews/overlays/staging.example.json": {
       "bytes": 1024,
       "sha256": "71efa38a435a36849ac6d355834d8ed296bd37985ffb58bfe869a5a05b432302"
     },
     "reviews/skills/manage-reviews-config/SKILL.md": {
-      "bytes": 1545,
-      "sha256": "1bf505029c00d9e4c755bc2db33a22878ccc50f47a53d65e59bbe0ff5ae8a9eb"
+      "bytes": 1840,
+      "sha256": "c91c9f61dde65f2d39ce148558a8861c5cf920ee7e68f80a97d0c0063ce3801e"
     },
     "reviews/templates/review-request-email.md": {
       "bytes": 676,

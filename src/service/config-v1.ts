@@ -18,14 +18,22 @@ import {
   sha256Hex,
   toReviewsProfileV1,
   validateReviewsConfigV1,
+  type EcosystemIntegrationConfigV1,
   type HostSecretsConfigV1,
   type ProductReviewGroupConfigV1,
   type ReviewsConfigDiffPlan,
   type ReviewsConfigDocumentV1,
+  type ReviewsConfigResourceSection,
   type ReviewsConfigResourcesV1,
   type ReviewsConfigValidationResult,
   type SecretRef,
 } from "../domain/config-v1.ts";
+import {
+  INTEGRATION_CREDENTIAL_PURPOSE,
+  integrationSettingsFromV1,
+  isAcceptableIntegrationCredential,
+  parseIntegrationSettings,
+} from "../domain/ecosystem-integrations.ts";
 import {
   requireCapability,
   requireSyndicationChannel,
@@ -48,11 +56,12 @@ import {
   withTenantTransaction,
   type Db,
 } from "../store/db.ts";
+import * as integrationStore from "../store/ecosystem-integrations.ts";
 import * as incentiveStore from "../store/incentives.ts";
 import { insertRequestPolicy } from "../store/profiles.ts";
 import { assertTenantActive, insertPolicy } from "../store/tenants.ts";
 import * as webhookStore from "../store/webhooks-and-billing.ts";
-import { readCurrentConfigInTx } from "./config-limits.ts";
+import { integrationCustodySecretRef, readCurrentConfigInTx } from "./config-limits.ts";
 import { RETAIL_SYNDICATION_CREDENTIAL_INFO } from "./retail-syndication-delivery.ts";
 import { OUTBOUND_WEBHOOK_SECRET_PURPOSE } from "./webhooks-and-billing.ts";
 
@@ -70,11 +79,20 @@ export class ConfigV1Error extends Error {
   }
 }
 
+const PERSON_ONLY_SECTIONS = [
+  "outbound_webhooks",
+  "retail_syndication_targets",
+  "ecosystem_integrations",
+] as const satisfies readonly ReviewsConfigResourceSection[];
+type PersonOnlySection = (typeof PERSON_ONLY_SECTIONS)[number];
+const PERSON_ONLY_MESSAGE =
+  "Outbound webhooks, retail syndication targets and ecosystem integrations require a person actor";
+
 export interface ReviewsConfigExportResult {
   readonly revision: string;
   readonly content_sha256: string;
   readonly config: ReviewsConfigDocumentV1;
-  readonly redacted_sections?: readonly ("outbound_webhooks" | "retail_syndication_targets")[];
+  readonly redacted_sections?: readonly PersonOnlySection[];
 }
 
 export interface ReviewsConfigApplyOptions {
@@ -135,7 +153,6 @@ export interface ReviewsConfigService {
   ): Promise<ReviewsConfigApplyReceipt>;
 }
 
-const PERSON_ONLY_SECTIONS = ["outbound_webhooks", "retail_syndication_targets"] as const;
 const MAX_SYNDICATION_CREDENTIAL_LENGTH = 4096;
 
 function isHeaderValueSafe(value: string): boolean {
@@ -153,16 +170,15 @@ function redactPersonOnlySections(doc: ReviewsConfigDocumentV1): ReviewsConfigDo
     ...doc.resources,
     outbound_webhooks: [],
     retail_syndication_targets: [],
+    ecosystem_integrations: [],
   });
 }
 
 function objectTouchesPersonOnlySection(obj: unknown): boolean {
   if (!isPlainObject(obj) || !isPlainObject(obj.resources)) return false;
-  return (
-    (Object.hasOwn(obj.resources, "outbound_webhooks") &&
-      obj.resources.outbound_webhooks !== undefined) ||
-    (Object.hasOwn(obj.resources, "retail_syndication_targets") &&
-      obj.resources.retail_syndication_targets !== undefined)
+  const resources = obj.resources;
+  return PERSON_ONLY_SECTIONS.some(
+    (section) => Object.hasOwn(resources, section) && resources[section] !== undefined,
   );
 }
 
@@ -190,6 +206,48 @@ function sealSyndicationCredential(
   cipher.setAAD(Buffer.from(`${tenantId}\0${targetId}\0${partner}`, "utf8"));
   const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   return { keyId, ciphertext, iv, tag: cipher.getAuthTag() };
+}
+
+/**
+ * How a config apply changes one connector's credential. A resolvable `$secretRef` is sealed;
+ * an unresolvable one keeps the stored credential only while its pointer is unchanged, so a
+ * changed pointer can never silently keep sending the old secret.
+ */
+function integrationCredentialChange(
+  keyring: Keyring,
+  tenantId: string,
+  entry: EcosystemIntegrationConfigV1,
+  existing: integrationStore.StoredIntegrationConnector | undefined,
+  resolveSecret: ReviewsConfigServiceDeps["resolveSecret"],
+): integrationStore.CredentialChange {
+  const ref = entry.credential_ref;
+  if (ref === null) return { action: "clear" };
+  const resolved = resolveSecret?.(tenantId, ref);
+  if (resolved !== undefined) {
+    if (!isAcceptableIntegrationCredential(resolved)) {
+      throw new ConfigV1Error(
+        "INVALID_CREDENTIAL",
+        `Resolved credential for the ${entry.kind} integration is not a single printable line`,
+        400,
+        { kind: entry.kind },
+      );
+    }
+    const sealed = encryptTenantText(keyring, tenantId, INTEGRATION_CREDENTIAL_PURPOSE, resolved);
+    return { action: "replace", sealed, secretRef: ref.$secretRef };
+  }
+  if (existing?.hasCredential) {
+    const existingRef = existing.credentialSecretRef ?? integrationCustodySecretRef(existing.kind);
+    if (existingRef !== ref.$secretRef) {
+      throw new ConfigV1Error(
+        "CREDENTIAL_REQUIRED_ON_CHANGE",
+        `The ${entry.kind} integration changed credential_ref without a resolvable credential`,
+        400,
+        { kind: entry.kind },
+      );
+    }
+    return { action: "keep" };
+  }
+  return { action: "set_ref_only", secretRef: ref.$secretRef };
 }
 
 function hostSecretRefsRecord(
@@ -374,11 +432,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
       }
       const isNonPerson = Boolean(options.actor && options.actor.kind !== "person");
       if (isNonPerson && rawTouchesPersonOnlySection(raw, options.overlay)) {
-        throw new ConfigV1Error(
-          "ACTOR_NOT_ALLOWED",
-          "Outbound webhooks and retail syndication targets require a person actor",
-          403,
-        );
+        throw new ConfigV1Error("ACTOR_NOT_ALLOWED", PERSON_ONLY_MESSAGE, 403);
       }
       return withRepeatableReadTenantTransaction(pool, tenantId, async (db) => {
         const tenantHost = await configStore.readTenantHost(db, tenantId);
@@ -463,11 +517,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
 
       const isNonPerson = actor.kind !== "person";
       if (isNonPerson && rawTouchesPersonOnlySection(raw, options.overlay)) {
-        throw new ConfigV1Error(
-          "ACTOR_NOT_ALLOWED",
-          "Outbound webhooks and retail syndication targets require a person actor",
-          403,
-        );
+        throw new ConfigV1Error("ACTOR_NOT_ALLOWED", PERSON_ONLY_MESSAGE, 403);
       }
 
       const fingerprint = sha256Hex(
@@ -489,6 +539,7 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
 
         if (!dryRun) {
           await webhookStore.lockTenantEndpoints(db, tenantId);
+          await integrationStore.lockTenantConnectors(db, tenantId);
           try {
             await assertTenantActive(db, tenantId);
           } catch (error) {
@@ -907,6 +958,44 @@ export function createReviewsConfigService(deps: ReviewsConfigServiceDeps): Revi
                   credentialSecretRef: st.auth_secret_ref?.$secretRef ?? null,
                   enabled: st.enabled,
                   credentialAction,
+                },
+                now,
+              );
+            }
+          }
+
+          if (specified.has("ecosystem_integrations")) {
+            const desired = target.resources.ecosystem_integrations;
+            const desiredKinds = new Set(desired.map((e) => e.kind));
+            for (const stored of state.storedIntegrationConnectors) {
+              if (!desiredKinds.has(stored.kind)) {
+                await integrationStore.deleteConnector(db, tenantId, stored.kind);
+              }
+            }
+            const storedByKind = new Map(state.storedIntegrationConnectors.map((c) => [c.kind, c]));
+            const currentByKind = new Map(
+              current.resources.ecosystem_integrations.map((e) => [e.kind, e]),
+            );
+            for (const entry of desired) {
+              const prev = currentByKind.get(entry.kind);
+              if (prev && canonicalJson(prev) === canonicalJson(entry)) continue;
+              await integrationStore.upsertConnector(
+                db,
+                tenantId,
+                {
+                  kind: entry.kind,
+                  enabled: entry.enabled,
+                  settings: parseIntegrationSettings(
+                    entry.kind,
+                    integrationSettingsFromV1(entry.kind, entry.settings),
+                  ),
+                  credential: integrationCredentialChange(
+                    keyring,
+                    tenantId,
+                    entry,
+                    storedByKind.get(entry.kind),
+                    resolveSecret,
+                  ),
                 },
                 now,
               );

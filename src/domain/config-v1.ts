@@ -23,6 +23,7 @@ import {
 import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   MAX_FIXED_AMOUNT_OFF_CENTS,
+  MAX_LOYALTY_POINTS,
   MAX_PERCENTAGE_OFF,
   validateIncentiveProgramInput,
   type IncentiveProgramInput,
@@ -76,6 +77,17 @@ import {
   type WidgetsConfig,
 } from "./reviews-profile.ts";
 import { EMAIL_TEXT_FIELDS, type EmailTemplateConfig } from "./email-template.ts";
+import {
+  HELPDESK_TRIGGERS,
+  INTEGRATION_KINDS,
+  INTEGRATION_SETTINGS_V1_KEYS,
+  LOYALTY_PROVIDERS,
+  integrationSettingsFromV1,
+  integrationSettingsToV1,
+  isIntegrationKind,
+  parseIntegrationSettings,
+  type IntegrationKind,
+} from "./ecosystem-integrations.ts";
 import { FLAG_CHECKS } from "./screening.ts";
 import { SYNDICATION_CHANNELS, type SyndicationChannel } from "./syndication-feed.ts";
 import { validateHttpsMediaUrl } from "./ssrf.ts";
@@ -404,6 +416,14 @@ export interface RetailSyndicationTargetConfigV1 {
   readonly enabled: boolean;
 }
 
+export interface EcosystemIntegrationConfigV1 {
+  readonly kind: IntegrationKind;
+  readonly enabled: boolean;
+  /** snake_case keys of `INTEGRATION_SETTINGS_V1_KEYS[kind]`. */
+  readonly settings: Readonly<Record<string, unknown>>;
+  readonly credential_ref: SecretRef | null;
+}
+
 export interface ReviewsConfigResourcesV1 {
   readonly host: HostConfigV1;
   readonly publish_policy: PublishPolicyConfig;
@@ -414,6 +434,7 @@ export interface ReviewsConfigResourcesV1 {
   readonly product_review_groups: readonly ProductReviewGroupConfigV1[];
   readonly outbound_webhooks: readonly OutboundWebhookConfigV1[];
   readonly retail_syndication_targets: readonly RetailSyndicationTargetConfigV1[];
+  readonly ecosystem_integrations: readonly EcosystemIntegrationConfigV1[];
 }
 
 export interface ReviewsConfigDocumentV1 {
@@ -435,6 +456,7 @@ export const REVIEWS_CONFIG_RESOURCE_SECTIONS: readonly ReviewsConfigResourceSec
   "product_review_groups",
   "outbound_webhooks",
   "retail_syndication_targets",
+  "ecosystem_integrations",
 ] as const;
 
 export interface ConfigValidationIssue {
@@ -508,6 +530,10 @@ export const DEFAULT_INCENTIVE_PROGRAM_V1: IncentiveProgramConfigV1 = {
 
 function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareIntegrationKinds(a: IntegrationKind, b: IntegrationKind): number {
+  return INTEGRATION_KINDS.indexOf(a) - INTEGRATION_KINDS.indexOf(b);
 }
 
 export function sha256Hex(text: string): string {
@@ -792,6 +818,7 @@ export function defaultReviewsConfigResources(
     product_review_groups: [],
     outbound_webhooks: [],
     retail_syndication_targets: [],
+    ecosystem_integrations: [],
   };
 }
 
@@ -841,6 +868,14 @@ export function buildReviewsConfigDocument(
         enabled: t.enabled,
       }))
       .toSorted((a, b) => compareCodeUnits(a.partner, b.partner)),
+    ecosystem_integrations: [...resources.ecosystem_integrations]
+      .map((e) => ({
+        kind: e.kind,
+        enabled: e.enabled,
+        settings: { ...e.settings },
+        credential_ref: e.credential_ref ? { $secretRef: e.credential_ref.$secretRef } : null,
+      }))
+      .toSorted((a, b) => compareIntegrationKinds(a.kind, b.kind)),
   };
   return {
     schema: REVIEWS_CONFIG_SCHEMA_ID,
@@ -876,6 +911,7 @@ export function fromReviewsProfileV1(
       | "product_review_groups"
       | "outbound_webhooks"
       | "retail_syndication_targets"
+      | "ecosystem_integrations"
     >
   > & {
     readonly hostSecretRefs?: Partial<Record<keyof HostSecretsConfigV1, string | null>> | null;
@@ -891,6 +927,7 @@ export function fromReviewsProfileV1(
     product_review_groups: extras?.product_review_groups ?? [],
     outbound_webhooks: extras?.outbound_webhooks ?? [],
     retail_syndication_targets: extras?.retail_syndication_targets ?? [],
+    ecosystem_integrations: extras?.ecosystem_integrations ?? [],
   });
 }
 
@@ -1624,7 +1661,15 @@ function parseIncentiveProgramV1(
     if (error instanceof ReviewError) {
       const detail = isRecord(error.detail) ? error.detail : undefined;
       const reason = typeof detail?.reason === "string" ? detail.reason : undefined;
-      const field = typeof detail?.field === "string" ? detail.field : undefined;
+      const camelField = typeof detail?.field === "string" ? detail.field : undefined;
+      const field = camelField
+        ? (Object.entries(INCENTIVE_SNAKE_TO_CAMEL).find(([, c]) => c === camelField)?.[0] ??
+          camelField)
+        : undefined;
+      // A partial section inherits the current terms, so switching to points must clear them.
+      const mustBeNullForPoints =
+        mergedSnake.reward_type === "loyalty_points" &&
+        (field === "min_order_cents" || field === "currency_code");
       issues.push({
         path: field ? `resources.incentive_program.${field}` : "resources.incentive_program",
         code:
@@ -1634,7 +1679,9 @@ function parseIncentiveProgramV1(
         message:
           reason === "rating_gated_incentive_forbidden"
             ? "FTC 16 CFR 465 forbids rating- or sentiment-gated incentives"
-            : `Invalid incentive_program field (${field ?? error.code})`,
+            : mustBeNullForPoints
+              ? `incentive_program.${field} must be null for loyalty_points; send "${field}": null to clear the current value`
+              : `Invalid incentive_program field (${field ?? error.code})`,
       });
       return base;
     }
@@ -1959,6 +2006,97 @@ function parseRetailSyndicationTargetsV1(
     });
   }
   return out.toSorted((a, b) => compareCodeUnits(a.partner, b.partner));
+}
+
+/** `settings.endpointUrl` (thrown by `parseIntegrationSettings`) as its config v1 path. */
+function integrationSettingsIssuePath(kind: IntegrationKind, field: unknown, p: string): string {
+  if (typeof field !== "string" || !field.startsWith("settings.")) return `${p}.settings`;
+  const camel = field.slice("settings.".length);
+  const keys: Readonly<Record<string, string>> = INTEGRATION_SETTINGS_V1_KEYS[kind];
+  return `${p}.settings.${keys[camel] ?? camel}`;
+}
+
+function parseEcosystemIntegrationsV1(
+  raw: unknown,
+  base: readonly EcosystemIntegrationConfigV1[],
+  issues: ConfigValidationIssue[],
+): readonly EcosystemIntegrationConfigV1[] {
+  const section = "resources.ecosystem_integrations";
+  if (raw === undefined) return base;
+  if (!Array.isArray(raw)) {
+    issues.push({ path: section, code: "INVALID_TYPE", message: `${section} must be an array` });
+    return base;
+  }
+  if (raw.length > INTEGRATION_KINDS.length) {
+    issues.push({
+      path: section,
+      code: "CONNECTOR_LIMIT_EXCEEDED",
+      message: `At most ${INTEGRATION_KINDS.length} ecosystem integrations are allowed, one per kind`,
+    });
+    return base;
+  }
+  const seenKinds = new Set<IntegrationKind>();
+  const out: EcosystemIntegrationConfigV1[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    const p = `${section}[${i}]`;
+    if (!isPlainObject(item)) {
+      issues.push({ path: p, code: "INVALID_TYPE", message: `${p} must be an object` });
+      continue;
+    }
+    const before = issues.length;
+    checkAllowedKeys(item, new Set(["kind", "enabled", "settings", "credential_ref"]), p, issues);
+    if (issues.length > before) continue;
+
+    const kind = item.kind;
+    if (!isIntegrationKind(kind)) {
+      issues.push({
+        path: `${p}.kind`,
+        code: "INVALID_INTEGRATION_KIND",
+        message: `${p}.kind must be one of ${INTEGRATION_KINDS.join(", ")}`,
+      });
+      continue;
+    }
+    if (seenKinds.has(kind)) {
+      issues.push({
+        path: `${p}.kind`,
+        code: "DUPLICATE_KEY",
+        message: `Duplicate ecosystem_integrations kind "${kind}"`,
+      });
+      continue;
+    }
+    seenKinds.add(kind);
+
+    if (typeof item.enabled !== "boolean") {
+      issues.push({
+        path: `${p}.enabled`,
+        code: "INVALID_TYPE",
+        message: `${p}.enabled must be a boolean`,
+      });
+      continue;
+    }
+    let settings: Readonly<Record<string, unknown>>;
+    try {
+      const parsed = parseIntegrationSettings(kind, integrationSettingsFromV1(kind, item.settings));
+      settings = integrationSettingsToV1(kind, parsed);
+    } catch (error) {
+      if (!(error instanceof ReviewError)) throw error;
+      const field = isRecord(error.detail) ? error.detail.field : undefined;
+      const path = integrationSettingsIssuePath(kind, field, p);
+      issues.push({
+        path,
+        code: "INVALID_INTEGRATION_SETTINGS",
+        message: `${path} is missing or invalid for the ${kind} integration`,
+      });
+      continue;
+    }
+    const credentialRef =
+      item.credential_ref === undefined
+        ? null
+        : parseNullableSecretRef(item.credential_ref, `${p}.credential_ref`, issues);
+    out.push({ kind, enabled: item.enabled, settings, credential_ref: credentialRef });
+  }
+  return out.toSorted((a, b) => compareIntegrationKinds(a.kind, b.kind));
 }
 
 function adaptLegacyInput(
@@ -2287,6 +2425,11 @@ export function validateReviewsConfigV1(
       base.retail_syndication_targets,
       issues,
     ),
+    ecosystem_integrations: parseEcosystemIntegrationsV1(
+      rawResources.ecosystem_integrations,
+      base.ecosystem_integrations,
+      issues,
+    ),
   };
 
   if (issues.length > 0) {
@@ -2378,6 +2521,9 @@ function resourceMapForDoc(doc: ReviewsConfigDocumentV1): Map<string, unknown> {
   for (const target of r.retail_syndication_targets) {
     map.set(`retail_syndication_targets:${target.partner}`, target);
   }
+  for (const integration of r.ecosystem_integrations) {
+    map.set(`ecosystem_integrations:${integration.kind}`, integration);
+  }
   return map;
 }
 
@@ -2427,8 +2573,17 @@ function buildEffectiveDesired(
       (t) => t.partner,
       "retail_syndication_targets",
     ),
+    ecosystem_integrations: mergeByKey(
+      current.resources.ecosystem_integrations,
+      desired.resources.ecosystem_integrations,
+      (e) => e.kind,
+      "ecosystem_integrations",
+    ),
   });
 }
+
+/** A points award above this needs a second look; points have no currency to compare. */
+const LARGE_LOYALTY_POINTS_REWARD = 10_000;
 
 function assessDiffRisk(
   current: ReviewsConfigDocumentV1,
@@ -2490,6 +2645,13 @@ function assessDiffRisk(
   ) {
     elevate("medium", "retail_syndication_targets endpoints modified");
   }
+  if (
+    operations.some(
+      (op) => op.resource.startsWith("ecosystem_integrations:") && op.action !== "unchanged",
+    )
+  ) {
+    elevate("medium", "ecosystem_integrations connectors or credentials modified");
+  }
   if (!current.resources.request_policy.enabled && effective.resources.request_policy.enabled) {
     elevate("medium", "request_policy enables automated review request delivery");
   }
@@ -2538,6 +2700,16 @@ function assessDiffRisk(
       elevate(
         "high",
         `incentive_program offers a large ${nextIncentive.reward_type} reward (${nextIncentive.reward_value})`,
+      );
+    }
+    if (
+      rewardTermsSet &&
+      nextIncentive.reward_type === "loyalty_points" &&
+      nextIncentive.reward_value > LARGE_LOYALTY_POINTS_REWARD
+    ) {
+      elevate(
+        "medium",
+        `incentive_program awards a large loyalty_points reward (${nextIncentive.reward_value} points)`,
       );
     }
     if (curIncentive.require_media && !nextIncentive.require_media) {
@@ -2731,6 +2903,23 @@ export function diffReviewsConfigV1(
     specified_sections: validated.specified_sections,
   };
 }
+
+const SUBDOMAIN_SCHEMA = {
+  type: "string",
+  pattern: "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$",
+} as const;
+
+/** JSON Schema of each snake_case settings field; one entry per key of `INTEGRATION_SETTINGS_V1_KEYS`. */
+const INTEGRATION_SETTING_V1_SCHEMAS: Readonly<Record<string, Readonly<Record<string, unknown>>>> =
+  {
+    sync_profile_attributes: { type: "boolean" },
+    trigger_on: { type: "string", enum: [...HELPDESK_TRIGGERS] },
+    endpoint_url: { type: "string", format: "uri", pattern: "^https://", maxLength: 2048 },
+    account: SUBDOMAIN_SCHEMA,
+    subdomain: SUBDOMAIN_SCHEMA,
+    api_user_email: { type: "string", format: "email", maxLength: 254 },
+    provider: { type: "string", enum: [...LOYALTY_PROVIDERS] },
+  };
 
 export function getReviewsConfigJsonSchema() {
   return {
@@ -2941,9 +3130,9 @@ export function getReviewsConfigJsonSchema() {
               enabled: { type: "boolean" },
               reward_type: {
                 type: "string",
-                enum: ["percentage_off", "fixed_amount_off", "free_shipping"],
+                enum: ["percentage_off", "fixed_amount_off", "free_shipping", "loyalty_points"],
               },
-              reward_value: { type: "integer", minimum: 0, maximum: MAX_FIXED_AMOUNT_OFF_CENTS },
+              reward_value: { type: "integer", minimum: 0, maximum: MAX_LOYALTY_POINTS },
               currency_code: { type: ["string", "null"], pattern: "^[A-Z]{3}$" },
               min_order_cents: { type: ["integer", "null"], minimum: 0 },
               code_prefix: { type: "string", pattern: "^[A-Z0-9]{2,12}$" },
@@ -2951,12 +3140,40 @@ export function getReviewsConfigJsonSchema() {
               require_media: { type: "boolean" },
               disclosure_text: { type: "string", minLength: 8, maxLength: 240 },
             },
-            if: {
-              required: ["reward_type"],
-              properties: { reward_type: { const: "percentage_off" } },
-            },
-            // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
-            then: { properties: { reward_value: { maximum: MAX_PERCENTAGE_OFF } } },
+            allOf: [
+              {
+                if: {
+                  required: ["reward_type"],
+                  properties: { reward_type: { const: "percentage_off" } },
+                },
+                // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
+                then: { properties: { reward_value: { maximum: MAX_PERCENTAGE_OFF } } },
+              },
+              {
+                if: {
+                  required: ["reward_type"],
+                  properties: { reward_type: { const: "fixed_amount_off" } },
+                },
+                // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
+                then: { properties: { reward_value: { maximum: MAX_FIXED_AMOUNT_OFF_CENTS } } },
+              },
+              {
+                if: {
+                  required: ["reward_type"],
+                  properties: { reward_type: { const: "loyalty_points" } },
+                },
+                // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
+                then: {
+                  description:
+                    "Points awarded through the loyalty integration. A partial incentive_program keeps the current currency_code and min_order_cents, so send both as null when switching to loyalty_points.",
+                  properties: {
+                    reward_value: { minimum: 1 },
+                    currency_code: { type: "null" },
+                    min_order_cents: { type: "null" },
+                  },
+                },
+              },
+            ],
           },
           product_review_groups: {
             type: "array",
@@ -3020,6 +3237,40 @@ export function getReviewsConfigJsonSchema() {
                 auth_secret_ref: { $ref: "#/$defs/NullableSecretRef" },
                 enabled: { type: "boolean" },
               },
+            },
+          },
+          ecosystem_integrations: {
+            type: "array",
+            maxItems: INTEGRATION_KINDS.length,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["kind", "enabled", "settings"],
+              properties: {
+                kind: { type: "string", enum: [...INTEGRATION_KINDS] },
+                enabled: { type: "boolean" },
+                settings: { type: "object" },
+                credential_ref: { $ref: "#/$defs/NullableSecretRef" },
+              },
+              allOf: INTEGRATION_KINDS.map((kind) => {
+                const keys: readonly string[] = Object.values(INTEGRATION_SETTINGS_V1_KEYS[kind]);
+                return {
+                  if: { required: ["kind"], properties: { kind: { const: kind } } },
+                  // oxlint-disable-next-line unicorn/no-thenable -- JSON Schema keyword, not a Promise
+                  then: {
+                    properties: {
+                      settings: {
+                        type: "object",
+                        additionalProperties: false,
+                        required: [...keys],
+                        properties: Object.fromEntries(
+                          keys.map((key) => [key, INTEGRATION_SETTING_V1_SCHEMAS[key]]),
+                        ),
+                      },
+                    },
+                  },
+                };
+              }),
             },
           },
         },
