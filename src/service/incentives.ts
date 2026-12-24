@@ -11,6 +11,7 @@ import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   generateCouponCode,
   validateIncentiveProgramInput,
+  type IncentiveIssuance,
   type IncentiveProgram,
   type IssuedCouponResult,
   type RewardType,
@@ -20,7 +21,8 @@ import { isRecord } from "../domain/policy.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
-import { withTenantTransaction, workflowSqlClient } from "../store/db.ts";
+import { withTenantTransaction, workflowSqlClient, type Db } from "../store/db.ts";
+import { enqueueDeliveries, getConnector } from "../store/ecosystem-integrations.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
 import { assertTenantActive } from "../store/tenants.ts";
@@ -375,6 +377,76 @@ export function createIncentiveService(deps: {
     });
     return run;
   }
+  /**
+   * Issues loyalty points in the caller's transaction: no coupon provider, so the issuance, the
+   * FTC disclosure stamp and the queued award commit together or not at all. The award carries
+   * references only; the delivery engine sends it to the merchant's loyalty platform later.
+   */
+  async function awardPoints(
+    db: Db,
+    tenantId: string,
+    reviewId: string,
+    review: { readonly state: string; readonly productId: string | null },
+    program: IncentiveProgram,
+  ): Promise<IssuedCouponResult> {
+    const connector = await getConnector(db, tenantId, "loyalty");
+    if (!connector?.enabled || !connector.hasCredential) {
+      return { issued: false, reason: "loyalty_connector_missing" };
+    }
+    const now = clock.now();
+    await store.reserveIssuance(db, tenantId, {
+      reviewId,
+      rewardType: "loyalty_points",
+      rewardValue: program.rewardValue,
+      currencyCode: null,
+      couponCode: null,
+      provider: "loyalty",
+      issuedAt: now,
+      expiresAt: new Date(now.getTime() + program.expiresInDays * 86_400_000),
+    });
+    const issuance = await store.finalizeIssuance(db, tenantId, {
+      reviewId,
+      productId: review.productId,
+      reviewState: review.state,
+      externalDiscountId: null,
+      disclosureKind: "points",
+      now,
+    });
+    await enqueueDeliveries(
+      db,
+      tenantId,
+      [
+        {
+          connectorId: connector.id,
+          connectorKind: "loyalty",
+          action: "loyalty.award",
+          eventId: `loyalty.award:${issuance.id}`,
+          payload: {
+            issuanceId: issuance.id,
+            points: issuance.rewardValue,
+            productId: review.productId,
+          },
+          reviewId,
+          questionId: null,
+        },
+      ],
+      now,
+    );
+    return { issued: true, alreadyIssued: false, issuance };
+  }
+  async function notifyIssued(tenantId: string, issuance: IncentiveIssuance): Promise<void> {
+    if (!onCouponIssued) return;
+    await Promise.resolve(
+      onCouponIssued({
+        tenantId,
+        reviewId: issuance.reviewId,
+        issuanceId: issuance.id,
+        rewardType: issuance.rewardType,
+        rewardValue: issuance.rewardValue,
+        currencyCode: issuance.currencyCode,
+      }),
+    ).catch(() => {});
+  }
   async function tryRevokeRemote(
     tenantId: string,
     externalDiscountId: string | null,
@@ -505,6 +577,12 @@ export function createIncentiveService(deps: {
           if (program.requireMedia && !(await store.hasMedia(db, tenantId, reviewId))) {
             return { done: true, result: { issued: false, reason: "media_required" } };
           }
+          if (program.rewardType === "loyalty_points") {
+            return {
+              done: true,
+              result: await awardPoints(db, tenantId, reviewId, review, program),
+            };
+          }
           const startsAt = clock.now();
           const expiresAt = new Date(startsAt.getTime() + program.expiresInDays * 86_400_000);
           const code = generateCouponCode(program.codePrefix);
@@ -532,7 +610,12 @@ export function createIncentiveService(deps: {
           };
         });
 
-        if (prep.done) return prep.result;
+        if (prep.done) {
+          if (prep.result.issued && !prep.result.alreadyIssued) {
+            await notifyIssued(tenantId, prep.result.issuance);
+          }
+          return prep.result;
+        }
 
         // Step 2: Create the single-use remote coupon outside the DB lock using the reserved code.
         const { externalDiscountId } = await provider.createSingleUseCoupon({
@@ -579,6 +662,7 @@ export function createIncentiveService(deps: {
               productId: review.productId,
               reviewState: review.state,
               externalDiscountId,
+              disclosureKind: "coupon",
               now: clock.now(),
             });
             return { outcome: "issued", issuance };
@@ -592,18 +676,7 @@ export function createIncentiveService(deps: {
             }
             return { issued: false, reason: "erased" };
           }
-          if (finalized.outcome === "issued" && onCouponIssued) {
-            await Promise.resolve(
-              onCouponIssued({
-                tenantId,
-                reviewId,
-                issuanceId: finalized.issuance.id,
-                rewardType: finalized.issuance.rewardType,
-                rewardValue: finalized.issuance.rewardValue,
-                currencyCode: finalized.issuance.currencyCode,
-              }),
-            ).catch(() => {});
-          }
+          if (finalized.outcome === "issued") await notifyIssued(tenantId, finalized.issuance);
           return {
             issued: true,
             alreadyIssued: finalized.outcome === "already_issued",
@@ -767,6 +840,8 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         [tenantId, reviewId],
       );
       const issuance = rows[0];
+      // Points land in the buyer's loyalty account through the connector; there is no code to mail.
+      if (issuance?.rewardType === "loyalty_points") return { reason: "points_reward" } as const;
       if (!issuance?.couponCode) return { reason: "not_issued" } as const;
       if (issuance.emailedAt) return { reason: "already_emailed" } as const;
       const order = issuance.orderId

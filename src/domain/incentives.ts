@@ -4,6 +4,7 @@ import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   INCENTIVE_PREFIX_PATTERN,
   MAX_FIXED_AMOUNT_OFF_CENTS,
+  MAX_LOYALTY_POINTS,
   MAX_PERCENTAGE_OFF,
   validateIncentiveProgramInput,
   type IncentiveProgramInput,
@@ -13,11 +14,15 @@ import {
 export {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   MAX_FIXED_AMOUNT_OFF_CENTS,
+  MAX_LOYALTY_POINTS,
   MAX_PERCENTAGE_OFF,
   validateIncentiveProgramInput,
   type IncentiveProgramInput,
   type RewardType,
 };
+
+/** The `review.incentive.kind` an issuance discloses (16 CFR 465 material connection). */
+export type IncentiveDisclosureKind = "coupon" | "points";
 
 export interface IncentiveProgram extends IncentiveProgramInput {
   readonly tenantId: string;
@@ -44,7 +49,11 @@ export interface IncentiveIssuance {
 
 export type IssuedCouponResult =
   | { readonly issued: true; readonly alreadyIssued: boolean; readonly issuance: IncentiveIssuance }
-  | { readonly issued: false; readonly reason: "program_disabled" | "media_required" | "erased" };
+  | {
+      readonly issued: false;
+      readonly reason:
+        "program_disabled" | "media_required" | "erased" | "loyalty_connector_missing";
+    };
 
 const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 

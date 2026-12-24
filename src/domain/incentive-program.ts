@@ -5,7 +5,19 @@ import { isRecord } from "./policy.ts";
 export const DEFAULT_INCENTIVE_DISCLOSURE_TEXT =
   "Reviewer received a thank-you coupon after submitting an honest review (equal reward for all ratings).";
 
-export type RewardType = "percentage_off" | "fixed_amount_off" | "free_shipping";
+/** `loyalty_points` awards points through the `loyalty` connector instead of minting a coupon. */
+export type RewardType = "percentage_off" | "fixed_amount_off" | "free_shipping" | "loyalty_points";
+
+const REWARD_TYPES: ReadonlySet<unknown> = new Set<RewardType>([
+  "percentage_off",
+  "fixed_amount_off",
+  "free_shipping",
+  "loyalty_points",
+]);
+
+function isRewardType(value: unknown): value is RewardType {
+  return REWARD_TYPES.has(value);
+}
 
 export interface IncentiveProgramInput {
   readonly enabled: boolean;
@@ -77,6 +89,7 @@ function integerInRange(value: unknown, min: number, max: number): value is numb
 
 export const MAX_PERCENTAGE_OFF = 95;
 export const MAX_FIXED_AMOUNT_OFF_CENTS = 100_000;
+export const MAX_LOYALTY_POINTS = 1_000_000;
 export const INCENTIVE_PREFIX_PATTERN = /^[A-Z0-9]{2,12}$/;
 
 const currencies = new Set(Intl.supportedValuesOf("currency"));
@@ -94,7 +107,7 @@ function money(cents: number, currencyCode: string | null): string {
   return (cents / 100).toFixed(2);
 }
 
-/** "10% off", "$10.00 off" or "Free shipping". */
+/** "10% off", "$10.00 off", "Free shipping" or "1,500 points". */
 export function rewardSummary(
   rewardType: RewardType,
   rewardValue: number,
@@ -107,6 +120,8 @@ export function rewardSummary(
       return `${money(rewardValue, currencyCode)} off`;
     case "free_shipping":
       return "Free shipping";
+    case "loyalty_points":
+      return `${new Intl.NumberFormat("en-US").format(rewardValue)} ${rewardValue === 1 ? "point" : "points"}`;
   }
 }
 
@@ -195,12 +210,7 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
     disclosureText,
   } = raw;
   if (typeof enabled !== "boolean") invalid("enabled");
-  if (
-    rewardType !== "percentage_off" &&
-    rewardType !== "fixed_amount_off" &&
-    rewardType !== "free_shipping"
-  )
-    invalid("rewardType");
+  if (!isRewardType(rewardType)) invalid("rewardType");
   if (rewardType === "fixed_amount_off") {
     if (!integerInRange(rewardValue, 1, MAX_FIXED_AMOUNT_OFF_CENTS)) invalid("rewardValue");
     if (typeof currencyCode !== "string" || !currencies.has(currencyCode)) invalid("currencyCode");
@@ -208,8 +218,12 @@ export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInp
     if (currencyCode !== null) invalid("currencyCode");
     if (rewardType === "percentage_off") {
       if (!integerInRange(rewardValue, 1, MAX_PERCENTAGE_OFF)) invalid("rewardValue");
+    } else if (rewardType === "loyalty_points") {
+      if (!integerInRange(rewardValue, 1, MAX_LOYALTY_POINTS)) invalid("rewardValue");
     } else if (rewardValue !== 0) invalid("rewardValue");
   }
+  // A points award has no checkout, so an order minimum would be a term nobody can meet.
+  if (rewardType === "loyalty_points" && minOrderCents !== null) invalid("minOrderCents");
   if (minOrderCents !== null && !integerInRange(minOrderCents, 0, 2_147_483_647))
     invalid("minOrderCents");
   if (typeof codePrefix !== "string" || !INCENTIVE_PREFIX_PATTERN.test(codePrefix))
