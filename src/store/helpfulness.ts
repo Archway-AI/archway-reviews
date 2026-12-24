@@ -11,7 +11,10 @@ export interface ReviewSubjectRef {
   readonly productId: string | null;
 }
 
-/** The review's subject when it is published in `tenantId`, else undefined. */
+/**
+ * The review's subject when it is published in `tenantId`, else undefined. The share lock holds
+ * an erasure back until this transaction commits, so the erasure then deletes what it wrote.
+ */
 export async function publishedReviewSubject(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -19,7 +22,8 @@ export async function publishedReviewSubject(
 ): Promise<ReviewSubjectRef | undefined> {
   const { rows } = await db.query<ReviewSubjectRef>(
     `select subject_kind as "subjectKind", product_id as "productId" from review
-     where tenant_id = $1 and id = $2 and state = 'published'`,
+     where tenant_id = $1 and id = $2 and state = 'published'
+     for share`,
     [tenantId, reviewId],
   );
   return rows[0];

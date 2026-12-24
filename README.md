@@ -18,6 +18,9 @@ Each run creates and drops its own database and login role (member of `reviews_a
 - A moderation alert is recorded by the background worker, so it lags by up to `WORKER_INTERVAL_MS` plus tick time, multiplied by the number of 100-tenant pages (at most 200 alerts recorded and 20 webhook deliveries sent per tenant per tick). Changing `decision_sla_hours` applies only to reviews that have not yet alerted.
 - `erasure_tombstone` stores three items for an erased review: its review ID, the keyed hash of its import key, and each vendor reference as raw vendor source and source ID. Because vendor source IDs are not hashed, keep the table on the privacy counsel list.
 - Never remove a key ID from `KEYRING_JSON`. Erased imports match under the key that hashed them.
+- A helpfulness vote does not purge the CDN. A cached product page shows vote counts up to 5 minutes old; the vote response itself returns the fresh counts.
+- A shopper is told apart by a keyed hash of client address and user agent under the current key ID. After a key rotation each shopper can vote and report once more.
+- The all-reviews feed (`GET /v1/:publicKey/reviews`) has no `q` search. Across a whole shop a rare word costs about 240 ms per 30,000 reviews, so search runs on product pages only.
 
 ## Design
 

@@ -55,6 +55,8 @@ export const MIN_SEARCH_LENGTH = 2;
 export const MAX_SEARCH_LENGTH = 100;
 export const MAX_SEARCH_TERMS = 8;
 const MAX_ATTRIBUTE_PART = 128;
+/** Every sort key is a count or a rating, so it fits PostgreSQL's `int`. */
+const MAX_SORT_KEY = 2_147_483_647;
 
 export class BadReviewQuery extends Error {
   readonly field: string;
@@ -116,15 +118,20 @@ export function decodeReviewCursor(raw: string, sort: ReviewSort): ReviewCursor 
   }
   if (!isUuid(parsed.id)) throw new BadReviewQuery("cursor");
   const submittedAt = new Date(parsed.t);
-  if (Number.isNaN(submittedAt.getTime())) throw new BadReviewQuery("cursor");
+  const year = submittedAt.getUTCFullYear();
+  if (Number.isNaN(year) || year < 1 || year > 9999) throw new BadReviewQuery("cursor");
   if (sort === "most_recent") {
     if (parsed.k !== undefined) throw new BadReviewQuery("cursor");
     return { sort, key: null, submittedAt, id: parsed.id };
   }
-  if (typeof parsed.k !== "number" || !Number.isSafeInteger(parsed.k)) {
+  if (
+    !Number.isInteger(parsed.k) ||
+    (parsed.k as number) < 0 ||
+    (parsed.k as number) > MAX_SORT_KEY
+  ) {
     throw new BadReviewQuery("cursor");
   }
-  return { sort, key: parsed.k, submittedAt, id: parsed.id };
+  return { sort, key: parsed.k as number, submittedAt, id: parsed.id };
 }
 
 function isOneOf<T extends string>(values: readonly T[], value: string): value is T {

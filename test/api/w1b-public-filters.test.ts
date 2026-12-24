@@ -18,6 +18,8 @@ const mug = (title: string, body: string, rating: number): Partial<SubmitReviewI
   content: { title, body, rating },
 });
 const verified = { verification: { status: "verified_buyer", method: "signed_link" } } as const;
+const rawCursor = (body: object) =>
+  encodeURIComponent(Buffer.from(JSON.stringify(body)).toString("base64url"));
 
 interface Item {
   id: string;
@@ -230,7 +232,12 @@ describe("W1-B public filters, sorts, search, feed and batch ratings", () => {
 
   it("answers 400 for a bad sort, rating, flag, search, attribute pair or another sort's cursor", async () => {
     const highest = await page("?sort=highest_rating&limit=1");
+    const id = ids.r1;
     const queries = [
+      `?sort=highest_rating&cursor=${rawCursor({ s: "highest_rating", k: 1e12, t: "2026-12-01T09:00:00.000Z", id })}`,
+      `?sort=highest_rating&cursor=${rawCursor({ s: "highest_rating", k: -1, t: "2026-12-01T09:00:00.000Z", id })}`,
+      `?cursor=${rawCursor({ t: "-010000-01-01T00:00:00.000Z", id })}`,
+      `?cursor=${rawCursor({ t: "+100000-01-01T00:00:00.000Z", id })}`,
       "?sort=best",
       "?rating=6",
       "?rating=4.5",
