@@ -30,35 +30,6 @@ export interface QueueRow {
   // No published rating: the decision screen for an edit shows the old text for context only (J5).
 }
 
-const QUEUE_SELECT = `
-  select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
-    r.author_display_name as "authorDisplayName", r.state, r.submitted_at as "submittedAt",
-    cur.n as "revisionN", cur.title, cur.body, cur.submitted_at as "revisionSubmittedAt",
-    coalesce(sr.state, 'not_run') as screening,
-    coalesce(fl.flags, '[]'::jsonb) as flags,
-    coalesce(md.media, '[]'::jsonb) as media,
-    pub.n as "pubN", pub.title as "pubTitle", pub.body as "pubBody"
-  from review r
-  join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
-  left join screening_result sr on sr.review_id = r.id and sr.revision_n = r.current_revision
-  left join lateral (
-    select jsonb_agg(
-      jsonb_build_object('id', f.id, 'check', f.check_kind, 'span', f.span, 'status', f.status)
-      order by f.created_at, f.id
-    ) as flags
-    from screening_flag f
-    where f.review_id = r.id and f.revision_n = r.current_revision
-  ) fl on true
-  left join lateral (
-    select jsonb_agg(
-      jsonb_build_object('id', m.id, 'kind', m.kind, 'status', m.status, 'width', m.width, 'height', m.height)
-      order by m.id
-    ) as media
-    from review_media m
-    where m.tenant_id = r.tenant_id and m.review_id = r.id
-  ) md on true
-  left join review_revision pub on pub.review_id = r.id and pub.n = r.published_revision`;
-
 // Text waiting for a decision: a pending review, or a published review with an edit nobody has
 // rejected. Only this text can be published at the deadline.
 export const TEXT_AWAITING = `(r.state = 'pending' or (r.state = 'published'
@@ -71,15 +42,59 @@ export const AWAITING = `(${TEXT_AWAITING} or (r.state = 'published' and exists 
     select 1 from review_media pm
     where pm.tenant_id = r.tenant_id and pm.review_id = r.id and pm.status = 'pending')))`;
 
+// The earliest upload of a review's media nobody has moderated yet, or null.
+const PENDING_MEDIA_SINCE = `(select min(pb.created_at) from review_media pm
+    join review_media_blob pb on pb.tenant_id = pm.tenant_id and pb.media_id = pm.id
+    where pm.tenant_id = r.tenant_id and pm.review_id = r.id and pm.status = 'pending')`;
+
 /**
  * When the wait of an `AWAITING` review began: the waiting revision's submission, or for a
  * published review that waits only on media, the earliest upload of that media.
  */
 export const AWAITING_SINCE = `(case when ${TEXT_AWAITING} then cur.submitted_at
-  else coalesce((select min(pb.created_at) from review_media pm
-    join review_media_blob pb on pb.tenant_id = pm.tenant_id and pb.media_id = pm.id
-    where pm.tenant_id = r.tenant_id and pm.review_id = r.id and pm.status = 'pending'),
-    cur.submitted_at) end)`;
+  else coalesce(${PENDING_MEDIA_SINCE}, cur.submitted_at) end)`;
+
+/**
+ * Whether moderation alert `a` belongs to the current wait of its review `r`: the same revision
+ * still waits, or, for a wait on media only, the alert was timed from that wait (every delay is
+ * positive, so its due time is after the upload). An alert that fired while the text waited stays
+ * inactive after the text is decided and a photo arrives.
+ */
+export const ALERT_ACTIVE = `(a.revision_n = r.current_revision and (${TEXT_AWAITING}
+  or (${AWAITING} and a.due_at > coalesce(${PENDING_MEDIA_SINCE}, '-infinity'::timestamptz))))`;
+
+// The revision a moderator decides: the current one while text waits, else the published one,
+// so a wait on media alone shows the live text and never a rejected edit.
+const QUEUE_SELECT = `
+  select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
+    r.author_display_name as "authorDisplayName", r.state, r.submitted_at as "submittedAt",
+    cur.n as "revisionN", cur.title, cur.body, cur.submitted_at as "revisionSubmittedAt",
+    coalesce(sr.state, 'not_run') as screening,
+    coalesce(fl.flags, '[]'::jsonb) as flags,
+    coalesce(md.media, '[]'::jsonb) as media,
+    pub.n as "pubN", pub.title as "pubTitle", pub.body as "pubBody"
+  from review r
+  join review_revision cur on cur.review_id = r.id and cur.n =
+    (case when ${TEXT_AWAITING} then r.current_revision
+      else coalesce(r.published_revision, r.current_revision) end)
+  left join screening_result sr on sr.review_id = r.id and sr.revision_n = cur.n
+  left join lateral (
+    select jsonb_agg(
+      jsonb_build_object('id', f.id, 'check', f.check_kind, 'span', f.span, 'status', f.status)
+      order by f.created_at, f.id
+    ) as flags
+    from screening_flag f
+    where f.review_id = r.id and f.revision_n = cur.n
+  ) fl on true
+  left join lateral (
+    select jsonb_agg(
+      jsonb_build_object('id', m.id, 'kind', m.kind, 'status', m.status, 'width', m.width, 'height', m.height)
+      order by m.id
+    ) as media
+    from review_media m
+    where m.tenant_id = r.tenant_id and m.review_id = r.id
+  ) md on true
+  left join review_revision pub on pub.review_id = r.id and pub.n = r.published_revision`;
 
 export async function queueRows(
   db: Pick<Db, "query">,

@@ -1,5 +1,5 @@
 import { requiredRow, type Db } from "./db.ts";
-import { AWAITING } from "./reads.ts";
+import { ALERT_ACTIVE, AWAITING } from "./reads.ts";
 
 export interface TenantInstallRow {
   readonly publicKey: string;
@@ -84,7 +84,7 @@ export async function setupCounts(
        (select count(*)::int from review r where r.tenant_id = $1 and ${AWAITING}) as "pendingModeration",
        (select count(*)::int from moderation_alert a
          join review r on r.tenant_id = a.tenant_id and r.id = a.review_id
-         where a.tenant_id = $1 and a.revision_n = r.current_revision and ${AWAITING}) as "activeAlerts",
+         where a.tenant_id = $1 and ${ALERT_ACTIVE}) as "activeAlerts",
        (select count(*)::int from review
          where tenant_id = $1 and state = 'published') as "publishedReviews",
        (select count(*)::int from review
