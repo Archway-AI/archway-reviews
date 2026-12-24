@@ -381,7 +381,11 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
 
     const captured = await testSend(handler, await tenantWithAdapter("capture"));
     expect(captured.status).toBe(200);
-    expect(await captured.json()).toMatchObject({ sent: true, status: "sent", provider: "capture" });
+    expect(await captured.json()).toMatchObject({
+      sent: true,
+      status: "sent",
+      provider: "capture",
+    });
     expect(live).toEqual([]);
 
     const mismatched = await testSend(handler, await tenantWithAdapter("ses_tenant"));

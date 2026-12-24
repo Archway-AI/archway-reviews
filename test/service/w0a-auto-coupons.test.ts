@@ -398,7 +398,10 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
       clock,
       { mailProvider: capture, couponProvider: coupons },
     );
-    const tenant = await app.core.createTenant({ host: "shopify", shopKey: `${shop}.myshopify.com` });
+    const tenant = await app.core.createTenant({
+      host: "shopify",
+      shopKey: `${shop}.myshopify.com`,
+    });
     const tenantId = tenant.id;
     await app.billing.recordSubscriptionUpdate(tenantId, { planTier: "growth", status: "active" });
     const proposal = {

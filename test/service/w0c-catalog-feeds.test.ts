@@ -224,7 +224,7 @@ describe("catalog resolver input", () => {
       fetchImpl,
     });
     const result = await resolver.resolveProducts(TENANT, ["1", "not-a-product", "2"]);
-    expect([...result.keys()].sort()).toEqual(["1", "2"]);
+    expect(new Set(result.keys())).toEqual(new Set(["1", "2"]));
     expect(calls).toEqual([["gid://shopify/Product/1", "gid://shopify/Product/2"]]);
   });
 });
