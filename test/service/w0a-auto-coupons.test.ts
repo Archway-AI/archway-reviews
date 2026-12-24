@@ -13,6 +13,7 @@ import {
   createMemoryCouponProvider,
   type CouponProvider,
 } from "../../src/service/incentives.ts";
+import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { createReviewCore, type ReviewCore } from "../../src/service/review-core.ts";
@@ -552,6 +553,43 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
     expect(media.rows).toEqual([{ status: "pending" }]);
     const queue = await app.core.moderationQueue(tenantId);
     expect(queue.map((item) => item.review.id)).toEqual([photoReview]);
+    await app.incentiveAutomation.processDueJobs("w");
+  });
+
+  it("approves a pending photo on a published review and shows it on public reads", async () => {
+    const { app, tenantId, token } = await emailedBuyer("e2e-approve", { autoPublishClean: true });
+    const { reviewId } = await app.collection.submitByToken(token, {
+      productId: "prod-e2e",
+      rating: 4,
+      body: "Holds a lot of tea and keeps it warm.",
+    });
+    const { mediaId } = await app.collection.uploadMediaByToken(token, reviewId, minimalPng());
+    const mediaUrlFor = (id: string) => `https://reviews.example.org/media/${id}`;
+    const page = () => createPublicReads(db.pool).productPage(tenantId, "prod-e2e", { mediaUrlFor });
+    expect((await page()).reviews[0]!.media).toEqual([]);
+    const publishJobs = async () =>
+      (
+        await withTenantTransaction(db.pool, tenantId, (tx) =>
+          tx.query<{ n: number }>(
+            "select count(*)::int as n from outbox where tenant_id = $1 and review_id = $2 and cause = 'publish'",
+            [tenantId, reviewId],
+          ),
+        )
+      ).rows[0]!.n;
+    const jobsBefore = await publishJobs();
+
+    const approved = await app.core.moderateMedia(
+      tenantId,
+      reviewId,
+      mediaId,
+      { action: "restore" },
+      lead,
+    );
+
+    expect(approved.status).toBe("published");
+    expect(await app.core.moderationQueue(tenantId)).toEqual([]);
+    expect((await page()).reviews[0]!.media.map((m) => m.id)).toEqual([mediaId]);
+    expect(await publishJobs()).toBeGreaterThan(jobsBefore);
     await app.incentiveAutomation.processDueJobs("w");
   });
 
