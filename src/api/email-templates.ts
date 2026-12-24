@@ -1,0 +1,199 @@
+import { randomUUID } from "node:crypto";
+import type { UnifiedSenderService } from "@archwayai/sender-port";
+import type pg from "pg";
+import { trimTrailingSlashes } from "../domain/base-url.ts";
+import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
+import { isSingleEmailAddress } from "../domain/email.ts";
+import {
+  PREVIEW_COLLECT_PATH,
+  SAMPLE_EMAIL_ITEMS,
+  parseEmailTemplate,
+  renderReviewRequestEmail,
+  safeHttpsUrl,
+  type EmailItem,
+  type EmailTemplateConfig,
+  type RenderedEmail,
+} from "../domain/email-template.ts";
+import { ReviewError } from "../domain/errors.ts";
+import { isRecord } from "../domain/policy.ts";
+import type { ReviewCore } from "../service/review-core.ts";
+import { withTenantTransaction } from "../store/db.ts";
+import { getProgram } from "../store/incentives.ts";
+import { jsonResponse, readJsonBody, reviewErrorResponse } from "./admin-moderation.ts";
+import type { AdminAuthContext } from "./admin-profile.ts";
+import { keyedRateLimiter, rateLimitedResponse, type SharedRateLimit } from "./rate-limit.ts";
+
+const MAX_ITEMS = 7;
+const TEST_SENDS_PER_MINUTE = 5;
+const CONTROL = /\p{Cc}/u;
+
+export interface EmailTemplatesHandlerDeps {
+  readonly pool: pg.Pool;
+  readonly core: Pick<ReviewCore, "exportProfile">;
+  readonly sender: Pick<UnifiedSenderService, "send">;
+  readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
+  readonly getEntitlements?: GetEntitlements;
+  readonly sharedRateLimit?: SharedRateLimit;
+  readonly publicBaseUrl?: string;
+}
+
+interface Rendered {
+  readonly email: RenderedEmail;
+  readonly fromName: string;
+  readonly fromDomain: string;
+}
+
+function invalidContent(issues: string[]): Response {
+  return jsonResponse(400, { error: "invalid_content", detail: { issues } });
+}
+
+function parseItems(raw: unknown, issues: string[]): readonly EmailItem[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length > MAX_ITEMS) {
+    issues.push(`items must be a list of at most ${MAX_ITEMS} products`);
+    return undefined;
+  }
+  const items: EmailItem[] = [];
+  raw.forEach((entry: unknown, index) => {
+    const label = `items[${index}]`;
+    if (!isRecord(entry)) {
+      issues.push(`${label} must be an object`);
+      return;
+    }
+    const { productId, title, imageUrl } = entry;
+    if (
+      typeof productId !== "string" ||
+      productId.length < 1 ||
+      productId.length > 128 ||
+      CONTROL.test(productId)
+    ) {
+      issues.push(`${label}.productId must be 1 to 128 characters without control characters`);
+      return;
+    }
+    if (
+      typeof title !== "string" ||
+      title.trim().length < 1 ||
+      title.length > 200 ||
+      CONTROL.test(title)
+    ) {
+      issues.push(`${label}.title must be 1 to 200 characters of plain text`);
+      return;
+    }
+    let image: string | null = null;
+    if (imageUrl !== undefined && imageUrl !== null) {
+      image = safeHttpsUrl(imageUrl);
+      if (image === null) {
+        issues.push(`${label}.imageUrl must be null or an https URL`);
+        return;
+      }
+    }
+    items.push({ productId, title, imageUrl: image });
+  });
+  return items;
+}
+
+export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps) {
+  const limiter = keyedRateLimiter("email-test-send", TEST_SENDS_PER_MINUTE, deps.sharedRateLimit);
+
+  /** Parses the shared body fields and renders the email. Returns a Response for bad input. */
+  async function render(
+    tenantId: string,
+    request: Request,
+    body: Record<string, unknown>,
+    useItems: boolean,
+  ): Promise<Rendered | Response> {
+    const issues: string[] = [];
+    const policy = (await deps.core.exportProfile(tenantId)).profile.requestPolicy;
+    const saved: EmailTemplateConfig | undefined = policy.emailTemplate;
+    const template = parseEmailTemplate(body.emailTemplate, saved, "emailTemplate", issues);
+    const step = body.step ?? "first";
+    if (step !== "first" && step !== "reminder") issues.push('step must be "first" or "reminder"');
+    const items = useItems ? parseItems(body.items, issues) : undefined;
+    if (issues.length > 0) return invalidContent(issues);
+
+    let incentiveDisclosure: string | null = null;
+    if (allowsCapability(await deps.getEntitlements?.(tenantId), "incentiveCoupons")) {
+      const program = await withTenantTransaction(deps.pool, tenantId, (db) =>
+        getProgram(db, tenantId),
+      );
+      if (program?.enabled) incentiveDisclosure = program.disclosureText;
+    }
+    const base = trimTrailingSlashes(deps.publicBaseUrl ?? new URL(request.url).origin);
+    const email = renderReviewRequestEmail({
+      template,
+      step: step as "first" | "reminder",
+      storeName: policy.senderName ?? "Your store",
+      collectUrl: `${base}${PREVIEW_COLLECT_PATH}`,
+      items: items ?? SAMPLE_EMAIL_ITEMS,
+      incentiveDisclosure,
+      postalAddress: policy.postalAddress,
+      unsubscribeUrl: null,
+    });
+    return {
+      email,
+      fromName: policy.senderName ?? "Store Reviews",
+      fromDomain: policy.senderDomain ?? "reviews.archwayai.com",
+    };
+  }
+
+  return async (request: Request): Promise<Response> => {
+    try {
+      const auth = await deps.authenticate(request);
+      if (!auth) return jsonResponse(401, { error: "unauthorized" });
+      const { tenantId, actor } = auth;
+      const { pathname } = new URL(request.url);
+      const isPreview = pathname === "/v1/admin/requests/email-preview";
+      const isTestSend = pathname === "/v1/admin/requests/test-send";
+      if (!isPreview && !isTestSend) return jsonResponse(404, { error: "not_found" });
+      if (request.method !== "POST") return jsonResponse(405, { error: "method_not_allowed" });
+
+      if (
+        isTestSend &&
+        !(actor.kind === "person" && (actor.role === "lead" || actor.role === "moderator"))
+      ) {
+        throw new ReviewError("actor_not_allowed");
+      }
+      const body = await readJsonBody(request);
+      if (!body) throw new ReviewError("invalid_command");
+
+      if (isPreview) {
+        const result = await render(tenantId, request, body, true);
+        return result instanceof Response ? result : jsonResponse(200, result.email);
+      }
+
+      const to = body.to;
+      if (typeof to !== "string" || !isSingleEmailAddress(to)) {
+        return invalidContent(["to must be one email address"]);
+      }
+      const limit = await limiter?.(tenantId);
+      if (limit && !limit.allowed) return rateLimitedResponse(limit.retryAfterSec);
+
+      const result = await render(tenantId, request, body, false);
+      if (result instanceof Response) return result;
+      const { email, fromName, fromDomain } = result;
+      const subject = `[Test] ${email.subject}`;
+      const sent = await deps.sender.send({
+        idempotencyKey: `reviews-test:${tenantId}:${randomUUID()}`,
+        workspaceId: tenantId,
+        tenantKey: tenantId,
+        stream: "transactional",
+        toEmail: to,
+        fromName,
+        fromEmail: `reviews@${fromDomain}`,
+        subject,
+        html: email.html,
+        text: email.text,
+        metadata: { sourceApp: "reviews" },
+      });
+      return jsonResponse(200, {
+        sent: sent.ok && (sent.status === "sent" || sent.status === "queued"),
+        status: sent.status,
+        provider: sent.provider,
+        subject,
+        ...(sent.suppressReason ? { suppressReason: sent.suppressReason } : {}),
+      });
+    } catch (error) {
+      return reviewErrorResponse(error);
+    }
+  };
+}

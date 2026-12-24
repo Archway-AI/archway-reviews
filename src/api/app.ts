@@ -39,6 +39,7 @@ import {
 } from "./customer-account.ts";
 import { createGoogleFeedHandler } from "./google-feed.ts";
 import type { createHostOAuthHandler } from "./host-oauth.ts";
+import { createAdminEmailTemplatesHandler } from "./email-templates.ts";
 import { createAdminIncentivesHandler } from "./incentives.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
@@ -400,6 +401,15 @@ export function createReviewsAppHandler(
         authenticate: authenticateAdmin,
       })
     : null;
+  const adminEmailTemplates = createAdminEmailTemplatesHandler({
+    pool: deps.pool,
+    core: deps.core,
+    sender: deps.requests.sender,
+    authenticate: authenticateAdmin,
+    ...entitled,
+    ...rateLimited,
+    ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+  });
   const adminWebhooksAndBilling =
     deps.outboundWebhooks && deps.billing
       ? createAdminWebhooksAndBillingHandler({
@@ -508,6 +518,9 @@ export function createReviewsAppHandler(
     if (path === "/v1/mcp" || path === "/v1/mcp/tools") return mcp(request);
     if (adminIncentives && path.startsWith("/v1/admin/incentives/")) {
       return adminIncentives(request);
+    }
+    if (path === "/v1/admin/requests/email-preview" || path === "/v1/admin/requests/test-send") {
+      return adminEmailTemplates(request);
     }
     if (
       adminWebhooksAndBilling &&
