@@ -17,19 +17,21 @@
 {%- assign review_count = payload.summary.count | default: 0 | plus: 0 -%}
 {%- assign has_reviews = false -%}
 {%- if review_count > 0 or payload.reviews.size > 0 -%}{%- assign has_reviews = true -%}{%- endif -%}
+{%- assign published_questions = payload.qa | where: 'state', 'published' -%}
+{%- assign has_content = has_reviews -%}
+{%- if block.settings.show_qa != false and published_questions != blank -%}{%- assign has_content = true -%}{%- endif -%}
 {%- assign render_block = true -%}
-{%- if has_reviews == false and block.settings.hide_when_empty -%}{%- assign render_block = false -%}{%- endif -%}
+{%- if has_content == false and block.settings.hide_when_empty != false and request.design_mode != true -%}{%- assign render_block = false -%}{%- endif -%}
 
 {%- if render_block -%}
   {%- assign default_heading = 'reviews.heading' | t -%}
   {%- assign heading = block.settings.heading | default: default_heading -%}
-  {%- assign published_questions = payload.qa | where: 'state', 'published' -%}
 
   <section
     class="archway-reviews-section"
     data-product-id="{{ product.id | escape }}"
     {{ block.shopify_attributes }}
-    style="{% if block.settings.star_color != blank %}--archway-star-color: {{ block.settings.star_color | escape }};{% endif %}{% if block.settings.accent_color != blank %}--archway-accent-color: {{ block.settings.accent_color | escape }};{% endif %}"
+    style="{% if block.settings.star_color != blank and block.settings.star_color.alpha != 0 %}--archway-star-color: {{ block.settings.star_color | escape }};{% endif %}{% if block.settings.accent_color != blank and block.settings.accent_color.alpha != 0 %}--archway-accent-color: {{ block.settings.accent_color | escape }};{% endif %}"
   >
     <h2 class="archway-reviews-heading">{{ heading | escape }}</h2>
 
@@ -48,7 +50,7 @@
       </div>
     {% endif %}
 
-    {% if block.settings.show_histogram and review_count > 0 %}
+    {% if block.settings.show_histogram != false and review_count > 0 %}
       {%- assign histogram = payload.summary.histogram -%}
       {%- assign hist_total = 0 -%}
       {%- for star in (1..5) -%}
@@ -80,7 +82,7 @@
       {%- endif -%}
     {% endif %}
 
-    {% if block.settings.show_ai_summary and payload.aiSummary %}
+    {% if block.settings.show_ai_summary != false and payload.aiSummary %}
       <section class="archway-ai-summary">
         <h3>{{ 'reviews.ai_summary.heading' | t }}</h3>
         {%- assign ai_count = payload.aiSummary.sourceReviewCount | plus: 0 -%}
@@ -99,7 +101,7 @@
       </section>
     {% endif %}
 
-    {% if block.settings.show_attributes and payload.attributes != blank %}
+    {% if block.settings.show_attributes != false and payload.attributes != blank %}
       <section class="archway-attributes tabular-nums">
         <h3>{{ 'reviews.attributes.heading' | t }}</h3>
         {% for attribute in payload.attributes %}
@@ -190,7 +192,7 @@
       </article>
     {% endfor %}
 
-    {% if block.settings.show_qa and published_questions != blank %}
+    {% if block.settings.show_qa != false and published_questions != blank %}
       <section class="archway-qa">
         <h3>{{ 'reviews.qa.heading' | t }}</h3>
         {% for question in published_questions %}
@@ -267,7 +269,7 @@
     </script>
   {%- endif -%}
 
-  {%- if block.settings.show_qa and published_questions != blank -%}
+  {%- if block.settings.show_qa != false and published_questions != blank -%}
     {%- assign faq_count = 0 -%}
     {%- capture faq_entities -%}
       {%- for question in published_questions -%}

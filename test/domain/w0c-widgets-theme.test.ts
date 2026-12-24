@@ -261,6 +261,104 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
       "--archway-star-color: {{ block.settings.star_color | escape }}",
     );
   });
+
+  it.each(BLOCKS.filter((file) => file !== "reviews-core.liquid"))(
+    "%s: every default-true checkbox is read with != false so an unsaved setting stays on",
+    (file) => {
+      const liquid = read("blocks", file);
+      const defaultTrue = parseSchema(file)
+        .settings.filter((s) => s.type === "checkbox" && s.default === true)
+        .map((s) => s.id as string);
+      expect(defaultTrue.length).toBeGreaterThan(0);
+      for (const id of defaultTrue) {
+        expect(liquid, `${file}: ${id}`).toContain(`block.settings.${id} != false`);
+        // A bare truthiness check hides the feature when the setting is nil.
+        expect(liquid, `${file}: ${id}`).not.toMatch(
+          new RegExp(`\\bif block\\.settings\\.${id}\\s*(?:-?%\\}|and\\b|or\\b)`),
+        );
+        expect(liquid, `${file}: ${id}`).not.toContain(`block.settings.${id} == false`);
+      }
+    },
+  );
+
+  it("lists every default-true setting this suite expects", () => {
+    const ids = (file: string) =>
+      parseSchema(file)
+        .settings.filter((s) => s.default === true)
+        .map((s) => s.id);
+    expect(ids("reviews.liquid")).toEqual([
+      "show_histogram",
+      "show_ai_summary",
+      "show_attributes",
+      "show_qa",
+      "hide_when_empty",
+    ]);
+    expect(ids("star-rating.liquid")).toEqual([
+      "show_rating_value",
+      "show_count",
+      "hide_when_empty",
+    ]);
+  });
+
+  it.each(["reviews.liquid", "star-rating.liquid"] as const)(
+    "%s: a blank or transparent color setting emits no CSS value",
+    (file) => {
+      const liquid = read("blocks", file);
+      const colorIds = parseSchema(file)
+        .settings.filter((s) => s.type === "color")
+        .map((s) => s.id as string);
+      expect(colorIds.length).toBeGreaterThan(0);
+      for (const id of colorIds) {
+        const guard = `block.settings.${id} != blank and block.settings.${id}.alpha != 0`;
+        const guardAt = liquid.indexOf(guard);
+        const outputAt = liquid.indexOf(`{{ block.settings.${id} | escape }}`);
+        expect(guardAt, `${file}: ${id} guard`).toBeGreaterThan(-1);
+        expect(outputAt, `${file}: ${id} output`).toBeGreaterThan(guardAt);
+      }
+    },
+  );
+
+  it("reviews.liquid assigns published_questions before deciding render_block and counts it as content", () => {
+    const liquid = read("blocks", "reviews.liquid");
+    const questionsAt = liquid.indexOf("{%- assign published_questions = payload.qa | where:");
+    const decideAt = liquid.indexOf("{%- assign render_block = true -%}");
+    const hideAt = liquid.indexOf("{%- assign render_block = false -%}");
+    const renderIfAt = liquid.indexOf("{%- if render_block -%}");
+    expect(questionsAt).toBeGreaterThan(-1);
+    expect(decideAt).toBeGreaterThan(questionsAt);
+    expect(hideAt).toBeGreaterThan(decideAt);
+    expect(renderIfAt).toBeGreaterThan(hideAt);
+    // It is assigned once, not again inside the render branch.
+    expect(liquid.match(/assign published_questions =/g)).toHaveLength(1);
+    // Published Q&A counts as content, so 0 reviews plus Q&A still renders when hide_when_empty is on.
+    const contentGuard = liquid.indexOf(
+      "{%- if block.settings.show_qa != false and published_questions != blank -%}{%- assign has_content = true -%}",
+    );
+    expect(contentGuard).toBeGreaterThan(questionsAt);
+    expect(contentGuard).toBeLessThan(decideAt);
+    expect(liquid).toContain("{%- assign has_content = has_reviews -%}");
+    expect(liquid).toMatch(/if has_content == false and block\.settings\.hide_when_empty != false/);
+    expect(liquid).not.toMatch(/if has_reviews == false and block\.settings\.hide_when_empty/);
+  });
+
+  it("bypasses hide_when_empty in the Theme Editor and keeps shopify_attributes on the root element", () => {
+    const reviews = read("blocks", "reviews.liquid");
+    expect(reviews).toContain(
+      "block.settings.hide_when_empty != false and request.design_mode != true",
+    );
+    const root = /<section\s+class="archway-reviews-section"[\s\S]*?\n {2}>/.exec(reviews)?.[0];
+    expect(root).toContain("{{ block.shopify_attributes }}");
+
+    const stars = read("blocks", "star-rating.liquid");
+    expect(stars).toContain(
+      "block.settings.hide_when_empty != false and request.design_mode != true",
+    );
+    expect(stars).toContain("{% elsif hide_empty == false %}");
+    // Both the filled and the empty-state root carry shopify_attributes.
+    const roots = [...stars.matchAll(/<div class="archway-star-rating"[^>]*>/g)].map((m) => m[0]);
+    expect(roots).toHaveLength(2);
+    for (const root of roots) expect(root).toContain("{{ block.shopify_attributes }}");
+  });
 });
 
 // -------------------------------------------------------------------------------------------------
