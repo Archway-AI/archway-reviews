@@ -184,6 +184,49 @@ describe("resolveCatalogOrEmpty", () => {
     });
     expect(loud.size).toBe(0);
   });
+
+  it("aborts the Admin GraphQL fetch on timeout and starts no further batch", async () => {
+    const signals: AbortSignal[] = [];
+    const fetchImpl = ((_input: string | URL | Request, init: RequestInit = {}) => {
+      const signal = init.signal!;
+      signals.push(signal);
+      return new Promise<Response>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    }) as typeof fetch;
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://shop.example.com",
+      fetchImpl,
+    });
+    // More IDs than one batch holds, so a loop that ignored the abort would fetch again.
+    const ids = Array.from({ length: 600 }, (_, i) => String(i + 1));
+    const errors: unknown[] = [];
+    const result = await resolveCatalogOrEmpty(resolver, TENANT, ids, {
+      timeoutMs: 30,
+      onError: (error) => errors.push(error),
+    });
+    expect(result.size).toBe(0);
+    expect((errors[0] as Error).message).toBe("Catalog lookup timed out");
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(signals).toHaveLength(1);
+  });
+});
+
+describe("catalog resolver input", () => {
+  it("skips an ID that cannot be a Shopify product and resolves the rest of the batch", async () => {
+    const { calls, fetchImpl } = countingFetch();
+    const resolver = createGraphqlCatalogResolver({
+      resolveShopSession: async () => SESSION,
+      storefrontBaseUrl: "https://shop.example.com",
+      fetchImpl,
+    });
+    const result = await resolver.resolveProducts(TENANT, ["1", "not-a-product", "2"]);
+    expect([...result.keys()].sort()).toEqual(["1", "2"]);
+    expect(calls).toEqual([["gid://shopify/Product/1", "gid://shopify/Product/2"]]);
+  });
 });
 
 describe("catalogFeedFields", () => {
@@ -497,7 +540,10 @@ describe("W0c: catalog data in syndication feeds", () => {
 
   describe("a catalog failure never breaks a feed", () => {
     let failureCase = 0;
-    const failures: Array<[string, (calls: { n: number }) => FeedCatalog, number | undefined]> = [
+    // The last field: whether the failure reaches onCatalogError.
+    const failures: Array<
+      [string, (calls: { n: number }) => FeedCatalog, number | undefined, boolean]
+    > = [
       [
         "a resolver that throws",
         (calls) => ({
@@ -507,6 +553,7 @@ describe("W0c: catalog data in syndication feeds", () => {
           },
         }),
         undefined,
+        true,
       ],
       [
         "a resolver that hangs past catalogTimeoutMs",
@@ -517,6 +564,7 @@ describe("W0c: catalog data in syndication feeds", () => {
           },
         }),
         40,
+        true,
       ],
       [
         "a tenant with no host session",
@@ -529,9 +577,10 @@ describe("W0c: catalog data in syndication feeds", () => {
             storefrontBaseUrl: "https://shop.example.com",
           }),
         undefined,
+        true,
       ],
       [
-        // "prod-mug" is not a Shopify product ID, so the resolver rejects it before any request.
+        // "prod-mug" is not a Shopify product ID, so the resolver skips it and sends no request.
         "a product ID Shopify cannot address",
         (calls) =>
           createGraphqlCatalogResolver({
@@ -540,14 +589,18 @@ describe("W0c: catalog data in syndication feeds", () => {
               return SESSION;
             },
             storefrontBaseUrl: "https://shop.example.com",
+            fetchImpl: async () => {
+              throw new Error("no request expected");
+            },
           }),
         undefined,
+        false,
       ],
     ];
 
     it.each(failures)(
       "renders full product-ID feeds for %s",
-      async (_name, build, catalogTimeoutMs) => {
+      async (_name, build, catalogTimeoutMs, reportsError) => {
         failureCase += 1;
         const tenantId = await seedMugsAndLamp(`w0c-fail-${failureCase}.example.com`);
         const calls = { n: 0 };
@@ -597,7 +650,8 @@ describe("W0c: catalog data in syndication feeds", () => {
         }
         expect(streamed).toEqual(["prod-mug:1", "prod-mug:5", "prod-lamp:3"]);
         expect(calls.n).toBeGreaterThan(0);
-        expect(reported).toBeGreaterThan(0);
+        if (reportsError) expect(reported).toBeGreaterThan(0);
+        else expect(reported).toBe(0);
       },
     );
   });

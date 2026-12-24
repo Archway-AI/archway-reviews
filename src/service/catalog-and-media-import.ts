@@ -78,10 +78,14 @@ export interface GraphqlCatalogResolverDeps {
 }
 
 export interface CatalogResolver {
-  /** Resolves products by ID; unknown or non-product IDs are absent from the result. */
+  /**
+   * Resolves products by ID; unknown, invalid or non-product IDs are absent from the result.
+   * `signal` aborts the lookup: in-flight requests are cancelled and no further batch starts.
+   */
   resolveProducts(
     tenantId: string,
     productIds: readonly string[],
+    options?: { readonly signal?: AbortSignal },
   ): Promise<ReadonlyMap<string, CatalogProductMeta>>;
   resolveProduct(tenantId: string, productId: string): Promise<CatalogProductMeta | null>;
   clearCache(tenantId?: string): void;
@@ -149,7 +153,9 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
   async function resolveProducts(
     tenantId: string,
     productIds: readonly string[],
+    options: { readonly signal?: AbortSignal } = {},
   ): Promise<ReadonlyMap<string, CatalogProductMeta>> {
+    const { signal } = options;
     const result = new Map<string, CatalogProductMeta>();
     const at = now();
     const missing: string[] = [];
@@ -172,14 +178,22 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
     const baseUrl = await baseUrlFor(tenantId);
 
     for (let i = 0; i < missing.length; i += CATALOG_BATCH_SIZE) {
+      signal?.throwIfAborted();
       const batch = missing.slice(i, i + CATALOG_BATCH_SIZE);
       const gidToIds = new Map<string, string[]>();
       for (const id of batch) {
-        const gid = toProductGid(id, session.productGidPrefix);
+        let gid: string;
+        try {
+          gid = toProductGid(id, session.productGidPrefix);
+        } catch {
+          // An ID that cannot be a product (not numeric, say) is absent; the rest still resolve.
+          continue;
+        }
         const list = gidToIds.get(gid);
         if (list) list.push(id);
         else gidToIds.set(gid, [id]);
       }
+      if (gidToIds.size === 0) continue;
       const data = await postAdminGraphql<{ nodes?: readonly (ProductNode | null)[] }>(
         fetchImpl,
         session,
@@ -190,6 +204,8 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
           mpnNamespace: mpnMetafield.namespace,
           mpnKey: mpnMetafield.key,
         },
+        undefined,
+        signal,
       );
       const found = new Set<string>();
       for (const node of data.nodes ?? []) {
@@ -249,13 +265,20 @@ export async function resolveCatalogOrEmpty(
   const ids = [...new Set(productIds)];
   if (!catalog || ids.length === 0) return new Map();
   const timeoutMs = options.timeoutMs ?? DEFAULT_CATALOG_FEED_TIMEOUT_MS;
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const lookup = Promise.resolve().then(() => catalog.resolveProducts(tenantId, ids));
+    const lookup = Promise.resolve().then(() =>
+      catalog.resolveProducts(tenantId, ids, { signal: controller.signal }),
+    );
     // A lookup that fails after the timeout already won must not become an unhandled rejection.
     lookup.catch(() => {});
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Catalog lookup timed out")), timeoutMs);
+      timer = setTimeout(() => {
+        const error = new Error("Catalog lookup timed out");
+        controller.abort(error);
+        reject(error);
+      }, timeoutMs);
     });
     return await Promise.race([lookup, timeout]);
   } catch (error) {
@@ -267,6 +290,8 @@ export async function resolveCatalogOrEmpty(
     return new Map();
   } finally {
     clearTimeout(timer);
+    // Whatever settled first, nothing of the lookup may keep running.
+    controller.abort();
   }
 }
 
