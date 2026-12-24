@@ -1,5 +1,5 @@
 import { deriveWorkspaceEmailHmac, type SenderPort } from "@archwayai/sender-port";
-import type { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
+import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
@@ -20,7 +20,7 @@ import { isRecord } from "../domain/policy.ts";
 import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, workflowSqlClient } from "../store/db.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
 import { assertTenantActive } from "../store/tenants.ts";
@@ -667,8 +667,6 @@ export interface IncentiveAutomationDeps {
   readonly clock: Clock;
   readonly keyring: Keyring;
   readonly senderHmacSecret: string;
-  /** The durable runner the request worker drains (`processDueJobs`). */
-  readonly runner: Pick<PostgresWorkflowRunner, "register" | "start">;
   readonly incentives: Pick<IncentiveService, "issueForReview">;
   /**
    * The tenant-guarded sender (suppression, shadow fence, `senderAdapter` check). Without one,
@@ -682,6 +680,11 @@ export interface IncentiveAutomationDeps {
 export interface IncentiveAutomation {
   /** Queues a durable, idempotent issuance attempt. Never throws for an ineligible review. */
   enqueue(tenantId: string, reviewId: string, trigger: IncentiveTrigger): Promise<void>;
+  /**
+   * Runs up to `maxRuns` due issuance jobs. The automation has its own runner, so the worker drains
+   * it on every tick, with or without a mail provider. Returns the number run.
+   */
+  processDueJobs(workerId: string, maxRuns?: number): Promise<number>;
 }
 
 type IssueStepResult =
@@ -705,7 +708,12 @@ function reviewErrorReason(error: ReviewError): string {
  * stamped `emailed_at` once, so repeated triggers converge on one coupon and one email.
  */
 export function createIncentiveAutomation(deps: IncentiveAutomationDeps): IncentiveAutomation {
-  const { pool, clock, keyring, senderHmacSecret, runner, incentives, sender } = deps;
+  const { pool, clock, keyring, senderHmacSecret, incentives, sender } = deps;
+  const runner = new PostgresWorkflowRunner({
+    sql: workflowSqlClient(pool),
+    now: () => clock.now(),
+    leaseRenewalIntervalMs: 0,
+  });
 
   async function issue(tenantId: string, reviewId: string): Promise<IssueStepResult> {
     const verified = await withTenantTransaction(pool, tenantId, async (db) => {
@@ -846,6 +854,13 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
         input: { tenantId, reviewId, trigger },
         runAt: clock.now(),
       });
+    },
+
+    async processDueJobs(workerId, maxRuns = 50) {
+      await runner.reclaimExpiredLeases();
+      let processed = 0;
+      while (processed < maxRuns && (await runner.claimAndProcessOne(workerId))) processed++;
+      return processed;
     },
   };
 }

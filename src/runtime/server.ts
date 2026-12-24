@@ -241,6 +241,7 @@ interface ServerDeps extends ReviewsAppRouterDeps {
   mediaCacheMaxAgeSec?: number;
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
   deleteHostGrant?: NonNullable<ReviewsWorkerDeps["deleteHostGrant"]>;
+  incentiveAutomation?: NonNullable<ReviewsWorkerDeps["incentiveAutomation"]>;
   host: string;
   port: number;
   protectedResource: ProtectedResourceConfig;
@@ -1635,7 +1636,6 @@ export function composeReviewsApp(
     clock,
     keyring,
     senderHmacSecret,
-    runner: requests.runner,
     incentives,
     ...(guardedReplySender ? { sender: guardedReplySender } : {}),
     contextHeaders:
@@ -1737,6 +1737,7 @@ export function composeReviewsApp(
     setupStatus,
     qaAndAi,
     incentives,
+    incentiveAutomation,
     outboundWebhooks,
     billing,
     getEntitlements,
@@ -2013,6 +2014,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
           core: deps.core,
           cro: deps.cro,
           requests: mailConfigured ? deps.requests : null,
+          incentiveAutomation: deps.incentiveAutomation,
           outboundWebhooks: deps.outboundWebhooks,
           incentives: deps.incentives,
           retailSyndicationDelivery: deps.retailSyndicationDelivery,

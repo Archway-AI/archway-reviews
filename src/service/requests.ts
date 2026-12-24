@@ -14,7 +14,7 @@ import {
   type SuppressionRecord,
   type SuppressionStore,
 } from "@archwayai/sender-port";
-import { PostgresWorkflowRunner, type SqlClient } from "@archwayai/workflow-kit";
+import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { invitationDispatch } from "./invitation-dispatch.ts";
 import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.ts";
@@ -33,7 +33,7 @@ import {
 } from "../domain/request.ts";
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction, withTransaction, type Db } from "../store/db.ts";
+import { withTenantTransaction, workflowSqlClient, type Db } from "../store/db.ts";
 import { getProgram } from "../store/incentives.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
@@ -294,21 +294,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
   };
   const sender = new UnifiedSenderService(senderOptions);
 
-  const workflowSql: SqlClient = {
-    async query<R extends Record<string, unknown> = Record<string, unknown>>(
-      sql: string,
-      params?: readonly unknown[],
-    ) {
-      return withTransaction(pool, async (db) => {
-        await db.query("select set_config('app.workflow_worker', 'true', true)");
-        const res = await db.query<R>(sql, params ? [...params] : undefined);
-        return { rows: res.rows, rowCount: res.rowCount };
-      });
-    },
-  };
-
   const runner = new PostgresWorkflowRunner({
-    sql: workflowSql,
+    sql: workflowSqlClient(pool),
     now: () => clock.now(),
     leaseRenewalIntervalMs: 0,
   });

@@ -189,7 +189,10 @@ async function assertMediaUploadAllowed(
     [claims.tenantId, reviewId, claims.orderId],
   );
   if (!owner.rows[0]) throw new ReviewError("not_found");
-  if (owner.rows[0].state !== "pending") throw new ReviewError("illegal_transition");
+  // A review that auto_publish_clean published still takes the buyer's photo. The media is stored
+  // pending, and the moderation queue holds the review until someone decides on it.
+  const { state } = owner.rows[0];
+  if (state !== "pending" && state !== "published") throw new ReviewError("illegal_transition");
 
   const images = await countMediaForReview(db, claims.tenantId, reviewId, "image");
   const videos = await countMediaForReview(db, claims.tenantId, reviewId, "video");

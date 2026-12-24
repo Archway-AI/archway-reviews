@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { CaptureMailProvider, type MailProviderSendPayload } from "@archwayai/sender-port";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { DEFAULT_PUBLISH_POLICY } from "../../src/domain/policy.ts";
 import { couponEmail, rewardSummary } from "../../src/domain/incentive-program.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -13,6 +14,7 @@ import {
   type CouponProvider,
 } from "../../src/service/incentives.ts";
 import { createRequestService } from "../../src/service/requests.ts";
+import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { createReviewCore, type ReviewCore } from "../../src/service/review-core.ts";
 import { insertSanitizedMedia } from "../../src/store/requests.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
@@ -170,7 +172,6 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
       clock,
       keyring,
       senderHmacSecret: SENDER_SECRET,
-      runner: requests.runner,
       incentives,
       sender: requests.sender,
     });
@@ -222,7 +223,10 @@ describe("W0-A automatic incentive coupons (rating-blind, idempotent, fail-open)
 
     const couponMails = (email: string) =>
       capture.payloads.filter((p) => p.toEmail === email && p.subject.includes("coupon"));
-    const drain = () => requests.processDueJobs("w");
+    const drain = async () => {
+      await requests.processDueJobs("w");
+      await automationRef.current!.processDueJobs("w");
+    };
     return {
       tenantId,
       core,
@@ -377,7 +381,7 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
   });
   afterAll(() => db.drop());
 
-  it("submits through the emailed link, waits for the photo upload, then issues and emails", async () => {
+  async function emailedBuyer(shop: string, options: { readonly autoPublishClean?: boolean } = {}) {
     const secret32 = () => randomBytes(32).toString("base64");
     const capture = new BodyCapture();
     const coupons = createMemoryCouponProvider();
@@ -394,7 +398,7 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
       clock,
       { mailProvider: capture, couponProvider: coupons },
     );
-    const tenant = await app.core.createTenant({ host: "shopify", shopKey: "e2e.myshopify.com" });
+    const tenant = await app.core.createTenant({ host: "shopify", shopKey: `${shop}.myshopify.com` });
     const tenantId = tenant.id;
     await app.billing.recordSubscriptionUpdate(tenantId, { planTier: "growth", status: "active" });
     const proposal = {
@@ -422,6 +426,13 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
       lead,
     );
     await app.incentives.upsertProgram(tenantId, { ...PROGRAM, requireMedia: true }, lead);
+    if (options.autoPublishClean) {
+      await app.core.publishPolicy(
+        tenantId,
+        { ...DEFAULT_PUBLISH_POLICY, auto_publish_clean: true },
+        lead,
+      );
+    }
 
     await app.requests.recordOrderCreated(tenantId, {
       orderId: "ord-e2e",
@@ -437,21 +448,119 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
     await app.requests.processDueJobs("w");
     const token = /\/v1\/collect\/([^"]+)"/.exec(capture.payloads[0]!.html)?.[1];
     expect(token).toBeTruthy();
+    return { app, capture, coupons, tenantId, token: token! };
+  }
 
-    const { reviewId } = await app.collection.submitByToken(token!, {
+  it("submits through the emailed link, waits for the photo upload, then issues and emails", async () => {
+    const { app, capture, coupons, token } = await emailedBuyer("e2e");
+    const { reviewId } = await app.collection.submitByToken(token, {
       productId: "prod-e2e",
       rating: 1,
       body: "Arrived cracked.",
     });
     await app.requests.processDueJobs("w");
+    await app.incentiveAutomation.processDueJobs("w");
     expect(coupons.issued).toHaveLength(0);
 
-    await app.collection.uploadMediaByToken(token!, reviewId, minimalPng());
+    await app.collection.uploadMediaByToken(token, reviewId, minimalPng());
     await app.requests.processDueJobs("w");
+    await app.incentiveAutomation.processDueJobs("w");
     expect(coupons.issued).toHaveLength(1);
     const coupon = capture.payloads.filter((p) => p.subject.includes("coupon"));
     expect(coupon).toHaveLength(1);
     expect(coupon[0]!.toEmail).toBe("e2e@example.com");
     expect(coupon[0]!.text).toContain(coupons.issued[0]!.code);
+  });
+
+  it("auto_publish_clean publishes first, then takes the photo, issues and emails", async () => {
+    const { app, capture, coupons, tenantId, token } = await emailedBuyer("e2e-auto", {
+      autoPublishClean: true,
+    });
+    const { reviewId } = await app.collection.submitByToken(token, {
+      productId: "prod-e2e",
+      rating: 2,
+      body: "The handle chipped in the dishwasher.",
+    });
+    const state = async () =>
+      (
+        await db.pool.query<{ state: string }>("select state::text from review where id = $1", [
+          reviewId,
+        ])
+      ).rows[0]!.state;
+    expect(await state()).toBe("published");
+    await app.requests.processDueJobs("w");
+    await app.incentiveAutomation.processDueJobs("w");
+    expect(coupons.issued).toHaveLength(0);
+
+    await app.collection.uploadMediaByToken(token, reviewId, minimalPng());
+    await app.requests.processDueJobs("w");
+    await app.incentiveAutomation.processDueJobs("w");
+    expect(coupons.issued).toHaveLength(1);
+    const coupon = capture.payloads.filter((p) => p.subject.includes("coupon"));
+    expect(coupon).toHaveLength(1);
+    expect(coupon[0]!.toEmail).toBe("e2e@example.com");
+    expect(coupon[0]!.text).toContain(coupons.issued[0]!.code);
+
+    // The photo waits for a moderator and the review stays live meanwhile.
+    expect(await state()).toBe("published");
+    const media = await db.pool.query<{ status: string }>(
+      "select status from review_media where review_id = $1",
+      [reviewId],
+    );
+    expect(media.rows).toEqual([{ status: "pending" }]);
+    const queue = await app.core.moderationQueue(tenantId);
+    expect(queue.map((item) => item.review.id)).toContain(reviewId);
+  });
+
+  it("issues the coupon on a worker tick when no mail provider is configured", async () => {
+    const coupons = createMemoryCouponProvider();
+    const app = composeReviewsApp(
+      db.pool,
+      parseRuntimeConfig({
+        DATABASE_URL: "postgresql://localhost/reviews",
+        APP_BASE_URL: "https://reviews.example.org",
+        KEYRING_JSON: JSON.stringify({ k1: Buffer.alloc(32, 7).toString("base64") }),
+        KEYRING_PRIMARY_KEY_ID: "k1",
+        CHECKOUT_SIGNING_SECRET: randomBytes(32).toString("base64"),
+        SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
+      }),
+      clock,
+      { couponProvider: coupons },
+    );
+    const { id: tenantId } = await app.core.createTenant({
+      host: "shopify",
+      shopKey: "no-mail.myshopify.com",
+    });
+    await app.billing.recordSubscriptionUpdate(tenantId, { planTier: "growth", status: "active" });
+    await app.incentives.upsertProgram(tenantId, PROGRAM, lead);
+    const { reviewId } = await app.core.submitReview(
+      tenantId,
+      reviewInput({
+        subject: { kind: "product", productId: "prod-no-mail" },
+        content: { body: "It is a mug and it holds tea.", rating: 3 },
+        author: { customerId: "cust-no-mail", displayName: "Buyer" },
+        order: { orderId: "ord-no-mail", lineItemId: "li-no-mail" },
+        verification: { status: "verified_buyer", method: "signed_link" },
+      }),
+    );
+
+    // The runtime hands the worker no request service when mail is unconfigured.
+    const worker = createReviewsWorkerRunner({
+      pool: db.pool,
+      clock,
+      core: { sweepDeadlines: async () => [] },
+      cro: { refreshDailyRollups: async () => ({ upsertedRows: 0 }) },
+      requests: null,
+      incentiveAutomation: app.incentiveAutomation,
+    });
+    expect(await worker.runTick()).toMatchObject({ incentivesProcessed: 1, errors: 0 });
+    expect(coupons.issued).toHaveLength(1);
+    const { rows } = await withTenantTransaction(db.pool, tenantId, (tx) =>
+      tx.query<{ state: string; emailed_at: Date | null }>(
+        "select state, emailed_at from incentive_issuance where tenant_id = $1 and review_id = $2",
+        [tenantId, reviewId],
+      ),
+    );
+    expect(rows).toEqual([{ state: "issued", emailed_at: null }]);
   });
 });

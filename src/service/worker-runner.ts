@@ -4,7 +4,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { clearExpiredRecipientEmails } from "../store/requests.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
-import type { IncentiveService } from "./incentives.ts";
+import type { IncentiveAutomation, IncentiveService } from "./incentives.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
 import type { RetailSyndicationDeliveryService } from "./retail-syndication-delivery.ts";
@@ -17,6 +17,7 @@ export interface WorkerTickSummary {
   deadlinesPublished: number;
   moderationAlertsTriggered?: number;
   requestsProcessed: number;
+  incentivesProcessed?: number;
   croRollupRows: number;
   outboundWebhooksAttempted?: number;
   retailSyndicationClaimed?: number;
@@ -31,6 +32,7 @@ type Stage =
   | "deadlines"
   | "moderationAlerts"
   | "requests"
+  | "incentiveIssuance"
   | "cro"
   | "ratingSync"
   | "erasure"
@@ -58,6 +60,8 @@ export interface ReviewsWorkerDeps {
     >;
   readonly cro: Pick<CheckoutCroService, "refreshDailyRollups">;
   readonly requests: Pick<RequestService, "processDueJobs"> | null;
+  /** Issues incentive coupons. Drained every tick, so coupons issue even with no mail provider. */
+  readonly incentiveAutomation?: Pick<IncentiveAutomation, "processDueJobs">;
   readonly ratingSync?: Pick<RatingSyncService, "drainOutbox">;
   /**
    * Deletes the host grant of a tenant waiting for `shop/redact`. True once no pre-redaction
@@ -159,6 +163,13 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       summary.requestsProcessed =
         (await attempt("requests", () => requests.processDueJobs(workerId, REQUESTS_PER_TICK))) ??
         0;
+    const { incentiveAutomation } = deps;
+    if (incentiveAutomation) {
+      const issued = await attempt("incentiveIssuance", () =>
+        incentiveAutomation.processDueJobs(workerId, REQUESTS_PER_TICK),
+      );
+      if (issued) summary.incentivesProcessed = issued;
+    }
 
     const page = await attempt("tenants", () =>
       deps.pool.query<{

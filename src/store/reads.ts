@@ -59,11 +59,14 @@ const QUEUE_SELECT = `
   ) md on true
   left join review_revision pub on pub.review_id = r.id and pub.n = r.published_revision`;
 
-// Waiting for a decision: a pending review, or a published review with an edit nobody has rejected.
+// Waiting for a decision: a pending review, a published review with an edit nobody has rejected,
+// or a published review with media nobody has moderated yet.
 export const AWAITING = `(r.state = 'pending' or (r.state = 'published'
     and r.current_revision > r.published_revision
     and not exists (select 1 from decision d where d.review_id = r.id
-      and d.revision_n = r.current_revision and d.scope = 'revision' and d.action = 'reject')))`;
+      and d.revision_n = r.current_revision and d.scope = 'revision' and d.action = 'reject'))
+  or (r.state = 'published' and exists (select 1 from review_media pm
+    where pm.tenant_id = r.tenant_id and pm.review_id = r.id and pm.status = 'pending')))`;
 
 export async function queueRows(
   db: Pick<Db, "query">,
