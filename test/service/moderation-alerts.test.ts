@@ -570,6 +570,70 @@ describe("moderation alerts", () => {
     });
   });
 
+  it("keeps a text alert inactive, and fires no flag alert, once only a photo waits", async () => {
+    const id = await tenant();
+    const { reviewId } = await submit(id, "flagged");
+    w.clock.advance(48 * HOUR);
+    expect(kindsOf(await deps.core.sweepModerationAlerts(id), reviewId)).toEqual(["decision_sla"]);
+    await w.decide(id, reviewId, { action: "publish" }, lead, "cmd-text-then-photo");
+    await withTenantTransaction(w.pool, id, (db) =>
+      insertSanitizedMedia(db, {
+        tenantId: id,
+        reviewId,
+        storageKey: `text-then-photo-${reviewId}`,
+        mimeType: "image/png",
+        byteLength: 1,
+        sha256: "0".repeat(64),
+        width: 1,
+        height: 1,
+        now: w.clock.now(),
+      }),
+    );
+
+    expect(await deps.core.listModerationAlerts(id, { activeOnly: true })).toEqual([]);
+    expect((await deps.setupStatus.setupStatus(id)).counts).toMatchObject({
+      pendingModeration: 1,
+      activeAlerts: 0,
+    });
+    w.clock.advance(3 * DAY);
+    expect(kindsOf(await deps.core.sweepModerationAlerts(id), reviewId)).not.toContain(
+      "flagged_day_3",
+    );
+  });
+
+  it("shows the live text, not a rejected edit, when only a photo waits", async () => {
+    const id = await tenant();
+    const { reviewId } = await submit(id, "clean");
+    await w.decide(id, reviewId, { action: "publish" }, lead, "cmd-live-1");
+    await deps.core.submitRevision(id, reviewId, { body: "An edit nobody wants.", rating: 3 });
+    await w.decide(
+      id,
+      reviewId,
+      { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "edit" } },
+      lead,
+      "cmd-live-2",
+    );
+    await withTenantTransaction(w.pool, id, (db) =>
+      insertSanitizedMedia(db, {
+        tenantId: id,
+        reviewId,
+        storageKey: `live-text-${reviewId}`,
+        mimeType: "image/png",
+        byteLength: 1,
+        sha256: "0".repeat(64),
+        width: 1,
+        height: 1,
+        now: w.clock.now(),
+      }),
+    );
+
+    const [item] = await deps.core.moderationQueue(id);
+    expect(item?.review.id).toBe(reviewId);
+    expect(item?.review.pending.n).toBe(1);
+    expect(item?.published?.n).toBe(1);
+    expect(item?.review.pending.body).toBe(item?.published?.body);
+  });
+
   it("stays silent once the waiting revision is decided", async () => {
     const id = await tenant();
     const published = await submit(id, "clean");
