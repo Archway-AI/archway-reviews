@@ -193,7 +193,7 @@ export function BlindQueueList(props: {
                         >
                           Preview media
                         </Button>
-                        {media.status === "pending" ? (
+                        {media.status === "pending" && review.state === "published" ? (
                           <Button
                             size="sm"
                             variant="primary"
@@ -819,8 +819,10 @@ export function QueueTab() {
   const [bulkOutcome, setBulkOutcome] = useState<BulkOutcome | null>(null);
   const [bulkIds, setBulkIds] = useState<ReadonlySet<string>>(new Set());
   const shown = queueData === null ? [] : withPinned(queueData, pinned);
+  // Only rows with text to decide can join a bulk decision.
+  const decidable = shown.filter((item) => !awaitsOnlyMedia(item));
   // Rows that left the queue drop out of the selection; each keeps the revision its row shows.
-  const selectedItems = shown.filter((item) => selected.has(canonicalId(item.review.id)));
+  const selectedItems = decidable.filter((item) => selected.has(canonicalId(item.review.id)));
   const selectedIds = selectedItems.map((item) => canonicalId(item.review.id));
   const toggleSelected = (item: ModerationItem) => {
     const id = canonicalId(item.review.id);
@@ -834,7 +836,6 @@ export function QueueTab() {
     }
   };
   const selectAll = (all: boolean) => {
-    const decidable = shown.filter((item) => !awaitsOnlyMedia(item));
     const ids = all
       ? decidable.slice(0, MAX_BULK_SELECTION).map((i) => canonicalId(i.review.id))
       : [];
@@ -935,10 +936,10 @@ export function QueueTab() {
         <ResourceView resource={queue} label="the review queue">
           {() => (
             <>
-              {shown.length > 0 ? (
+              {decidable.length > 0 ? (
                 <BulkBar
                   selected={selectedItems.length}
-                  onPage={shown.length}
+                  onPage={decidable.length}
                   capped={capped}
                   pending={bulk.pending}
                   disabled={bulk.blocked}
