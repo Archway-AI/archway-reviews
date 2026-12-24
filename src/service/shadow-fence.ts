@@ -4,6 +4,7 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { isRecord } from "../domain/policy.ts";
 import { cancelBody, readBoundedJson } from "./bounded-response.ts";
 import type { CouponProvider } from "./incentives.ts";
+import type { PinnedHttpsTransport } from "./pinned-https.ts";
 import type { RatingSyncServiceDeps } from "./rating-sync.ts";
 import type { SyndicationHttpTransport } from "./retail-syndication-delivery.ts";
 import type { WebhookTransport } from "./webhooks-and-billing.ts";
@@ -270,6 +271,29 @@ export function createShadowWebhookTransport(options: ShadowSinkOptions = {}): W
         topic: request.headers["x-archway-topic"] ?? null,
         eventId: request.headers["x-archway-event-id"] ?? null,
         bodyBytes: Buffer.byteLength(request.body, "utf8"),
+      },
+    });
+    return { status: 200 };
+  };
+}
+
+/**
+ * Shadow-fenced transport for ecosystem integrations (Klaviyo, helpdesks, loyalty). Records only
+ * where the call would go and how big it is: never a header, the body or a credential.
+ */
+export function createShadowIntegrationTransport(
+  options: ShadowSinkOptions = {},
+): PinnedHttpsTransport {
+  return async (request) => {
+    const method = request.method ?? "POST";
+    await recordShadowAction({
+      ...options,
+      action: "ecosystem_integration",
+      payload: {
+        // Origin and path only: a merchant endpoint may carry a token in its query string.
+        intendedUrl: `${request.url.origin}${request.url.pathname}`,
+        method,
+        bodyBytes: method === "POST" ? Buffer.byteLength(request.body, "utf8") : 0,
       },
     });
     return { status: 200 };

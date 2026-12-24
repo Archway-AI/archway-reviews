@@ -14,6 +14,9 @@ begin
   -- and its append-only history, the versioned policies and profile, the erasure tombstones, the
   -- provider video cleanup queue and the affiliation record. The revokes repair a database that
   -- had a blanket grant.
+  -- The 0039 ecosystem tables (integration_connector, integration_delivery and
+  -- shopify_flow_action_run) keep delete on purpose: Studio removes a connector, a failed Flow
+  -- action releases its claim, and shop/redact clears all three.
   for t in
     select tablename from pg_tables
     where schemaname = 'public'

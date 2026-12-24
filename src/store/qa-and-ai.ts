@@ -7,6 +7,7 @@ import {
   type SummaryOutput,
 } from "../domain/qa-and-ai.ts";
 import { requiredRow, type Db } from "./db.ts";
+import { scrubDeliveriesForErasure } from "./ecosystem-integrations.ts";
 
 interface Question {
   id: string;
@@ -260,13 +261,19 @@ export async function emailKeys(db: Db, tenant: string) {
   ).rows;
 }
 
-export async function eraseQuestions(db: Db, tenant: string, hashes: string[]) {
-  const result = await db.query(
+/**
+ * Erases the questions asked from these addresses, and in the same transaction stops every
+ * integration delivery about them, so a sealed asker address never outlives the erasure.
+ */
+export async function eraseQuestions(db: Db, tenant: string, hashes: string[], now: Date) {
+  const result = await db.query<{ id: string }>(
     `update product_question set state = 'erased', body = '[erased]',
      author_display_name = null, author_email_key_id = null, author_email_hmac = null, published_at = null
-     where tenant_id = $1 and author_email_hmac = any($2::text[])`,
+     where tenant_id = $1 and author_email_hmac = any($2::text[])
+     returning id`,
     [tenant, hashes],
   );
+  await scrubDeliveriesForErasure(db, tenant, { questionIds: result.rows.map((r) => r.id) }, now);
   return result.rowCount ?? 0;
 }
 

@@ -80,7 +80,8 @@ create table public.shopify_flow_action_run (
   action_run_id text not null check (length(action_run_id) between 1 and 200),
   handle text not null
     check (handle in ('send-review-request', 'issue-review-incentive', 'refresh-ai-summary')),
-  status text not null check (status in ('completed', 'accepted', 'rejected')),
+  -- 'running' marks a claimed run whose action has not finished yet.
+  status text not null check (status in ('running', 'completed', 'accepted', 'rejected')),
   result_json jsonb not null default '{}'::jsonb,
   created_at timestamptz not null,
   primary key (tenant_id, action_run_id)

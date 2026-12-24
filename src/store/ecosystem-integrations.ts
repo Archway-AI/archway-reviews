@@ -418,7 +418,11 @@ export async function deleteTenantIntegrations(db: Db, tenantId: string): Promis
 
 export type FlowActionHandle =
   "send-review-request" | "issue-review-incentive" | "refresh-ai-summary";
-export type FlowActionRunStatus = "completed" | "accepted" | "rejected";
+export type FlowActionRunStatus = "running" | "completed" | "accepted" | "rejected";
+export type FinishedFlowActionRunStatus = Exclude<FlowActionRunStatus, "running">;
+
+/** A `running` claim older than this is treated as a crashed run and may be claimed again. */
+export const FLOW_ACTION_RUN_STALE_MS = 5 * 60_000;
 
 export interface FlowActionRun {
   readonly actionRunId: string;
@@ -432,8 +436,9 @@ const RUN_FIELDS = `action_run_id as "actionRunId", handle, status, result_json 
   created_at as "createdAt"`;
 
 /**
- * Claims a Flow action run id. Returns null when the run is new (the caller runs the action and
- * then calls `finishFlowActionRun`), or the stored run when Flow retried one already seen.
+ * Claims a Flow action run id. Returns null when the run is new, or when a `running` claim is older
+ * than `FLOW_ACTION_RUN_STALE_MS`; the caller then runs the action and calls `finishFlowActionRun`.
+ * Otherwise returns the stored run, which may still be `running`.
  */
 export async function claimFlowActionRun(
   db: Db,
@@ -444,11 +449,19 @@ export async function claimFlowActionRun(
 ): Promise<FlowActionRun | null> {
   const inserted = await db.query(
     `insert into shopify_flow_action_run (tenant_id, action_run_id, handle, status, created_at)
-     values ($1, $2, $3, 'accepted', $4)
+     values ($1, $2, $3, 'running', $4)
      on conflict (tenant_id, action_run_id) do nothing`,
     [tenantId, actionRunId, handle, now],
   );
   if ((inserted.rowCount ?? 0) === 1) return null;
+  // A run that crashed before it finished would otherwise replay as in progress forever.
+  const reclaimed = await db.query(
+    `update shopify_flow_action_run set created_at = $4
+     where tenant_id = $1 and action_run_id = $2 and handle = $3 and status = 'running'
+       and created_at < $4::timestamptz - make_interval(secs => $5::double precision / 1000)`,
+    [tenantId, actionRunId, handle, now, FLOW_ACTION_RUN_STALE_MS],
+  );
+  if ((reclaimed.rowCount ?? 0) === 1) return null;
   const { rows } = await db.query<FlowActionRun>(
     `select ${RUN_FIELDS} from shopify_flow_action_run
      where tenant_id = $1 and action_run_id = $2`,
@@ -461,13 +474,25 @@ export async function finishFlowActionRun(
   db: Db,
   tenantId: string,
   actionRunId: string,
-  status: FlowActionRunStatus,
+  status: FinishedFlowActionRunStatus,
   result: Readonly<Record<string, unknown>>,
 ): Promise<void> {
   await db.query(
     `update shopify_flow_action_run set status = $3, result_json = $4::jsonb
      where tenant_id = $1 and action_run_id = $2`,
     [tenantId, actionRunId, status, JSON.stringify(result)],
+  );
+}
+
+/** Drops a claim after an unexpected error, so Flow's retry runs the action again. */
+export async function releaseFlowActionRun(
+  db: Db,
+  tenantId: string,
+  actionRunId: string,
+): Promise<void> {
+  await db.query(
+    "delete from shopify_flow_action_run where tenant_id = $1 and action_run_id = $2",
+    [tenantId, actionRunId],
   );
 }
 
