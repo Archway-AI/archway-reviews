@@ -40,7 +40,7 @@ import {
 } from "./customer-account.ts";
 import { createGoogleFeedHandler } from "./google-feed.ts";
 import type { createHostOAuthHandler } from "./host-oauth.ts";
-import { createAdminEmailTemplatesHandler } from "./email-templates.ts";
+import { createAdminEmailTemplatesHandler, type SenderAdapterCheck } from "./email-templates.ts";
 import { createAdminIncentivesHandler } from "./incentives.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
 import { createProductGroupsHandler } from "./product-groups.ts";
@@ -109,6 +109,8 @@ export interface ReviewsAppRouterDeps {
   readonly aiSummarizeProvider?: SummarizeProvider;
   readonly aiDraftProvider?: DraftProvider;
   readonly incentives?: IncentiveService;
+  /** Holds `POST /v1/admin/requests/test-send` to the tenant's `senderAdapter`. */
+  readonly checkTestSendAdapter?: (tenantId: string) => Promise<SenderAdapterCheck>;
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
   readonly getEntitlements?: GetEntitlements;
@@ -421,6 +423,7 @@ export function createReviewsAppHandler(
     ...entitled,
     ...rateLimited,
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
+    ...(deps.checkTestSendAdapter ? { checkSenderAdapter: deps.checkTestSendAdapter } : {}),
   });
   const adminWebhooksAndBilling =
     deps.outboundWebhooks && deps.billing

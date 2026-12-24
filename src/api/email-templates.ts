@@ -16,6 +16,10 @@ import {
 } from "../domain/email-template.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
+import {
+  CampaignsMailSuppressedError,
+  CampaignsWorkspaceNotMappedError,
+} from "../service/mail-providers.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { getProgram } from "../store/incentives.ts";
@@ -35,7 +39,21 @@ export interface EmailTemplatesHandlerDeps {
   readonly getEntitlements?: GetEntitlements;
   readonly sharedRateLimit?: SharedRateLimit;
   readonly publicBaseUrl?: string;
+  /**
+   * Holds a test send to the tenant's `senderAdapter`, as real requests are held. Absent means
+   * every test send goes to `sender`.
+   */
+  readonly checkSenderAdapter?: (tenantId: string) => Promise<SenderAdapterCheck>;
 }
+
+/**
+ * `capture`: the tenant captures mail, so the test send stays local. `mismatch`: the tenant names
+ * another adapter than the configured provider, so the test send is refused.
+ */
+export type SenderAdapterCheck =
+  | { readonly kind: "send" }
+  | { readonly kind: "capture" }
+  | { readonly kind: "mismatch"; readonly provider: string };
 
 interface Rendered {
   readonly email: RenderedEmail;
@@ -90,6 +108,30 @@ function parseItems(raw: unknown, issues: string[]): readonly EmailItem[] | unde
     items.push({ productId, title, imageUrl: image });
   });
   return items;
+}
+
+/** A provider that throws: Campaigns refusals are answers, anything else is an upstream failure. */
+function deliveryErrorResponse(error: unknown, subject: string): Response {
+  if (error instanceof CampaignsMailSuppressedError) {
+    return jsonResponse(200, {
+      sent: false,
+      status: "suppressed",
+      provider: "campaigns",
+      subject,
+      ...(error.reason ? { suppressReason: error.reason } : {}),
+    });
+  }
+  if (error instanceof CampaignsWorkspaceNotMappedError) {
+    return jsonResponse(422, {
+      sent: false,
+      status: "rejected",
+      provider: "campaigns",
+      subject,
+      suppressReason: "workspace_not_mapped",
+    });
+  }
+  console.error("Test send delivery failed");
+  return jsonResponse(502, { error: "mail_delivery_failed" });
 }
 
 export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps) {
@@ -172,19 +214,37 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       if (result instanceof Response) return result;
       const { email, fromName, fromDomain } = result;
       const subject = `[Test] ${email.subject}`;
-      const sent = await deps.sender.send({
-        idempotencyKey: `reviews-test:${tenantId}:${randomUUID()}`,
-        workspaceId: tenantId,
-        tenantKey: tenantId,
-        stream: "transactional",
-        toEmail: to,
-        fromName,
-        fromEmail: `reviews@${fromDomain}`,
-        subject,
-        html: email.html,
-        text: email.text,
-        metadata: { sourceApp: "reviews" },
-      });
+      const adapter = (await deps.checkSenderAdapter?.(tenantId)) ?? { kind: "send" };
+      if (adapter.kind === "capture") {
+        return jsonResponse(200, { sent: true, status: "sent", provider: "capture", subject });
+      }
+      if (adapter.kind === "mismatch") {
+        return jsonResponse(200, {
+          sent: false,
+          status: "rejected",
+          provider: adapter.provider,
+          subject,
+          suppressReason: "sender_adapter_mismatch",
+        });
+      }
+      let sent: Awaited<ReturnType<typeof deps.sender.send>>;
+      try {
+        sent = await deps.sender.send({
+          idempotencyKey: `reviews-test:${tenantId}:${randomUUID()}`,
+          workspaceId: tenantId,
+          tenantKey: tenantId,
+          stream: "transactional",
+          toEmail: to,
+          fromName,
+          fromEmail: `reviews@${fromDomain}`,
+          subject,
+          html: email.html,
+          text: email.text,
+          metadata: { sourceApp: "reviews" },
+        });
+      } catch (error) {
+        return deliveryErrorResponse(error, subject);
+      }
       return jsonResponse(200, {
         sent: sent.ok && (sent.status === "sent" || sent.status === "queued"),
         status: sent.status,

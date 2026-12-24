@@ -23,6 +23,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import pg from "pg";
 import { createReviewsAppHandler, isAdminSurface, type ReviewsAppRouterDeps } from "../api/app.ts";
+import type { SenderAdapterCheck } from "../api/email-templates.ts";
 import { keyedRateLimiterAll, type SharedRateLimit } from "../api/rate-limit.ts";
 import { createAdminAuthenticator, createProtectedResourceHandler } from "../api/auth.ts";
 import {
@@ -1631,6 +1632,16 @@ export function composeReviewsApp(
         },
       }
     : undefined;
+  // A test send is held to the tenant's senderAdapter as real requests are, so a capture tenant
+  // never reaches a live provider. Without a configured provider, requests use a capture provider.
+  const checkTestSendAdapter = async (tenantId: string): Promise<SenderAdapterCheck> => {
+    if (bypassSenderAdapterCheck) return { kind: "send" };
+    const expected = expectedSenderAdapter ?? effectiveMailProvider?.provider ?? "capture";
+    const adapter = await resolveTenantSenderAdapter(pool, tenantId);
+    if (adapter === expected) return { kind: "send" };
+    if (adapter === "capture") return { kind: "capture" };
+    return { kind: "mismatch", provider: expected };
+  };
   const transactionalContextHeaders =
     !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider);
   const incentiveAutomation = createIncentiveAutomation({
@@ -1740,6 +1751,7 @@ export function composeReviewsApp(
     qaAndAi,
     incentives,
     incentiveAutomation,
+    checkTestSendAdapter,
     outboundWebhooks,
     billing,
     getEntitlements,
