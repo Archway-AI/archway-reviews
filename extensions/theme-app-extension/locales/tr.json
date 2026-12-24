@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "Müşteri yorumları",
+    "count": {
+      "one": "{{ count }} yorum",
+      "other": "{{ count }} yorum"
+    },
+    "average": "{{ average }} / 5",
+    "empty": "Henüz yorum yok.",
+    "stars_label": "5 üzerinden {{ rating }} yıldız",
+    "anonymous": "Anonim",
+    "verified_buyer": "Doğrulanmış alıcı",
+    "incentivized": "Teşvikli yorum",
+    "video": "Video",
+    "photo_alt": "Müşteri yorumu fotoğrafı",
+    "histogram": {
+      "heading": "Puan dağılımı",
+      "stars": {
+        "one": "{{ count }} yıldız",
+        "other": "{{ count }} yıldız"
+      }
+    },
+    "ai_summary": {
+      "heading": "Yapay zekâ yorum özeti",
+      "basis": {
+        "one": "{{ count }} yorum · {{ low }}–{{ high }}★",
+        "other": "{{ count }} yorum · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Olumlu temalar",
+      "critical_themes": "Eleştirel temalar",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Alıcı özellikleri",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Sorular ve cevaplar",
+      "merchant": "Satıcı"
+    },
+    "translation": {
+      "translated_from": "{{ language }} dilinden çevrildi",
+      "view_original": "Orijinali göster",
+      "machine_translated": "Yapay zekâ ile makine çevirisi"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ scale }} üzerinden {{ rating }} yıldız",
+    "no_reviews": "Henüz yorum yok"
+  }
+}

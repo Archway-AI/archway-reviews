@@ -125,6 +125,7 @@ import type {
   ModerationItem,
   ModerationMediaView,
 } from "../../../../src/domain/views.ts";
+import type { Locale } from "../../../../src/domain/locales.ts";
 import type { ImportReport } from "../../../../src/service/importers.ts";
 import {
   ADMIN_IMPORT_FORMATS,
@@ -171,6 +172,7 @@ import {
   type CustomQuestionInput,
   type CustomQuestionKind,
   type CustomQuestionPatch,
+  type AdminTranslateReviewResult,
   type FeedTokenRotation,
   type ProfileApplyResult,
   type ReplyResult,
@@ -2134,6 +2136,33 @@ function draftReply(state: State, reviewId: string): AdminAiReplyDraft {
       ? `Hi ${name}, thank you for the honest feedback on the ${product}. We are sorry it fell short and want to make it right. Please write to support@fieldworkgoods.example.com and we will help.`
       : `Hi ${name}, thank you for taking the time to review the ${product}. We are glad it is working well for you.`;
   return { draftBody, lint: lintMerchantReply(draftBody), requiresHumanApproval: true };
+}
+
+/** Sample reviews are written in English, so "English" answers `same_language` and the rest get a labelled stand-in. */
+function translateReview(
+  ctx: Ctx,
+  reviewId: string,
+  targetLang: Locale,
+): AdminTranslateReviewResult {
+  const review = requireDecided(ctx.state, reviewId);
+  if (targetLang === "en")
+    return { reviewId, targetLang, status: "same_language", sourceLang: "en" };
+  return {
+    reviewId,
+    targetLang,
+    status: "translated",
+    cached: false,
+    translation: {
+      revision: review.decided.n,
+      isTranslated: true,
+      translatedFrom: "en",
+      translatedTo: targetLang,
+      title: review.decided.title === null ? null : `[${targetLang}] ${review.decided.title}`,
+      body: `[${targetLang}] ${review.decided.body}`,
+      provider: "sample-translation-model",
+      createdAt: ctx.now(),
+    },
+  };
 }
 
 function moderateQuestion(
@@ -6425,6 +6454,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async draftAiReply(reviewId) {
       return draftReply(state, reviewId);
+    },
+    async translateReview(reviewId, targetLang) {
+      return translateReview(ctx, reviewId, targetLang);
     },
     async getIncentiveProgram() {
       return out(state.program);

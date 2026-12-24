@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "Recensioni dei clienti",
+    "count": {
+      "one": "{{ count }} recensione",
+      "other": "{{ count }} recensioni"
+    },
+    "average": "{{ average }} su 5",
+    "empty": "Ancora nessuna recensione.",
+    "stars_label": "{{ rating }} stelle su 5",
+    "anonymous": "Anonimo",
+    "verified_buyer": "Acquirente verificato",
+    "incentivized": "Recensione incentivata",
+    "video": "Video",
+    "photo_alt": "Foto della recensione del cliente",
+    "histogram": {
+      "heading": "Distribuzione delle valutazioni",
+      "stars": {
+        "one": "{{ count }} stella",
+        "other": "{{ count }} stelle"
+      }
+    },
+    "ai_summary": {
+      "heading": "Riepilogo delle recensioni generato dall’IA",
+      "basis": {
+        "one": "{{ count }} recensione · {{ low }}–{{ high }}★",
+        "other": "{{ count }} recensioni · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Temi positivi",
+      "critical_themes": "Temi critici",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Caratteristiche degli acquirenti",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Domande e risposte",
+      "merchant": "Venditore"
+    },
+    "translation": {
+      "translated_from": "Tradotto dalla lingua originale: {{ language }}",
+      "view_original": "Mostra originale",
+      "machine_translated": "Tradotto automaticamente dall’IA"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} stelle su {{ scale }}",
+    "no_reviews": "Ancora nessuna recensione"
+  }
+}

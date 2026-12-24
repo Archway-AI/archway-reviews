@@ -1,0 +1,57 @@
+{
+  "reviews": {
+    "heading": "Opinie klientów",
+    "count": {
+      "one": "{{ count }} opinia",
+      "few": "{{ count }} opinie",
+      "many": "{{ count }} opinii",
+      "other": "{{ count }} opinii"
+    },
+    "average": "{{ average }} na 5",
+    "empty": "Brak opinii.",
+    "stars_label": "{{ rating }} na 5 gwiazdek",
+    "anonymous": "Anonim",
+    "verified_buyer": "Zweryfikowany kupujący",
+    "incentivized": "Opinia w zamian za korzyść",
+    "video": "Wideo",
+    "photo_alt": "Zdjęcie z opinii klienta",
+    "histogram": {
+      "heading": "Rozkład ocen",
+      "stars": {
+        "one": "{{ count }} gwiazdka",
+        "few": "{{ count }} gwiazdki",
+        "many": "{{ count }} gwiazdek",
+        "other": "{{ count }} gwiazdki"
+      }
+    },
+    "ai_summary": {
+      "heading": "Podsumowanie opinii wygenerowane przez AI",
+      "basis": {
+        "one": "{{ count }} opinia · {{ low }}–{{ high }}★",
+        "few": "{{ count }} opinie · {{ low }}–{{ high }}★",
+        "many": "{{ count }} opinii · {{ low }}–{{ high }}★",
+        "other": "{{ count }} opinii · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Pozytywne motywy",
+      "critical_themes": "Krytyczne motywy",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Cechy kupujących",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Pytania i odpowiedzi",
+      "merchant": "Sprzedawca"
+    },
+    "translation": {
+      "translated_from": "Przetłumaczono (język oryginału: {{ language }})",
+      "view_original": "Pokaż oryginał",
+      "machine_translated": "Przetłumaczone automatycznie przez AI"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} na {{ scale }} gwiazdek",
+    "no_reviews": "Brak opinii"
+  }
+}

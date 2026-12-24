@@ -5,6 +5,8 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
+import type { TranslationService } from "../service/translation.ts";
+import { localeFromTag } from "../domain/locales.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
   decodePathSegment,
@@ -48,6 +50,8 @@ interface AdminQaAndAiHandlerDeps {
   readonly authenticate: (request: Request) => Promise<AdminAuthContext | null>;
   readonly summarizeProvider?: SummarizeProvider;
   readonly draftProvider?: DraftProvider;
+  /** Present only when an AI provider is configured; the translate route is a 404 otherwise. */
+  readonly translations?: Pick<TranslationService, "translateReview">;
   readonly getEntitlements?: GetEntitlements;
 }
 
@@ -372,6 +376,38 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
             200,
             await qaAndAi.draftReplyForReview(tenantId, id, draftProvider, actor),
           );
+        case "POST ai/reviews/translate": {
+          if (!deps.translations) return notFound();
+          requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
+          const targetLang = localeFromTag((await readJsonBody(request))?.targetLang);
+          if (!targetLang) throw new ReviewError("invalid_command", { field: "targetLang" });
+          const outcome = await deps.translations.translateReview(tenantId, id, targetLang, actor);
+          if (outcome.status === "same_language") {
+            return jsonResponse(200, {
+              reviewId: id,
+              targetLang,
+              status: "same_language",
+              sourceLang: outcome.sourceLang,
+            });
+          }
+          const t = outcome.translation;
+          return jsonResponse(200, {
+            reviewId: id,
+            targetLang,
+            status: "translated",
+            cached: outcome.cached,
+            translation: {
+              revision: t.revision,
+              isTranslated: true,
+              translatedFrom: t.sourceLang,
+              translatedTo: t.targetLang,
+              title: t.title,
+              body: t.body,
+              provider: t.provider,
+              createdAt: t.createdAt.toISOString(),
+            },
+          });
+        }
         default:
           return notFound();
       }

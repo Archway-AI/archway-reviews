@@ -1,0 +1,51 @@
+{
+  "reviews": {
+    "heading": "고객 리뷰",
+    "count": {
+      "one": "리뷰 {{ count }}개",
+      "other": "리뷰 {{ count }}개"
+    },
+    "average": "{{ average }} / 5",
+    "empty": "아직 리뷰가 없습니다.",
+    "stars_label": "5점 만점에 {{ rating }}점",
+    "anonymous": "익명",
+    "verified_buyer": "구매 인증",
+    "incentivized": "혜택을 받고 작성한 리뷰",
+    "video": "동영상",
+    "photo_alt": "고객 리뷰 사진",
+    "histogram": {
+      "heading": "평점 분포",
+      "stars": {
+        "one": "별 {{ count }}개",
+        "other": "별 {{ count }}개"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI 리뷰 요약",
+      "basis": {
+        "one": "리뷰 {{ count }}개 · {{ low }}–{{ high }}★",
+        "other": "리뷰 {{ count }}개 · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "긍정적인 주제",
+      "critical_themes": "부정적인 주제",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "구매자 특성",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "질문과 답변",
+      "merchant": "판매자"
+    },
+    "translation": {
+      "translated_from": "{{ language }}에서 번역됨",
+      "view_original": "원문 보기",
+      "machine_translated": "AI 기계 번역"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ scale }}점 만점에 {{ rating }}점",
+    "no_reviews": "아직 리뷰가 없습니다"
+  }
+}

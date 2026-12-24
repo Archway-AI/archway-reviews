@@ -72,6 +72,9 @@
   {%- assign default_heading = 'reviews.heading' | t -%}
   {%- assign heading = block.settings.heading | default: default_heading -%}
   {%- assign design_note = 'design_mode.reviews' | t -%}
+  {%- comment -%}The section speaks the storefront locale. Arabic and Hebrew lay out right-to-left.{%- endcomment -%}
+  {%- assign ui_primary = request.locale.iso_code | split: "-" | first | downcase -%}
+  {%- capture ui_attrs -%}lang="{{ request.locale.iso_code | escape }}"{% if ui_primary == 'ar' or ui_primary == 'he' %} dir="rtl"{% endif -%}{%- endcapture -%}
 
   <archway-reviews
     product-id="{{ product.id | escape }}"
@@ -96,6 +99,7 @@
     data-layout="{{ layout | escape }}"
     data-star-style="{{ star_style | escape }}"
     data-color-scheme="{{ color_scheme | escape }}"
+    {{ ui_attrs }}
     style="{{ theme_style | strip }}{% if block.settings.star_color != blank and block.settings.star_color.alpha != 0 %}--archway-star-color: {{ block.settings.star_color | escape }};{% endif %}{% if block.settings.accent_color != blank and block.settings.accent_color.alpha != 0 %}--archway-accent-color: {{ block.settings.accent_color | escape }};{% endif %}"
   >
     <h2 class="archway-reviews-heading">{{ heading | escape }}</h2>
@@ -217,6 +221,21 @@
     <div class="archway-review-list">
     {% for rev in payload.reviews %}
       {%- assign rating_int = rev.rating | default: 0 | plus: 0 | round | at_least: 1 | at_most: 5 -%}
+      {%- assign tl_text_attrs = '' -%}
+      {%- if rev.isTranslated -%}
+        {%- comment -%}Machine-translated review: title and body hold the translation (FTC 16 CFR 465 disclosure below).{%- endcomment -%}
+        {%- assign tl_to = rev.translatedTo | default: request.locale.iso_code -%}
+        {%- assign tl_to_primary = tl_to | split: "-" | first | downcase -%}
+        {%- capture tl_text_attrs %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% endcapture -%}
+        {%- assign tl_from_primary = rev.translatedFrom | split: "-" | first | downcase -%}
+        {%- capture tl_orig_attrs %} lang="{{ rev.translatedFrom | escape }}"{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% endif %}{% endcapture -%}
+        {%- assign tl_from_locale = shop.published_locales | where: 'iso_code', rev.translatedFrom | first -%}
+        {%- if tl_from_locale.name != blank -%}
+          {%- assign tl_from_name = tl_from_locale.name -%}
+        {%- else -%}
+          {%- assign tl_from_name = rev.translatedFrom | slice: 0, 8 | url_encode | upcase -%}
+        {%- endif -%}
+      {%- endif -%}
       <article id="review-{{ rev.id | escape }}" class="archway-review-card">
         <header>
           <span class="archway-review-rating archway-review-stars archway-stars" role="img" aria-label="{{ 'reviews.stars_label' | t: rating: rating_int }}">
@@ -230,8 +249,20 @@
           {% if rev.incentiveDisclosed %}<span class="archway-incentive">{{ 'reviews.incentivized' | t }}</span>{% endif %}
           {% if rev.submittedAt != blank %}<time class="archway-reviews-date" datetime="{{ rev.submittedAt | escape }}">{{ rev.submittedAt | slice: 0, 10 | escape }}</time>{% endif %}
         </header>
-        {% if rev.title %}<h3>{{ rev.title | escape }}</h3>{% endif %}
-        <p>{{ rev.body | escape }}</p>
+        {% if rev.title %}<h3{{ tl_text_attrs }}>{{ rev.title | escape }}</h3>{% endif %}
+        <p{{ tl_text_attrs }}>{{ rev.body | escape }}</p>
+        {% if rev.isTranslated %}
+          <p class="archway-review-translation" data-translated-from="{{ rev.translatedFrom | escape }}">{{ 'reviews.translation.translated_from' | t: language: tl_from_name }} · {{ 'reviews.translation.machine_translated' | t }}</p>
+          {% if rev.originalBody != blank %}
+            <details class="archway-review-original">
+              <summary>{{ 'reviews.translation.view_original' | t }}</summary>
+              <div{{ tl_orig_attrs }}>
+                {% if rev.originalTitle != blank %}<h3>{{ rev.originalTitle | escape }}</h3>{% endif %}
+                <p>{{ rev.originalBody | escape }}</p>
+              </div>
+            </details>
+          {% endif %}
+        {% endif %}
         {% if show_photos %}
         {% for media in rev.media %}
           {% assign media_src = '' %}
@@ -323,16 +354,27 @@
       {%- for rev in payload.reviews -%}
         {%- if ld_count >= 10 -%}{%- break -%}{%- endif -%}
         {%- if rev.subjectKind == 'store' -%}{%- continue -%}{%- endif -%}
+        {%- comment -%}Never publish machine text as the reviewer's words: translated reviews use the original, or are skipped.{%- endcomment -%}
+        {%- if rev.isTranslated and rev.originalBody == blank -%}{%- continue -%}{%- endif -%}
         {%- assign ld_rating = rev.rating | default: 0 | plus: 0 | round | at_least: 1 | at_most: 5 -%}
-        {%- capture disclosed_body -%}
-          {% if rev.insiderLabel %}[Disclosure: {{ rev.insiderLabel }}] {% endif %}{% if rev.incentiveDisclosed %}[Incentivized review] {% endif %}{{ rev.body }}
+        {%- assign ld_title = rev.title -%}
+        {%- capture disclosed_prefix -%}
+          {% if rev.insiderLabel %}[Disclosure: {{ rev.insiderLabel }}] {% endif %}{% if rev.incentiveDisclosed %}[Incentivized review] {% endif %}
         {%- endcapture -%}
+        {%- capture ld_body -%}
+          {{ rev.body }}
+        {%- endcapture -%}
+        {%- if rev.isTranslated -%}
+          {%- assign ld_title = rev.originalTitle -%}
+          {%- assign ld_body = rev.originalBody -%}
+        {%- endif -%}
+        {%- assign disclosed_body = disclosed_prefix | append: ld_body -%}
         {%- if ld_count > 0 -%},{%- endif -%}
         {
           "@type": "Review",
           "author": { "@type": "Person", "name": {{ rev.authorName | strip | default: 'Anonymous' | json | replace: '<', json_lt | replace: '>', json_gt }} },
           "datePublished": {{ rev.submittedAt | slice: 0, 10 | json | replace: '<', json_lt | replace: '>', json_gt }},
-          {% if rev.title != blank %}"name": {{ rev.title | json | replace: '<', json_lt | replace: '>', json_gt }},{% endif %}
+          {% if ld_title != blank %}"name": {{ ld_title | json | replace: '<', json_lt | replace: '>', json_gt }},{% endif %}
           "reviewBody": {{ disclosed_body | json | replace: '<', json_lt | replace: '>', json_gt }},
           "reviewRating": {
             "@type": "Rating",

@@ -16,6 +16,7 @@ import {
 } from "../domain/email-template.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
+import type { Locale } from "../domain/locales.ts";
 import {
   MAX_IMAGES_PER_REVIEW,
   MAX_VIDEOS_PER_REVIEW,
@@ -76,6 +77,8 @@ export interface CollectionFormView {
   /** The reward needs a photo or video. False whenever no reward is offered. */
   readonly incentiveRequiresMedia: boolean;
   readonly allowVideo: boolean;
+  /** The tenant's `widgets.defaultLocale`; absent means English. */
+  readonly defaultLocale?: Locale;
   readonly items: readonly CollectionFormItem[];
   /** Enabled custom questions in display order, each with the order's products it is asked on. */
   readonly questions: readonly CollectionFormQuestion[];
@@ -91,6 +94,8 @@ export interface CollectionSubmitInput {
   readonly authorDisplayName?: string;
   /** Answers by attribute key. Absent leaves the review's answers alone and skips validation. */
   readonly customAnswers?: Readonly<Record<string, unknown>>;
+  /** The review text's language as the client sent it, already normalized (2-letter code). */
+  readonly language?: string;
 }
 
 type UploadedMedia = {
@@ -491,17 +496,19 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
 
     async loadFormByToken(token) {
       const { tenantId, orderId } = verifyToken(token);
-      const { order, policy, program, reviewed, questions } = await withTenantTransaction(
+      const { order, policy, defaultLocale, program, reviewed, questions } = await withTenantTransaction(
         pool,
         tenantId,
         async (db) => {
           const live = await readLiveOrder(db, tenantId, orderId);
+          const profile = (await activeProfileRevision(db, tenantId))?.profile;
           return {
             order: live,
             policy:
               (await activeRequestPolicy(db, tenantId))?.config ??
-              (await activeProfileRevision(db, tenantId))?.profile.requestPolicy ??
+              profile?.requestPolicy ??
               DEFAULT_REQUEST_POLICY,
+            defaultLocale: profile?.widgets.defaultLocale,
             program: await getProgram(db, tenantId),
             reviewed: await findReviewsByOrderAndProducts(
               db,
@@ -527,6 +534,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
         incentiveDisclosure: incentive?.disclosureText ?? null,
         incentiveRequiresMedia: incentive?.requireMedia ?? false,
         allowVideo: allowsCapability(entitlements, "videoReviews"),
+        ...(defaultLocale ? { defaultLocale } : {}),
         items: order.items.map((item: OrderLineItemMeta) => ({
           lineItemId: item.lineItemId,
           productId: item.productId,
@@ -635,6 +643,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
                 orderId: context.order.orderId,
                 lineItemId: context.matchedItem.lineItemId,
               },
+              ...(input.language ? { language: input.language } : {}),
               source: "request_email",
               collectionMethod: "post_fulfillment",
               verification: {
@@ -701,6 +710,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
             ...(input.authorDisplayName ? { displayName: input.authorDisplayName } : {}),
             ...(input.email ? { email: input.email } : {}),
           },
+          ...(input.language ? { language: input.language } : {}),
           source: "onsite",
           collectionMethod: "unsolicited",
           verification: { status: "unverified", method: "none" },

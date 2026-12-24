@@ -1,0 +1,57 @@
+{
+  "reviews": {
+    "heading": "ביקורות לקוחות",
+    "count": {
+      "one": "ביקורת אחת",
+      "two": "{{ count }} ביקורות",
+      "many": "{{ count }} ביקורות",
+      "other": "{{ count }} ביקורות"
+    },
+    "average": "{{ average }} מתוך 5",
+    "empty": "אין ביקורות עדיין.",
+    "stars_label": "{{ rating }} מתוך 5 כוכבים",
+    "anonymous": "אנונימי",
+    "verified_buyer": "קונה מאומת",
+    "incentivized": "ביקורת בתמורה להטבה",
+    "video": "וידאו",
+    "photo_alt": "תמונה מביקורת של לקוח",
+    "histogram": {
+      "heading": "התפלגות הדירוגים",
+      "stars": {
+        "one": "כוכב אחד",
+        "two": "שני כוכבים",
+        "many": "{{ count }} כוכבים",
+        "other": "{{ count }} כוכבים"
+      }
+    },
+    "ai_summary": {
+      "heading": "סיכום ביקורות באמצעות בינה מלאכותית",
+      "basis": {
+        "one": "ביקורת אחת · {{ low }}–{{ high }}★",
+        "two": "{{ count }} ביקורות · {{ low }}–{{ high }}★",
+        "many": "{{ count }} ביקורות · {{ low }}–{{ high }}★",
+        "other": "{{ count }} ביקורות · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "נושאים חיוביים",
+      "critical_themes": "נושאים ביקורתיים",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "מאפייני קונים",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "שאלות ותשובות",
+      "merchant": "מוכר"
+    },
+    "translation": {
+      "translated_from": "תורגם מ־{{ language }}",
+      "view_original": "הצגת המקור",
+      "machine_translated": "תרגום מכונה באמצעות בינה מלאכותית"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} מתוך {{ scale }} כוכבים",
+    "no_reviews": "אין ביקורות עדיין"
+  }
+}

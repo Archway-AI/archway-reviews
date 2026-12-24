@@ -14,6 +14,8 @@ export interface PublicRow {
   readonly affiliation: "none" | "employee" | "affiliated";
   readonly incentive: { disclosed?: boolean };
   readonly language: string | null;
+  /** The published revision; a cached translation is keyed by it. */
+  readonly revision: number;
   readonly submittedAt: Date;
 }
 
@@ -45,7 +47,7 @@ export interface PublicRowWithExtras extends PublicRow {
 const REVIEW_COLUMNS = `r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
   r.author_display_name as "authorName",
   (r.app_verification_status = 'verified_buyer') as verified, r.affiliation, r.incentive, r.language,
-  r.submitted_at as "submittedAt"`;
+  r.published_revision as revision, r.submitted_at as "submittedAt"`;
 
 /** Joins the published revision `v` of `r`, a row with the review's `id` and `published_revision`. */
 const JOIN_REVISION = "join review_revision v on v.review_id = r.id and v.n = r.published_revision";
@@ -160,8 +162,10 @@ function wherePublished(
   tenantId: string,
   subject: ReviewSubject,
   filters: ReviewFilters,
+  language?: string,
 ): string {
   const where = [`r.tenant_id = ${params.add(tenantId)}`, "r.state = 'published'"];
+  if (language !== undefined) where.push(`r.language = ${params.add(language)}`);
   if (subject.kind === "product") {
     where.push("r.subject_kind = 'product'", `r.product_id = ${params.add(subject.productId)}`);
   } else if (subject.scope !== "all") {
@@ -204,10 +208,12 @@ export async function queryPublishedReviews(
     readonly filters: ReviewFilters;
     readonly limit: number;
     readonly after?: ReviewCursor | undefined;
+    /** Only reviews written in this ISO 639-1 language. */
+    readonly language?: string | undefined;
   },
 ): Promise<QueriedRow[]> {
   const params = new Params();
-  const where = [wherePublished(params, tenantId, subject, query.filters)];
+  const where = [wherePublished(params, tenantId, subject, query.filters, query.language)];
   const key = SORT_KEYS[query.sort];
   const after = query.after;
   if (after) {
@@ -235,7 +241,7 @@ export async function queryPublishedReviews(
        limit ${limit}
      )
      select r.id, r."subjectKind", r."productId", v.rating, v.title, v.body, r."authorName",
-       r.verified, r.affiliation, r.incentive, r.language, r."submittedAt", r."sortKey",
+       r.verified, r.affiliation, r.incentive, r.language, r.revision, r."submittedAt", r."sortKey",
        ${EXTRAS_COLUMNS}
      from page r
      ${JOIN_REVISION}
@@ -252,9 +258,10 @@ export async function countPublishedReviews(
   tenantId: string,
   subject: ReviewSubject,
   filters: ReviewFilters,
+  language?: string,
 ): Promise<number> {
   const params = new Params();
-  const where = wherePublished(params, tenantId, subject, filters);
+  const where = wherePublished(params, tenantId, subject, filters, language);
   const { rows } = await db.query<{ count: number }>(
     `select count(*)::int as count
      from review r
@@ -323,17 +330,23 @@ export async function productPageBundle(
   db: Pick<Db, "query">,
   tenantId: string,
   productId: string,
-  page: { limit: number; after?: { submittedAt: Date; id: string } | undefined },
+  page: {
+    limit: number;
+    after?: { submittedAt: Date; id: string } | undefined;
+    /** Only reviews written in this ISO 639-1 language. */
+    language?: string | null | undefined;
+  },
 ): Promise<{ readonly rows: PublicRowWithExtras[]; readonly summary: RatingSummary }> {
   const { rows } = await db.query<{
     reviews: (Omit<PublicRowWithExtras, "submittedAt"> & { submittedAt: string })[];
     histogram: number[];
-  }>("select reviews, histogram from public.fetch_product_page_bundle($1, $2, $3, $4, $5)", [
+  }>("select reviews, histogram from public.fetch_product_page_bundle($1, $2, $3, $4, $5, $6)", [
     tenantId,
     productId,
     page.after?.submittedAt ?? null,
     page.after?.id ?? null,
     page.limit,
+    page.language ?? null,
   ]);
   const res = rows[0];
   return {

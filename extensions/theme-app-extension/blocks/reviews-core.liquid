@@ -243,6 +243,17 @@
     {%- endif %}
     {%- endif %}
   }
+
+  .archway-reviews-section .archway-review-translation { margin: 0; font-size: 0.85rem; opacity: 0.75; }
+  .archway-reviews-section .archway-review-original summary { cursor: pointer; font-size: 0.85rem; }
+  .archway-reviews-section .archway-review-original > div { margin-top: 0.5rem; padding-inline-start: 0.75rem; border-inline-start: 3px solid rgba(127, 127, 127, 0.4); display: grid; gap: 0.35rem; }
+
+  .archway-reviews-section[dir="rtl"] { direction: rtl; }
+  .archway-reviews-section[dir="rtl"] .archway-reviews-date { margin-left: 0; margin-right: auto; }
+  .archway-reviews-section[dir="rtl"] .archway-reviews-histogram-count { text-align: left; }
+  .archway-reviews-section[dir="rtl"] .archway-reply,
+  .archway-reviews-section[dir="rtl"] .archway-answer { border-left: 0; padding-left: 0; border-right: 3px solid var(--archway-accent-color, #2c6ecb); padding-right: 0.75rem; }
+  .archway-reviews-section[dir="rtl"] .archway-attributes ul { padding-left: 0; padding-right: 1.25rem; }
 </style>
 
 {%- if block.settings.public_key != blank -%}

@@ -12,8 +12,15 @@ import {
   type AdminAuditEntry,
   type AdminDecidedReviewPage,
   type AdminReviewAttribute,
+  type AdminTranslateReviewResult,
   ReviewsAdminApiError,
 } from "../../../client.ts";
+import {
+  DEFAULT_LOCALE,
+  languageDisplayName,
+  type Locale,
+} from "../../../../../../src/domain/locales.ts";
+import { LOCALE_OPTIONS } from "../../locale-options.ts";
 import { type MetaWriteOutcome, useAction, useResource, useStudio } from "../../runtime.tsx";
 import {
   CodeBlock,
@@ -455,6 +462,131 @@ export function ReplyComposer(props: { readonly item: DecidedItem; readonly auto
           {send.pending ? "Sending…" : "Send reply"}
         </Button>
       </div>
+    </SectionCard>
+  );
+}
+
+type TranslateOutcome =
+  | { readonly kind: "result"; readonly result: AdminTranslateReviewResult }
+  | { readonly kind: "failure"; readonly message: string; readonly final: boolean };
+
+function translateFailure(error: unknown): TranslateOutcome | null {
+  if (!(error instanceof ReviewsAdminApiError)) return null;
+  if (error.status === 404)
+    return { kind: "failure", message: "AI translation is not set up.", final: true };
+  if (error.status === 429) {
+    const seconds =
+      typeof error.detail === "object" && error.detail !== null
+        ? (error.detail as { retryAfterSec?: unknown }).retryAfterSec
+        : undefined;
+    const wait =
+      typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
+        ? `Try again in ${Math.ceil(seconds)} ${Math.ceil(seconds) === 1 ? "second" : "seconds"}.`
+        : "Try again in a moment.";
+    return { kind: "failure", message: `Too many translations. ${wait}`, final: false };
+  }
+  if (error.status === 502)
+    return {
+      kind: "failure",
+      message: "Translation failed. Nothing was saved. Try again in a moment.",
+      final: false,
+    };
+  return null;
+}
+
+/** Moderator tool: translate one review into a chosen language. The original stays on screen above. */
+export function TranslateReview(props: { readonly item: DecidedItem }) {
+  const { client } = useStudio();
+  const [targetLang, setTargetLang] = useState<Locale>(DEFAULT_LOCALE);
+  const [outcome, setOutcome] = useState<TranslateOutcome | null>(null);
+  const translate = useAction(
+    async (lang: Locale): Promise<TranslateOutcome> => {
+      try {
+        return { kind: "result", result: await client.translateReview(props.item.id, lang) };
+      } catch (caught) {
+        // Plan, session and network errors fall through to the shared error notice.
+        const known = translateFailure(caught);
+        if (known) return known;
+        throw caught;
+      }
+    },
+    { invalidate: false, onSuccess: setOutcome },
+  );
+  const result = outcome?.kind === "result" ? outcome.result : null;
+  const unavailable = outcome?.kind === "failure" && outcome.final;
+
+  return (
+    <SectionCard
+      title="Translate"
+      description="Read this review in another language. The translation is for you and is labelled as machine-translated."
+    >
+      {unavailable ? (
+        <p role="status" data-translate-status="" className="text-sm text-ds-muted">
+          {outcome.message}
+        </p>
+      ) : (
+        <>
+          <Field label="Translate into">
+            {(id) => (
+              <select
+                id={id}
+                className={`${inputClass} sm:max-w-64`}
+                value={targetLang}
+                disabled={translate.pending}
+                onChange={(event) => setTargetLang(event.currentTarget.value as Locale)}
+              >
+                {LOCALE_OPTIONS.map((option) => (
+                  <option key={option.code} value={option.code}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+          <div>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={translate.disabled}
+              onClick={() => void translate.run(targetLang)}
+            >
+              {translate.pending ? "Translating…" : "Translate"}
+            </Button>
+          </div>
+          {outcome?.kind === "failure" ? (
+            <p role="alert" data-translate-status="" className="text-sm text-ds-warning">
+              {outcome.message}
+            </p>
+          ) : null}
+        </>
+      )}
+      {result?.status === "same_language" ? (
+        <p data-translate-status="" className="text-sm text-ds-muted">
+          This review is already in {languageDisplayName(result.sourceLang, "en")}.
+        </p>
+      ) : null}
+      {result?.status === "translated" ? (
+        <div
+          data-translation=""
+          className="min-w-0 space-y-2 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-sm"
+        >
+          <Badge tone="agent">
+            Machine-translated from {languageDisplayName(result.translation.translatedFrom, "en")}
+          </Badge>
+          {result.translation.title ? (
+            <p className="font-medium text-ds-foreground [overflow-wrap:anywhere]">
+              {result.translation.title}
+            </p>
+          ) : null}
+          <p className="whitespace-pre-wrap text-ds-foreground [overflow-wrap:anywhere]">
+            {result.translation.body}
+          </p>
+          <p className="text-xs text-ds-muted">
+            Translated into {languageDisplayName(result.translation.translatedTo, "en")}. The
+            original review stays above.
+          </p>
+        </div>
+      ) : null}
     </SectionCard>
   );
 }

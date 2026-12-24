@@ -1110,6 +1110,7 @@ describe("sample data: every client method", () => {
     setReviewAttributes: (c) => c.setReviewAttributes("rev-d-201", []),
     generateAiSummary: (c) => c.generateAiSummary("sku-walnut-tray"),
     draftAiReply: (c) => c.draftAiReply("rev-d-207"),
+    translateReview: (c) => c.translateReview("rev-d-207", "de"),
     getIncentiveProgram: (c) => c.getIncentiveProgram(),
     updateIncentiveProgram: async (c) =>
       c.updateIncentiveProgram({ ...(await c.getIncentiveProgram()), rewardValue: 15 }),

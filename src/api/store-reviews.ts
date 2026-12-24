@@ -7,7 +7,9 @@ import { BadReviewQuery } from "../domain/review-query.ts";
 import type { PublicReads } from "../service/public-reads.ts";
 import type { StoreReviewsService } from "../service/store-reviews.ts";
 import { storeCacheTag } from "../store/outbox.ts";
+import { normalizeLanguageTag } from "../domain/locales.ts";
 import { isPublicKeySyntax } from "./path.ts";
+import { PENDING_TRANSLATION_CACHE_CONTROL, parseLanguageQuery } from "./public-read.ts";
 import {
   clientIpFromRequest,
   publicWriteIpLimiter,
@@ -69,12 +71,12 @@ function decode(part: string | undefined): string | undefined {
   }
 }
 
-function cacheable(body: unknown, surrogateKeys: string[]): Response {
+function cacheable(body: unknown, surrogateKeys: string[], cacheControl?: string): Response {
   return new Response(JSON.stringify(body), {
     status: 200,
     headers: {
       ...JSON_HEADERS,
-      "cache-control": "public, max-age=60, s-maxage=300",
+      "cache-control": cacheControl ?? "public, max-age=60, s-maxage=300",
       "surrogate-key": surrogateKeys.join(" "),
       "cache-tag": surrogateKeys.join(","),
     },
@@ -124,17 +126,21 @@ export function createStoreReviewsHandler(
     const originPrefix = basePrefix || url.origin;
     const limit = url.searchParams.get("limit");
     const cursor = url.searchParams.get("cursor");
+    const languageQuery = parseLanguageQuery(url.searchParams);
+    if (languageQuery === "bad_request") return respond(400, { error: "bad_request" });
     try {
       const page = await deps.storeReviews.page(tenantId, {
+        ...languageQuery,
         ...(limit === null ? {} : { limit: Number.parseInt(limit, 10) || 10 }),
         ...(cursor === null ? {} : { cursor }),
         mediaUrlFor: (mediaId) =>
           `${originPrefix}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(mediaId)}`,
       });
-      return cacheable(page, [
-        storeCacheTag(tenantId),
-        ...page.reviews.map((r) => `review:${r.id}`),
-      ]);
+      return cacheable(
+        page,
+        [storeCacheTag(tenantId), ...page.reviews.map((r) => `review:${r.id}`)],
+        page.translationPending ? PENDING_TRANSLATION_CACHE_CONTROL : undefined,
+      );
     } catch (error) {
       if (error instanceof BadReviewQuery) return respond(400, { error: "bad_request" });
       throw error;
@@ -159,6 +165,8 @@ export function createStoreReviewsHandler(
     if (typeof body.rating !== "number" || typeof body.body !== "string") {
       return respond(400, { error: "invalid_content" });
     }
+    // A malformed language is ignored, as before languages were captured; the text decides then.
+    const language = normalizeLanguageTag(body.language) ?? undefined;
     try {
       const created = await deps.storeReviews.submit(tenantId, {
         rating: body.rating,
@@ -168,6 +176,7 @@ export function createStoreReviewsHandler(
           ? { authorDisplayName: body.authorDisplayName }
           : {}),
         ...(typeof body.email === "string" ? { email: body.email } : {}),
+        ...(language !== undefined ? { language } : {}),
       });
       return respond(201, created);
     } catch (error) {

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isSafeKey } from "./content.ts";
 import { ReviewError } from "./errors.ts";
+import { SUPPORTED_LOCALES, type Locale } from "./locales.ts";
 import {
   assertConfigDocumentWithinLimits,
   assertSafeJsonStructure,
@@ -491,6 +492,8 @@ export interface WidgetsConfigV1 {
   readonly rich_snippets_store_reviews_json_ld: false;
   readonly metafield_sync_enabled: boolean;
   readonly theme?: WidgetThemeConfigV1;
+  readonly auto_translate?: boolean;
+  readonly default_locale?: Locale;
 }
 
 export interface IncentiveProgramConfigV1 {
@@ -871,6 +874,8 @@ export function widgetsFromProfile(w: WidgetsConfig): WidgetsConfigV1 {
     rich_snippets_store_reviews_json_ld: w.richSnippetsStoreReviewsJsonLd,
     metafield_sync_enabled: w.metafieldSyncEnabled,
     ...(w.theme ? { theme: widgetThemeToV1(w.theme) } : {}),
+    ...(w.autoTranslate !== undefined ? { auto_translate: w.autoTranslate } : {}),
+    ...(w.defaultLocale !== undefined ? { default_locale: w.defaultLocale } : {}),
   };
 }
 
@@ -884,6 +889,8 @@ export function widgetsToProfile(w: WidgetsConfigV1): WidgetsConfig {
     richSnippetsStoreReviewsJsonLd: w.rich_snippets_store_reviews_json_ld,
     metafieldSyncEnabled: w.metafield_sync_enabled,
     ...(w.theme ? { theme: widgetThemeFromV1(w.theme) } : {}),
+    ...(w.auto_translate !== undefined ? { autoTranslate: w.auto_translate } : {}),
+    ...(w.default_locale !== undefined ? { defaultLocale: w.default_locale } : {}),
   };
 }
 
@@ -1565,6 +1572,8 @@ const WIDGETS_SNAKE_TO_CAMEL: Readonly<Record<string, keyof WidgetsConfig>> = {
   rich_snippets_store_reviews_json_ld: "richSnippetsStoreReviewsJsonLd",
   metafield_sync_enabled: "metafieldSyncEnabled",
   theme: "theme",
+  auto_translate: "autoTranslate",
+  default_locale: "defaultLocale",
 };
 
 function parseWidgetsV1(
@@ -3076,6 +3085,8 @@ export function getReviewsConfigJsonSchema() {
                   floating_tab_position: { type: "string", enum: [...FLOATING_TAB_POSITIONS] },
                 },
               },
+              auto_translate: { type: "boolean" },
+              default_locale: { enum: [...SUPPORTED_LOCALES] },
             },
           },
           checkout_cro: {

@@ -5,6 +5,15 @@
  * FTC 16 CFR 465: every star links to the same hosted form. Nothing here branches on a rating.
  */
 import { CONDITIONAL_DISCLOSURE } from "./incentive-disclosure.ts";
+import {
+  DEFAULT_LOCALE,
+  EMAIL_STRINGS,
+  formatMessage,
+  localeDirection,
+  type EmailStrings,
+  type Locale,
+  type TextDirection,
+} from "./locales.ts";
 import type { RequestStep } from "./request.ts";
 
 export type EmailAccentColor = `#${string}`;
@@ -22,8 +31,6 @@ export interface EmailTemplateConfig {
 }
 
 const DEFAULT_REMINDER_SUBJECT = "Quick reminder: share your review with {{storeName}}";
-/** The second reminder's subject while the merchant keeps the default reminder subject. */
-const LAST_REMINDER_SUBJECT = "Last reminder: how was your order from {{storeName}}?";
 
 export const DEFAULT_EMAIL_TEMPLATE: EmailTemplateConfig = {
   subjectTemplate: "How was your order from {{storeName}}?",
@@ -303,6 +310,11 @@ export interface ReviewRequestEmailInput {
   readonly postalAddress: string | null;
   /** A page where the recipient can unsubscribe. Null renders an inert link (previews). */
   readonly unsubscribeUrl: string | null;
+  /**
+   * The email's language. Absent means English. Copy the merchant left at the English default is
+   * shown in this language; copy the merchant wrote is sent as written.
+   */
+  readonly locale?: Locale;
 }
 
 export interface RenderedEmail {
@@ -317,7 +329,6 @@ const BODY_INK = "#44403C";
 const MUTED = "#78716C";
 const LINE = "#E7E5E4";
 const CANVAS = "#F5F5F4";
-const POSTAL_PLACEHOLDER = "Postal address not set";
 
 function oneLine(text: string): string {
   return text.replace(/[\p{Cc}\s]+/gu, " ").trim();
@@ -362,22 +373,46 @@ function ctaRow(t: EmailTemplateConfig, href: string): string {
 </td></tr>`;
 }
 
-function starsHtml(t: EmailTemplateConfig, collectUrl: string, productId: string): string {
-  const stars = QUICK_RATINGS.map(
-    (rating) =>
-      `<a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, productId, rating)))}" title="${rating} of 5" aria-label="${rating} of 5" style="display:inline-block;padding:0 4px 0 0;font-size:28px;line-height:32px;color:${t.accentColor};text-decoration:none;">&#9733;</a>`,
-  ).join("");
-  return `<div style="margin:6px 0 0;">${stars}</div><p style="margin:2px 0 0;font-size:12px;line-height:16px;color:${MUTED};">Tap a star to start your review.</p>`;
+/** Table cell padding with the "start" edge on the reading side: left in LTR, right in RTL. */
+function px(n: number): string {
+  return n === 0 ? "0" : `${n}px`;
 }
 
-function itemRow(t: EmailTemplateConfig, collectUrl: string, item: EmailItem): string {
+function edgePadding(dir: TextDirection, vertical: number, start: number, end: number): string {
+  return dir === "rtl"
+    ? `${px(vertical)} ${px(start)} ${px(vertical)} ${px(end)}`
+    : `${px(vertical)} ${px(end)} ${px(vertical)} ${px(start)}`;
+}
+
+function starsHtml(
+  t: EmailTemplateConfig,
+  s: EmailStrings,
+  dir: TextDirection,
+  collectUrl: string,
+  productId: string,
+): string {
+  const gap = dir === "rtl" ? "0 0 0 4px" : "0 4px 0 0";
+  const stars = QUICK_RATINGS.map((rating) => {
+    const label = escapeHtml(formatMessage(s.starTitle, { rating }));
+    return `<a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, productId, rating)))}" title="${label}" aria-label="${label}" style="display:inline-block;padding:${gap};font-size:28px;line-height:32px;color:${t.accentColor};text-decoration:none;">&#9733;</a>`;
+  }).join("");
+  return `<div style="margin:6px 0 0;">${stars}</div><p style="margin:2px 0 0;font-size:12px;line-height:16px;color:${MUTED};">${escapeHtml(s.tapStar)}</p>`;
+}
+
+function itemRow(
+  t: EmailTemplateConfig,
+  s: EmailStrings,
+  dir: TextDirection,
+  collectUrl: string,
+  item: EmailItem,
+): string {
   const image = t.showProductThumbnails ? safeHttpsUrl(item.imageUrl) : null;
   const thumb = image
-    ? `<td width="64" valign="top" style="padding:14px 0 14px 14px;width:64px;"><img src="${escapeHtml(image)}" alt="" width="64" height="64" style="display:block;width:64px;height:64px;border-radius:8px;border:0;object-fit:cover;"></td>`
+    ? `<td width="64" valign="top" style="padding:${edgePadding(dir, 14, 14, 0)};width:64px;"><img src="${escapeHtml(image)}" alt="" width="64" height="64" style="display:block;width:64px;height:64px;border-radius:8px;border:0;object-fit:cover;"></td>`
     : "";
   const action = t.showQuickStarLinks
-    ? starsHtml(t, collectUrl, item.productId)
-    : `<p style="margin:6px 0 0;font-size:14px;line-height:20px;"><a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, item.productId)))}" style="color:${t.accentColor};font-weight:600;">Review this item</a></p>`;
+    ? starsHtml(t, s, dir, collectUrl, item.productId)
+    : `<p style="margin:6px 0 0;font-size:14px;line-height:20px;"><a href="${escapeHtml(safeHref(itemReviewUrl(collectUrl, item.productId)))}" style="color:${t.accentColor};font-weight:600;">${escapeHtml(s.reviewItem)}</a></p>`;
   return `<tr><td style="padding:0 32px 12px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border:1px solid ${LINE};border-radius:10px;border-collapse:separate;">
 <tr>${thumb}<td valign="top" style="padding:14px 16px;font-family:${FONT};">
@@ -386,43 +421,68 @@ function itemRow(t: EmailTemplateConfig, collectUrl: string, item: EmailItem): s
 </td></tr>`;
 }
 
-function disclosureRow(disclosure: string): string {
+function disclosureRow(title: string, disclosure: string): string {
   return `<tr><td style="padding:12px 32px 4px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#FAFAF9;border:1px solid ${LINE};border-radius:8px;border-collapse:separate;">
 <tr><td style="padding:12px 16px;font-family:${FONT};font-size:13px;line-height:18px;color:${BODY_INK};">
-<strong style="color:${INK};">About our thank-you reward</strong><br>${escapeHtml(disclosure)}
+<strong style="color:${INK};">${escapeHtml(title)}</strong><br>${escapeHtml(disclosure)}
 </td></tr></table>
 </td></tr>`;
 }
 
-function footerRow(storeName: string, unsubscribeHref: string, postal: string): string {
+function footerRow(
+  s: EmailStrings,
+  storeName: string,
+  unsubscribeHref: string,
+  postal: string,
+): string {
   return `<tr><td style="padding:20px 32px 28px;border-top:1px solid ${LINE};font-family:${FONT};font-size:12px;line-height:18px;color:${MUTED};">
-You are receiving this because you ordered from ${escapeHtml(storeName)}. <a href="${escapeHtml(unsubscribeHref)}" style="color:${MUTED};text-decoration:underline;">Unsubscribe</a><br>${escapeHtml(postal)}
+${escapeHtml(formatMessage(s.receivingBecause, { store: storeName }))} <a href="${escapeHtml(unsubscribeHref)}" style="color:${MUTED};text-decoration:underline;">${escapeHtml(s.unsubscribe)}</a><br>${escapeHtml(postal)}
 </td></tr>`;
+}
+
+/** The localized default while the merchant's copy is still the English default. */
+function copy(value: string, english: string, localized: string): string {
+  return value === english ? localized : value;
 }
 
 export function renderReviewRequestEmail(input: ReviewRequestEmailInput): RenderedEmail {
   const t = resolveEmailTemplate(input.template);
-  const storeName = oneLine(input.storeName) || "our store";
-  const values = { storeName, productTitle: oneLine(input.items[0]?.title ?? "") || "your order" };
+  const locale = input.locale ?? DEFAULT_LOCALE;
+  const dir = localeDirection(locale);
+  const s = EMAIL_STRINGS[locale];
+  const storeName = oneLine(input.storeName) || s.fallbackStore;
+  const values = {
+    storeName,
+    productTitle: oneLine(input.items[0]?.title ?? "") || s.fallbackProduct,
+  };
+  // The second reminder says "Last reminder" while the merchant keeps the default reminder subject.
   const subjectTemplate =
     input.step === "first"
-      ? t.subjectTemplate
-      : input.step === "reminder_2" && t.reminderSubjectTemplate === DEFAULT_REMINDER_SUBJECT
-        ? LAST_REMINDER_SUBJECT
-        : t.reminderSubjectTemplate;
+      ? copy(t.subjectTemplate, DEFAULT_EMAIL_TEMPLATE.subjectTemplate, s.subject)
+      : copy(
+          t.reminderSubjectTemplate,
+          DEFAULT_REMINDER_SUBJECT,
+          input.step === "reminder_2" ? s.lastReminderSubject : s.reminderSubject,
+        );
   const subject = oneLine(fillPlaceholders(subjectTemplate, values)).slice(0, 200);
-  const heading = fillPlaceholders(t.heading, values);
-  const intro = fillPlaceholders(t.introBody, values);
-  const cta = fillPlaceholders(t.ctaLabel, values);
+  const heading = fillPlaceholders(
+    copy(t.heading, DEFAULT_EMAIL_TEMPLATE.heading, s.heading),
+    values,
+  );
+  const intro = fillPlaceholders(
+    copy(t.introBody, DEFAULT_EMAIL_TEMPLATE.introBody, s.intro),
+    values,
+  );
+  const cta = fillPlaceholders(copy(t.ctaLabel, DEFAULT_EMAIL_TEMPLATE.ctaLabel, s.cta), values);
   const filled: EmailTemplateConfig = { ...t, ctaLabel: cta };
   const collectHref = safeHref(input.collectUrl);
   const unsubscribeHref = safeHref(input.unsubscribeUrl);
-  const postal = input.postalAddress?.trim() || POSTAL_PLACEHOLDER;
+  const postal = input.postalAddress?.trim() || s.postalMissing;
   const disclosure = input.incentiveDisclosure?.trim() || null;
 
   const html = `<!doctype html>
-<html lang="en">
+<html lang="${locale}" dir="${dir}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -438,10 +498,10 @@ ${headerRow(t, storeName)}
 <tr><td style="padding:20px 32px 8px;font-family:${FONT};"><h1 style="margin:0;font-size:24px;line-height:32px;font-weight:700;color:${INK};">${escapeHtml(heading)}</h1></td></tr>
 <tr><td style="padding:0 32px 8px;font-family:${FONT};font-size:16px;line-height:24px;color:${BODY_INK};">${paragraphsHtml(intro)}</td></tr>
 ${ctaRow(filled, collectHref)}
-${input.items.map((item) => itemRow(t, input.collectUrl, item)).join("\n")}
-${disclosure ? disclosureRow(disclosure) : ""}
+${input.items.map((item) => itemRow(t, s, dir, input.collectUrl, item)).join("\n")}
+${disclosure ? disclosureRow(s.rewardTitle, disclosure) : ""}
 <tr><td style="padding:16px 0 0;"></td></tr>
-${footerRow(storeName, unsubscribeHref, postal)}
+${footerRow(s, storeName, unsubscribeHref, postal)}
 </table>
 </td></tr>
 </table>
@@ -458,11 +518,11 @@ ${footerRow(storeName, unsubscribeHref, postal)}
       "",
       `${oneLine(item.title)}: ${safeHref(itemReviewUrl(input.collectUrl, item.productId))}`,
     ]),
-    ...(disclosure ? ["", `About our thank-you reward: ${disclosure}`] : []),
+    ...(disclosure ? ["", `${s.rewardTitle}: ${disclosure}`] : []),
     "",
     "--",
-    `You are receiving this because you ordered from ${storeName}.`,
-    `Unsubscribe: ${unsubscribeHref}`,
+    formatMessage(s.receivingBecause, { store: storeName }),
+    `${s.unsubscribe}: ${unsubscribeHref}`,
     postal,
   ];
   return { subject, html, text: `${lines.join("\n")}\n` };

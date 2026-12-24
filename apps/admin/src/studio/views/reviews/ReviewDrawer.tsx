@@ -18,6 +18,7 @@ import {
   type MetadataFetchGen,
   type MetadataHold,
   ReplyComposer,
+  TranslateReview,
 } from "./DrawerSections.tsx";
 import {
   type DecisionHold,
@@ -321,6 +322,7 @@ export function DrawerBody(props: {
 
       <AuditTimeline reviewId={item.id} />
       <ReplyComposer item={item} autoFocus={startInReply} />
+      <TranslateReview key={item.id} item={item} />
       <AffiliationForm
         item={item}
         hold={

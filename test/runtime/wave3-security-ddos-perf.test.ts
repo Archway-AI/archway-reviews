@@ -244,6 +244,9 @@ describe("Wave 3 security, DDoS and runtime performance hardening", () => {
           throw new Error("not used by the media route");
         },
         productRatings: async () => ({}),
+        widgets: async () => {
+          throw new Error("not used by the media route");
+        },
         publishedMediaBlobRef: async () => ({
           id: randomUUID(),
           reviewId: randomUUID(),

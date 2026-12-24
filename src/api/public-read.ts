@@ -18,6 +18,41 @@ import {
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { storeCacheTag } from "../store/outbox.ts";
 import { readJsonBody } from "./admin-moderation.ts";
+import { localeFromTag, normalizeLanguageTag } from "../domain/locales.ts";
+import type { PublicReadLanguageOptions } from "../service/public-reads.ts";
+
+/**
+ * `?language=` (a BCP-47 tag, filters to reviews written in it) and `?translateTo=` (a UI locale).
+ * A malformed tag is a 400. A well-formed `translateTo` outside the 18 locales asks for nothing.
+ */
+export function parseLanguageQuery(
+  params: URLSearchParams,
+): PublicReadLanguageOptions | "bad_request" {
+  const rawLanguage = params.get("language");
+  const rawTarget = params.get("translateTo");
+  const language = rawLanguage === null ? undefined : normalizeLanguageTag(rawLanguage);
+  if (language === null) return "bad_request";
+  if (rawTarget !== null && normalizeLanguageTag(rawTarget) === null) return "bad_request";
+  const translateTo = rawTarget === null ? null : localeFromTag(rawTarget);
+  return {
+    ...(language !== undefined ? { language } : {}),
+    ...(translateTo ? { translateTo } : {}),
+  };
+}
+
+export function badRequest(): Response {
+  return new Response(JSON.stringify({ error: "bad_request" }), {
+    status: 400,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+/** A page with translations still being made is cached briefly, so they show up soon. */
+export const PENDING_TRANSLATION_CACHE_CONTROL = "public, max-age=10, s-maxage=15";
 
 function decode(part: string | undefined): string | undefined {
   try {
@@ -54,6 +89,9 @@ function uncached(status: number, body: unknown, headers: Record<string, string>
 }
 
 const BAD_REQUEST = { error: "bad_request" };
+const PAGE_CACHE_CONTROL = "public, max-age=60, s-maxage=300";
+/** A feed page is purged by no single key when a review elsewhere publishes, so it lives a minute. */
+const FEED_CACHE_CONTROL = "public, max-age=60, s-maxage=60";
 
 /**
  * A feed page is purged by the keys of the reviews, products and store it shows. A review newly
@@ -70,12 +108,12 @@ function feedSurrogateKeys(tenantId: string, reviews: readonly PublicReview[]): 
   return [...keys];
 }
 
-function json(body: unknown, surrogateKeys: string[], sMaxAgeSec = 300): Response {
+function json(body: unknown, surrogateKeys: string[], cacheControl = PAGE_CACHE_CONTROL): Response {
   return new Response(JSON.stringify(body), {
     status: 200,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      "cache-control": `public, max-age=60, s-maxage=${sMaxAgeSec}`,
+      "cache-control": cacheControl,
       "surrogate-key": surrogateKeys.join(" "),
       "cache-tag": surrogateKeys.join(","),
       "x-content-type-options": "nosniff",
@@ -205,15 +243,39 @@ export function createPublicReadHandler(deps: {
       );
     }
 
+    const languageQuery = parseLanguageQuery(url.searchParams);
+    if (languageQuery === "bad_request") return badRequest();
+
     if (route === "reviews") {
       const reviewId = decode(parts[3]);
+      let translationPending = false;
       const review =
-        reviewId === undefined ? null : await reads.review(tenantId, reviewId, mediaUrlFor);
+        reviewId === undefined
+          ? null
+          : await reads.review(
+              tenantId,
+              reviewId,
+              mediaUrlFor,
+              languageQuery.translateTo
+                ? {
+                    translateTo: languageQuery.translateTo,
+                    onTranslationPending: () => {
+                      translationPending = true;
+                    },
+                  }
+                : {},
+            );
       if (!review) return notFound();
-      return json({ review }, [
-        `review:${review.id}`,
-        ...(review.productId && isSafeKey(review.productId) ? [`product:${review.productId}`] : []),
-      ]);
+      return json(
+        { review },
+        [
+          `review:${review.id}`,
+          ...(review.productId && isSafeKey(review.productId)
+            ? [`product:${review.productId}`]
+            : []),
+        ],
+        translationPending ? PENDING_TRANSLATION_CACHE_CONTROL : undefined,
+      );
     }
 
     try {
@@ -232,12 +294,16 @@ export function createPublicReadHandler(deps: {
       };
       if (route === "feed") {
         const page = await reads.feed(tenantId, parseFeedScope(url.searchParams), options);
-        return json(page, feedSurrogateKeys(tenantId, page.reviews), 60);
+        return json(page, feedSurrogateKeys(tenantId, page.reviews), FEED_CACHE_CONTROL);
       }
       const productId = decode(parts[3]);
       if (productId === undefined || !isSafeKey(productId)) return notFound();
-      const page = await reads.productPage(tenantId, productId, options);
-      return json(page, [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)]);
+      const page = await reads.productPage(tenantId, productId, { ...options, ...languageQuery });
+      return json(
+        page,
+        [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)],
+        page.translationPending ? PENDING_TRANSLATION_CACHE_CONTROL : undefined,
+      );
     } catch (error) {
       if (error instanceof BadReviewQuery) return uncached(400, BAD_REQUEST);
       throw error;

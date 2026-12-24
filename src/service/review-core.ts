@@ -49,6 +49,7 @@ import {
   type ReviewsProfileV1,
 } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
+import { detectLanguage, normalizeLanguageTag } from "../domain/locales.ts";
 import {
   DECIDED_STATES,
   publicationTransition,
@@ -534,6 +535,13 @@ function parseContent(input: SubmitReviewInput["content"]): ReviewContent {
   const parsed = parseReviewContent(input);
   if (!parsed.ok) throw new ReviewError("invalid_content", parsed.error);
   return parsed.value;
+}
+
+/** The language the client sent (normalized), else a guess from the text, else unknown. */
+function reviewLanguage(sent: string | undefined, content: ReviewContent): string | null {
+  return (
+    normalizeLanguageTag(sent) ?? detectLanguage(`${content.title ?? ""}\n${content.body}`) ?? null
+  );
 }
 
 function parseAuthorName(input: string | null | undefined): string | null {
@@ -1071,6 +1079,10 @@ async function erase(
     review.id,
   ]);
   await deleteShopperSignals(db, review.tenantId, [review.id]);
+  await db.query("delete from review_translation where tenant_id = $1 and review_id = $2", [
+    review.tenantId,
+    review.id,
+  ]);
   await scrubDeliveriesForErasure(db, review.tenantId, { reviewIds: [review.id] }, now);
 }
 
@@ -1472,7 +1484,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           authorEmailKeyId: email?.keyId ?? null,
           orderId: input.order?.orderId ?? null,
           lineItemId: input.order?.lineItemId ?? null,
-          language: input.language ?? null,
+          language: reviewLanguage(input.language, content),
           source: input.source ?? "onsite",
           collectionMethod: input.collectionMethod ?? "unsolicited",
           verificationStatus: input.verification?.status ?? "unverified",
@@ -1785,6 +1797,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           reviewId,
         ]);
         await deleteShopperSignals(db, tenantId, [reviewId]);
+        await db.query("delete from review_translation where tenant_id = $1 and review_id = $2", [
+          tenantId,
+          reviewId,
+        ]);
         await db.query(
           `update incentive_issuance
            set state = 'erased',
@@ -1985,6 +2001,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from product_ai_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from moderation_alert where tenant_id = $1", [tenantId]);
         await deleteShopperSignals(db, tenantId, null);
+        await db.query("delete from review_translation where tenant_id = $1", [tenantId]);
         await db.query("delete from checkout_cro_order_attribution where tenant_id = $1", [
           tenantId,
         ]);

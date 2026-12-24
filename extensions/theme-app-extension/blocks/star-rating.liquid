@@ -11,6 +11,8 @@
 {%- capture star_style -%}
   {%- if block.settings.star_color != blank and block.settings.star_color.alpha != 0 -%}--archway-star-color: {{ block.settings.star_color | escape }};{%- endif -%}
 {%- endcapture -%}
+{%- assign ui_primary = request.locale.iso_code | split: "-" | first | downcase -%}
+{%- capture ui_attrs -%}lang="{{ request.locale.iso_code | escape }}"{% if ui_primary == 'ar' or ui_primary == 'he' %} dir="rtl"{% endif -%}{%- endcapture -%}
 {%- assign hide_empty = false -%}
 {%- if block.settings.hide_when_empty != false and request.design_mode != true -%}{%- assign hide_empty = true -%}{%- endif -%}
 {%- comment -%}
@@ -34,7 +36,7 @@
   {% assign filled_stars = label_rating | round %}
   {%- assign badge_rating = label_rating | times: 5.0 | divided_by: label_scale | round: 2 -%}
   <archway-star-badge {{ badge_common }} rating="{{ badge_rating | escape }}" count="{{ rating_count | escape }}">
-  <div class="archway-star-rating" data-rating="{{ rating_obj.rating | escape }}" data-count="{{ rating_count | escape }}" style="{{ star_style }}">
+  <div class="archway-star-rating" data-rating="{{ rating_obj.rating | escape }}" data-count="{{ rating_count | escape }}" style="{{ star_style }}" {{ ui_attrs }}>
     <span class="archway-stars" aria-label="{{ 'star_rating.stars_label' | t: rating: label_rating, scale: label_scale }}">
       {%- for star in (1..scale_max) -%}
         {%- if star <= filled_stars -%}★{%- else -%}☆{%- endif -%}
@@ -46,7 +48,7 @@
   </archway-star-badge>
 {% elsif hide_empty == false %}
   <archway-star-badge {{ badge_common }}>
-  <div class="archway-star-rating" data-count="0" style="{{ star_style }}">
+  <div class="archway-star-rating" data-count="0" style="{{ star_style }}" {{ ui_attrs }}>
     {%- if request.design_mode -%}
       {%- assign design_note = 'design_mode.star_rating' | t -%}
       <span class="archway-reviews-design-note">{{ design_note | escape }}</span>

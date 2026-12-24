@@ -152,6 +152,29 @@
             "floatingTabEnabled": { "type": "boolean" },
             "floatingTabPosition": { "type": "string", "enum": ["left", "right"] }
           }
+        },
+        "autoTranslate": { "type": "boolean" },
+        "defaultLocale": {
+          "enum": [
+            "en",
+            "es",
+            "fr",
+            "de",
+            "it",
+            "pt",
+            "nl",
+            "sv",
+            "da",
+            "no",
+            "fi",
+            "pl",
+            "ja",
+            "ko",
+            "zh",
+            "ar",
+            "he",
+            "tr"
+          ]
         }
       }
     },

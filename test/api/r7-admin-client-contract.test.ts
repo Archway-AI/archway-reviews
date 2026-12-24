@@ -137,6 +137,12 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
         modelId: "contract-model",
       }),
       aiDraftProvider: async () => "Thank you for sharing how the mug works for you.",
+      aiTranslateProvider: async (input) => ({
+        sourceLang: "en",
+        title: input.title === null ? null : `DE ${input.title}`,
+        body: `DE ${input.body}`,
+        modelId: "contract-model",
+      }),
     });
     app = createReviewsAppHandler(deps);
     const shop = `contract-${randomUUID()}.myshopify.com`;
@@ -296,6 +302,12 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     await same(client.answerQuestion(ids.question, { body: "Yes, on the top rack." }));
     await same(client.generateAiSummary("mug"));
     await same(client.draftAiReply(ids.published));
+    const first = await same(client.translateReview(ids.published, "de"));
+    expect(first).toMatchObject({ status: "translated", cached: false });
+    expect(await same(client.translateReview(ids.published, "de"))).toMatchObject({
+      status: "translated",
+      cached: true,
+    });
   });
 
   it("W0d decodes bulk decide, reply edits and Q&A answer updates", async () => {

@@ -1,3 +1,4 @@
+import type { TranslationService } from "../service/translation.ts";
 import type pg from "pg";
 import type { GetEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
@@ -123,6 +124,8 @@ export interface ReviewsAppRouterDeps {
    * reads, and `POST /v1/collect/:token/reviews/:reviewId/attributes`.
    */
   readonly customQuestions?: CustomQuestionService;
+  /** Cached AI review translation. Present only when an AI provider is configured. */
+  readonly translations?: TranslationService;
   readonly incentives?: IncentiveService;
   /** Holds `POST /v1/admin/requests/test-send` to the tenant's `senderAdapter`. */
   readonly checkTestSendAdapter?: (tenantId: string) => Promise<SenderAdapterCheck>;
@@ -284,6 +287,7 @@ export function createReviewsAppHandler(
   const publicReads = createPublicReads(deps.pool, {
     videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
     now: () => deps.clock.now().getTime(),
+    ...(deps.translations ? { translations: deps.translations } : {}),
   });
   const resolveCachedActiveTenant = async (
     publicKey: string,
@@ -323,6 +327,9 @@ export function createReviewsAppHandler(
     reads: publicReads,
     storeReviews: createStoreReviews(deps.pool, deps.core, {
       videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
+      ...(deps.translations ? { translations: deps.translations } : {}),
+      autoTranslate: async (tenantId) =>
+        (await publicReads.widgets(tenantId)).autoTranslate === true,
     }),
     publicIpRateLimitPerMinute: deps.publicWriteIpRateLimitPerMinute ?? 30,
     ...(deps.publicBaseUrl ? { publicBaseUrl: deps.publicBaseUrl } : {}),
@@ -438,6 +445,7 @@ export function createReviewsAppHandler(
         authenticate: authenticateAdmin,
         ...(deps.aiSummarizeProvider ? { summarizeProvider: deps.aiSummarizeProvider } : {}),
         ...(deps.aiDraftProvider ? { draftProvider: deps.aiDraftProvider } : {}),
+        ...(deps.translations ? { translations: deps.translations } : {}),
         ...entitled,
       })
     : null;

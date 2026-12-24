@@ -9,6 +9,8 @@ import {
   WIDGET_MAX_RADIUS_PX,
   type WidgetThemeConfig,
 } from "../../../../../src/domain/widget-theme.ts";
+import { DEFAULT_LOCALE, type Locale } from "../../../../../src/domain/locales.ts";
+import { LOCALE_OPTIONS } from "../locale-options.ts";
 import { validateExtensionBaseUrl } from "../../../../../extensions/shared/api-base-url.ts";
 import { CHECKOUT_CANONICAL_API_ORIGIN, extensionApiBase } from "../session.ts";
 import type { AdminSetupStatus } from "../../client.ts";
@@ -888,6 +890,35 @@ export function WidgetSettingsEditor(props: {
           onChange={(metafieldSyncEnabled) => onChange({ ...draft, metafieldSyncEnabled })}
         />
         <ComplianceIndicators />
+      </EditorGroup>
+      <EditorGroup title="Language">
+        <ToggleRow
+          label="Translate reviews for shoppers"
+          description="Reviews in other languages are machine-translated with AI and labelled as translated. The original is one click away. Needs an AI provider."
+          checked={draft.autoTranslate ?? false}
+          onChange={(autoTranslate) => onChange({ ...draft, autoTranslate })}
+        />
+        <Field
+          label="Default language"
+          hint="The storefront language shoppers see when their own is not detected."
+        >
+          {(id) => (
+            <select
+              id={id}
+              className={`${inputClass} sm:max-w-64`}
+              value={draft.defaultLocale ?? DEFAULT_LOCALE}
+              onChange={(event) =>
+                onChange({ ...draft, defaultLocale: event.currentTarget.value as Locale })
+              }
+            >
+              {LOCALE_OPTIONS.map((option) => (
+                <option key={option.code} value={option.code}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          )}
+        </Field>
       </EditorGroup>
     </div>
   );

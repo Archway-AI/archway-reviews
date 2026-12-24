@@ -33,6 +33,7 @@ const GRANT_SCRIPT = readFileSync(
 
 const SINGLE_STATEMENT_FUNCTIONS = [
   "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int)",
+  "fetch_product_page_bundle(uuid, text, timestamptz, uuid, int, text)",
   "fetch_product_group_rollup(uuid, text)",
   "fetch_shared_product_reviews(uuid, text, int, int)",
   "fetch_published_questions(uuid, text, int, int)",
