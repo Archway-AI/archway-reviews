@@ -17,6 +17,7 @@ import {
 import { PostgresWorkflowRunner, type SqlClient } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { invitationDispatch } from "./invitation-dispatch.ts";
+import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.ts";
 import type { TenantEntitlements } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
@@ -646,6 +647,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           subject: REQUEST_SUBJECTS[step](fromName),
           html: `<p>Share your review in one tap: <a href="${escapeHtml(collectUrl)}">Review your order</a></p><p>${escapeHtml(policy.postalAddress ?? "")}</p>`,
           text: `Share your review in one tap: ${collectUrl}\n\n${policy.postalAddress ?? ""}`,
+          ...(acceptsArchwayContext(mailProvider)
+            ? {
+                headers: archwayContextHeaders("review_requested", {
+                  collect_url: collectUrl,
+                  order_id: orderId,
+                  step,
+                }),
+              }
+            : {}),
           unsubscribeToken,
           unsubscribeBaseUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe`,
           hasMarketingConsent:

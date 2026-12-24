@@ -66,6 +66,7 @@ import {
 } from "../service/host-rating-adapters.ts";
 import {
   createCampaignsMailProvider,
+  createKlaviyoEventMailProvider,
   createResendMailProvider,
   createSesMailProvider,
 } from "../service/mail-providers.ts";
@@ -1183,6 +1184,10 @@ export function composeReviewsApp(
         break;
       case "resend":
         effectiveMailProvider = createResendMailProvider(mail);
+        break;
+      case "klaviyo_event":
+        effectiveMailProvider = createKlaviyoEventMailProvider(mail);
+        expectedSenderAdapter = "klaviyo_event";
         break;
     }
   }
