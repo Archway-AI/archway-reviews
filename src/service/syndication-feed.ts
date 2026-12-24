@@ -17,6 +17,12 @@ import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import { markFeedEntriesSent } from "../store/reviews.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+import {
+  catalogFeedFields,
+  resolveCatalogOrEmpty,
+  type CatalogProductMeta,
+  type CatalogResolver,
+} from "./catalog-and-media-import.ts";
 
 const OLD_TOKEN_GRACE_MS = 7 * 86_400_000;
 const DEFAULT_PAGE_SIZE = 500;
@@ -27,6 +33,12 @@ export interface SyndicationFeedServiceDeps {
   /** Replaces the built-in exporters; one exporter per channel. */
   readonly exporters?: readonly SyndicationFeedExporter[];
   readonly getEntitlements?: GetEntitlements;
+  /** Real product title, handle URL, SKU, GTIN, MPN and brand. Without it feeds use the product ID. */
+  readonly catalog?: Pick<CatalogResolver, "resolveProducts">;
+  /** How long a feed or page waits for the catalog. Default 5 s. */
+  readonly catalogTimeoutMs?: number;
+  /** Told when a catalog lookup fails; the feed still renders with product IDs. */
+  readonly onCatalogError?: (error: unknown) => void;
 }
 
 export interface SyndicationFeedService {
@@ -170,19 +182,20 @@ async function loadReviewRows(
   return rows;
 }
 
-function toRecord(r: ReviewRow, ctx: FeedContext): SyndicationReviewRecord {
+function toRecord(
+  r: ReviewRow,
+  ctx: FeedContext,
+  meta: CatalogProductMeta | undefined,
+): SyndicationReviewRecord {
   return {
     reviewId: r.reviewId,
     reviewerName: r.authorName,
     timestampIso: r.submittedAt.toISOString(),
     title: r.title,
     content: r.body,
-    productUrl: `${ctx.storefrontBase}/products/${encodeURIComponent(r.productId)}`,
-    productName: r.productId,
+    ...catalogFeedFields(r.productId, meta, ctx),
     rating: r.rating,
-    sku: r.productId,
     upc: null,
-    brand: ctx.publisherName,
     isVerifiedPurchase: r.verified,
     collectionMethod: r.collectionMethod,
     transactionId: r.orderId,
@@ -201,6 +214,21 @@ export function createSyndicationFeedService(
   const exporters = new Map<SyndicationChannel, SyndicationFeedExporter>();
   for (const exporter of deps.exporters ?? DEFAULT_SYNDICATION_EXPORTERS) {
     exporters.set(exporter.channel, exporter);
+  }
+
+  function lookupCatalog(
+    tenantId: string,
+    rows: readonly ReviewRow[],
+  ): Promise<ReadonlyMap<string, CatalogProductMeta>> {
+    return resolveCatalogOrEmpty(
+      deps.catalog,
+      tenantId,
+      rows.map((r) => r.productId),
+      {
+        ...(deps.catalogTimeoutMs === undefined ? {} : { timeoutMs: deps.catalogTimeoutMs }),
+        ...(deps.onCatalogError ? { onError: deps.onCatalogError } : {}),
+      },
+    );
   }
 
   return {
@@ -248,7 +276,7 @@ export function createSyndicationFeedService(
       const entitlements = await deps.getEntitlements?.(tenantId);
       if (entitlements && !allowsSyndicationChannel(entitlements, channel)) return null;
 
-      return withTenantTransaction(pool, tenantId, async (db) => {
+      const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
         const ctx = await feedContext(db, tenantId);
         const rows = await loadReviewRows(db, tenantId, channel);
         if (channel === "google_v2_4") {
@@ -261,15 +289,19 @@ export function createSyndicationFeedService(
             }
           }
         }
-        const reviews = rows.map((r) => toRecord(r, ctx));
-        const body = exporter.render({ publisherName: ctx.publisherName, reviews });
         await db.query(
           `insert into syndication_export_log (tenant_id, channel, review_count, exported_at)
            values ($1, $2, $3, $4)`,
-          [tenantId, channel, reviews.length, now],
+          [tenantId, channel, rows.length, now],
         );
-        return { channel, contentType: exporter.contentType, body };
+        return { ctx, rows };
       });
+
+      // Shopify I/O runs after the transaction commits, so no pooled connection waits on it.
+      const catalog = await lookupCatalog(tenantId, loaded.rows);
+      const reviews = loaded.rows.map((r) => toRecord(r, loaded.ctx, catalog.get(r.productId)));
+      const body = exporter.render({ publisherName: loaded.ctx.publisherName, reviews });
+      return { channel, contentType: exporter.contentType, body };
     },
 
     async listChannelStatus(tenantId) {
@@ -328,7 +360,10 @@ export function createSyndicationFeedService(
           }),
         );
         ctx = page.ctx;
-        for (const r of page.rows) yield toRecord(r, ctx);
+        // Resolved after the page's transaction and before yielding; the resolver cache dedupes
+        // products that repeat across pages.
+        const catalog = await lookupCatalog(tenantId, page.rows);
+        for (const r of page.rows) yield toRecord(r, ctx, catalog.get(r.productId));
         const last = page.rows.at(-1);
         if (!last || page.rows.length < limit) return;
         afterReviewId = last.reviewId;

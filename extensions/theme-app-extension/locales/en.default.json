@@ -1,1 +1,46 @@
-{}
+{
+  "reviews": {
+    "heading": "Customer reviews",
+    "count": {
+      "one": "{{ count }} review",
+      "other": "{{ count }} reviews"
+    },
+    "average": "{{ average }} out of 5",
+    "empty": "No reviews yet.",
+    "stars_label": "{{ rating }} out of 5 stars",
+    "anonymous": "Anonymous",
+    "verified_buyer": "Verified Buyer",
+    "incentivized": "Incentivized review",
+    "video": "Video",
+    "photo_alt": "Customer review photo",
+    "histogram": {
+      "heading": "Rating breakdown",
+      "stars": {
+        "one": "{{ count }} star",
+        "other": "{{ count }} stars"
+      }
+    },
+    "ai_summary": {
+      "heading": "AI review summary",
+      "basis": {
+        "one": "{{ count }} review · {{ low }}–{{ high }}★",
+        "other": "{{ count }} reviews · {{ low }}–{{ high }}★"
+      },
+      "positive_themes": "Positive themes",
+      "critical_themes": "Critical themes",
+      "none": "—"
+    },
+    "attributes": {
+      "heading": "Buyer attributes",
+      "average": "{{ average }} / 5"
+    },
+    "qa": {
+      "heading": "Questions and answers",
+      "merchant": "Merchant"
+    }
+  },
+  "star_rating": {
+    "stars_label": "{{ rating }} out of {{ scale }} stars",
+    "no_reviews": "No reviews yet"
+  }
+}

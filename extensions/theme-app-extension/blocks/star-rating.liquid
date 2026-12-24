@@ -5,24 +5,58 @@
 {% endcomment %}
 {% assign rating_obj = product.metafields.reviews.rating.value %}
 {% assign rating_count = product.metafields.reviews.rating_count.value | default: 0 | plus: 0 %}
+{%- capture star_style -%}
+  {%- if block.settings.star_color != blank -%}--archway-star-color: {{ block.settings.star_color | escape }};{%- endif -%}
+{%- endcapture -%}
 {% if rating_count > 0 and rating_obj %}
   {% assign scale_max = rating_obj.scale_max | default: 5 | round %}
   {% assign filled_stars = rating_obj.rating | round %}
-  <div class="archway-star-rating" data-rating="{{ rating_obj.rating | escape }}" data-count="{{ rating_count | escape }}">
-    <span class="archway-stars" aria-label="{{ rating_obj.rating | escape }} out of {{ rating_obj.scale_max | escape }} stars">
+  {%- assign label_rating = rating_obj.rating | plus: 0 -%}
+  {%- assign label_scale = rating_obj.scale_max | default: 5 | plus: 0 -%}
+  <div class="archway-star-rating" data-rating="{{ rating_obj.rating | escape }}" data-count="{{ rating_count | escape }}" style="{{ star_style }}" {{ block.shopify_attributes }}>
+    <span class="archway-stars" aria-label="{{ 'star_rating.stars_label' | t: rating: label_rating, scale: label_scale }}">
       {%- for star in (1..scale_max) -%}
         {%- if star <= filled_stars -%}★{%- else -%}☆{%- endif -%}
       {%- endfor -%}
     </span>
-    <span class="archway-rating-value">{{ rating_obj.rating | escape }}</span>
-    <span class="archway-rating-count">({{ rating_count | escape }} {% if rating_count == 1 %}review{% else %}reviews{% endif %})</span>
+    {% if block.settings.show_rating_value %}<span class="archway-rating-value">{{ rating_obj.rating | escape }}</span>{% endif %}
+    {% if block.settings.show_count %}<span class="archway-rating-count">({{ 'reviews.count' | t: count: rating_count }})</span>{% endif %}
+  </div>
+{% elsif block.settings.hide_when_empty == false %}
+  <div class="archway-star-rating" data-count="0" style="{{ star_style }}" {{ block.shopify_attributes }}>
+    <span class="archway-rating-count">{{ 'star_rating.no_reviews' | t }}</span>
   </div>
 {% endif %}
 
 {% schema %}
 {
-  "name": "Archway Star Rating",
+  "name": "t:names.star_rating",
   "target": "section",
-  "settings": []
+  "settings": [
+    {
+      "type": "color",
+      "id": "star_color",
+      "label": "t:settings.star_color.label",
+      "default": "#f5a623"
+    },
+    {
+      "type": "checkbox",
+      "id": "show_rating_value",
+      "label": "t:settings.show_rating_value.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "show_count",
+      "label": "t:settings.show_count.label",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "hide_when_empty",
+      "label": "t:settings.hide_when_empty.label",
+      "default": true
+    }
+  ]
 }
 {% endschema %}

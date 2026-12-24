@@ -1102,6 +1102,8 @@ describe("migration 0026: live product_rating_summary and one-statement reads", 
         return { result, checkouts, statements: [...statements] };
       };
 
+      // The first read of a tenant also loads its widget settings. A warm read is one round trip.
+      await oneReads.productPage(tenant.id, "rtt-sku", {});
       const pdp = await measure(() => oneReads.productPage(tenant.id, "rtt-sku", {}));
       expect(pdp.result.reviews).toHaveLength(1);
       expect(pdp.result.summary.count).toBe(1);

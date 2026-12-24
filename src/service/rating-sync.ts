@@ -6,10 +6,12 @@ import {
   isInstallationOutboxWorkWanted,
   maxOpenOutboxId,
   recordOutboxFailure,
+  type OutboxCause,
   type OutboxJob,
   type OutboxKind,
 } from "../store/outbox.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
+import { queryProductGroupRollup } from "../store/product-groups.ts";
 import { productSummary } from "../store/public.ts";
 import {
   lockTenantStateWithGeneration,
@@ -74,6 +76,13 @@ export interface RatingSyncServiceDeps {
     productId: string,
     confirmSend?: (db?: Db) => Promise<boolean>,
   ) => Promise<boolean | void>;
+  /**
+   * Which reviews the host rating counts. `product` (default) is the product's own published
+   * reviews. `group_rollup` is the deduplicated rollup over the product's review groups, and a
+   * synced product then queues a sync for each same-tenant sibling that shares a group. Every
+   * 1 to 5 star review counts in both.
+   */
+  readonly ratingScope?: "product" | "group_rollup";
   /** When enabled, fences all host metafield, Shop App sync, CDN purge, and revalidation writes through the shadow sink. */
   readonly shadowMode?: boolean;
   readonly shadowSinkUrl?: string;
@@ -120,6 +129,99 @@ export interface RatingSyncService {
 function shopifyRatingJson(average: number | null): string | null {
   if (average === null) return null;
   return JSON.stringify({ value: average.toFixed(1), scale_min: "1.0", scale_max: "5.0" });
+}
+
+/**
+ * Queues a `rewrite_widget_metafield` job for each product that has a published review, so the
+ * widget metafield is rewritten after a change that is not a review decision (Q&A, attributes, AI
+ * summary, widget settings). One statement.
+ *
+ * The outbox row needs a review, so the job hangs on the product's most recently published one,
+ * with cause `publish`: a drain then runs only `writeWidgetMetafield`, not the Shop App rewrite.
+ * Like any other job, it closes when the drain confirms the write, so it never holds back an
+ * erasure for good. A product with no published review gets no job, and neither does one that
+ * already has an open `rewrite_widget_metafield` job. Two concurrent calls can both pass that
+ * check; the drain handles the pair as one group. Returns the number of jobs queued.
+ *
+ * With `allReviewedProducts`, the `limit` products with the most recent publication come first.
+ */
+export async function enqueueWidgetRefresh(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  target: readonly string[] | { readonly allReviewedProducts: true; readonly limit: number },
+  now: Date,
+  reason: string,
+): Promise<number> {
+  const productIds = Array.isArray(target) ? (target as readonly string[]) : null;
+  const limit = productIds ? null : (target as { limit: number }).limit;
+  if (productIds?.length === 0) return 0;
+  const result = await db.query(
+    `with latest as (
+       select distinct on (r.product_id) r.product_id, r.id as review_id, r.published_at
+       from review r
+       where r.tenant_id = $1::uuid and r.state = 'published' and r.subject_kind = 'product'
+         and r.product_id is not null
+         and ($2::text[] is null or r.product_id = any($2::text[]))
+       order by r.product_id, r.published_at desc nulls last, r.id desc
+     ), chosen as (
+       select l.product_id, l.review_id, l.published_at from latest l
+       where not exists (
+         select 1 from outbox o
+         where o.tenant_id = $1::uuid and o.kind = 'rewrite_widget_metafield'
+           and o.product_id = l.product_id and o.done_at is null
+       )
+       order by l.published_at desc nulls last, l.product_id
+       limit $5::int
+     )
+     insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
+     select $1::uuid, c.review_id, 'rewrite_widget_metafield', c.product_id, 'publish',
+       jsonb_build_object('reviewId', c.review_id, 'productId', c.product_id, 'cause', 'publish',
+         'decisionId', null, 'refresh', $3::text),
+       $4::timestamptz
+     from chosen c
+     order by c.published_at desc nulls last, c.product_id`,
+    [tenantId, productIds, reason, now, limit],
+  );
+  return result.rowCount ?? 0;
+}
+
+/**
+ * Queues a `sync_rating` job for each same-tenant product that shares a review group with
+ * `productId`, up to 100, except one that already has an open `sync_rating` job. The jobs hang on
+ * the triggering job's review and carry `fanoutFrom`, which the drain never fans out again.
+ * One statement. Returns the number queued.
+ */
+export async function enqueueSiblingRatingSync(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  productId: string,
+  anchor: { readonly reviewId: string; readonly cause: OutboxCause },
+  now: Date,
+): Promise<number> {
+  const result = await db.query(
+    `insert into outbox (tenant_id, review_id, kind, product_id, cause, payload, created_at)
+     select $1::uuid, $3::uuid, 'sync_rating', s.product_id, $4::text,
+       jsonb_build_object('reviewId', $3::uuid, 'productId', s.product_id, 'cause', $4::text,
+         'decisionId', null, 'fanoutFrom', $2::text),
+       $5::timestamptz
+     from (
+       select distinct sib.product_id
+       from product_review_group_member own
+       join product_review_group_member sib
+         on sib.tenant_id = own.tenant_id and sib.group_id = own.group_id
+       where own.tenant_id = $1::uuid and own.product_id = $2::text and sib.product_id <> $2::text
+       order by sib.product_id
+       limit 100
+     ) s
+     where not exists (
+       select 1 from outbox o
+       where o.tenant_id = $1::uuid and o.kind = 'sync_rating'
+         and o.product_id = s.product_id and o.done_at is null
+     )
+     order by s.product_id`,
+    [tenantId, productId, anchor.reviewId, anchor.cause, now],
+  );
+  return result.rowCount ?? 0;
 }
 
 function stringArray(value: unknown): string[] | null {
@@ -213,6 +315,22 @@ export function createRatingSyncService(rawDeps: RatingSyncServiceDeps): RatingS
   const pendingDrains = new Map<string, { afterId: string; throughId: string }>();
   const pendingCacheDrains = new Map<string, { afterId: string; throughId: string }>();
   const throttledUntil = new Map<string, number>();
+  const groupRollup = deps.ratingScope === "group_rollup";
+
+  /** The rating the host shows: the product's own, or the deduplicated group rollup. */
+  async function ratingFor(
+    db: Db,
+    tenantId: string,
+    productId: string,
+  ): Promise<{ average: number | null; count: number }> {
+    if (!groupRollup) return productSummary(db, tenantId, productId);
+    const { rollup } = await queryProductGroupRollup(db, tenantId, productId);
+    // Rounded to two places like `productSummary`, so a product in no group reads the same.
+    return {
+      average: rollup.averageRating === null ? null : Math.round(rollup.averageRating * 100) / 100,
+      count: rollup.publishedCount,
+    };
+  }
 
   function isTenantThrottled(tenantId: string): boolean {
     const until = throttledUntil.get(tenantId);
@@ -268,12 +386,12 @@ export function createRatingSyncService(rawDeps: RatingSyncServiceDeps): RatingS
           `select pg_advisory_xact_lock(hashtextextended($1::text || ':rating_sync:' || $2, 0))`,
           [tenantId, productId],
         );
-        const summary = await productSummary(db, tenantId, productId);
+        const { average, count } = await ratingFor(db, tenantId, productId);
         const payload: HostMetafieldWritePayload = {
           tenantId,
           productId,
-          ratingJson: shopifyRatingJson(summary.average),
-          ratingCount: summary.count,
+          ratingJson: shopifyRatingJson(average),
+          ratingCount: count,
         };
         if (!deps.writeHostMetafields) return { payload, shouldSend: false, noWriter: true };
         const wanted = await confirmSend(db);
@@ -428,10 +546,24 @@ export function createRatingSyncService(rawDeps: RatingSyncServiceDeps): RatingS
         } = deps;
         if (writeHostMetafields && !isTenantThrottled(tenantId)) {
           for (const [productId, group] of byProduct("sync_rating")) {
-            const throttled = await runGroup(
-              group,
-              async (ids) => (await syncForInstallation(tenantId, productId, expected, ids)).synced,
-            );
+            const throttled = await runGroup(group, async (ids) => {
+              const { synced } = await syncForInstallation(tenantId, productId, expected, ids);
+              // A job that a fan-out queued never fans out again, so siblings cannot loop.
+              const origin = group.find((job) => typeof job.payload.fanoutFrom !== "string");
+              if (synced && groupRollup && origin) {
+                // Inside the group, so a failed fan-out leaves the jobs open for the next drain.
+                await withTenantTransaction(pool, tenantId, (db) =>
+                  enqueueSiblingRatingSync(
+                    db,
+                    tenantId,
+                    productId,
+                    { reviewId: origin.reviewId, cause: origin.cause },
+                    clock.now(),
+                  ),
+                );
+              }
+              return synced;
+            });
             if (throttled) break;
           }
         }

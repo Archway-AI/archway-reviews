@@ -163,7 +163,7 @@ export function renderStarBadgeHtml(input: Pick<WidgetRatingSummary, "count" | "
   const avg = summary.average.toFixed(1);
   const full = Math.round(summary.average);
   const stars = `${"★".repeat(full)}${"☆".repeat(5 - full)}`;
-  return `<div class="archway-reviews-badge" data-rating="${escapeHtml(avg)}" data-count="${summary.count}"><span aria-label="${escapeHtml(avg)} out of 5 stars">${stars}</span> <strong>${escapeHtml(avg)}</strong> <span>(${summary.count.toLocaleString("en-US")} reviews)</span></div>`;
+  return `<div class="archway-reviews-badge" data-rating="${escapeHtml(avg)}" data-count="${summary.count}"><span aria-label="${escapeHtml(avg)} out of 5 stars">${stars}</span> <strong>${escapeHtml(avg)}</strong> <span>(${summary.count.toLocaleString("en-US")} ${summary.count === 1 ? "review" : "reviews"})</span></div>`;
 }
 
 /**

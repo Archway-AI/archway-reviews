@@ -227,7 +227,16 @@ describe("Wave 3 security, DDoS and runtime performance hardening", () => {
             histogram: { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 },
           },
           nextCursor: null,
+          config: {
+            pageSize: 10,
+            showVerifiedBadge: true,
+            showPhotos: true,
+            richSnippetsProductJsonLd: true,
+          },
         }),
+        productWidgetBundle: async () => {
+          throw new Error("not used by the media route");
+        },
         publishedMediaBlobRef: async () => ({
           id: randomUUID(),
           reviewId: randomUUID(),

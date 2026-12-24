@@ -1,5 +1,13 @@
 import type pg from "pg";
-import { withTenantTransaction } from "../store/db.ts";
+import { DEFAULT_WIDGETS_CONFIG, type WidgetsConfig } from "../domain/reviews-profile.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
+import { activeProfileRevision } from "../store/profiles.ts";
+import {
+  attributeSummary,
+  findSummary,
+  publishedInputHash,
+  publishedQa,
+} from "../store/qa-and-ai.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
   productPageBundle,
@@ -40,11 +48,73 @@ export interface PublicReview {
   }[];
 }
 
+/** The merchant's widget settings that a storefront renderer needs. */
+export interface PublicPageConfig {
+  readonly pageSize: number;
+  readonly showVerifiedBadge: boolean;
+  readonly showPhotos: boolean;
+  readonly richSnippetsProductJsonLd: boolean;
+}
+
 export interface PublicPage {
   readonly reviews: readonly PublicReview[];
   readonly summary: RatingSummary;
   readonly nextCursor: string | null;
+  readonly config: PublicPageConfig;
 }
+
+export interface WidgetAiSummary {
+  readonly summaryText: string;
+  readonly sourceReviewCount: number;
+  readonly minRatingSeen: number;
+  readonly maxRatingSeen: number;
+  readonly positiveThemes: readonly string[];
+  readonly criticalThemes: readonly string[];
+  /** ISO 8601. */
+  readonly generatedAt: string;
+}
+
+export interface WidgetAttribute {
+  readonly attributeKey: string;
+  readonly label: string;
+  readonly totalResponses: number;
+  readonly averageScale: number | null;
+  readonly valueCounts: readonly { value: string; count: number }[];
+}
+
+export interface WidgetQuestion {
+  readonly id: string;
+  readonly state: string;
+  readonly body: string;
+  readonly authorDisplayName: string | null;
+  readonly answers: readonly {
+    authorKind: "merchant" | "verified_buyer";
+    authorDisplayName: string | null;
+    body: string;
+  }[];
+}
+
+/**
+ * What `$app:archway_reviews.widget_data` carries: the first page of reviews with the summary,
+ * the current AI summary, buyer attributes, published Q&A and the widget settings. `truncated`
+ * is set when items were dropped to fit `MAX_WIDGET_PAYLOAD_BYTES`.
+ */
+export interface WidgetBundle {
+  readonly reviews: readonly PublicReview[];
+  readonly summary: RatingSummary;
+  readonly nextCursor: string | null;
+  readonly aiSummary: WidgetAiSummary | null;
+  readonly attributes: readonly WidgetAttribute[];
+  readonly qa: readonly WidgetQuestion[];
+  readonly config: PublicPageConfig;
+  readonly truncated?: true;
+}
+
+export const MAX_WIDGET_PAYLOAD_BYTES = 60 * 1024;
+const MAX_WIDGET_REVIEWS = 25;
+const MAX_WIDGET_ATTRIBUTES = 10;
+const MAX_WIDGET_QUESTIONS = 10;
+const MAX_WIDGET_ANSWERS = 3;
 
 const INSIDER_LABEL = {
   employee: "Employee of this brand",
@@ -56,10 +126,49 @@ export const DEFAULT_PAGE = 10;
 
 export class BadCursor extends Error {}
 
+function encodeCursorParts(submittedAtIso: string, id: string): string {
+  return Buffer.from(JSON.stringify({ t: submittedAtIso, id })).toString("base64url");
+}
+
 function encodeCursor(row: PublicRow): string {
-  return Buffer.from(JSON.stringify({ t: row.submittedAt.toISOString(), id: row.id })).toString(
-    "base64url",
-  );
+  return encodeCursorParts(row.submittedAt.toISOString(), row.id);
+}
+
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+
+/**
+ * Drops items until the JSON of `bundle` fits `maxBytes`, in a fixed order: Q&A questions from the
+ * end, attributes from the end, the AI summary, then reviews from the end, always keeping the
+ * first review. `summary` and `config` stay. When anything is dropped, `truncated` is set, and
+ * after dropped reviews `nextCursor` points past the last kept review so paging continues.
+ * A bundle that fits is returned as is. One review larger than the budget is still kept.
+ */
+export function fitWidgetBundleToBudget(
+  bundle: WidgetBundle,
+  maxBytes: number = MAX_WIDGET_PAYLOAD_BYTES,
+): WidgetBundle {
+  if (jsonBytes(bundle) <= maxBytes) return bundle;
+  let { reviews, nextCursor, aiSummary, attributes, qa } = bundle;
+  const build = (): WidgetBundle => ({
+    reviews,
+    summary: bundle.summary,
+    nextCursor,
+    aiSummary,
+    attributes,
+    qa,
+    config: bundle.config,
+    truncated: true,
+  });
+  const fits = () => jsonBytes(build()) <= maxBytes;
+  while (!fits() && qa.length > 0) qa = qa.slice(0, -1);
+  while (!fits() && attributes.length > 0) attributes = attributes.slice(0, -1);
+  if (!fits()) aiSummary = null;
+  while (!fits() && reviews.length > 1) {
+    reviews = reviews.slice(0, -1);
+    const last = reviews[reviews.length - 1]!;
+    nextCursor = encodeCursorParts(last.submittedAt, last.id);
+  }
+  return build();
 }
 
 function decodeCursor(cursor: string): { submittedAt: Date; id: string } {
@@ -90,6 +199,15 @@ export interface PublicReads {
     productId: string,
     options: { limit?: number; cursor?: string; mediaUrlFor?: (mediaId: string) => string },
   ): Promise<PublicPage>;
+  /**
+   * The Shopify widget metafield payload for one product, read in one tenant transaction and cut
+   * to `MAX_WIDGET_PAYLOAD_BYTES`. The first page holds `min(widgets.pageSize, 25)` reviews.
+   */
+  productWidgetBundle(
+    tenantId: string,
+    productId: string,
+    options: { mediaUrlFor?: (mediaId: string) => string },
+  ): Promise<WidgetBundle>;
   publishedMediaBlobRef(tenantId: string, mediaId: string): Promise<PublishedMediaBlobRef | null>;
 }
 
@@ -144,6 +262,13 @@ function formatRow(
   };
 }
 
+const pageConfig = (widgets: WidgetsConfig): PublicPageConfig => ({
+  pageSize: widgets.pageSize,
+  showVerifiedBadge: widgets.showVerifiedBadge,
+  showPhotos: widgets.showPhotos,
+  richSnippetsProductJsonLd: widgets.richSnippetsProductJsonLd,
+});
+
 export const PUBLIC_KEY_CACHE_TTL_MS = 60_000;
 const PUBLIC_KEY_PATTERN = /^pk_[A-Za-z0-9_-]{4,64}$/;
 
@@ -167,6 +292,75 @@ export function createPublicReads(
     { readonly tenantId: string | null; readonly expiresAt: number }
   >();
   const inFlight = new Map<string, Promise<string | null>>();
+  /** Per tenant, so the public read path stays one round trip when the settings are warm. */
+  const tenantWidgets = new Map<
+    string,
+    { readonly widgets: WidgetsConfig; readonly expiresAt: number }
+  >();
+  const widgetsInFlight = new Map<string, Promise<WidgetsConfig>>();
+
+  async function widgetsFor(tenantId: string): Promise<WidgetsConfig> {
+    // Not a tenant id: the page read below refuses it as before. Nothing is cached for it.
+    if (!isUuid(tenantId)) return DEFAULT_WIDGETS_CONFIG;
+    if (cacheTtlMs > 0) {
+      const cached = tenantWidgets.get(tenantId);
+      if (cached !== undefined) {
+        tenantWidgets.delete(tenantId);
+        if (now() < cached.expiresAt) {
+          tenantWidgets.set(tenantId, cached);
+          return cached.widgets;
+        }
+      }
+    }
+    const existing = widgetsInFlight.get(tenantId);
+    if (existing) return existing;
+    const lookup = (async () => {
+      const widgets =
+        (await withTenantTransaction(pool, tenantId, (db) => activeProfileRevision(db, tenantId)))
+          ?.profile.widgets ?? DEFAULT_WIDGETS_CONFIG;
+      if (cacheTtlMs > 0) {
+        if (tenantWidgets.size >= MAX_CACHED_PUBLIC_KEYS) {
+          const oldest = tenantWidgets.keys().next().value;
+          if (oldest !== undefined) tenantWidgets.delete(oldest);
+        }
+        tenantWidgets.set(tenantId, { widgets, expiresAt: now() + cacheTtlMs });
+      }
+      return widgets;
+    })();
+    widgetsInFlight.set(tenantId, lookup);
+    try {
+      return await lookup;
+    } finally {
+      if (widgetsInFlight.get(tenantId) === lookup) widgetsInFlight.delete(tenantId);
+    }
+  }
+
+  /** One page of published reviews shaped by the merchant's widget settings. */
+  async function readPage(
+    db: Pick<Db, "query">,
+    tenantId: string,
+    productId: string,
+    widgets: WidgetsConfig,
+    limit: number,
+    after: { submittedAt: Date; id: string } | undefined,
+    mediaUrlFor: ((mediaId: string) => string) | undefined,
+  ): Promise<PublicPage> {
+    const { rows, summary } = await productPageBundle(db, tenantId, productId, {
+      limit: limit + 1,
+      after,
+    });
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    return {
+      reviews: page.map((row) => ({
+        ...formatRow(row, mediaUrlFor, videoProcessorConfigured),
+        ...(widgets.showPhotos ? {} : { media: [] }),
+      })),
+      summary,
+      nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
+      config: pageConfig(widgets),
+    };
+  }
 
   return {
     async tenantForKey(publicKey) {
@@ -213,19 +407,65 @@ export function createPublicReads(
     },
 
     async productPage(tenantId, productId, options) {
-      const limit = Math.min(Math.max(options.limit ?? DEFAULT_PAGE, 1), MAX_PAGE);
       const after = options.cursor === undefined ? undefined : decodeCursor(options.cursor);
-      const { rows, summary } = await productPageBundle(pool, tenantId, productId, {
-        limit: limit + 1,
-        after,
+      const widgets = await widgetsFor(tenantId);
+      const limit = Math.min(Math.max(options.limit ?? widgets.pageSize, 1), MAX_PAGE);
+      return readPage(pool, tenantId, productId, widgets, limit, after, options.mediaUrlFor);
+    },
+
+    async productWidgetBundle(tenantId, productId, options) {
+      const bundle = await withTenantTransaction(pool, tenantId, async (db) => {
+        const widgets =
+          (await activeProfileRevision(db, tenantId))?.profile.widgets ?? DEFAULT_WIDGETS_CONFIG;
+        const limit = Math.min(Math.max(widgets.pageSize, 1), MAX_WIDGET_REVIEWS);
+        const page = await readPage(
+          db,
+          tenantId,
+          productId,
+          widgets,
+          limit,
+          undefined,
+          options.mediaUrlFor,
+        );
+        const stored = await findSummary(db, tenantId, productId);
+        // Same freshness rule as `getProductAiSummary`: only a summary of the reviews now published.
+        const fresh =
+          stored !== undefined &&
+          stored.inputHash === (await publishedInputHash(db, tenantId, productId));
+        const attributes = await attributeSummary(db, tenantId, productId);
+        const questions = await publishedQa(db, tenantId, productId, MAX_WIDGET_QUESTIONS, 0);
+        return {
+          reviews: page.reviews,
+          summary: page.summary,
+          nextCursor: page.nextCursor,
+          aiSummary:
+            fresh && stored !== undefined
+              ? {
+                  summaryText: stored.summaryText,
+                  sourceReviewCount: stored.sourceReviewCount,
+                  minRatingSeen: stored.minRatingSeen,
+                  maxRatingSeen: stored.maxRatingSeen,
+                  positiveThemes: stored.positiveThemes,
+                  criticalThemes: stored.criticalThemes,
+                  generatedAt: stored.generatedAt.toISOString(),
+                }
+              : null,
+          attributes: attributes.slice(0, MAX_WIDGET_ATTRIBUTES),
+          qa: questions.map((q) => ({
+            id: q.id,
+            state: q.state,
+            body: q.body,
+            authorDisplayName: q.authorDisplayName,
+            answers: q.answers.slice(0, MAX_WIDGET_ANSWERS).map((a) => ({
+              authorKind: a.authorKind,
+              authorDisplayName: a.authorDisplayName,
+              body: a.body,
+            })),
+          })),
+          config: page.config,
+        } satisfies WidgetBundle;
       });
-      const page = rows.slice(0, limit);
-      const last = page.at(-1);
-      return {
-        reviews: page.map((row) => formatRow(row, options.mediaUrlFor, videoProcessorConfigured)),
-        summary,
-        nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
-      };
+      return fitWidgetBundleToBudget(bundle);
     },
 
     async publishedMediaBlobRef(tenantId, mediaId) {

@@ -170,7 +170,7 @@ export function renderStarBadgeHtml(input: Pick<WidgetRatingSummary, "count" | "
   const avg = summary.average.toFixed(1);
   const full = Math.round(summary.average);
   const stars = `${"★".repeat(full)}${"☆".repeat(5 - full)}`;
-  return `<div class="archway-reviews-badge" data-rating="${escapeHtml(avg)}" data-count="${summary.count}"><span aria-label="${escapeHtml(avg)} out of 5 stars">${stars}</span> <strong>${escapeHtml(avg)}</strong> <span>(${summary.count.toLocaleString("en-US")} reviews)</span></div>`;
+  return `<div class="archway-reviews-badge" data-rating="${escapeHtml(avg)}" data-count="${summary.count}"><span aria-label="${escapeHtml(avg)} out of 5 stars">${stars}</span> <strong>${escapeHtml(avg)}</strong> <span>(${summary.count.toLocaleString("en-US")} ${summary.count === 1 ? "review" : "reviews"})</span></div>`;
 }
 
 function safeMediaUrl(url: string | null | undefined): string {
@@ -194,11 +194,24 @@ function renderMedia(item: WidgetReviewItem["media"][number]): string {
   return `<video controls preload="metadata" playsinline${poster ? ` poster="${poster}"` : ""}>${sources}</video>`;
 }
 
+export interface ReviewListOptions {
+  /** Default true. Hides only the "Verified Buyer" badge. */
+  readonly showVerifiedBadge?: boolean;
+  /** Default true. Hides review images and videos. */
+  readonly showPhotos?: boolean;
+}
+
 /**
  * Shared SSR HTML renderer for published reviews. Every user field is strictly HTML-escaped;
  * every review carries `#review-{id}` for Google Product Reviews `review_url` anchors (§8).
+ * Insider and incentive labels are FTC 16 CFR 465 disclosures and render regardless of options.
  */
-export function renderReviewListHtml(reviews: readonly WidgetReviewItem[]): string {
+export function renderReviewListHtml(
+  reviews: readonly WidgetReviewItem[],
+  options: ReviewListOptions = {},
+): string {
+  const showVerifiedBadge = options.showVerifiedBadge !== false;
+  const showPhotos = options.showPhotos !== false;
   if (reviews.length === 0) {
     return `<section class="archway-reviews-list"><p>No published reviews yet.</p></section>`;
   }
@@ -209,7 +222,7 @@ export function renderReviewListHtml(reviews: readonly WidgetReviewItem[]): stri
       const title = r.title ? `<h3>${escapeHtml(r.title)}</h3>` : "";
       const body = `<p>${escapeHtml(r.body)}</p>`;
       const badges: string[] = [];
-      if (r.verifiedBuyer)
+      if (r.verifiedBuyer && showVerifiedBadge)
         badges.push(`<span class="archway-badge-verified">Verified Buyer</span>`);
       if (r.insiderLabel) {
         badges.push(`<span class="archway-badge-insider">${escapeHtml(r.insiderLabel)}</span>`);
@@ -225,7 +238,7 @@ export function renderReviewListHtml(reviews: readonly WidgetReviewItem[]): stri
         .join("");
       const rating = starRating(r.rating);
       const stars = `${"★".repeat(rating)}${"☆".repeat(5 - rating)}`;
-      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header><span aria-label="${rating} out of 5 stars">${stars}</span> <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${r.media.map(renderMedia).join("")}${replies}</article>`;
+      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header><span aria-label="${rating} out of 5 stars">${stars}</span> <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${showPhotos ? r.media.map(renderMedia).join("") : ""}${replies}</article>`;
     })
     .join("");
   return `<section class="archway-reviews-list">${items}</section>`;
@@ -335,10 +348,19 @@ export interface FetchProductReviewsOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+/** Merchant display toggles the public page response may carry. */
+export interface WidgetPublicConfig {
+  readonly showVerifiedBadge: boolean;
+  readonly showPhotos: boolean;
+  readonly pageSize?: number;
+  readonly richSnippetsProductJsonLd?: boolean;
+}
+
 interface ProductReviewPage {
   readonly reviews: readonly WidgetReviewItem[];
   readonly summary: WidgetRatingSummary;
   readonly nextCursor: string | null;
+  readonly config?: WidgetPublicConfig;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -391,7 +413,29 @@ function isRatingSummary(value: unknown): value is WidgetRatingSummary {
   );
 }
 
-/** Fetches a published product review page from Archway Reviews' public read API. */
+function parsePublicConfig(value: unknown): WidgetPublicConfig | null {
+  if (!isRecord(value)) return null;
+  const { showVerifiedBadge, showPhotos, pageSize, richSnippetsProductJsonLd } = value;
+  if (typeof showVerifiedBadge !== "boolean" || typeof showPhotos !== "boolean") return null;
+  if (pageSize !== undefined && !(typeof pageSize === "number" && Number.isSafeInteger(pageSize))) {
+    return null;
+  }
+  if (richSnippetsProductJsonLd !== undefined && typeof richSnippetsProductJsonLd !== "boolean") {
+    return null;
+  }
+  return {
+    showVerifiedBadge,
+    showPhotos,
+    ...(pageSize !== undefined ? { pageSize } : {}),
+    ...(richSnippetsProductJsonLd !== undefined ? { richSnippetsProductJsonLd } : {}),
+  };
+}
+
+/**
+ * Fetches a published product review page from Archway Reviews' public read API. A response
+ * `config` is optional; when present it must be valid or the whole response is rejected, so a
+ * malformed toggle can never silently show what the merchant turned off.
+ */
 export async function fetchProductReviews(
   options: FetchProductReviewsOptions,
 ): Promise<ProductReviewPage> {
@@ -422,7 +466,14 @@ export async function fetchProductReviews(
   ) {
     throw new Error("Invalid Archway Reviews response");
   }
-  return { reviews: page.reviews, summary: page.summary, nextCursor: page.nextCursor };
+  const config = page.config == null ? undefined : parsePublicConfig(page.config);
+  if (config === null) throw new Error("Invalid Archway Reviews response");
+  return {
+    reviews: page.reviews,
+    summary: page.summary,
+    nextCursor: page.nextCursor,
+    ...(config ? { config } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -571,6 +622,15 @@ export interface ReviewsWidgetSectionInput {
   };
   /** Public hydration config (for example `publicKey`, `productId`). */
   readonly config?: WidgetConfig;
+  readonly aiSummary?: WidgetAiSummary | null;
+  readonly attributes?: readonly WidgetAttributeSummary[];
+  readonly qa?: readonly WidgetQaItem[];
+  /** Merchant toggles. Each defaults to on. Insider and incentive disclosures ignore them. */
+  readonly display?: {
+    readonly showVerifiedBadge?: boolean;
+    readonly showPhotos?: boolean;
+    readonly richSnippetsProductJsonLd?: boolean;
+  };
 }
 
 /**
@@ -585,15 +645,36 @@ export function renderReviewsWidgetSectionHtml(input: ReviewsWidgetSectionInput)
   return `<section class="archway-reviews-widget" data-archway-reviews-widget data-subject="${input.subjectKind}"${configAttr}>${renderWidgetBodyHtml(input)}</section>`;
 }
 
-function renderWidgetBodyHtml(input: ReviewsWidgetSectionInput): string {
+/** Already-rendered rich sections. `top` sits above the list and `qa` below it. */
+interface WidgetRichSections {
+  readonly top: string;
+  readonly qa: string;
+  /** Script tags to keep as-is (the hydrator preserves SSR JSON-LD). */
+  readonly scripts?: string;
+}
+
+function renderRichSections(input: ReviewsWidgetSectionInput): WidgetRichSections {
+  return {
+    top:
+      (input.aiSummary ? renderAiSummaryHtml(input.aiSummary) : "") +
+      renderAttributeRollupsHtml(input.attributes ?? []),
+    qa: renderProductQaHtml(input.qa ?? []),
+  };
+}
+
+function renderWidgetBodyHtml(input: ReviewsWidgetSectionInput, rich?: WidgetRichSections): string {
+  const sections = rich ?? renderRichSections(input);
+  const showVerifiedBadge = input.display?.showVerifiedBadge !== false;
   const pageSize = input.page ? safeCount(input.page.pageSize) : 0;
   const shown = pageSize > 0 ? input.reviews.slice(0, pageSize) : input.reviews;
   const parts: string[] = [renderStarSummaryHtml(input.summary)];
   if (input.group) parts.push(renderProductGroupBadgeHtml(input.group));
-  parts.push(renderReviewListHtml(shown));
+  parts.push(sections.top);
+  parts.push(renderReviewListHtml(shown, input.display ?? {}));
+  parts.push(sections.qa);
 
   const notes: string[] = [];
-  if (shown.some((r) => r.verifiedBuyer)) {
+  if (showVerifiedBadge && shown.some((r) => r.verifiedBuyer)) {
     notes.push(
       `<li class="archway-disclosure-verified"><strong>Verified Buyer</strong>: the reviewer bought this item from this store.</li>`,
     );
@@ -618,16 +699,21 @@ function renderWidgetBodyHtml(input: ReviewsWidgetSectionInput): string {
     );
   }
 
-  if (input.subjectKind === "product" && input.jsonLd) {
-    const productReviews = input.reviews.filter((r) => r.subjectKind === "product");
-    parts.push(
-      renderProductJsonLdScript({
-        ...input.jsonLd,
-        summary: input.summary,
-        reviews: productReviews,
-      }),
-    );
+  if (input.subjectKind === "product") {
+    if (input.jsonLd && input.display?.richSnippetsProductJsonLd !== false) {
+      const productReviews = input.reviews.filter((r) => r.subjectKind === "product");
+      parts.push(
+        renderProductJsonLdScript({
+          ...input.jsonLd,
+          summary: input.summary,
+          reviews: productReviews,
+        }),
+      );
+    }
+    const faq = buildProductQaJsonLd(input.qa ?? []);
+    if (faq) parts.push(`<script type="application/ld+json">${faq}</script>`);
   }
+  if (sections.scripts) parts.push(sections.scripts);
 
   return parts.join("");
 }
@@ -669,10 +755,22 @@ export async function hydrateReviewsWidgets(options: {
       host.querySelector?.(".archway-reviews-group-badge")?.outerHTML ??
       /<div class="archway-reviews-group-badge"[^>]*>[\s\S]*?<\/div>/.exec(host.innerHTML)?.[0] ??
       "";
+    // Product and FAQPage JSON-LD can both be present; keep every SSR script node.
     const preservedJsonLd =
-      host.querySelector?.('script[type="application/ld+json"]')?.outerHTML ??
-      /<script type="application\/ld\+json">[\s\S]*?<\/script>/.exec(host.innerHTML)?.[0] ??
-      "";
+      Array.from(
+        host.innerHTML.matchAll(/<script type="application\/ld\+json">[\s\S]*?<\/script>/g),
+        (m) => m[0],
+      ).join("") ||
+      (host.querySelector?.('script[type="application/ld+json"]')?.outerHTML ?? "");
+    // The public page response carries no AI summary, attributes or Q&A, so keep the SSR sections.
+    const preservedTop = Array.from(
+      host.innerHTML.matchAll(
+        /<section class="archway-(?:ai-summary|attributes)\b[^"]*">[\s\S]*?<\/section>/g,
+      ),
+      (m) => m[0],
+    ).join("");
+    const preservedQa =
+      /<section class="archway-qa">[\s\S]*?<\/section>/.exec(host.innerHTML)?.[0] ?? "";
 
     const renderIntoHost = async (cursor?: string) => {
       const page = await fetchProductReviews({
@@ -683,13 +781,24 @@ export async function hydrateReviewsWidgets(options: {
         ...(cursor ? { cursor } : {}),
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
       });
-      const rendered = renderWidgetBodyHtml({
-        subjectKind: "product",
-        summary: page.summary,
-        reviews: page.reviews,
-        page: { pageSize: limit ?? page.reviews.length, nextCursor: page.nextCursor },
-      });
-      host.innerHTML = `${preservedGroup}${rendered}${preservedJsonLd}`;
+      const rendered = renderWidgetBodyHtml(
+        {
+          subjectKind: "product",
+          summary: page.summary,
+          reviews: page.reviews,
+          page: { pageSize: limit ?? page.reviews.length, nextCursor: page.nextCursor },
+          ...(page.config
+            ? {
+                display: {
+                  showVerifiedBadge: page.config.showVerifiedBadge,
+                  showPhotos: page.config.showPhotos,
+                },
+              }
+            : {}),
+        },
+        { top: preservedTop, qa: preservedQa, scripts: preservedJsonLd },
+      );
+      host.innerHTML = `${preservedGroup}${rendered}`;
     };
 
     await renderIntoHost();

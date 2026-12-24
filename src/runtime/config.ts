@@ -684,6 +684,12 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   if (shopifyShellUrl && !shopifyShellSecret) {
     invalid("REVIEWS_SHOPIFY_SHELL_URL (requires REVIEWS_SHOPIFY_SHELL_SECRET)");
   }
+  const ratingSyncScope: "product" | "group_rollup" =
+    env.REVIEWS_RATING_SYNC_SCOPE === undefined || env.REVIEWS_RATING_SYNC_SCOPE === "product"
+      ? "product"
+      : env.REVIEWS_RATING_SYNC_SCOPE === "group_rollup"
+        ? "group_rollup"
+        : invalid("REVIEWS_RATING_SYNC_SCOPE");
   const httpWorkers = number("HTTP_WORKERS", 1, 32);
   if (consoleS2s && httpWorkers > 1) invalid("CONSOLE_S2S_SECRET (requires HTTP_WORKERS=1)");
   if (production && env.ADMIN_HMAC_SECRET !== undefined && httpWorkers > 1)
@@ -725,6 +731,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     ...(shopify ? { shopify } : {}),
     ...(shopifyShellSecret ? { shopifyShellSecret } : {}),
     ...(shopifyShellUrl ? { shopifyShellUrl } : {}),
+    ratingSyncScope,
     ...(shopifyAppRedirectUrl ? { shopifyAppRedirectUrl } : {}),
     ...(shopifyAdminSession ? { shopifyAdminSession } : {}),
     ...(commerce ? { commerce } : {}),

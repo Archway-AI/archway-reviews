@@ -432,7 +432,7 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
       'width="{{ img_width | escape }}" height="{{ img_height | escape }}"',
     );
     expect(reviews).toMatch(
-      /\{% if rev\.incentiveDisclosed %\}<span class="archway-incentive">Incentivized review<\/span>\{% endif %\}/,
+      /\{% if rev\.incentiveDisclosed %\}<span class="archway-incentive">\{\{ 'reviews\.incentivized' \| t \}\}<\/span>\{% endif %\}/,
     );
     expect(reviews).toContain("rev.verifiedBuyer");
     expect(reviews).toContain("rev.insiderLabel");
@@ -456,6 +456,6 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     expect(stars).toContain("rating_obj.rating | round");
     expect(stars).not.toContain("★★★★★");
     expect(stars).toMatch(/for star in \(1\.\.scale_max\)/);
-    expect(stars).toContain("{% if rating_count == 1 %}review{% else %}reviews{% endif %}");
+    expect(stars).toContain("{{ 'reviews.count' | t: count: rating_count }}");
   });
 });
