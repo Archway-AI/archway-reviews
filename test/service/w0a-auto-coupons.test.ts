@@ -24,6 +24,7 @@ import { DAY, lead, reviewInput, TestClock } from "../support/world.ts";
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const SENDER_SECRET = "sender-hmac-secret-32bytes-test!";
+const mediaUrlFor = (id: string) => `https://reviews.example.org/media/${id}`;
 
 class BodyCapture extends CaptureMailProvider {
   readonly payloads: MailProviderSendPayload[] = [];
@@ -564,8 +565,8 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
       body: "Holds a lot of tea and keeps it warm.",
     });
     const { mediaId } = await app.collection.uploadMediaByToken(token, reviewId, minimalPng());
-    const mediaUrlFor = (id: string) => `https://reviews.example.org/media/${id}`;
-    const page = () => createPublicReads(db.pool).productPage(tenantId, "prod-e2e", { mediaUrlFor });
+    const page = () =>
+      createPublicReads(db.pool).productPage(tenantId, "prod-e2e", { mediaUrlFor });
     expect((await page()).reviews[0]!.media).toEqual([]);
     const publishJobs = async () =>
       (

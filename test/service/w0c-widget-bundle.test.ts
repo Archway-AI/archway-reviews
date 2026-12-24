@@ -571,7 +571,7 @@ describe("widget refresh triggers and the bundle at the host write", () => {
       qaAndAi: deps.qaAndAi,
       authenticate: async () => ({ tenantId: id, actor: lead }),
     });
-    const patch = (body: unknown) =>
+    const patchAnswer = (body: unknown) =>
       admin(
         new Request(`https://reviews.example.org/v1/admin/qa/answers/${answer.id}`, {
           method: "PATCH",
@@ -582,7 +582,7 @@ describe("widget refresh triggers and the bundle at the host write", () => {
 
     for (const body of [{ body: "Yes, it fits most holders." }, { state: "hidden" }]) {
       await closeAllJobs(id);
-      const res = await patch(body);
+      const res = await patchAnswer(body);
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ id: answer.id, questionId: question.id });
       const jobs = await refreshJobs(id);
