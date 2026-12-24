@@ -8,6 +8,7 @@ import type {
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
+import { SUPPORTED_LOCALES } from "../../../src/domain/locales.ts";
 import type {
   ConfigDiffOperation,
   ConfigValidationIssue,
@@ -1531,6 +1532,8 @@ const isProfile = shape<ReviewsProfileV1>({
       false satisfies ReviewsProfileV1["widgets"]["richSnippetsStoreReviewsJsonLd"],
     ),
     metafieldSyncEnabled: isBoolean,
+    autoTranslate: optional(isBoolean),
+    defaultLocale: optional(oneOf(...SUPPORTED_LOCALES)),
   }),
   checkoutCro: isCheckoutCroConfig,
 });
