@@ -21,9 +21,13 @@ export interface EmailTemplateConfig {
   readonly showQuickStarLinks: boolean;
 }
 
+const DEFAULT_REMINDER_SUBJECT = "Quick reminder: share your review with {{storeName}}";
+/** The second reminder's subject while the merchant keeps the default reminder subject. */
+const LAST_REMINDER_SUBJECT = "Last reminder: how was your order from {{storeName}}?";
+
 export const DEFAULT_EMAIL_TEMPLATE: EmailTemplateConfig = {
   subjectTemplate: "How was your order from {{storeName}}?",
-  reminderSubjectTemplate: "Quick reminder: share your review with {{storeName}}",
+  reminderSubjectTemplate: DEFAULT_REMINDER_SUBJECT,
   heading: "How did we do?",
   introBody: "Share your honest feedback on your recent order.",
   ctaLabel: "Write a review",
@@ -279,7 +283,7 @@ export const SAMPLE_EMAIL_ITEMS: readonly EmailItem[] = [
 export interface ReviewRequestEmailInput {
   /** Absent means the defaults. Stored values are re-checked before use. */
   readonly template: EmailTemplateConfig | undefined;
-  /** Both reminders share the reminder subject. */
+  /** The second reminder says "Last reminder" unless the merchant set a custom reminder subject. */
   readonly step: RequestStep;
   readonly storeName: string;
   /** The hosted form for the order: `/v1/collect/:token`, or a preview address. */
@@ -392,7 +396,12 @@ export function renderReviewRequestEmail(input: ReviewRequestEmailInput): Render
   const t = resolveEmailTemplate(input.template);
   const storeName = oneLine(input.storeName) || "our store";
   const values = { storeName, productTitle: oneLine(input.items[0]?.title ?? "") || "your order" };
-  const subjectTemplate = input.step === "first" ? t.subjectTemplate : t.reminderSubjectTemplate;
+  const subjectTemplate =
+    input.step === "first"
+      ? t.subjectTemplate
+      : input.step === "reminder_2" && t.reminderSubjectTemplate === DEFAULT_REMINDER_SUBJECT
+        ? LAST_REMINDER_SUBJECT
+        : t.reminderSubjectTemplate;
   const subject = oneLine(fillPlaceholders(subjectTemplate, values)).slice(0, 200);
   const heading = fillPlaceholders(t.heading, values);
   const intro = fillPlaceholders(t.introBody, values);
