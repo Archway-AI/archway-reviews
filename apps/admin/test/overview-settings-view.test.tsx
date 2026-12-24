@@ -286,7 +286,7 @@ describe("Settings", () => {
 describe("Integrations", () => {
   it("keeps the webhook topic list equal to the backend catalog", () => {
     expect([...WEBHOOK_TOPICS]).toEqual([...OUTBOUND_WEBHOOK_TOPICS]);
-    expect(WEBHOOK_TOPICS).toHaveLength(11);
+    expect(WEBHOOK_TOPICS).toHaveLength(12);
   });
 
   it("validates endpoint addresses inline", () => {

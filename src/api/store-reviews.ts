@@ -2,7 +2,8 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { hasNul } from "../domain/content.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
-import { BadCursor, type PublicReads } from "../service/public-reads.ts";
+import { BadReviewQuery } from "../domain/review-query.ts";
+import type { PublicReads } from "../service/public-reads.ts";
 import type { StoreReviewsService } from "../service/store-reviews.ts";
 import { storeCacheTag } from "../store/outbox.ts";
 import { isPublicKeySyntax } from "./path.ts";
@@ -112,7 +113,7 @@ export function createStoreReviewsHandler(
         ...page.reviews.map((r) => `review:${r.id}`),
       ]);
     } catch (error) {
-      if (error instanceof BadCursor) return respond(400, { error: "bad_request" });
+      if (error instanceof BadReviewQuery) return respond(400, { error: "bad_request" });
       throw error;
     }
   }

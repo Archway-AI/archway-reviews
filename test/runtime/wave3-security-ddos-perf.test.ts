@@ -226,6 +226,7 @@ describe("Wave 3 security, DDoS and runtime performance hardening", () => {
             average: null,
             histogram: { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 },
           },
+          filteredCount: 0,
           nextCursor: null,
           config: {
             pageSize: 10,
@@ -237,6 +238,8 @@ describe("Wave 3 security, DDoS and runtime performance hardening", () => {
         productWidgetBundle: async () => {
           throw new Error("not used by the media route");
         },
+        feed: async () => ({ reviews: [], nextCursor: null }),
+        productRatings: async () => ({}),
         publishedMediaBlobRef: async () => ({
           id: randomUUID(),
           reviewId: randomUUID(),

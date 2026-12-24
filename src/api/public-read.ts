@@ -1,9 +1,21 @@
 import type pg from "pg";
 import { hasNul, isSafeKey } from "../domain/content.ts";
+import { BadReviewQuery, parseFeedScope, parseReviewQuery } from "../domain/review-query.ts";
 import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.ts";
-import { BadCursor, createPublicReads, type PublicReads } from "../service/public-reads.ts";
-import type { RequestRateGate } from "./rate-limit.ts";
+import {
+  createPublicReads,
+  MAX_RATINGS_BATCH,
+  type PublicReads,
+  type PublicReview,
+} from "../service/public-reads.ts";
+import {
+  clientIpFromRequest,
+  publicWriteIpLimiter,
+  type RequestRateGate,
+  type SharedRateLimit,
+} from "./rate-limit.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+import { readJsonBody } from "./admin-moderation.ts";
 
 function decode(part: string | undefined): string | undefined {
   try {
@@ -27,12 +39,40 @@ function notFound(): Response {
   });
 }
 
-function json(body: unknown, surrogateKeys: string[]): Response {
+function uncached(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+const BAD_REQUEST = { error: "bad_request" };
+
+/**
+ * A feed page is purged by the keys of the reviews, products and store it shows. A review newly
+ * published elsewhere purges none of them, so the CDN keeps a feed page for a minute only.
+ */
+function feedSurrogateKeys(reviews: readonly PublicReview[]): string[] {
+  const keys = new Set(["reviews"]);
+  for (const review of reviews) {
+    keys.add(`review:${review.id}`);
+    if (review.subjectKind === "store") keys.add("store");
+    else if (review.productId && isSafeKey(review.productId))
+      keys.add(`product:${review.productId}`);
+  }
+  return [...keys];
+}
+
+function json(body: unknown, surrogateKeys: string[], sMaxAgeSec = 300): Response {
   return new Response(JSON.stringify(body), {
     status: 200,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      "cache-control": "public, max-age=60, s-maxage=300",
+      "cache-control": `public, max-age=60, s-maxage=${sMaxAgeSec}`,
       "surrogate-key": surrogateKeys.join(" "),
       "cache-tag": surrogateKeys.join(","),
       "x-content-type-options": "nosniff",
@@ -59,6 +99,9 @@ export function createPublicReadHandler(deps: {
   videoProcessorConfigured?: boolean;
   /** Refuses a client IP over the shared public read limit, before any database read. */
   limitPublicRead?: RequestRateGate;
+  /** `POST .../products/ratings-batch` calls allowed per client IP per minute. Default 120. 0 disables. */
+  ratingsBatchRateLimitPerMinute?: number;
+  sharedRateLimit?: SharedRateLimit;
 }): (request: Request) => Promise<Response> {
   const rawMaxAge = deps.mediaCacheMaxAgeSec;
   const mediaCacheMaxAgeSec =
@@ -68,21 +111,25 @@ export function createPublicReadHandler(deps: {
   const videoProcessorConfigured = deps.videoProcessorConfigured ?? false;
   const reads = deps.reads ?? createPublicReads(deps.pool, { videoProcessorConfigured });
   const basePrefix = deps.publicBaseUrl ? trimTrailingSlashes(deps.publicBaseUrl) : "";
+  const allowRatingsBatch = publicWriteIpLimiter(
+    "public-ratings-batch-ip",
+    deps.ratingsBatchRateLimitPerMinute ?? 120,
+    deps.sharedRateLimit,
+  );
 
   return async (request) => {
-    if (request.method !== "GET") return notFound();
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter((part) => part !== "");
     if (parts[0] !== "v1") return notFound();
-    const route =
-      parts.length === 4 && (parts[2] === "media" || parts[2] === "reviews")
-        ? parts[2]
-        : parts.length === 5 && parts[2] === "products" && parts[4] === "reviews"
-          ? "products"
-          : null;
+    const route = routeOf(request.method, parts);
     if (route === null) return notFound();
     const limited = await deps.limitPublicRead?.(request);
     if (limited) return limited;
+    if (route === "ratings-batch" && allowRatingsBatch) {
+      if (!(await allowRatingsBatch(clientIpFromRequest(request)))) {
+        return uncached(429, { error: "rate_limited" });
+      }
+    }
     const publicKey = decode(parts[1]);
     if (publicKey === undefined) return notFound();
     const tenantId = await reads.tenantForKey(publicKey);
@@ -158,28 +205,56 @@ export function createPublicReadHandler(deps: {
       ]);
     }
 
-    const productId = decode(parts[3]);
-    if (productId === undefined || !isSafeKey(productId)) return notFound();
-    const limit = url.searchParams.get("limit");
-    const cursor = url.searchParams.get("cursor");
     try {
-      const page = await reads.productPage(tenantId, productId, {
-        ...(limit === null ? {} : { limit: Number.parseInt(limit, 10) || 10 }),
-        ...(cursor === null ? {} : { cursor }),
+      if (route === "ratings-batch") {
+        const productIds = await readProductIds(request);
+        if (productIds === null) return uncached(400, BAD_REQUEST);
+        return uncached(200, { ratings: await reads.productRatings(tenantId, productIds) });
+      }
+      const query = parseReviewQuery(url.searchParams);
+      const options = {
+        sort: query.sort,
+        filters: query.filters,
+        limit: query.limit,
+        ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
         mediaUrlFor,
-      });
+      };
+      if (route === "feed") {
+        const page = await reads.feed(tenantId, parseFeedScope(url.searchParams), options);
+        return json(page, feedSurrogateKeys(page.reviews), 60);
+      }
+      const productId = decode(parts[3]);
+      if (productId === undefined || !isSafeKey(productId)) return notFound();
+      const page = await reads.productPage(tenantId, productId, options);
       return json(page, [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)]);
     } catch (error) {
-      if (error instanceof BadCursor) {
-        return new Response(JSON.stringify({ error: "bad_request" }), {
-          status: 400,
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-            "cache-control": "no-store",
-          },
-        });
-      }
+      if (error instanceof BadReviewQuery) return uncached(400, BAD_REQUEST);
       throw error;
     }
   };
+}
+
+type PublicRoute = "media" | "reviews" | "products" | "feed" | "ratings-batch";
+
+function routeOf(method: string, parts: readonly string[]): PublicRoute | null {
+  if (method === "POST") {
+    return parts.length === 4 && parts[2] === "products" && parts[3] === "ratings-batch"
+      ? "ratings-batch"
+      : null;
+  }
+  if (method !== "GET") return null;
+  if (parts.length === 3 && parts[2] === "reviews") return "feed";
+  if (parts.length === 4 && (parts[2] === "media" || parts[2] === "reviews")) return parts[2];
+  if (parts.length === 5 && parts[2] === "products" && parts[4] === "reviews") return "products";
+  return null;
+}
+
+/** `{ productIds }`: 1 to 100 distinct safe product ids, repeats dropped. Null for anything else. */
+async function readProductIds(request: Request): Promise<string[] | null> {
+  const body = await readJsonBody(request);
+  if (!body || !Array.isArray(body.productIds)) return null;
+  const ids = body.productIds;
+  if (!ids.every((id): id is string => typeof id === "string" && isSafeKey(id))) return null;
+  const unique = [...new Set(ids)];
+  return unique.length >= 1 && unique.length <= MAX_RATINGS_BATCH ? unique : null;
 }

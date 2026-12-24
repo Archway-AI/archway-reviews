@@ -66,6 +66,9 @@ const review = (n: number) => ({
   submittedAt: new Date(Date.UTC(2026, 0, 30 - n)).toISOString(),
   replies: [],
   media: [],
+  helpfulYesCount: 0,
+  helpfulNoCount: 0,
+  attributes: [],
 });
 
 const decode = (cursor: string | null) =>

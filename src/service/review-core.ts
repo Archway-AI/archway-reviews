@@ -1061,7 +1061,29 @@ async function erase(
     review.tenantId,
     review.id,
   ]);
+  await deleteShopperSignals(db, review.tenantId, [review.id]);
   await scrubDeliveriesForErasure(db, review.tenantId, { reviewIds: [review.id] }, now);
+}
+
+const SHOPPER_SIGNAL_TABLES = [
+  "review_helpfulness_vote",
+  "review_helpfulness_summary",
+  "review_abuse_report",
+  "review_abuse_alert",
+] as const;
+
+/** Deletes the votes, reports and alerts of `reviewIds`, or of every review when null. */
+async function deleteShopperSignals(
+  db: Db,
+  tenantId: string,
+  reviewIds: readonly string[] | null,
+): Promise<void> {
+  for (const table of SHOPPER_SIGNAL_TABLES) {
+    await db.query(
+      `delete from ${table} where tenant_id = $1 and ($2::uuid[] is null or review_id = any($2::uuid[]))`,
+      [tenantId, reviewIds],
+    );
+  }
 }
 
 function toBlindRevision(row: QueueRow, flags: BlindRevisionView["flags"]): BlindRevisionView {
@@ -1748,6 +1770,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           tenantId,
           reviewId,
         ]);
+        await deleteShopperSignals(db, tenantId, [reviewId]);
         await db.query(
           `update incentive_issuance
            set state = 'erased',
@@ -1947,6 +1970,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from product_question where tenant_id = $1", [tenantId]);
         await db.query("delete from product_ai_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from moderation_alert where tenant_id = $1", [tenantId]);
+        await deleteShopperSignals(db, tenantId, null);
         await db.query("delete from checkout_cro_order_attribution where tenant_id = $1", [
           tenantId,
         ]);

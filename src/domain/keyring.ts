@@ -9,7 +9,8 @@ export type KeyPurpose =
   | "feed_token"
   | "outbound_webhook_secret"
   | "host_token_custody"
-  | "affiliation_command";
+  | "affiliation_command"
+  | "shopper_signal";
 
 export interface Keyring {
   /** The key id new values are made with for this tenant. A tenant can rotate alone. */

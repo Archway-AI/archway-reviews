@@ -1,4 +1,16 @@
 import type pg from "pg";
+import {
+  BadReviewQuery,
+  decodeReviewCursor,
+  encodeReviewCursor,
+  isDefaultQuery,
+  NO_FILTERS,
+  pageLimit,
+  type FeedScope,
+  type ReviewCursor,
+  type ReviewFilters,
+  type ReviewSort,
+} from "../domain/review-query.ts";
 import { DEFAULT_WIDGETS_CONFIG, type WidgetsConfig } from "../domain/reviews-profile.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
@@ -10,13 +22,20 @@ import {
 } from "../store/qa-and-ai.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
+  countPublishedReviews,
   productPageBundle,
+  productRatings,
+  productSummary,
   publishedMediaItem,
   publishedReviewWithExtras,
+  queryPublishedReviews,
+  type ProductRating,
+  type PublicReviewAttribute,
   type PublishedMediaBlobRef,
-  type PublicRow,
   type PublicRowWithExtras,
+  type QueriedRow,
   type RatingSummary,
+  type ReviewSubject,
 } from "../store/public.ts";
 import { isUuid } from "./review-core.ts";
 
@@ -46,6 +65,9 @@ export interface PublicReview {
     posterUrl?: string;
     durationMs?: number;
   }[];
+  readonly helpfulYesCount: number;
+  readonly helpfulNoCount: number;
+  readonly attributes: readonly PublicReviewAttribute[];
 }
 
 /** The merchant's widget settings that a storefront renderer needs. */
@@ -58,7 +80,10 @@ export interface PublicPageConfig {
 
 export interface PublicPage {
   readonly reviews: readonly PublicReview[];
+  /** Every published review of the product. No filter, sort or search ever changes it. */
   readonly summary: RatingSummary;
+  /** How many reviews the shopper's filters keep. Equals `summary.count` with no filter. */
+  readonly filteredCount: number;
   readonly nextCursor: string | null;
   readonly config: PublicPageConfig;
 }
@@ -116,23 +141,26 @@ const MAX_WIDGET_ATTRIBUTES = 10;
 const MAX_WIDGET_QUESTIONS = 10;
 const MAX_WIDGET_ANSWERS = 3;
 
+export interface FeedPage {
+  readonly reviews: readonly PublicReview[];
+  readonly nextCursor: string | null;
+}
+
+/** A shopper's page request. Absent parts are the defaults: `most_recent`, no filter, 10. */
+export interface PageOptions {
+  readonly limit?: number;
+  readonly cursor?: string;
+  readonly sort?: ReviewSort;
+  readonly filters?: ReviewFilters;
+  readonly mediaUrlFor?: (mediaId: string) => string;
+}
+
 const INSIDER_LABEL = {
   employee: "Employee of this brand",
   affiliated: "Affiliated with this brand",
 } as const;
 
-export const MAX_PAGE = 50;
-export const DEFAULT_PAGE = 10;
-
-export class BadCursor extends Error {}
-
-function encodeCursorParts(submittedAtIso: string, id: string): string {
-  return Buffer.from(JSON.stringify({ t: submittedAtIso, id })).toString("base64url");
-}
-
-export function encodeCursor(row: PublicRow): string {
-  return encodeCursorParts(row.submittedAt.toISOString(), row.id);
-}
+export const MAX_RATINGS_BATCH = 100;
 
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
@@ -166,23 +194,14 @@ export function fitWidgetBundleToBudget(
   while (!fits() && reviews.length > 1) {
     reviews = reviews.slice(0, -1);
     const last = reviews[reviews.length - 1]!;
-    nextCursor = encodeCursorParts(last.submittedAt, last.id);
+    nextCursor = encodeReviewCursor({
+      sort: "most_recent",
+      key: null,
+      submittedAt: new Date(last.submittedAt),
+      id: last.id,
+    });
   }
   return build();
-}
-
-export function decodeCursor(cursor: string): { submittedAt: Date; id: string } {
-  try {
-    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as {
-      t?: unknown;
-      id?: unknown;
-    };
-    if (typeof parsed.t === "string" && typeof parsed.id === "string" && isUuid(parsed.id)) {
-      const submittedAt = new Date(parsed.t);
-      if (!Number.isNaN(submittedAt.getTime())) return { submittedAt, id: parsed.id };
-    }
-  } catch {}
-  throw new BadCursor();
 }
 
 export interface PublicReads {
@@ -194,11 +213,15 @@ export interface PublicReads {
     reviewId: string,
     mediaUrlFor?: (mediaId: string) => string,
   ): Promise<PublicReview | null>;
-  productPage(
+  /** Throws `BadReviewQuery` for a cursor that is not this sort's. */
+  productPage(tenantId: string, productId: string, options: PageOptions): Promise<PublicPage>;
+  /** The tenant's published reviews across products and the store, or one of the two. No search. */
+  feed(tenantId: string, scope: FeedScope, options: PageOptions): Promise<FeedPage>;
+  /** Each listed product's live rating. A product with no published review counts 0. */
+  productRatings(
     tenantId: string,
-    productId: string,
-    options: { limit?: number; cursor?: string; mediaUrlFor?: (mediaId: string) => string },
-  ): Promise<PublicPage>;
+    productIds: readonly string[],
+  ): Promise<Record<string, ProductRating>>;
   /**
    * The Shopify widget metafield payload for one product, read in one tenant transaction and cut
    * to `MAX_WIDGET_PAYLOAD_BYTES`. The first page holds `min(widgets.pageSize, 25)` reviews.
@@ -259,6 +282,30 @@ export function formatRow(
     submittedAt: row.submittedAt.toISOString(),
     replies: row.replies.map((r) => ({ body: r.body, postedAt: r.postedAt })),
     media: row.media.flatMap((m) => formatMedia(m, mediaUrlFor, videoProcessorConfigured)),
+    helpfulYesCount: row.helpfulYesCount,
+    helpfulNoCount: row.helpfulNoCount,
+    attributes: row.attributes,
+  };
+}
+
+/** The cursor after `row`, the last row of a page in `sort`. */
+function cursorAfter(row: QueriedRow, sort: ReviewSort): string {
+  return encodeReviewCursor({ sort, key: row.sortKey, submittedAt: row.submittedAt, id: row.id });
+}
+
+/** A page of `limit` rows. `rows` holds one row more when there is a next page. */
+export function formatPage(
+  rows: readonly QueriedRow[],
+  limit: number,
+  sort: ReviewSort,
+  mediaUrlFor: ((mediaId: string) => string) | undefined,
+  videoProcessorConfigured: boolean,
+): FeedPage {
+  const page = rows.slice(0, limit);
+  const last = page.at(-1);
+  return {
+    reviews: page.map((row) => formatRow(row, mediaUrlFor, videoProcessorConfigured)),
+    nextCursor: rows.length > limit && last ? cursorAfter(last, sort) : null,
   };
 }
 
@@ -335,29 +382,34 @@ export function createPublicReads(
     }
   }
 
-  /** One page of published reviews shaped by the merchant's widget settings. */
+  /** Hides review media when the merchant turned photos off. */
+  const shaped = (widgets: WidgetsConfig, page: FeedPage): FeedPage =>
+    widgets.showPhotos
+      ? page
+      : { ...page, reviews: page.reviews.map((review) => ({ ...review, media: [] })) };
+
+  /** The first page, or the page after `after`, of a product's newest reviews. One round trip. */
   async function readPage(
     db: Pick<Db, "query">,
     tenantId: string,
     productId: string,
     widgets: WidgetsConfig,
     limit: number,
-    after: { submittedAt: Date; id: string } | undefined,
+    after: ReviewCursor | undefined,
     mediaUrlFor: ((mediaId: string) => string) | undefined,
   ): Promise<PublicPage> {
     const { rows, summary } = await productPageBundle(db, tenantId, productId, {
       limit: limit + 1,
       after,
     });
-    const page = rows.slice(0, limit);
-    const last = page.at(-1);
+    const queried = rows.map((row) => ({ ...row, sortKey: null }));
     return {
-      reviews: page.map((row) => ({
-        ...formatRow(row, mediaUrlFor, videoProcessorConfigured),
-        ...(widgets.showPhotos ? {} : { media: [] }),
-      })),
+      ...shaped(
+        widgets,
+        formatPage(queried, limit, "most_recent", mediaUrlFor, videoProcessorConfigured),
+      ),
       summary,
-      nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
+      filteredCount: summary.count,
       config: pageConfig(widgets),
     };
   }
@@ -407,10 +459,39 @@ export function createPublicReads(
     },
 
     async productPage(tenantId, productId, options) {
-      const after = options.cursor === undefined ? undefined : decodeCursor(options.cursor);
+      const sort = options.sort ?? "most_recent";
+      const filters = options.filters ?? NO_FILTERS;
+      const after =
+        options.cursor === undefined ? undefined : decodeReviewCursor(options.cursor, sort);
       const widgets = await widgetsFor(tenantId);
-      const limit = Math.min(Math.max(options.limit ?? widgets.pageSize, 1), MAX_PAGE);
-      return readPage(pool, tenantId, productId, widgets, limit, after, options.mediaUrlFor);
+      const limit = pageLimit(options.limit ?? widgets.pageSize);
+      if (isDefaultQuery({ sort, filters })) {
+        return readPage(pool, tenantId, productId, widgets, limit, after, options.mediaUrlFor);
+      }
+      const subject: ReviewSubject = { kind: "product", productId };
+      const { rows, summary, filteredCount } = await withTenantTransaction(
+        pool,
+        tenantId,
+        async (db) => ({
+          rows: await queryPublishedReviews(db, tenantId, subject, {
+            sort,
+            filters,
+            limit: limit + 1,
+            after,
+          }),
+          summary: await productSummary(db, tenantId, productId),
+          filteredCount: await countPublishedReviews(db, tenantId, subject, filters),
+        }),
+      );
+      return {
+        ...shaped(
+          widgets,
+          formatPage(rows, limit, sort, options.mediaUrlFor, videoProcessorConfigured),
+        ),
+        summary,
+        filteredCount,
+        config: pageConfig(widgets),
+      };
     },
 
     async productWidgetBundle(tenantId, productId, options) {
@@ -466,6 +547,40 @@ export function createPublicReads(
         } satisfies WidgetBundle;
       });
       return fitWidgetBundleToBudget(bundle);
+    },
+
+    async feed(tenantId, scope, options) {
+      // Across a whole shop the planner walks the feed newest first and tests every review against
+      // the search: 240 ms for a rare word among 30,000 reviews. A product page searches only
+      // that product's reviews, in milliseconds.
+      if (options.filters?.searchTerms) throw new BadReviewQuery("q");
+      const limit = pageLimit(options.limit);
+      const sort = options.sort ?? "most_recent";
+      const after =
+        options.cursor === undefined ? undefined : decodeReviewCursor(options.cursor, sort);
+      const rows = await withTenantTransaction(pool, tenantId, (db) =>
+        queryPublishedReviews(
+          db,
+          tenantId,
+          { kind: "feed", scope },
+          { sort, filters: options.filters ?? NO_FILTERS, limit: limit + 1, after },
+        ),
+      );
+      return formatPage(rows, limit, sort, options.mediaUrlFor, videoProcessorConfigured);
+    },
+
+    async productRatings(tenantId, productIds) {
+      const unique = [...new Set(productIds)];
+      if (unique.length > MAX_RATINGS_BATCH) throw new BadReviewQuery("productIds");
+      const found =
+        unique.length === 0
+          ? new Map<string, ProductRating>()
+          : await withTenantTransaction(pool, tenantId, (db) =>
+              productRatings(db, tenantId, unique),
+            );
+      return Object.fromEntries(
+        unique.map((id) => [id, found.get(id) ?? { average: 0, count: 0, verifiedCount: 0 }]),
+      );
     },
 
     async publishedMediaBlobRef(tenantId, mediaId) {

@@ -116,7 +116,6 @@ describe("public read API", () => {
       review(a.publicKey, "%E0%A4%A"),
       review(a.publicKey, "%zz"),
       `/v1/%/reviews/${ids["published"]}`,
-      `/v1/${a.publicKey}/reviews`,
       "/",
       "/v1",
     ];
@@ -148,8 +147,11 @@ describe("public read API", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { review: Record<string, unknown> };
     expect(Object.keys(body.review).toSorted()).toEqual([
+      "attributes",
       "authorName",
       "body",
+      "helpfulNoCount",
+      "helpfulYesCount",
       "id",
       "incentiveDisclosed",
       "insiderLabel",

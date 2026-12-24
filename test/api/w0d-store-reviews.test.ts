@@ -194,8 +194,11 @@ describe("store reviews public API", () => {
       const withReply = page.reviews.find((r) => r.id === ids["s5v"]);
       expect(withReply?.replies.map((r) => r.body)).toEqual(["Thanks for the kind words"]);
       expect(Object.keys(page.reviews[0] ?? {}).toSorted()).toEqual([
+        "attributes",
         "authorName",
         "body",
+        "helpfulNoCount",
+        "helpfulYesCount",
         "id",
         "incentiveDisclosed",
         "insiderLabel",

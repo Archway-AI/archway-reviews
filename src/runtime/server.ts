@@ -40,6 +40,7 @@ import { hasCapability } from "../domain/billing.ts";
 import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { abuseAlertEventId } from "../domain/helpfulness.ts";
 import { MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
 import {
   MODERATION_ALERT_TOPIC_BY_KIND,
@@ -62,6 +63,7 @@ import {
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
+import { createHelpfulness } from "../service/helpfulness.ts";
 import { createReviewsConfigService } from "../service/config-v1.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
 import { createHostWebhookBridge, type HostWebhookBridgeDeps } from "../service/host-bridge.ts";
@@ -398,14 +400,19 @@ async function toRequest(
 function isPublicStorefrontRead(path: string): boolean {
   return (
     path.startsWith("/v1/public/") ||
-    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media|store-reviews)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
+    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media|store-reviews)(?:\/|$)|products\/[^/]+\/reviews\/?$|products\/ratings-batch\/?$)/.test(
       path,
     )
   );
 }
 
-function isPublicQuestionPost(path: string): boolean {
-  return /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path);
+/** The storefront routes a browser POSTs to: questions, votes, reports and batch ratings. */
+function isPublicStorefrontPost(path: string): boolean {
+  return (
+    /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path) ||
+    /^\/v1\/[^/]+\/reviews\/[^/]+\/(?:vote|report)\/?$/.test(path) ||
+    /^\/v1\/[^/]+\/products\/ratings-batch\/?$/.test(path)
+  );
 }
 
 function setAdminHeaders(res: ServerResponse) {
@@ -450,7 +457,7 @@ export function createNodeReviewsServer(deps: ServerDeps) {
         status: 204,
         headers: {
           "access-control-allow-origin": "*",
-          "access-control-allow-methods": isPublicQuestionPost(path)
+          "access-control-allow-methods": isPublicStorefrontPost(path)
             ? "POST, OPTIONS"
             : "GET, OPTIONS",
           "access-control-allow-headers": "content-type",
@@ -475,7 +482,7 @@ export function createNodeReviewsServer(deps: ServerDeps) {
       response: await dispatch(request, path),
       allowAnyOrigin:
         (request.method === "GET" && isPublicStorefrontRead(path)) ||
-        (request.method === "POST" && isPublicQuestionPost(path)),
+        (request.method === "POST" && isPublicStorefrontPost(path)),
     };
   }
   function isAdminRequest(req: IncomingMessage): boolean {
@@ -1702,6 +1709,27 @@ export function composeReviewsApp(
             : {}),
         }),
   });
+  const helpfulness = createHelpfulness({
+    pool,
+    clock,
+    keyring,
+    onAbuseAlertInTx: async (db, tenantId, alert) => {
+      await outboundWebhooks.enqueueEventInTx(db, tenantId, {
+        eventId: abuseAlertEventId(alert.id),
+        topic: "moderation.abuse_reported",
+        payload: {
+          alertId: alert.id,
+          reviewId: alert.reviewId,
+          subjectKind: alert.subjectKind,
+          productId: alert.productId,
+          reportCount: alert.reportCount,
+          threshold: alert.threshold,
+          reasons: alert.reasons,
+          triggeredAt: alert.triggeredAt.toISOString(),
+        },
+      });
+    },
+  });
   const baseConfigV1 = createReviewsConfigService({
     pool,
     clock,
@@ -1760,6 +1788,7 @@ export function composeReviewsApp(
     syndicationFeed,
     setupStatus,
     qaAndAi,
+    helpfulness,
     incentives,
     incentiveAutomation,
     checkTestSendAdapter,

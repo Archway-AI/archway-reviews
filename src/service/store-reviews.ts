@@ -1,14 +1,8 @@
 import type pg from "pg";
+import { decodeReviewCursor, NO_FILTERS, pageLimit } from "../domain/review-query.ts";
 import { withTenantTransaction } from "../store/db.ts";
-import { publishedStoreReviews, storeSummary, type StoreRatingSummary } from "../store/public.ts";
-import {
-  DEFAULT_PAGE,
-  MAX_PAGE,
-  decodeCursor,
-  encodeCursor,
-  formatRow,
-  type PublicReview,
-} from "./public-reads.ts";
+import { queryPublishedReviews, storeSummary, type StoreRatingSummary } from "../store/public.ts";
+import { formatPage, type PublicReview } from "./public-reads.ts";
 import type { ReviewCore } from "./review-core.ts";
 
 export interface StoreReviewsPage {
@@ -41,18 +35,23 @@ export function createStoreReviews(
   const videoProcessorConfigured = config.videoProcessorConfigured ?? false;
   return {
     async page(tenantId, options) {
-      const limit = Math.min(Math.max(options.limit ?? DEFAULT_PAGE, 1), MAX_PAGE);
-      const after = options.cursor === undefined ? undefined : decodeCursor(options.cursor);
+      const limit = pageLimit(options.limit);
+      const after =
+        options.cursor === undefined
+          ? undefined
+          : decodeReviewCursor(options.cursor, "most_recent");
       const { rows, summary } = await withTenantTransaction(pool, tenantId, async (db) => ({
-        rows: await publishedStoreReviews(db, tenantId, { limit: limit + 1, after }),
+        rows: await queryPublishedReviews(
+          db,
+          tenantId,
+          { kind: "feed", scope: "store" },
+          { sort: "most_recent", filters: NO_FILTERS, limit: limit + 1, after },
+        ),
         summary: await storeSummary(db, tenantId),
       }));
-      const page = rows.slice(0, limit);
-      const last = page.at(-1);
       return {
-        reviews: page.map((row) => formatRow(row, options.mediaUrlFor, videoProcessorConfigured)),
+        ...formatPage(rows, limit, "most_recent", options.mediaUrlFor, videoProcessorConfigured),
         summary,
-        nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
       };
     },
 

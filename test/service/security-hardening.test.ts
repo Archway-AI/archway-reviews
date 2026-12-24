@@ -439,6 +439,8 @@ describe("PR #16 security audit hardening suite", () => {
       "erasure_tombstone",
       "publish_policy",
       "request_policy",
+      "review_abuse_alert",
+      "review_abuse_report",
       "review_affiliation_command",
       "schema_migrations",
       "tenant_profile_revision",
