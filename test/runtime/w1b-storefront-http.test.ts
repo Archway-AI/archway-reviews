@@ -81,7 +81,8 @@ describe("W1-B storefront routes over HTTP", () => {
       "POST, OPTIONS",
       "*",
     ]);
-    expect(await preflight(`/v1/${key}/reviews`)).toEqual([204, "GET, OPTIONS", "*"]);
+    // The feed path also takes the M10 review POST, so its preflight allows both.
+    expect(await preflight(`/v1/${key}/reviews`)).toEqual([204, "GET, POST, OPTIONS", "*"]);
   });
 
   it("serves votes, batch ratings and the feed to any origin", async () => {

@@ -399,22 +399,36 @@ async function toRequest(
   });
 }
 
+/**
+ * The `:publicKey` segment of a storefront route. Route families that share the `/v1/<segment>/`
+ * shape are never a public key, so `/v1/admin/*` and friends can never get `Access-Control-Allow-Origin: *`.
+ */
+const STOREFRONT_KEY = String.raw`(?!admin/|config/|collect/|feeds/|host/|import/|webhooks/|checkout-blocks/|customer-account/|unsubscribe/|public/|mcp(?:/|$))[^/]+`;
+const STOREFRONT_READ = new RegExp(
+  String.raw`^/v1/${STOREFRONT_KEY}/(?:(?:reviews|summary|media|store-reviews)(?:/|$)|products/[^/]+/reviews/?$|products/ratings-batch/?$)`,
+);
+/** Review submission, its photo and video uploads, votes, reports and batch ratings. */
+const STOREFRONT_POST = new RegExp(
+  String.raw`^/v1/${STOREFRONT_KEY}/(?:reviews/?|reviews/[^/]+/(?:vote|report|media)/?|products/ratings-batch/?)$`,
+);
+
 function isPublicStorefrontRead(path: string): boolean {
+  return path.startsWith("/v1/public/") || STOREFRONT_READ.test(path);
+}
+
+/** The storefront routes a browser POSTs to. */
+function isPublicStorefrontPost(path: string): boolean {
   return (
-    path.startsWith("/v1/public/") ||
-    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media|store-reviews)(?:\/|$)|products\/[^/]+\/reviews\/?$|products\/ratings-batch\/?$)/.test(
-      path,
-    )
+    /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path) || STOREFRONT_POST.test(path)
   );
 }
 
-/** The storefront routes a browser POSTs to: questions, votes, reports and batch ratings. */
-function isPublicStorefrontPost(path: string): boolean {
-  return (
-    /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path) ||
-    /^\/v1\/[^/]+\/reviews\/[^/]+\/(?:vote|report)\/?$/.test(path) ||
-    /^\/v1\/[^/]+\/products\/ratings-batch\/?$/.test(path)
-  );
+/** The feed path also takes a review submission; every other POST route is POST only. */
+const STOREFRONT_FEED = new RegExp(String.raw`^/v1/${STOREFRONT_KEY}/reviews/?$`);
+
+function storefrontPreflightMethods(path: string): string {
+  if (!isPublicStorefrontPost(path)) return "GET, OPTIONS";
+  return STOREFRONT_FEED.test(path) ? "GET, POST, OPTIONS" : "POST, OPTIONS";
 }
 
 function setAdminHeaders(res: ServerResponse) {
@@ -454,15 +468,16 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     return probe;
   }
   async function dispatch(request: Request, path: string) {
-    if (request.method === "OPTIONS" && isPublicStorefrontRead(path)) {
+    if (
+      request.method === "OPTIONS" &&
+      (isPublicStorefrontRead(path) || isPublicStorefrontPost(path))
+    ) {
       return new Response(null, {
         status: 204,
         headers: {
           "access-control-allow-origin": "*",
-          "access-control-allow-methods": isPublicStorefrontPost(path)
-            ? "POST, OPTIONS"
-            : "GET, OPTIONS",
-          "access-control-allow-headers": "content-type",
+          "access-control-allow-methods": storefrontPreflightMethods(path),
+          "access-control-allow-headers": "content-type, x-upload-token",
           "access-control-max-age": "86400",
         },
       });
