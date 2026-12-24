@@ -1346,6 +1346,17 @@ export function composeReviewsApp(
       });
       return answer;
     },
+    async updateAnswer(...args) {
+      const answer = await baseQaAndAi.updateAnswer(...args);
+      await queueWidgetRefresh(args[0], "answer_updated", async (db) => {
+        const { rows } = await db.query<{ productId: string }>(
+          `select product_id as "productId" from product_question where tenant_id = $1 and id = $2`,
+          [args[0], answer.questionId],
+        );
+        return rows.map((row) => row.productId);
+      });
+      return answer;
+    },
     async setReviewAttributes(...args) {
       const attributes = await baseQaAndAi.setReviewAttributes(...args);
       await queueWidgetRefresh(args[0], "attributes_changed", async (db) => {
