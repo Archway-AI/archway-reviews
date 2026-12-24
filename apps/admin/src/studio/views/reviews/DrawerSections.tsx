@@ -5,7 +5,6 @@ import {
   validateReviewAttributes,
 } from "../../../../../../src/domain/review-attributes.ts";
 import { ReviewError } from "../../../../../../src/domain/errors.ts";
-import type { ReplyLintRule } from "../../../../../../src/domain/reply-lint.ts";
 import { lintMerchantReply } from "../../../../../../src/domain/reply-lint.ts";
 import {
   type AdminAffiliation,
@@ -24,6 +23,7 @@ import {
   TechnicalDetails,
   useStoreTime,
 } from "../../ui.tsx";
+import { contentErrorCopy, LINT_COPY } from "./content-errors.ts";
 import { REASON_LABELS } from "./evidence.ts";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
 
@@ -36,13 +36,6 @@ export const REPLIES_PAGE_SIZE = 20;
 
 export const reviewRepliesKey = (reviewId: string, offset: number): string =>
   `listReviewReplies:${JSON.stringify({ reviewId, limit: REPLIES_PAGE_SIZE, offset })}`;
-
-export const LINT_COPY: Readonly<Record<ReplyLintRule, string>> = {
-  legal_threat: "This reply mentions legal action. Replies can't threaten a reviewer.",
-  public_accusation: "This reply accuses the reviewer of lying or fraud. Keep it factual.",
-  conditional_incentive:
-    "This reply offers something in return for changing or removing a review. That isn't allowed.",
-};
 
 function describeEntry(entry: AdminAuditEntry): string {
   if (entry.kind === "revision") return `Revision ${entry.n} was submitted.`;
@@ -124,6 +117,7 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
   const previous = () =>
     setPaging(({ history }) => ({ offset: history.at(-1) ?? 0, history: history.slice(0, -1) }));
   const firstPage = () => setPaging({ offset: 0, history: [] });
+  const [editingId, setEditingId] = useState<string | null>(null);
   return (
     <div className="min-w-0 space-y-2" data-reply-history="">
       <p className="text-xs text-ds-muted tabular-nums">
@@ -134,13 +128,40 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
           <>
             <ul className="min-w-0 space-y-2">
               {page.items.map((reply) => (
-                <li key={reply.id} className="min-w-0 rounded-ds-sm bg-ds-subtle p-3 text-sm">
-                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reply.body}</p>
-                  <p className="mt-1 text-xs text-ds-muted">
-                    {formatTime(reply.createdAt)} ·{" "}
-                    {reply.shownOnSite ? "Shown on site" : "Not shown on site"}
-                    {reply.emailed ? " · Emailed to buyer" : ""}
-                  </p>
+                <li
+                  key={reply.id}
+                  data-reply={reply.id}
+                  className="min-w-0 space-y-2 rounded-ds-sm bg-ds-subtle p-3 text-sm"
+                >
+                  {editingId === reply.id ? (
+                    <ReplyEditor
+                      reviewId={props.reviewId}
+                      reply={reply}
+                      onClose={() => setEditingId(null)}
+                      onSaved={() => {
+                        setEditingId(null);
+                        replies.reload();
+                      }}
+                    />
+                  ) : (
+                    <>
+                      <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reply.body}</p>
+                      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs text-ds-muted">
+                          {formatTime(reply.createdAt)} ·{" "}
+                          {reply.shownOnSite ? "Shown on site" : "Not shown on site"}
+                          {reply.emailed ? " · Emailed to buyer" : ""}
+                        </p>
+                        {reply.emailed ? (
+                          <p className="text-xs text-ds-muted">Emailed replies can't be edited</p>
+                        ) : (
+                          <Button size="sm" variant="ghost" onClick={() => setEditingId(reply.id)}>
+                            Edit
+                          </Button>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </li>
               ))}
             </ul>
@@ -181,6 +202,86 @@ export function ReplyHistory(props: { readonly reviewId: string; readonly replyC
       {replies.status === "error" ? (
         <OffsetRecovery offset={offset} onPrevious={previous} onFirstPage={firstPage} />
       ) : null}
+    </div>
+  );
+}
+
+function ReplyEditor(props: {
+  readonly reviewId: string;
+  readonly reply: { readonly id: string; readonly body: string };
+  readonly onClose: () => void;
+  readonly onSaved: () => void;
+}) {
+  const { client } = useStudio();
+  const [body, setBody] = useState(props.reply.body);
+  const [override, setOverride] = useState(false);
+  const lint = lintMerchantReply(body);
+  const save = useAction(
+    () =>
+      client.editReply(props.reviewId, props.reply.id, {
+        body: body.trim(),
+        ...(override && !lint.clean ? { leadOverride: true } : {}),
+      }),
+    { success: "Reply updated", onSuccess: props.onSaved },
+  );
+  const refused = contentErrorCopy(save.error);
+  const changed = body.trim() !== "" && body.trim() !== props.reply.body.trim();
+  return (
+    <div className="min-w-0 space-y-2" data-reply-editor="">
+      <Field label="Edit reply">
+        {(id) => (
+          <textarea
+            id={id}
+            rows={4}
+            className={inputClass}
+            value={body}
+            readOnly={save.pending}
+            onChange={(event) => {
+              setBody(event.target.value);
+              setOverride(false);
+            }}
+          />
+        )}
+      </Field>
+      {!lint.clean ? (
+        <div className="min-w-0 space-y-2">
+          {lint.hits.map((hit) => (
+            <p key={hit.rule} className="text-ds-warning">
+              {LINT_COPY[hit.rule]}
+            </p>
+          ))}
+          <label className="flex min-w-0 items-start gap-2 text-ds-foreground">
+            <Checkbox
+              checked={override}
+              onCheckedChange={(value) => setOverride(value === true)}
+              aria-label="Save anyway"
+            />
+            <span>I reviewed this warning and want to save the reply anyway.</span>
+          </label>
+        </div>
+      ) : null}
+      {refused ? (
+        <div role="alert" data-reply-edit-error="" className="min-w-0 space-y-1">
+          {refused.map((line) => (
+            <p key={line} className="text-ds-danger">
+              {line}
+            </p>
+          ))}
+        </div>
+      ) : null}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={!changed || (!lint.clean && !override) || save.disabled}
+          onClick={() => void save.run()}
+        >
+          {save.pending ? "Saving…" : "Save"}
+        </Button>
+        <Button size="sm" variant="ghost" disabled={save.pending} onClick={props.onClose}>
+          Cancel
+        </Button>
+      </div>
     </div>
   );
 }

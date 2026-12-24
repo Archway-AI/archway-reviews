@@ -319,7 +319,29 @@ describe("BFF proxy", () => {
     ])
       expect((await get(h, path)).status, path).toBeGreaterThanOrEqual(400);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect((await get(h, "/api/v1/admin/reviews", { method: "PATCH" })).status).toBe(405);
+    expect((await get(h, "/api/v1/admin/reviews", { method: "OPTIONS" })).status).toBe(405);
+  });
+
+  it("forwards same-origin PATCH edits with their body", async () => {
+    const fetchImpl = upstream();
+    const h = handler(liveEnv, fetchImpl);
+    const body = JSON.stringify({ state: "hidden" });
+    const res = await get(h, "/api/v1/admin/qa/answers/a1", {
+      method: "PATCH",
+      body,
+      headers: { "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    });
+    expect(res.status).toBe(200);
+    const [url, init] = fetchImpl.mock.calls[0] ?? [];
+    expect(String(url)).toBe("https://api.example.test/base/v1/admin/qa/answers/a1");
+    expect(init?.method).toBe("PATCH");
+    expect(new TextDecoder().decode(init?.body as Uint8Array)).toBe(body);
+    const cross = await get(h, "/api/v1/admin/qa/answers/a1", {
+      method: "PATCH",
+      body,
+      headers: { origin: "https://evil.example" },
+    });
+    expect(cross.status).toBe(403);
   });
 
   it("never injects a server token and forwards only the caller's bearer", async () => {
