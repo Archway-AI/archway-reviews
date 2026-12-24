@@ -7,6 +7,7 @@ import type {
   ProfilePlan,
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
+import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
 import type {
   ConfigDiffOperation,
   ConfigValidationIssue,
@@ -1375,6 +1376,19 @@ const isProfile = shape<ReviewsProfileV1>({
     senderDomain: isNullableString,
     postalAddress: isNullableString,
     senderAdapter: isSenderAdapter,
+    emailTemplate: optional(
+      shape<EmailTemplateConfig>({
+        subjectTemplate: isString,
+        reminderSubjectTemplate: isString,
+        heading: isString,
+        introBody: isString,
+        ctaLabel: isString,
+        logoUrl: isNullableString,
+        accentColor: isString,
+        showProductThumbnails: isBoolean,
+        showQuickStarLinks: isBoolean,
+      }),
+    ),
   }),
   widgets: shape<ReviewsProfileV1["widgets"]>({
     defaultSort: oneOf("most_recent" satisfies ReviewsProfileV1["widgets"]["defaultSort"]),

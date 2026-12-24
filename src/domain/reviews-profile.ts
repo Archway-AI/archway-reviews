@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isSafeKey } from "./content.ts";
+import { parseEmailTemplate, type EmailTemplateConfig } from "./email-template.ts";
 import { ReviewError } from "./errors.ts";
 import { assertSafeJsonStructure, MAX_JSON_DEPTH } from "./json-structure.ts";
 import {
@@ -68,6 +69,8 @@ export interface RequestPolicyConfig {
   readonly senderDomain: string | null;
   readonly postalAddress: string | null;
   readonly senderAdapter: "capture" | "ses_tenant" | "resend" | "klaviyo_event" | "campaigns";
+  /** Branded request email. Absent means `DEFAULT_EMAIL_TEMPLATE`, so older profiles are unchanged. */
+  readonly emailTemplate?: EmailTemplateConfig;
 }
 
 export interface WidgetsConfig {
@@ -585,9 +588,17 @@ export function parseRequestPolicy(
 ): RequestPolicyConfig {
   if (raw === undefined) return base;
   if (!isRecord(raw)) failInvalid(["requestPolicy must be an object"]);
-  // Merchant contact details and product identifiers are literals, never eligibility rules.
+  // Merchant contact details, product identifiers and email copy are literals, never eligibility
+  // rules. Email copy has its own lint against rating-gated wording (`emailCopyProblem`).
   const forbidden = findForbiddenSignals(
-    { ...raw, senderName: null, senderDomain: null, postalAddress: null, excludedProductIds: null },
+    {
+      ...raw,
+      senderName: null,
+      senderDomain: null,
+      postalAddress: null,
+      excludedProductIds: null,
+      emailTemplate: null,
+    },
     "requestPolicy",
   );
   if (forbidden.length > 0) {
@@ -611,6 +622,7 @@ export function parseRequestPolicy(
       "senderDomain",
       "postalAddress",
       "senderAdapter",
+      "emailTemplate",
     ],
     "requestPolicy.",
     issues,
@@ -720,6 +732,13 @@ export function parseRequestPolicy(
     );
   }
 
+  const emailTemplate = parseEmailTemplate(
+    raw.emailTemplate,
+    base.emailTemplate,
+    "requestPolicy.emailTemplate",
+    issues,
+  );
+
   if (enabled === true) {
     if (!postalAddress || postalAddress.trim().length < 5) {
       issues.push("requestPolicy.postalAddress is required before enabling review requests");
@@ -746,6 +765,7 @@ export function parseRequestPolicy(
     senderDomain,
     postalAddress,
     senderAdapter: senderAdapter as RequestPolicyConfig["senderAdapter"],
+    ...(emailTemplate ? { emailTemplate } : {}),
   };
 }
 
