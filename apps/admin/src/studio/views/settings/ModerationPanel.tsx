@@ -5,9 +5,11 @@ import type { ProfileChange, ProfileExport } from "../../../../../../src/domain/
 import type { AdminIntegrityReport } from "../../../client.ts";
 import { ReviewsAdminApiError } from "../../../client.ts";
 import { useAction, useResource, useStudio } from "../../runtime.tsx";
+import { ASK_A_LEAD, hasNoReviews, isMember } from "../../setup.ts";
 import {
   ApplyApproval,
   Field,
+  FirstRunNote,
   inputClass,
   ResourceView,
   SectionCard,
@@ -443,13 +445,32 @@ function IntegrityAuditCard() {
   );
 }
 
+/** Before the first review, says which reviews the rules on screen will meet. */
+function RulesBeforeFirstReview() {
+  const { setup } = useStudio();
+  if (setup.status !== "ready" || !hasNoReviews(setup.data.counts)) return null;
+  return (
+    <FirstRunNote title="No reviews yet">
+      These rules apply to new reviews.{" "}
+      {isMember(setup.data)
+        ? `${ASK_A_LEAD} to change them.`
+        : "Keep them as they are or change them below."}
+    </FirstRunNote>
+  );
+}
+
 export function ModerationPanel() {
   const { client } = useStudio();
   const resource = useResource(PROFILE_KEY, () => client.exportProfile());
   return (
     <>
       <ResourceView resource={resource} label="moderation policy">
-        {(exported) => <PolicyEditor key={exported.version} exported={exported} />}
+        {(exported) => (
+          <>
+            <RulesBeforeFirstReview />
+            <PolicyEditor key={exported.version} exported={exported} />
+          </>
+        )}
       </ResourceView>
       <IntegrityAuditCard />
     </>

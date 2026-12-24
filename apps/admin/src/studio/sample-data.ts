@@ -1437,8 +1437,11 @@ function setupStatus(ctx: Ctx): AdminSetupStatus {
   return out({
     tenantId: SAMPLE_TENANT_ID,
     publicKey: "pk_sample_fieldwork",
+    viewerIsLead: true,
     host: {
       kind: host.kind,
+      shopKey: SHOP_DOMAIN,
+      installConfigured: true,
       shopDomain: host.shopDomain,
       storefrontBaseUrl: host.storefrontBaseUrl,
       deployment: host.deployment,
@@ -1455,6 +1458,7 @@ function setupStatus(ctx: Ctx): AdminSetupStatus {
       enabled: requestPolicy.enabled,
       senderAdapter: requestPolicy.senderAdapter,
       senderConfigured: requestPolicy.senderAdapter === SAMPLE_MAIL_PROVIDER,
+      deploymentSender: SAMPLE_MAIL_PROVIDER,
       delayBasis: requestPolicy.delayBasis,
       delayDays: requestPolicy.delayDays,
     },

@@ -256,11 +256,14 @@ describe("person-only reads", () => {
     expect((await setup(null).get(path)).status).toBe(401);
   });
 
-  it("serves the setup snapshot to a person", async () => {
-    const { get, setupStatus } = setup(moderator);
+  it.each([
+    ["a moderator", moderator, false],
+    ["a lead", lead, true],
+  ])("serves the setup snapshot to %s and says whether they lead", async (_who, actor, isLead) => {
+    const { get, setupStatus } = setup(actor);
     const res = await get("/v1/admin/setup");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ tenantId });
+    expect(await res.json()).toEqual({ tenantId, viewerIsLead: isLead });
     expect(setupStatus).toHaveBeenCalledWith(tenantId);
   });
 });
@@ -354,6 +357,7 @@ describe("setup status service", () => {
           {
             publicKey: "pk_public",
             host: "shopify",
+            shopKey: "merchant.myshopify.com",
             shopDomain: "merchant.myshopify.com",
             deployment: "shopify",
             connected: true,
@@ -415,6 +419,8 @@ describe("setup status service", () => {
       publicKey: "pk_public",
       host: {
         kind: "shopify",
+        shopKey: "merchant.myshopify.com",
+        installConfigured: false,
         shopDomain: "merchant.myshopify.com",
         storefrontBaseUrl: "https://shop.example.com",
         deployment: "shopify",
@@ -431,6 +437,7 @@ describe("setup status service", () => {
         enabled: true,
         senderAdapter: "resend",
         senderConfigured: true,
+        deploymentSender: "resend",
         delayBasis: "delivered",
         delayDays: 9,
       },
@@ -471,9 +478,19 @@ describe("setup status service", () => {
       enabled: DEFAULT_REVIEWS_PROFILE.requestPolicy.enabled,
       senderAdapter: DEFAULT_REVIEWS_PROFILE.requestPolicy.senderAdapter,
       senderConfigured: false,
+      deploymentSender: null,
       delayBasis: DEFAULT_REVIEWS_PROFILE.requestPolicy.delayBasis,
       delayDays: DEFAULT_REVIEWS_PROFILE.requestPolicy.delayDays,
     });
+  });
+
+  it.each([
+    ["capture", null],
+    ["campaigns", "campaigns"],
+  ])("names what emails from a deployment on %s", async (mailProvider, deploymentSender) => {
+    const { pool } = fakePool(null);
+    const status = await createSetupStatusService({ pool, mailProvider }).setupStatus(tenantId);
+    expect(status.requests.deploymentSender).toBe(deploymentSender);
   });
 
   it("never reads token custody", async () => {

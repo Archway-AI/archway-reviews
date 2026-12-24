@@ -1,6 +1,9 @@
+import { randomBytes } from "node:crypto";
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { parseRuntimeConfig } from "../../src/runtime/config.ts";
+import { composeReviewsApp } from "../../src/runtime/server.ts";
 import { createReviewCore, type ReviewCore } from "../../src/service/review-core.ts";
 import { createSetupStatusService } from "../../src/service/setup-status.ts";
 import { createSyndicationFeedService } from "../../src/service/syndication-feed.ts";
@@ -398,6 +401,58 @@ describe("decided reviews, setup status and feed status through the RLS-bound ap
       metafieldSync: { syncedProducts: 0 },
       counts: { pendingModeration: 0, publishedReviews: 1, decidedReviews: 1 },
     });
+  });
+
+  it("names the tenant's own store key, not an address its profile was edited to name", async () => {
+    const tenant = await w.tenant("kiln-and-co.myshopify.com");
+    const exported = await w.core.exportProfile(tenant.id);
+    const host = { ...exported.profile.host, shopDomain: "other-store.myshopify.com" };
+    const proposal = { ...exported.profile, host };
+    const { planHash } = await w.core.planProfile(tenant.id, proposal);
+    const plan = { tenantId: tenant.id, baseVersion: exported.version, planHash };
+    await w.core.applyProfile(tenant.id, proposal, plan, lead);
+    const status = await createSetupStatusService({ pool: appPool }).setupStatus(tenant.id);
+    expect(status.host).toMatchObject({
+      shopKey: "kiln-and-co.myshopify.com",
+      shopDomain: "other-store.myshopify.com",
+      connected: false,
+    });
+  });
+
+  const secret = randomBytes(24).toString("base64url");
+  const shopifyApp = { SHOPIFY_CLIENT_ID: "rig-client-id", SHOPIFY_CLIENT_SECRET: secret };
+  const resend = { MAIL_PROVIDER: "resend", RESEND_API_KEY: secret };
+
+  it.each([
+    ["with Shopify credentials and Resend", { ...shopifyApp, ...resend }, true, "resend"],
+    [
+      "with SES, which the sender list calls ses_tenant",
+      {
+        MAIL_PROVIDER: "ses",
+        SES_REGION: "us-east-1",
+        SES_ACCESS_KEY_ID: "RIGKEYID",
+        SES_SECRET_ACCESS_KEY: secret,
+      },
+      false,
+      "ses_tenant",
+    ],
+    ["with neither", {}, false, null],
+  ])("composes a setup answer %s", async (_case, extra, installConfigured, deploymentSender) => {
+    const config = parseRuntimeConfig({
+      DATABASE_URL: "postgresql://localhost/reviews",
+      APP_BASE_URL: "https://reviews.example.org",
+      KEYRING_JSON: JSON.stringify({ primary: randomBytes(32).toString("base64") }),
+      KEYRING_PRIMARY_KEY_ID: "primary",
+      CHECKOUT_SIGNING_SECRET: secret,
+      SENDER_HMAC_SECRET: secret,
+      ADMIN_HMAC_SECRET: secret,
+      ...extra,
+    });
+    const tenant = await w.tenant();
+    const app = composeReviewsApp(appPool, config, w.clock);
+    const status = await app.setupStatus!.setupStatus(tenant.id);
+    expect(status.host.installConfigured).toBe(installConfigured);
+    expect(status.requests.deploymentSender).toBe(deploymentSender);
   });
 
   it("reports feed channel status per tenant without token material", async () => {

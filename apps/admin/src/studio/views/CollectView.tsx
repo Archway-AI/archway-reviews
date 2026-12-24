@@ -15,10 +15,12 @@ import type {
 } from "../../client.ts";
 import { RequestHealthCard } from "../../index.tsx";
 import { useAction, useResource, useStudio } from "../runtime.tsx";
+import { ASK_A_LEAD, emailsReviewRequests, isMember } from "../setup.ts";
 import {
   ApplyApproval,
   Empty,
   Field,
+  FirstRunNote,
   inputClass,
   Page,
   PageHeader,
@@ -340,6 +342,58 @@ function RequestPolicyEditor(props: { readonly exported: ProfileExport }) {
   );
 }
 
+/** Says why no customer is emailed yet, and every step left before one is. */
+function RequestsOffNote(props: { readonly saved: RequestPolicyConfig }) {
+  const { setup, navigate } = useStudio();
+  if (setup.status !== "ready" || emailsReviewRequests(setup.data)) return null;
+  const { host, requests } = setup.data;
+  const member = isMember(setup.data);
+  const sender = requests.deploymentSender;
+  const senderLabel = SENDER_OPTIONS.find((option) => option.value === sender)?.label ?? sender;
+  const steps = [
+    requests.enabled ? null : "turn on Send review requests after delivery",
+    props.saved.senderName?.trim() ? null : "add a sender name",
+    props.saved.postalAddress?.trim() ? null : "add a postal address",
+    requests.senderConfigured && requests.senderAdapter !== "capture"
+      ? null
+      : senderLabel
+        ? `set Sending method to ${senderLabel}`
+        : "set Sending method to one other than test mode",
+  ].filter((step) => step !== null);
+  const next = member
+    ? `${ASK_A_LEAD} to ${host.connected ? "set up review requests" : "connect the store"}.`
+    : !host.connected
+      ? "Orders reach Reviews after your store is connected."
+      : sender === null
+        ? "Reviews cannot send email here yet. Ask the person who set up Reviews for your organization to set up email sending."
+        : steps.length > 0
+          ? `To start, ${new Intl.ListFormat("en-US").format(steps)} below. Then choose Review changes, then Approve and apply.`
+          : null;
+  if (next === null) return null;
+  return (
+    <FirstRunNote
+      title={
+        !requests.enabled
+          ? "Review requests are off"
+          : requests.senderAdapter === "capture"
+            ? "Review requests are in test mode"
+            : "No review emails go out yet"
+      }
+      {...(member || host.connected
+        ? {}
+        : {
+            action: {
+              label: "Connect your store",
+              onClick: () => navigate("settings", { tab: "setup" }),
+            },
+          })}
+    >
+      {requests.enabled ? "No customer gets an email." : "No customer is asked for a review."}{" "}
+      {next}
+    </FirstRunNote>
+  );
+}
+
 function RequestsTab() {
   const { client } = useStudio();
   const health = useResource<RequestHealthSnapshot>(REQUEST_HEALTH_KEY, () =>
@@ -352,7 +406,12 @@ function RequestsTab() {
         {(data) => <RequestHealthCard byState={data.byState} byExitReason={data.byExitReason} />}
       </ResourceView>
       <ResourceView resource={exported} label="request policy">
-        {(data) => <RequestPolicyEditor key={data.version} exported={data} />}
+        {(data) => (
+          <>
+            <RequestsOffNote saved={data.profile.requestPolicy} />
+            <RequestPolicyEditor key={data.version} exported={data} />
+          </>
+        )}
       </ResourceView>
     </>
   );

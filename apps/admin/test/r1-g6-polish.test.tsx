@@ -84,7 +84,7 @@ describe("A.5 spacing polish", () => {
   it("left-aligns the text action links in the setup checklist", () => {
     const html = render(
       <SetupChecklistCard
-        progress={setupProgress(status("shopify"), new Set(), null)}
+        progress={setupProgress(status("shopify"), new Set(), null, null)}
         onToggleManual={() => {}}
         onOpenRoute={() => {}}
       />,
@@ -118,10 +118,10 @@ describe("P2 #14 config plan hash", () => {
 
 describe("P2 #15 setup steps by host kind", () => {
   it("keeps six steps on Shopify", () => {
-    expect(setupProgress(status("shopify"), new Set(), null).total).toBe(6);
+    expect(setupProgress(status("shopify"), new Set(), null, null).total).toBe(6);
   });
   it("drops Shopify-only steps on commerce so setup can finish", () => {
-    const progress = setupProgress(status("commerce"), new Set(["app_embed"]), null);
+    const progress = setupProgress(status("commerce"), new Set(["app_embed"]), null, null);
     expect(progress.steps.map((s) => s.id)).toEqual([
       "connect",
       "app_embed",

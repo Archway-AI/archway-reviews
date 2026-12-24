@@ -1,6 +1,6 @@
 import { safeGetItem, safeLocalStorage, safeSetItem } from "./auth.ts";
 import { isShopifyShopDomain } from "./session.ts";
-import type { SetupStatus } from "../../../../src/service/setup-status.ts";
+import type { AdminSetupStatus } from "../client.ts";
 
 export const SETUP_STEP_IDS = [
   "connect",
@@ -54,7 +54,7 @@ export interface SetupProgress {
  */
 export function themeEditorLinks(
   shopDomain: string | null,
-  extensions: SetupStatus["shopifyExtensions"],
+  extensions: AdminSetupStatus["shopifyExtensions"],
   apiKey: string | null,
 ): {
   readonly appEmbed: string | null;
@@ -72,23 +72,77 @@ export function themeEditorLinks(
   };
 }
 
+/**
+ * Whom a member asks: only a lead can connect the store, choose a plan or approve a change. "Store
+ * lead" is true for a Console sign-in and for one from Shopify Admin, which has no organization.
+ */
+export const ASK_A_LEAD = "Ask a store lead";
+
+/** True only when the API says so. An API that does not say leaves the person as they were: a lead. */
+export function isMember(status: AdminSetupStatus): boolean {
+  return status.viewerIsLead === false;
+}
+
+export function hasNoReviews(counts: AdminSetupStatus["counts"]): boolean {
+  return counts.pendingModeration + counts.publishedReviews + counts.decidedReviews === 0;
+}
+
+/** Orders arrive, requests are on, and this deployment can email through the chosen method. */
+export function emailsReviewRequests(status: AdminSetupStatus): boolean {
+  const { requests } = status;
+  return (
+    status.host.connected &&
+    requests.enabled &&
+    requests.senderConfigured &&
+    requests.senderAdapter !== "capture"
+  );
+}
+
+/**
+ * The address that installs the app on this store, or null when no install from here would work.
+ * Shopify only: the Commerce route refuses most stores. The shop is the tenant's own key, which the
+ * callback finds it by. The profile's address can be edited to name another store.
+ */
+function installLink(
+  host: AdminSetupStatus["host"],
+  publicApiUrl: string | null,
+): SetupLink | null {
+  const { shopKey } = host;
+  if (host.kind !== "shopify" || host.connected || !host.installConfigured) return null;
+  // The route's path goes on the end of the API address, so a query there would swallow it.
+  if (!publicApiUrl || publicApiUrl.includes("?") || !isShopifyShopDomain(shopKey)) return null;
+  const api = publicApiUrl.replace(/\/+$/, "");
+  return {
+    label: "Install on Shopify",
+    href: `${api}/v1/auth/shopify/install?shop=${encodeURIComponent(shopKey)}`,
+  };
+}
+
 export function setupProgress(
-  status: SetupStatus,
+  status: AdminSetupStatus,
   confirmed: ReadonlySet<ManualSetupStep>,
   apiKey: string | null,
+  publicApiUrl: string | null,
 ): SetupProgress {
   const links = themeEditorLinks(status.host.shopDomain, status.shopifyExtensions, apiKey);
   const shopify = status.host.kind === "shopify";
+  const member = isMember(status);
+  const install = member ? null : installLink(status.host, publicApiUrl);
+  const afterInstall = "Orders and products sync after the app is installed.";
   const steps: readonly SetupStep[] = [
     {
       id: "connect",
       title: "Connect your store",
       description: status.host.connected
         ? `Connected to ${status.host.shopDomain ?? "your store"}.`
-        : "Install the app on your store so orders and products can sync.",
+        : member
+          ? `${ASK_A_LEAD} to connect the store. ${afterInstall}`
+          : install
+            ? "Install the app on your store so orders and products can sync."
+            : `Ask the person who set up Reviews for your organization for the install link. ${afterInstall}`,
       done: status.host.connected,
       manual: false,
-      links: [],
+      links: install ? [install] : [],
       route: { route: "settings", tab: "setup" },
     },
     {

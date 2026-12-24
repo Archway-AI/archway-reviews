@@ -10,6 +10,7 @@ export function setupStatus(overrides: SetupOverrides = {}): AdminSetupStatus {
   return {
     tenantId: "00000000-0000-4000-8000-000000000001",
     publicKey: "pk_sample_fieldwork",
+    viewerIsLead: true,
     metafieldSync: {
       enabled: true,
       syncedProducts: 3,
@@ -21,6 +22,7 @@ export function setupStatus(overrides: SetupOverrides = {}): AdminSetupStatus {
       enabled: true,
       senderAdapter: "capture",
       senderConfigured: true,
+      deploymentSender: "resend",
       delayBasis: "delivered",
       delayDays: 7,
     },
@@ -46,6 +48,8 @@ export function setupStatus(overrides: SetupOverrides = {}): AdminSetupStatus {
     ...rest,
     host: {
       kind: "shopify",
+      shopKey: "fieldwork-goods.myshopify.com",
+      installConfigured: true,
       shopDomain: "fieldwork-goods.myshopify.com",
       storefrontBaseUrl: "https://fieldworkgoods.example.com",
       deployment: null,

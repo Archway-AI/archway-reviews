@@ -4,11 +4,20 @@ import { useRef, useState } from "react";
 import type {
   AdminBillingSnapshot,
   AdminBillingSubscription,
+  AdminSetupStatus,
   ReviewsAdminClient,
 } from "../../../client.ts";
 import { useAction, useResource, useStudio } from "../../runtime.tsx";
 import { safeHttpsUrl, type StudioSession } from "../../session.ts";
-import { Field, inputClass, ResourceView, SectionCard, useStoreTime } from "../../ui.tsx";
+import { ASK_A_LEAD, isMember } from "../../setup.ts";
+import {
+  Field,
+  FirstRunNote,
+  inputClass,
+  ResourceView,
+  SectionCard,
+  useStoreTime,
+} from "../../ui.tsx";
 
 type Tier = AdminBillingSubscription["planTier"];
 type Interval = AdminBillingSubscription["billingInterval"];
@@ -349,15 +358,75 @@ export function PlanForm(props: { readonly current: AdminBillingSubscription }) 
   );
 }
 
+/**
+ * Why the plan cannot be changed from here, or null when the form can work. The charge goes through
+ * the connected Shopify store, so there is none to make for Archway Commerce or before an install.
+ */
+function planBlock(status: AdminSetupStatus): "commerce" | "member" | "not_connected" | null {
+  if (status.host.kind === "commerce") return "commerce";
+  if (isMember(status)) return "member";
+  return status.host.connected ? null : "not_connected";
+}
+
+/** What is true about the plan shown, and why there is no form when there is none. */
+function PlanNote(props: { readonly status: AdminSetupStatus; readonly chosen: boolean }) {
+  const { navigate } = useStudio();
+  const block = planBlock(props.status);
+  if (props.chosen && block === null) return null;
+  const change = props.chosen ? "change your plan" : "choose a plan";
+  const why =
+    block &&
+    {
+      commerce: {
+        title: "Your plan cannot be changed here yet",
+        body: props.chosen
+          ? "The plan below is the one on file."
+          : "A plan cannot be changed here yet.",
+      },
+      member: {
+        title: "Only a store lead can change the plan",
+        body: `${ASK_A_LEAD} to ${props.status.host.connected ? change : "connect the store first"}.`,
+      },
+      not_connected: {
+        title: "Your store is not connected",
+        body: `Connect your store before you ${change}.`,
+      },
+    }[block];
+  return (
+    <FirstRunNote
+      title={props.chosen && why ? why.title : "You have not chosen a plan"}
+      {...(block === "not_connected"
+        ? {
+            action: {
+              label: "Connect your store",
+              onClick: () => navigate("settings", { tab: "setup" }),
+            },
+          }
+        : {})}
+    >
+      {/* No saved subscription: the plan shown is the default one, not a choice. */}
+      {props.chosen ? "" : "Your store is on the Starter free trial. "}
+      {why ? why.body : "Choose a plan below when you are ready."}
+    </FirstRunNote>
+  );
+}
+
 export function BillingPanel() {
-  const { client } = useStudio();
+  const { client, setup } = useStudio();
   const resource = useResource("getBillingSubscription", () => client.getBillingSubscription());
   return (
     <ResourceView resource={resource} label="billing">
       {(snapshot) => (
         <>
+          {setup.status === "ready" ? (
+            <PlanNote status={setup.data} chosen={snapshot.subscription.updatedAt !== null} />
+          ) : null}
           <BillingSummary snapshot={snapshot} />
-          <PlanForm current={snapshot.subscription} />
+          <ResourceView resource={setup} label="plan options">
+            {(status) =>
+              planBlock(status) === null ? <PlanForm current={snapshot.subscription} /> : null
+            }
+          </ResourceView>
         </>
       )}
     </ResourceView>

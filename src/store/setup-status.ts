@@ -4,6 +4,7 @@ import { AWAITING } from "./reads.ts";
 export interface TenantInstallRow {
   readonly publicKey: string;
   readonly host: "shopify" | "commerce";
+  readonly shopKey: string;
   readonly shopDomain: string | null;
   readonly deployment: string | null;
   readonly connected: boolean;
@@ -15,7 +16,7 @@ export async function tenantInstall(
   tenantId: string,
 ): Promise<TenantInstallRow | undefined> {
   const { rows } = await db.query<TenantInstallRow>(
-    `select t.public_key as "publicKey", t.host::text as host,
+    `select t.public_key as "publicKey", t.host::text as host, t.shop_key as "shopKey",
        i.shop_domain as "shopDomain", i.deployment,
        coalesce(i.install_state = 'installed' and i.uninstalled_at is null, false)
          and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null

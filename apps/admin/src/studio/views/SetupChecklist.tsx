@@ -69,7 +69,7 @@ export function SetupChecklistCard(props: {
               data-done={step.done ? "true" : "false"}
               className={`flex min-w-0 flex-wrap items-start justify-between gap-3 py-3 ${step.done ? "opacity-75" : ""}`}
             >
-              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <div className="flex min-w-0 grow basis-60 items-start gap-2.5">
                 {step.done ? (
                   <CheckCircle2
                     aria-hidden="true"
@@ -140,7 +140,12 @@ export function SetupChecklist(props: { readonly variant: "overview" | "settings
   return (
     <ResourceView resource={setup} label="setup progress">
       {(status) => {
-        const progress = setupProgress(status, confirmedSteps, session.shopifyApiKey);
+        const progress = setupProgress(
+          status,
+          confirmedSteps,
+          session.shopifyApiKey,
+          session.publicApiUrl,
+        );
         if (props.variant === "overview" && progress.complete) return null;
         return (
           <SetupChecklistCard

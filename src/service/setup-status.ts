@@ -14,6 +14,13 @@ export interface SetupStatus {
   readonly publicKey: string;
   readonly host: {
     readonly kind: "shopify" | "commerce";
+    /**
+     * The address the install callback finds this tenant by. Installing any other address makes a
+     * new tenant. `shopDomain` comes from the editable profile when nothing is installed.
+     */
+    readonly shopKey: string;
+    /** This API holds the app credentials for the host, so its install route answers. */
+    readonly installConfigured: boolean;
     readonly shopDomain: string | null;
     readonly storefrontBaseUrl: string | null;
     readonly deployment: string | null;
@@ -30,6 +37,8 @@ export interface SetupStatus {
     readonly enabled: boolean;
     readonly senderAdapter: string;
     readonly senderConfigured: boolean;
+    /** The sending method that emails customers from this deployment, or null when none does. */
+    readonly deploymentSender: string | null;
     readonly delayBasis: string;
     readonly delayDays: number;
   };
@@ -52,6 +61,11 @@ export interface SetupStatus {
   readonly shopifyExtensions: typeof SHOPIFY_EXTENSIONS;
 }
 
+/** What `GET /v1/admin/setup` answers: the tenant's snapshot and what the person asking may do. */
+export interface SetupAnswer extends SetupStatus {
+  readonly viewerIsLead: boolean;
+}
+
 export interface SetupStatusService {
   setupStatus(tenantId: string): Promise<SetupStatus>;
 }
@@ -60,6 +74,8 @@ export interface SetupStatusServiceDeps {
   readonly pool: pg.Pool;
   /** The mail provider this deployment sends through; requests pause unless the tenant picks it. */
   readonly mailProvider?: string;
+  /** Hosts this API serves an install route for. */
+  readonly installHosts?: readonly string[];
 }
 
 export function createSetupStatusService(deps: SetupStatusServiceDeps): SetupStatusService {
@@ -85,6 +101,8 @@ export function createSetupStatusService(deps: SetupStatusServiceDeps): SetupSta
           publicKey: install.publicKey,
           host: {
             kind: install.host,
+            shopKey: install.shopKey,
+            installConfigured: deps.installHosts?.includes(install.host) ?? false,
             shopDomain: install.shopDomain ?? profile?.host.shopDomain ?? null,
             storefrontBaseUrl: profile?.host.storefrontBaseUrl ?? null,
             deployment: install.deployment ?? profile?.host.deployment ?? null,
@@ -95,6 +113,9 @@ export function createSetupStatusService(deps: SetupStatusServiceDeps): SetupSta
             enabled: requestPolicy.enabled,
             senderAdapter: requestPolicy.senderAdapter,
             senderConfigured: deps.mailProvider === requestPolicy.senderAdapter,
+            // The capture provider records mail and sends none.
+            deploymentSender:
+              deps.mailProvider && deps.mailProvider !== "capture" ? deps.mailProvider : null,
             delayBasis: requestPolicy.delayBasis,
             delayDays: requestPolicy.delayDays,
           },

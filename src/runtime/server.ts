@@ -1440,6 +1440,7 @@ export function composeReviewsApp(
   const syndicationFeed = createSyndicationFeedService({ pool, clock, getEntitlements });
   const setupStatus = createSetupStatusService({
     pool,
+    installHosts: Object.keys(oauthHosts),
     ...(effectiveMailProvider
       ? { mailProvider: expectedSenderAdapter ?? effectiveMailProvider.provider }
       : {}),
