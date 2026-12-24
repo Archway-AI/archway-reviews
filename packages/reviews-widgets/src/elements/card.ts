@@ -3,7 +3,7 @@
 // `showVerified` (the merchant's verified-badge toggle) is the only badge switch.
 
 import { REPORT_REASONS } from "./api.ts";
-import { formatDate, h, icon, ICONS, safeUrl, stars } from "./dom.ts";
+import { formatDate, h, icon, ICONS, langDir, languageName, safeUrl, stars } from "./dom.ts";
 import type { HelpfulVote, Review, ReviewMedia, StarShape, VoteCounts } from "./types.ts";
 
 export interface CardActions {
@@ -46,6 +46,8 @@ export const CARD_CSS = `
 .ar-vote[aria-disabled=true]{opacity:.55;cursor:default}
 .ar-link{border:0;background:none;padding:.25rem;color:var(--_muted);text-decoration:underline;font-size:.8rem}
 .ar-report{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;width:100%}
+.ar-badge-incentive{white-space:normal}
+.ar-card-tl{display:flex;flex-wrap:wrap;align-items:center;gap:0 .4rem;font-size:.8rem;color:var(--_muted);margin:0}
 .ar-report select{min-height:32px;border:1px solid var(--_border);border-radius:6px;background:var(--_bg)}
 `;
 
@@ -75,7 +77,7 @@ export function disclosureBadges(review: Review, showVerified: boolean): HTMLSpa
       ? h(
           "span",
           { class: "ar-badge ar-badge-incentive", part: "badge badge-incentive" },
-          "Incentivized Review",
+          review.incentiveText ?? "Incentivized Review",
         )
       : null,
   );
@@ -221,6 +223,54 @@ function reportControl(review: Review, report: NonNullable<CardActions["report"]
   return wrap;
 }
 
+/**
+ * Title, body and, for a machine translation, the disclosure with a "Show original" toggle that
+ * swaps in the unaltered text (marked with its own `lang` and `dir`).
+ */
+function reviewText(review: Review): Node[] {
+  const title = h("h3", { class: "ar-card-title", part: "review-title" }, review.title);
+  const body = h("p", { class: "ar-card-body", part: "review-body" }, review.body);
+  title.hidden = !review.title;
+  const t = review.translation;
+  if (!t) return review.title ? [title, body] : [body];
+  let original = false;
+  const toggle = h("button", {
+    type: "button",
+    class: "ar-link",
+    part: "translation-toggle",
+    "aria-pressed": "false",
+  });
+  const paint = () => {
+    const text = original ? t : review;
+    title.textContent = text.title;
+    title.hidden = !text.title;
+    body.textContent = text.body;
+    for (const el of [title, body]) {
+      for (const [name, value] of Object.entries(langDir(t.from))) {
+        if (original) el.setAttribute(name, value);
+        else el.removeAttribute(name);
+      }
+    }
+    toggle.textContent = original ? "Show translation" : "Show original";
+    toggle.setAttribute("aria-pressed", String(original));
+  };
+  toggle.addEventListener("click", () => {
+    original = !original;
+    paint();
+  });
+  paint();
+  return [
+    h(
+      "p",
+      { class: "ar-card-tl", part: "translation-note" },
+      `Translated from ${languageName(t.from)} by AI`,
+      toggle,
+    ),
+    title,
+    body,
+  ];
+}
+
 export function reviewCard(review: Review, options: CardOptions): HTMLElement {
   const { actions } = options;
   const media = options.showMedia ? review.media : [];
@@ -254,8 +304,7 @@ export function reviewCard(review: Review, options: CardOptions): HTMLElement {
           productUrl ? h("a", { href: productUrl }, review.productTitle) : review.productTitle,
         )
       : null,
-    review.title ? h("h3", { class: "ar-card-title", part: "review-title" }, review.title) : null,
-    h("p", { class: "ar-card-body", part: "review-body" }, review.body),
+    reviewText(review),
     media.length
       ? h(
           "div",

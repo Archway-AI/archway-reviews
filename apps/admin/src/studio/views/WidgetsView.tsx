@@ -747,13 +747,22 @@ function EditorGroup(props: { readonly title: string; readonly children: ReactNo
   );
 }
 
+/**
+ * Which editor groups a tab shows. Theme Builder edits `widgets.theme` (colors, style, layout and
+ * sections); Display edits the rest (page size, badges, rich snippets, sync and language).
+ */
+export type WidgetEditorGroups = "all" | "display" | "theme";
+
 export function WidgetSettingsEditor(props: {
   readonly draft: WidgetsConfig;
   readonly onChange: (next: WidgetsConfig) => void;
   readonly errors: ReturnType<typeof validateWidgets>;
   readonly themeErrors: FieldErrors<WidgetThemeConfig>;
+  readonly groups?: WidgetEditorGroups;
 }) {
-  const { draft, onChange, errors, themeErrors } = props;
+  const { draft, onChange, errors, themeErrors, groups = "all" } = props;
+  const showTheme = groups !== "display";
+  const showDisplay = groups !== "theme";
   const theme = draftTheme(draft);
   const setTheme = <K extends keyof WidgetThemeConfig>(key: K, value: WidgetThemeConfig[K]) =>
     onChange({ ...draft, theme: { ...theme, [key]: value } });
@@ -771,155 +780,163 @@ export function WidgetSettingsEditor(props: {
   );
   return (
     <div className="min-w-0 space-y-6">
-      <EditorGroup title="Colors and style">
-        <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-          <ColorField
-            label="Accent color"
-            hint="Links, badges and the floating tab."
-            value={theme.accentColor}
-            error={themeErrors.accentColor ?? null}
-            onChange={(value) => setTheme("accentColor", value)}
-          />
-          <ColorField
-            label="Star color"
-            hint="Filled stars and histogram bars."
-            value={theme.starColor}
-            error={themeErrors.starColor ?? null}
-            onChange={(value) => setTheme("starColor", value)}
-          />
-        </div>
-        <ChoiceField
-          label="Star style"
-          options={choiceOptions("starStyle")}
-          value={theme.starStyle}
-          onChange={(value) => setTheme("starStyle", value)}
-        />
-        <ChoiceField
-          label="Color scheme"
-          options={choiceOptions("colorScheme")}
-          value={theme.colorScheme}
-          onChange={(value) => setTheme("colorScheme", value)}
-        />
-        <ChoiceField
-          label="Font"
-          options={choiceOptions("fontFamily")}
-          value={theme.fontFamily}
-          onChange={(value) => setTheme("fontFamily", value)}
-        />
-        <ChoiceField
-          label="Layout"
-          options={choiceOptions("layout")}
-          value={theme.layout}
-          onChange={(value) => setTheme("layout", value)}
-        />
-        <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-          <NumberField
-            label="Corner radius"
-            hint={`In pixels, from 0 to ${WIDGET_MAX_RADIUS_PX}.`}
-            min={0}
-            max={WIDGET_MAX_RADIUS_PX}
-            value={theme.borderRadiusPx}
-            error={themeErrors.borderRadiusPx ?? null}
-            onChange={(value) => setTheme("borderRadiusPx", value)}
-          />
-          <NumberField
-            label="Reviews per page"
-            hint="Between 1 and 50."
-            min={1}
-            max={50}
-            value={draft.pageSize}
-            error={errors.pageSize ?? null}
-            onChange={(pageSize) => onChange({ ...draft, pageSize })}
-          />
-        </div>
-      </EditorGroup>
-      <EditorGroup title="Sections">
-        {toggle("Rating histogram", "Bars for how many reviews gave each star.", "showHistogram")}
-        {toggle(
-          "AI summary",
-          "A summary of published reviews, critical themes included.",
-          "showAiSummary",
-        )}
-        {toggle(
-          "Buyer attributes",
-          "Answers such as fit or size that reviewers gave.",
-          "showAttributes",
-        )}
-        {toggle("Product Q&A", "Published questions and their answers.", "showQa")}
-        {toggle("Media strip", "A row of review photos above the list.", "showMediaStrip")}
-        <ToggleRow
-          label="Floating reviews tab"
-          description="A tab on the edge of the page that jumps to the reviews."
-          checked={theme.floatingTabEnabled}
-          onChange={(checked) => setTheme("floatingTabEnabled", checked)}
-        />
-        {theme.floatingTabEnabled ? (
+      {showTheme ? (
+        <EditorGroup title="Colors and style">
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+            <ColorField
+              label="Accent color"
+              hint="Links, badges and the floating tab."
+              value={theme.accentColor}
+              error={themeErrors.accentColor ?? null}
+              onChange={(value) => setTheme("accentColor", value)}
+            />
+            <ColorField
+              label="Star color"
+              hint="Filled stars and histogram bars."
+              value={theme.starColor}
+              error={themeErrors.starColor ?? null}
+              onChange={(value) => setTheme("starColor", value)}
+            />
+          </div>
           <ChoiceField
-            label="Tab side"
-            options={choiceOptions("floatingTabPosition")}
-            value={theme.floatingTabPosition}
-            onChange={(value) => setTheme("floatingTabPosition", value)}
+            label="Star style"
+            options={choiceOptions("starStyle")}
+            value={theme.starStyle}
+            onChange={(value) => setTheme("starStyle", value)}
           />
-        ) : null}
-      </EditorGroup>
-      <EditorGroup title="Reviews, search and sync">
-        <ToggleRow
-          label="Verified buyer badge"
-          description="Mark reviews from customers who bought the product."
-          checked={draft.showVerifiedBadge}
-          onChange={(showVerifiedBadge) => onChange({ ...draft, showVerifiedBadge })}
-        />
-        <ToggleRow
-          label="Photos and video"
-          description="Show the photos and videos that customers attached to their reviews."
-          checked={draft.showPhotos}
-          onChange={(showPhotos) => onChange({ ...draft, showPhotos })}
-        />
-        <ToggleRow
-          label="Product rich snippets"
-          description="Adds JSON-LD so Google can show star ratings for products in search results."
-          checked={draft.richSnippetsProductJsonLd}
-          onChange={(richSnippetsProductJsonLd) =>
-            onChange({ ...draft, richSnippetsProductJsonLd })
-          }
-        />
-        <ToggleRow
-          label="Sync ratings to product metafields"
-          description="Lets your Shopify theme and search apps read each product's rating."
-          checked={draft.metafieldSyncEnabled}
-          onChange={(metafieldSyncEnabled) => onChange({ ...draft, metafieldSyncEnabled })}
-        />
-        <ComplianceIndicators />
-      </EditorGroup>
-      <EditorGroup title="Language">
-        <ToggleRow
-          label="Translate reviews for shoppers"
-          description="Reviews in other languages are machine-translated with AI and labelled as translated. The original is one click away. Needs an AI provider."
-          checked={draft.autoTranslate ?? false}
-          onChange={(autoTranslate) => onChange({ ...draft, autoTranslate })}
-        />
-        <Field
-          label="Default language"
-          hint="The storefront language shoppers see when their own is not detected."
-        >
-          {(id) => (
-            <select
-              id={id}
-              className={`${inputClass} sm:max-w-64`}
-              value={draft.defaultLocale ?? DEFAULT_LOCALE}
-              onChange={(event) =>
-                onChange({ ...draft, defaultLocale: event.currentTarget.value as Locale })
-              }
-            >
-              {LOCALE_OPTIONS.map((option) => (
-                <option key={option.code} value={option.code}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
+          <ChoiceField
+            label="Color scheme"
+            options={choiceOptions("colorScheme")}
+            value={theme.colorScheme}
+            onChange={(value) => setTheme("colorScheme", value)}
+          />
+          <ChoiceField
+            label="Font"
+            options={choiceOptions("fontFamily")}
+            value={theme.fontFamily}
+            onChange={(value) => setTheme("fontFamily", value)}
+          />
+          <ChoiceField
+            label="Layout"
+            options={choiceOptions("layout")}
+            value={theme.layout}
+            onChange={(value) => setTheme("layout", value)}
+          />
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+            <NumberField
+              label="Corner radius"
+              hint={`In pixels, from 0 to ${WIDGET_MAX_RADIUS_PX}.`}
+              min={0}
+              max={WIDGET_MAX_RADIUS_PX}
+              value={theme.borderRadiusPx}
+              error={themeErrors.borderRadiusPx ?? null}
+              onChange={(value) => setTheme("borderRadiusPx", value)}
+            />
+          </div>
+        </EditorGroup>
+      ) : null}
+      {showTheme ? (
+        <EditorGroup title="Sections">
+          {toggle("Rating histogram", "Bars for how many reviews gave each star.", "showHistogram")}
+          {toggle(
+            "AI summary",
+            "A summary of published reviews, critical themes included.",
+            "showAiSummary",
           )}
-        </Field>
-      </EditorGroup>
+          {toggle(
+            "Buyer attributes",
+            "Answers such as fit or size that reviewers gave.",
+            "showAttributes",
+          )}
+          {toggle("Product Q&A", "Published questions and their answers.", "showQa")}
+          {toggle("Media strip", "A row of review photos above the list.", "showMediaStrip")}
+          <ToggleRow
+            label="Floating reviews tab"
+            description="A tab on the edge of the page that jumps to the reviews."
+            checked={theme.floatingTabEnabled}
+            onChange={(checked) => setTheme("floatingTabEnabled", checked)}
+          />
+          {theme.floatingTabEnabled ? (
+            <ChoiceField
+              label="Tab side"
+              options={choiceOptions("floatingTabPosition")}
+              value={theme.floatingTabPosition}
+              onChange={(value) => setTheme("floatingTabPosition", value)}
+            />
+          ) : null}
+        </EditorGroup>
+      ) : null}
+      {showDisplay ? (
+        <>
+          <EditorGroup title="Reviews, search and sync">
+            <NumberField
+              label="Reviews per page"
+              hint="Between 1 and 50."
+              min={1}
+              max={50}
+              value={draft.pageSize}
+              error={errors.pageSize ?? null}
+              onChange={(pageSize) => onChange({ ...draft, pageSize })}
+            />
+            <ToggleRow
+              label="Verified buyer badge"
+              description="Mark reviews from customers who bought the product."
+              checked={draft.showVerifiedBadge}
+              onChange={(showVerifiedBadge) => onChange({ ...draft, showVerifiedBadge })}
+            />
+            <ToggleRow
+              label="Photos and video"
+              description="Show the photos and videos that customers attached to their reviews."
+              checked={draft.showPhotos}
+              onChange={(showPhotos) => onChange({ ...draft, showPhotos })}
+            />
+            <ToggleRow
+              label="Product rich snippets"
+              description="Adds JSON-LD so Google can show star ratings for products in search results."
+              checked={draft.richSnippetsProductJsonLd}
+              onChange={(richSnippetsProductJsonLd) =>
+                onChange({ ...draft, richSnippetsProductJsonLd })
+              }
+            />
+            <ToggleRow
+              label="Sync ratings to product metafields"
+              description="Lets your Shopify theme and search apps read each product's rating."
+              checked={draft.metafieldSyncEnabled}
+              onChange={(metafieldSyncEnabled) => onChange({ ...draft, metafieldSyncEnabled })}
+            />
+            <ComplianceIndicators />
+          </EditorGroup>
+          <EditorGroup title="Language">
+            <ToggleRow
+              label="Translate reviews for shoppers"
+              description="Reviews in other languages are machine-translated with AI and labelled as translated. The original is one click away. Needs an AI provider."
+              checked={draft.autoTranslate ?? false}
+              onChange={(autoTranslate) => onChange({ ...draft, autoTranslate })}
+            />
+            <Field
+              label="Default language"
+              hint="The storefront language shoppers see when their own is not detected."
+            >
+              {(id) => (
+                <select
+                  id={id}
+                  className={`${inputClass} sm:max-w-64`}
+                  value={draft.defaultLocale ?? DEFAULT_LOCALE}
+                  onChange={(event) =>
+                    onChange({ ...draft, defaultLocale: event.currentTarget.value as Locale })
+                  }
+                >
+                  {LOCALE_OPTIONS.map((option) => (
+                    <option key={option.code} value={option.code}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+          </EditorGroup>
+        </>
+      ) : null}
     </div>
   );
 }
@@ -1161,7 +1178,11 @@ function InstallTab(props: {
   );
 }
 
-function DisplayTab(props: { readonly exported: ProfileExport; readonly device: PreviewDevice }) {
+function DisplayTab(props: {
+  readonly exported: ProfileExport;
+  readonly device: PreviewDevice;
+  readonly groups: Exclude<WidgetEditorGroups, "all">;
+}) {
   const { location } = useStudio();
   const saved = props.exported.profile.widgets;
   const [draft, setDraft] = useState<WidgetsConfig>(saved);
@@ -1175,7 +1196,7 @@ function DisplayTab(props: { readonly exported: ProfileExport; readonly device: 
     >
       <div className="min-w-0">
         <SectionCard
-          title="Widget settings"
+          title={props.groups === "theme" ? "Theme" : "Widget settings"}
           description="Changes show in the preview right away. They reach your storefront after you review and approve them."
           actions={
             <Button
@@ -1192,6 +1213,7 @@ function DisplayTab(props: { readonly exported: ProfileExport; readonly device: 
             onChange={setDraft}
             errors={errors}
             themeErrors={themeErrors}
+            groups={props.groups}
           />
           <ProfileApplyFlow
             exported={props.exported}
@@ -1234,12 +1256,12 @@ export function WidgetsView() {
   const tab = activeTab(location) ?? "display";
   const pageSize = exported.status === "ready" ? exported.data.profile.widgets.pageSize : 10;
   return (
-    <Page wide={tab === "display"}>
+    <Page wide={tab !== "install"}>
       <PageHeader
         title="Widgets"
         description="Configure storefront widgets, preview changes, and install blocks."
         actions={
-          tab === "display" ? (
+          tab !== "install" ? (
             <>
               <Segmented
                 label="Compare devices"
@@ -1264,7 +1286,16 @@ export function WidgetsView() {
         panels={{
           display: (
             <ResourceView resource={exported} label="widget settings">
-              {(data) => <DisplayTab key={data.version} exported={data} device={device} />}
+              {(data) => (
+                <DisplayTab key={data.version} exported={data} device={device} groups="display" />
+              )}
+            </ResourceView>
+          ),
+          theme: (
+            <ResourceView resource={exported} label="widget theme">
+              {(data) => (
+                <DisplayTab key={data.version} exported={data} device={device} groups="theme" />
+              )}
             </ResourceView>
           ),
           install: <InstallTab setup={setup} pageSize={pageSize} />,

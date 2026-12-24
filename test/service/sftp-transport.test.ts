@@ -47,9 +47,11 @@ function recorder(fail?: (call: Call) => unknown) {
     const paths = {
       batch: valueOf("-b"),
       key: valueOf("-i"),
-      knownHosts: (args.find((a) => a.startsWith("UserKnownHostsFile=")) as string).split(
-        "=",
-      )[1] as string,
+      knownHosts: JSON.parse(
+        (args.find((a) => a.startsWith("UserKnownHostsFile=")) as string).slice(
+          "UserKnownHostsFile=".length,
+        ),
+      ) as string,
     };
     const dir = dirname(paths.batch);
     const files: Record<string, string> = {};
@@ -95,7 +97,7 @@ describe("buildSftpArgs", () => {
       "-o",
       "StrictHostKeyChecking=yes",
       "-o",
-      "UserKnownHostsFile=/t/known_hosts",
+      'UserKnownHostsFile="/t/known_hosts"',
       "-o",
       "GlobalKnownHostsFile=/dev/null",
       "-o",
@@ -126,8 +128,23 @@ describe("buildSftpArgs", () => {
       "ConnectTimeout=12",
       "-o",
       "LogLevel=ERROR",
+      "--",
       "archway@93.184.216.34",
     ]);
+  });
+
+  it("quotes the known_hosts path and doubles every percent sign", () => {
+    const odd = buildSftpArgs({
+      batchPath: "/b",
+      keyPath: "/k",
+      knownHostsPath: '/tmp/a b%h/"x"\\known_hosts',
+      username: "u",
+      pinnedIp: "93.184.216.34",
+      port: 22,
+      hostKeyType: "ssh-ed25519",
+      timeoutMs: 1000,
+    });
+    expect(odd).toContain('UserKnownHostsFile="/tmp/a b%%h/\\"x\\"\\\\known_hosts"');
   });
 
   it("brackets an IPv6 destination and rounds the connect timeout up", () => {
@@ -250,6 +267,53 @@ describe("OpenSSH sftp adapter", () => {
       code: "sftp_failed",
     });
     expect(calls).toHaveLength(0);
+  });
+
+  it.each<[string, Partial<SftpUploadRequest>]>([
+    ["a username that is an option", { username: "-oProxyCommand=touch /tmp/x" }],
+    ["a username with a space", { username: "arch way" }],
+    ["a username with a tab", { username: "arch\tway" }],
+    ["a username with a newline", { username: "arch\nway" }],
+    ["a username with a NUL", { username: "arch\u0000way" }],
+    ["a username with a control character", { username: "arch\u001bway" }],
+    ["a username with an @", { username: "a@evil.example.com" }],
+    ["a username with a colon", { username: "arch:way" }],
+    ["an empty username", { username: "" }],
+    ["a hostname instead of an IP", { pinnedIp: "sftp.partner.example.com" }],
+    ["an IP with an option", { pinnedIp: "-oProxyCommand=x" }],
+    ["an IP with a trailing space", { pinnedIp: "93.184.216.34 " }],
+    ["a short IPv4", { pinnedIp: "93.184.216" }],
+    ["an IPv6 zone", { pinnedIp: "fe80::1%eth0" }],
+    ["port 0", { port: 0 }],
+    ["port 65536", { port: 65_536 }],
+    ["a fractional port", { port: 22.5 }],
+    ["a NaN port", { port: Number.NaN }],
+    ["a .. segment", { remoteDir: "/inbound/../etc" }],
+    ["a trailing .. segment", { remoteDir: "/inbound/.." }],
+    ["a double slash", { remoteDir: "/inbound//reviews" }],
+    ["a leading double slash", { remoteDir: "//inbound" }],
+    ["a host key with three tokens", { hostPublicKey: `${KEY.line} comment` }],
+    ["a host key with one token", { hostPublicKey: "ssh-ed25519" }],
+    ["a host key with two spaces", { hostPublicKey: `ssh-ed25519  ${KEY_BLOB}` }],
+    ["an unknown host key type", { hostPublicKey: `ssh-dss ${KEY_BLOB}` }],
+    ["a host key blob with a newline", { hostPublicKey: `ssh-ed25519 ${KEY_BLOB}\nevil` }],
+    ["a host key blob with bad characters", { hostPublicKey: "ssh-ed25519 AAAA$(id)" }],
+    ["a host key blob with inner padding", { hostPublicKey: "ssh-ed25519 AA==AA" }],
+  ])("refuses %s before touching the disk", async (_name, overrides) => {
+    const { calls, exec } = recorder();
+    await expect(
+      createOpenSshSftpAdapter({ execFileImpl: exec })(request(overrides)),
+    ).rejects.toMatchObject({ code: "sftp_failed" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("accepts an IPv6 pinned IP and a trailing slash on the remote directory", async () => {
+    const { calls, exec } = recorder();
+    await createOpenSshSftpAdapter({ execFileImpl: exec })(
+      request({ pinnedIp: "2606:2800:220:1::1", remoteDir: "/inbound/reviews/" }),
+    );
+    expect(calls[0]?.args.slice(-2)).toEqual(["--", "archway@[2606:2800:220:1::1]"]);
+    expect(calls[0]?.files.batch).toContain('"/inbound/reviews/walmart-batch-1-1700000000.json"');
   });
 });
 

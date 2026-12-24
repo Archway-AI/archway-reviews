@@ -283,7 +283,9 @@ export interface ReviewListOptions {
 /** ` lang="xx"` (plus `dir="rtl"` for Arabic and Hebrew) for a language tag, or "" if malformed. */
 function langAttrs(tag: string | undefined): string {
   if (tag === undefined || !/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*$/.test(tag)) return "";
-  const rtl = widgetDirection(tag.slice(0, 2).toLowerCase()) === "rtl" ? ` dir="rtl"` : "";
+  // The primary subtag, so a 3-letter tag such as "ara" never reads as "ar".
+  const primary = tag.split("-")[0]!.toLowerCase();
+  const rtl = widgetDirection(primary) === "rtl" ? ` dir="rtl"` : "";
   return ` lang="${escapeHtml(tag)}"${rtl}`;
 }
 

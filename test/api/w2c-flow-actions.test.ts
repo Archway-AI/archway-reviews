@@ -8,11 +8,13 @@ import {
   createShopifyFlowActionService,
   type ShopifyFlowActionService,
 } from "../../src/service/shopify-flow-actions.ts";
-import { withTenantTransaction } from "../../src/store/db.ts";
+import { withTenantTransaction, type Db } from "../../src/store/db.ts";
 import {
   claimFlowActionRun,
+  finishFlowActionRun,
   FLOW_ACTION_RUN_STALE_MS,
   listFlowActionRuns,
+  releaseFlowActionRun,
 } from "../../src/store/ecosystem-integrations.ts";
 import { createWorld, type World } from "../support/world.ts";
 
@@ -193,6 +195,93 @@ describe("Shopify Flow action endpoint", () => {
     expect(retry.status).toBe(200);
     expect(await retry.json()).toMatchObject({ status: "completed", orderId: "1001" });
     expect(handleOrderFulfilled).toHaveBeenCalledTimes(1);
+  });
+
+  it("never lets a run that outlived its claim drop the run that reclaimed it", async () => {
+    handleOrderFulfilled.mockClear();
+    let failStale: (error: Error) => void = () => {};
+    handleOrderFulfilled.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          failStale = reject;
+        }),
+    );
+    const h = handler();
+    const body = payload("send-review-request", { order_id: "1001" });
+    const stale = call(h, "send-review-request", body);
+    while (handleOrderFulfilled.mock.calls.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    w.clock.advance(FLOW_ACTION_RUN_STALE_MS + 1_000);
+    const reclaimed = await call(h, "send-review-request", body);
+    expect(reclaimed.status).toBe(200);
+    failStale(new Error("timed out"));
+    expect((await stale).status).toBe(500);
+
+    // Flow retries once more: the completed run replays instead of running a third time.
+    const replay = await call(h, "send-review-request", body);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ status: "completed", orderId: "1001" });
+    expect(handleOrderFulfilled).toHaveBeenCalledTimes(2);
+  });
+
+  it("finishes or releases a run only under the claim that is still current", async () => {
+    const tx = <T>(fn: (db: Db) => Promise<T>) => withTenantTransaction(w.pool, tenantId, fn);
+    const runId = "run-fence-" + Math.random().toString(36).slice(2);
+    const first = await tx((db) =>
+      claimFlowActionRun(db, tenantId, runId, "send-review-request", w.clock.now()),
+    );
+    w.clock.advance(FLOW_ACTION_RUN_STALE_MS + 1_000);
+    const second = await tx((db) =>
+      claimFlowActionRun(db, tenantId, runId, "send-review-request", w.clock.now()),
+    );
+    if (first.kind !== "claimed" || second.kind !== "claimed") throw new Error("not claimed");
+
+    const result = { orderId: "1001", scheduled: true };
+    expect(
+      await tx((db) =>
+        finishFlowActionRun(db, tenantId, runId, second.claimedAt, "completed", result),
+      ),
+    ).toBe(true);
+    expect(
+      await tx((db) =>
+        finishFlowActionRun(db, tenantId, runId, first.claimedAt, "rejected", { reason: "x" }),
+      ),
+    ).toBe(false);
+    expect(await tx((db) => releaseFlowActionRun(db, tenantId, runId, first.claimedAt))).toBe(
+      false,
+    );
+    const runs = await tx((db) => listFlowActionRuns(db, tenantId, 200));
+    expect(runs.find((run) => run.actionRunId === runId)).toMatchObject({
+      status: "completed",
+      result,
+    });
+  });
+
+  it("runs nothing for a shop that was uninstalled after it resolved", async () => {
+    handleOrderFulfilled.mockClear();
+    const other = await w.tenant();
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+      other.id,
+      w.clock.now(),
+    ]);
+    const h = createShopifyFlowActionsHandler({
+      clientSecret: SECRET,
+      resolveTenant: async () => other.id,
+      pool: w.pool,
+      clock: w.clock,
+      actions: actions(),
+    });
+    const body = payload("send-review-request", { order_id: "1001" });
+    const res = await call(h, "send-review-request", body);
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "shop_not_installed" });
+    expect(handleOrderFulfilled).not.toHaveBeenCalled();
+    const runs = await withTenantTransaction(w.pool, other.id, (db) =>
+      listFlowActionRuns(db, other.id, 100),
+    );
+    expect(runs).toEqual([]);
   });
 
   it("answers refresh-ai-summary without waiting for the model", async () => {

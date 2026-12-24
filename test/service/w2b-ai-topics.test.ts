@@ -360,6 +360,67 @@ describe("Wave 2-B AI topics and background refresh", () => {
     ]);
   });
 
+  const uninstall = (tenantId: string) =>
+    w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [tenantId, w.clock.now()]);
+
+  it("calls no model and writes no topic or refresh state for an uninstalled tenant", async () => {
+    budget = { allowed: true };
+    const { id } = await w.tenant();
+    await seed(id);
+    await uninstall(id);
+    let calls = 0;
+    const provider = async () => {
+      calls += 1;
+      return summary;
+    };
+    expect(await qa.refreshDueInsights(id, { provider })).toEqual({
+      refreshed: [],
+      modelCalls: 0,
+      failed: 0,
+      rateLimited: false,
+    });
+    await expect(qa.generateProductSummary(id, productId, provider, lead)).rejects.toMatchObject({
+      code: "illegal_transition",
+    });
+    expect(calls).toBe(0);
+    const { rows } = await w.pool.query<{ topics: number; states: number; summaries: number }>(
+      `select (select count(*)::int from product_ai_topic where tenant_id = $1) as topics,
+              (select count(*)::int from product_ai_refresh_state where tenant_id = $1) as states,
+              (select count(*)::int from product_ai_summary where tenant_id = $1) as summaries`,
+      [id],
+    );
+    expect(rows[0]).toEqual({ topics: 0, states: 0, summaries: 0 });
+  });
+
+  it("hides stored topics once the tenant is uninstalled", async () => {
+    const { id } = await w.tenant();
+    await seed(id);
+    await qa.refreshDueInsights(id, { provider: null });
+    expect(await qa.getProductTopics(id, productId)).toHaveLength(4);
+    await uninstall(id);
+    expect(await qa.getProductTopics(id, productId)).toEqual([]);
+  });
+
+  it("filters reviews by a topic only while the topic matches the published reviews", async () => {
+    const { id, publicKey } = await w.tenant();
+    const ids = await seed(id);
+    await qa.refreshDueInsights(id, { provider: null });
+    const read = createPublicReadHandler({ pool: w.pool });
+    const filtered = async () => {
+      const response = await read(
+        new Request(
+          "https://reviews.example/v1/" + publicKey + "/products/prod-1/reviews?topic=runs-small",
+        ),
+      );
+      expect(response.status).toBe(200);
+      return ((await response.json()) as { reviews: { id: string }[] }).reviews.map((r) => r.id);
+    };
+    expect((await filtered()).toSorted()).toEqual([ids.small, ids.mixed].toSorted());
+    // A new published review makes the stored keywords stale until the next recount.
+    await review(id, 1, "Runs small, sending it back.");
+    expect(await filtered()).toEqual([]);
+  });
+
   it("shop/redact removes topics, refresh state and every attribution table as reviews_app", async () => {
     const gone = await w.tenant();
     const kept = await w.tenant();

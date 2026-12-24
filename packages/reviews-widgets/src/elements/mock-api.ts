@@ -31,6 +31,18 @@ export interface MockReview {
   readonly attributes?: readonly MockAttribute[];
   readonly helpfulYesCount?: number;
   readonly helpfulNoCount?: number;
+  /** W2-D: the specific FTC label, for example the free-product disclosure. */
+  readonly incentiveDisclosure?: string;
+  /**
+   * W2-A: a cached machine translation. `title` and `body` hold it; without `translateTo` the mock
+   * serves the original, as the real API does.
+   */
+  readonly isTranslated?: boolean;
+  readonly translatedFrom?: string;
+  readonly originalTitle?: string | null;
+  readonly originalBody?: string;
+  /** W2-B: topic slugs this review mentions. The `topic` filter matches these. */
+  readonly topics?: readonly string[];
 }
 
 export interface MockAttribute {
@@ -52,6 +64,8 @@ export interface MockFixtures {
   readonly groupRollups?: Readonly<Record<string, unknown>>;
   /** W1-C `PublicQuestion` lists, by product id. */
   readonly customQuestions?: Readonly<Record<string, readonly unknown[]>>;
+  /** W2-B topic chips for `/topics`, by product id. A product without an entry is a 404. */
+  readonly topics?: Readonly<Record<string, readonly unknown[]>>;
   /** Product ratings served by ratings-batch for products with no fixture reviews. */
   readonly extraRatings?: Readonly<
     Record<string, { readonly count: number; readonly average: number | null }>
@@ -76,6 +90,8 @@ export interface MockApi {
   readonly submittedQuestions: unknown[];
   readonly reports: unknown[];
   readonly uploads: MockUpload[];
+  /** Every engagement event posted to `/v1/:pk/telemetry`. */
+  readonly telemetry: unknown[];
 }
 
 export interface MockUpload {
@@ -141,6 +157,14 @@ function sortReviews(reviews: readonly MockReview[], sort: string): MockReview[]
  */
 function readQuery(search: URLSearchParams, allowSearch: boolean) {
   const get = (name: string) => search.get(name) || null;
+  const topic = get("topic");
+  if (topic !== null && (!allowSearch || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(topic))) {
+    return bad("topic");
+  }
+  const translateTo = get("translateTo");
+  if (translateTo !== null && !/^[A-Za-z]{2}(?:[-_][A-Za-z0-9]{1,8})*$/.test(translateTo)) {
+    return bad("translateTo");
+  }
   const sort = get("sort") ?? "most_recent";
   if (!SORTS.includes(sort)) return bad("sort");
   const rating = get("rating");
@@ -164,8 +188,15 @@ function readQuery(search: URLSearchParams, allowSearch: boolean) {
     (get("withMedia") !== "true" || r.media.length > 0) &&
     (get("verifiedOnly") !== "true" || r.verifiedBuyer) &&
     terms.every((term) => `${r.title ?? ""} ${r.body}`.toLowerCase().includes(term)) &&
-    (!key || (r.attributes ?? []).some((a) => a.key === key && a.valueText === value));
-  return { sort, matches };
+    (!key || (r.attributes ?? []).some((a) => a.key === key && a.valueText === value)) &&
+    (!topic || (r.topics ?? []).includes(topic));
+  return { sort, matches, translate: translateTo !== null };
+}
+
+/** The review as written, without the translation fields. */
+function original(r: MockReview): MockReview {
+  const { isTranslated: _t, translatedFrom: _f, originalTitle, originalBody, ...rest } = r;
+  return { ...rest, title: originalTitle ?? null, body: originalBody ?? r.body };
 }
 
 function page(all: readonly MockReview[], search: URLSearchParams, config: unknown, feed: boolean) {
@@ -175,8 +206,8 @@ function page(all: readonly MockReview[], search: URLSearchParams, config: unkno
   const limit = Math.min(50, Math.max(1, Number(search.get("limit")) || 10));
   const offset = Math.max(0, Number(search.get("cursor")) || 0);
   return json(200, {
-    reviews: filtered.slice(offset, offset + limit).map((r) => ({
-      ...r,
+    reviews: filtered.slice(offset, offset + limit).map(({ topics: _topics, ...r }) => ({
+      ...(r.isTranslated && !query.translate ? original(r) : r),
       attributes: r.attributes ?? [],
       helpfulYesCount: r.helpfulYesCount ?? 0,
       helpfulNoCount: r.helpfulNoCount ?? 0,
@@ -205,6 +236,7 @@ export function createMockApi(fixtures: MockFixtures): MockApi {
   const submittedQuestions: unknown[] = [];
   const reports: unknown[] = [];
   const uploads: MockUpload[] = [];
+  const telemetry: unknown[] = [];
   const uploadTokens = new Map<string, string>();
   const config = fixtures.config ?? {
     showVerifiedBadge: true,
@@ -232,6 +264,15 @@ export function createMockApi(fixtures: MockFixtures): MockApi {
     const rest = parts.slice(isPublic ? 3 : 2);
     const form = isRecord(body) ? body : {};
 
+    // /v1/:pk/telemetry (a text/plain JSON batch, as `createReviewsTelemetry` sends it)
+    if (!isPublic && method === "POST" && rest[0] === "telemetry" && rest.length === 1) {
+      const events = form.events;
+      if (typeof form.sessionToken !== "string" || !Array.isArray(events)) {
+        return json(400, { error: "invalid_content" });
+      }
+      telemetry.push(...events);
+      return json(202, { accepted: events.length });
+    }
     // /v1/:pk/products/ratings-batch
     if (!isPublic && method === "POST" && rest[0] === "products" && rest[1] === "ratings-batch") {
       const ids = form.productIds;
@@ -359,6 +400,10 @@ export function createMockApi(fixtures: MockFixtures): MockApi {
         if (view === "custom-questions") {
           return json(200, { productId, questions: fixtures.customQuestions?.[productId] ?? [] });
         }
+        if (view === "topics") {
+          const topics = fixtures.topics?.[productId];
+          return topics ? json(200, { productId, topics }) : json(404, { error: "not_found" });
+        }
         const table =
           view === "summary-ai"
             ? fixtures.aiSummaries
@@ -380,5 +425,6 @@ export function createMockApi(fixtures: MockFixtures): MockApi {
     submittedQuestions,
     reports,
     uploads,
+    telemetry,
   };
 }

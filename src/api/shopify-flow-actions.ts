@@ -129,10 +129,12 @@ export function createShopifyFlowActionsHandler(
     const tenantId = await deps.resolveTenant(parsed.shopDomain);
     if (!tenantId) return respond(404, { error: "shop_not_installed" });
 
-    const replay = await withTenantTransaction(deps.pool, tenantId, (db) =>
+    const claim = await withTenantTransaction(deps.pool, tenantId, (db) =>
       claimFlowActionRun(db, tenantId, parsed.actionRunId, handle, deps.clock.now()),
     );
-    if (replay) {
+    if (claim.kind === "tenant_inactive") return respond(404, { error: "shop_not_installed" });
+    if (claim.kind === "replay") {
+      const replay = claim.run;
       if (replay.handle !== handle) return respond(409, { error: "action_run_id_conflict" });
       // Still running: a 5xx makes Flow retry later instead of recording a success that may
       // never happen.
@@ -148,10 +150,20 @@ export function createShopifyFlowActionsHandler(
       });
     }
 
+    // A claim that outlives `FLOW_ACTION_RUN_STALE_MS` may be reclaimed by Flow's retry. Finish
+    // and release are fenced on `claimedAt`, so this run can then never overwrite or drop that one.
+    const { claimedAt } = claim;
     try {
       const outcome = await deps.actions.run(tenantId, handle, parsed.properties);
       await withTenantTransaction(deps.pool, tenantId, (db) =>
-        finishFlowActionRun(db, tenantId, parsed.actionRunId, outcome.status, outcome.result),
+        finishFlowActionRun(
+          db,
+          tenantId,
+          parsed.actionRunId,
+          claimedAt,
+          outcome.status,
+          outcome.result,
+        ),
       );
       return respond(outcome.status === "rejected" ? 422 : 200, {
         status: outcome.status,
@@ -160,7 +172,7 @@ export function createShopifyFlowActionsHandler(
     } catch {
       // Drop the claim so Flow's retry runs the action again instead of replaying a non-result.
       await withTenantTransaction(deps.pool, tenantId, (db) =>
-        releaseFlowActionRun(db, tenantId, parsed.actionRunId),
+        releaseFlowActionRun(db, tenantId, parsed.actionRunId, claimedAt),
       ).catch(() => {});
       return respond(500, { error: "internal_error" });
     }

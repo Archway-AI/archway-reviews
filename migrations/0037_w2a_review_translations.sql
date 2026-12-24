@@ -9,6 +9,9 @@
 -- 3. A 6-argument `fetch_product_page_bundle` adds the optional language filter and returns each
 --    review's published revision, with the vote counts and attributes 0034 added. The 5-argument version stays as it is, so processes of the
 --    previous release keep working during a rolling upgrade.
+-- 4. `review_translation_lease` lets one app instance at a time call the model for a cache key,
+--    without holding a database connection during the call. Tenant data like the cache, deleted
+--    on `shop/redact`.
 
 -- A NOT VALID check still applies to every later update of a row. No earlier release wrote a
 -- language from its own routes, but `submitReview` stored any string a caller passed. Reduce such
@@ -56,6 +59,26 @@ create table public.review_translation (
 alter table public.review_translation enable row level security;
 alter table public.review_translation force row level security;
 create policy review_translation_tenant_isolation on public.review_translation
+  using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
+  with check (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
+
+-- One model call per cache key across every app instance. A worker claims the lease in one short
+-- transaction and commits, calls the model with no connection held, then saves in a new short
+-- transaction only while `owner_token` is still its own. A holder that dies leaves the lease to
+-- expire at `expires_at` (database clock); the next worker then takes it over.
+create table public.review_translation_lease (
+  tenant_id uuid not null references public.tenant (id) on delete cascade,
+  review_id uuid not null,
+  revision_n int not null,
+  target_lang text not null,
+  owner_token uuid not null,
+  expires_at timestamptz not null,
+  primary key (tenant_id, review_id, revision_n, target_lang)
+);
+
+alter table public.review_translation_lease enable row level security;
+alter table public.review_translation_lease force row level security;
+create policy review_translation_lease_tenant_isolation on public.review_translation_lease
   using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
   with check (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
 
@@ -225,6 +248,7 @@ do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'reviews_app') then
     grant select, insert, update, delete on public.review_translation to reviews_app;
+    grant select, insert, update, delete on public.review_translation_lease to reviews_app;
     grant execute on function
       public.fetch_product_page_bundle(uuid, text, timestamptz, uuid, int, text)
       to reviews_app;

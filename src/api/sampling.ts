@@ -182,13 +182,20 @@ function mapError(error: unknown): Response {
 
 const MAX_SUBMIT_BODY_BYTES = 32 * 1024;
 
-/** Reads at most `limit` bytes of JSON, cancelling the stream as soon as it runs over. */
+/** `mapError` answers it with 413 `payload_too_large`. */
+const payloadTooLarge = () =>
+  Object.assign(new Error("payload_too_large"), { name: "PayloadTooLargeError" });
+
+/**
+ * Reads at most `limit` bytes of JSON, cancelling the stream as soon as it runs over. A body over
+ * the limit throws `PayloadTooLargeError`; a body that is not a JSON object returns null.
+ */
 async function readBoundedJson(
   request: Request,
   limit: number,
 ): Promise<Record<string, unknown> | null> {
   const declared = Number(request.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > limit) return null;
+  if (Number.isFinite(declared) && declared > limit) throw payloadTooLarge();
   if (!request.body) return null;
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -199,7 +206,7 @@ async function readBoundedJson(
     total += value.byteLength;
     if (total > limit) {
       await reader.cancel();
-      return null;
+      throw payloadTooLarge();
     }
     chunks.push(value);
   }

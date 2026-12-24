@@ -34,6 +34,7 @@ import {
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, workflowSqlClient, type Db } from "../store/db.ts";
+import { stopTenantIntegrationDeliveries } from "../store/ecosystem-integrations.ts";
 import { getProgram } from "../store/incentives.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
@@ -934,6 +935,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, e),
       );
       const scrubbed = await withTenantTransaction(pool, tenantId, async (db) => {
+        // Tenant row first: `onOrdersScrubbed` locks it later, and an uninstall locks it before
+        // the request rows this transaction updates.
+        await lockTenantState(db, tenantId);
         const storedKeys = await distinctEmailKeyIdsForRequests(db, tenantId);
         const keyIds = [...new Set([keyring.currentKeyId(tenantId), ...storedKeys])];
         const hashes: { readonly hmac: string; readonly keyId: string }[] = [];
@@ -1058,6 +1062,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await withTenantTransaction(pool, tenantId, async (db) => {
         await markTenantUninstalled(db, tenantId, now);
         await cancelOpenRequestsForTenant(db, tenantId, "paused");
+        // Queued Klaviyo, helpdesk and loyalty sends stop with the install.
+        await stopTenantIntegrationDeliveries(db, tenantId, now, "tenant_uninstalled");
       });
     },
 

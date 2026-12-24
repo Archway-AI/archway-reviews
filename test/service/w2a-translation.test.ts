@@ -2,7 +2,7 @@
 // its FTC 16 CFR 465 disclosure on public reads, and its erasure.
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createPublicReadHandler } from "../../src/api/public-read.ts";
 import { createAdminQaAndAiHandler } from "../../src/api/qa-and-ai.ts";
 import { createStoreReviewsHandler } from "../../src/api/store-reviews.ts";
@@ -11,6 +11,7 @@ import type { Locale } from "../../src/domain/locales.ts";
 import { DEFAULT_REVIEWS_PROFILE } from "../../src/domain/reviews-profile.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
+import { createAnthropicAiProviders } from "../../src/service/ai-providers.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createStoreReviews } from "../../src/service/store-reviews.ts";
@@ -97,6 +98,14 @@ describe("cached AI review translation", () => {
     return rows[0]?.n ?? -1;
   }
 
+  async function leaseRows(tenantId: string): Promise<number> {
+    const { rows } = await w.pool.query<{ n: number }>(
+      "select count(*)::int as n from review_translation_lease where tenant_id = $1",
+      [tenantId],
+    );
+    return rows[0]?.n ?? -1;
+  }
+
   beforeAll(async () => {
     w = await createWorld();
     appPool = await reviewsAppPool(w.pool);
@@ -108,22 +117,22 @@ describe("cached AI review translation", () => {
   });
 
   describe("migration 0037", () => {
-    it("forces row level security on review_translation and grants the app role CRUD", async () => {
-      const { rows } = await w.pool.query<{ enabled: boolean; forced: boolean }>(
-        `select relrowsecurity as enabled, relforcerowsecurity as forced
-         from pg_class where oid = 'public.review_translation'::regclass`,
-      );
-      expect(rows[0]).toEqual({ enabled: true, forced: true });
-      const grants = await w.pool.query<{ privilege_type: string }>(
-        `select privilege_type from information_schema.role_table_grants
-         where grantee = 'reviews_app' and table_name = 'review_translation' order by 1`,
-      );
-      expect(grants.rows.map((r) => r.privilege_type)).toEqual([
-        "DELETE",
-        "INSERT",
-        "SELECT",
-        "UPDATE",
-      ]);
+    it("forces row level security on review_translation and its lease and grants the app role CRUD", async () => {
+      for (const table of ["review_translation", "review_translation_lease"]) {
+        const { rows } = await w.pool.query<{ enabled: boolean; forced: boolean }>(
+          `select relrowsecurity as enabled, relforcerowsecurity as forced
+           from pg_class where oid = $1::regclass`,
+          [`public.${table}`],
+        );
+        expect(rows[0], table).toEqual({ enabled: true, forced: true });
+        const grants = await w.pool.query<{ privilege_type: string }>(
+          `select privilege_type from information_schema.role_table_grants
+           where grantee = 'reviews_app' and table_name = $1 order by 1`,
+          [table],
+        );
+        const privileges = grants.rows.map((r) => r.privilege_type);
+        expect(privileges, table).toEqual(["DELETE", "INSERT", "SELECT", "UPDATE"]);
+      }
       const role = await w.pool.query<{ bypass: boolean }>(
         "select rolbypassrls as bypass from pg_roles where rolname = 'reviews_app'",
       );
@@ -192,14 +201,164 @@ describe("cached AI review translation", () => {
       expect(await translationRows(t.id)).toBe(2);
     });
 
-    it("redacts PII before the provider sees the review and passes the rating as context", async () => {
+    it("redacts PII and never sends the star rating to the provider (FTC 16 CFR 465)", async () => {
       const t = await w.tenant();
       const reviewId = await publishedReview(t.id, SPANISH, { language: "es" });
       const local: TranslationRequest[] = [];
       const service = createTranslationService({ pool: w.pool, provider: fakeProvider(local) });
       await service.translateReview(t.id, reviewId, "en", lead);
+      expect(local).toHaveLength(1);
       expect(local[0]?.body).not.toContain("ana@example.com");
-      expect(local[0]).toMatchObject({ targetLang: "en", sourceLang: "es", rating: 1 });
+      expect(local[0]).toMatchObject({ targetLang: "en", sourceLang: "es" });
+      expect(Object.keys(local[0] ?? {}).sort()).toEqual([
+        "body",
+        "sourceLang",
+        "targetLang",
+        "title",
+      ]);
+
+      // What the configured model provider sends: the user message carries no rating either.
+      const userMessages: string[] = [];
+      const anthropic = createAnthropicAiProviders({
+        apiKey: "test-key-not-real",
+        model: "claude-test",
+        fetchImpl: async (_url, init) => {
+          const sent = JSON.parse(typeof init.body === "string" ? init.body : "{}") as {
+            messages: { content: string }[];
+          };
+          const user = sent.messages[0]?.content ?? "";
+          userMessages.push(user);
+          const { review } = JSON.parse(user) as {
+            review: { title: string | null; body: string };
+          };
+          const text = JSON.stringify({
+            sourceLang: "es",
+            title: review.title === null ? null : `[fr] ${review.title}`,
+            body: `[fr] ${review.body}`,
+          });
+          return new Response(
+            JSON.stringify({
+              model: "claude-test",
+              stop_reason: "end_turn",
+              content: [{ type: "text", text }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      const viaModel = createTranslationService({
+        pool: w.pool,
+        provider: anthropic.translateProvider,
+      });
+      expect(await viaModel.translateReview(t.id, reviewId, "fr", lead)).toMatchObject({
+        status: "translated",
+        cached: false,
+      });
+      expect(userMessages).toHaveLength(1);
+      const message = userMessages[0] ?? "";
+      expect(message).not.toMatch(/rating/i);
+      expect(JSON.parse(message)).not.toHaveProperty("rating");
+      expect(message).not.toContain("ana@example.com");
+    });
+
+    it("never translates or caches a pending or rejected review (FTC 16 CFR 465)", async () => {
+      const t = await w.tenant();
+      const { reviewId: pendingId } = await w.core.submitReview(
+        t.id,
+        reviewInput({ content: SPANISH, language: "es" }),
+      );
+      const { reviewId: rejectedId } = await w.core.submitReview(
+        t.id,
+        reviewInput({ content: SPANISH, language: "es" }),
+      );
+      await w.decide(
+        t.id,
+        rejectedId,
+        {
+          action: "reject",
+          reason: "personal_info",
+          evidence: { kind: "span", quote: "ana@example.com" },
+        },
+        lead,
+        `rej-${rejectedId}`,
+      );
+      const { rows } = await w.pool.query<{ id: string; state: string }>(
+        "select id, state from review where tenant_id = $1",
+        [t.id],
+      );
+      expect(Object.fromEntries(rows.map((r) => [r.id, r.state]))).toEqual({
+        [pendingId]: "pending",
+        [rejectedId]: "rejected",
+      });
+      const local: TranslationRequest[] = [];
+      const service = createTranslationService({ pool: w.pool, provider: fakeProvider(local) });
+      for (const id of [pendingId, rejectedId]) {
+        await expect(service.translateReview(t.id, id, "en", lead)).rejects.toMatchObject({
+          code: "not_found",
+        });
+      }
+      // The storefront worker skips them too, even when asked for their only revision.
+      expect(
+        service.schedule(t.id, "en", [
+          { reviewId: pendingId, revision: 1 },
+          { reviewId: rejectedId, revision: 1 },
+        ]),
+      ).toBe(2);
+      await service.idle();
+      expect(local).toHaveLength(0);
+      expect(await translationRows(t.id)).toBe(0);
+      expect(await leaseRows(t.id)).toBe(0);
+    });
+
+    it("holds no database connection while the provider works", async () => {
+      const t = await w.tenant();
+      const reviewId = await publishedReview(t.id, SPANISH, { language: "es" });
+      const checkedOut: number[] = [];
+      const service = createTranslationService({
+        pool: appPool,
+        provider: async (input) => {
+          checkedOut.push(appPool.totalCount - appPool.idleCount);
+          return fakeProvider([])(input);
+        },
+      });
+      expect(await service.translateReview(t.id, reviewId, "en", lead)).toMatchObject({
+        status: "translated",
+        cached: false,
+      });
+      expect(checkedOut).toEqual([0]);
+      expect(await translationRows(t.id)).toBe(1);
+      expect(await leaseRows(t.id)).toBe(0);
+    });
+
+    it("calls no provider and caches nothing for an uninstalled tenant", async () => {
+      const t = await w.tenant();
+      const before = await publishedReview(t.id, SPANISH, { language: "es" });
+      const during = await publishedReview(t.id, SPANISH, { language: "es" });
+      const uninstall = () =>
+        w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [t.id, w.clock.now()]);
+      const local: TranslationRequest[] = [];
+      // Uninstalled while the provider works: the result is not stored.
+      const racing = createTranslationService({
+        pool: w.pool,
+        provider: async (input) => {
+          await uninstall();
+          return fakeProvider(local)(input);
+        },
+      });
+      await expect(racing.translateReview(t.id, during, "en", lead)).rejects.toMatchObject({
+        code: "not_found",
+      });
+      expect(local).toHaveLength(1);
+      // Uninstalled before: no provider call from the admin path or the storefront worker.
+      const service = createTranslationService({ pool: w.pool, provider: fakeProvider(local) });
+      await expect(service.translateReview(t.id, before, "en", lead)).rejects.toMatchObject({
+        code: "not_found",
+      });
+      expect(service.schedule(t.id, "de", [{ reviewId: before, revision: 1 }])).toBe(1);
+      await service.idle();
+      expect(local).toHaveLength(1);
+      expect(await translationRows(t.id)).toBe(0);
+      expect(await leaseRows(t.id)).toBe(0);
     });
 
     it("does not call the provider for a review already in the target language", async () => {
@@ -716,6 +875,69 @@ describe("cached AI review translation", () => {
       );
       expect(notConfigured.status).toBe(404);
     });
+
+    it("bounds concurrent provider calls and answers 503 with retry-after when they are full", async () => {
+      const t = await w.tenant();
+      const ids: string[] = [];
+      for (let i = 0; i < 20; i++)
+        ids.push(await publishedReview(t.id, SPANISH, { language: "es" }));
+      let running = 0;
+      let most = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const service = createTranslationService({
+        pool: w.pool,
+        maxConcurrentProviderCalls: 3,
+        provider: async (input) => {
+          running += 1;
+          most = Math.max(most, running);
+          await gate;
+          running -= 1;
+          return fakeProvider([])(input);
+        },
+      });
+      const handler = createAdminQaAndAiHandler({
+        qaAndAi: createQaAndAiService({
+          pool: w.pool,
+          keyring: derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1"),
+          clock: w.clock,
+        }),
+        authenticate: async () => ({ tenantId: t.id, actor: moderator }),
+        translations: service,
+      });
+      const settled: Response[] = [];
+      const calls = ids.map(async (id) => {
+        const res = await handler(
+          new Request(`https://reviews.example/v1/admin/ai/reviews/${id}/translate`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ targetLang: "en" }),
+          }),
+        );
+        settled.push(res);
+        return res;
+      });
+      try {
+        // Three calls wait in the provider; the other seventeen are refused at once.
+        await vi.waitFor(() => expect(settled).toHaveLength(17), { timeout: 10_000 });
+      } finally {
+        release();
+      }
+      const responses = await Promise.all(calls);
+      expect(most).toBe(3);
+      expect(responses.filter((r) => r.status === 200)).toHaveLength(3);
+      const busy = responses.filter((r) => r.status === 503);
+      expect(busy).toHaveLength(17);
+      for (const res of busy) {
+        expect(res.headers.get("retry-after")).toBe("5");
+        expect(await res.json()).toEqual({ error: "ai_unavailable" });
+      }
+      expect(await translationRows(t.id)).toBe(3);
+      // A refused call holds no lease, so a retry can translate at once.
+      expect(await leaseRows(t.id)).toBe(0);
+    });
   });
 
   describe("erasure", () => {
@@ -752,7 +974,7 @@ describe("cached AI review translation", () => {
       expect(await translationRows(t.id)).toBe(0);
     });
 
-    it("deletes every translation of the shop on shop/redact (runtime wiring)", async () => {
+    it("deletes every translation and lease of the shop on shop/redact (runtime wiring)", async () => {
       const config = parseRuntimeConfig({
         DATABASE_URL: "postgresql://localhost/reviews",
         APP_BASE_URL: "https://reviews.example.org",
@@ -776,9 +998,17 @@ describe("cached AI review translation", () => {
         tenant.id,
         reviewInput({ content: SPANISH, language: "es" }),
       );
+      await w.decide(tenant.id, reviewId, { action: "publish" }, lead, `pub-${reviewId}`);
       await translations.translateReview(tenant.id, reviewId, "en", lead);
       await translations.translateReview(tenant.id, reviewId, "de", lead);
       expect(await translationRows(tenant.id)).toBe(2);
+      // A lease left by a worker that is still calling the model.
+      await w.pool.query(
+        `insert into review_translation_lease
+           (tenant_id, review_id, revision_n, target_lang, owner_token, expires_at)
+         values ($1, $2, 1, 'fr', gen_random_uuid(), now() + interval '1 hour')`,
+        [tenant.id, reviewId],
+      );
       await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
         tenant.id,
         w.clock.now(),
@@ -787,6 +1017,7 @@ describe("cached AI review translation", () => {
       const redaction = await deps.core.processTenantRedaction(tenant.id);
       expect(redaction, JSON.stringify(redaction)).toMatchObject({ completed: true });
       expect(await translationRows(tenant.id)).toBe(0);
+      expect(await leaseRows(tenant.id)).toBe(0);
     });
   });
 });

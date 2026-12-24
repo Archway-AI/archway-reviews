@@ -69,7 +69,7 @@ describe("Widgets settings: translation", () => {
   it("leaves both fields absent from the proposal when the merchant touches neither", async () => {
     const { container, planProfile } = await show(vi.fn());
     // Another setting changes, so the review button is enabled.
-    click(labelled(container, "Customer photos"));
+    click(labelled(container, "Photos and video"));
     click(byText(container, "button", "Review changes"));
     await settle();
     const proposal = planProfile.mock.calls[0]?.[0] as { widgets: Record<string, unknown> };

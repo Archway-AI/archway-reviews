@@ -156,12 +156,17 @@ function oneOf<T extends string>(values: readonly T[], value: unknown, field: st
   return value as T;
 }
 
+/**
+ * A public https endpoint with no query string or fragment. Requests to it are signed, so it
+ * needs no token in the URL, and the stored URL is shown in Studio and exported as config.
+ */
 function httpsUrl(value: unknown, field: string): string {
   if (typeof value !== "string" || value.length > MAX_URL_LENGTH || value.trim() !== value) {
     invalid(field);
   }
+  if (value.includes("?") || value.includes("#")) invalid(field);
   const checked = validateHttpsMediaUrl(value);
-  if (!checked.ok || checked.url.hash) invalid(field);
+  if (!checked.ok || checked.url.hash || checked.url.search) invalid(field);
   return checked.url.href;
 }
 
@@ -250,8 +255,9 @@ export function integrationSettingsToV1(
 }
 
 /**
- * Config v1 (snake_case) settings back to camelCase. Unknown snake_case keys are kept under
- * their own name so `parseIntegrationSettings` refuses them with a precise field.
+ * Config v1 (snake_case) settings back to camelCase. Only the snake_case keys of
+ * `INTEGRATION_SETTINGS_V1_KEYS[kind]` are accepted: any other key, a camelCase one included,
+ * throws `invalid_command` with `settings.<key>`, so a camelCase or mixed object never passes.
  */
 export function integrationSettingsFromV1(
   kind: IntegrationKind,
@@ -260,9 +266,13 @@ export function integrationSettingsFromV1(
   if (!isRecord(raw)) return raw;
   const keys: Readonly<Record<string, string>> = INTEGRATION_SETTINGS_V1_KEYS[kind];
   const camelOf = new Map(Object.entries(keys).map(([camel, snake]) => [snake, camel]));
-  return Object.fromEntries(
-    Object.entries(raw).map(([snake, value]) => [camelOf.get(snake) ?? snake, value]),
-  );
+  const settings: Record<string, unknown> = {};
+  for (const [snake, value] of Object.entries(raw)) {
+    const camel = camelOf.get(snake);
+    if (camel === undefined) invalid(`settings.${snake}`);
+    settings[camel] = value;
+  }
+  return settings;
 }
 
 // ---------------------------------------------------------------------------------------------

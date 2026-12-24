@@ -218,7 +218,7 @@ describe("Overview", () => {
     expect(html).toContain("Every honest review goes live if it meets your policy.");
     expect(html).toContain("48 hours");
     expect(html).toContain("14 days");
-    for (const label of ["Open queue", "Questions", "Activity"]) expect(html).toContain(label);
+    for (const label of ["Needs review", "Q&amp;A", "Activity"]) expect(html).toContain(label);
     expect(html).not.toContain("font-mono");
   });
 
@@ -233,18 +233,13 @@ describe("Overview", () => {
 });
 
 describe("Settings", () => {
-  it("lists the six tabs and the connected store summary", () => {
+  it("lists the five tabs and the connected store summary", () => {
     const rt = runtime({ location: { route: "settings", tab: "setup" } });
     const html = render(<SettingsView />, [["getSetupStatus", status()]], rt);
-    for (const label of [
-      "Setup",
-      "Moderation",
-      "Custom questions",
-      "Integrations",
-      "Billing",
-      "Config",
-    ])
+    for (const label of ["Setup", "Moderation", "Integrations", "Billing", "Config"])
       expect(html).toContain(label);
+    // Custom questions moved to Collect.
+    expect(html).not.toContain("Custom questions");
     expect(html).toContain("fieldwork-goods.myshopify.com");
     expect(html).toContain("Connected store");
     expect(html).not.toContain("Go to Setup");

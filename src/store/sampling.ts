@@ -297,7 +297,11 @@ export interface CampaignMetricInputs {
   readonly ratingCount: number;
 }
 
-/** Funnel counts and the rating sum for display. Nothing reads them to decide anything. */
+/**
+ * Funnel counts and the rating sum for display. Nothing reads them to decide anything. The rating
+ * covers only the published revision of a published review, so moderation never sees a sampling
+ * average that includes pending, rejected or hidden reviews (16 CFR 465.7).
+ */
 export async function readCampaignMetricInputs(
   db: Q,
   tenantId: string,
@@ -323,8 +327,8 @@ export async function readCampaignMetricInputs(
        count(v.rating)::int as "ratingCount"
      from sampling_recipient r
      left join review rv on rv.tenant_id = r.tenant_id and rv.id = r.review_id
-       and rv.state <> 'erased'
-     left join review_revision v on v.review_id = rv.id and v.n = rv.current_revision
+       and rv.state = 'published'
+     left join review_revision v on v.review_id = rv.id and v.n = rv.published_revision
      where r.tenant_id = $1 and r.campaign_id = any($2::uuid[])
      group by r.campaign_id`,
     [tenantId, [...campaignIds]],

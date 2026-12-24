@@ -8,7 +8,9 @@
 -- 2. `integration_delivery`: the durable delivery queue and log for every connector. Rows hold
 --    references (review, question, order IDs), never review text or a plaintext address. The one
 --    exception is `subject_email_enc`, the sealed address of a question asker, which is cleared
---    once the row is delivered, skipped or erased.
+--    once the row is delivered, skipped or erased. `lifecycle_generation` is the tenant's
+--    generation when the row was queued, so a row queued before an uninstall is never sent after
+--    a reinstall, as for `outbound_webhook_delivery`.
 -- 3. `shopify_flow_action_run`: one row per Shopify Flow action run, so a Flow retry replays the
 --    first result instead of running the action twice.
 -- 4. `incentive_program` and `incentive_issuance` accept `loyalty_points`, where `reward_value`
@@ -57,6 +59,7 @@ create table public.integration_delivery (
   last_error text,
   created_at timestamptz not null,
   delivered_at timestamptz,
+  lifecycle_generation bigint not null check (lifecycle_generation >= 1),
   unique (tenant_id, connector_id, event_id),
   foreign key (tenant_id, connector_id)
     references public.integration_connector (tenant_id, id) on delete cascade,
@@ -74,6 +77,9 @@ create index integration_delivery_review
 create index integration_delivery_question
   on public.integration_delivery (tenant_id, question_id)
   where question_id is not null;
+create index integration_delivery_leased
+  on public.integration_delivery (tenant_id, lease_until)
+  where lease_until is not null;
 
 create table public.shopify_flow_action_run (
   tenant_id uuid not null references public.tenant (id) on delete cascade,
@@ -106,6 +112,18 @@ alter table public.shopify_flow_action_run force row level security;
 create policy shopify_flow_action_run_tenant_isolation on public.shopify_flow_action_run
   using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
   with check (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
+
+-- Studio removes a connector, a failed Flow action releases its claim, and `shop/redact` clears
+-- all three tables, so the app keeps delete on each.
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'reviews_app') then
+    grant select, insert, update, delete on
+      public.integration_connector, public.integration_delivery, public.shopify_flow_action_run
+      to reviews_app;
+  end if;
+end;
+$$;
 
 -- Loyalty points. The 0013 checks were created unnamed, so find them by what they check.
 do $$

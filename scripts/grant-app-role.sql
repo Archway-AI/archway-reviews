@@ -50,9 +50,15 @@ begin
     public.tenant, public.review, public.decision, public.review_revision,
     public.review_media_video_cleanup, public.review_affiliation_change
     from reviews_app;
-  -- Cached AI review translations (`review_translation`, migration 0037) keep the default select,
-  -- insert, update and delete: review erasure and `shop/redact` must be able to delete them.
-  grant select, insert, update, delete on public.review_translation to reviews_app;
+  -- Cached AI review translations and their claim leases (`review_translation`,
+  -- `review_translation_lease`, migration 0037) keep the default select, insert, update and
+  -- delete: review erasure, lease release and `shop/redact` must be able to delete them.
+  grant select, insert, update, delete on public.review_translation, public.review_translation_lease
+    to reviews_app;
+  -- The 0039 ecosystem tables, granted in full as migration 0039 does (see the note above).
+  grant select, insert, update, delete on
+    public.integration_connector, public.integration_delivery, public.shopify_flow_action_run
+    to reviews_app;
   -- Strictly append-only tables take inserts and reads only.
   revoke update, delete on
     public.config_apply_receipt, public.email_opt_out_inbox, public.publish_policy, public.request_policy,
@@ -60,6 +66,10 @@ begin
     from reviews_app;
   -- A shopper report and its threshold alert are never rewritten. Erasure deletes them.
   revoke update on public.review_abuse_report, public.review_abuse_alert from reviews_app;
+  -- Sampling campaigns and rosters (migration 0040): retention, `customers/redact` and
+  -- `shop/redact` delete their rows.
+  grant select, insert, update, delete on public.sampling_campaign, public.sampling_recipient
+    to reviews_app;
   -- SMS opt-outs and send records. Delete exists only for shop/redact (and a redacted customer's
   -- send records); an opt-out row is never deleted while the tenant lives.
   grant select, insert, update, delete on public.sms_suppression, public.sms_send_idempotency

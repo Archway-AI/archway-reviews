@@ -42,8 +42,13 @@ export interface ArchwayStarBadgeElement extends HTMLElement {}
 
 /**
  * `<archway-reviews product-id product-name product-url page-size show-histogram show-ai-summary
- * show-attributes show-qa show-media-strip show-write-review show-group jsonld>`
- * Server-rendered children stay visible until the element upgrades.
+ * show-attributes show-qa show-media-strip show-write-review show-group show-topics jsonld
+ * locale translate telemetry>`
+ * Server-rendered children stay visible until the element upgrades. `locale` (default: the page's
+ * `<html lang>`) sets `lang`, and `dir="rtl"` for Arabic and Hebrew, and asks for disclosed machine
+ * translations unless `translate="false"`. `telemetry="false"` turns the engagement beacons off.
+ * The storefront script loads the Write-a-Review and Ask-a-Question forms from
+ * `archway-reviews-forms.js`, beside it, on first use.
  */
 export interface ArchwayReviewsElement extends HTMLElement {}
 

@@ -386,7 +386,7 @@ function WebhooksCard() {
   );
 }
 
-/** Source: the Flow action handles in extensions/flow-triggers. Every action keeps the consent and FTC checks of its own service. */
+/** Source: the Flow action handles in extensions/flow-actions. Every action keeps the consent and FTC checks of its own service. */
 export const FLOW_ACTIONS: Readonly<
   Record<FlowActionHandle, { readonly name: string; readonly description: string }>
 > = {
@@ -763,6 +763,7 @@ function KlaviyoForm(props: { readonly connector: AdminIntegrationConnector | un
       onSubmit={(event) => {
         event.preventDefault();
         setTouched(true);
+        if (needsKey) return;
         if (credentialError(secret) !== null) return;
         void actions.save.run(saveInput(enabled, { syncProfileAttributes: sync }, secret));
       }}
@@ -883,6 +884,7 @@ function HelpdeskForm(props: {
       onSubmit={(event) => {
         event.preventDefault();
         setTouched(true);
+        if (needsKey) return;
         if (!checked.ok || credentialError(secret) !== null) return;
         void actions.save.run(saveInput(enabled, checked.settings, secret));
       }}
@@ -1036,6 +1038,7 @@ function LoyaltyForm(props: { readonly connector: AdminIntegrationConnector | un
       onSubmit={(event) => {
         event.preventDefault();
         setTouched(true);
+        if (needsKey) return;
         if (!checked.ok || credentialError(secret) !== null) return;
         void actions.save.run(saveInput(enabled, checked.settings, secret));
       }}

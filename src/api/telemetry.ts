@@ -6,7 +6,12 @@ import type { AttributionService } from "../service/attribution.ts";
 import { decodePathSegment, jsonResponse, reviewErrorResponse } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 import { isPublicKeySyntax } from "./path.ts";
-import { clientIpFromRequest, publicWriteIpLimiter, type SharedRateLimit } from "./rate-limit.ts";
+import {
+  clientIpFromRequest,
+  keyedRateLimiter,
+  publicWriteIpLimiter,
+  type SharedRateLimit,
+} from "./rate-limit.ts";
 
 /** A beacon batch is at most 20 small events. */
 export const MAX_TELEMETRY_BODY_BYTES = 8 * 1024;
@@ -101,7 +106,8 @@ export function createPublicTelemetryHandler(
     () => deps.clock.now().getTime(),
   );
 
-  const allowTenant = publicWriteIpLimiter(
+  // A sliding-window counter: three numbers per tenant, not one timestamp per beacon.
+  const allowTenant = keyedRateLimiter(
     "public-telemetry-tenant",
     deps.tenantRateLimitPerMinute ?? 3000,
     deps.sharedRateLimit,
@@ -133,7 +139,7 @@ export function createPublicTelemetryHandler(
       const tenantId = await deps.tenantForKey(publicKey);
       if (!tenantId) return jsonResponse(404, { error: "not_found" });
       // Over the tenant budget the batch is dropped, never refused: the storefront sees no error.
-      if (allowTenant && !(await allowTenant(tenantId))) return noContent();
+      if (allowTenant && !(await allowTenant(tenantId)).allowed) return noContent();
       await deps.attribution.recordEngagement(tenantId, batch, deps.clock.now());
     } catch {
       // Fail open: analytics must never break the storefront.

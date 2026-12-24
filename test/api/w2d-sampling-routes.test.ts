@@ -187,4 +187,21 @@ describe("public sampling link", () => {
     expect((await publicCall("forged.token")).status).toBe(401);
     expect((await publicCall("forged.token", "POST", { rating: 5, body: "x" })).status).toBe(401);
   });
+
+  it("answers 413 payload_too_large for a review post over 32 KiB", async () => {
+    const { publicCall } = await setup();
+    const tooLarge = await publicCall("forged.token", "POST", {
+      rating: 5,
+      body: "x".repeat(32 * 1024),
+    });
+    expect(tooLarge.status).toBe(413);
+    expect(await tooLarge.json()).toEqual({ error: "payload_too_large" });
+
+    // Just under the limit, the body is read and the forged link is what fails.
+    const underLimit = await publicCall("forged.token", "POST", {
+      rating: 5,
+      body: "x".repeat(32 * 1024 - 64),
+    });
+    expect(underLimit.status).toBe(401);
+  });
 });

@@ -19,6 +19,7 @@ import {
   upsertConnector,
   type ClaimedIntegrationDelivery,
 } from "../../src/store/ecosystem-integrations.ts";
+import { finalizeIssuance, reserveIssuance } from "../../src/store/incentives.ts";
 import { createWorld, lead, reviewInput, type World } from "../support/world.ts";
 
 // The same keyring `createWorld` gives its review core.
@@ -388,6 +389,47 @@ describe("W2-C loyalty points incentive", () => {
       reason: "credential_missing",
     });
   });
+
+  it.each([
+    ["free_product", "points"],
+    ["free_product", "coupon"],
+    ["product", "points"],
+    ["product", "coupon"],
+  ] as const)(
+    "16 CFR 465: finalizing an issuance keeps a %s review's own kind instead of %s, disclosed",
+    async (kind, disclosureKind) => {
+      const t = await setup();
+      const reviewId = await t.review(5);
+      await t.query("update review set incentive = $2::jsonb where tenant_id = $1 and id = $3", [
+        t.tenantId,
+        JSON.stringify({ kind, disclosed: false }),
+        reviewId,
+      ]);
+      const now = w.clock.now();
+      const issuance = await withTenantTransaction(w.pool, t.tenantId, async (db) => {
+        await reserveIssuance(db, t.tenantId, {
+          reviewId,
+          rewardType: "loyalty_points",
+          rewardValue: 100,
+          currencyCode: null,
+          couponCode: null,
+          provider: "loyalty",
+          issuedAt: now,
+          expiresAt: new Date(now.getTime() + 86_400_000),
+        });
+        return finalizeIssuance(db, t.tenantId, {
+          reviewId,
+          productId: null,
+          reviewState: "pending",
+          externalDiscountId: null,
+          disclosureKind,
+          now,
+        });
+      });
+      expect(issuance.state).toBe("issued");
+      expect(await t.incentiveOf(reviewId)).toEqual({ kind, disclosed: true });
+    },
+  );
 
   it("skips an award whose issuance was erased while the review stays", async () => {
     const t = await setup();

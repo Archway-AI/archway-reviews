@@ -1224,3 +1224,192 @@ describe("structured data", () => {
     expect(el.querySelector("script")).toBeNull();
   });
 });
+
+describe("wave 2: language, topics, free product, beacons", () => {
+  afterEach(() => {
+    document.documentElement.removeAttribute("lang");
+  });
+
+  const FREE = "Received free product in exchange for an honest review";
+
+  it("shows the free-product disclosure text, and the generic label for other incentives (FTC 16 CFR 465)", async () => {
+    setup({
+      reviews: [
+        review("r1", { incentiveDisclosed: true, incentiveDisclosure: FREE }),
+        review("r2", { incentiveDisclosed: true, incentiveDisclosure: "Incentivized review" }),
+      ],
+    });
+    const el = await ready();
+    const badges = qa(el, ".ar-card").map((c) => c.querySelector("[part~=badge-incentive]"));
+    expect(badges[0]?.textContent).toBe(FREE);
+    expect(badges[1]?.textContent).toBe("Incentivized Review");
+  });
+
+  it("asks for translations into the page locale and lays Arabic out right to left", async () => {
+    setup();
+    document.documentElement.lang = "ar";
+    const el = await ready();
+    expect(lastList().get("translateTo")).toBe("ar");
+    const hub = q(el, ".ar-hub[role=region]")!;
+    expect(hub.getAttribute("lang")).toBe("ar");
+    expect(hub.getAttribute("dir")).toBe("rtl");
+  });
+
+  it("prefers the locale attribute, sends no malformed tag, and never translates with translate=false", async () => {
+    setup();
+    document.documentElement.lang = "not a tag";
+    let el = await ready();
+    expect(lastList().has("translateTo")).toBe(false);
+    expect(q(el, ".ar-hub[role=region]")!.hasAttribute("dir")).toBe(false);
+    document.body.replaceChildren();
+
+    el = await ready({ locale: "he-IL", translate: "false" });
+    expect(lastList().has("translateTo")).toBe(false);
+    expect(q(el, ".ar-hub[role=region]")!.getAttribute("dir")).toBe("rtl");
+    document.body.replaceChildren();
+
+    el = await ready({ locale: "fr-CA" });
+    expect(lastList().get("translateTo")).toBe("fr-CA");
+    expect(q(el, ".ar-hub[role=region]")!.getAttribute("dir")).toBe("ltr");
+  });
+
+  it("labels a machine translation and swaps in the original on request", async () => {
+    setup({
+      reviews: [
+        review("r1", {
+          title: "Great fit",
+          body: "Fits well and the fabric is soft.",
+          isTranslated: true,
+          translatedFrom: "ar",
+          originalTitle: "مقاس رائع",
+          originalBody: "مقاسه مناسب والقماش ناعم.",
+        }),
+      ],
+    });
+    const el = await ready({ locale: "en" });
+    const card = q(el, ".ar-card")!;
+    const note = card.querySelector("[part=translation-note]")!;
+    expect(note.textContent).toContain("Translated from Arabic by AI");
+    const body = card.querySelector("[part=review-body]")!;
+    expect(body.textContent).toBe("Fits well and the fabric is soft.");
+    expect(body.hasAttribute("lang")).toBe(false);
+
+    const toggle = card.querySelector<HTMLButtonElement>("[part=translation-toggle]")!;
+    expect(toggle.textContent).toBe("Show original");
+    toggle.click();
+    expect(body.textContent).toBe("مقاسه مناسب والقماش ناعم.");
+    expect(card.querySelector("[part=review-title]")!.textContent).toBe("مقاس رائع");
+    expect(body.getAttribute("lang")).toBe("ar");
+    expect(body.getAttribute("dir")).toBe("rtl");
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    toggle.click();
+    expect(body.textContent).toBe("Fits well and the fabric is soft.");
+    expect(toggle.textContent).toBe("Show original");
+  });
+
+  it("drops a review that claims a translation without its original (FTC 16 CFR 465)", async () => {
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await mock.fetch(input, init);
+      if (!String(input).includes("/products/p1/reviews")) return res;
+      const page = (await res.json()) as { reviews: Record<string, unknown>[] };
+      page.reviews = page.reviews.map((r) =>
+        r.id === "r2" ? { ...r, isTranslated: true, translatedFrom: "fr" } : r,
+      );
+      return new Response(JSON.stringify(page), { status: 200 });
+    }) as typeof fetch;
+    setup({}, fetchImpl);
+    // No beacons: this wrapper reads `mock` late, so a delayed flush would land in the next test.
+    const el = await ready({ telemetry: "false" });
+    expect(qa(el, ".ar-card").map((c) => c.id)).toEqual(["review-r1", "review-r3"]);
+  });
+
+  it("filters by an AI topic chip and clears it with All", async () => {
+    setup({
+      reviews: [
+        review("r1", { topics: ["shipping"] }),
+        review("r2", { topics: ["fit"] }),
+        review("r3", { topics: ["shipping", "fit"] }),
+      ],
+      topics: {
+        p1: [
+          { slug: "shipping", label: "Shipping", sentiment: "negative", mentionCount: 2 },
+          { slug: "fit", label: "Fit", sentiment: "positive", mentionCount: 2 },
+          { slug: "Bad Slug", label: "Dropped", sentiment: "positive", mentionCount: 1 },
+        ],
+      },
+    });
+    const el = await ready();
+    const chips = qa(el, "[part=topics] .ar-chip");
+    expect(chips.map((c) => c.textContent)).toEqual(["Shipping", "Fit"]);
+    expect(q(el, "[part=topics]")!.textContent).toContain("AI-suggested topics");
+    chips[0]!.click();
+    await until(() => cardCount(el) === 2, "topic filter");
+    expect(lastList().get("topic")).toBe("shipping");
+    expect(byText(el, "[part=topics] .ar-chip", "Shipping")!.getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    byText(el, ".ar-chip", "All")!.click();
+    await until(() => cardCount(el) === 3, "cleared");
+    expect(lastList().has("topic")).toBe(false);
+  });
+
+  it("hides the topic row when the plan has no topics or show-topics is false", async () => {
+    setup();
+    let el = await ready();
+    expect(q(el, "[part=topics]")).toBeNull();
+    document.body.replaceChildren();
+    setup({
+      topics: { p1: [{ slug: "fit", label: "Fit", sentiment: "positive", mentionCount: 1 }] },
+    });
+    el = await ready({ "show-topics": "false" });
+    expect(q(el, "[part=topics]")).toBeNull();
+    expect(mock.calls.some((c) => c.path.endsWith("/topics"))).toBe(false);
+  });
+
+  it("sends privacy-safe engagement beacons as one text/plain batch", async () => {
+    // Read only what this test's fetch saw: other tests' wrappers forward late flushes to `mock`.
+    const sent: { url: string; type: string | null; body: Record<string, unknown> }[] = [];
+    const fetchImpl = ((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/telemetry")) {
+        sent.push({
+          url: String(input),
+          type: new Headers(init?.headers).get("content-type"),
+          body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+        });
+      }
+      return mock.fetch(input, init);
+    }) as typeof fetch;
+    setup(
+      {
+        topics: { p1: [{ slug: "fit", label: "Fit", sentiment: "positive", mentionCount: 1 }] },
+        questions: { p1: [] },
+      },
+      fetchImpl,
+    );
+    const el = await ready();
+    byText(el, "[part=topics] .ar-chip", "Fit")!.click();
+    byText(el, ".ar-tab", "Questions & Answers (0)")!.click();
+    const events = () => sent.flatMap((s) => s.body.events as unknown[]);
+    await until(() => events().length >= 3, "beacons");
+    expect(events()).toEqual([
+      { type: "widget_viewed", productId: "p1" },
+      { type: "filter_used", productId: "p1", topic: "fit" },
+      { type: "qa_viewed", productId: "p1" },
+    ]);
+    for (const s of sent) {
+      expect(s.url).toBe("https://api.test/v1/pk_test/telemetry");
+      expect(s.type).toBe("text/plain");
+      // Only a random session token and ids: no name, email, page URL or user agent.
+      expect(Object.keys(s.body).sort()).toEqual(["events", "sessionToken"]);
+      expect(s.body.sessionToken).toMatch(/^[A-Za-z0-9_-]{32}$/);
+    }
+  });
+
+  it("sends no beacons with telemetry=false", async () => {
+    setup();
+    const el = await ready({ telemetry: "false" });
+    byText(el, ".ar-chip", "Verified buyers")!.click();
+    await wait(700);
+    expect(mock.calls.some((c) => c.path.endsWith("/telemetry"))).toBe(false);
+  });
+});

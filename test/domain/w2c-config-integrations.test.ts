@@ -87,10 +87,7 @@ describe("resources.ecosystem_integrations validation", () => {
     ]);
     const unknownKey = { ...KLAVIYO, settings: { sync_profile_attributes: true, extra: 1 } };
     expect(issuesOf(doc([unknownKey]))).toEqual([
-      {
-        path: "resources.ecosystem_integrations[0].settings.extra",
-        code: "INVALID_INTEGRATION_SETTINGS",
-      },
+      { path: "resources.ecosystem_integrations[0].settings.extra", code: "UNKNOWN_KEY" },
     ]);
     const notObject = { ...KLAVIYO, settings: "yes" };
     expect(issuesOf(doc([notObject]))).toEqual([
@@ -99,6 +96,43 @@ describe("resources.ecosystem_integrations validation", () => {
         code: "INVALID_INTEGRATION_SETTINGS",
       },
     ]);
+  });
+
+  it("refuses camelCase and mixed snake_case and camelCase settings keys as UNKNOWN_KEY", () => {
+    const camel = {
+      kind: "loyalty",
+      enabled: true,
+      settings: { provider: "smile", endpointUrl: "https://loyalty.acme.example/hook" },
+    };
+    expect(issuesOf(doc([camel]))).toEqual([
+      { path: "resources.ecosystem_integrations[0].settings.endpointUrl", code: "UNKNOWN_KEY" },
+    ]);
+    const mixed = {
+      ...ZENDESK,
+      settings: { ...ZENDESK.settings, apiUserEmail: "other@acme.example" },
+    };
+    expect(issuesOf(doc([mixed]))).toEqual([
+      { path: "resources.ecosystem_integrations[0].settings.apiUserEmail", code: "UNKNOWN_KEY" },
+    ]);
+    const allCamel = { ...KLAVIYO, settings: { syncProfileAttributes: true } };
+    expect(issuesOf(doc([allCamel]))).toEqual([
+      {
+        path: "resources.ecosystem_integrations[0].settings.syncProfileAttributes",
+        code: "UNKNOWN_KEY",
+      },
+    ]);
+  });
+
+  it("refuses a query string on a helpdesk or loyalty endpoint_url", () => {
+    const withQuery = {
+      kind: "loyalty",
+      enabled: true,
+      settings: { provider: "smile", endpoint_url: "https://loyalty.acme.example/hook?ref=abc" },
+    };
+    expect(issuesOf(doc([withQuery]))).toContainEqual({
+      path: "resources.ecosystem_integrations[0].settings.endpoint_url",
+      code: "INVALID_INTEGRATION_SETTINGS",
+    });
   });
 
   it("refuses unknown entry keys, unknown kinds, a missing enabled flag, duplicates and overflow", () => {

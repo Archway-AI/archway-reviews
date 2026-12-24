@@ -281,7 +281,11 @@ export async function runSubscribe(
   }
 }
 
-export function PlanForm(props: { readonly current: AdminBillingSubscription }) {
+export function PlanForm(props: {
+  readonly current: AdminBillingSubscription;
+  /** Called after a switch to Free, which takes effect at once with no Shopify confirmation. */
+  readonly onPlanChanged?: () => void;
+}) {
   const { client, session } = useStudio();
   const [tier, setTier] = useState<Tier>(props.current.planTier);
   const [period, setPeriod] = useState<Interval>(props.current.billingInterval);
@@ -320,15 +324,19 @@ export function PlanForm(props: { readonly current: AdminBillingSubscription }) 
         onSubmit={(event) => {
           event.preventDefault();
           if (!trialValid || salesOnly) return;
-          void subscribe.run(
-            {
-              planTier: tier,
-              billingInterval: period,
-              returnUrl: billingReturnUrl(session, globalThis.location.origin),
-              ...(trial === "" || free ? {} : { trialDays: Number(trial) }),
-            },
-            free ? { ...selection, trialDays: null } : selection,
-          );
+          void subscribe
+            .run(
+              {
+                planTier: tier,
+                billingInterval: period,
+                returnUrl: billingReturnUrl(session, globalThis.location.origin),
+                ...(trial === "" || free ? {} : { trialDays: Number(trial) }),
+              },
+              free ? { ...selection, trialDays: null } : selection,
+            )
+            .then((result) => {
+              if (free && result) props.onPlanChanged?.();
+            });
         }}
       >
         <div className="grid min-w-0 gap-4 sm:grid-cols-3">
@@ -443,7 +451,7 @@ export function BillingPanel() {
         <>
           <BillingSummary snapshot={snapshot} />
           <PlanComparison />
-          <PlanForm current={snapshot.subscription} />
+          <PlanForm current={snapshot.subscription} onPlanChanged={resource.reload} />
         </>
       )}
     </ResourceView>

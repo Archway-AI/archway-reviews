@@ -232,3 +232,120 @@ begin
   end loop;
 end;
 $do$;
+
+-- 6. Free product disclosure on shared product-group reviews --------------------------------------
+-- 16 CFR 465.5: a SKU-family or bundle page shows reviews of sibling products. Those rows now also
+-- carry the review's `incentive` object, so the application shows the same free-product label as
+-- on the product's own page. The return type changes, so the function is dropped and created
+-- again with the 0026 body, volatility, settings and grants.
+drop function public.fetch_shared_product_reviews(uuid, text, int, int);
+
+-- Published reviews of a product and of every product that feeds it, newest first, each once.
+-- The first row carries the group ids even when the page is empty, and then `id` is null.
+create function public.fetch_shared_product_reviews(
+  p_tenant_id uuid,
+  p_product_id text,
+  p_limit int,
+  p_offset int
+)
+returns table (
+  "groupIds" uuid[],
+  id uuid,
+  "sourceTenantId" uuid,
+  "sourceProductId" text,
+  "isSharedFromSibling" boolean,
+  "isCrossStoreShare" boolean,
+  rating smallint,
+  title text,
+  body text,
+  "authorDisplayName" text,
+  "verifiedBuyer" boolean,
+  "insiderLabel" text,
+  "incentiveDisclosed" boolean,
+  incentive jsonb,
+  "publishedAt" timestamptz
+)
+language plpgsql
+volatile
+security invoker
+set search_path = pg_catalog, public, pg_temp
+set plan_cache_mode = force_generic_plan
+as $$
+declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+begin
+  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  end if;
+  return query
+  with feeding_groups as materialized (
+    select f.tenant_id, f.group_id from public.product_feeding_groups(p_tenant_id, p_product_id) f
+  ),
+  sources as (
+    select p_tenant_id as tenant_id, p_product_id as product_id
+    union
+    select m.tenant_id, m.product_id
+    from feeding_groups g
+    join public.product_review_group_member m
+      on m.tenant_id = g.tenant_id and m.group_id = g.group_id
+  ),
+  page as (
+    select
+      r.id, r.tenant_id, r.product_id, r.published_revision, r.published_at,
+      r.author_display_name, r.app_verification_status, r.affiliation, r.incentive
+    from sources s
+    join public.review r
+      on r.tenant_id = s.tenant_id and r.product_id = s.product_id
+     and r.state = 'published' and r.subject_kind = 'product'
+    order by r.published_at desc nulls last, r.id desc
+    limit p_limit offset p_offset
+  )
+  select metadata.group_ids, item.*
+  from (select array(select f.group_id from feeding_groups f order by f.group_id) as group_ids) metadata
+  left join (
+    select
+      p.id,
+      p.tenant_id,
+      p.product_id,
+      (p.tenant_id = p_tenant_id and p.product_id <> p_product_id),
+      (p.tenant_id <> p_tenant_id),
+      v.rating, v.title, v.body,
+      p.author_display_name,
+      (p.app_verification_status = 'verified_buyer'),
+      case p.affiliation::text
+        when 'employee' then 'Employee of this brand'
+        when 'affiliated' then 'Affiliated with this brand'
+      end,
+      coalesce((p.incentive ->> 'disclosed')::boolean, false),
+      p.incentive,
+      p.published_at
+    from page p
+    join public.review_revision v on v.review_id = p.id and v.n = p.published_revision
+  ) item (
+    id, source_tenant_id, source_product_id, is_sibling, is_cross_store, rating, title, body,
+    author_display_name, verified_buyer, insider_label, incentive_disclosed, incentive,
+    published_at
+  ) on true
+  order by item.published_at desc nulls last, item.id desc;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
+  end if;
+end;
+$$;
+
+revoke all on function public.fetch_shared_product_reviews(uuid, text, int, int) from public;
+
+-- 7. Grants ---------------------------------------------------------------------------------------
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'reviews_app') then
+    grant select, insert, update, delete on public.sampling_campaign, public.sampling_recipient
+      to reviews_app;
+    grant execute on function public.fetch_shared_product_reviews(uuid, text, int, int)
+      to reviews_app;
+  end if;
+end;
+$$;

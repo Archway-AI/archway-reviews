@@ -1,10 +1,11 @@
 // The Write-a-Review modal for <archway-reviews>. It lives inside the hub's shadow root, so it
 // shares the theme tokens. Esc, overlay click and the close button close it, Tab stays inside it,
-// and focus goes back to the button that opened it. Also exports the small form helpers the
-// Ask-a-Question form reuses.
+// and focus goes back to the button that opened it. The storefront build ships it in the forms
+// chunk that loads on first use (see lazy-forms.ts).
 
 import { MEDIA_LIMITS, type ReviewsApi } from "./api.ts";
-import { h, icon, ICONS, stars, wrapTab } from "./dom.ts";
+import { activeIn, h, icon, ICONS, stars, wrapTab } from "./dom.ts";
+import { FORM_CSS, field, focusFirst, honeypot, isEmail, type Field } from "./form.ts";
 import {
   scaleTexts,
   type CustomAnswer,
@@ -13,21 +14,14 @@ import {
   type StarShape,
 } from "./types.ts";
 
-export const FORM_CSS = `
+/** Modal-only styles. They ship with this chunk and go into the shadow root with the modal. */
+const WRITER_CSS = `
 .ar-ov{position:fixed;inset:0;z-index:2147483000;display:grid;place-items:center;padding:clamp(0px,3vw,24px);background:var(--_overlay)}
 dialog.ar-ov{width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;color:inherit}
 dialog.ar-ov::backdrop{background:none}
 .ar-dlg{position:relative;display:grid;gap:1rem;width:min(560px,100%);max-height:100%;overflow:auto;padding:1.25rem;border-radius:var(--_radius);background:var(--_bg);color:var(--_text);box-shadow:0 12px 40px rgba(0,0,0,.35)}
 .ar-dlg h2{margin:0;font-size:1.2rem;padding-right:2.5rem}
 .ar-x{position:absolute;top:.6rem;right:.6rem}
-.ar-form{display:grid;gap:.9rem}
-.ar-f{display:grid;gap:.3rem;margin:0;padding:0;border:0;min-width:0}
-.ar-f label,.ar-f legend{font-weight:600;padding:0}
-.ar-in{width:100%;min-height:40px;padding:.5rem .7rem;border:1px solid var(--_border);border-radius:calc(var(--_radius) - 2px);background:var(--_bg)}
-textarea.ar-in{min-height:6rem;resize:vertical}
-[aria-invalid=true].ar-in{border:2px solid var(--ar-error,var(--_accent))}
-.ar-hint{font-size:.82rem}
-.ar-err{margin:0;font-size:.85rem;font-weight:600;color:var(--ar-error,var(--_text))}
 .ar-pick{display:flex;gap:.15rem}
 .ar-pick button{padding:.1rem;border:0;background:none;color:var(--_star-empty);line-height:0;border-radius:6px}
 .ar-pick button.on{color:var(--_star)}
@@ -36,79 +30,7 @@ textarea.ar-in{min-height:6rem;resize:vertical}
 .ar-files{list-style:none;margin:0;padding:0;display:grid;gap:.4rem}
 .ar-files li{display:flex;align-items:center;gap:.5rem;min-width:0;overflow-wrap:anywhere}
 .ar-files img{width:44px;height:44px;object-fit:cover;border-radius:6px}
-.ar-act{display:flex;flex-wrap:wrap;gap:.5rem;justify-content:flex-end}
 `;
-
-export const isEmail = (value: string): boolean => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
-
-export interface Field {
-  readonly el: HTMLElement;
-  readonly control: HTMLElement;
-  /** Shows an inline `role=alert` message under the field, or clears it with null. */
-  error(message: string | null): void;
-}
-
-let uid = 0;
-
-/** A labelled control (or a fieldset with a legend for a group) with inline error support. */
-export function field(
-  label: string,
-  control: HTMLElement,
-  options: { hint?: string; group?: boolean } = {},
-): Field {
-  const id = `ar-f${++uid}`;
-  if (!options.group) control.id = id;
-  const el = h(
-    options.group ? "fieldset" : "div",
-    { class: "ar-f" },
-    options.group ? h("legend", null, label) : h("label", { for: id }, label),
-    control,
-    options.hint ? h("span", { class: "ar-muted ar-hint" }, options.hint) : null,
-  );
-  let alert: HTMLElement | null = null;
-  return {
-    el,
-    control,
-    error(message) {
-      alert?.remove();
-      alert = null;
-      control.removeAttribute("aria-invalid");
-      if (message) {
-        alert = h("p", { class: "ar-err", role: "alert" }, message);
-        control.setAttribute("aria-invalid", "true");
-        el.append(alert);
-      }
-    },
-  };
-}
-
-/** The focused element inside a shadow root. Some DOMs throw when the page focus is detached. */
-export function activeIn(root: ShadowRoot): Element | null {
-  try {
-    return root.activeElement;
-  } catch {
-    return null;
-  }
-}
-
-export function focusFirst(control: HTMLElement): void {
-  const target = control.matches("input,select,textarea,button")
-    ? control
-    : control.querySelector<HTMLElement>("input,select,textarea,button");
-  target?.focus();
-}
-
-/** Visually hidden trap field. Real shoppers never reach or fill it; bots usually do. */
-export function honeypot(): { el: HTMLElement; input: HTMLInputElement } {
-  const input = h("input", {
-    type: "text",
-    name: "website",
-    tabindex: "-1",
-    autocomplete: "off",
-    "aria-hidden": "true",
-  });
-  return { el: h("div", { class: "ar-sr", "aria-hidden": "true" }, input), input };
-}
 
 const RATING_LABELS = ["Poor", "Fair", "Good", "Very good", "Excellent"];
 
@@ -521,6 +443,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     h("p", { class: "ar-muted", hidden: !ctx.productName }, ctx.productName),
     form,
   );
+  overlay.prepend(h("style", null, FORM_CSS + WRITER_CSS));
   host.append(overlay);
   if (native) (overlay as HTMLDialogElement).showModal();
   focusFirst(pick.el);

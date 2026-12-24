@@ -198,6 +198,25 @@ describe("admin Q&A answers", () => {
     expect(rows[0]?.state).toBe("published");
   });
 
+  it("refuses to moderate a question for an uninstalled tenant and sends no event", async () => {
+    const { id, questionId } = await publishedQuestion();
+    await w.pool.query("update tenant set uninstalled_at = now() where id = $1", [id]);
+    const before = events.length;
+    await expect(qa.moderateQuestion(id, questionId, "hidden", moderator)).rejects.toMatchObject({
+      code: "illegal_transition",
+      detail: { reason: "tenant_inactive" },
+    });
+    await expect(qa.moderateQuestion(id, questionId, "published", moderator)).rejects.toMatchObject(
+      { code: "illegal_transition" },
+    );
+    expect(events.length).toBe(before);
+    const { rows } = await w.pool.query<{ state: string }>(
+      "select state from product_question where id = $1",
+      [questionId],
+    );
+    expect(rows[0]?.state).toBe("published");
+  });
+
   it("answers 404 for an unknown answer and for another tenant's answer", async () => {
     const a = await publishedQuestion();
     const b = await w.tenant();

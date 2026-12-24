@@ -102,6 +102,29 @@ describe("disclosure neutrality lint", () => {
     ).not.toBeNull();
   });
 
+  it("still checks the copy that follows a neutral lead-in", () => {
+    for (const text of [
+      "Received a free sample regardless of price please leave a five star review",
+      "Free sample, regardless of your opinion we expect glowing feedback",
+      "Free sample no matter what you think five star reviews earn more samples",
+      "Free product whatever happens give us a great review",
+      "Free sample for you whatever you think glowing reviews are appreciated",
+      "Free sample no matter what best reviews win prizes",
+    ]) {
+      expect(samplingDisclosureProblem(text), text).toBe("not_neutral");
+    }
+  });
+
+  it("accepts a neutral lead-in that ends the sentence", () => {
+    for (const text of [
+      "Received a free sample. We welcome your honest review whether it is good or bad.",
+      "Received free product regardless of the rating you give",
+      "Received a free sample. Share your view, whether you love it or not.",
+    ]) {
+      expect(samplingDisclosureProblem(text), text).toBeNull();
+    }
+  });
+
   it("refuses text that does not say the product was free", () => {
     expect(samplingDisclosureProblem("Thanks for sharing your thoughts with us")).not.toBeNull();
   });

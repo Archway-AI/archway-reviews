@@ -1,5 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createWebhooksHandler } from "../../src/api/webhooks.ts";
 import type { AiFetch } from "../../src/service/ai-providers.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { normalizePhoneE164, phoneHmac } from "../../src/domain/sms.ts";
@@ -464,5 +465,32 @@ describe("POST /v1/webhooks/sms/twilio", () => {
 
     await sendTo("o-bound", "+15550100012");
     expect(sent.map((form) => form.get("From"))).toEqual([SENDER]);
+  });
+
+  it("fails closed when the handler is built without sender bindings", async () => {
+    const handler = createWebhooksHandler({
+      requests: app.requests,
+      twilioSms: {
+        pool: world.pool,
+        appBaseUrl: BASE,
+        senderHmacSecret: env.SENDER_HMAC_SECRET,
+        authToken: AUTH_TOKEN,
+      },
+    });
+    const query = `?t=${tenant.publicKey}`;
+    const params = { ...stop, MessageSid: "SMnobind", From: "+15550100031" };
+    const response = await handler(
+      new Request(`${BASE}/v1/webhooks/sms/twilio${query}`, {
+        method: "POST",
+        body: new URLSearchParams(params).toString(),
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "x-twilio-signature": sign(`${BASE}/v1/webhooks/sms/twilio${query}`, params),
+        },
+      }),
+    );
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "sender_not_bound" });
+    expect(await suppression("+15550100031")).toBeUndefined();
   });
 });

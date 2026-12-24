@@ -2,6 +2,7 @@
 // no review field can ever become markup. URL attributes pass `safeUrl` first. Nothing in the
 // elements uses innerHTML.
 
+import { widgetDirection } from "../locales.ts";
 import type { StarShape } from "./types.ts";
 
 export type Child = Node | string | number | null | undefined | false | readonly Child[];
@@ -189,6 +190,35 @@ export function wrapTab(
   }
 }
 
+/** The focused element inside a shadow root. Some DOMs throw when the page focus is detached. */
+export function activeIn(root: ShadowRoot): Element | null {
+  try {
+    return root.activeElement;
+  } catch {
+    return null;
+  }
+}
+
 export function plural(n: number, one: string, other: string): string {
   return `${n.toLocaleString("en-US")} ${n === 1 ? one : other}`;
+}
+
+/** A BCP-47 tag the API accepts (`normalizeLanguageTag` in src/domain/locales.ts), else null. */
+export function languageTag(value: string | null | undefined): string | null {
+  const tag = value?.trim().replaceAll("_", "-") ?? "";
+  return /^[A-Za-z]{2}(?:-[A-Za-z0-9]{1,8})*$/.test(tag) && tag.length <= 35 ? tag : null;
+}
+
+/** `lang`, plus `dir` (rtl for Arabic and Hebrew), for text in this language. */
+export function langDir(tag: string): { lang: string; dir: "rtl" | "ltr" } {
+  return { lang: tag, dir: widgetDirection(tag.split("-")[0]!.toLowerCase()) };
+}
+
+/** "French" for "fr", in English like the rest of the element chrome. Falls back to the tag. */
+export function languageName(tag: string): string {
+  try {
+    return new Intl.DisplayNames(["en"], { type: "language" }).of(tag) ?? tag;
+  } catch {
+    return tag;
+  }
 }

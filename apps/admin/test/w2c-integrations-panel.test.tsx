@@ -239,6 +239,30 @@ describe("W2-C Integrations panel", () => {
     });
   });
 
+  it("does not save a new loyalty connector without its signing secret", async () => {
+    const { root, spies } = await open();
+    const loyalty = card(root, "Loyalty points hook", "form");
+    selectValue(field<HTMLSelectElement>(loyalty, "Provider"), "smile");
+    setValue(field<HTMLInputElement>(loyalty, "Endpoint URL"), "https://points.example.com/a");
+    submit(loyalty);
+    await settle();
+    expect(spies.save).not.toHaveBeenCalled();
+    expect(loyalty.textContent).toContain("Paste your loyalty webhook signing secret.");
+  });
+
+  it("does not save a new helpdesk connector without its key", async () => {
+    const { root, spies } = await open();
+    const helpdesk = card(root, "Helpdesk routing", "form");
+    selectValue(field<HTMLSelectElement>(helpdesk, "Provider"), "archway_helpdesk");
+    await settle();
+    const fresh = card(root, "Helpdesk routing", "form");
+    setValue(field<HTMLInputElement>(fresh, "Endpoint URL"), "https://help.example.com/tickets");
+    submit(fresh);
+    await settle();
+    expect(spies.save).not.toHaveBeenCalled();
+    expect(fresh.textContent).toContain("Paste your Archway Helpdesk signing secret.");
+  });
+
   it("lists connector deliveries with their statuses and filters by connector", async () => {
     const { root, spies } = await open();
     const log = card(root, "Connector delivery log", "table");

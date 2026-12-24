@@ -22,6 +22,7 @@ import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { lockTenantState } from "../store/tenants.ts";
 import { findTenantIdByHostShop } from "../store/requests.ts";
 import { deletePreRedactionGrant } from "../store/token-custody.ts";
 import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
@@ -423,6 +424,8 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
           redactedOrderIds: readonly string[],
           reviewIds: readonly string[] = [],
         ) => {
+          // Tenant row before the delivery rows; `eraseReviewAttribution` locks it too.
+          await lockTenantState(db, tenantId);
           await scrubDeliveriesForErasure(
             db,
             tenantId,

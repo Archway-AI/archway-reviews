@@ -67,3 +67,13 @@ alter table custom_question_definition force row level security;
 create policy custom_question_definition_tenant_isolation on custom_question_definition
   using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
   with check (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
+
+-- The same grant as scripts/grant-app-role.sql, so a database migrated without rerunning that
+-- script still lets the app role use the table. The role may not exist yet (local test clusters).
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'reviews_app') then
+    grant select, insert, update, delete on public.custom_question_definition to reviews_app;
+  end if;
+end;
+$$;

@@ -246,7 +246,7 @@
           <strong>{% if rev.authorName != blank %}{{ rev.authorName | escape }}{% else %}{{ 'reviews.anonymous' | t }}{% endif %}</strong>
           {% if rev.verifiedBuyer and show_verified %}<span class="archway-verified">{{ 'reviews.verified_buyer' | t }}</span>{% endif %}
           {% if rev.insiderLabel %}<span class="archway-insider">{{ rev.insiderLabel | escape }}</span>{% endif %}
-          {% if rev.incentiveDisclosure and rev.incentiveDisclosure != 'Incentivized review' %}<span class="archway-incentive">{{ rev.incentiveDisclosure | escape }}</span>{% elsif rev.incentiveDisclosed %}<span class="archway-incentive">{{ 'reviews.incentivized' | t }}</span>{% endif %}
+          {% if rev.incentiveDisclosure and rev.incentiveDisclosure != 'Incentivized review' %}<span class="archway-incentive">{{ rev.incentiveDisclosure | escape }}</span>{% else %}{% if rev.incentiveDisclosed %}<span class="archway-incentive">{{ 'reviews.incentivized' | t }}</span>{% endif %}{% endif %}
           {% if rev.submittedAt != blank %}<time class="archway-reviews-date" datetime="{{ rev.submittedAt | escape }}">{{ rev.submittedAt | slice: 0, 10 | escape }}</time>{% endif %}
         </header>
         {% if rev.title %}<h3{{ tl_text_attrs }}>{{ rev.title | escape }}</h3>{% endif %}

@@ -1,7 +1,9 @@
 import type { MailProviderDispatch, MailProviderSendPayload } from "@archwayai/sender-port";
 import { createHash, randomUUID } from "node:crypto";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
+import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
+import type { AiProviders } from "./ai-providers.ts";
 import { cancelBody, readBoundedJson } from "./bounded-response.ts";
 import type { CouponProvider } from "./incentives.ts";
 import type { PinnedHttpsTransport } from "./pinned-https.ts";
@@ -298,6 +300,28 @@ export function createShadowIntegrationTransport(
       },
     });
     return { status: 200 };
+  };
+}
+
+/**
+ * Shadow-fenced AI providers. A call records which task would have gone to the model, with sizes
+ * only (never review text), then fails as `ai_unavailable` with reason `shadow_mode`. No request
+ * reaches Anthropic or OpenAI and nothing is cached or saved.
+ */
+export function createShadowAiProviders(options: ShadowSinkOptions = {}): AiProviders {
+  async function fenced(task: string, payload: Record<string, unknown>): Promise<never> {
+    await recordShadowAction({
+      ...options,
+      action: "ai_provider_call",
+      payload: { task, ...payload },
+    });
+    throw new ReviewError("ai_unavailable", { reason: "shadow_mode" });
+  }
+  return {
+    summarizeProvider: (reviews) => fenced("summarize", { reviewCount: reviews.length }),
+    draftProvider: (review) => fenced("draft_reply", { bodyChars: review.body?.length ?? 0 }),
+    translateProvider: (input) =>
+      fenced("translate", { targetLang: input.targetLang, bodyChars: input.body.length }),
   };
 }
 

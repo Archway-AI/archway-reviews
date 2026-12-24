@@ -25,6 +25,13 @@ import type {
 import { isStorefrontPath, STOREFRONT_PATH_MAX } from "../../../../../src/domain/qr-link.ts";
 import { isSafeKey } from "../../../../../src/domain/safe-key.ts";
 import {
+  DEFAULT_SMS_SETTINGS,
+  parseSmsSettings,
+  renderSmsRequestText,
+  SMS_TEMPLATE_MAX,
+  type SmsRequestSettings,
+} from "../../../../../src/domain/sms-settings.ts";
+import {
   type AdminIncentiveIssuance,
   type AdminIncentiveProgram,
   type AdminIncentiveProgramInput,
@@ -36,6 +43,7 @@ import {
 } from "../../client.ts";
 import { RequestHealthCard } from "../../index.tsx";
 import { activeTab } from "../routes.ts";
+import { CustomQuestionsPanel } from "./settings/CustomQuestionsPanel.tsx";
 import { describeError, useAction, useReadAction, useResource, useStudio } from "../runtime.tsx";
 import {
   ApplyApproval,
@@ -362,6 +370,155 @@ function RequestPolicyEditor(props: { readonly exported: ProfileExport }) {
         subject="Request policy"
       />
     </SectionCard>
+  );
+}
+
+const SMS_PROVIDER_OPTIONS = [
+  { value: "capture", label: "Test mode, no texts sent" },
+  { value: "twilio", label: "Twilio" },
+  { value: "campaigns", label: "Archway Campaigns" },
+  { value: "shadow_sink", label: "Shadow mode, recorded only" },
+] as const satisfies readonly {
+  readonly value: SmsRequestSettings["provider"];
+  readonly label: string;
+}[];
+
+/** The parser's message for one SMS field, without its `sms.<field>` prefix. */
+function smsErrors(sms: SmsRequestSettings): Partial<Record<keyof SmsRequestSettings, string>> {
+  const issues: string[] = [];
+  parseSmsSettings(sms, undefined, "sms", issues);
+  const errors: Partial<Record<keyof SmsRequestSettings, string>> = {};
+  for (const issue of issues) {
+    const match = /^sms\.([A-Za-z]+) (.*)$/.exec(issue);
+    const key = match?.[1] as keyof SmsRequestSettings | undefined;
+    if (key && match && !errors[key]) errors[key] = `This ${match[2]}.`;
+  }
+  return errors;
+}
+
+export function SmsPolicyForm(props: {
+  readonly sms: SmsRequestSettings;
+  readonly onChange: (next: SmsRequestSettings) => void;
+}) {
+  const { sms, onChange } = props;
+  const errors = smsErrors(sms);
+  const set = <K extends keyof SmsRequestSettings>(key: K, value: SmsRequestSettings[K]) =>
+    onChange({ ...sms, [key]: value });
+  const text = (
+    key: "quietHoursStart" | "quietHoursEnd" | "timeZone",
+    label: string,
+    hint: string,
+  ) => (
+    <Field label={label} hint={hint} error={errors[key] ?? null}>
+      {(id) => (
+        <input
+          id={id}
+          className={inputClass}
+          autoComplete="off"
+          value={sms[key]}
+          onChange={(event) => set(key, event.currentTarget.value)}
+        />
+      )}
+    </Field>
+  );
+  return (
+    <div className="min-w-0 space-y-4">
+      <ToggleField
+        label="Send review requests by text"
+        description="Only to customers who agreed to texts at checkout. Each text ends with “Reply STOP to opt out.”"
+        checked={sms.enabled}
+        onChange={(enabled) => set("enabled", enabled)}
+      />
+      <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+        <SelectField
+          label="Sending method"
+          value={sms.provider}
+          options={SMS_PROVIDER_OPTIONS}
+          onChange={(value) => set("provider", value)}
+        />
+        <Field
+          label="Sender number"
+          hint="In international format, for example +15551234567."
+          error={errors.senderNumber ?? null}
+        >
+          {(id) => (
+            <input
+              id={id}
+              className={`${inputClass} font-mono`}
+              inputMode="tel"
+              autoComplete="off"
+              value={sms.senderNumber ?? ""}
+              onChange={(event) =>
+                set(
+                  "senderNumber",
+                  event.currentTarget.value === "" ? null : event.currentTarget.value,
+                )
+              }
+            />
+          )}
+        </Field>
+        {text("quietHoursStart", "Quiet hours start", "24-hour time from 18:00 to 21:00.")}
+        {text("quietHoursEnd", "Quiet hours end", "24-hour time from 08:00 to 10:00.")}
+        {text("timeZone", "Time zone", "For example America/New_York.")}
+      </div>
+      <Field
+        label="Message"
+        hint={`Up to ${SMS_TEMPLATE_MAX} characters. Use {{storeName}} and {{link}}. Invite honest reviews only.`}
+        error={errors.messageTemplate ?? null}
+      >
+        {(id) => (
+          <textarea
+            id={id}
+            rows={3}
+            className={inputClass}
+            value={sms.messageTemplate}
+            onChange={(event) => set("messageTemplate", event.currentTarget.value)}
+          />
+        )}
+      </Field>
+      <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-subtle px-3 py-2.5">
+        <p className="text-xs font-medium text-ds-muted">Preview</p>
+        <p className="text-sm whitespace-pre-line text-ds-foreground [overflow-wrap:anywhere]">
+          {renderSmsRequestText({
+            template: sms.messageTemplate,
+            storeName: "Your store",
+            link: "https://r.example/abc123",
+          })}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function SmsPolicyEditor(props: { readonly exported: ProfileExport }) {
+  const saved = props.exported.profile.requestPolicy;
+  const [draft, setDraft] = useState<RequestPolicyConfig>(saved);
+  const sms = draft.sms ?? DEFAULT_SMS_SETTINGS;
+  const errors = smsErrors(sms);
+  return (
+    <SectionCard
+      title="Text messages"
+      description="Texts follow the email schedule and never arrive during quiet hours. Changes apply to future orders only."
+    >
+      <SmsPolicyForm sms={sms} onChange={(next) => setDraft({ ...draft, sms: next })} />
+      <ProfileApplyFlow
+        exported={props.exported}
+        section="requestPolicy"
+        draft={draft}
+        invalid={Object.keys(errors).length > 0}
+        dirty={JSON.stringify(draft) !== JSON.stringify(saved)}
+        subject="SMS requests"
+      />
+    </SectionCard>
+  );
+}
+
+function SmsTab() {
+  const exported = useProfileExport();
+  return (
+    <ResourceView resource={exported} label="SMS settings">
+      {(data) => <SmsPolicyEditor key={data.version} exported={data} />}
+    </ResourceView>
   );
 }
 
@@ -1416,14 +1573,16 @@ export function CollectView(): ReactNode {
     <Page wide={activeTab(location) === "email"}>
       <PageHeader
         title="Collect"
-        description="Send review requests after delivery, design the email, print QR codes, and manage thank-you coupons."
+        description="Send review requests after delivery by email or text, manage thank-you coupons, print QR codes, and ask custom questions."
       />
       <RouteTabs
         panels={{
           requests: <RequestsTab />,
           email: <EmailTab />,
-          qr: <QrTab />,
+          sms: <SmsTab />,
           incentives: <IncentivesTab />,
+          qr: <QrTab />,
+          questions: <CustomQuestionsPanel />,
         }}
       />
     </Page>

@@ -17,6 +17,7 @@ import {
   type AttributionService,
 } from "../../src/service/attribution.ts";
 import {
+  eraseReviewAttribution,
   extractReviewAttributionInput,
   recordReviewAttribution,
 } from "../../src/service/order-webhook-payload.ts";
@@ -511,6 +512,29 @@ describe("order attribution", () => {
     expect(await attribution.removeOrders(tenant.id, [])).toEqual({ removed: 0 });
   });
 
+  it("never attributes a cancelled or voided order", async () => {
+    const tenant = await w.tenant();
+    await engage(attribution, tenant.id, SESSION_A, [["filter_used", "1"]]);
+    const payload = (id: number, extra: Record<string, unknown> = {}) =>
+      extractReviewAttributionInput(
+        {
+          id,
+          created_at: w.clock.now().toISOString(),
+          currency: "USD",
+          note_attributes: [{ name: "_archway_rev_session", value: SESSION_A }],
+          line_items: [{ product_id: 1, price: "10.00", quantity: 1, total_discount: "0.00" }],
+          ...extra,
+        },
+        String(id),
+      );
+    const cancelled = payload(690, { cancelled_at: w.clock.now().toISOString() });
+    const voided = payload(691, { financial_status: "voided" });
+    expect(await attribution.recordOrder(tenant.id, cancelled)).toEqual({ recorded: false });
+    expect(await attribution.recordOrder(tenant.id, voided)).toEqual({ recorded: false });
+    expect(await attributedOrders(tenant.id)).toEqual([]);
+    expect(await attribution.recordOrder(tenant.id, payload(692))).toEqual({ recorded: true });
+  });
+
   it("counts an order delivered twice once", async () => {
     const tenant = await w.tenant();
     await engage(attribution, tenant.id, SESSION_A, [["filter_used", "1"]]);
@@ -649,6 +673,40 @@ describe("rollups and summary", () => {
     expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
     expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 0 });
     expect(await attribution.summary(tenant.id, 7)).toEqual(before);
+  });
+
+  it("still rolls up today after a cancelled order recounts yesterday", async () => {
+    w.clock.set("2026-12-10T12:00:00.000Z");
+    const tenant = await w.tenant();
+    await engage(attribution, tenant.id, SESSION_A, [["filter_used", "1"]]);
+    await attribution.recordOrder(
+      tenant.id,
+      order(901, [{ product: "1", price: "10.00" }], { session: SESSION_A }),
+    );
+    expect(await attribution.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 1 });
+
+    // Today: engagement and an order that no refresh has read yet.
+    w.clock.advance(DAY);
+    await engage(attribution, tenant.id, SESSION_B, [["filter_used", "1"]]);
+    await attribution.recordOrder(
+      tenant.id,
+      order(902, [{ product: "1", price: "7.00" }], { session: SESSION_B }),
+    );
+    // An hour later yesterday's order is cancelled, and its recount stamps yesterday's rollup.
+    w.clock.advance(60 * MINUTE);
+    expect(await attribution.removeOrders(tenant.id, ["901"])).toEqual({ removed: 1 });
+
+    expect(await attribution.summary(tenant.id, 1)).toMatchObject({
+      from: "2026-12-11",
+      interactingSessions: 1,
+      influencedOrders: 1,
+      influencedRevenueCents: 700,
+    });
+    expect(await attribution.summary(tenant.id, 2)).toMatchObject({
+      interactingSessions: 2,
+      influencedOrders: 1,
+      influencedRevenueCents: 700,
+    });
   });
 
   it("refuses a range that is not 1 to 90 whole days", async () => {
@@ -897,5 +955,128 @@ describe("the Shopify shell bridge order hook", () => {
     expect(redacted.status).toBe(200);
     expect((await attributedOrders(tenantId)).map((row) => row.order_id)).toEqual(["5002"]);
     expect(await rollupOrders()).toEqual([1]);
+  });
+});
+
+describe("tenant lifecycle", () => {
+  async function rollupRows(tenantId: string) {
+    const { rows } = await w.pool.query<{
+      day: string;
+      interacting_sessions: number;
+      influenced_orders: number;
+      refreshed_at: Date;
+    }>(
+      `select day::text as day, interacting_sessions, influenced_orders, refreshed_at
+       from review_attribution_daily_rollup where tenant_id = $1 order by day`,
+      [tenantId],
+    );
+    return rows;
+  }
+
+  async function snapshot(tenantId: string) {
+    return {
+      engagement: await engagementRows(tenantId),
+      orders: await attributedOrders(tenantId),
+      rollups: await rollupRows(tenantId),
+    };
+  }
+
+  const ordersByDay = async (tenantId: string) =>
+    (await rollupRows(tenantId)).map((row) => [row.day, row.influenced_orders]);
+
+  const setLifecycle = (tenantId: string, state: "uninstalled" | "redacting") =>
+    w.pool.query(
+      state === "uninstalled"
+        ? "update tenant set uninstalled_at = $2 where id = $1"
+        : "update tenant set uninstalled_at = $2, redact_requested_at = $2 where id = $1",
+      [tenantId, w.clock.now()],
+    );
+
+  for (const lifecycle of ["uninstalled", "redacting"] as const) {
+    it(`writes nothing and forwards no event for a ${lifecycle} tenant`, async () => {
+      w.clock.set("2026-12-10T12:00:00.000Z");
+      const tenant = await w.tenant();
+      const events: ArchwayCanonicalEvent[] = [];
+      const recording = createAttributionService({
+        pool: w.pool,
+        clock: w.clock,
+        sessionHashKey: KEY,
+        onEvent: (event) => {
+          events.push(event);
+        },
+      });
+      await engage(recording, tenant.id, SESSION_A, [["filter_used", "1"]]);
+      await recording.recordOrder(
+        tenant.id,
+        order(910, [{ product: "1", price: "10.00" }], { session: SESSION_A }),
+      );
+      await recording.refreshDailyRollups(tenant.id);
+      const before = await snapshot(tenant.id);
+      expect(before.orders).toHaveLength(1);
+      expect(events).toHaveLength(1);
+
+      await setLifecycle(tenant.id, lifecycle);
+      w.clock.advance(MINUTE);
+      await engage(recording, tenant.id, SESSION_B, [["review_clicked", "1"]]);
+      expect(
+        await recording.recordOrder(
+          tenant.id,
+          order(911, [{ product: "1", price: "5.00" }], { session: SESSION_A }),
+        ),
+      ).toEqual({ recorded: false });
+      expect(await recording.removeOrders(tenant.id, ["910"])).toEqual({ removed: 0 });
+      expect(await recording.refreshDailyRollups(tenant.id)).toEqual({ refreshedDays: 0 });
+      w.clock.advance(91 * DAY);
+      expect(await recording.purgeExpired(tenant.id)).toEqual({
+        engagementRows: 0,
+        attributedOrders: 0,
+      });
+      expect(events).toHaveLength(1);
+      expect(await snapshot(tenant.id)).toEqual(before);
+    });
+  }
+
+  /** Engagement on day 1, an order on day 2, and both days rolled up. */
+  async function twoDays() {
+    w.clock.set("2026-12-10T12:00:00.000Z");
+    const tenant = await w.tenant();
+    await engage(attribution, tenant.id, SESSION_A, [["filter_used", "1"]]);
+    w.clock.advance(DAY);
+    await attribution.recordOrder(
+      tenant.id,
+      order(920, [{ product: "1", price: "10.00" }], { session: SESSION_A }),
+    );
+    await attribution.refreshDailyRollups(tenant.id);
+    expect(await ordersByDay(tenant.id)).toEqual([
+      ["2026-12-10", 0],
+      ["2026-12-11", 1],
+    ]);
+    return tenant;
+  }
+
+  const erase = (tenantId: string, orderIds: readonly string[]) =>
+    withTenantTransaction(w.pool, tenantId, (db) =>
+      eraseReviewAttribution(db, tenantId, orderIds, w.clock.now()),
+    );
+
+  it("erases a redacted customer's orders for an uninstalled tenant", async () => {
+    const tenant = await twoDays();
+    await setLifecycle(tenant.id, "uninstalled");
+    await erase(tenant.id, ["920"]);
+    expect(await attributedOrders(tenant.id)).toEqual([]);
+    expect(await ordersByDay(tenant.id)).toEqual([
+      ["2026-12-10", 0],
+      ["2026-12-11", 0],
+    ]);
+  });
+
+  it("writes no rollup row of zeros while the tenant is being redacted", async () => {
+    const tenant = await twoDays();
+    await setLifecycle(tenant.id, "redacting");
+    await erase(tenant.id, ["920"]);
+    expect(await attributedOrders(tenant.id)).toEqual([]);
+    // Day 1 keeps its engagement. Day 2 had only the erased order, so its row is gone.
+    const rows = await rollupRows(tenant.id);
+    expect(rows.map((row) => [row.day, row.interacting_sessions])).toEqual([["2026-12-10", 1]]);
   });
 });

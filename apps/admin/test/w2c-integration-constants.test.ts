@@ -73,6 +73,11 @@ const CASES: readonly (readonly [IntegrationKind, Record<string, unknown>])[] = 
   ["archway_helpdesk", { triggerOn: "all_published", endpointUrl: "https://u:p@help.example.com" }],
   ["archway_helpdesk", { triggerOn: "all_published", endpointUrl: "https://127.0.0.1/t" }],
   ["archway_helpdesk", { triggerOn: "all_published", endpointUrl: "https://help.example.com/#x" }],
+  [
+    "archway_helpdesk",
+    { triggerOn: "all_published", endpointUrl: "https://help.example.com/t?token=abc" },
+  ],
+  ["archway_helpdesk", { triggerOn: "all_published", endpointUrl: "https://help.example.com/t?" }],
   ["archway_helpdesk", { triggerOn: "sometimes", endpointUrl: "https://help.example.com/t" }],
   ["gorgias", { triggerOn: "low_rating_published", account: "acme", apiUserEmail: "a@acme.com" }],
   [
@@ -86,6 +91,7 @@ const CASES: readonly (readonly [IntegrationKind, Record<string, unknown>])[] = 
   ["loyalty", { provider: "smile", endpointUrl: "https://points.example.com/award" }],
   ["loyalty", { provider: "points4u", endpointUrl: "https://points.example.com/award" }],
   ["loyalty", { provider: "custom", endpointUrl: "" }],
+  ["loyalty", { provider: "smile", endpointUrl: "https://points.example.com/award?sig=1" }],
 ];
 
 describe("W2-C Studio settings validation matches the server", () => {

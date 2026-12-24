@@ -2,18 +2,27 @@
 // Until the first load succeeds the shadow root holds only a <slot>, so the server-rendered light
 // DOM stays visible (no layout shift, still indexable). Every query change bumps `seq`, resets the
 // list and fetches page 1; a response for an old `seq` is dropped. Load more appends.
+//
+// Wave 2: the hub speaks the shopper's locale (`locale` attribute, else the page's <html lang>).
+// It sets `lang`, and `dir="rtl"` for Arabic and Hebrew, and asks the API for disclosed machine
+// translations into that locale unless `translate="false"`. AI topic chips filter the list.
+// Engagement beacons (`telemetry="false"` turns them off) go to `POST /v1/:pk/telemetry`.
 
 import {
   buildProductQaJsonLd,
   buildProductReviewsJsonLd,
+  createReviewsTelemetry,
   serializeSafeJsonLd,
+  writeCartSessionAttribute,
+  type ReviewsTelemetry,
+  type ReviewsTelemetryEventType,
   type WidgetReviewItem,
 } from "../index.ts";
 import { searchable, type ReviewsApi } from "./api.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
 import { SUMMARY_CSS, appendNew, bar, cardActions, ratingHead } from "./all-reviews.ts";
 import { CARD_CSS, mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
-import { h, icon, ICONS, plural } from "./dom.ts";
+import { activeIn, h, icon, ICONS, langDir, languageTag, plural } from "./dom.ts";
 import { openLightbox } from "./lightbox.ts";
 import { buildQa, QA_CSS } from "./qa.ts";
 import {
@@ -32,8 +41,9 @@ import {
   type Review,
   type ReviewQuery,
   type Sort,
+  type Topic,
 } from "./types.ts";
-import { FORM_CSS, activeIn, openWriteReview } from "./write-review.ts";
+import { withForms } from "./lazy-forms.ts";
 
 export const REVIEWS_TAG = "archway-reviews";
 
@@ -55,6 +65,7 @@ interface HubState {
   questions: Question[];
   rollup: GroupRollup | null;
   mediaStrip: MediaItem[];
+  topics: Topic[];
 }
 
 const initial = (): HubState => ({
@@ -72,6 +83,7 @@ const initial = (): HubState => ({
   questions: [],
   rollup: null,
   mediaStrip: [],
+  topics: [],
 });
 
 const CLEARED = {
@@ -80,10 +92,16 @@ const CLEARED = {
   verifiedOnly: false,
   search: "",
   attribute: null,
+  topic: null,
 } as const;
 
 const isFiltered = (q: ReviewQuery): boolean =>
-  q.rating !== null || q.withMedia || q.verifiedOnly || q.search !== "" || !!q.attribute;
+  q.rating !== null ||
+  q.withMedia ||
+  q.verifiedOnly ||
+  q.search !== "" ||
+  !!q.attribute ||
+  !!q.topic;
 
 const SEARCH_HINT = "Enter at least 2 characters to search";
 
@@ -108,6 +126,8 @@ const CSS = `
 .ar-strip{display:flex;gap:.5rem;overflow-x:auto;padding-bottom:.3rem;scroll-snap-type:x proximity}
 .ar-strip .ar-thumb{flex:none;width:96px;height:96px;scroll-snap-align:start}
 .ar-tools{display:grid;gap:.6rem}
+.ar-in{width:100%;min-height:40px;padding:.5rem .7rem;border:1px solid var(--_border);border-radius:calc(var(--_radius) - 2px);background:var(--_bg)}
+.ar-hint{font-size:.82rem}
 .ar-hint:empty{position:absolute}
 .ar-row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
 .ar-row .ar-in{flex:1 1 200px;width:auto}
@@ -125,6 +145,7 @@ type Ui = {
   sum: HTMLElement;
   attrs: HTMLElement;
   chips: HTMLElement;
+  topics: HTMLElement;
   tabs: HTMLElement;
   status: HTMLElement;
   list: HTMLElement;
@@ -156,6 +177,12 @@ const chip = (label: string, pressed: boolean, k: string, onClick: () => void) =
     label,
   );
 
+/** One tracker per API origin and key, so every hub on a page shares the session token. */
+const trackers = new Map<
+  string,
+  { readonly fetchImpl: typeof fetch | undefined; readonly tracker: ReviewsTelemetry }
+>();
+
 const removable = (label: string, aria: string, k: string, onClick: () => void) =>
   h(
     "button",
@@ -167,7 +194,7 @@ const removable = (label: string, aria: string, k: string, onClick: () => void) 
 export class ArchwayReviews extends ArchwayElement {
   static observedAttributes = ["product-id", "public-key", "api-origin"];
 
-  protected readonly css = CARD_CSS + FORM_CSS + QA_CSS + SUMMARY_CSS + CSS;
+  protected readonly css = CARD_CSS + QA_CSS + SUMMARY_CSS + CSS;
   #s: HubState = initial();
   #seq = 0;
   #started = false;
@@ -175,6 +202,7 @@ export class ArchwayReviews extends ArchwayElement {
   #timer: ReturnType<typeof setTimeout> | undefined;
   readonly #cards = new Map<string, HTMLElement>();
   #closeWrite: ((restoreFocus?: boolean) => void) | null = null;
+  #carted = false;
 
   connectedCallback(): void {
     this.#started = true;
@@ -210,6 +238,41 @@ export class ArchwayReviews extends ArchwayElement {
     return this.#s.phase === "ready" ? this.#s.config.pageSize : DEFAULT_DISPLAY.pageSize;
   }
 
+  /** The shopper's locale: the `locale` attribute, else the page language. */
+  get #locale(): string | null {
+    return languageTag(this.getAttribute("locale") || this.ownerDocument.documentElement.lang);
+  }
+
+  get #translateTo(): string | null {
+    return this.#on("translate") ? this.#locale : null;
+  }
+
+  /** Best effort and never throws. The first interaction also tags the Shopify cart. */
+  #track(type: ReviewsTelemetryEventType, extra?: { reviewId?: string; topic?: string }): void {
+    const api = this.api;
+    const id = this.#productId;
+    if (!api || !id || !this.#on("telemetry")) return;
+    try {
+      const { apiOrigin, publicKey, fetchImpl } = api.config;
+      const key = `${apiOrigin} ${publicKey}`;
+      let entry = trackers.get(key);
+      if (!entry || entry.fetchImpl !== fetchImpl) {
+        // A custom fetch (a headless storefront, a test) carries the beacons too.
+        const custom = fetchImpl ? { fetchImpl, sendBeacon: undefined } : {};
+        entry = { fetchImpl, tracker: createReviewsTelemetry({ apiOrigin, publicKey, ...custom }) };
+        trackers.set(key, entry);
+      }
+      const { tracker } = entry;
+      tracker.track(type, id, extra);
+      if (type !== "widget_viewed" && !this.#carted && "Shopify" in window) {
+        this.#carted = true;
+        void writeCartSessionAttribute({ sessionToken: tracker.sessionToken });
+      }
+    } catch {
+      // Beacons never get in the shopper's way.
+    }
+  }
+
   #set(patch: Partial<HubState>, focus?: string): void {
     this.#s = { ...this.#s, ...patch };
     this.#render(focus);
@@ -231,21 +294,24 @@ export class ArchwayReviews extends ArchwayElement {
     const id = this.#productId;
     if (!api || !id) return;
     try {
-      const [page, aiSummary, attributes, questions, rollup, mediaStrip] = await Promise.all([
-        api.productReviews(id, { query: DEFAULT_QUERY, limit: this.#limit() }),
-        optional(this.#on("show-ai-summary"), () => api.aiSummary(id), null),
-        optional(this.#on("show-attributes"), () => api.attributes(id), []),
-        optional(this.#on("show-qa"), () => api.questions(id), []),
-        optional(this.#on("show-group"), () => api.groupRollup(id), null),
-        optional(
-          this.#on("show-media-strip"),
-          () =>
-            api
-              .productReviews(id, { query: { ...DEFAULT_QUERY, withMedia: true }, limit: 20 })
-              .then((p) => mediaItems(p.reviews)),
-          [] as MediaItem[],
-        ),
-      ]);
+      const translateTo = this.#translateTo;
+      const [page, aiSummary, attributes, questions, rollup, mediaStrip, topics] =
+        await Promise.all([
+          api.productReviews(id, { query: DEFAULT_QUERY, limit: this.#limit(), translateTo }),
+          optional(this.#on("show-ai-summary"), () => api.aiSummary(id), null),
+          optional(this.#on("show-attributes"), () => api.attributes(id), []),
+          optional(this.#on("show-qa"), () => api.questions(id), []),
+          optional(this.#on("show-group"), () => api.groupRollup(id), null),
+          optional(
+            this.#on("show-media-strip"),
+            () =>
+              api
+                .productReviews(id, { query: { ...DEFAULT_QUERY, withMedia: true }, limit: 20 })
+                .then((p) => mediaItems(p.reviews)),
+            [] as MediaItem[],
+          ),
+          optional(this.#on("show-topics"), () => api.topics(id), [] as Topic[]),
+        ]);
       if (seq !== this.#seq) return;
       this.#s = {
         ...this.#s,
@@ -260,10 +326,12 @@ export class ArchwayReviews extends ArchwayElement {
         questions,
         rollup: rollup && rollup.groupKeys.length > 0 ? rollup : null,
         mediaStrip,
+        topics,
       };
       this.#ui = this.#shell(api, id);
       this.#render();
       this.#syncJsonLd(id);
+      this.#track("widget_viewed");
     } catch {
       if (seq === this.#seq) this.#s = { ...this.#s, phase: "error" };
     }
@@ -281,6 +349,7 @@ export class ArchwayReviews extends ArchwayElement {
         query,
         limit: this.#limit(),
         cursor: more ? nextCursor : null,
+        translateTo: this.#translateTo,
       });
       if (seq !== this.#seq) return;
       this.#set({
@@ -299,6 +368,7 @@ export class ArchwayReviews extends ArchwayElement {
     this.#cards.clear();
     this.#set({ query, reviews: [], nextCursor: null }, focus);
     this.emit("filter-change", query);
+    this.#track("filter_used", query.topic ? { topic: query.topic } : undefined);
     void this.#fetchList(false);
   }
 
@@ -350,20 +420,40 @@ export class ArchwayReviews extends ArchwayElement {
           "Write a review",
         )
       : null;
-    write?.addEventListener("click", () => {
-      if (this.root.querySelector(".ar-ov")) return;
-      this.#closeWrite = openWriteReview({
-        api,
-        productId: id,
-        productName: this.getAttribute("product-name"),
-        shape: starShape(this),
-        host: this.root,
-        opener: write,
-        onSubmitted: (detail) => this.emit("review-submitted", detail),
-      });
-    });
     const status = h("p", { class: "ar-muted", "aria-live": "polite" });
-    const list = h("div", { class: "ar-list", part: "list" });
+    // The storefront script loads the form on the first click (see lazy-forms.ts).
+    write?.addEventListener("click", () => {
+      if (this.root.querySelector(".ar-ov") || write.getAttribute("aria-busy")) return;
+      const ui = this.#ui;
+      write.setAttribute("aria-busy", "true");
+      withForms(
+        (forms) => {
+          write.removeAttribute("aria-busy");
+          if (ui !== this.#ui || this.root.querySelector(".ar-ov")) return;
+          this.#closeWrite = forms.openWriteReview({
+            api,
+            productId: id,
+            productName: this.getAttribute("product-name"),
+            shape: starShape(this),
+            host: this.root,
+            opener: write,
+            onSubmitted: (detail) => this.emit("review-submitted", detail),
+          });
+        },
+        () => {
+          write.removeAttribute("aria-busy");
+          status.textContent = "The review form could not load. Try again.";
+        },
+      );
+    });
+    const list = h("div", {
+      class: "ar-list",
+      part: "list",
+      onClick: (event) => {
+        const card = (event.target as Element).closest?.("[part=review-card]");
+        if (card) this.#track("review_clicked", { reviewId: card.id.slice(7) });
+      },
+    });
     const more = moreButton("Show more reviews", false, () => void this.#fetchList(true));
     const reviewsPanel = h(
       "div",
@@ -393,10 +483,22 @@ export class ArchwayReviews extends ArchwayElement {
     const sum = h("div", { class: "ar-tools" });
     const attrs = h("div", { class: "ar-attrs", part: "attributes" });
     const tabs = h("div", { class: "ar-tabs", role: "tablist", part: "tabs" });
+    const topics = h("div", {
+      class: "ar-chips",
+      role: "group",
+      part: "topics",
+      "aria-label": "Filter by AI-suggested topic",
+    });
+    const locale = this.#locale;
     this.mount(
       h(
         "div",
-        { class: "ar-hub", role: "region", "aria-label": "Customer reviews" },
+        {
+          class: "ar-hub",
+          role: "region",
+          "aria-label": "Customer reviews",
+          ...(locale ? langDir(locale) : {}),
+        },
         sum,
         this.#aiCard(),
         this.#on("show-attributes") ? attrs : null,
@@ -407,6 +509,7 @@ export class ArchwayReviews extends ArchwayElement {
           h("div", { class: "ar-row" }, search, sort, write),
           hint,
           h("div", { class: "ar-row" }, chips),
+          this.#s.topics.length ? h("div", { class: "ar-row" }, topics) : null,
         ),
         tabs,
         reviewsPanel,
@@ -417,6 +520,7 @@ export class ArchwayReviews extends ArchwayElement {
       sum,
       attrs,
       chips,
+      topics,
       tabs,
       status,
       list,
@@ -467,9 +571,10 @@ export class ArchwayReviews extends ArchwayElement {
         "aria-label": "Customer photos and videos",
       },
       mediaStrip.map((item, index) =>
-        mediaThumb(item.media, `${index + 1} of ${mediaStrip.length}`, () =>
-          openLightbox(mediaStrip, index, { showVerified: config.showVerifiedBadge, shape }),
-        ),
+        mediaThumb(item.media, `${index + 1} of ${mediaStrip.length}`, () => {
+          this.#track("media_opened", { reviewId: item.review.id });
+          openLightbox(mediaStrip, index, { showVerified: config.showVerifiedBadge, shape });
+        }),
       ),
     );
   }
@@ -489,6 +594,7 @@ export class ArchwayReviews extends ArchwayElement {
     ui.sum.replaceChildren(...this.#summaryNodes());
     ui.attrs.replaceChildren(...this.#attrNodes());
     ui.chips.replaceChildren(...this.#chipNodes());
+    ui.topics.replaceChildren(...this.#topicNodes());
     ui.tabs.replaceChildren(...this.#tabNodes());
     ui.sort.value = query.sort;
     ui.reviewsPanel.hidden = tab !== "reviews";
@@ -499,8 +605,15 @@ export class ArchwayReviews extends ArchwayElement {
     const api = this.api;
     const shape = starShape(this);
     const { config } = this.#s;
-    const actions =
+    const wired =
       api && cardActions(api, () => this.#s.reviews, config, shape, { vote: true, report: true });
+    const actions = wired && {
+      ...wired,
+      openMedia: (review: Review, index: number) => {
+        this.#track("media_opened", { reviewId: review.id });
+        wired.openMedia?.(review, index);
+      },
+    };
     for (const review of reviews) {
       let card = this.#cards.get(review.id);
       if (!card) {
@@ -664,6 +777,25 @@ export class ArchwayReviews extends ArchwayElement {
     ].filter((n) => n !== null);
   }
 
+  #topicNodes(): Node[] {
+    const active = this.#s.query.topic;
+    if (this.#s.topics.length === 0) return [];
+    // The labels are machine-written, so they say so, like the AI summary.
+    return [
+      h("span", { class: "ar-muted" }, "AI-suggested topics:"),
+      ...this.#s.topics.map((t) =>
+        chip(t.label, active === t.slug, `tp:${t.slug}`, () =>
+          this.#setQuery({ topic: this.#s.query.topic === t.slug ? null : t.slug }, `tp:${t.slug}`),
+        ),
+      ),
+    ];
+  }
+
+  #tab(tab: HubState["tab"]): void {
+    if (tab === "qa" && this.#s.tab !== "qa") this.#track("qa_viewed");
+    this.#set({ tab }, `t-${tab}`);
+  }
+
   #tabNodes(): Node[] {
     const defs: [HubState["tab"], string][] = [["reviews", `Reviews (${this.#s.summary.count})`]];
     if (this.#on("show-qa")) defs.push(["qa", `Questions & Answers (${this.#s.questions.length})`]);
@@ -679,14 +811,14 @@ export class ArchwayReviews extends ArchwayElement {
           "aria-controls": `ar-panel-${id}`,
           tabindex: this.#s.tab === id ? "0" : "-1",
           "data-k": `t-${id}`,
-          onClick: () => this.#set({ tab: id }, `t-${id}`),
+          onClick: () => this.#tab(id),
           onKeydown: (event) => {
             const key = (event as KeyboardEvent).key;
             if (key !== "ArrowLeft" && key !== "ArrowRight") return;
             event.preventDefault();
             const at = defs.findIndex(([d]) => d === id);
             const next = defs[(at + (key === "ArrowRight" ? 1 : -1) + defs.length) % defs.length];
-            if (next) this.#set({ tab: next[0] }, `t-${next[0]}`);
+            if (next) this.#tab(next[0]);
           },
         },
         label,
@@ -714,9 +846,11 @@ export class ArchwayReviews extends ArchwayElement {
     const name = this.getAttribute("product-name")?.trim();
     const url = this.getAttribute("product-url")?.trim();
     if (name && url && config.richSnippetsProductJsonLd && summary.count > 0) {
-      const items: WidgetReviewItem[] = reviews.map((r) => ({
+      // Structured data carries the reviewer's own words, never a machine translation.
+      const items: WidgetReviewItem[] = reviews.map(({ translation, ...r }) => ({
         ...r,
-        language: null,
+        ...(translation ? { title: translation.title, body: translation.body } : {}),
+        language: translation?.from ?? null,
         media: r.media.map((m) => ({ ...m })),
       }));
       add(

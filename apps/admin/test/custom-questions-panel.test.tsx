@@ -6,7 +6,7 @@ import {
   type ReviewsAdminClient,
   ReviewsAdminApiError,
 } from "../src/client.ts";
-import { STUDIO_ROUTES } from "../src/studio/routes.ts";
+import { resolveStudioLocation, STUDIO_ROUTES } from "../src/studio/routes.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import {
   CustomQuestionsPanel,
@@ -523,10 +523,23 @@ describe("Custom questions in sample mode", () => {
   });
 });
 
-describe("Settings tabs", () => {
-  it("lists Custom questions after Moderation", () => {
-    const { tabs } = STUDIO_ROUTES.settings;
-    const at = tabs.findIndex((candidate) => candidate.id === "moderation");
-    expect(tabs[at + 1]).toEqual({ id: "questions", label: "Custom questions" });
+describe("Collect tabs", () => {
+  it("lists Custom questions last in Collect, and no longer in Settings", () => {
+    expect(STUDIO_ROUTES.collect.tabs.at(-1)).toEqual({
+      id: "questions",
+      label: "Custom questions",
+    });
+    expect(STUDIO_ROUTES.settings.tabs.some((tab) => tab.id === "questions")).toBe(false);
+  });
+
+  it("sends an old Settings link to the Custom questions tab in Collect", () => {
+    expect(resolveStudioLocation("/settings", "?tab=questions")).toMatchObject({
+      route: "collect",
+      tab: "questions",
+    });
+    expect(resolveStudioLocation("/questions")).toMatchObject({
+      route: "collect",
+      tab: "questions",
+    });
   });
 });

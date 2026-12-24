@@ -1,4 +1,4 @@
-import { deriveWorkspaceEmailHmac } from "@archwayai/sender-port";
+import { CaptureMailProvider, deriveWorkspaceEmailHmac } from "@archwayai/sender-port";
 import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { HELPDESK_FTC_REMINDER } from "../../src/domain/ecosystem-integrations.ts";
@@ -9,7 +9,10 @@ import {
   type IntegrationDeliveryService,
   type IntegrationEventInput,
 } from "../../src/service/integration-delivery.ts";
+import type { DeliveryHandler } from "../../src/service/integration-handlers.ts";
+import { klaviyoEventHandler } from "../../src/service/klaviyo-sync.ts";
 import type { PinnedHttpsRequest } from "../../src/service/pinned-https.ts";
+import { createRequestService } from "../../src/service/requests.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { upsertRequestOrder } from "../../src/store/requests.ts";
 import {
@@ -723,6 +726,223 @@ describe("W2-C integration delivery engine", () => {
         [tenantId],
       );
       expect(left).toHaveLength(0);
+    });
+  });
+
+  describe("lifecycle and erasure fencing", () => {
+    async function question(tenantId: string) {
+      const { rows: inserted } = await w.pool.query<{ id: string }>(
+        `insert into product_question (tenant_id, product_id, body, state, submitted_at)
+         values ($1, 'prod-1', 'Is it dishwasher safe?', 'pending', $2) returning id`,
+        [tenantId, w.clock.now()],
+      );
+      return inserted[0]!.id;
+    }
+    const asked = (questionId: string): IntegrationEventInput => ({
+      kind: "question.submitted",
+      questionId,
+      productId: "prod-1",
+      email: "asker@example.com",
+    });
+    const setUninstalled = (tenantId: string, at: Date | null) =>
+      w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [tenantId, at]);
+    async function connectorCount(tenantId: string) {
+      const { rowCount } = await w.pool.query(
+        "select 1 from integration_connector where tenant_id = $1",
+        [tenantId],
+      );
+      return rowCount;
+    }
+
+    /** The same engine, with the Klaviyo event handler wrapped so a test can act mid-dispatch. */
+    const serviceWith = (handler: DeliveryHandler) =>
+      createIntegrationDeliveryService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        senderHmacSecret: SENDER_SECRET,
+        resolveHostIps: async () => [PUBLIC_IP],
+        transportImpl: async (req) => {
+          sent.push(req);
+          return respond(req);
+        },
+        handlers: { "klaviyo.event": handler },
+      });
+
+    /** Starts a dispatch whose send hangs until `release` is called. */
+    async function hangingDispatch(tenantId: string) {
+      let release: () => void = () => {};
+      const hung = new Promise<{ status: number }>((resolve) => {
+        release = () => resolve({ status: 202 });
+      });
+      reset(() => hung);
+      const dispatching = svc.dispatchDue(tenantId);
+      while (sent.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+      return { dispatching, release };
+    }
+
+    it("seals no address and queues nothing for a question erased before the plan", async () => {
+      const tenantId = await w.tenant().then((t) => t.id);
+      await klaviyo(tenantId, false);
+      const questionId = await question(tenantId);
+      await w.pool.query(
+        "update product_question set state = 'erased', body = '[erased]' where id = $1",
+        [questionId],
+      );
+      expect(await svc.enqueueForEvent(tenantId, asked(questionId))).toEqual({ enqueued: 0 });
+      expect(await rows(tenantId)).toEqual([]);
+    });
+
+    it("queues nothing for a review erased before the plan", async () => {
+      const tenantId = await buyerTenant();
+      await klaviyo(tenantId, false);
+      const reviewId = await published(tenantId);
+      await w.core.eraseReview(tenantId, reviewId);
+      expect(
+        await svc.enqueueForEvent(tenantId, {
+          kind: "review.submitted",
+          reviewId,
+          productId: "prod-1",
+          verifiedBuyer: true,
+          incentiveDisclosed: false,
+        }),
+      ).toEqual({ enqueued: 0 });
+      expect(await rows(tenantId)).toEqual([]);
+    });
+
+    it("app/uninstalled stops queued rows and drops the sealed address", async () => {
+      const tenantId = await w.tenant().then((t) => t.id);
+      await klaviyo(tenantId, false);
+      await svc.enqueueForEvent(tenantId, asked(await question(tenantId)));
+      expect((await rows(tenantId))[0]).toMatchObject({ status: "pending" });
+      expect((await rows(tenantId))[0]!.sealedEmail).not.toBeNull();
+      const requests = createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        mailProvider: new CaptureMailProvider(),
+        senderHmacSecret: "sender-hmac-secret-32bytes-test!",
+        appBaseUrl: "https://reviews.example.com",
+      });
+      await requests.handleAppUninstalled(tenantId);
+      expect(await rows(tenantId)).toEqual([
+        expect.objectContaining({
+          status: "skipped",
+          lastError: "tenant_uninstalled",
+          sealedEmail: null,
+        }),
+      ]);
+    });
+
+    it("never sends a row queued before an uninstall after a reinstall", async () => {
+      const tenantId = await buyerTenant();
+      await klaviyo(tenantId, false);
+      await svc.enqueueForEvent(tenantId, publishedEvent(await published(tenantId)));
+      await setUninstalled(tenantId, w.clock.now());
+      await setUninstalled(tenantId, null);
+      reset();
+      expect(await svc.dispatchDue(tenantId)).toMatchObject({ claimed: 0, delivered: 0 });
+      expect(sent).toHaveLength(0);
+      expect((await rows(tenantId))[0]).toMatchObject({
+        status: "skipped",
+        lastError: "tenant_lifecycle_changed",
+      });
+    });
+
+    it("the last check before the send refuses an uninstall that lands after the claim", async () => {
+      const tenantId = await buyerTenant();
+      await klaviyo(tenantId, false);
+      await svc.enqueueForEvent(tenantId, publishedEvent(await published(tenantId)));
+      const racing = serviceWith(async (ctx) => {
+        const prepared = await klaviyoEventHandler(ctx);
+        await setUninstalled(tenantId, w.clock.now());
+        return prepared;
+      });
+      reset();
+      expect(await racing.dispatchDue(tenantId)).toMatchObject({ claimed: 1, delivered: 0 });
+      expect(sent).toHaveLength(0);
+      expect((await rows(tenantId))[0]).toMatchObject({
+        status: "skipped",
+        lastError: "tenant_lifecycle_changed",
+      });
+    });
+
+    it("the last check before the send refuses an erasure that lands after the claim", async () => {
+      const tenantId = await buyerTenant();
+      await klaviyo(tenantId, false);
+      const reviewId = await published(tenantId);
+      await svc.enqueueForEvent(tenantId, publishedEvent(reviewId));
+      const racing = serviceWith(async (ctx) => {
+        const prepared = await klaviyoEventHandler(ctx);
+        await w.core.eraseReview(tenantId, reviewId);
+        return prepared;
+      });
+      reset();
+      expect(await racing.dispatchDue(tenantId)).toMatchObject({ claimed: 1, delivered: 0 });
+      expect(sent).toHaveLength(0);
+      expect((await rows(tenantId))[0]).toMatchObject({
+        status: "skipped",
+        lastError: "erased",
+        payload: {},
+      });
+    });
+
+    it("finalizeErasure waits while a send about the review is in flight", async () => {
+      const tenantId = await buyerTenant();
+      await klaviyo(tenantId, false);
+      const reviewId = await published(tenantId);
+      await svc.enqueueForEvent(tenantId, publishedEvent(reviewId));
+      const { dispatching, release } = await hangingDispatch(tenantId);
+
+      await w.core.eraseReview(tenantId, reviewId);
+      const open = await w.core.outbox(tenantId, { open: true });
+      await w.core.markOutboxDone(
+        tenantId,
+        open.map((job) => job.id),
+      );
+      await expect(w.core.finalizeErasure(tenantId, reviewId)).rejects.toMatchObject({
+        code: "erasure_jobs_pending",
+      });
+
+      release();
+      await dispatching;
+      await w.core.finalizeErasure(tenantId, reviewId);
+      expect(await rows(tenantId)).toEqual([
+        expect.objectContaining({ status: "skipped", lastError: "erased", payload: {} }),
+      ]);
+    });
+
+    it("shop/redact keeps the connectors while a send is in flight, then deletes them", async () => {
+      const tenantId = await w.tenant().then((t) => t.id);
+      await klaviyo(tenantId, false);
+      await svc.enqueueForEvent(tenantId, asked(await question(tenantId)));
+      const { dispatching, release } = await hangingDispatch(tenantId);
+
+      await setUninstalled(tenantId, w.clock.now());
+      expect(await w.core.requestTenantRedaction(tenantId)).toBe(true);
+      expect(await w.core.processTenantRedaction(tenantId)).toMatchObject({ completed: false });
+      expect(await connectorCount(tenantId)).toBe(1);
+
+      release();
+      await dispatching;
+      await w.core.processTenantRedaction(tenantId);
+      expect(await connectorCount(tenantId)).toBe(0);
+    });
+
+    it("testConnection and deleteConnector refuse an uninstalled tenant", async () => {
+      const tenantId = await w.tenant().then((t) => t.id);
+      await klaviyo(tenantId);
+      await setUninstalled(tenantId, w.clock.now());
+      reset();
+      await expect(svc.testConnection(tenantId, "klaviyo", lead)).rejects.toMatchObject({
+        code: "illegal_transition",
+      });
+      expect(sent).toHaveLength(0);
+      await expect(svc.deleteConnector(tenantId, "klaviyo", lead)).rejects.toMatchObject({
+        code: "illegal_transition",
+      });
+      expect(await connectorCount(tenantId)).toBe(1);
     });
   });
 

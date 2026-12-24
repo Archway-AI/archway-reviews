@@ -136,7 +136,7 @@ const SFTP_FIELDS = [
 const SFTP_USERNAME = /^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/;
 const SFTP_REMOTE_PATH = /^\/[A-Za-z0-9._/-]{0,255}$/;
 const SFTP_FINGERPRINT = /^SHA256:[A-Za-z0-9+/]{43}$/;
-const SFTP_KEY_TYPES = [
+export const SFTP_KEY_TYPES = [
   "ssh-ed25519",
   "ecdsa-sha2-nistp256",
   "ecdsa-sha2-nistp384",

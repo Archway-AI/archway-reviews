@@ -63,27 +63,6 @@ export async function withTenantTransaction<T>(
 }
 
 /**
- * `withTenantTransaction` on a client the caller already holds, for work that keeps a session
- * (for example a session advisory lock) across several transactions.
- */
-export async function withTenantTransactionOn<T>(
-  db: Db,
-  tenantId: string,
-  fn: (db: Db) => Promise<T>,
-): Promise<T> {
-  await db.query("begin");
-  try {
-    await db.query("select set_config('app.tenant_id', $1, true)", [tenantId]);
-    const result = await fn(db);
-    await db.query("commit");
-    return result;
-  } catch (error) {
-    await db.query("rollback");
-    throw error;
-  }
-}
-
-/**
  * Runs a read-only tenant transaction under `REPEATABLE READ` isolation so multi-table reads see
  * one consistent MVCC snapshot without blocking behind writers holding exclusive locks.
  */

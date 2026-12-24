@@ -113,6 +113,7 @@ import {
 import { createReviewCore, type ReviewCore } from "../service/review-core.ts";
 import {
   SHADOW_RESOLVE_HOST_IPS,
+  createShadowAiProviders,
   createShadowCouponProvider,
   createShadowSinkMailProvider,
   createShadowSftpTransport,
@@ -818,9 +819,23 @@ export function composeReviewsApp(
         ...(adapters.aiFetch ? { fetchImpl: adapters.aiFetch } : {}),
       })
     : undefined;
-  const aiSummarizeProvider = adapters.aiSummarizeProvider ?? configuredAi?.summarizeProvider;
-  const aiDraftProvider = adapters.aiDraftProvider ?? configuredAi?.draftProvider;
-  const aiTranslateProvider = adapters.aiTranslateProvider ?? configuredAi?.translateProvider;
+  // Shadow mode never calls a model, configured or injected: each provider that would exist is
+  // swapped for one that records the call and fails as `ai_unavailable`.
+  const shadowAi = config.shadowMode
+    ? createShadowAiProviders({
+        ...(config.shadowSinkUrl ? { sinkUrl: config.shadowSinkUrl } : {}),
+        ...(adapters.shadowFetch ? { fetchImpl: adapters.shadowFetch } : {}),
+        ...(adapters.shadowLog ? { log: adapters.shadowLog } : {}),
+      })
+    : undefined;
+  const liveSummarize = adapters.aiSummarizeProvider ?? configuredAi?.summarizeProvider;
+  const liveDraft = adapters.aiDraftProvider ?? configuredAi?.draftProvider;
+  const liveTranslate = adapters.aiTranslateProvider ?? configuredAi?.translateProvider;
+  const aiSummarizeProvider =
+    liveSummarize && shadowAi ? shadowAi.summarizeProvider : liveSummarize;
+  const aiDraftProvider = liveDraft && shadowAi ? shadowAi.draftProvider : liveDraft;
+  const aiTranslateProvider =
+    liveTranslate && shadowAi ? shadowAi.translateProvider : liveTranslate;
   const aiProviders = {
     ...(aiSummarizeProvider ? { aiSummarizeProvider } : {}),
     ...(aiDraftProvider ? { aiDraftProvider } : {}),
@@ -2269,6 +2284,24 @@ async function checkDatabaseRole(pool: pg.Pool, config: RuntimeConfig, adapters:
   }
 }
 
+type WorkerSampling = NonNullable<ReviewsWorkerDeps["sampling"]> &
+  NonNullable<ReviewsWorkerDeps["samplingRetention"]>;
+
+/**
+ * Sampling work for the background worker. Invites need mail: without a provider the sender only
+ * captures, so no invite may be marked sent. Retention needs no mail, so the 90-day address scrub
+ * and the 365-day row deletion run for every tenant either way.
+ */
+export function samplingWorkerDeps(
+  sampling: WorkerSampling | undefined,
+  mailConfigured: boolean,
+): Pick<ReviewsWorkerDeps, "sampling" | "samplingRetention"> {
+  if (!sampling) return {};
+  return mailConfigured
+    ? { sampling, samplingRetention: sampling }
+    : { samplingRetention: sampling };
+}
+
 /**
  * Serves from this one process. As a `node:cluster` worker it trusts the primary's database role
  * check, asks the primary for per-IP rate decisions, and leaves the cluster once it has drained.
@@ -2305,8 +2338,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
           outboundWebhooks: deps.outboundWebhooks,
           ...(deps.integrations ? { integrationDeliveries: deps.integrations } : {}),
           incentives: deps.incentives,
-          // Without a mail provider the sender only captures, so no invite may be marked sent.
-          ...(mailConfigured && deps.sampling ? { sampling: deps.sampling } : {}),
+          ...samplingWorkerDeps(deps.sampling, mailConfigured),
           retailSyndicationDelivery: deps.retailSyndicationDelivery,
           ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
           ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),
@@ -2341,6 +2373,8 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       } finally {
         process.off("SIGINT", shutdown);
         process.off("SIGTERM", shutdown);
+        // Running background translations still save through the pool; queued ones are dropped.
+        await deps.translations?.stop();
         await pool.end();
         if (cluster.isWorker) cluster.worker?.disconnect();
       }

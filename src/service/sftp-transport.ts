@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sftpBlobKeyType } from "../domain/retail-syndication-input.ts";
+import { SFTP_KEY_TYPES, sftpBlobKeyType } from "../domain/retail-syndication-input.ts";
 
 /** The alias the temporary known_hosts file and `HostKeyAlias` agree on. */
 export const SFTP_HOST_KEY_ALIAS = "archway-sftp-target";
@@ -62,6 +63,10 @@ const defaultExecFile: SftpExecFile = (file, args, options) =>
 
 const SAFE_PATH = /^\/[A-Za-z0-9._/-]{0,255}$/;
 const SAFE_FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
+/** No leading `-` (an sftp option), no whitespace or control character, no `@` or `:`. */
+const SAFE_USERNAME = /^(?!-)[^\s\p{Cc}@:]+$/u;
+/** One base64 blob on one line. */
+const KEY_BLOB = /^[A-Za-z0-9+/]+={0,2}$/;
 const MAX_CONNECT_TIMEOUT_S = 60;
 
 const cleanFileNamePart = (value: string, max: number) =>
@@ -122,7 +127,9 @@ export function buildSftpArgs(input: SftpArgsInput): string[] {
     "-o",
     "StrictHostKeyChecking=yes",
     "-o",
-    `UserKnownHostsFile=${input.knownHostsPath}`,
+    // ssh splits this value on whitespace and expands `%` tokens, so the path is quoted and
+    // every `%` is doubled.
+    `UserKnownHostsFile=${quote(input.knownHostsPath.replace(/%/g, "%%"))}`,
     "-o",
     "GlobalKnownHostsFile=/dev/null",
     "-o",
@@ -153,6 +160,8 @@ export function buildSftpArgs(input: SftpArgsInput): string[] {
     `ConnectTimeout=${connectTimeoutS}`,
     "-o",
     "LogLevel=ERROR",
+    // Ends option parsing, so the destination can never be read as an option.
+    "--",
     `${input.username}@${destinationHost}`,
   ];
 }
@@ -187,13 +196,27 @@ export function createOpenSshSftpAdapter(
   const exec = options.execFileImpl ?? defaultExecFile;
   const sftpPath = options.sftpPath ?? "/usr/bin/sftp";
   return async (request) => {
+    // The adapter is the last boundary before argv and the batch file, so it checks every field
+    // itself rather than trusting the caller's validation.
     const remoteDir = request.remoteDir.replace(/\/+$/, "");
-    const [type, blob] = request.hostPublicKey.split(" ");
+    const keyParts = request.hostPublicKey.split(" ");
+    const [type, blob] = keyParts;
     if (
+      !SAFE_USERNAME.test(request.username) ||
+      request.pinnedIp.includes("%") ||
+      isIP(request.pinnedIp) === 0 ||
+      !Number.isInteger(request.port) ||
+      request.port < 1 ||
+      request.port > 65_535 ||
       (remoteDir !== "" && !SAFE_PATH.test(remoteDir)) ||
+      request.remoteDir.includes("//") ||
+      remoteDir.split("/").includes("..") ||
       !SAFE_FILE_NAME.test(request.fileName) ||
+      keyParts.length !== 2 ||
       type === undefined ||
-      blob === undefined
+      blob === undefined ||
+      !(SFTP_KEY_TYPES as readonly string[]).includes(type) ||
+      !KEY_BLOB.test(blob)
     ) {
       throw new SftpTransportError("sftp_failed");
     }

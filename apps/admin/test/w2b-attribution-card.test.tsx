@@ -49,13 +49,26 @@ async function showCard(client: Partial<ReviewsAdminClient>) {
   return view;
 }
 
-/** The text of the KPI tile with this label, or fail. */
-function tile(root: ParentNode, label: string): string {
+/** The KPI tile with this label, or fail. */
+function kpi(root: ParentNode, label: string): Element {
   const found = [...root.querySelectorAll("[data-kpi]")].find(
     (element) => element.querySelector("span")?.textContent === label,
   );
   if (!found) throw new Error(`No KPI tile labelled ${label}`);
-  return found.textContent ?? "";
+  return found;
+}
+
+/** The text of the KPI tile with this label, or fail. */
+function tile(root: ParentNode, label: string): string {
+  return kpi(root, label).textContent ?? "";
+}
+
+/** The tile shows the canonical unavailable mark, a plain `-`, and no em dash. */
+function expectUnavailable(root: ParentNode, label: string) {
+  const element = kpi(root, label);
+  expect(element.getAttribute("data-unavailable")).toBe("true");
+  expect(element.textContent).toContain("-");
+  expect(element.textContent).not.toContain("—");
 }
 
 const serving = (summary: AdminAttributionSummary) => ({
@@ -117,11 +130,16 @@ describe("AttributionCard", () => {
       }),
     );
 
-    expect(tile(container, "Influenced revenue")).toContain("—");
+    expectUnavailable(container, "Influenced revenue");
     expect(tile(container, "Influenced revenue")).toContain("No influenced orders yet");
-    expect(tile(container, "Influenced conversion rate")).toContain("—");
-    expect(tile(container, "Interaction rate")).toContain("—");
+    expectUnavailable(container, "Influenced conversion rate");
+    expect(tile(container, "Influenced conversion rate")).toContain(
+      "0 orders from 0 engaged sessions",
+    );
+    expectUnavailable(container, "Interaction rate");
+    expect(tile(container, "Interaction rate")).toContain("0 of 9 viewing sessions");
     expect(tile(container, "Influenced orders")).toContain("0");
+    expect(kpi(container, "Influenced orders").getAttribute("data-unavailable")).toBeNull();
     expect(container.textContent).not.toMatch(/(?<![\d.])0(\.0)?%/);
     expect(container.querySelector("ul")).toBeNull();
   });
@@ -139,7 +157,8 @@ describe("AttributionCard", () => {
       }),
     );
 
-    expect(tile(container, "Influenced revenue")).toContain("—");
+    expectUnavailable(container, "Influenced revenue");
+    expect(tile(container, "Influenced revenue")).toContain("Shown by currency below");
     const items = [...container.querySelectorAll("ul[aria-label] li")].map((li) => li.textContent);
     expect(items).toEqual(["USD: $1,000.00", "EUR: €500.50"]);
   });

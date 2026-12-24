@@ -18,6 +18,7 @@ import { isRecord } from "../domain/policy.ts";
 import { removeAttributedOrders } from "../store/attribution.ts";
 import type { Db } from "../store/db.ts";
 import type { OrderLineItemMeta } from "../store/requests.ts";
+import { lockTenantState } from "../store/tenants.ts";
 import type { AttributionService } from "./attribution.ts";
 
 const EXPERIMENT_ATTR_PREFIX = "archway_exp_";
@@ -300,28 +301,38 @@ export async function removeReviewAttribution(
 /**
  * Deletes the attributed rows of redacted orders inside the redaction's own transaction, and
  * recounts their rollup days. Not swallowed: a failure must fail the redaction so it retries.
+ * GDPR erasure runs for an uninstalled tenant too. For a tenant being redacted it writes no
+ * rollup row of zeros, so nothing is left behind once `shop/redact` has cleared the tenant.
  */
 export async function eraseReviewAttribution(
-  db: Pick<Db, "query">,
+  db: Db,
   tenantId: string,
   orderIds: readonly string[],
   now: Date,
 ): Promise<void> {
+  const state = await lockTenantState(db, tenantId);
+  if (state === undefined) return;
   await removeAttributedOrders(db, {
     tenantId,
     orderIds,
     refreshedAt: now,
     maxOrderAgeMs: MAX_ORDER_AGE_MS,
     skewMs: CLOCK_SKEW_MS,
+    skipEmptyDays: state === "redacting",
   });
 }
 
-/** What review attribution reads from an `orders/create` or `orders/paid` payload. */
+/**
+ * What review attribution reads from an `orders/create` or `orders/paid` payload. A cancelled or
+ * voided order has no lines, so it is never attributed, even when its delivery arrives after the
+ * `orders/cancelled` one.
+ */
 export function extractReviewAttributionInput(
   body: Record<string, unknown>,
   orderId: string,
 ): ReviewAttributionOrderInput {
   const currencyCode = orderCurrencyCode(body);
+  const cancelled = body.cancelled_at != null || body.financial_status === "voided";
   return {
     orderId,
     orderedAt: orderTimestamp(body),
@@ -329,7 +340,7 @@ export function extractReviewAttributionInput(
     cartToken: isCartToken(body.cart_token) ? body.cart_token : null,
     currencyCode,
     isTestOrder: body.test === true,
-    lines: attributionLines(body, currencyCode),
+    lines: cancelled ? [] : attributionLines(body, currencyCode),
   };
 }
 

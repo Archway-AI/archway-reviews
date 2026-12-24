@@ -8,8 +8,10 @@ import {
   createIncentiveService,
   createMemoryCouponProvider,
 } from "../../src/service/incentives.ts";
+import { samplingWorkerDeps } from "../../src/runtime/server.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createSamplingService, type SamplingService } from "../../src/service/sampling.ts";
+import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
@@ -34,7 +36,9 @@ afterAll(async () => {
   await w.close();
 });
 
-async function setup() {
+async function setup(
+  wrapCore: (core: World["core"], tenantId: string) => World["core"] = (core) => core,
+) {
   const { id: tenantId } = await w.tenant();
   const proposal = {
     schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
@@ -68,7 +72,7 @@ async function setup() {
     pool: w.pool,
     clock: w.clock,
     keyring,
-    core: w.core,
+    core: wrapCore(w.core, tenantId),
     sender: requests.sender,
     appBaseUrl: BASE_URL,
     senderHmacSecret: SENDER_SECRET,
@@ -292,6 +296,16 @@ describe("sampling submissions", () => {
     }
     expect(rows.map((r) => r.id).toSorted()).toEqual(created.toSorted());
 
+    // Both reviews wait for a decision, so the average stays empty until a person decides.
+    expect((await sampling.getCampaign(tenantId, campaign.id)).metrics).toMatchObject({
+      invited: 2,
+      submitted: 2,
+      completionRate: 1,
+      averageRating: null,
+    });
+    for (const [index, reviewId] of created.entries()) {
+      await w.decide(tenantId, reviewId, { action: "publish" }, lead, `s-pub-${index}`);
+    }
     const metrics = (await sampling.getCampaign(tenantId, campaign.id)).metrics;
     expect(metrics).toMatchObject({
       invited: 2,
@@ -300,6 +314,51 @@ describe("sampling submissions", () => {
       averageRating: 3,
       averageRatingUse: "display_only",
     });
+  });
+
+  it("averages only the published revision of published reviews (16 CFR 465.7)", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    await enrollAndShip(sampling, tenantId, campaign.id, [
+      "pub@example.com",
+      "rej@example.com",
+      "wait@example.com",
+    ]);
+    w.clock.advance(2 * DAY);
+    expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ invited: 3 });
+    const [publishToken, rejectToken, pendingToken] = mail.htmls.map(linkFrom) as [
+      string,
+      string,
+      string,
+    ];
+    const average = async () =>
+      (await sampling.getCampaign(tenantId, campaign.id)).metrics.averageRating;
+
+    const published = await sampling.submitSample(publishToken, {
+      rating: 4,
+      body: "Honest words about it.",
+    });
+    const rejected = await sampling.submitSample(rejectToken, {
+      rating: 1,
+      body: "Honest words, but off topic.",
+    });
+    await sampling.submitSample(pendingToken, { rating: 1, body: "Honest words, still waiting." });
+    expect(await average()).toBeNull();
+
+    await w.decide(tenantId, published.reviewId, { action: "publish" }, lead, "s-avg-pub");
+    await w.decide(
+      tenantId,
+      rejected.reviewId,
+      { action: "reject", reason: "unrelated", evidence: { kind: "span", quote: "Honest" } },
+      lead,
+      "s-avg-rej",
+    );
+    // The rejected review and the pending one never count.
+    expect(await average()).toBe(4);
+
+    // A pending revision of a published review does not move the average either.
+    await sampling.submitSample(publishToken, { rating: 1, body: "Changed my mind about it." });
+    expect(await average()).toBe(4);
   });
 
   it("revises the same review when the link is used twice", async () => {
@@ -381,6 +440,105 @@ describe("sampling submissions", () => {
     ]);
     expect(rows).toHaveLength(0);
   });
+});
+
+describe("sampling on a tenant that is not active", () => {
+  const makeInactive: Record<"uninstalled" | "redacting", (tenantId: string) => Promise<void>> = {
+    uninstalled: async (tenantId) => {
+      await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        tenantId,
+        w.clock.now(),
+      ]);
+    },
+    redacting: async (tenantId) => {
+      await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        tenantId,
+        w.clock.now(),
+      ]);
+      expect(await w.core.requestTenantRedaction(tenantId)).toBe(true);
+    },
+  };
+
+  it("mails nothing when the tenant uninstalls between the claim and the send", async () => {
+    let uninstallOnExport = false;
+    // `exportProfile` runs after the claim and before the first send: the uninstall lands there.
+    const { tenantId, sampling, mail } = await setup(
+      (core, id) =>
+        new Proxy(core, {
+          get(target, prop, receiver) {
+            if (prop !== "exportProfile") return Reflect.get(target, prop, receiver);
+            return async (t: string) => {
+              if (uninstallOnExport) await makeInactive.uninstalled(id);
+              return target.exportProfile(t);
+            };
+          },
+        }),
+    );
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    await enrollAndShip(sampling, tenantId, campaign.id, ["late@example.com", "later@example.com"]);
+    w.clock.advance(2 * DAY);
+    uninstallOnExport = true;
+    expect(await sampling.dispatchDueInvites(tenantId)).toEqual({
+      claimed: 2,
+      invited: 0,
+      failed: 0,
+      suppressed: 0,
+    });
+    expect(mail.sent).toHaveLength(0);
+  });
+
+  it.each(["uninstalled", "redacting"] as const)(
+    "refuses every campaign change and the sample link when the tenant is %s",
+    async (state) => {
+      const { tenantId, sampling, mail } = await setup();
+      const draft = await sampling.createCampaign(tenantId, {
+        name: "Draft",
+        productIds: ["prod-s"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const campaign = await activeCampaign(sampling, tenantId, 1);
+      const [row] = await enrollAndShip(sampling, tenantId, campaign.id, ["gone@example.com"]);
+      w.clock.advance(2 * DAY);
+      expect(await sampling.dispatchDueInvites(tenantId)).toMatchObject({ invited: 1 });
+      const token = linkFrom(mail.htmls[0] as string);
+
+      await makeInactive[state](tenantId);
+      const inactive = { code: "illegal_transition", detail: { reason: "tenant_inactive" } };
+
+      await expect(
+        sampling.updateCampaign(tenantId, draft.id, { name: "Renamed" }),
+      ).rejects.toMatchObject(inactive);
+      await expect(sampling.transition(tenantId, draft.id, "activate")).rejects.toMatchObject(
+        inactive,
+      );
+      await expect(sampling.transition(tenantId, draft.id, "cancel")).rejects.toMatchObject(
+        inactive,
+      );
+      await expect(sampling.transition(tenantId, campaign.id, "complete")).rejects.toMatchObject(
+        inactive,
+      );
+      await expect(sampling.optOut(tenantId, campaign.id, row!.id)).rejects.toMatchObject(inactive);
+      await expect(sampling.loadSampleForm(token)).rejects.toMatchObject(inactive);
+      await expect(
+        sampling.submitSample(token, { rating: 3, body: "Written after the uninstall." }),
+      ).rejects.toMatchObject(inactive);
+
+      const { rows } = await w.pool.query<{ name: string; status: string }>(
+        "select name, status from sampling_campaign where tenant_id = $1 order by created_at, id",
+        [tenantId],
+      );
+      expect(rows.map((r) => r.status).toSorted()).toEqual(["active", "draft"]);
+      expect(rows.map((r) => r.name)).not.toContain("Renamed");
+      const recipient = await w.pool.query<{ status: string }>(
+        "select status from sampling_recipient where tenant_id = $1",
+        [tenantId],
+      );
+      expect(recipient.rows[0]?.status).toBe("invited");
+      const reviews = await w.pool.query("select 1 from review where tenant_id = $1", [tenantId]);
+      expect(reviews.rows).toHaveLength(0);
+    },
+  );
 });
 
 describe("sampling retention, isolation and erasure", () => {
@@ -515,5 +673,41 @@ describe("sampling retention, isolation and erasure", () => {
     expect(await count("sampling_campaign", gone.tenantId)).toBe(0);
     expect(await count("sampling_recipient", kept.tenantId)).toBe(1);
     expect(await count("sampling_campaign", kept.tenantId)).toBe(1);
+  });
+});
+
+// Last in the file: the worker moves the shared clock a year and visits every tenant.
+describe("sampling retention in the worker", () => {
+  it("scrubs at 90 days and deletes at 365 days when mail is not configured", async () => {
+    const { tenantId, sampling, mail } = await setup();
+    const campaign = await activeCampaign(sampling, tenantId, 1);
+    await enrollAndShip(sampling, tenantId, campaign.id, ["no-mail@example.com"]);
+    const worker = createReviewsWorkerRunner({
+      pool: w.pool,
+      clock: w.clock,
+      core: w.core,
+      cro: { refreshDailyRollups: async () => ({ upsertedRows: 0 }) },
+      requests: null,
+      tickBudgetMs: 0,
+      ...samplingWorkerDeps(sampling, false),
+    });
+    const roster = async () =>
+      (
+        await w.pool.query<{ email_enc: Buffer | null }>(
+          "select email_enc from sampling_recipient where tenant_id = $1",
+          [tenantId],
+        )
+      ).rows;
+
+    w.clock.advance(91 * DAY);
+    const first = await worker.runTick();
+    expect(first.samplingInvitesSent).toBeUndefined();
+    expect(mail.sent).toHaveLength(0);
+    expect(await roster()).toHaveLength(1);
+    expect((await roster())[0]?.email_enc).toBeNull();
+
+    w.clock.advance(275 * DAY);
+    await worker.runTick();
+    expect(await roster()).toHaveLength(0);
   });
 });

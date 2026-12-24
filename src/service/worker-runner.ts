@@ -85,8 +85,13 @@ export interface ReviewsWorkerDeps {
   readonly integrationDeliveries?: Pick<IntegrationDeliveryService, "dispatchDue">;
   readonly incentives?: Pick<IncentiveService, "retryPendingRevocations"> &
     Partial<Pick<IncentiveService, "eraseForReview">>;
-  /** Sends due sampling invites and scrubs old recipient addresses, for active tenants. */
-  readonly sampling?: Pick<SamplingService, "dispatchDueInvites" | "scrubExpiredRecipients">;
+  /** Sends due sampling invites, for active tenants. Needs a mail provider. */
+  readonly sampling?: Pick<SamplingService, "dispatchDueInvites">;
+  /**
+   * Scrubs sampling addresses after 90 days and deletes roster rows after 365 days, for every
+   * tenant. It needs no mail provider, so it runs even when invites are off.
+   */
+  readonly samplingRetention?: Pick<SamplingService, "scrubExpiredRecipients">;
   readonly retailSyndicationDelivery?: Pick<
     RetailSyndicationDeliveryService,
     "dispatchDueDeliveries"
@@ -415,7 +420,10 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       }
       // Retention runs for every tenant, like request emails: an uninstalled tenant waiting for
       // shop/redact must not keep sampling addresses past 90 days.
-      if (sampling) await attempt("samplingRetention", () => sampling.scrubExpiredRecipients(id));
+      const { samplingRetention } = deps;
+      if (samplingRetention) {
+        await attempt("samplingRetention", () => samplingRetention.scrubExpiredRecipients(id));
+      }
       const now = deps.clock.now();
       const today = now.toISOString().slice(0, 10);
       if (emailsClearedOn.get(id) !== today) {

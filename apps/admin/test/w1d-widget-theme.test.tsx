@@ -18,7 +18,7 @@ async function openWidgets(client: Partial<ReviewsAdminClient> = createSampleRev
   const runtime = {
     ...runtimeFor(client),
     session: sampleStudioSession(),
-    location: { route: "widgets", tab: "display", focus: false, embedded: false } as const,
+    location: { route: "widgets", tab: "theme", focus: false, embedded: false } as const,
   };
   const view = mount(<WidgetsView />, { runtime });
   mounted.push(view.unmount);

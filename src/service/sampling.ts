@@ -242,7 +242,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       senderDomain: string | null;
       postalAddress: string | null;
     },
-  ): Promise<"invited" | "failed" | "suppressed"> {
+  ): Promise<"invited" | "failed" | "suppressed" | "tenant_inactive"> {
     const now = clock.now();
     const fail = async (code: string, stop = false) => {
       const attempt = recipient.inviteAttempts + 1;
@@ -250,15 +250,17 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         stop || attempt >= SAMPLING_INVITE_MAX_ATTEMPTS
           ? null
           : new Date(now.getTime() + (INVITE_RETRY_DELAYS_MS[attempt - 1] ?? DAY_MS));
-      await withTenantTransaction(pool, tenantId, (db) =>
-        store.markInviteFailed(db, tenantId, recipient.id, code, retryAt, now),
-      );
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await store.markInviteFailed(db, tenantId, recipient.id, code, retryAt, now);
+      });
       return "failed" as const;
     };
     const stopSuppressed = async () => {
-      await withTenantTransaction(pool, tenantId, (db) =>
-        store.optOutRecipient(db, tenantId, recipient.campaignId, recipient.id, now),
-      );
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await store.optOutRecipient(db, tenantId, recipient.campaignId, recipient.id, now);
+      });
       return "suppressed" as const;
     };
 
@@ -277,10 +279,15 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
     if (!isSingleEmailAddress(toEmail)) return fail("invalid_email", true);
 
     const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, toEmail);
-    const suppressed = await withTenantTransaction(pool, tenantId, (db) =>
-      isSuppressedInDb(db, tenantId, recipient.emailHmac, null, senderHash),
-    );
-    if (suppressed) return stopSuppressed();
+    // The last check before the mail goes out: the claim's tenant check can be minutes old.
+    const gate = await withTenantTransaction(pool, tenantId, async (db) => {
+      if ((await lockTenantState(db, tenantId)) !== "active") return "tenant_inactive" as const;
+      return (await isSuppressedInDb(db, tenantId, recipient.emailHmac, null, senderHash))
+        ? ("suppressed" as const)
+        : null;
+    });
+    if (gate === "tenant_inactive") return gate;
+    if (gate === "suppressed") return stopSuppressed();
 
     const nowSec = Math.floor(now.getTime() / 1000);
     const token = mintSamplingToken(
@@ -319,9 +326,11 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         metadata: { sourceApp: "reviews" },
       });
       if (result.ok && (result.status === "sent" || result.status === "queued")) {
-        await withTenantTransaction(pool, tenantId, (db) =>
-          store.markInvited(db, tenantId, recipient.id, now),
-        );
+        // Recorded even if the tenant went inactive during the send: the mail did go out.
+        await withTenantTransaction(pool, tenantId, async (db) => {
+          await lockTenantState(db, tenantId);
+          await store.markInvited(db, tenantId, recipient.id, now);
+        });
         return "invited";
       }
       const reason = result.suppressReason;
@@ -359,6 +368,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       requireUuid(campaignId, "campaignId");
       const patch = unwrap(validateCampaignPatch(raw));
       return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertActive(db, tenantId);
         const current = await store.getCampaign(db, tenantId, campaignId, true);
         if (!current) throw new ReviewError("not_found");
         if (current.status !== "draft" && current.status !== "active") {
@@ -393,13 +403,13 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       requireUuid(campaignId, "campaignId");
       if (!isCampaignAction(action)) throw new ReviewError("unknown_action", { field: "action" });
       return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertActive(db, tenantId);
         const current = await store.getCampaign(db, tenantId, campaignId, true);
         if (!current) throw new ReviewError("not_found");
         const to = campaignTransition(current.status, action);
         if (!to || to === "draft") {
           throw new ReviewError("illegal_transition", { from: current.status, action });
         }
-        if (to === "active") await assertActive(db, tenantId);
         const row = await store.setCampaignStatus(db, tenantId, campaignId, to, clock.now());
         if (!row) throw new ReviewError("not_found");
         return (await viewsFor(db, tenantId, [row]))[0]!;
@@ -507,6 +517,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       requireUuid(campaignId, "campaignId");
       requireUuid(recipientId, "recipientId");
       await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertActive(db, tenantId);
         const recipient = await store.getRecipientView(db, tenantId, campaignId, recipientId);
         if (!recipient) throw new ReviewError("not_found");
         if (!canRecipientTransition(recipient.status, "opted_out")) {
@@ -533,6 +544,8 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       const { profile } = await core.exportProfile(tenantId);
       for (const recipient of claimed) {
         const outcome = await sendInvite(tenantId, recipient, profile.requestPolicy);
+        // Uninstalled or redacting mid-batch: send nothing more. The leases run out unused.
+        if (outcome === "tenant_inactive") break;
         summary[outcome]++;
       }
       return summary;
@@ -541,6 +554,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
     async loadSampleForm(token) {
       const claims = verifyToken(token);
       return withTenantTransaction(pool, claims.tenantId, async (db) => {
+        await assertActive(db, claims.tenantId);
         const context = assertLinkUsable(
           await store.getSubmitContext(db, claims.tenantId, claims.campaignId, claims.recipientId),
           claims.productId,
@@ -560,6 +574,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       const orderKey = samplingOrderKey(claims.recipientId);
 
       const context = await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertActive(db, tenantId);
         const found = assertLinkUsable(
           await store.getSubmitContext(db, tenantId, claims.campaignId, claims.recipientId),
           claims.productId,
@@ -637,9 +652,11 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         }
       }
 
-      await withTenantTransaction(pool, tenantId, (db) =>
-        store.markSubmitted(db, tenantId, claims.recipientId, result.reviewId, clock.now()),
-      );
+      // Not asserted active: the review is already written, so the recipient must show it.
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await store.markSubmitted(db, tenantId, claims.recipientId, result.reviewId, clock.now());
+      });
       return result;
     },
 

@@ -40,6 +40,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     label: "Widgets",
     tabs: [
       { id: "display", label: "Display" },
+      { id: "theme", label: "Theme Builder" },
       { id: "install", label: "Install" },
     ],
   },
@@ -50,8 +51,10 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     tabs: [
       { id: "requests", label: "Schedule" },
       { id: "email", label: "Email template" },
-      { id: "qr", label: "QR codes" },
+      { id: "sms", label: "SMS" },
       { id: "incentives", label: "Coupons" },
+      { id: "qr", label: "QR codes" },
+      { id: "questions", label: "Custom questions" },
     ],
   },
   cro: {
@@ -82,7 +85,6 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     tabs: [
       { id: "setup", label: "Setup" },
       { id: "moderation", label: "Moderation" },
-      { id: "questions", label: "Custom questions" },
       { id: "integrations", label: "Integrations" },
       { id: "billing", label: "Billing" },
       { id: "config", label: "Config" },
@@ -120,6 +122,19 @@ export const LEGACY_ROUTE_ALIASES: Readonly<
   feeds: { route: "catalog", tab: "syndication" },
   integrations: { route: "settings", tab: "integrations" },
   profile: { route: "settings", tab: "config" },
+  questions: { route: "collect", tab: "questions" },
+  sms: { route: "collect", tab: "sms" },
+  theme: { route: "widgets", tab: "theme" },
+};
+
+/** Tabs that moved to another route. Old `?tab=` links land on the new home. */
+const MOVED_TABS: Partial<
+  Record<
+    StudioRouteId,
+    Readonly<Record<string, { readonly route: StudioRouteId; readonly tab: string }>>
+  >
+> = {
+  settings: { questions: { route: "collect", tab: "questions" } },
 };
 
 export interface StudioLocation {
@@ -177,7 +192,11 @@ export function resolveStudioLocation(
         ? LEGACY_ROUTE_ALIASES[fragment]
         : undefined;
     if (alias) return { route: alias.route, tab: alias.tab ?? null, focus, embedded };
-    return { route: canonical, tab: validTab(canonical, params.get("tab")), focus, embedded };
+    const requested = params.get("tab");
+    const moved = MOVED_TABS[canonical];
+    const target = requested && moved && Object.hasOwn(moved, requested) ? moved[requested] : null;
+    if (target) return { route: target.route, tab: target.tab, focus, embedded };
+    return { route: canonical, tab: validTab(canonical, requested), focus, embedded };
   }
   const alias = Object.hasOwn(LEGACY_ROUTE_ALIASES, path.slice(1))
     ? LEGACY_ROUTE_ALIASES[path.slice(1)]

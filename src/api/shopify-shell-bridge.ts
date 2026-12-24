@@ -34,6 +34,7 @@ import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
+import { lockTenantState } from "../store/tenants.ts";
 import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
 
 export const REVIEWS_SHOPIFY_SHELL_CONTEXT = "reviews-shopify-shell-v1";
@@ -468,6 +469,8 @@ export function createShopifyShellBridgeHandler(
         redactedOrderIds: readonly string[],
         reviewIds: readonly string[] = [],
       ) => {
+        // Tenant row before the delivery rows; `eraseReviewAttribution` locks it too.
+        await lockTenantState(db, tenantId);
         await scrubDeliveriesForErasure(
           db,
           tenantId,

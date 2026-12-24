@@ -37,6 +37,23 @@ describe("showcase at 390px", () => {
     expect(await gridColumns(420)).toBe("minmax(0, 1fr)");
   });
 
+  it("lets the page column and its grid items shrink below their content", async () => {
+    const window = new Window({ width: 390, height: 844 });
+    try {
+      const { document } = window;
+      const style = document.createElement("style");
+      style.textContent = PAGE_CSS;
+      document.head.append(style);
+      document.body.innerHTML = `<main id="main"><section id="s"></section><ul class="grid"><li class="card" id="c"></li></ul></main>`;
+      const css = (id: string) => window.getComputedStyle(document.getElementById(id)!);
+      expect(css("main").gridTemplateColumns).toBe("minmax(0, 1fr)");
+      expect(css("s").minWidth).toMatch(/^0(px)?$/);
+      expect(css("c").minWidth).toMatch(/^0(px)?$/);
+    } finally {
+      await window.happyDOM.close();
+    }
+  });
+
   it("keeps the multi-column grid on wider screens", async () => {
     expect(await gridColumns(1280)).toBe("repeat(auto-fill, minmax(150px, 1fr))");
     expect(await gridColumns(421)).toBe("repeat(auto-fill, minmax(150px, 1fr))");

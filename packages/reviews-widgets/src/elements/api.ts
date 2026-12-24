@@ -4,7 +4,8 @@
 //
 // Routes (query and body shapes match the server parsers in src/domain and src/api):
 //   GET  /v1/:pk/products/:id/reviews?sort&rating&withMedia&verifiedOnly&q&attributeKey
-//        &attributeValue&limit&cursor        { reviews, summary, filteredCount, nextCursor, config }
+//        &attributeValue&topic&translateTo&limit&cursor
+//        { reviews, summary, filteredCount, nextCursor, config }
 //   GET  /v1/:pk/reviews?scope=all|store|product&...  same filters but no `q`
 //        { reviews, nextCursor, summary, config }
 //   POST /v1/:pk/products/ratings-batch                         { productIds }
@@ -12,7 +13,7 @@
 //   POST /v1/:pk/reviews/:id/report                             { reason, note? }
 //   POST /v1/:pk/reviews          { ..., customAnswers? }  ->  { reviewId, state, uploadToken }
 //   POST /v1/:pk/reviews/:id/media                              (raw file body, x-upload-token)
-//   GET  /v1/public/:pk/products/:id/qa | summary-ai | group-rollup | custom-questions
+//   GET  /v1/public/:pk/products/:id/qa | summary-ai | group-rollup | custom-questions | topics
 //   GET  /v1/public/:pk/products/:id/attribute-summary          (falls back to /attributes)
 //   POST /v1/public/:pk/products/:id/questions
 
@@ -36,6 +37,7 @@ import {
   type ReviewSubmission,
   type Scope,
   type Star,
+  type Topic,
   type VoteCounts,
 } from "./types.ts";
 
@@ -59,6 +61,8 @@ export interface ListOptions {
   readonly query: ReviewQuery;
   readonly limit: number;
   readonly cursor?: string | null;
+  /** A UI locale tag. The API returns machine translations into it, each one disclosed. */
+  readonly translateTo?: string | null;
 }
 
 export interface SubmitReviewResult {
@@ -104,6 +108,7 @@ export interface ReviewsApi {
   attributes(productId: string): Promise<AttributeSummary[]>;
   aiSummary(productId: string): Promise<AiSummary | null>;
   groupRollup(productId: string): Promise<GroupRollup | null>;
+  topics(productId: string): Promise<Topic[]>;
   customQuestions(productId: string): Promise<CustomQuestion[]>;
   submitReview(input: ReviewSubmission): Promise<SubmitReviewResult>;
   askQuestion(productId: string, input: QuestionSubmission): Promise<void>;
@@ -199,6 +204,11 @@ export function parseReview(value: unknown): Review | null {
   if (typeof value.verifiedBuyer !== "boolean" || typeof value.incentiveDisclosed !== "boolean") {
     return null;
   }
+  const incentiveText = str(value.incentiveDisclosure);
+  const from = str(value.translatedFrom);
+  const original = str(value.originalBody);
+  // FTC 16 CFR 465: machine text without its disclosure and original is never shown.
+  if (value.isTranslated === true && (!from || original === null)) return null;
   return {
     id,
     subjectKind,
@@ -211,7 +221,11 @@ export function parseReview(value: unknown): Review | null {
     authorName: str(value.authorName),
     verifiedBuyer: value.verifiedBuyer,
     insiderLabel: str(value.insiderLabel),
-    incentiveDisclosed: value.incentiveDisclosed,
+    incentiveDisclosed: value.incentiveDisclosed || !!incentiveText,
+    ...(incentiveText && !/^incentivized review$/i.test(incentiveText) ? { incentiveText } : {}),
+    ...(value.isTranslated === true && from && original !== null
+      ? { translation: { from, title: str(value.originalTitle), body: original } }
+      : {}),
     submittedAt,
     replies: list(value.replies, (reply) => {
       if (!isRec(reply)) return null;
@@ -364,6 +378,22 @@ function parseAiSummary(value: unknown): AiSummary | null {
   };
 }
 
+const TOPIC_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+function parseTopic(value: unknown): Topic | null {
+  if (!isRec(value)) return null;
+  const slug = str(value.slug);
+  const label = str(value.label)?.trim();
+  const { sentiment } = value;
+  return slug &&
+    TOPIC_SLUG.test(slug) &&
+    slug.length <= 48 &&
+    label &&
+    (sentiment === "positive" || sentiment === "mixed" || sentiment === "negative")
+    ? { slug, label, sentiment, mentionCount: count(value.mentionCount) }
+    : null;
+}
+
 function parseRollup(value: unknown): GroupRollup | null {
   if (!isRec(value)) return null;
   return {
@@ -420,7 +450,7 @@ function parseVote(value: unknown): VoteCounts | null {
 // ---------------------------------------------------------------------------------------------
 
 function querySearch(options: ListOptions): URLSearchParams {
-  const { query, limit, cursor } = options;
+  const { query, limit, cursor, translateTo } = options;
   const params = new URLSearchParams();
   params.set("limit", String(limit));
   if (cursor) params.set("cursor", cursor);
@@ -436,6 +466,8 @@ function querySearch(options: ListOptions): URLSearchParams {
     params.set("attributeKey", query.attribute.key);
     params.set("attributeValue", query.attribute.value);
   }
+  if (query.topic) params.set("topic", query.topic);
+  if (translateTo) params.set("translateTo", translateTo);
   return params;
 }
 
@@ -487,8 +519,9 @@ export function createApi(config: ApiConfig): ReviewsApi {
     },
     async scopedReviews(scope, options) {
       const params = querySearch(options);
-      // The feed has no search and rejects `q`.
+      // The feed has no search or topics and rejects `q`.
       params.delete("q");
+      params.delete("topic");
       params.set("scope", scope);
       return parsePage(await request(`/v1/${pk}/reviews?${params.toString()}`));
     },
@@ -519,6 +552,12 @@ export function createApi(config: ApiConfig): ReviewsApi {
     },
     aiSummary: (productId) => optional(`${product(productId)}/summary-ai`, parseAiSummary, null),
     groupRollup: (productId) => optional(`${product(productId)}/group-rollup`, parseRollup, null),
+    topics: (productId) =>
+      optional(
+        `${product(productId)}/topics`,
+        (v) => list(isRec(v) ? v.topics : null, parseTopic).slice(0, 12),
+        [],
+      ),
     customQuestions: (productId) =>
       optional(
         `${product(productId)}/custom-questions`,

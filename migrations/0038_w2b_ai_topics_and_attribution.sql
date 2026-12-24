@@ -141,3 +141,20 @@ begin
   end loop;
 end;
 $$;
+
+-- The same grants as scripts/grant-app-role.sql, so a database migrated without rerunning that
+-- script still lets the app use these tables. An attributed order is written once per order id
+-- and never changed: the app keeps delete for the retention sweep, `orders/cancelled`,
+-- `customers/redact` and `shop/redact`, never update.
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'reviews_app') then
+    grant select, insert, update, delete on
+      public.product_ai_topic, public.product_ai_refresh_state,
+      public.review_engagement_event, public.review_attribution_daily_rollup
+      to reviews_app;
+    grant select, insert, delete on public.review_attributed_order to reviews_app;
+    revoke update on public.review_attributed_order from reviews_app;
+  end if;
+end;
+$$;

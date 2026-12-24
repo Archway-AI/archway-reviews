@@ -125,7 +125,10 @@ import {
 } from "../store/webhooks-and-billing.ts";
 import {
   deleteTenantIntegrations,
+  hasLeasedIntegrationDelivery,
+  hasLeasedIntegrationDeliveryForReview,
   scrubDeliveriesForErasure as scrubIntegrationDeliveriesForErasure,
+  stopTenantIntegrationDeliveries,
 } from "../store/ecosystem-integrations.ts";
 import {
   adminMediaBlobRef,
@@ -1754,7 +1757,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const uncarried = await uncarriedKinds(db, tenantId);
         if (
           (await openJobsForReview(db, tenantId, reviewId, uncarried)) > 0 ||
-          (await hasLeasedDeliveryForReview(db, tenantId, reviewId, now))
+          (await hasLeasedDeliveryForReview(db, tenantId, reviewId, now)) ||
+          (await hasLeasedIntegrationDeliveryForReview(db, tenantId, reviewId, now))
         ) {
           throw new ReviewError("erasure_jobs_pending");
         }
@@ -1821,18 +1825,19 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             "delete from product_ai_summary where tenant_id = $1 and product_id = $2",
             [tenantId, review.productId],
           );
-          // Topic labels and samples may come from the erased text. The refresh pass rebuilds them.
-          await db.query("delete from product_ai_topic where tenant_id = $1 and product_id = $2", [
-            tenantId,
-            review.productId,
-          ]);
           // An unpublished review leaves the input hash unchanged. Clearing the stored hash makes
-          // the next pass rebuild the chips instead of reading them as settled.
+          // the next pass rebuild the chips instead of reading them as settled. The refresh state
+          // row is locked before the topics, the same order as `saveTopics`.
           await db.query(
             `update product_ai_refresh_state set topics_input_hash = null, attempted_at = '-infinity'
              where tenant_id = $1 and product_id = $2`,
             [tenantId, review.productId],
           );
+          // Topic labels and samples may come from the erased text. The refresh pass rebuilds them.
+          await db.query("delete from product_ai_topic where tenant_id = $1 and product_id = $2", [
+            tenantId,
+            review.productId,
+          ]);
         }
         await scrubDeliveriesForErasure(db, tenantId, { reviewIds: [reviewId] }, now);
         await scrubIntegrationDeliveriesForErasure(db, tenantId, { reviewIds: [reviewId] }, now);
@@ -1941,6 +1946,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if (!rows[0]) return idle;
         if (rows[0].redacted) return { ...idle, completed: true };
         await stopTenantDeliveries(db, tenantId, clock.now());
+        await stopTenantIntegrationDeliveries(db, tenantId, clock.now(), "tenant_redacted");
         return rows[0].generation;
       });
       if (typeof started !== "string") return started;
@@ -2028,6 +2034,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from moderation_alert where tenant_id = $1", [tenantId]);
         await deleteShopperSignals(db, tenantId, null);
         await db.query("delete from review_translation where tenant_id = $1", [tenantId]);
+        // A holder that outlives this delete saves nothing: it no longer owns the lease.
+        await db.query("delete from review_translation_lease where tenant_id = $1", [tenantId]);
         await db.query("delete from checkout_cro_order_attribution where tenant_id = $1", [
           tenantId,
         ]);
@@ -2125,9 +2133,12 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           await db.query("delete from outbound_webhook_delivery where tenant_id = $1", [tenantId]);
           await db.query("delete from outbound_webhook_endpoint where tenant_id = $1", [tenantId]);
         }
-        // Integration rows block no erasure: claims skip a redacting tenant and every outcome is
-        // fenced by its lease, so they go as soon as the reviews they point at are gone.
-        if (remaining.remainingReviews === 0) await deleteTenantIntegrations(db, tenantId);
+        // Claims skip a redacting tenant, but a send confirmed before the redaction may still be
+        // in flight. Its lease holds the integration rows, and the redaction, until it settles.
+        const integrationLeased = await hasLeasedIntegrationDelivery(db, tenantId, clock.now());
+        if (remaining.remainingReviews === 0 && !integrationLeased) {
+          await deleteTenantIntegrations(db, tenantId);
+        }
         if (remaining.remainingReviews === 0 && remainingSyndicationRemovals === 0) {
           await db.query("delete from retail_syndication_delivery where tenant_id = $1", [
             tenantId,
@@ -2138,6 +2149,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const completed =
           hostGrantDeleted &&
           !deliveryLeased &&
+          !integrationLeased &&
           !shopAppLeased &&
           remaining.remainingReviews === 0 &&
           remaining.remainingCacheJobs === 0 &&

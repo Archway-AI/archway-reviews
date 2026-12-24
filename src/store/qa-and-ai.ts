@@ -566,23 +566,38 @@ export interface StoredTopic extends ProductTopic {
   readonly generatedAt: Date;
 }
 
-/** The stored topic set, in its saved order. */
+/**
+ * True only while tenant `$1` is installed and not being redacted. A public read checks it in the
+ * same statement, so a caller that resolved the tenant before an uninstall still sees nothing.
+ */
+const activeTenant = `exists (select 1 from tenant where id = $1 and uninstalled_at is null
+  and redact_requested_at is null and redacted_at is null)`;
+
+/** The stored topic set, in its saved order. Empty for a tenant that is not active. */
 export async function findTopics(db: Db, tenant: string, product: string) {
   const { rows } = await db.query<StoredTopic>(
     `select slug, label, sentiment, mention_count as "mentionCount",
        positive_count as "positiveCount", critical_count as "criticalCount", keywords,
        sample_review_ids::text[] as "sampleReviewIds", source, input_hash as "inputHash",
        generated_at as "generatedAt"
-     from product_ai_topic where tenant_id = $1 and product_id = $2 order by position`,
+     from product_ai_topic
+     where tenant_id = $1 and product_id = $2 and ${activeTenant}
+     order by position`,
     [tenant, product],
   );
   return rows;
 }
 
-/** The keywords of one stored topic, or null when the product has no such topic. */
+/**
+ * The keywords of one stored topic, or null when the product has no such topic, the topic no
+ * longer describes the reviews now published (the `publishedInputHash` freshness rule of the
+ * widget bundle), or the tenant is not active.
+ */
 export async function topicKeywords(db: Db, tenant: string, product: string, slug: string) {
   const { rows } = await db.query<{ keywords: string[] }>(
-    "select keywords from product_ai_topic where tenant_id = $1 and product_id = $2 and slug = $3",
+    `select t.keywords from product_ai_topic t
+     where t.tenant_id = $1 and t.product_id = $2 and t.slug = $3 and ${activeTenant}
+       and t.input_hash = (select ${inputHash} from (${publishedInputs}) published)`,
     [tenant, product, slug],
   );
   return rows[0]?.keywords ?? null;

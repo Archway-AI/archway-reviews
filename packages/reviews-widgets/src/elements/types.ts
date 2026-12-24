@@ -34,6 +34,8 @@ export interface ReviewQuery {
   readonly verifiedOnly: boolean;
   readonly search: string;
   readonly attribute: AttributeFilter | null;
+  /** A W2-B topic slug from the product's topic chips. */
+  readonly topic: string | null;
 }
 
 export const DEFAULT_QUERY: ReviewQuery = {
@@ -43,6 +45,7 @@ export const DEFAULT_QUERY: ReviewQuery = {
   verifiedOnly: false,
   search: "",
   attribute: null,
+  topic: null,
 };
 
 export type Histogram = Readonly<Record<"1" | "2" | "3" | "4" | "5", number>>;
@@ -85,6 +88,17 @@ export interface Review {
   readonly insiderLabel: string | null;
   /** FTC incentive disclosure. Always shown. */
   readonly incentiveDisclosed: boolean;
+  /** The specific disclosure text when it is not the generic one, for example a free product (W2-D). */
+  readonly incentiveText?: string;
+  /**
+   * Set when `title` and `body` are a machine translation (W2-A). The card says so and keeps the
+   * unaltered original one click away (FTC 16 CFR 465).
+   */
+  readonly translation?: {
+    readonly from: string;
+    readonly title: string | null;
+    readonly body: string;
+  };
   readonly submittedAt: string;
   readonly replies: readonly { readonly body: string; readonly postedAt: string }[];
   readonly media: readonly ReviewMedia[];
@@ -119,6 +133,14 @@ export interface ReviewPage {
 }
 
 export type AiSummary = WidgetAiSummary;
+
+/** A W2-B smart topic chip. `slug` is the `topic` filter. */
+export interface Topic {
+  readonly slug: string;
+  readonly label: string;
+  readonly sentiment: "positive" | "mixed" | "negative";
+  readonly mentionCount: number;
+}
 
 /** One buyer attribute rolled up over a product's published reviews. */
 export interface AttributeSummary {

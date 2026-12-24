@@ -5,7 +5,12 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isUuid } from "../domain/uuid.ts";
 import type { DraftProvider, QaAndAiService, SummarizeProvider } from "../service/qa-and-ai.ts";
-import type { TranslationService } from "../service/translation.ts";
+import {
+  isTranslationBusy,
+  TRANSLATION_BUSY_RETRY_AFTER_SEC,
+  type TranslationOutcome,
+  type TranslationService,
+} from "../service/translation.ts";
 import { localeFromTag } from "../domain/locales.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
@@ -390,7 +395,15 @@ export function createAdminQaAndAiHandler(deps: AdminQaAndAiHandlerDeps) {
           requireCapability(await deps.getEntitlements?.(tenantId), "qaAndAi");
           const targetLang = localeFromTag((await readJsonBody(request))?.targetLang);
           if (!targetLang) throw new ReviewError("invalid_command", { field: "targetLang" });
-          const outcome = await deps.translations.translateReview(tenantId, id, targetLang, actor);
+          let outcome: TranslationOutcome;
+          try {
+            outcome = await deps.translations.translateReview(tenantId, id, targetLang, actor);
+          } catch (error) {
+            if (!isTranslationBusy(error)) throw error;
+            const busy = jsonResponse(503, { error: "ai_unavailable" });
+            busy.headers.set("retry-after", String(TRANSLATION_BUSY_RETRY_AFTER_SEC));
+            return busy;
+          }
           if (outcome.status === "same_language") {
             return jsonResponse(200, {
               reviewId: id,

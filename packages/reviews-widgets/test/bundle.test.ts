@@ -33,6 +33,20 @@ describe("widgets bundle", () => {
     expect(Buffer.from(fresh?.contents ?? []).equals(committed), `${path} is stale`).toBe(true);
   });
 
+  it("loads the shopper forms from a sibling chunk, and the showcase still inlines them", () => {
+    const iife = text("packages/reviews-widgets/dist/widgets.iife.js");
+    const forms = text("packages/reviews-widgets/dist/archway-reviews-forms.js");
+    expect(iife).toContain("archway-reviews-forms.js");
+    expect(iife).not.toContain("Your rating (required)");
+    expect(iife).not.toContain("Your question (required)");
+    expect(forms).toContain("Your rating (required)");
+    expect(forms).toContain("Your question (required)");
+    expect(forms).toContain("ArchwayReviewsForms");
+    expect(forms).not.toContain("innerHTML");
+    expect(text("extensions/theme-app-extension/assets/archway-reviews-forms.js")).toBe(forms);
+    expect(text("examples/widgets-showcase.html")).toContain("Your rating (required)");
+  });
+
   it("uses open shadow roots and never writes markup through innerHTML", () => {
     const iife = text("packages/reviews-widgets/dist/widgets.iife.js");
     expect(iife).toMatch(/attachShadow\(\{mode:"open"\}\)/);

@@ -105,6 +105,41 @@ describe("AI topic rules", () => {
     ]);
   });
 
+  it("never lets a positive model topic hide keyword-list complaints on the same slug (FTC 465)", () => {
+    const shippingStats = (positiveCount: number, criticalCount: number) => [
+      {
+        slug: "shipping",
+        mentionCount: positiveCount + criticalCount,
+        positiveCount,
+        criticalCount,
+        sampleReviewIds: [],
+      },
+    ];
+    // The model names "Shipping" but counts only "fast shipping", which every 5-star review says.
+    const modelCandidates = parseModelTopics([
+      { label: "Shipping", keywords: ["fast shipping"], sentiment: "positive" },
+    ]);
+    const [fastShipping] = rankTopics(modelCandidates ?? [], shippingStats(4, 0));
+    // The keyword list counts every shipping mention, and most of them are complaints.
+    const shippingLexicon = KEYWORD_TOPICS.filter((c) => c.slug === "shipping");
+    const [complaints] = rankTopics(shippingLexicon, shippingStats(4, 6));
+    expect(fastShipping).toMatchObject({
+      slug: "shipping",
+      sentiment: "positive",
+      source: "model",
+    });
+    expect(complaints).toMatchObject({ slug: "shipping", sentiment: "negative" });
+    if (!fastShipping || !complaints) throw new Error("no topics");
+
+    expect(withCriticalKeywordTopics([fastShipping], [complaints])).toEqual([complaints]);
+    // A mixed model topic does not hide a negative one either.
+    const mixed = { ...fastShipping, sentiment: "mixed" as const };
+    expect(withCriticalKeywordTopics([mixed], [complaints])).toEqual([complaints]);
+    // A model topic as critical as the keyword one keeps the model's label and keywords.
+    const negative = { ...fastShipping, sentiment: "negative" as const };
+    expect(withCriticalKeywordTopics([negative], [complaints])).toEqual([negative]);
+  });
+
   it("ranks candidates with database counts and drops unmentioned ones", () => {
     const ranked = rankTopics(
       [

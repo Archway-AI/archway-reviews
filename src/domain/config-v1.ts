@@ -2248,6 +2248,13 @@ function parseEcosystemIntegrationsV1(
       });
       continue;
     }
+    // Settings keys are strictly the snake_case ones: a camelCase or mixed object is refused.
+    if (isPlainObject(item.settings)) {
+      const snakeKeys: readonly string[] = Object.values(INTEGRATION_SETTINGS_V1_KEYS[kind]);
+      const beforeSettings = issues.length;
+      checkAllowedKeys(item.settings, new Set(snakeKeys), `${p}.settings`, issues);
+      if (issues.length > beforeSettings) continue;
+    }
     let settings: Readonly<Record<string, unknown>>;
     try {
       const parsed = parseIntegrationSettings(kind, integrationSettingsFromV1(kind, item.settings));

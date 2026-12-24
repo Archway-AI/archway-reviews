@@ -125,6 +125,9 @@ function httpsUrlError(value: string): string | null {
   if (value === "") return "Enter the https address that should receive requests.";
   if (value.length > MAX_URL_LENGTH || value.trim() !== value)
     return "Use a full https:// address.";
+  if (value.includes("?") || value.includes("#")) {
+    return "Remove the part after ? or #. Requests are signed, so no token is needed.";
+  }
   const checked = validateHttpsMediaUrl(value);
   if (!checked.ok || checked.url.hash) return "Use a full public https:// address.";
   return null;

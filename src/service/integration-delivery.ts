@@ -34,7 +34,9 @@ import { lockTenantConfig } from "../store/config-v1.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import * as store from "../store/ecosystem-integrations.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
-import { assertTenantActive, readTenantStateWithGeneration } from "../store/tenants.ts";
+import { assertTenantActive, lockTenantStateWithGeneration } from "../store/tenants.ts";
+import { lockReviewForEvent } from "../store/webhooks-and-billing.ts";
+import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import { helpdeskTestCall, helpdeskTicketHandler, signedArchwayCall } from "./helpdesk-routing.ts";
 import type {
   DeliveryHandler,
@@ -56,6 +58,8 @@ export const DEFAULT_INTEGRATION_DISPATCH_LIMIT = 20;
 export const MAX_INTEGRATION_DISPATCH_LIMIT = 500;
 /** A claimed row is hidden from other dispatchers this long; it must exceed the HTTP timeout. */
 export const INTEGRATION_LEASE_MS = 60_000;
+/** A confirmed send holds its row for the HTTP timeout plus this margin. */
+const SEND_LEASE_MARGIN_MS = 30_000;
 const DISPATCH_CONCURRENCY = 8;
 const MAX_CLAIM_BATCH = 24;
 const LOYALTY_USER_AGENT = "ArchwayReviews-Loyalty/1";
@@ -367,15 +371,20 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     });
   }
 
-  /** One claimed row to its outcome, or null when the lease cannot cover a send. */
+  /**
+   * One claimed row to its outcome and the lease to record it under, or null when the row was
+   * withdrawn: the last check before the send refused it, or the lease cannot cover the send.
+   * A withdrawn row was not sent and its lease is already given up.
+   */
   async function attempt(
     tenantId: string,
     row: store.ClaimedIntegrationDelivery,
-  ): Promise<store.DeliveryOutcome | null> {
-    if (!row.connectorEnabled) return skipped("connector_disabled");
+  ): Promise<{ readonly outcome: store.DeliveryOutcome; readonly leaseUntil: Date } | null> {
+    const unsent = (outcome: store.DeliveryOutcome) => ({ outcome, leaseUntil: row.leaseUntil });
+    if (!row.connectorEnabled) return unsent(skipped("connector_disabled"));
     const handler = handlers[row.action];
-    if (!handler) return skipped("no_handler");
-    if (!row.credential) return skipped("credential_missing");
+    if (!handler) return unsent(skipped("no_handler"));
+    if (!row.credential) return unsent(skipped("credential_missing"));
     let credential: string;
     try {
       credential = decryptTenantText(
@@ -386,45 +395,80 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
         row.credential.ciphertext,
       );
     } catch {
-      return retryOrDeadLetter(row, null, "credential_unavailable", clock.now());
+      return unsent(retryOrDeadLetter(row, null, "credential_unavailable", clock.now()));
     }
 
     let prepared: DeliveryPreparation;
     try {
       prepared = await prepare(tenantId, row, handler, credential, clock.now());
     } catch {
-      return retryOrDeadLetter(row, null, "handler_error", clock.now());
+      return unsent(retryOrDeadLetter(row, null, "handler_error", clock.now()));
     }
-    if (prepared.kind === "skip") return skipped(prepared.reason);
-    // Too little lease left to cover the timeout: leave the row for the next claim.
-    if (clock.now().getTime() + timeoutMs >= row.leaseUntil.getTime()) return null;
+    if (prepared.kind === "skip") return unsent(skipped(prepared.reason));
+
+    // The last check: the tenant is active at the row's generation, the review or question is
+    // not erased, and the connector is unchanged. The lease then covers the send, so a
+    // redaction or an erasure waits for it.
+    const leaseUntil = await run(tenantId, (db) =>
+      store.confirmDeliverySend(
+        db,
+        tenantId,
+        row,
+        () => clock.now(),
+        timeoutMs + SEND_LEASE_MARGIN_MS,
+      ),
+    );
+    if (!leaseUntil) return null;
+    if (clock.now().getTime() + timeoutMs >= leaseUntil.getTime()) {
+      await run(tenantId, (db) => store.clearDeliveryLease(db, tenantId, row.id, leaseUntil));
+      return null;
+    }
 
     const sent = await send(prepared.call);
     const now = clock.now();
+    const outcome = (result: store.DeliveryOutcome) => ({ outcome: result, leaseUntil });
     switch (sent.kind) {
       case "refused":
-        return { status: "dead_letter", statusCode: null, error: sent.error };
+        return outcome({ status: "dead_letter", statusCode: null, error: sent.error });
       case "failed":
-        return retryOrDeadLetter(row, null, sent.error, now);
+        return outcome(retryOrDeadLetter(row, null, sent.error, now));
       case "status": {
         const { status } = sent;
-        if (status >= 200 && status < 300) return { status: "delivered", statusCode: status };
-        if (status >= 400 && status < 500 && !isRetryableStatus(status)) {
-          return { status: "dead_letter", statusCode: status, error: statusError(status) };
+        if (status >= 200 && status < 300) {
+          return outcome({ status: "delivered", statusCode: status });
         }
-        return retryOrDeadLetter(row, status, statusError(status), now);
+        if (status >= 400 && status < 500 && !isRetryableStatus(status)) {
+          const error = statusError(status);
+          return outcome({ status: "dead_letter", statusCode: status, error });
+        }
+        return outcome(retryOrDeadLetter(row, status, statusError(status), now));
       }
     }
   }
 
-  /** The planned rows for one committed event, read in its own tenant transaction. */
+  /**
+   * The planned rows for one committed event, read in its own tenant transaction. The tenant is
+   * locked `for share` first and then the review or question, so an uninstall, a redaction or an
+   * erasure either commits before this and is seen, or waits until the rows are queued and then
+   * stops them. No address is sealed for a subject that is already erased.
+   */
   async function planForEvent(
     db: Db,
     tenantId: string,
     input: IntegrationEventInput,
   ): Promise<number> {
-    const tenant = await readTenantStateWithGeneration(db, tenantId);
+    // Most shops have no connector. They write nothing, so they take no tenant lock either: this
+    // runs after every review and question. The locked read below decides for the others.
+    if (!(await store.listConnectors(db, tenantId)).some((connector) => connector.enabled)) {
+      return 0;
+    }
+    const tenant = await lockTenantStateWithGeneration(db, tenantId);
     if (tenant?.state !== "active") return 0;
+    const live =
+      input.kind === "question.submitted"
+        ? await store.lockQuestionForEvent(db, tenantId, input.questionId)
+        : await lockReviewForEvent(db, tenantId, input.reviewId);
+    if (!live) return 0;
     // Settings were parsed for their kind when saved, so the stored pair is correlated.
     const connectors = (await store.listConnectors(db, tenantId))
       .filter((connector) => connector.enabled)
@@ -514,12 +558,14 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
         await lockTenantConfig(db, tenantId);
         await store.lockTenantConnectors(db, tenantId);
         await assertTenantActive(db, tenantId);
-        return store.upsertConnector(
+        const upserted = await store.upsertConnector(
           db,
           tenantId,
           { kind, enabled, settings, credential },
           clock.now(),
         );
+        await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_command" });
+        return upserted;
       });
       return project(saved);
     },
@@ -530,6 +576,7 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
       const deleted = await run(tenantId, async (db) => {
         await lockTenantConfig(db, tenantId);
         await store.lockTenantConnectors(db, tenantId);
+        await assertTenantActive(db, tenantId);
         return store.deleteConnector(db, tenantId, kind);
       });
       if (!deleted) throw new ReviewError("not_found");
@@ -544,10 +591,14 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     ): Promise<ConnectionTestResult> {
       requireLead(actor);
       const kind = kindOrNotFound(rawKind);
-      const loaded = await run(tenantId, async (db) => ({
-        connector: await store.getConnector(db, tenantId, kind),
-        sealed: await store.getConnectorCredential(db, tenantId, kind),
-      }));
+      // The tenant lifecycle is locked and checked right before the one live request.
+      const loaded = await run(tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        return {
+          connector: await store.getConnector(db, tenantId, kind),
+          sealed: await store.getConnectorCredential(db, tenantId, kind),
+        };
+      });
       if (!loaded.connector) return connectionResult(null, "not_configured");
       if (!loaded.sealed) return connectionResult(null, "credential_missing");
       let credential: string;
@@ -640,10 +691,11 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
             while (true) {
               const row = rows[cursor++];
               if (!row) break;
-              const outcome = await attempt(tenantId, row);
-              if (outcome === null) continue;
+              const attempted = await attempt(tenantId, row);
+              if (attempted === null) continue;
+              const { outcome, leaseUntil } = attempted;
               const recorded = await run(tenantId, (db) =>
-                store.recordOutcome(db, tenantId, row.id, row.leaseUntil, outcome, clock.now()),
+                store.recordOutcome(db, tenantId, row.id, leaseUntil, outcome, clock.now()),
               );
               if (recorded) report[counter[outcome.status]] += 1;
             }

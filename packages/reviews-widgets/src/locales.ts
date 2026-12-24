@@ -102,8 +102,6 @@ export interface WidgetStrings {
   readonly machineTranslated: string;
 }
 
-const same = (text: string): PluralForms => ({ other: text });
-
 export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
   en: {
     noReviewsYet: "No reviews yet",
@@ -115,7 +113,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     incentivizedReview: "Incentivized Review",
     customerReviewPhoto: "Customer review photo",
     aiSummaryHeading: "AI review summary",
-    aiSummaryReviews: same("{count} reviews"),
+    aiSummaryReviews: { other: "{count} reviews" },
     positiveThemes: "Positive themes",
     criticalThemes: "Critical themes",
     buyerAttributes: "Buyer attributes",
@@ -129,7 +127,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
       "labelled reviews come from employees or others connected to the brand (FTC 16 CFR 465).",
     noteIncentivized: "the reviewer received an incentive that did not depend on their rating.",
     acrossVariants: { one: "across {count} variant", other: "across {count} variants" },
-    verifiedCount: same("{count} verified"),
+    verifiedCount: { other: "{count} verified" },
     sharedFromOtherStores: "Includes reviews shared from our other stores",
     translatedFrom: "Translated from {language}",
     viewOriginal: "View original",
@@ -218,7 +216,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     noteIncentivized:
       "Die bewertende Person hat eine Gegenleistung erhalten, die nicht von ihrer Bewertung abhing.",
     acrossVariants: { one: "über {count} Variante", other: "über {count} Varianten" },
-    verifiedCount: same("{count} verifiziert"),
+    verifiedCount: { other: "{count} verifiziert" },
     sharedFromOtherStores: "Enthält Bewertungen, die aus unseren anderen Shops übernommen wurden",
     translatedFrom: "Übersetzt aus: {language}",
     viewOriginal: "Original anzeigen",
@@ -307,7 +305,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     noteIncentivized:
       "de beoordelaar ontving een tegenprestatie die niet afhing van de gegeven beoordeling.",
     acrossVariants: { one: "voor {count} variant", other: "voor {count} varianten" },
-    verifiedCount: same("{count} geverifieerd"),
+    verifiedCount: { other: "{count} geverifieerd" },
     sharedFromOtherStores: "Bevat beoordelingen die zijn gedeeld vanuit onze andere winkels",
     translatedFrom: "Vertaald uit het {language}",
     viewOriginal: "Origineel bekijken",
@@ -365,7 +363,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
       "mærkede anmeldelser kommer fra ansatte eller andre med tilknytning til mærket (FTC 16 CFR 465).",
     noteIncentivized: "anmelderen modtog en fordel, som ikke afhang af vurderingen.",
     acrossVariants: { one: "på tværs af {count} variant", other: "på tværs af {count} varianter" },
-    verifiedCount: same("{count} verificerede"),
+    verifiedCount: { other: "{count} verificerede" },
     sharedFromOtherStores: "Inkluderer anmeldelser delt fra vores andre butikker",
     translatedFrom: "Oversat fra {language}",
     viewOriginal: "Se original",
@@ -394,7 +392,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
       "merkede anmeldelser kommer fra ansatte eller andre med tilknytning til merkevaren (FTC 16 CFR 465).",
     noteIncentivized: "anmelderen mottok en fordel som ikke var avhengig av vurderingen.",
     acrossVariants: { one: "på tvers av {count} variant", other: "på tvers av {count} varianter" },
-    verifiedCount: same("{count} verifiserte"),
+    verifiedCount: { other: "{count} verifiserte" },
     sharedFromOtherStores: "Inkluderer anmeldelser delt fra våre andre butikker",
     translatedFrom: "Oversatt fra {language}",
     viewOriginal: "Se original",
@@ -422,7 +420,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     noteMaterialConnection:
       "merkityt arvostelut ovat peräisin työntekijöiltä tai muilta tuotemerkkiin liittyviltä henkilöiltä (FTC 16 CFR 465).",
     noteIncentivized: "arvostelija sai edun, joka ei riippunut annetusta arvosanasta.",
-    acrossVariants: same("{count} variantista"),
+    acrossVariants: { other: "{count} variantista" },
     verifiedCount: { one: "{count} vahvistettu", other: "{count} vahvistettua" },
     sharedFromOtherStores: "Sisältää muista myymälöistämme jaettuja arvosteluja",
     translatedFrom: "Käännetty (alkuperäinen kieli: {language})",
@@ -476,7 +474,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
   ja: {
     noReviewsYet: "レビューはまだありません",
     starsLabel: "5つ星中{rating}",
-    reviewCount: same("{count}件のレビュー"),
+    reviewCount: { other: "{count}件のレビュー" },
     noPublishedReviews: "公開されているレビューはまだありません。",
     anonymous: "匿名",
     verifiedBuyer: "購入確認済み",
@@ -495,8 +493,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     noteMaterialConnection:
       "ラベル付きのレビューは、従業員またはブランドと関係のある方によるものです（FTC 16 CFR 465）。",
     noteIncentivized: "レビュー投稿者は、評価に左右されないインセンティブを受け取りました。",
-    acrossVariants: same("{count}種類のバリエーション全体"),
-    verifiedCount: same("{count}件が購入確認済み"),
+    acrossVariants: { other: "{count}種類のバリエーション全体" },
+    verifiedCount: { other: "{count}件が購入確認済み" },
     sharedFromOtherStores: "他のストアから共有されたレビューを含みます",
     translatedFrom: "{language}から翻訳",
     viewOriginal: "原文を表示",
@@ -505,7 +503,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
   ko: {
     noReviewsYet: "아직 리뷰가 없습니다",
     starsLabel: "5점 만점에 {rating}점",
-    reviewCount: same("리뷰 {count}개"),
+    reviewCount: { other: "리뷰 {count}개" },
     noPublishedReviews: "게시된 리뷰가 아직 없습니다.",
     anonymous: "익명",
     verifiedBuyer: "구매 인증",
@@ -524,8 +522,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     noteMaterialConnection:
       "라벨이 표시된 리뷰는 직원 또는 브랜드와 관련된 사람이 작성한 것입니다(FTC 16 CFR 465).",
     noteIncentivized: "리뷰 작성자는 평점과 무관한 혜택을 받았습니다.",
-    acrossVariants: same("{count}개 옵션 전체"),
-    verifiedCount: same("{count}개 구매 인증"),
+    acrossVariants: { other: "{count}개 옵션 전체" },
+    verifiedCount: { other: "{count}개 구매 인증" },
     sharedFromOtherStores: "다른 스토어에서 공유된 리뷰가 포함되어 있습니다",
     translatedFrom: "{language}에서 번역됨",
     viewOriginal: "원문 보기",
@@ -534,7 +532,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
   zh: {
     noReviewsYet: "暂无评价",
     starsLabel: "满分 5 星，{rating} 星",
-    reviewCount: same("{count} 条评价"),
+    reviewCount: { other: "{count} 条评价" },
     noPublishedReviews: "暂无已发布的评价。",
     anonymous: "匿名",
     verifiedBuyer: "已验证买家",
@@ -552,8 +550,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     noteVerifiedBuyer: "评价者在本店购买了该商品。",
     noteMaterialConnection: "带标签的评价来自员工或与品牌有关联的人员（FTC 16 CFR 465）。",
     noteIncentivized: "评价者获得了与其评分无关的激励。",
-    acrossVariants: same("涵盖 {count} 个款式"),
-    verifiedCount: same("{count} 条已验证"),
+    acrossVariants: { other: "涵盖 {count} 个款式" },
+    verifiedCount: { other: "{count} 条已验证" },
     sharedFromOtherStores: "包含来自我们其他店铺的共享评价",
     translatedFrom: "译自{language}",
     viewOriginal: "查看原文",
@@ -636,7 +634,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     noteMaterialConnection:
       "ביקורות מסומנות מגיעות מעובדים או מאחרים הקשורים למותג (FTC 16 CFR 465).",
     noteIncentivized: "הביקורת נכתבה על ידי מי שקיבל הטבה שאינה תלויה בדירוג שנתן.",
-    acrossVariants: same("על פני {count} גרסאות"),
+    acrossVariants: { other: "על פני {count} גרסאות" },
     verifiedCount: { one: "ביקורת אחת מאומתת", other: "{count} מאומתות" },
     sharedFromOtherStores: "כולל ביקורות ששותפו מהחנויות האחרות שלנו",
     translatedFrom: "תורגם מ־{language}",
@@ -646,7 +644,7 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
   tr: {
     noReviewsYet: "Henüz yorum yok",
     starsLabel: "5 üzerinden {rating} yıldız",
-    reviewCount: same("{count} yorum"),
+    reviewCount: { other: "{count} yorum" },
     noPublishedReviews: "Henüz yayınlanmış yorum yok.",
     anonymous: "Anonim",
     verifiedBuyer: "Doğrulanmış alıcı",
@@ -665,8 +663,8 @@ export const WIDGET_STRINGS: Record<WidgetLocale, WidgetStrings> = {
     noteMaterialConnection:
       "etiketli yorumlar çalışanlardan veya markayla bağlantılı diğer kişilerden gelir (FTC 16 CFR 465).",
     noteIncentivized: "yorumu yazan kişi, verdiği puana bağlı olmayan bir teşvik aldı.",
-    acrossVariants: same("{count} varyant genelinde"),
-    verifiedCount: same("{count} doğrulanmış"),
+    acrossVariants: { other: "{count} varyant genelinde" },
+    verifiedCount: { other: "{count} doğrulanmış" },
     sharedFromOtherStores: "Diğer mağazalarımızdan paylaşılan yorumları içerir",
     translatedFrom: "{language} dilinden çevrildi",
     viewOriginal: "Orijinali göster",

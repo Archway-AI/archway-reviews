@@ -101,9 +101,14 @@ const CONTROL_CHARS = /\p{Cc}/u;
 
 export type SamplingDisclosureProblem = DisclosureProblem | "not_neutral" | "missing_free_product";
 
-/** Lead-ins that say a rating does NOT matter. The clause after one is not a request. */
+/**
+ * Lead-ins that say a rating does NOT matter, with the short phrase after one (at most five words).
+ * The phrase ends at punctuation, at a word that starts a new clause or request ("please", "we",
+ * "leave", ...), before a "five star" and before a sentiment word ("glowing", "great", ...), so
+ * copy that follows it is still checked.
+ */
 const NEUTRAL_LEAD_IN =
-  /\b(?:regardless\s+of|irrespective\s+of|no\s+matter|whatever|whichever|whether)\b[^.,;!?]*/g;
+  /\b(?:regardless\s+of|irrespective\s+of|no\s+matter|whatever|whichever|whether)\b(?:\s+(?!(?:please|but|so|then|and|we|i|to|in|for|if|only|unless|must|need|needs|have|has|leave|give|write|post|submit|positive|favou?rable|good|great|glowing|excellent|stellar|amazing|best|top|high|higher|better|(?:4|5|four|five)[- ]?stars?)\b)[\w'’-]+){0,5}/g;
 
 /** Text that asks for, or ties anything to, a rating or its sentiment. A range such as "1-5 star" is fine. */
 const NOT_NEUTRAL: readonly RegExp[] = [

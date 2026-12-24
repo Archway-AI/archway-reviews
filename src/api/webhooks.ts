@@ -22,9 +22,9 @@ interface TwilioSmsWebhookDeps {
   /** Without it every request gets 403. */
   readonly authToken?: string;
   /**
-   * Canonical tenant UUID to its numbers on the shared Twilio account. When set, an event whose
-   * merchant number is not bound to the `?t=` tenant gets 403, so one tenant's number cannot
-   * write another tenant's opt-outs.
+   * Canonical tenant UUID to its numbers on the shared Twilio account. An event whose merchant
+   * number is not bound to the `?t=` tenant gets 403, so one tenant's number cannot write another
+   * tenant's opt-outs. Fails closed: without bindings every event gets 403.
    */
   readonly senderBindings?: ReadonlyMap<string, ReadonlySet<string>>;
 }
@@ -300,13 +300,10 @@ async function receiveTwilioSmsRequest(
   const tenant = publicKey ? await findActiveTenantByPublicKey(deps.pool, publicKey) : undefined;
   if (!tenant) return respond(404, { error: "not_found" });
   const event = parseTwilioSmsEvent(params);
-  if (
-    deps.senderBindings &&
-    !(
-      event.merchantNumber &&
-      deps.senderBindings.get(canonicalUuid(tenant.id))?.has(event.merchantNumber)
-    )
-  ) {
+  if (!(
+    event.merchantNumber &&
+    deps.senderBindings?.get(canonicalUuid(tenant.id))?.has(event.merchantNumber)
+  )) {
     return respond(403, { error: "sender_not_bound" });
   }
   const applied = await applyTwilioSmsEvent(deps.pool, {

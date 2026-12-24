@@ -147,7 +147,8 @@ export async function deleteAttributedOrders(
 /**
  * Deletes the attributed rows of `orderIds`, then recounts the rollup days they were on, in the
  * caller's transaction. The deleted rows can no longer mark their days as touched, so the days
- * are recounted here, not left to the next refresh. Returns the number of rows deleted.
+ * are recounted here, not left to the next refresh. Returns the number of rows deleted. The
+ * caller holds the tenant row lock (`lockTenantLifecycle`) first.
  */
 export async function removeAttributedOrders(
   db: Query,
@@ -157,6 +158,7 @@ export async function removeAttributedOrders(
     readonly refreshedAt: Date;
     readonly maxOrderAgeMs: number;
     readonly skewMs: number;
+    readonly skipEmptyDays?: boolean;
   },
 ): Promise<number> {
   if (input.orderIds.length === 0) return 0;
@@ -168,6 +170,7 @@ export async function removeAttributedOrders(
     refreshedAt: input.refreshedAt,
     maxOrderAgeMs: input.maxOrderAgeMs,
     skewMs: input.skewMs,
+    skipEmptyDays: input.skipEmptyDays === true,
   });
   return deletedDays.length;
 }
@@ -181,37 +184,43 @@ export async function lockAttributionRollups(db: Query, tenantId: string): Promi
 }
 
 /**
- * The UTC days whose raw rows changed after `since`, newest first, at most `limit`: the event
- * days of rows received after it, and the order days of orders attributed after it.
+ * The UTC days whose raw rows changed after that day's own rollup, newest first, at most `limit`.
+ * A day is touched when an event row of that day was received, or an order placed that day was
+ * attributed, after the day's `refreshed_at` less `overlapMs`, or when the day has no rollup row.
+ * Each day keeps its own watermark: a targeted recount of one day (`removeAttributedOrders`), or
+ * a call that stops at `limit`, never marks another day as rolled up. Only rows received or
+ * attributed after `since` are read.
  */
 export async function readTouchedRollupDays(
   db: Query,
   input: {
     readonly tenantId: string;
-    readonly fallbackSince: Date;
+    readonly since: Date;
     readonly overlapMs: number;
     readonly limit: number;
   },
 ): Promise<string[]> {
   const { rows } = await db.query<{ day: string }>(
-    `with since as (
-       select coalesce(max(refreshed_at), $2::timestamptz) - make_interval(secs => $3::float8 / 1000)
-         as at
-       from review_attribution_daily_rollup
-       where tenant_id = $1
+    `with changed as (
+       select e.day, max(e.received_at) as changed_at
+       from review_engagement_event e
+       where e.tenant_id = $1 and e.received_at > $2
+       group by e.day
+       union all
+       select (o.ordered_at at time zone 'UTC')::date, max(o.attributed_at)
+       from review_attributed_order o
+       where o.tenant_id = $1 and o.attributed_at > $2
+       group by 1
      )
-     select day::text as day from (
-       select distinct e.day
-       from review_engagement_event e, since
-       where e.tenant_id = $1 and e.received_at > since.at
-       union
-       select distinct (o.ordered_at at time zone 'UTC')::date
-       from review_attributed_order o, since
-       where o.tenant_id = $1 and o.attributed_at > since.at
-     ) touched
-     order by day desc
+     select c.day::text as day
+     from changed c
+     left join review_attribution_daily_rollup r on r.tenant_id = $1 and r.day = c.day
+     group by c.day, r.refreshed_at
+     having r.refreshed_at is null
+       or max(c.changed_at) > r.refreshed_at - make_interval(secs => $3::float8 / 1000)
+     order by c.day desc
      limit $4`,
-    [input.tenantId, input.fallbackSince, input.overlapMs, input.limit],
+    [input.tenantId, input.since, input.overlapMs, input.limit],
   );
   return rows.map((row) => row.day);
 }
@@ -220,6 +229,8 @@ export async function readTouchedRollupDays(
  * Recomputes each of `days` from the raw tables and overwrites its rollup row. A day with no raw
  * rows left gets zeros. `maxOrderAgeMs` and `skewMs` bound the order scan to the `attributed_at`
  * index: an order is attributed at most that long after, or that long before, it was placed.
+ * With `skipEmptyDays` (a tenant being redacted), a day with no raw rows left loses its rollup row
+ * instead of getting a row of zeros.
  */
 export async function recomputeRollupDays(
   db: Query,
@@ -229,9 +240,17 @@ export async function recomputeRollupDays(
     readonly refreshedAt: Date;
     readonly maxOrderAgeMs: number;
     readonly skewMs: number;
+    readonly skipEmptyDays?: boolean;
   },
 ): Promise<number> {
   if (input.days.length === 0) return 0;
+  const skipEmptyDays = input.skipEmptyDays === true;
+  if (skipEmptyDays) {
+    await db.query(
+      "delete from review_attribution_daily_rollup where tenant_id = $1 and day = any($2::date[])",
+      [input.tenantId, input.days],
+    );
+  }
   const { rowCount } = await db.query(
     `with days as (
        select unnest($2::date[]) as day
@@ -298,6 +317,7 @@ export async function recomputeRollupDays(
      left join ev on ev.day = d.day
      left join ord on ord.day = d.day
      left join rev on rev.day = d.day
+     where not $6::boolean or ev.day is not null or ord.day is not null
      order by d.day
      on conflict (tenant_id, day) do update set
        widget_views = excluded.widget_views,
@@ -311,7 +331,14 @@ export async function recomputeRollupDays(
        view_only_orders = excluded.view_only_orders,
        influenced_revenue = excluded.influenced_revenue,
        refreshed_at = excluded.refreshed_at`,
-    [input.tenantId, input.days, input.refreshedAt, input.maxOrderAgeMs, input.skewMs],
+    [
+      input.tenantId,
+      input.days,
+      input.refreshedAt,
+      input.maxOrderAgeMs,
+      input.skewMs,
+      skipEmptyDays,
+    ],
   );
   return rowCount ?? 0;
 }

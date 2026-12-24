@@ -180,12 +180,17 @@ export async function finalizeIssuance(
     readonly now: Date;
   },
 ): Promise<IncentiveIssuance> {
+  // 16 CFR 465: a free-product or product review keeps its own kind. Points or a coupon never
+  // overwrite it, and the review stays disclosed either way.
   const { rows } = await db.query<IncentiveIssuance>(
     `with disclosed as (
-       update review set incentive = jsonb_build_object('kind', $5::text, 'disclosed', true),
+       update review set incentive = case
+           when incentive ->> 'kind' in ('product', 'free_product')
+             then incentive || jsonb_build_object('disclosed', true)
+           else jsonb_build_object('kind', $5::text, 'disclosed', true)
+         end,
          updated_at = $4
        where tenant_id = $1 and id = $2 and state <> 'erased'
-         and incentive ->> 'kind' is distinct from 'free_product'
        returning tenant_id as r_tenant_id, id as r_id
      )
      update incentive_issuance i

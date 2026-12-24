@@ -2,6 +2,7 @@ import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import {
   decideInsightRefresh,
+  INSIGHT_REFRESH,
   KEYWORD_TOPICS,
   parseModelTopics,
   publicTopic,
@@ -16,6 +17,7 @@ import type { Clock } from "../domain/deadline.ts";
 import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import type { Keyring } from "../domain/keyring.ts";
+import { isRecord } from "../domain/policy.ts";
 import {
   redactPiiForAi,
   safeText,
@@ -29,7 +31,7 @@ import {
 } from "../domain/qa-and-ai.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { assertTenantActive } from "../store/tenants.ts";
+import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 import * as store from "../store/qa-and-ai.ts";
 import type { StoredSummary } from "../store/qa-and-ai.ts";
 
@@ -116,6 +118,17 @@ function checkPage(limit: number, offset: number) {
 
 function checkId(id: string) {
   if (!isUuid(id)) throw new ReviewError("not_found");
+}
+
+/** What `assertTenantActive` throws for a missing, uninstalled or redacting tenant. */
+function isTenantInactive(error: unknown): boolean {
+  return (
+    error instanceof ReviewError &&
+    (error.code === "not_found" ||
+      (error.code === "illegal_transition" &&
+        isRecord(error.detail) &&
+        error.detail.reason === "tenant_inactive"))
+  );
 }
 
 function displayName(input: AuthoredText) {
@@ -212,6 +225,8 @@ export function createQaAndAiService({
       const generationSeq = await run(tenant, store.nextSummaryGenerationSeq);
       const { summary, topics } = await summarize(tenant, product, provider, reviews, inputHash);
       await run(tenant, async (db) => {
+        // The tenant row first (FOR SHARE), then the summary, refresh state and topic rows.
+        await assertTenantActive(db, tenant);
         if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
           throw new ReviewError("stale_revision");
         await store.saveSummary(db, tenant, summary, generationSeq);
@@ -228,6 +243,7 @@ export function createQaAndAiService({
   async function refreshTopics(tenant: string, product: string, inputHash: string) {
     const generationSeq = await run(tenant, store.nextSummaryGenerationSeq);
     await run(tenant, async (db) => {
+      await assertTenantActive(db, tenant);
       if ((await store.publishedInputHash(db, tenant, product)) !== inputHash)
         throw new ReviewError("stale_revision");
       const model = await store.modelTopicDefinitions(db, tenant, product);
@@ -320,7 +336,10 @@ export function createQaAndAiService({
       person(actor);
       checkId(id);
       if (state !== "published" && state !== "hidden") throw new ReviewError("invalid_command");
-      const updated = await run(tenant, (db) => store.moderate(db, tenant, id, state, clock.now()));
+      const updated = await run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        return store.moderate(db, tenant, id, state, clock.now());
+      });
       if (onQaEvent && updated.state === "published") {
         await Promise.resolve(
           onQaEvent({
@@ -458,6 +477,8 @@ export function createQaAndAiService({
     },
     async eraseQaForEmail(tenant: string, email: string) {
       return run(tenant, async (db) => {
+        // Tenant row first, without asserting active: erasure runs for an uninstalled tenant.
+        await lockTenantLifecycle(db, tenant);
         const keys = await store.emailKeys(db, tenant);
         return store.eraseQuestions(
           db,
@@ -470,7 +491,10 @@ export function createQaAndAiService({
     async eraseQaForCustomer(tenant: string, customerId: string) {
       const normalized = customerId.trim();
       if (!normalized) return 0;
-      return run(tenant, (db) => store.eraseAnswersByAuthor(db, tenant, normalized));
+      return run(tenant, async (db) => {
+        await lockTenantLifecycle(db, tenant);
+        return store.eraseAnswersByAuthor(db, tenant, normalized);
+      });
     },
     async setReviewAttributes(tenant: string, id: string, attributes: unknown) {
       checkId(id);
@@ -491,9 +515,11 @@ export function createQaAndAiService({
       if (force) requireLead(actor);
       return withSummaryActivity(tenant, product, async (activity) => {
         let savesBeforeRead = activity.saves;
-        const { reviews, inputHash } = await run(tenant, (db) =>
-          store.publishedReviews(db, tenant, product),
-        );
+        // No model call for an uninstalled or redacting tenant.
+        const { reviews, inputHash } = await run(tenant, async (db) => {
+          await assertTenantActive(db, tenant);
+          return store.publishedReviews(db, tenant, product);
+        });
         if (!force) {
           const existing = await run(tenant, (db) => store.findSummary(db, tenant, product));
           if (existing?.inputHash === inputHash) return existing;
@@ -584,14 +610,16 @@ export function createQaAndAiService({
       },
     ): Promise<InsightRefreshResult> {
       const now = clock.now();
-      const candidates = await run(tenant, (db) =>
-        store.refreshCandidates(
-          db,
-          tenant,
-          now,
-          new Date(now.getTime() - REFRESH_CHANGE_LOOKBACK_MS),
-          maxProducts,
-        ),
+      const candidates = await run(tenant, async (db) =>
+        (await lockTenantLifecycle(db, tenant)) === "active"
+          ? store.refreshCandidates(
+              db,
+              tenant,
+              now,
+              new Date(now.getTime() - REFRESH_CHANGE_LOOKBACK_MS),
+              maxProducts,
+            )
+          : [],
       );
       const refreshed: string[] = [];
       let modelCalls = 0;
@@ -600,9 +628,10 @@ export function createQaAndAiService({
       for (const candidate of candidates) {
         const product = candidate.productId;
         const seen = () =>
-          run(tenant, (db) =>
-            store.markRefreshSeen(db, tenant, product, candidate.lastChangeAt, clock.now()),
-          );
+          run(tenant, async (db) => {
+            if ((await lockTenantLifecycle(db, tenant)) !== "active") return;
+            await store.markRefreshSeen(db, tenant, product, candidate.lastChangeAt, clock.now());
+          });
         try {
           const { inputHash, summaryInputHash } = await run(tenant, async (db) => ({
             inputHash: await store.publishedInputHash(db, tenant, product),
@@ -625,23 +654,33 @@ export function createQaAndAiService({
           let summaryDone = !decision.summary;
           let summaryError: unknown;
           if (decision.summary && provider && !rateLimited && modelCalls < maxModelCalls) {
-            const budget = limitAiGeneration
-              ? await limitAiGeneration([`ai:worker:${tenant}`, `ai:tenant:${tenant}`])
-              : { allowed: true };
-            if (budget.allowed) {
-              modelCalls += 1;
-              try {
-                const { reviews } = await run(tenant, (db) =>
-                  store.publishedReviews(db, tenant, product),
-                );
-                await generate(tenant, product, provider, reviews, inputHash);
-                summaryDone = true;
-              } catch (error) {
-                if (error instanceof ReviewError && error.code === "stale_revision") throw error;
-                summaryError = error;
-              }
+            // The model reads only the reviews the decision was made on, and only enough of them.
+            // Checked again here: an uninstall during the pass must stop review text reaching the
+            // model, not only the save after it.
+            const { reviews, inputHash: reviewsHash } = await run(tenant, async (db) => {
+              await assertTenantActive(db, tenant);
+              return store.publishedReviews(db, tenant, product);
+            });
+            if (reviewsHash !== inputHash) throw new ReviewError("stale_revision");
+            if (reviews.length < INSIGHT_REFRESH.minPublishedReviews) {
+              summaryError = new ReviewError("invalid_content", { reason: "insufficient_reviews" });
             } else {
-              rateLimited = true;
+              const budget = limitAiGeneration
+                ? await limitAiGeneration([`ai:worker:${tenant}`, `ai:tenant:${tenant}`])
+                : { allowed: true };
+              if (budget.allowed) {
+                modelCalls += 1;
+                try {
+                  await generate(tenant, product, provider, reviews, inputHash);
+                  summaryDone = true;
+                } catch (error) {
+                  if (error instanceof ReviewError && error.code === "stale_revision") throw error;
+                  if (isTenantInactive(error)) throw error;
+                  summaryError = error;
+                }
+              } else {
+                rateLimited = true;
+              }
             }
           }
           if (!summaryDone) {
@@ -660,16 +699,19 @@ export function createQaAndAiService({
         } catch (error) {
           // Reviews changed during the pass: the next pass sees the new change.
           if (error instanceof ReviewError && error.code === "stale_revision") continue;
+          // The tenant was uninstalled or asked to redact during the pass: write nothing more.
+          if (isTenantInactive(error)) break;
           failed += 1;
           const failures = (candidate.state?.failureCount ?? 0) + 1;
-          await run(tenant, (db) =>
-            store.markRefreshFailed(
+          await run(tenant, async (db) => {
+            if ((await lockTenantLifecycle(db, tenant)) !== "active") return;
+            await store.markRefreshFailed(
               db,
               tenant,
               product,
               new Date(clock.now().getTime() + refreshBackoffMs(failures)),
-            ),
-          ).catch(() => {});
+            );
+          }).catch(() => {});
         }
       }
       return { refreshed, modelCalls, failed, rateLimited };

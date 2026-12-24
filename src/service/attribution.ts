@@ -32,7 +32,8 @@ import {
   recomputeRollupDays,
   upsertEngagement,
 } from "../store/attribution.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
+import { lockTenantLifecycle } from "../store/tenants.ts";
 
 const DAY_MS = 86_400_000;
 /** Covers transactions that committed rows stamped just before the last refresh. */
@@ -99,13 +100,27 @@ export function createAttributionService(deps: AttributionServiceDeps): Attribut
   const hash = (tenantId: string, kind: "session" | "cart", token: string) =>
     attributionTokenHash(sessionHashKey, tenantId, kind, token);
 
+  /**
+   * Runs `write` in a tenant transaction that first locks the tenant row (FOR SHARE), the
+   * canonical lock order. An uninstalled, redacting or missing tenant gets `inactive` and no write.
+   */
+  function whileActive<T>(
+    tenantId: string,
+    inactive: T,
+    write: (db: Db) => Promise<T>,
+  ): Promise<T> {
+    return withTenantTransaction(pool, tenantId, async (db) =>
+      (await lockTenantLifecycle(db, tenantId)) === "active" ? write(db) : inactive,
+    );
+  }
+
   async function purgeInBatches(
     tenantId: string,
-    deleteBatch: (db: pg.PoolClient) => Promise<number>,
+    deleteBatch: (db: Db) => Promise<number>,
   ): Promise<number> {
     let total = 0;
     for (let batch = 0; batch < PURGE_MAX_BATCHES; batch++) {
-      const deleted = await withTenantTransaction(pool, tenantId, deleteBatch);
+      const deleted = await whileActive(tenantId, 0, deleteBatch);
       total += deleted;
       if (deleted < PURGE_BATCH_ROWS) break;
     }
@@ -115,17 +130,18 @@ export function createAttributionService(deps: AttributionServiceDeps): Attribut
   const service: AttributionService = {
     async recordEngagement(tenantId, batch, receivedAt) {
       const sessionHash = hash(tenantId, "session", batch.sessionToken);
-      await withTenantTransaction(pool, tenantId, (db) =>
-        upsertEngagement(db, {
+      const stored = await whileActive<boolean>(tenantId, false, async (db) => {
+        await upsertEngagement(db, {
           tenantId,
           day: utcDay(receivedAt),
           sessionHash,
           cartHash: batch.cartToken === null ? null : hash(tenantId, "cart", batch.cartToken),
           counts: countEngagement(batch.events),
           receivedAt,
-        }),
-      );
-      if (!onEvent) return;
+        });
+        return true;
+      });
+      if (!stored || !onEvent) return;
       for (const event of batch.events) {
         fireAndForget(
           onEvent,
@@ -148,7 +164,7 @@ export function createAttributionService(deps: AttributionServiceDeps): Attribut
       const sessionHash =
         input.sessionToken === null ? null : hash(tenantId, "session", input.sessionToken);
       const cartHash = input.cartToken === null ? null : hash(tenantId, "cart", input.cartToken);
-      return withTenantTransaction(pool, tenantId, async (db) => {
+      const recorded = await whileActive<boolean>(tenantId, false, async (db) => {
         const matches = await findEngagementMatches(db, {
           tenantId,
           sessionHash,
@@ -158,8 +174,8 @@ export function createAttributionService(deps: AttributionServiceDeps): Attribut
           to: new Date(orderedAt.getTime() + CLOCK_SKEW_MS),
         });
         const decision = decideOrderAttribution(input.lines, matches);
-        if (!decision) return { recorded: false };
-        const recorded = await insertAttributedOrder(db, {
+        if (!decision) return false;
+        return insertAttributedOrder(db, {
           tenantId,
           orderId: input.orderId,
           orderedAt,
@@ -167,13 +183,13 @@ export function createAttributionService(deps: AttributionServiceDeps): Attribut
           attributedAt: now,
           ...decision,
         });
-        return { recorded };
       });
+      return { recorded };
     },
 
     async removeOrders(tenantId, orderIds) {
       const now = clock.now();
-      const removed = await withTenantTransaction(pool, tenantId, (db) =>
+      const removed = await whileActive(tenantId, 0, (db) =>
         removeAttributedOrders(db, {
           tenantId,
           orderIds,
@@ -187,11 +203,11 @@ export function createAttributionService(deps: AttributionServiceDeps): Attribut
 
     async refreshDailyRollups(tenantId) {
       const now = clock.now();
-      const refreshedDays = await withTenantTransaction(pool, tenantId, async (db) => {
+      const refreshedDays = await whileActive(tenantId, 0, async (db) => {
         await lockAttributionRollups(db, tenantId);
         const days = await readTouchedRollupDays(db, {
           tenantId,
-          fallbackSince: new Date(now.getTime() - ENGAGEMENT_RETENTION_DAYS * DAY_MS),
+          since: new Date(now.getTime() - ENGAGEMENT_RETENTION_DAYS * DAY_MS),
           overlapMs: ROLLUP_OVERLAP_MS,
           limit: MAX_ROLLUP_DAYS_PER_CALL,
         });

@@ -155,19 +155,26 @@ export function selectTopics(topics: readonly ProductTopic[]): ProductTopic[] {
 }
 
 /**
- * The model's topics plus every mixed or negative keyword topic they do not already name. The
- * model chooses which topics to propose and could leave a complaint out. The keyword list's
- * criticism, counted from the same reviews, always stays in.
+ * The model's topics plus every mixed or negative keyword topic. The model chooses which topics
+ * to propose and could leave a complaint out, or name a complaint's slug with narrower keywords
+ * ("Shipping" for "fast shipping" only) that count just the praise. The keyword list's criticism,
+ * counted from the same reviews, always stays in: on a shared slug the topic with the lower
+ * sentiment wins (FTC 16 CFR 465).
  */
 export function withCriticalKeywordTopics(
   modelTopics: readonly ProductTopic[],
   keywordTopics: readonly ProductTopic[],
 ): ProductTopic[] {
-  const named = new Set(modelTopics.map((t) => t.slug));
-  return selectTopics([
-    ...modelTopics,
-    ...keywordTopics.filter((t) => t.sentiment !== "positive" && !named.has(t.slug)),
-  ]);
+  const critical = new Map(
+    keywordTopics.filter((t) => t.sentiment !== "positive").map((t) => [t.slug, t]),
+  );
+  const merged = modelTopics.map((model) => {
+    const keyword = critical.get(model.slug);
+    if (keyword === undefined) return model;
+    critical.delete(model.slug);
+    return RANK[keyword.sentiment] < RANK[model.sentiment] ? keyword : model;
+  });
+  return selectTopics([...merged, ...critical.values()]);
 }
 
 export function publicTopic(topic: ProductTopic): PublicProductTopic {

@@ -496,10 +496,8 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
 
     async loadFormByToken(token) {
       const { tenantId, orderId } = verifyToken(token);
-      const { order, policy, defaultLocale, program, reviewed, questions } = await withTenantTransaction(
-        pool,
-        tenantId,
-        async (db) => {
+      const { order, policy, defaultLocale, program, reviewed, questions } =
+        await withTenantTransaction(pool, tenantId, async (db) => {
           const live = await readLiveOrder(db, tenantId, orderId);
           const profile = (await activeProfileRevision(db, tenantId))?.profile;
           return {
@@ -518,8 +516,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
             ),
             questions: await listCustomQuestions(db, tenantId),
           };
-        },
-      );
+        });
       const productIds = [...new Set(order.items.map((item) => item.productId))];
       // Outside the transaction: the resolver may take its own pool connection.
       const entitlements = await getEntitlements?.(tenantId);

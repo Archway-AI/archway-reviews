@@ -221,6 +221,52 @@ describe("parseIntegrationSettings", () => {
     ).toBe("settings.subdomain");
   });
 
+  it("refuses a query string or a bare ? on a helpdesk or loyalty endpoint", () => {
+    for (const endpointUrl of [
+      "https://help.example.com/t?token=secret",
+      "https://help.example.com/t?",
+      "https://help.example.com/t?a=1#x",
+    ]) {
+      expect(
+        field(() =>
+          parseIntegrationSettings("archway_helpdesk", { triggerOn: "all_published", endpointUrl }),
+        ),
+        endpointUrl,
+      ).toBe("settings.endpointUrl");
+      expect(
+        field(() => parseIntegrationSettings("loyalty", { provider: "custom", endpointUrl })),
+        endpointUrl,
+      ).toBe("settings.endpointUrl");
+    }
+  });
+
+  it("reads config v1 settings by their snake_case keys only", () => {
+    // camelCase keys, and a mix of snake_case and camelCase, are refused, never mapped.
+    expect(
+      field(() =>
+        integrationSettingsFromV1("loyalty", {
+          provider: "smile",
+          endpointUrl: "https://loyalty.example.com/hook",
+        }),
+      ),
+    ).toBe("settings.endpointUrl");
+    expect(
+      field(() =>
+        integrationSettingsFromV1("archway_helpdesk", {
+          trigger_on: "all_published",
+          endpoint_url: "https://help.example.com/t",
+          triggerOn: "new_question",
+        }),
+      ),
+    ).toBe("settings.triggerOn");
+    expect(field(() => integrationSettingsFromV1("klaviyo", { syncProfileAttributes: true }))).toBe(
+      "settings.syncProfileAttributes",
+    );
+    expect(integrationSettingsFromV1("klaviyo", { sync_profile_attributes: false })).toEqual({
+      syncProfileAttributes: false,
+    });
+  });
+
   it("accepts only single-line printable credentials", () => {
     expect(isAcceptableIntegrationCredential("pk_live_abc123")).toBe(true);
     expect(isAcceptableIntegrationCredential("")).toBe(false);

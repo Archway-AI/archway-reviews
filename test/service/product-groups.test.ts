@@ -36,7 +36,10 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
       outcome?: Outcome;
       body?: string;
       affiliation?: "none" | "employee" | "affiliated";
-      incentive?: { kind: "none" | "coupon" | "points" | "product"; disclosed: boolean };
+      incentive?: {
+        kind: "none" | "coupon" | "points" | "product" | "free_product";
+        disclosed: boolean;
+      };
     } = {},
   ): Promise<string> {
     seq += 1;
@@ -177,6 +180,7 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
         "body",
         "id",
         "incentiveDisclosed",
+        "incentiveDisclosure",
         "insiderLabel",
         "isCrossStoreShare",
         "isSharedFromSibling",
@@ -552,6 +556,49 @@ describe("Product review groups: SKU families, bundles and multi-store sharing (
         incentiveDisclosed: true,
       });
       expect(byId.get(plainId)).toMatchObject({ insiderLabel: null, incentiveDisclosed: false });
+    }
+  });
+
+  it("FTC 16 CFR 465.5: shows the free-product disclosure on shared sibling and cross-store reviews", async () => {
+    const { id: owner } = await w.tenant("free-owner.myshopify.com");
+    const { id: target } = await w.tenant("free-target.myshopify.com");
+    const freeId = await seedReview(owner, "kit-small", 5, {
+      incentive: { kind: "free_product", disclosed: true },
+    });
+    const couponId = await seedReview(owner, "kit-small", 4, {
+      incentive: { kind: "coupon", disclosed: true },
+    });
+    const plainId = await seedReview(owner, "kit-large", 3);
+    await groups.upsertGroup(owner, { groupKey: "kit", scope: "bundle", title: "Kit" });
+    await groups.addMembers(owner, "kit", [
+      { productId: "kit-small", role: "bundle_component" },
+      { productId: "kit-large", role: "bundle_component" },
+    ]);
+    const share = await groups.grantShare(owner, {
+      groupKey: "kit",
+      targetTenantId: target,
+      targetProductId: "kit-eu",
+    });
+    await groups.acceptShare(target, share.id);
+
+    for (const [tenantId, productId] of [
+      [owner, "kit-large"],
+      [target, "kit-eu"],
+    ] as const) {
+      const byId = new Map((await groups.sharedReviews(tenantId, productId)).map((i) => [i.id, i]));
+      expect(byId.get(freeId)).toMatchObject({
+        incentiveDisclosed: true,
+        incentiveDisclosure: "Received free product in exchange for an honest review",
+      });
+      expect(byId.get(couponId)).toMatchObject({
+        incentiveDisclosed: true,
+        incentiveDisclosure: "Incentivized review",
+      });
+      expect(byId.get(plainId)).toMatchObject({
+        incentiveDisclosed: false,
+        incentiveDisclosure: null,
+      });
+      expect(Object.keys(byId.get(freeId)!)).not.toContain("incentive");
     }
   });
 

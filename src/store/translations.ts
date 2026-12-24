@@ -1,6 +1,6 @@
-import type pg from "pg";
 import type { Locale } from "../domain/locales.ts";
 import type { Db } from "./db.ts";
+import { lockTenantLifecycle } from "./tenants.ts";
 
 /** One cached machine translation of one review revision into one locale (migration 0037). */
 export interface TranslationRow {
@@ -12,6 +12,13 @@ export interface TranslationRow {
   readonly body: string;
   readonly provider: string;
   readonly createdAt: Date;
+}
+
+/** The cache key: one review revision in one target locale. A lease guards one key. */
+export interface TranslationKey {
+  readonly reviewId: string;
+  readonly revision: number;
+  readonly targetLang: Locale;
 }
 
 /** Every query aliases `review_translation` as `t`. */
@@ -40,39 +47,62 @@ export async function findTranslations(
 }
 
 /**
- * Runs `fn` on one client while it holds a session advisory lock for `key`, or returns
- * `{ claimed: false }` at once when another session holds it. App instances share the lock, so
- * only one of them calls the provider for a key. `fn` gets the client so the work needs no second
- * pool connection; the lock is released before the client goes back to the pool.
+ * Claims the right to call the provider for `key` for `ttlSec` seconds by the database clock, or
+ * returns false when another owner holds a lease that has not expired. Run it in a short tenant
+ * transaction and commit before calling the provider, so no connection waits on the model.
  */
-export async function withTranslationClaim<T>(
-  pool: pg.Pool,
-  key: string,
-  fn: (db: Db) => Promise<T>,
-): Promise<{ readonly claimed: false } | { readonly claimed: true; readonly value: T }> {
-  const db = await pool.connect();
-  const lockKey = `review_translation:${key}`;
-  let broken: Error | undefined;
-  try {
-    const { rows } = await db.query<{ locked: boolean }>(
-      "select pg_try_advisory_lock(hashtextextended($1, 0)) as locked",
-      [lockKey],
-    );
-    if (rows[0]?.locked !== true) return { claimed: false };
-    try {
-      return { claimed: true, value: await fn(db) };
-    } finally {
-      await db.query("select pg_advisory_unlock(hashtextextended($1, 0))", [lockKey]).catch(() => {
-        // A session that cannot unlock may still hold the lock: close it instead of reusing it.
-        broken = new Error("review_translation claim was not released");
-      });
-    }
-  } catch (error) {
-    broken ??= error instanceof Error ? error : new Error("review_translation claim failed");
-    throw error;
-  } finally {
-    db.release(broken);
-  }
+export async function claimTranslationLease(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  key: TranslationKey,
+  ownerToken: string,
+  ttlSec: number,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `insert into review_translation_lease as l
+       (tenant_id, review_id, revision_n, target_lang, owner_token, expires_at)
+     values ($1, $2, $3, $4, $5, clock_timestamp() + make_interval(secs => $6))
+     on conflict (tenant_id, review_id, revision_n, target_lang) do update
+       set owner_token = excluded.owner_token, expires_at = excluded.expires_at
+       where l.expires_at <= clock_timestamp()`,
+    [tenantId, key.reviewId, key.revision, key.targetLang, ownerToken, ttlSec],
+  );
+  return rowCount === 1;
+}
+
+/**
+ * Whether `ownerToken` still holds the lease for `key`. Locks the lease row, so no other worker
+ * takes it over before the caller commits. Lock the tenant first.
+ */
+export async function holdsTranslationLease(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  key: TranslationKey,
+  ownerToken: string,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `select 1 from review_translation_lease
+     where tenant_id = $1 and review_id = $2 and revision_n = $3 and target_lang = $4
+       and owner_token = $5
+     for update`,
+    [tenantId, key.reviewId, key.revision, key.targetLang, ownerToken],
+  );
+  return rowCount === 1;
+}
+
+/** Drops the lease for `key` if `ownerToken` still holds it. */
+export async function releaseTranslationLease(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  key: TranslationKey,
+  ownerToken: string,
+): Promise<void> {
+  await db.query(
+    `delete from review_translation_lease
+     where tenant_id = $1 and review_id = $2 and revision_n = $3 and target_lang = $4
+       and owner_token = $5`,
+    [tenantId, key.reviewId, key.revision, key.targetLang, ownerToken],
+  );
 }
 
 /**
@@ -80,22 +110,26 @@ export async function withTranslationClaim<T>(
  * writer for the same key keeps the first row, so a review is translated at most once per
  * revision and locale even when two requests race.
  *
- * Returns undefined, and stores nothing, when the review was erased or scrubbed since its text was
- * read. The review row is locked first (`for no key update`, which also covers the caller's
- * language update), so an erasure either commits before this check or waits for this transaction
- * and then removes the row (migration 0037's trigger).
+ * Returns undefined, and stores nothing, when the tenant is not active, or when the revision is no
+ * longer the review's published one (unpublished, rejected, edited, erased or scrubbed since its
+ * text was read). The tenant row is locked first, then the review row (`for no key update`, which
+ * also covers the caller's language update), so an erasure either commits before this check or
+ * waits for this transaction and then removes the row (migration 0037's trigger).
  */
 export async function saveTranslation(
-  db: Pick<Db, "query">,
+  db: Db,
   tenantId: string,
   row: Omit<TranslationRow, "createdAt">,
   now: Date,
 ): Promise<{ readonly row: TranslationRow; readonly inserted: boolean } | undefined> {
+  if ((await lockTenantLifecycle(db, tenantId)) !== "active") return undefined;
   const live = await db.query(
     `select 1 from review r
-     join review_revision v on v.review_id = r.id and v.n = $3
-     where r.tenant_id = $1 and r.id = $2 and r.state <> 'erased' and r.scrubbed_at is null
-       and r.erased_at is null and v.erased_at is null and v.body is not null
+     join review_revision v on v.review_id = r.id and v.n = r.published_revision
+     where r.tenant_id = $1 and r.id = $2 and r.state = 'published'
+       and r.published_revision is not null and r.published_revision = $3
+       and r.scrubbed_at is null and r.erased_at is null
+       and v.erased_at is null and v.body is not null
      for no key update of r`,
     [tenantId, row.reviewId, row.revision],
   );
@@ -126,16 +160,23 @@ export async function saveTranslation(
   return { row: kept, inserted: false };
 }
 
-/** The text to translate: a review's current revision, unless the review is erased or scrubbed. */
+/**
+ * The text to translate: a published review's published revision. It carries no star rating, so
+ * nothing the review text says can make the model repeat one (FTC 16 CFR 465).
+ */
 export interface TranslationSource {
   readonly reviewId: string;
   readonly revision: number;
   readonly language: string | null;
-  readonly rating: number;
   readonly title: string | null;
   readonly body: string;
 }
 
+/**
+ * The published revision of a published review, or undefined. With `revision`, also undefined
+ * unless that revision is the published one. Pending, rejected, unpublished, erased and scrubbed
+ * reviews are never translated.
+ */
 export async function translationSource(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -143,11 +184,14 @@ export async function translationSource(
   revision?: number,
 ): Promise<TranslationSource | undefined> {
   const { rows } = await db.query<TranslationSource>(
-    `select r.id as "reviewId", v.n as revision, r.language, v.rating, v.title, v.body
+    `select r.id as "reviewId", v.n as revision, r.language, v.title, v.body
      from review r
-     join review_revision v on v.review_id = r.id and v.n = coalesce($3::int, r.current_revision)
-     where r.tenant_id = $1 and r.id = $2 and r.state <> 'erased' and r.scrubbed_at is null
-       and r.erased_at is null and v.erased_at is null and v.body is not null`,
+     join review_revision v on v.review_id = r.id and v.n = r.published_revision
+     where r.tenant_id = $1 and r.id = $2 and r.state = 'published'
+       and r.published_revision is not null
+       and ($3::int is null or r.published_revision = $3::int)
+       and r.scrubbed_at is null and r.erased_at is null
+       and v.erased_at is null and v.body is not null`,
     [tenantId, reviewId, revision ?? null],
   );
   return rows[0];
@@ -156,14 +200,16 @@ export async function translationSource(
 /**
  * Records the language the provider identified. It replaces a stored value too: the stored value
  * may be the heuristic detector's guess or a storefront locale, and the model read the text itself.
- * Language filters and translation then use the corrected value.
+ * Language filters and translation then use the corrected value. Locks the tenant first and
+ * changes nothing when it is not active.
  */
 export async function setReviewLanguage(
-  db: Pick<Db, "query">,
+  db: Db,
   tenantId: string,
   reviewId: string,
   language: string,
 ): Promise<void> {
+  if ((await lockTenantLifecycle(db, tenantId)) !== "active") return;
   await db.query(
     `update review set language = $3
      where tenant_id = $1 and id = $2 and language is distinct from $3
