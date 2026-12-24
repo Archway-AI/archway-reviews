@@ -34,8 +34,10 @@ export interface CatalogProductMeta {
 
 /** Admin GraphQL `nodes(ids:)` accepts at most 250 IDs; stay well under it. */
 export const CATALOG_BATCH_SIZE = 100;
-export const DEFAULT_CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
-export const MAX_CATALOG_CACHE_ENTRIES = 2_000;
+export const DEFAULT_CATALOG_CACHE_TTL_MS = 15 * 60 * 1000;
+export const MAX_CATALOG_CACHE_ENTRIES = 5_000;
+/** How long a feed waits for the catalog before it falls back to the product ID. */
+export const DEFAULT_CATALOG_FEED_TIMEOUT_MS = 5_000;
 
 export const CATALOG_NODES_QUERY = `query ReviewsCatalogProducts($ids: [ID!]!, $mpnNamespace: String!, $mpnKey: String!) {
   nodes(ids: $ids) {
@@ -152,8 +154,12 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
     const at = now();
     const missing: string[] = [];
     for (const id of new Set(productIds)) {
-      const hit = cache.get(cacheKey(tenantId, id));
+      const key = cacheKey(tenantId, id);
+      const hit = cache.get(key);
       if (hit && hit.expiresAt > at) {
+        // A hit is the most recently used entry, so eviction drops the coldest product first.
+        cache.delete(key);
+        cache.set(key, hit);
         if (hit.value) result.set(id, hit.value);
       } else {
         missing.push(id);
@@ -220,6 +226,76 @@ export function createGraphqlCatalogResolver(deps: GraphqlCatalogResolverDeps): 
         if (key.startsWith(cacheKey(tenantId, ""))) cache.delete(key);
       }
     },
+  };
+}
+
+export interface ResolveCatalogOrEmptyOptions {
+  /** Default `DEFAULT_CATALOG_FEED_TIMEOUT_MS`. */
+  readonly timeoutMs?: number;
+  /** Told why the lookup failed. Callers must log a fixed message, never the error itself. */
+  readonly onError?: (error: unknown) => void;
+}
+
+/**
+ * Looks products up for a feed and never throws. A missing session, a GraphQL error or a timeout
+ * gives an empty map, so the feed falls back to the product ID instead of failing.
+ */
+export async function resolveCatalogOrEmpty(
+  catalog: Pick<CatalogResolver, "resolveProducts"> | undefined,
+  tenantId: string,
+  productIds: Iterable<string>,
+  options: ResolveCatalogOrEmptyOptions = {},
+): Promise<ReadonlyMap<string, CatalogProductMeta>> {
+  const ids = [...new Set(productIds)];
+  if (!catalog || ids.length === 0) return new Map();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_CATALOG_FEED_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const lookup = Promise.resolve().then(() => catalog.resolveProducts(tenantId, ids));
+    // A lookup that fails after the timeout already won must not become an unhandled rejection.
+    lookup.catch(() => {});
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Catalog lookup timed out")), timeoutMs);
+    });
+    return await Promise.race([lookup, timeout]);
+  } catch (error) {
+    try {
+      options.onError?.(error);
+    } catch {
+      // A failing logger must not break the feed either.
+    }
+    return new Map();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface CatalogFeedFields {
+  readonly productName: string;
+  readonly productUrl: string;
+  readonly sku: string;
+  readonly brand: string;
+  readonly gtin?: string;
+  readonly mpn?: string;
+}
+
+/**
+ * The product fields of one feed record. Without catalog data this is exactly the product-ID
+ * fallback, so a catalog failure leaves the feed as it was before enrichment.
+ */
+export function catalogFeedFields(
+  productId: string,
+  meta: CatalogProductMeta | undefined,
+  context: { readonly storefrontBase: string; readonly publisherName: string },
+): CatalogFeedFields {
+  const slug = meta?.handle ?? productId;
+  return {
+    productName: nonEmpty(meta?.title) ?? productId,
+    productUrl: `${context.storefrontBase}/products/${encodeURIComponent(slug)}`,
+    sku: meta?.sku ?? productId,
+    brand: meta?.brand ?? context.publisherName,
+    ...(meta?.gtin ? { gtin: meta.gtin } : {}),
+    ...(meta?.mpn ? { mpn: meta.mpn } : {}),
   };
 }
 
