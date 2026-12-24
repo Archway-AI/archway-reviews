@@ -443,7 +443,7 @@ describe("Wave 5 end-to-end wiring: video uploads, FTC incentives, billing webho
       expect(formHtmlRes.status).toBe(200);
       expect(formHtmlRes.headers.get("content-type")).toContain("text/html");
       const formHtml = await formHtmlRes.text();
-      expect(formHtml).toContain('<option value="book-b" selected>');
+      expect(formHtml).toMatch(/name="productId" value="book-b"[^>]* checked>/);
       // Following the form's submit endpoint submits a verified review for `book-b`!
       const baseCollectUrl = orderStatus.items[1]!.reviewUrl!.split("?")[0]!;
       const caSubmitRes = await app(

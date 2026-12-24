@@ -63,6 +63,16 @@ const PATH_LABELS: Readonly<Record<string, string>> = {
   "requestPolicy.senderDomain": "Sender domain",
   "requestPolicy.postalAddress": "Postal address",
   "requestPolicy.excludedProductIds": "Products left out",
+  "requestPolicy.emailTemplate": "Email template",
+  "requestPolicy.emailTemplate.subjectTemplate": "Email subject",
+  "requestPolicy.emailTemplate.reminderSubjectTemplate": "Reminder subject",
+  "requestPolicy.emailTemplate.heading": "Email heading",
+  "requestPolicy.emailTemplate.introBody": "Email message",
+  "requestPolicy.emailTemplate.ctaLabel": "Button label",
+  "requestPolicy.emailTemplate.logoUrl": "Logo",
+  "requestPolicy.emailTemplate.accentColor": "Accent color",
+  "requestPolicy.emailTemplate.showProductThumbnails": "Product images in the email",
+  "requestPolicy.emailTemplate.showQuickStarLinks": "Star links in the email",
 };
 
 const VALUE_LABELS: Readonly<Record<string, string>> = {

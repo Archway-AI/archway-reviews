@@ -1058,6 +1058,8 @@ describe("sample data: every client method", () => {
         trialDays: 7,
       }),
     getRequestHealth: (c) => c.getRequestHealth(),
+    previewRequestEmail: (c) => c.previewRequestEmail({ step: "reminder" }),
+    sendTestRequestEmail: (c) => c.sendTestRequestEmail({ to: "owner@fieldworkgoods.example.com" }),
     listExperiments: (c) => c.listExperiments(),
     getExperimentLift: (c) => c.getExperimentLift("exp-trust-grid"),
     refreshExperimentRollups: (c) => c.refreshExperimentRollups(),

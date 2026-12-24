@@ -7,6 +7,7 @@ import type {
   ProfilePlan,
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
+import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
 import type {
   ConfigDiffOperation,
   ConfigValidationIssue,
@@ -134,6 +135,33 @@ export interface ReviewsAdminClientConfig {
 export interface RequestHealthSnapshot {
   readonly byState: Readonly<Record<string, number>>;
   readonly byExitReason: Readonly<Record<string, number>>;
+}
+
+export type RequestEmailStep = "first" | "reminder";
+
+export interface RequestEmailPreviewInput {
+  /** Absent keeps the saved template; null previews the defaults. */
+  readonly emailTemplate?: EmailTemplateConfig | null;
+  readonly step?: RequestEmailStep;
+}
+
+export interface RequestEmailPreview {
+  readonly subject: string;
+  readonly html: string;
+  readonly text: string;
+}
+
+export interface RequestEmailTestSendInput extends RequestEmailPreviewInput {
+  readonly to: string;
+}
+
+export interface RequestEmailTestSendResult {
+  readonly sent: boolean;
+  readonly status: string;
+  readonly provider: string;
+  readonly subject: string;
+  /** Why the provider refused the message, when it says. */
+  readonly suppressReason?: string;
 }
 
 export interface ReplyResult {
@@ -581,6 +609,9 @@ export interface ReviewsAdminClient {
     readonly subscription: AdminBillingSubscription;
   }>;
   getRequestHealth(): Promise<RequestHealthSnapshot>;
+  previewRequestEmail(input: RequestEmailPreviewInput): Promise<RequestEmailPreview>;
+  /** 403 unless the caller is a lead or moderator, 429 when rate limited, 400 for a bad address or draft. */
+  sendTestRequestEmail(input: RequestEmailTestSendInput): Promise<RequestEmailTestSendResult>;
   listExperiments(): Promise<readonly CheckoutCroExperimentConfig[]>;
   getExperimentLift(experimentId: string): Promise<ExperimentLiftReport>;
   refreshExperimentRollups(): Promise<{ readonly upsertedRows: number }>;
@@ -1375,6 +1406,19 @@ const isProfile = shape<ReviewsProfileV1>({
     senderDomain: isNullableString,
     postalAddress: isNullableString,
     senderAdapter: isSenderAdapter,
+    emailTemplate: optional(
+      shape<EmailTemplateConfig>({
+        subjectTemplate: isString,
+        reminderSubjectTemplate: isString,
+        heading: isString,
+        introBody: isString,
+        ctaLabel: isString,
+        logoUrl: isNullableString,
+        accentColor: isString,
+        showProductThumbnails: isBoolean,
+        showQuickStarLinks: isBoolean,
+      }),
+    ),
   }),
   widgets: shape<ReviewsProfileV1["widgets"]>({
     defaultSort: oneOf("most_recent" satisfies ReviewsProfileV1["widgets"]["defaultSort"]),
@@ -1981,6 +2025,26 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           byState: recordOf(isCount),
           byExitReason: recordOf(isCount),
         }),
+      ),
+    previewRequestEmail: (input) =>
+      call(
+        "POST",
+        "/v1/admin/requests/email-preview",
+        shape<RequestEmailPreview>({ subject: isString, html: isString, text: isString }),
+        input,
+      ),
+    sendTestRequestEmail: (input) =>
+      call(
+        "POST",
+        "/v1/admin/requests/test-send",
+        shape<RequestEmailTestSendResult>({
+          sent: isBoolean,
+          status: isString,
+          provider: isString,
+          subject: isString,
+          suppressReason: optional(isString),
+        }),
+        input,
       ),
     async listExperiments() {
       const res = await call<{ readonly experiments: readonly CheckoutCroExperimentConfig[] }>(

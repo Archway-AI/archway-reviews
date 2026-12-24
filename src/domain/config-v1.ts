@@ -75,6 +75,7 @@ import {
   type ReviewsProfileV1,
   type WidgetsConfig,
 } from "./reviews-profile.ts";
+import { EMAIL_TEXT_FIELDS, type EmailTemplateConfig } from "./email-template.ts";
 import { FLAG_CHECKS } from "./screening.ts";
 import { SYNDICATION_CHANNELS, type SyndicationChannel } from "./syndication-feed.ts";
 import { validateHttpsMediaUrl } from "./ssrf.ts";
@@ -270,6 +271,69 @@ export interface RequestPolicyConfigV1 {
   readonly sender_domain: string | null;
   readonly postal_address: string | null;
   readonly sender_adapter: RequestPolicyConfig["senderAdapter"];
+  readonly email_template?: EmailTemplateConfigV1;
+}
+
+export interface EmailTemplateConfigV1 {
+  readonly subject_template: string;
+  readonly reminder_subject_template: string;
+  readonly heading: string;
+  readonly intro_body: string;
+  readonly cta_label: string;
+  readonly logo_url: string | null;
+  readonly accent_color: EmailTemplateConfig["accentColor"];
+  readonly show_product_thumbnails: boolean;
+  readonly show_quick_star_links: boolean;
+}
+
+/** Profile (camelCase) key to config (snake_case) key for `request_policy.email_template`. */
+const EMAIL_TEMPLATE_V1_KEYS = {
+  subjectTemplate: "subject_template",
+  reminderSubjectTemplate: "reminder_subject_template",
+  heading: "heading",
+  introBody: "intro_body",
+  ctaLabel: "cta_label",
+  logoUrl: "logo_url",
+  accentColor: "accent_color",
+  showProductThumbnails: "show_product_thumbnails",
+  showQuickStarLinks: "show_quick_star_links",
+} as const satisfies Record<keyof EmailTemplateConfig, keyof EmailTemplateConfigV1>;
+
+export function emailTemplateToV1(t: EmailTemplateConfig): EmailTemplateConfigV1 {
+  return {
+    subject_template: t.subjectTemplate,
+    reminder_subject_template: t.reminderSubjectTemplate,
+    heading: t.heading,
+    intro_body: t.introBody,
+    cta_label: t.ctaLabel,
+    logo_url: t.logoUrl,
+    accent_color: t.accentColor,
+    show_product_thumbnails: t.showProductThumbnails,
+    show_quick_star_links: t.showQuickStarLinks,
+  };
+}
+
+export function emailTemplateFromV1(t: EmailTemplateConfigV1): EmailTemplateConfig {
+  return {
+    subjectTemplate: t.subject_template,
+    reminderSubjectTemplate: t.reminder_subject_template,
+    heading: t.heading,
+    introBody: t.intro_body,
+    ctaLabel: t.cta_label,
+    logoUrl: t.logo_url,
+    accentColor: t.accent_color,
+    showProductThumbnails: t.show_product_thumbnails,
+    showQuickStarLinks: t.show_quick_star_links,
+  };
+}
+
+/** Renames known snake_case keys to camelCase and keeps unknown ones, so the parser reports them. */
+function emailTemplateKeysToProfile(raw: unknown): unknown {
+  if (!isPlainObject(raw)) return raw;
+  const toCamel = new Map<string, string>(
+    Object.entries(EMAIL_TEMPLATE_V1_KEYS).map(([camel, snake]) => [snake, camel]),
+  );
+  return Object.fromEntries(Object.entries(raw).map(([key, v]) => [toCamel.get(key) ?? key, v]));
 }
 
 export interface WidgetsConfigV1 {
@@ -624,6 +688,7 @@ export function requestPolicyFromProfile(rp: RequestPolicyConfig): RequestPolicy
     sender_domain: rp.senderDomain,
     postal_address: rp.postalAddress,
     sender_adapter: rp.senderAdapter,
+    ...(rp.emailTemplate ? { email_template: emailTemplateToV1(rp.emailTemplate) } : {}),
   };
 }
 
@@ -643,6 +708,7 @@ export function requestPolicyToProfile(rp: RequestPolicyConfigV1): RequestPolicy
     senderDomain: rp.sender_domain,
     postalAddress: rp.postal_address,
     senderAdapter: rp.sender_adapter,
+    ...(rp.email_template ? { emailTemplate: emailTemplateFromV1(rp.email_template) } : {}),
   };
 }
 
@@ -1237,6 +1303,7 @@ const REQUEST_POLICY_SNAKE_TO_CAMEL: Readonly<Record<string, keyof RequestPolicy
   sender_domain: "senderDomain",
   postal_address: "postalAddress",
   sender_adapter: "senderAdapter",
+  email_template: "emailTemplate",
 };
 
 function parseRequestPolicyV1(
@@ -1258,6 +1325,7 @@ function parseRequestPolicyV1(
     "sender_domain",
     "postal_address",
     "excluded_product_ids",
+    "email_template",
   ]);
   const forbidden = findForbiddenSignals(
     Object.fromEntries(
@@ -1284,7 +1352,8 @@ function parseRequestPolicyV1(
   const camel: Record<string, unknown> = {};
   for (const [snake, camelKey] of Object.entries(REQUEST_POLICY_SNAKE_TO_CAMEL)) {
     if (Object.hasOwn(raw, snake) && raw[snake] !== undefined) {
-      camel[camelKey] = raw[snake];
+      camel[camelKey] =
+        camelKey === "emailTemplate" ? emailTemplateKeysToProfile(raw[snake]) : raw[snake];
     }
   }
   try {
@@ -2730,6 +2799,43 @@ export function getReviewsConfigJsonSchema() {
               sender_adapter: {
                 type: "string",
                 enum: ["capture", "ses_tenant", "resend", "klaviyo_event", "campaigns"],
+              },
+              email_template: {
+                type: ["object", "null"],
+                additionalProperties: false,
+                description:
+                  "Branded review request email. Omit or set null for the defaults. Copy may use {{storeName}} and {{productTitle}} and must never ask for or reward a particular rating.",
+                properties: {
+                  subject_template: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: EMAIL_TEXT_FIELDS.subjectTemplate.max,
+                  },
+                  reminder_subject_template: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: EMAIL_TEXT_FIELDS.reminderSubjectTemplate.max,
+                  },
+                  heading: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: EMAIL_TEXT_FIELDS.heading.max,
+                  },
+                  intro_body: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: EMAIL_TEXT_FIELDS.introBody.max,
+                  },
+                  cta_label: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: EMAIL_TEXT_FIELDS.ctaLabel.max,
+                  },
+                  logo_url: { type: ["string", "null"], format: "uri", pattern: "^https://" },
+                  accent_color: { type: "string", pattern: "^#[0-9A-Fa-f]{6}$" },
+                  show_product_thumbnails: { type: "boolean" },
+                  show_quick_star_links: { type: "boolean" },
+                },
               },
             },
           },

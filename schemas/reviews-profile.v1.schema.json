@@ -80,6 +80,22 @@
         "senderAdapter": {
           "type": "string",
           "enum": ["capture", "ses_tenant", "resend", "klaviyo_event", "campaigns"]
+        },
+        "emailTemplate": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "Branded review request email. Omit or set null for the defaults. Copy may use {{storeName}} and {{productTitle}} and must never ask for or reward a particular rating.",
+          "properties": {
+            "subjectTemplate": { "type": "string", "minLength": 1, "maxLength": 150 },
+            "reminderSubjectTemplate": { "type": "string", "minLength": 1, "maxLength": 150 },
+            "heading": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "introBody": { "type": "string", "minLength": 1, "maxLength": 600 },
+            "ctaLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+            "logoUrl": { "type": ["string", "null"], "format": "uri", "pattern": "^https://" },
+            "accentColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "showProductThumbnails": { "type": "boolean" },
+            "showQuickStarLinks": { "type": "boolean" }
+          }
         }
       }
     },

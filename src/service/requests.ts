@@ -18,10 +18,11 @@ import { PostgresWorkflowRunner, type SqlClient } from "@archwayai/workflow-kit"
 import type pg from "pg";
 import { invitationDispatch } from "./invitation-dispatch.ts";
 import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.ts";
-import type { TenantEntitlements } from "../domain/billing.ts";
+import { allowsCapability, type TenantEntitlements } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { emailHmac, isSingleEmailAddress } from "../domain/email.ts";
+import { renderReviewRequestEmail } from "../domain/email-template.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
   REQUEST_STEPS,
@@ -33,6 +34,7 @@ import {
 import { DEFAULT_REQUEST_POLICY, type RequestPolicyConfig } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, withTransaction, type Db } from "../store/db.ts";
+import { getProgram } from "../store/incentives.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   cancelOpenRequestsForEmailOrCustomer,
@@ -73,25 +75,8 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 
 const WORKFLOW_SEND_REVIEW_REQUEST = "reviews.send_request";
 
-const REQUEST_SUBJECTS: Readonly<Record<RequestStep, (fromName: string) => string>> = {
-  first: (fromName) => `How was your order from ${fromName}?`,
-  reminder: (fromName) => `Quick reminder: share your review with ${fromName}`,
-  reminder_2: (fromName) => `Last reminder: how was your order from ${fromName}?`,
-};
 const DAY_MS = 86_400_000;
 const MAX_CACHED_ORDER_REQUESTS = 4096;
-
-const HTML_ESCAPES: Readonly<Record<string, string>> = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&#39;",
-};
-
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch);
-}
 
 const SUPPRESSION_SEVERITY: Readonly<Record<SuppressionReason, number>> = {
   erased_tombstone: 3,
@@ -572,12 +557,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
             return "suppressed" as const;
           }
-          return { order, firstReq };
+          return { order, firstReq, program: await getProgram(db, tenantId) };
         });
         if (typeof loaded === "string") {
           return { ok: false as const, reason: loaded };
         }
-        const { order, firstReq } = loaded;
+        const { order, firstReq, program } = loaded;
         if (
           !order ||
           order.revokedAt !== null ||
@@ -624,6 +609,24 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         const fromDomain = policy.senderDomain ?? "reviews.archwayai.com";
         const fromName = policy.senderName ?? "Store Reviews";
+        const excluded = new Set(policy.excludedProductIds);
+        const email = renderReviewRequestEmail({
+          template: policy.emailTemplate,
+          step,
+          storeName: fromName,
+          collectUrl,
+          items: order.items
+            .filter((i) => !excluded.has(i.productId))
+            .slice(0, policy.maxProductsPerRequest)
+            .map((i) => ({ productId: i.productId, title: i.title, imageUrl: i.imageUrl })),
+          incentiveDisclosure:
+            program?.enabled &&
+            allowsCapability(await getEntitlements?.(tenantId), "incentiveCoupons")
+              ? program.disclosureText
+              : null,
+          postalAddress: policy.postalAddress,
+          unsubscribeUrl: `${trimTrailingSlashes(appBaseUrl)}/v1/unsubscribe/one-click?token=${encodeURIComponent(unsubscribeToken)}`,
+        });
         const invitationSender = new UnifiedSenderService({
           ...senderOptions,
           ...invitationDispatch(
@@ -644,9 +647,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           toEmail,
           fromName,
           fromEmail: `reviews@${fromDomain}`,
-          subject: REQUEST_SUBJECTS[step](fromName),
-          html: `<p>Share your review in one tap: <a href="${escapeHtml(collectUrl)}">Review your order</a></p><p>${escapeHtml(policy.postalAddress ?? "")}</p>`,
-          text: `Share your review in one tap: ${collectUrl}\n\n${policy.postalAddress ?? ""}`,
+          subject: email.subject,
+          html: email.html,
+          text: email.text,
           ...(acceptsArchwayContext(mailProvider)
             ? {
                 headers: archwayContextHeaders("review_requested", {
