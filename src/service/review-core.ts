@@ -1627,7 +1627,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           if ((await lockTenantLifecycle(db, tenantId)) !== "active") return undefined;
           const review = await lockReview(db, tenantId, id);
           if (!review) return undefined;
-          const row = await queueRow(db, tenantId, id);
+          // A moderator may have published the text since the candidates were read. Pending media
+          // can still hold the review in the queue, but the deadline never decides media.
+          const row = await queueRow(db, tenantId, id, { textOnly: true });
           if (!row) return undefined;
           if (!isOverdue(deadlineSince(row), now, days)) return undefined;
           return (

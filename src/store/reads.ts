@@ -59,14 +59,27 @@ const QUEUE_SELECT = `
   ) md on true
   left join review_revision pub on pub.review_id = r.id and pub.n = r.published_revision`;
 
-// Waiting for a decision: a pending review, a published review with an edit nobody has rejected,
-// or a published review with media nobody has moderated yet.
-export const AWAITING = `(r.state = 'pending' or (r.state = 'published'
+// Text waiting for a decision: a pending review, or a published review with an edit nobody has
+// rejected. Only this text can be published at the deadline.
+export const TEXT_AWAITING = `(r.state = 'pending' or (r.state = 'published'
     and r.current_revision > r.published_revision
     and not exists (select 1 from decision d where d.review_id = r.id
-      and d.revision_n = r.current_revision and d.scope = 'revision' and d.action = 'reject'))
-  or (r.state = 'published' and exists (select 1 from review_media pm
+      and d.revision_n = r.current_revision and d.scope = 'revision' and d.action = 'reject')))`;
+
+// Waiting for a decision: text waiting, or a published review with media nobody has moderated yet.
+export const AWAITING = `(${TEXT_AWAITING} or (r.state = 'published' and exists (
+    select 1 from review_media pm
     where pm.tenant_id = r.tenant_id and pm.review_id = r.id and pm.status = 'pending')))`;
+
+/**
+ * When the wait of an `AWAITING` review began: the waiting revision's submission, or for a
+ * published review that waits only on media, the earliest upload of that media.
+ */
+export const AWAITING_SINCE = `(case when ${TEXT_AWAITING} then cur.submitted_at
+  else coalesce((select min(pb.created_at) from review_media pm
+    join review_media_blob pb on pb.tenant_id = pm.tenant_id and pb.media_id = pm.id
+    where pm.tenant_id = r.tenant_id and pm.review_id = r.id and pm.status = 'pending'),
+    cur.submitted_at) end)`;
 
 export async function queueRows(
   db: Pick<Db, "query">,
@@ -106,13 +119,16 @@ export function takeWithinByteBudget<T>(
   return out;
 }
 
+/** `textOnly` skips a review that waits only on media, for a caller that decides text. */
 export async function queueRow(
   db: Pick<Db, "query">,
   tenantId: string,
   reviewId: string,
+  options: { readonly textOnly?: boolean } = {},
 ): Promise<QueueRow | undefined> {
   const { rows } = await db.query<QueueRow>(
-    `${QUEUE_SELECT} where r.tenant_id = $1 and r.id = $2 and ${AWAITING}`,
+    `${QUEUE_SELECT} where r.tenant_id = $1 and r.id = $2
+       and ${options.textOnly ? TEXT_AWAITING : AWAITING}`,
     [tenantId, reviewId],
   );
   return rows[0];
@@ -153,7 +169,8 @@ export async function adminMediaBlobRef(
 /**
  * Reviews a deadline sweep must look at: pending reviews and unrejected edits whose waiting
  * revision was submitted at or before the cutoff. The same clock as `deadlineSince` in
- * src/domain/deadline.ts (DEADLINE_CLOCK).
+ * src/domain/deadline.ts (DEADLINE_CLOCK). Pending media alone never qualifies: a moderator
+ * decides it, and the deadline never publishes it.
  */
 export async function overdueCandidates(
   db: Pick<Db, "query">,
@@ -163,7 +180,7 @@ export async function overdueCandidates(
   const { rows } = await db.query<{ id: string }>(
     `select r.id from review r
      join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
-     where r.tenant_id = $1 and ${AWAITING}
+     where r.tenant_id = $1 and ${TEXT_AWAITING}
        and cur.submitted_at <= $2
      order by cur.submitted_at, r.id limit 200`,
     [tenantId, cutoff],
