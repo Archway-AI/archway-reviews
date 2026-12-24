@@ -209,7 +209,10 @@ declare const shopify: {
   order?: Signal<{ id?: string } | undefined>;
   sessionToken: { get(): Promise<string> };
   lines?: Signal<
-    readonly { quantity: number; merchandise: { id: string; product: { id: string } } }[]
+    readonly {
+      quantity: number;
+      merchandise?: { id?: string; product?: { id?: string } };
+    }[]
   >;
   cost?: { subtotalAmount?: Signal<{ amount: number; currencyCode: string } | undefined> };
   localization?: { currency?: Signal<{ isoCode?: string } | undefined> };
@@ -357,12 +360,19 @@ export default function checkoutBlocks(options?: {
       cartToken,
       currencyCode,
       subtotal: Math.round(amount * 100),
-      cartLines: (shopify.lines?.value ?? []).map(({ merchandise, quantity }) => ({
-        // Match the numeric IDs used by Liquid and orders/create.
-        productId: merchandise.product.id.replace("gid://shopify/Product/", ""),
-        variantId: merchandise.id.replace("gid://shopify/ProductVariant/", ""),
-        quantity,
-      })),
+      cartLines: (shopify.lines?.value ?? []).flatMap(({ merchandise, quantity }) => {
+        // Custom or deleted line items have no product: skip them rather than blank the block.
+        const productId = merchandise?.product?.id;
+        if (typeof productId !== "string" || !productId) return [];
+        return [
+          {
+            // Match the numeric IDs used by Liquid and orders/create.
+            productId: productId.replace("gid://shopify/Product/", ""),
+            variantId: (merchandise?.id ?? "").replace("gid://shopify/ProductVariant/", ""),
+            quantity,
+          },
+        ];
+      }),
       sessionToken,
       timeoutMs: remainingMs,
       ...(options?.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}),

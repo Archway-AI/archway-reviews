@@ -645,6 +645,60 @@ describe("sample data: config v1", () => {
     expect(replay.idempotent_replay).toBe(true);
   });
 
+  it("exports, validates and applies request_policy.email_template like the backend", async () => {
+    const client = fresh();
+    const exported = await client.exportConfigV1();
+    expect(exported.config.resources.request_policy).not.toHaveProperty("email_template");
+    const emailTemplate = {
+      subject_template: "How was {{productTitle}}?",
+      reminder_subject_template: "Still thinking about {{productTitle}}?",
+      heading: "Tell {{storeName}} what you think",
+      intro_body: "Every honest review helps.",
+      cta_label: "Write a review",
+      logo_url: null,
+      accent_color: "#112233",
+      show_product_thumbnails: true,
+      show_quick_star_links: false,
+    };
+    const withTemplate = {
+      ...exported.config,
+      resources: {
+        ...exported.config.resources,
+        request_policy: {
+          ...exported.config.resources.request_policy,
+          email_template: emailTemplate,
+        },
+      },
+    };
+    expect((await client.validateConfigV1(withTemplate)).valid).toBe(true);
+    const plan = await client.diffConfigV1(withTemplate);
+    await client.applyConfigV1({
+      config: withTemplate,
+      dryRun: false,
+      expectedRevision: plan.base_revision,
+      planHash: plan.plan_hash,
+      idempotencyKey: "email-template-1",
+    });
+    expect((await client.exportConfigV1()).config.resources.request_policy.email_template).toEqual(
+      emailTemplate,
+    );
+
+    const camelCase = await client.validateConfigV1({
+      ...withTemplate,
+      resources: {
+        ...withTemplate.resources,
+        request_policy: {
+          ...withTemplate.resources.request_policy,
+          email_template: { subjectTemplate: "x" },
+        },
+      },
+    });
+    expect(camelCase.valid).toBe(false);
+    expect(camelCase.issues.map((issue) => issue.path)).toContain(
+      "resources.request_policy.email_template.subjectTemplate",
+    );
+  });
+
   it("reports validation issues for a bad document", async () => {
     const result = await fresh().validateConfigV1({
       schema: "archway.reviews.config.v1",

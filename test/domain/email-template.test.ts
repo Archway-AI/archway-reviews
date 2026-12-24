@@ -186,6 +186,13 @@ describe("emailCopyProblem", () => {
     ["Coupon only if you loved it", "rating_gated"],
     ["Hi <a href=x>there</a>", "markup"],
     ["Hello {{customerName}}", "placeholder"],
+    ["Hello {{store_name}}", "placeholder"],
+    ["Your {{order1}} awaits", "placeholder"],
+    ["Leave a 4-star review", "rating_gated"],
+    ["Leave a 4+ star review", "rating_gated"],
+    ["Leave a 5 star review", "rating_gated"],
+    ["Leave a 5–star review", "rating_gated"],
+    ["Leave a 5—star review", "rating_gated"],
     ["", "length"],
   ] as const)("flags %j as %s", (text, problem) => {
     expect(emailCopyProblem("heading", text)).toBe(problem);
@@ -197,6 +204,12 @@ describe("emailCopyProblem", () => {
       emailCopyProblem("introBody", "Every honest review gets 10% off.\nGood or bad."),
     ).toBeNull();
     expect(emailCopyProblem("heading", "Two\nlines")).toBe("control");
+  });
+
+  it("accepts neutral range copy like 1-5 stars", () => {
+    for (const text of ["Rate us 1-5 stars", "Rate us 1–5 stars", "Rate us 1—5 stars"]) {
+      expect(emailCopyProblem("heading", text), text).toBeNull();
+    }
   });
 });
 

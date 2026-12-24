@@ -163,6 +163,30 @@ describe("surface entry points", () => {
     });
   });
 
+  it("order-status skips lines without merchandise or a product and still renders", async () => {
+    rendered.length = 0;
+    const nodes = stubHost({
+      order: signal({ id: "gid://shopify/Order/78" }),
+      lines: signal([
+        { quantity: 1 },
+        { quantity: 2, merchandise: { id: "gid://shopify/ProductVariant/5" } },
+        {
+          quantity: 3,
+          merchandise: {
+            id: "gid://shopify/ProductVariant/6",
+            product: { id: "gid://shopify/Product/7" },
+          },
+        },
+      ]),
+    });
+    checkoutBlocks({
+      target: "customer-account.order-status.block.render",
+      allowedOrigins: [apiBaseUrl],
+    });
+    await vi.waitFor(() => expect(nodes.at(-1)?.length).toBe(1));
+    expect(rendered[0]?.cartLines).toEqual([{ productId: "7", variantId: "6", quantity: 3 }]);
+  });
+
   it("checkout still uses the merchant's slot and the checkout token", async () => {
     rendered.length = 0;
     const nodes = stubHost({

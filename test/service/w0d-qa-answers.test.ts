@@ -184,6 +184,20 @@ describe("admin Q&A answers", () => {
     ).rejects.toMatchObject({ code: "not_found" });
   });
 
+  it("refuses to update an answer for an uninstalled tenant", async () => {
+    const { id, questionId } = await publishedQuestion();
+    const answer = await merchantAnswer(id, questionId, "Yes, it fits most holders.");
+    await w.pool.query("update tenant set uninstalled_at = now() where id = $1", [id]);
+    await expect(
+      qa.updateAnswer(id, answer.id, { state: "hidden" }, moderator),
+    ).rejects.toMatchObject({ code: "illegal_transition", detail: { reason: "tenant_inactive" } });
+    const { rows } = await w.pool.query<{ state: string }>(
+      "select state from product_answer where id = $1",
+      [answer.id],
+    );
+    expect(rows[0]?.state).toBe("published");
+  });
+
   it("answers 404 for an unknown answer and for another tenant's answer", async () => {
     const a = await publishedQuestion();
     const b = await w.tenant();

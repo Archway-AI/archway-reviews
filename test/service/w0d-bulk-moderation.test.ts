@@ -2,7 +2,11 @@
 // command id, rating-blind input, bulk reject only with a flag of the reason's check.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Actor } from "../../src/domain/actor.ts";
-import { BulkReasonRefusal, bulkDecide } from "../../src/service/bulk-moderation.ts";
+import {
+  BulkReasonRefusal,
+  bulkDecide,
+  parseBulkDecide,
+} from "../../src/service/bulk-moderation.ts";
 import { agent, createWorld, lead, moderator, reviewInput, type World } from "../support/world.ts";
 
 const EMAIL = "shopper.bulk@example.com";
@@ -209,6 +213,36 @@ describe("bulk decide", () => {
     }
     expect(await stateOf(id)).toBe("pending");
     expect((await run(command, lead)).succeeded).toHaveLength(1);
+  });
+
+  it("treats flag evidence with unknown fields as refused evidence", () => {
+    const command = parseBulkDecide({
+      action: "reject",
+      reason: "personal_info",
+      commandId: "bulk-evidence",
+      items: [
+        {
+          reviewId: "00000000-0000-4000-8000-000000000001",
+          expectedRevision: 1,
+          evidence: { kind: "flag", flagId: "f", rating: 5 },
+        },
+      ],
+    });
+    expect(command.items[0]?.evidence).toEqual({ kind: "refused" });
+  });
+
+  it("dedupes review ids case-insensitively", () => {
+    const lower = "aaaaaaaa-0000-4000-8000-00000000000a";
+    expect(() =>
+      parseBulkDecide({
+        action: "publish",
+        commandId: "bulk-case",
+        items: [
+          { reviewId: lower, expectedRevision: 1 },
+          { reviewId: lower.toUpperCase(), expectedRevision: 1 },
+        ],
+      }),
+    ).toThrowError(expect.objectContaining({ code: "invalid_command" }));
   });
 
   it("refuses a malformed batch whole, rating fields included, and writes nothing", async () => {

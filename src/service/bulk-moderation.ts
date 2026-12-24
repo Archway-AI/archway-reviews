@@ -78,7 +78,7 @@ function parseEvidence(raw: unknown, field: string): BulkEvidence {
   if (raw === undefined) return { kind: "resolve" };
   if (!isRecord(raw) || typeof raw.kind !== "string") throw invalid(field);
   if (raw.kind !== "flag") return { kind: "refused" };
-  if (unknownKey(raw, ["kind", "flagId"]) !== undefined) throw invalid(field);
+  if (unknownKey(raw, ["kind", "flagId"]) !== undefined) return { kind: "refused" };
   if (typeof raw.flagId !== "string" || raw.flagId === "" || hasNul(raw.flagId)) {
     throw invalid(`${field}.flagId`);
   }
@@ -99,8 +99,9 @@ function parseItems(raw: unknown, action: "publish" | "reject"): BulkItem[] {
     if (typeof reviewId !== "string" || reviewId === "" || hasNul(reviewId)) {
       throw invalid(`${at}.reviewId`);
     }
-    if (seen.has(reviewId)) throw invalid(`${at}.reviewId`, { duplicate: reviewId });
-    seen.add(reviewId);
+    const key = reviewId.toLowerCase();
+    if (seen.has(key)) throw invalid(`${at}.reviewId`, { duplicate: reviewId });
+    seen.add(key);
     if (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision)) {
       throw invalid(`${at}.expectedRevision`);
     }

@@ -2,6 +2,7 @@ import type { ConfigValidationIssue } from "../../../../src/domain/config-v1.ts"
 import type {
   ConfigDiffOperation,
   ConfigDiffRisk,
+  EmailTemplateConfigV1,
   IncentiveProgramConfigV1,
   OutboundWebhookConfigV1,
   ProductReviewGroupConfigV1,
@@ -38,6 +39,7 @@ import { ReviewError } from "../../../../src/domain/errors.ts";
 import type { ExperimentLiftReport, VariantLiftMetrics } from "../../../../src/domain/cro-stats.ts";
 import { type DecisionCommand, parseDecisionCommand } from "../../../../src/domain/decision.ts";
 import {
+  type EmailTemplateConfig,
   PREVIEW_COLLECT_PATH,
   parseEmailTemplate,
   renderReviewRequestEmail,
@@ -2856,6 +2858,7 @@ const REQUEST_POLICY_SAFE_CONFIG_KEYS = new Set([
   "sender_domain",
   "postal_address",
   "excluded_product_ids",
+  "email_template",
 ]);
 
 const HOST_PROFILE_KEYS = [
@@ -4259,7 +4262,49 @@ const REQUEST_POLICY_CONFIG_KEYS = [
   "sender_domain",
   "postal_address",
   "sender_adapter",
+  "email_template",
 ] as const;
+/** Profile (camelCase) key to config (snake_case) key for `request_policy.email_template`. */
+const EMAIL_TEMPLATE_CONFIG_KEYS: Readonly<Record<keyof EmailTemplateConfig, string>> = {
+  subjectTemplate: "subject_template",
+  reminderSubjectTemplate: "reminder_subject_template",
+  heading: "heading",
+  introBody: "intro_body",
+  ctaLabel: "cta_label",
+  logoUrl: "logo_url",
+  accentColor: "accent_color",
+  showProductThumbnails: "show_product_thumbnails",
+  showQuickStarLinks: "show_quick_star_links",
+};
+
+function emailTemplateToConfig(t: EmailTemplateConfig): EmailTemplateConfigV1 {
+  return {
+    subject_template: t.subjectTemplate,
+    reminder_subject_template: t.reminderSubjectTemplate,
+    heading: t.heading,
+    intro_body: t.introBody,
+    cta_label: t.ctaLabel,
+    logo_url: t.logoUrl,
+    accent_color: t.accentColor,
+    show_product_thumbnails: t.showProductThumbnails,
+    show_quick_star_links: t.showQuickStarLinks,
+  };
+}
+
+/** Mirrors the backend: report keys that are not Config v1 snake_case keys, rename only known ones. */
+function emailTemplateFromConfig(raw: unknown, issues: ConfigValidationIssue[]): unknown {
+  if (!isRecord(raw)) return raw;
+  const toProfile = new Map(
+    Object.entries(EMAIL_TEMPLATE_CONFIG_KEYS).map(([camel, snake]) => [snake, camel]),
+  );
+  rejectUnknownKeys(raw, [...toProfile.keys()], "resources.request_policy.email_template", issues);
+  return Object.fromEntries(
+    Object.entries(raw).flatMap(([key, value]) => {
+      const camel = toProfile.get(key);
+      return camel ? [[camel, value]] : [];
+    }),
+  );
+}
 const WIDGETS_CONFIG_KEYS = [
   "default_sort",
   "page_size",
@@ -4600,6 +4645,7 @@ function configResources(
       sender_domain: rp.senderDomain,
       postal_address: rp.postalAddress,
       sender_adapter: rp.senderAdapter,
+      ...(rp.emailTemplate ? { email_template: emailTemplateToConfig(rp.emailTemplate) } : {}),
     },
     widgets: {
       default_sort: w.defaultSort,
@@ -5226,7 +5272,17 @@ function parseConfig(
         "resources.request_policy",
         issues,
       );
-      requestPolicyShape = camelKeys(resources.request_policy);
+      const camelPolicy = camelKeys(resources.request_policy);
+      requestPolicyShape =
+        resources.request_policy.email_template === undefined
+          ? camelPolicy
+          : {
+              ...camelPolicy,
+              emailTemplate: emailTemplateFromConfig(
+                resources.request_policy.email_template,
+                issues,
+              ),
+            };
     }
   }
 

@@ -66,13 +66,13 @@ export const EMAIL_TEMPLATE_KEYS: readonly (keyof EmailTemplateConfig)[] = [
 export const EMAIL_PLACEHOLDERS = ["storeName", "productTitle"] as const;
 type Placeholder = (typeof EMAIL_PLACEHOLDERS)[number];
 
-const PLACEHOLDER = /\{\{\s*([A-Za-z]+)\s*\}\}/g;
+const PLACEHOLDER = /\{\{\s*(\w+)\s*\}\}/g;
 const HEX_COLOR = /^#[0-9A-Fa-f]{6}$/;
 const MAX_LOGO_URL = 2048;
 
 /** Asks for a high rating or ties a reward to one. Copy may invite honest reviews only. */
 const SOLICITS_POSITIVE =
-  /\b(?:five|5)[- ]?stars?\b|\b(?:good|great|positive|glowing|favou?rable|happy)\s+reviews?\b|\bonly\s+(?:if|when)\s+you\s+(?:love|loved|like|liked|enjoy|enjoyed)\b/i;
+  /(?<!\d\s*(?:[-–—]|to)\s*)\b(?:four|five|[45])\s*\+?\s*[-–—]?\s*stars?\b|\b(?:good|great|positive|glowing|favou?rable|happy)\s+reviews?\b|\bonly\s+(?:if|when)\s+you\s+(?:love|loved|like|liked|enjoy|enjoyed)\b/i;
 
 export type EmailCopyProblem = "length" | "control" | "markup" | "placeholder" | "rating_gated";
 
