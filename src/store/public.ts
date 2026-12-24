@@ -156,16 +156,44 @@ class Params {
   }
 }
 
-/** The predicates on `r`, and on `v` for a search, that pick the subject's rows the filters keep. */
+/** Narrowing a public read adds beyond the shopper filters. */
+export interface PublishedScope {
+  /** Only reviews written in this ISO 639-1 language. */
+  readonly language?: string | undefined;
+  /** Only reviews whose title or body matches this `topicPattern` (a case-insensitive regex). */
+  readonly topicPattern?: string | undefined;
+}
+
+/** True when the predicates read the published revision `v`, so the query must join it. */
+function readsRevision(filters: ReviewFilters, scope: PublishedScope): boolean {
+  return filters.searchTerms !== undefined || scope.topicPattern !== undefined;
+}
+
+/**
+ * The predicates on `r`, and on `v` for a search or a topic, that pick the subject's rows the
+ * filters keep. A tenant that is uninstalled or being redacted shows nothing, even to a caller that
+ * resolved its key before the change.
+ */
 function wherePublished(
   params: Params,
   tenantId: string,
   subject: ReviewSubject,
   filters: ReviewFilters,
-  language?: string,
+  scope: PublishedScope = {},
 ): string {
-  const where = [`r.tenant_id = ${params.add(tenantId)}`, "r.state = 'published'"];
-  if (language !== undefined) where.push(`r.language = ${params.add(language)}`);
+  const tenant = params.add(tenantId);
+  const where = [
+    `r.tenant_id = ${tenant}`,
+    "r.state = 'published'",
+    `exists (select 1 from tenant t where t.id = ${tenant} and t.uninstalled_at is null
+      and t.redact_requested_at is null and t.redacted_at is null)`,
+  ];
+  if (scope.language !== undefined) where.push(`r.language = ${params.add(scope.language)}`);
+  if (scope.topicPattern !== undefined) {
+    where.push(
+      `(coalesce(v.title, '') || ' ' || coalesce(v.body, '')) ~* ${params.add(scope.topicPattern)}`,
+    );
+  }
   if (subject.kind === "product") {
     where.push("r.subject_kind = 'product'", `r.product_id = ${params.add(subject.productId)}`);
   } else if (subject.scope !== "all") {
@@ -208,12 +236,12 @@ export async function queryPublishedReviews(
     readonly filters: ReviewFilters;
     readonly limit: number;
     readonly after?: ReviewCursor | undefined;
-    /** Only reviews written in this ISO 639-1 language. */
-    readonly language?: string | undefined;
+    readonly scope?: PublishedScope;
   },
 ): Promise<QueriedRow[]> {
   const params = new Params();
-  const where = [wherePublished(params, tenantId, subject, query.filters, query.language)];
+  const scope = query.scope ?? {};
+  const where = [wherePublished(params, tenantId, subject, query.filters, scope)];
   const key = SORT_KEYS[query.sort];
   const after = query.after;
   if (after) {
@@ -235,7 +263,7 @@ export async function queryPublishedReviews(
        select r.tenant_id, r.submitted_at, r.published_revision, ${REVIEW_COLUMNS},
          ${key ? key.sql : "null::int"} as "sortKey"
        from review r
-       ${query.filters.searchTerms ? JOIN_REVISION : ""}
+       ${readsRevision(query.filters, scope) ? JOIN_REVISION : ""}
        where ${where.join(" and ")}
        order by ${order(key?.sql ?? "", "r.")}
        limit ${limit}
@@ -258,14 +286,14 @@ export async function countPublishedReviews(
   tenantId: string,
   subject: ReviewSubject,
   filters: ReviewFilters,
-  language?: string,
+  scope: PublishedScope = {},
 ): Promise<number> {
   const params = new Params();
-  const where = wherePublished(params, tenantId, subject, filters, language);
+  const where = wherePublished(params, tenantId, subject, filters, scope);
   const { rows } = await db.query<{ count: number }>(
     `select count(*)::int as count
      from review r
-     ${filters.searchTerms ? JOIN_REVISION : ""}
+     ${readsRevision(filters, scope) ? JOIN_REVISION : ""}
      where ${where}`,
     params.values,
   );

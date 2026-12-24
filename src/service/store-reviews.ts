@@ -70,7 +70,7 @@ export function createStoreReviews(
             filters: NO_FILTERS,
             limit: limit + 1,
             after,
-            language: options.language,
+            scope: { language: options.language },
           },
         ),
         summary: await storeSummary(db, tenantId),

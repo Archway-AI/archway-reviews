@@ -44,6 +44,14 @@
       "machine_translated": "Yapay zekâ ile makine çevirisi"
     }
   },
+  "design_mode": {
+    "reviews": "Archway yorumları önizlemesi. Bu ürünün henüz yorumu yok. Yorumlar canlı mağazanızda burada gösterilir.",
+    "star_rating": "Archway yıldız puanı önizlemesi. Bu ürüne yorum geldiğinde canlı mağazanızda gösterilir.",
+    "reviews_carousel": "Archway yorum karuseli önizlemesi. Genel anahtarınız ayarlandığında ve yorum olduğunda canlı mağazanızda gösterilir.",
+    "ugc_gallery": "Archway fotoğraf galerisi önizlemesi. Genel anahtarınız ayarlandığında ve yorumlarda fotoğraf olduğunda canlı mağazanızda gösterilir.",
+    "all_reviews": "Archway tüm yorumlar önizlemesi. Genel anahtarınız ayarlandığında canlı mağazanızda gösterilir.",
+    "floating_tab": "Archway kayan yorumlar sekmesi önizlemesi. Genel anahtarınız ayarlandığında sekme, canlı mağazanızda sayfanın kenarına sabitlenir."
+  },
   "star_rating": {
     "stars_label": "{{ scale }} üzerinden {{ rating }} yıldız",
     "no_reviews": "Henüz yorum yok"

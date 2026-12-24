@@ -132,6 +132,7 @@ import {
   type AdminAffiliation,
   type AdminAiReplyDraft,
   type AdminAiSummary,
+  type AdminAttributionSummary,
   type AdminAuditEntry,
   type AdminBillingSnapshot,
   type AdminBulkDecideInput,
@@ -2648,6 +2649,32 @@ function liftMetrics(control: VariantTotals, variant: VariantTotals): VariantLif
       bayesianProbToBeatControl: 1 - pValue / 2,
       isStatisticallySignificant: pValue < 0.05,
     },
+  };
+}
+
+/** A plausible 30-day shape for a small store; the counts do not scale with `days`. */
+function attributionSummary(now: Date, days: number): AdminAttributionSummary {
+  if (!Number.isSafeInteger(days) || days < 1 || days > 365) fail(400, "invalid_command");
+  const viewingSessions = 3110;
+  const interactingSessions = 742;
+  const influencedOrders = 64;
+  return {
+    days,
+    from: new Date(now.getTime() - (days - 1) * DAY_MS).toISOString().slice(0, 10),
+    to: now.toISOString().slice(0, 10),
+    widgetViews: 4820,
+    viewingSessions,
+    interactingSessions,
+    interactions: { filterUses: 318, mediaOpens: 402, qaViews: 190, reviewClicks: 655 },
+    interactionRate: interactingSessions / viewingSessions,
+    influencedOrders,
+    viewOnlyOrders: 38,
+    influencedRevenueCents: 523_400,
+    currencyCode: "USD",
+    influencedRevenueByCurrency: [{ currencyCode: "USD", cents: 523_400 }],
+    influencedConversionRate: influencedOrders / interactingSessions,
+    attributionWindowDays: 7,
+    method: "interaction_within_7_days_engaged_line_items",
   };
 }
 
@@ -6537,6 +6564,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         0,
       );
       return { upsertedRows };
+    },
+    async getAttributionSummary(options = {}) {
+      return attributionSummary(ctx.now(), options.days ?? 30);
     },
     async runImport(input) {
       return runImport(input);

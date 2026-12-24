@@ -44,6 +44,14 @@
       "machine_translated": "Maskinoversatt av AI"
     }
   },
+  "design_mode": {
+    "reviews": "Forhåndsvisning av Archway-omtaler. Dette produktet har ingen omtaler ennå. Omtaler vises her i den live nettbutikken din.",
+    "star_rating": "Forhåndsvisning av Archway-stjernevurdering. Den vises i den live nettbutikken din så snart dette produktet har omtaler.",
+    "reviews_carousel": "Forhåndsvisning av Archway-omtalekarusellen. Den vises i den live nettbutikken din når den offentlige nøkkelen er satt og det finnes omtaler.",
+    "ugc_gallery": "Forhåndsvisning av Archway-bildegalleriet. Det vises i den live nettbutikken din når den offentlige nøkkelen er satt og omtalene har bilder.",
+    "all_reviews": "Forhåndsvisning av Archway alle omtaler. Den vises i den live nettbutikken din når den offentlige nøkkelen er satt.",
+    "floating_tab": "Forhåndsvisning av Archways flytende omtalefane. Fanen festes til kanten av siden i den live nettbutikken din når den offentlige nøkkelen er satt."
+  },
   "star_rating": {
     "stars_label": "{{ rating }} av {{ scale }} stjerner",
     "no_reviews": "Ingen anmeldelser ennå"

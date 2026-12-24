@@ -44,6 +44,14 @@
       "machine_translated": "Automatisch vertaald door AI"
     }
   },
+  "design_mode": {
+    "reviews": "Voorbeeld van Archway-reviews. Dit product heeft nog geen reviews. Reviews worden hier getoond in je live winkel.",
+    "star_rating": "Voorbeeld van de Archway-sterrenbeoordeling. Deze wordt in je live winkel getoond zodra dit product reviews heeft.",
+    "reviews_carousel": "Voorbeeld van de Archway-reviewcarrousel. Deze wordt in je live winkel getoond zodra je openbare sleutel is ingesteld en er reviews zijn.",
+    "ugc_gallery": "Voorbeeld van de Archway-fotogalerij. Deze wordt in je live winkel getoond zodra je openbare sleutel is ingesteld en reviews foto's bevatten.",
+    "all_reviews": "Voorbeeld van Archway-alle-reviews. Dit wordt in je live winkel getoond zodra je openbare sleutel is ingesteld.",
+    "floating_tab": "Voorbeeld van het zwevende Archway-reviewtabblad. Het tabblad wordt in je live winkel aan de rand van de pagina vastgezet zodra je openbare sleutel is ingesteld."
+  },
   "star_rating": {
     "stars_label": "{{ rating }} van de {{ scale }} sterren",
     "no_reviews": "Nog geen beoordelingen"

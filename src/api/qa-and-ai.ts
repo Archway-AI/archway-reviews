@@ -104,7 +104,7 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const match =
-      /^\/v1\/public\/([^/]+)\/products\/([^/]+)\/(questions|qa|attributes|summary-ai)\/?$/.exec(
+      /^\/v1\/public\/([^/]+)\/products\/([^/]+)\/(questions|qa|attributes|summary-ai|topics)\/?$/.exec(
         url.pathname,
       );
     if (!match || request.method !== (match[3] === "questions" ? "POST" : "GET")) return notFound();
@@ -187,6 +187,15 @@ export function createPublicQaAndAiHandler(deps: PublicQaAndAiHandlerDeps) {
           }
           const summary = await qaAndAi.getProductAiSummary(tenant.id, productId);
           return summary ? publicCacheJson(summary, productId) : notFound();
+        }
+        case "topics": {
+          if (!allowsCapability(await deps.getEntitlements?.(tenant.id), "qaAndAi")) {
+            return notFound();
+          }
+          return publicCacheJson(
+            { topics: await qaAndAi.getProductTopics(tenant.id, productId) },
+            productId,
+          );
         }
         default:
           return notFound();

@@ -440,6 +440,54 @@ export function renderAttributeRollupsHtml(
   return `<section class="archway-attributes tabular-nums"><h3>${esc(s.buyerAttributes)}</h3>${rows.join("")}</section>`;
 }
 
+export type WidgetTopicSentiment = "positive" | "mixed" | "negative";
+
+/** One smart topic filter chip: what shoppers mention in this product's reviews. */
+export interface WidgetTopic {
+  readonly slug: string;
+  readonly label: string;
+  readonly sentiment: WidgetTopicSentiment;
+  readonly mentionCount: number;
+}
+
+const TOPIC_SENTIMENTS: Readonly<
+  Record<WidgetTopicSentiment, { readonly glyph: string; readonly meaning: string }>
+> = {
+  positive: { glyph: "✓", meaning: "Mostly positive" },
+  mixed: { glyph: "~", meaning: "Mixed" },
+  negative: { glyph: "✗", meaning: "Mostly negative" },
+};
+
+const TOPIC_SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+
+/**
+ * Topic filter chips for the product page. Every topic given is rendered, in the order given:
+ * negative topics are never dropped, reordered or hidden (FTC 16 CFR 465), so an adverse theme is
+ * as easy to find as a favourable one. The glyph is not the only cue, since each chip's accessible
+ * name spells out the sentiment. While a topic is active an "All reviews" chip clears the filter.
+ * Returns "" for an empty list.
+ */
+export function renderTopicChipsHtml(
+  topics: readonly WidgetTopic[],
+  activeSlug: string | null,
+): string {
+  if (topics.length === 0) return "";
+  const chips = topics.map((topic) => {
+    const { glyph, meaning } = TOPIC_SENTIMENTS[topic.sentiment] ?? TOPIC_SENTIMENTS.mixed;
+    const count = safeCount(topic.mentionCount);
+    const label = escapeHtml(topic.label);
+    const name = `${meaning}: ${topic.label}, ${count.toLocaleString("en-US")} ${count === 1 ? "mention" : "mentions"}`;
+    return `<button type="button" class="archway-topic-chip" data-topic-slug="${escapeHtml(topic.slug)}" data-sentiment="${escapeHtml(topic.sentiment)}" aria-pressed="${topic.slug === activeSlug ? "true" : "false"}" aria-label="${escapeHtml(name)}">${glyph} ${label} (${count.toLocaleString("en-US")})</button>`;
+  });
+  const all =
+    activeSlug !== null
+      ? [
+          `<button type="button" class="archway-topic-chip archway-topic-chip-all" data-topic-slug="" aria-pressed="false">All reviews</button>`,
+        ]
+      : [];
+  return `<nav class="archway-topic-chips" aria-label="Filter reviews by topic">${[...all, ...chips].join("")}</nav>`;
+}
+
 export interface WidgetQaItem {
   readonly id: string;
   readonly state: "published" | "pending" | "hidden" | "erased";
@@ -650,6 +698,8 @@ export interface FetchProductReviewsOptions {
   readonly language?: string;
   /** Ask for translations into this locale (`translateTo` query parameter). */
   readonly translateTo?: string;
+  /** Only reviews that mention this topic (a slug from `fetchProductTopics`). */
+  readonly topic?: string;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -783,6 +833,7 @@ export async function fetchProductReviews(
   }
   const origin = options.apiOrigin.replace(/\/+$/, "");
   const params = new URLSearchParams();
+  if (options.topic !== undefined) params.set("topic", options.topic);
   if (options.limit !== undefined) params.set("limit", String(options.limit));
   if (options.cursor !== undefined) params.set("cursor", options.cursor);
   if (options.language !== undefined) params.set("language", options.language);
@@ -813,6 +864,67 @@ export async function fetchProductReviews(
     nextCursor: page.nextCursor,
     ...(config ? { config } : {}),
   };
+}
+
+export interface FetchProductTopicsOptions {
+  readonly apiOrigin: string;
+  readonly publicKey: string;
+  readonly productId: string;
+  readonly fetchImpl?: typeof fetch;
+}
+
+const MAX_TOPICS = 12;
+
+function isWidgetTopic(value: unknown): value is WidgetTopic {
+  if (!isRecord(value)) return false;
+  const { slug, label, sentiment, mentionCount } = value;
+  return (
+    typeof slug === "string" &&
+    TOPIC_SLUG_PATTERN.test(slug) &&
+    typeof label === "string" &&
+    label.trim() !== "" &&
+    (sentiment === "positive" || sentiment === "mixed" || sentiment === "negative") &&
+    typeof mentionCount === "number" &&
+    Number.isSafeInteger(mentionCount) &&
+    mentionCount >= 0
+  );
+}
+
+/**
+ * Fetches the smart topic chips for a product (`GET /v1/public/{publicKey}/products/{id}/topics`).
+ * Fails open: a 404 (the plan has no AI), any network error and any response that is not exactly
+ * the documented shape all return `[]`, so topics can never stop the reviews from showing. A
+ * response that is partly wrong is dropped whole, never trimmed, so a topic is never silently
+ * missing from an otherwise valid list.
+ */
+export async function fetchProductTopics(
+  options: FetchProductTopicsOptions,
+): Promise<WidgetTopic[]> {
+  try {
+    for (const key of [options.publicKey, options.productId]) {
+      if (!key || key.split("/").some((part) => part === "." || part === "..")) return [];
+    }
+    const origin = options.apiOrigin.replace(/\/+$/, "");
+    const url = `${origin}/v1/public/${encodeURIComponent(options.publicKey)}/products/${encodeURIComponent(options.productId)}/topics`;
+    const res = await (options.fetchImpl ?? fetch)(url, {
+      headers: { accept: "application/json" },
+    });
+    if (!res.ok) return [];
+    const body: unknown = await res.json();
+    if (!isRecord(body) || !Array.isArray(body.topics) || body.topics.length > MAX_TOPICS) {
+      return [];
+    }
+    const topics: unknown[] = body.topics;
+    if (!topics.every(isWidgetTopic)) return [];
+    return topics.map(({ slug, label, sentiment, mentionCount }) => ({
+      slug,
+      label,
+      sentiment,
+      mentionCount,
+    }));
+  } catch {
+    return [];
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -981,6 +1093,10 @@ export interface ReviewsWidgetSectionInput {
    * supported locale localizes every string and puts `lang` (and `dir="rtl"` for ar/he) on the root.
    */
   readonly locale?: string | undefined;
+  /** Smart topic filter chips, rendered just above the review list. Absent means no chips. */
+  readonly topics?: readonly WidgetTopic[];
+  /** The slug of the topic the list is filtered to, or null for all reviews. */
+  readonly activeTopic?: string | null;
   /** Merchant toggles. Each defaults to on. Insider and incentive disclosures ignore them. */
   readonly display?: {
     readonly showVerifiedBadge?: boolean;
@@ -1060,7 +1176,12 @@ function renderWidgetBodyHtml(
   if (theme?.showMediaStrip && input.display?.showPhotos !== false) {
     parts.push(renderMediaStripHtml(shown));
   }
-  parts.push(renderReviewList(shown, theme?.starStyle ?? null, { ...input.display, ...localeOption }));
+  parts.push(renderTopicChipsHtml(input.topics ?? [], input.activeTopic ?? null));
+  parts.push(
+    input.activeTopic && shown.length === 0
+      ? `<section class="archway-reviews-list"><p>No reviews mention this topic yet.</p></section>`
+      : renderReviewList(shown, theme?.starStyle ?? null, { ...input.display, ...localeOption }),
+  );
   parts.push(sections.qa);
 
   const notes: string[] = [];
@@ -1108,6 +1229,340 @@ function renderWidgetBodyHtml(
   return parts.join("");
 }
 
+// ---------------------------------------------------------------------------------------------
+// Engagement beacons. Privacy-safe by construction: the only identifier is a random token made
+// in the browser, and an event carries only ids and a topic slug. No name, email, IP, user agent
+// or page URL is ever read. Every call is fail-open and never throws or blocks rendering.
+// ---------------------------------------------------------------------------------------------
+
+export type ReviewsTelemetryEventType =
+  "widget_viewed" | "filter_used" | "media_opened" | "qa_viewed" | "review_clicked";
+
+const TELEMETRY_EVENT_TYPES: ReadonlySet<string> = new Set<ReviewsTelemetryEventType>([
+  "widget_viewed",
+  "filter_used",
+  "media_opened",
+  "qa_viewed",
+  "review_clicked",
+]);
+
+/** The storage key the session token lives under. */
+export const REVIEWS_SESSION_KEY = "archway_rev_session";
+/** The cart attribute key the token is copied to. Shopify hides `_`-prefixed attributes from the shopper. */
+export const REVIEWS_CART_ATTRIBUTE_KEY = "_archway_rev_session";
+const CART_FLAG_PREFIX = "archway_rev_cart:";
+
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Storage is rewritten at most this often when events keep arriving. */
+const SESSION_TOUCH_MS = 60 * 60 * 1000;
+const TELEMETRY_BATCH_SIZE = 20;
+const TELEMETRY_FLUSH_DELAY_MS = 500;
+const SESSION_TOKEN_LENGTH = 32;
+const SESSION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+const URL_SAFE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_PRODUCT_ID_LENGTH = 512;
+
+/** The slice of `localStorage` the session token needs. */
+export interface ReviewsTelemetryStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+export interface ReviewsTelemetryOptions {
+  readonly apiOrigin: string;
+  readonly publicKey: string;
+  /** Defaults to `localStorage`. Pass `null` or `undefined` (the key present) for none: the token then lasts one page. */
+  readonly storage?: ReviewsTelemetryStorage | null | undefined;
+  /** Defaults to `navigator.sendBeacon`. Pass `undefined` (the key present) to force the `fetch` path. */
+  readonly sendBeacon?: ((url: string, data: Blob) => boolean) | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  /** Milliseconds since the epoch. */
+  readonly now?: (() => number) | undefined;
+  /** Defaults to `crypto.getRandomValues`. */
+  readonly randomBytes?: ((length: number) => Uint8Array) | undefined;
+}
+
+export interface ReviewsTelemetry {
+  /** 32 random url-safe characters, or "" when no random source exists (then nothing is sent). */
+  readonly sessionToken: string;
+  track(
+    type: ReviewsTelemetryEventType,
+    productId: string,
+    extra?: { readonly reviewId?: string; readonly topic?: string },
+  ): void;
+  /** Sends everything queued now. Also runs on a short timer and when the page is hidden. */
+  flush(): void;
+}
+
+interface TelemetryEvent {
+  readonly type: ReviewsTelemetryEventType;
+  readonly productId: string;
+  readonly reviewId?: string;
+  readonly topic?: string;
+}
+
+/** Browser globals read structurally, since this package builds without a DOM lib. */
+interface BrowserGlobals {
+  readonly crypto?: { getRandomValues?(array: Uint8Array): Uint8Array };
+  readonly localStorage?: ReviewsTelemetryStorage;
+  readonly navigator?: { sendBeacon?(url: string, data: Blob): boolean };
+  readonly document?: {
+    readonly visibilityState?: string;
+    addEventListener?(type: string, listener: () => void): void;
+  };
+  addEventListener?(type: string, listener: () => void): void;
+}
+
+const browser = globalThis as unknown as BrowserGlobals;
+
+function browserRandomBytes(length: number): Uint8Array {
+  const source = browser.crypto;
+  if (typeof source?.getRandomValues !== "function") throw new Error("No random source");
+  return source.getRandomValues(new Uint8Array(length));
+}
+
+function newSessionToken(randomBytes: (length: number) => Uint8Array): string {
+  try {
+    const bytes = randomBytes(SESSION_TOKEN_LENGTH);
+    if (bytes.length < SESSION_TOKEN_LENGTH) return "";
+    // 64 symbols divide 256 evenly, so masking the low six bits adds no bias.
+    let token = "";
+    for (let i = 0; i < SESSION_TOKEN_LENGTH; i += 1)
+      token += URL_SAFE.charAt((bytes[i] ?? 0) & 63);
+    return token;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Creates the engagement tracker. The session token lives in storage under `archway_rev_session`
+ * as `{ token, expiresAt }` with a 7-day sliding expiry, so a shopper's later order can be tied
+ * back to the session without any personal data. Events batch (20 per request, or after a short
+ * delay) and go out with `sendBeacon` when it exists, else `fetch` with `keepalive`. Both send
+ * `text/plain` so the browser needs no CORS preflight.
+ */
+export function createReviewsTelemetry(options: ReviewsTelemetryOptions): ReviewsTelemetry {
+  const now = options.now ?? Date.now;
+  const randomBytes = options.randomBytes ?? browserRandomBytes;
+  const origin = options.apiOrigin.replace(/\/+$/, "");
+  const pathSafe =
+    options.publicKey !== "" &&
+    options.publicKey.split("/").every((part) => part !== "." && part !== "..");
+  const url = `${origin}/v1/${encodeURIComponent(options.publicKey)}/telemetry`;
+
+  let storage: ReviewsTelemetryStorage | null = null;
+  try {
+    storage = "storage" in options ? (options.storage ?? null) : (browser.localStorage ?? null);
+  } catch {
+    storage = null;
+  }
+  let beacon: ((url: string, data: Blob) => boolean) | undefined;
+  try {
+    beacon =
+      "sendBeacon" in options
+        ? options.sendBeacon
+        : browser.navigator?.sendBeacon?.bind(browser.navigator);
+  } catch {
+    beacon = undefined;
+  }
+
+  const persist = (token: string): void => {
+    try {
+      storage?.setItem(
+        REVIEWS_SESSION_KEY,
+        JSON.stringify({ token, expiresAt: now() + SESSION_TTL_MS }),
+      );
+    } catch {
+      // Private mode or a full quota: the token then lasts for this page only.
+    }
+  };
+  const restore = (): string => {
+    try {
+      const raw = storage?.getItem(REVIEWS_SESSION_KEY);
+      if (!raw) return "";
+      const saved: unknown = JSON.parse(raw);
+      if (
+        isRecord(saved) &&
+        typeof saved.token === "string" &&
+        SESSION_TOKEN_PATTERN.test(saved.token) &&
+        typeof saved.expiresAt === "number" &&
+        saved.expiresAt > now()
+      ) {
+        return saved.token;
+      }
+    } catch {
+      // A corrupt entry is replaced below.
+    }
+    return "";
+  };
+
+  const sessionToken = restore() || newSessionToken(randomBytes);
+  let touchedAt: number | null = null;
+  const touch = (): void => {
+    if (sessionToken === "") return;
+    const at = now();
+    if (touchedAt !== null && at - touchedAt < SESSION_TOUCH_MS) return;
+    touchedAt = at;
+    persist(sessionToken);
+  };
+  touch();
+
+  const viewed = new Set<string>();
+  let queue: TelemetryEvent[] = [];
+  let timer: unknown = null;
+
+  const send = (events: readonly TelemetryEvent[]): void => {
+    const json = JSON.stringify({ sessionToken, events });
+    try {
+      if (beacon?.(url, new Blob([json], { type: "text/plain" }))) return;
+    } catch {
+      // Fall through to fetch.
+    }
+    try {
+      const result: unknown = (options.fetchImpl ?? fetch)(url, {
+        method: "POST",
+        body: json,
+        keepalive: true,
+        headers: { "content-type": "text/plain" },
+      });
+      Promise.resolve(result).catch(() => undefined);
+    } catch {
+      // Telemetry is best effort.
+    }
+  };
+
+  const flush = (): void => {
+    try {
+      if (timer !== null) {
+        clearTimeout(timer as Parameters<typeof clearTimeout>[0]);
+        timer = null;
+      }
+      const events = queue;
+      queue = [];
+      if (sessionToken === "" || !pathSafe) return;
+      for (let i = 0; i < events.length; i += TELEMETRY_BATCH_SIZE) {
+        send(events.slice(i, i + TELEMETRY_BATCH_SIZE));
+      }
+    } catch {
+      queue = [];
+    }
+  };
+
+  const schedule = (): void => {
+    if (timer !== null) return;
+    timer = setTimeout(() => {
+      timer = null;
+      flush();
+    }, TELEMETRY_FLUSH_DELAY_MS);
+    // Never keep a Node process alive for a beacon.
+    (timer as { unref?: () => void }).unref?.();
+  };
+
+  const track: ReviewsTelemetry["track"] = (type, productId, extra) => {
+    try {
+      if (sessionToken === "" || !pathSafe) return;
+      if (!TELEMETRY_EVENT_TYPES.has(type)) return;
+      if (typeof productId !== "string" || productId === "") return;
+      if (productId.length > MAX_PRODUCT_ID_LENGTH) return;
+      if (type === "widget_viewed") {
+        if (viewed.has(productId)) return;
+        viewed.add(productId);
+      }
+      // A malformed optional id would make the whole batch invalid, so it is left out instead.
+      const reviewId = extra?.reviewId;
+      const topic = extra?.topic;
+      queue.push({
+        type,
+        productId,
+        ...(typeof reviewId === "string" && UUID_PATTERN.test(reviewId) ? { reviewId } : {}),
+        ...(typeof topic === "string" && TOPIC_SLUG_PATTERN.test(topic) ? { topic } : {}),
+      });
+      touch();
+      if (queue.length >= TELEMETRY_BATCH_SIZE) flush();
+      else schedule();
+    } catch {
+      // Never surface a tracking failure to the page.
+    }
+  };
+
+  try {
+    // The last events of a visit are sent as the page goes away.
+    browser.addEventListener?.("pagehide", flush);
+    browser.document?.addEventListener?.("visibilitychange", () => {
+      if (browser.document?.visibilityState === "hidden") flush();
+    });
+  } catch {
+    // No page lifecycle here (a worker or a test): the timer still flushes.
+  }
+
+  return { sessionToken, track, flush };
+}
+
+/**
+ * The cart attribute a storefront sets so the order carries the session back (as a note
+ * attribute) for review-influenced revenue attribution. Skip it when `value` is "".
+ */
+export function sessionCartAttribute(telemetry: Pick<ReviewsTelemetry, "sessionToken">): {
+  readonly key: typeof REVIEWS_CART_ATTRIBUTE_KEY;
+  readonly value: string;
+} {
+  return { key: REVIEWS_CART_ATTRIBUTE_KEY, value: telemetry.sessionToken };
+}
+
+const cartWritesInFlight = new Set<string>();
+
+/**
+ * Copies the session token to the Shopify cart (`POST /cart/update.js` on the storefront origin,
+ * never the API origin) so the `orders/create` webhook carries it. Writes at most once per token:
+ * a storage flag is set only after a 2xx answer, so a failure retries on a later call. Never more
+ * than one request is in flight. Never throws or rejects, and never reads the response body.
+ * Resolves true when the cart carries the token (written now, or flagged already).
+ */
+export async function writeCartSessionAttribute(options: {
+  readonly sessionToken: string;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly storage?: ReviewsTelemetryStorage | null | undefined;
+}): Promise<boolean> {
+  const token = options.sessionToken;
+  if (token === "" || cartWritesInFlight.has(token)) return false;
+  let storage: ReviewsTelemetryStorage | null = null;
+  try {
+    storage = "storage" in options ? (options.storage ?? null) : (browser.localStorage ?? null);
+  } catch {
+    storage = null;
+  }
+  const flag = `${CART_FLAG_PREFIX}${token}`;
+  try {
+    if (storage?.getItem(flag)) return true;
+  } catch {
+    // Unreadable storage: fall through and write.
+  }
+  const fetchImpl = options.fetchImpl ?? (typeof fetch === "function" ? fetch : undefined);
+  if (!fetchImpl) return false;
+  cartWritesInFlight.add(token);
+  try {
+    const response = await fetchImpl("/cart/update.js", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ attributes: { [REVIEWS_CART_ATTRIBUTE_KEY]: token } }),
+    });
+    if (!response.ok) return false;
+    try {
+      storage?.setItem(flag, "1");
+    } catch {
+      // Private mode or a full quota: the caller still knows the write worked.
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    cartWritesInFlight.delete(token);
+  }
+}
+
 /** Structural element type so this module needs no DOM lib; `Element` satisfies it. */
 export interface HydratableWidgetElement {
   getAttribute(name: string): string | null;
@@ -1115,7 +1570,7 @@ export interface HydratableWidgetElement {
   setAttribute?(name: string, value: string): void;
   readonly style?: { setProperty(name: string, value: string): void };
   innerHTML: string;
-  querySelector?(selector: string): { outerHTML: string } | null;
+  querySelector?(selector: string): { outerHTML: string; focus?(): void } | null;
   addEventListener?(type: string, listener: (event: { target?: unknown }) => void): void;
   setAttribute?(name: string, value: string): void;
 }
@@ -1132,21 +1587,81 @@ function applyThemeToHost(host: HydratableWidgetElement, theme: WidgetTheme): vo
   for (const [name, value] of Object.entries(theme.cssVars)) host.style?.setProperty(name, value);
 }
 
+/** What a click target must offer. A real `Element` does; a bare fake may offer only attributes. */
+interface ClickTarget {
+  getAttribute?(name: string): string | null;
+  closest?(selector: string): ClickTarget | null;
+  readonly tagName?: string;
+}
+
+/** The nearest element at or above `target` matching `selector`; `attr` is the fallback without `closest`. */
+function ancestor(target: ClickTarget | null, selector: string, attr?: string): ClickTarget | null {
+  if (!target) return null;
+  if (typeof target.closest === "function") return target.closest(selector);
+  return attr !== undefined && target.getAttribute?.(attr) != null ? target : null;
+}
+
+/** Review ids are anchored as `#review-{id}` by `renderReviewListHtml`. */
+function reviewIdOf(item: ClickTarget | null): string | undefined {
+  const anchor = item?.getAttribute?.("id");
+  return anchor?.startsWith("review-") ? anchor.slice("review-".length) : undefined;
+}
+
+function isMediaTarget(target: ClickTarget): boolean {
+  const tag = target.tagName?.toUpperCase();
+  return (
+    tag === "IMG" ||
+    tag === "VIDEO" ||
+    target.getAttribute?.("data-media-id") != null ||
+    ancestor(target, "[data-media-id], img, video") !== null
+  );
+}
+
 /**
  * Zero-dependency browser hydrator. Finds `[data-archway-reviews-widget]` hosts, reads their public
  * config (`publicKey`, `productId`, optional `limit`, `locale`, `translateTo`), fetches the page and
- * replaces the list while preserving any SSR SKU-family group badge and
- * `<script type="application/ld+json">` node. `translateTo` is sent to the API; the list renders
- * in `locale`, or in `translateTo` when no `locale` is set.
- * Also wires click pagination on `.archway-reviews-more` when the host supports `addEventListener`.
- * When the response carries a theme, the host gets its data attributes and `--ar-*` vars.
+ * the product's topic chips in parallel, and replaces the list while preserving any SSR SKU-family
+ * group badge, `<script type="application/ld+json">` nodes, AI summary, attributes and Q&A.
+ * `translateTo` is sent to the API; the list renders in `locale`, or in `translateTo` when no
+ * `locale` is set. When the response carries a theme, the host gets its data attributes and
+ * `--ar-*` vars.
+ *
+ * With a `click` listener on the host it also wires pagination (`.archway-reviews-more`), topic
+ * chips (a chip filters the list, the active chip or "All reviews" clears it, and "Load more"
+ * keeps the filter) and engagement beacons. `telemetry` defaults to a tracker made per public key
+ * when the page has `crypto.getRandomValues`; pass `false` to turn beacons off. Topics and
+ * telemetry fail open: neither can stop the reviews from rendering.
  */
 export async function hydrateReviewsWidgets(options: {
   readonly root: HydrationRoot;
   readonly apiOrigin: string;
   readonly fetchImpl?: typeof fetch;
+  readonly telemetry?: ReviewsTelemetry | false;
+  /** Copy the session token to the Shopify cart on the first interaction. Defaults to true. */
+  readonly cartAttribution?: boolean | undefined;
 }): Promise<number> {
   const hosts = options.root.querySelectorAll("[data-archway-reviews-widget]");
+  const autoTelemetry = new Map<string, ReviewsTelemetry | null>();
+  const telemetryFor = (publicKey: string): ReviewsTelemetry | null => {
+    if (options.telemetry === false) return null;
+    if (options.telemetry) return options.telemetry;
+    if (typeof browser.crypto?.getRandomValues !== "function") return null;
+    if (!autoTelemetry.has(publicKey)) {
+      let made: ReviewsTelemetry | null = null;
+      try {
+        made = createReviewsTelemetry({
+          apiOrigin: options.apiOrigin,
+          publicKey,
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        });
+      } catch {
+        made = null;
+      }
+      autoTelemetry.set(publicKey, made);
+    }
+    return autoTelemetry.get(publicKey) ?? null;
+  };
+
   let hydrated = 0;
   for (let i = 0; i < hosts.length; i += 1) {
     const host = hosts[i];
@@ -1179,16 +1694,60 @@ export async function hydrateReviewsWidgets(options: {
     const preservedQa =
       /<section class="archway-qa">[\s\S]*?<\/section>/.exec(host.innerHTML)?.[0] ?? "";
 
-    const renderIntoHost = async (cursor?: string) => {
-      const page = await fetchProductReviews({
+    const telemetry = telemetryFor(publicKey);
+    let cartDone = false;
+    let cartPending = false;
+    const writeCart = (): void => {
+      try {
+        const token = telemetry?.sessionToken;
+        if (!token || cartDone || cartPending || options.cartAttribution === false) return;
+        cartPending = true;
+        writeCartSessionAttribute({
+          sessionToken: token,
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        }).then(
+          (ok) => {
+            cartPending = false;
+            if (ok) cartDone = true;
+          },
+          () => {
+            cartPending = false;
+          },
+        );
+      } catch {
+        cartPending = false;
+      }
+    };
+    const track = (
+      type: ReviewsTelemetryEventType,
+      extra?: { readonly reviewId?: string; readonly topic?: string },
+    ): void => {
+      try {
+        telemetry?.track(type, productId, extra);
+      } catch {
+        // A tracking failure must never reach the shopper.
+      }
+      if (type !== "widget_viewed") writeCart();
+    };
+
+    let topics: readonly WidgetTopic[] = [];
+    let activeTopic: string | null = null;
+    // Each render takes a ticket, so a response that is no longer the latest is dropped.
+    let latest = 0;
+
+    const loadPage = (cursor?: string) =>
+      fetchProductReviews({
         apiOrigin: options.apiOrigin,
         publicKey,
         productId,
+        ...(activeTopic ? { topic: activeTopic } : {}),
         ...(limit !== undefined ? { limit } : {}),
         ...(cursor ? { cursor } : {}),
         ...(translateTo !== undefined ? { translateTo } : {}),
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
       });
+
+    const paint = (page: Awaited<ReturnType<typeof loadPage>>) => {
       const theme = page.config?.theme ?? null;
       if (theme) applyThemeToHost(host, theme);
       const rendered = renderWidgetBodyHtml(
@@ -1198,6 +1757,8 @@ export async function hydrateReviewsWidgets(options: {
           reviews: page.reviews,
           page: { pageSize: limit ?? page.reviews.length, nextCursor: page.nextCursor },
           ...(renderLocale !== undefined ? { locale: renderLocale } : {}),
+          topics,
+          activeTopic,
           ...(page.config
             ? {
                 display: {
@@ -1218,11 +1779,82 @@ export async function hydrateReviewsWidgets(options: {
       }
     };
 
-    await renderIntoHost();
+    // Reviews are requested first and topics beside them, so topics add no round trip.
+    const pageRequest = loadPage();
+    const topicsRequest = fetchProductTopics({
+      apiOrigin: options.apiOrigin,
+      publicKey,
+      productId,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    const firstPage = await pageRequest;
+    topics = await topicsRequest;
+    paint(firstPage);
+    track("widget_viewed");
+
+    /** Re-renders from the API. A failure keeps the page as it was and runs `revert`. */
+    const rerender = (cursor: string | undefined, revert?: () => void, focusSlug?: string) => {
+      const mine = ++latest;
+      loadPage(cursor).then(
+        (page) => {
+          if (mine !== latest) return;
+          paint(page);
+          // Repainting replaces the chip that had focus, so hand focus to its replacement.
+          if (focusSlug !== undefined) {
+            host.querySelector?.(`[data-topic-slug="${focusSlug}"]`)?.focus?.();
+          }
+        },
+        () => {
+          if (mine === latest) revert?.();
+        },
+      );
+    };
+
+    const chooseTopic = (slug: string) => {
+      const next = slug === "" || slug === activeTopic ? null : slug;
+      if (next !== null && !TOPIC_SLUG_PATTERN.test(next)) return;
+      const previous = activeTopic;
+      activeTopic = next;
+      track("filter_used", next === null ? undefined : { topic: next });
+      rerender(
+        undefined,
+        () => {
+          activeTopic = previous;
+        },
+        slug === "" ? (previous ?? undefined) : slug,
+      );
+    };
+
+    let qaTracked = false;
+    const onClick = (target: ClickTarget | null) => {
+      const chip = ancestor(target, "[data-topic-slug]", "data-topic-slug");
+      if (chip) {
+        chooseTopic(chip.getAttribute?.("data-topic-slug") ?? "");
+        return;
+      }
+      const more = ancestor(target, "[data-next-cursor]", "data-next-cursor");
+      const nextCursor = more?.getAttribute?.("data-next-cursor");
+      if (nextCursor) {
+        rerender(nextCursor);
+        return;
+      }
+      if (!target) return;
+      // One event per click, the most specific one: media beats a plain review click.
+      const reviewId = reviewIdOf(ancestor(target, "article.archway-review-item"));
+      const extra = reviewId === undefined ? undefined : { reviewId };
+      if (isMediaTarget(target)) track("media_opened", extra);
+      else if (reviewId !== undefined) track("review_clicked", extra);
+      else if (!qaTracked && ancestor(target, ".archway-qa") !== null) {
+        qaTracked = true;
+        track("qa_viewed");
+      }
+    };
     host.addEventListener?.("click", (event) => {
-      const target = event.target as { getAttribute?: (name: string) => string | null } | null;
-      const nextCursor = target?.getAttribute?.("data-next-cursor");
-      if (nextCursor) void renderIntoHost(nextCursor);
+      try {
+        onClick(event.target as ClickTarget | null);
+      } catch {
+        // A click handler must never throw into the page.
+      }
     });
     hydrated += 1;
   }

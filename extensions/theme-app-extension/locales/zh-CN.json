@@ -44,6 +44,14 @@
       "machine_translated": "由 AI 机器翻译"
     }
   },
+  "design_mode": {
+    "reviews": "Archway 评价预览。该商品暂无评价。评价将显示在您的正式店铺中此位置。",
+    "star_rating": "Archway 星级评分预览。该商品有评价后，将显示在您的正式店铺中。",
+    "reviews_carousel": "Archway 评价轮播预览。设置公开密钥且有评价后，将显示在您的正式店铺中。",
+    "ugc_gallery": "Archway 照片墙预览。设置公开密钥且评价中包含照片后，将显示在您的正式店铺中。",
+    "all_reviews": "Archway 全部评价预览。设置公开密钥后，将显示在您的正式店铺中。",
+    "floating_tab": "Archway 悬浮评价标签预览。设置公开密钥后，该标签将停靠在您正式店铺的页面边缘。"
+  },
   "star_rating": {
     "stars_label": "满分 {{ scale }} 星，{{ rating }} 星",
     "no_reviews": "暂无评价"

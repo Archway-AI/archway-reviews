@@ -44,6 +44,14 @@
       "machine_translated": "Traducido automáticamente por IA"
     }
   },
+  "design_mode": {
+    "reviews": "Vista previa de reseñas de Archway. Este producto aún no tiene reseñas. Las reseñas se mostrarán aquí en tu tienda en vivo.",
+    "star_rating": "Vista previa de la valoración con estrellas de Archway. Se mostrará en tu tienda en vivo cuando este producto tenga reseñas.",
+    "reviews_carousel": "Vista previa del carrusel de reseñas de Archway. Se mostrará en tu tienda en vivo cuando hayas configurado tu clave pública y haya reseñas.",
+    "ugc_gallery": "Vista previa de la galería de fotos de Archway. Se mostrará en tu tienda en vivo cuando hayas configurado tu clave pública y las reseñas incluyan fotos.",
+    "all_reviews": "Vista previa de todas las reseñas de Archway. Se mostrará en tu tienda en vivo cuando hayas configurado tu clave pública.",
+    "floating_tab": "Vista previa de la pestaña flotante de reseñas de Archway. La pestaña se ancla al borde de la página en tu tienda en vivo cuando hayas configurado tu clave pública."
+  },
   "star_rating": {
     "stars_label": "{{ rating }} de {{ scale }} estrellas",
     "no_reviews": "Aún no hay reseñas"

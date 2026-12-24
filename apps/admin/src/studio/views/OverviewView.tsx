@@ -4,6 +4,7 @@ import { type NavigateOptions, useStudio, useTenant } from "../runtime.tsx";
 import { setupProgress } from "../setup.ts";
 import type { StudioRouteId } from "../routes.ts";
 import { Kpi, Page, PageHeader, ResourceView, SampleModeBanner, SectionCard } from "../ui.tsx";
+import { AttributionCard } from "./AttributionCard.tsx";
 import { SetupChecklistCard } from "./SetupChecklist.tsx";
 
 export function metafieldCoverage(
@@ -146,6 +147,7 @@ export function OverviewView() {
                 />
               )}
               <ModerationPulseCard status={status} onOpen={navigate} />
+              <AttributionCard />
             </>
           );
         }}

@@ -11,14 +11,17 @@ import {
   type ReviewFilters,
   type ReviewSort,
 } from "../domain/review-query.ts";
+import { publicTopic, topicPattern, type PublicProductTopic } from "../domain/ai-topics.ts";
 import { DEFAULT_WIDGETS_CONFIG, type WidgetsConfig } from "../domain/reviews-profile.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import {
   attributeSummary,
   findSummary,
+  findTopics,
   publishedInputHash,
   publishedQa,
+  topicKeywords,
 } from "../store/qa-and-ai.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
@@ -104,6 +107,8 @@ export interface PublicPageConfig {
 
 export interface PublicPage {
   readonly reviews: readonly PublicReview[];
+  /** The topic slug the page is filtered by. `summary` stays the whole product's. */
+  readonly topic?: string;
   /** Every published review of the product. No filter, sort or search ever changes it. */
   readonly summary: RatingSummary;
   /** How many reviews the shopper's filters keep. Equals `summary.count` with no filter. */
@@ -165,6 +170,8 @@ export interface WidgetBundle {
   readonly aiSummary: WidgetAiSummary | null;
   readonly attributes: readonly WidgetAttribute[];
   readonly qa: readonly WidgetQuestion[];
+  /** Smart filter chips, only while they describe the reviews now published. */
+  readonly topics?: readonly PublicProductTopic[];
   readonly config: PublicPageConfig;
   readonly truncated?: true;
 }
@@ -189,6 +196,8 @@ export interface PublicFeed extends FeedPage {
 
 /** A shopper's page request. Absent parts are the defaults: `most_recent`, no filter, 10. */
 export interface PageOptions extends PublicReadLanguageOptions {
+  /** A topic slug: only reviews that mention that stored topic. Product pages only. */
+  readonly topic?: string;
   readonly limit?: number;
   readonly cursor?: string;
   readonly sort?: ReviewSort;
@@ -207,9 +216,10 @@ const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 /**
  * Drops items until the JSON of `bundle` fits `maxBytes`, in a fixed order: Q&A questions from the
- * end, attributes from the end, the AI summary, then reviews from the end, always keeping the
- * first review. `summary` and `config` stay. When anything is dropped, `truncated` is set, and
- * after dropped reviews `nextCursor` points past the last kept review so paging continues.
+ * end, attributes from the end, the topics (all together, so no single topic is ever hidden),
+ * the AI summary, then reviews from the end, always keeping the first review. `summary` and
+ * `config` stay. When anything is dropped, `truncated` is set, and after dropped reviews
+ * `nextCursor` points past the last kept review so paging continues.
  * A bundle that fits is returned as is. One review larger than the budget is still kept.
  */
 export function fitWidgetBundleToBudget(
@@ -217,7 +227,7 @@ export function fitWidgetBundleToBudget(
   maxBytes: number = MAX_WIDGET_PAYLOAD_BYTES,
 ): WidgetBundle {
   if (jsonBytes(bundle) <= maxBytes) return bundle;
-  let { reviews, nextCursor, aiSummary, attributes, qa } = bundle;
+  let { reviews, nextCursor, aiSummary, attributes, qa, topics } = bundle;
   const build = (): WidgetBundle => ({
     reviews,
     summary: bundle.summary,
@@ -225,12 +235,14 @@ export function fitWidgetBundleToBudget(
     aiSummary,
     attributes,
     qa,
+    ...(topics !== undefined ? { topics } : {}),
     config: bundle.config,
     truncated: true,
   });
   const fits = () => jsonBytes(build()) <= maxBytes;
   while (!fits() && qa.length > 0) qa = qa.slice(0, -1);
   while (!fits() && attributes.length > 0) attributes = attributes.slice(0, -1);
+  if (!fits() && topics !== undefined) topics = [];
   if (!fits()) aiSummary = null;
   while (!fits() && reviews.length > 1) {
     reviews = reviews.slice(0, -1);
@@ -258,7 +270,11 @@ export interface PublicReads {
       readonly onTranslationPending?: () => void;
     },
   ): Promise<PublicReview | null>;
-  /** Throws `BadReviewQuery` for a cursor that is not this sort's. */
+  /**
+   * Throws `BadReviewQuery` for a cursor that is not this sort's. With `topic`, only the reviews
+   * whose text mentions that stored topic, matched by the same keywords that counted its mentions.
+   * A topic the product does not have gives an empty page.
+   */
   productPage(tenantId: string, productId: string, options: PageOptions): Promise<PublicPage>;
   /** The tenant's published reviews across products and the store, or one of the two. No search. */
   feed(tenantId: string, scope: FeedScope, options: PageOptions): Promise<PublicFeed>;
@@ -627,7 +643,8 @@ export function createPublicReads(
       const widgets = await widgetsFor(tenantId);
       const limit = pageLimit(options.limit ?? widgets.pageSize);
       const language = options.language;
-      if (isDefaultQuery({ sort, filters })) {
+      const slug = options.topic;
+      if (slug === undefined && isDefaultQuery({ sort, filters })) {
         return readPage(pool, tenantId, productId, widgets, limit, after, options.mediaUrlFor, {
           ...(language !== undefined ? { language } : {}),
           ...(options.translateTo !== undefined ? { translateTo: options.translateTo } : {}),
@@ -637,17 +654,27 @@ export function createPublicReads(
       const { rows, summary, filteredCount } = await withTenantTransaction(
         pool,
         tenantId,
-        async (db) => ({
-          rows: await queryPublishedReviews(db, tenantId, subject, {
-            sort,
-            filters,
-            limit: limit + 1,
-            after,
+        async (db) => {
+          const summary = await productSummary(db, tenantId, productId);
+          const keywords =
+            slug === undefined ? undefined : await topicKeywords(db, tenantId, productId, slug);
+          if (keywords === null) return { rows: [], summary, filteredCount: 0 };
+          const scope = {
             language,
-          }),
-          summary: await productSummary(db, tenantId, productId),
-          filteredCount: await countPublishedReviews(db, tenantId, subject, filters, language),
-        }),
+            topicPattern: keywords === undefined ? undefined : topicPattern(keywords),
+          };
+          return {
+            rows: await queryPublishedReviews(db, tenantId, subject, {
+              sort,
+              filters,
+              limit: limit + 1,
+              after,
+              scope,
+            }),
+            summary,
+            filteredCount: await countPublishedReviews(db, tenantId, subject, filters, scope),
+          };
+        },
       );
       return {
         ...(await translatedPage(
@@ -663,6 +690,7 @@ export function createPublicReads(
         summary,
         filteredCount,
         config: pageConfig(widgets),
+        ...(slug !== undefined ? { topic: slug } : {}),
       };
     },
 
@@ -681,10 +709,13 @@ export function createPublicReads(
           options.mediaUrlFor,
         );
         const stored = await findSummary(db, tenantId, productId);
+        const currentHash = await publishedInputHash(db, tenantId, productId);
         // Same freshness rule as `getProductAiSummary`: only a summary of the reviews now published.
-        const fresh =
-          stored !== undefined &&
-          stored.inputHash === (await publishedInputHash(db, tenantId, productId));
+        const fresh = stored !== undefined && stored.inputHash === currentHash;
+        const storedTopics = await findTopics(db, tenantId, productId);
+        const topics = storedTopics.every((t) => t.inputHash === currentHash)
+          ? storedTopics.map(publicTopic)
+          : [];
         const attributes = await attributeSummary(db, tenantId, productId);
         const questions = await publishedQa(db, tenantId, productId, MAX_WIDGET_QUESTIONS, 0);
         return {
@@ -715,6 +746,7 @@ export function createPublicReads(
               body: a.body,
             })),
           })),
+          topics,
           config: page.config,
         } satisfies WidgetBundle;
       });

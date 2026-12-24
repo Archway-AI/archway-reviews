@@ -13,10 +13,12 @@ import {
   parsePlanHashValue,
 } from "../domain/config-v1.ts";
 import { redactModerationItemForAgent, untrusted } from "../domain/agent-views.ts";
+import { parseSummaryDays } from "../domain/attribution.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { isSyndicationChannel } from "../domain/syndication-feed.ts";
 import type { ModerationItem } from "../domain/views.ts";
+import type { AttributionService } from "../service/attribution.ts";
 import { BulkReasonRefusal, bulkDecide } from "../service/bulk-moderation.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import { ConfigV1Error, type ReviewsConfigService } from "../service/config-v1.ts";
@@ -354,7 +356,23 @@ export const REVIEWS_MCP_TOOLS: readonly McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: "reviews_attribution_summary",
+    description:
+      "Read review-influenced revenue for the last `days` UTC days (default 30). An order counts as influenced only when its session interacted with reviews (filter, media, Q&A or review click, not just a view) of a product in the order within 7 days before it, and only those products' line revenue counts. Sessions are counted per day, so the conversion rate reads low, never high. Revenue is null when more than one currency is involved; see influencedRevenueByCurrency. Revenue fields named cents are minor units of the currency code (ISO 4217): 100 per unit for USD, 1 for JPY, 1000 for KWD.",
+    readOnly: true,
+    personOnly: false,
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        days: { type: "integer", minimum: 1, maximum: 90, default: 30 },
+      },
+    },
+  },
 ] as const;
+
+const ATTRIBUTION_SUMMARY_ARG_KEYS: ReadonlySet<string> = new Set(["days"]);
 
 const MODERATION_ALERTS_ARG_KEYS: ReadonlySet<string> = new Set(["limit", "activeOnly"]);
 const CONFIG_V1_EXPORT_ARG_KEYS: ReadonlySet<string> = new Set([]);
@@ -455,6 +473,7 @@ export interface ReviewsMcpServerDeps {
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
   readonly configV1?: ReviewsConfigService;
+  readonly attribution?: Pick<AttributionService, "summary">;
   readonly getEntitlements?: GetEntitlements;
 }
 
@@ -514,7 +533,8 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
         (Boolean(deps.core.listModerationAlerts) || tool.name !== "reviews_moderation_alerts") &&
         (deps.outboundWebhooks || tool.name !== "reviews_outbound_webhooks_list") &&
         (deps.billing || tool.name !== "reviews_billing_subscription_get") &&
-        (deps.configV1 || !CONFIG_V1_TOOLS.has(tool.name)),
+        (deps.configV1 || !CONFIG_V1_TOOLS.has(tool.name)) &&
+        (deps.attribution || tool.name !== "reviews_attribution_summary"),
     );
 
   const authorizedForRequest = new WeakMap<
@@ -1092,6 +1112,12 @@ export function createReviewsMcpServer(deps: ReviewsMcpServerDeps): ReviewsMcpSe
               ...(planHash !== undefined ? { planHash } : {}),
               ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
             });
+          }
+
+          case "reviews_attribution_summary": {
+            if (!deps.attribution) throw new ReviewError("not_found", { tool: toolName });
+            assertAllowedMcpArgs(args, ATTRIBUTION_SUMMARY_ARG_KEYS);
+            return deps.attribution.summary(auth.tenantId, parseSummaryDays(args.days ?? 30));
           }
 
           default:

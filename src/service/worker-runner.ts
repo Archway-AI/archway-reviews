@@ -23,6 +23,8 @@ export interface WorkerTickSummary {
   retailSyndicationClaimed?: number;
   videoCleanupsProcessed?: number;
   recipientEmailsCleared?: number;
+  aiInsightsRefreshed?: number;
+  aiModelCalls?: number;
   errors: number;
 }
 
@@ -43,7 +45,10 @@ type Stage =
   | "videoCleanup"
   | "videoReconcile"
   | "incentiveRevocations"
-  | "requestRetention";
+  | "requestRetention"
+  | "aiInsights"
+  | "attributionRollup"
+  | "attributionRetention";
 
 export interface ReviewsWorkerDeps {
   readonly pool: pg.Pool;
@@ -80,6 +85,22 @@ export interface ReviewsWorkerDeps {
     "eraseVideoAssetsForReview" | "drainPendingVideoCleanups"
   > &
     Partial<Pick<VideoProcessingService, "reconcileQueuedUploads">>;
+  /**
+   * Refreshes AI topics and summaries of products whose reviews changed. It checks the plan and
+   * the AI budget itself. `maxModelCalls` is what is left of the tick's model call budget.
+   */
+  readonly aiInsights?: {
+    refreshDue(
+      tenantId: string,
+      options: { readonly maxModelCalls: number },
+    ): Promise<{ readonly refreshed: number; readonly modelCalls: number }>;
+  };
+  /** Model calls across all tenants in one tick. Default 4. */
+  readonly aiModelCallsPerTick?: number;
+  readonly attribution?: {
+    refreshDailyRollups(tenantId: string): Promise<unknown>;
+    purgeExpired(tenantId: string): Promise<unknown>;
+  };
   readonly onError?: (event: { stage: Stage; at: Date }) => void;
   /** Wall-clock budget per tick in milliseconds. Remaining tenants resume on the next tick. Default 45000. */
   readonly tickBudgetMs?: number;
@@ -99,6 +120,8 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
   let cursor: string | null = null;
   /** The UTC day each tenant's expired buyer addresses were last fully cleared. */
   const emailsClearedOn = new Map<string, string>();
+  /** The UTC day each tenant's expired engagement rows were last purged. */
+  const attributionPurgedOn = new Map<string, string>();
   let timer: NodeJS.Timeout | undefined;
   let pending: Promise<WorkerTickSummary> | undefined;
 
@@ -194,6 +217,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
     const hasMorePages = page.rows.length > TENANTS_PER_TICK;
     let lastProcessedId: string | null = cursor;
     let exitedEarly = false;
+    let modelCallsLeft = deps.aiModelCallsPerTick ?? 4;
 
     for (const { id, tenantUninstalled, redactPending, redacted } of tenants) {
       if (budgetExceeded()) {
@@ -247,6 +271,32 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         }
         if (videoProcessing?.reconcileQueuedUploads) {
           await attempt("videoReconcile", () => videoProcessing.reconcileQueuedUploads!(id));
+        }
+        const { aiInsights, attribution } = deps;
+        if (aiInsights) {
+          const res = await attempt("aiInsights", () =>
+            aiInsights.refreshDue(id, { maxModelCalls: modelCallsLeft }),
+          );
+          if (res) {
+            modelCallsLeft = Math.max(0, modelCallsLeft - res.modelCalls);
+            if (res.refreshed > 0) {
+              summary.aiInsightsRefreshed = (summary.aiInsightsRefreshed ?? 0) + res.refreshed;
+            }
+            if (res.modelCalls > 0) {
+              summary.aiModelCalls = (summary.aiModelCalls ?? 0) + res.modelCalls;
+            }
+          }
+        }
+        if (attribution) {
+          await attempt("attributionRollup", () => attribution.refreshDailyRollups(id));
+          const day = deps.clock.now().toISOString().slice(0, 10);
+          if (attributionPurgedOn.get(id) !== day) {
+            const purged = await attempt("attributionRetention", async () => {
+              await attribution.purgeExpired(id);
+              return true;
+            });
+            if (purged) attributionPurgedOn.set(id, day);
+          }
         }
       } else {
         if (redactPending && deps.core.processTenantRedaction) {

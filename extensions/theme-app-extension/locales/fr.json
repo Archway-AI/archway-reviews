@@ -44,6 +44,14 @@
       "machine_translated": "Traduit automatiquement par IA"
     }
   },
+  "design_mode": {
+    "reviews": "Aperçu des avis Archway. Ce produit n'a pas encore d'avis. Les avis s'afficheront ici sur votre boutique en ligne.",
+    "star_rating": "Aperçu de la note en étoiles Archway. Elle s'affichera sur votre boutique en ligne dès que ce produit aura des avis.",
+    "reviews_carousel": "Aperçu du carrousel d'avis Archway. Il s'affichera sur votre boutique en ligne une fois votre clé publique définie et des avis disponibles.",
+    "ugc_gallery": "Aperçu de la galerie photo Archway. Elle s'affichera sur votre boutique en ligne une fois votre clé publique définie et des avis avec photos disponibles.",
+    "all_reviews": "Aperçu de la page de tous les avis Archway. Elle s'affichera sur votre boutique en ligne une fois votre clé publique définie.",
+    "floating_tab": "Aperçu de l'onglet d'avis flottant Archway. L'onglet se fixe au bord de la page sur votre boutique en ligne une fois votre clé publique définie."
+  },
   "star_rating": {
     "stars_label": "{{ rating }} sur {{ scale }} étoiles",
     "no_reviews": "Aucun avis pour le moment"

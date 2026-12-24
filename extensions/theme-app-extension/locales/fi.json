@@ -44,6 +44,14 @@
       "machine_translated": "Tekoälyn konekääntämä"
     }
   },
+  "design_mode": {
+    "reviews": "Archway-arvostelujen esikatselu. Tällä tuotteella ei ole vielä arvosteluja. Arvostelut näkyvät tässä julkaistussa kaupassasi.",
+    "star_rating": "Archway-tähtiarvosanan esikatselu. Se näkyy julkaistussa kaupassasi, kun tällä tuotteella on arvosteluja.",
+    "reviews_carousel": "Archway-arvostelukarusellin esikatselu. Se näkyy julkaistussa kaupassasi, kun julkinen avaimesi on asetettu ja arvosteluja on.",
+    "ugc_gallery": "Archway-kuvagallerian esikatselu. Se näkyy julkaistussa kaupassasi, kun julkinen avaimesi on asetettu ja arvosteluissa on kuvia.",
+    "all_reviews": "Archwayn kaikki arvostelut -osion esikatselu. Se näkyy julkaistussa kaupassasi, kun julkinen avaimesi on asetettu.",
+    "floating_tab": "Archwayn kelluvan arvostelulehtisen esikatselu. Välilehti kiinnittyy sivun reunaan julkaistussa kaupassasi, kun julkinen avaimesi on asetettu."
+  },
   "star_rating": {
     "stars_label": "{{ rating }} / {{ scale }} tähteä",
     "no_reviews": "Ei vielä arvosteluja"

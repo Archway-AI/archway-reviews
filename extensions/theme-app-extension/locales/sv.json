@@ -44,6 +44,14 @@
       "machine_translated": "Maskinöversatt av AI"
     }
   },
+  "design_mode": {
+    "reviews": "Förhandsvisning av Archway-recensioner. Den här produkten har inga recensioner än. Recensioner visas här i din livebutik.",
+    "star_rating": "Förhandsvisning av Archway-stjärnbetyg. Det visas i din livebutik när den här produkten har recensioner.",
+    "reviews_carousel": "Förhandsvisning av Archway-recensionskarusellen. Den visas i din livebutik när din publika nyckel är inställd och det finns recensioner.",
+    "ugc_gallery": "Förhandsvisning av Archway-fotogalleriet. Det visas i din livebutik när din publika nyckel är inställd och recensionerna har foton.",
+    "all_reviews": "Förhandsvisning av Archway alla recensioner. Den visas i din livebutik när din publika nyckel är inställd.",
+    "floating_tab": "Förhandsvisning av Archways flytande recensionsflik. Fliken fästs vid sidans kant i din livebutik när din publika nyckel är inställd."
+  },
   "star_rating": {
     "stars_label": "{{ rating }} av {{ scale }} stjärnor",
     "no_reviews": "Inga recensioner än"

@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { isTopicSlug } from "../domain/ai-topics.ts";
 import { hasNul, isSafeKey } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { BadReviewQuery, parseFeedScope, parseReviewQuery } from "../domain/review-query.ts";
@@ -298,7 +299,13 @@ export function createPublicReadHandler(deps: {
       }
       const productId = decode(parts[3]);
       if (productId === undefined || !isSafeKey(productId)) return notFound();
-      const page = await reads.productPage(tenantId, productId, { ...options, ...languageQuery });
+      const topic = url.searchParams.get("topic");
+      if (topic !== null && !isTopicSlug(topic)) return uncached(400, BAD_REQUEST);
+      const page = await reads.productPage(tenantId, productId, {
+        ...options,
+        ...languageQuery,
+        ...(topic === null ? {} : { topic }),
+      });
       return json(
         page,
         [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)],

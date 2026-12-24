@@ -2,6 +2,7 @@ import type { TranslationService } from "../service/translation.ts";
 import type pg from "pg";
 import type { GetEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
+import type { AttributionService } from "../service/attribution.ts";
 import type { CanonicalImportService } from "../service/canonical-import.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
@@ -63,6 +64,7 @@ import {
 } from "./rate-limit.ts";
 import { createStoreReviewsHandler } from "./store-reviews.ts";
 import { createSyndicationFeedHandler } from "./syndication-feed.ts";
+import { createAdminAttributionHandler, createPublicTelemetryHandler } from "./telemetry.ts";
 import { createAdminWebhooksAndBillingHandler } from "./webhooks-and-billing.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import { createWebhooksHandler, type WebhooksHandlerDeps } from "./webhooks.ts";
@@ -76,6 +78,11 @@ export interface ReviewsAppRouterDeps {
   readonly collection: CollectionService;
   readonly feed: GoogleFeedService;
   readonly mcp: ReviewsMcpServer;
+  /**
+   * Enables the widget beacon `POST /v1/:publicKey/telemetry` and
+   * `GET /v1/admin/attribution/summary`.
+   */
+  readonly attribution?: AttributionService;
   /** Enables canonical Estate Config-as-Code routes (`/v1/config/*`). */
   readonly configV1?: ReviewsConfigService;
   readonly authenticateAdmin: ((request: Request) => Promise<AdminAuthContext | null>) & {
@@ -458,6 +465,20 @@ export function createReviewsAppHandler(
         ...readLimited,
       })
     : null;
+  const publicTelemetry = deps.attribution
+    ? createPublicTelemetryHandler({
+        attribution: deps.attribution,
+        tenantForKey: (publicKey) => publicReads.tenantForKey(publicKey),
+        clock: deps.clock,
+        ...rateLimited,
+      })
+    : null;
+  const adminAttribution = deps.attribution
+    ? createAdminAttributionHandler({
+        attribution: deps.attribution,
+        authenticate: authenticateAdmin,
+      })
+    : null;
   const adminIncentives = deps.incentives
     ? createAdminIncentivesHandler({
         incentives: deps.incentives,
@@ -633,6 +654,9 @@ export function createReviewsAppHandler(
     ) {
       return customQuestions(request);
     }
+    if (adminAttribution && path === "/v1/admin/attribution/summary") {
+      return adminAttribution(request);
+    }
     if (canonicalImport && path === "/v1/import/canonical-ndjson") {
       return canonicalImport(request);
     }
@@ -649,7 +673,9 @@ export function createReviewsAppHandler(
     }
     if (
       publicQaAndAi &&
-      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai)$/.test(path)
+      /^\/v1\/public\/[^/]+\/products\/[^/]+\/(?:qa|questions|attributes|summary-ai|topics)$/.test(
+        path,
+      )
     ) {
       return publicQaAndAi(request);
     }
@@ -676,6 +702,9 @@ export function createReviewsAppHandler(
     if (path.startsWith("/v1/webhooks/")) return webhooks(request);
     if (publicHelpfulness && /^\/v1\/[^/]+\/reviews\/[^/]+\/(?:vote|report)$/.test(path)) {
       return publicHelpfulness(request);
+    }
+    if (publicTelemetry && /^\/v1\/(?!admin\/)[^/]+\/telemetry$/.test(path)) {
+      return publicTelemetry(request);
     }
     if (
       path.startsWith("/v1/collect/") ||

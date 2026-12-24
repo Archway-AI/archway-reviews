@@ -38,6 +38,8 @@ const NO_UPDATE = [
   "review_abuse_alert",
   "review_abuse_report",
   "review_affiliation_command",
+  // The attributed-order ledger is insert-once: a stored order never changes.
+  "review_attributed_order",
   "schema_migrations",
   "tenant_profile_revision",
 ];

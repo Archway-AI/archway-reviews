@@ -442,6 +442,7 @@ describe("PR #16 security audit hardening suite", () => {
       "review_abuse_alert",
       "review_abuse_report",
       "review_affiliation_command",
+      "review_attributed_order",
       "schema_migrations",
       "tenant_profile_revision",
     ]);

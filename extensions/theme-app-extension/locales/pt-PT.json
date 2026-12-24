@@ -44,6 +44,14 @@
       "machine_translated": "Traduzido automaticamente por IA"
     }
   },
+  "design_mode": {
+    "reviews": "Pré-visualização das avaliações da Archway. Este produto ainda não tem avaliações. As avaliações são apresentadas aqui na sua loja online.",
+    "star_rating": "Pré-visualização da classificação por estrelas da Archway. É apresentada na sua loja online assim que este produto tiver avaliações.",
+    "reviews_carousel": "Pré-visualização do carrossel de avaliações da Archway. É apresentado na sua loja online assim que a chave pública estiver definida e existirem avaliações.",
+    "ugc_gallery": "Pré-visualização da galeria de fotografias da Archway. É apresentada na sua loja online assim que a chave pública estiver definida e as avaliações tiverem fotografias.",
+    "all_reviews": "Pré-visualização de todas as avaliações da Archway. É apresentada na sua loja online assim que a chave pública estiver definida.",
+    "floating_tab": "Pré-visualização do separador flutuante de avaliações da Archway. O separador fixa-se na margem da página na sua loja online assim que a chave pública estiver definida."
+  },
   "star_rating": {
     "stars_label": "{{ rating }} de {{ scale }} estrelas",
     "no_reviews": "Ainda não há avaliações"
