@@ -732,8 +732,12 @@ describe("Verified-buyer photo review -> moderation publish -> storefront media 
           body: Buffer.from(makeExifPng()),
         },
       );
-      expect(lateMediaPub.status).toBe(409);
-      expect(await lateMediaPub.json()).toMatchObject({ error: "illegal_transition" });
+      // A published review still takes the buyer's photo, but it stays private until moderated.
+      expect(lateMediaPub.status).toBe(201);
+      const { mediaId: lateMediaId } = (await lateMediaPub.json()) as { mediaId: string };
+      expect(
+        (await fetch(`${h.baseUrl}/v1/${unp.tenant.publicKey}/media/${lateMediaId}`)).status,
+      ).toBe(404);
 
       const unpBody = JSON.stringify({
         commandId: "cmd-unp-hide",

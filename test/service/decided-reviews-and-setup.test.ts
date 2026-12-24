@@ -129,8 +129,8 @@ describe("decided reviews, setup status and feed status through the RLS-bound ap
       [a.id, ids.published, now],
     );
     await w.pool.query(
-      `insert into review_media (tenant_id, review_id, kind, storage_key)
-       values ($1, $2, 'image', 'media/a/1.jpg')`,
+      `insert into review_media (tenant_id, review_id, kind, storage_key, status)
+       values ($1, $2, 'image', 'media/a/1.jpg', 'published')`,
       [a.id, ids.published],
     );
   });
