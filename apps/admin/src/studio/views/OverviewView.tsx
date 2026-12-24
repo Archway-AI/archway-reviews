@@ -104,14 +104,14 @@ export function ModerationPulseCard(props: {
           variant="primary"
           onClick={() => props.onOpen("reviews", { tab: "queue" })}
         >
-          Open queue
+          Needs review
         </Button>
         <Button
           size="sm"
           variant="secondary"
           onClick={() => props.onOpen("reviews", { tab: "qa" })}
         >
-          Questions
+          Q&A
         </Button>
         <Button size="sm" variant="secondary" onClick={() => props.onOpen("activity")}>
           Activity

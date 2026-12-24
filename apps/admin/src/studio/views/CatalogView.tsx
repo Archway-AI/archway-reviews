@@ -2025,7 +2025,7 @@ export function CatalogView() {
   return (
     <Page>
       <PageHeader
-        title="Syndication"
+        title="Catalog & feeds"
         description="Import reviews, group related products, and publish feeds to retail channels."
       />
       <RouteTabs

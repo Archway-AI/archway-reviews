@@ -63,7 +63,10 @@ export function ReviewCard(props: {
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
         <span className="inline-flex items-center gap-1.5">
           <RatingStars rating={item.rating} />
-          <span className="text-sm font-semibold text-ds-foreground tabular-nums">
+          <span
+            aria-hidden="true"
+            className="text-sm font-semibold text-ds-foreground tabular-nums"
+          >
             {item.rating.toFixed(1)}
           </span>
         </span>
@@ -95,7 +98,7 @@ export function ReviewCard(props: {
         {long ? (
           <button
             type="button"
-            className="text-xs font-medium text-ds-muted underline-offset-2 hover:text-ds-foreground hover:underline"
+            className="cursor-pointer rounded-ds-sm text-xs font-medium text-ds-muted underline-offset-2 hover:text-ds-foreground hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ds-foreground"
             aria-expanded={expanded}
             onClick={(event) => {
               event.stopPropagation();

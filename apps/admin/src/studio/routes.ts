@@ -136,7 +136,8 @@ const TAB_ALIASES: Partial<Record<StudioRouteId, Readonly<Record<string, string>
 
 const ROUTE_BY_PATH = new Map(Object.values(STUDIO_ROUTES).map((r) => [r.path, r.id]));
 
-function validTab(route: StudioRouteId, tab: string | null | undefined): string | null {
+/** The canonical tab id for `tab` on `route`, or null when the route has no such tab. */
+export function validTab(route: StudioRouteId, tab: string | null | undefined): string | null {
   if (!tab) return null;
   const aliases = TAB_ALIASES[route];
   const id = aliases && Object.hasOwn(aliases, tab) ? aliases[tab] : tab;

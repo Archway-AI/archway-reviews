@@ -250,7 +250,6 @@ const FORM_SCRIPT = `(function () {
     image: { count: Number(cfg.maxImages), bytes: Number(cfg.maxImageBytes) },
     video: { count: Number(cfg.maxVideos), bytes: Number(cfg.maxVideoBytes) }
   };
-  };
   // Every shopper-facing message comes from the page's JSON blob, in the page language.
   var msg = JSON.parse(byId("form-i18n").textContent);
   var SUBMIT_ERRORS = msg.submitErrors;
@@ -519,7 +518,7 @@ const FORM_SCRIPT = `(function () {
     if (!n) { say(msg.chooseRating, "error"); ratings[0].focus(); return; }
     if (!body.value.trim()) { say(msg.writeBody, "error"); body.focus(); return; }
     var collected = collectAnswers();
-    if (collected.missing) { say(SUBMIT_ERRORS.answers, "error"); focusQuestion(collected.missing); return; }
+    if (collected.missing) { say(msg.answerSummary, "error"); focusQuestion(collected.missing); return; }
     var payload = { productId: product.value, rating: n, title: headline.value.trim() || null, body: body.value, customAnswers: collected.answers };
     if (displayName.value.trim()) payload.authorDisplayName = displayName.value.trim();
     busy = true;
@@ -534,7 +533,7 @@ const FORM_SCRIPT = `(function () {
       return res.json().catch(function () { return {}; }).then(function (data) {
         if (data.error === "invalid_custom_answers") {
           var first = showAnswerIssues(data.issues);
-          say(SUBMIT_ERRORS.answers, "error");
+          say(msg.answerSummary, "error");
           if (first) focusQuestion(first);
           return;
         }
@@ -753,7 +752,7 @@ function renderHostedForm({ view, endpoints, query, locale }: HostedFormPage): H
   const answers = answerStrings(s);
   const clientMessages = {
     ...s.client,
-    submitErrors: { ...s.client.submitErrors, answers: answers.summary },
+    answerSummary: answers.summary,
     answerErrors: answers.errors,
     limitPhotos: formatPlural(locale, s.client.limitPhotos, MAX_IMAGES_PER_REVIEW),
     limitVideos: formatPlural(locale, s.client.limitVideos, MAX_VIDEOS_PER_REVIEW),

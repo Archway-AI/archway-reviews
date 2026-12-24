@@ -136,7 +136,7 @@ export function DecidedList(props: {
                 <td className="py-2 pr-3 whitespace-nowrap">
                   <span className="inline-flex items-center gap-1.5">
                     <RatingStars rating={item.rating} />
-                    <span className="text-xs font-semibold tabular-nums">
+                    <span aria-hidden="true" className="text-xs font-semibold tabular-nums">
                       {item.rating.toFixed(1)}
                     </span>
                   </span>

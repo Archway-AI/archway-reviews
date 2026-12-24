@@ -36,6 +36,7 @@ import {
   UTILITY_ROUTE_IDS,
   resolveStudioLocation,
   studioHref,
+  validTab,
 } from "./routes.ts";
 import {
   type Notice,
@@ -796,7 +797,7 @@ function StudioWorkspace(props: StudioAppProps) {
       navigate: (route, options = {}) =>
         go({
           route,
-          tab: options.tab ?? null,
+          tab: validTab(route, options.tab),
           focus: options.focus ?? false,
           embedded: location.embedded,
         }),

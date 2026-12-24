@@ -1380,7 +1380,7 @@ export function CollectView(): ReactNode {
   return (
     <Page wide={activeTab(location) === "email"}>
       <PageHeader
-        title="Requests"
+        title="Collect"
         description="Send review requests after delivery, design the email, print QR codes, and manage thank-you coupons."
       />
       <RouteTabs
