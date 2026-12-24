@@ -1,88 +1,154 @@
-# REPORT: Wave 1 integration and gate fixes (`parity/wave1-integrated`)
+# REPORT: Wave 2 integration and gate fixes (`parity/wave2-integrated`)
 
 ## Result
 
-The branch is built and every gate fix in the brief is in. All seven §7 checks pass with 0 test failures. `RECEIPT.md` has the exact commands and counts. Nothing is pushed or merged. `main` is untouched.
+The branch is built and the gate fixes in the brief are in. All seven §8 checks pass with 0 test failures. `RECEIPT.md` has the exact commands and counts. Nothing is pushed or merged. `main` is untouched.
 
-- Backend: 212 test files, 4,096 tests passed, 33 skipped (skipped before this work too), 0 failed.
-- Studio: 49 files, 1,332 tests passed, 0 failed.
-- Storefront script: 24,775 gzip bytes against the 25,000 limit. The dist copy and the theme asset are byte-identical.
+- Backend: 253 test files, 5,021 tests passed, 33 skipped (skipped before this work too), 0 failed.
+- Studio: 62 files, 1,527 tests passed, 0 failed.
+- Storefront script: 24,418 gzip bytes against the 25,000 limit. The forms chunk is a separate file of 5,728 gzip bytes. It loads only when a shopper opens a form.
+
+Some items are open. They are listed under "What is left". None of them fails a check.
 
 ## What I did
 
-### Merges
+### §1 Merges
 
-I merged five branches onto `parity/wave0-integrated`, all with `--no-ff`, in the brief's order:
+I started from `parity/wave1-integrated` and merged five branches with `--no-ff`, in the brief's order:
 
-1. `fix/decided-reviews-500-perf` (0033);
-2. W1-B (0034);
-3. W1-C (0035);
-4. W1-D (0036);
-5. W1-A.
+1. `feat/studio-reviews-ia-overhaul` (`c049329`);
+2. W2-A, `feat/parity-w2a-i18n-translation`, migration 0037 (`b1ee96b`);
+3. W2-B, `feat/parity-w2b-ai-topics-attribution`, migration 0038 (`7673d2e`);
+4. W2-C, `feat/parity-w2c-ecosystem-integrations`, migration 0039 (`eb2fd7b`);
+5. W2-D, `feat/parity-w2d-enterprise-syndication-sampling`, migration 0040 (`5fa9c0b`).
 
-The real W1-D branch is `feat/parity-w1d-sms-qr-widget-builder`. The brief calls it `feat/parity-w1d-sms-qr-builder`.
+After the W2-A merge, one fix commit (`ba44d07`) repaired the hosted form script and the custom-question messages and did the §2 Studio polish.
 
-Merge decisions:
+I checked migrations 0032 to 0040:
 
-- The W1-D widget theme reaches the storefront in one place: `config.theme` on the public page. I removed W1-D's separate `widgetTheme()` read and its cache.
-- The Liquid blocks keep the wave0 nil-safety, the `request.design_mode` handling and the W1-D theme tokens. The W1-D CSS is scoped under `.archway-reviews-section`.
-- The Studio proxy allows PATCH only for one answer, one reply or one custom question.
+- Every new table has row-level security and inline grants to `reviews_app`.
+- I added the missing inline grant for `custom_question_definition` to 0035 (W1 advisory).
+- `scripts/grant-app-role.sql` grants on every table and refuses to run when `reviews_app` is a superuser or has BYPASSRLS.
 
-### Gate fixes
+### §2 Studio polish
 
-Each item has tests, and the lane agents checked that most of the new tests fail without their fix.
+- Page titles, ReviewCard classes, `aria-hidden` on the numeric rating, the "Needs review" and "Q&A" labels, and `validTab` are done.
 
-- **Hotfix:** the perf test allows a 250 ms median and runs EXPLAIN as `reviews_app` with `app.tenant_id` set. Without `set_config`, 17 tests fail, so the check is real.
-- **§2 W1-A:**
-  - `safeUrl` allows https and same-origin paths only. `blob:` exists only in the showcase build.
-  - All six blocks: default-true settings use `!= false`; `media-only` is emitted only when true; design mode keeps the block visible; `font_family` is sanitized; carousel `per_view` max is 4.
-  - Q&A form: guards against a double submit, omits a blank name or email, requires at least 8 characters, dates questions from `submittedAt`.
-  - The default heading is "Customer reviews". The showcase uses one column at 420px and below.
-  - There is a new `floating-tab.liquid` block.
-- **§3 M1 to M11:** the widget client now uses the real wire names and shapes. M8 adds custom questions to the hosted form. M10 adds `customAnswers` on the on-site submit, a signed upload token and the media route. M11 adds CORS for the new POST routes. The lookahead keeps `/v1/admin/*` from ever getting ACAO `*`.
-- **§4 W1-B:**
-  - Votes and reports lock the tenant first.
-  - The 100-id cap applies before dedupe.
-  - The revision join is deferred when there is no search.
-  - The feed uses `storeCacheTag`.
-  - Write limiters answer 503 with `Retry-After` and use the app clock.
-  - The feed returns `summary` and `config`.
-- **§5 W1-C:**
-  - Answer submission needs an active tenant and a pending or published review.
-  - One attribute rule now serves custom answers, the admin PUT and the Studio editor. It allows hyphenated keys and multi-choice values.
-- **§6 W1-D:**
-  - Twilio events are bound to the tenant's own numbers, else 403.
-  - The SMS paths lock the tenant lifecycle; an inactive tenant gets no reminder and its phone is cleared.
-  - Dispatch locks the order row.
-  - Unknown `sms` and `theme` keys are refused before renaming.
-  - QR refuses dot segments and a bad `p`.
-  - `phone_hmac` has a hex check.
-  - Copy checks strip format characters.
-  - `--ar-*` names use an exact allowlist.
-- **End-to-end test:** `test/runtime/w1-client-e2e.test.ts` drives the real widget client against the real server over HTTP.
+### §3 to §6 Gate fixes
 
-## Decisions for you
+Four agents did one wave each. I read their diffs, and a separate review agent read them again. Main changes:
 
-1. **Bundle headroom is small.** It is 225 bytes under the limit. Any new storefront feature will likely go over. The cheapest cut is the client-side JSON-LD on `<archway-reviews jsonld>`, worth about 635 gzip bytes or more. The theme block never uses it, because Liquid prints the JSON-LD. Headless storefronts might use it, so I kept it. The other option is to load the write-review and Q&A code as a separate file.
-2. **On-site submit without `customAnswers` skips the answer check.** Older widgets and API callers keep working when a merchant adds a required question. But a caller can leave out a required answer. The hosted form always sends answers, so it enforces them.
-3. **The upload token key** is derived from the `collection_link` key with its own label. A token of one kind cannot pass as the other. A dedicated keyring purpose would be cleaner. That needs a change to `keyring.ts`.
-4. **Collection-link uploads for an inactive tenant** now get 409. Before, they were accepted. The shared upload code now locks the tenant first.
-5. **A hosted-form submit refused for bad answers** still uses one of that link's 3 daily submits. Bad content already behaves this way.
-6. **Stray file outside the lane.** The SMS agent created an empty file at `/srv/archway/homes/claude-archway-io/node_modules/.never-used`. That is outside this lane's folder, so I cannot delete it. Please delete it, and that `node_modules` folder too if it was not there before.
+- **W2-A (translation):**
+  - A lease table, `review_translation_lease`, in 0037.
+  - Translation runs in two short transactions. No database connection is held during the model call.
+  - At most 4 model calls run at once. A busy call gets 503 `ai_unavailable` with `retry-after: 5`.
+  - Only the published revision is translated. The rating is not sent to the model.
+  - Shadow mode fences all three AI providers.
+- **W2-B (AI topics and attribution):**
+  - Grants in 0038. The tenant row is locked first on every write.
+  - Each rollup day has its own watermark.
+  - Topics are shown only when their input hash matches the published reviews.
+  - Summaries need at least 3 reviews. Cancelled orders are not attributed.
+- **W2-C (integrations):**
+  - Grants and a `lifecycle_generation` column in 0039.
+  - Unknown settings keys are refused.
+  - Deliveries and Flow actions are fenced against uninstall at claim and at send.
+  - URLs with a query string are refused, not redacted.
+- **W2-D (syndication and sampling):**
+  - Every sampling transaction checks that the tenant is active.
+  - Campaign metrics count published reviews only.
+  - 0040 adds the incentive disclosure to shared reviews.
+  - SFTP fields are validated, and `--` comes before the destination.
+  - The disclosure check is stricter. A sample submission over 32 KiB gets 413.
+
+### Fixes from the review of the gate fixes
+
+The review agent (opus) reported 8 findings. I checked each one in the code. I fixed 6 and left 2, with reasons.
+
+1. **Fixed. The sampling disclosure check could be bypassed.** "whatever you think glowing reviews are appreciated" passed, because the neutral lead-in swallowed "glowing". The lead-in now stops before every sentiment word. Two new test cases cover this.
+2. **Fixed. A deadlock in customer redaction.** `customers/redact` locked request and delivery rows before the tenant row. `app/uninstalled` locks the tenant row first. Both now lock the tenant row first: `handleCustomerRedact`, and the `scrubOrderRecords` step in `host-bridge.ts` and `shopify-shell-bridge.ts`. No test reproduces the deadlock. The existing redaction tests pass.
+3. **Not fixed. The attribution rollup refresh reads 40 days of rows on every worker tick.** It is correct but slow for a large shop. A real fix needs a stored per-tenant watermark, so a schema change. I did not change a merged migration at the gate. See "What is left".
+4. **Fixed. AI topic chips had no AI label.** The chip row now starts with "AI-suggested topics:". Its label is "Filter by AI-suggested topic". A test checks the text.
+5. **Fixed. `moderateQuestion` did not check the tenant.** It now refuses an inactive tenant and sends no event. A new test covers this. The two Q&A erase paths now lock the tenant row first, without refusing an inactive tenant.
+6. **Fixed. Sampling invites could be mailed after an uninstall.** The check just before the send now also locks the tenant. If the tenant is inactive, nothing is mailed, the batch stops, and the leases run out. A new test uninstalls the tenant between the claim and the send. The "mark failed", "opted out", "invited" and "submitted" writes now lock the tenant row first, without refusing an inactive tenant.
+7. **Fixed. The insights worker could send review text to the model after an uninstall.** The reviews read before the model call now checks the tenant. There is no new test: there is no hook between the two reads.
+8. **Not fixed (low). Shadow mode uses AI rate budget.** Shadow mode is for trial runs only. Using the budget there acts the same as real traffic.
+
+### A test that failed only under full load
+
+`moderation-alerts` "reads the time after the tenant lock" failed in two full runs and passed alone. I found the cause. After every review, W2-C starts `integrations.enqueueForEvent` without waiting for it. That call locked the tenant row even for a shop with no connector. Under load it ran late, waited on the test's tenant lock, and the test counted two waiters instead of one.
+
+The fix is in the product, not the test. `planForEvent` now returns before the tenant lock when the shop has no enabled connector. Such a shop writes nothing, so it needs no lock. This also removes one tenant lock from every review and question for most shops. Shops with a connector take the same locks as before.
+
+### §7 Storefront
+
+The `<archway-reviews>` element now shows the Wave 2 features:
+
+- **Language (W2-A):**
+  - The element asks for reviews in the shopper's language. That is the `locale` attribute, or else the page's `<html lang>`. `translate="false"` turns this off.
+  - A translated review says "Translated from {language} by AI". A "Show original" button swaps to the original text with the right `lang` and `dir`.
+  - The widget region gets `dir="rtl"` for Arabic and Hebrew.
+  - A review marked as translated but without its original text is dropped. Showing it would hide the original.
+  - JSON-LD uses the original text and its language.
+- **Topics and beacons (W2-B):**
+  - Topic chips filter the list (`show-topics`).
+  - The element sends `widget_viewed`, `filter_used`, `review_clicked`, `qa_viewed` and `media_opened` to `POST /v1/:pk/telemetry`, batched. `telemetry="false"` turns this off.
+  - On Shopify, the first interaction writes the cart attribute used for attribution.
+- **Free product (W2-D):** a sampling review shows "Received free product in exchange for an honest review" instead of the generic badge.
+
+**Bundle size.** With these features the script was 25,514 gzip bytes, over the limit. I moved the two forms (write a review, ask a question) and their CSS into a separate chunk, `archway-reviews-forms.js`:
+
+- In the storefront script, `lazy-forms-remote.ts` loads the chunk from the same folder as the main script the first time a shopper opens a form. A failed load shows "could not load. Try again." and the next click retries.
+- The ESM build, the showcase and the tests include the forms directly. An esbuild plugin swaps the module for the storefront script only.
+- `pnpm build:widgets --check` checks both files. The chunk is committed to the theme extension's `assets/` folder.
+
+**Showcase.** The 390px overflow is fixed with `grid-template-columns: minmax(0, 1fr)` and `min-width: 0`. A test checks both rules.
+
+### §7 W1 advisories
+
+- 0035 now has inline grants (see §1).
+- `src/api/webhooks.ts` fails closed. With no `senderBindings`, an inbound SMS webhook gets 403 `sender_not_bound`. A new test covers this.
+- `auth/` is in the `STOREFRONT_KEY` lookahead (done in an earlier commit).
+- `langAttrs` in the SSR core compares the primary language subtag, so `ar-EG` is right-to-left.
+
+### §7 Studio structure
+
+`routes.ts` now has the brief's structure:
+
+- Overview, with the attribution card.
+- Reviews: All reviews, Needs review, Q&A.
+- Widgets: Display, Theme Builder, Install. Theme Builder holds colors, style and sections. Display holds the reviews, search, sync and language settings.
+- Collect: Schedule, Email template, SMS, Coupons, QR codes, Custom questions. SMS moved here from Settings. Custom questions moved here from Settings.
+- Checkout CRO.
+- Catalog & feeds: Import, Product groups, Feeds, Sampling.
+- Activity log.
+- Settings: Setup, Moderation, Integrations, Billing, Config.
+
+Old links still work. `settings/questions` opens `collect/questions`. The old tab names `questions`, `sms` and `theme` resolve. A new test file, `w2-studio-ia.test.tsx`, checks the structure and the redirects.
+
+## What I checked
+
+- All seven §8 checks, in order, on the final tree. See `RECEIPT.md`.
+- The review agent's 8 findings, each against the code.
+- Tests for each fix that has a test hook (findings 1, 4, 5 and 6, and the webhook fail-closed rule).
 
 ## What I did not check
 
-- No Liquid engine is installed. The six blocks are not rendered. The tests pin the Liquid source text only.
-- No real browser is available. I did not check the showcase at 390px in a browser. The test checks the CSS that sets the layout, using happy-dom.
-- The widgets do not apply `config.theme` from the API on the client. The Liquid blocks apply the theme on the server.
-- I did not measure the cost of the new feed summary query on a large shop.
-- I did not test video upload, or a 413, on the new on-site media route. It reuses the collection-link upload code, which has those tests.
-- I did not queue a widget metafield refresh when custom answers change. The brief marked it optional.
+- I did not open the storefront in a real browser. The 390px fix and the RTL layout were checked in happy-dom only.
+- I did not load the forms chunk from a real Shopify theme. The loader reads `document.currentScript.src`. That works for a normal `<script src>` tag, which is how the Liquid block loads it.
+- No test reproduces the redaction deadlock (finding 2) or the worker uninstall race (finding 7).
+- I did not run the migrations against a production-sized database.
 
-## Known gaps left as they are
+## What is left
 
-- The custom-question `remove` has no tenant-active check. That was outside the brief.
-- `apps/admin/src/studio/sample-data.ts` keeps its own copy of the custom-question key pattern.
-- An SMS can still go out when the tenant becomes inactive after the send is claimed and before the provider replies. A transaction cannot stay open across that call. After the call, the tenant gets no reminder and no suppression row, and its phone is cleared.
-- If a merchant turns on both the app embed's floating tab and the new floating-tab block, two tabs show. The block's comment warns about this.
-- The "Reviews" link text in `reviews.liquid` is English only.
+- **Rollup refresh cost (finding 3).** `refreshDailyRollups` reads all engagement and attributed-order rows of the last 40 days, for each active tenant, on every worker tick and on each attribution summary read. Proposed fix: store a per-tenant watermark, and advance it only after a pass that refreshed fewer days than its limit.
+- **Shadow mode budget (finding 8).** Low. Skip `spend()` when the provider is the shadow one, if this matters for trials.
+- **Sampling reads.** `listCampaigns`, `getCampaign` and `listRecipients` do not check the tenant. They only read.
+- **W2-C gaps the agent reported.** Question erasure does not wait for leased deliveries. Deleting a connector is not fenced against an in-flight delivery.
+- **W2-A gap the agent reported.** `checkDatabaseRole` does not list the new lease table.
+- **Element text is English only.** The element chrome ("Show original", "AI-suggested topics", button labels) is not translated. Review text is.
+- **Custom-question messages.** In a non-English hosted form, custom-question error messages fall back to English.
+- **The Liquid block passes no `locale` attribute.** The element uses the page's `<html lang>`, which Shopify themes set.
+- **Lint warnings.** oxlint reports 65 warnings and 0 errors. W1 had 21. Most of the new ones come from the W2 lanes' test files. Two are in the new `lazy-forms-remote.ts` (`onload` instead of `addEventListener`).
+- **Nothing is pushed.** The work is in two local commits on `parity/wave2-integrated`: `5bcdbc6` (code) and the docs commit after it.
+- **Git config.** I set `merge.conflictStyle=diff3` in the shared repository config during the merges. I unset it at the end.
