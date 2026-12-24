@@ -593,6 +593,8 @@ describe("P1 #1 sign-in gate", () => {
       <SignInScreen auth={createStudioAuth(CONSOLE_OIDC, authEnv().env)} failed="store" />,
     );
     expect(html).toContain("open this store");
+    // The plain sign-in would open whichever store Console has current.
+    expect(html).not.toContain('data-sign-in=""');
     expect(html).toContain(`href="${new URL("/stores", ISSUER).href}"`);
   });
 });
