@@ -4,6 +4,7 @@ import {
   REVIEWS_CONFIG_SCHEMA_ID,
   REVIEWS_CONFIG_SCHEMA_VERSION,
 } from "../../src/domain/config-v1.ts";
+import { createAdminQaAndAiHandler } from "../../src/api/qa-and-ai.ts";
 import { DEFAULT_REVIEWS_PROFILE } from "../../src/domain/reviews-profile.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
@@ -554,6 +555,41 @@ describe("widget refresh triggers and the bundle at the host write", () => {
     );
     const jobs = await refreshJobs(id);
     expect(jobs.map((j) => [j.product_id, j.payload.refresh])).toEqual([["p-ans", "answer_added"]]);
+  });
+
+  it("queues a refresh when PATCH /v1/admin/qa/answers/:id edits or hides an answer", async () => {
+    const { id } = await w.tenant();
+    await publish(id, "p-edit-ans", 5);
+    const question = await publishedQuestion(id, "p-edit-ans");
+    const answer = await deps.qaAndAi.answerQuestion(
+      id,
+      question.id,
+      { authorKind: "merchant", body: "Yes." },
+      lead,
+    );
+    const admin = createAdminQaAndAiHandler({
+      qaAndAi: deps.qaAndAi,
+      authenticate: async () => ({ tenantId: id, actor: lead }),
+    });
+    const patch = (body: unknown) =>
+      admin(
+        new Request(`https://reviews.example.org/v1/admin/qa/answers/${answer.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
+
+    for (const body of [{ body: "Yes, it fits most holders." }, { state: "hidden" }]) {
+      await closeAllJobs(id);
+      const res = await patch(body);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ id: answer.id, questionId: question.id });
+      const jobs = await refreshJobs(id);
+      expect(jobs.map((j) => [j.product_id, j.payload.refresh])).toEqual([
+        ["p-edit-ans", "answer_updated"],
+      ]);
+    }
   });
 
   it("queues a refresh for the review's product when attributes change", async () => {
