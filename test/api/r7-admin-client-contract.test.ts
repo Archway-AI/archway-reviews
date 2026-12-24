@@ -314,6 +314,23 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     await same(client.getIncentiveProgram());
     await same(client.issueIncentive(ids.published));
     await same(client.listIncentiveIssuances(), "issuances");
+    const campaign = await same(
+      client.createSamplingCampaign({ name: "Contract seeding", productIds: ["mug"] }),
+    );
+    await same(client.listSamplingCampaigns(), "campaigns");
+    await same(client.transitionSamplingCampaign(campaign.id, "activate"));
+    await same(
+      client.enrollSamplingRecipients(campaign.id, [
+        { email: "first@example.com", productId: "mug" },
+        { email: "second@example.com", productId: "mug" },
+      ]),
+    );
+    const roster = await same(client.listSamplingRecipients(campaign.id), "recipients");
+    expect(roster).toHaveLength(2);
+    await same(client.markSamplingShipped(campaign.id, { recipientIds: [roster[0]!.id] }));
+    await client.optOutSamplingRecipient(campaign.id, roster[1]!.id);
+    await same(client.getSamplingCampaign(campaign.id));
+    await same(client.getSyndicationAnalytics());
     const [endpoint] = await same(client.listOutboundWebhooks(), "endpoints");
     const deliveries = await same(client.listWebhookDeliveries(), "deliveries");
     expect(deliveries.length).toBeGreaterThan(0);

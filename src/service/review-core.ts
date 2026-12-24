@@ -261,7 +261,7 @@ export interface SubmitReviewInput {
   };
   readonly order?: { readonly orderId?: string; readonly lineItemId?: string };
   readonly language?: string;
-  readonly source?: "request_email" | "onsite" | "api";
+  readonly source?: "request_email" | "onsite" | "api" | "sampling";
   readonly collectionMethod?: "post_fulfillment" | "unsolicited";
   readonly verification?: {
     readonly status: "verified_buyer" | "verified_reviewer" | "unverified";
@@ -1963,6 +1963,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           [tenantId, hostGrantEnded],
         );
         await db.query("delete from incentive_program where tenant_id = $1", [tenantId]);
+        await db.query("delete from sampling_recipient where tenant_id = $1", [tenantId]);
+        await db.query("delete from sampling_campaign where tenant_id = $1", [tenantId]);
         await db.query("delete from review_attribute where tenant_id = $1", [tenantId]);
         await db.query("delete from remoderation_item where tenant_id = $1", [tenantId]);
         await db.query("delete from import_batch where tenant_id = $1", [tenantId]);

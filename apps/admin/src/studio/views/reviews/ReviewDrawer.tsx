@@ -30,6 +30,8 @@ const COUPON_REFUSALS = {
   program_disabled: "Incentive coupons are turned off. Turn them on under Collect first.",
   media_required: "This program only rewards reviews with a photo or video.",
   erased: "The reviewer's data was erased, so no coupon can be issued.",
+  free_product_review:
+    "This review was written for a free product. It keeps that disclosure, so no coupon is issued.",
 } as const;
 
 type DecisionKind = "unpublish" | "change_reason" | "revert";

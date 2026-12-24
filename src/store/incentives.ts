@@ -81,14 +81,19 @@ export async function lockReview(
   db: Db,
   tenantId: string,
   reviewId: string,
-): Promise<{ state: string; productId: string | null } | null> {
+): Promise<{ state: string; productId: string | null; incentiveKind: string | null } | null> {
   const ids = [tenantId, reviewId];
   await db.query(
     `select pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::uuid::text, 0))`,
     ids,
   );
-  const { rows } = await db.query<{ state: string; productId: string | null }>(
-    `select id, state, product_id as "productId", app_verification_status from review
+  const { rows } = await db.query<{
+    state: string;
+    productId: string | null;
+    incentiveKind: string | null;
+  }>(
+    `select id, state, product_id as "productId", app_verification_status,
+       incentive ->> 'kind' as "incentiveKind" from review
      where tenant_id = $1 and id = $2 for update`,
     ids,
   );
@@ -176,6 +181,7 @@ export async function finalizeIssuance(
     `with disclosed as (
        update review set incentive = '{"kind":"coupon","disclosed":true}'::jsonb, updated_at = $4
        where tenant_id = $1 and id = $2 and state <> 'erased'
+         and incentive ->> 'kind' is distinct from 'free_product'
        returning tenant_id as r_tenant_id, id as r_id
      )
      update incentive_issuance i

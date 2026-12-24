@@ -103,7 +103,16 @@ import type {
   ModerationItem,
   ModerationMediaView,
 } from "../../../../src/domain/views.ts";
+import {
+  campaignMetrics,
+  campaignTransition,
+  isCampaignAction,
+  validateCampaignInput,
+  validateRecipientBatch,
+  type SamplingValidationError,
+} from "../../../../src/domain/sampling.ts";
 import type { ImportReport } from "../../../../src/service/importers.ts";
+import type { AdminSamplingCampaign, AdminSamplingRecipient } from "../client.ts";
 import {
   ADMIN_IMPORT_FORMATS,
   type AdminAffiliation,
@@ -325,6 +334,8 @@ interface State {
   issuances: AdminIncentiveIssuance[];
   webhooks: AdminOutboundWebhookEndpoint[];
   webhookDeliveries: AdminOutboundWebhookDelivery[];
+  samplingCampaigns: AdminSamplingCampaign[];
+  samplingRecipients: AdminSamplingRecipient[];
   billing: AdminBillingSnapshot;
   groups: Map<string, ProductGroupRecord>;
   outgoingShares: AdminProductGroupShare[];
@@ -663,6 +674,8 @@ function emptyState(now: Date): State {
     issuances: [],
     webhooks: [],
     webhookDeliveries: [],
+    samplingCampaigns: [],
+    samplingRecipients: [],
     billing: seedBilling(now),
     groups: new Map(),
     outgoingShares: [],
@@ -2052,6 +2065,33 @@ function parseHttpsUrl(raw: unknown, field: string): URL {
   if (url.hash !== "")
     return fail(422, "invalid_content", { field, reason: "fragment_not_allowed" });
   return url;
+}
+
+function samplingFailure(error: SamplingValidationError): Rec {
+  return { field: error.field, ...(error.reason ? { reason: error.reason } : {}) };
+}
+
+function findCampaign(state: State, campaignId: string): AdminSamplingCampaign {
+  return state.samplingCampaigns.find((c) => c.id === campaignId) ?? fail(404, "not_found");
+}
+
+function withMetrics(state: State, campaign: AdminSamplingCampaign): AdminSamplingCampaign {
+  const rows = state.samplingRecipients.filter((r) => r.campaignId === campaign.id);
+  const count = (pick: (r: AdminSamplingRecipient) => boolean): number => rows.filter(pick).length;
+  return {
+    ...campaign,
+    metrics: campaignMetrics(
+      {
+        enrolled: rows.length,
+        shipped: count((r) => r.shippedAt !== null),
+        invited: count((r) => r.invitedAt !== null),
+        submitted: count((r) => r.submittedAt !== null),
+        optedOut: count((r) => r.optedOutAt !== null),
+      },
+      0,
+      0,
+    ),
+  };
 }
 
 function createWebhook(
@@ -5900,6 +5940,136 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
           .toSorted((a, b) => b.issuedAt.getTime() - a.issuedAt.getTime())
           .slice(offset, offset + limit),
       );
+    },
+    async listSamplingCampaigns() {
+      return out(state.samplingCampaigns.map((c) => withMetrics(state, c)));
+    },
+    async getSamplingCampaign(campaignId) {
+      return out(withMetrics(state, findCampaign(state, campaignId)));
+    },
+    async createSamplingCampaign(input) {
+      const validated = validateCampaignInput(input);
+      if (!validated.ok) return fail(422, "invalid_command", samplingFailure(validated.error));
+      const at = ctx.now();
+      const campaign: AdminSamplingCampaign = {
+        id: nextId(state, "smp"),
+        name: validated.value.name,
+        productIds: [...validated.value.productIds],
+        disclosureText: validated.value.disclosureText,
+        inviteDelayDays: validated.value.inviteDelayDays,
+        status: "draft",
+        createdAt: at,
+        updatedAt: at,
+        activatedAt: null,
+        completedAt: null,
+        cancelledAt: null,
+        metrics: campaignMetrics(
+          { enrolled: 0, shipped: 0, invited: 0, submitted: 0, optedOut: 0 },
+          0,
+          0,
+        ),
+      };
+      state.samplingCampaigns.push(campaign);
+      return out(campaign);
+    },
+    async transitionSamplingCampaign(campaignId, action) {
+      const campaign = findCampaign(state, campaignId);
+      if (!isCampaignAction(action)) return fail(400, "invalid_command", { field: "action" });
+      const next = campaignTransition(campaign.status, action);
+      if (next === null) return fail(409, "illegal_transition");
+      const at = ctx.now();
+      const updated: AdminSamplingCampaign = {
+        ...campaign,
+        status: next,
+        updatedAt: at,
+        activatedAt: next === "active" ? at : campaign.activatedAt,
+        completedAt: next === "completed" ? at : campaign.completedAt,
+        cancelledAt: next === "cancelled" ? at : campaign.cancelledAt,
+      };
+      state.samplingCampaigns[state.samplingCampaigns.indexOf(campaign)] = updated;
+      return out(withMetrics(state, updated));
+    },
+    async listSamplingRecipients(campaignId, options = {}) {
+      findCampaign(state, campaignId);
+      const limit = readLimit(options.limit, 100, 500);
+      const offset = readOffset(options.offset);
+      return out(
+        state.samplingRecipients
+          .filter((r) => r.campaignId === campaignId)
+          .slice(offset, offset + limit),
+      );
+    },
+    async enrollSamplingRecipients(campaignId, recipients) {
+      const campaign = findCampaign(state, campaignId);
+      if (campaign.status !== "draft" && campaign.status !== "active") {
+        return fail(409, "illegal_transition");
+      }
+      const validated = validateRecipientBatch(recipients, campaign.productIds);
+      if (!validated.ok) return fail(422, "invalid_command", samplingFailure(validated.error));
+      const at = ctx.now();
+      let enrolled = 0;
+      for (const row of validated.value.rows) {
+        state.samplingRecipients.push({
+          id: nextId(state, "smr"),
+          campaignId,
+          productId: row.productId,
+          orderReference: row.orderReference,
+          shipmentReference: row.shipmentReference,
+          status: "enrolled",
+          enrolledAt: at,
+          shippedAt: null,
+          inviteDueAt: null,
+          invitedAt: null,
+          submittedAt: null,
+          optedOutAt: null,
+          reviewId: null,
+          inviteAttempts: 0,
+          lastInviteError: null,
+          emailScrubbed: false,
+        });
+        enrolled++;
+      }
+      return { enrolled, duplicates: 0, duplicatesInBatch: validated.value.duplicatesInBatch };
+    },
+    async markSamplingShipped(campaignId, input) {
+      const campaign = findCampaign(state, campaignId);
+      if (campaign.status !== "active") return fail(409, "illegal_transition");
+      const at = ctx.now();
+      let shipped = 0;
+      let skipped = 0;
+      for (const id of input.recipientIds) {
+        const index = state.samplingRecipients.findIndex(
+          (r) => r.id === id && r.campaignId === campaignId,
+        );
+        const recipient = state.samplingRecipients[index];
+        if (!recipient || recipient.status !== "enrolled") {
+          skipped++;
+          continue;
+        }
+        state.samplingRecipients[index] = {
+          ...recipient,
+          status: "shipped",
+          shippedAt: at,
+          inviteDueAt: new Date(at.getTime() + campaign.inviteDelayDays * DAY_MS),
+          shipmentReference: input.shipmentReference ?? recipient.shipmentReference,
+        };
+        shipped++;
+      }
+      return { shipped, skipped };
+    },
+    async optOutSamplingRecipient(campaignId, recipientId) {
+      findCampaign(state, campaignId);
+      const index = state.samplingRecipients.findIndex(
+        (r) => r.id === recipientId && r.campaignId === campaignId,
+      );
+      const recipient = state.samplingRecipients[index];
+      if (!recipient) return fail(404, "not_found");
+      state.samplingRecipients[index] = {
+        ...recipient,
+        status: "opted_out",
+        optedOutAt: ctx.now(),
+        inviteDueAt: null,
+      };
     },
     async listOutboundWebhooks() {
       return out(state.webhooks);

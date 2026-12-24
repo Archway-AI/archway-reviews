@@ -65,6 +65,13 @@ import {
 } from "../../../src/domain/billing.ts";
 import { RULE_NAMES } from "../../../src/domain/actor.ts";
 import type { ImportSource } from "../../../src/domain/import-key.ts";
+import {
+  CAMPAIGN_STATUSES,
+  RECIPIENT_STATUSES,
+  type CampaignAction,
+} from "../../../src/domain/sampling.ts";
+import type { CampaignView } from "../../../src/service/sampling.ts";
+import type { RecipientView } from "../../../src/store/sampling.ts";
 import type { OutboundWebhookTopic } from "../../../src/domain/outbound-webhooks.ts";
 import {
   DECIDED_STATES,
@@ -232,6 +239,28 @@ export interface AdminIncentiveIssuance {
   readonly expiresAt: Date;
   readonly revokedAt: Date | null;
   readonly erasedAt: Date | null;
+}
+
+/** A sampling campaign with its funnel metrics. The average rating is display-only. */
+export type AdminSamplingCampaign = CampaignView;
+/** A roster row. It never carries an address. */
+export type AdminSamplingRecipient = RecipientView;
+export interface AdminSamplingCampaignInput {
+  readonly name: string;
+  readonly productIds: readonly string[];
+  readonly disclosureText?: string;
+  readonly inviteDelayDays?: number;
+}
+export interface AdminSamplingRecipientInput {
+  readonly email: string;
+  readonly productId: string;
+  readonly orderReference?: string;
+  readonly shipmentReference?: string;
+}
+export interface AdminSamplingEnrollResult {
+  readonly enrolled: number;
+  readonly duplicates: number;
+  readonly duplicatesInBatch: number;
 }
 
 export interface AdminOutboundWebhookEndpoint {
@@ -575,6 +604,26 @@ export interface ReviewsAdminClient {
     readonly limit?: number;
     readonly offset?: number;
   }): Promise<readonly AdminIncentiveIssuance[]>;
+  listSamplingCampaigns(): Promise<readonly AdminSamplingCampaign[]>;
+  getSamplingCampaign(campaignId: string): Promise<AdminSamplingCampaign>;
+  createSamplingCampaign(input: AdminSamplingCampaignInput): Promise<AdminSamplingCampaign>;
+  transitionSamplingCampaign(
+    campaignId: string,
+    action: CampaignAction,
+  ): Promise<AdminSamplingCampaign>;
+  listSamplingRecipients(
+    campaignId: string,
+    options?: { readonly limit?: number; readonly offset?: number },
+  ): Promise<readonly AdminSamplingRecipient[]>;
+  enrollSamplingRecipients(
+    campaignId: string,
+    recipients: readonly AdminSamplingRecipientInput[],
+  ): Promise<AdminSamplingEnrollResult>;
+  markSamplingShipped(
+    campaignId: string,
+    input: { readonly recipientIds: readonly string[]; readonly shipmentReference?: string },
+  ): Promise<{ readonly shipped: number; readonly skipped: number }>;
+  optOutSamplingRecipient(campaignId: string, recipientId: string): Promise<void>;
   listOutboundWebhooks(): Promise<readonly AdminOutboundWebhookEndpoint[]>;
   createOutboundWebhook(input: {
     readonly url: string;
@@ -1029,6 +1078,7 @@ const isIssueResult = anyOf(
       program_disabled: true,
       media_required: true,
       erased: true,
+      free_product_review: true,
     }),
   }),
 );
@@ -1044,6 +1094,47 @@ const isIncentiveProgram = shape<AdminIncentiveProgram>({
   disclosureText: isString,
   tenantId: isId,
   updatedAt: isDate,
+});
+const isSamplingCampaign = shape<AdminSamplingCampaign>({
+  id: isId,
+  name: isId,
+  productIds: isIdArray,
+  disclosureText: isId,
+  inviteDelayDays: intIn(0, 60),
+  status: oneOf(...CAMPAIGN_STATUSES),
+  createdAt: isDate,
+  updatedAt: isDate,
+  activatedAt: nullable(isDate),
+  completedAt: nullable(isDate),
+  cancelledAt: nullable(isDate),
+  metrics: shape<AdminSamplingCampaign["metrics"]>({
+    enrolled: isCount,
+    shipped: isCount,
+    invited: isCount,
+    submitted: isCount,
+    optedOut: isCount,
+    completionRate: nullable(isNumber),
+    averageRating: nullable(isNumber),
+    averageRatingUse: oneOf("display_only"),
+  }),
+});
+const isSamplingRecipient = shape<AdminSamplingRecipient>({
+  id: isId,
+  campaignId: isId,
+  productId: isId,
+  orderReference: isNullableString,
+  shipmentReference: isNullableString,
+  status: oneOf(...RECIPIENT_STATUSES),
+  enrolledAt: isDate,
+  shippedAt: nullable(isDate),
+  inviteDueAt: nullable(isDate),
+  invitedAt: nullable(isDate),
+  submittedAt: nullable(isDate),
+  optedOutAt: nullable(isDate),
+  reviewId: nullable(isId),
+  inviteAttempts: isCount,
+  lastInviteError: isNullableString,
+  emailScrubbed: isBoolean,
 });
 const isWebhookTopic = memberOf<OutboundWebhookTopic>({
   "review.submitted": true,
@@ -2004,6 +2095,57 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         listOf("issuances", isListedIssuance),
       );
       return res.issuances;
+    },
+    async listSamplingCampaigns() {
+      const res = await call<{ readonly campaigns: readonly AdminSamplingCampaign[] }>(
+        "GET",
+        "/v1/admin/sampling/campaigns",
+        listOf("campaigns", isSamplingCampaign),
+      );
+      return res.campaigns;
+    },
+    getSamplingCampaign: (campaignId) =>
+      call("GET", `/v1/admin/sampling/campaigns/${seg(campaignId)}`, isSamplingCampaign),
+    createSamplingCampaign: (input) =>
+      call("POST", "/v1/admin/sampling/campaigns", isSamplingCampaign, input),
+    transitionSamplingCampaign: (campaignId, action) =>
+      call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/${seg(action)}`,
+        isSamplingCampaign,
+      ),
+    async listSamplingRecipients(campaignId, options) {
+      const res = await call<{ readonly recipients: readonly AdminSamplingRecipient[] }>(
+        "GET",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients${query(options)}`,
+        listOf("recipients", isSamplingRecipient),
+      );
+      return res.recipients;
+    },
+    enrollSamplingRecipients: (campaignId, recipients) =>
+      call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients`,
+        shape<AdminSamplingEnrollResult>({
+          enrolled: isCount,
+          duplicates: isCount,
+          duplicatesInBatch: isCount,
+        }),
+        { recipients },
+      ),
+    markSamplingShipped: (campaignId, input) =>
+      call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients/ship`,
+        shape<Result<"markSamplingShipped">>({ shipped: isCount, skipped: isCount }),
+        input,
+      ),
+    async optOutSamplingRecipient(campaignId, recipientId) {
+      await call(
+        "POST",
+        `/v1/admin/sampling/campaigns/${seg(campaignId)}/recipients/${seg(recipientId)}/opt-out`,
+        shape<{ readonly ok: true }>({ ok: oneOf(true) }),
+      );
     },
     async listOutboundWebhooks() {
       const res = await call<{ readonly endpoints: readonly AdminOutboundWebhookEndpoint[] }>(

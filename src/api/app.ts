@@ -16,6 +16,7 @@ import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { RetailSyndicationDeliveryService } from "../service/retail-syndication-delivery.ts";
 import type { ReviewCore } from "../service/review-core.ts";
+import type { SamplingService } from "../service/sampling.ts";
 import type { ShopAppSyncService } from "../service/shop-app-sync.ts";
 import type { SetupStatusService } from "../service/setup-status.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
@@ -45,6 +46,7 @@ import { createProductGroupsHandler } from "./product-groups.ts";
 import { createPublicReadHandler } from "./public-read.ts";
 import { createAdminQaAndAiHandler, createPublicQaAndAiHandler } from "./qa-and-ai.ts";
 import { createRetailSyndicationHandler } from "./retail-syndication.ts";
+import { createAdminSamplingHandler, createPublicSamplingHandler } from "./sampling.ts";
 import { createShopifyCheckoutBlocksHandler } from "./shopify-checkout-blocks.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import {
@@ -106,6 +108,8 @@ export interface ReviewsAppRouterDeps {
   readonly aiSummarizeProvider?: SummarizeProvider;
   readonly aiDraftProvider?: DraftProvider;
   readonly incentives?: IncentiveService;
+  /** Enables `/v1/admin/sampling/*` and the public `/v1/sample/:token` form and submit. */
+  readonly sampling?: SamplingService;
   readonly outboundWebhooks?: OutboundWebhookService;
   readonly billing?: BillingService;
   readonly getEntitlements?: GetEntitlements;
@@ -177,6 +181,7 @@ export function isAdminSurface(method: string, pathname: string): boolean {
 
 type PublicEndpointFamily =
   | "collect"
+  | "sample"
   | "unsubscribe"
   | "feeds"
   | "auth"
@@ -186,6 +191,7 @@ type PublicEndpointFamily =
 
 const PUBLIC_ENDPOINT_FAMILIES: readonly PublicEndpointFamily[] = [
   "collect",
+  "sample",
   "unsubscribe",
   "feeds",
   "auth",
@@ -196,6 +202,7 @@ const PUBLIC_ENDPOINT_FAMILIES: readonly PublicEndpointFamily[] = [
 
 function publicEndpointFamily(path: string): PublicEndpointFamily | null {
   if (path.startsWith("/v1/collect/")) return "collect";
+  if (path.startsWith("/v1/sample/")) return "sample";
   if (path.startsWith("/v1/unsubscribe/")) return "unsubscribe";
   if (path.startsWith("/v1/feeds/")) return "feeds";
   if (path.startsWith("/v1/auth/")) return "auth";
@@ -400,6 +407,16 @@ export function createReviewsAppHandler(
         authenticate: authenticateAdmin,
       })
     : null;
+  const adminSampling = deps.sampling
+    ? createAdminSamplingHandler({ sampling: deps.sampling, authenticate: authenticateAdmin })
+    : null;
+  const publicSampling = deps.sampling
+    ? createPublicSamplingHandler({
+        sampling: deps.sampling,
+        ...writeIpLimited,
+        ...rateLimited,
+      })
+    : null;
   const adminWebhooksAndBilling =
     deps.outboundWebhooks && deps.billing
       ? createAdminWebhooksAndBillingHandler({
@@ -509,6 +526,8 @@ export function createReviewsAppHandler(
     if (adminIncentives && path.startsWith("/v1/admin/incentives/")) {
       return adminIncentives(request);
     }
+    if (adminSampling && path.startsWith("/v1/admin/sampling/")) return adminSampling(request);
+    if (publicSampling && path.startsWith("/v1/sample/")) return publicSampling(request);
     if (
       adminWebhooksAndBilling &&
       (path === "/v1/admin/outbound-webhooks" ||

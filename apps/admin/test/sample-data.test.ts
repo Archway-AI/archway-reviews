@@ -1046,6 +1046,62 @@ describe("sample data: every client method", () => {
     updateIncentiveProgram: async (c) =>
       c.updateIncentiveProgram({ ...(await c.getIncentiveProgram()), rewardValue: 15 }),
     listIncentiveIssuances: (c) => c.listIncentiveIssuances({ limit: 1, offset: 1 }),
+    listSamplingCampaigns: (c) => c.listSamplingCampaigns(),
+    getSamplingCampaign: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      return c.getSamplingCampaign(created.id);
+    },
+    createSamplingCampaign: (c) =>
+      c.createSamplingCampaign({ name: "Seed", productIds: ["sku-walnut-tray"] }),
+    transitionSamplingCampaign: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      return c.transitionSamplingCampaign(created.id, "activate");
+    },
+    listSamplingRecipients: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      return c.listSamplingRecipients(created.id);
+    },
+    enrollSamplingRecipients: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      return c.enrollSamplingRecipients(created.id, [
+        { email: "a@example.com", productId: "sku-walnut-tray" },
+      ]);
+    },
+    markSamplingShipped: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      await c.transitionSamplingCampaign(created.id, "activate");
+      await c.enrollSamplingRecipients(created.id, [
+        { email: "a@example.com", productId: "sku-walnut-tray" },
+      ]);
+      const [row] = await c.listSamplingRecipients(created.id);
+      return c.markSamplingShipped(created.id, { recipientIds: [row!.id] });
+    },
+    optOutSamplingRecipient: async (c) => {
+      const created = await c.createSamplingCampaign({
+        name: "Seed",
+        productIds: ["sku-walnut-tray"],
+      });
+      await c.enrollSamplingRecipients(created.id, [
+        { email: "a@example.com", productId: "sku-walnut-tray" },
+      ]);
+      const [row] = await c.listSamplingRecipients(created.id);
+      return c.optOutSamplingRecipient(created.id, row!.id);
+    },
     listOutboundWebhooks: (c) => c.listOutboundWebhooks(),
     createOutboundWebhook: (c) =>
       c.createOutboundWebhook({ url: "https://hooks.example.com/x", topics: ["review.rejected"] }),

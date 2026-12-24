@@ -69,6 +69,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
       { id: "importers", label: "Import" },
       { id: "groups", label: "Product groups" },
       { id: "syndication", label: "Feeds" },
+      { id: "sampling", label: "Sampling" },
     ],
   },
   activity: { id: "activity", path: "/activity", label: "Activity log", tabs: [] },

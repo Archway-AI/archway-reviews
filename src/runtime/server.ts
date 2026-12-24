@@ -106,6 +106,7 @@ import {
   createShadowWebhookTransport,
 } from "../service/shadow-fence.ts";
 import type { SftpTransportAdapter } from "../service/sftp-transport.ts";
+import { createSamplingService } from "../service/sampling.ts";
 import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
@@ -1213,6 +1214,16 @@ export function composeReviewsApp(
     ...(bypassSenderAdapterCheck ? { bypassSenderAdapterCheck: true } : {}),
     ...shadowServiceFlags,
   });
+  // The invite goes through the request service's sender, so shadow mode sends it to the sink.
+  const sampling = createSamplingService({
+    pool,
+    clock,
+    keyring,
+    core,
+    sender: requests.sender,
+    appBaseUrl,
+    senderHmacSecret,
+  });
   const limitAiGeneration = keyedRateLimiterAll(
     [
       { scope: "ai-generation-actor", limitPerMinute: config.aiGenerationRateLimitPerMinute },
@@ -1346,6 +1357,7 @@ export function composeReviewsApp(
     cro,
     qaAndAi,
     incentives,
+    sampling,
     ...(ratingSync ? { ratingSync } : {}),
     ...(videoProcessing ? { videoProcessing } : {}),
     billing,
@@ -1528,6 +1540,7 @@ export function composeReviewsApp(
     syndicationFeed,
     qaAndAi,
     incentives,
+    sampling,
     outboundWebhooks,
     billing,
     configV1,
@@ -1550,6 +1563,7 @@ export function composeReviewsApp(
     setupStatus,
     qaAndAi,
     incentives,
+    sampling,
     outboundWebhooks,
     billing,
     getEntitlements,
@@ -1601,6 +1615,7 @@ export function composeReviewsApp(
             cro,
             qaAndAi,
             incentives,
+            sampling,
             ...(videoProcessing ? { videoProcessing } : {}),
             ...(ratingSync ? { ratingSync } : {}),
             deleteHostGrant,
@@ -1828,6 +1843,8 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
           requests: mailConfigured ? deps.requests : null,
           outboundWebhooks: deps.outboundWebhooks,
           incentives: deps.incentives,
+          // Without a mail provider the sender only captures, so no invite may be marked sent.
+          ...(mailConfigured && deps.sampling ? { sampling: deps.sampling } : {}),
           retailSyndicationDelivery: deps.retailSyndicationDelivery,
           ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
           ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),

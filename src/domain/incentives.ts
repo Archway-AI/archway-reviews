@@ -44,7 +44,10 @@ export interface IncentiveIssuance {
 
 export type IssuedCouponResult =
   | { readonly issued: true; readonly alreadyIssued: boolean; readonly issuance: IncentiveIssuance }
-  | { readonly issued: false; readonly reason: "program_disabled" | "media_required" | "erased" };
+  | {
+      readonly issued: false;
+      readonly reason: "program_disabled" | "media_required" | "erased" | "free_product_review";
+    };
 
 const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 

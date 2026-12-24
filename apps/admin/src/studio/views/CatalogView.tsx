@@ -44,6 +44,7 @@ import {
 } from "../../client.ts";
 import { IMPORT_FORMAT_OPTIONS, ImporterReportPanel } from "../../index.tsx";
 import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
+import { SamplingTab } from "./catalog/SamplingTab.tsx";
 import {
   CopyField,
   Empty,
@@ -2276,6 +2277,7 @@ export function CatalogView() {
           importers: <ImportersTab />,
           groups: <GroupsTab />,
           syndication: <SyndicationTab />,
+          sampling: <SamplingTab />,
         }}
       />
     </Page>

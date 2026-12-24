@@ -9,6 +9,7 @@ import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
 import type { RetailSyndicationDeliveryService } from "./retail-syndication-delivery.ts";
 import type { ReviewCore } from "./review-core.ts";
+import type { SamplingService } from "./sampling.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 import type { OutboundWebhookService } from "./webhooks-and-billing.ts";
 
@@ -22,6 +23,7 @@ export interface WorkerTickSummary {
   retailSyndicationClaimed?: number;
   videoCleanupsProcessed?: number;
   recipientEmailsCleared?: number;
+  samplingInvitesSent?: number;
   errors: number;
 }
 
@@ -41,7 +43,9 @@ type Stage =
   | "videoCleanup"
   | "videoReconcile"
   | "incentiveRevocations"
-  | "requestRetention";
+  | "requestRetention"
+  | "samplingInvites"
+  | "samplingRetention";
 
 export interface ReviewsWorkerDeps {
   readonly pool: pg.Pool;
@@ -67,6 +71,8 @@ export interface ReviewsWorkerDeps {
   readonly outboundWebhooks?: Pick<OutboundWebhookService, "dispatchDueDeliveries">;
   readonly incentives?: Pick<IncentiveService, "retryPendingRevocations"> &
     Partial<Pick<IncentiveService, "eraseForReview">>;
+  /** Sends due sampling invites and scrubs old recipient addresses, for active tenants. */
+  readonly sampling?: Pick<SamplingService, "dispatchDueInvites" | "scrubExpiredRecipients">;
   readonly retailSyndicationDelivery?: Pick<
     RetailSyndicationDeliveryService,
     "dispatchDueDeliveries"
@@ -205,6 +211,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         ratingSync,
         outboundWebhooks,
         incentives,
+        sampling,
         retailSyndicationDelivery,
         videoProcessing,
         deleteHostGrant,
@@ -236,6 +243,13 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
         }
         if (videoProcessing?.reconcileQueuedUploads) {
           await attempt("videoReconcile", () => videoProcessing.reconcileQueuedUploads!(id));
+        }
+        if (sampling) {
+          const sent = await attempt("samplingInvites", () => sampling.dispatchDueInvites(id));
+          if (sent && sent.invited > 0) {
+            summary.samplingInvitesSent = (summary.samplingInvitesSent ?? 0) + sent.invited;
+          }
+          await attempt("samplingRetention", () => sampling.scrubExpiredRecipients(id));
         }
       } else {
         if (redactPending && deps.core.processTenantRedaction) {
