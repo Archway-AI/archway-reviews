@@ -147,7 +147,8 @@ describe("summary, list and filters", () => {
     expect(lastList().get("limit")).toBe("10");
     expect(q(el, "[part=summary]")?.textContent).toContain("3.0");
     expect(q(el, "[part=summary]")?.textContent).toContain("Based on 3 reviews");
-    expect(q(el, "[part=summary]")?.textContent).toContain("3 verified buyers");
+    // The product page summary has no verified count, so none is shown or guessed.
+    expect(q(el, "[part=summary]")?.textContent).not.toContain("verified");
     expect(q(el, "[aria-label='Sort reviews']")).toHaveProperty("value", "most_recent");
     expect(qa(el, ".ar-card[data-rating='1']")).toHaveLength(1);
     expect(q(el, "[aria-live=polite]")?.textContent).toBe("Showing 3 of 3 reviews");
@@ -185,20 +186,21 @@ describe("summary, list and filters", () => {
           media: [
             { id: "m1", kind: "image", url: "https://cdn.example/1.jpg", width: 1, height: 1 },
           ],
-          attributeValues: { fit: "Small" },
+          attributes: [{ key: "fit", label: "Fit", valueText: "Small", numericScale: 1 }],
         }),
         review("r2", { verifiedBuyer: false }),
       ],
-      attributes: {
+      attributeRollups: {
         p1: [
           {
             attributeKey: "fit",
             label: "Fit",
+            kind: "single_choice",
             totalResponses: 4,
             averageScale: 2,
-            valueCounts: [
-              { value: "Small", count: 3 },
-              { value: "Large", count: 1 },
+            optionCounts: [
+              { option: "Small", count: 3 },
+              { option: "Large", count: 1 },
             ],
           },
         ],
@@ -209,26 +211,74 @@ describe("summary, list and filters", () => {
     expect(q(el, ".ar-scale")?.textContent).toContain("Average 2.0 out of 5");
 
     byText(el, ".ar-chip", "With photos & video")!.click();
-    await until(() => lastList().get("media") === "true");
+    await until(() => lastList().get("withMedia") === "true");
     byText(el, ".ar-chip", "Verified buyers")!.click();
-    await until(() => lastList().get("verified") === "true");
+    await until(() => lastList().get("verifiedOnly") === "true");
     const sort = q<HTMLSelectElement>(el, "[aria-label='Sort reviews']")!;
     sort.value = "most_helpful";
     sort.dispatchEvent(new Event("change"));
     await until(() => lastList().get("sort") === "most_helpful");
 
     q(el, "[data-k='a:fit:Small']")!.click();
-    await until(() => lastList().get("attribute_key") === "fit");
-    expect(lastList().get("attribute_value")).toBe("Small");
+    await until(() => lastList().get("attributeKey") === "fit");
+    expect(lastList().get("attributeValue")).toBe("Small");
     expect(q(el, "[data-k='a:fit:Small']")?.getAttribute("aria-pressed")).toBe("true");
     expect(q(el, "[aria-label='Remove Fit filter']")).not.toBeNull();
     await until(() => cardCount(el) === 1);
+    // M7: the status counts what the filters keep (filteredCount), not the whole summary.
+    expect(q(el, "[aria-live=polite]")?.textContent).toBe("Showing 1 of 1 review");
 
     byText(el, ".ar-chip", "All")!.click();
-    await until(() => !lastList().has("media") && !lastList().has("attribute_key"));
+    await until(() => !lastList().has("withMedia") && !lastList().has("attributeKey"));
     expect(lastList().get("sort")).toBe("most_helpful");
-    expect(lastList().has("verified")).toBe(false);
+    expect(lastList().has("verifiedOnly")).toBe(false);
     expect(q(el, "[aria-label='Remove Fit filter']")).toBeNull();
+  });
+
+  it("shows multi-choice attribute shares but offers no filter for them (M9)", async () => {
+    setup({
+      attributeRollups: {
+        p1: [
+          {
+            attributeKey: "used_with",
+            label: "Used with",
+            kind: "multi_choice",
+            totalResponses: 2,
+            averageScale: null,
+            optionCounts: [
+              { option: "Toner", count: 2 },
+              { option: "Mask", count: 1 },
+            ],
+          },
+        ],
+      },
+    });
+    const el = await ready();
+    const section = q(el, "[part=attributes] .ar-attr")!;
+    expect(section.textContent).toContain("Used with");
+    expect(section.textContent).toContain("Toner");
+    expect(section.querySelector("button")).toBeNull();
+    expect(section.querySelector("[role=group]")).toBeNull();
+  });
+
+  it("shows a hint and fetches nothing for a search the API cannot run (M2)", async () => {
+    setup();
+    const el = await ready();
+    const box = q<HTMLInputElement>(el, "input[type=search]")!;
+    const hint = q(el, "#ar-search-hint")!;
+    expect(box.getAttribute("aria-describedby")).toBe("ar-search-hint");
+    const before = listCalls().length;
+    for (const text of ["a", "!!"]) {
+      box.value = text;
+      box.dispatchEvent(new Event("input"));
+      await until(() => hint.textContent === "Enter at least 2 characters to search", "hint");
+      await wait(350);
+      expect(listCalls().length).toBe(before);
+    }
+    box.value = "Body";
+    box.dispatchEvent(new Event("input"));
+    await until(() => lastList().get("q") === "Body", "search sent");
+    expect(hint.textContent).toBe("");
   });
 
   it("filters by rating from the histogram and clears on a second click", async () => {
@@ -381,7 +431,7 @@ describe("rich sections", () => {
     const el = await ready();
     const strip = q(el, "[part=media-strip]")!;
     const stripCall = listCalls().find((c) => c.search.get("limit") === "20");
-    expect(stripCall?.search.get("media")).toBe("true");
+    expect(stripCall?.search.get("withMedia")).toBe("true");
     strip.querySelector<HTMLButtonElement>("button")!.click();
     const box = document.querySelector("archway-media-lightbox")!;
     expect(box.shadowRoot!.querySelector("[role=dialog]")).not.toBeNull();
@@ -456,11 +506,21 @@ describe("review cards", () => {
     q<HTMLButtonElement>(el, "[part=vote-up]")!.click();
     await until(() => mock.calls.some((c) => c.path.endsWith("/vote")));
     const vote = mock.calls.find((c) => c.path.endsWith("/vote"))!;
-    expect(vote.body).toEqual({ direction: "up" });
+    expect(vote.body).toEqual({ vote: "yes" });
+    await until(() => q(el, "[part=vote-up]")?.textContent === "1");
     q(el, "[part=report]")!.click();
+    const reasons = qa<HTMLOptionElement>(el, ".ar-report option");
+    expect(reasons.map((o) => [o.value, o.textContent])).toEqual([
+      ["spam", "Spam or advertising"],
+      ["abusive", "Abusive or offensive"],
+      ["personal_info", "Shares personal information"],
+      ["fake", "Fake or misleading"],
+      ["unrelated", "Not about this product or store"],
+    ]);
+    q<HTMLSelectElement>(el, ".ar-report select")!.value = "personal_info";
     q(el, "[part=report-submit]")!.click();
     await until(() => mock.reports.length === 1);
-    expect(mock.reports[0]).toMatchObject({ reason: "spam" });
+    expect(mock.reports[0]).toEqual({ reviewId: "r1", reason: "personal_info" });
   });
 });
 
@@ -591,6 +651,58 @@ describe("tabs and Q&A", () => {
     );
     expect(events).toHaveLength(1);
   });
+
+  it("asks for 8 characters and sends nothing shorter (W1-A gate)", async () => {
+    setup();
+    const el = await ready();
+    byText(el, "#ar-panel-qa button", "Ask a question")!.click();
+    const form = q(el, "#ar-panel-qa form")!;
+    form.querySelector<HTMLTextAreaElement>("textarea")!.value = "  Fits?  ";
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    await until(() => form.textContent!.includes("Your question needs at least 8 characters."));
+    expect(form.querySelector("textarea")?.getAttribute("aria-invalid")).toBe("true");
+    await wait(20);
+    expect(mock.calls.some((c) => c.path.endsWith("/questions"))).toBe(false);
+  });
+
+  it("sends a question once on a double submit and leaves out a blank name and email", async () => {
+    setup({ latencyMs: 30 });
+    const el = await ready();
+    byText(el, "#ar-panel-qa button", "Ask a question")!.click();
+    const form = q(el, "#ar-panel-qa form")!;
+    form.querySelector<HTMLTextAreaElement>("textarea")!.value = " Is it machine washable? ";
+    form.querySelector<HTMLInputElement>("input[autocomplete=name]")!.value = "   ";
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    expect(form.querySelector<HTMLButtonElement>("button[type=submit]")?.disabled).toBe(true);
+    await until(() => mock.submittedQuestions.length === 1);
+    await wait(60);
+    expect(mock.calls.filter((c) => c.path.endsWith("/questions"))).toHaveLength(1);
+    expect(mock.submittedQuestions[0]).toEqual({
+      productId: "p1",
+      body: "Is it machine washable?",
+      website: "",
+    });
+  });
+
+  it("shows the date a question was asked", async () => {
+    setup({
+      questions: {
+        p1: [
+          {
+            id: "q1",
+            body: "Does it run small?",
+            authorDisplayName: "Ana",
+            submittedAt: "2026-11-02T10:00:00.000Z",
+            publishedAt: "2026-11-03T10:00:00.000Z",
+            answers: [],
+          },
+        ],
+      },
+    });
+    const el = await ready();
+    expect(q(el, "#question-q1")?.textContent).toContain("Asked by Ana on Nov 2, 2026");
+  });
 });
 
 async function open(el: ArchwayReviews) {
@@ -598,8 +710,15 @@ async function open(el: ArchwayReviews) {
   opener.focus();
   opener.click();
   await until(() => !!q(el, "[role=dialog]"));
-  await until(() => !!q(el, ".ar-dlg select"));
+  await until(() => !!q(el, ".ar-dlg input[name^='cq-']"));
   return opener;
+}
+
+/** Ticks the custom question inputs named `cq-<key>` with these values. */
+function answer(el: ArchwayReviews, key: string, ...values: string[]) {
+  for (const value of values) {
+    q<HTMLInputElement>(el, `.ar-dlg input[name='cq-${key}'][value='${value}']`)!.checked = true;
+  }
 }
 
 function fill(el: ArchwayReviews, rating = 4) {
@@ -612,23 +731,93 @@ function fill(el: ArchwayReviews, rating = 4) {
   set("textarea", "Love these.");
   set("input[autocomplete=name]", "Pat");
   set("input[type=email]", "pat@example.com");
-  form.querySelector<HTMLSelectElement>("select")!.value = "True";
+  answer(el, "fit", "True");
   return form;
 }
 
 describe("write a review", () => {
+  // W1-C `PublicQuestion`s, one per kind.
   const customQuestions = {
     p1: [
       {
-        id: "cq1",
+        attributeKey: "fit",
         label: "Fit",
-        type: "select",
+        helpText: "How did the size feel?",
+        kind: "single_choice",
         required: true,
         options: ["Small", "True", "Large"],
       },
-      { id: "cq2", label: "Value", type: "scale", required: false, options: [] },
+      {
+        attributeKey: "softness",
+        label: "Softness",
+        helpText: "",
+        kind: "scale_1_5",
+        required: false,
+        lowLabel: "Scratchy",
+        midLabel: "Fine",
+        highLabel: "Very soft",
+      },
+      {
+        attributeKey: "used_with",
+        label: "Worn with",
+        helpText: "",
+        kind: "multi_choice",
+        required: false,
+        options: ["Jeans", "Shorts", "Skirt"],
+        maxSelections: 2,
+      },
+      {
+        attributeKey: "height",
+        label: "Your height",
+        helpText: "",
+        kind: "profile_attribute",
+        required: false,
+        options: ["Short", "Average", "Tall"],
+      },
     ],
   };
+
+  it("renders each custom question kind as radios or checkboxes", async () => {
+    setup({ customQuestions });
+    const el = await ready();
+    await open(el);
+    const group = (key: string) => q(el, `.ar-dlg input[name='cq-${key}']`)!.closest("fieldset")!;
+    expect(group("fit").querySelector("legend")?.textContent).toBe("Fit (required)");
+    expect(group("fit").textContent).toContain("How did the size feel?");
+    expect(qa<HTMLInputElement>(el, "input[name='cq-fit']").map((i) => i.type)).toEqual([
+      "radio",
+      "radio",
+      "radio",
+    ]);
+    // A scale reads as the API stores it, and sends 1 to 5.
+    expect(group("softness").textContent).toContain(
+      "ScratchyScratchy – FineFineFine – Very softVery soft",
+    );
+    expect(qa<HTMLInputElement>(el, "input[name='cq-softness']").map((i) => i.value)).toEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+    ]);
+    expect(qa<HTMLInputElement>(el, "input[name='cq-used_with']").map((i) => i.type)).toEqual([
+      "checkbox",
+      "checkbox",
+      "checkbox",
+    ]);
+    expect(group("height").textContent).toContain("Tall");
+  });
+
+  it("refuses more choices than a multi-choice question allows", async () => {
+    setup({ customQuestions });
+    const el = await ready();
+    await open(el);
+    const form = fill(el);
+    answer(el, "used_with", "Jeans", "Shorts", "Skirt");
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    await until(() => qa(el, "[role=alert]").some((a) => a.textContent === "Choose up to 2."));
+    expect(mock.submittedReviews).toHaveLength(0);
+  });
 
   it("is an accessible dialog that closes on Esc and overlay click and returns focus", async () => {
     setup({ customQuestions });
@@ -700,7 +889,8 @@ describe("write a review", () => {
     el.addEventListener("archway:review-submitted", (e) => events.push((e as CustomEvent).detail));
     await open(el);
     const form = fill(el, 5);
-    form.querySelector<HTMLInputElement>("input[type=radio][value='4']")!.checked = true;
+    answer(el, "softness", "4");
+    answer(el, "used_with", "Jeans", "Skirt");
     const photo = new File(["x"], "me.png", { type: "image/png" });
     const huge = new File(["x"], "big.png", { type: "image/png" });
     Object.defineProperty(huge, "size", { value: 99_000_000 });
@@ -719,12 +909,12 @@ describe("write a review", () => {
       body: "Love these.",
       authorDisplayName: "Pat",
       email: "pat@example.com",
-      customAnswers: [
-        { questionId: "cq1", value: "True" },
-        { questionId: "cq2", value: "4" },
-      ],
+      // M10: keyed by attributeKey; a scale is a number, a multi choice a list. Unanswered
+      // questions (height) are left out.
+      customAnswers: { fit: "True", softness: 4, used_with: ["Jeans", "Skirt"] },
       website: "",
     });
+    expect(mock.submittedReviews[0]).not.toHaveProperty("customAnswers.height");
     await until(() => mock.uploads.length === 1);
     expect(mock.uploads[0]).toMatchObject({
       reviewId: "submitted-1",

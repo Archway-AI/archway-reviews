@@ -344,13 +344,13 @@ describe("<archway-reviews-carousel>", () => {
     expect(plain.visible).toBe(3);
   });
 
-  it("sends media=true for media-only and uses the store scope without a product", async () => {
+  it("sends withMedia=true for media-only and uses the store scope without a product", async () => {
     const mock = setup([review(1, { media: [image("m1")] }), review(2)]);
     const el = mountEl(CAROUSEL_TAG, { "media-only": "", limit: "4" });
     await settle();
     expect(mock.calls[0]?.path).toBe(`/v1/${KEY}/reviews`);
     expect(mock.calls[0]?.search.get("scope")).toBe("all");
-    expect(mock.calls[0]?.search.get("media")).toBe("true");
+    expect(mock.calls[0]?.search.get("withMedia")).toBe("true");
     expect(mock.calls[0]?.search.get("limit")).toBe("4");
     expect(all(el, "[part=slide]")).toHaveLength(1);
     expect(root(el).textContent).toContain("Blue Hat");
@@ -408,7 +408,7 @@ describe("<archway-ugc-gallery>", () => {
     const mock = setup(wallReviews());
     const el = mountEl(UGC_GALLERY_TAG, { "product-id": "p1", heading: "As seen on you" });
     await settle();
-    expect(mock.calls[0]?.search.get("media")).toBe("true");
+    expect(mock.calls[0]?.search.get("withMedia")).toBe("true");
     expect(mock.calls[0]?.search.get("limit")).toBe("24");
     const tiles = all(el, "[part=tile]");
     expect(tiles).toHaveLength(4);
@@ -499,7 +499,15 @@ describe("<archway-floating-tab>", () => {
     const dialog = one(el, "[role=dialog]");
     expect(dialog.getAttribute("aria-modal")).toBe("true");
     expect(el.isOpen).toBe(true);
-    expect(root(el).querySelector("[part=summary]")).not.toBeNull();
+    // M6: the drawer head shows the summary and histogram from the response.
+    expect(one(el, "[part=summary]").textContent).toContain("Based on 12 reviews");
+    expect(all(el, "[part=histogram] li").map((r) => r.textContent)).toEqual([
+      "5 stars4",
+      "4 stars4",
+      "3 stars4",
+      "2 stars0",
+      "1 star0",
+    ]);
     expect(all(el, "[part=list] .ar-card")).toHaveLength(10);
     expect(all(el, "[part=list] [part=vote-up]").length).toBe(10);
     expect(active(el)?.getAttribute("part")).toBe("close");
@@ -585,7 +593,7 @@ describe("<archway-all-reviews>", () => {
         failMore = false;
         return new Response("{}", { status: 500 });
       }
-      if (failMedia && url.includes("media=true")) {
+      if (failMedia && url.includes("withMedia=true")) {
         failMedia = false;
         return new Response("{}", { status: 500 });
       }
@@ -622,11 +630,23 @@ describe("<archway-all-reviews>", () => {
     expect(first?.search.get("scope")).toBe("all");
     expect(first?.search.get("limit")).toBe("5");
     expect(first?.search.get("sort")).toBe("most_recent");
-    expect(first?.search.has("media")).toBe(false);
-    expect(root(el).textContent).toContain("Happy customers");
-    expect(root(el).textContent).toContain("12 reviews");
-    expect(all(el, "[part=histogram] li")).toHaveLength(5);
-    expect(all(el, "[part=histogram] li")[0]?.textContent).toContain("5 stars");
+    expect(first?.search.has("withMedia")).toBe(false);
+    expect(first?.search.has("q")).toBe(false);
+    // FTC: a neutral default heading, never a claim like "Happy customers".
+    expect(one(el, "h2").textContent).toBe("Customer reviews");
+    expect(root(el).textContent).not.toContain("Happy customers");
+    // M6: the head shows the feed's own summary and histogram.
+    expect(one(el, "[part=summary]").textContent).toContain("Based on 12 reviews");
+    const rows = all(el, "[part=histogram] li");
+    expect(rows).toHaveLength(5);
+    // pageReviews() rates 1, 2, 3, 4, 5, 1, 2, ...: three 1s and 2s, two of each other rating.
+    expect(rows.map((r) => r.textContent)).toEqual([
+      "5 stars2",
+      "4 stars2",
+      "3 stars2",
+      "2 stars3",
+      "1 star3",
+    ]);
     expect(one<HTMLSelectElement>(el, "select").value).toBe("most_recent");
     expect(all(el, "select option").map((o) => o.textContent)).toContain("Most helpful");
     expect(all(el, "[part=list] .ar-card")).toHaveLength(5);
@@ -662,7 +682,7 @@ describe("<archway-all-reviews>", () => {
     chip.click();
     await settle();
     expect(chip.getAttribute("aria-pressed")).toBe("true");
-    expect(mock.calls.at(-1)?.search.get("media")).toBe("true");
+    expect(mock.calls.at(-1)?.search.get("withMedia")).toBe("true");
     expect(mock.calls.at(-1)?.search.get("scope")).toBe("all");
     expect(all(el, "[part=list] .ar-card")).toHaveLength(3);
 
@@ -671,19 +691,19 @@ describe("<archway-all-reviews>", () => {
     select.dispatchEvent(new Event("change"));
     await settle();
     expect(mock.calls.at(-1)?.search.get("sort")).toBe("lowest_rating");
-    expect(mock.calls.at(-1)?.search.get("media")).toBe("true");
+    expect(mock.calls.at(-1)?.search.get("withMedia")).toBe("true");
     expect(mock.calls.at(-1)?.search.has("cursor")).toBe(false);
 
     chip.click();
     await settle();
-    expect(mock.calls.at(-1)?.search.has("media")).toBe(false);
+    expect(mock.calls.at(-1)?.search.has("withMedia")).toBe(false);
     expect(all(el, "[part=list] .ar-card")).toHaveLength(5);
   });
 
   it("drops a stale response that arrives after a newer query", async () => {
     setup(pageReviews(), (inner) => async (input, init) => {
       const url = String(input);
-      if (url.includes("media=true") && url.includes("sort=most_recent")) await settle(80);
+      if (url.includes("withMedia=true") && url.includes("sort=most_recent")) await settle(80);
       return inner(input, init);
     });
     const el = mountEl(ALL_REVIEWS_TAG, { "page-size": "5" });

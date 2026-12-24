@@ -5,7 +5,13 @@
 
 import { MEDIA_LIMITS, type ReviewsApi } from "./api.ts";
 import { h, icon, ICONS, stars, wrapTab } from "./dom.ts";
-import type { CustomQuestion, Star, StarShape } from "./types.ts";
+import {
+  scaleTexts,
+  type CustomAnswer,
+  type CustomQuestion,
+  type Star,
+  type StarShape,
+} from "./types.ts";
 
 export const FORM_CSS = `
 .ar-ov{position:fixed;inset:0;z-index:2147483000;display:grid;place-items:center;padding:clamp(0px,3vw,24px);background:var(--_overlay)}
@@ -155,35 +161,55 @@ function picker(shape: StarShape, onPick: (n: number) => void) {
   return { el, value: () => value };
 }
 
-function customQuestion(q: CustomQuestion): { f: Field; value: () => string } {
-  const label = q.label + (q.required ? " (required)" : "");
-  if (q.type === "radio" || q.type === "scale") {
-    const name = `cq-${q.id}`;
-    const radios = (q.type === "scale" ? ["1", "2", "3", "4", "5"] : q.options).map((option) =>
-      h("input", { type: "radio", name, value: option }),
-    );
-    const box = h(
-      "div",
-      { class: "ar-opts" },
-      radios.map((radio) => h("label", null, radio, radio.value)),
-    );
-    return {
-      f: field(label, box, { group: true }),
-      value: () => radios.find((radio) => radio.checked)?.value ?? "",
-    };
-  }
-  const control =
-    q.type === "textarea"
-      ? h("textarea", { class: "ar-in" })
-      : q.type === "select"
-        ? h(
-            "select",
-            { class: "ar-in" },
-            h("option", { value: "" }, "Select…"),
-            q.options.map((option) => h("option", { value: option }, option)),
-          )
-        : h("input", { type: "text", class: "ar-in" });
-  return { f: field(label, control), value: () => control.value.trim() };
+interface AskedQuestion {
+  readonly f: Field;
+  readonly q: CustomQuestion;
+  /** The answer in the API's type, or null when unanswered. */
+  value(): CustomAnswer | null;
+  /** Why the answer cannot be sent, or null. */
+  problem(): string | null;
+}
+
+/**
+ * One radio group (scale, single choice, profile attribute) or checkbox group (multi choice). A
+ * scale's choices read as the API stores them, from the low label through the mid to the high.
+ */
+function customQuestion(q: CustomQuestion): AskedQuestion {
+  const multi = q.kind === "multi_choice";
+  const choices =
+    q.kind === "scale_1_5" ? scaleTexts(q.lowLabel, q.midLabel, q.highLabel) : q.options;
+  const inputs = choices.map((text, i) =>
+    h("input", {
+      type: multi ? "checkbox" : "radio",
+      name: `cq-${q.attributeKey}`,
+      value: q.kind === "scale_1_5" ? i + 1 : text,
+    }),
+  );
+  const box = h(
+    "div",
+    { class: "ar-opts" },
+    inputs.map((input, i) => h("label", null, input, choices[i])),
+  );
+  const picked = () => inputs.filter((input) => input.checked).map((input) => input.value);
+  return {
+    q,
+    f: field(q.label + (q.required ? " (required)" : ""), box, {
+      group: true,
+      ...(q.helpText ? { hint: q.helpText } : {}),
+    }),
+    value() {
+      const [first] = picked();
+      if (first === undefined) return null;
+      return multi ? picked() : q.kind === "scale_1_5" ? Number(first) : first;
+    },
+    problem() {
+      const n = picked().length;
+      if (!n) return q.required ? "Answer this question." : null;
+      return q.kind === "multi_choice" && n > q.maxSelections
+        ? `Choose up to ${q.maxSelections}.`
+        : null;
+    },
+  };
 }
 
 export interface WriteReviewContext {
@@ -231,7 +257,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
   const mediaField = field(`Photos or videos (up to ${MEDIA_LIMITS.maxFiles})`, fileInput);
   const trap = honeypot();
   const questions = h("div", { class: "ar-form" });
-  const custom: { f: Field; q: CustomQuestion; value: () => string }[] = [];
+  const custom: AskedQuestion[] = [];
   const formAlert = h("div");
   const send = h("button", { type: "submit", class: "ar-btn ar-btn-primary" }, "Submit review");
 
@@ -361,9 +387,9 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
     .customQuestions(productId)
     .then((list) => {
       for (const q of list) {
-        const built = customQuestion(q);
-        custom.push({ ...built, q });
-        questions.append(built.f.el);
+        const asked = customQuestion(q);
+        custom.push(asked);
+        questions.append(asked.f.el);
       }
     })
     .catch(() => undefined);
@@ -388,10 +414,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
             ? null
             : "Enter a valid email address.",
       ],
-      ...custom.map(({ f, q, value }): [Field, string | null] => [
-        f,
-        q.required && !value() ? "Answer this question." : null,
-      ]),
+      ...custom.map((asked): [Field, string | null] => [asked.f, asked.problem()]),
     ];
     let first: Field | null = null;
     for (const [f, message] of checks) {
@@ -405,6 +428,11 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
 
     send.textContent = "Sending…";
     formAlert.replaceChildren();
+    const customAnswers: Record<string, CustomAnswer> = {};
+    for (const asked of custom) {
+      const answer = asked.value();
+      if (answer !== null) customAnswers[asked.q.attributeKey] = answer;
+    }
     let result;
     try {
       result = await api.submitReview({
@@ -414,9 +442,7 @@ export function openWriteReview(ctx: WriteReviewContext): (restoreFocus?: boolea
         body: body.value.trim(),
         authorDisplayName: name.value.trim(),
         email: email.value.trim(),
-        answers: custom
-          .map(({ q, value }) => ({ questionId: q.id, value: value() }))
-          .filter((answer) => answer.value),
+        customAnswers,
         website: trap.input.value,
       });
     } catch {

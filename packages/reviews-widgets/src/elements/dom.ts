@@ -12,17 +12,20 @@ export type Attrs = Readonly<Record<string, AttrValue | Listener>>;
 const URL_ATTRS = new Set(["src", "href", "poster"]);
 
 /**
- * Allows https URLs and same-origin paths everywhere, plus `data:image/*` for `<img src>` and
- * `poster` (an image never runs script). Returns null for anything else.
+ * True only in the offline showcase bundle, whose demo art is `blob:` images. The build defines it
+ * as `false` for the storefront and ESM bundles, so the branch it guards is not in them at all.
  */
+declare const __ARCHWAY_DEMO__: boolean | undefined;
+
+/** Allows https URLs and same-origin paths only. Returns null for anything else, `data:` included. */
 export function safeUrl(
   url: string | null | undefined,
   kind: "media" | "image" | "link",
 ): string | null {
   if (!url || /[\\\p{Cc}\s]/u.test(url)) return null;
   if (url.startsWith("/") && !url.startsWith("//")) return url;
-  if (kind === "image" && /^data:image\/(?:png|jpe?g|webp|gif|avif|svg\+xml)[;,]/i.test(url)) {
-    return url;
+  if (typeof __ARCHWAY_DEMO__ === "boolean" && __ARCHWAY_DEMO__ && kind === "image") {
+    if (url.startsWith("blob:")) return url;
   }
   if (!/^https:\/\/[^/]/i.test(url)) return null;
   // `URL.canParse` needs Safari 17 / Chrome 120, so ask the constructor instead.

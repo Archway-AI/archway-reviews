@@ -2,19 +2,12 @@
 // FTC 16 CFR 465: the insider and incentive badges render on every card and no option hides them.
 // `showVerified` (the merchant's verified-badge toggle) is the only badge switch.
 
+import { REPORT_REASONS } from "./api.ts";
 import { formatDate, h, icon, ICONS, safeUrl, stars } from "./dom.ts";
-import type { Review, ReviewMedia, StarShape, VoteCounts, VoteDirection } from "./types.ts";
-
-export const REPORT_REASONS: readonly { readonly value: string; readonly label: string }[] = [
-  { value: "spam", label: "Spam or advertising" },
-  { value: "offensive", label: "Offensive or abusive" },
-  { value: "off_topic", label: "Not about this product" },
-  { value: "private_info", label: "Shares private information" },
-  { value: "other", label: "Something else" },
-];
+import type { HelpfulVote, Review, ReviewMedia, StarShape, VoteCounts } from "./types.ts";
 
 export interface CardActions {
-  readonly vote?: (review: Review, direction: VoteDirection) => Promise<VoteCounts | null>;
+  readonly vote?: (review: Review, vote: HelpfulVote) => Promise<VoteCounts | null>;
   readonly report?: (review: Review, reason: string) => Promise<void>;
   readonly openMedia?: (review: Review, mediaIndex: number) => void;
 }
@@ -56,7 +49,7 @@ export const CARD_CSS = `
 .ar-report select{min-height:32px;border:1px solid var(--_border);border-radius:6px;background:var(--_bg)}
 `;
 
-const votedReviews = new Map<string, VoteDirection>();
+const votedReviews = new Map<string, HelpfulVote>();
 
 /** The disclosure badges, shared with gallery tiles and the lightbox. */
 export function disclosureBadges(review: Review, showVerified: boolean): HTMLSpanElement {
@@ -144,47 +137,40 @@ export function retryNotice(message: string, retry: () => void): HTMLElement {
 }
 
 function voteButtons(review: Review, vote: NonNullable<CardActions["vote"]>): HTMLElement {
-  let counts: VoteCounts = {
-    helpfulCount: review.helpfulCount,
-    unhelpfulCount: review.unhelpfulCount,
-  };
+  let yes = review.helpfulYesCount;
+  let no = review.helpfulNoCount;
   const up = h("button", { type: "button", class: "ar-vote", part: "vote-up" });
   const down = h("button", { type: "button", class: "ar-vote", part: "vote-down" });
   const paint = () => {
     const voted = votedReviews.get(review.id);
-    up.replaceChildren(
-      icon(ICONS.thumbUp, 14),
-      h("span", { class: "ar-num" }, counts.helpfulCount),
-    );
-    down.replaceChildren(
-      icon(ICONS.thumbUp, 14, "ar-turn"),
-      h("span", { class: "ar-num" }, counts.unhelpfulCount),
-    );
-    up.setAttribute("aria-label", `Helpful (${counts.helpfulCount})`);
-    down.setAttribute("aria-label", `Not helpful (${counts.unhelpfulCount})`);
-    up.setAttribute("aria-pressed", String(voted === "up"));
-    down.setAttribute("aria-pressed", String(voted === "down"));
+    up.replaceChildren(icon(ICONS.thumbUp, 14), h("span", { class: "ar-num" }, yes));
+    down.replaceChildren(icon(ICONS.thumbUp, 14, "ar-turn"), h("span", { class: "ar-num" }, no));
+    up.setAttribute("aria-label", `Helpful (${yes})`);
+    down.setAttribute("aria-label", `Not helpful (${no})`);
+    up.setAttribute("aria-pressed", String(voted === "yes"));
+    down.setAttribute("aria-pressed", String(voted === "no"));
     // `aria-disabled`, not `disabled`: a disabled button drops keyboard focus to <body>.
     // `cast` still refuses a second vote.
     up.setAttribute("aria-disabled", String(voted !== undefined));
     down.setAttribute("aria-disabled", String(voted !== undefined));
   };
-  const cast = async (direction: VoteDirection) => {
+  const cast = async (choice: HelpfulVote) => {
     if (votedReviews.has(review.id)) return;
-    votedReviews.set(review.id, direction);
-    const key = direction === "up" ? "helpfulCount" : "unhelpfulCount";
-    counts = { ...counts, [key]: counts[key] + 1 };
+    votedReviews.set(review.id, choice);
+    const step = (n: number) => (choice === "yes" ? (yes += n) : (no += n));
+    step(1);
     paint();
     try {
-      counts = (await vote(review, direction)) ?? counts;
+      const counts = await vote(review, choice);
+      if (counts) ({ helpfulYesCount: yes, helpfulNoCount: no } = counts);
     } catch {
       votedReviews.delete(review.id);
-      counts = { ...counts, [key]: counts[key] - 1 };
+      step(-1);
     }
     paint();
   };
-  up.addEventListener("click", () => void cast("up"));
-  down.addEventListener("click", () => void cast("down"));
+  up.addEventListener("click", () => void cast("yes"));
+  down.addEventListener("click", () => void cast("no"));
   paint();
   return h(
     "span",
@@ -203,7 +189,7 @@ function reportControl(review: Review, report: NonNullable<CardActions["report"]
     const select = h(
       "select",
       { "aria-label": "Why are you reporting this review?" },
-      REPORT_REASONS.map((r) => h("option", { value: r.value }, r.label)),
+      REPORT_REASONS.map(([value, label]) => h("option", { value }, label)),
     );
     const send = h(
       "button",

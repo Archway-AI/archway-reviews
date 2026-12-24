@@ -60,13 +60,20 @@ function readVersion(): string {
 
 export const BROWSER_TARGETS = ["chrome100", "edge100", "firefox100", "safari15.4"] as const;
 
-async function bundle(entry: string, format: "esm" | "iife", banner?: string): Promise<string> {
+async function bundle(
+  entry: string,
+  format: "esm" | "iife",
+  options: { banner?: string; demo?: boolean } = {},
+): Promise<string> {
+  const { banner, demo = false } = options;
   const result = await build({
     entryPoints: [join(PACKAGE_DIR, entry)],
     bundle: true,
     write: false,
     minify: true,
     format,
+    // Only the offline showcase may show `blob:` demo images (see `safeUrl` in src/elements/dom.ts).
+    define: { __ARCHWAY_DEMO__: String(demo) },
     // Browsers with native custom elements, shadow DOM and class fields. Naming versions, not a
     // spec year, lets esbuild down-level only what these browsers lack.
     target: [...BROWSER_TARGETS],
@@ -99,8 +106,8 @@ export async function buildWidgets(options: BuildOptions): Promise<BuildResult> 
 
   const [esm, iife, showcase] = await Promise.all([
     bundle(entries.esm, "esm"),
-    bundle(entries.iife, "iife", banner),
-    bundle(entries.showcase, "iife"),
+    bundle(entries.iife, "iife", { banner }),
+    bundle(entries.showcase, "iife", { demo: true }),
   ]);
 
   const template = readFileSync(

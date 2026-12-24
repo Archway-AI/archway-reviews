@@ -52,13 +52,13 @@ export class ArchwayUgcGallery extends ArchwayElement {
   ];
   protected readonly css = CSS;
 
-  private run = 0;
-  private reviews: Review[] = [];
-  private cursor: string | null = null;
-  private config: DisplayConfig = DEFAULT_DISPLAY;
-  private wall: HTMLElement | null = null;
-  private more: HTMLButtonElement | null = null;
-  override readonly reload = once(() => void this.load());
+  #run = 0;
+  #reviews: Review[] = [];
+  #cursor: string | null = null;
+  #config: DisplayConfig = DEFAULT_DISPLAY;
+  #wall: HTMLElement | null = null;
+  #more: HTMLButtonElement | null = null;
+  override readonly reload = once(() => void this.#load());
 
   connectedCallback(): void {
     this.reload();
@@ -68,7 +68,7 @@ export class ArchwayUgcGallery extends ArchwayElement {
     if (this.isConnected) this.reload();
   }
 
-  private fetch(api: ReviewsApi, scope: Scope, cursor: string | null) {
+  #fetch(api: ReviewsApi, scope: Scope, cursor: string | null) {
     return loadPage(api, scope, this.getAttribute("product-id"), {
       query: { ...DEFAULT_QUERY, withMedia: true },
       limit: intAttr(this, "limit", 24, 1, 50),
@@ -76,35 +76,35 @@ export class ArchwayUgcGallery extends ArchwayElement {
     });
   }
 
-  private async load(): Promise<void> {
-    const run = ++this.run;
+  async #load(): Promise<void> {
+    const run = ++this.#run;
     const api = this.api;
     this.hidden = false;
     this.mount(h("slot"));
     if (!api) return;
     try {
-      const page = await this.fetch(api, resolveScope(this), null);
-      if (run !== this.run) return;
-      this.reviews = [...page.reviews];
-      this.cursor = page.nextCursor;
-      this.config = page.config;
-      this.build(api);
+      const page = await this.#fetch(api, resolveScope(this), null);
+      if (run !== this.#run) return;
+      this.#reviews = [...page.reviews];
+      this.#cursor = page.nextCursor;
+      this.#config = page.config;
+      this.#build(api);
     } catch {
       // The slot keeps any server-rendered content visible.
     }
   }
 
-  private build(api: ReviewsApi): void {
-    const items = mediaItems(this.reviews);
-    if (!this.config.showPhotos || items.length === 0) {
+  #build(api: ReviewsApi): void {
+    const items = mediaItems(this.#reviews);
+    if (!this.#config.showPhotos || items.length === 0) {
       this.hidden = true;
       return;
     }
     const heading = this.getAttribute("heading")?.trim();
     const masonry = this.getAttribute("layout") === "masonry";
-    this.wall = h("div", { class: masonry ? "ar-wall ar-masonry" : "ar-wall", part: "gallery" });
-    this.wall.append(...items.map((item, i) => this.tile(item, i, masonry)));
-    this.more = moreButton("Load more", this.cursor === null, () => void this.loadMore(api));
+    this.#wall = h("div", { class: masonry ? "ar-wall ar-masonry" : "ar-wall", part: "gallery" });
+    this.#wall.append(...items.map((item, i) => this.#tile(item, i, masonry)));
+    this.#more = moreButton("Load more", this.#cursor === null, () => void this.#loadMore(api));
     this.mount(
       h(
         "section",
@@ -114,13 +114,13 @@ export class ArchwayUgcGallery extends ArchwayElement {
           "data-c": intAttr(this, "columns", 4, 2, 6),
         },
         heading ? h("h2", { class: "ar-h" }, heading) : null,
-        this.wall,
-        h("div", { class: "ar-more" }, this.more),
+        this.#wall,
+        h("div", { class: "ar-more" }, this.#more),
       ),
     );
   }
 
-  private tile(item: MediaItem, index: number, masonry: boolean): HTMLElement {
+  #tile(item: MediaItem, index: number, masonry: boolean): HTMLElement {
     const { media, review } = item;
     const shape: StarShape = starShape(this);
     const src = thumbnailUrl(media);
@@ -132,8 +132,8 @@ export class ArchwayUgcGallery extends ArchwayElement {
         class: "ar-tile",
         part: "tile",
         onClick: () =>
-          openLightbox(mediaItems(this.reviews), index, {
-            showVerified: this.config.showVerifiedBadge,
+          openLightbox(mediaItems(this.#reviews), index, {
+            showVerified: this.#config.showVerifiedBadge,
             shape,
           }),
       },
@@ -149,7 +149,7 @@ export class ArchwayUgcGallery extends ArchwayElement {
         { class: "ar-ov", part: "tile-info" },
         stars(review.rating, { size: 12, shape }),
         h("span", { class: "ar-who" }, name),
-        disclosureBadges(review, this.config.showVerifiedBadge),
+        disclosureBadges(review, this.#config.showVerifiedBadge),
       ),
     );
     if (masonry) {
@@ -159,27 +159,29 @@ export class ArchwayUgcGallery extends ArchwayElement {
     return tile;
   }
 
-  private async loadMore(api: ReviewsApi): Promise<void> {
-    const { more, wall, cursor } = this;
+  async #loadMore(api: ReviewsApi): Promise<void> {
+    const more = this.#more;
+    const wall = this.#wall;
+    const cursor = this.#cursor;
     if (!more || !wall || !cursor) return;
-    const run = ++this.run;
+    const run = ++this.#run;
     more.disabled = true;
     try {
-      const page = await this.fetch(api, resolveScope(this), cursor);
-      if (run !== this.run) return;
-      const before = this.reviews.length;
-      const offset = mediaItems(this.reviews).length;
-      this.reviews = appendNew(this.reviews, page.reviews);
-      this.cursor = page.nextCursor;
+      const page = await this.#fetch(api, resolveScope(this), cursor);
+      if (run !== this.#run) return;
+      const before = this.#reviews.length;
+      const offset = mediaItems(this.#reviews).length;
+      this.#reviews = appendNew(this.#reviews, page.reviews);
+      this.#cursor = page.nextCursor;
       wall.append(
-        ...mediaItems(this.reviews.slice(before)).map((item, i) =>
-          this.tile(item, offset + i, wall.classList.contains("ar-masonry")),
+        ...mediaItems(this.#reviews.slice(before)).map((item, i) =>
+          this.#tile(item, offset + i, wall.classList.contains("ar-masonry")),
         ),
       );
-      more.hidden = this.cursor === null;
+      more.hidden = this.#cursor === null;
       more.disabled = false;
     } catch {
-      if (run === this.run) more.disabled = false;
+      if (run === this.#run) more.disabled = false;
     }
   }
 }

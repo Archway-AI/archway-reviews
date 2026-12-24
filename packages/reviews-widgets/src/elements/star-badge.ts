@@ -19,11 +19,11 @@ a.ar-sb:hover,button.ar-sb:hover{text-decoration:underline}
 export class ArchwayStarBadge extends ArchwayElement {
   static readonly observedAttributes = ["product-id", "rating", "count"];
   protected readonly css = CSS;
-  private run = 0;
+  #run = 0;
 
   /** One load per microtask, so three attribute changes do not make three loads. */
   override readonly reload = once(() => {
-    if (this.isConnected) void this.load();
+    if (this.isConnected) void this.#load();
   });
 
   connectedCallback(): void {
@@ -34,12 +34,12 @@ export class ArchwayStarBadge extends ArchwayElement {
     this.reload();
   }
 
-  private async load(): Promise<void> {
-    const run = ++this.run;
+  async #load(): Promise<void> {
+    const run = ++this.#run;
     const rating = Number.parseFloat(this.getAttribute("rating") ?? "");
     const count = Number.parseInt(this.getAttribute("count") ?? "", 10);
     if (Number.isFinite(rating) && Number.isFinite(count)) {
-      this.paint({
+      this.#paint({
         count: Math.max(0, count),
         average: rating >= 1 && rating <= 5 ? rating : null,
       });
@@ -50,10 +50,10 @@ export class ArchwayStarBadge extends ArchwayElement {
     this.mount(h("slot"));
     if (!api || !id) return;
     const badge = await requestRating(api, id);
-    if (run === this.run && badge) this.paint(badge);
+    if (run === this.#run && badge) this.#paint(badge);
   }
 
-  private paint({ count, average }: RatingBadge): void {
+  #paint({ count, average }: RatingBadge): void {
     this.hidden = count === 0 && boolAttr(this, "hide-empty", false);
     const value = average === null ? null : average.toFixed(1);
     const label =

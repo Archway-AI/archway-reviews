@@ -1,37 +1,50 @@
 // Demo data for the static showcase page. DOM-free: it only builds plain objects, so tests and the
-// showcase bundle can both import it. Every name, review and image here is original.
+// showcase bundle can both import it. Every name, review and image here is original. Shapes follow
+// the real API: W1-C custom questions and attribute rollups, and review `attributes`.
 
-import type { MockFixtures, MockReview } from "./mock-api.ts";
+import type { MockAttribute, MockFixtures, MockReview } from "./mock-api.ts";
 
 type Media = MockReview["media"][number];
 
 const PUBLIC_KEY = "pk_demo_archway_showcase";
 
 // -----------------------------------------------------------------------------------------------
-// Generated artwork: abstract gradients and shapes as URL-encoded SVG data URIs (no network).
+// Generated artwork: abstract gradients and shapes. Media URLs are https placeholders; `DEMO_ART`
+// holds the SVG for each, and the showcase serves it as a `blob:` image (no network, no data: URL).
 // -----------------------------------------------------------------------------------------------
 
 type Shape = "orbs" | "waves" | "tiles" | "rays";
 
-function svgUri(from: string, to: string, shape: Shape, width = 640, height = 480): string {
-  const art: Record<Shape, string> = {
+/** SVG markup for each demo media URL. */
+export const DEMO_ART: Record<string, string> = {};
+
+function art(
+  id: string,
+  from: string,
+  to: string,
+  shape: Shape,
+  width = 640,
+  height = 480,
+): string {
+  const shapes: Record<Shape, string> = {
     orbs: `<circle cx="${width * 0.3}" cy="${height * 0.4}" r="${height * 0.26}" fill="#fff" fill-opacity=".35"/><circle cx="${width * 0.68}" cy="${height * 0.62}" r="${height * 0.18}" fill="#fff" fill-opacity=".5"/>`,
     waves: `<path d="M0 ${height * 0.6} Q ${width * 0.25} ${height * 0.4} ${width * 0.5} ${height * 0.6} T ${width} ${height * 0.6} V ${height} H 0 Z" fill="#fff" fill-opacity=".38"/><path d="M0 ${height * 0.78} Q ${width * 0.25} ${height * 0.62} ${width * 0.5} ${height * 0.78} T ${width} ${height * 0.78} V ${height} H 0 Z" fill="#fff" fill-opacity=".3"/>`,
     tiles: `<rect x="${width * 0.14}" y="${height * 0.18}" width="${width * 0.34}" height="${height * 0.34}" rx="18" fill="#fff" fill-opacity=".4"/><rect x="${width * 0.42}" y="${height * 0.4}" width="${width * 0.4}" height="${height * 0.4}" rx="18" fill="#000" fill-opacity=".16"/>`,
     rays: `<polygon points="${width * 0.5},${height * 0.12} ${width * 0.82},${height * 0.88} ${width * 0.18},${height * 0.88}" fill="#fff" fill-opacity=".34"/><circle cx="${width * 0.5}" cy="${height * 0.5}" r="${height * 0.09}" fill="#fff" fill-opacity=".7"/>`,
   };
-  const svg =
+  const url = `https://media.archway.test/demo/${id}.svg`;
+  DEMO_ART[url] =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
     `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${from}"/><stop offset="1" stop-color="${to}"/></linearGradient></defs>` +
-    `<rect width="${width}" height="${height}" fill="url(#g)"/>${art[shape]}</svg>`;
-  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+    `<rect width="${width}" height="${height}" fill="url(#g)"/>${shapes[shape]}</svg>`;
+  return url;
 }
 
 function photo(id: string, from: string, to: string, shape: Shape): Media {
   return {
     id,
     kind: "image",
-    url: svgUri(from, to, shape),
+    url: art(id, from, to, shape),
     playbackUrl: null,
     posterUrl: null,
     width: 640,
@@ -45,14 +58,14 @@ function video(id: string, from: string, to: string): Media {
     kind: "video",
     url: null,
     playbackUrl: "https://media.archway.test/demo/unboxing.m3u8",
-    posterUrl: svgUri(from, to, "rays", 480, 640),
+    posterUrl: art(`${id}-poster`, from, to, "rays", 480, 640),
     width: 480,
     height: 640,
   };
 }
 
 // -----------------------------------------------------------------------------------------------
-// Products and reviews
+// Products and their custom questions (W1-C `PublicQuestion`)
 // -----------------------------------------------------------------------------------------------
 
 export const DEMO_PRODUCTS = {
@@ -67,6 +80,127 @@ export const DEMO_PRODUCTS = {
 
 type ProductKey = keyof typeof DEMO_PRODUCTS;
 
+interface DemoQuestion {
+  readonly attributeKey: string;
+  readonly label: string;
+  readonly helpText: string | null;
+  readonly required: boolean;
+  readonly sortOrder: number;
+  readonly kind: "scale_1_5" | "single_choice" | "multi_choice" | "profile_attribute";
+  readonly lowLabel?: string;
+  readonly midLabel?: string;
+  readonly highLabel?: string;
+  readonly options?: readonly string[];
+  readonly maxSelections?: number;
+  readonly displayOnReviewCard?: boolean;
+}
+
+const QUESTIONS: Record<ProductKey, readonly DemoQuestion[]> = {
+  serum: [
+    {
+      attributeKey: "skin_type",
+      label: "Skin type",
+      helpText: "Helps shoppers with skin like yours.",
+      required: false,
+      sortOrder: 0,
+      kind: "profile_attribute",
+      options: ["Dry", "Oily", "Combination", "Sensitive", "Normal"],
+      displayOnReviewCard: true,
+    },
+    {
+      attributeKey: "age_range",
+      label: "Age",
+      helpText: null,
+      required: false,
+      sortOrder: 1,
+      kind: "profile_attribute",
+      options: ["18–24", "25–34", "35–44", "45–54", "55+"],
+      displayOnReviewCard: true,
+    },
+    {
+      attributeKey: "used_with",
+      label: "Used it with",
+      helpText: "Pick up to three.",
+      required: false,
+      sortOrder: 2,
+      kind: "multi_choice",
+      options: ["Moisturizer", "Sunscreen", "Retinol", "Vitamin C"],
+      maxSelections: 3,
+    },
+  ],
+  hoodie: [
+    {
+      attributeKey: "size_ordered",
+      label: "Size ordered",
+      helpText: null,
+      required: true,
+      sortOrder: 0,
+      kind: "single_choice",
+      options: ["S", "M", "L", "XL"],
+    },
+    {
+      attributeKey: "comfort",
+      label: "Comfort",
+      helpText: null,
+      required: false,
+      sortOrder: 1,
+      kind: "scale_1_5",
+      lowLabel: "Scratchy",
+      midLabel: "Comfortable",
+      highLabel: "Very soft",
+    },
+  ],
+  candle: [
+    {
+      attributeKey: "room_size",
+      label: "Room size",
+      helpText: null,
+      required: false,
+      sortOrder: 0,
+      kind: "single_choice",
+      options: ["Small", "Medium", "Large"],
+    },
+    {
+      attributeKey: "scent_strength",
+      label: "Scent strength",
+      helpText: null,
+      required: true,
+      sortOrder: 1,
+      kind: "scale_1_5",
+      lowLabel: "Faint",
+      midLabel: "Noticeable",
+      highLabel: "Strong",
+    },
+  ],
+};
+
+const scaleLabelsOf = (q: DemoQuestion) => [
+  q.lowLabel ?? "",
+  `${q.lowLabel} – ${q.midLabel}`,
+  q.midLabel ?? "",
+  `${q.midLabel} – ${q.highLabel}`,
+  q.highLabel ?? "",
+];
+
+type Answer = string | number | readonly string[];
+
+/** Answers as stored review attributes, with the text the API would store for each. */
+function attributesFor(
+  key: ProductKey,
+  answers: Readonly<Record<string, Answer>>,
+): MockAttribute[] {
+  return QUESTIONS[key].flatMap((q): MockAttribute[] => {
+    const answer = answers[q.attributeKey];
+    if (answer === undefined) return [];
+    const base = { key: q.attributeKey, label: q.label };
+    if (typeof answer === "number") {
+      return [{ ...base, valueText: scaleLabelsOf(q)[answer - 1] ?? "", numericScale: answer }];
+    }
+    const valueText = typeof answer === "string" ? answer : JSON.stringify(answer);
+    return [{ ...base, valueText, numericScale: null }];
+  });
+}
+
 /** Twelve extra products for the collection-grid demo. Their ratings come from `extraRatings`. */
 export const DEMO_GRID_IDS: readonly string[] = Array.from({ length: 12 }, (_, i) => `${9001 + i}`);
 
@@ -78,8 +212,7 @@ interface Extra {
   readonly unhelpful?: number;
   readonly reply?: string;
   readonly media?: readonly Media[];
-  readonly profile?: readonly (readonly [string, string])[];
-  readonly attrs?: Readonly<Record<string, string>>;
+  readonly attrs?: Readonly<Record<string, Answer>>;
 }
 
 function at(month: number, day: number): string {
@@ -115,17 +248,11 @@ function review(
     submittedAt: when,
     replies: extra.reply ? [{ body: extra.reply, postedAt: at(12, 20) }] : [],
     media: extra.media ?? [],
-    reviewerAttributes: (extra.profile ?? []).map(([label, value]) => ({ label, value })),
-    ...(extra.attrs ? { attributeValues: extra.attrs } : {}),
-    helpfulCount: extra.helpful ?? 0,
-    unhelpfulCount: extra.unhelpful ?? 0,
+    attributes: key === "store" || !extra.attrs ? [] : attributesFor(key, extra.attrs),
+    helpfulYesCount: extra.helpful ?? 0,
+    helpfulNoCount: extra.unhelpful ?? 0,
   };
 }
-
-const skin = (type: string, age: string): readonly (readonly [string, string])[] => [
-  ["Skin type", type],
-  ["Age", age],
-];
 
 const serumReviews: MockReview[] = [
   review(
@@ -137,8 +264,7 @@ const serumReviews: MockReview[] = [
     at(12, 14),
     {
       helpful: 24,
-      profile: skin("Dry", "25–34"),
-      attrs: { skin_type: "Dry" },
+      attrs: { skin_type: "Dry", age_range: "25–34", used_with: ["Moisturizer", "Sunscreen"] },
       media: [photo("m-serum-1", "#7fd1c7", "#3a7bd5", "orbs")],
       reply: "Thank you, Marisol. Dry skin loves a second layer at night, so try that next.",
     },
@@ -150,12 +276,7 @@ const serumReviews: MockReview[] = [
     "Staff pick, and I mean it",
     "I help pack these orders, so I am biased, but the texture is the lightest of any serum I have tried.",
     at(12, 9),
-    {
-      insider: "Employee",
-      helpful: 6,
-      profile: skin("Combination", "35–44"),
-      attrs: { skin_type: "Combination" },
-    },
+    { insider: "Employee", helpful: 6, attrs: { skin_type: "Combination", age_range: "35–44" } },
   ),
   review(
     "serum",
@@ -164,7 +285,7 @@ const serumReviews: MockReview[] = [
     "Lovely, slightly sticky",
     "Hydrating and gentle. It feels a little tacky for the first minute, then it is fine.",
     at(11, 28),
-    { helpful: 11, profile: skin("Oily", "18–24"), attrs: { skin_type: "Oily" } },
+    { helpful: 11, attrs: { skin_type: "Oily", age_range: "18–24", used_with: ["Sunscreen"] } },
   ),
   review(
     "serum",
@@ -175,8 +296,7 @@ const serumReviews: MockReview[] = [
     at(11, 19),
     {
       helpful: 17,
-      profile: skin("Sensitive", "25–34"),
-      attrs: { skin_type: "Sensitive" },
+      attrs: { skin_type: "Sensitive", age_range: "25–34", used_with: ["Retinol"] },
       media: [
         photo("m-serum-2", "#f6d365", "#fda085", "waves"),
         video("m-serum-v", "#a18cd1", "#fbc2eb"),
@@ -190,7 +310,7 @@ const serumReviews: MockReview[] = [
     "Fine, not magic",
     "Pleasant and mild. I did not see a big change in a month, but I like how it feels.",
     at(11, 2),
-    { helpful: 5, unhelpful: 1, profile: skin("Normal", "45–54"), attrs: { skin_type: "Normal" } },
+    { helpful: 5, unhelpful: 1, attrs: { skin_type: "Normal", age_range: "45–54" } },
   ),
   review(
     "serum",
@@ -202,8 +322,7 @@ const serumReviews: MockReview[] = [
     {
       helpful: 9,
       unhelpful: 2,
-      profile: skin("Oily", "25–34"),
-      attrs: { skin_type: "Oily" },
+      attrs: { skin_type: "Oily", age_range: "25–34" },
       reply:
         "We are sorry to hear this, Beatrix. Please write to us and we will help you find a better fit.",
     },
@@ -229,7 +348,7 @@ const serumReviews: MockReview[] = [
     "Free sample, honest review",
     "I received this free in exchange for a review. It absorbs quickly and my skin looks calmer by the evening.",
     at(9, 30),
-    { incentive: true, helpful: 3, profile: skin("Dry", "35–44"), attrs: { skin_type: "Dry" } },
+    { incentive: true, helpful: 3, attrs: { skin_type: "Dry", age_range: "35–44" } },
   ),
   review(
     "serum",
@@ -238,7 +357,14 @@ const serumReviews: MockReview[] = [
     "Good value for the size",
     "A little goes a long way. The dropper is easy to control.",
     at(9, 12),
-    { helpful: 4, profile: skin("Combination", "25–34"), attrs: { skin_type: "Combination" } },
+    {
+      helpful: 4,
+      attrs: {
+        skin_type: "Combination",
+        age_range: "25–34",
+        used_with: ["Vitamin C", "Sunscreen"],
+      },
+    },
   ),
   review(
     "serum",
@@ -247,7 +373,7 @@ const serumReviews: MockReview[] = [
     "Repurchased twice",
     "Third bottle now. It has become the one step I never skip.",
     at(8, 25),
-    { helpful: 8, profile: skin("Normal", "35–44"), attrs: { skin_type: "Normal" } },
+    { helpful: 8, attrs: { skin_type: "Normal", age_range: "35–44" } },
   ),
 ];
 
@@ -261,11 +387,7 @@ const hoodieReviews: MockReview[] = [
     at(12, 18),
     {
       helpful: 19,
-      profile: [
-        ["Size ordered", "L"],
-        ["Height", "180 cm"],
-      ],
-      attrs: { size_ordered: "L", comfort: "5" },
+      attrs: { size_ordered: "L", comfort: 5 },
       media: [photo("m-hoodie-1", "#434343", "#6b7b8c", "tiles")],
     },
   ),
@@ -276,14 +398,7 @@ const hoodieReviews: MockReview[] = [
     "Runs a touch large",
     "Cosy and well made. I would size down if you like a fitted look.",
     at(12, 5),
-    {
-      helpful: 14,
-      profile: [
-        ["Size ordered", "M"],
-        ["Height", "168 cm"],
-      ],
-      attrs: { size_ordered: "M", comfort: "4" },
-    },
+    { helpful: 14, attrs: { size_ordered: "M", comfort: 4 } },
   ),
   review(
     "hoodie",
@@ -292,14 +407,7 @@ const hoodieReviews: MockReview[] = [
     "Washes well",
     "Ten washes in and no pilling. The colour is still deep.",
     at(11, 22),
-    {
-      helpful: 7,
-      profile: [
-        ["Size ordered", "XL"],
-        ["Height", "188 cm"],
-      ],
-      attrs: { size_ordered: "XL", comfort: "5" },
-    },
+    { helpful: 7, attrs: { size_ordered: "XL", comfort: 5 } },
   ),
   review(
     "hoodie",
@@ -308,15 +416,7 @@ const hoodieReviews: MockReview[] = [
     "Sleeves too short",
     "The body fits, but the sleeves stop above my wrist. Nice fabric, wrong proportions for me.",
     at(11, 10),
-    {
-      helpful: 12,
-      unhelpful: 3,
-      profile: [
-        ["Size ordered", "S"],
-        ["Height", "176 cm"],
-      ],
-      attrs: { size_ordered: "S", comfort: "3" },
-    },
+    { helpful: 12, unhelpful: 3, attrs: { size_ordered: "S", comfort: 3 } },
   ),
   review(
     "hoodie",
@@ -330,8 +430,7 @@ const hoodieReviews: MockReview[] = [
       incentive: true,
       helpful: 2,
       verified: false,
-      profile: [["Size ordered", "M"]],
-      attrs: { size_ordered: "M", comfort: "5" },
+      attrs: { size_ordered: "M", comfort: 5 },
     },
   ),
   review(
@@ -341,7 +440,7 @@ const hoodieReviews: MockReview[] = [
     "<img src=x onerror=alert(1)>",
     "This review includes <img src=x onerror=alert(1)> to show that markup is escaped and never runs.",
     at(10, 16),
-    { helpful: 1, attrs: { size_ordered: "M", comfort: "3" } },
+    { helpful: 1, attrs: { size_ordered: "M", comfort: 3 } },
   ),
   review(
     "hoodie",
@@ -352,11 +451,7 @@ const hoodieReviews: MockReview[] = [
     at(10, 3),
     {
       helpful: 6,
-      profile: [
-        ["Size ordered", "M"],
-        ["Height", "165 cm"],
-      ],
-      attrs: { size_ordered: "M", comfort: "4" },
+      attrs: { size_ordered: "M", comfort: 4 },
       media: [photo("m-hoodie-2", "#2c3e50", "#4ca1af", "rays")],
     },
   ),
@@ -370,7 +465,7 @@ const hoodieReviews: MockReview[] = [
     {
       helpful: 10,
       unhelpful: 1,
-      attrs: { size_ordered: "L", comfort: "2" },
+      attrs: { size_ordered: "L", comfort: 2 },
       reply: "Thanks for telling us, Viktor. We have sent you a return label and a refund link.",
     },
   ),
@@ -381,7 +476,7 @@ const hoodieReviews: MockReview[] = [
     "Gift that landed",
     "Bought it for my brother. He has not taken it off since.",
     at(9, 1),
-    { helpful: 3, profile: [["Size ordered", "L"]], attrs: { size_ordered: "L", comfort: "5" } },
+    { helpful: 3, attrs: { size_ordered: "L", comfort: 5 } },
   ),
   review(
     "hoodie",
@@ -390,7 +485,7 @@ const hoodieReviews: MockReview[] = [
     "Very good, hood is big",
     "Great fabric and stitching. The hood is roomy, which I like.",
     at(8, 14),
-    { helpful: 2, attrs: { size_ordered: "XL", comfort: "4" } },
+    { helpful: 2, attrs: { size_ordered: "XL", comfort: 4 } },
   ),
 ];
 
@@ -404,8 +499,7 @@ const candleReviews: MockReview[] = [
     at(12, 21),
     {
       helpful: 15,
-      profile: [["Room size", "Medium"]],
-      attrs: { room_size: "Medium", scent_strength: "4" },
+      attrs: { room_size: "Medium", scent_strength: 4 },
       media: [photo("m-candle-1", "#f7b733", "#fc4a1a", "orbs")],
     },
   ),
@@ -416,11 +510,7 @@ const candleReviews: MockReview[] = [
     "Quiet flame, lovely jar",
     "Clean burn and no soot. I reuse the jar for pens.",
     at(12, 11),
-    {
-      helpful: 8,
-      profile: [["Room size", "Small"]],
-      attrs: { room_size: "Small", scent_strength: "3" },
-    },
+    { helpful: 8, attrs: { room_size: "Small", scent_strength: 3 } },
   ),
   review(
     "candle",
@@ -434,7 +524,7 @@ const candleReviews: MockReview[] = [
       incentive: true,
       helpful: 4,
       verified: false,
-      attrs: { room_size: "Medium", scent_strength: "4" },
+      attrs: { room_size: "Medium", scent_strength: 4 },
     },
   ),
   review(
@@ -444,12 +534,7 @@ const candleReviews: MockReview[] = [
     "Scent is faint",
     "Pretty, but I could barely smell it from the next room. Better for a desk than a lounge.",
     at(11, 12),
-    {
-      helpful: 9,
-      unhelpful: 2,
-      profile: [["Room size", "Large"]],
-      attrs: { room_size: "Large", scent_strength: "2" },
-    },
+    { helpful: 9, unhelpful: 2, attrs: { room_size: "Large", scent_strength: 2 } },
   ),
   review(
     "candle",
@@ -461,7 +546,7 @@ const candleReviews: MockReview[] = [
     {
       helpful: 11,
       unhelpful: 1,
-      attrs: { room_size: "Medium", scent_strength: "1" },
+      attrs: { room_size: "Medium", scent_strength: 1 },
       reply:
         "We are sorry, Elodie. Wick problems are rare, and we would like to send a new candle.",
     },
@@ -473,7 +558,7 @@ const candleReviews: MockReview[] = [
     "Burn time is real",
     "I got about forty hours before it was down to the last centimetre.",
     at(10, 18),
-    { helpful: 6, attrs: { room_size: "Medium", scent_strength: "4" } },
+    { helpful: 6, attrs: { room_size: "Medium", scent_strength: 4 } },
   ),
   review(
     "candle",
@@ -484,8 +569,7 @@ const candleReviews: MockReview[] = [
     at(10, 2),
     {
       helpful: 5,
-      profile: [["Room size", "Large"]],
-      attrs: { room_size: "Large", scent_strength: "4" },
+      attrs: { room_size: "Large", scent_strength: 4 },
       media: [photo("m-candle-2", "#c471f5", "#fa71cd", "waves")],
     },
   ),
@@ -496,7 +580,7 @@ const candleReviews: MockReview[] = [
     "Too sweet for me",
     "Well made, but the fig note turns sugary after an hour. Not for everyone.",
     at(9, 9),
-    { helpful: 3, unhelpful: 1, attrs: { room_size: "Small", scent_strength: "3" } },
+    { helpful: 3, unhelpful: 1, attrs: { room_size: "Small", scent_strength: 3 } },
   ),
   review(
     "candle",
@@ -505,7 +589,7 @@ const candleReviews: MockReview[] = [
     "Third one bought",
     "Gave two as gifts and kept one. All three burned cleanly.",
     at(8, 30),
-    { helpful: 2, attrs: { room_size: "Medium", scent_strength: "5" } },
+    { helpful: 2, attrs: { room_size: "Medium", scent_strength: 5 } },
   ),
 ];
 
@@ -561,34 +645,51 @@ const storeReviews: MockReview[] = [
   ),
 ];
 
-const ALL_PRODUCT_REVIEWS = [...serumReviews, ...hoodieReviews, ...candleReviews];
+const PRODUCT_REVIEWS: Record<ProductKey, readonly MockReview[]> = {
+  serum: serumReviews,
+  hoodie: hoodieReviews,
+  candle: candleReviews,
+};
 
 // -----------------------------------------------------------------------------------------------
-// Attribute summaries, computed from the reviews so the filters and the numbers always agree.
+// Attribute rollups (W1-C `AttributeRollup`), computed from the reviews so filters and numbers agree.
 // -----------------------------------------------------------------------------------------------
 
-function attributeSummary(
-  reviews: readonly MockReview[],
-  attributeKey: string,
-  label: string,
-  scale: boolean,
-) {
-  const counts = new Map<string, number>();
-  for (const r of reviews) {
-    const value = r.attributeValues?.[attributeKey];
-    if (value) counts.set(value, (counts.get(value) ?? 0) + 1);
-  }
-  const total = [...counts.values()].reduce((a, b) => a + b, 0);
-  const weighted = [...counts].reduce((sum, [value, n]) => sum + Number(value) * n, 0);
-  return {
-    attributeKey,
-    label,
-    totalResponses: total,
-    averageScale: scale && total ? Math.round((weighted / total) * 10) / 10 : null,
-    valueCounts: [...counts]
-      .toSorted((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([value, n]) => ({ value, count: n })),
-  };
+function rollups(key: ProductKey) {
+  const reviews = PRODUCT_REVIEWS[key];
+  return QUESTIONS[key].map((q) => {
+    const answers = reviews.flatMap(
+      (r) => r.attributes?.filter((a) => a.key === q.attributeKey) ?? [],
+    );
+    const common = { attributeKey: q.attributeKey, label: q.label, totalResponses: answers.length };
+    if (q.kind === "scale_1_5") {
+      const scaleHistogram = [1, 2, 3, 4, 5].map(
+        (n) => answers.filter((a) => a.numericScale === n).length,
+      );
+      const points = scaleHistogram.reduce((sum, n, i) => sum + n * (i + 1), 0);
+      return {
+        ...common,
+        kind: q.kind,
+        scaleLabels: { low: q.lowLabel, mid: q.midLabel, high: q.highLabel },
+        averageScale: answers.length ? Math.round((points / answers.length) * 100) / 100 : null,
+        scaleHistogram,
+      };
+    }
+    const picks = (a: MockAttribute): string[] =>
+      q.kind === "multi_choice" ? (JSON.parse(a.valueText) as string[]) : [a.valueText];
+    const options = q.options ?? [];
+    return {
+      ...common,
+      kind: q.kind,
+      options,
+      optionCounts: options.map((option) => {
+        const count = answers.filter((a) => picks(a).includes(option)).length;
+        const percent = answers.length ? Math.round((count / answers.length) * 1000) / 10 : 0;
+        return { option, count, percent };
+      }),
+      ...(q.kind === "profile_attribute" ? { displayOnReviewCard: q.displayOnReviewCard } : {}),
+    };
+  });
 }
 
 function aiSummary(
@@ -619,40 +720,20 @@ function qa(
     state: "published",
     body,
     authorDisplayName: author,
-    createdAt: at(11, 5),
+    submittedAt: at(11, 5),
+    publishedAt: at(11, 6),
     answers: answers.map((a) => ({ authorKind: a.kind, authorDisplayName: a.by, body: a.text })),
   };
 }
 
-function customQuestions(topic: string, options: readonly string[]) {
-  return [
-    {
-      id: `cq-${topic}-select`,
-      label: "Which option did you choose?",
-      type: "select",
-      required: false,
-      options,
-    },
-    {
-      id: `cq-${topic}-scale`,
-      label: "How likely are you to recommend it?",
-      type: "scale",
-      required: true,
-      options: [],
-    },
-    {
-      id: `cq-${topic}-text`,
-      label: "What did you use it for?",
-      type: "text",
-      required: false,
-      options: [],
-    },
-  ];
-}
+const byProduct = <T>(make: (key: ProductKey) => T): Record<string, T> =>
+  Object.fromEntries(
+    (Object.keys(DEMO_PRODUCTS) as ProductKey[]).map((key) => [DEMO_PRODUCTS[key].id, make(key)]),
+  );
 
 export const DEMO_FIXTURES: MockFixtures = {
   publicKey: PUBLIC_KEY,
-  reviews: [...ALL_PRODUCT_REVIEWS, ...storeReviews],
+  reviews: [...serumReviews, ...hoodieReviews, ...candleReviews, ...storeReviews],
   questions: {
     [DEMO_PRODUCTS.serum.id]: [
       qa("q-serum-1", "Is it safe to use with retinol?", "Ines", [
@@ -696,17 +777,8 @@ export const DEMO_FIXTURES: MockFixtures = {
       qa("q-candle-2", "What is the burn time?", "Alex", []),
     ],
   },
-  attributes: {
-    [DEMO_PRODUCTS.serum.id]: [attributeSummary(serumReviews, "skin_type", "Skin type", false)],
-    [DEMO_PRODUCTS.hoodie.id]: [
-      attributeSummary(hoodieReviews, "comfort", "Comfort", true),
-      attributeSummary(hoodieReviews, "size_ordered", "Size ordered", false),
-    ],
-    [DEMO_PRODUCTS.candle.id]: [
-      attributeSummary(candleReviews, "scent_strength", "Scent strength", true),
-      attributeSummary(candleReviews, "room_size", "Room size", false),
-    ],
-  },
+  attributeRollups: byProduct(rollups),
+  customQuestions: byProduct((key) => QUESTIONS[key]),
   aiSummaries: {
     [DEMO_PRODUCTS.serum.id]: aiSummary(
       serumReviews,
@@ -735,15 +807,6 @@ export const DEMO_FIXTURES: MockFixtures = {
       groupKeys: ["dewdrop-serum-family"],
       includesCrossStoreShares: true,
     },
-  },
-  customQuestions: {
-    [DEMO_PRODUCTS.serum.id]: customQuestions("serum", ["Dry", "Oily", "Combination", "Sensitive"]),
-    [DEMO_PRODUCTS.hoodie.id]: customQuestions("hoodie", ["S", "M", "L", "XL"]),
-    [DEMO_PRODUCTS.candle.id]: customQuestions("candle", [
-      "Small room",
-      "Medium room",
-      "Large room",
-    ]),
   },
   extraRatings: Object.fromEntries(
     DEMO_GRID_IDS.map((id, i) => [

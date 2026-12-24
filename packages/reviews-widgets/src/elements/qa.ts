@@ -16,6 +16,9 @@ export const QA_CSS = `
 .ar-ask{display:grid;gap:.9rem;padding:1rem;border:1px solid var(--_border);border-radius:var(--_radius)}
 `;
 
+/** The API refuses a shorter question (src/domain/qa-and-ai.ts). */
+const MIN_QUESTION_LENGTH = 8;
+
 export interface QaContext {
   readonly api: ReviewsApi;
   readonly productId: string;
@@ -44,7 +47,7 @@ export function buildQa(ctx: QaContext): HTMLElement {
             "p",
             { class: "ar-muted" },
             `Asked by ${q.authorDisplayName?.trim() || "Anonymous"}`,
-            q.createdAt && formatDate(q.createdAt) ? ` on ${formatDate(q.createdAt)}` : "",
+            q.submittedAt && formatDate(q.submittedAt) ? ` on ${formatDate(q.submittedAt)}` : "",
           ),
           q.answers.length
             ? q.answers.map((a) =>
@@ -128,9 +131,19 @@ export function buildQa(ctx: QaContext): HTMLElement {
       void submit();
     });
 
+    let sending = false;
     async function submit() {
+      if (sending) return;
+      const asked = question.value.trim();
       const checks: [Field, string | null][] = [
-        [questionField, question.value.trim() ? null : "Write your question."],
+        [
+          questionField,
+          !asked
+            ? "Write your question."
+            : asked.length < MIN_QUESTION_LENGTH
+              ? `Your question needs at least ${MIN_QUESTION_LENGTH} characters.`
+              : null,
+        ],
         [
           emailField,
           !email.value.trim() || isEmail(email.value.trim())
@@ -144,17 +157,18 @@ export function buildQa(ctx: QaContext): HTMLElement {
         if (message && !first) first = f;
       }
       if (first) return focusFirst(first.control);
-      send.disabled = true;
+      // Lock before the first await, so a second click or Enter cannot send it twice.
+      sending = send.disabled = true;
       alert.replaceChildren();
       try {
         await ctx.api.askQuestion(ctx.productId, {
-          body: question.value.trim(),
+          body: asked,
           authorDisplayName: name.value.trim(),
           email: email.value.trim(),
           website: trap.input.value,
         });
       } catch {
-        send.disabled = false;
+        sending = send.disabled = false;
         alert.replaceChildren(
           h(
             "p",

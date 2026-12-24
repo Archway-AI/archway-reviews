@@ -452,8 +452,11 @@ function themeAttrs(theme: WidgetTheme): string {
   return ` data-layout="${theme.layout}" data-star-style="${theme.starStyle}" data-color-scheme="${theme.colorScheme}"${style ? ` style="${escapeHtml(style)}"` : ""}`;
 }
 
-/** Stylesheet for widgets rendered by this package. It reads only the `--ar-*` vars. */
-export const REVIEWS_WIDGET_THEME_CSS = [
+/**
+ * Stylesheet for widgets rendered by this package. It reads only the `--ar-*` vars.
+ * `@__PURE__` lets the storefront bundle, which never renders SSR markup, drop it.
+ */
+export const REVIEWS_WIDGET_THEME_CSS = /* @__PURE__ */ [
   ".archway-reviews-widget{display:grid;gap:1rem;padding:1rem;font-family:var(--ar-font,inherit);color:var(--ar-fg,#111827);background:var(--ar-bg,#FFFFFF);border-radius:var(--ar-radius,8px)}",
   ".archway-reviews-widget .archway-reviews-list{display:grid;gap:1rem}",
   '.archway-reviews-widget[data-layout="grid"] .archway-reviews-list,.archway-reviews-widget[data-layout="cards"] .archway-reviews-list{grid-template-columns:repeat(auto-fill,minmax(16rem,1fr))}',

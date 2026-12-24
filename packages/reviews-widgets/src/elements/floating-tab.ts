@@ -1,6 +1,6 @@
 // <archway-floating-tab>: a side-docked tab ("★ 4.9 Reviews") that opens a slide-over drawer with
-// the summary and compact review cards. Esc, the close button and the overlay close it, Tab stays
-// inside, and focus returns to the tab.
+// the summary, the rating histogram and compact review cards. Esc, the close button and the
+// overlay close it, Tab stays inside, and focus returns to the tab.
 
 import { ArchwayElement, starShape } from "./base.ts";
 import { CARD_CSS, moreButton, reviewCard } from "./card.ts";
@@ -11,8 +11,8 @@ import {
   cardActions,
   loadPage,
   once,
+  ratingHead,
   resolveScope,
-  summaryBlock,
 } from "./all-reviews.ts";
 import type { ReviewsApi } from "./api.ts";
 import type { ArchwayMediaLightbox } from "./lightbox.ts";
@@ -47,20 +47,20 @@ export class ArchwayFloatingTab extends ArchwayElement {
   static readonly observedAttributes = ["position", "product-id", "label"];
   protected readonly css = CARD_CSS + SUMMARY_CSS + CSS;
 
-  private run = 0;
-  private page: ReviewPage | null = null;
-  private reviews: Review[] = [];
-  private cursor: string | null = null;
-  private opened = false;
-  private failed = false;
-  private tab: HTMLButtonElement | null = null;
-  private list: HTMLElement | null = null;
-  private more: HTMLButtonElement | null = null;
-  private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
-  override readonly reload = once(() => void this.load());
+  #run = 0;
+  #page: ReviewPage | null = null;
+  #reviews: Review[] = [];
+  #cursor: string | null = null;
+  #opened = false;
+  #failed = false;
+  #tab: HTMLButtonElement | null = null;
+  #list: HTMLElement | null = null;
+  #more: HTMLButtonElement | null = null;
+  readonly #onKey = (event: KeyboardEvent) => this.#handleKey(event);
+  override readonly reload = once(() => void this.#load());
 
   get isOpen(): boolean {
-    return this.opened;
+    return this.#opened;
   }
 
   connectedCallback(): void {
@@ -68,89 +68,91 @@ export class ArchwayFloatingTab extends ArchwayElement {
   }
 
   disconnectedCallback(): void {
-    this.ownerDocument.removeEventListener("keydown", this.onKey);
-    this.opened = false;
+    this.ownerDocument.removeEventListener("keydown", this.#onKey);
+    this.#opened = false;
   }
 
   attributeChangedCallback(name: string): void {
     if (!this.isConnected) return;
-    if (name === "product-id" || !this.page) this.reload();
-    else this.render();
+    if (name === "product-id" || !this.#page) this.reload();
+    else this.#render();
   }
 
   show(): void {
-    if (this.opened || this.failed) return;
-    this.opened = true;
-    this.ownerDocument.addEventListener("keydown", this.onKey);
-    this.render();
+    if (this.#opened || this.#failed) return;
+    this.#opened = true;
+    this.ownerDocument.addEventListener("keydown", this.#onKey);
+    this.#render();
     this.root.querySelector<HTMLElement>(".ar-close")?.focus();
   }
 
   close(): void {
-    if (!this.opened) return;
-    this.opened = false;
-    this.ownerDocument.removeEventListener("keydown", this.onKey);
-    this.render();
-    this.tab?.focus();
+    if (!this.#opened) return;
+    this.#opened = false;
+    this.ownerDocument.removeEventListener("keydown", this.#onKey);
+    this.#render();
+    this.#tab?.focus();
   }
 
-  private async load(): Promise<void> {
-    const run = ++this.run;
+  #fetchPage(api: ReviewsApi, cursor: string | null): Promise<ReviewPage> {
+    return loadPage(api, resolveScope(this), this.getAttribute("product-id"), {
+      query: DEFAULT_QUERY,
+      limit: PAGE,
+      cursor,
+    });
+  }
+
+  async #load(): Promise<void> {
+    const run = ++this.#run;
     const api = this.api;
-    this.page = null;
-    this.reviews = [];
-    this.cursor = null;
-    this.failed = false;
-    if (this.opened) this.close();
+    this.#page = null;
+    this.#reviews = [];
+    this.#cursor = null;
+    this.#failed = false;
+    if (this.#opened) this.close();
     if (!api) {
       this.mount(h("slot"));
       return;
     }
-    this.render();
+    this.#render();
     try {
-      const page = await loadPage(api, resolveScope(this), this.getAttribute("product-id"), {
-        query: DEFAULT_QUERY,
-        limit: PAGE,
-      });
-      if (run !== this.run) return;
-      this.page = page;
-      this.reviews = [...page.reviews];
-      this.cursor = page.nextCursor;
-      this.render();
-      if (this.opened) this.root.querySelector<HTMLElement>(".ar-close")?.focus();
+      const page = await this.#fetchPage(api, null);
+      if (run !== this.#run) return;
+      this.#page = page;
+      this.#reviews = [...page.reviews];
+      this.#cursor = page.nextCursor;
+      this.#render();
+      if (this.#opened) this.root.querySelector<HTMLElement>(".ar-close")?.focus();
     } catch {
-      if (run !== this.run) return;
-      this.failed = true;
-      if (this.opened) this.close();
+      if (run !== this.#run) return;
+      this.#failed = true;
+      if (this.#opened) this.close();
       this.mount(h("slot"));
     }
   }
 
-  private async loadMore(): Promise<void> {
-    const { more, cursor } = this;
+  async #loadMore(): Promise<void> {
+    const more = this.#more;
+    const cursor = this.#cursor;
     const api = this.api;
     if (!more || !cursor || !api) return;
-    const run = ++this.run;
+    const run = ++this.#run;
     more.disabled = true;
     try {
-      const page = await loadPage(api, resolveScope(this), this.getAttribute("product-id"), {
-        query: DEFAULT_QUERY,
-        limit: PAGE,
-        cursor,
-      });
-      if (run !== this.run) return;
-      const before = this.reviews.length;
-      this.reviews = appendNew(this.reviews, page.reviews);
-      this.cursor = page.nextCursor;
-      this.list?.append(...this.reviews.slice(before).map((r) => this.card(api, page, r)));
-      more.hidden = this.cursor === null;
+      const page = await this.#fetchPage(api, cursor);
+      if (run !== this.#run) return;
+      const before = this.#reviews.length;
+      this.#reviews = appendNew(this.#reviews, page.reviews);
+      this.#cursor = page.nextCursor;
+      this.#list?.append(...this.#reviews.slice(before).map((r) => this.#card(api, page, r)));
+      more.hidden = this.#cursor === null;
       more.disabled = false;
     } catch {
-      if (run === this.run) more.disabled = false;
+      if (run === this.#run) more.disabled = false;
     }
   }
 
-  private card(api: ReviewsApi, page: ReviewPage, review: Review) {
+  #card(api: ReviewsApi, page: ReviewPage, review: Review) {
     const shape = starShape(this);
     return reviewCard(review, {
       showVerified: page.config.showVerifiedBadge,
@@ -158,18 +160,18 @@ export class ArchwayFloatingTab extends ArchwayElement {
       shape,
       compact: true,
       showProduct: resolveScope(this) !== "product",
-      actions: cardActions(api, () => this.reviews, page.config, shape, { vote: true }),
+      actions: cardActions(api, () => this.#reviews, page.config, shape, { vote: true }),
     });
   }
 
-  private render(): void {
-    const { page } = this;
+  #render(): void {
+    const page = this.#page;
     const api = this.api;
     if (!api) return;
     const side = this.getAttribute("position") === "left" ? "left" : "right";
     const label = this.getAttribute("label")?.trim() || "Reviews";
     const average = page?.summary.average ?? null;
-    this.tab = h(
+    this.#tab = h(
       "button",
       {
         type: "button",
@@ -177,7 +179,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
         part: "tab",
         "data-side": side,
         "aria-haspopup": "dialog",
-        "aria-expanded": String(this.opened),
+        "aria-expanded": String(this.#opened),
         ...(page && average !== null
           ? {
               "aria-label": `${label}: ${average.toFixed(1)} out of 5 stars, ${plural(page.summary.count, "review", "reviews")}`,
@@ -187,18 +189,22 @@ export class ArchwayFloatingTab extends ArchwayElement {
       },
       `${average === null ? "" : `★ ${average.toFixed(1)} `}${label}`,
     );
-    this.mount(this.tab, this.opened ? this.drawer(api, side, label) : null);
+    this.mount(this.#tab, this.#opened ? this.#drawer(api, side, label) : null);
   }
 
-  private drawer(api: ReviewsApi, side: string, label: string) {
-    const { page } = this;
-    this.more = moreButton("Show more reviews", this.cursor === null, () => void this.loadMore());
-    this.list = h(
+  #drawer(api: ReviewsApi, side: string, label: string) {
+    const page = this.#page;
+    this.#more = moreButton(
+      "Show more reviews",
+      this.#cursor === null,
+      () => void this.#loadMore(),
+    );
+    this.#list = h(
       "div",
       { class: "ar-dlist", part: "list" },
       page
-        ? this.reviews.length
-          ? this.reviews.map((r) => this.card(api, page, r))
+        ? this.#reviews.length
+          ? this.#reviews.map((r) => this.#card(api, page, r))
           : h("p", { class: "ar-empty" }, "No reviews yet.")
         : h("div", { class: "ar-skeleton" }),
     );
@@ -240,16 +246,16 @@ export class ArchwayFloatingTab extends ArchwayElement {
         h(
           "div",
           { class: "ar-dbody" },
-          page ? summaryBlock(page.summary, starShape(this)) : null,
-          this.list,
-          h("div", { class: "ar-more" }, this.more),
+          page ? ratingHead(page.summary, starShape(this)) : null,
+          this.#list,
+          h("div", { class: "ar-more" }, this.#more),
         ),
       ),
     );
   }
 
-  private handleKey(event: KeyboardEvent): void {
-    if (!this.opened) return;
+  #handleKey(event: KeyboardEvent): void {
+    if (!this.#opened) return;
     // The media lightbox handles its own keys while it is open on top of the drawer.
     const box = this.ownerDocument.querySelector<ArchwayMediaLightbox>("archway-media-lightbox");
     if (box?.isOpen) return;
@@ -261,7 +267,7 @@ export class ArchwayFloatingTab extends ArchwayElement {
         ...this.root.querySelectorAll<HTMLElement>(
           "button, a[href], select, [tabindex]:not([tabindex='-1'])",
         ),
-      ].filter((el) => !el.hasAttribute("disabled") && !el.closest("[hidden]") && el !== this.tab);
+      ].filter((el) => !el.hasAttribute("disabled") && !el.closest("[hidden]") && el !== this.#tab);
       wrapTab(event, focusable, this.root.activeElement);
     }
   }

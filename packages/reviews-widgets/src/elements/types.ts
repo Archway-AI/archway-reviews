@@ -1,7 +1,7 @@
 // Data shapes shared by every storefront element. The API client parses responses into these
 // types at the network boundary, so element code trusts them.
 
-import type { WidgetAiSummary, WidgetAttributeSummary, WidgetFaqItem } from "../index.ts";
+import type { WidgetAiSummary, WidgetFaqItem } from "../index.ts";
 
 export type Star = 1 | 2 | 3 | 4 | 5;
 export const STARS: readonly Star[] = [5, 4, 3, 2, 1];
@@ -90,8 +90,8 @@ export interface Review {
   readonly media: readonly ReviewMedia[];
   /** Reviewer profile answers, for example `Skin type: Dry`. */
   readonly reviewerAttributes: readonly { readonly label: string; readonly value: string }[];
-  readonly helpfulCount: number;
-  readonly unhelpfulCount: number;
+  readonly helpfulYesCount: number;
+  readonly helpfulNoCount: number;
 }
 
 /** Merchant display toggles from the public page. Insider and incentive labels ignore them. */
@@ -112,18 +112,37 @@ export const DEFAULT_DISPLAY: DisplayConfig = {
 export interface ReviewPage {
   readonly reviews: readonly Review[];
   readonly summary: RatingSummary;
+  /** How many reviews the query's filters keep. Null when the API does not say. */
+  readonly filteredCount: number | null;
   readonly nextCursor: string | null;
   readonly config: DisplayConfig;
 }
 
 export type AiSummary = WidgetAiSummary;
-export type AttributeSummary = WidgetAttributeSummary;
+
+/** One buyer attribute rolled up over a product's published reviews. */
+export interface AttributeSummary {
+  readonly attributeKey: string;
+  readonly label: string;
+  /** Reviews that answered. Shares are of this, so multi-choice shares can add up past 100%. */
+  readonly totalResponses: number;
+  readonly averageScale: number | null;
+  /** `value` is the stored answer text, so it is also the `attributeValue` filter. */
+  readonly valueCounts: readonly { readonly value: string; readonly count: number }[];
+  /** False for multi-choice: its stored text joins several options, so one option cannot filter. */
+  readonly filterable: boolean;
+}
+
+/** The stored answer text for scale values 1 to 5, as the API writes it. */
+export function scaleTexts(low: string, mid: string, high: string): string[] {
+  return [low, `${low} – ${mid}`, mid, `${mid} – ${high}`, high];
+}
 
 export interface Question {
   readonly id: string;
   readonly body: string;
   readonly authorDisplayName: string | null;
-  readonly createdAt: string | null;
+  readonly submittedAt: string | null;
   readonly answers: readonly {
     /** `shopper` is any answer the API did not mark as the store or a verified buyer. */
     readonly authorKind: "merchant" | "verified_buyer" | "shopper";
@@ -148,15 +167,33 @@ export interface GroupRollup {
   readonly includesCrossStoreShares: boolean;
 }
 
-export type CustomQuestionType = "text" | "textarea" | "select" | "radio" | "scale";
-
-export interface CustomQuestion {
-  readonly id: string;
+interface QuestionBase {
+  readonly attributeKey: string;
   readonly label: string;
-  readonly type: CustomQuestionType;
+  readonly helpText: string | null;
   readonly required: boolean;
-  readonly options: readonly string[];
 }
+
+/** A merchant custom question (W1-C `PublicQuestion`). The kind decides the control and the answer type. */
+export type CustomQuestion =
+  | (QuestionBase & {
+      readonly kind: "scale_1_5";
+      readonly lowLabel: string;
+      readonly midLabel: string;
+      readonly highLabel: string;
+    })
+  | (QuestionBase & {
+      readonly kind: "single_choice" | "profile_attribute";
+      readonly options: readonly string[];
+    })
+  | (QuestionBase & {
+      readonly kind: "multi_choice";
+      readonly options: readonly string[];
+      readonly maxSelections: number;
+    });
+
+/** A scale answer is 1 to 5, a single choice is the option, a multi choice is the options. */
+export type CustomAnswer = string | number | string[];
 
 export interface ReviewSubmission {
   readonly productId: string;
@@ -165,23 +202,26 @@ export interface ReviewSubmission {
   readonly body: string;
   readonly authorDisplayName: string;
   readonly email: string;
-  readonly answers: readonly { readonly questionId: string; readonly value: string }[];
+  /** Keyed by `attributeKey`. Unanswered questions are left out. */
+  readonly customAnswers: Readonly<Record<string, CustomAnswer>>;
   /** Honeypot. Real shoppers never see or fill it. */
   readonly website: string;
 }
 
 export interface QuestionSubmission {
   readonly body: string;
+  /** Blank means "not given": the client leaves it out of the request. */
   readonly authorDisplayName: string;
   readonly email: string;
   readonly website: string;
 }
 
-export type VoteDirection = "up" | "down";
+export type HelpfulVote = "yes" | "no";
 
+/** The review's counts after a vote. The response's `yourVote` echoes the request, so it is not kept. */
 export interface VoteCounts {
-  readonly helpfulCount: number;
-  readonly unhelpfulCount: number;
+  readonly helpfulYesCount: number;
+  readonly helpfulNoCount: number;
 }
 
 /** One photo or video with the review it came from. The lightbox and gallery work on these. */

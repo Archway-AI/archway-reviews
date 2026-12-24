@@ -123,7 +123,7 @@ export abstract class ArchwayElement extends HTMLElement {
   protected abstract readonly css: string;
 
   protected readonly root: ShadowRoot;
-  private apiCache: { key: string; api: ReviewsApi } | null = null;
+  #apiCache: { key: string; api: ReviewsApi } | null = null;
 
   constructor() {
     super();
@@ -148,14 +148,14 @@ export abstract class ArchwayElement extends HTMLElement {
       CANONICAL_API_ORIGIN;
     if (!publicKey) return null;
     const key = `${apiOrigin}\n${publicKey}`;
-    if (this.apiCache?.key !== key) {
+    if (this.#apiCache?.key !== key) {
       const fetchImpl = defaults.fetchImpl;
-      this.apiCache = {
+      this.#apiCache = {
         key,
         api: createApi({ apiOrigin, publicKey, ...(fetchImpl ? { fetchImpl } : {}) }),
       };
     }
-    return this.apiCache.api;
+    return this.#apiCache.api;
   }
 
   /** Replaces the shadow content, keeping the stylesheet first. */

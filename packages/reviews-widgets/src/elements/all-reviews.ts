@@ -1,6 +1,7 @@
-// <archway-all-reviews>: the "Happy customers" page. Overall rating, a display-only histogram,
+// <archway-all-reviews>: the "Customer reviews" page. Overall rating, a display-only histogram,
 // a photo filter, a sort select and a list that "Show more reviews" appends to. This file also
-// holds the small helpers the other list widgets share (scope, page loading, card actions).
+// holds the small helpers the other list widgets share (scope, page loading, card actions, the
+// rating head).
 
 import type { ListOptions, ReviewsApi } from "./api.ts";
 import { ArchwayElement, intAttr, starShape } from "./base.ts";
@@ -14,6 +15,7 @@ import {
   STARS,
   mediaItems,
   type DisplayConfig,
+  type HelpfulVote,
   type Histogram,
   type RatingSummary,
   type Review,
@@ -21,6 +23,7 @@ import {
   type ReviewQuery,
   type Scope,
   type Sort,
+  type Star,
   type StarShape,
 } from "./types.ts";
 
@@ -85,44 +88,107 @@ export function cardActions(
       const at = items.findIndex((i) => i.review.id === review.id && i.media.id === id);
       openLightbox(items, Math.max(0, at), { showVerified: config.showVerifiedBadge, shape });
     },
-    ...(wire.vote ? { vote: (r: Review, d: "up" | "down") => api.vote(r.id, d) } : {}),
+    ...(wire.vote ? { vote: (r: Review, v: HelpfulVote) => api.vote(r.id, v) } : {}),
     ...(wire.report ? { report: (r: Review, reason: string) => api.report(r.id, reason) } : {}),
   };
 }
 
 export const SUMMARY_CSS = `
+.ar-head{display:grid;grid-template-columns:auto minmax(0,1fr);gap:1.25rem 2.5rem;align-items:center;padding:1.25rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
 .ar-sum{display:flex;align-items:center;gap:.75rem}
 .ar-avg{font-size:2.5rem;font-weight:700;line-height:1}
 .ar-sum-meta{display:grid;gap:.15rem}
+.ar-hist{display:grid;gap:.35rem;margin:0;padding:0;list-style:none}
+.ar-hrow{display:grid;grid-template-columns:4.5rem minmax(0,1fr) 2.5rem;gap:.6rem;align-items:center;font-size:.85rem}
+.ar-bar{height:8px;border-radius:99px;background:var(--_surface);overflow:hidden}
+.ar-bar>span{display:block;height:100%;background:var(--_star)}
+@media (max-width:600px){.ar-head{grid-template-columns:minmax(0,1fr);padding:1rem}}
 `;
 
-/** Average, stars and review count. */
-export function summaryBlock(summary: RatingSummary, shape: StarShape): HTMLElement {
+/** A bar track filled to `pct` percent. */
+export function bar(pct: number): HTMLSpanElement {
+  const fill = h("span");
+  fill.style.width = `${pct}%`;
+  return h("span", { class: "ar-bar", "aria-hidden": "true" }, fill);
+}
+
+/** Makes the histogram rows buttons that filter the list by one rating. */
+export interface RatingFilter {
+  readonly rating: Star | null;
+  pick(n: Star): void;
+}
+
+/**
+ * The rating head: average, stars and count beside the histogram, all from `summary`. The
+ * histogram is display-only, filters when `filter` is given, and is left out when it is `false`.
+ */
+export function ratingHead(
+  summary: RatingSummary,
+  shape: StarShape,
+  filter?: RatingFilter | false,
+): HTMLElement {
   return h(
     "div",
-    { class: "ar-sum", part: "summary" },
+    { class: "ar-head" },
     h(
-      "span",
-      { class: "ar-avg ar-num" },
-      summary.average === null ? "–" : summary.average.toFixed(1),
+      "div",
+      { class: "ar-sum", part: "summary" },
+      h(
+        "span",
+        { class: "ar-avg ar-num" },
+        summary.average === null ? "–" : summary.average.toFixed(1),
+      ),
+      h(
+        "span",
+        { class: "ar-sum-meta" },
+        stars(summary.average, { size: 20, shape }),
+        h("span", { class: "ar-muted" }, `Based on ${plural(summary.count, "review", "reviews")}`),
+        summary.verifiedCount === undefined
+          ? null
+          : h(
+              "span",
+              { class: "ar-muted" },
+              plural(summary.verifiedCount, "verified buyer", "verified buyers"),
+            ),
+      ),
     ),
-    h(
-      "span",
-      { class: "ar-sum-meta" },
-      stars(summary.average, { size: 20, shape }),
-      h("span", { class: "ar-muted" }, plural(summary.count, "review", "reviews")),
-    ),
+    filter === false
+      ? null
+      : h(
+          filter ? "div" : "ul",
+          {
+            class: "ar-hist",
+            part: "histogram",
+            ...(filter
+              ? { role: "group", "aria-label": "Filter by rating" }
+              : { "aria-label": "Rating breakdown" }),
+          },
+          STARS.map((n) => {
+            const count = summary.histogram[String(n) as keyof Histogram];
+            return h(
+              filter ? "button" : "li",
+              filter
+                ? {
+                    type: "button",
+                    class: "ar-hrow",
+                    "aria-pressed": String(filter.rating === n),
+                    "aria-label": `${n} star reviews: ${count}`,
+                    "data-k": `h${n}`,
+                    onClick: () => filter.pick(n),
+                  }
+                : { class: "ar-hrow" },
+              h("span", { class: "ar-num" }, `${n} ${n === 1 ? "star" : "stars"}`),
+              bar(summary.count ? (count / summary.count) * 100 : 0),
+              h("span", { class: "ar-num ar-muted" }, count),
+            );
+          }),
+        ),
   );
 }
 
 const CSS = `
 .ar-all{display:grid;gap:1rem}
 .ar-h{margin:0;font-size:1.5rem}
-.ar-head{display:grid;grid-template-columns:auto minmax(0,1fr);gap:1.25rem 2.5rem;align-items:center;padding:1.25rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
-.ar-hist{display:grid;gap:.35rem;margin:0;padding:0;list-style:none}
-.ar-hrow{display:grid;grid-template-columns:4.5rem minmax(0,1fr) 2.5rem;gap:.6rem;align-items:center;font-size:.85rem}
-.ar-bar{height:8px;border-radius:99px;background:var(--_surface);overflow:hidden}
-.ar-bar-fill{display:block;height:100%;background:var(--_star)}
 .ar-filters{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center;justify-content:space-between}
 .ar-chip{min-height:36px;padding:.3rem .9rem;border:1px solid var(--_border);border-radius:999px;background:var(--_bg)}
 .ar-chip[aria-pressed=true]{background:var(--_accent);border-color:var(--_accent);color:var(--_accent-text)}
@@ -130,7 +196,7 @@ const CSS = `
 .ar-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr));gap:.75rem}
 .ar-list>.ar-empty,.ar-list>.ar-error{grid-column:1/-1}
 .ar-more{display:flex;justify-content:center}
-@media (max-width:600px){.ar-head{grid-template-columns:minmax(0,1fr);padding:1rem}.ar-h{font-size:1.25rem}}
+@media (max-width:600px){.ar-h{font-size:1.25rem}}
 `;
 
 interface Shell {
@@ -143,15 +209,15 @@ export class ArchwayAllReviews extends ArchwayElement {
   static readonly observedAttributes = ["page-size", "heading", "scope", "product-id"];
   protected readonly css = CARD_CSS + SUMMARY_CSS + CSS;
 
-  private run = 0;
-  private query: ReviewQuery = DEFAULT_QUERY;
-  private reviews: Review[] = [];
-  private cursor: string | null = null;
-  private config: DisplayConfig = DEFAULT_DISPLAY;
-  private shell: Shell | null = null;
+  #run = 0;
+  #query: ReviewQuery = DEFAULT_QUERY;
+  #reviews: Review[] = [];
+  #cursor: string | null = null;
+  #config: DisplayConfig = DEFAULT_DISPLAY;
+  #shell: Shell | null = null;
   override readonly reload = once(() => {
-    this.query = DEFAULT_QUERY;
-    void this.load("init");
+    this.#query = DEFAULT_QUERY;
+    void this.#load("init");
   });
 
   connectedCallback(): void {
@@ -162,71 +228,71 @@ export class ArchwayAllReviews extends ArchwayElement {
     if (this.isConnected) this.reload();
   }
 
-  private async load(mode: "init" | "query" | "more"): Promise<void> {
+  async #load(mode: "init" | "query" | "more"): Promise<void> {
     const api = this.api;
-    const run = ++this.run;
+    const run = ++this.#run;
     if (mode === "init") {
-      this.shell = null;
+      this.#shell = null;
       this.mount(h("slot"));
     }
     if (!api) return;
     if (mode === "query") {
-      this.reviews = [];
-      this.cursor = null;
-      this.skeleton();
-    } else if (mode === "more" && this.shell) {
-      this.shell.more.disabled = true;
+      this.#reviews = [];
+      this.#cursor = null;
+      this.#skeleton();
+    } else if (mode === "more" && this.#shell) {
+      this.#shell.more.disabled = true;
     }
     try {
       const page = await loadPage(api, resolveScope(this), this.getAttribute("product-id"), {
-        query: this.query,
+        query: this.#query,
         limit: intAttr(this, "page-size", 10, 1, 50),
-        cursor: mode === "more" ? this.cursor : null,
+        cursor: mode === "more" ? this.#cursor : null,
       });
-      if (run !== this.run) return;
-      this.config = page.config;
-      this.cursor = page.nextCursor;
-      const prior = mode === "more" ? this.reviews : [];
-      this.reviews = appendNew(prior, page.reviews);
-      if (mode === "init") this.build(page.summary);
-      this.paint(api, this.reviews.slice(prior.length), mode !== "more");
+      if (run !== this.#run) return;
+      this.#config = page.config;
+      this.#cursor = page.nextCursor;
+      const prior = mode === "more" ? this.#reviews : [];
+      this.#reviews = appendNew(prior, page.reviews);
+      if (mode === "init") this.#build(page.summary);
+      this.#paint(api, this.#reviews.slice(prior.length), mode !== "more");
     } catch {
-      if (run !== this.run) return;
-      if (mode === "init" || !this.shell) {
+      if (run !== this.#run) return;
+      if (mode === "init" || !this.#shell) {
         this.mount(h("slot"));
         return;
       }
-      this.shell.more.disabled = false;
-      const note = retryNotice("Could not load reviews.", () => void this.load(mode));
-      if (mode === "query") this.shell.list.replaceChildren(note);
-      else this.shell.list.append(note);
+      this.#shell.more.disabled = false;
+      const note = retryNotice("Could not load reviews.", () => void this.#load(mode));
+      if (mode === "query") this.#shell.list.replaceChildren(note);
+      else this.#shell.list.append(note);
     }
   }
 
-  private requery(next: ReviewQuery): void {
-    this.query = next;
-    void this.load("query");
+  #requery(next: ReviewQuery): void {
+    this.#query = next;
+    void this.#load("query");
   }
 
-  private skeleton(): void {
-    if (!this.shell) return;
-    this.shell.list.replaceChildren(...[0, 1, 2].map(() => h("div", { class: "ar-skeleton" })));
-    this.shell.more.hidden = true;
+  #skeleton(): void {
+    if (!this.#shell) return;
+    this.#shell.list.replaceChildren(...[0, 1, 2].map(() => h("div", { class: "ar-skeleton" })));
+    this.#shell.more.hidden = true;
   }
 
-  private paint(api: ReviewsApi, fresh: readonly Review[], replace: boolean): void {
-    const shell = this.shell;
+  #paint(api: ReviewsApi, fresh: readonly Review[], replace: boolean): void {
+    const shell = this.#shell;
     if (!shell) return;
     const scope = resolveScope(this);
     const shape = starShape(this);
-    const actions = cardActions(api, () => this.reviews, this.config, shape, {
+    const actions = cardActions(api, () => this.#reviews, this.#config, shape, {
       vote: true,
       report: true,
     });
     const cards = fresh.map((review) =>
       reviewCard(review, {
-        showVerified: this.config.showVerifiedBadge,
-        showMedia: this.config.showPhotos,
+        showVerified: this.#config.showVerifiedBadge,
+        showMedia: this.#config.showPhotos,
         shape,
         showProduct: scope !== "product",
         actions,
@@ -240,16 +306,16 @@ export class ArchwayAllReviews extends ArchwayElement {
     } else {
       shell.list.append(...cards);
     }
-    shell.more.hidden = this.cursor === null;
+    shell.more.hidden = this.#cursor === null;
     shell.more.disabled = false;
     shell.status.textContent = cards.length
       ? `${plural(cards.length, "review", "reviews")} loaded.`
       : "";
   }
 
-  private build(summary: RatingSummary): void {
+  #build(summary: RatingSummary): void {
     const shape = starShape(this);
-    const heading = this.getAttribute("heading")?.trim() || "Happy customers";
+    const heading = this.getAttribute("heading")?.trim() || "Customer reviews";
     const chip = h(
       "button",
       {
@@ -258,9 +324,9 @@ export class ArchwayAllReviews extends ArchwayElement {
         part: "chip",
         "aria-pressed": "false",
         onClick: () => {
-          const on = !this.query.withMedia;
+          const on = !this.#query.withMedia;
           chip.setAttribute("aria-pressed", String(on));
-          this.requery({ ...this.query, withMedia: on });
+          this.#requery({ ...this.#query, withMedia: on });
         },
       },
       "With photos & video",
@@ -271,36 +337,20 @@ export class ArchwayAllReviews extends ArchwayElement {
         class: "ar-sort",
         part: "sort",
         "aria-label": "Sort reviews",
-        onChange: () => this.requery({ ...this.query, sort: select.value as Sort }),
+        onChange: () => this.#requery({ ...this.#query, sort: select.value as Sort }),
       },
       SORTS.map((s) => h("option", { value: s.value }, s.label)),
     );
-    const histogram = h(
-      "ul",
-      { class: "ar-hist", part: "histogram", "aria-label": "Rating breakdown" },
-      STARS.map((n) => {
-        const count = summary.histogram[String(n) as keyof Histogram];
-        const fill = h("span", { class: "ar-bar-fill" });
-        fill.style.width = `${summary.count ? (count / summary.count) * 100 : 0}%`;
-        return h(
-          "li",
-          { class: "ar-hrow" },
-          h("span", { class: "ar-num" }, `${n} ${n === 1 ? "star" : "stars"}`),
-          h("span", { class: "ar-bar", "aria-hidden": "true" }, fill),
-          h("span", { class: "ar-num ar-muted" }, count),
-        );
-      }),
-    );
     const list = h("div", { class: "ar-list", part: "list" });
-    const more = moreButton("Show more reviews", true, () => void this.load("more"));
+    const more = moreButton("Show more reviews", true, () => void this.#load("more"));
     const status = h("p", { class: "ar-sr", role: "status" });
-    this.shell = { list, more, status };
+    this.#shell = { list, more, status };
     this.mount(
       h(
         "section",
         { class: "ar-all", part: "all-reviews" },
         h("h2", { class: "ar-h" }, heading),
-        h("div", { class: "ar-head" }, summaryBlock(summary, shape), histogram),
+        ratingHead(summary, shape),
         h("div", { class: "ar-filters", part: "filters" }, chip, select),
         list,
         h("div", { class: "ar-more" }, more),

@@ -39,6 +39,18 @@ describe("widgets bundle", () => {
     expect(iife).not.toContain("innerHTML");
   });
 
+  it("leaves server-only CSS and demo-only image URLs out of the storefront script", () => {
+    const iife = text("packages/reviews-widgets/dist/widgets.iife.js");
+    // REVIEWS_WIDGET_THEME_CSS styles SSR markup; the elements never render it.
+    expect(iife).not.toContain(".archway-reviews-widget");
+    // safeUrl's blob: branch exists only in the offline showcase build.
+    expect(iife).not.toContain("blob:");
+    expect(iife).not.toContain("data:image");
+    const showcase = text("examples/widgets-showcase.html");
+    expect(showcase).toContain("blob:");
+    expect(showcase).toContain("createObjectURL");
+  });
+
   it("ships the same script under every storefront name", () => {
     const iife = text("packages/reviews-widgets/dist/widgets.iife.js");
     expect(text("packages/reviews-widgets/dist/archway-reviews.js")).toBe(iife);

@@ -9,18 +9,17 @@ import {
   serializeSafeJsonLd,
   type WidgetReviewItem,
 } from "../index.ts";
-import type { ReviewsApi } from "./api.ts";
+import { searchable, type ReviewsApi } from "./api.ts";
 import { ArchwayElement, boolAttr, starShape } from "./base.ts";
-import { appendNew, cardActions } from "./all-reviews.ts";
+import { SUMMARY_CSS, appendNew, bar, cardActions, ratingHead } from "./all-reviews.ts";
 import { CARD_CSS, mediaThumb, moreButton, retryNotice, reviewCard } from "./card.ts";
-import { h, icon, ICONS, plural, stars } from "./dom.ts";
+import { h, icon, ICONS, plural } from "./dom.ts";
 import { openLightbox } from "./lightbox.ts";
 import { buildQa, QA_CSS } from "./qa.ts";
 import {
   DEFAULT_DISPLAY,
   DEFAULT_QUERY,
   SORTS,
-  STARS,
   mediaItems,
   toQaItem,
   type AiSummary,
@@ -46,6 +45,8 @@ interface HubState {
   reviews: Review[];
   nextCursor: string | null;
   summary: RatingSummary;
+  /** How many reviews the current filters keep, from the last list response. */
+  filteredCount: number | null;
   config: DisplayConfig;
   /** List fetches after the first load. */
   list: "idle" | "loading" | "more" | "error";
@@ -63,6 +64,7 @@ const initial = (): HubState => ({
   reviews: [],
   nextCursor: null,
   summary: { count: 0, average: null, histogram: { "1": 0, "2": 0, "3": 0, "4": 0, "5": 0 } },
+  filteredCount: null,
   config: DEFAULT_DISPLAY,
   list: "idle",
   aiSummary: null,
@@ -81,21 +83,18 @@ const CLEARED = {
 } as const;
 
 const isFiltered = (q: ReviewQuery): boolean =>
-  q.rating !== null || q.withMedia || q.verifiedOnly || q.search.trim() !== "" || !!q.attribute;
+  q.rating !== null || q.withMedia || q.verifiedOnly || q.search !== "" || !!q.attribute;
+
+const SEARCH_HINT = "Enter at least 2 characters to search";
 
 const CSS = `
 .ar-hub{display:grid;gap:1.25rem}
-.ar-sum{display:grid;gap:1rem}
-@media(min-width:720px){.ar-sum{grid-template-columns:minmax(180px,.8fr) 1.4fr;align-items:center}.ar-sum>.ar-pill{grid-column:1/-1}}
-.ar-avg{display:grid;justify-items:start;gap:.2rem}
-.ar-big{font-size:2.6rem;font-weight:700;line-height:1}
-.ar-hist{display:grid;gap:.25rem}
-.ar-hrow,.ar-orow{display:grid;grid-template-columns:2.6rem 1fr 2.4rem;align-items:center;gap:.6rem;min-height:32px;padding:0 .3rem;border:1px solid transparent;border-radius:6px;background:none;text-align:left}
+.ar-hrow,.ar-orow{min-height:32px;padding:0 .3rem;border:1px solid transparent;border-radius:6px;background:none;text-align:left}
 .ar-hrow:hover,.ar-orow:hover{background:var(--_surface)}
 .ar-hrow[aria-pressed=true],.ar-orow[aria-pressed=true]{border-color:var(--_accent);background:var(--_surface)}
-.ar-orow{grid-template-columns:minmax(5rem,9rem) 1fr 2.4rem}
-.ar-bar,.ar-track{position:relative;display:block;height:8px;border-radius:99px;background:var(--_surface);border:1px solid var(--_border);overflow:hidden}
-.ar-bar>span{display:block;height:100%;background:var(--_star)}
+.ar-orow{display:grid;grid-template-columns:minmax(5rem,9rem) 1fr 2.4rem;align-items:center;gap:.6rem}
+.ar-bar,.ar-track{position:relative;display:block;border:1px solid var(--_border)}
+.ar-track{height:8px;border-radius:99px;background:var(--_surface)}
 .ar-orow .ar-bar>span{background:var(--_accent)}
 .ar-pill{display:flex;flex-wrap:wrap;gap:.3rem .8rem;align-items:center;padding:.6rem .9rem;border-radius:var(--_radius);background:var(--_surface);margin:0}
 .ar-card-ai,.ar-attr{display:grid;gap:.6rem;padding:1rem;border:1px solid var(--_border);border-radius:var(--_radius);background:var(--_bg)}
@@ -105,11 +104,11 @@ const CSS = `
 .ar-pills .ar-badge{background:var(--_surface);border-color:var(--_border);color:var(--_text)}
 .ar-attrs{display:grid;gap:.75rem;grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}
 .ar-scale{display:grid;grid-template-columns:1fr auto;align-items:center;gap:.6rem}
-.ar-track{overflow:visible}
 .ar-track>span{position:absolute;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:50%;background:var(--_accent);border:2px solid var(--_bg)}
 .ar-strip{display:flex;gap:.5rem;overflow-x:auto;padding-bottom:.3rem;scroll-snap-type:x proximity}
 .ar-strip .ar-thumb{flex:none;width:96px;height:96px;scroll-snap-align:start}
 .ar-tools{display:grid;gap:.6rem}
+.ar-hint:empty{position:absolute}
 .ar-row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
 .ar-row .ar-in{flex:1 1 200px;width:auto}
 .ar-chips{display:flex;flex-wrap:wrap;gap:.4rem;flex:1}
@@ -134,6 +133,7 @@ type Ui = {
   qaPanel: HTMLElement | null;
   sort: HTMLSelectElement;
   search: HTMLInputElement;
+  hint: HTMLElement;
 };
 
 /** An optional section: a failed fetch, or a switched-off section, just resolves empty. */
@@ -164,87 +164,81 @@ const removable = (label: string, aria: string, k: string, onClick: () => void) 
     icon(ICONS.close, 12),
   );
 
-function fill(pct: number): HTMLSpanElement {
-  const el = h("span");
-  el.style.width = `${pct}%`;
-  return el;
-}
-
 export class ArchwayReviews extends ArchwayElement {
   static observedAttributes = ["product-id", "public-key", "api-origin"];
 
-  protected readonly css = CARD_CSS + FORM_CSS + QA_CSS + CSS;
-  private s: HubState = initial();
-  private seq = 0;
-  private started = false;
-  private ui: Ui | null = null;
-  private timer: ReturnType<typeof setTimeout> | undefined;
-  private readonly cards = new Map<string, HTMLElement>();
-  private closeWrite: ((restoreFocus?: boolean) => void) | null = null;
+  protected readonly css = CARD_CSS + FORM_CSS + QA_CSS + SUMMARY_CSS + CSS;
+  #s: HubState = initial();
+  #seq = 0;
+  #started = false;
+  #ui: Ui | null = null;
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  readonly #cards = new Map<string, HTMLElement>();
+  #closeWrite: ((restoreFocus?: boolean) => void) | null = null;
 
   connectedCallback(): void {
-    this.started = true;
-    void this.load();
+    this.#started = true;
+    void this.#load();
   }
 
   disconnectedCallback(): void {
-    this.started = false;
-    this.seq++;
-    clearTimeout(this.timer);
-    this.closeWrite?.(false);
+    this.#started = false;
+    this.#seq++;
+    clearTimeout(this.#timer);
+    this.#closeWrite?.(false);
   }
 
   attributeChangedCallback(_name: string, before: string | null, after: string | null): void {
-    if (this.started && before !== after) void this.load();
+    if (this.#started && before !== after) void this.#load();
   }
 
   override readonly reload = () => {
-    if (this.started) void this.load();
+    if (this.#started) void this.#load();
   };
 
-  private on(name: string, fallback = true): boolean {
+  #on(name: string, fallback = true): boolean {
     return boolAttr(this, name, fallback);
   }
 
-  private get productId(): string {
+  get #productId(): string {
     return this.getAttribute("product-id")?.trim() ?? "";
   }
 
-  private limit(): number {
+  #limit(): number {
     const n = Number(this.getAttribute("page-size"));
     if (Number.isInteger(n) && n >= 1 && n <= 50) return n;
-    return this.s.phase === "ready" ? this.s.config.pageSize : DEFAULT_DISPLAY.pageSize;
+    return this.#s.phase === "ready" ? this.#s.config.pageSize : DEFAULT_DISPLAY.pageSize;
   }
 
-  private set(patch: Partial<HubState>, focus?: string): void {
-    this.s = { ...this.s, ...patch };
-    this.render(focus);
+  #set(patch: Partial<HubState>, focus?: string): void {
+    this.#s = { ...this.#s, ...patch };
+    this.#render(focus);
   }
 
   // -------------------------------------------------------------------------------- loading
 
-  private async load(): Promise<void> {
-    const seq = ++this.seq;
-    clearTimeout(this.timer);
-    this.closeWrite?.(false);
-    this.closeWrite = null;
-    this.cards.clear();
-    this.ui = null;
-    this.s = initial();
-    this.clearJsonLd();
+  async #load(): Promise<void> {
+    const seq = ++this.#seq;
+    clearTimeout(this.#timer);
+    this.#closeWrite?.(false);
+    this.#closeWrite = null;
+    this.#cards.clear();
+    this.#ui = null;
+    this.#s = initial();
+    this.#clearJsonLd();
     this.mount(h("slot"));
     const api = this.api;
-    const id = this.productId;
+    const id = this.#productId;
     if (!api || !id) return;
     try {
       const [page, aiSummary, attributes, questions, rollup, mediaStrip] = await Promise.all([
-        api.productReviews(id, { query: DEFAULT_QUERY, limit: this.limit() }),
-        optional(this.on("show-ai-summary"), () => api.aiSummary(id), null),
-        optional(this.on("show-attributes"), () => api.attributes(id), []),
-        optional(this.on("show-qa"), () => api.questions(id), []),
-        optional(this.on("show-group"), () => api.groupRollup(id), null),
+        api.productReviews(id, { query: DEFAULT_QUERY, limit: this.#limit() }),
+        optional(this.#on("show-ai-summary"), () => api.aiSummary(id), null),
+        optional(this.#on("show-attributes"), () => api.attributes(id), []),
+        optional(this.#on("show-qa"), () => api.questions(id), []),
+        optional(this.#on("show-group"), () => api.groupRollup(id), null),
         optional(
-          this.on("show-media-strip"),
+          this.#on("show-media-strip"),
           () =>
             api
               .productReviews(id, { query: { ...DEFAULT_QUERY, withMedia: true }, limit: 20 })
@@ -252,13 +246,14 @@ export class ArchwayReviews extends ArchwayElement {
           [] as MediaItem[],
         ),
       ]);
-      if (seq !== this.seq) return;
-      this.s = {
-        ...this.s,
+      if (seq !== this.#seq) return;
+      this.#s = {
+        ...this.#s,
         phase: "ready",
         reviews: [...page.reviews],
         nextCursor: page.nextCursor,
         summary: page.summary,
+        filteredCount: page.filteredCount,
         config: page.config,
         aiSummary,
         attributes,
@@ -266,83 +261,89 @@ export class ArchwayReviews extends ArchwayElement {
         rollup: rollup && rollup.groupKeys.length > 0 ? rollup : null,
         mediaStrip,
       };
-      this.ui = this.shell(api, id);
-      this.render();
-      this.syncJsonLd(id);
+      this.#ui = this.#shell(api, id);
+      this.#render();
+      this.#syncJsonLd(id);
     } catch {
-      if (seq === this.seq) this.s = { ...this.s, phase: "error" };
+      if (seq === this.#seq) this.#s = { ...this.#s, phase: "error" };
     }
   }
 
-  private async fetchList(more: boolean): Promise<void> {
+  async #fetchList(more: boolean): Promise<void> {
     const api = this.api;
-    const id = this.productId;
-    if (!api || !id || (more && (this.s.list === "more" || this.s.list === "loading"))) return;
-    const seq = more ? this.seq : ++this.seq;
-    const { query, nextCursor } = this.s;
-    this.set({ list: more ? "more" : "loading" });
+    const id = this.#productId;
+    if (!api || !id || (more && (this.#s.list === "more" || this.#s.list === "loading"))) return;
+    const seq = more ? this.#seq : ++this.#seq;
+    const { query, nextCursor } = this.#s;
+    this.#set({ list: more ? "more" : "loading" });
     try {
       const page = await api.productReviews(id, {
         query,
-        limit: this.limit(),
+        limit: this.#limit(),
         cursor: more ? nextCursor : null,
       });
-      if (seq !== this.seq) return;
-      this.set({
-        reviews: appendNew(this.s.reviews, page.reviews),
+      if (seq !== this.#seq) return;
+      this.#set({
+        reviews: appendNew(this.#s.reviews, page.reviews),
         nextCursor: page.nextCursor,
+        filteredCount: page.filteredCount,
         list: "idle",
       });
     } catch {
-      if (seq === this.seq) this.set({ list: "error" });
+      if (seq === this.#seq) this.#set({ list: "error" });
     }
   }
 
-  private setQuery(patch: Partial<ReviewQuery>, focus?: string): void {
-    const query = { ...this.s.query, ...patch };
-    this.cards.clear();
-    this.set({ query, reviews: [], nextCursor: null }, focus);
+  #setQuery(patch: Partial<ReviewQuery>, focus?: string): void {
+    const query = { ...this.#s.query, ...patch };
+    this.#cards.clear();
+    this.#set({ query, reviews: [], nextCursor: null }, focus);
     this.emit("filter-change", query);
-    void this.fetchList(false);
+    void this.#fetchList(false);
   }
 
-  private clearFilters(): void {
-    clearTimeout(this.timer);
-    this.timer = undefined;
-    if (this.ui) this.ui.search.value = "";
-    this.setQuery(CLEARED, "all");
+  #clearFilters(): void {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    if (this.#ui) this.#ui.search.value = this.#ui.hint.textContent = "";
+    this.#setQuery(CLEARED, "all");
   }
 
   // ---------------------------------------------------------------------------------- shell
 
-  private shell(api: ReviewsApi, id: string): Ui {
+  #shell(api: ReviewsApi, id: string): Ui {
     const sort = h(
       "select",
       {
         class: "ar-in",
         "aria-label": "Sort reviews",
-        onChange: () => this.setQuery({ sort: sort.value as Sort }),
+        onChange: () => this.#setQuery({ sort: sort.value as Sort }),
       },
       SORTS.map((o) => h("option", { value: o.value }, o.label)),
     );
+    // A search the API cannot run (one character, punctuation only) shows a hint and fetches nothing.
+    const hint = h("p", { class: "ar-muted ar-hint", id: "ar-search-hint", role: "status" });
     const search = h("input", {
       type: "search",
       class: "ar-in",
       "aria-label": "Search reviews",
+      "aria-describedby": "ar-search-hint",
       placeholder: "Search reviews",
       autocomplete: "off",
+      maxlength: "100",
       onInput: () => {
-        clearTimeout(this.timer);
-        this.timer = setTimeout(() => {
-          this.timer = undefined;
-          if (search.value.trim() !== this.s.query.search.trim()) {
-            this.setQuery({ search: search.value });
-          }
+        clearTimeout(this.#timer);
+        this.#timer = setTimeout(() => {
+          this.#timer = undefined;
+          const text = search.value.trim();
+          const ok = !text || searchable(text);
+          hint.textContent = ok ? "" : SEARCH_HINT;
+          if (ok && text !== this.#s.query.search) this.#setQuery({ search: text });
         }, 300);
       },
     });
     const chips = h("div", { class: "ar-chips", role: "group", "aria-label": "Filter reviews" });
-    const write = this.on("show-write-review")
+    const write = this.#on("show-write-review")
       ? h(
           "button",
           { type: "button", class: "ar-btn ar-btn-primary", part: "write-review" },
@@ -351,7 +352,7 @@ export class ArchwayReviews extends ArchwayElement {
       : null;
     write?.addEventListener("click", () => {
       if (this.root.querySelector(".ar-ov")) return;
-      this.closeWrite = openWriteReview({
+      this.#closeWrite = openWriteReview({
         api,
         productId: id,
         productName: this.getAttribute("product-name"),
@@ -363,7 +364,7 @@ export class ArchwayReviews extends ArchwayElement {
     });
     const status = h("p", { class: "ar-muted", "aria-live": "polite" });
     const list = h("div", { class: "ar-list", part: "list" });
-    const more = moreButton("Show more reviews", false, () => void this.fetchList(true));
+    const more = moreButton("Show more reviews", false, () => void this.#fetchList(true));
     const reviewsPanel = h(
       "div",
       {
@@ -376,34 +377,35 @@ export class ArchwayReviews extends ArchwayElement {
       list,
       more,
     );
-    const qaPanel = this.on("show-qa")
+    const qaPanel = this.#on("show-qa")
       ? h(
           "div",
           { role: "tabpanel", id: "ar-panel-qa", "aria-labelledby": "ar-tab-qa", hidden: true },
           buildQa({
             api,
             productId: id,
-            questions: this.s.questions,
-            showVerified: this.s.config.showVerifiedBadge,
+            questions: this.#s.questions,
+            showVerified: this.#s.config.showVerifiedBadge,
             onAsked: () => this.emit("question-submitted", { productId: id }),
           }),
         )
       : null;
-    const sum = h("div", { class: "ar-sum" });
+    const sum = h("div", { class: "ar-tools" });
     const attrs = h("div", { class: "ar-attrs", part: "attributes" });
     const tabs = h("div", { class: "ar-tabs", role: "tablist", part: "tabs" });
     this.mount(
       h(
         "div",
         { class: "ar-hub", role: "region", "aria-label": "Customer reviews" },
-        h("div", { part: "summary" }, sum),
-        this.aiCard(),
-        this.on("show-attributes") ? attrs : null,
-        this.strip(),
+        sum,
+        this.#aiCard(),
+        this.#on("show-attributes") ? attrs : null,
+        this.#strip(),
         h(
           "div",
           { class: "ar-tools", part: "toolbar" },
           h("div", { class: "ar-row" }, search, sort, write),
+          hint,
           h("div", { class: "ar-row" }, chips),
         ),
         tabs,
@@ -411,11 +413,24 @@ export class ArchwayReviews extends ArchwayElement {
         qaPanel,
       ),
     );
-    return { sum, attrs, chips, tabs, status, list, more, reviewsPanel, qaPanel, sort, search };
+    return {
+      sum,
+      attrs,
+      chips,
+      tabs,
+      status,
+      list,
+      more,
+      reviewsPanel,
+      qaPanel,
+      sort,
+      search,
+      hint,
+    };
   }
 
-  private aiCard(): HTMLElement | null {
-    const a = this.s.aiSummary;
+  #aiCard(): HTMLElement | null {
+    const a = this.#s.aiSummary;
     if (!a) return null;
     const span =
       a.minRatingSeen === a.maxRatingSeen
@@ -439,9 +454,9 @@ export class ArchwayReviews extends ArchwayElement {
     );
   }
 
-  private strip(): HTMLElement | null {
-    const { mediaStrip, config } = this.s;
-    if (!this.on("show-media-strip") || !config.showPhotos || mediaStrip.length === 0) return null;
+  #strip(): HTMLElement | null {
+    const { mediaStrip, config } = this.#s;
+    if (!this.#on("show-media-strip") || !config.showPhotos || mediaStrip.length === 0) return null;
     const shape = starShape(this);
     return h(
       "div",
@@ -461,22 +476,21 @@ export class ArchwayReviews extends ArchwayElement {
 
   // --------------------------------------------------------------------------------- render
 
-  private render(focus?: string): void {
-    const ui = this.ui;
-    if (!ui || this.s.phase !== "ready") return;
-    const { query, summary, reviews, list, nextCursor, tab } = this.s;
+  #render(focus?: string): void {
+    const ui = this.#ui;
+    if (!ui || this.#s.phase !== "ready") return;
+    const { query, filteredCount: total, reviews, list, nextCursor, tab } = this.#s;
     const keyed = (k: string) =>
       Array.from(this.root.querySelectorAll<HTMLElement>("[data-k]")).find(
         (e) => e.dataset.k === k,
       );
     const key = focus ?? (activeIn(this.root) as HTMLElement | null)?.dataset.k;
 
-    ui.sum.replaceChildren(...this.summaryNodes());
-    ui.attrs.replaceChildren(...this.attrNodes());
-    ui.chips.replaceChildren(...this.chipNodes());
-    ui.tabs.replaceChildren(...this.tabNodes());
+    ui.sum.replaceChildren(...this.#summaryNodes());
+    ui.attrs.replaceChildren(...this.#attrNodes());
+    ui.chips.replaceChildren(...this.#chipNodes());
+    ui.tabs.replaceChildren(...this.#tabNodes());
     ui.sort.value = query.sort;
-    if (this.timer === undefined) ui.search.value = query.search;
     ui.reviewsPanel.hidden = tab !== "reviews";
     if (ui.qaPanel) ui.qaPanel.hidden = tab !== "qa";
 
@@ -484,11 +498,11 @@ export class ArchwayReviews extends ArchwayElement {
     const nodes: Node[] = [];
     const api = this.api;
     const shape = starShape(this);
-    const { config } = this.s;
+    const { config } = this.#s;
     const actions =
-      api && cardActions(api, () => this.s.reviews, config, shape, { vote: true, report: true });
+      api && cardActions(api, () => this.#s.reviews, config, shape, { vote: true, report: true });
     for (const review of reviews) {
-      let card = this.cards.get(review.id);
+      let card = this.#cards.get(review.id);
       if (!card) {
         card = reviewCard(review, {
           showVerified: config.showVerifiedBadge,
@@ -496,7 +510,7 @@ export class ArchwayReviews extends ArchwayElement {
           shape,
           ...(actions ? { actions } : {}),
         });
-        this.cards.set(review.id, card);
+        this.#cards.set(review.id, card);
       }
       nodes.push(card);
     }
@@ -513,7 +527,7 @@ export class ArchwayReviews extends ArchwayElement {
               h("p", null, "No reviews match these filters."),
               h(
                 "button",
-                { type: "button", class: "ar-btn", onClick: () => this.clearFilters() },
+                { type: "button", class: "ar-btn", onClick: () => this.#clearFilters() },
                 "Clear filters",
               ),
             )
@@ -522,25 +536,11 @@ export class ArchwayReviews extends ArchwayElement {
     }
     if (list === "error") {
       nodes.push(
-        retryNotice("We could not load reviews.", () => void this.fetchList(reviews.length > 0)),
+        retryNotice("We could not load reviews.", () => void this.#fetchList(reviews.length > 0)),
       );
     }
     ui.list.replaceChildren(...nodes);
 
-    const onlyRating =
-      query.rating !== null &&
-      !query.withMedia &&
-      !query.verifiedOnly &&
-      !query.search.trim() &&
-      !query.attribute;
-    const total =
-      nextCursor === null
-        ? reviews.length
-        : !isFiltered(query)
-          ? summary.count
-          : onlyRating
-            ? summary.histogram[`${query.rating}` as "1"]
-            : null;
     ui.status.textContent = reviews.length
       ? total === null
         ? `Showing ${plural(reviews.length, "review", "reviews")}`
@@ -552,55 +552,18 @@ export class ArchwayReviews extends ArchwayElement {
     if (key) keyed(key)?.focus();
   }
 
-  private summaryNodes(): Node[] {
-    const { summary: sm, rollup, query } = this.s;
-    const shape = starShape(this);
+  #summaryNodes(): Node[] {
+    const { summary, rollup, query } = this.#s;
     const nodes: Node[] = [
-      h(
-        "div",
-        { class: "ar-avg" },
-        h("span", { class: "ar-big ar-num" }, sm.average === null ? "–" : sm.average.toFixed(1)),
-        stars(sm.average, { size: 20, shape }),
-        h("span", { class: "ar-muted" }, `Based on ${plural(sm.count, "review", "reviews")}`),
-        sm.verifiedCount === undefined
-          ? null
-          : h(
-              "span",
-              { class: "ar-muted" },
-              plural(sm.verifiedCount, "verified buyer", "verified buyers"),
-            ),
+      ratingHead(
+        summary,
+        starShape(this),
+        this.#on("show-histogram") && {
+          rating: query.rating,
+          pick: (n) => this.#setQuery({ rating: this.#s.query.rating === n ? null : n }, `h${n}`),
+        },
       ),
     ];
-    if (this.on("show-histogram")) {
-      nodes.push(
-        h(
-          "div",
-          { class: "ar-hist", part: "histogram", role: "group", "aria-label": "Filter by rating" },
-          STARS.map((n) => {
-            const count = sm.histogram[`${n}` as "1"];
-            return h(
-              "button",
-              {
-                type: "button",
-                class: "ar-hrow",
-                "aria-pressed": String(query.rating === n),
-                "aria-label": `${n} star reviews: ${count}`,
-                "data-k": `h${n}`,
-                onClick: () =>
-                  this.setQuery({ rating: this.s.query.rating === n ? null : n }, `h${n}`),
-              },
-              h("span", { class: "ar-num" }, `${n}★`),
-              h(
-                "span",
-                { class: "ar-bar", "aria-hidden": "true" },
-                fill(sm.count ? (count / sm.count) * 100 : 0),
-              ),
-              h("span", { class: "ar-num ar-muted" }, count),
-            );
-          }),
-        ),
-      );
-    }
     if (rollup) {
       nodes.push(
         h(
@@ -620,10 +583,9 @@ export class ArchwayReviews extends ArchwayElement {
     return nodes;
   }
 
-  private attrNodes(): Node[] {
-    const active = this.s.query.attribute;
-    return this.s.attributes.map((a) => {
-      const total = a.valueCounts.reduce((n, v) => n + v.count, 0);
+  #attrNodes(): Node[] {
+    const active = this.#s.query.attribute;
+    return this.#s.attributes.map((a) => {
       const marker = h("span");
       if (a.averageScale !== null) marker.style.left = `${((a.averageScale - 1) / 4) * 100}%`;
       return h(
@@ -646,28 +608,27 @@ export class ArchwayReviews extends ArchwayElement {
             ),
         h(
           "div",
-          { role: "group", "aria-label": `Filter by ${a.label}` },
+          a.filterable ? { role: "group", "aria-label": `Filter by ${a.label}` } : null,
           a.valueCounts.map((v) => {
             const on = active?.key === a.attributeKey && active.value === v.value;
+            const k = `a:${a.attributeKey}:${v.value}`;
             return h(
-              "button",
-              {
-                type: "button",
-                class: "ar-orow",
-                "aria-pressed": String(on),
-                "data-k": `a:${a.attributeKey}:${v.value}`,
-                onClick: () =>
-                  this.setQuery(
-                    { attribute: on ? null : { key: a.attributeKey, value: v.value } },
-                    `a:${a.attributeKey}:${v.value}`,
-                  ),
-              },
+              a.filterable ? "button" : "div",
+              a.filterable
+                ? {
+                    type: "button",
+                    class: "ar-orow",
+                    "aria-pressed": String(on),
+                    "data-k": k,
+                    onClick: () =>
+                      this.#setQuery(
+                        { attribute: on ? null : { key: a.attributeKey, value: v.value } },
+                        k,
+                      ),
+                  }
+                : { class: "ar-orow" },
               h("span", null, v.value),
-              h(
-                "span",
-                { class: "ar-bar", "aria-hidden": "true" },
-                fill(total ? (v.count / total) * 100 : 0),
-              ),
+              bar((v.count / a.totalResponses) * 100),
               h("span", { class: "ar-num ar-muted" }, v.count),
             );
           }),
@@ -676,36 +637,36 @@ export class ArchwayReviews extends ArchwayElement {
     });
   }
 
-  private chipNodes(): Node[] {
-    const q = this.s.query;
+  #chipNodes(): Node[] {
+    const q = this.#s.query;
     const attr = q.attribute;
     const attrLabel = attr
-      ? (this.s.attributes.find((a) => a.attributeKey === attr.key)?.label ?? attr.key)
+      ? (this.#s.attributes.find((a) => a.attributeKey === attr.key)?.label ?? attr.key)
       : "";
     return [
-      chip("All", !isFiltered(q), "all", () => this.clearFilters()),
+      chip("All", !isFiltered(q), "all", () => this.#clearFilters()),
       chip("With photos & video", q.withMedia, "media", () =>
-        this.setQuery({ withMedia: !this.s.query.withMedia }, "media"),
+        this.#setQuery({ withMedia: !this.#s.query.withMedia }, "media"),
       ),
       chip("Verified buyers", q.verifiedOnly, "verified", () =>
-        this.setQuery({ verifiedOnly: !this.s.query.verifiedOnly }, "verified"),
+        this.#setQuery({ verifiedOnly: !this.#s.query.verifiedOnly }, "verified"),
       ),
       q.rating === null
         ? null
         : removable(`${q.rating} stars`, `Remove ${q.rating} star filter`, "x-rating", () =>
-            this.setQuery({ rating: null }),
+            this.#setQuery({ rating: null }),
           ),
       attr
         ? removable(`${attrLabel}: ${attr.value}`, `Remove ${attrLabel} filter`, "x-attr", () =>
-            this.setQuery({ attribute: null }),
+            this.#setQuery({ attribute: null }),
           )
         : null,
     ].filter((n) => n !== null);
   }
 
-  private tabNodes(): Node[] {
-    const defs: [HubState["tab"], string][] = [["reviews", `Reviews (${this.s.summary.count})`]];
-    if (this.on("show-qa")) defs.push(["qa", `Questions & Answers (${this.s.questions.length})`]);
+  #tabNodes(): Node[] {
+    const defs: [HubState["tab"], string][] = [["reviews", `Reviews (${this.#s.summary.count})`]];
+    if (this.#on("show-qa")) defs.push(["qa", `Questions & Answers (${this.#s.questions.length})`]);
     return defs.map(([id, label]) =>
       h(
         "button",
@@ -714,18 +675,18 @@ export class ArchwayReviews extends ArchwayElement {
           class: "ar-tab",
           role: "tab",
           id: `ar-tab-${id}`,
-          "aria-selected": String(this.s.tab === id),
+          "aria-selected": String(this.#s.tab === id),
           "aria-controls": `ar-panel-${id}`,
-          tabindex: this.s.tab === id ? "0" : "-1",
+          tabindex: this.#s.tab === id ? "0" : "-1",
           "data-k": `t-${id}`,
-          onClick: () => this.set({ tab: id }, `t-${id}`),
+          onClick: () => this.#set({ tab: id }, `t-${id}`),
           onKeydown: (event) => {
             const key = (event as KeyboardEvent).key;
             if (key !== "ArrowLeft" && key !== "ArrowRight") return;
             event.preventDefault();
             const at = defs.findIndex(([d]) => d === id);
             const next = defs[(at + (key === "ArrowRight" ? 1 : -1) + defs.length) % defs.length];
-            if (next) this.set({ tab: next[0] }, `t-${next[0]}`);
+            if (next) this.#set({ tab: next[0] }, `t-${next[0]}`);
           },
         },
         label,
@@ -735,21 +696,21 @@ export class ArchwayReviews extends ArchwayElement {
 
   // --------------------------------------------------------------------------------- JSON-LD
 
-  private clearJsonLd(): void {
+  #clearJsonLd(): void {
     for (const child of Array.from(this.children)) {
       if (child.hasAttribute("data-archway-jsonld")) child.remove();
     }
   }
 
   /** Runs once after the first load, so a filtered list never leaks into structured data. */
-  private syncJsonLd(id: string): void {
-    this.clearJsonLd();
-    if (!this.on("jsonld", false)) return;
+  #syncJsonLd(id: string): void {
+    this.#clearJsonLd();
+    if (!this.#on("jsonld", false)) return;
     const add = (text: string) => {
       const script = h("script", { type: "application/ld+json", "data-archway-jsonld": "" }, text);
       this.append(script);
     };
-    const { summary, reviews, config, questions } = this.s;
+    const { summary, reviews, config, questions } = this.#s;
     const name = this.getAttribute("product-name")?.trim();
     const url = this.getAttribute("product-url")?.trim();
     if (name && url && config.richSnippetsProductJsonLd && summary.count > 0) {

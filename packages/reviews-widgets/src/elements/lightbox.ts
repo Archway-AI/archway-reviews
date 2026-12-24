@@ -68,64 +68,67 @@ interface View {
 
 export class ArchwayMediaLightbox extends ArchwayElement {
   protected readonly css = CARD_CSS + CSS;
-  private items: readonly MediaItem[] = [];
-  private index = 0;
-  private options: LightboxOptions = {};
-  private opener: HTMLElement | null = null;
-  private view: View | null = null;
-  private readonly onKey = (event: KeyboardEvent) => this.handleKey(event);
+  #items: readonly MediaItem[] = [];
+  #index = 0;
+  #options: LightboxOptions = {};
+  #opener: HTMLElement | null = null;
+  #view: View | null = null;
+  readonly #onKey = (event: KeyboardEvent) => this.#handleKey(event);
 
   get isOpen(): boolean {
-    return this.items.length > 0;
+    return this.#items.length > 0;
   }
 
   get currentIndex(): number {
-    return this.index;
+    return this.#index;
   }
 
   open(items: readonly MediaItem[], index = 0, options: LightboxOptions = {}): void {
     if (items.length === 0) return;
-    this.opener = options.opener ?? deepActive(this.ownerDocument);
+    this.#opener = options.opener ?? deepActive(this.ownerDocument);
     // A dark store gets a dark panel: take the theme from the widget that opened us.
-    const theme = themeOf(this.opener);
+    const theme = themeOf(this.#opener);
     if (theme) this.setAttribute("theme", theme);
     else this.removeAttribute("theme");
-    this.items = items;
-    this.options = options;
-    this.index = Math.min(items.length - 1, Math.max(0, index));
-    this.ownerDocument.addEventListener("keydown", this.onKey);
-    this.build();
-    this.show();
+    this.#items = items;
+    this.#options = options;
+    this.#index = Math.min(items.length - 1, Math.max(0, index));
+    this.ownerDocument.addEventListener("keydown", this.#onKey);
+    this.#build();
+    this.#show();
     this.root.querySelector<HTMLElement>(".ar-lb-close")?.focus();
-    this.emit("lightbox-open", { reviewId: this.items[this.index]?.review.id, index: this.index });
+    this.emit("lightbox-open", {
+      reviewId: this.#items[this.#index]?.review.id,
+      index: this.#index,
+    });
   }
 
   close(): void {
     if (!this.isOpen) return;
-    this.items = [];
-    this.view = null;
-    this.ownerDocument.removeEventListener("keydown", this.onKey);
+    this.#items = [];
+    this.#view = null;
+    this.ownerDocument.removeEventListener("keydown", this.#onKey);
     this.mount();
-    this.opener?.focus();
-    this.opener = null;
+    this.#opener?.focus();
+    this.#opener = null;
     this.emit("lightbox-close", null);
   }
 
   go(step: number): void {
-    const view = this.view;
-    if (!view || this.items.length < 2) return;
-    this.index = (this.index + step + this.items.length) % this.items.length;
+    const view = this.#view;
+    if (!view || this.#items.length < 2) return;
+    this.#index = (this.#index + step + this.#items.length) % this.#items.length;
     // Replacing a playing <video> drops focus; a focused button is never replaced.
     const lost = !this.root.activeElement;
-    this.show();
+    this.#show();
     if (lost) (step < 0 ? view.prev : view.next)?.focus();
   }
 
   disconnectedCallback(): void {
-    this.ownerDocument.removeEventListener("keydown", this.onKey);
+    this.ownerDocument.removeEventListener("keydown", this.#onKey);
   }
 
-  private handleKey(event: KeyboardEvent): void {
+  #handleKey(event: KeyboardEvent): void {
     if (!this.isOpen) return;
     const { key } = event;
     if (key === "Escape") {
@@ -144,7 +147,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     }
   }
 
-  private stage(item: MediaItem): HTMLElement {
+  #stage(item: MediaItem): HTMLElement {
     const { media, review } = item;
     if (media.kind === "image") {
       const src = safeUrl(media.url, "image");
@@ -175,8 +178,8 @@ export class ArchwayMediaLightbox extends ArchwayElement {
   }
 
   /** Builds the dialog once per open. `show` then fills the parts that change per item. */
-  private build(): void {
-    const many = this.items.length > 1;
+  #build(): void {
+    const many = this.#items.length > 1;
     const nav = (cls: string, label: string, flip: string, step: number) =>
       h(
         "button",
@@ -194,7 +197,7 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     const next = many ? nav("ar-lb-next", "Next", "ar-flip", 1) : null;
     // One live region for the whole open dialog, so a changed count is announced.
     const count = many ? h("span", { class: "ar-lb-count ar-num", "aria-live": "polite" }) : null;
-    this.view = { media, info, count, prev, next };
+    this.#view = { media, info, count, prev, next };
     this.mount(
       h(
         "div",
@@ -235,23 +238,23 @@ export class ArchwayMediaLightbox extends ArchwayElement {
     );
   }
 
-  private show(): void {
-    const item = this.items[this.index];
-    const view = this.view;
+  #show(): void {
+    const item = this.#items[this.#index];
+    const view = this.#view;
     if (!item || !view) return;
     const { review } = item;
     const productUrl = safeUrl(review.productUrl, "link");
-    if (view.count) view.count.textContent = `${this.index + 1} / ${this.items.length}`;
-    view.media.replaceChildren(this.stage(item));
+    if (view.count) view.count.textContent = `${this.#index + 1} / ${this.#items.length}`;
+    view.media.replaceChildren(this.#stage(item));
     view.info.replaceChildren();
     append(view.info, [
       h(
         "div",
         { class: "ar-lb-head" },
-        stars(review.rating, { shape: this.options.shape ?? "star" }),
+        stars(review.rating, { shape: this.#options.shape ?? "star" }),
         h("strong", null, authorName(review)),
       ),
-      disclosureBadges(review, this.options.showVerified !== false),
+      disclosureBadges(review, this.#options.showVerified !== false),
       profileLine(review),
       review.title ? h("h3", { class: "ar-lb-title" }, review.title) : null,
       h("p", { class: "ar-lb-body" }, review.body),

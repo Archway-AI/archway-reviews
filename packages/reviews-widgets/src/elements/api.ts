@@ -2,29 +2,29 @@
 // network boundary, into the types in `types.ts`. Optional features (AI summary, group rollup,
 // custom questions) resolve to an empty value on 404 so a widget can hide the section.
 //
-// Routes already served by this repo:
-//   GET  /v1/:pk/products/:id/reviews?limit&cursor            (product page, summary, config)
-//   GET  /v1/public/:pk/products/:id/qa | attributes | summary-ai | group-rollup
-//   POST /v1/public/:pk/products/:id/questions
-//   POST /v1/:pk/reviews
-// Routes owned by the W1-B / W1-C lanes (paths from the Wave 1 brief):
-//   GET  /v1/:pk/products/:id/reviews?sort&rating&media&verified&q&attribute_key&attribute_value
-//   GET  /v1/:pk/reviews?scope=store|all                       (store and combined lists)
+// Routes (query and body shapes match the server parsers in src/domain and src/api):
+//   GET  /v1/:pk/products/:id/reviews?sort&rating&withMedia&verifiedOnly&q&attributeKey
+//        &attributeValue&limit&cursor        { reviews, summary, filteredCount, nextCursor, config }
+//   GET  /v1/:pk/reviews?scope=all|store|product&...  same filters but no `q`
+//        { reviews, nextCursor, summary, config }
 //   POST /v1/:pk/products/ratings-batch                         { productIds }
-//   POST /v1/:pk/reviews/:id/vote                               { direction }
-//   POST /v1/:pk/reviews/:id/report                             { reason }
-//   GET  /v1/public/:pk/products/:id/custom-questions
-//   GET  /v1/public/:pk/products/:id/attribute-summary          (falls back to /attributes)
+//   POST /v1/:pk/reviews/:id/vote                               { vote: "yes" | "no" }
+//   POST /v1/:pk/reviews/:id/report                             { reason, note? }
+//   POST /v1/:pk/reviews          { ..., customAnswers? }  ->  { reviewId, state, uploadToken }
 //   POST /v1/:pk/reviews/:id/media                              (raw file body, x-upload-token)
+//   GET  /v1/public/:pk/products/:id/qa | summary-ai | group-rollup | custom-questions
+//   GET  /v1/public/:pk/products/:id/attribute-summary          (falls back to /attributes)
+//   POST /v1/public/:pk/products/:id/questions
 
 import {
   DEFAULT_DISPLAY,
+  scaleTexts,
   type AiSummary,
   type AttributeSummary,
   type CustomQuestion,
-  type CustomQuestionType,
   type DisplayConfig,
   type GroupRollup,
+  type HelpfulVote,
   type Question,
   type QuestionSubmission,
   type RatingBadge,
@@ -37,7 +37,6 @@ import {
   type Scope,
   type Star,
   type VoteCounts,
-  type VoteDirection,
 } from "./types.ts";
 
 export interface ApiConfig {
@@ -78,6 +77,24 @@ export const MEDIA_LIMITS = {
   maxVideoBytes: 100_000_000,
 } as const;
 
+/** Abuse report reasons, exactly as the API accepts them. */
+export const REPORT_REASONS: readonly (readonly [string, string])[] = [
+  ["spam", "Spam or advertising"],
+  ["abusive", "Abusive or offensive"],
+  ["personal_info", "Shares personal information"],
+  ["fake", "Fake or misleading"],
+  ["unrelated", "Not about this product or store"],
+];
+
+/**
+ * True when the API will run this search: 2 to 100 characters after trimming, with at least one
+ * letter or digit (MIN/MAX_SEARCH_LENGTH and `searchTerms` in src/domain/review-query.ts).
+ */
+export function searchable(text: string): boolean {
+  const t = text.trim();
+  return t.length >= 2 && t.length <= 100 && /[\p{L}\p{N}]/u.test(t);
+}
+
 export interface ReviewsApi {
   readonly config: ApiConfig;
   productReviews(productId: string, options: ListOptions): Promise<ReviewPage>;
@@ -90,7 +107,7 @@ export interface ReviewsApi {
   customQuestions(productId: string): Promise<CustomQuestion[]>;
   submitReview(input: ReviewSubmission): Promise<SubmitReviewResult>;
   askQuestion(productId: string, input: QuestionSubmission): Promise<void>;
-  vote(reviewId: string, direction: VoteDirection): Promise<VoteCounts | null>;
+  vote(reviewId: string, vote: HelpfulVote): Promise<VoteCounts | null>;
   report(reviewId: string, reason: string): Promise<void>;
   uploadReviewMedia(reviewId: string, file: Blob, uploadToken: string | null): Promise<void>;
 }
@@ -153,10 +170,21 @@ function parseMedia(value: unknown): ReviewMedia | null {
   };
 }
 
+/**
+ * A review's `attributes` item: `{ key, label, valueText, numericScale }`. A multi-choice answer is
+ * stored as a JSON list of options, shown here as "a, b".
+ */
 function parsePair(value: unknown): { label: string; value: string } | null {
   if (!isRec(value)) return null;
-  const label = str(value.label) ?? str(value.key);
-  const text = str(value.value) ?? str(value.valueText);
+  const label = str(value.label);
+  let text = str(value.valueText);
+  if (text?.startsWith("[")) {
+    try {
+      text = list(JSON.parse(text), str).join(", ") || text;
+    } catch {
+      // Not a list after all: show it as written.
+    }
+  }
   return label && text ? { label, value: text } : null;
 }
 
@@ -191,9 +219,9 @@ export function parseReview(value: unknown): Review | null {
       return replyBody === null ? null : { body: replyBody, postedAt: str(reply.postedAt) ?? "" };
     }),
     media: list(value.media, parseMedia),
-    reviewerAttributes: list(value.reviewerAttributes ?? value.attributes, parsePair),
-    helpfulCount: count(value.helpfulCount),
-    unhelpfulCount: count(value.unhelpfulCount),
+    reviewerAttributes: list(value.attributes, parsePair),
+    helpfulYesCount: count(value.helpfulYesCount),
+    helpfulNoCount: count(value.helpfulNoCount),
   };
 }
 
@@ -231,34 +259,18 @@ export function parsePage(value: unknown): ReviewPage {
   return {
     reviews: list(value.reviews, parseReview),
     summary: parseSummary(value.summary),
+    filteredCount: num(value.filteredCount) === null ? null : count(value.filteredCount),
     nextCursor: str(value.nextCursor) || null,
     config: parseDisplay(value.config),
   };
 }
 
-function parseBadge(value: unknown): RatingBadge | null {
-  if (!isRec(value)) return null;
-  return {
-    count: count(value.count ?? value.reviewCount ?? value.publishedCount),
-    average: parseAverage(value.average ?? value.averageRating),
-  };
-}
-
-/** Accepts `{ ratings: [{ productId, ... }] }` or `{ ratings: { [productId]: { ... } } }`. */
+/** `{ ratings: { [productId]: { average, count } } }`. A product with no reviews has average 0. */
 export function parseRatingsBatch(value: unknown): Map<string, RatingBadge> {
   const out = new Map<string, RatingBadge>();
-  const ratings = isRec(value) ? value.ratings : undefined;
-  if (Array.isArray(ratings)) {
-    for (const item of ratings) {
-      const id = isRec(item) ? str(item.productId) : null;
-      const badge = parseBadge(item);
-      if (id && badge) out.set(id, badge);
-    }
-  } else if (isRec(ratings)) {
-    for (const [id, item] of Object.entries(ratings)) {
-      const badge = parseBadge(item);
-      if (badge) out.set(id, badge);
-    }
+  const ratings = isRec(value) && isRec(value.ratings) ? value.ratings : {};
+  for (const [id, item] of Object.entries(ratings)) {
+    if (isRec(item)) out.set(id, { count: count(item.count), average: parseAverage(item.average) });
   }
   return out;
 }
@@ -274,7 +286,7 @@ function parseQuestion(value: unknown): Question | null {
     id,
     body,
     authorDisplayName: str(value.authorDisplayName),
-    createdAt: str(value.createdAt),
+    submittedAt: str(value.submittedAt) ?? str(value.publishedAt),
     answers: list(value.answers, (answer) => {
       if (!isRec(answer)) return null;
       const answerBody = str(answer.body);
@@ -291,28 +303,51 @@ function parseQuestion(value: unknown): Question | null {
   };
 }
 
+/** `[text, count]` pairs as value counts, dropping any without text. */
+function valueCounts(pairs: readonly (readonly [unknown, unknown])[]) {
+  return pairs.flatMap(([text, n]) => {
+    const value = str(text);
+    return value ? [{ value, count: count(n) }] : [];
+  });
+}
+
+/**
+ * One buyer attribute, from either source. A W1-C rollup (`/attribute-summary`) carries `kind`:
+ * a scale has `scaleHistogram` and `scaleLabels`, a choice has `optionCounts`. A legacy
+ * `/attributes` item has `valueCounts`. A question nobody answered yet is dropped.
+ */
 function parseAttribute(value: unknown): AttributeSummary | null {
   if (!isRec(value)) return null;
   const attributeKey = str(value.attributeKey);
   const label = str(value.label);
-  if (!attributeKey || !label) return null;
-  const scale = num(value.averageScale);
+  const totalResponses = count(value.totalResponses);
+  if (!attributeKey || !label || !totalResponses) return null;
+  const items = (field: unknown) => list(field, (item) => (isRec(item) ? item : null));
+  let pairs: (readonly [unknown, unknown])[];
+  if (value.kind === "scale_1_5") {
+    const l = isRec(value.scaleLabels) ? value.scaleLabels : {};
+    const histogram = Array.isArray(value.scaleHistogram) ? value.scaleHistogram : [];
+    pairs = scaleTexts(str(l.low) ?? "", str(l.mid) ?? "", str(l.high) ?? "").map((text, i) => [
+      text,
+      histogram[i],
+    ]);
+  } else if (value.optionCounts) {
+    pairs = items(value.optionCounts).map((o) => [o.option, o.count]);
+  } else {
+    pairs = items(value.valueCounts).map((v) => [v.value, v.count]);
+  }
   return {
     attributeKey,
     label,
-    totalResponses: count(value.totalResponses),
-    averageScale: scale !== null && scale >= 1 && scale <= 5 ? scale : null,
-    valueCounts: list(value.valueCounts, (item) => {
-      if (!isRec(item)) return null;
-      const text = str(item.value);
-      return text === null ? null : { value: text, count: count(item.count) };
-    }),
+    totalResponses,
+    averageScale: parseAverage(value.averageScale),
+    valueCounts: valueCounts(pairs),
+    filterable: value.kind !== "multi_choice",
   };
 }
 
-function parseAttributes(value: unknown): AttributeSummary[] {
-  return list(isRec(value) ? value.attributes : value, parseAttribute);
-}
+const parseAttributes = (field: string) => (value: unknown) =>
+  list(isRec(value) ? value[field] : value, parseAttribute);
 
 function parseAiSummary(value: unknown): AiSummary | null {
   if (!isRec(value)) return null;
@@ -340,34 +375,44 @@ function parseRollup(value: unknown): GroupRollup | null {
   };
 }
 
-const QUESTION_TYPES = new Set<CustomQuestionType>([
-  "text",
-  "textarea",
-  "select",
-  "radio",
-  "scale",
-]);
-
-function parseCustomQuestion(value: unknown): CustomQuestion | null {
+/** A W1-C `PublicQuestion`. An unknown kind, or a choice with no options, is dropped. */
+export function parseCustomQuestion(value: unknown): CustomQuestion | null {
   if (!isRec(value)) return null;
-  const id = str(value.id);
-  const label = str(value.label) ?? str(value.prompt);
-  const type = str(value.type) as CustomQuestionType | null;
-  if (!id || !label || !type || !QUESTION_TYPES.has(type)) return null;
-  const options = list(value.options, (option) =>
-    isRec(option) ? (str(option.label) ?? str(option.value)) : str(option),
-  );
-  if ((type === "select" || type === "radio") && options.length === 0) return null;
-  return { id, label, type, required: value.required === true, options };
+  const attributeKey = str(value.attributeKey);
+  const label = str(value.label);
+  if (!attributeKey || !label) return null;
+  const base = {
+    attributeKey,
+    label,
+    helpText: str(value.helpText) || null,
+    required: value.required === true,
+  };
+  const { kind } = value;
+  if (kind === "scale_1_5") {
+    const lowLabel = str(value.lowLabel);
+    const midLabel = str(value.midLabel);
+    const highLabel = str(value.highLabel);
+    return lowLabel && midLabel && highLabel
+      ? { ...base, kind, lowLabel, midLabel, highLabel }
+      : null;
+  }
+  const options = list(value.options, str);
+  if (options.length === 0) return null;
+  if (kind === "multi_choice") {
+    return { ...base, kind, options, maxSelections: count(value.maxSelections) || options.length };
+  }
+  return kind === "single_choice" || kind === "profile_attribute"
+    ? { ...base, kind, options }
+    : null;
 }
 
 function parseVote(value: unknown): VoteCounts | null {
   if (!isRec(value)) return null;
-  const helpful = num(value.helpfulCount);
-  const unhelpful = num(value.unhelpfulCount);
-  return helpful === null || unhelpful === null
+  const yes = num(value.helpfulYesCount);
+  const no = num(value.helpfulNoCount);
+  return yes === null || no === null
     ? null
-    : { helpfulCount: count(helpful), unhelpfulCount: count(unhelpful) };
+    : { helpfulYesCount: count(yes), helpfulNoCount: count(no) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -381,15 +426,15 @@ function querySearch(options: ListOptions): URLSearchParams {
   if (cursor) params.set("cursor", cursor);
   // The sort is always explicit (FTC 16 CFR 465): the default order never rests on a server default.
   params.set("sort", query.sort);
-  // Other filters only go on the wire when set.
+  // Other filters only go on the wire when set, under the names `parseReviewQuery` reads.
   if (query.rating !== null) params.set("rating", String(query.rating));
-  if (query.withMedia) params.set("media", "true");
-  if (query.verifiedOnly) params.set("verified", "true");
-  const search = query.search.trim();
-  if (search) params.set("q", search);
+  if (query.withMedia) params.set("withMedia", "true");
+  if (query.verifiedOnly) params.set("verifiedOnly", "true");
+  // The API answers 400 to a search it cannot run, so such a search is never sent.
+  if (searchable(query.search)) params.set("q", query.search.trim());
   if (query.attribute) {
-    params.set("attribute_key", query.attribute.key);
-    params.set("attribute_value", query.attribute.value);
+    params.set("attributeKey", query.attribute.key);
+    params.set("attributeValue", query.attribute.value);
   }
   return params;
 }
@@ -442,6 +487,8 @@ export function createApi(config: ApiConfig): ReviewsApi {
     },
     async scopedReviews(scope, options) {
       const params = querySearch(options);
+      // The feed has no search and rejects `q`.
+      params.delete("q");
       params.set("scope", scope);
       return parsePage(await request(`/v1/${pk}/reviews?${params.toString()}`));
     },
@@ -461,12 +508,14 @@ export function createApi(config: ApiConfig): ReviewsApi {
         [],
       ),
     async attributes(productId) {
-      const summary = await optional(
+      const rollups = await optional(
         `${product(productId)}/attribute-summary`,
-        parseAttributes,
-        null,
+        parseAttributes("questions"),
+        [],
       );
-      return summary ?? optional(`${product(productId)}/attributes`, parseAttributes, []);
+      return rollups.length
+        ? rollups
+        : optional(`${product(productId)}/attributes`, parseAttributes("attributes"), []);
     },
     aiSummary: (productId) => optional(`${product(productId)}/summary-ai`, parseAiSummary, null),
     groupRollup: (productId) => optional(`${product(productId)}/group-rollup`, parseRollup, null),
@@ -476,43 +525,35 @@ export function createApi(config: ApiConfig): ReviewsApi {
         (v) => list(isRec(v) ? v.questions : v, parseCustomQuestion),
         [],
       ),
-    async submitReview(input) {
+    async submitReview({ customAnswers, ...input }) {
       const body = await request(`/v1/${pk}/reviews`, {
         method: "POST",
-        body: {
-          productId: input.productId,
-          rating: input.rating,
-          title: input.title,
-          body: input.body,
-          authorDisplayName: input.authorDisplayName,
-          email: input.email,
-          ...(input.answers.length ? { customAnswers: input.answers } : {}),
-          website: input.website,
-        },
+        body: Object.keys(customAnswers).length ? { ...input, customAnswers } : input,
       });
-      const rec = isRec(body) ? (isRec(body.review) ? { ...body, ...body.review } : body) : {};
+      const rec = isRec(body) ? body : {};
       return {
         state: rec.state === "published" ? "published" : "pending",
-        reviewId: str(rec.id) ?? str(rec.reviewId),
+        reviewId: str(rec.reviewId),
         uploadToken: str(rec.uploadToken),
       };
     },
-    async askQuestion(productId, input) {
+    async askQuestion(productId, { body, authorDisplayName, email, website }) {
       await request(`${product(productId)}/questions`, {
         method: "POST",
+        // A blank name or email is left out, never sent as an empty string.
         body: {
-          body: input.body,
-          authorDisplayName: input.authorDisplayName,
-          email: input.email,
-          website: input.website,
+          body,
+          ...(authorDisplayName ? { authorDisplayName } : {}),
+          ...(email ? { email } : {}),
+          website,
         },
       });
     },
-    async vote(reviewId, direction) {
+    async vote(reviewId, vote) {
       return parseVote(
         await request(`/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/vote`, {
           method: "POST",
-          body: { direction },
+          body: { vote },
         }),
       );
     },

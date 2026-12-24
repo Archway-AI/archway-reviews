@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildProductQaJsonLd } from "../src/index.ts";
-import { createApi } from "../src/elements/api.ts";
+import { createApi, REPORT_REASONS } from "../src/elements/api.ts";
 import { requestRating } from "../src/elements/batch.ts";
 import { reviewCard, resetVotes } from "../src/elements/card.ts";
 import { h, safeUrl, stars } from "../src/elements/dom.ts";
@@ -77,16 +77,33 @@ describe("safe DOM builders", () => {
     expect(el.getAttribute("title")).toBe(XSS);
   });
 
-  it("drops unsafe URLs and keeps https, same-origin paths and image data URIs", () => {
+  it("keeps only https URLs and same-origin paths, never data: or blob:", () => {
     expect(safeUrl("javascript:alert(1)", "link")).toBeNull();
     expect(safeUrl("//evil.example/x", "media")).toBeNull();
+    expect(safeUrl("/\\evil.example/x", "link")).toBeNull();
     expect(safeUrl("http://cdn.example/a.jpg", "image")).toBeNull();
     expect(safeUrl("data:text/html,<script>", "image")).toBeNull();
     expect(safeUrl("data:image/png;base64,AAAA", "media")).toBeNull();
-    expect(safeUrl("data:image/png;base64,AAAA", "image")).toBe("data:image/png;base64,AAAA");
+    expect(safeUrl("data:image/png;base64,AAAA", "image")).toBeNull();
+    expect(safeUrl("data:image/svg+xml,<svg onload=alert(1)>", "image")).toBeNull();
+    expect(safeUrl("blob:https://shop.example/1", "image")).toBeNull();
     expect(safeUrl("https://cdn.example/a.jpg", "image")).toBe("https://cdn.example/a.jpg");
     expect(safeUrl("/media/a.jpg", "media")).toBe("/media/a.jpg");
     expect(h("a", { href: "javascript:alert(1)" }).hasAttribute("href")).toBe(false);
+    expect(h("img", { src: "data:image/png;base64,AAAA" }).hasAttribute("src")).toBe(false);
+  });
+
+  it("allows blob: images only in the demo build", () => {
+    vi.stubGlobal("__ARCHWAY_DEMO__", true);
+    try {
+      expect(safeUrl("blob:https://shop.example/1", "image")).toBe("blob:https://shop.example/1");
+      expect(safeUrl("blob:https://shop.example/1", "link")).toBeNull();
+      expect(safeUrl("blob:https://shop.example/1", "media")).toBeNull();
+      expect(safeUrl("data:image/png;base64,AAAA", "image")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(safeUrl("blob:https://shop.example/1", "image")).toBeNull();
   });
 
   it("checks https URLs without URL.canParse, which older Safari and Chrome lack", () => {
@@ -136,6 +153,8 @@ describe("API client", () => {
         ...DEFAULT_QUERY,
         sort: "lowest_rating",
         rating: 2,
+        withMedia: true,
+        verifiedOnly: true,
         search: " fit ",
         attribute: { key: "fit", value: "Small" },
       },
@@ -143,16 +162,86 @@ describe("API client", () => {
       cursor: "5",
     });
     const sent = mock.calls[1]?.search;
+    // The names and values `parseReviewQuery` in src/domain/review-query.ts reads.
     expect(Object.fromEntries(sent ?? [])).toEqual({
       limit: "5",
       cursor: "5",
       sort: "lowest_rating",
       rating: "2",
+      withMedia: "true",
+      verifiedOnly: "true",
       q: "fit",
-      attribute_key: "fit",
-      attribute_value: "Small",
+      attributeKey: "fit",
+      attributeValue: "Small",
     });
+    expect(page.filteredCount).toBe(0);
     expect(page.summary.count).toBe(2);
+  });
+
+  it("never sends a search the API would refuse", async () => {
+    const mock = createMockApi({ publicKey: "pk_test", reviews: [mockReview()] });
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: mock.fetch,
+    });
+    for (const search of ["a", " b ", "!!", "?!.", "x".repeat(101)]) {
+      await api.productReviews("p1", { query: { ...DEFAULT_QUERY, search }, limit: 5 });
+    }
+    expect(mock.calls.map((c) => c.search.has("q"))).toEqual([false, false, false, false, false]);
+    await api.productReviews("p1", { query: { ...DEFAULT_QUERY, search: "ok" }, limit: 5 });
+    expect(mock.calls.at(-1)?.search.get("q")).toBe("ok");
+  });
+
+  it("never sends q to the review feed, which rejects it", async () => {
+    const mock = createMockApi({ publicKey: "pk_test", reviews: [mockReview()] });
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: mock.fetch,
+    });
+    const page = await api.scopedReviews("all", {
+      query: { ...DEFAULT_QUERY, search: "nice" },
+      limit: 5,
+    });
+    expect(mock.calls[0]?.path).toBe("/v1/pk_test/reviews");
+    expect(mock.calls[0]?.search.get("scope")).toBe("all");
+    expect(mock.calls[0]?.search.has("q")).toBe(false);
+    expect(page.reviews).toHaveLength(1);
+    expect(page.summary).toEqual({
+      count: 1,
+      average: 4,
+      histogram: { "1": 0, "2": 0, "3": 0, "4": 1, "5": 0 },
+    });
+  });
+
+  it("parses filteredCount and the display config of a product page (M7)", async () => {
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: async () =>
+        Response.json({
+          reviews: [mockReview()],
+          summary: { count: 9, average: 4.2, histogram: { "5": 4, "4": 5 } },
+          filteredCount: 3,
+          nextCursor: null,
+          config: {
+            pageSize: 6,
+            showVerifiedBadge: false,
+            showPhotos: false,
+            richSnippetsProductJsonLd: false,
+            theme: {},
+          },
+        }),
+    });
+    const page = await api.productReviews("p1", { query: DEFAULT_QUERY, limit: 5 });
+    expect(page.filteredCount).toBe(3);
+    expect(page.config).toEqual({
+      pageSize: 6,
+      showVerifiedBadge: false,
+      showPhotos: false,
+      richSnippetsProductJsonLd: false,
+    });
   });
 
   it("drops malformed reviews instead of rendering them", async () => {
@@ -219,6 +308,273 @@ describe("API client", () => {
     expect(await api.groupRollup("p1")).toBeNull();
     expect(await api.customQuestions("p1")).toEqual([]);
   });
+
+  it("votes with { vote } and reports with an ABUSE_REASONS reason (M3, M4, M5)", async () => {
+    const mock = createMockApi({
+      publicKey: "pk_test",
+      reviews: [mockReview({ helpfulYesCount: 2, helpfulNoCount: 1 })],
+    });
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: mock.fetch,
+    });
+    expect(await api.vote("r1", "no")).toEqual({ helpfulYesCount: 2, helpfulNoCount: 2 });
+    expect(mock.calls[0]?.body).toEqual({ vote: "no" });
+    expect(REPORT_REASONS.map(([reason]) => reason)).toEqual([
+      "spam",
+      "abusive",
+      "personal_info",
+      "fake",
+      "unrelated",
+    ]);
+    for (const [reason] of REPORT_REASONS) await api.report("r1", reason);
+    expect(mock.calls.slice(1).map((c) => c.body)).toEqual(
+      REPORT_REASONS.map(([reason]) => ({ reason })),
+    );
+  });
+
+  it("reads W1-C attribute rollups and falls back to /attributes when there are none (M9)", async () => {
+    const rollups = {
+      p1: [
+        {
+          attributeKey: "fit",
+          label: "Fit",
+          kind: "scale_1_5",
+          totalResponses: 4,
+          averageScale: 2.5,
+          scaleLabels: { low: "Small", mid: "True", high: "Large" },
+          scaleHistogram: [1, 1, 1, 0, 1],
+        },
+        {
+          attributeKey: "used_with",
+          label: "Used with",
+          kind: "multi_choice",
+          totalResponses: 2,
+          averageScale: null,
+          optionCounts: [
+            { option: "Toner", count: 2 },
+            { option: "Mask", count: 1 },
+          ],
+        },
+        { attributeKey: "unanswered", label: "Nobody", kind: "single_choice", totalResponses: 0 },
+      ],
+    };
+    const legacy = {
+      p2: [
+        {
+          attributeKey: "fit",
+          label: "Fit",
+          totalResponses: 3,
+          averageScale: null,
+          valueCounts: [{ value: "Small", count: 3 }],
+        },
+      ],
+    };
+    const mock = createMockApi({
+      publicKey: "pk_test",
+      reviews: [],
+      attributeRollups: rollups,
+      attributes: legacy,
+    });
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: mock.fetch,
+    });
+
+    expect(await api.attributes("p1")).toEqual([
+      {
+        attributeKey: "fit",
+        label: "Fit",
+        totalResponses: 4,
+        averageScale: 2.5,
+        valueCounts: [
+          { value: "Small", count: 1 },
+          { value: "Small – True", count: 1 },
+          { value: "True", count: 1 },
+          { value: "True – Large", count: 0 },
+          { value: "Large", count: 1 },
+        ],
+        filterable: true,
+      },
+      {
+        attributeKey: "used_with",
+        label: "Used with",
+        totalResponses: 2,
+        averageScale: null,
+        valueCounts: [
+          { value: "Toner", count: 2 },
+          { value: "Mask", count: 1 },
+        ],
+        filterable: false,
+      },
+    ]);
+    expect(mock.calls.map((c) => c.path.split("/").at(-1))).toEqual(["attribute-summary"]);
+
+    // p2 has no rollups (404), so the client asks the legacy route.
+    const fallback = await api.attributes("p2");
+    expect(fallback.map((a) => [a.attributeKey, a.valueCounts])).toEqual([
+      ["fit", [{ value: "Small", count: 3 }]],
+    ]);
+    expect(mock.calls.slice(1).map((c) => c.path.split("/").at(-1))).toEqual([
+      "attribute-summary",
+      "attributes",
+    ]);
+  });
+
+  it("parses each W1-C custom question kind and drops ones it cannot render (M8)", async () => {
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: async () =>
+        Response.json({
+          productId: "p1",
+          questions: [
+            {
+              attributeKey: "fit",
+              label: "Fit",
+              helpText: "",
+              kind: "scale_1_5",
+              required: true,
+              lowLabel: "Small",
+              midLabel: "True",
+              highLabel: "Large",
+              options: [],
+              maxSelections: null,
+              displayOnReviewCard: true,
+            },
+            {
+              attributeKey: "used_with",
+              label: "Used with",
+              helpText: "Pick any",
+              kind: "multi_choice",
+              required: false,
+              options: ["Toner", "Mask", "Oil"],
+              maxSelections: 2,
+            },
+            { attributeKey: "skin", label: "Skin", kind: "profile_attribute", options: ["Dry"] },
+            { attributeKey: "size", label: "Size", kind: "single_choice", options: ["S", "M"] },
+            { attributeKey: "empty", label: "Empty", kind: "single_choice", options: [] },
+            { attributeKey: "free", label: "Free text", kind: "text" },
+          ],
+        }),
+    });
+    expect(await api.customQuestions("p1")).toEqual([
+      {
+        attributeKey: "fit",
+        label: "Fit",
+        helpText: null,
+        required: true,
+        kind: "scale_1_5",
+        lowLabel: "Small",
+        midLabel: "True",
+        highLabel: "Large",
+      },
+      {
+        attributeKey: "used_with",
+        label: "Used with",
+        helpText: "Pick any",
+        required: false,
+        kind: "multi_choice",
+        options: ["Toner", "Mask", "Oil"],
+        maxSelections: 2,
+      },
+      {
+        attributeKey: "skin",
+        label: "Skin",
+        helpText: null,
+        required: false,
+        kind: "profile_attribute",
+        options: ["Dry"],
+      },
+      {
+        attributeKey: "size",
+        label: "Size",
+        helpText: null,
+        required: false,
+        kind: "single_choice",
+        options: ["S", "M"],
+      },
+    ]);
+  });
+
+  it("submits customAnswers, then uploads media with the review's upload token (M10)", async () => {
+    const mock = createMockApi({ publicKey: "pk_test", reviews: [] });
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: mock.fetch,
+    });
+    const base = {
+      productId: "p1",
+      rating: 5 as const,
+      title: null,
+      body: "Lovely.",
+      authorDisplayName: "Sam",
+      email: "sam@example.com",
+      website: "",
+    };
+    const plain = await api.submitReview({ ...base, customAnswers: {} });
+    expect(mock.calls[0]?.body).not.toHaveProperty("customAnswers");
+    expect(plain.state).toBe("pending");
+
+    const result = await api.submitReview({
+      ...base,
+      customAnswers: { fit: 4, size: "M", used_with: ["Toner", "Mask"] },
+    });
+    expect(mock.calls[1]?.body).toMatchObject({
+      customAnswers: { fit: 4, size: "M", used_with: ["Toner", "Mask"] },
+    });
+    expect(result.reviewId).toBeTruthy();
+    expect(result.uploadToken).toBeTruthy();
+
+    const file = new File(["x"], "a.jpg", { type: "image/jpeg" });
+    await api.uploadReviewMedia(result.reviewId!, file, result.uploadToken);
+    expect(mock.calls[2]?.path).toBe(`/v1/pk_test/reviews/${result.reviewId}/media`);
+    expect(mock.uploads.at(-1)?.uploadToken).toBe(result.uploadToken);
+    await expect(api.uploadReviewMedia(result.reviewId!, file, "wrong")).rejects.toMatchObject({
+      status: 401,
+    });
+  });
+
+  it("leaves a blank name or email out of a question (W1-A gate)", async () => {
+    const mock = createMockApi({ publicKey: "pk_test", reviews: [] });
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: mock.fetch,
+    });
+    await api.askQuestion("p1", {
+      body: "Does it run small?",
+      authorDisplayName: "",
+      email: "",
+      website: "",
+    });
+    expect(mock.calls[0]?.body).toEqual({ body: "Does it run small?", website: "" });
+  });
+
+  it("dates a question from submittedAt, else publishedAt", async () => {
+    const mock = createMockApi({
+      publicKey: "pk_test",
+      reviews: [],
+      questions: {
+        p1: [
+          { id: "q1", body: "One?", submittedAt: "2026-11-02T00:00:00.000Z", answers: [] },
+          { id: "q2", body: "Two?", publishedAt: "2026-11-03T00:00:00.000Z", answers: [] },
+        ],
+      },
+    });
+    const api = createApi({
+      apiOrigin: "https://api.test",
+      publicKey: "pk_test",
+      fetchImpl: mock.fetch,
+    });
+    expect((await api.questions("p1")).map((q) => q.submittedAt)).toEqual([
+      "2026-11-02T00:00:00.000Z",
+      "2026-11-03T00:00:00.000Z",
+    ]);
+  });
 });
 
 describe("collection-page rating batch", () => {
@@ -269,25 +625,30 @@ describe("review card", () => {
   });
 
   it("votes once, updates the count from the API and disables both buttons", async () => {
-    const review = await parsedReview({ helpfulCount: 3 });
+    const review = await parsedReview({ helpfulYesCount: 3, helpfulNoCount: 2 });
+    expect(review).toMatchObject({ helpfulYesCount: 3, helpfulNoCount: 2 });
     const votes: string[] = [];
     const card = reviewCard(review, {
       showVerified: true,
       showMedia: true,
       shape: "star",
       actions: {
-        vote: async (_r, direction) => {
-          votes.push(direction);
-          return { helpfulCount: 10, unhelpfulCount: 0 };
+        vote: async (_r, vote) => {
+          votes.push(vote);
+          return { helpfulYesCount: 10, helpfulNoCount: 4 };
         },
       },
     });
     const up = card.querySelector<HTMLButtonElement>("[part=vote-up]");
+    expect(up?.textContent).toBe("3");
+    expect(card.querySelector("[part=vote-down]")?.textContent).toBe("2");
     up?.click();
+    expect(up?.textContent).toBe("4");
     up?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(votes).toEqual(["up"]);
+    expect(votes).toEqual(["yes"]);
     expect(up?.textContent).toContain("10");
+    expect(card.querySelector("[part=vote-down]")?.textContent).toBe("4");
     expect(up?.getAttribute("aria-pressed")).toBe("true");
     expect(card.querySelector<HTMLButtonElement>("[part=vote-down]")?.disabled).toBe(false);
     expect(
@@ -301,7 +662,7 @@ describe("review card", () => {
       showVerified: true,
       showMedia: true,
       shape: "star",
-      actions: { vote: async () => ({ helpfulCount: 1, unhelpfulCount: 0 }) },
+      actions: { vote: async () => ({ helpfulYesCount: 1, helpfulNoCount: 0 }) },
     });
     document.body.append(card);
     const up = card.querySelector<HTMLButtonElement>("[part=vote-up]")!;
