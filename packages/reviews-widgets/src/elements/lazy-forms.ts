@@ -13,8 +13,11 @@ export interface Forms {
 
 declare global {
   interface Window {
-    /** Set by the `archway-reviews-forms.js` chunk (src/forms-entry.ts). */
-    ArchwayReviewsForms?: Forms;
+    /**
+     * Set by the `archway-reviews-forms.js` chunk (src/forms-entry.ts). `unknown`, because a page
+     * element with this id or name can stand in for it.
+     */
+    ArchwayReviewsForms?: unknown;
   }
 }
 

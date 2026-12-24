@@ -54,6 +54,23 @@ describe("showcase at 390px", () => {
     }
   });
 
+  it("breaks long code, headings and paragraphs instead of widening the page", async () => {
+    const window = new Window({ width: 390, height: 844 });
+    try {
+      const { document } = window;
+      const style = document.createElement("style");
+      style.textContent = PAGE_CSS;
+      document.head.append(style);
+      document.body.innerHTML = `<h2 id="h">Lightbox</h2><p id="p">Open it with <code id="code">window.ArchwayReviews.openLightbox(items, index)</code>.</p>`;
+      for (const id of ["code", "h", "p"]) {
+        const css = window.getComputedStyle(document.getElementById(id)!);
+        expect(css.overflowWrap, id).toBe("anywhere");
+      }
+    } finally {
+      await window.happyDOM.close();
+    }
+  });
+
   it("keeps the multi-column grid on wider screens", async () => {
     expect(await gridColumns(1280)).toBe("repeat(auto-fill, minmax(150px, 1fr))");
     expect(await gridColumns(421)).toBe("repeat(auto-fill, minmax(150px, 1fr))");

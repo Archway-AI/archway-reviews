@@ -317,6 +317,14 @@ export async function replaceAttributes(
   return attrs;
 }
 
+/**
+ * True only while tenant `$1` is installed and not being redacted. A public read checks it in the
+ * same statement, so a caller that resolved the tenant before an uninstall still sees nothing.
+ */
+const activeTenant = `exists (select 1 from tenant where id = $1 and uninstalled_at is null
+  and redact_requested_at is null and redacted_at is null)`;
+
+/** Counts per attribute over the product's published reviews. Empty for an inactive tenant. */
 export async function attributeSummary(db: Db, tenant: string, product: string) {
   return (
     await db.query<{
@@ -330,7 +338,7 @@ export async function attributeSummary(db: Db, tenant: string, product: string) 
        select a.attribute_key, min(a.attribute_label) as label, a.value_text, count(*) as n,
        sum(a.numeric_scale) as points, count(a.numeric_scale) as scales
        from review_attribute a join review r on r.tenant_id = a.tenant_id and r.id = a.review_id
-       where r.tenant_id = $1 and r.product_id = $2 and r.state = 'published'
+       where r.tenant_id = $1 and r.product_id = $2 and r.state = 'published' and ${activeTenant}
        group by a.attribute_key, a.value_text)
        select attribute_key as "attributeKey", min(label) as label, sum(n)::int as "totalResponses",
        (sum(points)/nullif(sum(scales), 0))::float8 as "averageScale",
@@ -452,6 +460,7 @@ export async function saveSummary(db: Db, tenant: string, s: StoredSummary, gene
   );
 }
 
+/** The stored AI summary. Undefined for an inactive tenant. */
 export async function findSummary(db: Db, tenant: string, product: string) {
   return (
     await db.query<StoredSummary>(
@@ -459,7 +468,7 @@ export async function findSummary(db: Db, tenant: string, product: string) {
        min_rating_seen as "minRatingSeen", max_rating_seen as "maxRatingSeen", positive_themes as "positiveThemes",
        critical_themes as "criticalThemes", summary_text as "summaryText", model_id as "modelId",
        input_hash as "inputHash", generated_at as "generatedAt"
-       from product_ai_summary where tenant_id = $1 and product_id = $2`,
+       from product_ai_summary where tenant_id = $1 and product_id = $2 and ${activeTenant}`,
       [tenant, product],
     )
   ).rows[0];
@@ -565,13 +574,6 @@ export interface StoredTopic extends ProductTopic {
   readonly inputHash: string;
   readonly generatedAt: Date;
 }
-
-/**
- * True only while tenant `$1` is installed and not being redacted. A public read checks it in the
- * same statement, so a caller that resolved the tenant before an uninstall still sees nothing.
- */
-const activeTenant = `exists (select 1 from tenant where id = $1 and uninstalled_at is null
-  and redact_requested_at is null and redacted_at is null)`;
 
 /** The stored topic set, in its saved order. Empty for a tenant that is not active. */
 export async function findTopics(db: Db, tenant: string, product: string) {

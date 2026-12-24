@@ -37,6 +37,18 @@ describe("Wave 2-B AI topics and background refresh", () => {
   });
   afterAll(() => w.close());
 
+  async function waitForLockWaiter(): Promise<void> {
+    for (let attempt = 0; attempt < 250; attempt++) {
+      const { rows } = await w.pool.query<{ n: number }>(
+        `select count(*)::int as n from pg_stat_activity
+         where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_backend_pid()`,
+      );
+      if ((rows[0]?.n ?? 0) > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error("no backend ever waited on a lock");
+  }
+
   async function review(tenantId: string, rating: number, body: string, product = productId) {
     const { reviewId } = await w.core.submitReview(
       tenantId,
@@ -340,6 +352,46 @@ describe("Wave 2-B AI topics and background refresh", () => {
     w.clock.advance(INSIGHT_REFRESH.cooldownMs + MINUTE);
     expect((await qa.refreshDueInsights(id, { provider: null })).refreshed).toEqual([productId]);
     expect((await qa.getProductTopics(id, productId)).map((t) => t.slug)).toContain("quality");
+  });
+
+  it("locks the tenant before the AI rows when it finalizes an erasure, also during shop/redact", async () => {
+    const { id } = await w.tenant();
+    const ids = await seed(id);
+    await qa.refreshDueInsights(id, { provider: null });
+    await w.core.eraseReview(id, ids.small);
+    const open = await w.core.outbox(id, { open: true });
+    await w.core.markOutboxDone(
+      id,
+      open.map((job) => job.id),
+    );
+    await uninstall(id);
+    expect(await w.core.requestTenantRedaction(id)).toBe(true);
+
+    // The last step of shop/redact locks the tenant row, then deletes the AI rows.
+    const redaction = await w.pool.connect();
+    let finalized: Promise<void> | undefined;
+    try {
+      await redaction.query("begin");
+      await redaction.query("select 1 from tenant where id = $1 for update", [id]);
+      finalized = w.core.finalizeErasure(id, ids.small);
+      await waitForLockWaiter();
+      // The waiting finalization holds no AI row yet, so shop/redact takes them all: no deadlock.
+      for (const table of ["product_ai_summary", "product_ai_refresh_state", "product_ai_topic"]) {
+        await redaction.query(`select 1 from ${table} where tenant_id = $1 for update nowait`, [
+          id,
+        ]);
+      }
+      await redaction.query("rollback");
+    } finally {
+      await redaction.query("rollback").catch(() => {});
+      redaction.release();
+    }
+    await finalized;
+    const { rows } = await w.pool.query<{ scrubbed: boolean }>(
+      "select scrubbed_at is not null as scrubbed from review where id = $1",
+      [ids.small],
+    );
+    expect(rows[0]?.scrubbed).toBe(true);
   });
 
   it("keeps complaint chips when the model names no complaint", async () => {

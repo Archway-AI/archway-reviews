@@ -170,6 +170,16 @@ function readsRevision(filters: ReviewFilters, scope: PublishedScope): boolean {
 }
 
 /**
+ * True only while the tenant at placeholder `ref` is installed and not being redacted. A public
+ * read checks it in the same statement, so a caller that resolved the tenant's key before an
+ * uninstall or a shop/redact still sees nothing.
+ */
+function activeTenant(ref: string): string {
+  return `exists (select 1 from tenant t where t.id = ${ref} and t.uninstalled_at is null
+    and t.redact_requested_at is null and t.redacted_at is null)`;
+}
+
+/**
  * The predicates on `r`, and on `v` for a search or a topic, that pick the subject's rows the
  * filters keep. A tenant that is uninstalled or being redacted shows nothing, even to a caller that
  * resolved its key before the change.
@@ -182,12 +192,7 @@ function wherePublished(
   scope: PublishedScope = {},
 ): string {
   const tenant = params.add(tenantId);
-  const where = [
-    `r.tenant_id = ${tenant}`,
-    "r.state = 'published'",
-    `exists (select 1 from tenant t where t.id = ${tenant} and t.uninstalled_at is null
-      and t.redact_requested_at is null and t.redacted_at is null)`,
-  ];
+  const where = [`r.tenant_id = ${tenant}`, "r.state = 'published'", activeTenant(tenant)];
   if (scope.language !== undefined) where.push(`r.language = ${params.add(scope.language)}`);
   if (scope.topicPattern !== undefined) {
     where.push(
@@ -324,7 +329,8 @@ export async function productRatings(
     `select product_id as "productId", published_count as count,
        verified_count as "verifiedCount", rating_sum as "ratingSum"
      from product_rating_summary
-     where tenant_id = $1 and product_id = any($2::text[]) and published_count > 0`,
+     where tenant_id = $1 and product_id = any($2::text[]) and published_count > 0
+       and ${activeTenant("$1")}`,
     [tenantId, productIds],
   );
   return new Map(
@@ -431,7 +437,8 @@ export async function storeSummary(
        ] as histogram,
        count(*) filter (where app_verification_status = 'verified_buyer')::int as verified
      from review
-     where tenant_id = $1 and state = 'published' and subject_kind = 'store'`,
+     where tenant_id = $1 and state = 'published' and subject_kind = 'store'
+       and ${activeTenant("$1")}`,
     [tenantId],
   );
   return { ...summaryFromHistogram(rows[0]?.histogram), verifiedCount: rows[0]?.verified ?? 0 };
@@ -453,7 +460,8 @@ export async function productSummary(
   productId: string,
 ): Promise<RatingSummary> {
   const { rows } = await db.query<{ histogram: number[] }>(
-    "select histogram from product_rating_summary where tenant_id = $1 and product_id = $2",
+    `select histogram from product_rating_summary
+     where tenant_id = $1 and product_id = $2 and ${activeTenant("$1")}`,
     [tenantId, productId],
   );
   return summaryFromHistogram(rows[0]?.histogram);

@@ -191,6 +191,7 @@ import {
   insertTenant,
   lockTenant,
   lockTenantLifecycle,
+  lockTenantState,
   readPolicyVersion,
   tenantExists,
   type TenantRow,
@@ -1750,6 +1751,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async finalizeErasure(tenantId, reviewId) {
       await ttx(tenantId, async (db) => {
+        // The tenant row first, as shop/redact does, and without refusing an inactive tenant:
+        // redaction itself finalizes erasures.
+        await lockTenantState(db, tenantId);
         await lockImportTombstones(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
@@ -2023,9 +2027,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
         await db.query("delete from product_answer where tenant_id = $1", [tenantId]);
         await db.query("delete from product_question where tenant_id = $1", [tenantId]);
+        // Summary, refresh state, then topics: the order `finalizeErasure` and `saveTopics` use.
         await db.query("delete from product_ai_summary where tenant_id = $1", [tenantId]);
-        await db.query("delete from product_ai_topic where tenant_id = $1", [tenantId]);
         await db.query("delete from product_ai_refresh_state where tenant_id = $1", [tenantId]);
+        await db.query("delete from product_ai_topic where tenant_id = $1", [tenantId]);
         await db.query("delete from review_engagement_event where tenant_id = $1", [tenantId]);
         await db.query("delete from review_attributed_order where tenant_id = $1", [tenantId]);
         await db.query("delete from review_attribution_daily_rollup where tenant_id = $1", [

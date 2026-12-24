@@ -4,4 +4,5 @@
 
 import { FORMS } from "./elements/lazy-forms.ts";
 
-window.ArchwayReviewsForms ??= FORMS;
+// Always set: an element with id `ArchwayReviewsForms` would otherwise block the forms.
+window.ArchwayReviewsForms = FORMS;

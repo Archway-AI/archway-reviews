@@ -63,6 +63,12 @@
         line-height: 1.2;
         margin: 0;
       }
+      /* A long API name in a heading or paragraph wraps instead of widening a 390px page. */
+      h2,
+      p,
+      code {
+        overflow-wrap: anywhere;
+      }
 
       /* ---- Page chrome (not part of the widgets) ---- */
       .bar {

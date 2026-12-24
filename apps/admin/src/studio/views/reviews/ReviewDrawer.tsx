@@ -326,7 +326,8 @@ export function DrawerBody(props: {
 
       <AuditTimeline reviewId={item.id} />
       <ReplyComposer item={item} autoFocus={startInReply} />
-      <TranslateReview key={item.id} item={item} />
+      {/* The translate endpoint answers 404 for a review that is not published. */}
+      {item.state === "published" ? <TranslateReview key={item.id} item={item} /> : null}
       <AffiliationForm
         item={item}
         hold={
