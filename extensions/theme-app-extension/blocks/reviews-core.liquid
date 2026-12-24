@@ -1,11 +1,104 @@
 {% comment %}
   Archway Reviews — App Embed Core (shared stylesheet + progressive pagination loader)
+  The stylesheet reads only the --ar-* vars that reviews.liquid sets from the merchant's Studio
+  theme. For the auto color scheme, the dark palette from `payload.theme.autoDarkCssVars` applies
+  under prefers-color-scheme: dark. `!important` lets it win over the inline light vars.
 {% endcomment %}
 <style>
   .archway-star-rating { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.9rem; }
-  .archway-reviews-section { display: grid; gap: 1rem; margin: 1.5rem 0; }
-  .archway-review-card { border: 1px solid rgba(127, 127, 127, 0.25); border-radius: 8px; padding: 1rem; }
+  .archway-reviews-section {
+    display: grid; gap: 1rem; margin: 1.5rem 0; padding: 1rem;
+    font-family: var(--ar-font, inherit);
+    color: var(--ar-fg, #111827); background: var(--ar-bg, #FFFFFF);
+    border-radius: var(--ar-radius, 8px);
+  }
+  .archway-reviews-section a { color: var(--ar-accent, #111827); }
+  .archway-reviews-section .archway-review-list { display: grid; gap: 1rem; }
+  .archway-reviews-section[data-layout="list"] .archway-review-card {
+    border: 0; border-top: 1px solid var(--ar-border, #E5E7EB); border-radius: 0; padding: 1rem 0 0;
+  }
+  .archway-reviews-section[data-layout="grid"] .archway-review-list,
+  .archway-reviews-section[data-layout="cards"] .archway-review-list {
+    grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
+  }
+  .archway-review-card {
+    border: 1px solid var(--ar-border, #E5E7EB); border-radius: var(--ar-radius, 8px); padding: 1rem;
+  }
+  .archway-reviews-section[data-layout="cards"] .archway-review-card {
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+  }
+  .archway-reviews-section .archway-verified,
+  .archway-reviews-section .archway-insider,
+  .archway-reviews-section .archway-incentive,
+  .archway-reviews-section .archway-theme,
+  .archway-reviews-section .archway-badge {
+    display: inline-block; margin-inline-start: 0.35rem; padding: 0 0.4rem; font-size: 0.8em;
+    color: var(--ar-muted, #6B7280); border: 1px solid var(--ar-border, #E5E7EB);
+    border-radius: var(--ar-radius, 8px);
+  }
+  .archway-reviews-section .archway-verified { color: var(--ar-accent, #111827); }
+
+  .archway-stars { display: inline-flex; gap: 0.15rem; vertical-align: middle; }
+  .archway-star { color: var(--ar-border, #E5E7EB); line-height: 1; }
+  .archway-star.is-filled { color: var(--ar-star, #F59E0B); }
+  [data-star-style="rounded"] .archway-star,
+  [data-star-style="trustpilot"] .archway-star {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.25em; height: 1.25em; font-size: 0.85em;
+    color: var(--ar-bg, #FFFFFF); background: var(--ar-border, #E5E7EB);
+  }
+  [data-star-style="rounded"] .archway-star { border-radius: 999px; }
+  [data-star-style="trustpilot"] .archway-star { border-radius: 2px; }
+  [data-star-style="rounded"] .archway-star.is-filled,
+  [data-star-style="trustpilot"] .archway-star.is-filled { background: var(--ar-star, #F59E0B); }
+
+  .archway-histogram { display: grid; gap: 0.25rem; max-width: 24rem; font-size: 0.9em; }
+  .archway-histogram-row { display: grid; grid-template-columns: 2.5rem 1fr 2.5rem; align-items: center; gap: 0.5rem; }
+  .archway-histogram-bar {
+    height: 0.5rem; overflow: hidden; background: var(--ar-border, #E5E7EB);
+    border-radius: var(--ar-radius, 8px);
+  }
+  .archway-histogram-bar > span { display: block; height: 100%; background: var(--ar-star, #F59E0B); }
+  .archway-histogram-row > span:last-child { color: var(--ar-muted, #6B7280); text-align: end; }
+
+  .archway-media-strip { display: flex; gap: 0.5rem; overflow-x: auto; }
+  .archway-media-strip img {
+    width: 4.5rem; height: 4.5rem; object-fit: cover; flex: none;
+    border-radius: var(--ar-radius, 8px);
+  }
+
+  .archway-reviews-tab {
+    position: fixed; top: 50%; z-index: 2147483000; padding: 0.6rem 0.9rem;
+    font-family: var(--ar-font, inherit); font-weight: 600; text-decoration: none;
+    color: var(--ar-bg, #FFFFFF) !important; background: var(--ar-accent, #111827);
+    writing-mode: vertical-rl;
+  }
+  .archway-reviews-tab[data-position="right"] {
+    right: 0; border-radius: var(--ar-radius, 8px) 0 0 var(--ar-radius, 8px); transform: translateY(-50%);
+  }
+  .archway-reviews-tab[data-position="left"] {
+    left: 0; border-radius: 0 var(--ar-radius, 8px) var(--ar-radius, 8px) 0; transform: translateY(-50%);
+  }
 </style>
+{% if product %}
+  {% assign archway_dark_vars = product.metafields['$app:archway_reviews'].widget_data.value.theme.autoDarkCssVars %}
+  {% if archway_dark_vars %}
+    <style>
+      @media (prefers-color-scheme: dark) {
+        .archway-reviews-section[data-color-scheme="auto"] {
+          {%- for pair in archway_dark_vars -%}
+            {%- assign var_prefix = pair[0] | slice: 0, 5 -%}
+            {%- assign var_value = pair[1] | append: '' -%}
+            {%- assign var_hash = var_value | slice: 0 -%}
+            {%- if var_prefix == '--ar-' and var_hash == '#' and var_value.size == 7 -%}
+              {{ pair[0] | escape }}: {{ var_value | escape }} !important;
+            {%- endif -%}
+          {%- endfor -%}
+        }
+      }
+    </style>
+  {% endif %}
+{% endif %}
 
 {% schema %}
 {

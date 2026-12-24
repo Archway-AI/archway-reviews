@@ -199,6 +199,24 @@ function renderMedia(item: WidgetReviewItem["media"][number]): string {
  * every review carries `#review-{id}` for Google Product Reviews `review_url` anchors (§8).
  */
 export function renderReviewListHtml(reviews: readonly WidgetReviewItem[]): string {
+  return renderReviewList(reviews, null);
+}
+
+/** Five star elements. `stars` draws empty stars as ☆; the tile styles draw every star as ★. */
+function renderStarGlyphs(rating: number, style: WidgetStarStyle): string {
+  let glyphs = "";
+  for (let star = 1; star <= 5; star += 1) {
+    const filled = star <= rating;
+    glyphs += `<span class="archway-star${filled ? " is-filled" : ""}" aria-hidden="true">${filled || style !== "stars" ? "★" : "☆"}</span>`;
+  }
+  return `<span class="archway-stars" role="img" aria-label="${rating} out of 5 stars">${glyphs}</span>`;
+}
+
+/** `starStyle` null keeps the plain text stars that the core renderer also draws. */
+function renderReviewList(
+  reviews: readonly WidgetReviewItem[],
+  starStyle: WidgetStarStyle | null,
+): string {
   if (reviews.length === 0) {
     return `<section class="archway-reviews-list"><p>No published reviews yet.</p></section>`;
   }
@@ -224,8 +242,10 @@ export function renderReviewListHtml(reviews: readonly WidgetReviewItem[]): stri
         )
         .join("");
       const rating = starRating(r.rating);
-      const stars = `${"★".repeat(rating)}${"☆".repeat(5 - rating)}`;
-      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header><span aria-label="${rating} out of 5 stars">${stars}</span> <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${r.media.map(renderMedia).join("")}${replies}</article>`;
+      const stars = starStyle
+        ? renderStarGlyphs(rating, starStyle)
+        : `<span aria-label="${rating} out of 5 stars">${"★".repeat(rating)}${"☆".repeat(5 - rating)}</span>`;
+      return `<article id="review-${safeId}" class="archway-review-item" data-rating="${rating}"><header>${stars} <strong>${author}</strong> ${badges.join(" ")} <time datetime="${escapeHtml(r.submittedAt)}">${escapeHtml(r.submittedAt.slice(0, 10))}</time></header>${title}${body}${r.media.map(renderMedia).join("")}${replies}</article>`;
     })
     .join("");
   return `<section class="archway-reviews-list">${items}</section>`;
@@ -326,6 +346,147 @@ export function buildProductQaJsonLd(questions: readonly WidgetQaItem[]): string
     : "";
 }
 
+// ---------------------------------------------------------------------------------------------
+// Widget theme: the merchant's Studio styling, sent as `theme` on the public product page.
+// Mirrors the core `PublicWidgetTheme`. Every value is re-checked here before it reaches CSS.
+// ---------------------------------------------------------------------------------------------
+
+const STAR_STYLES = ["stars", "rounded", "trustpilot"] as const;
+const LAYOUTS = ["list", "grid", "cards"] as const;
+const COLOR_SCHEMES = ["light", "dark", "auto"] as const;
+export type WidgetStarStyle = (typeof STAR_STYLES)[number];
+export type WidgetLayout = (typeof LAYOUTS)[number];
+export type WidgetColorScheme = (typeof COLOR_SCHEMES)[number];
+
+export interface WidgetTheme {
+  readonly starStyle: WidgetStarStyle;
+  readonly layout: WidgetLayout;
+  readonly colorScheme: WidgetColorScheme;
+  readonly showHistogram: boolean;
+  readonly showMediaStrip: boolean;
+  /** `--ar-*` CSS custom properties, set inline on the widget. */
+  readonly cssVars: Readonly<Record<string, string>>;
+  /** Dark palette vars for the `auto` scheme, applied under `prefers-color-scheme: dark`. */
+  readonly autoDarkCssVars: Readonly<Record<string, string>> | null;
+}
+
+const CSS_VAR_NAME = /^--ar-[a-z]+$/;
+const HEX_COLOR = /^#[0-9A-Fa-f]{6}$/;
+const PIXELS = /^\d{1,2}px$/;
+/** The only font values the server sends. Anything else is dropped, never passed through. */
+const FONT_STACKS: ReadonlySet<string> = new Set([
+  "inherit",
+  "system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif",
+  "Georgia, 'Times New Roman', Times, serif",
+]);
+
+function oneOf<T extends string>(allowed: readonly T[], value: unknown, fallback: T): T {
+  return (allowed as readonly unknown[]).includes(value) ? (value as T) : fallback;
+}
+
+function cssVars(raw: unknown, allow: (value: string) => boolean): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!isRecord(raw)) return out;
+  for (const [name, value] of Object.entries(raw)) {
+    if (CSS_VAR_NAME.test(name) && typeof value === "string" && allow(value)) out[name] = value;
+  }
+  return out;
+}
+
+const safeVarValue = (value: string) =>
+  HEX_COLOR.test(value) || PIXELS.test(value) || FONT_STACKS.has(value);
+
+/**
+ * Validates a theme from the public API. Unknown enums fall back to the defaults and any CSS var
+ * whose name or value is outside the allowlist is dropped. Null when `raw` is not an object.
+ */
+export function parseWidgetTheme(raw: unknown): WidgetTheme | null {
+  if (!isRecord(raw)) return null;
+  const colorScheme = oneOf(COLOR_SCHEMES, raw.colorScheme, "light");
+  const dark = cssVars(raw.autoDarkCssVars, (value) => HEX_COLOR.test(value));
+  return {
+    starStyle: oneOf(STAR_STYLES, raw.starStyle, "stars"),
+    layout: oneOf(LAYOUTS, raw.layout, "list"),
+    colorScheme,
+    showHistogram: raw.showHistogram !== false,
+    showMediaStrip: raw.showMediaStrip === true,
+    cssVars: cssVars(raw.cssVars, safeVarValue),
+    autoDarkCssVars: colorScheme === "auto" && Object.keys(dark).length > 0 ? dark : null,
+  };
+}
+
+function cssDeclarations(vars: Readonly<Record<string, string>>, suffix = ""): string {
+  return Object.entries(vars)
+    .map(([name, value]) => `${name}:${value}${suffix};`)
+    .join("");
+}
+
+/** Attributes for the widget root: data-layout, data-star-style, data-color-scheme and style. */
+function themeAttrs(theme: WidgetTheme): string {
+  const style = cssDeclarations(theme.cssVars);
+  return ` data-layout="${theme.layout}" data-star-style="${theme.starStyle}" data-color-scheme="${theme.colorScheme}"${style ? ` style="${escapeHtml(style)}"` : ""}`;
+}
+
+/** Stylesheet for widgets rendered by this package. It reads only the `--ar-*` vars. */
+export const REVIEWS_WIDGET_THEME_CSS = [
+  ".archway-reviews-widget{display:grid;gap:1rem;padding:1rem;font-family:var(--ar-font,inherit);color:var(--ar-fg,#111827);background:var(--ar-bg,#FFFFFF);border-radius:var(--ar-radius,8px)}",
+  ".archway-reviews-widget .archway-reviews-list{display:grid;gap:1rem}",
+  '.archway-reviews-widget[data-layout="grid"] .archway-reviews-list,.archway-reviews-widget[data-layout="cards"] .archway-reviews-list{grid-template-columns:repeat(auto-fill,minmax(16rem,1fr))}',
+  ".archway-reviews-widget .archway-review-item{border-top:1px solid var(--ar-border,#E5E7EB);padding-top:1rem}",
+  '.archway-reviews-widget[data-layout="grid"] .archway-review-item,.archway-reviews-widget[data-layout="cards"] .archway-review-item{border:1px solid var(--ar-border,#E5E7EB);border-radius:var(--ar-radius,8px);padding:1rem}',
+  '.archway-reviews-widget[data-layout="cards"] .archway-review-item{box-shadow:0 1px 3px rgba(0,0,0,.12)}',
+  ".archway-reviews-widget .archway-badge-verified,.archway-reviews-widget .archway-reviews-more{color:var(--ar-accent,#111827)}",
+  ".archway-reviews-widget .archway-stars{display:inline-flex;gap:.15rem;vertical-align:middle}",
+  ".archway-reviews-widget .archway-star{color:var(--ar-border,#E5E7EB);line-height:1}",
+  ".archway-reviews-widget .archway-star.is-filled{color:var(--ar-star,#F59E0B)}",
+  '.archway-reviews-widget[data-star-style="rounded"] .archway-star,.archway-reviews-widget[data-star-style="trustpilot"] .archway-star{display:inline-flex;align-items:center;justify-content:center;width:1.25em;height:1.25em;font-size:.85em;color:var(--ar-bg,#FFFFFF);background:var(--ar-border,#E5E7EB)}',
+  '.archway-reviews-widget[data-star-style="rounded"] .archway-star{border-radius:999px}',
+  '.archway-reviews-widget[data-star-style="trustpilot"] .archway-star{border-radius:2px}',
+  '.archway-reviews-widget[data-star-style="rounded"] .archway-star.is-filled,.archway-reviews-widget[data-star-style="trustpilot"] .archway-star.is-filled{background:var(--ar-star,#F59E0B)}',
+  ".archway-reviews-widget .archway-histogram{display:grid;gap:.25rem;max-width:24rem}",
+  ".archway-reviews-widget .archway-histogram-row{display:grid;grid-template-columns:2.5rem 1fr 2.5rem;align-items:center;gap:.5rem}",
+  ".archway-reviews-widget .archway-histogram-bar{height:.5rem;overflow:hidden;background:var(--ar-border,#E5E7EB);border-radius:var(--ar-radius,8px)}",
+  ".archway-reviews-widget .archway-histogram-bar>span{display:block;height:100%;background:var(--ar-star,#F59E0B)}",
+  ".archway-reviews-widget .archway-media-strip{display:flex;gap:.5rem;overflow-x:auto}",
+  ".archway-reviews-widget .archway-media-strip img{width:4.5rem;height:4.5rem;object-fit:cover;flex:none;border-radius:var(--ar-radius,8px)}",
+].join("");
+
+function themeStyleElement(theme: WidgetTheme): string {
+  const dark = theme.autoDarkCssVars
+    ? `@media (prefers-color-scheme: dark){[data-archway-reviews-widget][data-color-scheme="auto"]{${cssDeclarations(theme.autoDarkCssVars, " !important")}}}`
+    : "";
+  return `<style data-archway-reviews-theme>${REVIEWS_WIDGET_THEME_CSS}${dark}</style>`;
+}
+
+/** Star breakdown from 5 down to 1, as share bars of the published count. */
+export function renderRatingHistogramHtml(summary: WidgetRatingSummary): string {
+  const total = safeCount(Number(summary.count));
+  if (!total) return "";
+  const rows = (["5", "4", "3", "2", "1"] as const).map((star) => {
+    const count = safeCount(Number(summary.histogram[star]));
+    const share = Math.min(100, Math.round((count * 100) / total));
+    return `<div class="archway-histogram-row"><span>${star} ★</span><span class="archway-histogram-bar"><span style="width:${share}%"></span></span><span>${count}</span></div>`;
+  });
+  return `<div class="archway-histogram tabular-nums" aria-label="Rating breakdown">${rows.join("")}</div>`;
+}
+
+const MEDIA_STRIP_MAX = 8;
+
+function renderMediaStripHtml(reviews: readonly WidgetReviewItem[]): string {
+  const items: string[] = [];
+  for (const review of reviews) {
+    for (const item of review.media) {
+      const src = item.kind === "image" ? safeMediaUrl(item.url) : "";
+      if (src && items.length < MEDIA_STRIP_MAX) {
+        items.push(
+          `<a href="#review-${escapeHtml(review.id)}"><img loading="lazy" src="${src}" alt="Customer review photo"></a>`,
+        );
+      }
+    }
+  }
+  return items.length ? `<div class="archway-media-strip">${items.join("")}</div>` : "";
+}
+
 export interface FetchProductReviewsOptions {
   readonly apiOrigin: string;
   readonly publicKey: string;
@@ -339,6 +500,8 @@ interface ProductReviewPage {
   readonly reviews: readonly WidgetReviewItem[];
   readonly summary: WidgetRatingSummary;
   readonly nextCursor: string | null;
+  /** Present when the API sent a theme object; hostile values are already dropped. */
+  readonly theme?: WidgetTheme;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -422,7 +585,13 @@ export async function fetchProductReviews(
   ) {
     throw new Error("Invalid Archway Reviews response");
   }
-  return { reviews: page.reviews, summary: page.summary, nextCursor: page.nextCursor };
+  const theme = parseWidgetTheme(page.theme);
+  return {
+    reviews: page.reviews,
+    summary: page.summary,
+    nextCursor: page.nextCursor,
+    ...(theme ? { theme } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -571,26 +740,35 @@ export interface ReviewsWidgetSectionInput {
   };
   /** Public hydration config (for example `publicKey`, `productId`). */
   readonly config?: WidgetConfig;
+  /** The theme from the public API. It is validated again here, so a raw response is safe. */
+  readonly theme?: WidgetTheme | null;
 }
 
 /**
  * Full SSR widget section: star summary, optional SKU-family badge, paginated list, verified-buyer
- * and FTC material-connection disclosures, and at most one XSS-safe Product JSON-LD block.
+ * and FTC material-connection disclosures, and at most one XSS-safe Product JSON-LD block. With a
+ * theme it also carries the `--ar-*` vars, the layout and star style, the histogram and the
+ * media strip.
  */
 export function renderReviewsWidgetSectionHtml(input: ReviewsWidgetSectionInput): string {
   if (input.subjectKind !== "product" && input.subjectKind !== "store") return "";
   const configAttr = input.config
     ? ` data-archway-reviews-config="${serializeWidgetConfigAttr(input.config)}"`
     : "";
-  return `<section class="archway-reviews-widget" data-archway-reviews-widget data-subject="${input.subjectKind}"${configAttr}>${renderWidgetBodyHtml(input)}</section>`;
+  const theme = parseWidgetTheme(input.theme);
+  return `<section class="archway-reviews-widget" data-archway-reviews-widget data-subject="${input.subjectKind}"${configAttr}${theme ? themeAttrs(theme) : ""}>${renderWidgetBodyHtml(input, theme)}</section>`;
 }
 
-function renderWidgetBodyHtml(input: ReviewsWidgetSectionInput): string {
+function renderWidgetBodyHtml(input: ReviewsWidgetSectionInput, theme: WidgetTheme | null): string {
   const pageSize = input.page ? safeCount(input.page.pageSize) : 0;
   const shown = pageSize > 0 ? input.reviews.slice(0, pageSize) : input.reviews;
-  const parts: string[] = [renderStarSummaryHtml(input.summary)];
+  const parts: string[] = [];
+  if (theme) parts.push(themeStyleElement(theme));
+  parts.push(renderStarSummaryHtml(input.summary));
+  if (theme?.showHistogram) parts.push(renderRatingHistogramHtml(input.summary));
   if (input.group) parts.push(renderProductGroupBadgeHtml(input.group));
-  parts.push(renderReviewListHtml(shown));
+  if (theme?.showMediaStrip) parts.push(renderMediaStripHtml(shown));
+  parts.push(renderReviewList(shown, theme?.starStyle ?? null));
 
   const notes: string[] = [];
   if (shown.some((r) => r.verifiedBuyer)) {
@@ -635,6 +813,9 @@ function renderWidgetBodyHtml(input: ReviewsWidgetSectionInput): string {
 /** Structural element type so this module needs no DOM lib; `Element` satisfies it. */
 export interface HydratableWidgetElement {
   getAttribute(name: string): string | null;
+  /** With `style`, lets hydration apply the theme without replacing the host's own styles. */
+  setAttribute?(name: string, value: string): void;
+  readonly style?: { setProperty(name: string, value: string): void };
   innerHTML: string;
   querySelector?(selector: string): { outerHTML: string } | null;
   addEventListener?(type: string, listener: (event: { target?: unknown }) => void): void;
@@ -644,11 +825,20 @@ export interface HydrationRoot {
   querySelectorAll(selector: string): ArrayLike<HydratableWidgetElement>;
 }
 
+/** Sets the theme's data attributes and `--ar-*` vars on a host. `theme` is already validated. */
+function applyThemeToHost(host: HydratableWidgetElement, theme: WidgetTheme): void {
+  host.setAttribute?.("data-layout", theme.layout);
+  host.setAttribute?.("data-star-style", theme.starStyle);
+  host.setAttribute?.("data-color-scheme", theme.colorScheme);
+  for (const [name, value] of Object.entries(theme.cssVars)) host.style?.setProperty(name, value);
+}
+
 /**
  * Zero-dependency browser hydrator. Finds `[data-archway-reviews-widget]` hosts, reads their public
  * config (`publicKey`, `productId`, optional `limit`), fetches the page and replaces the list while
  * preserving any SSR SKU-family group badge and `<script type="application/ld+json">` node.
  * Also wires click pagination on `.archway-reviews-more` when the host supports `addEventListener`.
+ * When the response carries a theme, the host gets its data attributes and `--ar-*` vars.
  */
 export async function hydrateReviewsWidgets(options: {
   readonly root: HydrationRoot;
@@ -683,12 +873,17 @@ export async function hydrateReviewsWidgets(options: {
         ...(cursor ? { cursor } : {}),
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
       });
-      const rendered = renderWidgetBodyHtml({
-        subjectKind: "product",
-        summary: page.summary,
-        reviews: page.reviews,
-        page: { pageSize: limit ?? page.reviews.length, nextCursor: page.nextCursor },
-      });
+      const theme = page.theme ?? null;
+      if (theme) applyThemeToHost(host, theme);
+      const rendered = renderWidgetBodyHtml(
+        {
+          subjectKind: "product",
+          summary: page.summary,
+          reviews: page.reviews,
+          page: { pageSize: limit ?? page.reviews.length, nextCursor: page.nextCursor },
+        },
+        theme,
+      );
       host.innerHTML = `${preservedGroup}${rendered}${preservedJsonLd}`;
     };
 

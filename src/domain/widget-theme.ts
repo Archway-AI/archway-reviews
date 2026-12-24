@@ -200,6 +200,11 @@ export function resolveWidgetTheme(raw: unknown): WidgetThemeConfig {
   ) as unknown as WidgetThemeConfig;
 }
 
+/** Whether two stored themes render the same. An absent theme renders as the defaults. */
+export function sameWidgetTheme(a: unknown, b: unknown): boolean {
+  return JSON.stringify(resolveWidgetTheme(a)) === JSON.stringify(resolveWidgetTheme(b));
+}
+
 export interface WidgetPalette {
   readonly bg: string;
   readonly fg: string;
@@ -242,5 +247,33 @@ export function widgetThemeCssVars(
     "--ar-fg": palette.fg,
     "--ar-muted": palette.muted,
     "--ar-border": palette.border,
+  };
+}
+
+export type WidgetCssVars = ReturnType<typeof widgetThemeCssVars>;
+
+/**
+ * The theme as storefronts receive it: the resolved settings, the `--ar-*` vars to set inline, and
+ * for the `auto` scheme the dark palette vars to set under `prefers-color-scheme: dark`.
+ */
+export interface PublicWidgetTheme extends WidgetThemeConfig {
+  readonly cssVars: WidgetCssVars;
+  /** Only the palette vars, all `#RRGGBB`. Null unless `colorScheme` is `auto`. */
+  readonly autoDarkCssVars: WidgetCssVars | null;
+}
+
+export function publicWidgetTheme(theme: WidgetThemeConfig): PublicWidgetTheme {
+  return {
+    ...theme,
+    cssVars: widgetThemeCssVars(theme),
+    autoDarkCssVars:
+      theme.colorScheme === "auto"
+        ? {
+            "--ar-bg": WIDGET_DARK_PALETTE.bg,
+            "--ar-fg": WIDGET_DARK_PALETTE.fg,
+            "--ar-muted": WIDGET_DARK_PALETTE.muted,
+            "--ar-border": WIDGET_DARK_PALETTE.border,
+          }
+        : null,
   };
 }

@@ -102,8 +102,10 @@ import {
   insertDecision,
   revisionWasRejected,
 } from "../store/decisions.ts";
+import { sameWidgetTheme } from "../domain/widget-theme.ts";
 import {
   enqueue,
+  enqueueWidgetThemeRefresh,
   listOutbox,
   markDone,
   ERASURE_BLOCKING_JOB_SQL,
@@ -1294,6 +1296,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             approvedByRole: actor.role,
             now,
           });
+          if (!sameWidgetTheme(current.profile.widgets.theme, plan.desired.widgets.theme)) {
+            await enqueueWidgetThemeRefresh(db, tenantId, now);
+          }
           await assertTenantConfigWithinLimitsInTx(db, tenantId, {
             profileOverride: plan.desired,
             errorCode: "profile_invalid",

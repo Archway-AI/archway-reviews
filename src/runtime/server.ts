@@ -972,11 +972,19 @@ export function composeReviewsApp(
     );
     const publicKey = rows[0]?.public_key;
     if (!publicKey) throw new Error("Missing tenant public key for widget");
-    const reads = createPublicReads(pool, { videoProcessorConfigured: Boolean(videoProcessing) });
-    return reads.productPage(input.tenantId, input.productId, {
-      mediaUrlFor: (id) =>
-        `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(id)}`,
+    // No cache: a theme apply enqueues this rewrite, which must write the theme just applied.
+    const reads = createPublicReads(pool, {
+      videoProcessorConfigured: Boolean(videoProcessing),
+      cacheTtlMs: 0,
     });
+    const [page, theme] = await Promise.all([
+      reads.productPage(input.tenantId, input.productId, {
+        mediaUrlFor: (id) =>
+          `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(id)}`,
+      }),
+      reads.widgetTheme(input.tenantId),
+    ]);
+    return { ...page, theme };
   };
   const shellRatings =
     config.shopifyShellUrl && config.shopifyShellSecret

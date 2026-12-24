@@ -10,6 +10,13 @@ import {
   type PublicRowWithExtras,
   type RatingSummary,
 } from "../store/public.ts";
+import { activeProfileRevision } from "../store/profiles.ts";
+import {
+  DEFAULT_WIDGET_THEME,
+  publicWidgetTheme,
+  resolveWidgetTheme,
+  type PublicWidgetTheme,
+} from "../domain/widget-theme.ts";
 import { isUuid } from "./review-core.ts";
 
 export interface PublicReview {
@@ -91,9 +98,13 @@ export interface PublicReads {
     options: { limit?: number; cursor?: string; mediaUrlFor?: (mediaId: string) => string },
   ): Promise<PublicPage>;
   publishedMediaBlobRef(tenantId: string, mediaId: string): Promise<PublishedMediaBlobRef | null>;
+  /** The storefront widget theme of the active profile, defaults when it sets none. */
+  widgetTheme(tenantId: string): Promise<PublicWidgetTheme>;
 }
 
 const MAX_CACHED_PUBLIC_KEYS = 4096;
+const MAX_CACHED_THEMES = 4096;
+const DEFAULT_PUBLIC_THEME = publicWidgetTheme(DEFAULT_WIDGET_THEME);
 
 function formatMedia(
   media: PublicRowWithExtras["media"][number],
@@ -167,6 +178,11 @@ export function createPublicReads(
     { readonly tenantId: string | null; readonly expiresAt: number }
   >();
   const inFlight = new Map<string, Promise<string | null>>();
+  const themes = new Map<
+    string,
+    { readonly theme: PublicWidgetTheme; readonly expiresAt: number }
+  >();
+  const themesInFlight = new Map<string, Promise<PublicWidgetTheme>>();
 
   return {
     async tenantForKey(publicKey) {
@@ -235,6 +251,42 @@ export function createPublicReads(
         tenantId,
         async (db) => (await publishedMediaItem(db, tenantId, mediaId)) ?? null,
       );
+    },
+
+    async widgetTheme(tenantId) {
+      if (!isUuid(tenantId)) return DEFAULT_PUBLIC_THEME;
+      if (cacheTtlMs > 0) {
+        const cached = themes.get(tenantId);
+        if (cached !== undefined) {
+          themes.delete(tenantId);
+          if (now() < cached.expiresAt) {
+            themes.set(tenantId, cached);
+            return cached.theme;
+          }
+        }
+      }
+      const existing = themesInFlight.get(tenantId);
+      if (existing) return existing;
+      const lookup = (async () => {
+        const active = await withTenantTransaction(pool, tenantId, (db) =>
+          activeProfileRevision(db, tenantId),
+        );
+        const theme = publicWidgetTheme(resolveWidgetTheme(active?.profile.widgets.theme));
+        if (cacheTtlMs > 0) {
+          if (themes.size >= MAX_CACHED_THEMES) {
+            const oldest = themes.keys().next().value;
+            if (oldest !== undefined) themes.delete(oldest);
+          }
+          themes.set(tenantId, { theme, expiresAt: now() + cacheTtlMs });
+        }
+        return theme;
+      })();
+      themesInFlight.set(tenantId, lookup);
+      try {
+        return await lookup;
+      } finally {
+        if (themesInFlight.get(tenantId) === lookup) themesInFlight.delete(tenantId);
+      }
     },
   };
 }

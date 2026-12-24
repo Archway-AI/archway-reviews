@@ -14,6 +14,7 @@ import {
   type SharedRateLimit,
 } from "../../src/api/rate-limit.ts";
 import { resolveEntitlements } from "../../src/domain/billing.ts";
+import { DEFAULT_WIDGET_THEME, publicWidgetTheme } from "../../src/domain/widget-theme.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
 import { HostAdapterError, postAdminGraphql } from "../../src/service/host-rating-adapters.ts";
@@ -235,6 +236,7 @@ describe("Wave 3 security, DDoS and runtime performance hardening", () => {
           storageKey: "t/img.jpg",
           mimeType: "image/jpeg",
         }),
+        widgetTheme: async () => publicWidgetTheme(DEFAULT_WIDGET_THEME),
       },
       getMediaBlobStream: storage.getMediaBlobStream,
     });

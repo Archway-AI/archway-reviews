@@ -2,27 +2,74 @@
   Archway Reviews — Product Reviews List + Rich Snippets JSON-LD App Block
   Renders first page SSR from app-owned $app metafield JSON. Every user-written field passes
   through `| escape` in HTML and `| json` in JSON-LD (DESIGN-reviews.md §3.1, §3.4).
+  `payload.theme` is the merchant's Studio theme. Its values are validated hex colors, enums and
+  integers; they are still escaped, and a CSS var is written only when its name starts `--ar-`.
+  The stylesheet that reads the vars is in reviews-core.liquid.
 {% endcomment %}
 {% assign payload = product.metafields['$app:archway_reviews'].widget_data.value %}
 {% if payload %}
-  <section class="archway-reviews-section" data-product-id="{{ product.id | escape }}">
-    {% if payload.aiSummary %}
+  {% assign theme = payload.theme %}
+  {% assign layout = 'list' %}
+  {% if theme.layout == 'grid' or theme.layout == 'cards' %}{% assign layout = theme.layout %}{% endif %}
+  {% assign star_style = 'stars' %}
+  {% if theme.starStyle == 'rounded' or theme.starStyle == 'trustpilot' %}{% assign star_style = theme.starStyle %}{% endif %}
+  {% assign color_scheme = 'light' %}
+  {% if theme.colorScheme == 'dark' or theme.colorScheme == 'auto' %}{% assign color_scheme = theme.colorScheme %}{% endif %}
+  {% capture theme_style %}
+    {%- for pair in theme.cssVars -%}
+      {%- assign var_prefix = pair[0] | slice: 0, 5 -%}
+      {%- assign var_value = pair[1] | append: '' -%}
+      {%- if var_prefix == '--ar-' -%}
+        {%- unless var_value contains ';' or var_value contains '(' or var_value contains '{' or var_value contains '}' -%}
+          {{- pair[0] | escape }}: {{ var_value | escape }};
+        {%- endunless -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {% endcapture %}
+  <section
+    id="archway-reviews"
+    class="archway-reviews-section"
+    data-product-id="{{ product.id | escape }}"
+    data-layout="{{ layout | escape }}"
+    data-star-style="{{ star_style | escape }}"
+    data-color-scheme="{{ color_scheme | escape }}"
+    {% if theme_style != blank %}style="{{ theme_style | strip }}"{% endif %}
+  >
+    {% unless theme.showHistogram == false %}
+      {% assign total = payload.summary.count | default: 0 | plus: 0 %}
+      {% if total > 0 %}
+        <div class="archway-histogram tabular-nums" role="list" aria-label="Rating breakdown">
+          {% for star in (1..5) reversed %}
+            {% assign bucket = star | append: '' %}
+            {% assign bucket_count = payload.summary.histogram[bucket] | default: 0 | plus: 0 %}
+            {% assign bucket_pct = bucket_count | times: 100 | divided_by: total | at_least: 0 | at_most: 100 %}
+            <div class="archway-histogram-row" role="listitem">
+              <span>{{ star | escape }} ★</span>
+              <span class="archway-histogram-bar"><span style="width: {{ bucket_pct | escape }}%"></span></span>
+              <span>{{ bucket_count | escape }}</span>
+            </div>
+          {% endfor %}
+        </div>
+      {% endif %}
+    {% endunless %}
+
+    {% if payload.aiSummary %}{% unless theme.showAiSummary == false %}
       <section class="archway-ai-summary">
         <h3>AI review summary</h3>
         <p class="tabular-nums">{{ payload.aiSummary.sourceReviewCount | escape }} reviews · {{ payload.aiSummary.minRatingSeen | escape }}–{{ payload.aiSummary.maxRatingSeen | escape }}★</p>
         <p>{{ payload.aiSummary.summaryText | escape }}</p>
         <h4>Positive themes</h4>
-        {% for theme in payload.aiSummary.positiveThemes %}
-          <span class="archway-theme">{{ theme | escape }}</span>
+        {% for summary_theme in payload.aiSummary.positiveThemes %}
+          <span class="archway-theme">{{ summary_theme | escape }}</span>
         {% else %}—{% endfor %}
         <h4>Critical themes</h4>
-        {% for theme in payload.aiSummary.criticalThemes %}
-          <span class="archway-theme">{{ theme | escape }}</span>
+        {% for summary_theme in payload.aiSummary.criticalThemes %}
+          <span class="archway-theme">{{ summary_theme | escape }}</span>
         {% else %}—{% endfor %}
       </section>
-    {% endif %}
+    {% endunless %}{% endif %}
 
-    {% if payload.attributes != blank %}
+    {% if payload.attributes != blank %}{% unless theme.showAttributes == false %}
       <section class="archway-attributes tabular-nums">
         <h3>Buyer attributes</h3>
         {% for attribute in payload.attributes %}
@@ -38,13 +85,39 @@
           </ul>
         {% endfor %}
       </section>
+    {% endunless %}{% endif %}
+
+    {% if theme.showMediaStrip %}
+      {% assign strip_count = 0 %}
+      {% capture media_strip %}
+        {%- for rev in payload.reviews -%}
+          {%- for media in rev.media -%}
+            {%- if strip_count >= 8 or media.kind != 'image' or media.url == blank -%}{%- continue -%}{%- endif -%}
+            {%- assign strip_encoded = media.url | url_encode -%}
+            {%- if strip_encoded contains '%5C' or strip_encoded contains '%09' or strip_encoded contains '%0A' or strip_encoded contains '%0D' -%}{%- continue -%}{%- endif -%}
+            {%- assign strip_scheme = media.url | slice: 0, 8 | downcase -%}
+            {%- assign strip_first = media.url | slice: 0 -%}
+            {%- assign strip_prefix = media.url | slice: 0, 2 -%}
+            {%- if strip_scheme == 'https://' or strip_first == '/' and strip_prefix != '//' -%}
+              <a href="#review-{{ rev.id | escape }}"><img loading="lazy" src="{{ media.url | escape }}" alt="Customer review photo"></a>
+              {%- assign strip_count = strip_count | plus: 1 -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endfor -%}
+      {% endcapture %}
+      {% if strip_count > 0 %}<div class="archway-media-strip">{{ media_strip }}</div>{% endif %}
     {% endif %}
 
     {% assign media_fields = 'url,playbackUrl,posterUrl' | split: ',' %}
+    <div class="archway-review-list">
     {% for rev in payload.reviews %}
       <article id="review-{{ rev.id | escape }}" class="archway-review-card">
         <header>
-          <span class="archway-review-rating" aria-label="{{ rev.rating | escape }} out of 5 stars">{{ rev.rating | escape }} / 5</span>
+          <span class="archway-review-rating archway-stars" role="img" aria-label="{{ rev.rating | escape }} out of 5 stars">
+            {%- for star in (1..5) -%}
+              <span class="archway-star{% if star <= rev.rating %} is-filled{% endif %}" aria-hidden="true">{% if star <= rev.rating or star_style != 'stars' %}★{% else %}☆{% endif %}</span>
+            {%- endfor -%}
+          </span>
           <strong>{{ rev.authorName | default: 'Anonymous' | escape }}</strong>
           {% if rev.verifiedBuyer %}<span class="archway-verified">Verified Buyer</span>{% endif %}
           {% if rev.insiderLabel %}<span class="archway-insider">{{ rev.insiderLabel | escape }}</span>{% endif %}
@@ -99,29 +172,38 @@
         {% endfor %}
       </article>
     {% endfor %}
+    </div>
 
-    {% assign published_questions = payload.qa | where: 'state', 'published' %}
-    {% if published_questions != blank %}
-      <section class="archway-qa">
-        <h3>Questions and answers</h3>
-        {% for question in published_questions %}
-          <article id="question-{{ question.id | escape }}">
-            <h4>{{ question.body | escape }}</h4>
-            <p>{{ question.authorDisplayName | default: 'Anonymous' | escape }}</p>
-            {% for answer in question.answers %}
-              <div class="archway-answer">
-                <strong>{{ answer.authorDisplayName | default: 'Anonymous' | escape }}</strong>
-                {% if answer.authorKind == 'merchant' %}
-                  <span class="archway-badge">Merchant</span>
-                {% elsif answer.authorKind == 'verified_buyer' %}
-                  <span class="archway-badge">Verified Buyer</span>
-                {% endif %}
-                <p>{{ answer.body | escape }}</p>
-              </div>
-            {% endfor %}
-          </article>
-        {% endfor %}
-      </section>
+    {% unless theme.showQa == false %}
+      {% assign published_questions = payload.qa | where: 'state', 'published' %}
+      {% if published_questions != blank %}
+        <section class="archway-qa">
+          <h3>Questions and answers</h3>
+          {% for question in published_questions %}
+            <article id="question-{{ question.id | escape }}">
+              <h4>{{ question.body | escape }}</h4>
+              <p>{{ question.authorDisplayName | default: 'Anonymous' | escape }}</p>
+              {% for answer in question.answers %}
+                <div class="archway-answer">
+                  <strong>{{ answer.authorDisplayName | default: 'Anonymous' | escape }}</strong>
+                  {% if answer.authorKind == 'merchant' %}
+                    <span class="archway-badge">Merchant</span>
+                  {% elsif answer.authorKind == 'verified_buyer' %}
+                    <span class="archway-badge">Verified Buyer</span>
+                  {% endif %}
+                  <p>{{ answer.body | escape }}</p>
+                </div>
+              {% endfor %}
+            </article>
+          {% endfor %}
+        </section>
+      {% endif %}
+    {% endunless %}
+
+    {% if theme.floatingTabEnabled %}
+      {% assign tab_side = 'right' %}
+      {% if theme.floatingTabPosition == 'left' %}{% assign tab_side = 'left' %}{% endif %}
+      <a class="archway-reviews-tab" data-position="{{ tab_side | escape }}" href="#archway-reviews">Reviews</a>
     {% endif %}
   </section>
 

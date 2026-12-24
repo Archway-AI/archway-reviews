@@ -9,6 +9,7 @@ import type {
 import { ReviewsAdminApiError } from "../../client.ts";
 import { useAction, useReadAction, useResource, useStudio } from "../runtime.tsx";
 import { ApplyApproval, Mono, TechnicalDetails } from "../ui.tsx";
+import { widgetThemePlanChanges } from "./widget-theme-labels.ts";
 import { Button } from "@archwayai/ui";
 
 export const PROFILE_EXPORT_KEY = "exportProfile";
@@ -44,7 +45,7 @@ export function isConflict(error: unknown): boolean {
 const PATH_LABELS: Readonly<Record<string, string>> = {
   "widgets.pageSize": "Reviews per page",
   "widgets.showVerifiedBadge": "Verified buyer badge",
-  "widgets.showPhotos": "Customer photos",
+  "widgets.showPhotos": "Photos and video",
   "widgets.richSnippetsProductJsonLd": "Product rich snippets",
   "widgets.richSnippetsStoreReviewsJsonLd": "Store review rich snippets",
   "widgets.metafieldSyncEnabled": "Sync ratings to product metafields",
@@ -91,9 +92,9 @@ const PATH_LABELS: Readonly<Record<string, string>> = {
   "widgets.theme.borderRadiusPx": "Corner radius",
   "widgets.theme.showHistogram": "Rating histogram",
   "widgets.theme.showAiSummary": "AI summary",
-  "widgets.theme.showAttributes": "Review attributes",
-  "widgets.theme.showQa": "Questions and answers",
-  "widgets.theme.showMediaStrip": "Photo and video strip",
+  "widgets.theme.showAttributes": "Buyer attributes",
+  "widgets.theme.showQa": "Product Q&A",
+  "widgets.theme.showMediaStrip": "Media strip",
   "widgets.theme.floatingTabEnabled": "Floating reviews tab",
   "widgets.theme.floatingTabPosition": "Floating tab position",
 };
@@ -205,7 +206,7 @@ export function PlanChangeList(props: { readonly plan: ProfilePlan }) {
     );
   return (
     <ul data-plan-changes="" className="min-w-0 space-y-2 text-sm">
-      {props.plan.changes.map((change) => {
+      {props.plan.changes.flatMap(widgetThemePlanChanges).map((change) => {
         const plain = describeChange(change);
         return (
           <li

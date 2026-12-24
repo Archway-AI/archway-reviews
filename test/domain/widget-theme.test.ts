@@ -18,6 +18,7 @@ import {
   WIDGET_DARK_PALETTE,
   WIDGET_THEME_KEYS,
   parseWidgetTheme,
+  publicWidgetTheme,
   resolveWidgetTheme,
   widgetThemeCssVars,
   type WidgetThemeConfig,
@@ -152,6 +153,33 @@ describe("widgetThemeCssVars", () => {
         expect(value).not.toMatch(/[;{}<>\\]/);
       }
     }
+  });
+});
+
+describe("publicWidgetTheme", () => {
+  it("carries the settings, the inline vars and no dark set outside auto", () => {
+    const theme = {
+      ...DEFAULT_WIDGET_THEME,
+      colorScheme: "dark" as const,
+      layout: "grid" as const,
+    };
+    expect(publicWidgetTheme(theme)).toEqual({
+      ...theme,
+      cssVars: widgetThemeCssVars(theme),
+      autoDarkCssVars: null,
+    });
+    expect(publicWidgetTheme(DEFAULT_WIDGET_THEME).autoDarkCssVars).toBeNull();
+  });
+
+  it("adds the dark palette vars for auto", () => {
+    const auto = publicWidgetTheme({ ...DEFAULT_WIDGET_THEME, colorScheme: "auto" });
+    expect(auto.cssVars["--ar-bg"]).toBe("#FFFFFF");
+    expect(auto.autoDarkCssVars).toEqual({
+      "--ar-bg": WIDGET_DARK_PALETTE.bg,
+      "--ar-fg": WIDGET_DARK_PALETTE.fg,
+      "--ar-muted": WIDGET_DARK_PALETTE.muted,
+      "--ar-border": WIDGET_DARK_PALETTE.border,
+    });
   });
 });
 

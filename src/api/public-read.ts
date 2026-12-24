@@ -163,12 +163,18 @@ export function createPublicReadHandler(deps: {
     const limit = url.searchParams.get("limit");
     const cursor = url.searchParams.get("cursor");
     try {
-      const page = await reads.productPage(tenantId, productId, {
-        ...(limit === null ? {} : { limit: Number.parseInt(limit, 10) || 10 }),
-        ...(cursor === null ? {} : { cursor }),
-        mediaUrlFor,
-      });
-      return json(page, [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)]);
+      const [page, theme] = await Promise.all([
+        reads.productPage(tenantId, productId, {
+          ...(limit === null ? {} : { limit: Number.parseInt(limit, 10) || 10 }),
+          ...(cursor === null ? {} : { cursor }),
+          mediaUrlFor,
+        }),
+        reads.widgetTheme(tenantId),
+      ]);
+      return json({ ...page, theme }, [
+        `product:${productId}`,
+        ...page.reviews.map((r) => `review:${r.id}`),
+      ]);
     } catch (error) {
       if (error instanceof BadCursor) {
         return new Response(JSON.stringify({ error: "bad_request" }), {
