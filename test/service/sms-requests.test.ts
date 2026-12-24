@@ -9,7 +9,10 @@ import { extractOrderCreatedInput } from "../../src/service/order-webhook-payloa
 import { createRequestService } from "../../src/service/requests.ts";
 import { CaptureSmsProvider, createTwilioSmsProvider } from "../../src/service/sms-providers.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
-import { clearExpiredRecipientEmails } from "../../src/store/requests.ts";
+import {
+  clearExpiredRecipientEmails,
+  withdrawCustomerSmsConsent,
+} from "../../src/store/requests.ts";
 import { upsertSmsSuppression } from "../../src/store/sms.ts";
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
@@ -430,6 +433,135 @@ describe("SMS review requests", () => {
     });
     expect(lines.join("\n")).not.toContain("5550100001");
     expect(lines.join("\n")).not.toContain("how was your order");
+  });
+
+  const UNINSTALL = "uninstalled_at = $2";
+  const REDACT = "redact_requested_at = $2";
+
+  async function setLifecycle(tenantId: string, set: string) {
+    await w.pool.query(`update tenant set ${set} where id = $1`, [tenantId, w.clock.now()]);
+  }
+
+  async function reminderRuns(tenantId: string, orderId: string): Promise<number> {
+    const { rows } = await w.pool.query<{ n: number }>(
+      `select count(*)::int as n from workflow_runs where workspace_id = $1 and idempotency_key = $2`,
+      [tenantId, `sms:${orderId}:reminder`],
+    );
+    return rows[0]!.n;
+  }
+
+  async function suppressionCount(tenantId: string): Promise<number> {
+    const { rows } = await w.pool.query<{ n: number }>(
+      "select count(*)::int as n from sms_suppression where tenant_id = $1",
+      [tenantId],
+    );
+    return rows[0]!.n;
+  }
+
+  it.each([
+    ["uninstalled", UNINSTALL],
+    ["asked to redact", REDACT],
+  ])("never texts for a tenant %s before the send, and drops the phone", async (_label, set) => {
+    const tenantId = await tenantWith();
+    await order(tenantId, "o-gone");
+    await requests.handleFulfillmentDelivered(tenantId, "o-gone");
+    await setLifecycle(tenantId, set);
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("w");
+    expect(sentTo(tenantId)).toHaveLength(0);
+    expect(await reminderRuns(tenantId, "o-gone")).toBe(0);
+    expect(await phoneCipher(tenantId, "o-gone")).toBeNull();
+  });
+
+  /** A capture provider whose send lets the tenant go inactive while the text is in flight. */
+  function inFlightService(set: string, result: "sent" | "opted_out") {
+    return createRequestService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      mailProvider: new CaptureMailProvider(),
+      smsProvider: {
+        name: "capture",
+        async send(input) {
+          await setLifecycle(input.tenantId, set);
+          return result === "sent"
+            ? { ok: true, providerMessageId: "capture_sms_in_flight" }
+            : { ok: false, reason: "opted_out", retryable: false };
+        },
+      },
+      senderHmacSecret: SENDER_SECRET,
+      appBaseUrl: "https://reviews.example.com",
+    });
+  }
+
+  it.each(["A".repeat(64), "a".repeat(63), "+15550100001"])(
+    "refuses a send record whose phone hash %j is not 64 lowercase hex digits",
+    async (bad) => {
+      const { id } = await w.tenant();
+      await expect(
+        w.pool.query(
+          `insert into sms_send_idempotency (tenant_id, idempotency_key, phone_hmac, state, provider)
+           values ($1, 'sms:o:first', $2, 'sent', 'capture')`,
+          [id, bad],
+        ),
+      ).rejects.toMatchObject({ code: "23514" });
+    },
+  );
+
+  it.each([
+    ["uninstalled", UNINSTALL],
+    ["asked to redact", REDACT],
+  ])(
+    "schedules no reminder, drops the phone and keeps no opt-out when the tenant is %s during the send",
+    async (_label, set) => {
+      for (const result of ["sent", "opted_out"] as const) {
+        const tenantId = await tenantWith();
+        const service = inFlightService(set, result);
+        await service.recordOrderCreated(tenantId, {
+          orderId: "o-flight",
+          phone: PHONE,
+          hasSmsConsent: true,
+          hasMarketingConsent: false,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-f", productId: "prod-f", title: "Mug", imageUrl: null }],
+        });
+        await service.handleFulfillmentDelivered(tenantId, "o-flight");
+        w.clock.advance(7 * DAY);
+        await service.processDueJobs("w");
+        expect(await reminderRuns(tenantId, "o-flight")).toBe(0);
+        expect(await phoneCipher(tenantId, "o-flight")).toBeNull();
+        expect(await suppressionCount(tenantId)).toBe(0);
+      }
+    },
+  );
+
+  it("waits for an uncommitted SMS consent withdrawal on the order before it texts", async () => {
+    const tenantId = await tenantWith(smsPolicy({ reminders: 0 }));
+    await order(tenantId, "o-race", { customerId: "cust-race" });
+    await requests.handleFulfillmentDelivered(tenantId, "o-race");
+    w.clock.advance(7 * DAY);
+    const client = await w.pool.connect();
+    try {
+      await client.query("begin");
+      await withdrawCustomerSmsConsent(client, tenantId, "cust-race", w.clock.now());
+      const run = requests.processDueJobs("w");
+      // Commit once the workflow waits on the order row (or after 2 s, when nothing waits).
+      for (let i = 0; i < 100; i++) {
+        const { rows } = await w.pool.query<{ n: number }>(
+          `select count(*)::int as n from pg_stat_activity
+           where datname = current_database() and wait_event_type = 'Lock'`,
+        );
+        if (rows[0]!.n > 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await client.query("commit");
+      await run;
+    } finally {
+      client.release();
+    }
+    expect(sentTo(tenantId)).toHaveLength(0);
+    expect(await phoneCipher(tenantId, "o-race")).toBeNull();
   });
 
   it("forces row level security on both SMS tables and hides other tenants' rows from reviews_app", async () => {

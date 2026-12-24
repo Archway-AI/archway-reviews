@@ -7,6 +7,7 @@ import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { verifyTwilioSignature } from "../domain/sms.ts";
+import { canonicalUuid } from "../domain/uuid.ts";
 import { isEmailOptOutEvent, receiveEmailOptOut } from "../service/email-opt-out.ts";
 import type { RequestService } from "../service/requests.ts";
 import { applyTwilioSmsEvent, parseTwilioSmsEvent } from "../service/sms-inbound.ts";
@@ -20,6 +21,12 @@ interface TwilioSmsWebhookDeps {
   readonly senderHmacSecret: string;
   /** Without it every request gets 403. */
   readonly authToken?: string;
+  /**
+   * Canonical tenant UUID to its numbers on the shared Twilio account. When set, an event whose
+   * merchant number is not bound to the `?t=` tenant gets 403, so one tenant's number cannot
+   * write another tenant's opt-outs.
+   */
+  readonly senderBindings?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 interface EmailOptOutBinding {
@@ -292,13 +299,24 @@ async function receiveTwilioSmsRequest(
   const publicKey = url.searchParams.get("t");
   const tenant = publicKey ? await findActiveTenantByPublicKey(deps.pool, publicKey) : undefined;
   if (!tenant) return respond(404, { error: "not_found" });
-  await applyTwilioSmsEvent(deps.pool, {
+  const event = parseTwilioSmsEvent(params);
+  if (
+    deps.senderBindings &&
+    !(
+      event.merchantNumber &&
+      deps.senderBindings.get(canonicalUuid(tenant.id))?.has(event.merchantNumber)
+    )
+  ) {
+    return respond(403, { error: "sender_not_bound" });
+  }
+  const applied = await applyTwilioSmsEvent(deps.pool, {
     tenantId: tenant.id,
     senderHmacSecret: deps.senderHmacSecret,
-    event: parseTwilioSmsEvent(params),
+    event,
     now: clock.now(),
   });
-  return twimlOk();
+  // The tenant went inactive after the lookup: the same 404 as a tenant that was never active.
+  return applied ? twimlOk() : respond(404, { error: "not_found" });
 }
 
 /**

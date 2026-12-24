@@ -5,6 +5,7 @@ import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile
 import { normalizePhoneE164, phoneHmac } from "../../src/domain/sms.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp, createNodeReviewsServer } from "../../src/runtime/server.ts";
+import { applyTwilioSmsEvent, parseTwilioSmsEvent } from "../../src/service/sms-inbound.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createWorld, DAY, lead, type World } from "../support/world.ts";
 
@@ -352,6 +353,102 @@ describe("POST /v1/webhooks/sms/twilio", () => {
       reason: "carrier_opt_out",
       source: "twilio_status",
     });
+  });
+
+  async function suppressionCount(tenantId: string) {
+    return withTenantTransaction(world.pool, tenantId, async (db) => {
+      const { rows } = await db.query<{ n: number }>(
+        "select count(*)::int as n from sms_suppression where tenant_id = $1",
+        [tenantId],
+      );
+      return rows[0]!.n;
+    });
+  }
+
+  async function sendRecord(idempotencyKey: string) {
+    return withTenantTransaction(world.pool, tenant.id, async (db) => {
+      const { rows } = await db.query<{ sid: string; status: string | null }>(
+        `select provider_message_id as sid, delivery_status as status from sms_send_idempotency
+         where tenant_id = $1 and idempotency_key = $2`,
+        [tenant.id, idempotencyKey],
+      );
+      return rows[0]!;
+    });
+  }
+
+  it("refuses a STOP to a number that is not bound to the ?t= tenant", async () => {
+    const crossStop = { ...stop, From: "+15550100020" };
+    // Twilio signed it, but the number belongs to `tenant`, not to `unbound`.
+    expect(await signedPost(crossStop, unbound.publicKey)).toMatchObject({ status: 403 });
+    expect(await suppressionCount(unbound.id)).toBe(0);
+    // Another tenant's number posted to this tenant's URL, and a message with no number.
+    expect((await signedPost({ ...crossStop, To: "+15550002222" })).status).toBe(403);
+    const { To: _to, ...noTo } = crossStop;
+    expect((await signedPost(noTo)).status).toBe(403);
+    expect(await suppression(crossStop.From)).toBeUndefined();
+
+    expect((await signedPost({ ...crossStop, To: "+1 (555) 000-1111" })).status).toBe(200);
+    expect(await suppression(crossStop.From)).toEqual({ reason: "stop", source: "twilio_inbound" });
+  });
+
+  it("refuses a status callback from a number that is not bound to the tenant", async () => {
+    sent.length = 0;
+    await sendTo("o-wrong-from", "+15550100021");
+    expect(sent).toHaveLength(1);
+    const { sid } = await sendRecord("sms:o-wrong-from:first");
+    const callback = {
+      MessageSid: sid,
+      MessageStatus: "undelivered",
+      ErrorCode: "21610",
+      To: "+15550100021",
+      From: "+15550002222",
+    };
+    expect((await signedPost(callback)).status).toBe(403);
+    expect(await sendRecord("sms:o-wrong-from:first")).toEqual({ sid, status: null });
+    expect(await suppression("+15550100021")).toBeUndefined();
+  });
+
+  it.each([
+    ["uninstalled", "uninstalled_at = $2"],
+    ["asked to redact", "uninstalled_at = $2, redact_requested_at = $2"],
+  ])("writes nothing for a tenant that is %s", async (_label, set) => {
+    const gone = await world.tenant();
+    await withTenantTransaction(world.pool, gone.id, (db) =>
+      db.query(
+        `insert into sms_send_idempotency
+           (tenant_id, idempotency_key, phone_hmac, state, provider, provider_message_id)
+         values ($1, 'sms:o-gone:first', $2, 'sent', 'twilio', 'SMgone')`,
+        [gone.id, "e".repeat(64)],
+      ),
+    );
+    await world.pool.query(`update tenant set ${set} where id = $1`, [gone.id, world.clock.now()]);
+
+    // The route already answers 404 here; the service refuses too, for an uninstall that commits
+    // between the route's tenant lookup and the write.
+    expect((await signedPost(stop, gone.publicKey)).status).toBe(404);
+    const apply = (params: Record<string, string>) =>
+      applyTwilioSmsEvent(world.pool, {
+        tenantId: gone.id,
+        senderHmacSecret: env.SENDER_HMAC_SECRET,
+        event: parseTwilioSmsEvent(params),
+        now: world.clock.now(),
+      });
+    expect(await apply(stop)).toBe(false);
+    expect(
+      await apply({
+        MessageSid: "SMgone",
+        MessageStatus: "undelivered",
+        ErrorCode: "21610",
+        From: SENDER,
+      }),
+    ).toBe(false);
+    expect(await suppressionCount(gone.id)).toBe(0);
+    const { rows } = await withTenantTransaction(world.pool, gone.id, (db) =>
+      db.query("select delivery_status as status from sms_send_idempotency where tenant_id = $1", [
+        gone.id,
+      ]),
+    );
+    expect(rows).toEqual([{ status: null }]);
   });
 
   it("never sends from a number bound to another tenant of the shared Twilio account", async () => {

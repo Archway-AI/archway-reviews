@@ -89,9 +89,13 @@ export function emailCopyProblem(field: EmailTextField, text: string): EmailCopy
   return null;
 }
 
-/** True when copy asks for a particular rating or ties a reward to one (FTC 16 CFR 465). */
+/**
+ * True when copy asks for a particular rating or ties a reward to one (FTC 16 CFR 465). Format
+ * characters (zero-width spaces and joiners, soft hyphens, bidi marks) are dropped first, so
+ * "five stars" with a zero-width space inside a word is still caught.
+ */
 export function isRatingGatedCopy(text: string): boolean {
-  const folded = text.normalize("NFKC");
+  const folded = text.replace(/\p{Cf}/gu, "").normalize("NFKC");
   return CONDITIONAL_DISCLOSURE.test(folded) || SOLICITS_POSITIVE.test(folded);
 }
 

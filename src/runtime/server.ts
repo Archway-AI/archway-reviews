@@ -1603,7 +1603,9 @@ export function composeReviewsApp(
       pool,
       appBaseUrl,
       senderHmacSecret,
-      ...(config.sms?.provider === "twilio" ? { authToken: config.sms.authToken } : {}),
+      ...(config.sms?.provider === "twilio"
+        ? { authToken: config.sms.authToken, senderBindings: config.sms.senderBindings }
+        : {}),
     },
   };
   const oauthHosts = {

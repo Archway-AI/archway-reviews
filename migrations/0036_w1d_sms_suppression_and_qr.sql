@@ -26,7 +26,7 @@ create policy sms_suppression_tenant_isolation on sms_suppression
 create table sms_send_idempotency (
   tenant_id uuid not null references tenant (id) on delete cascade,
   idempotency_key text not null,
-  phone_hmac text not null,
+  phone_hmac text not null check (phone_hmac ~ '^[0-9a-f]{64}$'),
   state text not null check (state in ('dispatching', 'sent', 'failed')),
   provider text not null,
   provider_message_id text,

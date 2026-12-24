@@ -47,6 +47,17 @@ describe("isRatingGatedCopy", () => {
     expect(emailCopyProblem("heading", "Leave a 5-star review!")).toBe("rating_gated");
     expect(emailCopyProblem("heading", "How did we do?")).toBeNull();
   });
+
+  it.each([
+    "Give us fi​ve stars",
+    "Leave a gr‌eat review",
+    "Leave a 5­star review",
+    "Leave a ⁦good⁩ review",
+  ])("flags rating-gated wording split by format characters: %j", (text) => {
+    expect(isRatingGatedCopy(text)).toBe(true);
+    expect(emailCopyProblem("heading", text)).toBe("rating_gated");
+    expect(smsCopyProblem(`${text} {{link}}`)).toBe("rating_gated");
+  });
 });
 
 describe("smsCopyProblem", () => {

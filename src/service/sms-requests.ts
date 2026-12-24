@@ -35,7 +35,6 @@ import {
   findRequestByOrderStep,
   findReviewsByOrderAndProducts,
   hasExistingReviewForProducts,
-  isTenantUninstalled,
   readRequestOrder,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
@@ -49,6 +48,7 @@ import {
   readSmsSend,
   upsertSmsSuppression,
 } from "../store/sms.ts";
+import { lockTenantLifecycle } from "../store/tenants.ts";
 import type { SmsProvider, SmsSendResult } from "./sms-providers.ts";
 
 export const WORKFLOW_SEND_SMS_REQUEST = "reviews.send_sms_request";
@@ -147,7 +147,11 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     );
   }
 
-  /** One tenant transaction: gathers the facts, decides, then applies quiet hours. */
+  /**
+   * One tenant transaction: gathers the facts, decides, then applies quiet hours. Locks the tenant
+   * lifecycle, then the order row, so an uninstall, a redaction or an SMS consent withdrawal
+   * either commits first and is seen here, or waits for this transaction.
+   */
   async function assess(
     db: Db,
     tenantId: string,
@@ -155,7 +159,8 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     step: SmsStep,
     now: Date,
   ): Promise<Exclude<Verdict, { action: "send" }> | Sendable> {
-    const order = await readRequestOrder(db, tenantId, orderId);
+    const lifecycle = await lockTenantLifecycle(db, tenantId);
+    const order = await readRequestOrder(db, tenantId, orderId, "share");
     if (!order) return { action: "exit", reason: "no_order" };
     const policy = await readPolicy(db, tenantId);
     const settings = resolveSmsSettings(policy.sms);
@@ -178,7 +183,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
       )) || (await findReviewsByOrderAndProducts(db, tenantId, orderId, productIds)).size > 0;
     const decision = decideSmsEligibility({
       step,
-      tenantInstalled: !(await isTenantUninstalled(db, tenantId)),
+      tenantInstalled: lifecycle === "active",
       testOrder: order.isTestOrder,
       orderClosed: order.cancelledAt !== null || order.revokedAt !== null,
       policyEnabled: policy.enabled,
@@ -282,7 +287,9 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     }
 
     await withTenantTransaction(pool, tenantId, async (db) => {
+      const active = (await lockTenantLifecycle(db, tenantId)) === "active";
       const at = clock.now();
+      // Updates the row claimed above and never inserts, so it cannot bring back a redacted send.
       await finishSmsSend(db, {
         tenantId,
         idempotencyKey: key,
@@ -290,7 +297,7 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
         providerMessageId: result.ok ? result.providerMessageId : null,
         at,
       });
-      if (!result.ok && result.reason !== "failed") {
+      if (active && !result.ok && result.reason !== "failed") {
         await upsertSmsSuppression(db, {
           tenantId,
           phoneHmac: claimed.hmac,
@@ -339,8 +346,9 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
 
       const reminderAt = await ctx.step("finish", () =>
         withTenantTransaction(pool, tenantId, async (db) => {
+          const active = (await lockTenantLifecycle(db, tenantId)) === "active";
           const policy = await readPolicy(db, tenantId);
-          if (outcome.action === "sent" && step === "first" && policy.reminders >= 1) {
+          if (active && outcome.action === "sent" && step === "first" && policy.reminders >= 1) {
             return new Date(
               clock.now().getTime() + policy.reminderDelayDays * DAY_MS,
             ).toISOString();
