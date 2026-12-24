@@ -456,7 +456,8 @@
                     "incentive.issued",
                     "moderation.sla_breached",
                     "moderation.flagged_day_3",
-                    "moderation.flagged_day_10"
+                    "moderation.flagged_day_10",
+                    "moderation.abuse_reported"
                   ]
                 }
               },

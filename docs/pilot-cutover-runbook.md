@@ -452,7 +452,9 @@ previous-release process can still save a summary, but it does not order its sav
 7. To receive moderation alerts, subscribe an outbound webhook endpoint to
    `moderation.sla_breached`, `moderation.flagged_day_3` and `moderation.flagged_day_10`. The
    background worker records the alerts whether or not an endpoint exists, and
-   `GET /v1/admin/moderation/alerts` lists them.
+   `GET /v1/admin/moderation/alerts` lists them. `moderation.abuse_reported` fires once per
+   review when 3 distinct shoppers have reported it. The review stays published.
+   `GET /v1/admin/reviews/:reviewId/reports` lists the reports.
 8. Point the video provider's webhook at `POST /v1/webhooks/video/cloudflare_stream` or
    `POST /v1/webhooks/video/mux`.
 

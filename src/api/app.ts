@@ -6,6 +6,7 @@ import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { ReviewsConfigService } from "../service/config-v1.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
+import type { HelpfulnessService } from "../service/helpfulness.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
 import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.ts";
@@ -39,6 +40,7 @@ import {
   type CustomerAccountReviewsHandlerDeps,
 } from "./customer-account.ts";
 import { createGoogleFeedHandler } from "./google-feed.ts";
+import { createAdminHelpfulnessHandler, createHelpfulnessHandler } from "./helpfulness.ts";
 import type { createHostOAuthHandler } from "./host-oauth.ts";
 import { createAdminIncentivesHandler } from "./incentives.ts";
 import { createMcpHttpHandler, type ReviewsMcpServer } from "./mcp.ts";
@@ -103,6 +105,11 @@ export interface ReviewsAppRouterDeps {
     readonly clientSecret: string;
     readonly allowedOrigins?: readonly string[];
   };
+  /**
+   * Enables `POST /v1/:publicKey/reviews/:reviewId/vote`, `POST .../report` and
+   * `GET /v1/admin/reviews/:reviewId/reports`.
+   */
+  readonly helpfulness?: HelpfulnessService;
   /** Enables Product Q&A, custom buyer attributes, and governed AI summary/draft routes. */
   readonly qaAndAi?: QaAndAiService;
   readonly aiSummarizeProvider?: SummarizeProvider;
@@ -284,7 +291,21 @@ export function createReviewsAppHandler(
       ? { mediaCacheMaxAgeSec: deps.mediaCacheMaxAgeSec }
       : {}),
     videoProcessorConfigured: deps.videoProcessorConfigured ?? false,
+    ...rateLimited,
   });
+  const publicHelpfulness = deps.helpfulness
+    ? createHelpfulnessHandler({
+        reads: publicReads,
+        helpfulness: deps.helpfulness,
+        ...rateLimited,
+      })
+    : null;
+  const adminHelpfulness = deps.helpfulness
+    ? createAdminHelpfulnessHandler({
+        helpfulness: deps.helpfulness,
+        authenticate: authenticateAdmin,
+      })
+    : null;
   const storeReviews = createStoreReviewsHandler({
     reads: publicReads,
     storeReviews: createStoreReviews(deps.pool, deps.core, {
@@ -543,6 +564,9 @@ export function createReviewsAppHandler(
     ) {
       return adminQaAndAi(request);
     }
+    if (adminHelpfulness && /^\/v1\/admin\/reviews\/[^/]+\/reports$/.test(path)) {
+      return adminHelpfulness(request);
+    }
     if (canonicalImport && path === "/v1/import/canonical-ndjson") {
       return canonicalImport(request);
     }
@@ -584,6 +608,9 @@ export function createReviewsAppHandler(
       return deps.shopifyShellBridge(request);
     }
     if (path.startsWith("/v1/webhooks/")) return webhooks(request);
+    if (publicHelpfulness && /^\/v1\/[^/]+\/reviews\/[^/]+\/(?:vote|report)$/.test(path)) {
+      return publicHelpfulness(request);
+    }
     if (
       path.startsWith("/v1/collect/") ||
       path.startsWith("/v1/unsubscribe/") ||

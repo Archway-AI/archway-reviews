@@ -14,6 +14,7 @@ export const OUTBOUND_WEBHOOK_TOPICS = [
   "moderation.sla_breached",
   "moderation.flagged_day_3",
   "moderation.flagged_day_10",
+  "moderation.abuse_reported",
 ] as const;
 export type OutboundWebhookTopic = (typeof OUTBOUND_WEBHOOK_TOPICS)[number];
 

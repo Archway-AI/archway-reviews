@@ -30,6 +30,7 @@ export const WEBHOOK_TOPICS = [
   "moderation.sla_breached",
   "moderation.flagged_day_3",
   "moderation.flagged_day_10",
+  "moderation.abuse_reported",
 ] as const;
 
 const TOPIC_LABELS: Readonly<Record<(typeof WEBHOOK_TOPICS)[number], string>> = {
@@ -44,6 +45,7 @@ const TOPIC_LABELS: Readonly<Record<(typeof WEBHOOK_TOPICS)[number], string>> = 
   "moderation.sla_breached": "Decision target missed",
   "moderation.flagged_day_3": "Flagged review waiting 3 days",
   "moderation.flagged_day_10": "Flagged review waiting 10 days",
+  "moderation.abuse_reported": "Shoppers reported a review",
 };
 
 /** Source: extensions/flow-triggers/shopify.extension.toml. None carries a rating or sentiment. */

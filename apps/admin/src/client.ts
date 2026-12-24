@@ -1121,6 +1121,7 @@ const isWebhookTopic = memberOf<OutboundWebhookTopic>({
   "moderation.sla_breached": true,
   "moderation.flagged_day_3": true,
   "moderation.flagged_day_10": true,
+  "moderation.abuse_reported": true,
 });
 const isWebhookDelivery = shape<AdminOutboundWebhookDelivery>({
   id: isId,

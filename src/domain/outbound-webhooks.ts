@@ -105,6 +105,7 @@ export const RATING_REDACTED_TOPICS: ReadonlySet<OutboundWebhookTopic> = new Set
   "moderation.sla_breached",
   "moderation.flagged_day_3",
   "moderation.flagged_day_10",
+  "moderation.abuse_reported",
 ]);
 
 const RATING_KEY_TOKENS = new Set([
