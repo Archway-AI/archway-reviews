@@ -243,7 +243,7 @@ export interface AdminOutboundWebhookEndpoint {
 }
 
 export interface AdminBillingSubscription {
-  readonly planTier: "starter" | "growth" | "scale" | "enterprise";
+  readonly planTier: "free" | "starter" | "growth" | "scale" | "enterprise";
   readonly billingInterval: "monthly" | "annual";
   readonly status: "trial" | "pending" | "active" | "past_due" | "cancelled" | "frozen";
   readonly externalSubscriptionId: string | null;

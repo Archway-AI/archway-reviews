@@ -833,6 +833,7 @@ function seedBilling(now: Date): AdminBillingSnapshot {
 }
 
 const PLAN_ORDER_LIMITS: Readonly<Record<AdminBillingSubscription["planTier"], number | null>> = {
+  free: 100,
   starter: 250,
   growth: 2000,
   scale: 10_000,
@@ -842,6 +843,16 @@ const PLAN_ORDER_LIMITS: Readonly<Record<AdminBillingSubscription["planTier"], n
 const PLAN_CAPABILITIES: Readonly<
   Record<AdminBillingSubscription["planTier"], AdminBillingSnapshot["entitlements"]["capabilities"]>
 > = {
+  free: {
+    checkoutCro: false,
+    productGroups: false,
+    qaAndAi: false,
+    outboundWebhooks: false,
+    mcpAccess: false,
+    videoReviews: false,
+    incentiveCoupons: false,
+    syndicationChannels: ["google_v2_4"],
+  },
   starter: {
     checkoutCro: false,
     productGroups: false,
