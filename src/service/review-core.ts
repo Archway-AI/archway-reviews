@@ -270,7 +270,7 @@ export interface SubmitReviewInput {
   };
   readonly affiliation?: ReviewAffiliation;
   readonly incentive?: {
-    readonly kind: "none" | "coupon" | "points" | "product";
+    readonly kind: "none" | "coupon" | "points" | "product" | "free_product";
     readonly disclosed: boolean;
   };
 }

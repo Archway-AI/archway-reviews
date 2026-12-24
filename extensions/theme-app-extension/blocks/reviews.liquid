@@ -48,7 +48,7 @@
           <strong>{{ rev.authorName | default: 'Anonymous' | escape }}</strong>
           {% if rev.verifiedBuyer %}<span class="archway-verified">Verified Buyer</span>{% endif %}
           {% if rev.insiderLabel %}<span class="archway-insider">{{ rev.insiderLabel | escape }}</span>{% endif %}
-          {% if rev.incentiveDisclosed %}<span class="archway-incentive">Incentivized review</span>{% endif %}
+          {% if rev.incentiveDisclosure and rev.incentiveDisclosure != 'Incentivized review' %}<span class="archway-incentive">{{ rev.incentiveDisclosure | escape }}</span>{% else %}{% if rev.incentiveDisclosed %}<span class="archway-incentive">Incentivized review</span>{% endif %}{% endif %}
         </header>
         {% if rev.title %}<h3>{{ rev.title | escape }}</h3>{% endif %}
         <p>{{ rev.body | escape }}</p>

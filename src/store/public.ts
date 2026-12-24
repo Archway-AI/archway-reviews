@@ -10,7 +10,7 @@ export interface PublicRow {
   readonly authorName: string | null;
   readonly verified: boolean;
   readonly affiliation: "none" | "employee" | "affiliated";
-  readonly incentive: { disclosed?: boolean };
+  readonly incentive: { kind?: string; disclosed?: boolean };
   readonly language: string | null;
   readonly submittedAt: Date;
 }

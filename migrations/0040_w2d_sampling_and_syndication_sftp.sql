@@ -138,3 +138,96 @@ alter table public.retail_syndication_target
       and sftp_remote_path is null and sftp_host_key_sha256 is null
       and sftp_host_public_key is null)
   );
+
+-- 5. Free product disclosure in hot reads --------------------------------------------------------
+-- 16 CFR 465.5: a review collected for a free product must show its disclosure on every surface.
+-- The four `checkout_cro_top_quote_*` functions returned only `incentiveDisclosed`. They now also
+-- return the review's `incentive` object, so the application derives the visible label from the
+-- same helper as every other surface. Signature, return type, volatility and grants are the same
+-- as in 0026, and `create or replace` keeps the grants. `checkout_cro_top_quote` and both
+-- `read_*checkout_cro_bundle` functions pass the quote through untouched.
+do $do$
+declare
+  v_verified boolean;
+  v_rating int;
+begin
+  foreach v_verified in array array[true, false] loop
+    foreach v_rating in array array[4, 5] loop
+      execute format(
+        $fn$
+        create or replace function public.checkout_cro_top_quote_%1$s_%2$s(
+          p_tenant_id uuid,
+          p_cart_product_ids text[]
+        )
+        returns jsonb
+        language plpgsql
+        stable
+        security invoker
+        set search_path = pg_catalog, public, pg_temp
+        set plan_cache_mode = force_generic_plan
+        as $body$
+        begin
+          return (
+            with winner as (
+              (
+                select q.id, q.product_id, q.published_revision, q.published_rating,
+                  q.author_display_name, q.app_verification_status, q.incentive, q.affiliation
+                from unnest(p_cart_product_ids) as p (product_id)
+                cross join lateral (
+                  select r.id, r.product_id, r.published_revision, r.published_rating,
+                    r.submitted_at, r.author_display_name, r.app_verification_status,
+                    r.incentive, r.affiliation
+                  from public.review r
+                  where r.tenant_id = p_tenant_id
+                    and r.state = 'published'
+                    and r.subject_kind = 'product'
+                    and r.product_id = p.product_id
+                    and %3$s
+                    %4$s
+                  order by r.published_rating desc, r.submitted_at desc, r.id desc
+                  limit 1
+                ) q
+                order by q.published_rating desc, q.submitted_at desc, q.id desc
+                limit 1
+              )
+              union all
+              (
+                select r.id, r.product_id, r.published_revision, r.published_rating,
+                  r.author_display_name, r.app_verification_status, r.incentive, r.affiliation
+                from public.review r
+                where r.tenant_id = p_tenant_id
+                  and r.state = 'published'
+                  and %3$s
+                  %4$s
+                order by r.published_rating desc, r.submitted_at desc, r.id desc
+                limit 1
+              )
+              limit 1
+            )
+            select jsonb_build_object(
+              'reviewId', w.id,
+              'publishedRevision', w.published_revision,
+              'productId', w.product_id,
+              'rating', w.published_rating,
+              'body', v.body,
+              'authorName', w.author_display_name,
+              'verifiedBuyer', w.app_verification_status = 'verified_buyer',
+              'incentiveDisclosed', coalesce((w.incentive ->> 'disclosed')::boolean, false),
+              'incentive', w.incentive,
+              'affiliation', w.affiliation
+            )
+            from winner w
+            join public.review_revision v on v.review_id = w.id and v.n = w.published_revision
+          );
+        end;
+        $body$
+        $fn$,
+        case when v_verified then 'verified' else 'any' end,
+        v_rating,
+        case when v_rating = 5 then 'r.published_rating = 5' else 'r.published_rating >= 4' end,
+        case when v_verified then $$and r.app_verification_status = 'verified_buyer'$$ else '' end
+      );
+    end loop;
+  end loop;
+end;
+$do$;

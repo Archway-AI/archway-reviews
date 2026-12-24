@@ -7,6 +7,7 @@ import {
   renderGoogleProductReviewsFeedV24,
   type GoogleFeedReviewItem,
 } from "../domain/google-feed.ts";
+import { incentiveDisclosureLabel, isIncentivizedReview } from "../domain/incentive-disclosure.ts";
 import { insiderLabel } from "../domain/syndication-feed.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
@@ -102,7 +103,7 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
           verified: boolean;
           collectionMethod: "post_fulfillment" | "unsolicited";
           orderId: string | null;
-          incentive: { disclosed?: boolean };
+          incentive: { kind?: string; disclosed?: boolean };
           affiliation: "none" | "employee" | "affiliated";
           submittedAt: Date;
           feedState: "not_sent" | "sent" | "sent_as_spam" | "withdrawn";
@@ -154,7 +155,8 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
             isVerifiedPurchase: r.verified,
             collectionMethod: r.collectionMethod,
             transactionId: r.orderId,
-            isIncentivized: r.incentive?.disclosed === true,
+            isIncentivized: isIncentivizedReview(r.incentive),
+            incentiveDisclosure: incentiveDisclosureLabel(r.incentive),
             isSpam: r.feedState === "sent_as_spam",
             insiderLabel: insiderLabel(r.affiliation),
           });

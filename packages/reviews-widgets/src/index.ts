@@ -13,6 +13,8 @@ export interface WidgetReviewItem {
   readonly verifiedBuyer: boolean;
   readonly insiderLabel: string | null;
   readonly incentiveDisclosed: boolean;
+  /** The visible incentive disclosure, for example the free-product text. Wins over the flag. */
+  readonly incentiveDisclosure?: string | null;
   readonly language: string | null;
   readonly submittedAt: string;
   readonly replies: readonly { readonly body: string; readonly postedAt: string }[];
@@ -102,7 +104,9 @@ function starRating(value: number): number {
 
 function disclosedReviewBody(review: WidgetReviewItem): string {
   const insider = review.insiderLabel ? `[Disclosure: ${review.insiderLabel}] ` : "";
-  const incentive = review.incentiveDisclosed ? "[Incentivized review] " : "";
+  const label =
+    review.incentiveDisclosure ?? (review.incentiveDisclosed ? "Incentivized review" : null);
+  const incentive = label ? `[${label}] ` : "";
   return insider + incentive + review.body;
 }
 
@@ -214,8 +218,12 @@ export function renderReviewListHtml(reviews: readonly WidgetReviewItem[]): stri
       if (r.insiderLabel) {
         badges.push(`<span class="archway-badge-insider">${escapeHtml(r.insiderLabel)}</span>`);
       }
-      if (r.incentiveDisclosed) {
-        badges.push(`<span class="archway-badge-incentive">Incentivized Review</span>`);
+      const incentiveText =
+        (r.incentiveDisclosure && r.incentiveDisclosure !== "Incentivized review"
+          ? r.incentiveDisclosure
+          : null) ?? (r.incentiveDisclosed || r.incentiveDisclosure ? "Incentivized Review" : null);
+      if (incentiveText) {
+        badges.push(`<span class="archway-badge-incentive">${escapeHtml(incentiveText)}</span>`);
       }
       const replies = r.replies
         .map(
@@ -356,6 +364,7 @@ function isReview(value: unknown): value is WidgetReviewItem {
     typeof value.submittedAt === "string" &&
     typeof value.verifiedBuyer === "boolean" &&
     typeof value.incentiveDisclosed === "boolean" &&
+    (value.incentiveDisclosure == null || typeof value.incentiveDisclosure === "string") &&
     [value.title, value.authorName, value.insiderLabel, value.language].every(
       (field) => field === null || typeof field === "string",
     ) &&

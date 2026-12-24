@@ -4,6 +4,7 @@ import { allowsSyndicationChannel, type GetEntitlements } from "../domain/billin
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { feedTransition } from "../domain/feed.ts";
+import { incentiveDisclosureLabel, isIncentivizedReview } from "../domain/incentive-disclosure.ts";
 import {
   DEFAULT_SYNDICATION_EXPORTERS,
   insiderLabel,
@@ -70,7 +71,7 @@ interface ReviewRow {
   verified: boolean;
   collectionMethod: "post_fulfillment" | "unsolicited";
   orderId: string | null;
-  incentive: { disclosed?: boolean } | null;
+  incentive: { kind?: string; disclosed?: boolean } | null;
   affiliation: "none" | "employee" | "affiliated";
   submittedAt: Date;
   feedState: "not_sent" | "sent" | "sent_as_spam" | "withdrawn" | null;
@@ -186,7 +187,8 @@ function toRecord(r: ReviewRow, ctx: FeedContext): SyndicationReviewRecord {
     isVerifiedPurchase: r.verified,
     collectionMethod: r.collectionMethod,
     transactionId: r.orderId,
-    isIncentivized: r.incentive?.disclosed === true,
+    isIncentivized: isIncentivizedReview(r.incentive),
+    incentiveDisclosure: incentiveDisclosureLabel(r.incentive),
     isSpam: r.feedState === "sent_as_spam",
     insiderLabel: insiderLabel(r.affiliation),
     merchantReply:
