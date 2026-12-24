@@ -64,6 +64,14 @@ export interface MockApi {
   readonly submittedReviews: unknown[];
   readonly submittedQuestions: unknown[];
   readonly reports: unknown[];
+  readonly uploads: MockUpload[];
+}
+
+export interface MockUpload {
+  readonly reviewId: string | undefined;
+  readonly contentType: string | null;
+  readonly uploadToken: string | null;
+  readonly size: number;
 }
 
 function json(status: number, body: unknown): Response {
@@ -148,6 +156,7 @@ export function createMockApi(fixtures: MockFixtures): MockApi {
   const submittedReviews: unknown[] = [];
   const submittedQuestions: unknown[] = [];
   const reports: unknown[] = [];
+  const uploads: MockUpload[] = [];
   const config = fixtures.config ?? {
     showVerifiedBadge: true,
     showPhotos: true,
@@ -211,7 +220,19 @@ export function createMockApi(fixtures: MockFixtures): MockApi {
         return json(400, { error: "invalid_content" });
       }
       submittedReviews.push(form);
-      return json(201, { id: `submitted-${submittedReviews.length}`, state: "pending" });
+      const id = `submitted-${submittedReviews.length}`;
+      return json(201, { id, state: "pending", uploadToken: `upload-${id}` });
+    }
+    // /v1/:pk/reviews/:id/media (photos and videos for a just-submitted review)
+    if (!isPublic && method === "POST" && rest[0] === "reviews" && rest[2] === "media") {
+      const headers = new Headers(init?.headers);
+      uploads.push({
+        reviewId: rest[1],
+        contentType: headers.get("content-type"),
+        uploadToken: headers.get("x-upload-token"),
+        size: init?.body instanceof Blob ? init.body.size : 0,
+      });
+      return json(201, { accepted: true });
     }
     // /v1/:pk/reviews/:id/vote | report
     if (!isPublic && method === "POST" && rest[0] === "reviews" && rest.length === 3) {
@@ -271,5 +292,6 @@ export function createMockApi(fixtures: MockFixtures): MockApi {
     submittedReviews,
     submittedQuestions,
     reports,
+    uploads,
   };
 }

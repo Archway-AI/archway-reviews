@@ -15,6 +15,7 @@
 //   POST /v1/:pk/reviews/:id/report                             { reason }
 //   GET  /v1/public/:pk/products/:id/custom-questions
 //   GET  /v1/public/:pk/products/:id/attribute-summary          (falls back to /attributes)
+//   POST /v1/:pk/reviews/:id/media                              (raw file body, x-upload-token)
 
 import {
   DEFAULT_DISPLAY,
@@ -64,7 +65,18 @@ export interface ListOptions {
 export interface SubmitReviewResult {
   /** `published` when the merchant auto-publishes, otherwise the review waits for moderation. */
   readonly state: "published" | "pending";
+  /** Needed to attach photos and videos. Null when the API accepted without an id (honeypot). */
+  readonly reviewId: string | null;
+  /** Short-lived token the media upload must carry, when the API issues one. */
+  readonly uploadToken: string | null;
 }
+
+/** Upload limits the form enforces before sending. The API enforces its own. */
+export const MEDIA_LIMITS = {
+  maxFiles: 5,
+  maxImageBytes: 10_000_000,
+  maxVideoBytes: 100_000_000,
+} as const;
 
 export interface ReviewsApi {
   readonly config: ApiConfig;
@@ -80,6 +92,7 @@ export interface ReviewsApi {
   askQuestion(productId: string, input: QuestionSubmission): Promise<void>;
   vote(reviewId: string, direction: VoteDirection): Promise<VoteCounts | null>;
   report(reviewId: string, reason: string): Promise<void>;
+  uploadReviewMedia(reviewId: string, file: Blob, uploadToken: string | null): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -473,10 +486,12 @@ export function createApi(config: ApiConfig): ReviewsApi {
           website: input.website,
         },
       });
-      const state = isRec(body)
-        ? (body.state ?? (isRec(body.review) ? body.review.state : null))
-        : null;
-      return { state: state === "published" ? "published" : "pending" };
+      const rec = isRec(body) ? (isRec(body.review) ? { ...body, ...body.review } : body) : {};
+      return {
+        state: rec.state === "published" ? "published" : "pending",
+        reviewId: str(rec.id) ?? str(rec.reviewId),
+        uploadToken: str(rec.uploadToken),
+      };
     },
     async askQuestion(productId, input) {
       await request(`${product(productId)}/questions`, {
@@ -502,6 +517,21 @@ export function createApi(config: ApiConfig): ReviewsApi {
         method: "POST",
         body: { reason },
       });
+    },
+    async uploadReviewMedia(reviewId, file, uploadToken) {
+      const res = await doFetch(
+        `${origin}/v1/${pk}/reviews/${encodeURIComponent(reviewId)}/media`,
+        {
+          method: "POST",
+          headers: {
+            accept: "application/json",
+            "content-type": file.type || "application/octet-stream",
+            ...(uploadToken ? { "x-upload-token": uploadToken } : {}),
+          },
+          body: file,
+        },
+      );
+      if (!res.ok) throw new ApiError(res.status, null);
     },
   };
 }
