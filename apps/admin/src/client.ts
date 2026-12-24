@@ -395,6 +395,41 @@ export interface AdminIntegrityWindow {
   readonly to?: string;
 }
 
+/**
+ * `GET /v1/admin/attribution/summary`: review-influenced revenue over the last `days` days. An order is
+ * influenced when the shopper used the reviews widget for a product they then bought within
+ * `attributionWindowDays`; revenue counts only those products' line items. Rates are `null`
+ * until there is a denominator. Without a single `currencyCode`, read the per-currency list.
+ */
+export interface AdminAttributionSummary {
+  readonly days: number;
+  /** Inclusive UTC dates, `YYYY-MM-DD`. */
+  readonly from: string;
+  readonly to: string;
+  readonly widgetViews: number;
+  readonly viewingSessions: number;
+  readonly interactingSessions: number;
+  readonly interactions: {
+    readonly filterUses: number;
+    readonly mediaOpens: number;
+    readonly qaViews: number;
+    readonly reviewClicks: number;
+  };
+  readonly interactionRate: number | null;
+  readonly influencedOrders: number;
+  /** Orders where the shopper only viewed reviews. Never counted as influenced. */
+  readonly viewOnlyOrders: number;
+  readonly influencedRevenueCents: number | null;
+  readonly currencyCode: string | null;
+  readonly influencedRevenueByCurrency: readonly {
+    readonly currencyCode: string;
+    readonly cents: number;
+  }[];
+  readonly influencedConversionRate: number | null;
+  readonly attributionWindowDays: 7;
+  readonly method: "interaction_within_7_days_engaged_line_items";
+}
+
 export interface AdminProductGroupMembersInput {
   readonly members: readonly ProductGroupMemberInput[];
   readonly preserveExistingRoles?: boolean;
@@ -668,6 +703,8 @@ export interface ReviewsAdminClient {
   listExperiments(): Promise<readonly CheckoutCroExperimentConfig[]>;
   getExperimentLift(experimentId: string): Promise<ExperimentLiftReport>;
   refreshExperimentRollups(): Promise<{ readonly upsertedRows: number }>;
+  /** `days` defaults to the backend's own window when omitted. */
+  getAttributionSummary(options?: { readonly days?: number }): Promise<AdminAttributionSummary>;
   runImport(input: {
     readonly format: AdminImportFormat;
     readonly payload: string;
@@ -1382,6 +1419,35 @@ const isLiftReport = shape<ExperimentLiftReport>({
       ),
     }),
   ),
+});
+const isDay: Shape = (value) => isString(value) && /^\d{4}-\d{2}-\d{2}$/.test(value);
+const isAttributionSummary = shape<AdminAttributionSummary>({
+  days: isVersion,
+  from: isDay,
+  to: isDay,
+  widgetViews: isCount,
+  viewingSessions: isCount,
+  interactingSessions: isCount,
+  interactions: shape<AdminAttributionSummary["interactions"]>({
+    filterUses: isCount,
+    mediaOpens: isCount,
+    qaViews: isCount,
+    reviewClicks: isCount,
+  }),
+  interactionRate: nullableNumber,
+  influencedOrders: isCount,
+  viewOnlyOrders: isCount,
+  influencedRevenueCents: nullable(isCount),
+  currencyCode: nullable(isId),
+  influencedRevenueByCurrency: arrayOf(
+    shape<AdminAttributionSummary["influencedRevenueByCurrency"][number]>({
+      currencyCode: isId,
+      cents: isCount,
+    }),
+  ),
+  influencedConversionRate: nullableNumber,
+  attributionWindowDays: oneOf(7),
+  method: oneOf("interaction_within_7_days_engaged_line_items"),
 });
 const isRowIssue = shape<ImportReport["unmapped"][number]>({ rowIndex: isCount, reason: isString });
 const isImportReport = shape<ImportReport>({
@@ -2209,6 +2275,12 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         "POST",
         "/v1/admin/experiments/rollup",
         shape<Result<"refreshExperimentRollups">>({ upsertedRows: isCount }),
+      ),
+    getAttributionSummary: (options = {}) =>
+      call(
+        "GET",
+        `/v1/admin/attribution/summary${query({ days: options.days })}`,
+        isAttributionSummary,
       ),
     runImport: (input) => call("POST", "/v1/admin/imports", isImportReport, input),
     async listProductGroups() {

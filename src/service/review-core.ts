@@ -1760,6 +1760,18 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             "delete from product_ai_summary where tenant_id = $1 and product_id = $2",
             [tenantId, review.productId],
           );
+          // Topic labels and samples may come from the erased text. The refresh pass rebuilds them.
+          await db.query("delete from product_ai_topic where tenant_id = $1 and product_id = $2", [
+            tenantId,
+            review.productId,
+          ]);
+          // An unpublished review leaves the input hash unchanged. Clearing the stored hash makes
+          // the next pass rebuild the chips instead of reading them as settled.
+          await db.query(
+            `update product_ai_refresh_state set topics_input_hash = null, attempted_at = '-infinity'
+             where tenant_id = $1 and product_id = $2`,
+            [tenantId, review.productId],
+          );
         }
         await scrubDeliveriesForErasure(db, tenantId, { reviewIds: [reviewId] }, now);
         await writeTombstones(db, reviewId, now);
@@ -1944,6 +1956,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from product_answer where tenant_id = $1", [tenantId]);
         await db.query("delete from product_question where tenant_id = $1", [tenantId]);
         await db.query("delete from product_ai_summary where tenant_id = $1", [tenantId]);
+        await db.query("delete from product_ai_topic where tenant_id = $1", [tenantId]);
+        await db.query("delete from product_ai_refresh_state where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_engagement_event where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_attributed_order where tenant_id = $1", [tenantId]);
+        await db.query("delete from review_attribution_daily_rollup where tenant_id = $1", [
+          tenantId,
+        ]);
         await db.query("delete from moderation_alert where tenant_id = $1", [tenantId]);
         await db.query("delete from checkout_cro_order_attribution where tenant_id = $1", [
           tenantId,

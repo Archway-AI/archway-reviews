@@ -60,7 +60,9 @@ import {
   type CatalogResolver,
 } from "../service/catalog-and-media-import.ts";
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
+import { createAttributionService } from "../service/attribution.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
+import { createPixelForwarder, type PixelForwarderDeps } from "../service/pixel-forwarder.ts";
 import { createCollectionService } from "../service/collection.ts";
 import { createReviewsConfigService } from "../service/config-v1.ts";
 import { createGoogleFeedService } from "../service/google-feed.ts";
@@ -243,6 +245,7 @@ interface ServerDeps extends ReviewsAppRouterDeps {
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
   deleteHostGrant?: NonNullable<ReviewsWorkerDeps["deleteHostGrant"]>;
   incentiveAutomation?: NonNullable<ReviewsWorkerDeps["incentiveAutomation"]>;
+  aiInsights?: NonNullable<ReviewsWorkerDeps["aiInsights"]>;
   host: string;
   port: number;
   protectedResource: ProtectedResourceConfig;
@@ -408,6 +411,13 @@ function isPublicQuestionPost(path: string): boolean {
   return /^\/v1\/public\/[^/]+\/products\/[^/]+\/questions\/?$/.test(path);
 }
 
+/** The storefront widget beacon, `POST /v1/:publicKey/telemetry`. */
+function isPublicTelemetryPost(path: string): boolean {
+  return /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|public\/|mcp(?:\/|$))[^/]+\/telemetry\/?$/.test(
+    path,
+  );
+}
+
 function setAdminHeaders(res: ServerResponse) {
   const headers = new Headers();
   const vary = res.getHeader("vary");
@@ -445,14 +455,18 @@ export function createNodeReviewsServer(deps: ServerDeps) {
     return probe;
   }
   async function dispatch(request: Request, path: string) {
-    if (request.method === "OPTIONS" && isPublicStorefrontRead(path)) {
+    if (
+      request.method === "OPTIONS" &&
+      (isPublicStorefrontRead(path) || isPublicTelemetryPost(path))
+    ) {
       return new Response(null, {
         status: 204,
         headers: {
           "access-control-allow-origin": "*",
-          "access-control-allow-methods": isPublicQuestionPost(path)
-            ? "POST, OPTIONS"
-            : "GET, OPTIONS",
+          "access-control-allow-methods":
+            isPublicQuestionPost(path) || isPublicTelemetryPost(path)
+              ? "POST, OPTIONS"
+              : "GET, OPTIONS",
           "access-control-allow-headers": "content-type",
           "access-control-max-age": "86400",
         },
@@ -475,7 +489,7 @@ export function createNodeReviewsServer(deps: ServerDeps) {
       response: await dispatch(request, path),
       allowAnyOrigin:
         (request.method === "GET" && isPublicStorefrontRead(path)) ||
-        (request.method === "POST" && isPublicQuestionPost(path)),
+        (request.method === "POST" && (isPublicQuestionPost(path) || isPublicTelemetryPost(path))),
     };
   }
   function isAdminRequest(req: IncomingMessage): boolean {
@@ -603,6 +617,9 @@ interface Adapters {
   custody?: TokenCustody;
   outboundWebhookTransport?: WebhookTransport;
   outboundWebhookResolveHostIps?: OutboundWebhookServiceDeps["resolveHostIps"];
+  /** Replaces the DNS-pinned HTTPS transport and resolver of `ARCHWAY_PIXEL_INGEST_URL`. */
+  pixelIngestTransport?: PixelForwarderDeps["transport"];
+  pixelIngestResolveHostIps?: PixelForwarderDeps["resolveHostIps"];
   retailSyndicationTransport?: SyndicationHttpTransport;
   retailSyndicationResolveHostIps?: RetailSyndicationDeliveryDeps["resolveHostIps"];
   /** Replaces the configured Cloudflare Stream or Mux adapter; enables video processing alone. */
@@ -1163,11 +1180,33 @@ export function composeReviewsApp(
       refreshWidgetsIfChanged(tenantId, () => baseCore.applyProfile(tenantId, ...rest)),
   };
   const services = { ...common, core };
+  // Optional sink for canonical events. In shadow mode it sends nothing.
+  const pixelForwarder = config.pixelIngestUrl
+    ? createPixelForwarder({
+        url: config.pixelIngestUrl,
+        shadowMode,
+        log: (line) => console.warn(line),
+        ...(adapters.pixelIngestTransport ? { transport: adapters.pixelIngestTransport } : {}),
+        ...(adapters.pixelIngestResolveHostIps
+          ? { resolveHostIps: adapters.pixelIngestResolveHostIps }
+          : {}),
+      })
+    : undefined;
+  const attribution = createAttributionService({
+    pool,
+    clock,
+    sessionHashKey: createHmac("sha256", config.checkoutSigningSecret)
+      .update("review-attribution-session")
+      .digest("hex"),
+    ...(pixelForwarder ? { onEvent: (event) => pixelForwarder.forward(event) } : {}),
+  });
   const cro = createCheckoutCroService({
     ...services,
     tenantSecret: croBucketingSecret,
     entitlementsForSubscription: billing.entitlementsForSubscription,
     onEvent: async (event) => {
+      // Every CRO event, `checkout_block_viewed` included, goes to the pixel ingest.
+      pixelForwarder?.forward(event);
       if (event.event_name === "checkout_experiment_converted") {
         await outboundWebhooks
           .enqueueEvent(event.tenant_id, {
@@ -1399,6 +1438,21 @@ export function composeReviewsApp(
       return erased;
     },
   };
+  // The worker's automatic refresh of topics and summaries. Topics need no model, so they refresh
+  // with or without `AI_API_KEY`. Every saved product gets its widget metafield rewritten.
+  const aiInsights: NonNullable<ReviewsWorkerDeps["aiInsights"]> = {
+    async refreshDue(tenantId, { maxModelCalls }) {
+      if (!hasCapability(await getEntitlements(tenantId), "qaAndAi")) {
+        return { refreshed: 0, modelCalls: 0 };
+      }
+      const result = await baseQaAndAi.refreshDueInsights(tenantId, {
+        provider: aiSummarizeProvider ?? null,
+        maxModelCalls,
+      });
+      await refreshProducts(tenantId, "ai_insights_refreshed", result.refreshed);
+      return { refreshed: result.refreshed.length, modelCalls: result.modelCalls };
+    },
+  };
   const importer = createImportService({
     ...services,
     retainedKeyIds: () => keyring.keyIds(),
@@ -1487,6 +1541,7 @@ export function composeReviewsApp(
     cro,
     qaAndAi,
     incentives,
+    attribution,
     ...(ratingSync ? { ratingSync } : {}),
     ...(videoProcessing ? { videoProcessing } : {}),
     billing,
@@ -1732,6 +1787,7 @@ export function composeReviewsApp(
     billing,
     configV1,
     getEntitlements,
+    attribution,
     ...aiProviders,
   });
   return {
@@ -1749,6 +1805,8 @@ export function composeReviewsApp(
     syndicationFeed,
     setupStatus,
     qaAndAi,
+    aiInsights,
+    attribution,
     incentives,
     incentiveAutomation,
     checkTestSendAdapter,
@@ -1803,6 +1861,7 @@ export function composeReviewsApp(
             cro,
             qaAndAi,
             incentives,
+            attribution,
             ...(videoProcessing ? { videoProcessing } : {}),
             ...(ratingSync ? { ratingSync } : {}),
             deleteHostGrant,
@@ -2035,6 +2094,8 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
           ...(deps.videoProcessing ? { videoProcessing: deps.videoProcessing } : {}),
           ...(deps.ratingSync ? { ratingSync: deps.ratingSync } : {}),
           deleteHostGrant: deps.deleteHostGrant,
+          aiInsights: deps.aiInsights,
+          ...(deps.attribution ? { attribution: deps.attribution } : {}),
           onError: ({ stage }) => console.error("Maintenance failed", stage),
         })
       : null;

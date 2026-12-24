@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { isTopicSlug } from "../domain/ai-topics.ts";
 import { hasNul, isSafeKey } from "../domain/content.ts";
 import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.ts";
 import { BadCursor, createPublicReads, type PublicReads } from "../service/public-reads.ts";
@@ -162,10 +163,13 @@ export function createPublicReadHandler(deps: {
     if (productId === undefined || !isSafeKey(productId)) return notFound();
     const limit = url.searchParams.get("limit");
     const cursor = url.searchParams.get("cursor");
+    const topic = url.searchParams.get("topic");
     try {
+      if (topic !== null && !isTopicSlug(topic)) throw new BadCursor();
       const page = await reads.productPage(tenantId, productId, {
         ...(limit === null ? {} : { limit: Number.parseInt(limit, 10) || 10 }),
         ...(cursor === null ? {} : { cursor }),
+        ...(topic === null ? {} : { topic }),
         mediaUrlFor,
       });
       return json(page, [`product:${productId}`, ...page.reviews.map((r) => `review:${r.id}`)]);

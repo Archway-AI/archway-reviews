@@ -1132,6 +1132,7 @@ describe("sample data: every client method", () => {
     listExperiments: (c) => c.listExperiments(),
     getExperimentLift: (c) => c.getExperimentLift("exp-trust-grid"),
     refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
+    getAttributionSummary: (c) => c.getAttributionSummary({ days: 7 }),
     runImport: (c) => c.runImport({ format: "okendo", payload: "id,body\n1,Nice" }),
     listProductGroups: (c) => c.listProductGroups(),
     upsertProductGroup: (c) =>

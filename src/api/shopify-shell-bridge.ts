@@ -13,6 +13,7 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
+import type { AttributionService } from "../service/attribution.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { IncentiveService } from "../service/incentives.ts";
 import {
@@ -22,6 +23,9 @@ import {
   isCancelledOrderPayload,
   isFulfilledOrderPayload,
   isOrderPayload,
+  eraseReviewAttribution,
+  recordReviewAttribution,
+  removeReviewAttribution,
 } from "../service/order-webhook-payload.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
 import type { RatingSyncService } from "../service/rating-sync.ts";
@@ -90,6 +94,8 @@ export interface ShopifyShellBridgeHandlerDeps {
   readonly core: ReviewCore;
   readonly requests: RequestService;
   readonly cro: CheckoutCroService;
+  /** Review-influenced revenue attribution for `orders/create` and `orders/paid`. Never fails them. */
+  readonly attribution?: Pick<AttributionService, "recordOrder" | "removeOrders">;
   readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
   readonly incentives?: Pick<IncentiveService, "eraseForReview">;
   readonly videoProcessing?: Pick<
@@ -337,6 +343,7 @@ export function createShopifyShellBridgeHandler(
           if (attribution) {
             await deps.cro.recordOrderAttribution(tenantId, attribution);
           }
+          await recordReviewAttribution(deps.attribution, tenantId, orderBody, orderInput.orderId);
           return respond(200, { status: "accepted", tenantId, orderId: orderInput.orderId });
         }
 
@@ -361,6 +368,7 @@ export function createShopifyShellBridgeHandler(
           }
           const orderId = String(orderBody.id);
           await deps.requests.handleOrderCancelled(tenantId, orderId);
+          await removeReviewAttribution(deps.attribution, tenantId, orderId);
           return respond(200, { status: "accepted", tenantId, orderId });
         }
 
@@ -464,6 +472,7 @@ export function createShopifyShellBridgeHandler(
           deps.clock.now(),
         );
         if (redactedOrderIds.length === 0) return;
+        await eraseReviewAttribution(db, tenantId, redactedOrderIds, deps.clock.now());
         const delAttr = await db.query<{ cartToken: string | null }>(
           `delete from checkout_cro_order_attribution
            where tenant_id = $1 and order_id = any($2::text[])

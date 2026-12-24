@@ -25,6 +25,7 @@ import { withTenantTransaction, type Db } from "../store/db.ts";
 import { findTenantIdByHostShop } from "../store/requests.ts";
 import { deletePreRedactionGrant } from "../store/token-custody.ts";
 import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
+import type { AttributionService } from "./attribution.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
 import {
   DEFAULT_ADMIN_API_VERSION,
@@ -39,6 +40,9 @@ import {
   isCancelledOrderPayload,
   isFulfilledOrderPayload,
   isOrderPayload,
+  eraseReviewAttribution,
+  recordReviewAttribution,
+  removeReviewAttribution,
 } from "./order-webhook-payload.ts";
 import type { QaAndAiService } from "./qa-and-ai.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
@@ -102,6 +106,8 @@ export interface HostWebhookBridgeDeps {
   readonly core: ReviewCore;
   readonly requests: RequestService;
   readonly cro: CheckoutCroService;
+  /** Review-influenced revenue attribution for `orders/create`. Its failure never fails the webhook. */
+  readonly attribution?: Pick<AttributionService, "recordOrder" | "removeOrders">;
   readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
   readonly incentives?: Pick<IncentiveService, "eraseForReview">;
   readonly videoProcessing?: Pick<
@@ -420,6 +426,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
             deps.clock.now(),
           );
           if (redactedOrderIds.length === 0) return;
+          await eraseReviewAttribution(db, tenantId, redactedOrderIds, deps.clock.now());
           const delAttr = await db.query<{ cartToken: string | null }>(
             `delete from checkout_cro_order_attribution
              where tenant_id = $1 and order_id = any($2::text[])
@@ -531,6 +538,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         if (attribution) {
           await deps.cro.recordOrderAttribution(tenantId, attribution);
         }
+        await recordReviewAttribution(deps.attribution, tenantId, body, orderInput.orderId);
       }),
 
       "orders/fulfilled": async (event) => {
@@ -549,6 +557,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const orderId = String(body.id);
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         await deps.requests.handleOrderCancelled(tenantId, orderId);
+        await removeReviewAttribution(deps.attribution, tenantId, orderId);
       },
 
       "fulfillments/update": async (event) => {

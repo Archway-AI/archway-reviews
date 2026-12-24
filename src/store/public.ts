@@ -126,6 +126,47 @@ export async function productPageBundle(
   };
 }
 
+/**
+ * One page of the product's published reviews whose title or body matches `pattern` (a
+ * `topicPattern`), newest first, with the product's full rating summary. Runs in a tenant
+ * transaction. The tenant is known active: the caller resolved it from an active public key.
+ */
+export async function productTopicPage(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  productId: string,
+  pattern: string,
+  page: { limit: number; after?: { submittedAt: Date; id: string } | undefined },
+): Promise<{ readonly rows: PublicRowWithExtras[]; readonly summary: RatingSummary }> {
+  const { rows } = await db.query<PublicRowWithExtras>(
+    `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId", v.rating, v.title, v.body,
+       r.author_display_name as "authorName", (r.app_verification_status = 'verified_buyer') as verified,
+       r.affiliation, r.incentive, r.language, r.submitted_at as "submittedAt",
+       rpl.replies, med.media
+     from review r
+     join review_revision v on v.review_id = r.id and v.n = r.published_revision
+     ${LATERAL_EXTRAS}
+     where r.tenant_id = $1 and r.state = 'published' and r.subject_kind = 'product'
+       and r.product_id = $2
+       and (coalesce(v.title, '') || ' ' || coalesce(v.body, '')) ~* $3
+       and ($4::timestamptz is null or (r.submitted_at, r.id) < ($4::timestamptz, $5::uuid))
+     order by r.submitted_at desc, r.id desc limit $6`,
+    [
+      tenantId,
+      productId,
+      pattern,
+      page.after?.submittedAt ?? null,
+      page.after?.id ?? null,
+      page.limit,
+    ],
+  );
+  const histogram = await db.query<{ histogram: number[] }>(
+    "select histogram from product_rating_summary where tenant_id = $1 and product_id = $2",
+    [tenantId, productId],
+  );
+  return { rows, summary: summaryFromHistogram(histogram.rows[0]?.histogram) };
+}
+
 export interface StoreRatingSummary extends RatingSummary {
   readonly verifiedCount: number;
 }

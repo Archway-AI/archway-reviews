@@ -1,3 +1,10 @@
+import {
+  MAX_TOPIC_CORPUS,
+  MAX_TOPIC_SAMPLE_REVIEWS,
+  type ProductTopic,
+  type TopicCandidate,
+  type TopicStats,
+} from "../domain/ai-topics.ts";
 import type { EmailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import {
@@ -448,4 +455,277 @@ export async function findSummary(db: Db, tenant: string, product: string) {
       [tenant, product],
     )
   ).rows[0];
+}
+
+const publishedTopicCorpus = `select r.id, r.submitted_at, r.published_rating as rating,
+    coalesce(v.title, '') || ' ' || coalesce(v.body, '') as text
+  from review r
+  join review_revision v on v.tenant_id = r.tenant_id and v.review_id = r.id and v.n = r.published_revision
+  where r.tenant_id = $1 and r.product_id = $2 and r.state = 'published' and r.subject_kind = 'product'
+  order by r.submitted_at desc, r.id desc
+  limit ${MAX_TOPIC_CORPUS}`;
+
+/**
+ * Counts, per candidate, the published reviews whose title or body matches its pattern
+ * (`topicPattern`), split into 4–5★ and 1–3★, with the newest matching review ids as samples.
+ */
+export async function topicStats(
+  db: Db,
+  tenant: string,
+  product: string,
+  candidates: readonly { readonly slug: string; readonly pattern: string }[],
+): Promise<TopicStats[]> {
+  if (candidates.length === 0) return [];
+  const { rows } = await db.query<TopicStats>(
+    `with published as (${publishedTopicCorpus}),
+     candidates as (
+       select slug, pattern from jsonb_to_recordset($3::jsonb) as c(slug text, pattern text)
+     )
+     select c.slug, count(*)::int as "mentionCount",
+       count(*) filter (where p.rating >= 4)::int as "positiveCount",
+       count(*) filter (where p.rating <= 3)::int as "criticalCount",
+       (array_agg(p.id::text order by p.submitted_at desc, p.id desc))[1:${MAX_TOPIC_SAMPLE_REVIEWS}]
+         as "sampleReviewIds"
+     from candidates c join published p on p.text ~* c.pattern
+     group by c.slug`,
+    [tenant, product, JSON.stringify(candidates)],
+  );
+  return rows;
+}
+
+/**
+ * Replaces the product's topic set when `generationSeq` is higher than the stored one. The upsert
+ * of the refresh state row serializes concurrent saves. False when a newer set is already stored.
+ */
+export async function saveTopics(
+  db: Db,
+  tenant: string,
+  product: string,
+  topics: readonly ProductTopic[],
+  topicsInputHash: string,
+  generationSeq: string,
+  now: Date,
+): Promise<boolean> {
+  const won = await db.query(
+    `insert into product_ai_refresh_state as s
+       (tenant_id, product_id, topics_input_hash, topics_generation_seq, published_count,
+        attempted_at, refreshed_at, next_attempt_at)
+     values ($1, $2, $3, $4::bigint,
+       (select count(*)::int from review
+        where tenant_id = $1 and product_id = $2 and state = 'published' and subject_kind = 'product'),
+       '-infinity', $5, $5)
+     on conflict (tenant_id, product_id) do update set
+       topics_input_hash = excluded.topics_input_hash,
+       topics_generation_seq = excluded.topics_generation_seq,
+       published_count = excluded.published_count,
+       refreshed_at = excluded.refreshed_at
+     where s.topics_generation_seq < excluded.topics_generation_seq
+     returning 1`,
+    [tenant, product, topicsInputHash, generationSeq, now],
+  );
+  if (!won.rowCount) return false;
+  await db.query("delete from product_ai_topic where tenant_id = $1 and product_id = $2", [
+    tenant,
+    product,
+  ]);
+  if (topics.length === 0) return true;
+  await db.query(
+    `insert into product_ai_topic
+       (tenant_id, product_id, slug, label, sentiment, mention_count, positive_count, critical_count,
+        keywords, sample_review_ids, position, source, input_hash, generation_seq, generated_at)
+     select $1, $2, t.slug, t.label, t.sentiment, t."mentionCount", t."positiveCount",
+       t."criticalCount",
+       array(select jsonb_array_elements_text(t.keywords)),
+       array(select jsonb_array_elements_text(t."sampleReviewIds")::uuid),
+       t.position, t.source, $4, $5::bigint, $6
+     from jsonb_to_recordset($3::jsonb) as t(slug text, label text, sentiment text,
+       "mentionCount" int, "positiveCount" int, "criticalCount" int, keywords jsonb,
+       "sampleReviewIds" jsonb, position smallint, source text)`,
+    [
+      tenant,
+      product,
+      JSON.stringify(topics.map((topic, position) => ({ ...topic, position }))),
+      topicsInputHash,
+      generationSeq,
+      now,
+    ],
+  );
+  return true;
+}
+
+export interface StoredTopic extends ProductTopic {
+  readonly inputHash: string;
+  readonly generatedAt: Date;
+}
+
+/** The stored topic set, in its saved order. */
+export async function findTopics(db: Db, tenant: string, product: string) {
+  const { rows } = await db.query<StoredTopic>(
+    `select slug, label, sentiment, mention_count as "mentionCount",
+       positive_count as "positiveCount", critical_count as "criticalCount", keywords,
+       sample_review_ids::text[] as "sampleReviewIds", source, input_hash as "inputHash",
+       generated_at as "generatedAt"
+     from product_ai_topic where tenant_id = $1 and product_id = $2 order by position`,
+    [tenant, product],
+  );
+  return rows;
+}
+
+/** The keywords of one stored topic, or null when the product has no such topic. */
+export async function topicKeywords(db: Db, tenant: string, product: string, slug: string) {
+  const { rows } = await db.query<{ keywords: string[] }>(
+    "select keywords from product_ai_topic where tenant_id = $1 and product_id = $2 and slug = $3",
+    [tenant, product, slug],
+  );
+  return rows[0]?.keywords ?? null;
+}
+
+/**
+ * The model's topic definitions, so a refresh without a model call can recount them. A recount
+ * derives each sentiment again from the ratings, under the ceiling the stored sentiment implies:
+ * a topic the model held below positive stays below positive.
+ */
+export async function modelTopicDefinitions(
+  db: Db,
+  tenant: string,
+  product: string,
+): Promise<TopicCandidate[]> {
+  return (await findTopics(db, tenant, product))
+    .filter((topic) => topic.source === "model")
+    .map(({ slug, label, keywords, sentiment }) => ({
+      slug,
+      label,
+      keywords,
+      ceiling: sentiment === "positive" ? "positive" : "mixed",
+      source: "model" as const,
+    }));
+}
+
+export interface RefreshCandidate {
+  readonly productId: string;
+  readonly lastChangeAt: Date;
+  readonly publishedCount: number;
+  readonly state: {
+    readonly topicsInputHash: string | null;
+    readonly publishedCount: number;
+    readonly refreshedAt: Date | null;
+    readonly failureCount: number;
+  } | null;
+}
+
+/**
+ * Products whose reviews changed since the last refresh pass saw them, plus products with 3 or
+ * more published reviews that no pass has seen yet. Products in failure backoff are left out.
+ * Oldest change first, at most `limit`.
+ */
+export async function refreshCandidates(
+  db: Db,
+  tenant: string,
+  now: Date,
+  changedSince: Date,
+  limit: number,
+): Promise<RefreshCandidate[]> {
+  const { rows } = await db.query<{
+    productId: string;
+    lastChangeAt: Date;
+    publishedCount: number;
+    topicsInputHash: string | null;
+    statePublishedCount: number | null;
+    refreshedAt: Date | null;
+    failureCount: number | null;
+    hasState: boolean;
+  }>(
+    `with recent as (
+       -- Bounded before the per-product count: seen and backed-off products drop out here.
+       select r.product_id from review r
+       left join product_ai_refresh_state st
+         on st.tenant_id = r.tenant_id and st.product_id = r.product_id
+       where r.tenant_id = $1 and r.subject_kind = 'product' and r.updated_at > $3
+         and r.product_id is not null
+         and (st.product_id is null
+              or (r.updated_at > st.attempted_at and st.next_attempt_at <= $2))
+       group by r.product_id
+       order by max(r.updated_at), r.product_id
+       limit $4
+     ), unseen as (
+       select s.product_id from product_rating_summary s
+       where s.tenant_id = $1 and s.product_id is not null and s.published_count >= 3
+         and not exists (
+           select 1 from product_ai_refresh_state st
+           where st.tenant_id = s.tenant_id and st.product_id = s.product_id
+         )
+       limit $4
+     ), candidates as (
+       select product_id from recent union select product_id from unseen
+     )
+     select c.product_id as "productId", agg.last_change as "lastChangeAt",
+       agg.published as "publishedCount", st.topics_input_hash as "topicsInputHash",
+       st.published_count as "statePublishedCount", st.refreshed_at as "refreshedAt",
+       st.failure_count as "failureCount", st.product_id is not null as "hasState"
+     from candidates c
+     cross join lateral (
+       select max(r.updated_at) as last_change,
+         count(*) filter (where r.state = 'published')::int as published
+       from review r
+       where r.tenant_id = $1 and r.product_id = c.product_id and r.subject_kind = 'product'
+     ) agg
+     left join product_ai_refresh_state st on st.tenant_id = $1 and st.product_id = c.product_id
+     where agg.last_change is not null
+       and (st.product_id is null or agg.last_change > st.attempted_at)
+       and (st.product_id is null or st.next_attempt_at <= $2)
+     order by agg.last_change, c.product_id
+     limit $4`,
+    [tenant, now, changedSince, limit],
+  );
+  return rows.map((row) => ({
+    productId: row.productId,
+    lastChangeAt: row.lastChangeAt,
+    publishedCount: row.publishedCount,
+    state: row.hasState
+      ? {
+          topicsInputHash: row.topicsInputHash,
+          publishedCount: row.statePublishedCount ?? 0,
+          refreshedAt: row.refreshedAt,
+          failureCount: row.failureCount ?? 0,
+        }
+      : null,
+  }));
+}
+
+/** The pass is done with every review change up to `seenChangeAt`. Clears any failure backoff. */
+export async function markRefreshSeen(
+  db: Db,
+  tenant: string,
+  product: string,
+  seenChangeAt: Date,
+  now: Date,
+): Promise<void> {
+  await db.query(
+    `insert into product_ai_refresh_state as s
+       (tenant_id, product_id, attempted_at, next_attempt_at)
+     values ($1, $2, $3, $4)
+     on conflict (tenant_id, product_id) do update set
+       attempted_at = greatest(s.attempted_at, excluded.attempted_at),
+       next_attempt_at = excluded.next_attempt_at,
+       failure_count = 0`,
+    [tenant, product, seenChangeAt, now],
+  );
+}
+
+/** A refresh failed: retry at `retryAt` and count the failure. The change stays unseen. */
+export async function markRefreshFailed(
+  db: Db,
+  tenant: string,
+  product: string,
+  retryAt: Date,
+): Promise<void> {
+  await db.query(
+    `insert into product_ai_refresh_state as s
+       (tenant_id, product_id, attempted_at, next_attempt_at, failure_count)
+     values ($1, $2, '-infinity', $3, 1)
+     on conflict (tenant_id, product_id) do update set
+       next_attempt_at = excluded.next_attempt_at,
+       failure_count = s.failure_count + 1`,
+    [tenant, product, retryAt],
+  );
 }

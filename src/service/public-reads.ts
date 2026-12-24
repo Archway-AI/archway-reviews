@@ -1,16 +1,20 @@
 import type pg from "pg";
+import { publicTopic, topicPattern, type PublicProductTopic } from "../domain/ai-topics.ts";
 import { DEFAULT_WIDGETS_CONFIG, type WidgetsConfig } from "../domain/reviews-profile.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import {
   attributeSummary,
   findSummary,
+  findTopics,
   publishedInputHash,
   publishedQa,
+  topicKeywords,
 } from "../store/qa-and-ai.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
 import {
   productPageBundle,
+  productTopicPage,
   publishedMediaItem,
   publishedReviewWithExtras,
   type PublishedMediaBlobRef,
@@ -61,6 +65,8 @@ export interface PublicPage {
   readonly summary: RatingSummary;
   readonly nextCursor: string | null;
   readonly config: PublicPageConfig;
+  /** The topic slug the page is filtered by. `summary` stays the whole product's. */
+  readonly topic?: string;
 }
 
 export interface WidgetAiSummary {
@@ -106,6 +112,8 @@ export interface WidgetBundle {
   readonly aiSummary: WidgetAiSummary | null;
   readonly attributes: readonly WidgetAttribute[];
   readonly qa: readonly WidgetQuestion[];
+  /** Smart filter chips, only while they describe the reviews now published. */
+  readonly topics?: readonly PublicProductTopic[];
   readonly config: PublicPageConfig;
   readonly truncated?: true;
 }
@@ -138,9 +146,10 @@ const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 /**
  * Drops items until the JSON of `bundle` fits `maxBytes`, in a fixed order: Q&A questions from the
- * end, attributes from the end, the AI summary, then reviews from the end, always keeping the
- * first review. `summary` and `config` stay. When anything is dropped, `truncated` is set, and
- * after dropped reviews `nextCursor` points past the last kept review so paging continues.
+ * end, attributes from the end, the topics (all together, so no single topic is ever hidden),
+ * the AI summary, then reviews from the end, always keeping the first review. `summary` and
+ * `config` stay. When anything is dropped, `truncated` is set, and after dropped reviews
+ * `nextCursor` points past the last kept review so paging continues.
  * A bundle that fits is returned as is. One review larger than the budget is still kept.
  */
 export function fitWidgetBundleToBudget(
@@ -148,7 +157,7 @@ export function fitWidgetBundleToBudget(
   maxBytes: number = MAX_WIDGET_PAYLOAD_BYTES,
 ): WidgetBundle {
   if (jsonBytes(bundle) <= maxBytes) return bundle;
-  let { reviews, nextCursor, aiSummary, attributes, qa } = bundle;
+  let { reviews, nextCursor, aiSummary, attributes, qa, topics } = bundle;
   const build = (): WidgetBundle => ({
     reviews,
     summary: bundle.summary,
@@ -156,12 +165,14 @@ export function fitWidgetBundleToBudget(
     aiSummary,
     attributes,
     qa,
+    ...(topics !== undefined ? { topics } : {}),
     config: bundle.config,
     truncated: true,
   });
   const fits = () => jsonBytes(build()) <= maxBytes;
   while (!fits() && qa.length > 0) qa = qa.slice(0, -1);
   while (!fits() && attributes.length > 0) attributes = attributes.slice(0, -1);
+  if (!fits() && topics !== undefined) topics = [];
   if (!fits()) aiSummary = null;
   while (!fits() && reviews.length > 1) {
     reviews = reviews.slice(0, -1);
@@ -194,10 +205,19 @@ export interface PublicReads {
     reviewId: string,
     mediaUrlFor?: (mediaId: string) => string,
   ): Promise<PublicReview | null>;
+  /**
+   * With `topic`, only the reviews whose text mentions that stored topic, matched by the same
+   * keywords that counted its mentions. A topic the product does not have gives an empty page.
+   */
   productPage(
     tenantId: string,
     productId: string,
-    options: { limit?: number; cursor?: string; mediaUrlFor?: (mediaId: string) => string },
+    options: {
+      limit?: number;
+      cursor?: string;
+      topic?: string;
+      mediaUrlFor?: (mediaId: string) => string;
+    },
   ): Promise<PublicPage>;
   /**
    * The Shopify widget metafield payload for one product, read in one tenant transaction and cut
@@ -344,11 +364,19 @@ export function createPublicReads(
     limit: number,
     after: { submittedAt: Date; id: string } | undefined,
     mediaUrlFor: ((mediaId: string) => string) | undefined,
+    topic?: { readonly slug: string; readonly pattern: string | null },
   ): Promise<PublicPage> {
-    const { rows, summary } = await productPageBundle(db, tenantId, productId, {
-      limit: limit + 1,
-      after,
-    });
+    const { rows, summary } = !topic
+      ? await productPageBundle(db, tenantId, productId, { limit: limit + 1, after })
+      : topic.pattern === null
+        ? {
+            rows: [],
+            summary: (await productPageBundle(db, tenantId, productId, { limit: 0 })).summary,
+          }
+        : await productTopicPage(db, tenantId, productId, topic.pattern, {
+            limit: limit + 1,
+            after,
+          });
     const page = rows.slice(0, limit);
     const last = page.at(-1);
     return {
@@ -359,6 +387,7 @@ export function createPublicReads(
       summary,
       nextCursor: rows.length > limit && last ? encodeCursor(last) : null,
       config: pageConfig(widgets),
+      ...(topic ? { topic: topic.slug } : {}),
     };
   }
 
@@ -410,7 +439,17 @@ export function createPublicReads(
       const after = options.cursor === undefined ? undefined : decodeCursor(options.cursor);
       const widgets = await widgetsFor(tenantId);
       const limit = Math.min(Math.max(options.limit ?? widgets.pageSize, 1), MAX_PAGE);
-      return readPage(pool, tenantId, productId, widgets, limit, after, options.mediaUrlFor);
+      const slug = options.topic;
+      if (slug === undefined) {
+        return readPage(pool, tenantId, productId, widgets, limit, after, options.mediaUrlFor);
+      }
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        const keywords = await topicKeywords(db, tenantId, productId, slug);
+        return readPage(db, tenantId, productId, widgets, limit, after, options.mediaUrlFor, {
+          slug,
+          pattern: keywords ? topicPattern(keywords) : null,
+        });
+      });
     },
 
     async productWidgetBundle(tenantId, productId, options) {
@@ -428,10 +467,13 @@ export function createPublicReads(
           options.mediaUrlFor,
         );
         const stored = await findSummary(db, tenantId, productId);
+        const currentHash = await publishedInputHash(db, tenantId, productId);
         // Same freshness rule as `getProductAiSummary`: only a summary of the reviews now published.
-        const fresh =
-          stored !== undefined &&
-          stored.inputHash === (await publishedInputHash(db, tenantId, productId));
+        const fresh = stored !== undefined && stored.inputHash === currentHash;
+        const storedTopics = await findTopics(db, tenantId, productId);
+        const topics = storedTopics.every((t) => t.inputHash === currentHash)
+          ? storedTopics.map(publicTopic)
+          : [];
         const attributes = await attributeSummary(db, tenantId, productId);
         const questions = await publishedQa(db, tenantId, productId, MAX_WIDGET_QUESTIONS, 0);
         return {
@@ -462,6 +504,7 @@ export function createPublicReads(
               body: a.body,
             })),
           })),
+          topics,
           config: page.config,
         } satisfies WidgetBundle;
       });

@@ -327,6 +327,39 @@ const CHECKOUT: Out<"createBillingSubscription"> = {
     updatedAt: DATE,
   },
 };
+const ATTRIBUTION: Out<"getAttributionSummary"> = {
+  days: 30,
+  from: "2026-02-03",
+  to: "2026-03-04",
+  widgetViews: 4820,
+  viewingSessions: 3110,
+  interactingSessions: 742,
+  interactions: { filterUses: 318, mediaOpens: 402, qaViews: 190, reviewClicks: 655 },
+  interactionRate: 0.2386,
+  influencedOrders: 64,
+  viewOnlyOrders: 38,
+  influencedRevenueCents: 523_400,
+  currencyCode: "USD",
+  influencedRevenueByCurrency: [{ currencyCode: "USD", cents: 523_400 }],
+  influencedConversionRate: 0.0863,
+  attributionWindowDays: 7,
+  method: "interaction_within_7_days_engaged_line_items",
+};
+/** A brand-new store: no sessions, so every rate and the revenue are null. */
+const ATTRIBUTION_EMPTY: Out<"getAttributionSummary"> = {
+  ...ATTRIBUTION,
+  widgetViews: 0,
+  viewingSessions: 0,
+  interactingSessions: 0,
+  interactions: { filterUses: 0, mediaOpens: 0, qaViews: 0, reviewClicks: 0 },
+  interactionRate: null,
+  influencedOrders: 0,
+  viewOnlyOrders: 0,
+  influencedRevenueCents: null,
+  currencyCode: null,
+  influencedRevenueByCurrency: [],
+  influencedConversionRate: null,
+};
 
 const rows: readonly Row[] = [
   {
@@ -410,6 +443,42 @@ const rows: readonly Row[] = [
     method: "GET",
     path: "/v1/admin/integrity",
     respond: INTEGRITY,
+  },
+  {
+    name: "getAttributionSummary (days)",
+    run: (c) => c.getAttributionSummary({ days: 30 }),
+    method: "GET",
+    path: "/v1/admin/attribution/summary?days=30",
+    respond: ATTRIBUTION,
+  },
+  {
+    name: "getAttributionSummary (default)",
+    run: (c) => c.getAttributionSummary(),
+    method: "GET",
+    path: "/v1/admin/attribution/summary",
+    respond: ATTRIBUTION,
+  },
+  {
+    name: "getAttributionSummary (null rates and revenue)",
+    run: (c) => c.getAttributionSummary({ days: 30 }),
+    method: "GET",
+    path: "/v1/admin/attribution/summary?days=30",
+    respond: ATTRIBUTION_EMPTY,
+  },
+  {
+    name: "getAttributionSummary (several currencies)",
+    run: (c) => c.getAttributionSummary(),
+    method: "GET",
+    path: "/v1/admin/attribution/summary",
+    respond: {
+      ...ATTRIBUTION,
+      influencedRevenueCents: null,
+      currencyCode: null,
+      influencedRevenueByCurrency: [
+        { currencyCode: "USD", cents: 1000 },
+        { currencyCode: "EUR", cents: 500 },
+      ],
+    },
   },
   {
     name: "getSetupStatus",
@@ -834,6 +903,43 @@ describe("admin client malformed 200 bodies", () => {
 const invalid = { status: 200, code: "invalid_response" };
 const queueItem = moderationItem(ISO);
 
+describe("W2B attribution summary validation", () => {
+  const bad: readonly (readonly [string, object])[] = [
+    ["a negative order count", { influencedOrders: -1 }],
+    ["a fractional view count", { widgetViews: 1.5 }],
+    ["a rate that is a string", { interactionRate: "0.2" }],
+    ["a rate that is undefined", { influencedConversionRate: undefined }],
+    ["revenue as a string", { influencedRevenueCents: "100" }],
+    ["fractional revenue", { influencedRevenueCents: 10.5 }],
+    ["an empty currency code", { currencyCode: "" }],
+    ["a malformed day", { from: "03/04/2026" }],
+    ["zero days", { days: 0 }],
+    ["a missing interactions block", { interactions: undefined }],
+    ["a bad interaction count", { interactions: { ...ATTRIBUTION.interactions, qaViews: -2 } }],
+    ["a bad currency row", { influencedRevenueByCurrency: [{ currencyCode: "USD" }] }],
+    ["another window", { attributionWindowDays: 14 }],
+    ["another method", { method: "last_click" }],
+  ];
+
+  it.each(bad)("rejects %s", async (_name, patch) => {
+    const error = await failure((c) => c.getAttributionSummary(), 200, {
+      ...ATTRIBUTION,
+      ...patch,
+    });
+    expect(error).toMatchObject(invalid);
+  });
+
+  it("rejects an empty object and a list", async () => {
+    expect(await failure((c) => c.getAttributionSummary(), 200, {})).toMatchObject(invalid);
+    expect(await failure((c) => c.getAttributionSummary(), 200, [])).toMatchObject(invalid);
+  });
+
+  it("surfaces a plan error with its code", async () => {
+    const error = await failure((c) => c.getAttributionSummary(), 402, { error: "plan_required" });
+    expect(error).toMatchObject({ status: 402, code: "plan_required" });
+  });
+});
+
 describe("R7 P2-04 decided review list and detail decisions", () => {
   it("accepts a detail decision as a DecisionRecord with action", async () => {
     const review = await harness(200, wire(DECIDED_DETAIL)).client.getDecidedReview("r1");
@@ -1055,6 +1161,7 @@ const EVERY_JSON_CALL = {
   listExperiments: (c) => c.listExperiments(),
   getExperimentLift: (c) => c.getExperimentLift("e"),
   refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
+  getAttributionSummary: (c) => c.getAttributionSummary(),
   runImport: (c) => c.runImport({ format: "judgeme", payload: "" }),
   listProductGroups: (c) => c.listProductGroups(),
   upsertProductGroup: (c) =>

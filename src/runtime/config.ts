@@ -684,6 +684,12 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   if (shopifyShellUrl && !shopifyShellSecret) {
     invalid("REVIEWS_SHOPIFY_SHELL_URL (requires REVIEWS_SHOPIFY_SHELL_SECRET)");
   }
+  // The pixel forwarder pins DNS and sends over HTTPS only, in every environment.
+  const pixelIngestUrl =
+    env.ARCHWAY_PIXEL_INGEST_URL !== undefined ? webUrl("ARCHWAY_PIXEL_INGEST_URL") : undefined;
+  if (pixelIngestUrl && new URL(pixelIngestUrl).protocol !== "https:") {
+    invalid("ARCHWAY_PIXEL_INGEST_URL");
+  }
   const ratingSyncScope: "product" | "group_rollup" =
     env.REVIEWS_RATING_SYNC_SCOPE === undefined || env.REVIEWS_RATING_SYNC_SCOPE === "product"
       ? "product"
@@ -731,6 +737,7 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
     ...(shopify ? { shopify } : {}),
     ...(shopifyShellSecret ? { shopifyShellSecret } : {}),
     ...(shopifyShellUrl ? { shopifyShellUrl } : {}),
+    ...(pixelIngestUrl ? { pixelIngestUrl } : {}),
     ratingSyncScope,
     ...(shopifyAppRedirectUrl ? { shopifyAppRedirectUrl } : {}),
     ...(shopifyAdminSession ? { shopifyAdminSession } : {}),

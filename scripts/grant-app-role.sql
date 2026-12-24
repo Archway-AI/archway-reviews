@@ -45,6 +45,9 @@ begin
     public.config_apply_receipt, public.email_opt_out_inbox, public.publish_policy, public.request_policy,
     public.tenant_profile_revision, public.erasure_tombstone, public.review_affiliation_command
     from reviews_app;
+  -- An attributed order is written once per order id and never changed. The app keeps delete for
+  -- the retention sweep and `shop/redact`.
+  revoke update on public.review_attributed_order from reviews_app;
   -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.
   revoke insert, update, delete on public.schema_migrations from reviews_app;
   -- The tenant lookups that run before a tenant is known, and the share lookup that the review

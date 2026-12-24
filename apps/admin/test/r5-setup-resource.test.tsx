@@ -208,7 +208,11 @@ describe("Finding 12: one setup resource for the whole Studio", () => {
     click(byText(container, "button", "Try again"));
     await settle();
 
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    // The attribution card loads its own summary once setup is ready, so count setup calls only.
+    const setupCalls = fetchImpl.mock.calls.filter(([url]) =>
+      String(url).endsWith("/v1/admin/setup"),
+    );
+    expect(setupCalls).toHaveLength(2);
     expect(probe.tenant).toBe("verified");
     expect(probe.action?.blocked).toBe(false);
     expect(menu()).toContain("Finish setup");
