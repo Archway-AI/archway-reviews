@@ -149,6 +149,69 @@ export async function publishedQa(
   ).rows;
 }
 
+export interface AdminAnswer {
+  id: string;
+  questionId: string;
+  authorKind: Answer["authorKind"];
+  authorDisplayName: string | null;
+  body: string;
+  state: "published" | "hidden" | "erased";
+  createdAt: Date;
+}
+
+/**
+ * Most answers listed per question on the admin list, oldest first. At the 100-question page limit
+ * this keeps the list near 1 MB, inside the Studio proxy's 2 MiB budget.
+ */
+export const MAX_ADMIN_ANSWERS_PER_QUESTION = 5;
+
+const answerFields = `id, question_id as "questionId", author_kind as "authorKind",
+ author_display_name as "authorDisplayName", body, state, created_at as "createdAt"`;
+
+export async function lockAnswer(db: Db, tenant: string, id: string) {
+  const { rows } = await db.query<AdminAnswer>(
+    `select ${answerFields} from product_answer where tenant_id = $1 and id = $2 for update`,
+    [tenant, id],
+  );
+  if (!rows[0]) throw new ReviewError("not_found");
+  return rows[0];
+}
+
+export async function updateAnswer(
+  db: Db,
+  tenant: string,
+  id: string,
+  patch: { readonly body?: string; readonly state?: "published" | "hidden" },
+) {
+  const { rows } = await db.query<AdminAnswer>(
+    `update product_answer set body = coalesce($3, body), state = coalesce($4, state)
+     where tenant_id = $1 and id = $2 and state <> 'erased' returning ${answerFields}`,
+    [tenant, id, patch.body ?? null, patch.state ?? null],
+  );
+  if (!rows[0]) throw new ReviewError("not_found");
+  return rows[0];
+}
+
+async function answersByQuestion(db: Db, tenant: string, questionIds: readonly string[]) {
+  const byQuestion = new Map<string, { answers: AdminAnswer[]; total: number }>();
+  if (questionIds.length === 0) return byQuestion;
+  const { rows } = await db.query<AdminAnswer & { total: number }>(
+    `select id, "questionId", "authorKind", "authorDisplayName", body, state, "createdAt", total from (
+       select ${answerFields},
+         row_number() over (partition by question_id order by created_at, id) as position,
+         count(*) over (partition by question_id)::int as total
+       from product_answer where tenant_id = $1 and question_id = any($2::uuid[])
+     ) ranked where position <= $3 order by "createdAt", id`,
+    [tenant, questionIds, MAX_ADMIN_ANSWERS_PER_QUESTION],
+  );
+  for (const { total, ...answer } of rows) {
+    const entry = byQuestion.get(answer.questionId) ?? { answers: [], total };
+    entry.answers.push(answer);
+    byQuestion.set(answer.questionId, entry);
+  }
+  return byQuestion;
+}
+
 export async function listQuestionsForAdmin(
   db: Db,
   tenant: string,
@@ -168,15 +231,23 @@ export async function listQuestionsForAdmin(
     options.productId !== undefined ? `and product_id = $${params.push(options.productId)}` : "";
   const limitParam = `$${params.push(options.limit)}`;
   const offsetParam = `$${params.push(options.offset)}`;
-  return (
-    await db.query<Question>(
-      `select ${questionFields}
-       from product_question
-       where tenant_id = $1 and ${stateFilter} ${productFilter}
-       order by submitted_at desc, id limit ${limitParam} offset ${offsetParam}`,
-      params,
-    )
-  ).rows;
+  const { rows } = await db.query<Question>(
+    `select ${questionFields}
+     from product_question
+     where tenant_id = $1 and ${stateFilter} ${productFilter}
+     order by submitted_at desc, id limit ${limitParam} offset ${offsetParam}`,
+    params,
+  );
+  const answers = await answersByQuestion(
+    db,
+    tenant,
+    rows.map(({ id }) => id),
+  );
+  return rows.map((question) => ({
+    ...question,
+    answers: answers.get(question.id)?.answers ?? [],
+    answerCount: answers.get(question.id)?.total ?? 0,
+  }));
 }
 
 export async function emailKeys(db: Db, tenant: string) {
