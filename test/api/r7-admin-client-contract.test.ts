@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAdminClient, type ReviewsAdminClient } from "../../apps/admin/src/client.ts";
 import { createReviewsAppHandler } from "../../src/api/app.ts";
+import { DEFAULT_EMAIL_TEMPLATE } from "../../src/domain/email-template.ts";
 import { MAX_EVIDENCE_DISPLAY_CHARS } from "../../src/domain/reasons.ts";
 import { signAdminS2SRequest } from "../../src/domain/s2s-auth.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
@@ -369,6 +370,19 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       "target",
     );
     await same(client.ingestShopApp({ reviews: [] }));
+  });
+
+  it("decodes the request email preview and test send", async () => {
+    const preview = await same(
+      client.previewRequestEmail({
+        emailTemplate: { ...DEFAULT_EMAIL_TEMPLATE, ctaLabel: "Review now" },
+      }),
+    );
+    expect(preview.html).toContain("Review now");
+    const sent = await same(
+      client.sendTestRequestEmail({ to: "staff@example.com", step: "reminder" }),
+    );
+    expect(sent.subject.startsWith("[Test] ")).toBe(true);
   });
 
   it("decodes config v1, the MCP manifest, the profile, experiments and imports", async () => {

@@ -1042,6 +1042,8 @@ const EVERY_JSON_CALL = {
       returnUrl: "https://r.test",
     }),
   getRequestHealth: (c) => c.getRequestHealth(),
+  previewRequestEmail: (c) => c.previewRequestEmail({}),
+  sendTestRequestEmail: (c) => c.sendTestRequestEmail({ to: "a@b.test" }),
   listExperiments: (c) => c.listExperiments(),
   getExperimentLift: (c) => c.getExperimentLift("e"),
   refreshExperimentRollups: (c) => c.refreshExperimentRollups(),

@@ -38,6 +38,12 @@ import { ReviewError } from "../../../../src/domain/errors.ts";
 import type { ExperimentLiftReport, VariantLiftMetrics } from "../../../../src/domain/cro-stats.ts";
 import { type DecisionCommand, parseDecisionCommand } from "../../../../src/domain/decision.ts";
 import {
+  PREVIEW_COLLECT_PATH,
+  parseEmailTemplate,
+  renderReviewRequestEmail,
+  SAMPLE_EMAIL_ITEMS,
+} from "../../../../src/domain/email-template.ts";
+import {
   DEFAULT_INCENTIVE_DISCLOSURE_TEXT,
   validateIncentiveProgramInput,
 } from "../../../../src/domain/incentive-program.ts";
@@ -143,6 +149,10 @@ import {
   type FeedTokenRotation,
   type ProfileApplyResult,
   type ReplyResult,
+  type RequestEmailPreview,
+  type RequestEmailPreviewInput,
+  type RequestEmailTestSendInput,
+  type RequestEmailTestSendResult,
   type RequestHealthSnapshot,
   type ReviewsAdminClient,
   ReviewsAdminApiError,
@@ -2677,6 +2687,7 @@ const REQUEST_POLICY_SAFE_PROFILE_KEYS = new Set([
   "senderDomain",
   "postalAddress",
   "excludedProductIds",
+  "emailTemplate",
 ]);
 const REQUEST_POLICY_SAFE_CONFIG_KEYS = new Set([
   "sender_name",
@@ -2718,6 +2729,7 @@ const REQUEST_POLICY_PROFILE_KEYS = [
   "senderDomain",
   "postalAddress",
   "senderAdapter",
+  "emailTemplate",
 ] as const;
 const WIDGETS_PROFILE_KEYS = [
   "defaultSort",
@@ -3044,6 +3056,17 @@ function parseRequestPolicy(
     }
   }
 
+  const templateIssues: string[] = [];
+  const emailTemplate = parseEmailTemplate(
+    raw.emailTemplate,
+    base.emailTemplate,
+    "requestPolicy.emailTemplate",
+    templateIssues,
+  );
+  for (const message of templateIssues) {
+    issues.push({ path: "requestPolicy.emailTemplate", code: "invalid_value", message });
+  }
+
   return {
     enabled,
     delayBasis: read.choice(raw, "delayBasis", base.delayBasis, ["delivered", "fulfilled"]),
@@ -3068,6 +3091,7 @@ function parseRequestPolicy(
       "klaviyo_event",
       "campaigns",
     ]),
+    ...(emailTemplate ? { emailTemplate } : {}),
   };
 }
 
@@ -3901,6 +3925,46 @@ function parseProfileInput(
     issues.push(...checkoutIssues(profile.checkoutCro));
   }
   return { profile, issues };
+}
+
+const SAMPLE_API_URL = "https://reviews.fieldworkgoods.example.com";
+const SAMPLE_EMAIL_ADDRESS = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** Mirrors POST /v1/admin/requests/email-preview: the draft, or the saved template, on sample items. */
+function renderRequestEmail(state: State, input: RequestEmailPreviewInput): RequestEmailPreview {
+  const policy = state.profile.requestPolicy;
+  const issues: string[] = [];
+  const template = parseEmailTemplate(
+    input.emailTemplate,
+    policy.emailTemplate,
+    "emailTemplate",
+    issues,
+  );
+  const step = input.step ?? "first";
+  if (step !== "first" && step !== "reminder") issues.push('step must be "first" or "reminder"');
+  if (issues.length > 0) fail(400, "invalid_content", { issues });
+  return renderReviewRequestEmail({
+    template,
+    step,
+    storeName: policy.senderName ?? "Your store",
+    collectUrl: `${SAMPLE_API_URL}${PREVIEW_COLLECT_PATH}`,
+    items: SAMPLE_EMAIL_ITEMS,
+    incentiveDisclosure: state.program.enabled ? state.program.disclosureText : null,
+    postalAddress: policy.postalAddress,
+    unsubscribeUrl: null,
+  });
+}
+
+/** Sample mode never delivers mail: every test send is captured, as Test mode does. */
+function captureTestRequestEmail(
+  state: State,
+  input: RequestEmailTestSendInput,
+): RequestEmailTestSendResult {
+  if (typeof input.to !== "string" || !SAMPLE_EMAIL_ADDRESS.test(input.to)) {
+    fail(400, "invalid_content", { issues: ["to must be one email address"] });
+  }
+  const email = renderRequestEmail(state, input);
+  return { sent: true, status: "sent", provider: "capture", subject: `[Test] ${email.subject}` };
 }
 
 function profileExport(state: State): ProfileExport {
@@ -5828,6 +5892,12 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async getRequestHealth() {
       return out(REQUEST_HEALTH);
+    },
+    async previewRequestEmail(input) {
+      return renderRequestEmail(state, input);
+    },
+    async sendTestRequestEmail(input) {
+      return captureTestRequestEmail(state, input);
     },
     async listExperiments() {
       return out(state.profile.checkoutCro.experiments);
