@@ -112,7 +112,7 @@ describe("queue item that waits only on media", () => {
   it("offers no Approve media on a review that is still pending", () => {
     const withPhoto: ModerationItem = {
       ...pendingReview,
-      review: { ...pendingReview.review, media: photoOnly.review.media },
+      review: { ...pendingReview.review, media: photoOnly.review.media ?? [] },
     };
     const view = mount(<BlindQueueList items={[withPhoto]} onMediaDecision={vi.fn()} />);
     mounted.push(view);
