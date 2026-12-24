@@ -1,0 +1,96 @@
+{% comment %}
+  Archway Reviews — Customer Photo Gallery Section Block
+  Mounts <archway-ugc-gallery>, a grid or masonry wall of review photos and videos that opens a lightbox.
+  The public key and API origin come from the app embed's #archway-reviews-config script. Every setting is escaped.
+  On a page with no product, a "this product" scope falls back to all reviews.
+{% endcomment %}
+{%- assign gallery_scope = block.settings.scope -%}
+{%- if gallery_scope == 'product' and product == blank -%}{%- assign gallery_scope = 'all' -%}{%- endif -%}
+
+<archway-ugc-gallery
+  {% if gallery_scope == 'product' %}product-id="{{ product.id | escape }}"{% endif %}
+  scope="{{ gallery_scope | escape }}"
+  limit="{{ block.settings.limit | escape }}"
+  columns="{{ block.settings.columns | escape }}"
+  layout="{{ block.settings.layout | escape }}"
+  {% if block.settings.heading != blank %}heading="{{ block.settings.heading | escape }}"{% endif %}
+  theme="{{ block.settings.theme_mode | escape }}"
+  star-style="{{ block.settings.star_style | escape }}"
+  {{ block.shopify_attributes }}
+></archway-ugc-gallery>
+
+{% schema %}
+{
+  "name": "t:names.ugc_gallery",
+  "target": "section",
+  "settings": [
+    {
+      "type": "text",
+      "id": "heading",
+      "label": "t:settings.heading.label",
+      "info": "t:settings.heading.info"
+    },
+    {
+      "type": "select",
+      "id": "scope",
+      "label": "t:settings.scope.label",
+      "options": [
+        { "value": "product", "label": "t:settings.scope.options__1.label" },
+        { "value": "store", "label": "t:settings.scope.options__2.label" },
+        { "value": "all", "label": "t:settings.scope.options__3.label" }
+      ],
+      "default": "all"
+    },
+    {
+      "type": "select",
+      "id": "layout",
+      "label": "t:settings.layout.label",
+      "options": [
+        { "value": "grid", "label": "t:settings.layout.options__1.label" },
+        { "value": "masonry", "label": "t:settings.layout.options__2.label" }
+      ],
+      "default": "grid"
+    },
+    {
+      "type": "range",
+      "id": "columns",
+      "label": "t:settings.columns.label",
+      "min": 2,
+      "max": 6,
+      "step": 1,
+      "default": 4
+    },
+    {
+      "type": "range",
+      "id": "limit",
+      "label": "t:settings.limit.label",
+      "min": 4,
+      "max": 24,
+      "step": 1,
+      "default": 8
+    },
+    {
+      "type": "select",
+      "id": "theme_mode",
+      "label": "t:settings.theme_mode.label",
+      "options": [
+        { "value": "light", "label": "t:settings.theme_mode.options__1.label" },
+        { "value": "dark", "label": "t:settings.theme_mode.options__2.label" },
+        { "value": "auto", "label": "t:settings.theme_mode.options__3.label" }
+      ],
+      "default": "light"
+    },
+    {
+      "type": "select",
+      "id": "star_style",
+      "label": "t:settings.star_style.label",
+      "options": [
+        { "value": "star", "label": "t:settings.star_style.options__1.label" },
+        { "value": "heart", "label": "t:settings.star_style.options__2.label" },
+        { "value": "circle", "label": "t:settings.star_style.options__3.label" }
+      ],
+      "default": "star"
+    }
+  ]
+}
+{% endschema %}

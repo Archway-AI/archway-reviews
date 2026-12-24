@@ -21,7 +21,14 @@ const EXT = join(import.meta.dirname, "..", "..", "extensions", "theme-app-exten
 const read = (...parts: string[]) => readFileSync(join(EXT, ...parts), "utf8");
 const readJson = (...parts: string[]) => JSON.parse(read(...parts)) as Record<string, unknown>;
 
-const BLOCKS = ["reviews.liquid", "star-rating.liquid", "reviews-core.liquid"] as const;
+const BLOCKS = [
+  "reviews.liquid",
+  "star-rating.liquid",
+  "reviews-core.liquid",
+  "reviews-carousel.liquid",
+  "ugc-gallery.liquid",
+  "all-reviews.liquid",
+] as const;
 
 // -------------------------------------------------------------------------------------------------
 // Theme app extension: static checks. No Liquid engine, `shopify` CLI or `theme-check` is installed
@@ -243,7 +250,10 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
     expect(rules.length).toBeGreaterThan(20);
     for (const [, selectorList = ""] of rules) {
       for (const selector of selectorList.split(",").map((s) => s.trim())) {
-        expect(selector, selector).toMatch(/^\.archway-(?:reviews-|star-rating)/);
+        // The seven archway-* custom element tags are as scoped as the .archway- classes: only our elements match.
+        expect(selector, selector).toMatch(
+          /^(?:\.archway-(?:reviews-|star-rating)|archway-(?:star-badge|reviews|reviews-carousel|ugc-gallery|floating-tab|all-reviews|media-lightbox)(?![\w-]))/,
+        );
       }
     }
     expect(css).toContain("archway-reviews-histogram-fill");
