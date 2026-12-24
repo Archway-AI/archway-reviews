@@ -50,6 +50,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     tabs: [
       { id: "requests", label: "Schedule" },
       { id: "email", label: "Email template" },
+      { id: "qr", label: "QR codes" },
       { id: "incentives", label: "Coupons" },
     ],
   },

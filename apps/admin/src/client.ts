@@ -174,6 +174,14 @@ export interface RequestEmailTestSendResult {
   readonly suppressReason?: string;
 }
 
+/** A printable review QR code. `svg` is a standalone SVG document; never inject it as HTML. */
+export interface AdminQrCode {
+  /** The public short link the code encodes; it redirects to the storefront's review block. */
+  readonly targetUrl: string;
+  readonly svg: string;
+  readonly filename: string;
+}
+
 export interface ReplyResult {
   readonly id: string;
   readonly reviewId?: string;
@@ -622,6 +630,14 @@ export interface ReviewsAdminClient {
   previewRequestEmail(input: RequestEmailPreviewInput): Promise<RequestEmailPreview>;
   /** 403 unless the caller is a lead or moderator, 429 when rate limited, 400 for a bad address or draft. */
   sendTestRequestEmail(input: RequestEmailTestSendInput): Promise<RequestEmailTestSendResult>;
+  /** 409 `storefront_not_configured` when the profile has no storefront URL or shop domain. */
+  getStoreQrCode(): Promise<AdminQrCode>;
+  /**
+   * `path` is the storefront product page a scan lands on, such as `/products/mug`. 400 for an ID
+   * with characters a product ID cannot have or a path `isStorefrontPath` refuses; 409 as for the
+   * store code.
+   */
+  getProductQrCode(productId: string, path?: string): Promise<AdminQrCode>;
   listExperiments(): Promise<readonly CheckoutCroExperimentConfig[]>;
   getExperimentLift(experimentId: string): Promise<ExperimentLiftReport>;
   refreshExperimentRollups(): Promise<{ readonly upsertedRows: number }>;
@@ -714,6 +730,11 @@ const listOf =
   (key: string, item: Shape): Shape =>
   (value) =>
     isRecord(value) && arrayOf(item)(value[key]);
+const isQrCode = shape<AdminQrCode>({
+  targetUrl: isId,
+  svg: (value) => isString(value) && value.startsWith("<svg "),
+  filename: (value) => isString(value) && /^[A-Za-z0-9_-]+\.svg$/.test(value),
+});
 type Result<K extends keyof ReviewsAdminClient> = NonNullable<
   Awaited<ReturnType<ReviewsAdminClient[K]>>
 >;
@@ -2085,6 +2106,9 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         }),
         input,
       ),
+    getStoreQrCode: () => call("GET", "/v1/admin/qr/store", isQrCode),
+    getProductQrCode: (productId, path) =>
+      call("GET", `/v1/admin/qr/products/${seg(productId)}${query({ path })}`, isQrCode),
     async listExperiments() {
       const res = await call<{ readonly experiments: readonly CheckoutCroExperimentConfig[] }>(
         "GET",

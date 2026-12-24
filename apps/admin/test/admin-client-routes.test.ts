@@ -328,7 +328,27 @@ const CHECKOUT: Out<"createBillingSubscription"> = {
   },
 };
 
+const QR_CODE = {
+  targetUrl: "https://reviews.example.test/v1/pk_1/qr/store?utm_source=qr&utm_medium=packaging",
+  svg: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+  filename: "archway-reviews-qr-store.svg",
+};
+
 const rows: readonly Row[] = [
+  {
+    name: "getStoreQrCode",
+    run: (c) => c.getStoreQrCode(),
+    method: "GET",
+    path: "/v1/admin/qr/store",
+    respond: QR_CODE,
+  },
+  {
+    name: "getProductQrCode (encodes the ID as one segment)",
+    run: (c) => c.getProductQrCode(ID),
+    method: "GET",
+    path: `/v1/admin/qr/products/${ID_SEG}`,
+    respond: QR_CODE,
+  },
   {
     name: "getModerationItem",
     run: (c) => c.getModerationItem("r"),
@@ -821,6 +841,16 @@ const MALFORMED = [
     (c: ReviewsAdminClient) => c.listExperiments(),
     { experiments: [null] },
   ],
+  [
+    "getStoreQrCode with HTML instead of SVG",
+    (c: ReviewsAdminClient) => c.getStoreQrCode(),
+    { ...QR_CODE, svg: "<img src=x onerror=alert(1)>" },
+  ],
+  [
+    "getProductQrCode with a path in the filename",
+    (c: ReviewsAdminClient) => c.getProductQrCode(ID),
+    { ...QR_CODE, filename: "../evil.svg" },
+  ],
 ] as const;
 
 describe("admin client malformed 200 bodies", () => {
@@ -1044,6 +1074,8 @@ const EVERY_JSON_CALL = {
   getRequestHealth: (c) => c.getRequestHealth(),
   previewRequestEmail: (c) => c.previewRequestEmail({}),
   sendTestRequestEmail: (c) => c.sendTestRequestEmail({ to: "a@b.test" }),
+  getStoreQrCode: (c) => c.getStoreQrCode(),
+  getProductQrCode: (c) => c.getProductQrCode("p"),
   listExperiments: (c) => c.listExperiments(),
   getExperimentLift: (c) => c.getExperimentLift("e"),
   refreshExperimentRollups: (c) => c.refreshExperimentRollups(),

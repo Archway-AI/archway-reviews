@@ -65,6 +65,15 @@ import {
   findForbiddenSignals,
   type PublishPolicyConfig,
 } from "../../../../src/domain/policy.ts";
+import { renderQrSvg } from "../../../../src/domain/qr.ts";
+import {
+  isStorefrontPath,
+  QR_TITLE,
+  qrFilename,
+  qrTargetUrl,
+  type QrSubject,
+  storefrontRoot,
+} from "../../../../src/domain/qr-link.ts";
 import { validateSyndicationTargetInput } from "../../../../src/domain/retail-syndication-input.ts";
 import { validateReviewAttributes } from "../../../../src/domain/review-attributes.ts";
 import { isSafeKey } from "../../../../src/domain/safe-key.ts";
@@ -141,6 +150,7 @@ import {
   type AdminOutboundWebhookDelivery,
   type AdminOutboundWebhookEndpoint,
   type AdminProductGroupShare,
+  type AdminQrCode,
   type AdminQaAnswer,
   type AdminQaQuestion,
   type AdminReviewAttribute,
@@ -174,6 +184,7 @@ const MUG = "sku-ceramic-mug-12oz";
 const TRAY = "sku-walnut-tray";
 const SHOP_DOMAIN = "fieldworkgoods.myshopify.com";
 const STOREFRONT_URL = "https://fieldworkgoods.example.com";
+const SAMPLE_PUBLIC_KEY = "pk_sample_fieldwork";
 const SAMPLE_MAIL_PROVIDER = "resend";
 const NORTHWIND_TENANT_ID = "9d2b6e14-3a58-4f07-b1c9-6e0a7d3c2f18";
 const HOUR_MS = 3_600_000;
@@ -1449,7 +1460,7 @@ function setupStatus(ctx: Ctx): AdminSetupStatus {
   const synced = widgets.metafieldSyncEnabled ? state.syncedProducts : 0;
   return out({
     tenantId: SAMPLE_TENANT_ID,
-    publicKey: "pk_sample_fieldwork",
+    publicKey: SAMPLE_PUBLIC_KEY,
     host: {
       kind: host.kind,
       shopDomain: host.shopDomain,
@@ -3986,6 +3997,23 @@ function captureTestRequestEmail(
   return { sent: true, status: "sent", provider: "capture", subject: `[Test] ${email.subject}` };
 }
 
+/** Mirrors GET /v1/admin/qr/store and /v1/admin/qr/products/:productId. */
+function sampleQrCode(state: State, subject: QrSubject, path?: string): AdminQrCode {
+  if (subject.kind === "product" && !isSafeKey(subject.productId)) {
+    fail(400, "invalid_command", { field: "productId" });
+  }
+  if (path !== undefined && (subject.kind !== "product" || !isStorefrontPath(path))) {
+    fail(400, "invalid_command", { field: "path" });
+  }
+  if (!storefrontRoot(state.profile.host)) fail(409, "storefront_not_configured");
+  const targetUrl = qrTargetUrl(SAMPLE_API_URL, SAMPLE_PUBLIC_KEY, subject, path ?? null);
+  return {
+    targetUrl,
+    svg: renderQrSvg(targetUrl, { title: QR_TITLE }),
+    filename: qrFilename(subject),
+  };
+}
+
 function profileExport(state: State): ProfileExport {
   return out({ tenantId: SAMPLE_TENANT_ID, version: state.profileVersion, profile: state.profile });
 }
@@ -5939,6 +5967,12 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     },
     async sendTestRequestEmail(input) {
       return captureTestRequestEmail(state, input);
+    },
+    async getStoreQrCode() {
+      return sampleQrCode(state, { kind: "store" });
+    },
+    async getProductQrCode(productId, path) {
+      return sampleQrCode(state, { kind: "product", productId }, path);
     },
     async listExperiments() {
       return out(state.profile.checkoutCro.experiments);
