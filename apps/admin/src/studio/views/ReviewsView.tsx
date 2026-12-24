@@ -1,3 +1,4 @@
+import { useSetupCounts } from "../runtime.tsx";
 import { Page, PageHeader, RouteTabs } from "../ui.tsx";
 import { DecidedTab } from "./reviews/DecidedTab.tsx";
 import { QaTab } from "./reviews/QaTab.tsx";
@@ -28,13 +29,15 @@ export { EvidenceDialog, EvidenceForm } from "./reviews/EvidenceDialog.tsx";
 export { reviewTimelineKey } from "./reviews/DrawerSections.tsx";
 
 export function ReviewsView() {
+  const counts = useSetupCounts();
   return (
     <Page>
       <PageHeader
         title="Reviews"
-        description="Moderate new reviews without star ratings, reply to decided reviews, and answer customer questions."
+        description="Manage published reviews, moderate new submissions without star ratings, and answer customer questions."
       />
       <RouteTabs
+        tabCounts={{ queue: counts?.pendingModeration ?? null }}
         panels={{
           queue: <QueueTab />,
           published: <DecidedTab />,

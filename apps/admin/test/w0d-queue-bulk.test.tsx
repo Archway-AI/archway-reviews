@@ -151,7 +151,7 @@ describe("W0d bulk moderation: submit", () => {
     await settle();
 
     const notice = view.container.querySelector("[data-bulk-outcome]") as HTMLElement;
-    expect(notice.textContent).toContain("2 published, 1 not decided");
+    expect(notice.textContent).toContain("2 published, 1 not applied");
     const failure = notice.querySelector('[data-bulk-failed="rev-bulk-2"]') as HTMLElement;
     expect(failure.textContent).toBe("Buyer 2 · revision 1: The review changed after it was read.");
     expect(rowBox("rev-bulk-2").getAttribute("aria-checked")).toBe("true");

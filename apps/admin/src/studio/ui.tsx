@@ -86,8 +86,14 @@ export function Page(props: { readonly children: ReactNode; readonly wide?: bool
   );
 }
 
-/** In-page tabs bound to the `?tab=` query, so each tab is a shareable deep link. */
-export function RouteTabs(props: { readonly panels: Readonly<Record<string, ReactNode>> }) {
+/**
+ * In-page tabs bound to the `?tab=` query, so each tab is a shareable deep link. A tab with a
+ * positive count in `tabCounts` shows it as a pill; an unknown count shows nothing.
+ */
+export function RouteTabs(props: {
+  readonly panels: Readonly<Record<string, ReactNode>>;
+  readonly tabCounts?: Readonly<Record<string, number | null>>;
+}) {
   const { location, setTab } = useStudio();
   const route = STUDIO_ROUTES[location.route];
   const current = activeTab(location) ?? "";
@@ -95,11 +101,20 @@ export function RouteTabs(props: { readonly panels: Readonly<Record<string, Reac
     <Tabs value={current} onValueChange={setTab} className="min-w-0">
       <div className="-mx-1 overflow-x-auto px-1 pb-1">
         <TabsList aria-label={`${route.label} sections`} className="w-max min-w-full sm:min-w-0">
-          {route.tabs.map((tab) => (
-            <TabsTrigger key={tab.id} value={tab.id} data-tab={tab.id}>
-              {tab.label}
-            </TabsTrigger>
-          ))}
+          {route.tabs.map((tab) => {
+            const count = props.tabCounts?.[tab.id] ?? null;
+            return (
+              <TabsTrigger key={tab.id} value={tab.id} data-tab={tab.id}>
+                {tab.label}
+                {count !== null && count > 0 ? (
+                  <Badge tone="accent" data-tab-count={count} className="ml-1.5 tabular-nums">
+                    <span aria-hidden="true">{count.toLocaleString("en-US")}</span>
+                    <span className="sr-only">, {count.toLocaleString("en-US")} waiting</span>
+                  </Badge>
+                ) : null}
+              </TabsTrigger>
+            );
+          })}
         </TabsList>
       </div>
       {route.tabs.map((tab) => (
@@ -150,6 +165,8 @@ export function Kpi(props: {
   readonly value: number | string | null | undefined;
   readonly caption?: string;
   readonly unavailableLabel?: string;
+  /** A shortcut shown beside the value, such as a button to the list behind the number. */
+  readonly action?: ReactNode;
 }) {
   const missing = props.value === null || props.value === undefined || props.value === "";
   const shown =
@@ -163,7 +180,12 @@ export function Kpi(props: {
       <span className="text-[0.8125rem] font-medium text-ds-muted [overflow-wrap:anywhere]">
         {props.label}
       </span>
-      <span className="font-sans text-2xl font-semibold tabular-nums">{missing ? "-" : shown}</span>
+      <span className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <span className="font-sans text-2xl font-semibold tabular-nums">
+          {missing ? "-" : shown}
+        </span>
+        {props.action}
+      </span>
       <span className="text-xs text-ds-dim [overflow-wrap:anywhere]">
         {missing ? (props.unavailableLabel ?? "Not available yet") : (props.caption ?? " ")}
       </span>

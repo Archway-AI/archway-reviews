@@ -29,9 +29,9 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     path: "/reviews",
     label: "Reviews",
     tabs: [
-      { id: "queue", label: "Queue" },
-      { id: "published", label: "Decided" },
-      { id: "qa", label: "Questions" },
+      { id: "published", label: "All reviews" },
+      { id: "queue", label: "Needs review" },
+      { id: "qa", label: "Q&A" },
     ],
   },
   widgets: {
@@ -46,7 +46,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
   collect: {
     id: "collect",
     path: "/collect",
-    label: "Requests",
+    label: "Collect",
     tabs: [
       { id: "requests", label: "Schedule" },
       { id: "email", label: "Email template" },
@@ -66,7 +66,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
   catalog: {
     id: "catalog",
     path: "/catalog",
-    label: "Syndication",
+    label: "Catalog & feeds",
     tabs: [
       { id: "importers", label: "Import" },
       { id: "groups", label: "Product groups" },
@@ -129,11 +129,18 @@ export interface StudioLocation {
   readonly embedded: boolean;
 }
 
+/** Extra `?tab=` values a route accepts, mapped to the canonical tab id. */
+const TAB_ALIASES: Partial<Record<StudioRouteId, Readonly<Record<string, string>>>> = {
+  reviews: { all: "published" },
+};
+
 const ROUTE_BY_PATH = new Map(Object.values(STUDIO_ROUTES).map((r) => [r.path, r.id]));
 
 function validTab(route: StudioRouteId, tab: string | null | undefined): string | null {
   if (!tab) return null;
-  return STUDIO_ROUTES[route].tabs.some((t) => t.id === tab) ? tab : null;
+  const aliases = TAB_ALIASES[route];
+  const id = aliases && Object.hasOwn(aliases, tab) ? aliases[tab] : tab;
+  return STUDIO_ROUTES[route].tabs.some((t) => t.id === id) ? (id ?? null) : null;
 }
 
 /**
