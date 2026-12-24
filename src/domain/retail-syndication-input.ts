@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { isRecord } from "./policy.ts";
+import { base64ToBytes, bytesToBase64, sha256 } from "./sha256.ts";
 import { err, ok, type Result } from "./result.ts";
 import { validateHttpsMediaUrl } from "./ssrf.ts";
 import { parseStrictIsoTimestamp } from "./strict-iso-timestamp.ts";
@@ -155,8 +155,8 @@ export function sftpBlobKeyType(declaredType: string): string {
   return declaredType.startsWith("rsa-sha2-") ? "ssh-rsa" : declaredType;
 }
 
-function sftpHostKeyFingerprint(blob: Buffer): string {
-  return `SHA256:${createHash("sha256").update(blob).digest("base64").replace(/=+$/, "")}`;
+function sftpHostKeyFingerprint(blob: Uint8Array): string {
+  return `SHA256:${bytesToBase64(sha256(blob)).replace(/=+$/, "")}`;
 }
 
 /** 4 for a dotted-quad literal, 6 for an IPv6 literal, 0 for anything else. */
@@ -238,11 +238,13 @@ function validateSftpSettings(
   ) {
     return err("invalid_sftp_host_public_key");
   }
-  const blob = Buffer.from(b64, "base64");
-  const embeddedLength = blob.length >= 4 ? blob.readUInt32BE(0) : 0;
+  const blob = base64ToBytes(b64);
+  if (blob === null) return err("invalid_sftp_host_public_key");
+  const embeddedLength =
+    blob.length >= 4 ? new DataView(blob.buffer, blob.byteOffset).getUint32(0) : 0;
   const embedded =
     embeddedLength > 0 && embeddedLength <= 64 && blob.length >= 4 + embeddedLength
-      ? blob.subarray(4, 4 + embeddedLength).toString("latin1")
+      ? String.fromCharCode(...blob.subarray(4, 4 + embeddedLength))
       : null;
   if (embedded !== sftpBlobKeyType(type)) return err("invalid_sftp_host_public_key");
   if (sftpHostKeyFingerprint(blob) !== raw.sftpHostKeySha256) {
