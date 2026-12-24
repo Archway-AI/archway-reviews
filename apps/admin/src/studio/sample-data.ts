@@ -1,4 +1,7 @@
 import type { ConfigValidationIssue } from "../../../../src/domain/config-v1.ts";
+import type { SmsSettingsConfigV1, WidgetThemeConfigV1 } from "../../../../src/domain/config-v1.ts";
+import { parseSmsSettings } from "../../../../src/domain/sms-settings.ts";
+import { parseWidgetTheme } from "../../../../src/domain/widget-theme.ts";
 import type {
   ConfigDiffOperation,
   ConfigDiffRisk,
@@ -2688,12 +2691,14 @@ const REQUEST_POLICY_SAFE_PROFILE_KEYS = new Set([
   "postalAddress",
   "excludedProductIds",
   "emailTemplate",
+  "sms",
 ]);
 const REQUEST_POLICY_SAFE_CONFIG_KEYS = new Set([
   "sender_name",
   "sender_domain",
   "postal_address",
   "excluded_product_ids",
+  "sms",
 ]);
 
 const HOST_PROFILE_KEYS = [
@@ -2730,6 +2735,7 @@ const REQUEST_POLICY_PROFILE_KEYS = [
   "postalAddress",
   "senderAdapter",
   "emailTemplate",
+  "sms",
 ] as const;
 const WIDGETS_PROFILE_KEYS = [
   "defaultSort",
@@ -2739,6 +2745,7 @@ const WIDGETS_PROFILE_KEYS = [
   "richSnippetsProductJsonLd",
   "richSnippetsStoreReviewsJsonLd",
   "metafieldSyncEnabled",
+  "theme",
 ] as const;
 const INCENTIVE_PROFILE_KEYS = [
   "enabled",
@@ -3066,6 +3073,11 @@ function parseRequestPolicy(
   for (const message of templateIssues) {
     issues.push({ path: "requestPolicy.emailTemplate", code: "invalid_value", message });
   }
+  const smsIssues: string[] = [];
+  const sms = parseSmsSettings(raw.sms, base.sms, "requestPolicy.sms", smsIssues);
+  for (const message of smsIssues) {
+    issues.push({ path: "requestPolicy.sms", code: "invalid_value", message });
+  }
 
   return {
     enabled,
@@ -3092,6 +3104,7 @@ function parseRequestPolicy(
       "campaigns",
     ]),
     ...(emailTemplate ? { emailTemplate } : {}),
+    ...(sms ? { sms } : {}),
   };
 }
 
@@ -3112,6 +3125,11 @@ function parseWidgets(
       message: "Store review snippets are not supported.",
     });
   }
+  const themeIssues: string[] = [];
+  const theme = parseWidgetTheme(raw.theme, base.theme, "widgets.theme", themeIssues);
+  for (const message of themeIssues) {
+    issues.push({ path: "widgets.theme", code: "invalid_value", message });
+  }
   return {
     defaultSort: read.choice(raw, "defaultSort", base.defaultSort, ["most_recent"]),
     pageSize: read.int(raw, "pageSize", base.pageSize, 1, 50),
@@ -3124,6 +3142,7 @@ function parseWidgets(
     ),
     richSnippetsStoreReviewsJsonLd: false,
     metafieldSyncEnabled: read.bool(raw, "metafieldSyncEnabled", base.metafieldSyncEnabled),
+    ...(theme ? { theme } : {}),
   };
 }
 
@@ -4097,6 +4116,7 @@ const REQUEST_POLICY_CONFIG_KEYS = [
   "sender_domain",
   "postal_address",
   "sender_adapter",
+  "sms",
 ] as const;
 const WIDGETS_CONFIG_KEYS = [
   "default_sort",
@@ -4106,6 +4126,7 @@ const WIDGETS_CONFIG_KEYS = [
   "rich_snippets_product_json_ld",
   "rich_snippets_store_reviews_json_ld",
   "metafield_sync_enabled",
+  "theme",
 ] as const;
 const INCENTIVE_CONFIG_KEYS = [
   "enabled",
@@ -4438,6 +4459,7 @@ function configResources(
       sender_domain: rp.senderDomain,
       postal_address: rp.postalAddress,
       sender_adapter: rp.senderAdapter,
+      ...(rp.sms ? { sms: snakeKeys(rp.sms) as unknown as SmsSettingsConfigV1 } : {}),
     },
     widgets: {
       default_sort: w.defaultSort,
@@ -4447,6 +4469,7 @@ function configResources(
       rich_snippets_product_json_ld: w.richSnippetsProductJsonLd,
       rich_snippets_store_reviews_json_ld: false,
       metafield_sync_enabled: w.metafieldSyncEnabled,
+      ...(w.theme ? { theme: snakeKeys(w.theme) as unknown as WidgetThemeConfigV1 } : {}),
     },
     checkout_cro: profile.checkoutCro,
     incentive_program: incentive,
@@ -4488,6 +4511,16 @@ function camelKeys(raw: Rec): Rec {
   return Object.fromEntries(
     Object.entries(raw).map(([key, value]) => [
       key.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase()),
+      value,
+    ]),
+  );
+}
+
+/** Shallow camelCase to snake_case rename for the flat `theme` and `sms` objects. */
+function snakeKeys(raw: object): Rec {
+  return Object.fromEntries(
+    Object.entries(raw).map(([key, value]) => [
+      key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
       value,
     ]),
   );
@@ -5064,7 +5097,11 @@ function parseConfig(
         "resources.request_policy",
         issues,
       );
-      requestPolicyShape = camelKeys(resources.request_policy);
+      const sms = resources.request_policy.sms;
+      requestPolicyShape = {
+        ...camelKeys(resources.request_policy),
+        ...(isRecord(sms) ? { sms: camelKeys(sms) } : {}),
+      };
     }
   }
 
@@ -5078,7 +5115,11 @@ function parseConfig(
       });
     } else {
       rejectUnknownKeys(resources.widgets, WIDGETS_CONFIG_KEYS, "resources.widgets", issues);
-      widgetsShape = camelKeys(resources.widgets);
+      const theme = resources.widgets.theme;
+      widgetsShape = {
+        ...camelKeys(resources.widgets),
+        ...(isRecord(theme) ? { theme: camelKeys(theme) } : {}),
+      };
     }
   }
 

@@ -80,9 +80,14 @@ export function emailCopyProblem(field: EmailTextField, text: string): EmailCopy
   for (const match of text.matchAll(PLACEHOLDER)) {
     if (!(EMAIL_PLACEHOLDERS as readonly string[]).includes(match[1]!)) return "placeholder";
   }
-  const folded = text.normalize("NFKC");
-  if (CONDITIONAL_DISCLOSURE.test(folded) || SOLICITS_POSITIVE.test(folded)) return "rating_gated";
+  if (isRatingGatedCopy(text)) return "rating_gated";
   return null;
+}
+
+/** True when copy asks for a particular rating or ties a reward to one (FTC 16 CFR 465). */
+export function isRatingGatedCopy(text: string): boolean {
+  const folded = text.normalize("NFKC");
+  return CONDITIONAL_DISCLOSURE.test(folded) || SOLICITS_POSITIVE.test(folded);
 }
 
 export const EMAIL_COPY_PROBLEM_MESSAGES: Readonly<Record<EmailCopyProblem, string>> = {

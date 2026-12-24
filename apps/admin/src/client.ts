@@ -8,6 +8,16 @@ import type {
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
+import { SMS_PROVIDERS, type SmsRequestSettings } from "../../../src/domain/sms-settings.ts";
+import {
+  FLOATING_TAB_POSITIONS,
+  WIDGET_COLOR_SCHEMES,
+  WIDGET_FONT_FAMILIES,
+  WIDGET_LAYOUTS,
+  WIDGET_MAX_RADIUS_PX,
+  WIDGET_STAR_STYLES,
+  type WidgetThemeConfig,
+} from "../../../src/domain/widget-theme.ts";
 import type {
   ConfigDiffOperation,
   ConfigValidationIssue,
@@ -1419,6 +1429,17 @@ const isProfile = shape<ReviewsProfileV1>({
         showQuickStarLinks: isBoolean,
       }),
     ),
+    sms: optional(
+      shape<SmsRequestSettings>({
+        enabled: isBoolean,
+        provider: oneOf(...SMS_PROVIDERS),
+        senderNumber: isNullableString,
+        quietHoursStart: isString,
+        quietHoursEnd: isString,
+        timeZone: isString,
+        messageTemplate: isString,
+      }),
+    ),
   }),
   widgets: shape<ReviewsProfileV1["widgets"]>({
     defaultSort: oneOf("most_recent" satisfies ReviewsProfileV1["widgets"]["defaultSort"]),
@@ -1430,6 +1451,24 @@ const isProfile = shape<ReviewsProfileV1>({
       false satisfies ReviewsProfileV1["widgets"]["richSnippetsStoreReviewsJsonLd"],
     ),
     metafieldSyncEnabled: isBoolean,
+    theme: optional(
+      shape<WidgetThemeConfig>({
+        accentColor: isString,
+        starColor: isString,
+        starStyle: oneOf(...WIDGET_STAR_STYLES),
+        layout: oneOf(...WIDGET_LAYOUTS),
+        colorScheme: oneOf(...WIDGET_COLOR_SCHEMES),
+        fontFamily: oneOf(...WIDGET_FONT_FAMILIES),
+        borderRadiusPx: intIn(0, WIDGET_MAX_RADIUS_PX),
+        showHistogram: isBoolean,
+        showAiSummary: isBoolean,
+        showAttributes: isBoolean,
+        showQa: isBoolean,
+        showMediaStrip: isBoolean,
+        floatingTabEnabled: isBoolean,
+        floatingTabPosition: oneOf(...FLOATING_TAB_POSITIONS),
+      }),
+    ),
   }),
   checkoutCro: isCheckoutCroConfig,
 });

@@ -76,6 +76,21 @@ import {
   type WidgetsConfig,
 } from "./reviews-profile.ts";
 import { EMAIL_TEXT_FIELDS, type EmailTemplateConfig } from "./email-template.ts";
+import {
+  SMS_PROVIDERS,
+  SMS_TEMPLATE_MAX,
+  SMS_TIME_ZONE_MAX,
+  type SmsRequestSettings,
+} from "./sms-settings.ts";
+import {
+  FLOATING_TAB_POSITIONS,
+  WIDGET_COLOR_SCHEMES,
+  WIDGET_FONT_FAMILIES,
+  WIDGET_LAYOUTS,
+  WIDGET_MAX_RADIUS_PX,
+  WIDGET_STAR_STYLES,
+  type WidgetThemeConfig,
+} from "./widget-theme.ts";
 import { FLAG_CHECKS } from "./screening.ts";
 import { SYNDICATION_CHANNELS, type SyndicationChannel } from "./syndication-feed.ts";
 import { validateHttpsMediaUrl } from "./ssrf.ts";
@@ -272,6 +287,7 @@ export interface RequestPolicyConfigV1 {
   readonly postal_address: string | null;
   readonly sender_adapter: RequestPolicyConfig["senderAdapter"];
   readonly email_template?: EmailTemplateConfigV1;
+  readonly sms?: SmsSettingsConfigV1;
 }
 
 export interface EmailTemplateConfigV1 {
@@ -336,6 +352,141 @@ function emailTemplateKeysToProfile(raw: unknown): unknown {
   return Object.fromEntries(Object.entries(raw).map(([key, v]) => [toCamel.get(key) ?? key, v]));
 }
 
+export interface SmsSettingsConfigV1 {
+  readonly enabled: boolean;
+  readonly provider: SmsRequestSettings["provider"];
+  readonly sender_number: string | null;
+  readonly quiet_hours_start: string;
+  readonly quiet_hours_end: string;
+  readonly time_zone: string;
+  readonly message_template: string;
+}
+
+/** Profile (camelCase) key to config (snake_case) key for `request_policy.sms`. */
+const SMS_SETTINGS_V1_KEYS = {
+  enabled: "enabled",
+  provider: "provider",
+  senderNumber: "sender_number",
+  quietHoursStart: "quiet_hours_start",
+  quietHoursEnd: "quiet_hours_end",
+  timeZone: "time_zone",
+  messageTemplate: "message_template",
+} as const satisfies Record<keyof SmsRequestSettings, keyof SmsSettingsConfigV1>;
+
+export function smsSettingsToV1(s: SmsRequestSettings): SmsSettingsConfigV1 {
+  return {
+    enabled: s.enabled,
+    provider: s.provider,
+    sender_number: s.senderNumber,
+    quiet_hours_start: s.quietHoursStart,
+    quiet_hours_end: s.quietHoursEnd,
+    time_zone: s.timeZone,
+    message_template: s.messageTemplate,
+  };
+}
+
+export function smsSettingsFromV1(s: SmsSettingsConfigV1): SmsRequestSettings {
+  return {
+    enabled: s.enabled,
+    provider: s.provider,
+    senderNumber: s.sender_number,
+    quietHoursStart: s.quiet_hours_start,
+    quietHoursEnd: s.quiet_hours_end,
+    timeZone: s.time_zone,
+    messageTemplate: s.message_template,
+  };
+}
+
+/** Renames known snake_case keys to camelCase and keeps unknown ones, so the parser reports them. */
+function renameKeysToProfile(raw: unknown, v1Keys: Readonly<Record<string, string>>): unknown {
+  if (!isPlainObject(raw)) return raw;
+  const toCamel = new Map<string, string>(
+    Object.entries(v1Keys).map(([camel, snake]) => [snake, camel]),
+  );
+  return Object.fromEntries(Object.entries(raw).map(([key, v]) => [toCamel.get(key) ?? key, v]));
+}
+
+function smsSettingsKeysToProfile(raw: unknown): unknown {
+  return renameKeysToProfile(raw, SMS_SETTINGS_V1_KEYS);
+}
+
+export interface WidgetThemeConfigV1 {
+  readonly accent_color: WidgetThemeConfig["accentColor"];
+  readonly star_color: WidgetThemeConfig["starColor"];
+  readonly star_style: WidgetThemeConfig["starStyle"];
+  readonly layout: WidgetThemeConfig["layout"];
+  readonly color_scheme: WidgetThemeConfig["colorScheme"];
+  readonly font_family: WidgetThemeConfig["fontFamily"];
+  readonly border_radius_px: number;
+  readonly show_histogram: boolean;
+  readonly show_ai_summary: boolean;
+  readonly show_attributes: boolean;
+  readonly show_qa: boolean;
+  readonly show_media_strip: boolean;
+  readonly floating_tab_enabled: boolean;
+  readonly floating_tab_position: WidgetThemeConfig["floatingTabPosition"];
+}
+
+/** Profile (camelCase) key to config (snake_case) key for `widgets.theme`. */
+const WIDGET_THEME_V1_KEYS = {
+  accentColor: "accent_color",
+  starColor: "star_color",
+  starStyle: "star_style",
+  layout: "layout",
+  colorScheme: "color_scheme",
+  fontFamily: "font_family",
+  borderRadiusPx: "border_radius_px",
+  showHistogram: "show_histogram",
+  showAiSummary: "show_ai_summary",
+  showAttributes: "show_attributes",
+  showQa: "show_qa",
+  showMediaStrip: "show_media_strip",
+  floatingTabEnabled: "floating_tab_enabled",
+  floatingTabPosition: "floating_tab_position",
+} as const satisfies Record<keyof WidgetThemeConfig, keyof WidgetThemeConfigV1>;
+
+export function widgetThemeToV1(t: WidgetThemeConfig): WidgetThemeConfigV1 {
+  return {
+    accent_color: t.accentColor,
+    star_color: t.starColor,
+    star_style: t.starStyle,
+    layout: t.layout,
+    color_scheme: t.colorScheme,
+    font_family: t.fontFamily,
+    border_radius_px: t.borderRadiusPx,
+    show_histogram: t.showHistogram,
+    show_ai_summary: t.showAiSummary,
+    show_attributes: t.showAttributes,
+    show_qa: t.showQa,
+    show_media_strip: t.showMediaStrip,
+    floating_tab_enabled: t.floatingTabEnabled,
+    floating_tab_position: t.floatingTabPosition,
+  };
+}
+
+export function widgetThemeFromV1(t: WidgetThemeConfigV1): WidgetThemeConfig {
+  return {
+    accentColor: t.accent_color,
+    starColor: t.star_color,
+    starStyle: t.star_style,
+    layout: t.layout,
+    colorScheme: t.color_scheme,
+    fontFamily: t.font_family,
+    borderRadiusPx: t.border_radius_px,
+    showHistogram: t.show_histogram,
+    showAiSummary: t.show_ai_summary,
+    showAttributes: t.show_attributes,
+    showQa: t.show_qa,
+    showMediaStrip: t.show_media_strip,
+    floatingTabEnabled: t.floating_tab_enabled,
+    floatingTabPosition: t.floating_tab_position,
+  };
+}
+
+function widgetThemeKeysToProfile(raw: unknown): unknown {
+  return renameKeysToProfile(raw, WIDGET_THEME_V1_KEYS);
+}
+
 export interface WidgetsConfigV1 {
   readonly default_sort: "most_recent";
   readonly page_size: number;
@@ -344,6 +495,7 @@ export interface WidgetsConfigV1 {
   readonly rich_snippets_product_json_ld: boolean;
   readonly rich_snippets_store_reviews_json_ld: false;
   readonly metafield_sync_enabled: boolean;
+  readonly theme?: WidgetThemeConfigV1;
 }
 
 export interface IncentiveProgramConfigV1 {
@@ -689,6 +841,7 @@ export function requestPolicyFromProfile(rp: RequestPolicyConfig): RequestPolicy
     postal_address: rp.postalAddress,
     sender_adapter: rp.senderAdapter,
     ...(rp.emailTemplate ? { email_template: emailTemplateToV1(rp.emailTemplate) } : {}),
+    ...(rp.sms ? { sms: smsSettingsToV1(rp.sms) } : {}),
   };
 }
 
@@ -709,6 +862,7 @@ export function requestPolicyToProfile(rp: RequestPolicyConfigV1): RequestPolicy
     postalAddress: rp.postal_address,
     senderAdapter: rp.sender_adapter,
     ...(rp.email_template ? { emailTemplate: emailTemplateFromV1(rp.email_template) } : {}),
+    ...(rp.sms ? { sms: smsSettingsFromV1(rp.sms) } : {}),
   };
 }
 
@@ -721,6 +875,7 @@ export function widgetsFromProfile(w: WidgetsConfig): WidgetsConfigV1 {
     rich_snippets_product_json_ld: w.richSnippetsProductJsonLd,
     rich_snippets_store_reviews_json_ld: w.richSnippetsStoreReviewsJsonLd,
     metafield_sync_enabled: w.metafieldSyncEnabled,
+    ...(w.theme ? { theme: widgetThemeToV1(w.theme) } : {}),
   };
 }
 
@@ -733,6 +888,7 @@ export function widgetsToProfile(w: WidgetsConfigV1): WidgetsConfig {
     richSnippetsProductJsonLd: w.rich_snippets_product_json_ld,
     richSnippetsStoreReviewsJsonLd: w.rich_snippets_store_reviews_json_ld,
     metafieldSyncEnabled: w.metafield_sync_enabled,
+    ...(w.theme ? { theme: widgetThemeFromV1(w.theme) } : {}),
   };
 }
 
@@ -1304,6 +1460,7 @@ const REQUEST_POLICY_SNAKE_TO_CAMEL: Readonly<Record<string, keyof RequestPolicy
   postal_address: "postalAddress",
   sender_adapter: "senderAdapter",
   email_template: "emailTemplate",
+  sms: "sms",
 };
 
 function parseRequestPolicyV1(
@@ -1326,6 +1483,7 @@ function parseRequestPolicyV1(
     "postal_address",
     "excluded_product_ids",
     "email_template",
+    "sms",
   ]);
   const forbidden = findForbiddenSignals(
     Object.fromEntries(
@@ -1353,7 +1511,11 @@ function parseRequestPolicyV1(
   for (const [snake, camelKey] of Object.entries(REQUEST_POLICY_SNAKE_TO_CAMEL)) {
     if (Object.hasOwn(raw, snake) && raw[snake] !== undefined) {
       camel[camelKey] =
-        camelKey === "emailTemplate" ? emailTemplateKeysToProfile(raw[snake]) : raw[snake];
+        camelKey === "emailTemplate"
+          ? emailTemplateKeysToProfile(raw[snake])
+          : camelKey === "sms"
+            ? smsSettingsKeysToProfile(raw[snake])
+            : raw[snake];
     }
   }
   try {
@@ -1397,6 +1559,7 @@ const WIDGETS_SNAKE_TO_CAMEL: Readonly<Record<string, keyof WidgetsConfig>> = {
   rich_snippets_product_json_ld: "richSnippetsProductJsonLd",
   rich_snippets_store_reviews_json_ld: "richSnippetsStoreReviewsJsonLd",
   metafield_sync_enabled: "metafieldSyncEnabled",
+  theme: "theme",
 };
 
 function parseWidgetsV1(
@@ -1417,7 +1580,7 @@ function parseWidgetsV1(
   const camel: Record<string, unknown> = {};
   for (const [snake, camelKey] of Object.entries(WIDGETS_SNAKE_TO_CAMEL)) {
     if (Object.hasOwn(raw, snake) && raw[snake] !== undefined) {
-      camel[camelKey] = raw[snake];
+      camel[camelKey] = camelKey === "theme" ? widgetThemeKeysToProfile(raw[snake]) : raw[snake];
     }
   }
   try {
@@ -2837,6 +3000,35 @@ export function getReviewsConfigJsonSchema() {
                   show_quick_star_links: { type: "boolean" },
                 },
               },
+              sms: {
+                type: ["object", "null"],
+                additionalProperties: false,
+                description:
+                  "SMS review requests. Omit or set null for the defaults (off). Quiet hours must cover 21:00 through 08:00. The opt-out line is added automatically. Provider credentials come from environment variables, never from this config.",
+                properties: {
+                  enabled: { type: "boolean" },
+                  provider: { type: "string", enum: [...SMS_PROVIDERS] },
+                  sender_number: {
+                    type: ["string", "null"],
+                    pattern: "^\\+[1-9][0-9]{6,14}$",
+                  },
+                  quiet_hours_start: {
+                    type: "string",
+                    pattern: "^(1[2-9]|20):[0-5][0-9]$|^21:00$",
+                  },
+                  quiet_hours_end: {
+                    type: "string",
+                    pattern: "^(0[89]|1[01]):[0-5][0-9]$|^12:00$",
+                  },
+                  time_zone: { type: "string", minLength: 1, maxLength: SMS_TIME_ZONE_MAX },
+                  message_template: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: SMS_TEMPLATE_MAX,
+                    description: "May use {{storeName}} and {{link}}. {{link}} is required.",
+                  },
+                },
+              },
             },
           },
           widgets: {
@@ -2850,6 +3042,32 @@ export function getReviewsConfigJsonSchema() {
               rich_snippets_product_json_ld: { type: "boolean" },
               rich_snippets_store_reviews_json_ld: { const: false },
               metafield_sync_enabled: { type: "boolean" },
+              theme: {
+                type: ["object", "null"],
+                additionalProperties: false,
+                description:
+                  "Storefront widget look. Omit or set null for the defaults. Colors are #RRGGBB.",
+                properties: {
+                  accent_color: { type: "string", pattern: "^#[0-9A-Fa-f]{6}$" },
+                  star_color: { type: "string", pattern: "^#[0-9A-Fa-f]{6}$" },
+                  star_style: { type: "string", enum: [...WIDGET_STAR_STYLES] },
+                  layout: { type: "string", enum: [...WIDGET_LAYOUTS] },
+                  color_scheme: { type: "string", enum: [...WIDGET_COLOR_SCHEMES] },
+                  font_family: { type: "string", enum: [...WIDGET_FONT_FAMILIES] },
+                  border_radius_px: {
+                    type: "integer",
+                    minimum: 0,
+                    maximum: WIDGET_MAX_RADIUS_PX,
+                  },
+                  show_histogram: { type: "boolean" },
+                  show_ai_summary: { type: "boolean" },
+                  show_attributes: { type: "boolean" },
+                  show_qa: { type: "boolean" },
+                  show_media_strip: { type: "boolean" },
+                  floating_tab_enabled: { type: "boolean" },
+                  floating_tab_position: { type: "string", enum: [...FLOATING_TAB_POSITIONS] },
+                },
+              },
             },
           },
           checkout_cro: {

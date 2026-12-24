@@ -73,6 +73,29 @@ const PATH_LABELS: Readonly<Record<string, string>> = {
   "requestPolicy.emailTemplate.accentColor": "Accent color",
   "requestPolicy.emailTemplate.showProductThumbnails": "Product images in the email",
   "requestPolicy.emailTemplate.showQuickStarLinks": "Star links in the email",
+  "requestPolicy.sms": "SMS requests",
+  "requestPolicy.sms.enabled": "SMS requests on",
+  "requestPolicy.sms.provider": "SMS provider",
+  "requestPolicy.sms.senderNumber": "SMS sender number",
+  "requestPolicy.sms.quietHoursStart": "Quiet hours start",
+  "requestPolicy.sms.quietHoursEnd": "Quiet hours end",
+  "requestPolicy.sms.timeZone": "SMS time zone",
+  "requestPolicy.sms.messageTemplate": "SMS message",
+  "widgets.theme": "Widget theme",
+  "widgets.theme.accentColor": "Widget accent color",
+  "widgets.theme.starColor": "Star color",
+  "widgets.theme.starStyle": "Star style",
+  "widgets.theme.layout": "Widget layout",
+  "widgets.theme.colorScheme": "Color scheme",
+  "widgets.theme.fontFamily": "Widget font",
+  "widgets.theme.borderRadiusPx": "Corner radius",
+  "widgets.theme.showHistogram": "Rating histogram",
+  "widgets.theme.showAiSummary": "AI summary",
+  "widgets.theme.showAttributes": "Review attributes",
+  "widgets.theme.showQa": "Questions and answers",
+  "widgets.theme.showMediaStrip": "Photo and video strip",
+  "widgets.theme.floatingTabEnabled": "Floating reviews tab",
+  "widgets.theme.floatingTabPosition": "Floating tab position",
 };
 
 const VALUE_LABELS: Readonly<Record<string, string>> = {
@@ -85,6 +108,8 @@ const VALUE_LABELS: Readonly<Record<string, string>> = {
   ses_tenant: "Amazon SES",
   resend: "Resend",
   klaviyo_event: "Klaviyo event",
+  twilio: "Twilio",
+  shadow_sink: "Shadow sink, nothing delivered",
   most_recent: "Most recent",
 };
 
