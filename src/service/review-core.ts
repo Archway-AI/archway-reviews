@@ -1872,6 +1872,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from mail_feedback_dedupe where tenant_id = $1", [tenantId]);
         await db.query("delete from mail_suppression_v2 where tenant_id = $1", [tenantId]);
         await db.query("delete from suppression where tenant_id = $1", [tenantId]);
+        await db.query("delete from sms_send_idempotency where tenant_id = $1", [tenantId]);
+        await db.query("delete from sms_suppression where tenant_id = $1", [tenantId]);
         await db.query("delete from collection_submit_rate where tenant_id = $1", [tenantId]);
         await db.query("delete from request where tenant_id = $1", [tenantId]);
         await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);

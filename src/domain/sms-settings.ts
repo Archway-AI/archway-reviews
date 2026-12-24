@@ -88,16 +88,20 @@ function minutes(clock: string): number | null {
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;
 }
 
-/** The quiet window must start between 12:00 and 21:00 so it covers 21:00 onward. */
+/**
+ * The quiet window must start between 18:00 and 21:00 so it covers 21:00 onward. With the end
+ * range below it lasts at most 16 hours, so every zone allows at least 8 hours a day and the six
+ * hours between US zones always leave a time allowed in all of them.
+ */
 function isValidQuietStart(value: unknown): value is string {
   const at = typeof value === "string" ? minutes(value) : null;
-  return at !== null && at >= 12 * 60 && at <= 21 * 60;
+  return at !== null && at >= 18 * 60 && at <= 21 * 60;
 }
 
-/** The quiet window must end between 08:00 and 12:00 so it covers up to 08:00. */
+/** The quiet window must end between 08:00 and 10:00 so it covers up to 08:00. */
 function isValidQuietEnd(value: unknown): value is string {
   const at = typeof value === "string" ? minutes(value) : null;
-  return at !== null && at >= 8 * 60 && at <= 12 * 60;
+  return at !== null && at >= 8 * 60 && at <= 10 * 60;
 }
 
 function isTimeZone(value: unknown): value is string {
@@ -165,7 +169,7 @@ export function parseSmsSettings(
   if (isValidQuietStart(rawStart)) quietHoursStart = rawStart;
   else {
     issues.push(
-      `${label}.quietHoursStart must be HH:MM from 12:00 to 21:00 so quiet hours cover 21:00 through 08:00`,
+      `${label}.quietHoursStart must be HH:MM from 18:00 to 21:00 so quiet hours cover 21:00 through 08:00 and last at most 16 hours`,
     );
   }
 
@@ -174,7 +178,7 @@ export function parseSmsSettings(
   if (isValidQuietEnd(rawEnd)) quietHoursEnd = rawEnd;
   else {
     issues.push(
-      `${label}.quietHoursEnd must be HH:MM from 08:00 to 12:00 so quiet hours cover 21:00 through 08:00`,
+      `${label}.quietHoursEnd must be HH:MM from 08:00 to 10:00 so quiet hours cover 21:00 through 08:00 and last at most 16 hours`,
     );
   }
 

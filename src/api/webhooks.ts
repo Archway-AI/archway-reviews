@@ -5,9 +5,21 @@ import type pg from "pg";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
+import { verifyTwilioSignature } from "../domain/sms.ts";
 import { isEmailOptOutEvent, receiveEmailOptOut } from "../service/email-opt-out.ts";
 import type { RequestService } from "../service/requests.ts";
+import { applyTwilioSmsEvent, parseTwilioSmsEvent } from "../service/sms-inbound.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
+import { findActiveTenantByPublicKey } from "../store/tenants.ts";
+
+interface TwilioSmsWebhookDeps {
+  readonly pool: pg.Pool;
+  /** The signed URL is APP_BASE_URL + path + query, never the Host header. */
+  readonly appBaseUrl: string;
+  readonly senderHmacSecret: string;
+  /** Without it every request gets 403. */
+  readonly authToken?: string;
+}
 
 interface EmailOptOutBinding {
   readonly tenantId: string;
@@ -36,6 +48,8 @@ export interface WebhooksHandlerDeps {
   /** Caller-provided SES/SNS authenticity check (for example SNS message signature verification). */
   readonly verifySesFeedback?: (request: Request, rawBody: Uint8Array) => Promise<boolean>;
   readonly emailOptOut?: EmailOptOutWebhookDeps;
+  /** Enables `POST /v1/webhooks/sms/twilio?t=<tenant public key>`. */
+  readonly twilioSms?: TwilioSmsWebhookDeps;
   /** Enables the signed Cloudflare Stream and Mux status webhooks. */
   readonly videoProcessing?: Pick<VideoProcessingService, "handleProviderWebhook">;
   readonly clock?: Clock;
@@ -173,6 +187,69 @@ async function receiveEmailOptOutRequest(
   }
 }
 
+const TWILIO_MAX_BODY_BYTES = 16 * 1024;
+
+function twimlOk(): Response {
+  return new Response("<Response/>", {
+    status: 200,
+    headers: {
+      "content-type": "text/xml; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+/**
+ * Twilio inbound messages and status callbacks. Answers an empty TwiML document and never
+ * auto-replies: Twilio sends the STOP confirmation itself.
+ */
+async function receiveTwilioSmsRequest(
+  deps: TwilioSmsWebhookDeps,
+  request: Request,
+  clock: Clock,
+): Promise<Response> {
+  const signature = request.headers.get("x-twilio-signature");
+  if (!deps.authToken || !signature) return respond(403, { error: "invalid_signature" });
+  if (Number(request.headers.get("content-length")) > TWILIO_MAX_BODY_BYTES) {
+    return respond(413, { error: "payload_too_large" });
+  }
+  const contentType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+  if (contentType !== "application/x-www-form-urlencoded") {
+    return respond(415, { error: "unsupported_media_type" });
+  }
+  const rawBody = new Uint8Array(await request.arrayBuffer());
+  if (rawBody.byteLength > TWILIO_MAX_BODY_BYTES) {
+    return respond(413, { error: "payload_too_large" });
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(rawBody);
+  } catch {
+    return respond(400, { error: "invalid_body" });
+  }
+  const params: Record<string, string> = Object.create(null);
+  for (const [key, value] of new URLSearchParams(text)) {
+    if (Object.hasOwn(params, key)) return respond(400, { error: "invalid_body" });
+    params[key] = value;
+  }
+  const url = new URL(request.url);
+  const signedUrl = `${trimTrailingSlashes(deps.appBaseUrl)}${url.pathname}${url.search}`;
+  if (!verifyTwilioSignature({ authToken: deps.authToken, url: signedUrl, params, signature })) {
+    return respond(403, { error: "invalid_signature" });
+  }
+  const publicKey = url.searchParams.get("t");
+  const tenant = publicKey ? await findActiveTenantByPublicKey(deps.pool, publicKey) : undefined;
+  if (!tenant) return respond(404, { error: "not_found" });
+  await applyTwilioSmsEvent(deps.pool, {
+    tenantId: tenant.id,
+    senderHmacSecret: deps.senderHmacSecret,
+    event: parseTwilioSmsEvent(params),
+    now: clock.now(),
+  });
+  return twimlOk();
+}
+
 /**
  * Unified HTTP webhook entrypoint:
  *   POST /v1/webhooks/shopify        -> `@archwayai/host-kit` Shopify webhook receiver
@@ -182,6 +259,8 @@ async function receiveEmailOptOutRequest(
  *                                       HMAC `X-Archway-Ses-Signature` or `verifySesFeedback` check
  *   POST /v1/webhooks/video/cloudflare_stream, /v1/webhooks/video/mux
  *                                    -> signed video provider status events (`videoProcessing`)
+ *   POST /v1/webhooks/sms/twilio?t=  -> Twilio inbound STOP and status callbacks, after an
+ *                                       `X-Twilio-Signature` check (`twilioSms`)
  */
 export function createWebhooksHandler(
   deps: WebhooksHandlerDeps,
@@ -214,6 +293,10 @@ export function createWebhooksHandler(
 
     if (path === "/v1/webhooks/mail/opt-out" && deps.emailOptOut) {
       return receiveEmailOptOutRequest(deps.emailOptOut, request, deps.clock ?? systemClock);
+    }
+
+    if (path === "/v1/webhooks/sms/twilio" && deps.twilioSms) {
+      return receiveTwilioSmsRequest(deps.twilioSms, request, deps.clock ?? systemClock);
     }
 
     if (path === "/v1/webhooks/mail/resend" && deps.resendSecrets && deps.resolveMailWorkspaceId) {

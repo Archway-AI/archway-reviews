@@ -5,6 +5,7 @@ import {
   canonicalizeReviewsConfigV1,
   createDefaultReviewsConfigV1,
   fromReviewsProfileV1,
+  getReviewsConfigJsonSchema,
   toReviewsProfileV1,
   validateReviewsConfigV1,
 } from "../../src/domain/config-v1.ts";
@@ -95,23 +96,32 @@ describe("parseSmsSettings", () => {
     });
   });
 
-  it("accepts the TCPA floor boundaries", () => {
-    expect(parse({ quietHoursStart: "12:00", quietHoursEnd: "12:00" }).issues).toEqual([]);
+  it("accepts the boundaries: quiet at least 21:00-08:00 and at most 18:00-10:00", () => {
     expect(parse({ quietHoursStart: "21:00", quietHoursEnd: "08:00" }).issues).toEqual([]);
+    expect(parse({ quietHoursStart: "18:00", quietHoursEnd: "10:00" }).issues).toEqual([]);
+  });
+
+  it("refuses a quiet window longer than 16 hours", () => {
+    expect(parse({ quietHoursStart: "12:00", quietHoursEnd: "12:00" }).issues).toHaveLength(2);
+    expect(resolveSmsSettings({ quietHoursStart: "12:00", quietHoursEnd: "12:00" })).toEqual(
+      DEFAULT_SMS_SETTINGS,
+    );
   });
 
   it.each([
     [
       { quietHoursStart: "22:00" },
-      /quietHoursStart must be HH:MM from 12:00 to 21:00.*21:00 through 08:00/,
+      /quietHoursStart must be HH:MM from 18:00 to 21:00.*21:00 through 08:00/,
     ],
-    [{ quietHoursStart: "11:59" }, /quietHoursStart/],
+    [{ quietHoursStart: "17:59" }, /quietHoursStart/],
+    [{ quietHoursStart: "12:00" }, /quietHoursStart/],
     [{ quietHoursStart: "9pm" }, /quietHoursStart/],
     [
       { quietHoursEnd: "07:59" },
-      /quietHoursEnd must be HH:MM from 08:00 to 12:00.*21:00 through 08:00/,
+      /quietHoursEnd must be HH:MM from 08:00 to 10:00.*21:00 through 08:00/,
     ],
-    [{ quietHoursEnd: "12:01" }, /quietHoursEnd/],
+    [{ quietHoursEnd: "10:01" }, /quietHoursEnd/],
+    [{ quietHoursEnd: "12:00" }, /quietHoursEnd/],
     [{ messageTemplate: "How was your order?" }, /messageTemplate must include \{\{link\}\}/],
     [{ messageTemplate: "Give us 5 stars {{link}}" }, /messageTemplate must invite honest reviews/],
     [{ messageTemplate: "<a>Hi</a> {{link}}" }, /messageTemplate must be plain text/],
@@ -328,5 +338,40 @@ describe("requestPolicy.sms in the profile and config v1", () => {
     );
     expect(camel.toSorted()).toEqual(Object.keys(DEFAULT_SMS_SETTINGS).toSorted());
     expect(snake).toEqual(camel.map((key) => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)));
+  });
+
+  it("publishes the quiet-hours range the parser enforces", () => {
+    const profileSms = readSchema("reviews-profile.v1.schema.json").properties.requestPolicy
+      .properties.sms.properties;
+    const configSms = readSchema("reviews-config.v1.schema.json").properties.resources.properties
+      .request_policy.properties.sms.properties;
+    const runtimeSms =
+      getReviewsConfigJsonSchema().properties.resources.properties.request_policy.properties.sms
+        .properties;
+    const clocks: string[] = [];
+    for (let minute = 0; minute < 1440; minute += 15) {
+      clocks.push(
+        `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`,
+      );
+    }
+    clocks.push("10:01", "17:59", "21:01");
+    for (const clock of clocks) {
+      const startOk = parse({ quietHoursStart: clock }).issues.length === 0;
+      const endOk = parse({ quietHoursEnd: clock }).issues.length === 0;
+      for (const pattern of [
+        profileSms.quietHoursStart.pattern,
+        configSms.quiet_hours_start.pattern,
+        runtimeSms.quiet_hours_start.pattern,
+      ]) {
+        expect(new RegExp(pattern).test(clock), `start ${clock}`).toBe(startOk);
+      }
+      for (const pattern of [
+        profileSms.quietHoursEnd.pattern,
+        configSms.quiet_hours_end.pattern,
+        runtimeSms.quiet_hours_end.pattern,
+      ]) {
+        expect(new RegExp(pattern).test(clock), `end ${clock}`).toBe(endOk);
+      }
+    }
   });
 });
