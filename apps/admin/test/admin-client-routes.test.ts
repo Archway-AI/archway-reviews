@@ -303,6 +303,22 @@ const APPLY_RECEIPT = (applied: boolean) => ({
   config: CONFIG_DOC,
   rollback_snapshot: CONFIG_DOC,
 });
+const TRANSLATED: Out<"translateReview"> = {
+  reviewId: "r/1",
+  targetLang: "de",
+  status: "translated",
+  cached: false,
+  translation: {
+    revision: 1,
+    isTranslated: true,
+    translatedFrom: "en",
+    translatedTo: "de",
+    title: "Toll",
+    body: "Sehr gut.",
+    provider: "p",
+    createdAt: DATE,
+  },
+};
 const SUMMARY: Out<"generateAiSummary"> = {
   summaryText: "Buyers like it.",
   positiveThemes: ["warmth"],
@@ -702,6 +718,23 @@ const rows: readonly Row[] = [
     result: SUMMARY,
   },
   {
+    name: "translateReview (translated)",
+    run: (c) => c.translateReview("r/1", "de"),
+    method: "POST",
+    path: "/v1/admin/ai/reviews/r%2F1/translate",
+    body: { targetLang: "de" },
+    respond: wire(TRANSLATED),
+    result: TRANSLATED,
+  },
+  {
+    name: "translateReview (same language)",
+    run: (c) => c.translateReview("r1", "en"),
+    method: "POST",
+    path: "/v1/admin/ai/reviews/r1/translate",
+    body: { targetLang: "en" },
+    respond: { reviewId: "r1", targetLang: "en", status: "same_language", sourceLang: "en" },
+  },
+  {
     name: "createBillingSubscription (trialDays)",
     run: (c) =>
       c.createBillingSubscription({
@@ -1025,6 +1058,7 @@ const EVERY_JSON_CALL = {
   setReviewAttributes: (c) => c.setReviewAttributes("r", []),
   generateAiSummary: (c) => c.generateAiSummary("p"),
   draftAiReply: (c) => c.draftAiReply("r"),
+  translateReview: (c) => c.translateReview("r", "de"),
   getIncentiveProgram: (c) => c.getIncentiveProgram(),
   updateIncentiveProgram: (c) =>
     c.updateIncentiveProgram({

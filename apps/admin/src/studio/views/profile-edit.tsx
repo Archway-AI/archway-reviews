@@ -49,6 +49,8 @@ const PATH_LABELS: Readonly<Record<string, string>> = {
   "widgets.richSnippetsStoreReviewsJsonLd": "Store review rich snippets",
   "widgets.metafieldSyncEnabled": "Sync ratings to product metafields",
   "widgets.defaultSort": "Default sort order",
+  "widgets.autoTranslate": "Translate reviews for shoppers",
+  "widgets.defaultLocale": "Default language",
   "requestPolicy.enabled": "Review requests",
   "requestPolicy.delayBasis": "Send timing is counted from",
   "requestPolicy.delayDays": "Days before the first email",

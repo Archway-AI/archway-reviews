@@ -8,7 +8,7 @@ import type {
   ReviewsProfileV1,
 } from "../../../src/domain/reviews-profile.ts";
 import type { EmailTemplateConfig } from "../../../src/domain/email-template.ts";
-import { SUPPORTED_LOCALES } from "../../../src/domain/locales.ts";
+import { type Locale, SUPPORTED_LOCALES } from "../../../src/domain/locales.ts";
 import type {
   ConfigDiffOperation,
   ConfigValidationIssue,
@@ -267,6 +267,33 @@ export interface AdminAiReplyDraft {
   readonly lint: ReplyLintResult;
   readonly requiresHumanApproval: true;
 }
+
+export interface AdminReviewTranslation {
+  readonly revision: number;
+  readonly isTranslated: true;
+  readonly translatedFrom: string;
+  readonly translatedTo: string;
+  readonly title: string | null;
+  readonly body: string;
+  readonly provider: string;
+  readonly createdAt: Date;
+}
+
+/** A moderator's translation request: a stored or fresh translation, or the review already is in that language. */
+export type AdminTranslateReviewResult =
+  | {
+      readonly reviewId: string;
+      readonly targetLang: Locale;
+      readonly status: "translated";
+      readonly cached: boolean;
+      readonly translation: AdminReviewTranslation;
+    }
+  | {
+      readonly reviewId: string;
+      readonly targetLang: Locale;
+      readonly status: "same_language";
+      readonly sourceLang: string;
+    };
 
 export interface AdminIncentiveProgramInput {
   readonly enabled: boolean;
@@ -637,6 +664,8 @@ export interface ReviewsAdminClient {
     options?: { readonly force?: boolean },
   ): Promise<AdminAiSummary>;
   draftAiReply(reviewId: string): Promise<AdminAiReplyDraft>;
+  /** 404 when no AI provider is set up, 402 off-plan, 429 `detail.retryAfterSec`, 502 `ai_unavailable`. */
+  translateReview(reviewId: string, targetLang: Locale): Promise<AdminTranslateReviewResult>;
   getIncentiveProgram(): Promise<AdminIncentiveProgram>;
   updateIncentiveProgram(program: AdminIncentiveProgramInput): Promise<AdminIncentiveProgram>;
   listIncentiveIssuances(options?: {
@@ -2118,6 +2147,36 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           }),
           requiresHumanApproval: oneOf(true),
         }),
+      ),
+    translateReview: (reviewId, targetLang) =>
+      call(
+        "POST",
+        `/v1/admin/ai/reviews/${seg(reviewId)}/translate`,
+        anyOf(
+          shape<Extract<AdminTranslateReviewResult, { status: "translated" }>>({
+            reviewId: isId,
+            targetLang: oneOf(...SUPPORTED_LOCALES),
+            status: oneOf("translated"),
+            cached: isBoolean,
+            translation: shape<AdminReviewTranslation>({
+              revision: isCount,
+              isTranslated: oneOf(true),
+              translatedFrom: isId,
+              translatedTo: isId,
+              title: isNullableString,
+              body: isString,
+              provider: isString,
+              createdAt: isDate,
+            }),
+          }),
+          shape<Extract<AdminTranslateReviewResult, { status: "same_language" }>>({
+            reviewId: isId,
+            targetLang: oneOf(...SUPPORTED_LOCALES),
+            status: oneOf("same_language"),
+            sourceLang: isId,
+          }),
+        ),
+        { targetLang },
       ),
     getIncentiveProgram: () => call("GET", "/v1/admin/incentives/program", isIncentiveProgram),
     updateIncentiveProgram: (program) =>
