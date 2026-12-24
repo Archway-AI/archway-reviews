@@ -278,6 +278,11 @@ export interface SubmitReviewInput {
   };
 }
 
+export interface SubmitHooks {
+  readonly assertInTx?: (db: Db) => Promise<void>;
+  readonly writeInTx?: (db: Db, reviewId: string) => Promise<void>;
+}
+
 export const REVIEW_AFFILIATIONS = ["none", "employee", "affiliated"] as const;
 export type ReviewAffiliation = (typeof REVIEW_AFFILIATIONS)[number];
 
@@ -387,18 +392,19 @@ export interface ReviewCore {
   /**
    * `assertInTx` runs inside the write transaction of `submitReview` and `submitRevision`, after
    * the tenant is share-locked and before anything is written, so a caller's precondition cannot
-   * go stale before the write.
+   * go stale before the write. `writeInTx` runs in the same transaction once the review row and
+   * its new revision exist, so a caller's child rows commit or roll back with the review.
    */
   submitReview(
     tenantId: string,
     input: SubmitReviewInput,
-    options?: { readonly assertInTx?: (db: Db) => Promise<void> },
-  ): Promise<{ reviewId: string }>;
+    options?: SubmitHooks,
+  ): Promise<{ reviewId: string; state: "pending" | "published" }>;
   submitRevision(
     tenantId: string,
     reviewId: string,
     content: SubmitReviewInput["content"],
-    options?: { readonly assertInTx?: (db: Db) => Promise<void> },
+    options?: SubmitHooks,
   ): Promise<{ revision: number }>;
 
   decide(
@@ -1487,6 +1493,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         });
         if (input.subject.kind === "product")
           await insertFeedEntry(db, { tenantId, reviewId, now });
+        await options.writeInTx?.(db, reviewId);
 
         const review = (await lockReview(db, tenantId, reviewId)) as ReviewRow;
         const screening = await screenRevision(db, review, 1, content, now, authorDisplayName);
@@ -1516,7 +1523,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           ).catch(() => {});
         }
         if (published) await emitPublished(tenantId, reviewId, published);
-        return { reviewId };
+        return { reviewId, state: published ? ("published" as const) : ("pending" as const) };
       });
     },
 
@@ -1538,6 +1545,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           hash: bodyHash(content.body),
           now,
         });
+        await options.writeInTx?.(db, reviewId);
         const names = await db.query<{ name: string | null }>(
           "select author_display_name as name from review where id = $1",
           [reviewId],

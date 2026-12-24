@@ -329,6 +329,7 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
           alreadyReviewed: false,
         },
       ],
+      questions: [],
     });
     expect(JSON.stringify(view)).not.toContain(tenantId);
     expect(JSON.stringify(view)).not.toContain("@example.com");
@@ -414,6 +415,18 @@ describe("branded request email, hosted review page and unsubscribe page", () =>
           title: "Plain",
           imageUrl: null,
           alreadyReviewed: true,
+        },
+      ],
+      questions: [
+        {
+          attributeKey: "fit",
+          kind: "single_choice",
+          label: HOSTILE,
+          helpText: `<b>${HOSTILE}</b>`,
+          required: true,
+          sortOrder: 0,
+          options: [HOSTILE, "Plain"],
+          forProductIds: [`p"1`],
         },
       ],
     };

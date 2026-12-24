@@ -672,7 +672,7 @@ export function createReviewsAppHandler(
     if (
       path.startsWith("/v1/collect/") ||
       path.startsWith("/v1/unsubscribe/") ||
-      (request.method === "POST" && /^\/v1\/[^/]+\/reviews$/.test(path))
+      (request.method === "POST" && /^\/v1\/(?!admin\/)[^/]+\/reviews(?:\/[^/]+\/media)?$/.test(path))
     ) {
       return collection(request);
     }

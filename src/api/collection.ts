@@ -20,7 +20,11 @@ import {
   type AllowedVideoMime,
 } from "../domain/media-upload.ts";
 import { isRecord } from "../domain/policy.ts";
-import type { CollectionFormView, CollectionService } from "../service/collection.ts";
+import type {
+  CollectionFormQuestion,
+  CollectionFormView,
+  CollectionService,
+} from "../service/collection.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
 import type { RequestService } from "../service/requests.ts";
 import { decodePathSegment } from "./admin-moderation.ts";
@@ -149,6 +153,16 @@ ${STAR_FILL_RULES}{color:var(--star)}
 .field input[type=text]:focus,.field textarea:focus{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:0}
 .field textarea{min-height:140px;resize:vertical}
 .count{display:block;margin-top:4px;color:var(--muted);font-size:13px;text-align:right}
+.cq .hint{margin:0 0 8px}
+.scale{display:flex;gap:6px}
+.scale label{flex:1;min-width:44px;padding:10px 0;border:1.5px solid var(--line);border-radius:10px;background:#FFFFFF;text-align:center;font-weight:600;cursor:pointer}
+.scale input:checked+label{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.scale input:focus-visible+label{outline:3px solid var(--accent);outline-offset:2px}
+.scale-ends{display:flex;justify-content:space-between;gap:8px;margin-top:4px;color:var(--muted);font-size:13px}
+.choices{display:grid;gap:8px}
+.choice{display:flex;align-items:center;gap:10px;min-height:44px;padding:8px 12px;border:1.5px solid var(--line);border-radius:10px;background:#FFFFFF;cursor:pointer;overflow-wrap:anywhere}
+.choice input{flex:none;width:20px;height:20px;margin:0;accent-color:var(--accent)}
+.choice input:disabled+span{color:var(--muted)}
 .drop{padding:20px 16px;border:2px dashed var(--line);border-radius:12px;background:#FAFAF9;color:var(--body);text-align:center}
 .drop[data-over="1"]{border-color:var(--accent);background:#FFFFFF}
 .drop p{margin:0}
@@ -228,8 +242,15 @@ const FORM_SCRIPT = `(function () {
     410: "This review link has expired.",
     429: "You have sent this review several times today. Please try again tomorrow.",
     0: "We could not reach the server. Check your connection and try again.",
+    answers: "Please check your answers to the questions.",
     other: "We could not send your review. Please try again."
   };
+  var ANSWER_ERRORS = {
+    required_answer_missing: "Please answer this question.",
+    too_many_selections: "Choose fewer options.",
+    other: "Please check this answer."
+  };
+  var questions = Array.prototype.slice.call(form.querySelectorAll(".cq"));
   var UPLOAD_ERRORS = {
     400: "This file could not be read.",
     402: "This store does not accept videos.",
@@ -341,6 +362,75 @@ const FORM_SCRIPT = `(function () {
   window.addEventListener("drop", function (e) { e.preventDefault(); });
 
   function selectedProduct() { return checked(products) || products[0] || null; }
+
+  function inputsOf(q) { return q.querySelectorAll("input"); }
+  function setAnswerError(q, text) {
+    var el = byId(q.id + "-error");
+    el.textContent = text;
+    el.hidden = !text;
+  }
+  function showQuestions() {
+    var product = selectedProduct();
+    questions.forEach(function (q) {
+      q.hidden = !product || JSON.parse(q.dataset.products).indexOf(product.value) < 0;
+    });
+  }
+  function limitChoices(q) {
+    var max = Number(q.dataset.max);
+    if (!max) return;
+    var boxes = inputsOf(q);
+    var n = 0;
+    each(boxes, function (b) { if (b.checked) n++; });
+    each(boxes, function (b) { b.disabled = !b.checked && n >= max; });
+  }
+  questions.forEach(function (q) {
+    q.addEventListener("change", function () {
+      setAnswerError(q, "");
+      limitChoices(q);
+    });
+  });
+  products.forEach(function (p) { p.addEventListener("change", showQuestions); });
+  function answerOf(q) {
+    var picked = [];
+    each(inputsOf(q), function (i) { if (i.checked) picked.push(i.value); });
+    if (!picked.length) return undefined;
+    if (q.dataset.kind === "multi_choice") return picked;
+    if (q.dataset.kind === "scale_1_5") return Number(picked[0]);
+    return picked[0];
+  }
+  function collectAnswers() {
+    var answers = {};
+    var missing = null;
+    questions.forEach(function (q) {
+      setAnswerError(q, "");
+      if (q.hidden) return;
+      var answer = answerOf(q);
+      if (answer !== undefined) answers[q.dataset.key] = answer;
+      else if (q.dataset.required === "1") {
+        setAnswerError(q, ANSWER_ERRORS.required_answer_missing);
+        missing = missing || q;
+      }
+    });
+    return { answers: answers, missing: missing };
+  }
+  function showAnswerIssues(issues) {
+    var first = null;
+    (issues || []).forEach(function (issue) {
+      var q = questions.filter(function (x) { return !x.hidden && x.dataset.key === issue.attributeKey; })[0];
+      if (!q) return;
+      setAnswerError(q, ANSWER_ERRORS[issue.code] || ANSWER_ERRORS.other);
+      first = first || q;
+    });
+    return first;
+  }
+  function focusQuestion(q) { var i = inputsOf(q)[0]; if (i) i.focus(); }
+  function resetQuestions() {
+    questions.forEach(function (q) {
+      each(inputsOf(q), function (i) { i.checked = false; i.disabled = false; });
+      setAnswerError(q, "");
+    });
+    showQuestions();
+  }
   function nextUnreviewed(from) {
     var start = products.indexOf(from);
     for (var i = 1; i <= products.length; i++) {
@@ -428,7 +518,9 @@ const FORM_SCRIPT = `(function () {
     if (!product) return say(SUBMIT_ERRORS.other, "error");
     if (!n) { say("Choose a star rating.", "error"); ratings[0].focus(); return; }
     if (!body.value.trim()) { say("Write a few words about this item.", "error"); body.focus(); return; }
-    var payload = { productId: product.value, rating: n, title: headline.value.trim() || null, body: body.value };
+    var collected = collectAnswers();
+    if (collected.missing) { say(SUBMIT_ERRORS.answers, "error"); focusQuestion(collected.missing); return; }
+    var payload = { productId: product.value, rating: n, title: headline.value.trim() || null, body: body.value, customAnswers: collected.answers };
     if (displayName.value.trim()) payload.authorDisplayName = displayName.value.trim();
     busy = true;
     submitBtn.disabled = true;
@@ -440,6 +532,12 @@ const FORM_SCRIPT = `(function () {
       body: JSON.stringify(payload)
     }).then(function (res) {
       return res.json().catch(function () { return {}; }).then(function (data) {
+        if (data.error === "invalid_custom_answers") {
+          var first = showAnswerIssues(data.issues);
+          say(SUBMIT_ERRORS.answers, "error");
+          if (first) focusQuestion(first);
+          return;
+        }
         if (!res.ok || typeof data.reviewId !== "string") {
           say(SUBMIT_ERRORS[res.status] || SUBMIT_ERRORS.other, "error");
           return;
@@ -461,6 +559,7 @@ const FORM_SCRIPT = `(function () {
     var next = nextUnreviewed(selectedProduct());
     if (!next) return;
     next.checked = true;
+    resetQuestions();
     each(ratings, function (r) { r.checked = false; });
     showStars(0);
     headline.value = "";
@@ -497,6 +596,7 @@ const PREVIEW_FORM_VIEW: Omit<CollectionFormView, "orderId"> = {
     lineItemId: item.productId,
     alreadyReviewed: false,
   })),
+  questions: [],
 };
 
 /** `?productId=` when it names an item, else the first unreviewed item, else the first. */
@@ -519,6 +619,51 @@ function pickRating(raw: string | null): number | null {
 
 function megabytes(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
+/** Inputs for one question. Attribute keys match `[a-z0-9_-]`, so they are safe in ids. */
+function questionInputs(q: CollectionFormQuestion, id: string): string {
+  const name = escapeHtml(id);
+  if (q.kind === "scale_1_5") {
+    const ends: Record<number, string> = { 1: q.lowLabel, 3: q.midLabel, 5: q.highLabel };
+    const steps = [1, 2, 3, 4, 5]
+      .map((n) => {
+        const spoken = ends[n] ? `${n}, ${escapeHtml(ends[n])}` : String(n);
+        return `<input class="vh" type="radio" id="${name}-${n}" name="${name}" value="${n}"><label for="${name}-${n}"><span aria-hidden="true">${n}</span><span class="vh">${spoken}</span></label>`;
+      })
+      .join("");
+    return `<div class="scale">${steps}</div><div class="scale-ends" aria-hidden="true"><span>${escapeHtml(q.lowLabel)}</span><span>${escapeHtml(q.midLabel)}</span><span>${escapeHtml(q.highLabel)}</span></div>`;
+  }
+  const type = q.kind === "multi_choice" ? "checkbox" : "radio";
+  const options = q.options
+    .map(
+      (option) =>
+        `<label class="choice"><input type="${type}" name="${name}" value="${escapeHtml(option)}"><span>${escapeHtml(option)}</span></label>`,
+    )
+    .join("");
+  return `<div class="choices">${options}</div>`;
+}
+
+/**
+ * One fieldset per question, hidden unless it is asked on `selected`. The script shows the ones
+ * asked on whichever item is picked and reads answers only from the shown ones.
+ */
+function renderQuestion(q: CollectionFormQuestion, selected: string | undefined): string {
+  const id = `cq-${q.attributeKey}`;
+  const max = q.kind === "multi_choice" ? q.maxSelections : 0;
+  const notes = [
+    q.helpText ? `<p class="hint" id="${id}-help">${escapeHtml(q.helpText)}</p>` : "",
+    max ? `<p class="hint" id="${id}-max">Choose up to ${max}.</p>` : "",
+  ].join("");
+  const describedBy = [q.helpText ? `${id}-help` : "", max ? `${id}-max` : "", `${id}-error`]
+    .filter(Boolean)
+    .join(" ");
+  const shown = selected !== undefined && q.forProductIds.includes(selected);
+  return `<fieldset class="cq" id="${id}" data-key="${escapeHtml(q.attributeKey)}" data-kind="${q.kind}" data-required="${q.required ? "1" : "0"}" data-max="${max}" data-products="${escapeHtml(JSON.stringify(q.forProductIds))}" aria-describedby="${describedBy}"${shown ? "" : " hidden"}>
+<legend>${escapeHtml(q.label)}${q.required ? "" : ` <span class="opt">(optional)</span>`}</legend>
+${notes}${questionInputs(q, id)}
+<p class="err" id="${id}-error" role="alert" hidden></p>
+</fieldset>`;
 }
 
 function renderHostedForm({ view, endpoints, query }: HostedFormPage): HtmlPage {
@@ -613,6 +758,7 @@ ${productCards}
 <textarea id="body" name="body" maxlength="5000" rows="6" required aria-describedby="body-count" placeholder="What did you like or dislike? How did you use it?"></textarea>
 <span class="count" id="body-count">0 / 5000</span>
 </div>
+${view.questions.map((q) => renderQuestion(q, selected)).join("\n")}
 <div class="field">
 <span class="label" id="media-label">${view.allowVideo ? "Photos or video" : "Photos"} <span class="opt">(optional)</span></span>
 <div class="drop" id="drop">
@@ -733,6 +879,9 @@ function mapError(error: unknown): Response {
     if (error.code === "command_conflict") return respond(429, { error: "rate_limited" });
     if (error.code === "invalid_content") {
       const detail = isRecord(error.detail) ? error.detail : undefined;
+      if (detail?.reason === "invalid_custom_answers") {
+        return respond(400, { error: "invalid_custom_answers", issues: detail.issues });
+      }
       if (detail?.reason === "unsupported_media_type") {
         return respond(415, { error: "unsupported_media_type" });
       }
@@ -746,11 +895,9 @@ function mapError(error: unknown): Response {
   return respond(500, { error: "internal_error" });
 }
 
-/**
- * Reads at most `limit` bytes from the request body stream, cancelling the stream as soon as the
- * running total exceeds it. Returns `null` when the body is over the limit.
- */
-const MEDIA_UPLOAD_PATH = /^\/v1\/collect\/[^/]+\/(?:reviews\/[^/]+\/)?media\/?$/;
+/** Collection-link uploads, and on-site uploads at `/v1/:publicKey/reviews/:reviewId/media`. */
+const MEDIA_UPLOAD_PATH =
+  /^\/v1\/(?:collect\/[^/]+\/(?:reviews\/[^/]+\/)?|(?!admin\/|collect\/)[^/]+\/reviews\/[^/]+\/)media\/?$/;
 const MEDIA_SNIFF_BYTES = 4096;
 
 export function isMediaUploadPath(pathname: string): boolean {
@@ -827,6 +974,65 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
   }
 }
 
+/** `customAnswers` when it is absent or an object; a 400 response otherwise. */
+function readCustomAnswers(
+  body: Record<string, unknown>,
+): { readonly customAnswers?: Record<string, unknown> } | Response {
+  if (body.customAnswers === undefined) return {};
+  if (isRecord(body.customAnswers)) return { customAnswers: body.customAnswers };
+  return respond(400, {
+    error: "invalid_custom_answers",
+    issues: [{ attributeKey: "*", code: "invalid_value_type" }],
+  });
+}
+
+type UploadKind = "image" | "video" | "any";
+
+/**
+ * Streams one photo or video into `upload` after `preflight` admits it, refusing an oversized or
+ * refused upload before buffering the rest of the body. Answers 201 with what `upload` returns.
+ */
+async function receiveMedia(
+  request: Request,
+  canUploadVideo: CollectionHandlerDeps["canUploadVideo"],
+  preflight: (kind: UploadKind) => Promise<{ readonly tenantId: string }>,
+  upload: (bytes: Uint8Array) => Promise<unknown>,
+): Promise<Response> {
+  const contentType =
+    request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
+  const declaredVideo = contentType.startsWith("video/");
+  const sniffs = contentType === "" || contentType === "application/octet-stream";
+  // Refuse forged links, foreign or published reviews, and full quotas before reading any body bytes.
+  const { tenantId } = await preflight(declaredVideo ? "video" : sniffs ? "any" : "image");
+  const videoRefused = async () =>
+    canUploadVideo !== undefined && !(await canUploadVideo(tenantId));
+  const upgradeRequired = () =>
+    respond(402, { error: "plan_upgrade_required", capability: "videoReviews" });
+  if (declaredVideo && (await videoRefused())) return upgradeRequired();
+
+  const body: PartialBody = { reader: request.body?.getReader(), chunks: [], total: 0 };
+  const refuse = async (response: Response) => {
+    await body.reader?.cancel().catch(() => {});
+    return response;
+  };
+  let isVideo = declaredVideo;
+  if (sniffs) {
+    isVideo = (await sniffMediaKind(body)) === "video";
+    if (isVideo && (await videoRefused())) return refuse(upgradeRequired());
+    await preflight(isVideo ? "video" : "image").catch(async (error: unknown) => {
+      await body.reader?.cancel().catch(() => {});
+      throw error;
+    });
+  }
+  const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+  if (Number(request.headers.get("content-length") ?? "") > maxBytes) {
+    return refuse(respond(413, { error: "file_too_large" }));
+  }
+  await readUntil(body, maxBytes + 1);
+  if (body.total > maxBytes) return refuse(respond(413, { error: "file_too_large" }));
+  return respond(201, await upload(joinChunks(body)));
+}
+
 /**
  * Web-standard HTTP handler for:
  *   GET  /v1/collect/:token          (hosted review page for browsers, JSON form context otherwise)
@@ -835,6 +1041,7 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
  *   POST /v1/collect/:token/reviews/:reviewId/media  (EXIF-stripped JPEG/PNG/WebP photo upload)
  *   POST /v1/collect/:token/media?reviewId=...       (legacy form of the same upload)
  *   POST /v1/:publicKey/reviews      (public on-site review form with IP+shop rate limit & honeypot)
+ *   POST /v1/:publicKey/reviews/:reviewId/media  (on-site upload; `x-upload-token` from the submit)
  *   GET  /v1/unsubscribe/:token      (confirmation page; never unsubscribes)
  *   POST /v1/unsubscribe/:token      (RFC 8058 one-click unsubscribe)
  */
@@ -923,6 +1130,8 @@ export function createCollectionHandler(
         ) {
           return respond(400, { error: "invalid_content" });
         }
+        const answers = readCustomAnswers(body);
+        if (answers instanceof Response) return answers;
         const res = await deps.collection.submitByToken(token, {
           productId: body.productId,
           rating: body.rating,
@@ -931,6 +1140,7 @@ export function createCollectionHandler(
           ...(typeof body.authorDisplayName === "string"
             ? { authorDisplayName: body.authorDisplayName }
             : {}),
+          ...answers,
         });
         return respond(res.created ? 201 : 200, res);
       }
@@ -1003,47 +1213,60 @@ export function createCollectionHandler(
           if (!rate.allowed) return rateLimitedResponse(rate.retryAfterSec);
         }
         if (!isUuid(reviewId)) return respond(400, { error: "invalid_content" });
-        const contentType =
-          request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
-        const declaredVideo = contentType.startsWith("video/");
-        const sniffs = contentType === "" || contentType === "application/octet-stream";
-        // Refuse forged links, foreign or published reviews, and full quotas before reading any body bytes.
-        const { tenantId } = await deps.collection.preflightMediaUpload(
-          token,
-          reviewId,
-          declaredVideo ? "video" : sniffs ? "any" : "image",
+        return await receiveMedia(
+          request,
+          deps.canUploadVideo,
+          (kind) => deps.collection.preflightMediaUpload(token, reviewId, kind),
+          (bytes) => deps.collection.uploadMediaByToken(token, reviewId, bytes),
         );
-        const videoRefused = async () =>
-          deps.canUploadVideo !== undefined && !(await deps.canUploadVideo(tenantId));
-        const upgradeRequired = () =>
-          respond(402, { error: "plan_upgrade_required", capability: "videoReviews" });
-        if (declaredVideo && (await videoRefused())) return upgradeRequired();
+      }
 
-        const body: PartialBody = { reader: request.body?.getReader(), chunks: [], total: 0 };
-        const refuse = async (response: Response) => {
-          await body.reader?.cancel().catch(() => {});
-          return response;
-        };
-        let isVideo = declaredVideo;
-        if (sniffs) {
-          isVideo = (await sniffMediaKind(body)) === "video";
-          if (isVideo && (await videoRefused())) return refuse(upgradeRequired());
-          await deps.collection
-            .preflightMediaUpload(token, reviewId, isVideo ? "video" : "image")
-            .catch(async (error: unknown) => {
-              await body.reader?.cancel().catch(() => {});
-              throw error;
-            });
+      // POST /v1/:publicKey/reviews/:reviewId/media (on-site upload with the submit's upload token)
+      if (
+        request.method === "POST" &&
+        parts.length === 5 &&
+        parts[0] === "v1" &&
+        parts[1] !== "collect" &&
+        parts[2] === "reviews" &&
+        parts[4] === "media"
+      ) {
+        const uploadToken = request.headers.get("x-upload-token") ?? "";
+        if (!uploadToken) return respond(401, { error: "invalid_token" });
+        const publicKey = pathSegment(parts[1]);
+        const reviewId = pathSegment(parts[3]);
+        if (!isPublicKeySyntax(publicKey)) return respond(404, { error: "not_found" });
+        const contentType = request.headers.get("content-type")?.trim().toLowerCase() ?? "";
+        if (!contentType.startsWith("image/") && !contentType.startsWith("video/")) {
+          return respond(415, { error: "unsupported_media_type" });
         }
-        const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
-        if (Number(request.headers.get("content-length") ?? "") > maxBytes) {
-          return refuse(respond(413, { error: "file_too_large" }));
+        if (allowMediaUpload) {
+          const tokenKey = createHash("sha256").update(uploadToken).digest("base64url");
+          const rate = await allowMediaUpload([clientIpFromRequest(request), tokenKey]);
+          if (!rate.allowed) return rateLimitedResponse(rate.retryAfterSec);
         }
-        await readUntil(body, maxBytes + 1);
-        if (body.total > maxBytes) return refuse(respond(413, { error: "file_too_large" }));
-        const bytes = joinChunks(body);
-        const saved = await deps.collection.uploadMediaByToken(token, reviewId, bytes);
-        return respond(201, saved);
+        try {
+          return await receiveMedia(
+            request,
+            deps.canUploadVideo,
+            (kind) =>
+              deps.collection.preflightOnsiteMediaUpload(publicKey, uploadToken, reviewId, kind),
+            async (bytes) => {
+              const saved = await deps.collection.uploadOnsiteMedia(
+                publicKey,
+                uploadToken,
+                reviewId,
+                bytes,
+              );
+              return { mediaId: saved.mediaId, status: "pending" };
+            },
+          );
+        } catch (error) {
+          // A rejected or unpublished review, or a tenant that went inactive, takes no media.
+          if (error instanceof ReviewError && error.code === "illegal_transition") {
+            return respond(404, { error: "not_found" });
+          }
+          throw error;
+        }
       }
 
       // GET|POST /v1/unsubscribe/one-click?token=... or /v1/unsubscribe/:token (RFC 8058 one-click)
@@ -1102,6 +1325,8 @@ export function createCollectionHandler(
         ) {
           return respond(400, { error: "invalid_content" });
         }
+        const answers = readCustomAnswers(body);
+        if (answers instanceof Response) return answers;
 
         const created = await deps.collection.submitOnsite(publicKey, {
           productId: body.productId,
@@ -1112,6 +1337,7 @@ export function createCollectionHandler(
             ? { authorDisplayName: body.authorDisplayName }
             : {}),
           ...(typeof body.email === "string" ? { email: body.email } : {}),
+          ...answers,
         });
         return respond(201, created);
       }
