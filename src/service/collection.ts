@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
-import { requireCapability, type TenantEntitlements } from "../domain/billing.ts";
+import { allowsCapability, requireCapability, type TenantEntitlements } from "../domain/billing.ts";
 import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
 import type { Clock } from "../domain/deadline.ts";
+import {
+  resolveEmailTemplate,
+  safeHttpsUrl,
+  type EmailAccentColor,
+} from "../domain/email-template.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import {
@@ -14,12 +19,16 @@ import {
   type AllowedMediaMime,
 } from "../domain/media-upload.ts";
 import { requestTransition } from "../domain/request.ts";
+import { DEFAULT_REQUEST_POLICY } from "../domain/reviews-profile.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { isPgError, withTenantTransaction, type Db } from "../store/db.ts";
+import { getProgram } from "../store/incentives.ts";
+import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import {
   countMediaForReview,
   findRequestById,
   findReviewByOrderAndProduct,
+  findReviewsByOrderAndProducts,
   incrementCollectionSubmitRate,
   insertSanitizedMedia,
   readRequestOrder,
@@ -33,14 +42,29 @@ import type { VideoProcessingService } from "./video-processing.ts";
 
 const MAX_SUBMITS_PER_LINK_PRODUCT_DAY = 3;
 
+export interface CollectionFormItem {
+  readonly lineItemId: string;
+  readonly productId: string;
+  readonly title: string;
+  /** `https:` only; anything else is null. */
+  readonly imageUrl: string | null;
+  /** A non-erased review already exists for this order and product. Submitting revises it. */
+  readonly alreadyReviewed: boolean;
+}
+
+/** What the hosted form shows. Holds no tenant id, customer data or email. */
 export interface CollectionFormView {
   readonly orderId: string;
-  readonly items: readonly {
-    readonly lineItemId: string;
-    readonly productId: string;
-    readonly title: string;
-    readonly imageUrl: string | null;
-  }[];
+  /** The request policy's sender name. */
+  readonly storeName: string | null;
+  readonly accentColor: EmailAccentColor;
+  readonly logoUrl: string | null;
+  /** The enabled incentive program's FTC disclosure, or null when no reward is offered. */
+  readonly incentiveDisclosure: string | null;
+  /** The reward needs a photo or video. False whenever no reward is offered. */
+  readonly incentiveRequiresMedia: boolean;
+  readonly allowVideo: boolean;
+  readonly items: readonly CollectionFormItem[];
 }
 
 export interface CollectionSubmitInput {
@@ -254,19 +278,49 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     },
 
     async loadFormByToken(token) {
-      const claims = verifyToken(token);
-      return withTenantTransaction(pool, claims.tenantId, async (db) => {
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
-        return {
-          orderId: order.orderId,
-          items: order.items.map((item: OrderLineItemMeta) => ({
-            lineItemId: item.lineItemId,
-            productId: item.productId,
-            title: item.title,
-            imageUrl: item.imageUrl,
-          })),
-        };
-      });
+      const { tenantId, orderId } = verifyToken(token);
+      const { order, policy, program, reviewed } = await withTenantTransaction(
+        pool,
+        tenantId,
+        async (db) => {
+          const live = await readLiveOrder(db, tenantId, orderId);
+          return {
+            order: live,
+            policy:
+              (await activeRequestPolicy(db, tenantId))?.config ??
+              (await activeProfileRevision(db, tenantId))?.profile.requestPolicy ??
+              DEFAULT_REQUEST_POLICY,
+            program: await getProgram(db, tenantId),
+            reviewed: await findReviewsByOrderAndProducts(
+              db,
+              tenantId,
+              orderId,
+              live.items.map((item) => item.productId),
+            ),
+          };
+        },
+      );
+      // Outside the transaction: the resolver may take its own pool connection.
+      const entitlements = await getEntitlements?.(tenantId);
+      const incentive =
+        program?.enabled && allowsCapability(entitlements, "incentiveCoupons") ? program : null;
+      const template = resolveEmailTemplate(policy.emailTemplate);
+      return {
+        orderId: order.orderId,
+        storeName: policy.senderName,
+        accentColor: template.accentColor,
+        logoUrl: template.logoUrl,
+        incentiveDisclosure: incentive?.disclosureText ?? null,
+        incentiveRequiresMedia: incentive?.requireMedia ?? false,
+        allowVideo: allowsCapability(entitlements, "videoReviews"),
+        items: order.items.map((item: OrderLineItemMeta) => ({
+          lineItemId: item.lineItemId,
+          productId: item.productId,
+          title: item.title,
+          imageUrl: safeHttpsUrl(item.imageUrl),
+          alreadyReviewed: reviewed.has(item.productId),
+        })),
+      };
     },
 
     async submitByToken(token, input) {

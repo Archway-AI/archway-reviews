@@ -2,9 +2,25 @@ import { createHash } from "node:crypto";
 import { allowsCapability, type GetEntitlements } from "../domain/billing.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { hasControlChars } from "../domain/content.ts";
-import { MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, detectMediaKind } from "../domain/media-upload.ts";
+import {
+  DEFAULT_EMAIL_TEMPLATE,
+  PREVIEW_COLLECT_PATH,
+  SAMPLE_EMAIL_ITEMS,
+  contrastText,
+  escapeHtml,
+  isEmailAccentColor,
+} from "../domain/email-template.ts";
+import {
+  MAX_IMAGE_BYTES,
+  MAX_IMAGES_PER_REVIEW,
+  MAX_VIDEO_BYTES,
+  MAX_VIDEOS_PER_REVIEW,
+  detectMediaKind,
+  type AllowedImageMime,
+  type AllowedVideoMime,
+} from "../domain/media-upload.ts";
 import { isRecord } from "../domain/policy.ts";
-import type { CollectionService } from "../service/collection.ts";
+import type { CollectionFormView, CollectionService } from "../service/collection.ts";
 import type { QaAndAiService } from "../service/qa-and-ai.ts";
 import type { RequestService } from "../service/requests.ts";
 import { decodePathSegment } from "./admin-moderation.ts";
@@ -54,112 +70,646 @@ function respond(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: NO_REFERRER_HEADERS });
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+const HTML_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+} as const;
+
+interface HtmlPage {
+  readonly html: string;
+  readonly csp: string;
 }
 
+function htmlResponse(status: number, page: HtmlPage): Response {
+  return new Response(page.html, {
+    status,
+    headers: { ...HTML_HEADERS, "content-security-policy": page.csp },
+  });
+}
+
+/** A browser navigation or form post, not an API caller asking for JSON. */
+function wantsHtml(request: Request): boolean {
+  const accept = request.headers.get("accept") ?? "";
+  return /\btext\/html\b/i.test(accept) && !/^\s*application\/json\b/i.test(accept);
+}
+
+function cspHash(source: string): string {
+  return `'sha256-${createHash("sha256").update(source, "utf8").digest("base64")}'`;
+}
+
+const IMAGE_TYPES: readonly AllowedImageMime[] = ["image/jpeg", "image/png", "image/webp"];
+const VIDEO_TYPES: readonly AllowedVideoMime[] = ["video/mp4", "video/webm", "video/quicktime"];
+const RATING_WORDS = ["Poor", "Fair", "Okay", "Good", "Excellent"] as const;
+const PAGE_FONT = `-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif`;
+
+/** Fills stars 1..n for the value the script writes to `data-show` (hover, else the checked one). */
+const STAR_FILL_RULES = RATING_WORDS.map(
+  (_, i) => `.stars[data-show="${i + 1}"] .star-row label:nth-of-type(-n+${i + 1})`,
+).join(",");
+
+/** Static. Each response prepends a `:root` rule with the merchant accent, then hashes the whole. */
 const FORM_STYLE = `
-    body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:2rem auto;padding:0 1rem;color:#111827;background:#ffffff}
-    label{display:block;font-weight:600;margin-top:1rem;margin-bottom:.25rem}
-    input,select,textarea,button{width:100%;box-sizing:border-box;padding:.6rem .75rem;border:1px solid #d1d5db;border-radius:6px;font:inherit}
-    button{margin-top:1.25rem;background:#111827;color:#ffffff;border:none;cursor:pointer;font-weight:600}
-    .status{margin-top:1rem;font-size:.95rem}
-  `;
+*,*::before,*::after{box-sizing:border-box}
+[hidden]{display:none!important}
+:root{--ink:#1C1917;--body:#44403C;--muted:#78716C;--line:#E7E5E4;--canvas:#F5F5F4;--star:#F59E0B;--star-off:#D6D3D1;--danger:#B91C1C;--ok:#15803D;color-scheme:light}
+body{margin:0;background:var(--canvas);color:var(--ink);font:16px/1.5 ${PAGE_FONT};-webkit-text-size-adjust:100%}
+.wrap{max-width:560px;margin:0 auto;padding:16px 16px 48px}
+.brand{display:flex;align-items:center;min-height:48px;padding:4px 0 16px}
+.brand img{display:block;height:40px;width:auto;max-width:200px;object-fit:contain}
+.brand span{font-size:18px;font-weight:600}
+.panel{background:#FFFFFF;border:1px solid var(--line);border-radius:16px;padding:20px}
+h1,h2{font-size:24px;line-height:1.25;margin:0 0 4px}
+.lede{margin:0 0 20px;color:var(--body)}
+.banner{margin:0 0 16px;padding:10px 14px;border:1px solid #FCD34D;border-radius:10px;background:#FEF3C7;color:#78350F;font-size:14px;font-weight:600}
+fieldset{min-width:0;margin:0 0 20px;padding:0;border:0}
+legend,.label{display:block;margin:0 0 8px;padding:0;font-weight:600}
+.opt{font-weight:400;color:var(--muted)}
+.vh{position:absolute!important;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.products{display:grid;gap:8px}
+.product{display:block;cursor:pointer}
+.pbox{display:flex;align-items:center;gap:12px;padding:10px;border:1.5px solid var(--line);border-radius:12px;background:#FFFFFF}
+.product input:checked+.pbox{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.product input:focus-visible+.pbox{outline:3px solid var(--accent);outline-offset:2px}
+.thumb{flex:none;width:56px;height:56px;border-radius:8px;object-fit:cover;background:var(--canvas)}
+.thumb-empty{display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:20px;font-weight:600}
+.ptitle{flex:1;min-width:0;font-weight:600;overflow-wrap:anywhere}
+.done{flex:none;color:var(--ok);font-size:13px;font-weight:600;white-space:nowrap}
+.star-row{display:flex;gap:2px}
+.star-row label{padding:2px 4px;color:var(--star-off);font-size:40px;line-height:1;cursor:pointer;user-select:none;-webkit-user-select:none;transition:transform .1s}
+.star-row label:hover{transform:scale(1.08)}
+.star-row input:checked+label{color:var(--star)}
+.star-row input:focus-visible+label{outline:3px solid var(--accent);outline-offset:2px;border-radius:6px}
+${STAR_FILL_RULES}{color:var(--star)}
+.caption{min-height:1.5em;margin:4px 0 0;color:var(--body);font-size:15px}
+.field{margin:0 0 20px}
+.field input[type=text],.field textarea{display:block;width:100%;padding:12px 14px;border:1.5px solid var(--line);border-radius:10px;background:#FFFFFF;color:inherit;font:inherit}
+.field input[type=text]:focus,.field textarea:focus{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:0}
+.field textarea{min-height:140px;resize:vertical}
+.count{display:block;margin-top:4px;color:var(--muted);font-size:13px;text-align:right}
+.drop{padding:20px 16px;border:2px dashed var(--line);border-radius:12px;background:#FAFAF9;color:var(--body);text-align:center}
+.drop[data-over="1"]{border-color:var(--accent);background:#FFFFFF}
+.drop p{margin:0}
+.pick{display:inline-block;margin-top:10px;padding:10px 18px;border:1.5px solid var(--accent);border-radius:999px;background:#FFFFFF;color:var(--ink);font-weight:600;cursor:pointer}
+#media-input:focus-visible+.pick{outline:3px solid var(--accent);outline-offset:2px}
+.hint{margin:8px 0 0;color:var(--muted);font-size:13px}
+.err{margin:8px 0 0;color:var(--danger);font-size:14px}
+.media-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px;margin:12px 0 0;padding:0;list-style:none}
+.media-list:empty{display:none}
+.media-list li{position:relative;aspect-ratio:1;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--canvas)}
+.media-list img,.media-list video{display:block;width:100%;height:100%;object-fit:cover}
+.rm{position:absolute;top:4px;right:4px;width:28px;height:28px;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.65);color:#FFFFFF;font-size:18px;line-height:28px;cursor:pointer}
+.rm:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
+.reward{margin:0 0 16px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:#FAFAF9;color:var(--body);font-size:14px}
+.reward strong{display:block;color:var(--ink)}
+.reward p{margin:4px 0 0}
+.submit{display:block;width:100%;padding:14px 20px;border:0;border-radius:12px;background:var(--accent);color:var(--accent-ink);font:inherit;font-size:17px;font-weight:700;cursor:pointer}
+.submit:disabled{opacity:.55;cursor:not-allowed}
+.submit:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.status{min-height:1.5em;margin:12px 0 0;font-size:15px}
+[data-tone="error"]{color:var(--danger)}
+[data-tone="ok"]{color:var(--ok)}
+.done-view{text-align:center}
+.done-view:focus{outline:none}
+.tick{width:56px;height:56px;margin:4px auto 12px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font-size:28px;line-height:56px}
+.uploads{margin:16px 0;padding:0;list-style:none;text-align:left}
+.uploads li{display:grid;gap:4px;padding:8px 0;border-top:1px solid var(--line);font-size:14px;overflow-wrap:anywhere}
+.uploads progress{width:100%;height:8px;accent-color:var(--accent)}
+.note{margin:12px 0 0;color:var(--body);font-size:14px}
+.done-view .submit{margin-top:20px}
+@media (min-width:600px){.wrap{padding-top:32px}.panel{padding:28px}}
+@media (prefers-reduced-motion:reduce){.star-row label{transition:none}}
+`;
 
-const FORM_SCRIPT = `
-    document.getElementById("review-form").addEventListener("submit", async function (e) {
-      e.preventDefault();
-      var form = e.currentTarget;
-      var status = document.getElementById("status");
-      status.textContent = "Submitting…";
-      var payload = {
-        productId: form.productId.value,
-        rating: Number(form.rating.value),
-        title: form.title.value.trim() || null,
-        body: form.body.value,
-        authorDisplayName: form.authorDisplayName.value.trim() || undefined
-      };
-      try {
-        var res = await fetch(form.dataset.submitUrl, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        status.textContent = res.ok ? "Thank you! Your review has been submitted." : "Could not submit review. Please check your details and try again.";
-      } catch (_err) {
-        status.textContent = "Network error submitting review. Please try again.";
-      }
+/**
+ * Static, so its hash is fixed. Per-page values come from `data-` attributes only. Sends the review,
+ * then uploads each picked file in order; a failed upload never hides that the review was sent.
+ */
+const FORM_SCRIPT = `(function () {
+  "use strict";
+  var form = document.getElementById("review-form");
+  if (!form) return;
+  function byId(id) { return document.getElementById(id); }
+  function each(list, fn) { Array.prototype.forEach.call(list, fn); }
+  var cfg = form.dataset;
+  var stars = byId("stars");
+  var caption = byId("rating-caption");
+  var starLabels = stars.querySelectorAll("label");
+  var ratings = form.querySelectorAll('input[name="rating"]');
+  var products = Array.prototype.slice.call(form.querySelectorAll('input[name="productId"]'));
+  var headline = byId("headline");
+  var body = byId("body");
+  var count = byId("body-count");
+  var displayName = byId("display-name");
+  var status = byId("status");
+  var submitBtn = byId("submit-btn");
+  var fileInput = byId("media-input");
+  var drop = byId("drop");
+  var mediaList = byId("media-list");
+  var mediaError = byId("media-error");
+  var formView = byId("form-view");
+  var doneView = byId("done-view");
+  var uploads = byId("uploads");
+  var nextBtn = byId("next-btn");
+  var nextTitle = byId("next-title");
+  var allDone = byId("all-done");
+  var rewardMediaNote = byId("reward-media-note");
+  var accepted = fileInput.accept.split(",");
+  var limits = {
+    image: { count: Number(cfg.maxImages), bytes: Number(cfg.maxImageBytes), noun: "photo" },
+    video: { count: Number(cfg.maxVideos), bytes: Number(cfg.maxVideoBytes), noun: "video" }
+  };
+  var SUBMIT_ERRORS = {
+    400: "Please check your review: choose a rating and keep each field within its limit.",
+    401: "This review link is not valid. Please open the link in your email again.",
+    404: "This order can no longer be reviewed.",
+    410: "This review link has expired.",
+    429: "You have sent this review several times today. Please try again tomorrow.",
+    0: "We could not reach the server. Check your connection and try again.",
+    other: "We could not send your review. Please try again."
+  };
+  var UPLOAD_ERRORS = {
+    400: "This file could not be read.",
+    402: "This store does not accept videos.",
+    409: "This review can no longer take photos or videos.",
+    413: "This file is too large.",
+    415: "This file type is not supported.",
+    429: "Too many uploads right now. Please wait a minute.",
+    0: "The upload stopped. Check your connection.",
+    other: "This file could not be added."
+  };
+  var picked = [];
+  var reviewed = {};
+  var busy = false;
+  products.forEach(function (p) { if (p.dataset.reviewed === "1") reviewed[p.value] = true; });
+
+  function say(text, tone) { status.textContent = text; status.dataset.tone = tone || ""; }
+  function checked(list) {
+    for (var i = 0; i < list.length; i++) if (list[i].checked) return list[i];
+    return null;
+  }
+  function rating() { var r = checked(ratings); return r ? Number(r.value) : 0; }
+  function showStars(n) {
+    stars.dataset.show = n ? String(n) : "";
+    caption.textContent = n ? starLabels[n - 1].dataset.caption : caption.dataset.empty;
+  }
+  each(ratings, function (input) {
+    input.addEventListener("change", function () { showStars(rating()); });
+  });
+  each(starLabels, function (label, i) {
+    label.addEventListener("mouseenter", function () { showStars(i + 1); });
+  });
+  byId("star-row").addEventListener("mouseleave", function () { showStars(rating()); });
+  showStars(rating());
+
+  function updateCount() { count.textContent = body.value.length + " / " + body.maxLength; }
+  body.addEventListener("input", updateCount);
+  updateCount();
+
+  function megabytes(bytes) { return Math.round(bytes / 1048576) + " MB"; }
+  function kindOf(file) {
+    if (file.type.indexOf("video/") === 0) return "video";
+    if (file.type.indexOf("image/") === 0) return "image";
+    return null;
+  }
+  function countOf(kind) {
+    return picked.filter(function (m) { return m.kind === kind; }).length;
+  }
+  function addFiles(list) {
+    var problems = [];
+    function note(text) { if (problems.indexOf(text) < 0) problems.push(text); }
+    each(list, function (file) {
+      var kind = kindOf(file);
+      var limit = kind ? limits[kind] : null;
+      if (kind === "video" && limit.count === 0) note("This store accepts photos only.");
+      else if (!limit || accepted.indexOf(file.type) < 0) note(file.name + ": this file type is not supported.");
+      else if (file.size > limit.bytes) note(file.name + " is larger than " + megabytes(limit.bytes) + ".");
+      else if (countOf(kind) >= limit.count) note("You can add up to " + limit.count + " " + limit.noun + (limit.count === 1 ? "" : "s") + ".");
+      else picked.push({ file: file, kind: kind, url: URL.createObjectURL(file) });
     });
-  `;
+    mediaError.textContent = problems.join(" ");
+    mediaError.hidden = problems.length === 0;
+    renderMedia();
+  }
+  function renderMedia() {
+    mediaList.textContent = "";
+    picked.forEach(function (m, i) {
+      var li = document.createElement("li");
+      var preview = document.createElement(m.kind === "video" ? "video" : "img");
+      preview.src = m.url;
+      if (m.kind === "video") {
+        preview.muted = true;
+        preview.playsInline = true;
+        preview.preload = "metadata";
+        preview.controls = true;
+      } else {
+        preview.alt = "";
+      }
+      var remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "rm";
+      remove.textContent = "\\u00d7";
+      remove.setAttribute("aria-label", "Remove " + m.file.name);
+      remove.addEventListener("click", function () {
+        URL.revokeObjectURL(m.url);
+        picked.splice(i, 1);
+        renderMedia();
+        fileInput.focus();
+      });
+      li.appendChild(preview);
+      li.appendChild(remove);
+      mediaList.appendChild(li);
+    });
+  }
+  fileInput.addEventListener("change", function () {
+    addFiles(fileInput.files);
+    fileInput.value = "";
+  });
+  ["dragenter", "dragover"].forEach(function (type) {
+    drop.addEventListener(type, function (e) { e.preventDefault(); drop.dataset.over = "1"; });
+  });
+  ["dragleave", "drop"].forEach(function (type) {
+    drop.addEventListener(type, function () { drop.dataset.over = ""; });
+  });
+  drop.addEventListener("drop", function (e) {
+    e.preventDefault();
+    if (e.dataTransfer) addFiles(e.dataTransfer.files);
+  });
+  window.addEventListener("dragover", function (e) { e.preventDefault(); });
+  window.addEventListener("drop", function (e) { e.preventDefault(); });
 
-const COLLECTION_FORM_CSP = [
+  function selectedProduct() { return checked(products) || products[0] || null; }
+  function nextUnreviewed(from) {
+    var start = products.indexOf(from);
+    for (var i = 1; i <= products.length; i++) {
+      var p = products[(start + i) % products.length];
+      if (!reviewed[p.value]) return p;
+    }
+    return null;
+  }
+  function markReviewed(product) {
+    reviewed[product.value] = true;
+    product.dataset.reviewed = "1";
+    var mark = product.parentNode.querySelector(".done");
+    if (mark) mark.hidden = false;
+  }
+  function showDone(product) {
+    byId("done-product").textContent = product.dataset.title;
+    var next = nextUnreviewed(product);
+    nextBtn.hidden = !next;
+    nextTitle.textContent = next ? next.dataset.title : "";
+    allDone.hidden = Boolean(next) || products.length < 2;
+    if (rewardMediaNote) rewardMediaNote.hidden = true;
+    formView.hidden = true;
+    doneView.hidden = false;
+    window.scrollTo(0, 0);
+    doneView.focus();
+  }
+  function send(reviewId, file, bar) {
+    return new Promise(function (resolve) {
+      var xhr = new XMLHttpRequest();
+      xhr.open("POST", cfg.mediaBase + "/" + encodeURIComponent(reviewId) + "/media");
+      xhr.setRequestHeader("content-type", file.type || "application/octet-stream");
+      xhr.upload.onprogress = function (e) { if (e.lengthComputable) bar.value = e.loaded / e.total; };
+      xhr.onload = function () { resolve(xhr.status); };
+      xhr.onerror = function () { resolve(0); };
+      xhr.send(file);
+    });
+  }
+  function uploadAll(reviewId) {
+    var queue = picked;
+    picked = [];
+    renderMedia();
+    uploads.textContent = "";
+    uploads.hidden = queue.length === 0;
+    var added = 0;
+    var chain = Promise.resolve();
+    queue.forEach(function (m) {
+      var li = document.createElement("li");
+      var name = document.createElement("span");
+      name.textContent = m.file.name;
+      var bar = document.createElement("progress");
+      bar.max = 1;
+      bar.value = 0;
+      var msg = document.createElement("span");
+      msg.textContent = "Waiting\\u2026";
+      li.appendChild(name);
+      li.appendChild(bar);
+      li.appendChild(msg);
+      uploads.appendChild(li);
+      chain = chain.then(function () {
+        msg.textContent = "Uploading\\u2026";
+        return send(reviewId, m.file, bar).then(function (code) {
+          URL.revokeObjectURL(m.url);
+          if (code >= 200 && code < 300) {
+            added++;
+            bar.value = 1;
+            msg.textContent = "Added";
+            msg.dataset.tone = "ok";
+          } else {
+            msg.textContent = (UPLOAD_ERRORS[code] || UPLOAD_ERRORS.other) + " Your review was still sent.";
+            msg.dataset.tone = "error";
+          }
+        });
+      });
+    });
+    return chain.then(function () {
+      if (rewardMediaNote) rewardMediaNote.hidden = !(cfg.requiresMedia === "1" && added === 0);
+    });
+  }
+
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    if (cfg.preview === "1" || busy) return;
+    var product = selectedProduct();
+    var n = rating();
+    if (!product) return say(SUBMIT_ERRORS.other, "error");
+    if (!n) { say("Choose a star rating.", "error"); ratings[0].focus(); return; }
+    if (!body.value.trim()) { say("Write a few words about this item.", "error"); body.focus(); return; }
+    var payload = { productId: product.value, rating: n, title: headline.value.trim() || null, body: body.value };
+    if (displayName.value.trim()) payload.authorDisplayName = displayName.value.trim();
+    busy = true;
+    submitBtn.disabled = true;
+    say("Sending your review\\u2026");
+    fetch(cfg.submitUrl, {
+      method: "POST",
+      credentials: "omit",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok || typeof data.reviewId !== "string") {
+          say(SUBMIT_ERRORS[res.status] || SUBMIT_ERRORS.other, "error");
+          return;
+        }
+        say("");
+        markReviewed(product);
+        showDone(product);
+        return uploadAll(data.reviewId);
+      });
+    }, function () {
+      say(SUBMIT_ERRORS[0], "error");
+    }).then(function () {
+      busy = false;
+      submitBtn.disabled = false;
+    });
+  });
+
+  nextBtn.addEventListener("click", function () {
+    var next = nextUnreviewed(selectedProduct());
+    if (!next) return;
+    next.checked = true;
+    each(ratings, function (r) { r.checked = false; });
+    showStars(0);
+    headline.value = "";
+    body.value = "";
+    updateCount();
+    mediaError.hidden = true;
+    uploads.hidden = true;
+    say("");
+    doneView.hidden = true;
+    formView.hidden = false;
+    window.scrollTo(0, 0);
+    next.focus();
+  });
+})();`;
+
+const FORM_SCRIPT_HASH = cspHash(FORM_SCRIPT);
+
+/** Null endpoints render the preview: same page, submissions off. */
+interface HostedFormPage {
+  readonly view: Omit<CollectionFormView, "orderId">;
+  readonly endpoints: { readonly submit: string; readonly mediaBase: string } | null;
+  readonly query: URLSearchParams;
+}
+
+const PREVIEW_FORM_VIEW: Omit<CollectionFormView, "orderId"> = {
+  storeName: "Your store",
+  accentColor: DEFAULT_EMAIL_TEMPLATE.accentColor,
+  logoUrl: null,
+  incentiveDisclosure: null,
+  incentiveRequiresMedia: false,
+  allowVideo: true,
+  items: SAMPLE_EMAIL_ITEMS.map((item) => ({
+    ...item,
+    lineItemId: item.productId,
+    alreadyReviewed: false,
+  })),
+};
+
+/** `?productId=` when it names an item, else the first unreviewed item, else the first. */
+function pickProductId(
+  items: CollectionFormView["items"],
+  requested: string | null,
+): string | undefined {
+  return (
+    items.find((i) => i.productId === requested) ??
+    items.find((i) => !i.alreadyReviewed) ??
+    items[0]
+  )?.productId;
+}
+
+/** `?rating=` as an integer clamped to 1..5, or null when it is not a number. */
+function pickRating(raw: string | null): number | null {
+  const n = Number.parseInt(raw ?? "", 10);
+  return Number.isNaN(n) ? null : Math.min(5, Math.max(1, n));
+}
+
+function megabytes(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
+function renderHostedForm({ view, endpoints, query }: HostedFormPage): HtmlPage {
+  const accent = isEmailAccentColor(view.accentColor)
+    ? view.accentColor
+    : DEFAULT_EMAIL_TEMPLATE.accentColor;
+  const style = `:root{--accent:${accent};--accent-ink:${contrastText(accent)}}${FORM_STYLE}`;
+  // One card per product: a review belongs to an order and a product, not a line item.
+  const items = view.items.filter(
+    (item, i, all) => all.findIndex((o) => o.productId === item.productId) === i,
+  );
+  const selected = pickProductId(items, query.get("productId"));
+  const rating = pickRating(query.get("rating"));
+  const storeName = view.storeName?.trim() || null;
+  const reward = view.incentiveDisclosure?.trim() || null;
+  const maxVideos = view.allowVideo ? MAX_VIDEOS_PER_REVIEW : 0;
+  const accept = [...IMAGE_TYPES, ...(view.allowVideo ? VIDEO_TYPES : [])].join(",");
+  const preview = endpoints === null;
+
+  const brand = view.logoUrl
+    ? `<img src="${escapeHtml(view.logoUrl)}" alt="${escapeHtml(storeName ?? "Store logo")}" height="40">`
+    : `<span>${escapeHtml(storeName ?? "Your review")}</span>`;
+
+  const productCards = items
+    .map((item) => {
+      const thumb = item.imageUrl
+        ? `<img class="thumb" src="${escapeHtml(item.imageUrl)}" alt="" width="56" height="56">`
+        : `<span class="thumb thumb-empty" aria-hidden="true">${escapeHtml([...item.title.trim()][0]?.toUpperCase() ?? "?")}</span>`;
+      return `<label class="product"><input class="vh" type="radio" name="productId" value="${escapeHtml(item.productId)}" data-title="${escapeHtml(item.title)}" data-reviewed="${item.alreadyReviewed ? "1" : "0"}"${item.productId === selected ? " checked" : ""}><span class="pbox">${thumb}<span class="ptitle">${escapeHtml(item.title)}</span><span class="done"${item.alreadyReviewed ? "" : " hidden"}>&#10003; Reviewed</span></span></label>`;
+    })
+    .join("\n");
+
+  const starInputs = RATING_WORDS.map((word, i) => {
+    const n = i + 1;
+    return `<input class="vh" type="radio" id="rating-${n}" name="rating" value="${n}"${n === rating ? " checked" : ""}><label for="rating-${n}" data-caption="${word}"><span aria-hidden="true">&#9733;</span><span class="vh">${n} star${n === 1 ? "" : "s"}, ${word}</span></label>`;
+  }).join("");
+
+  const mediaHint = `Up to ${MAX_IMAGES_PER_REVIEW} photos (JPEG, PNG or WebP, ${megabytes(MAX_IMAGE_BYTES)} each)${
+    view.allowVideo
+      ? ` and ${MAX_VIDEOS_PER_REVIEW} video${MAX_VIDEOS_PER_REVIEW === 1 ? "" : "s"} (MP4, WebM or MOV, up to ${megabytes(MAX_VIDEO_BYTES)})`
+      : ""
+  }.`;
+
+  const rewardBanner = reward
+    ? `<aside class="reward" aria-label="About our thank-you reward"><strong>About our thank-you reward</strong><p>${escapeHtml(reward)}</p>${
+        view.incentiveRequiresMedia
+          ? "<p>To get the reward, add a photo or video to your review.</p>"
+          : ""
+      }</aside>`
+    : "";
+  const rewardNotes = reward
+    ? `<p class="note">Your thank-you reward is sent after your review passes our standard checks.</p>${
+        view.incentiveRequiresMedia
+          ? `<p class="note" id="reward-media-note" data-tone="error" hidden>The reward needs a photo or video, and none was added to this review.</p>`
+          : ""
+      }`
+    : "";
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>${escapeHtml(storeName ? `Review your order from ${storeName}` : "Review your order")}</title>
+<style>${style}</style>
+</head>
+<body>
+<main class="wrap">
+<header class="brand">${brand}</header>
+${preview ? `<p class="banner" role="note">Preview: submissions are turned off</p>` : ""}
+<section id="form-view" class="panel" aria-labelledby="form-title">
+<h1 id="form-title">How was your order?</h1>
+<p class="lede">Share your honest experience to help other shoppers.</p>
+<form id="review-form" novalidate data-submit-url="${escapeHtml(endpoints?.submit ?? "")}" data-media-base="${escapeHtml(endpoints?.mediaBase ?? "")}" data-max-images="${MAX_IMAGES_PER_REVIEW}" data-max-image-bytes="${MAX_IMAGE_BYTES}" data-max-videos="${maxVideos}" data-max-video-bytes="${MAX_VIDEO_BYTES}" data-requires-media="${reward && view.incentiveRequiresMedia ? "1" : "0"}" data-preview="${preview ? "1" : "0"}">
+<fieldset class="products">
+<legend>${items.length > 1 ? "Choose an item to review" : "Your item"}</legend>
+${productCards}
+</fieldset>
+<fieldset class="stars" id="stars" data-show="${rating ?? ""}">
+<legend>Your rating</legend>
+<div class="star-row" id="star-row">${starInputs}</div>
+<p class="caption" id="rating-caption" data-empty="Tap a star to rate" aria-live="polite">${rating ? RATING_WORDS[rating - 1] : "Tap a star to rate"}</p>
+</fieldset>
+<div class="field">
+<label class="label" for="headline">Headline <span class="opt">(optional)</span></label>
+<input type="text" id="headline" name="title" maxlength="200" autocomplete="off">
+</div>
+<div class="field">
+<label class="label" for="body">Your review</label>
+<textarea id="body" name="body" maxlength="5000" rows="6" required aria-describedby="body-count" placeholder="What did you like or dislike? How did you use it?"></textarea>
+<span class="count" id="body-count">0 / 5000</span>
+</div>
+<div class="field">
+<span class="label" id="media-label">${view.allowVideo ? "Photos or video" : "Photos"} <span class="opt">(optional)</span></span>
+<div class="drop" id="drop">
+<p>Drag ${view.allowVideo ? "photos or a video" : "photos"} here</p>
+<input class="vh" type="file" id="media-input" accept="${accept}" multiple aria-labelledby="media-label media-pick">
+<label class="pick" id="media-pick" for="media-input">Choose files</label>
+<p class="hint">${mediaHint}</p>
+</div>
+<p class="err" id="media-error" role="alert" hidden></p>
+<ul class="media-list" id="media-list" aria-label="Selected files"></ul>
+</div>
+<div class="field">
+<label class="label" for="display-name">Display name <span class="opt">(optional)</span></label>
+<input type="text" id="display-name" name="authorDisplayName" maxlength="100" autocomplete="nickname">
+<p class="hint">Shown with your review.</p>
+</div>
+${rewardBanner}
+<button class="submit" type="submit" id="submit-btn"${preview ? " disabled" : ""}>Submit review</button>
+<p class="status" id="status" role="status" aria-live="polite"></p>
+<noscript><p class="status">Turn on JavaScript to send your review.</p></noscript>
+</form>
+</section>
+<section id="done-view" class="panel done-view" tabindex="-1" aria-labelledby="done-title" hidden>
+<div class="tick" aria-hidden="true">&#10003;</div>
+<h2 id="done-title">Thank you for your review</h2>
+<p class="lede">Your review of <strong id="done-product"></strong> was sent.</p>
+<ul class="uploads" id="uploads" aria-label="Photo and video uploads" hidden></ul>
+${rewardNotes}
+<button class="submit" type="button" id="next-btn" hidden>Review the next item: <span id="next-title"></span></button>
+<p class="note" id="all-done" hidden>You have reviewed every item in this order.</p>
+</section>
+</main>
+<script>${FORM_SCRIPT}</script>
+</body>
+</html>`;
+
+  const csp = [
+    "default-src 'none'",
+    `style-src ${cspHash(style)}`,
+    `script-src ${FORM_SCRIPT_HASH}`,
+    "img-src 'self' https: blob:",
+    "media-src 'self' blob:",
+    "connect-src 'self'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+  return { html, csp };
+}
+
+const UNSUBSCRIBE_STYLE = `*{box-sizing:border-box}body{margin:0;background:#F5F5F4;color:#1C1917;font:16px/1.5 ${PAGE_FONT}}main{max-width:440px;margin:0 auto;padding:48px 16px}.panel{padding:24px;border:1px solid #E7E5E4;border-radius:16px;background:#FFFFFF}h1{margin:0 0 8px;font-size:22px;line-height:1.3}p{margin:0;color:#44403C}form{margin-top:20px}button{width:100%;padding:14px 20px;border:0;border-radius:12px;background:#1C1917;color:#FFFFFF;font:inherit;font-weight:700;cursor:pointer}button:focus-visible{outline:3px solid #1C1917;outline-offset:2px}`;
+
+const UNSUBSCRIBE_CSP = [
   "default-src 'none'",
-  `style-src 'sha256-${createHash("sha256").update(FORM_STYLE, "utf8").digest("base64")}'`,
-  `script-src 'sha256-${createHash("sha256").update(FORM_SCRIPT, "utf8").digest("base64")}'`,
-  "connect-src 'self'",
+  `style-src ${cspHash(UNSUBSCRIBE_STYLE)}`,
   "base-uri 'none'",
   "form-action 'self'",
   "frame-ancestors 'none'",
 ].join("; ");
 
-function renderCollectionHtmlForm(
-  token: string,
-  view: {
-    readonly orderId: string;
-    readonly items: readonly { readonly productId: string; readonly title: string }[];
+const UNSUBSCRIBE_COPY = {
+  confirm: {
+    title: "Unsubscribe from review requests?",
+    body: "You will stop getting emails that ask you to review your orders from this store.",
   },
-  selectedProductId: string | null,
-): string {
-  const activeId =
-    (selectedProductId && view.items.some((i) => i.productId === selectedProductId)
-      ? selectedProductId
-      : view.items[0]?.productId) ?? "";
-  const options = view.items
-    .map((item) => {
-      const sel = item.productId === activeId ? " selected" : "";
-      return `<option value="${escapeHtml(item.productId)}"${sel}>${escapeHtml(item.title)}</option>`;
-    })
-    .join("");
-  const submitEndpoint = `/v1/collect/${encodeURIComponent(token)}/submit`;
-  return `<!doctype html>
+  done: {
+    title: "You are unsubscribed",
+    body: "You will not get more review request emails from this store.",
+  },
+  invalid: {
+    title: "This link does not work",
+    body: "The unsubscribe link is not valid or has expired. Open the newest email and try again.",
+  },
+} as const;
+
+/** No script. `confirm` posts back to `action`, so only a deliberate click unsubscribes. */
+function unsubscribePage(state: keyof typeof UNSUBSCRIBE_COPY, action: string): HtmlPage {
+  const copy = UNSUBSCRIBE_COPY[state];
+  const form =
+    state === "confirm"
+      ? `<form method="post" action="${escapeHtml(action)}"><input type="hidden" name="List-Unsubscribe" value="One-Click"><button type="submit">Unsubscribe</button></form>`
+      : "";
+  const html = `<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <meta name="referrer" content="no-referrer" />
-  <title>Write a Review</title>
-  <style>${FORM_STYLE}</style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>${copy.title}</title>
+<style>${UNSUBSCRIBE_STYLE}</style>
 </head>
 <body>
-  <h1>Write a Review</h1>
-  <form id="review-form" data-submit-url="${escapeHtml(submitEndpoint)}">
-    <label for="productId">Product</label>
-    <select id="productId" name="productId" required>${options}</select>
-    <label for="rating">Rating (1 to 5)</label>
-    <select id="rating" name="rating" required>
-      <option value="5">5 — Excellent</option>
-      <option value="4">4 — Good</option>
-      <option value="3">3 — Okay</option>
-      <option value="2">2 — Fair</option>
-      <option value="1">1 — Poor</option>
-    </select>
-    <label for="title">Headline (optional)</label>
-    <input id="title" name="title" maxlength="200" />
-    <label for="body">Your honest review</label>
-    <textarea id="body" name="body" rows="5" required maxlength="5000"></textarea>
-    <label for="authorDisplayName">Display name (optional)</label>
-    <input id="authorDisplayName" name="authorDisplayName" maxlength="100" />
-    <button type="submit">Submit Review</button>
-    <p id="status" class="status" role="status" aria-live="polite"></p>
-  </form>
-  <script>${FORM_SCRIPT}</script>
+<main><div class="panel"><h1>${copy.title}</h1><p>${copy.body}</p>${form}</div></main>
 </body>
 </html>`;
+  return { html, csp: UNSUBSCRIBE_CSP };
 }
 
 function pathSegment(raw: string | undefined): string {
@@ -279,11 +829,13 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
 
 /**
  * Web-standard HTTP handler for:
- *   GET  /v1/collect/:token          (signed 1-tap collection form context, Referrer-Policy: no-referrer)
+ *   GET  /v1/collect/:token          (hosted review page for browsers, JSON form context otherwise)
+ *   GET  /v1/collect/preview         (the hosted page for a sample order; submissions off)
  *   POST /v1/collect/:token/submit   (verified-buyer submit / revision, max 3/day per product)
  *   POST /v1/collect/:token/reviews/:reviewId/media  (EXIF-stripped JPEG/PNG/WebP photo upload)
  *   POST /v1/collect/:token/media?reviewId=...       (legacy form of the same upload)
  *   POST /v1/:publicKey/reviews      (public on-site review form with IP+shop rate limit & honeypot)
+ *   GET  /v1/unsubscribe/:token      (confirmation page; never unsubscribes)
  *   POST /v1/unsubscribe/:token      (RFC 8058 one-click unsubscribe)
  */
 export function createCollectionHandler(
@@ -326,22 +878,29 @@ export function createCollectionHandler(
         parts[0] === "v1" &&
         parts[1] === "collect"
       ) {
+        // GET /v1/collect/preview: sample order, no token, no database, submissions off.
+        if (`/${parts.join("/")}` === PREVIEW_COLLECT_PATH) {
+          return htmlResponse(
+            200,
+            renderHostedForm({
+              view: PREVIEW_FORM_VIEW,
+              endpoints: null,
+              query: url.searchParams,
+            }),
+          );
+        }
         const token = pathSegment(parts[2]);
         const view = await deps.collection.loadFormByToken(token);
-        const accept = request.headers.get("accept") ?? "";
-        if (/\btext\/html\b/i.test(accept) && !/^\s*application\/json\b/i.test(accept)) {
-          const selectedProductId = url.searchParams.get("productId");
-          return new Response(renderCollectionHtmlForm(token, view, selectedProductId), {
-            status: 200,
-            headers: {
-              "content-type": "text/html; charset=utf-8",
-              "cache-control": "no-store",
-              "referrer-policy": "no-referrer",
-              "x-content-type-options": "nosniff",
-              "x-frame-options": "DENY",
-              "content-security-policy": COLLECTION_FORM_CSP,
-            },
-          });
+        if (wantsHtml(request)) {
+          const base = `/v1/collect/${encodeURIComponent(token)}`;
+          return htmlResponse(
+            200,
+            renderHostedForm({
+              view,
+              endpoints: { submit: `${base}/submit`, mediaBase: `${base}/reviews` },
+              query: url.searchParams,
+            }),
+          );
         }
         return respond(200, view);
       }
@@ -487,16 +1046,25 @@ export function createCollectionHandler(
         return respond(201, saved);
       }
 
-      // POST /v1/unsubscribe/one-click?token=... or POST /v1/unsubscribe/:token (RFC 8058 one-click)
+      // GET|POST /v1/unsubscribe/one-click?token=... or /v1/unsubscribe/:token (RFC 8058 one-click)
       if (
-        request.method === "POST" &&
+        (request.method === "GET" || request.method === "POST") &&
         parts.length === 3 &&
         parts[0] === "v1" &&
         parts[1] === "unsubscribe"
       ) {
         const token =
           parts[2] === "one-click" ? (url.searchParams.get("token") ?? "") : pathSegment(parts[2]);
+        const action = `${url.pathname}${url.search}`;
+        // A GET never unsubscribes: mail scanners prefetch links. It only offers the button.
+        if (request.method === "GET") return htmlResponse(200, unsubscribePage("confirm", action));
         const res = await deps.requests.handleOneClickUnsubscribe(token);
+        if (wantsHtml(request)) {
+          return htmlResponse(
+            res.ok ? 200 : 400,
+            unsubscribePage(res.ok ? "done" : "invalid", action),
+          );
+        }
         return res.ok ? respond(200, { unsubscribed: true }) : respond(400, { error: res.error });
       }
 

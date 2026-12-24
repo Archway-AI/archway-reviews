@@ -1,0 +1,490 @@
+import { createHash } from "node:crypto";
+import { CaptureMailProvider } from "@archwayai/sender-port";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createCollectionHandler } from "../../src/api/collection.ts";
+import { resolveEntitlements, type TenantEntitlements } from "../../src/domain/billing.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { MAX_IMAGES_PER_REVIEW, MAX_IMAGE_BYTES } from "../../src/domain/media-upload.ts";
+import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import {
+  createCollectionService,
+  type CollectionFormView,
+  type CollectionService,
+} from "../../src/service/collection.ts";
+import {
+  createIncentiveService,
+  createMemoryCouponProvider,
+} from "../../src/service/incentives.ts";
+import { createRequestService } from "../../src/service/requests.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { createWorld, DAY, lead, type World } from "../support/world.ts";
+
+const APP = "https://reviews.example.com";
+const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+const HOSTILE = `"><img src=x onerror=alert(1)>`;
+const DISCLOSURE = "We send a thank-you coupon to every reviewer who leaves an honest review.";
+
+class HtmlCaptureMailProvider extends CaptureMailProvider {
+  readonly htmls: string[] = [];
+  override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+    this.htmls.push(payload.html);
+    return super.sendRaw(payload);
+  }
+}
+
+const program = {
+  enabled: true,
+  rewardType: "percentage_off",
+  rewardValue: 10,
+  currencyCode: null,
+  minOrderCents: null,
+  codePrefix: "THANKS",
+  expiresInDays: 30,
+  requireMedia: true,
+  disclosureText: DISCLOSURE,
+} as const;
+
+const emailTemplate = {
+  subjectTemplate: "Your {{storeName}} order: how did it go?",
+  heading: "Tell us about your order",
+  logoUrl: "https://cdn.example.com/logo.png",
+  accentColor: "#0F766E",
+};
+
+const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("base64");
+
+/** Every inline `<script>` and `<style>` body is allowed by hash, and nothing else is. */
+function expectHashOnlyCsp(html: string, csp: string) {
+  const bodies = [...html.matchAll(/<(script|style)>([\s\S]*?)<\/\1>/g)];
+  expect(bodies.length).toBeGreaterThan(0);
+  for (const [, , body] of bodies) expect(csp).toContain(`'sha256-${sha256(body!)}'`);
+  expect(csp).not.toContain("unsafe-");
+  // Attribute names only: quoted values are blanked so escaped text cannot match.
+  for (const [tag] of html.matchAll(/<[a-z][^>]*>/gi)) {
+    const names = tag.replace(/"[^"]*"/g, '""');
+    expect(names).not.toMatch(/\sstyle=/i);
+    expect(names).not.toMatch(/\son[a-z]+=/i);
+  }
+}
+
+function checkedValue(html: string, name: string): string | null {
+  for (const [tag] of html.matchAll(/<input[^>]*>/g)) {
+    if (tag.includes(`name="${name}"`) && /\schecked(?=[\s>])/.test(tag)) {
+      return /value="([^"]*)"/.exec(tag)?.[1] ?? null;
+    }
+  }
+  return null;
+}
+
+function htmlGet(url: string): Request {
+  return new Request(url, { headers: { accept: "text/html,application/xhtml+xml" } });
+}
+
+/** Three items: one with a hostile title, one with an https image, one excluded by the policy. */
+async function seedOrder(
+  requests: ReturnType<typeof createRequestService>,
+  tenantId: string,
+  orderId: string,
+): Promise<string> {
+  await requests.recordOrderCreated(tenantId, {
+    orderId,
+    customerId: `cust-${orderId}`,
+    email: `${orderId}@example.com`,
+    displayName: "Pat",
+    hasMarketingConsent: true,
+    isTestOrder: false,
+    items: [
+      { lineItemId: "li-1", productId: "prod-mug", title: `Mug ${HOSTILE}`, imageUrl: null },
+      {
+        lineItemId: "li-2",
+        productId: "prod-kettle",
+        title: "Tea Kettle",
+        imageUrl: "https://cdn.example.com/kettle.jpg",
+      },
+      {
+        lineItemId: "li-3",
+        productId: "prod-excluded",
+        title: "Gift Card",
+        imageUrl: "http://cdn.example.com/insecure.jpg",
+      },
+    ],
+  });
+  await requests.handleFulfillmentDelivered(tenantId, orderId);
+  return requests.mintLinkForOrder(tenantId, orderId)!;
+}
+
+describe("branded request email, hosted review page and unsubscribe page", () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await createWorld();
+  });
+  afterAll(() => w.close());
+
+  async function applyPolicy(tenantId: string) {
+    const proposal = {
+      schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+      requestPolicy: {
+        enabled: true,
+        delayBasis: "delivered",
+        delayDays: 7,
+        fallbackDays: 14,
+        reminders: 0,
+        consentMode: "subscribed_only",
+        excludedProductIds: ["prod-excluded"],
+        senderName: "Test Store",
+        senderDomain: "mail.test-store.example.com",
+        postalAddress: "100 Main St, Austin, TX 78701",
+        senderAdapter: "capture",
+        emailTemplate,
+      },
+    };
+    const plan = await w.core.planProfile(tenantId, proposal);
+    await w.core.applyProfile(tenantId, proposal, plan, lead);
+  }
+
+  async function enableIncentive(tenantId: string, overrides: { readonly enabled?: boolean } = {}) {
+    const incentives = createIncentiveService({
+      pool: w.pool,
+      clock: w.clock,
+      couponProvider: createMemoryCouponProvider(),
+    });
+    await incentives.upsertProgram(tenantId, { ...program, ...overrides }, lead);
+  }
+
+  function services(capture = new HtmlCaptureMailProvider(), entitlements?: TenantEntitlements) {
+    const requests = createRequestService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      mailProvider: capture,
+      senderHmacSecret: "sender-secret-hosted-form-32byte",
+      appBaseUrl: APP,
+      ...(entitlements ? { getEntitlements: async () => entitlements } : {}),
+    });
+    const collection = createCollectionService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      ...(entitlements ? { getEntitlements: async () => entitlements } : {}),
+    });
+    const handler = createCollectionHandler({ collection, requests });
+    return { capture, requests, collection, handler };
+  }
+
+  async function sendEmail(tenantId: string, orderId: string) {
+    const s = services();
+    await seedOrder(s.requests, tenantId, orderId);
+    w.clock.advance(7 * DAY);
+    await s.requests.processDueJobs(`w-${orderId}`);
+    // The runner also drains due jobs that earlier tests left for other tenants.
+    const index = s.capture.sent.findIndex((m) => m.toEmail === `${orderId}@example.com`);
+    expect(index).toBeGreaterThanOrEqual(0);
+    return { ...s, message: s.capture.sent[index]!, html: s.capture.htmls[index]! };
+  }
+
+  it("sends the profile's branded email with equal star links, disclosure and unsubscribe page", async () => {
+    const { id: tenantId } = await w.tenant();
+    await applyPolicy(tenantId);
+    await enableIncentive(tenantId);
+    const { message, html } = await sendEmail(tenantId, "ord-email");
+
+    expect(message.subject).toBe("Your Test Store order: how did it go?");
+    expect(html).toContain("Tell us about your order");
+    expect(html).toContain('src="https://cdn.example.com/logo.png"');
+    expect(html).toContain("#0F766E");
+    expect(html).toContain("Tea Kettle");
+    expect(html).toContain("Mug &quot;&gt;&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).not.toContain("<img src=x");
+    // Excluded products are not offered.
+    expect(html).not.toContain("Gift Card");
+
+    for (const productId of ["prod-mug", "prod-kettle"]) {
+      const links = [
+        ...html.matchAll(new RegExp(`href="([^"]*productId=${productId}&amp;rating=(\\d))"`, "g")),
+      ];
+      expect(links.map((m) => Number(m[2]))).toEqual([1, 2, 3, 4, 5]);
+      expect(new Set(links.map((m) => m[1]!.replace(/rating=\d$/, ""))).size).toBe(1);
+      expect(links[0]![1]).toContain(`${APP}/v1/collect/`);
+    }
+
+    expect(html).toContain(DISCLOSURE);
+    expect(html).toMatch(
+      new RegExp(`href="${APP.replaceAll(".", "\\.")}/v1/unsubscribe/one-click\\?token=[^"]+"`),
+    );
+  });
+
+  it("leaves the disclosure out when the incentive program is off or not in the plan", async () => {
+    const { id: off } = await w.tenant();
+    await applyPolicy(off);
+    await enableIncentive(off, { enabled: false });
+    expect((await sendEmail(off, "ord-off")).html).not.toContain(DISCLOSURE);
+
+    const { id: lapsed } = await w.tenant();
+    await applyPolicy(lapsed);
+    await enableIncentive(lapsed);
+    const s = services(
+      new HtmlCaptureMailProvider(),
+      resolveEntitlements({ planTier: "growth", status: "cancelled" }),
+    );
+    const token = await seedOrder(s.requests, lapsed, "ord-lapsed");
+    const view = (await (await s.handler(new Request(`${APP}/v1/collect/${token}`))).json()) as {
+      incentiveDisclosure: unknown;
+    };
+    expect(view.incentiveDisclosure).toBeNull();
+  });
+
+  it("GET on the unsubscribe link never unsubscribes; POST does, as JSON or as a page", async () => {
+    const { id: tenantId } = await w.tenant();
+    await applyPolicy(tenantId);
+    const { html, handler } = await sendEmail(tenantId, "ord-unsub");
+    const link = /href="([^"]*\/v1\/unsubscribe\/one-click\?token=[^"]+)"/
+      .exec(html)![1]!
+      .replaceAll("&amp;", "&");
+    const suppressions = () =>
+      withTenantTransaction(w.pool, tenantId, async (db) => {
+        const { rows } = await db.query<{ n: number }>(
+          "select count(*)::int as n from mail_suppression_v2 where tenant_id = $1",
+          [tenantId],
+        );
+        return rows[0]!.n;
+      });
+
+    for (const url of [link, link.replace("/one-click?token=", "/")]) {
+      const page = await handler(htmlGet(url));
+      expect(page.status).toBe(200);
+      expect(page.headers.get("content-type")).toContain("text/html");
+      expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+      expect(page.headers.get("x-frame-options")).toBe("DENY");
+      const csp = page.headers.get("content-security-policy")!;
+      expect(csp).toContain("form-action 'self'");
+      expect(csp).not.toContain("script-src");
+      const body = await page.text();
+      expect(body).not.toContain("<script");
+      expectHashOnlyCsp(body, csp);
+      const action = /<form method="post" action="([^"]+)"/
+        .exec(body)![1]!
+        .replaceAll("&amp;", "&");
+      expect(`${APP}${action}`).toBe(url);
+    }
+    expect(await suppressions()).toBe(0);
+
+    const api = await handler(new Request(link, { method: "POST" }));
+    expect(api.status).toBe(200);
+    expect(api.headers.get("content-type")).toContain("application/json");
+    expect(await api.json()).toEqual({ unsubscribed: true });
+    expect(await suppressions()).toBe(1);
+
+    const browser = await handler(
+      new Request(link, { method: "POST", headers: { accept: "text/html,*/*;q=0.8" } }),
+    );
+    expect(browser.status).toBe(200);
+    expect(await browser.text()).toContain("You are unsubscribed");
+
+    const bad = await handler(new Request(`${link}x`, { method: "POST" }));
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toMatchObject({ error: expect.any(String) });
+  });
+
+  it("loads branding, reviewed items, reward and plan limits into the form view and page", async () => {
+    const { id: tenantId } = await w.tenant();
+    await applyPolicy(tenantId);
+    await enableIncentive(tenantId);
+    const starter = resolveEntitlements({ planTier: "starter", status: "active" });
+    const { requests, collection, handler } = services(undefined, starter);
+    const token = await seedOrder(requests, tenantId, "ord-form");
+    await collection.submitByToken(token, { productId: "prod-mug", rating: 4, body: "Holds tea." });
+
+    const json = await handler(new Request(`${APP}/v1/collect/${token}`));
+    const view = (await json.json()) as CollectionFormView;
+    expect(view).toEqual({
+      orderId: "ord-form",
+      storeName: "Test Store",
+      accentColor: "#0F766E",
+      logoUrl: "https://cdn.example.com/logo.png",
+      incentiveDisclosure: DISCLOSURE,
+      incentiveRequiresMedia: true,
+      allowVideo: false,
+      items: [
+        {
+          lineItemId: "li-1",
+          productId: "prod-mug",
+          title: `Mug ${HOSTILE}`,
+          imageUrl: null,
+          alreadyReviewed: true,
+        },
+        {
+          lineItemId: "li-2",
+          productId: "prod-kettle",
+          title: "Tea Kettle",
+          imageUrl: "https://cdn.example.com/kettle.jpg",
+          alreadyReviewed: false,
+        },
+        {
+          lineItemId: "li-3",
+          productId: "prod-excluded",
+          title: "Gift Card",
+          imageUrl: null,
+          alreadyReviewed: false,
+        },
+      ],
+    });
+    expect(JSON.stringify(view)).not.toContain(tenantId);
+    expect(JSON.stringify(view)).not.toContain("@example.com");
+
+    const res = await handler(htmlGet(`${APP}/v1/collect/${token}`));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    const csp = res.headers.get("content-security-policy")!;
+    for (const directive of [
+      "default-src 'none'",
+      "img-src 'self' https: blob:",
+      "media-src 'self' blob:",
+      "connect-src 'self'",
+      "base-uri 'none'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+    ]) {
+      expect(csp).toContain(directive);
+    }
+    const html = await res.text();
+    expectHashOnlyCsp(html, csp);
+    expect(html).toContain("--accent:#0F766E");
+    expect(html).toContain('<img src="https://cdn.example.com/logo.png" alt="Test Store"');
+    // No `?productId=`: the first item not yet reviewed is selected.
+    expect(checkedValue(html, "productId")).toBe("prod-kettle");
+    expect(checkedValue(html, "rating")).toBeNull();
+    expect(html).toMatch(/value="prod-mug"[^>]*data-reviewed="1"/);
+    expect(html.match(/<span class="done">&#10003; Reviewed<\/span>/g)).toHaveLength(1);
+    expect(html).toContain("Mug &quot;&gt;&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).not.toContain("<img src=x");
+    // The reward is disclosed before the submit button.
+    expect(html.indexOf(DISCLOSURE)).toBeGreaterThan(0);
+    expect(html.indexOf(DISCLOSURE)).toBeLessThan(html.indexOf('id="submit-btn"'));
+    expect(html).toContain(
+      "Your thank-you reward is sent after your review passes our standard checks",
+    );
+    // Starter has no video reviews: the picker takes photos only.
+    const accept = /id="media-input" accept="([^"]*)"/.exec(html)![1]!;
+    expect(accept).toBe("image/jpeg,image/png,image/webp");
+    expect(html).toContain('data-max-videos="0"');
+    expect(html).toContain(`data-max-images="${MAX_IMAGES_PER_REVIEW}"`);
+    expect(html).toContain(`data-max-image-bytes="${MAX_IMAGE_BYTES}"`);
+    expect(html).not.toContain("Photos or video");
+
+    // `?productId=` and a clamped `?rating=` are pre-selected.
+    const picked = await (
+      await handler(htmlGet(`${APP}/v1/collect/${token}?productId=prod-mug&rating=9`))
+    ).text();
+    expect(checkedValue(picked, "productId")).toBe("prod-mug");
+    expect(checkedValue(picked, "rating")).toBe("5");
+    expect(picked).toContain('data-show="5"');
+
+    // With the program off the page carries no disclosure and no reward note.
+    await enableIncentive(tenantId, { enabled: false });
+    const off = await (await handler(htmlGet(`${APP}/v1/collect/${token}`))).text();
+    expect(off).not.toContain(DISCLOSURE);
+    expect(off).not.toContain("thank-you reward");
+  });
+
+  it("escapes hostile view and query values and refuses an unsafe accent", async () => {
+    const view: CollectionFormView = {
+      orderId: "o-1",
+      storeName: `</title><script>alert(1)</script>`,
+      accentColor: "red;}body{display:none" as CollectionFormView["accentColor"],
+      logoUrl: null,
+      incentiveDisclosure: `<b>${HOSTILE}</b>`,
+      incentiveRequiresMedia: false,
+      allowVideo: true,
+      items: [
+        {
+          lineItemId: "l1",
+          productId: `p"1`,
+          title: HOSTILE,
+          imageUrl: null,
+          alreadyReviewed: false,
+        },
+        {
+          lineItemId: "l2",
+          productId: "p2",
+          title: "Plain",
+          imageUrl: null,
+          alreadyReviewed: true,
+        },
+      ],
+    };
+    const collection = {
+      loadFormByToken: async () => view,
+    } as unknown as CollectionService;
+    const handler = createCollectionHandler({
+      collection,
+      requests: { handleOneClickUnsubscribe: async () => ({ ok: false, error: "x" }) },
+    });
+
+    const res = await handler(
+      htmlGet(`${APP}/v1/collect/tok?productId=${encodeURIComponent(`p"1`)}&rating=-3`),
+    );
+    const html = await res.text();
+    expectHashOnlyCsp(html, res.headers.get("content-security-policy")!);
+    expect(html.match(/<script>/g)).toHaveLength(1);
+    expect(html).not.toContain("<script>alert");
+    expect(html).not.toContain("<b>");
+    expect(html).not.toContain("<img src=x");
+    expect(html).toContain("&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("--accent:#111827");
+    expect(html).not.toContain("red;}body");
+    expect(checkedValue(html, "productId")).toBe("p&quot;1");
+    expect(checkedValue(html, "rating")).toBe("1");
+    expect(/id="media-input" accept="([^"]*)"/.exec(html)![1]).toContain("video/mp4");
+
+    // Unknown product and a non-number rating fall back to the first unreviewed item and no rating.
+    const fallback = await (
+      await handler(htmlGet(`${APP}/v1/collect/tok?productId=%3Cscript%3E&rating=abc`))
+    ).text();
+    expect(fallback).not.toContain("<script>alert");
+    expect(fallback).not.toContain("%3Cscript");
+    expect(checkedValue(fallback, "productId")).toBe("p&quot;1");
+    expect(checkedValue(fallback, "rating")).toBeNull();
+  });
+
+  it("serves the preview page without a token or database, with submissions off", async () => {
+    const untouchable = new Proxy({} as CollectionService, {
+      get() {
+        throw new Error("the preview must not use the collection service");
+      },
+    });
+    const handler = createCollectionHandler({
+      collection: untouchable,
+      requests: { handleOneClickUnsubscribe: async () => ({ ok: false, error: "x" }) },
+    });
+    const res = await handler(htmlGet(`${APP}/v1/collect/preview?productId=sample-2&rating=4`));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    const html = await res.text();
+    expectHashOnlyCsp(html, res.headers.get("content-security-policy")!);
+    expect(html).toContain("Preview: submissions are turned off");
+    expect(html).toContain("<span>Your store</span>");
+    expect(html).toMatch(/<button class="submit" type="submit" id="submit-btn" disabled>/);
+    expect(html).toContain('data-submit-url=""');
+    expect(html).toContain("Sample product");
+    expect(checkedValue(html, "productId")).toBe("sample-2");
+    expect(checkedValue(html, "rating")).toBe("4");
+
+    // Plain API callers get the page too: there is no form context to return.
+    expect((await handler(new Request(`${APP}/v1/collect/preview`))).status).toBe(200);
+  });
+
+  it("ships an inline script that parses", async () => {
+    const handler = createCollectionHandler({
+      collection: {} as CollectionService,
+      requests: { handleOneClickUnsubscribe: async () => ({ ok: false, error: "x" }) },
+    });
+    const html = await (await handler(htmlGet(`${APP}/v1/collect/preview`))).text();
+    const script = /<script>([\s\S]*?)<\/script>/.exec(html)![1]!;
+    expect(() => new Function(script)).not.toThrow();
+  });
+});
