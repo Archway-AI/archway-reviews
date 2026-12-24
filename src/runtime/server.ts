@@ -1645,16 +1645,16 @@ export function composeReviewsApp(
     : undefined;
   // A test send is held to the tenant's senderAdapter as real requests are, so a capture tenant
   // never reaches a live provider. Without a configured provider, requests use a capture provider.
+  const transactionalContextHeaders =
+    !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider);
   const checkTestSendAdapter = async (tenantId: string): Promise<SenderAdapterCheck> => {
     if (bypassSenderAdapterCheck) return { kind: "send" };
     const expected = expectedSenderAdapter ?? effectiveMailProvider?.provider ?? "capture";
     const adapter = await resolveTenantSenderAdapter(pool, tenantId);
-    if (adapter === expected) return { kind: "send" };
+    if (adapter === expected) return { kind: "send", contextHeaders: transactionalContextHeaders };
     if (adapter === "capture") return { kind: "capture" };
     return { kind: "mismatch", provider: expected };
   };
-  const transactionalContextHeaders =
-    !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider);
   const incentiveAutomation = createIncentiveAutomation({
     pool,
     clock,

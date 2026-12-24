@@ -16,7 +16,9 @@ import {
 import {
   CampaignsMailSuppressedError,
   CampaignsWorkspaceNotMappedError,
+  createKlaviyoEventMailProvider,
 } from "../../src/service/mail-providers.ts";
+import type { PinnedHttpsRequest } from "../../src/service/pinned-https.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { agent, createWorld, lead, moderator, type World } from "../support/world.ts";
@@ -401,6 +403,61 @@ describe("test send held to the tenant senderAdapter and provider errors", () =>
     const matched = await testSend(handler, await tenantWithAdapter("resend"));
     expect(await matched.json()).toMatchObject({ sent: true, provider: "resend" });
     expect(live).toEqual(["owner@example.com"]);
+  });
+
+  it("sends a Klaviyo tenant's test send as a review requested event", async () => {
+    const calls: PinnedHttpsRequest[] = [];
+    const app = composeReviewsApp(
+      w.pool,
+      parseRuntimeConfig({
+        DATABASE_URL: "postgresql://localhost/reviews",
+        APP_BASE_URL: "https://reviews.example.org",
+        KEYRING_JSON: JSON.stringify({ k1: Buffer.alloc(32, 7).toString("base64") }),
+        KEYRING_PRIMARY_KEY_ID: "k1",
+        CHECKOUT_SIGNING_SECRET: randomBytes(32).toString("base64"),
+        SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
+      }),
+      w.clock,
+      {
+        mailProvider: createKlaviyoEventMailProvider({
+          apiKey: "pk_test_klaviyo_key",
+          resolveHostIps: async () => ["93.184.216.34"],
+          transport: async (request) => {
+            calls.push(request);
+            return { status: 202 };
+          },
+        }),
+      },
+    );
+    const handler = createAdminEmailTemplatesHandler({
+      pool: w.pool,
+      core: app.core,
+      sender: app.requests.sender,
+      authenticate,
+      checkSenderAdapter: app.checkTestSendAdapter,
+    });
+
+    // An injected provider is checked against its own name, which Klaviyo gives as "resend".
+    const res = await testSend(handler, await tenantWithAdapter("resend"));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ sent: true, status: "sent" });
+    expect(calls).toHaveLength(1);
+    const event = JSON.parse(calls[0]!.body) as {
+      data: {
+        attributes: {
+          metric: { data: { attributes: { name: string } } };
+          properties: Record<string, string>;
+        };
+      };
+    };
+    expect(event.data.attributes.metric.data.attributes.name).toBe("Archway Review Requested");
+    expect(event.data.attributes.properties).toMatchObject({
+      collect_url: "https://reviews.example.com/v1/collect/preview",
+      order_id: "test",
+      step: "first",
+      test: "true",
+      subject: "[Test] How was your order from Fieldwork Goods?",
+    });
   });
 
   it("answers Campaigns refusals and upstream failures without a 500", async () => {

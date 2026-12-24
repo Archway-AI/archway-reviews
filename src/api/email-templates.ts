@@ -17,6 +17,7 @@ import {
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import {
+  archwayContextHeaders,
   CampaignsMailSuppressedError,
   CampaignsWorkspaceNotMappedError,
 } from "../service/mail-providers.ts";
@@ -47,11 +48,13 @@ export interface EmailTemplatesHandlerDeps {
 }
 
 /**
- * `capture`: the tenant captures mail, so the test send stays local. `mismatch`: the tenant names
- * another adapter than the configured provider, so the test send is refused.
+ * `send`: the test send goes to `sender`. `contextHeaders` is true when the provider starts a flow
+ * from context headers instead of mailing the rendered email (Klaviyo), so the test send carries
+ * them as a real request does. `capture`: the tenant captures mail, so the test send stays local.
+ * `mismatch`: the tenant names another adapter than the configured provider, so it is refused.
  */
 export type SenderAdapterCheck =
-  | { readonly kind: "send" }
+  | { readonly kind: "send"; readonly contextHeaders?: boolean }
   | { readonly kind: "capture" }
   | { readonly kind: "mismatch"; readonly provider: string };
 
@@ -59,6 +62,8 @@ interface Rendered {
   readonly email: RenderedEmail;
   readonly fromName: string;
   readonly fromDomain: string;
+  readonly collectUrl: string;
+  readonly step: "first" | "reminder";
 }
 
 function invalidContent(issues: string[]): Response {
@@ -161,11 +166,12 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       if (program?.enabled) incentiveDisclosure = program.disclosureText;
     }
     const base = trimTrailingSlashes(deps.publicBaseUrl ?? new URL(request.url).origin);
+    const collectUrl = `${base}${PREVIEW_COLLECT_PATH}`;
     const email = renderReviewRequestEmail({
       template,
       step: step as "first" | "reminder",
       storeName: policy.senderName ?? "Your store",
-      collectUrl: `${base}${PREVIEW_COLLECT_PATH}`,
+      collectUrl,
       items: items ?? SAMPLE_EMAIL_ITEMS,
       incentiveDisclosure,
       postalAddress: policy.postalAddress,
@@ -175,6 +181,8 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       email,
       fromName: policy.senderName ?? "Store Reviews",
       fromDomain: policy.senderDomain ?? "reviews.archwayai.com",
+      collectUrl,
+      step: step as "first" | "reminder",
     };
   }
 
@@ -212,7 +220,7 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
 
       const result = await render(tenantId, request, body, false);
       if (result instanceof Response) return result;
-      const { email, fromName, fromDomain } = result;
+      const { email, fromName, fromDomain, collectUrl, step } = result;
       const subject = `[Test] ${email.subject}`;
       const adapter = (await deps.checkSenderAdapter?.(tenantId)) ?? { kind: "send" };
       if (adapter.kind === "capture") {
@@ -240,6 +248,16 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
           subject,
           html: email.html,
           text: email.text,
+          ...(adapter.contextHeaders
+            ? {
+                headers: archwayContextHeaders("review_requested", {
+                  collect_url: collectUrl,
+                  order_id: "test",
+                  step,
+                  test: "true",
+                }),
+              }
+            : {}),
           metadata: { sourceApp: "reviews" },
         });
       } catch (error) {
