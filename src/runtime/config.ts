@@ -34,6 +34,7 @@ const PLACEHOLDER_SECRET = /^(?:REPLACE_WITH_|CHANGE_ME)/i;
 const WORKSPACE_BINDINGS_ENV_KEY = "EMAIL_OPT_OUT_WORKSPACE_BINDINGS_JSON";
 const MAIL_ENV_KEYS = {
   campaigns: ["CAMPAIGNS_BASE_URL", "CAMPAIGNS_ADMIN_KEY"],
+  klaviyo_event: ["KLAVIYO_API_KEY", "KLAVIYO_API_BASE_URL"],
   resend: ["RESEND_API_KEY", "RESEND_WEBHOOK_SECRET"],
   ses: [
     "SES_REGION",
@@ -314,6 +315,14 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
         };
       case "resend":
         return { provider: "resend" as const, apiKey: credential("RESEND_API_KEY") };
+      case "klaviyo_event":
+        return {
+          provider: "klaviyo_event" as const,
+          apiKey: credential("KLAVIYO_API_KEY"),
+          ...(env.KLAVIYO_API_BASE_URL !== undefined
+            ? { baseUrl: webUrl("KLAVIYO_API_BASE_URL", true) }
+            : {}),
+        };
       case "campaigns": {
         const baseUrl = webUrl("CAMPAIGNS_BASE_URL", true);
         const adminKey = credential("CAMPAIGNS_ADMIN_KEY");

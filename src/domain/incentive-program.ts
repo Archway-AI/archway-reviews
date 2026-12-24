@@ -85,6 +85,98 @@ export function isSupportedCurrencyCode(code: string): boolean {
   return currencies.has(code);
 }
 
+function money(cents: number, currencyCode: string | null): string {
+  if (currencyCode && currencies.has(currencyCode)) {
+    return new Intl.NumberFormat("en-US", { style: "currency", currency: currencyCode }).format(
+      cents / 100,
+    );
+  }
+  return (cents / 100).toFixed(2);
+}
+
+/** "10% off", "$10.00 off" or "Free shipping". */
+export function rewardSummary(
+  rewardType: RewardType,
+  rewardValue: number,
+  currencyCode: string | null,
+): string {
+  switch (rewardType) {
+    case "percentage_off":
+      return `${rewardValue}% off`;
+    case "fixed_amount_off":
+      return `${money(rewardValue, currencyCode)} off`;
+    case "free_shipping":
+      return "Free shipping";
+  }
+}
+
+export interface CouponEmailInput {
+  readonly storeName: string;
+  readonly couponCode: string;
+  readonly rewardType: RewardType;
+  readonly rewardValue: number;
+  readonly currencyCode: string | null;
+  readonly minOrderCents: number | null;
+  readonly expiresAt: Date;
+}
+
+export interface CouponEmail {
+  readonly subject: string;
+  readonly html: string;
+  readonly text: string;
+  /** The same facts as plain values, for senders that render their own email (Klaviyo). */
+  readonly properties: Readonly<Record<string, string>>;
+}
+
+const HTML_ESCAPES: Readonly<Record<string, string>> = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+const escapeHtml = (text: string) => text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch);
+
+/**
+ * The thank-you email for an issued coupon. It says the reward is the same for every review,
+ * because it is: nothing about the coupon depends on the rating (16 CFR 465.4).
+ */
+export function couponEmail(input: CouponEmailInput): CouponEmail {
+  const reward = rewardSummary(input.rewardType, input.rewardValue, input.currencyCode);
+  const expires = new Intl.DateTimeFormat("en-US", {
+    dateStyle: "long",
+    timeZone: "UTC",
+  }).format(input.expiresAt);
+  const minimum =
+    input.minOrderCents !== null && input.minOrderCents > 0
+      ? money(input.minOrderCents, input.currencyCode)
+      : null;
+  const facts = [
+    `Reward: ${reward}`,
+    ...(minimum ? [`Minimum order: ${minimum}`] : []),
+    `Expires: ${expires}`,
+  ];
+  const thanks = `Thank you for reviewing your order from ${input.storeName}.`;
+  const same = "Every reviewer gets the same thank-you, whatever their rating.";
+  return {
+    subject: `Your thank-you coupon from ${input.storeName}`,
+    text: [thanks, "", `Your coupon code: ${input.couponCode}`, ...facts, "", same].join("\n"),
+    html: [
+      `<p>${escapeHtml(thanks)}</p>`,
+      `<p>Your coupon code: <strong>${escapeHtml(input.couponCode)}</strong></p>`,
+      `<ul>${facts.map((fact) => `<li>${escapeHtml(fact)}</li>`).join("")}</ul>`,
+      `<p>${escapeHtml(same)}</p>`,
+    ].join(""),
+    properties: {
+      store_name: input.storeName,
+      coupon_code: input.couponCode,
+      reward_summary: reward,
+      ...(minimum ? { minimum_order: minimum } : {}),
+      expires_at: input.expiresAt.toISOString(),
+    },
+  };
+}
+
 export function validateIncentiveProgramInput(raw: unknown): IncentiveProgramInput {
   rejectRatingGates(raw);
   if (!isRecord(raw)) invalid("program");

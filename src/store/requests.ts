@@ -1,5 +1,5 @@
 import { ReviewError } from "../domain/errors.ts";
-import type { RequestExitReason, RequestState } from "../domain/request.ts";
+import type { RequestExitReason, RequestState, RequestStep } from "../domain/request.ts";
 import type { Db } from "./db.ts";
 
 export interface OrderLineItemMeta {
@@ -34,7 +34,7 @@ export interface RequestRow {
   readonly orderId: string;
   readonly lineItemIds: readonly string[];
   readonly policyVersion: number | null;
-  readonly step: "first" | "reminder";
+  readonly step: RequestStep;
   readonly state: RequestState;
   readonly exitReason: RequestExitReason | null;
   readonly scheduledAt: Date | null;
@@ -502,7 +502,7 @@ export async function findRequestByOrderStep(
   db: Pick<Db, "query">,
   tenantId: string,
   orderId: string,
-  step: "first" | "reminder",
+  step: RequestStep,
 ): Promise<RequestRow | undefined> {
   const { rows } = await db.query<RequestRow>(
     `select
@@ -546,7 +546,7 @@ export async function insertRequestRow(
     readonly orderId: string;
     readonly lineItemIds: readonly string[];
     readonly policyVersion: number | null;
-    readonly step: "first" | "reminder";
+    readonly step: RequestStep;
     readonly state: RequestState;
     readonly exitReason: RequestExitReason | null;
     readonly scheduledAt: Date | null;
@@ -622,36 +622,69 @@ export async function updateRequestState(
   );
 }
 
+export type RequestEngagement = "delivered" | "opened" | "clicked";
+
+const ENGAGEMENT_COLUMN: Readonly<Record<RequestEngagement, string>> = {
+  delivered: "delivered_at",
+  opened: "opened_at",
+  clicked: "clicked_at",
+};
+
+/** Stamps the first request of an order. The first stamp wins; repeats change nothing. */
 export async function markRequestEngagement(
   db: Pick<Db, "query">,
   tenantId: string,
   orderId: string,
-  kind: "delivered" | "opened" | "clicked",
+  kind: RequestEngagement,
   at: Date,
 ): Promise<void> {
-  switch (kind) {
-    case "delivered":
-      await db.query(
-        `update request set delivered_at = coalesce(delivered_at, $3)
-         where tenant_id = $1 and order_id = $2 and step = 'first'`,
-        [tenantId, orderId, at],
-      );
-      return;
-    case "opened":
-      await db.query(
-        `update request set opened_at = coalesce(opened_at, $3)
-         where tenant_id = $1 and order_id = $2 and step = 'first'`,
-        [tenantId, orderId, at],
-      );
-      return;
-    case "clicked":
-      await db.query(
-        `update request set clicked_at = coalesce(clicked_at, $3)
-         where tenant_id = $1 and order_id = $2 and step = 'first'`,
-        [tenantId, orderId, at],
-      );
-      return;
-  }
+  const column = ENGAGEMENT_COLUMN[kind];
+  await db.query(
+    `update request set ${column} = coalesce(${column}, $3)
+     where tenant_id = $1 and order_id = $2 and step = 'first'`,
+    [tenantId, orderId, at],
+  );
+}
+
+/**
+ * Stamps the request whose email the provider reported on, at any step, and returns whether one
+ * matched. Analytics only: no step waits for an open or a click.
+ */
+export async function markRequestEngagementByMessageId(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  providerMessageId: string,
+  kind: RequestEngagement,
+  at: Date,
+): Promise<boolean> {
+  const column = ENGAGEMENT_COLUMN[kind];
+  const { rowCount } = await db.query(
+    `update request set ${column} = coalesce(${column}, $3)
+     where tenant_id = $1 and provider_message_id = $2`,
+    [tenantId, providerMessageId, at],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+export async function listRequestsForOrder(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+): Promise<RequestRow[]> {
+  const { rows } = await db.query<RequestRow>(
+    `select
+       id, tenant_id as "tenantId", order_id as "orderId", line_item_ids as "lineItemIds",
+       policy_version as "policyVersion", step, state, exit_reason as "exitReason",
+       scheduled_at as "scheduledAt", sent_at as "sentAt", delivered_at as "deliveredAt",
+       opened_at as "openedAt", clicked_at as "clickedAt", submitted_at as "submittedAt",
+       bounced_at as "bouncedAt", email_hmac as "emailHmac", email_key_id as "emailKeyId",
+       provider_message_id as "providerMessageId"
+     from request
+     where tenant_id = $1 and order_id = $2
+     order by step`,
+    [tenantId, orderId],
+  );
+  return rows;
 }
 
 export async function hasRecentSentRequest(

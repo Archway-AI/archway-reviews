@@ -557,6 +557,12 @@ async function lockOrThrow(db: Db, tenantId: string, reviewId: string): Promise<
   return review;
 }
 
+/** What auto-publish may read of a screening run: whether it flagged, and under which policy. */
+interface ScreeningOutcome {
+  readonly flagged: boolean;
+  readonly policy: Awaited<ReturnType<typeof activePolicy>>;
+}
+
 async function screenRevision(
   db: Db,
   review: ReviewRow,
@@ -564,7 +570,7 @@ async function screenRevision(
   content: ReviewContent,
   now: Date,
   authorName: string | null,
-): Promise<void> {
+): Promise<ScreeningOutcome> {
   const policy = await activePolicy(db, review.tenantId);
   const duplicate = await duplicateExists(db, {
     tenantId: review.tenantId,
@@ -593,6 +599,79 @@ async function screenRevision(
     findings,
     now,
   });
+  return { flagged: findings.length > 0, policy };
+}
+
+interface PublishedEventDetail {
+  readonly decision: DecisionRecord;
+  readonly productId: string | null;
+  readonly customerId: string | null;
+  readonly verifiedBuyer: boolean;
+  readonly incentiveDisclosed: boolean;
+  readonly hasMedia: boolean;
+}
+
+async function decisionEventDetail(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  action: DecisionRecord["action"],
+): Promise<Omit<PublishedEventDetail, "decision" | "productId"> | undefined> {
+  const detail = await db.query<{
+    customerId: string | null;
+    verifiedBuyer: boolean;
+    incentiveDisclosed: boolean;
+    hasMedia: boolean;
+  }>(
+    `select r.author_customer_id as "customerId",
+       (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
+       coalesce((r.incentive->>'disclosed')::boolean, false) as "incentiveDisclosed",
+       exists (
+         select 1 from review_media m
+         where m.tenant_id = r.tenant_id
+           and m.review_id = r.id
+           and ($3::text <> 'publish' or m.status = 'published')
+       ) as "hasMedia"
+     from review r where r.tenant_id = $1 and r.id = $2`,
+    [tenantId, reviewId, action],
+  );
+  return detail.rows[0];
+}
+
+/**
+ * The `auto_publish` rule (16 CFR 465.7): a revision whose screening raised no flag publishes at
+ * once when the active policy turns `auto_publish_clean` on. It reads only that screening outcome,
+ * never the rating, sentiment or anything standing in for them. A flagged revision, or any revision
+ * under a policy with the rule off, waits for a person or the deadline rule as before.
+ */
+async function autoPublishIfClean(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  revision: number,
+  screening: ScreeningOutcome,
+  now: Date,
+): Promise<PublishedEventDetail | null> {
+  if (screening.flagged || !screening.policy.config.auto_publish_clean) return null;
+  const review = await lockOrThrow(db, tenantId, reviewId);
+  if (review.currentRevision !== revision) return null;
+  const { record } = await applyDecision(
+    db,
+    review,
+    { action: "publish", revision },
+    { kind: "rule", name: "auto_publish", policyVersion: screening.policy.version },
+    `auto_publish:${reviewId}:${revision}`,
+    now,
+  );
+  const detail = await decisionEventDetail(db, tenantId, reviewId, "publish");
+  return {
+    decision: record,
+    productId: review.productId,
+    customerId: detail?.customerId ?? null,
+    verifiedBuyer: detail?.verifiedBuyer ?? false,
+    incentiveDisclosed: detail?.incentiveDisclosed ?? false,
+    hasMedia: detail?.hasMedia ?? false,
+  };
 }
 
 async function syncStoreSummaryIncremental(
@@ -1056,6 +1135,27 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     return withTenantTransaction(pool, tenantId, fn, deps.beforeCommit);
   };
 
+  async function emitPublished(
+    tenantId: string,
+    reviewId: string,
+    published: PublishedEventDetail,
+  ): Promise<void> {
+    if (!deps.onReviewEvent) return;
+    await Promise.resolve(
+      deps.onReviewEvent({
+        kind: "review.published",
+        tenantId,
+        reviewId,
+        decisionId: published.decision.id,
+        productId: published.productId,
+        customerId: published.customerId,
+        verifiedBuyer: published.verifiedBuyer,
+        incentiveDisclosed: published.incentiveDisclosed,
+        hasMedia: published.hasMedia,
+      }),
+    ).catch(() => {});
+  }
+
   /** A batch erasure meets reviews a concurrent run already erased. Those are done, not errors. */
   async function eraseUnlessErased(
     tenantId: string,
@@ -1361,7 +1461,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           await insertFeedEntry(db, { tenantId, reviewId, now });
 
         const review = (await lockReview(db, tenantId, reviewId)) as ReviewRow;
-        await screenRevision(db, review, 1, content, now, authorDisplayName);
+        const screening = await screenRevision(db, review, 1, content, now, authorDisplayName);
         const screened = publicationTransition(review.state, "finish_screening", "system");
         if (!screened.ok) throw new Error("the finish_screening row must be legal");
         await setReviewState(db, {
@@ -1371,14 +1471,15 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           publishedAt: false,
           now,
         });
-        return { reviewId };
-      }).then(async (res) => {
+        const published = await autoPublishIfClean(db, tenantId, reviewId, 1, screening, now);
+        return { reviewId, published };
+      }).then(async ({ reviewId, published }) => {
         if (deps.onReviewEvent) {
           await Promise.resolve(
             deps.onReviewEvent({
               kind: "review.submitted",
               tenantId,
-              reviewId: res.reviewId,
+              reviewId,
               productId: input.subject.kind === "product" ? input.subject.productId : null,
               customerId: input.author?.customerId ?? null,
               verifiedBuyer: input.verification?.status === "verified_buyer",
@@ -1386,7 +1487,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             }),
           ).catch(() => {});
         }
-        return res;
+        if (published) await emitPublished(tenantId, reviewId, published);
+        return { reviewId };
       });
     },
 
@@ -1412,7 +1514,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           "select author_display_name as name from review where id = $1",
           [reviewId],
         );
-        await screenRevision(
+        const screening = await screenRevision(
           db,
           { ...review, currentRevision: n },
           n,
@@ -1420,7 +1522,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           now,
           names.rows[0]?.name ?? null,
         );
-        return { revision: n };
+        const published = await autoPublishIfClean(db, tenantId, reviewId, n, screening, now);
+        return { revision: n, published };
+      }).then(async ({ revision, published }) => {
+        if (published) await emitPublished(tenantId, reviewId, published);
+        return { revision };
       });
     },
 
@@ -1451,25 +1557,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             deps.onReviewEvent &&
             (decision.action === "publish" || decision.action === "reject")
           ) {
-            const detail = await db.query<{
-              customerId: string | null;
-              verifiedBuyer: boolean;
-              incentiveDisclosed: boolean;
-              hasMedia: boolean;
-            }>(
-              `select r.author_customer_id as "customerId",
-                 (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
-                 coalesce((r.incentive->>'disclosed')::boolean, false) as "incentiveDisclosed",
-                 exists (
-                   select 1 from review_media m
-                   where m.tenant_id = r.tenant_id
-                     and m.review_id = r.id
-                     and ($3::text <> 'publish' or m.status = 'published')
-                 ) as "hasMedia"
-               from review r where r.tenant_id = $1 and r.id = $2`,
-              [tenantId, review.id, decision.action],
-            );
-            meta = detail.rows[0];
+            meta = await decisionEventDetail(db, tenantId, review.id, decision.action);
           }
           return { decision, replayed, productId: review.productId, meta };
         });

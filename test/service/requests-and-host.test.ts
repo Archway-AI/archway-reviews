@@ -92,7 +92,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     await w.core.applyProfile(tenantId, proposal, plan, lead);
   }
 
-  it("schedules delivered + N days, falls back to fulfilled + M days, enforces 7-day dedup, reminders, no_engagement, and all exit reasons", async () => {
+  it("schedules delivered + N days, falls back to fulfilled + M days, enforces 7-day dedup, reminders without engagement, and all exit reasons", async () => {
     const { id: tenantId } = await w.tenant("req-shop.myshopify.com");
     await enableRequests(tenantId);
 
@@ -108,7 +108,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
       appBaseUrl: "https://reviews.example.com",
     });
 
-    // 1. Delivered order -> scheduled at delivered + 7 days, sent via workflow-kit, reminder stops on no_engagement
+    // 1. Delivered order -> scheduled at delivered + 7 days, sent via workflow-kit, reminder sent without engagement
     await requests.recordOrderCreated(tenantId, {
       orderId: "ord-deliv-1",
       customerId: "cust-1",
@@ -156,10 +156,12 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     w.clock.advance(7 * DAY);
     await requests.processDueJobs("worker-1");
 
-    // Reminder for ord-deliv-1 was due at +7 days too, and buyer1 never opened/clicked -> `no_engagement`!
+    // Reminder for ord-deliv-1 was due at +7 days too. buyer1 never opened or clicked (a privacy
+    // proxy hides both), and the reminder still goes out.
     const health = await requests.healthCard(tenantId);
-    expect(health.byState.sent).toBe(1);
-    expect(health.byExitReason.no_engagement).toBe(1);
+    expect(health.byState.sent).toBe(2);
+    expect(health.byExitReason.no_engagement).toBeUndefined();
+    expect(capture.sent.filter((m) => m.toEmail === "buyer1@example.com")).toHaveLength(2);
     expect(health.byExitReason.recent_request).toBe(1);
 
     // 2. Order with no delivery status -> fulfilled fallback (+14 days)
@@ -225,7 +227,7 @@ describe("Unit R2: dual-host webhooks, durable review requests, reminders, dedup
     });
     await requests.handleFulfillmentDelivered(tenantId, "ord-test");
 
-    // Record open engagement on buyer3 so reminder WOULD send, then one-click unsubscribe stops it!
+    // buyer3 opened the first email; a one-click unsubscribe still stops the reminder.
     await requests.recordEngagement(tenantId, "ord-fallback-3", "opened");
     const unsubHeader = capture.sent.find((m) => m.toEmail === "buyer3@example.com")!.headers[
       "List-Unsubscribe"

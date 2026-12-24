@@ -36,6 +36,7 @@ import { isMediaUploadPath } from "../api/collection.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { sesFeedbackSignatureValid } from "../api/webhooks.ts";
 import { hasCapability } from "../domain/billing.ts";
+import { verifyCollectionLinkToken } from "../domain/collection-link.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { MAX_VIDEO_BYTES } from "../domain/media-upload.ts";
@@ -65,12 +66,15 @@ import {
   type ResolveShopSession,
 } from "../service/host-rating-adapters.ts";
 import {
+  acceptsArchwayContext,
   createCampaignsMailProvider,
+  createKlaviyoEventMailProvider,
   createResendMailProvider,
   createSesMailProvider,
 } from "../service/mail-providers.ts";
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
 import {
+  createIncentiveAutomation,
   createIncentiveService,
   createSessionShopifyCouponProvider,
   createUnavailableCouponProvider,
@@ -1060,6 +1064,11 @@ export function composeReviewsApp(
           },
         })
         .catch(() => {});
+      if (event.kind === "review.submitted" && event.verifiedBuyer) {
+        await incentiveAutomation
+          .enqueue(event.tenantId, event.reviewId, "submitted")
+          .catch(() => console.error("Incentive issuance enqueue failed"));
+      }
       if (shopifyFlow && event.kind === "review.submitted") {
         void shopifyFlow
           .dispatch(event.tenantId, {
@@ -1183,6 +1192,10 @@ export function composeReviewsApp(
         break;
       case "resend":
         effectiveMailProvider = createResendMailProvider(mail);
+        break;
+      case "klaviyo_event":
+        effectiveMailProvider = createKlaviyoEventMailProvider(mail);
+        expectedSenderAdapter = "klaviyo_event";
         break;
     }
   }
@@ -1405,13 +1418,31 @@ export function composeReviewsApp(
           ...(config.shopifyAppRedirectUrl ? { appRedirectUrl: config.shopifyAppRedirectUrl } : {}),
         })
       : undefined;
-  const collection = createCollectionService({
+  const collectionService = createCollectionService({
     ...services,
     putMediaBlob: storage.putMediaBlob,
     deleteMediaBlob: storage.deleteMediaBlob,
     getEntitlements,
     ...(videoProcessing ? { videoProcessing } : {}),
   });
+  const collection: typeof collectionService = {
+    ...collectionService,
+    // A program that asks for a photo or video issues its coupon once the first one is stored.
+    async uploadMediaByToken(token, reviewId, bytes) {
+      const uploaded = await collectionService.uploadMediaByToken(token, reviewId, bytes);
+      const claims = verifyCollectionLinkToken(
+        keyring,
+        token,
+        Math.floor(clock.now().getTime() / 1000),
+      );
+      if (claims.ok) {
+        await incentiveAutomation
+          .enqueue(claims.tenantId, reviewId, "media_attached")
+          .catch(() => console.error("Incentive issuance enqueue failed"));
+      }
+      return uploaded;
+    },
+  };
   const feed = createGoogleFeedService({ ...services, getEntitlements });
   const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
     ? {
@@ -1431,6 +1462,17 @@ export function composeReviewsApp(
         },
       }
     : undefined;
+  const incentiveAutomation = createIncentiveAutomation({
+    pool,
+    clock,
+    keyring,
+    senderHmacSecret,
+    runner: requests.runner,
+    incentives,
+    ...(guardedReplySender ? { sender: guardedReplySender } : {}),
+    contextHeaders:
+      !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider),
+  });
   const replies = createReplyService({
     ...services,
     senderHmacSecret,

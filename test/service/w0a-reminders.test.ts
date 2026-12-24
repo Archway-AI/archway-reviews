@@ -1,0 +1,338 @@
+import { createHmac, randomUUID } from "node:crypto";
+import { CaptureMailProvider } from "@archwayai/sender-port";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createWebhooksHandler, signSesFeedback } from "../../src/api/webhooks.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { createCollectionService } from "../../src/service/collection.ts";
+import { createRequestService } from "../../src/service/requests.ts";
+import { createWorld, DAY, lead, type World } from "../support/world.ts";
+
+const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+const RESEND_SECRET = `whsec_${Buffer.from("resend-webhook-secret-for-tests!").toString("base64")}`;
+const SES_SECRET = "ses-webhook-secret-for-tests-32-bytes!";
+
+class HtmlCapture extends CaptureMailProvider {
+  readonly htmls: string[] = [];
+  override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+    this.htmls.push(payload.html);
+    return super.sendRaw(payload);
+  }
+}
+
+function signResend(body: string, nowSec: number, id = `msg_${randomUUID()}`) {
+  const key = Buffer.from(RESEND_SECRET.slice("whsec_".length), "base64");
+  const signature = createHmac("sha256", key).update(`${id}.${nowSec}.${body}`).digest("base64");
+  return {
+    "webhook-id": id,
+    "webhook-timestamp": String(nowSec),
+    "webhook-signature": `v1,${signature}`,
+    "content-type": "application/json",
+  };
+}
+
+describe("W0-A review-request reminders: 0..2 reminders, no engagement gate, engagement webhooks", () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await createWorld();
+  });
+  afterAll(() => w.close());
+
+  async function setup(reminders: 0 | 1 | 2) {
+    const { id: tenantId } = await w.tenant();
+    const proposal = {
+      schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+      requestPolicy: {
+        enabled: true,
+        delayBasis: "delivered",
+        delayDays: 7,
+        fallbackDays: 14,
+        reminders,
+        reminderDelayDays: 3,
+        dedupWindowDays: 7,
+        consentMode: "subscribed_only",
+        excludedProductIds: [],
+        senderName: "Test Store",
+        senderDomain: "mail.test-store.example.com",
+        postalAddress: "100 Main St, Austin, TX 78701",
+        senderAdapter: "capture",
+      },
+    };
+    await w.core.applyProfile(
+      tenantId,
+      proposal,
+      await w.core.planProfile(tenantId, proposal),
+      lead,
+    );
+    const capture = new HtmlCapture();
+    const requests = createRequestService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      mailProvider: capture,
+      senderHmacSecret: "sender-hmac-secret-32bytes-test!",
+      appBaseUrl: "https://reviews.example.com",
+    });
+    const email = `buyer-${randomUUID()}@example.com`;
+    const orderId = `ord-${randomUUID()}`;
+    await requests.recordOrderCreated(tenantId, {
+      orderId,
+      customerId: null,
+      email,
+      displayName: "Buyer",
+      hasMarketingConsent: true,
+      isTestOrder: false,
+      items: [{ lineItemId: "li-1", productId: "prod-1", title: "Mug", imageUrl: null }],
+    });
+    await requests.handleFulfillmentDelivered(tenantId, orderId);
+    const sentTo = () => capture.sent.filter((m) => m.toEmail === email);
+    const steps = async () =>
+      (
+        await w.pool.query<{ step: string; state: string; exit_reason: string | null }>(
+          "select step::text, state::text, exit_reason::text from request where tenant_id = $1 and order_id = $2 order by step",
+          [tenantId, orderId],
+        )
+      ).rows;
+    /** Moves to the first send, then through each reminder slot, then far past them. */
+    async function runAll() {
+      w.clock.advance(7 * DAY);
+      await requests.processDueJobs("w");
+      for (let i = 0; i < 4; i++) {
+        w.clock.advance(3 * DAY);
+        await requests.processDueJobs("w");
+      }
+      w.clock.advance(30 * DAY);
+      await requests.processDueJobs("w");
+    }
+    return { tenantId, orderId, email, capture, requests, sentTo, steps, runAll };
+  }
+
+  it.each([0, 1, 2] as const)(
+    "reminders: %i sends exactly 1 + %i emails to a buyer who never opens or clicks",
+    async (reminders) => {
+      const t = await setup(reminders);
+      await t.runAll();
+      expect(t.sentTo()).toHaveLength(1 + reminders);
+      expect(t.sentTo().map((m) => m.subject)).toEqual(
+        [
+          "How was your order from Test Store?",
+          "Quick reminder: share your review with Test Store",
+          "Last reminder: how was your order from Test Store?",
+        ].slice(0, 1 + reminders),
+      );
+      expect(await t.steps()).toEqual(
+        [
+          { step: "first", state: "sent", exit_reason: null },
+          { step: "reminder", state: "sent", exit_reason: null },
+          { step: "reminder_2", state: "sent", exit_reason: null },
+        ].slice(0, 1 + reminders),
+      );
+    },
+  );
+
+  it("sends reminder #2 three days after reminder #1, not before", async () => {
+    const t = await setup(2);
+    w.clock.advance(7 * DAY);
+    await t.requests.processDueJobs("w");
+    w.clock.advance(3 * DAY);
+    await t.requests.processDueJobs("w");
+    expect(t.sentTo()).toHaveLength(2);
+    w.clock.advance(3 * DAY - 60_000);
+    await t.requests.processDueJobs("w");
+    expect(t.sentTo()).toHaveLength(2);
+    w.clock.advance(60_000);
+    await t.requests.processDueJobs("w");
+    expect(t.sentTo()).toHaveLength(3);
+  });
+
+  it("stops every later reminder once the buyer submits a review through the link", async () => {
+    const t = await setup(2);
+    w.clock.advance(7 * DAY);
+    await t.requests.processDueJobs("w");
+    w.clock.advance(3 * DAY);
+    await t.requests.processDueJobs("w");
+    expect(t.sentTo()).toHaveLength(2);
+
+    const token = /\/v1\/collect\/([^"]+)"/.exec(t.capture.htmls.at(-1)!)?.[1];
+    expect(token).toBeTruthy();
+    const collection = createCollectionService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+    });
+    await collection.submitByToken(token!, { productId: "prod-1", rating: 2, body: "Chipped." });
+
+    w.clock.advance(30 * DAY);
+    await t.requests.processDueJobs("w");
+    expect(t.sentTo()).toHaveLength(2);
+    expect(await t.steps()).toEqual([
+      { step: "first", state: "submitted", exit_reason: null },
+      { step: "reminder", state: "sent", exit_reason: null },
+      { step: "reminder_2", state: "not_requested", exit_reason: "already_reviewed" },
+    ]);
+  });
+
+  it("stops the reminders once the buyer unsubscribes with one click", async () => {
+    const t = await setup(2);
+    w.clock.advance(7 * DAY);
+    await t.requests.processDueJobs("w");
+    w.clock.advance(3 * DAY);
+    await t.requests.processDueJobs("w");
+    const header = t.sentTo().at(-1)!.headers["List-Unsubscribe"]!;
+    const unsubscribeToken = new URL(header.slice(1, -1)).searchParams.get("token")!;
+    expect((await t.requests.handleOneClickUnsubscribe(unsubscribeToken)).ok).toBe(true);
+
+    w.clock.advance(30 * DAY);
+    await t.requests.processDueJobs("w");
+    expect(t.sentTo()).toHaveLength(2);
+    expect((await t.steps()).at(-1)).toEqual({
+      step: "reminder_2",
+      state: "not_requested",
+      exit_reason: "suppressed",
+    });
+  });
+
+  it("stops the reminders once the first email hard-bounces", async () => {
+    const t = await setup(2);
+    w.clock.advance(7 * DAY);
+    await t.requests.processDueJobs("w");
+    const first = t.sentTo()[0]!;
+    await t.requests.sender.handleFeedback({
+      workspaceId: t.tenantId,
+      email: t.email,
+      kind: "hard_bounce",
+      provider: "capture",
+      providerMessageId: first.providerMessageId,
+    });
+
+    w.clock.advance(30 * DAY);
+    await t.requests.processDueJobs("w");
+    expect(t.sentTo()).toHaveLength(1);
+    expect((await t.steps()).at(-1)).toEqual({
+      step: "reminder",
+      state: "not_requested",
+      exit_reason: "suppressed",
+    });
+  });
+
+  describe("Resend and SES engagement webhooks", () => {
+    async function sentRequest() {
+      const t = await setup(1);
+      w.clock.advance(7 * DAY);
+      await t.requests.processDueJobs("w");
+      const { rows } = await w.pool.query<{ provider_message_id: string }>(
+        "select provider_message_id from request where tenant_id = $1 and order_id = $2 and step = 'first'",
+        [t.tenantId, t.orderId],
+      );
+      const handler = createWebhooksHandler({
+        requests: t.requests,
+        resendSecrets: [RESEND_SECRET],
+        sesWebhookSecret: SES_SECRET,
+        resolveMailWorkspaceId: async () => t.tenantId,
+        clock: w.clock,
+      });
+      const engagement = async () =>
+        (
+          await w.pool.query<{
+            delivered_at: Date | null;
+            opened_at: Date | null;
+            clicked_at: Date | null;
+          }>(
+            "select delivered_at, opened_at, clicked_at from request where tenant_id = $1 and order_id = $2 and step = 'first'",
+            [t.tenantId, t.orderId],
+          )
+        ).rows[0]!;
+      return { ...t, messageId: rows[0]!.provider_message_id, handler, engagement };
+    }
+
+    const nowSec = () => Math.floor(w.clock.now().getTime() / 1000);
+
+    function resendRequest(type: string, emailId: string, signed = true) {
+      const body = JSON.stringify({
+        type,
+        created_at: w.clock.now().toISOString(),
+        data: { email_id: emailId, to: ["someone@example.com"] },
+      });
+      return new Request("https://reviews.example.com/v1/webhooks/mail/resend", {
+        method: "POST",
+        headers: signed ? signResend(body, nowSec()) : { "content-type": "application/json" },
+        body,
+      });
+    }
+
+    function sesRequest(eventType: string, messageId: string) {
+      const body = JSON.stringify({
+        eventType,
+        mail: { messageId, destination: ["someone@example.com"] },
+        [eventType.toLowerCase()]: { timestamp: w.clock.now().toISOString() },
+      });
+      const ts = nowSec();
+      return new Request("https://reviews.example.com/v1/webhooks/mail/ses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-archway-ses-signature": signSesFeedback(SES_SECRET, body, ts),
+          "x-archway-ses-timestamp": String(ts),
+        },
+        body,
+      });
+    }
+
+    it("records Resend email.delivered, email.opened and email.clicked once each", async () => {
+      const t = await sentRequest();
+      const delivered = await t.handler(resendRequest("email.delivered", t.messageId));
+      expect(delivered.status).toBe(200);
+      const opened = await t.handler(resendRequest("email.opened", t.messageId));
+      expect(opened.status).toBe(200);
+      expect(await opened.json()).toEqual({ ok: true, kind: "opened", recorded: true });
+      const openedAt = (await t.engagement()).opened_at;
+      expect(openedAt).not.toBeNull();
+
+      w.clock.advance(60_000);
+      await t.handler(resendRequest("email.opened", t.messageId));
+      const clicked = await t.handler(resendRequest("email.clicked", t.messageId));
+      expect(await clicked.json()).toEqual({ ok: true, kind: "clicked", recorded: true });
+
+      const after = await t.engagement();
+      expect(after.delivered_at).not.toBeNull();
+      expect(after.opened_at).toEqual(openedAt);
+      expect(after.clicked_at).not.toBeNull();
+    });
+
+    it("refuses an unsigned Resend open and ignores a message id it never sent", async () => {
+      const t = await sentRequest();
+      const unsigned = await t.handler(resendRequest("email.opened", t.messageId, false));
+      expect(unsigned.status).toBe(401);
+      const unknown = await t.handler(resendRequest("email.opened", "re_not_ours"));
+      expect(await unknown.json()).toEqual({ ok: true, kind: "opened", recorded: false });
+      expect((await t.engagement()).opened_at).toBeNull();
+    });
+
+    it("never records another tenant's message id", async () => {
+      const t = await sentRequest();
+      const other = await w.tenant();
+      const handler = createWebhooksHandler({
+        requests: t.requests,
+        resendSecrets: [RESEND_SECRET],
+        resolveMailWorkspaceId: async () => other.id,
+        clock: w.clock,
+      });
+      const res = await handler(resendRequest("email.opened", t.messageId));
+      expect(await res.json()).toEqual({ ok: true, kind: "opened", recorded: false });
+      expect((await t.engagement()).opened_at).toBeNull();
+    });
+
+    it("records SES Open and Click events", async () => {
+      const t = await sentRequest();
+      const open = await t.handler(sesRequest("Open", t.messageId));
+      expect(await open.json()).toEqual({ ok: true, kind: "opened", recorded: true });
+      const click = await t.handler(sesRequest("Click", t.messageId));
+      expect(await click.json()).toEqual({ ok: true, kind: "clicked", recorded: true });
+      const after = await t.engagement();
+      expect(after.opened_at).not.toBeNull();
+      expect(after.clicked_at).not.toBeNull();
+    });
+  });
+});
