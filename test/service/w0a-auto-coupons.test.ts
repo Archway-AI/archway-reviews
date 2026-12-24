@@ -515,6 +515,46 @@ describe("W0-A automatic coupons through composeReviewsApp", () => {
     expect(queue.map((item) => item.review.id)).toContain(reviewId);
   });
 
+  it("sweeps deadlines past a published review whose only wait is a pending photo", async () => {
+    const { app, tenantId, token } = await emailedBuyer("e2e-sweep", { autoPublishClean: true });
+    const { reviewId: photoReview } = await app.collection.submitByToken(token, {
+      productId: "prod-e2e",
+      rating: 4,
+      body: "Holds a lot of tea and keeps it warm.",
+    });
+    await app.collection.uploadMediaByToken(token, photoReview, minimalPng());
+    clock.advance(1000);
+    const { reviewId: pendingReview } = await app.core.submitReview(
+      tenantId,
+      reviewInput({
+        subject: { kind: "product", productId: "prod-e2e" },
+        content: { body: "Great mug, more at https://spam.example.com today", rating: 5 },
+        author: { customerId: "cust-sweep", displayName: "Other" },
+        order: { orderId: "ord-sweep", lineItemId: "li-sweep" },
+        verification: { status: "verified_buyer", method: "signed_link" },
+      }),
+    );
+    const state = async (id: string) =>
+      (await db.pool.query<{ state: string }>("select state::text from review where id = $1", [id]))
+        .rows[0]!.state;
+    expect(await state(photoReview)).toBe("published");
+    expect(await state(pendingReview)).toBe("pending");
+
+    clock.advance(15 * DAY);
+    const decided = await app.core.sweepDeadlines(tenantId);
+
+    expect(decided.map((record) => record.reviewId)).toEqual([pendingReview]);
+    expect(await state(pendingReview)).toBe("published");
+    const media = await db.pool.query<{ status: string }>(
+      "select status from review_media where review_id = $1",
+      [photoReview],
+    );
+    expect(media.rows).toEqual([{ status: "pending" }]);
+    const queue = await app.core.moderationQueue(tenantId);
+    expect(queue.map((item) => item.review.id)).toEqual([photoReview]);
+    await app.incentiveAutomation.processDueJobs("w");
+  });
+
   it("issues the coupon on a worker tick when no mail provider is configured", async () => {
     const coupons = createMemoryCouponProvider();
     const app = composeReviewsApp(
