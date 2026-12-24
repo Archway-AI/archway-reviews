@@ -322,6 +322,36 @@ describe("BFF proxy", () => {
     expect((await get(h, "/api/v1/admin/reviews", { method: "PATCH" })).status).toBe(405);
   });
 
+  it("proxies PATCH only for one custom question and refuses it everywhere else", async () => {
+    const fetchImpl = upstream();
+    const h = handler(liveEnv, fetchImpl);
+    const patch = (path: string) =>
+      get(h, path, {
+        method: "PATCH",
+        body: JSON.stringify({ enabled: false }),
+        headers: { authorization: "Bearer session-token", "content-type": "application/json" },
+      });
+    expect((await patch("/api/v1/admin/custom-questions/q1")).status).toBe(200);
+    const [url, init] = fetchImpl.mock.calls[0] ?? [];
+    expect(String(url)).toBe("https://api.example.test/base/v1/admin/custom-questions/q1");
+    expect(init?.method).toBe("PATCH");
+    expect(new TextDecoder().decode(init?.body as Uint8Array)).toBe('{"enabled":false}');
+    for (const path of [
+      "/api/v1/admin/custom-questions",
+      "/api/v1/admin/custom-questions/q1/extra",
+      "/api/v1/admin/reviews/r1",
+    ])
+      expect((await patch(path)).status, path).toBe(405);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const crossOrigin = await get(h, "/api/v1/admin/custom-questions/q1", {
+      method: "PATCH",
+      body: "{}",
+      headers: { origin: "https://evil.example", "content-type": "application/json" },
+    });
+    expect(crossOrigin.status).toBe(403);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it("never injects a server token and forwards only the caller's bearer", async () => {
     const fetchImpl = upstream();
     const h = handler({ ...liveEnv, REVIEWS_API_TOKEN: "srv-token" }, fetchImpl);

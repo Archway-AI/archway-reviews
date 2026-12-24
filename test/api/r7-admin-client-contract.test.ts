@@ -400,6 +400,40 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     );
   });
 
+  it("decodes custom question create, list, update and delete", async () => {
+    const fit = await same(
+      client.createCustomQuestion({
+        attributeKey: "fit",
+        kind: "scale_1_5",
+        label: "Fit",
+        helpText: "How did it fit?",
+        lowLabel: "Runs Small",
+        midLabel: "True to Size",
+        highLabel: "Runs Large",
+      }),
+    );
+    const skin = await same(
+      client.createCustomQuestion({
+        attributeKey: "skin-type",
+        kind: "profile_attribute",
+        label: "Skin type",
+        options: ["Oily", "Dry", "Combination"],
+        displayOnReviewCard: true,
+        scope: "products",
+        productIds: ["serum"],
+        sortOrder: 1,
+      }),
+    );
+    expect((await same(client.listCustomQuestions(), "questions")).map((q) => q.id)).toEqual([
+      fit.id,
+      skin.id,
+    ]);
+    const disabled = await same(client.updateCustomQuestion(fit.id, { enabled: false }));
+    expect(disabled.enabled).toBe(false);
+    await same(client.deleteCustomQuestion(skin.id));
+    expect((await other.listCustomQuestions()).length).toBe(0);
+  });
+
   it("exercised every JSON endpoint of the client", () => {
     const every = Object.keys(createReviewsAdminClient({ baseUrl: APP }));
     expect(every.filter((name) => !called.has(name)).toSorted()).toEqual(NOT_EXERCISED.toSorted());
