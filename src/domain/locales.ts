@@ -97,7 +97,8 @@ export function negotiateLocale(input: {
 // Script ranges for the heuristic detector. Kana decides Japanese before Han, since Japanese text
 // mixes both; Hangul decides Korean.
 const SCRIPT_PATTERNS: readonly (readonly [string, RegExp])[] = [
-  ["ja", /[぀-ヿ]/gu],
+  // Hiragana and katakana letters only: "・" (U+30FB) and "ー" (U+30FC) also appear in Chinese.
+  ["ja", /[ぁ-ゖァ-ヺ]/gu],
   ["ko", /[가-힯ᄀ-ᇿ]/gu],
   ["zh", /\p{Script=Han}/gu],
   ["ar", /\p{Script=Arabic}/gu],
@@ -107,37 +108,42 @@ const SCRIPT_PATTERNS: readonly (readonly [string, RegExp])[] = [
   ["th", /\p{Script=Thai}/gu],
 ];
 
-// Short, high-frequency function words per Latin-script language. Each list avoids words that are
-// common in the other listed languages, so a review scores clearly for one of them.
-const LATIN_STOPWORDS: Readonly<Record<string, readonly string[]>> = {
-  en: ["the", "and", "is", "it", "this", "was", "with", "very", "for", "my", "but", "not", "of"],
-  es: ["el", "los", "las", "es", "muy", "pero", "con", "por", "para", "que", "una", "lo", "y"],
-  fr: [
-    "le",
-    "les",
-    "est",
-    "très",
-    "mais",
-    "avec",
-    "pour",
-    "une",
-    "des",
-    "pas",
-    "et",
-    "je",
-    "c'est",
-  ],
-  de: ["der", "die", "das", "und", "ist", "sehr", "nicht", "mit", "ich", "aber", "ein", "auch"],
-  it: ["il", "gli", "è", "molto", "ma", "con", "per", "che", "non", "una", "sono", "anche"],
-  pt: ["o", "os", "é", "muito", "mas", "com", "para", "não", "uma", "que", "eu", "e", "bem"],
-  nl: ["de", "het", "en", "is", "erg", "niet", "met", "een", "ik", "maar", "zeer", "ook", "goed"],
-  sv: ["och", "är", "det", "att", "inte", "mycket", "med", "jag", "en", "som", "för", "bra"],
-  da: ["og", "er", "det", "at", "ikke", "meget", "med", "jeg", "en", "som", "til", "godt"],
-  no: ["og", "er", "det", "at", "ikke", "veldig", "med", "jeg", "en", "som", "til", "bra"],
-  fi: ["ja", "on", "ei", "erittäin", "hyvä", "että", "se", "oli", "mutta", "tämä", "kanssa"],
-  pl: ["i", "jest", "nie", "bardzo", "się", "na", "to", "że", "z", "w", "ale", "dobry"],
-  tr: ["ve", "bir", "bu", "çok", "ama", "için", "ile", "değil", "güzel", "da", "de", "ürün"],
+// High-frequency words per Latin-script language, including common review vocabulary. Lists may
+// share words ("de", "i", "e"): a word counts 1 / (number of lists holding it), so shared words
+// barely move the score and the distinctive ones decide.
+const LATIN_WORDS: Readonly<Record<string, string>> = {
+  en: "the and is it this was with very for my but not of to i had have you they are great good would were product quality love just so really nice it's didn't don't after like wanted one",
+  es: "el los las es muy pero con por para que una lo y de en la del se mi producto bien calidad llegó buena bueno está como más todo estado perfecto gracias",
+  fr: "le les est très mais avec pour une des pas et je c'est la de du en il qui produit bien au ce sur j'ai qualité bon trop parfait",
+  de: "der die das und ist sehr nicht mit ich aber ein auch gut eine es zu für war auf den dem schnell qualität produkt",
+  it: "il gli è molto ma con per che non una sono anche e di la del della un ho prodotto ottimo spedizione veloce qualità perfetto bello buona mi si lo le",
+  pt: "o os é muito mas com para não uma que eu e bem de da do um produto chegou qualidade bom ótimo em no na se meu minha",
+  nl: "de het en is erg niet met een ik maar zeer ook goed van dat op voor te zijn product snel mooi heel wel",
+  sv: "och är det att inte mycket med jag en som för bra på av till var har produkten snabb",
+  da: "og er det at ikke meget med jeg en som til godt på af har var produktet rigtig",
+  no: "og er det at ikke veldig med jeg en som til bra på av har var produktet fornøyd",
+  fi: "ja on ei erittäin hyvä että se oli mutta tämä kanssa tuote kiitos nopea todella",
+  pl: "i jest nie bardzo się na to że z w ale dobry produkt polecam jakość jak do po mi",
+  tr: "ve bir bu çok ama için ile değil güzel da de ürün gibi kalite teşekkürler",
 };
+
+/** word -> [language, weight] pairs, where weight = 1 / (number of languages listing the word). */
+const LATIN_WORD_WEIGHTS: ReadonlyMap<string, readonly (readonly [string, number])[]> = (() => {
+  const languagesByWord = new Map<string, string[]>();
+  for (const [language, list] of Object.entries(LATIN_WORDS)) {
+    for (const word of new Set(list.split(" "))) {
+      const languages = languagesByWord.get(word) ?? [];
+      languages.push(language);
+      languagesByWord.set(word, languages);
+    }
+  }
+  return new Map(
+    [...languagesByWord].map(([word, languages]) => [
+      word,
+      languages.map((language) => [language, 1 / languages.length] as const),
+    ]),
+  );
+})();
 
 const LATIN_HINTS: Readonly<Record<string, RegExp>> = {
   de: /[ß]/u,
@@ -165,19 +171,27 @@ export function detectLanguage(text: string): string | null {
     for (const _ of sample.matchAll(pattern)) hits += 1;
     if (hits / letters >= 0.3 || (language === "ja" && hits >= 2)) return language;
   }
-  const words = sample.toLowerCase().match(/[\p{L}']+/gu) ?? [];
+  const words =
+    sample
+      .toLowerCase()
+      .replaceAll("’", "'")
+      .match(/[\p{L}']+/gu) ?? [];
   if (words.length < 3) return null;
-  const scores = Object.entries(LATIN_STOPWORDS).map(([language, list]) => {
-    const set = new Set(list);
-    let score = 0;
-    for (const word of words) if (set.has(word)) score += 1;
-    if (LATIN_HINTS[language]?.test(sample)) score += 1.5;
-    return { language, score };
-  });
+  const totals = new Map<string, number>();
+  for (const word of words) {
+    for (const [language, weight] of LATIN_WORD_WEIGHTS.get(word) ?? []) {
+      totals.set(language, (totals.get(language) ?? 0) + weight);
+    }
+  }
+  const scores = Object.keys(LATIN_WORDS).map((language) => ({
+    language,
+    score: (totals.get(language) ?? 0) + (LATIN_HINTS[language]?.test(sample) ? 1.5 : 0),
+  }));
   scores.sort((a, b) => b.score - a.score);
   const [best, second] = scores;
   if (!best || best.score < 2) return null;
-  if (second && best.score - second.score < 1) return null;
+  // A clear winner: ahead by a full point and by half again over the runner-up.
+  if (second && (best.score - second.score < 1 || best.score < second.score * 1.5)) return null;
   return best.language;
 }
 

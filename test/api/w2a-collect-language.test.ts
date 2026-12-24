@@ -12,7 +12,6 @@ import { createRequestService } from "../../src/service/requests.ts";
 import { createWorld, lead, type World } from "../support/world.ts";
 
 const APP = "https://reviews.example.com";
-const PROBLEM = "language must be a BCP-47 language tag";
 
 function post(url: string, body: unknown, ip = "203.0.113.50"): Request {
   return new Request(url, {
@@ -149,49 +148,18 @@ describe("collect submit endpoints capture the review language", () => {
     expect(await languageOf(((await res.json()) as { reviewId: string }).reviewId)).toBe("de");
   });
 
-  it("refuses a malformed or non-string language on both endpoints, and stores nothing", async () => {
-    const { tenantId, publicKey, token, handler } = await setup("lang-bad.example.com");
-    const before = await w.pool.query(
-      "select count(*)::int as n from review where tenant_id = $1",
-      [tenantId],
+  it("ignores a malformed language and detects the language from the text instead", async () => {
+    const { publicKey, handler } = await setup("lang-bad.example.com");
+    const res = await handler(
+      post(`${APP}/v1/${publicKey}/reviews`, {
+        productId: "prod-c",
+        rating: 5,
+        body: "The product is great and the quality is very good.",
+        language: "english",
+      }),
     );
-    for (const language of [
-      "not a tag!",
-      "x",
-      "e",
-      "",
-      5,
-      null,
-      ["pt"],
-      { a: 1 },
-      "pt-" + "x".repeat(40),
-    ]) {
-      const submit = await handler(
-        post(`${APP}/v1/collect/${token}/submit`, {
-          productId: "prod-c",
-          rating: 5,
-          body: "Fine product overall.",
-          language,
-        }),
-      );
-      expect(submit.status, JSON.stringify(language)).toBe(400);
-      expect(await submit.json()).toEqual({ error: "invalid_content", detail: PROBLEM });
-
-      const onsite = await handler(
-        post(`${APP}/v1/${publicKey}/reviews`, {
-          productId: "prod-c",
-          rating: 5,
-          body: "Fine product overall.",
-          language,
-        }),
-      );
-      expect(onsite.status, JSON.stringify(language)).toBe(400);
-      expect(await onsite.json()).toEqual({ error: "invalid_content", detail: PROBLEM });
-    }
-    const after = await w.pool.query("select count(*)::int as n from review where tenant_id = $1", [
-      tenantId,
-    ]);
-    expect(after.rows[0]).toEqual(before.rows[0]);
+    expect(res.status).toBe(201);
+    expect(await languageOf(((await res.json()) as { reviewId: string }).reviewId)).toBe("en");
   });
 });
 
@@ -220,5 +188,22 @@ describe("collect submit parsers pass language through only when the client sent
     await handler(new Request(`${APP}/v1/collect/tok/submit`, { method: "POST", body }));
     await handler(new Request(`${APP}/v1/${PUBLIC_KEY}/reviews`, { method: "POST", body }));
     expect(seen.map((s) => s.language)).toEqual(["pt", "pt"]);
+  });
+
+  it("drops a malformed or non-string language on both endpoints instead of refusing", async () => {
+    const { seen, handler } = capture();
+    const values = ["not a tag!", "x", "", 5, null, ["pt"], { a: 1 }, "pt-" + "x".repeat(40)];
+    for (const language of values) {
+      const body = JSON.stringify({ ...base, language });
+      const token = await handler(
+        new Request(`${APP}/v1/collect/tok/submit`, { method: "POST", body }),
+      );
+      const onsite = await handler(
+        new Request(`${APP}/v1/${PUBLIC_KEY}/reviews`, { method: "POST", body }),
+      );
+      expect([token.status, onsite.status], JSON.stringify(language)).toEqual([201, 201]);
+    }
+    expect(seen).toHaveLength(values.length * 2);
+    for (const input of seen) expect("language" in input).toBe(false);
   });
 });

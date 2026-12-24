@@ -27,6 +27,10 @@ import { createWorld, lead, moderator, reviewInput, type World } from "../suppor
 
 const secret = () => randomBytes(32).toString("base64");
 
+/** Background jobs for reviews that do not exist: they run and find nothing to translate. */
+const jobs = (n: number) =>
+  Array.from({ length: n }, () => ({ reviewId: crypto.randomUUID(), revision: 1 }));
+
 const SPANISH = {
   title: "Muy decepcionante",
   body: "La taza es muy mala y se rompió el primer día. No la compren. Escríbanme a ana@example.com",
@@ -214,18 +218,123 @@ describe("cached AI review translation", () => {
       expect(local).toHaveLength(0);
     });
 
-    it("records the language the provider identified when the review had none", async () => {
+    it("records the language the provider identified, filling or correcting the stored one", async () => {
       const t = await w.tenant();
-      const reviewId = await publishedReview(t.id, { title: null, body: "ok ok", rating: 3 });
-      const before = await w.pool.query("select language from review where id = $1", [reviewId]);
-      expect(before.rows[0]?.language).toBeNull();
+      const unknown = await publishedReview(t.id, { title: null, body: "ok ok", rating: 3 });
+      const mislabelled = await publishedReview(
+        t.id,
+        { title: null, body: "Bardzo dobry kubek.", rating: 5 },
+        { language: "es" },
+      );
+      const languageOf = async (id: string) =>
+        (await w.pool.query("select language from review where id = $1", [id])).rows[0]?.language;
+      expect(await languageOf(unknown)).toBeNull();
       const service = createTranslationService({
         pool: w.pool,
-        provider: async () => ({ sourceLang: "pl", title: null, body: "ok ok", modelId: "m" }),
+        provider: async (input) => ({
+          sourceLang: "pl",
+          title: null,
+          body: input.body,
+          modelId: "m",
+        }),
       });
-      await service.translateReview(t.id, reviewId, "en", lead);
-      const after = await w.pool.query("select language from review where id = $1", [reviewId]);
-      expect(after.rows[0]?.language).toBe("pl");
+      await service.translateReview(t.id, unknown, "en", lead);
+      await service.translateReview(t.id, mislabelled, "en", lead);
+      expect(await languageOf(unknown)).toBe("pl");
+      expect(await languageOf(mislabelled)).toBe("pl");
+    });
+
+    it("calls the provider once when two requests in one process translate the same key", async () => {
+      const t = await w.tenant();
+      const reviewId = await publishedReview(t.id, SPANISH, { language: "es" });
+      const local: TranslationRequest[] = [];
+      const service = createTranslationService({ pool: w.pool, provider: fakeProvider(local) });
+      const [a, b] = await Promise.all([
+        service.translateReview(t.id, reviewId, "en", lead),
+        service.translateReview(t.id, reviewId, "en", moderator),
+      ]);
+      expect(a).toMatchObject({ status: "translated" });
+      expect(b).toMatchObject({
+        status: "translated",
+        translation: (a as { translation: unknown }).translation,
+      });
+      expect(local).toHaveLength(1);
+      expect(await translationRows(t.id)).toBe(1);
+    });
+
+    it("lets only one app instance call the provider for a key at a time", async () => {
+      const t = await w.tenant();
+      const reviewId = await publishedReview(t.id, SPANISH, { language: "es" });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let started!: () => void;
+      const providerStarted = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const slowCalls: TranslationRequest[] = [];
+      const instanceA = createTranslationService({
+        pool: w.pool,
+        provider: async (input) => {
+          started();
+          await gate;
+          return fakeProvider(slowCalls)(input);
+        },
+      });
+      const otherCalls: TranslationRequest[] = [];
+      const instanceB = createTranslationService({
+        pool: w.pool,
+        provider: fakeProvider(otherCalls),
+      });
+      const first = instanceA.translateReview(t.id, reviewId, "en", lead);
+      await providerStarted;
+      await expect(instanceB.translateReview(t.id, reviewId, "en", lead)).rejects.toMatchObject({
+        code: "ai_unavailable",
+        detail: { reason: "in_progress" },
+      });
+      release();
+      expect(await first).toMatchObject({ status: "translated", cached: false });
+      expect(await instanceB.translateReview(t.id, reviewId, "en", lead)).toMatchObject({
+        status: "translated",
+        cached: true,
+      });
+      expect(slowCalls).toHaveLength(1);
+      expect(otherCalls).toHaveLength(0);
+    });
+
+    it("stores nothing when the review is erased while the provider is working", async () => {
+      const t = await w.tenant();
+      const reviewId = await publishedReview(t.id, SPANISH, { language: "es" });
+      const service = createTranslationService({
+        pool: w.pool,
+        provider: async (input) => {
+          await w.core.eraseReview(t.id, reviewId);
+          return fakeProvider([])(input);
+        },
+      });
+      await expect(service.translateReview(t.id, reviewId, "en", lead)).rejects.toMatchObject({
+        code: "not_found",
+      });
+      expect(await translationRows(t.id)).toBe(0);
+    });
+
+    it("caps the background jobs one tenant may queue", () => {
+      const service = createTranslationService({
+        pool: w.pool,
+        provider: fakeProvider([]),
+        backgroundConcurrency: 1,
+        maxQueuedPerTenant: 2,
+      });
+      const tenantA = crypto.randomUUID();
+      const tenantB = crypto.randomUUID();
+      // Two jobs fit under the cap; then one starts and leaves the queue, freeing one place.
+      expect(service.schedule(tenantA, "en", jobs(10))).toBe(2);
+      expect(service.schedule(tenantA, "en", jobs(10))).toBe(1);
+      expect(service.schedule(tenantA, "en", jobs(10))).toBe(0);
+      // Another tenant still gets in.
+      expect(service.schedule(tenantB, "en", jobs(1))).toBe(1);
+      return service.idle();
     });
 
     it("caches nothing when the provider fails or the output looks like a summary", async () => {
@@ -394,6 +503,14 @@ describe("cached AI review translation", () => {
       const reads = createPublicReads(w.pool, { cacheTtlMs: 0, translations: service });
       const handler = createPublicReadHandler({ pool: w.pool, reads });
 
+      const single = await handler(
+        new Request(`https://reviews.example/v1/${t.publicKey}/reviews/${id}?translateTo=de`),
+      );
+      expect(single.headers.get("cache-control")).toBe("public, max-age=10, s-maxage=15");
+      await service.idle();
+      await w.pool.query("delete from review_translation where tenant_id = $1", [t.id]);
+      local.length = 0;
+
       const first = await handler(
         new Request(
           `https://reviews.example/v1/${t.publicKey}/products/prod-1/reviews?translateTo=de`,
@@ -447,6 +564,39 @@ describe("cached AI review translation", () => {
       }
       expect(asked).toBe(1);
       expect(await translationRows(t.id)).toBe(0);
+      const { rows } = await w.pool.query("select language from review where tenant_id = $1", [
+        t.id,
+      ]);
+      expect(rows[0]?.language).toBe("de");
+    });
+
+    it("spends nothing on storefront translation for a plan without AI", async () => {
+      const t = await w.tenant();
+      await setWidgets(t.id, { autoTranslate: true });
+      await publishedReview(t.id, SPANISH, { language: "es" });
+      const local: TranslationRequest[] = [];
+      let planChecks = 0;
+      const service = createTranslationService({
+        pool: w.pool,
+        provider: fakeProvider(local),
+        allowBackground: async () => {
+          planChecks += 1;
+          return false;
+        },
+      });
+      const reads = createPublicReads(w.pool, { cacheTtlMs: 0, translations: service });
+      expect(
+        (await reads.productPage(t.id, "prod-1", { translateTo: "de" })).translationPending,
+      ).toBe(true);
+      await service.idle();
+      // Paused for the tenant: nothing is queued, so the page is not marked pending either.
+      expect(
+        (await reads.productPage(t.id, "prod-1", { translateTo: "fr" })).translationPending,
+      ).toBeUndefined();
+      await service.idle();
+      expect(local).toHaveLength(0);
+      expect(planChecks).toBe(1);
+      expect(await translationRows(t.id)).toBe(0);
     });
 
     it("filters and translates store reviews and captures their language on POST", async () => {
@@ -474,7 +624,8 @@ describe("cached AI review translation", () => {
       const { reviewId } = (await created.json()) as { reviewId: string };
       const { rows } = await w.pool.query("select language from review where id = $1", [reviewId]);
       expect(rows[0]?.language).toBe("pt");
-      expect((await post({ rating: 2, body: "x", language: "not a tag" })).status).toBe(400);
+      // A malformed language is ignored, as before languages were captured.
+      expect((await post({ rating: 2, body: "x", language: "not a tag" })).status).toBe(201);
 
       await w.decide(t.id, reviewId, { action: "publish" }, lead, `pub-${reviewId}`);
       const read = (query: string) =>
@@ -494,7 +645,7 @@ describe("cached AI review translation", () => {
   });
 
   describe("language capture", () => {
-    it("normalizes a sent tag, detects it from the text otherwise, and refuses a malformed one", async () => {
+    it("normalizes a sent tag and detects it from the text otherwise, or for a malformed one", async () => {
       const t = await w.tenant();
       const sent = await w.core.submitReview(t.id, reviewInput({ language: "zh_Hant_TW" }));
       const detected = await w.core.submitReview(
@@ -507,9 +658,14 @@ describe("cached AI review translation", () => {
         (await w.pool.query("select language from review where id = $1", [id])).rows[0]?.language;
       expect(await language(sent.reviewId)).toBe("zh");
       expect(await language(detected.reviewId)).toBe("de");
-      await expect(
-        w.core.submitReview(t.id, reviewInput({ language: "deutsch" })),
-      ).rejects.toMatchObject({ code: "invalid_content" });
+      const malformed = await w.core.submitReview(
+        t.id,
+        reviewInput({
+          language: "deutsch",
+          content: { title: null, body: "Die Tasse ist sehr gut und nicht teuer.", rating: 5 },
+        }),
+      );
+      expect(await language(malformed.reviewId)).toBe("de");
     });
   });
 

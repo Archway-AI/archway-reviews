@@ -1423,11 +1423,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async submitReview(tenantId, input, options = {}) {
       const content = parseContent(input.content);
-      if (input.language !== undefined && normalizeLanguageTag(input.language) === null) {
-        throw new ReviewError("invalid_content", {
-          reason: "language must be a BCP-47 language tag",
-        });
-      }
       const authorDisplayName = parseAuthorName(input.author?.displayName);
       if (input.subject.kind === "product") {
         if (!isSafeKey(input.subject.productId))

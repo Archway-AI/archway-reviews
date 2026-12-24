@@ -218,7 +218,10 @@ export interface PublicReads {
     tenantId: string,
     reviewId: string,
     mediaUrlFor?: (mediaId: string) => string,
-    options?: Pick<PublicReadLanguageOptions, "translateTo">,
+    options?: Pick<PublicReadLanguageOptions, "translateTo"> & {
+      /** Called when a translation of this review was queued; the response should cache briefly. */
+      readonly onTranslationPending?: () => void;
+    },
   ): Promise<PublicReview | null>;
   productPage(
     tenantId: string,
@@ -523,13 +526,14 @@ export function createPublicReads(
       const review = formatRow(row, mediaUrlFor, videoProcessorConfigured);
       if (!options.translateTo) return review;
       const widgets = await widgetsFor(tenantId);
-      const { reviews } = await translatePublicReviews(
+      const { reviews, pending } = await translatePublicReviews(
         translations,
         tenantId,
         [{ review, revision: row.revision, language: row.language }],
         options.translateTo,
         widgets.autoTranslate === true,
       );
+      if (pending > 0) options.onTranslationPending?.();
       return reviews[0] ?? review;
     },
 

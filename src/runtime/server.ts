@@ -1298,6 +1298,9 @@ export function composeReviewsApp(
         provider: aiTranslateProvider,
         ...(limitAiGeneration ? { limitAiGeneration } : {}),
         now: () => clock.now(),
+        // Storefront translation is AI spend: only plans with `qaAndAi`, like the admin route.
+        allowBackground: async (tenantId) =>
+          hasCapability(await getEntitlements(tenantId), "qaAndAi"),
         onBackgroundError: () => console.error("Background review translation failed"),
       })
     : undefined;

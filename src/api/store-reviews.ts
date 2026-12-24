@@ -138,13 +138,8 @@ export function createStoreReviewsHandler(
     if (typeof body.rating !== "number" || typeof body.body !== "string") {
       return respond(400, { error: "invalid_content" });
     }
-    const language = body.language === undefined ? undefined : normalizeLanguageTag(body.language);
-    if (language === null) {
-      return respond(400, {
-        error: "invalid_content",
-        detail: { reason: "language must be a BCP-47 language tag" },
-      });
-    }
+    // A malformed language is ignored, as before languages were captured; the text decides then.
+    const language = normalizeLanguageTag(body.language) ?? undefined;
     try {
       const created = await deps.storeReviews.submit(tenantId, {
         rating: body.rating,

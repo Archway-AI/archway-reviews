@@ -1,3 +1,4 @@
+import type pg from "pg";
 import type { Locale } from "../domain/locales.ts";
 import type { Db } from "./db.ts";
 
@@ -39,16 +40,66 @@ export async function findTranslations(
 }
 
 /**
+ * Runs `fn` on one client while it holds a session advisory lock for `key`, or returns
+ * `{ claimed: false }` at once when another session holds it. App instances share the lock, so
+ * only one of them calls the provider for a key. `fn` gets the client so the work needs no second
+ * pool connection; the lock is released before the client goes back to the pool.
+ */
+export async function withTranslationClaim<T>(
+  pool: pg.Pool,
+  key: string,
+  fn: (db: Db) => Promise<T>,
+): Promise<{ readonly claimed: false } | { readonly claimed: true; readonly value: T }> {
+  const db = await pool.connect();
+  const lockKey = `review_translation:${key}`;
+  let broken: Error | undefined;
+  try {
+    const { rows } = await db.query<{ locked: boolean }>(
+      "select pg_try_advisory_lock(hashtextextended($1, 0)) as locked",
+      [lockKey],
+    );
+    if (rows[0]?.locked !== true) return { claimed: false };
+    try {
+      return { claimed: true, value: await fn(db) };
+    } finally {
+      await db.query("select pg_advisory_unlock(hashtextextended($1, 0))", [lockKey]).catch(() => {
+        // A session that cannot unlock may still hold the lock: close it instead of reusing it.
+        broken = new Error("review_translation claim was not released");
+      });
+    }
+  } catch (error) {
+    broken ??= error instanceof Error ? error : new Error("review_translation claim failed");
+    throw error;
+  } finally {
+    db.release(broken);
+  }
+}
+
+/**
  * Stores a translation unless one exists for the same key, and returns the stored row. A second
  * writer for the same key keeps the first row, so a review is translated at most once per
  * revision and locale even when two requests race.
+ *
+ * Returns undefined, and stores nothing, when the review was erased or scrubbed since its text was
+ * read. The review row is locked first (`for no key update`, which also covers the caller's
+ * language update), so an erasure either commits before this check or waits for this transaction
+ * and then removes the row (migration 0037's trigger).
  */
 export async function saveTranslation(
   db: Pick<Db, "query">,
   tenantId: string,
   row: Omit<TranslationRow, "createdAt">,
   now: Date,
-): Promise<{ readonly row: TranslationRow; readonly inserted: boolean }> {
+): Promise<{ readonly row: TranslationRow; readonly inserted: boolean } | undefined> {
+  const live = await db.query(
+    `select 1 from review r
+     join review_revision v on v.review_id = r.id and v.n = $3
+     where r.tenant_id = $1 and r.id = $2 and r.state <> 'erased' and r.scrubbed_at is null
+       and r.erased_at is null and v.erased_at is null and v.body is not null
+     for no key update of r`,
+    [tenantId, row.reviewId, row.revision],
+  );
+  if (live.rows.length === 0) return undefined;
   const inserted = await db.query<TranslationRow>(
     `insert into review_translation as t (tenant_id, review_id, revision_n, target_lang, source_lang,
        title_translated, body_translated, provider, created_at)
@@ -102,15 +153,21 @@ export async function translationSource(
   return rows[0];
 }
 
-/** Records the language a provider identified, only where the review's language is still unknown. */
-export async function setLanguageIfUnknown(
+/**
+ * Records the language the provider identified. It replaces a stored value too: the stored value
+ * may be the heuristic detector's guess or a storefront locale, and the model read the text itself.
+ * Language filters and translation then use the corrected value.
+ */
+export async function setReviewLanguage(
   db: Pick<Db, "query">,
   tenantId: string,
   reviewId: string,
   language: string,
 ): Promise<void> {
   await db.query(
-    "update review set language = $3 where tenant_id = $1 and id = $2 and language is null",
+    `update review set language = $3
+     where tenant_id = $1 and id = $2 and language is distinct from $3
+       and state <> 'erased' and scrubbed_at is null`,
     [tenantId, reviewId, language],
   );
 }

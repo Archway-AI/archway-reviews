@@ -187,6 +187,7 @@ export function createPublicReadHandler(deps: {
 
     if (route === "reviews") {
       const reviewId = decode(parts[3]);
+      let translationPending = false;
       const review =
         reviewId === undefined
           ? null
@@ -194,13 +195,26 @@ export function createPublicReadHandler(deps: {
               tenantId,
               reviewId,
               mediaUrlFor,
-              languageQuery.translateTo ? { translateTo: languageQuery.translateTo } : {},
+              languageQuery.translateTo
+                ? {
+                    translateTo: languageQuery.translateTo,
+                    onTranslationPending: () => {
+                      translationPending = true;
+                    },
+                  }
+                : {},
             );
       if (!review) return notFound();
-      return json({ review }, [
-        `review:${review.id}`,
-        ...(review.productId && isSafeKey(review.productId) ? [`product:${review.productId}`] : []),
-      ]);
+      return json(
+        { review },
+        [
+          `review:${review.id}`,
+          ...(review.productId && isSafeKey(review.productId)
+            ? [`product:${review.productId}`]
+            : []),
+        ],
+        translationPending ? PENDING_TRANSLATION_CACHE_CONTROL : undefined,
+      );
     }
 
     const productId = decode(parts[3]);

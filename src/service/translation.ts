@@ -11,12 +11,13 @@ import { ReviewError } from "../domain/errors.ts";
 import { detectLanguage, normalizeLanguageTag, type Locale } from "../domain/locales.ts";
 import { redactPiiForAi } from "../domain/qa-and-ai.ts";
 import { isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction } from "../store/db.ts";
+import { withTenantTransaction, withTenantTransactionOn, type Db } from "../store/db.ts";
 import {
   findTranslations,
   saveTranslation,
-  setLanguageIfUnknown,
+  setReviewLanguage,
   translationSource,
+  withTranslationClaim,
   type TranslationRow,
   type TranslationSource,
 } from "../store/translations.ts";
@@ -94,15 +95,38 @@ export interface TranslationServiceDeps {
   readonly now?: () => Date;
   /** Background failures are dropped after this call; nothing is retried until the backoff ends. */
   readonly onBackgroundError?: (error: unknown) => void;
+  /**
+   * Whether the tenant's plan pays for storefront translation. Checked before each background
+   * provider call, so a downgrade stops spending at once. Absent means allowed (tests, self-host).
+   */
+  readonly allowBackground?: (tenantId: string) => Promise<boolean>;
   readonly backgroundConcurrency?: number;
   readonly maxBackgroundQueue?: number;
+  /** One tenant may hold at most this many queued jobs, so it cannot starve the others. */
+  readonly maxQueuedPerTenant?: number;
 }
 
 /** The limiter's "actor" key for storefront-triggered translations; the tenant key is shared. */
 const STOREFRONT_ACTOR = "storefront-translation";
+/** `ai_unavailable` reason when another request or process is translating the same key. */
+const IN_PROGRESS = "in_progress";
 const FAILURE_BACKOFF_MS = 10 * 60_000;
+const IN_PROGRESS_SKIP_MS = 60_000;
+const PLAN_RECHECK_MS = 10 * 60_000;
 const SAME_LANGUAGE_SKIP_MS = 24 * 60 * 60_000;
 const MAX_REMEMBERED_SKIPS = 10_000;
+
+function translationKey(
+  tenantId: string,
+  reviewId: string,
+  revision: number,
+  targetLang: Locale,
+): string {
+  return `${tenantId}:${reviewId}:${revision}:${targetLang}`;
+}
+
+/** The skip-map key that pauses all background work for a tenant whose plan does not allow it. */
+const planKey = (tenantId: string) => `plan:${tenantId}`;
 
 export type TranslationService = ReturnType<typeof createTranslationService>;
 
@@ -110,6 +134,7 @@ export function createTranslationService(deps: TranslationServiceDeps) {
   const now = deps.now ?? (() => new Date());
   const concurrency = Math.max(1, deps.backgroundConcurrency ?? 2);
   const maxQueue = Math.max(0, deps.maxBackgroundQueue ?? 500);
+  const maxPerTenant = Math.max(0, deps.maxQueuedPerTenant ?? 100);
 
   async function spend(tenantId: string, actorKey: string): Promise<void> {
     if (!deps.limitAiGeneration) return;
@@ -121,6 +146,9 @@ export function createTranslationService(deps: TranslationServiceDeps) {
       throw new ReviewError("rate_limited", { retryAfterSec: result.retryAfterSec });
     }
   }
+
+  /** One provider call per key at a time: in this process by sharing the promise, across processes by the claim. */
+  const inFlight = new Map<string, Promise<TranslationOutcome>>();
 
   async function translateSource(
     tenantId: string,
@@ -137,8 +165,44 @@ export function createTranslationService(deps: TranslationServiceDeps) {
     if (cached) return { status: "translated", cached: true, translation: cached };
     const known = source.language ?? detectLanguage(`${source.title ?? ""}\n${source.body}`);
     if (known === targetLang) return { status: "same_language", sourceLang: known };
+    if (!deps.provider) throw new ReviewError("ai_unavailable", { reason: "not_configured" });
+    const flightKey = translationKey(tenantId, source.reviewId, source.revision, targetLang);
+    const joined = inFlight.get(flightKey);
+    if (joined) return joined;
+    const flight = (async () => {
+      const result = await withTranslationClaim(deps.pool, flightKey, (db) =>
+        translateClaimed(db, tenantId, source, known, targetLang, actorKey),
+      );
+      if (!result.claimed) throw new ReviewError("ai_unavailable", { reason: IN_PROGRESS });
+      return result.value;
+    })();
+    inFlight.set(flightKey, flight);
+    try {
+      return await flight;
+    } finally {
+      inFlight.delete(flightKey);
+    }
+  }
+
+  /** Runs while holding the key's claim, on the claim's own connection. */
+  async function translateClaimed(
+    db: Db,
+    tenantId: string,
+    source: TranslationSource,
+    known: string | null,
+    targetLang: Locale,
+    actorKey: string,
+  ): Promise<TranslationOutcome> {
     const provider = deps.provider;
     if (!provider) throw new ReviewError("ai_unavailable", { reason: "not_configured" });
+    const key = { reviewId: source.reviewId, revision: source.revision };
+    // Another process may have finished this key between the first cache check and the claim.
+    const cached = (
+      await withTenantTransactionOn(db, tenantId, (tx) =>
+        findTranslations(tx, tenantId, targetLang, [key]),
+      )
+    ).get(source.reviewId);
+    if (cached) return { status: "translated", cached: true, translation: cached };
     await spend(tenantId, actorKey);
     const request: TranslationRequest = {
       targetLang,
@@ -160,15 +224,14 @@ export function createTranslationService(deps: TranslationServiceDeps) {
     }
     const valid = validateTranslationOutput(output, request);
     if (valid.sourceLang === targetLang) {
-      await withTenantTransaction(deps.pool, tenantId, (db) =>
-        setLanguageIfUnknown(db, tenantId, source.reviewId, valid.sourceLang),
+      await withTenantTransactionOn(db, tenantId, (tx) =>
+        setReviewLanguage(tx, tenantId, source.reviewId, valid.sourceLang),
       );
       return { status: "same_language", sourceLang: valid.sourceLang };
     }
-    const saved = await withTenantTransaction(deps.pool, tenantId, async (db) => {
-      await setLanguageIfUnknown(db, tenantId, source.reviewId, valid.sourceLang);
-      return saveTranslation(
-        db,
+    const saved = await withTenantTransactionOn(db, tenantId, async (tx) => {
+      const row = await saveTranslation(
+        tx,
         tenantId,
         {
           ...key,
@@ -180,7 +243,11 @@ export function createTranslationService(deps: TranslationServiceDeps) {
         },
         now(),
       );
+      if (row) await setReviewLanguage(tx, tenantId, source.reviewId, valid.sourceLang);
+      return row;
     });
+    // Erased or scrubbed while the provider was working: nothing was stored or may be shown.
+    if (!saved) throw new ReviewError("not_found");
     return { status: "translated", cached: !saved.inserted, translation: saved.row };
   }
 
@@ -188,6 +255,7 @@ export function createTranslationService(deps: TranslationServiceDeps) {
   type Job = { readonly tenantId: string; readonly reviewId: string; readonly revision: number };
   const queue: { readonly job: Job; readonly targetLang: Locale; readonly key: string }[] = [];
   const pending = new Set<string>();
+  const queuedByTenant = new Map<string, number>();
   /** Keys not to queue again before the given time: failures, and reviews needing no translation. */
   const skipUntil = new Map<string, number>();
   const idleWaiters: (() => void)[] = [];
@@ -201,26 +269,53 @@ export function createTranslationService(deps: TranslationServiceDeps) {
     skipUntil.set(key, Date.now() + forMs);
   }
 
+  function pausedForPlan(tenantId: string, nowMs: number): boolean {
+    const until = skipUntil.get(planKey(tenantId));
+    if (until === undefined) return false;
+    if (until > nowMs) return true;
+    skipUntil.delete(planKey(tenantId));
+    return false;
+  }
+
   function drain(): void {
     while (active < concurrency && queue.length > 0) {
       const next = queue.shift();
       if (!next) break;
+      const { tenantId } = next.job;
+      const left = (queuedByTenant.get(tenantId) ?? 1) - 1;
+      if (left > 0) queuedByTenant.set(tenantId, left);
+      else queuedByTenant.delete(tenantId);
       active += 1;
       void (async () => {
         try {
-          const source = await withTenantTransaction(deps.pool, next.job.tenantId, (db) =>
-            translationSource(db, next.job.tenantId, next.job.reviewId, next.job.revision),
+          if (pausedForPlan(tenantId, Date.now())) return;
+          if (deps.allowBackground && !(await deps.allowBackground(tenantId))) {
+            skip(planKey(tenantId), PLAN_RECHECK_MS);
+            return;
+          }
+          const source = await withTenantTransaction(deps.pool, tenantId, (db) =>
+            translationSource(db, tenantId, next.job.reviewId, next.job.revision),
           );
           const outcome = source
-            ? await translateSource(next.job.tenantId, source, next.targetLang, STOREFRONT_ACTOR)
+            ? await translateSource(tenantId, source, next.targetLang, STOREFRONT_ACTOR)
             : undefined;
           // A wrong stored language makes every read ask again; the model already answered.
           if (outcome?.status === "same_language") skip(next.key, SAME_LANGUAGE_SKIP_MS);
         } catch (error) {
+          const detail =
+            error instanceof ReviewError
+              ? (error.detail as { retryAfterSec?: unknown; reason?: unknown } | undefined)
+              : undefined;
           const retryAfterSec =
             error instanceof ReviewError && error.code === "rate_limited"
-              ? Number((error.detail as { retryAfterSec?: unknown } | undefined)?.retryAfterSec)
+              ? Number(detail?.retryAfterSec)
               : NaN;
+          if (detail?.reason === IN_PROGRESS) {
+            // Another process holds the claim and will store the result; look again shortly.
+            skip(next.key, IN_PROGRESS_SKIP_MS);
+            return;
+          }
+          if (error instanceof ReviewError && error.code === "not_found") return;
           skip(
             next.key,
             Number.isFinite(retryAfterSec) ? retryAfterSec * 1000 : FAILURE_BACKOFF_MS,
@@ -280,10 +375,11 @@ export function createTranslationService(deps: TranslationServiceDeps) {
       jobs: readonly { readonly reviewId: string; readonly revision: number }[],
     ): number {
       if (!deps.provider) return 0;
-      let waiting = 0;
       const nowMs = Date.now();
+      if (pausedForPlan(tenantId, nowMs)) return 0;
+      let waiting = 0;
       for (const { reviewId, revision } of jobs) {
-        const key = `${tenantId}:${reviewId}:${revision}:${targetLang}`;
+        const key = translationKey(tenantId, reviewId, revision, targetLang);
         if (pending.has(key)) {
           waiting += 1;
           continue;
@@ -293,8 +389,10 @@ export function createTranslationService(deps: TranslationServiceDeps) {
           if (retryAt > nowMs) continue;
           skipUntil.delete(key);
         }
-        if (queue.length >= maxQueue) break;
+        const queuedForTenant = queuedByTenant.get(tenantId) ?? 0;
+        if (queue.length >= maxQueue || queuedForTenant >= maxPerTenant) break;
         pending.add(key);
+        queuedByTenant.set(tenantId, queuedForTenant + 1);
         queue.push({ job: { tenantId, reviewId, revision }, targetLang, key });
         waiting += 1;
       }

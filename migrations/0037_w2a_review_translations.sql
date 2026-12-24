@@ -1,7 +1,7 @@
 -- Wave 2-A: review languages and cached AI review translations.
 --
--- 1. `review.language` holds a 2-letter ISO 639-1 code or null. The check is NOT VALID so the
---    migration does not scan old rows; every new write is checked.
+-- 1. `review.language` holds a 2-letter ISO 639-1 code or null. Old values are normalized first;
+--    the check is NOT VALID so adding it takes no long lock, and every later write is checked.
 -- 2. `review_translation` caches one machine translation per review revision and target locale,
 --    so a review is translated at most once per (review, revision, locale). It is tenant data:
 --    ENABLE + FORCE row level security, cascades with the review and its revision, cleared by a
@@ -9,6 +9,17 @@
 -- 3. A 6-argument `fetch_product_page_bundle` adds the optional language filter and returns each
 --    review's published revision. The 5-argument version stays as it is, so processes of the
 --    previous release keep working during a rolling upgrade.
+
+-- A NOT VALID check still applies to every later update of a row. No earlier release wrote a
+-- language from its own routes, but `submitReview` stored any string a caller passed. Reduce such
+-- values to their 2-letter language ("en-US" -> "en") or null first, as 0029 does for names, so
+-- moderation and erasure of those reviews keep working.
+update public.review
+set language = case
+  when language ~* '^\s*[a-z]{2}([-_][a-z0-9]{1,8})*\s*$' then lower(left(btrim(language), 2))
+  else null
+end
+where language is not null and language !~ '^[a-z]{2}$';
 
 alter table public.review
   add constraint review_language_iso639_1 check (language is null or language ~ '^[a-z]{2}$') not valid;

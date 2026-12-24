@@ -847,22 +847,13 @@ function isProductId(value: unknown): value is string {
   );
 }
 
-const LANGUAGE_PROBLEM = "language must be a BCP-47 language tag";
-
 /**
- * The optional `language` of a submit body. Absent stays absent; a non-string or malformed value
- * is refused, never guessed. A tag such as "pt-BR" is stored as its 2-letter language, "pt".
+ * The optional `language` of a submit body, as its 2-letter language ("pt-BR" -> "pt"). A
+ * malformed value is ignored, as every value was before languages were captured, and the
+ * service detects the language from the text instead.
  */
-function parseSubmitLanguage(
-  raw: unknown,
-): { readonly ok: true; readonly language?: string } | { readonly ok: false } {
-  if (raw === undefined) return { ok: true };
-  const language = normalizeLanguageTag(raw);
-  return language === null ? { ok: false } : { ok: true, language };
-}
-
-function invalidLanguage(): Response {
-  return respond(400, { error: "invalid_content", detail: LANGUAGE_PROBLEM });
+function submittedLanguage(raw: unknown): string | undefined {
+  return normalizeLanguageTag(raw) ?? undefined;
 }
 
 async function readJson(request: Request): Promise<Record<string, unknown> | null> {
@@ -972,8 +963,7 @@ export function createCollectionHandler(
         ) {
           return respond(400, { error: "invalid_content" });
         }
-        const lang = parseSubmitLanguage(body.language);
-        if (!lang.ok) return invalidLanguage();
+        const language = submittedLanguage(body.language);
         const res = await deps.collection.submitByToken(token, {
           productId: body.productId,
           rating: body.rating,
@@ -982,7 +972,7 @@ export function createCollectionHandler(
           ...(typeof body.authorDisplayName === "string"
             ? { authorDisplayName: body.authorDisplayName }
             : {}),
-          ...(lang.language ? { language: lang.language } : {}),
+          ...(language ? { language } : {}),
         });
         return respond(res.created ? 201 : 200, res);
       }
@@ -1158,8 +1148,7 @@ export function createCollectionHandler(
         ) {
           return respond(400, { error: "invalid_content" });
         }
-        const lang = parseSubmitLanguage(body.language);
-        if (!lang.ok) return invalidLanguage();
+        const language = submittedLanguage(body.language);
 
         const created = await deps.collection.submitOnsite(publicKey, {
           productId: body.productId,
@@ -1170,7 +1159,7 @@ export function createCollectionHandler(
             ? { authorDisplayName: body.authorDisplayName }
             : {}),
           ...(typeof body.email === "string" ? { email: body.email } : {}),
-          ...(lang.language ? { language: lang.language } : {}),
+          ...(language ? { language } : {}),
         });
         return respond(201, created);
       }

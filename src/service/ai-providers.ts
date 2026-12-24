@@ -69,6 +69,8 @@ const MAX_OUTPUT_TOKENS = 4096;
 const MAX_INPUT_FIELD_CHARS = 2000;
 /** A full review (10,000 characters) may need more tokens than a summary; truncation fails closed. */
 const TRANSLATE_MAX_OUTPUT_TOKENS = 8192;
+/** Writing up to 8192 tokens takes far longer than the 20s default allows. */
+const TRANSLATE_MIN_TIMEOUT_MS = 90_000;
 export const MAX_SUMMARY_PROMPT_CHARS = 48_000;
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
@@ -396,11 +398,27 @@ function modelIdFrom(payload: Record<string, unknown>, fallback: string): string
   return typeof model === "string" && /^[\w.:/@-]{1,256}$/.test(model) ? model : fallback;
 }
 
+/** A call that needs more room than the configured defaults: more output, and time to write it. */
+interface CallLimits {
+  readonly maxTokens: number;
+  /** The configured timeout still applies when it is longer. */
+  readonly minTimeoutMs: number;
+}
+
 type Complete = (
   system: string,
   user: string,
-  maxTokens?: number,
+  limits?: CallLimits,
 ) => Promise<{ text: string; modelId: string }>;
+
+function callOptions(opts: ReturnType<typeof checkConfig>, limits: CallLimits | undefined) {
+  if (!limits) return opts;
+  return {
+    ...opts,
+    maxTokens: limits.maxTokens,
+    timeoutMs: Math.min(Math.max(opts.timeoutMs, limits.minTimeoutMs), MAX_TIMEOUT_MS),
+  };
+}
 
 function providersFor(complete: Complete): AiProviders {
   return {
@@ -416,7 +434,7 @@ function providersFor(complete: Complete): AiProviders {
       const { text, modelId } = await complete(
         TRANSLATE_SYSTEM_PROMPT,
         translateUserMessage(input),
-        TRANSLATE_MAX_OUTPUT_TOKENS,
+        { maxTokens: TRANSLATE_MAX_OUTPUT_TOKENS, minTimeoutMs: TRANSLATE_MIN_TIMEOUT_MS },
       );
       const obj = parseModelJson(text);
       onlyKeys(obj, ["sourceLang", "title", "body"]);
@@ -434,18 +452,19 @@ export function createAnthropicAiProviders(config: AiProviderConfig): AiProvider
   const opts = checkConfig(config, loopback);
   const headers = { "x-api-key": config.apiKey, "anthropic-version": "2023-06-01" };
 
-  async function complete(system: string, user: string, maxTokens = opts.maxTokens) {
+  async function complete(system: string, user: string, limits?: CallLimits) {
+    const call = callOptions(opts, limits);
     const payload = await postJson(
       url,
       headers,
       {
         model: config.model,
-        max_tokens: maxTokens,
+        max_tokens: call.maxTokens,
         temperature: 0,
         system,
         messages: [{ role: "user", content: user }],
       },
-      opts,
+      call,
     );
     if (!isRecord(payload) || !Array.isArray(payload.content)) {
       throw new AiProviderError("malformed_response");
@@ -476,13 +495,14 @@ export function createOpenAiAiProviders(config: AiProviderConfig): AiProviders {
   const opts = checkConfig(config, loopback);
   const headers = { authorization: `Bearer ${config.apiKey}` };
 
-  async function complete(system: string, user: string, maxTokens = opts.maxTokens) {
+  async function complete(system: string, user: string, limits?: CallLimits) {
+    const call = callOptions(opts, limits);
     const payload = await postJson(
       url,
       headers,
       {
         model: config.model,
-        max_completion_tokens: maxTokens,
+        max_completion_tokens: call.maxTokens,
         temperature: 0,
         response_format: { type: "json_object" },
         messages: [
@@ -490,7 +510,7 @@ export function createOpenAiAiProviders(config: AiProviderConfig): AiProviders {
           { role: "user", content: user },
         ],
       },
-      opts,
+      call,
     );
     if (!isRecord(payload) || !Array.isArray(payload.choices)) {
       throw new AiProviderError("malformed_response");

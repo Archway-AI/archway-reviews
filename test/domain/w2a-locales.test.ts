@@ -77,7 +77,20 @@ describe("heuristic language detector", () => {
     expect(detectLanguage(text)).toBe(expected);
   });
 
-  it.each(["ok", "Great!", "12345 !!!", "Love love love"])("stays unsure on %s", (text) => {
+  it.each(["ok", "Great!", "12345 !!!", "Wow wow wow"])("stays unsure on %s", (text) => {
     expect(detectLanguage(text)).toBeNull();
+  });
+
+  // Short words shared by several languages ("i", "to", "e", "de", "en") must not decide.
+  it.each([
+    ["en", "I wanted to like it but I had to return it"],
+    ["it", "Ottimo prodotto e spedizione veloce e puntuale"],
+    ["es", "Llegó en perfecto estado, de buena calidad"],
+  ])("is not misled by shared short words: %s", (expected, text) => {
+    expect(detectLanguage(text)).toBe(expected);
+  });
+
+  it("does not take Chinese with a middle dot or a long-vowel mark for Japanese", () => {
+    expect(detectLanguage("这个产品非常好・质量很棒ー")).toBe("zh");
   });
 });
