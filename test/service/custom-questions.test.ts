@@ -255,7 +255,7 @@ describe("custom question service", () => {
       await expect(
         questions.update(tenantId, disabled.id, { enabled: true }, lead),
       ).rejects.toMatchObject({ detail: { reason: "too_many_active_questions" } });
-      const [first] = await questions.list(tenantId);
+      const first = (await questions.list(tenantId)).find((q) => q.enabled);
       await questions.update(tenantId, first!.id, { enabled: false }, lead);
       await expect(
         questions.update(tenantId, disabled.id, { enabled: true }, lead),
