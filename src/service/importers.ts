@@ -703,7 +703,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               newPlans.map((p) => p.prep.parsedContent.body),
               newPlans.map((p) => p.prep.parsedContent.rating),
               newPlans.map((p) => p.prep.bodySha256),
-              newPlans.map((p) => p.submittedAt),
+              // The deadline counts from here. A waiting review starts to wait with the import.
+              newPlans.map((p) => (p.state === "pending" ? now : p.submittedAt)),
             ],
           );
 

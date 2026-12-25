@@ -395,6 +395,9 @@ export function createCanonicalImportService(
           item.sourceCreatedAt?.epochMicros ??
           nowUtc.epochMicros;
 
+        // The deadline counts from the revision's date. A waiting review starts to wait now.
+        const waits = item.targetState === "pending";
+
         if (!existing) {
           const reviewId = randomUUID();
           const isPublished = item.targetState === "published";
@@ -465,7 +468,7 @@ export function createCanonicalImportService(
                   item.content.body,
                   item.content.rating,
                   item.bodySha256,
-                  effectiveCreatedIso,
+                  waits ? nowUtc.isoMicros : effectiveCreatedIso,
                 ],
               );
             } else {
@@ -612,9 +615,10 @@ export function createCanonicalImportService(
           item.isDeleted && item.productId === null ? existing.subjectKind : item.subjectKind;
         const nextProductId =
           item.isDeleted && item.productId === null ? existing.productId : item.productId;
-        const nextRevision = contentChanged
-          ? existing.currentRevision + 1
-          : existing.currentRevision;
+        // Revisions never change, so a review that goes back to waiting gets a new one.
+        const newRevision =
+          contentChanged || (waits && existing.state !== "pending" && item.content !== null);
+        const nextRevision = existing.currentRevision + (newRevision ? 1 : 0);
         const nextPublished = item.targetState === "published";
         const effectiveRating = item.content?.rating ?? existing.latestRating;
         const nextPublishedRevision = nextPublished ? nextRevision : existing.publishedRevision;
@@ -632,7 +636,7 @@ export function createCanonicalImportService(
             ? emailHmac(keyring, tenantId, item.authorEmail)
             : null;
 
-          if (contentChanged && item.content !== null && item.bodySha256 !== null) {
+          if (newRevision && item.content !== null && item.bodySha256 !== null) {
             await db.query(
               `insert into review_revision (
                  tenant_id, review_id, n, title, body, rating, body_hash, submitted_at, erased_at
@@ -646,7 +650,7 @@ export function createCanonicalImportService(
                 item.content.body,
                 item.content.rating,
                 item.bodySha256,
-                effectiveUpdatedIso,
+                waits ? nowUtc.isoMicros : effectiveUpdatedIso,
               ],
             );
           }
@@ -710,7 +714,7 @@ export function createCanonicalImportService(
             );
           }
 
-          if (contentChanged) {
+          if (newRevision) {
             if (item.targetState === "pending" && item.content !== null) {
               const policy = await getPolicy();
               const findings = runScreening(
