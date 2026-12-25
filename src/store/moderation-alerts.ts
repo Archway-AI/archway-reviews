@@ -5,7 +5,7 @@ import {
   type ModerationAlertRecord,
 } from "../domain/moderation-alerts.ts";
 import type { Db } from "./db.ts";
-import { AWAITING } from "./reads.ts";
+import { ON_THE_CLOCK } from "./reads.ts";
 
 const DAY_MS = 86_400_000;
 const SWEEP_BATCH = 200;
@@ -24,7 +24,7 @@ const DUE = `
   join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
   left join screening_result sr on sr.review_id = r.id and sr.revision_n = r.current_revision
   cross join unnest($3::text[], $4::bigint[], $5::boolean[]) as k(kind, delay_ms, needs_open_flag)
-  where r.tenant_id = $1 and ${AWAITING}
+  where r.tenant_id = $1 and ${ON_THE_CLOCK}
     and cur.submitted_at <= $2::timestamptz - k.delay_ms * interval '1 millisecond'
     and cur.submitted_at > $2::timestamptz - $6::bigint * interval '1 millisecond'
     and (not k.needs_open_flag or (sr.state = 'flagged' and ${OPEN_FLAG}))
@@ -41,7 +41,7 @@ const ALERT_COLUMNS = `a.id, a.kind, a.review_id as "reviewId", a.revision_n as 
   v.submitted_at as "submittedAt", a.due_at as "dueAt", a.deadline_at as "deadlineAt",
   a.decision_sla_hours as "decisionSlaHours", a.deadline_days as "deadlineDays",
   a.policy_version as "policyVersion", a.triggered_at as "triggeredAt",
-  (a.revision_n = r.current_revision and ${AWAITING}) as active`;
+  (a.revision_n = r.current_revision and ${ON_THE_CLOCK}) as active`;
 
 const ALERT_JOINS = `join review r on r.id = a.review_id
   join review_revision v on v.review_id = a.review_id and v.n = a.revision_n
@@ -116,7 +116,7 @@ export async function listModerationAlerts(
   const { rows } = await db.query<ModerationAlertRecord>(
     `select ${ALERT_COLUMNS} from moderation_alert a ${ALERT_JOINS}
      where a.tenant_id = $1
-       ${options.activeOnly ? `and a.revision_n = r.current_revision and ${AWAITING}` : ""}
+       ${options.activeOnly ? `and a.revision_n = r.current_revision and ${ON_THE_CLOCK}` : ""}
      order by a.triggered_at desc, a.id desc limit $2`,
     [tenantId, options.limit],
   );

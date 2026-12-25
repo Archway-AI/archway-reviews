@@ -156,6 +156,7 @@ import {
   revisionText,
   setFeedState,
   setFlagStatus,
+  clearHeldBack,
   setReviewState,
   type ReviewRow,
 } from "../store/reviews.ts";
@@ -748,6 +749,7 @@ async function applyDecision(
       });
       break;
     case "reject_revision":
+      await clearHeldBack(db, review.tenantId, review.id);
       break;
     default:
       newPublishedRating = await setReviewState(db, {
@@ -1009,6 +1011,7 @@ function toModerationItem(row: QueueRow): ModerationItem {
       authorDisplayName: row.authorDisplayName,
       state: row.state,
       submittedAt: row.submittedAt,
+      ...(row.heldBackAs === null ? {} : { heldBackAs: row.heldBackAs }),
       pending: toBlindRevision(row, row.flags),
       media: row.media,
     },
@@ -1540,7 +1543,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           const review = await lockReview(db, tenantId, id);
           if (!review) return undefined;
           const row = await queueRow(db, tenantId, id);
-          if (!row) return undefined;
+          if (!row || row.heldBackAs !== null) return undefined;
           if (!isOverdue(deadlineSince(row), now, days)) return undefined;
           return (
             await applyDecision(
