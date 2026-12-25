@@ -3,6 +3,7 @@ import type { DecidedState } from "../domain/publication.ts";
 import type { RejectionReason } from "../domain/reasons.ts";
 import type { FlagView } from "../domain/views.ts";
 import type { Db } from "./db.ts";
+import { plainProductIdSql } from "./sql.ts";
 import { takeWithinByteBudget } from "./reads.ts";
 
 /** Serialized UTF-8 budget for a decided list page or a reply page (the Studio BFF caps both at 2 MiB). */
@@ -37,6 +38,7 @@ export interface DecidedReviewListItem {
   readonly id: string;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
+  readonly productName: string | null;
   readonly authorDisplayName: string | null;
   readonly state: DecidedState;
   readonly verifiedBuyer: boolean;
@@ -138,6 +140,9 @@ export async function decidedReviewPage(
   );
   const { rows } = await db.query<ItemRow>(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
+       (select n.name from product_name n
+         where n.tenant_id = r.tenant_id and n.product_id = ${plainProductIdSql("r.product_id")}
+       ) as "productName",
        r.author_display_name as "authorDisplayName", r.state,
        (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
        r.affiliation::text as affiliation,
