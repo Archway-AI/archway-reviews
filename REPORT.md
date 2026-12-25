@@ -1,6 +1,61 @@
 # Release candidate report: `parity/release-rc`
 
-## Result
+## R2 patch (`8378aa8`)
+
+### Result
+
+- **Done:** both blockers and all four hygiene items are fixed in one commit, `8378aa8`.
+- **Checked:** all 8 checks pass on the committed tree, with 0 test failures. See `RECEIPT.md`.
+- **Tests first:** 6 new tests failed on the `e3f4023` code and pass now. One new test passed on the first run; see "Regression-only test".
+- **Not done:** nothing was pushed, merged or deployed. `main` is untouched.
+
+### Blocker 1: product groups (`0042`)
+
+- **The gap:** `fetch_shared_product_reviews` and `fetch_product_group_rollup` never checked the tenant's state. For up to a minute after an uninstall or a shop/redact, a cached public key still showed the shop's grouped reviews and its rolled-up rating.
+- **The fix:** both functions now compute `v_active` from `public.tenant`, as `fetch_product_page_bundle` and `fetch_published_questions` do.
+  - `feeding_groups` and `sources` are filtered on `v_active`. So is `page` in the review function.
+  - `sources` always held the product's own row. Filtering it matters: without that, a product in no group still showed its own reviews.
+  - An inactive tenant gets no group ids, no reviews, a zero histogram and zero counts.
+- **`fetch_product_group_rollup`:** `0042` now has a `create or replace` with the `0026` body plus the check. The signature, `security invoker`, `search_path`, `revoke all from public` and the `reviews_app` grant are the same.
+- **Grant script:** `scripts/grant-app-role.sql` already grants both functions. It needed no change.
+
+### Blocker 2: custom questions
+
+- **Public reads:** `publicQuestions` and `productRollup` now read through a new `listActiveCustomQuestions`. It returns no question unless the tenant is active. An inactive shop gets `{ productId, questions: [] }`.
+- **Rollup counts:** `attributeValueCounts` has the same active-tenant predicate.
+- **Delete:** `remove` now calls `assertTenantActive` before `lockCustomQuestions`, like `create` and `update`. So the lock order is tenant first, then the question lock. An inactive shop gets `illegal_transition` / `tenant_inactive`.
+
+### Hygiene
+
+1. **QR scans:** the public QR handler now resolves the key with the uncached `findActiveTenantByPublicKey`, like `collection`. A scan stops redirecting as soon as the shop uninstalls or asks for redaction. It costs one indexed query per scan.
+2. **Watermark:** `saveRollupWatermark` stores `greatest(old, new)`. A pass that read its clock earlier can no longer move the watermark back.
+3. **Hosted form:** the form script looks up an answer error only when `ANSWER_ERRORS` has the code as its own property. Otherwise it shows the "other" message. The CSP hash is computed from the script, so it changed with it.
+4. **FORCE RLS:** the scale test now checks every table in `public`, except `schema_migrations` and `tenant`. Each must have row level security enabled and forced.
+
+### Tests
+
+- `inactive-tenant-public-reads`: the shop now also has a product group, a reviewed product in no group and a custom question. After uninstall and after shop/redact, with the key still cached, the test checks:
+  - `productGroups.rollupWithGroupIds` and `productGroups.sharedReviewPage`, for a grouped product and for the product in no group;
+  - `customQuestions.publicQuestions` and `customQuestions.productRollup`.
+- `custom-questions`: `remove` is refused after uninstall and after shop/redact, for a real question and an unknown id.
+- `qr`: a scan that warmed the cache redirects; after uninstall or shop/redact the next scan is 404.
+- `w2b-attribution`: a pass with an earlier clock leaves the watermark where it was.
+
+Before the fix, all six new read checks failed after uninstall. After shop/redact, three of them failed: the grouped rollup and both shared review pages. The other three (the rollup of the ungrouped product and both custom question reads) already returned nothing after shop/redact. I did not trace which redaction step causes that. The fix does not depend on it.
+
+### Regression-only test
+
+The FORCE RLS check passed on the first run, because every table already had it. To prove it can fail, I removed `tenant` from its exclusion list and ran it. It failed and named `tenant` (enabled false, forced false). I then restored the line.
+
+### Not checked in R2
+
+- I did not run the hosted form script with an issue code such as `constructor`. No test runs that script in a browser-like DOM.
+- I did not test two real concurrent rollup passes. The test runs them one after the other, with the earlier clock saving last.
+- I did not upgrade an existing database. `0042` was edited in place, like `0040` and `0042` in R1.
+
+## R1 report
+
+### Result
 
 The work in §1–§5 is done and committed.
 
@@ -15,7 +70,7 @@ One target was missed: the widget script has 242 bytes of headroom, not the 300 
 
 Every new behavior and fix has a test that failed first. The exceptions are in "Regression-only tests" below.
 
-## §1 Merge (`6d504ff`)
+### §1 Merge (`6d504ff`)
 
 - **PR #81 and #83 files:** `0032` and `0033` are byte-identical to main. Their tests pass unchanged.
 - **Grant script:** `scripts/grant-app-role.sql` keeps both sides. That means main's `REVOKE TEMPORARY`, and every parity table, including the new `attribution_rollup_state`.
@@ -37,7 +92,7 @@ Every new behavior and fix has a test that failed first. The exceptions are in "
     - `w15-studio-ux-passthrough.test.tsx` (PR #82): I removed the 4 `defaultReviewsTab` assertions and renamed two tests. The "Published & decided" label became "All reviews".
     - `reviews-ia-overhaul.test.tsx` (ours): it now reads the pill.
 
-## §2 Attribution rollup watermark
+### §2 Attribution rollup watermark
 
 - **New table:** `0040` adds `attribution_rollup_state` (tenant, `watermark_at`). It has RLS (enabled and forced), the tenant policy, inline grants guarded by `pg_roles`, and the grant script. Shop redaction deletes it.
 - **What a pass scans:** `refreshDailyRollups` reads the watermark. The default is now − 40 days. It scans only engagement and order rows stamped after the watermark, so an idle tenant costs one indexed probe.
@@ -55,7 +110,7 @@ Every new behavior and fix has a test that failed first. The exceptions are in "
   - A 60-day backlog goes 45 → 15 → 0, and the watermark is unset after the first, capped, pass.
 - **One test change:** an existing attribution test now moves its frozen clock 1 minute before a later order, so the two stamps no longer tie.
 
-## §3 Hardening
+### §3 Hardening
 
 - **Public reads:** `publishedReviewWithExtras` and `publishedMediaItem` now check that the tenant is active.
   - `0042` replaces `fetch_published_questions` with the `0029` body plus the same active-tenant check.
@@ -72,7 +127,7 @@ Every new behavior and fix has a test that failed first. The exceptions are in "
   - `handleCustomerRedact` locks the tenant row before any request or order row. Removing `lockTenantState` fails this test.
   - The AI topic worker saves and queues nothing when the shop uninstalls during the model call. Removing `assertTenantActive` in `generate()` fails this test.
 
-## §4 Storefront and hosted-form language
+### §4 Storefront and hosted-form language
 
 - **Liquid:** all 6 element blocks pass `locale="{{ request.locale.iso_code | escape }}"`. That is 7 tags, because the star badge has two.
   - The `reviews-core` app embed writes `<script type="application/json" data-archway-i18n>` once per page, before `archway-reviews.js`.
@@ -106,7 +161,7 @@ Every new behavior and fix has a test that failed first. The exceptions are in "
   - Tests cover all locales, plus exact checks for es, fr, de, ja and ar, and the rendered Spanish form.
   - Pointing Spanish back at English makes the form test fail.
 
-## §5 Scale test
+### §5 Scale test
 
 `test/store/release-migration-scale.test.ts`:
 
@@ -118,7 +173,7 @@ Every new behavior and fix has a test that failed first. The exceptions are in "
 - **Rollups:** the first pass covers at least 40 days. After that, a pass refreshes 0 days with a median under 50 ms.
   - I measured about 3 ms.
 
-## Decisions to review
+### Decisions to review
 
 - **"Max length" in §4.3:** custom questions have no free-text kind, so there is no text-length error. I read "max length" as the most options a shopper may pick (`too_many_selections`).
 - **English text on English stores:** with the theme dictionary present, the hub's empty state says "No reviews yet" instead of "No reviews yet. Be the first to write one."
@@ -133,7 +188,7 @@ Every new behavior and fix has a test that failed first. The exceptions are in "
   - The watermark trails by 10 minutes, so the binding limit is still that 5-minute rule.
   - A row that commits later than that can leave its day's rollup low until the day changes again.
 
-## Not checked
+### Not checked
 
 - No Shopify CLI, `theme-check` or real storefront is available here. I checked the Liquid only with static tests, not by rendering it.
 - No native speaker reviewed the translations. They follow the terms each locale file already used.
