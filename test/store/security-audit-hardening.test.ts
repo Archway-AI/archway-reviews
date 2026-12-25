@@ -450,7 +450,7 @@ describe("migration 0023 and scripts/grant-app-role.sql", () => {
         name,
         definer: true,
         volatility: "s",
-        config: ["search_path=pg_catalog, public, pg_temp", "row_security=off"],
+        config: ["search_path=pg_catalog, pg_temp", "row_security=off"],
         publicExecute: false,
         appExecute: true,
       })),
@@ -516,21 +516,42 @@ describe("migration 0023 and scripts/grant-app-role.sql", () => {
     expect(own.products).toEqual([]);
     expect(own.reviews.toSorted()).toEqual([shared, unshared, pending].toSorted());
 
-    const shadowed = await withTenantTransaction(restricted, stranger, async (db) => {
-      await db.query(
+    await expect(
+      withTenantTransaction(restricted, stranger, (db) =>
+        db.query(
+          `create temp table product_review_group_share
+             (owner_tenant_id uuid, group_id uuid, target_tenant_id uuid, status text)
+           on commit drop`,
+        ),
+      ),
+    ).rejects.toMatchObject({ code: "42501" });
+
+    const shadowClient = await w.pool.connect();
+    try {
+      await shadowClient.query("begin");
+      await shadowClient.query(
+        "do $$ begin execute format('grant temporary on database %I to reviews_app', current_database()); end $$;",
+      );
+      await shadowClient.query("set local role reviews_app");
+      await shadowClient.query("select set_config('app.tenant_id', $1, true)", [stranger]);
+      await shadowClient.query(
         `create temp table product_review_group_share
            (owner_tenant_id uuid, group_id uuid, target_tenant_id uuid, status text)
          on commit drop`,
       );
-      await db.query(
+      await shadowClient.query(
         `insert into pg_temp.product_review_group_share
          select tenant_id, id, $1, 'accepted' from product_review_group`,
         [stranger],
       );
-      const { rows } = await db.query("select * from public.shared_readable_products()");
-      return rows;
-    });
-    expect(shadowed).toEqual([]);
+      const { rows: shadowed } = await shadowClient.query(
+        "select * from public.shared_readable_products()",
+      );
+      expect(shadowed).toEqual([]);
+    } finally {
+      await shadowClient.query("rollback");
+      shadowClient.release();
+    }
 
     await w.pool.query("update tenant set redact_requested_at = now() where id = $1", [owner]);
     expect(await read(target)).toEqual(nothing);
@@ -583,9 +604,28 @@ describe("migration 0023 and scripts/grant-app-role.sql", () => {
     expect(await resolve("unknown.myshopify.com")).toBeNull();
     expect(never.id).not.toBe(installed.id);
 
-    const client = await restricted.connect();
+    const blockedClient = await restricted.connect();
+    try {
+      await blockedClient.query("begin");
+      await expect(
+        blockedClient.query(
+          `create temp table host_install
+             (tenant_id uuid, host text, shop_domain text, install_state text, uninstalled_at timestamptz)
+           on commit drop`,
+        ),
+      ).rejects.toMatchObject({ code: "42501" });
+    } finally {
+      await blockedClient.query("rollback");
+      blockedClient.release();
+    }
+
+    const client = await w.pool.connect();
     try {
       await client.query("begin");
+      await client.query(
+        "do $$ begin execute format('grant temporary on database %I to reviews_app', current_database()); end $$;",
+      );
+      await client.query("set local role reviews_app");
       await client.query(
         `create temp table host_install
            (tenant_id uuid, host text, shop_domain text, install_state text, uninstalled_at timestamptz)

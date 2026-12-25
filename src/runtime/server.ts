@@ -31,6 +31,7 @@ import {
   MAX_TOKEN_BYTES,
 } from "../api/console-auth.ts";
 import { createHostOAuthHandler, ensureManagedShopifyTenant } from "../api/host-oauth.ts";
+import { createShopifyShellBridgeHandler } from "../api/shopify-shell-bridge.ts";
 import { isMediaUploadPath } from "../api/collection.ts";
 import { createReviewsMcpServer } from "../api/mcp.ts";
 import { sesFeedbackSignatureValid } from "../api/webhooks.ts";
@@ -50,6 +51,7 @@ import {
 } from "../domain/s2s-auth.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { createAiProviders, type AiFetch } from "../service/ai-providers.ts";
+import { createCanonicalImportService } from "../service/canonical-import.ts";
 import { createCdnPurgeAdapter } from "../service/cdn-purge.ts";
 import { createCheckoutCroService } from "../service/checkout-cro.ts";
 import { createCollectionService } from "../service/collection.ts";
@@ -98,6 +100,7 @@ import {
   createShadowSyndicationTransport,
   createShadowWebhookTransport,
 } from "../service/shadow-fence.ts";
+import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
 import { createSetupStatusService } from "../service/setup-status.ts";
@@ -185,7 +188,11 @@ function isLargeBodyRoute(pathname: string): boolean {
   let end = pathname.length;
   while (end > 1 && pathname[end - 1] === "/") end--;
   const normalizedPath = pathname.slice(0, end);
-  return normalizedPath === "/v1/mcp" || normalizedPath === "/v1/admin/imports";
+  return (
+    normalizedPath === "/v1/mcp" ||
+    normalizedPath === "/v1/admin/imports" ||
+    normalizedPath === "/v1/import/canonical-ndjson"
+  );
 }
 
 const BEARER_JWT = /^Bearer +[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/i;
@@ -378,7 +385,7 @@ async function toRequest(
 function isPublicStorefrontRead(path: string): boolean {
   return (
     path.startsWith("/v1/public/") ||
-    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
+    /^\/v1\/(?!admin\/|config\/|collect\/|feeds\/|host\/|import\/|webhooks\/|checkout-blocks\/|customer-account\/|unsubscribe\/|mcp(?:\/|$))[^/]+\/(?:(?:reviews|summary|media)(?:\/|$)|products\/[^/]+\/reviews\/?$)/.test(
       path,
     )
   );
@@ -955,11 +962,50 @@ export function composeReviewsApp(
         ...(videoWebhookSecrets ? { webhookSecrets: videoWebhookSecrets } : {}),
       })
     : undefined;
+  const loadWidgetPayload = async (input: {
+    readonly tenantId: string;
+    readonly productId: string;
+  }) => {
+    const { rows } = await pool.query<{ public_key: string }>(
+      "select public_key from tenant where id = $1",
+      [input.tenantId],
+    );
+    const publicKey = rows[0]?.public_key;
+    if (!publicKey) throw new Error("Missing tenant public key for widget");
+    const reads = createPublicReads(pool, { videoProcessorConfigured: Boolean(videoProcessing) });
+    return reads.productPage(input.tenantId, input.productId, {
+      mediaUrlFor: (id) =>
+        `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(id)}`,
+    });
+  };
+  const shellRatings =
+    config.shopifyShellUrl && config.shopifyShellSecret
+      ? createShellRatingAdapter({
+          appOrigin: config.shopifyShellUrl,
+          secret: config.shopifyShellSecret,
+          now: () => clock.now(),
+          loadWidgetPayload,
+          resolveShop: (tenantId) =>
+            withTenantTransaction(pool, tenantId, async (db) => {
+              // The deployment is `default` until the app links the store by its shop ID.
+              const { rows } = await db.query<{ shopDomain: string; shopId: string }>(
+                `select shop_domain as "shopDomain", deployment as "shopId" from host_install
+                 where tenant_id = $1 and host = 'shopify' and deployment ~ '^[0-9]+$'
+                   and install_state = 'installed' and uninstalled_at is null
+                 limit 1`,
+                [tenantId],
+              );
+              return rows[0] ?? null;
+            }),
+        })
+      : undefined;
   // Must match what `configuredRatingSync` below can deliver. An injected sync may deliver any kind,
   // so with one every open job blocks an erasure.
-  const uncarriedFor = (host: "shopify" | "commerce") => {
+  const uncarriedFor = (host: "shopify" | "commerce", tenantId: string) => {
     if (shadowMode) return [] as OutboxKind[];
-    const writesMetafields = host === "shopify" && Boolean(shopify);
+    // A store that refuses the write would otherwise keep a shopper's deletion waiting for good.
+    const writesMetafields =
+      host === "shopify" && (shellRatings ? !shellRatings.isRefused(tenantId) : Boolean(shopify));
     const carried: Record<OutboxKind, boolean> = {
       sync_rating: writesMetafields,
       rewrite_widget_metafield: writesMetafields,
@@ -970,14 +1016,7 @@ export function composeReviewsApp(
   };
   const core = createReviewCore({
     ...common,
-    ...(adapters.ratingSync
-      ? {}
-      : {
-          uncarriedOutboxKinds: {
-            shopify: uncarriedFor("shopify"),
-            commerce: uncarriedFor("commerce"),
-          },
-        }),
+    ...(adapters.ratingSync ? {} : { uncarriedOutboxKinds: uncarriedFor }),
     deleteMediaBlob: storage.deleteMediaBlob,
     onModerationAlertInTx: async (db, tenantId, alert) => {
       await outboundWebhooks.enqueueEventInTx(db, tenantId, {
@@ -1211,6 +1250,7 @@ export function composeReviewsApp(
     resolveProductId:
       adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
   });
+  const canonicalImporter = createCanonicalImportService({ ...common });
   const shopAppSync =
     shopify || adapters.resolveShopSession
       ? createShopAppSyncService({
@@ -1256,26 +1296,16 @@ export function composeReviewsApp(
       });
     }
     const { cdnPurge, storefrontRevalidate, shopifyApiVersion } = config;
-    if (!shopify && !cdnPurge && !storefrontRevalidate) return undefined;
-    const reads = createPublicReads(pool, { videoProcessorConfigured: Boolean(videoProcessing) });
-    const host = shopify
-      ? createHostGraphqlRatingAdapter({
-          resolveShopSession,
-          apiVersion: shopifyApiVersion,
-          async loadWidgetPayload({ tenantId, productId }) {
-            const { rows } = await pool.query<{ public_key: string }>(
-              "select public_key from tenant where id = $1",
-              [tenantId],
-            );
-            const publicKey = rows[0]?.public_key;
-            if (!publicKey) throw new Error("Missing tenant public key for widget");
-            return reads.productPage(tenantId, productId, {
-              mediaUrlFor: (id) =>
-                `${appBaseUrl}/v1/${encodeURIComponent(publicKey)}/media/${encodeURIComponent(id)}`,
-            });
-          },
-        })
-      : undefined;
+    if (!shopify && !shellRatings && !cdnPurge && !storefrontRevalidate) return undefined;
+    const host =
+      shellRatings ??
+      (shopify
+        ? createHostGraphqlRatingAdapter({
+            resolveShopSession,
+            apiVersion: shopifyApiVersion,
+            loadWidgetPayload,
+          })
+        : undefined);
     const storefront = storefrontRevalidate
       ? createStorefrontRevalidationAdapter({
           resolveTarget: async () => storefrontRevalidate,
@@ -1465,6 +1495,7 @@ export function composeReviewsApp(
     feed,
     replies,
     importer,
+    canonicalImporter,
     productGroups,
     syndicationFeed,
     setupStatus,
@@ -1510,6 +1541,23 @@ export function composeReviewsApp(
       : {}),
     mcp,
     ...(hostOAuth ? { hostOAuth } : {}),
+    ...(config.shopifyShellSecret
+      ? {
+          shopifyShellBridge: createShopifyShellBridgeHandler({
+            secret: config.shopifyShellSecret,
+            pool,
+            clock,
+            core,
+            requests,
+            cro,
+            qaAndAi,
+            incentives,
+            ...(videoProcessing ? { videoProcessing } : {}),
+            ...(ratingSync ? { ratingSync } : {}),
+            deleteHostGrant,
+          }),
+        }
+      : {}),
     ...(Object.keys(webhooks).length ? { webhooks } : {}),
     host: config.host,
     port: config.port,
@@ -1564,6 +1612,7 @@ const TENANT_LOOKUP_FUNCTIONS = [
   "resolve_feed_token(text, text, timestamptz)",
   "resolve_installed_commerce_tenant(text, uuid)",
   "resolve_installed_shopify_tenant(text)",
+  "resolve_shopify_tenant_by_identity(text, text)",
 ];
 const REVIEW_POLICY_FUNCTION = "shared_readable_products()";
 const VIDEO_LOOKUP_FUNCTION = "resolve_video_asset_tenant(text, text)";
@@ -1590,8 +1639,9 @@ const HOT_PATH_FUNCTIONS = [
  * review, and one without it on a hot path function cannot serve a product page, a question list
  * or a checkout render. One that cannot read and write `product_rating_sync_state` cannot record
  * a rating sync, and one that cannot read, insert and delete `moderation_alert` cannot record a
- * moderation alert or erase one. One without `usage` on `product_ai_summary_generation_seq`
- * cannot save an AI summary. A tenant table without FORCE row level security is open to its owner.
+ * moderation alert or erase one. One that cannot read and write `product_name` cannot list reviews.
+ * One without `usage` on `product_ai_summary_generation_seq` cannot save an AI summary. A tenant
+ * table without FORCE row level security is open to its owner.
  */
 export async function databaseRoleProblems(
   db: Pick<pg.Pool, "query">,
@@ -1611,6 +1661,7 @@ export async function databaseRoleProblems(
     syncState: boolean | null;
     syncLease: boolean | null;
     moderationAlert: boolean | null;
+    productName: boolean | null;
     summarySequence: boolean | null;
   }>(
     `select current_user::text as role, r.rolsuper, r.rolbypassrls,
@@ -1631,6 +1682,10 @@ export async function databaseRoleProblems(
           has_table_privilege(current_user, to_regclass('public.moderation_alert'), p.name)
         )
         from unnest(array['select', 'insert', 'delete']) as p(name)) as "moderationAlert",
+       (select bool_and(
+          has_table_privilege(current_user, to_regclass('public.product_name'), p.name)
+        )
+        from unnest(array['select', 'insert', 'update', 'delete']) as p(name)) as "productName",
        has_sequence_privilege(
          current_user, to_regclass('public.product_ai_summary_generation_seq'), 'usage'
        ) as "summarySequence"
@@ -1659,6 +1714,11 @@ export async function databaseRoleProblems(
   }
   if (row.moderationAlert !== true) {
     problems.push(`Database role ${row.role} lacks select, insert or delete on moderation_alert.`);
+  }
+  if (row.productName !== true) {
+    problems.push(
+      `Database role ${row.role} lacks select, insert, update or delete on product_name.`,
+    );
   }
   if (row.summarySequence !== true) {
     problems.push(

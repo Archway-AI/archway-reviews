@@ -14,6 +14,7 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
+import { formatCount } from "../../shell-chrome.ts";
 import {
   Empty,
   Mono,
@@ -222,11 +223,11 @@ function ReviewText(props: {
     >
       {props.label ? <p className="text-xs font-medium text-ds-muted">{props.label}</p> : null}
       {props.title ? (
-        <h4 className="text-sm font-semibold text-ds-foreground [overflow-wrap:anywhere]">
+        <h4 className="max-w-[70ch] text-sm font-semibold text-ds-foreground [overflow-wrap:anywhere]">
           {props.title}
         </h4>
       ) : null}
-      <p className="text-sm whitespace-pre-wrap text-ds-foreground [overflow-wrap:anywhere]">
+      <p className="max-w-[70ch] text-sm whitespace-pre-wrap text-ds-foreground [overflow-wrap:anywhere]">
         {props.body}
       </p>
     </div>
@@ -457,7 +458,7 @@ function QueueAlertsCard(props: {
       badge={
         props.alerts.length > 0 ? (
           <Badge tone="warn">
-            {props.alerts.length} {props.alerts.length === 1 ? "alert" : "alerts"}
+            {formatCount(props.alerts.length)} {props.alerts.length === 1 ? "alert" : "alerts"}
           </Badge>
         ) : null
       }
@@ -747,7 +748,7 @@ export function QueueTab() {
         notify({
           tone: "warn",
           title: "That review is no longer in the queue",
-          description: "It has been decided. Find it under Decided.",
+          description: "It has been decided. Look under Published, or choose All there.",
         });
         setTab("published");
       } else {
@@ -770,7 +771,7 @@ export function QueueTab() {
         description="Star ratings stay hidden until you publish or reject a review."
         badge={
           queue.status === "ready" && queue.data.length > 0 ? (
-            <Badge tone="accent">{queue.data.length} waiting</Badge>
+            <Badge tone="accent">{formatCount(queue.data.length)} waiting</Badge>
           ) : null
         }
       >
