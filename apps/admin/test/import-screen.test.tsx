@@ -390,7 +390,7 @@ describe("the import screen", () => {
     expect(
       describeImport(withoutPictures({ publishedOnImport: 0, queuedForModeration: 2 }), "Okendo", 2)
         .summary,
-    ).toBe("They wait for your decision before going live.");
+    ).toBe("They wait for your decision.");
   });
 
   it("copies the pictures after the reviews and shows how far it is", async () => {
