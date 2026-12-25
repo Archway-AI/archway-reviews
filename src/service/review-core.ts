@@ -389,6 +389,34 @@ export type DecideActor = Exclude<Actor, { readonly kind: "rule" }>;
 
 type StepCommand = Exclude<DecisionCommand, { readonly action: "change_reason" }>;
 
+export interface FinalizeErasureOptions {
+  /**
+   * Allows scrubbing review identity columns while a `customer_redaction_job` is still open for
+   * this tenant. Background workers MUST leave this `false` (default) so an active
+   * `customers/redact` invocation cannot lose late-review linkage before recovery.
+   */
+  readonly allowWhileRedactionJobOpen?: boolean;
+}
+
+export interface FinalizePendingErasuresOptions extends FinalizeErasureOptions {
+  /** Optional allowlist of review IDs to finalize so customer redaction only scrubs its own set. */
+  readonly reviewIds?: readonly string[];
+}
+
+export interface CapturedReviewIdentity {
+  readonly id: string;
+  readonly orderId: string | null;
+  readonly emailHmac: string | null;
+  readonly emailKeyId: string | null;
+}
+
+export interface EraseReviewsForRedactionOptions {
+  /** Runs inside the erasure transaction after locking tenant + review and BEFORE `erase`. */
+  readonly onCapturedInTx?: (db: Db, captured: CapturedReviewIdentity) => Promise<void>;
+  /** Runs after the erasure transaction commits with the captured review identity. */
+  readonly onCaptured?: (captured: CapturedReviewIdentity) => void;
+}
+
 export interface ReviewCore {
   createTenant(input: { host: "shopify" | "commerce"; shopKey: string }): Promise<TenantRow>;
   activePolicy(tenantId: string): Promise<{ version: number; config: PublishPolicyConfig }>;
@@ -460,11 +488,23 @@ export interface ReviewCore {
     options?: { readonly limit?: number; readonly activeOnly?: boolean },
   ): Promise<ModerationAlertRecord[]>;
 
-  eraseReview(tenantId: string, reviewId: string): Promise<void>;
+  eraseReview(
+    tenantId: string,
+    reviewId: string,
+    options?: EraseReviewsForRedactionOptions,
+  ): Promise<void>;
   /** Deletes the text, media and identity once the removal jobs are done (§2.5). */
-  finalizeErasure(tenantId: string, reviewId: string): Promise<void>;
+  finalizeErasure(
+    tenantId: string,
+    reviewId: string,
+    options?: FinalizeErasureOptions,
+  ): Promise<void>;
   /** Finalizes erased reviews for `tenantId` that have zero remaining open outbox jobs. */
-  finalizePendingErasures(tenantId: string, limit?: number): Promise<string[]>;
+  finalizePendingErasures(
+    tenantId: string,
+    limit?: number,
+    options?: FinalizePendingErasuresOptions,
+  ): Promise<string[]>;
   /** Drains durable `media_deletion_outbox` rows via `deleteMediaBlob` with retry backoff. */
   drainPendingMediaDeletions(tenantId: string, limit?: number): Promise<number>;
   /** Marks an uninstalled tenant as pending full GDPR `shop/redact` cleanup. */
@@ -496,11 +536,27 @@ export interface ReviewCore {
     readonly remainingVideoCleanups: number;
     readonly remainingSyndicationRemovals: number;
   }>;
-  eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
-  eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
+  eraseReviewsForCustomer(
+    tenantId: string,
+    customerId: string,
+    options?: EraseReviewsForRedactionOptions,
+  ): Promise<string[]>;
+  eraseReviewsForEmail(
+    tenantId: string,
+    email: string,
+    options?: EraseReviewsForRedactionOptions,
+  ): Promise<string[]>;
   /** Erases non-erased reviews whose stored `author_email_hmac` matches any recovered hash. */
-  eraseReviewsForEmailHmacs(tenantId: string, emailHmacs: readonly string[]): Promise<string[]>;
-  eraseReviewsForOrders(tenantId: string, orderIds: readonly string[]): Promise<string[]>;
+  eraseReviewsForEmailHmacs(
+    tenantId: string,
+    emailHmacs: readonly string[],
+    options?: EraseReviewsForRedactionOptions,
+  ): Promise<string[]>;
+  eraseReviewsForOrders(
+    tenantId: string,
+    orderIds: readonly string[],
+    options?: EraseReviewsForRedactionOptions,
+  ): Promise<string[]>;
   /**
    * The order ids on every review by this customer or these emails/HMACs that is not yet scrubbed,
    * an erased one included, so a retried `customers/redact` still finds the orders to clean.
@@ -1259,16 +1315,54 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     ).catch(() => {});
   }
 
+  async function readUnscrubbedReviewIdentityInTx(
+    db: Db,
+    tenantId: string,
+    reviewId: string,
+  ): Promise<CapturedReviewIdentity | undefined> {
+    const { rows } = await db.query<{
+      id: string;
+      orderId: string | null;
+      emailHmac: string | null;
+      emailKeyId: string | null;
+    }>(
+      `select id, order_id as "orderId", author_email_hmac as "emailHmac",
+         author_email_key_id as "emailKeyId"
+       from review
+       where tenant_id = $1 and id = $2 and scrubbed_at is null`,
+      [tenantId, reviewId],
+    );
+    return rows[0];
+  }
+
+  async function hasOpenCustomerRedactionJobInTx(db: Db, tenantId: string): Promise<boolean> {
+    const { rows } = await db.query(
+      `select 1 from customer_redaction_job
+       where tenant_id = $1 and completed_at is null
+       limit 1`,
+      [tenantId],
+    );
+    return rows.length > 0;
+  }
+
   /** A batch erasure meets reviews a concurrent run already erased. Those are done, not errors. */
   async function eraseUnlessErased(
     tenantId: string,
     reviewId: string,
-    options: { readonly redactionGeneration?: string } = {},
+    options: EraseReviewsForRedactionOptions & { readonly redactionGeneration?: string } = {},
   ): Promise<void> {
+    let captured: CapturedReviewIdentity | undefined;
     await ttx(tenantId, async (db) => {
       const review = await lockForErasure(db, tenantId, reviewId, options);
+      if (options.onCapturedInTx || options.onCaptured) {
+        captured = await readUnscrubbedReviewIdentityInTx(db, tenantId, reviewId);
+        if (captured && options.onCapturedInTx) {
+          await options.onCapturedInTx(db, captured);
+        }
+      }
       if (review.state !== "erased") await erase(db, review, clock.now());
     });
+    if (captured) options.onCaptured?.(captured);
   }
 
   async function savePolicy(
@@ -1798,17 +1892,32 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       );
     },
 
-    async eraseReview(tenantId, reviewId) {
-      await ttx(tenantId, async (db) =>
-        erase(db, await lockForErasure(db, tenantId, reviewId, {}), clock.now()),
-      );
+    async eraseReview(tenantId, reviewId, options) {
+      let captured: CapturedReviewIdentity | undefined;
+      await ttx(tenantId, async (db) => {
+        const review = await lockForErasure(db, tenantId, reviewId, {});
+        if (review.state !== "erased" && (options?.onCapturedInTx || options?.onCaptured)) {
+          captured = await readUnscrubbedReviewIdentityInTx(db, tenantId, reviewId);
+          if (captured && options.onCapturedInTx) {
+            await options.onCapturedInTx(db, captured);
+          }
+        }
+        await erase(db, review, clock.now());
+      });
+      if (captured) options?.onCaptured?.(captured);
     },
 
-    async finalizeErasure(tenantId, reviewId) {
+    async finalizeErasure(tenantId, reviewId, options = {}) {
       await ttx(tenantId, async (db) => {
         // The tenant row first, as shop/redact does, and without refusing an inactive tenant:
         // redaction itself finalizes erasures.
         await lockTenantState(db, tenantId);
+        if (
+          !options.allowWhileRedactionJobOpen &&
+          (await hasOpenCustomerRedactionJobInTx(db, tenantId))
+        ) {
+          throw new ReviewError("erasure_jobs_pending");
+        }
         await lockImportTombstones(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
@@ -2071,7 +2180,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       }
 
       for (let pass = 0; pass < maxBatches; pass++) {
-        const finalized = await core.finalizePendingErasures(tenantId, batchSize);
+        const finalized = await core.finalizePendingErasures(tenantId, batchSize, {
+          allowWhileRedactionJobOpen: true,
+        });
         if (finalized.length === 0) break;
       }
       for (let pass = 0; pass < maxBatches; pass++) {
@@ -2249,30 +2360,63 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       });
     },
 
-    async finalizePendingErasures(tenantId, limit = 100) {
+    async finalizePendingErasures(tenantId, limit = 100, options = {}) {
       if (!isUuid(tenantId)) return [];
+      const allowedReviewIds = options.reviewIds
+        ? [...new Set(options.reviewIds.filter((id) => isUuid(id)))]
+        : undefined;
+      if (allowedReviewIds !== undefined && allowedReviewIds.length === 0) return [];
       const ids = await ttx(tenantId, async (db) => {
-        const { rows } = await db.query<{ id: string }>(
-          `select r.id
-           from review r
-           where r.tenant_id = $1
-             and r.state = 'erased'
-             and r.scrubbed_at is null
-             and not exists (
-               select 1 from outbox o
-               where o.tenant_id = r.tenant_id and o.review_id = r.id
-                 and ${ERASURE_BLOCKING_JOB_SQL}
-             )
-           order by r.updated_at asc
-           limit $2`,
-          [tenantId, limit, await uncarriedKinds(db, tenantId)],
-        );
+        await lockTenantState(db, tenantId);
+        if (
+          !options.allowWhileRedactionJobOpen &&
+          (await hasOpenCustomerRedactionJobInTx(db, tenantId))
+        ) {
+          return [];
+        }
+        const uncarried = await uncarriedKinds(db, tenantId);
+        const { rows } = allowedReviewIds
+          ? await db.query<{ id: string }>(
+              `select r.id
+               from review r
+               where r.tenant_id = $1
+                 and r.id = any($4::uuid[])
+                 and r.state = 'erased'
+                 and r.scrubbed_at is null
+                 and not exists (
+                   select 1 from outbox o
+                   where o.tenant_id = r.tenant_id and o.review_id = r.id
+                     and ${ERASURE_BLOCKING_JOB_SQL}
+                 )
+               order by r.updated_at asc
+               limit $2`,
+              [tenantId, limit, uncarried, allowedReviewIds],
+            )
+          : await db.query<{ id: string }>(
+              `select r.id
+               from review r
+               where r.tenant_id = $1
+                 and r.state = 'erased'
+                 and r.scrubbed_at is null
+                 and not exists (
+                   select 1 from outbox o
+                   where o.tenant_id = r.tenant_id and o.review_id = r.id
+                     and ${ERASURE_BLOCKING_JOB_SQL}
+                 )
+               order by r.updated_at asc
+               limit $2`,
+              [tenantId, limit, uncarried],
+            );
         return rows.map((row) => row.id);
       });
       const finalized: string[] = [];
+      const finalizeOptions: FinalizeErasureOptions =
+        options.allowWhileRedactionJobOpen !== undefined
+          ? { allowWhileRedactionJobOpen: options.allowWhileRedactionJobOpen }
+          : {};
       for (const id of ids) {
         try {
-          await core.finalizeErasure(tenantId, id);
+          await core.finalizeErasure(tenantId, id, finalizeOptions);
           finalized.push(id);
         } catch (error) {
           if (error instanceof ReviewError && error.code === "erasure_jobs_pending") continue;
@@ -2282,7 +2426,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       return finalized;
     },
 
-    async eraseReviewsForCustomer(tenantId, customerId) {
+    async eraseReviewsForCustomer(tenantId, customerId, options) {
       if (!isUuid(tenantId)) return [];
       const rows = await ttx(tenantId, async (db) => {
         const res = await db.query<{ id: string }>(
@@ -2291,11 +2435,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         return res.rows;
       });
-      for (const { id } of rows) await eraseUnlessErased(tenantId, id);
+      for (const { id } of rows) await eraseUnlessErased(tenantId, id, options);
       return rows.map((row) => row.id);
     },
 
-    async eraseReviewsForEmail(tenantId, email) {
+    async eraseReviewsForEmail(tenantId, email, options) {
       if (!isUuid(tenantId)) return [];
       const matched = await ttx(tenantId, async (db) => {
         const { rows: keys } = await db.query<{ keyId: string }>(
@@ -2315,11 +2459,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         }
         return ids;
       });
-      for (const id of matched) await eraseUnlessErased(tenantId, id);
+      for (const id of matched) await eraseUnlessErased(tenantId, id, options);
       return matched;
     },
 
-    async eraseReviewsForEmailHmacs(tenantId, emailHmacs) {
+    async eraseReviewsForEmailHmacs(tenantId, emailHmacs, options) {
       const hashes = [...new Set(emailHmacs.map((h) => h.trim()).filter(Boolean))];
       if (!isUuid(tenantId) || hashes.length === 0) return [];
       const matched = await ttx(tenantId, async (db) => {
@@ -2330,11 +2474,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         return rows.map((row) => row.id);
       });
-      for (const id of matched) await eraseUnlessErased(tenantId, id);
+      for (const id of matched) await eraseUnlessErased(tenantId, id, options);
       return matched;
     },
 
-    async eraseReviewsForOrders(tenantId, orderIds) {
+    async eraseReviewsForOrders(tenantId, orderIds, options) {
       if (!isUuid(tenantId) || orderIds.length === 0) return [];
       const rows = await ttx(tenantId, async (db) => {
         const res = await db.query<{ id: string }>(
@@ -2344,7 +2488,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         );
         return res.rows;
       });
-      for (const { id } of rows) await eraseUnlessErased(tenantId, id);
+      for (const { id } of rows) await eraseUnlessErased(tenantId, id, options);
       return rows.map((row) => row.id);
     },
 

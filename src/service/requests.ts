@@ -208,6 +208,21 @@ export interface KeyedEmailHmac {
   readonly keyId: string | null;
 }
 
+/**
+ * Thrown when a redaction write transaction attempts to merge newly discovered identifiers into a
+ * `customer_redaction_job` that another overlapping invocation has already completed. Rolling back
+ * ensures source rows are never scrubbed without an open durable recovery job.
+ */
+export class CustomerRedactionJobClosedError extends Error {
+  readonly jobId: string;
+
+  constructor(jobId: string) {
+    super(`customer_redaction_job_closed:${jobId}`);
+    this.name = "CustomerRedactionJobClosedError";
+    this.jobId = jobId;
+  }
+}
+
 export interface CustomerRedactionJobScope {
   readonly jobId: string;
   readonly revision: number;
@@ -282,6 +297,23 @@ export interface RequestService {
    * `expectedRevision` before this update so concurrent scope enlargements are never lost.
    */
   updateCustomerRedactionJob(
+    tenantId: string,
+    jobId: string,
+    patch: {
+      readonly emails?: readonly string[];
+      readonly orderIds?: readonly string[];
+      readonly reviewIds?: readonly string[];
+      readonly emailHmacs?: readonly KeyedEmailHmac[];
+    },
+    expectedRevision?: number,
+  ): Promise<CustomerRedactionJobUpdateResult | null>;
+  /**
+   * Transaction-scoped variant of `updateCustomerRedactionJob` so review erasure can persist
+   * newly discovered review identities into an open redaction job atomically inside the same
+   * transaction that marks the review erased. Returns `null` if the job is already closed.
+   */
+  mergeCustomerRedactionJobInTx?(
+    db: Db,
     tenantId: string,
     jobId: string,
     patch: {
@@ -1393,6 +1425,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       });
     },
 
+    mergeCustomerRedactionJobInTx(db, tenantId, jobId, patch, expectedRevision) {
+      return mergeCustomerRedactionJobInTx(
+        db,
+        tenantId,
+        jobId,
+        patch,
+        clock.now(),
+        expectedRevision,
+      );
+    },
+
     async completeCustomerRedactionJob(tenantId, jobId, expectedRevision) {
       if (!isUuid(tenantId) || !isUuid(jobId)) return { completed: true };
       const now = clock.now();
@@ -1594,6 +1637,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             now,
             options.expectedJobRevision,
           );
+          if (!jobUpdate) {
+            // Another overlapping invocation already completed this job before we acquired its
+            // lock. Abort and roll back BEFORE scrubbing any source row so newly discovered
+            // identities are never scrubbed without an open durable recovery job (SIGNOFF-P1-02).
+            throw new CustomerRedactionJobClosedError(options.jobId);
+          }
         }
 
         await cancelOpenRequestsForEmailOrCustomer(db, tenantId, null, customerId, "suppressed");
