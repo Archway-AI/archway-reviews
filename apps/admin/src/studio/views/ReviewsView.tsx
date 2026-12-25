@@ -41,7 +41,7 @@ export function ReviewsView() {
       }
     : undefined;
   return (
-    <Page>
+    <Page wide>
       <PageHeader
         title="Reviews"
         description="Decide on new reviews, read and answer published ones, and answer customer questions."

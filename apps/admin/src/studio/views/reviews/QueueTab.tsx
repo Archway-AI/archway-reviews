@@ -223,11 +223,11 @@ function ReviewText(props: {
     >
       {props.label ? <p className="text-xs font-medium text-ds-muted">{props.label}</p> : null}
       {props.title ? (
-        <h4 className="text-sm font-semibold text-ds-foreground [overflow-wrap:anywhere]">
+        <h4 className="max-w-[70ch] text-sm font-semibold text-ds-foreground [overflow-wrap:anywhere]">
           {props.title}
         </h4>
       ) : null}
-      <p className="text-sm whitespace-pre-wrap text-ds-foreground [overflow-wrap:anywhere]">
+      <p className="max-w-[70ch] text-sm whitespace-pre-wrap text-ds-foreground [overflow-wrap:anywhere]">
         {props.body}
       </p>
     </div>
