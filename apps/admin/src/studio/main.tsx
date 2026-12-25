@@ -7,11 +7,11 @@ import {
   AUTH_CALLBACK_PATH,
   browserAuthEnv,
   createStudioAuth,
+  readAuthErrorParam,
   type StudioAuth,
-  withoutNamedStore,
 } from "./auth.ts";
 import { parseStudioSession, type StudioSession } from "./session.ts";
-import { StudioApp, type StudioAppProps } from "./StudioApp.tsx";
+import { StudioApp } from "./StudioApp.tsx";
 import { STUDIO_VIEWS } from "./views.ts";
 
 declare global {
@@ -68,27 +68,34 @@ const auth =
   session.mode === "live" && !session.shopifyEmbedded
     ? createStudioAuth(session.oidc, browserAuthEnv(), basePath)
     : null;
-let signInFailed: StudioAppProps["signInFailed"];
-let leaving = false;
+let signInFailed = false;
+let signInErrorMessage: string | null = null;
 const normalizedPathname = window.location.pathname.replace(/\/+$/, "") || "/";
 if (normalizedPathname === `${basePath}${AUTH_CALLBACK_PATH}`) {
+  const callbackSearch = window.location.search;
+  const callbackError = readAuthErrorParam(callbackSearch);
+  const callbackOauthError = new URLSearchParams(callbackSearch).get("error")?.trim() ?? "";
   // Blocked storage or a failed exchange must show the sign-in screen, never a blank page.
   const result = auth
-    ? await auth
-        .completeSignIn()
-        .catch(() => ({ ok: false, returnTo: basePath || "/", reason: undefined }))
-    : { ok: false, returnTo: basePath || "/", reason: undefined };
-  if (!result.ok) signInFailed = result.reason ?? "unfinished";
-  window.history.replaceState(null, "", result.returnTo);
-} else if (auth?.needsNamedStore()) {
-  // Console opened Studio for this store, so its sign-in starts without another click.
-  leaving = (await auth.signIn({ replace: true }).catch(() => null)) === "redirected";
-} else if (auth?.oidc?.resource) {
-  window.history.replaceState(null, "", withoutNamedStore(window.location.href));
+    ? await auth.completeSignIn().catch(() => ({ ok: false, returnTo: basePath || "/" }))
+    : { ok: false, returnTo: basePath || "/" };
+  signInFailed = !result.ok;
+  let nextUrl = result.returnTo;
+  if (!result.ok) {
+    signInErrorMessage = callbackError;
+    const target = new URL(result.returnTo, window.location.origin);
+    if (callbackOauthError === "access_denied") {
+      target.searchParams.set("error", "access_denied");
+    } else {
+      target.searchParams.set("auth_error", "1");
+    }
+    nextUrl = target.pathname + target.search + target.hash;
+  }
+  window.history.replaceState(null, "", nextUrl);
 }
 const client = await createClient(session, auth);
 const root = document.getElementById("root");
-if (root && !leaving)
+if (root)
   createRoot(root).render(
     <StrictMode>
       <StudioApp
@@ -96,7 +103,8 @@ if (root && !leaving)
         client={client}
         views={STUDIO_VIEWS}
         {...(auth ? { auth } : {})}
-        {...(signInFailed ? { signInFailed } : {})}
+        signInFailed={signInFailed}
+        signInErrorMessage={signInErrorMessage}
       />
     </StrictMode>,
   );

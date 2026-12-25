@@ -77,7 +77,6 @@ function authEnv(storage: StudioAuthEnv["storage"]): StudioAuthEnv {
       search: "",
       hash: "",
       assign: vi.fn(),
-      replace: vi.fn(),
     },
     isTopLevel: () => true,
     crypto: globalThis.crypto,

@@ -234,11 +234,14 @@ export interface ReviewCoreDeps {
   readonly deleteMediaBlob?: (storageKey: string) => Promise<void>;
   readonly removalPageSize?: number;
   /**
-   * The outbox kinds this server has nothing to deliver with, by the shop's host. An erasure does
+   * The outbox kinds this server cannot deliver for a tenant on this host. An erasure does
    * not wait for them. They stay open, because another process may have the settings to deliver
    * them. Default: none, so every open job blocks an erasure.
    */
-  readonly uncarriedOutboxKinds?: Readonly<Record<TenantRow["host"], readonly OutboxKind[]>>;
+  readonly uncarriedOutboxKinds?: (
+    host: TenantRow["host"],
+    tenantId: string,
+  ) => readonly OutboxKind[];
 }
 
 export interface SubmitReviewInput {
@@ -1044,7 +1047,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       "select host from tenant where id = $1",
       [tenantId],
     );
-    return rows[0] ? deps.uncarriedOutboxKinds[rows[0].host] : [];
+    return rows[0] ? deps.uncarriedOutboxKinds(rows[0].host, tenantId) : [];
   }
   const tx = <T>(fn: (db: Db) => Promise<T>): Promise<T> =>
     withTransaction(pool, fn, deps.beforeCommit);

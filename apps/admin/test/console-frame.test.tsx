@@ -39,7 +39,6 @@ function signedIn(): StudioAuth {
     subscribe: () => () => {},
     getAccessToken: () => "person-token",
     markUnauthorized: vi.fn(),
-    needsNamedStore: () => false,
     signIn: async () => "redirected",
     completeSignIn: async () => ({ ok: true, returnTo: "/" }),
     signOut: vi.fn(),

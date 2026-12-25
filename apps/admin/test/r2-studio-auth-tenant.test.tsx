@@ -12,7 +12,6 @@ import {
   createPkcePair,
   createStudioAuth,
   storeScopeHint,
-  withoutNamedStore,
   type StudioAuthEnv,
 } from "../src/studio/auth.ts";
 import {
@@ -332,41 +331,15 @@ const OIDC: StudioOidcConfig = {
   scopes: "openid profile",
 };
 
-const CONSOLE_OIDC: StudioOidcConfig = {
-  ...OIDC,
-  audience: "https://reviews.archwayai.com/api",
-  authorizeEndpoint: `${ISSUER}/api/auth/oauth2/authorize`,
-  resource: "https://reviews.archwayai.com/api",
-};
-const STORE_A = "6f2c3b1a-1111-4222-8333-944455556666";
-const STORE_B = "7a3d4c2b-1111-4222-8333-944455556666";
-const TOKEN_KEY = "archway-reviews-studio:access-token";
-
-const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
-
-function consoleToken(storeId?: string): string {
-  const claims = { sub: "u1", name: "Zoë Ünal", ...(storeId ? { store_id: storeId } : {}) };
-  return `${part({ alg: "RS256" })}.${part(claims)}.signature`;
-}
-
-function signedInFor(storage: StudioAuthEnv["storage"], storeId?: string): void {
-  storage?.setItem(
-    TOKEN_KEY,
-    JSON.stringify({ accessToken: consoleToken(storeId), expiresAt: 9e15 }),
-  );
-}
-
 function authEnv(overrides: Partial<StudioAuthEnv> & { search?: string } = {}) {
   const storage = memoryStorage();
   const assign = vi.fn();
-  const replace = vi.fn();
   const location = {
     origin: ORIGIN,
     pathname: "/reviews",
     search: overrides.search ?? "",
     hash: "",
     assign,
-    replace,
   };
   let now = 1_000_000;
   const env: StudioAuthEnv = {
@@ -380,7 +353,7 @@ function authEnv(overrides: Partial<StudioAuthEnv> & { search?: string } = {}) {
     now: () => now,
     ...overrides,
   };
-  return { env, storage, location, assign, replace, tick: (ms: number) => (now += ms) };
+  return { env, storage, location, assign, tick: (ms: number) => (now += ms) };
 }
 
 describe("P1 #1 browser PKCE sign-in", () => {
@@ -423,17 +396,22 @@ describe("P1 #1 browser PKCE sign-in", () => {
     });
   });
 
-  it("names the store in its own parameter for a provider with resource indicators", async () => {
+  it("uses authorizeEndpoint and RFC 8707 resource without appending store scope hints", async () => {
+    const betterAuthOidc: StudioOidcConfig = {
+      ...OIDC,
+      audience: "https://reviews.archwayai.com/api",
+      authorizeEndpoint: `${ISSUER}/api/auth/oauth2/authorize`,
+      resource: "https://reviews.archwayai.com/api",
+    };
     const { env, assign } = authEnv({
       search: "?org_id=org_archwayai&store_id=6F2C3B1A-1111-4222-8333-944455556666",
     });
-    expect(await createStudioAuth(CONSOLE_OIDC, env).signIn()).toBe("redirected");
+    expect(await createStudioAuth(betterAuthOidc, env).signIn()).toBe("redirected");
     const url = new URL(String(assign.mock.calls[0]?.[0]));
     expect(url.origin + url.pathname).toBe(`${ISSUER}/api/auth/oauth2/authorize`);
     expect(url.searchParams.get("resource")).toBe("https://reviews.archwayai.com/api");
     expect(url.searchParams.get("audience")).toBeNull();
     expect(url.searchParams.get("scope")).toBe("openid profile");
-    expect(url.searchParams.get("store_id")).toBe(STORE_A);
   });
 
   it("never redirects a framed Studio to the identity provider", async () => {
@@ -467,74 +445,6 @@ describe("P1 #1 browser PKCE sign-in", () => {
     expect([...storage.data.keys()]).toEqual(["archway-reviews-studio:access-token"]);
     tick(60_000);
     expect(auth.getAccessToken()).toBeNull();
-  });
-
-  describe("when Console opens Studio for a store", () => {
-    /** Signs in for the store in the address. Console answers with a token for `granted`. */
-    async function signInWith(granted: string | undefined) {
-      const setup = authEnv({
-        search: `?store_id=${STORE_A}`,
-        fetchImpl: vi.fn<typeof fetch>(async () =>
-          Response.json({ accessToken: consoleToken(granted), expiresIn: 60 }),
-        ),
-      });
-      const auth = createStudioAuth(CONSOLE_OIDC, setup.env);
-      await auth.signIn({ replace: true });
-      const authorize = new URL(String(setup.replace.mock.calls[0]?.[0]));
-      expect(authorize.searchParams.get("store_id")).toBe(STORE_A);
-      setup.location.pathname = "/auth/callback";
-      setup.location.search = `?code=c-1&state=${authorize.searchParams.get("state") ?? ""}`;
-      return { auth, result: await auth.completeSignIn() };
-    }
-
-    it("signs in for that store unless this tab already is", () => {
-      const needs = (search: string, storeId?: string | null, oidc = CONSOLE_OIDC) => {
-        const { env, storage } = authEnv({ search });
-        if (storeId !== null) signedInFor(storage, storeId);
-        return createStudioAuth(oidc, env).needsNamedStore();
-      };
-      expect(needs(`?store_id=${STORE_A}`, null)).toBe(true);
-      expect(needs(`?store_id=${STORE_A}`, STORE_B)).toBe(true);
-      expect(needs(`?store_id=${STORE_A}`, undefined)).toBe(true);
-      expect(needs(`?store_id=${STORE_A.toUpperCase()}`, STORE_A)).toBe(false);
-      expect(needs("", null)).toBe(false);
-      expect(needs("?store_id=not-a-uuid", null)).toBe(false);
-      expect(needs(`?store_id=${STORE_A}`, null, OIDC)).toBe(false);
-    });
-
-    it("keeps a token for the store it asked for", async () => {
-      const { auth, result } = await signInWith(STORE_A);
-      expect(result).toEqual({ ok: true, returnTo: "/reviews" });
-      expect(auth.status()).toBe("signed-in");
-    });
-
-    it.each([
-      ["another store", STORE_B],
-      ["no store", undefined],
-    ])("refuses a token for %s", async (_, granted) => {
-      const { auth, result } = await signInWith(granted);
-      expect(result).toMatchObject({ ok: false, reason: "store" });
-      expect(auth.getAccessToken()).toBeNull();
-    });
-
-    it("leaves nothing in the address that would sign in again by itself", async () => {
-      expect((await signInWith(undefined)).result.returnTo).toBe("/reviews");
-      expect(
-        withoutNamedStore(
-          `https://studio.example/reviews?org_id=org&store_id=${STORE_A}&tab=new#x`,
-        ),
-      ).toBe("/reviews?tab=new#x");
-    });
-
-    it("does not fall back to the store it came from when sign-in fails", async () => {
-      const { env, storage, location } = authEnv({ search: `?store_id=${STORE_A}` });
-      signedInFor(storage, STORE_B);
-      const auth = createStudioAuth(CONSOLE_OIDC, env);
-      await auth.signIn({ replace: true });
-      location.search = "?error=access_denied";
-      expect((await auth.completeSignIn()).ok).toBe(false);
-      expect(auth.status()).toBe("signed-out");
-    });
   });
 
   it("rejects a callback whose state does not match", async () => {
@@ -582,20 +492,10 @@ describe("P1 #1 sign-in gate", () => {
   it("renders the Sign in with Archway Console screen", () => {
     const { env } = authEnv();
     const html = renderToStaticMarkup(
-      <SignInScreen auth={createStudioAuth(OIDC, env)} failed="unfinished" />,
+      <SignInScreen auth={createStudioAuth(OIDC, env)} failed={true} />,
     );
     expect(html).toContain("Sign in with Archway Console");
     expect(html).toContain("data-sign-in-error");
-  });
-
-  it("says why a store did not open and leads to the other stores", () => {
-    const html = renderToStaticMarkup(
-      <SignInScreen auth={createStudioAuth(CONSOLE_OIDC, authEnv().env)} failed="store" />,
-    );
-    expect(html).toContain("open this store");
-    // The plain sign-in would open whichever store Console has current.
-    expect(html).not.toContain('data-sign-in=""');
-    expect(html).toContain(`href="${new URL("/stores", ISSUER).href}"`);
   });
 });
 

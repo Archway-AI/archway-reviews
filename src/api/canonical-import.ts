@@ -1,4 +1,4 @@
-import { requireLead } from "../domain/actor.ts";
+import { isLead } from "../domain/actor.ts";
 import {
   MAX_CANONICAL_NDJSON_BYTES,
   MAX_CANONICAL_RECORDS_PER_BATCH,
@@ -111,7 +111,10 @@ export function createCanonicalImportHandler(
     }
 
     try {
-      requireLead(auth.actor);
+      const isConsoleS2s = auth.actor.kind === "agent" && auth.actor.id.startsWith("console-s2s:");
+      if (!isLead(auth.actor) && !isConsoleS2s) {
+        throw new ReviewError("actor_not_allowed");
+      }
 
       const url = new URL(request.url);
       const dryRun = parseDryRunParam(url);

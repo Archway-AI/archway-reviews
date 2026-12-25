@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { withTenantTransaction } from "../store/db.ts";
+import { clearExpiredRecipientEmails } from "../store/requests.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
 import type { IncentiveService } from "./incentives.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
@@ -20,6 +21,7 @@ export interface WorkerTickSummary {
   outboundWebhooksAttempted?: number;
   retailSyndicationClaimed?: number;
   videoCleanupsProcessed?: number;
+  recipientEmailsCleared?: number;
   errors: number;
 }
 
@@ -38,7 +40,8 @@ type Stage =
   | "retailSyndication"
   | "videoCleanup"
   | "videoReconcile"
-  | "incentiveRevocations";
+  | "incentiveRevocations"
+  | "requestRetention";
 
 export interface ReviewsWorkerDeps {
   readonly pool: pg.Pool;
@@ -82,6 +85,7 @@ export interface ReviewsWorkerDeps {
 
 const TENANTS_PER_TICK = 100;
 const REQUESTS_PER_TICK = 50;
+const EMAILS_CLEARED_PER_TICK = 1000;
 const DEFAULT_TICK_BUDGET_MS = 45_000;
 
 export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
@@ -89,6 +93,8 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
   const tickBudgetMs = deps.tickBudgetMs ?? DEFAULT_TICK_BUDGET_MS;
   const wallNowMs = deps.wallNowMs ?? Date.now;
   let cursor: string | null = null;
+  /** The UTC day each tenant's expired buyer addresses were last fully cleared. */
+  const emailsClearedOn = new Map<string, string>();
   let timer: NodeJS.Timeout | undefined;
   let pending: Promise<WorkerTickSummary> | undefined;
 
@@ -317,6 +323,21 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       }
       if (incentives) {
         await attempt("incentiveRevocations", () => incentives.retryPendingRevocations(id));
+      }
+      const now = deps.clock.now();
+      const today = now.toISOString().slice(0, 10);
+      if (emailsClearedOn.get(id) !== today) {
+        const cleared = await attempt("requestRetention", () =>
+          withTenantTransaction(deps.pool, id, (db) =>
+            clearExpiredRecipientEmails(db, id, now, EMAILS_CLEARED_PER_TICK),
+          ),
+        );
+        if (cleared) {
+          summary.recipientEmailsCleared = (summary.recipientEmailsCleared ?? 0) + cleared;
+        }
+        if (cleared !== undefined && cleared < EMAILS_CLEARED_PER_TICK) {
+          emailsClearedOn.set(id, today);
+        }
       }
       lastProcessedId = id;
     }
