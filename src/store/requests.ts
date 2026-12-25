@@ -1,4 +1,6 @@
+import { emailHmacsForAllKeys } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { decryptTenantText, type Keyring } from "../domain/keyring.ts";
 import type { RequestExitReason, RequestState, RequestStep } from "../domain/request.ts";
 import type { Db } from "./db.ts";
 
@@ -132,6 +134,7 @@ export async function upsertRequestOrder(
     readonly customerId: string | null;
     readonly emailHmac: string | null;
     readonly emailKeyId: string | null;
+    readonly retainedEmailHmacs?: readonly string[];
     readonly recipientEmailEnc: string | null;
     readonly recipientEmailEncKeyId: string | null;
     readonly authorDisplayName: string | null;
@@ -151,13 +154,20 @@ export async function upsertRequestOrder(
   },
 ): Promise<void> {
   if (input.customerId) await lockCustomerConsent(db, input.tenantId, input.customerId);
+  const retainedHmacs = [
+    ...new Set(
+      [...(input.retainedEmailHmacs ?? []), ...(input.emailHmac ? [input.emailHmac] : [])].filter(
+        (h): h is string => typeof h === "string" && h.length > 0,
+      ),
+    ),
+  ];
   await db.query(
     `insert into review_request_order (
-       tenant_id, order_id, customer_id, email_hmac, email_key_id,
+       tenant_id, order_id, customer_id, email_hmac, email_key_id, retained_email_hmacs,
        recipient_email_enc, recipient_email_enc_key_id, author_display_name,
        has_marketing_consent, is_test_order, items, created_at, updated_at,
        recipient_phone_enc, recipient_phone_enc_key_id, has_sms_consent
-     ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $12, $13, $14, $15)
+     ) values ($1, $2, $3, $4, $5, $17::text[], $6, $7, $8, $9, $10, $11::jsonb, $12, $12, $13, $14, $15)
      on conflict (tenant_id, order_id) do update set
        recipient_phone_enc = case when not $16 and excluded.has_sms_consent
          then review_request_order.recipient_phone_enc end,
@@ -171,6 +181,17 @@ export async function upsertRequestOrder(
        email_key_id = case when $16 and review_request_order.email_hmac is not null
          then review_request_order.email_key_id
          else coalesce(excluded.email_key_id, review_request_order.email_key_id) end,
+       retained_email_hmacs = case when $16
+         then case
+           when review_request_order.email_hmac is not null
+             or cardinality(review_request_order.retained_email_hmacs) > 0
+             then review_request_order.retained_email_hmacs
+           else excluded.retained_email_hmacs
+         end
+         else case
+           when excluded.email_hmac is not null then excluded.retained_email_hmacs
+           else review_request_order.retained_email_hmacs
+         end end,
        recipient_email_enc = case when $16
          then coalesce(review_request_order.recipient_email_enc, excluded.recipient_email_enc)
          else coalesce(excluded.recipient_email_enc, review_request_order.recipient_email_enc) end,
@@ -203,6 +224,7 @@ export async function upsertRequestOrder(
       input.hasSmsConsent ? (input.recipientPhoneEncKeyId ?? null) : null,
       input.hasSmsConsent ?? false,
       input.preserveExistingEmail === true,
+      retainedHmacs,
     ],
   );
 }
@@ -375,6 +397,7 @@ export interface RedactionTargetRow {
   readonly orderId: string;
   readonly emailHmac: string | null;
   readonly emailKeyId: string | null;
+  readonly retainedEmailHmacs?: readonly string[];
   readonly recipientEmailEnc: string | null;
   readonly recipientEmailEncKeyId: string | null;
 }
@@ -422,35 +445,135 @@ export async function clearExpiredRecipientEmails(
   tenantId: string,
   now: Date,
   limit: number,
+  keyring?: Keyring,
 ): Promise<number> {
   const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000);
-  const { rowCount } = await db.query(
-    `update review_request_order
-     set recipient_email_enc = null, recipient_email_enc_key_id = null,
-         recipient_phone_enc = null, recipient_phone_enc_key_id = null
-     where tenant_id = $1 and order_id in (
-       select o.order_id from review_request_order o
-       where o.tenant_id = $1
-         and (o.recipient_email_enc is not null or o.recipient_phone_enc is not null)
-         and (
-           o.created_at < $3
-           or (
-             o.created_at < $2
-             and (
-               o.fulfilled_at is not null or o.delivered_at is not null
-               or o.cancelled_at is not null or o.revoked_at is not null
-             )
-             and not exists (
-               select 1 from request r
-               where r.tenant_id = o.tenant_id and r.order_id = o.order_id
-                 and (r.state in ('waiting_for_trigger', 'scheduled') or r.sent_at >= $2)
+  const keepBefore = daysAgo(RECIPIENT_EMAIL_KEEP_DAYS);
+  const maxBefore = daysAgo(RECIPIENT_EMAIL_MAX_DAYS);
+  const heldKeyIds = keyring
+    ? [...new Set([keyring.currentKeyId(tenantId), ...keyring.keyIds()])]
+    : [];
+
+  if (!keyring || heldKeyIds.length <= 1) {
+    const { rowCount } = await db.query(
+      `update review_request_order
+       set recipient_email_enc = null, recipient_email_enc_key_id = null,
+           recipient_phone_enc = null, recipient_phone_enc_key_id = null,
+           retained_email_hmacs = case
+             when email_hmac is not null and not (email_hmac = any(retained_email_hmacs))
+               then array_append(retained_email_hmacs, email_hmac)
+             else retained_email_hmacs
+           end
+       where tenant_id = $1 and order_id in (
+         select o.order_id from review_request_order o
+         where o.tenant_id = $1
+           and (o.recipient_email_enc is not null or o.recipient_phone_enc is not null)
+           and (
+             o.created_at < $3
+             or (
+               o.created_at < $2
+               and (
+                 o.fulfilled_at is not null or o.delivered_at is not null
+                 or o.cancelled_at is not null or o.revoked_at is not null
+               )
+               and not exists (
+                 select 1 from request r
+                 where r.tenant_id = o.tenant_id and r.order_id = o.order_id
+                   and (r.state in ('waiting_for_trigger', 'scheduled') or r.sent_at >= $2)
+               )
              )
            )
+         limit $4
+         for update skip locked
+       )`,
+      [tenantId, keepBefore, maxBefore, limit],
+    );
+    return rowCount ?? 0;
+  }
+
+  const { rows: candidates } = await db.query<{
+    orderId: string;
+    emailHmac: string | null;
+    retainedEmailHmacs: string[];
+    recipientEmailEnc: string | null;
+    recipientEmailEncKeyId: string | null;
+  }>(
+    `select
+       o.order_id as "orderId",
+       o.email_hmac as "emailHmac",
+       o.retained_email_hmacs as "retainedEmailHmacs",
+       o.recipient_email_enc as "recipientEmailEnc",
+       o.recipient_email_enc_key_id as "recipientEmailEncKeyId"
+     from review_request_order o
+     where o.tenant_id = $1
+       and (o.recipient_email_enc is not null or o.recipient_phone_enc is not null)
+       and (
+         o.created_at < $3
+         or (
+           o.created_at < $2
+           and (
+             o.fulfilled_at is not null or o.delivered_at is not null
+             or o.cancelled_at is not null or o.revoked_at is not null
+           )
+           and not exists (
+             select 1 from request r
+             where r.tenant_id = o.tenant_id and r.order_id = o.order_id
+               and (r.state in ('waiting_for_trigger', 'scheduled') or r.sent_at >= $2)
+           )
          )
-       limit $4
-       for update skip locked
-     )`,
-    [tenantId, daysAgo(RECIPIENT_EMAIL_KEEP_DAYS), daysAgo(RECIPIENT_EMAIL_MAX_DAYS), limit],
+       )
+     order by o.order_id asc
+     limit $4
+     for update skip locked`,
+    [tenantId, keepBefore, maxBefore, limit],
+  );
+  if (candidates.length === 0) return 0;
+
+  const orderIds: string[] = [];
+  const hmacsJson: string[] = [];
+  for (const row of candidates) {
+    const merged = new Set<string>(
+      (row.retainedEmailHmacs ?? []).filter(
+        (h): h is string => typeof h === "string" && h.length > 0,
+      ),
+    );
+    if (row.emailHmac) merged.add(row.emailHmac);
+    if (row.recipientEmailEnc && row.recipientEmailEncKeyId) {
+      try {
+        const plain = decryptTenantText(
+          keyring,
+          tenantId,
+          "order_pii",
+          row.recipientEmailEncKeyId,
+          row.recipientEmailEnc,
+        )
+          .trim()
+          .toLowerCase();
+        if (plain) {
+          for (const derived of emailHmacsForAllKeys(keyring, tenantId, plain)) {
+            merged.add(derived.hmac);
+          }
+        }
+      } catch {
+        // Ciphertext unreadable under current keyring: retain existing HMACs.
+      }
+    }
+    orderIds.push(row.orderId);
+    hmacsJson.push(JSON.stringify([...merged]));
+  }
+  const { rowCount } = await db.query(
+    `update review_request_order as o
+     set recipient_email_enc = null,
+         recipient_email_enc_key_id = null,
+         recipient_phone_enc = null,
+         recipient_phone_enc_key_id = null,
+         retained_email_hmacs = coalesce(
+           (select array_agg(elem) from jsonb_array_elements_text(u.hmacs_json) as elem),
+           '{}'::text[]
+         )
+     from unnest($2::text[], $3::jsonb[]) as u(order_id, hmacs_json)
+     where o.tenant_id = $1 and o.order_id = u.order_id`,
+    [tenantId, orderIds, hmacsJson],
   );
   return rowCount ?? 0;
 }
@@ -488,6 +611,7 @@ export async function captureRedactionTargetsInTx(
        order_id as "orderId",
        email_hmac as "emailHmac",
        email_key_id as "emailKeyId",
+       retained_email_hmacs as "retainedEmailHmacs",
        recipient_email_enc as "recipientEmailEnc",
        recipient_email_enc_key_id as "recipientEmailEncKeyId"
      from review_request_order
@@ -496,6 +620,7 @@ export async function captureRedactionTargetsInTx(
          customer_id = $2
          or order_id = any($3::text[])
          or email_hmac = any($4::text[])
+         or retained_email_hmacs && $4::text[]
        )
      order by order_id asc
      for update`,
@@ -545,6 +670,7 @@ export async function scrubRequestOrdersForCustomer(
        set customer_id = null,
            email_hmac = null,
            email_key_id = null,
+           retained_email_hmacs = '{}'::text[],
            recipient_email_enc = null,
            recipient_email_enc_key_id = null,
            recipient_phone_enc = null,
@@ -565,6 +691,7 @@ export async function scrubRequestOrdersForCustomer(
      set customer_id = null,
          email_hmac = null,
          email_key_id = null,
+         retained_email_hmacs = '{}'::text[],
          recipient_email_enc = null,
          recipient_email_enc_key_id = null,
          recipient_phone_enc = null,
@@ -579,6 +706,7 @@ export async function scrubRequestOrdersForCustomer(
          customer_id = $2
          or order_id = any($4::text[])
          or email_hmac = any($5::text[])
+         or retained_email_hmacs && $5::text[]
        )
      returning order_id as "orderId", email_hmac as "emailHmac"`,
     [tenantId, customerId, now, [...(extra.orderIds ?? [])], [...(extra.emailHmacs ?? [])]],

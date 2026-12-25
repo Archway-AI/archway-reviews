@@ -1,6 +1,7 @@
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { lockTenantState } from "../store/tenants.ts";
 import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
@@ -441,16 +442,37 @@ export async function executeCustomerRedaction(
     let samplingPersistedInTx = false;
     let discoveredSamplingEmails: readonly string[] = [];
     let discoveredSamplingHmacs: readonly KeyedEmailHmac[] = [];
+    let discoveredSamplingReviewIds: readonly string[] = [];
+    let discoveredSamplingOrderIds: readonly string[] = [];
+    const hasNewSamplingIdentity = (discovered: {
+      readonly emails: readonly string[];
+      readonly emailHmacs: readonly KeyedEmailHmac[];
+      readonly reviewIds?: readonly string[];
+      readonly orderIds?: readonly string[];
+    }) =>
+      discovered.emails.some((e) => !emails.has(e)) ||
+      discovered.emailHmacs.some((h) => !knownHmacSet.has(h.hmac)) ||
+      (discovered.reviewIds ?? []).some(
+        (id) => isUuid(id) && !knownReviewIds.has(id) && !erasedReviewIds.has(id),
+      ) ||
+      (discovered.orderIds ?? []).some((oid) => Boolean(oid) && !knownOrderSet.has(oid));
     await deps.sampling?.eraseForEmails(tenantId, [...emails], activeEmailHmacStrings, {
       ...(jobId && deps.requests.mergeCustomerRedactionJobInTx
         ? {
             onDiscoveredInTx: async (db, discovered) => {
-              const hasNewEmail = discovered.emails.some((e) => !emails.has(e));
-              const hasNewHmac = discovered.emailHmacs.some((h) => !knownHmacSet.has(h.hmac));
-              if (!hasNewEmail && !hasNewHmac) return;
+              if (!hasNewSamplingIdentity(discovered)) return;
               samplingPersistedInTx = true;
               const mergedEmails = [...new Set([...emails, ...discovered.emails])];
               const mergedHmacs = mergeKeyedHmacs(emailHmacs, discovered.emailHmacs);
+              const mergedOrders = [
+                ...new Set([...redactedOrderIds, ...(discovered.orderIds ?? [])]),
+              ];
+              const mergedReviews = [
+                ...new Set([
+                  ...allReviewIds,
+                  ...(discovered.reviewIds ?? []).filter((id) => isUuid(id)),
+                ]),
+              ];
               pendingSamplingJobUpdate = await deps.requests.mergeCustomerRedactionJobInTx!(
                 db,
                 tenantId,
@@ -459,8 +481,8 @@ export async function executeCustomerRedaction(
                   customerId,
                   emails: mergedEmails,
                   emailHmacs: mergedHmacs,
-                  orderIds: redactedOrderIds,
-                  reviewIds: allReviewIds,
+                  orderIds: mergedOrders,
+                  reviewIds: mergedReviews,
                 },
                 expectedRevision,
               );
@@ -473,10 +495,9 @@ export async function executeCustomerRedaction(
         pendingSamplingJobUpdate = null;
         discoveredSamplingEmails = discovered.emails;
         discoveredSamplingHmacs = discovered.emailHmacs;
-        if (
-          discovered.emails.some((e) => !emails.has(e)) ||
-          discovered.emailHmacs.some((h) => !knownHmacSet.has(h.hmac))
-        ) {
+        discoveredSamplingReviewIds = discovered.reviewIds ?? [];
+        discoveredSamplingOrderIds = discovered.orderIds ?? [];
+        if (hasNewSamplingIdentity(discovered)) {
           samplingDiscoveredNew = true;
         }
       },
@@ -489,8 +510,11 @@ export async function executeCustomerRedaction(
       if (discoveredSamplingHmacs.length > 0) {
         emailHmacs = mergeKeyedHmacs(emailHmacs, discoveredSamplingHmacs);
       }
-      orderIds = redactedOrderIds;
-      knownReviewIds = new Set(allReviewIds);
+      orderIds = [...new Set([...redactedOrderIds, ...discoveredSamplingOrderIds])];
+      knownReviewIds = new Set([
+        ...allReviewIds,
+        ...discoveredSamplingReviewIds.filter((id) => isUuid(id)),
+      ]);
       if (!samplingPersistedInTx && jobId && deps.requests.updateCustomerRedactionJob) {
         const updated = await deps.requests.updateCustomerRedactionJob(
           tenantId,
@@ -500,15 +524,16 @@ export async function executeCustomerRedaction(
             emails: [...emails],
             emailHmacs,
             orderIds,
-            reviewIds: allReviewIds,
+            reviewIds: [...knownReviewIds],
           },
           expectedRevision,
         );
         applyJobUpdate(updated);
       }
-      // Run another full pass so newly recovered plaintext emails and rotated-key HMACs from
-      // `sampling_recipient` also write `erasure_locked` / `erased_tombstone` suppressions and
-      // erase any orders, reviews, and Q&A under the newly recovered key version (FINAL10-P1-02).
+      // Run another full pass so newly recovered plaintext emails, rotated-key HMACs, and
+      // linked sampling review IDs from `sampling_recipient` write `erasure_locked` /
+      // `erased_tombstone` suppressions and erase rotated orders, reviews, and Q&A
+      // (FINAL10-P1-02 / FINAL11-P1-02).
       continue;
     }
     for (const reviewId of allReviewIds) {

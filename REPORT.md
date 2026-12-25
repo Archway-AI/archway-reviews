@@ -14,6 +14,7 @@
 > - `0043_w2c_ecosystem_integrations.sql` (historically `0041`)
 > - `0044_w2d_sampling_and_syndication_sftp.sql` (historically `0042`)
 > - `0045_redaction_and_media_upload_fencing.sql` (durable `customer_redaction_job` & `media_upload_intent`)
+> - `0046_cross_key_erasure_hmacs.sql` (non-PII `retained_email_hmacs` cross-key erasure linkage across 90-day contact ciphertext retention)
 >
 > The historical entries below are preserved verbatim for audit traceability.
 

@@ -186,6 +186,7 @@ export interface RecipientInsert {
   readonly emailEncKeyId: string;
   readonly emailHmac: string;
   readonly emailHmacKeyId: string;
+  readonly retainedEmailHmacs?: readonly string[];
   readonly orderReference: string | null;
   readonly shipmentReference: string | null;
 }
@@ -201,13 +202,19 @@ export async function insertRecipients(
   const res = await db.query<{ id: string }>(
     `insert into sampling_recipient
        (id, tenant_id, campaign_id, product_id, email_enc, email_enc_key_id, email_hmac,
-        email_hmac_key_id, order_reference, shipment_reference, status, enrolled_at, updated_at)
+        email_hmac_key_id, retained_email_hmacs, order_reference, shipment_reference, status,
+        enrolled_at, updated_at)
      select u.id, $1, $2, u.product_id, u.email_enc, u.email_enc_key_id, u.email_hmac,
-            u.email_hmac_key_id, u.order_reference, u.shipment_reference, 'enrolled', $3, $3
+            u.email_hmac_key_id,
+            coalesce(
+              (select array_agg(elem) from jsonb_array_elements_text(u.retained_hmacs_json) as elem),
+              '{}'::text[]
+            ),
+            u.order_reference, u.shipment_reference, 'enrolled', $3, $3
      from unnest($4::uuid[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
-                 $10::text[], $11::text[])
+                 $10::jsonb[], $11::text[], $12::text[])
        as u(id, product_id, email_enc, email_enc_key_id, email_hmac, email_hmac_key_id,
-            order_reference, shipment_reference)
+            retained_hmacs_json, order_reference, shipment_reference)
      on conflict (tenant_id, campaign_id, email_hmac) where email_hmac is not null do nothing
      returning id`,
     [
@@ -220,6 +227,13 @@ export async function insertRecipients(
       rows.map((r) => r.emailEncKeyId),
       rows.map((r) => r.emailHmac),
       rows.map((r) => r.emailHmacKeyId),
+      rows.map((r) =>
+        JSON.stringify(
+          r.retainedEmailHmacs && r.retainedEmailHmacs.length > 0
+            ? [...new Set(r.retainedEmailHmacs)]
+            : [r.emailHmac],
+        ),
+      ),
       rows.map((r) => r.orderReference),
       rows.map((r) => r.shipmentReference),
     ],
@@ -564,27 +578,106 @@ export async function scrubExpired(
   now: Date,
   scrubBefore: Date,
   deleteBefore: Date,
+  deriveRetainedHmacs?: (row: {
+    readonly emailEnc: string;
+    readonly emailEncKeyId: string;
+  }) => readonly string[],
 ): Promise<{ readonly scrubbed: number; readonly deleted: number }> {
   const deleted = await db.query(
     `delete from sampling_recipient where tenant_id = $1 and enrolled_at < $2`,
     [tenantId, deleteBefore],
   );
-  const scrubbed = await db.query(
-    `update sampling_recipient set
-       email_enc = null, email_enc_key_id = null, email_scrubbed_at = $2, invite_due_at = null,
-       claim_token = null, updated_at = $2
+  if (!deriveRetainedHmacs) {
+    const scrubbed = await db.query(
+      `update sampling_recipient set
+         email_enc = null, email_enc_key_id = null, email_scrubbed_at = $2, invite_due_at = null,
+         claim_token = null,
+         retained_email_hmacs = case
+           when email_hmac is not null and not (email_hmac = any(retained_email_hmacs))
+             then array_append(retained_email_hmacs, email_hmac)
+           else retained_email_hmacs
+         end,
+         updated_at = $2
+       where tenant_id = $1 and email_scrubbed_at is null
+         and coalesce(submitted_at, opted_out_at, invited_at, shipped_at, enrolled_at) < $3`,
+      [tenantId, now, scrubBefore],
+    );
+    return { scrubbed: scrubbed.rowCount ?? 0, deleted: deleted.rowCount ?? 0 };
+  }
+
+  // Lock rows due for 90-day ciphertext scrub in deterministic `id ASC` order, derive all held
+  // keyring HMACs BEFORE clearing `email_enc`, and retain ONLY those non-reversible keyed HMAC
+  // digests on the row for its remaining 90-to-365-day lifetime (FINAL11-P1-02).
+  const { rows: candidates } = await db.query<{
+    id: string;
+    emailEnc: string | null;
+    emailEncKeyId: string | null;
+    emailHmac: string | null;
+    retainedEmailHmacs: string[];
+  }>(
+    `select
+       id,
+       email_enc as "emailEnc",
+       email_enc_key_id as "emailEncKeyId",
+       email_hmac as "emailHmac",
+       retained_email_hmacs as "retainedEmailHmacs"
+     from sampling_recipient
      where tenant_id = $1 and email_scrubbed_at is null
-       and coalesce(submitted_at, opted_out_at, invited_at, shipped_at, enrolled_at) < $3`,
-    [tenantId, now, scrubBefore],
+       and coalesce(submitted_at, opted_out_at, invited_at, shipped_at, enrolled_at) < $2
+     order by id asc
+     for update`,
+    [tenantId, scrubBefore],
+  );
+  if (candidates.length === 0) {
+    return { scrubbed: 0, deleted: deleted.rowCount ?? 0 };
+  }
+  const ids: string[] = [];
+  const hmacsJson: string[] = [];
+  for (const row of candidates) {
+    const merged = new Set<string>(
+      (row.retainedEmailHmacs ?? []).filter(
+        (h): h is string => typeof h === "string" && h.length > 0,
+      ),
+    );
+    if (row.emailHmac) merged.add(row.emailHmac);
+    if (row.emailEnc && row.emailEncKeyId) {
+      for (const h of deriveRetainedHmacs({
+        emailEnc: row.emailEnc,
+        emailEncKeyId: row.emailEncKeyId,
+      })) {
+        if (h) merged.add(h);
+      }
+    }
+    ids.push(row.id);
+    hmacsJson.push(JSON.stringify([...merged]));
+  }
+  const scrubbed = await db.query(
+    `update sampling_recipient as r
+     set email_enc = null,
+         email_enc_key_id = null,
+         email_scrubbed_at = $2,
+         invite_due_at = null,
+         claim_token = null,
+         retained_email_hmacs = coalesce(
+           (select array_agg(elem) from jsonb_array_elements_text(u.hmacs_json) as elem),
+           '{}'::text[]
+         ),
+         updated_at = $2
+     from unnest($3::uuid[], $4::jsonb[]) as u(id, hmacs_json)
+     where r.tenant_id = $1 and r.id = u.id`,
+    [tenantId, now, ids, hmacsJson],
   );
   return { scrubbed: scrubbed.rowCount ?? 0, deleted: deleted.rowCount ?? 0 };
 }
 
 export interface DeletedRecipientIdentity {
+  readonly id: string;
   readonly emailEnc: string | null;
   readonly emailEncKeyId: string | null;
   readonly emailHmac: string | null;
   readonly emailHmacKeyId: string | null;
+  readonly retainedEmailHmacs: string[];
+  readonly reviewId: string | null;
 }
 
 export interface EncryptedRecipientRow {
@@ -603,16 +696,20 @@ export async function deleteRecipientsByEmailHmac(
 ): Promise<number> {
   if (emailHmacs.length === 0) return 0;
   const { rowCount } = await db.query(
-    `delete from sampling_recipient where tenant_id = $1 and email_hmac = any($2::text[])`,
+    `delete from sampling_recipient
+     where tenant_id = $1
+       and (email_hmac = any($2::text[]) or retained_email_hmacs && $2::text[])`,
     [tenantId, [...emailHmacs]],
   );
   return rowCount ?? 0;
 }
 
 /**
- * Deletes every roster row directly matching `emailHmacs` in deterministic `id ASC` lock order
- * and returns their encrypted addresses/keyed HMACs so omitted-email redactions can recover
- * plaintext emails and rotated-key HMACs in the same transaction.
+ * Deletes every roster row matching `emailHmacs` (via current `email_hmac` or cross-key
+ * `retained_email_hmacs`) in deterministic `id ASC` lock order and returns their encrypted
+ * addresses, keyed HMACs, retained cross-key HMACs, and linked `review_id` so omitted-email
+ * redactions propagate rotated-key suppressions and review/Q&A erasures even after 90-day
+ * ciphertext retention has cleared `email_enc` (FINAL11-P1-02).
  */
 export async function deleteRecipientsByEmailHmacReturning(
   db: Q,
@@ -625,15 +722,19 @@ export async function deleteRecipientsByEmailHmacReturning(
      where tenant_id = $1
        and id in (
          select id from sampling_recipient
-         where tenant_id = $1 and email_hmac = any($2::text[])
+         where tenant_id = $1
+           and (email_hmac = any($2::text[]) or retained_email_hmacs && $2::text[])
          order by id asc
          for update
        )
      returning
+       id,
        email_enc as "emailEnc",
        email_enc_key_id as "emailEncKeyId",
        email_hmac as "emailHmac",
-       email_hmac_key_id as "emailHmacKeyId"`,
+       email_hmac_key_id as "emailHmacKeyId",
+       retained_email_hmacs as "retainedEmailHmacs",
+       review_id as "reviewId"`,
     [tenantId, [...emailHmacs]],
   );
   return rows;
@@ -666,14 +767,14 @@ export async function listEncryptedRecipientsPage(
 }
 
 /** Deletes cross-key matched recipient IDs and any rows matching newly derived rotated HMACs. */
-export async function deleteRecipientsByIdsOrEmailHmac(
+export async function deleteRecipientsByIdsOrEmailHmacReturning(
   db: Q,
   tenantId: string,
   ids: readonly string[],
   emailHmacs: readonly string[],
-): Promise<number> {
-  if (ids.length === 0 && emailHmacs.length === 0) return 0;
-  const { rowCount } = await db.query(
+): Promise<DeletedRecipientIdentity[]> {
+  if (ids.length === 0 && emailHmacs.length === 0) return [];
+  const { rows } = await db.query<DeletedRecipientIdentity>(
     `delete from sampling_recipient
      where tenant_id = $1
        and id in (
@@ -681,14 +782,34 @@ export async function deleteRecipientsByIdsOrEmailHmac(
          where tenant_id = $1
            and (
              (cardinality($2::uuid[]) > 0 and id = any($2::uuid[]))
-             or (cardinality($3::text[]) > 0 and email_hmac = any($3::text[]))
+             or (
+               cardinality($3::text[]) > 0
+               and (email_hmac = any($3::text[]) or retained_email_hmacs && $3::text[])
+             )
            )
          order by id asc
          for update
-       )`,
+       )
+     returning
+       id,
+       email_enc as "emailEnc",
+       email_enc_key_id as "emailEncKeyId",
+       email_hmac as "emailHmac",
+       email_hmac_key_id as "emailHmacKeyId",
+       retained_email_hmacs as "retainedEmailHmacs",
+       review_id as "reviewId"`,
     [tenantId, [...ids], [...emailHmacs]],
   );
-  return rowCount ?? 0;
+  return rows;
+}
+
+export async function deleteRecipientsByIdsOrEmailHmac(
+  db: Q,
+  tenantId: string,
+  ids: readonly string[],
+  emailHmacs: readonly string[],
+): Promise<number> {
+  return (await deleteRecipientsByIdsOrEmailHmacReturning(db, tenantId, ids, emailHmacs)).length;
 }
 
 export async function distinctEmailHmacKeyIds(db: Q, tenantId: string): Promise<string[]> {

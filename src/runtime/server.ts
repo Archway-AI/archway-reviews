@@ -262,6 +262,7 @@ function isSingleValueHeader(name: string): boolean {
 }
 
 interface ServerDeps extends ReviewsAppRouterDeps {
+  keyring?: NonNullable<ReviewsWorkerDeps["keyring"]>;
   mediaCacheMaxAgeSec?: number;
   ratingSync?: NonNullable<ReviewsWorkerDeps["ratingSync"]>;
   deleteHostGrant?: NonNullable<ReviewsWorkerDeps["deleteHostGrant"]>;
@@ -2066,6 +2067,7 @@ export function composeReviewsApp(
   return {
     pool,
     clock,
+    keyring,
     core,
     cro,
     requests,
@@ -2396,6 +2398,7 @@ export async function startFromEnv(env: NodeJS.ProcessEnv, adapters: Adapters = 
       ? createReviewsWorkerRunner({
           pool,
           clock: deps.clock,
+          keyring: deps.keyring,
           core: deps.core,
           cro: deps.cro,
           requests: mailConfigured ? deps.requests : null,

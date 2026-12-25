@@ -117,6 +117,8 @@ export interface InviteDispatchSummary {
 export interface SamplingDiscoveredIdentities {
   readonly emails: readonly string[];
   readonly emailHmacs: readonly { readonly hmac: string; readonly keyId: string | null }[];
+  readonly reviewIds?: readonly string[];
+  readonly orderIds?: readonly string[];
 }
 
 export interface SamplingEraseOptions {
@@ -582,6 +584,12 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         const prepared = rows.map((row) => {
           const enc = encryptTenantText(keyring, tenantId, "sampling_pii", row.email);
           const hashed = emailHmac(keyring, tenantId, row.email);
+          const retainedEmailHmacs = [
+            ...new Set([
+              hashed.hmac,
+              ...emailHmacsForAllKeys(keyring, tenantId, row.email).map((entry) => entry.hmac),
+            ]),
+          ];
           const insert: store.RecipientInsert = {
             id: randomUUID(),
             productId: row.productId,
@@ -589,6 +597,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
             emailEncKeyId: enc.keyId,
             emailHmac: hashed.hmac,
             emailHmacKeyId: hashed.keyId,
+            retainedEmailHmacs,
             orderReference: row.orderReference,
             shipmentReference: row.shipmentReference,
           };
@@ -831,12 +840,36 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       return withTenantTransaction(pool, tenantId, async (db) => {
         // The tenant row first, as shop/redact does, so the two never deadlock.
         await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
+        const heldKeyIds = [...new Set([keyring.currentKeyId(tenantId), ...keyring.keyIds()])];
+        const deriveRetainedHmacs =
+          heldKeyIds.length > 1
+            ? (row: { readonly emailEnc: string; readonly emailEncKeyId: string }) => {
+                try {
+                  const plain = decryptTenantText(
+                    keyring,
+                    tenantId,
+                    "sampling_pii",
+                    row.emailEncKeyId,
+                    row.emailEnc,
+                  )
+                    .trim()
+                    .toLowerCase();
+                  return plain
+                    ? emailHmacsForAllKeys(keyring, tenantId, plain).map((entry) => entry.hmac)
+                    : [];
+                } catch {
+                  return [];
+                }
+              }
+            : undefined;
         return store.scrubExpired(
           db,
           tenantId,
           now,
           new Date(now.getTime() - SAMPLING_EMAIL_RETENTION_DAYS * DAY_MS),
           new Date(now.getTime() - SAMPLING_ROW_RETENTION_DAYS * DAY_MS),
+          deriveRetainedHmacs,
         );
       });
     },
@@ -847,178 +880,214 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       const rawHmacs = extraEmailHmacs.map((h) => h.trim()).filter(Boolean);
       if (addresses.length === 0 && rawHmacs.length === 0) return 0;
 
-      const { deleted, discoveredEmails, discoveredEmailHmacs } = await withTenantTransaction(
-        pool,
-        tenantId,
-        async (db) => {
-          // The tenant row first, as shop/redact does. Not asserted active: an uninstalled shop's
-          // customers/redact must still erase.
-          await lockTenantState(db, tenantId);
-          await lockTenantRedactionGateExclusive(db, tenantId);
-          const hashes = new Set<string>(rawHmacs);
-          const derivedFromAddresses = new Set<string>();
-          const heldKeyIds = [...new Set([keyring.currentKeyId(tenantId), ...keyring.keyIds()])];
-          if (addresses.length > 0) {
-            const keyIds = new Set([
-              ...heldKeyIds,
-              ...(await store.distinctEmailHmacKeyIds(db, tenantId)),
-            ]);
-            for (const address of addresses) {
-              for (const keyId of keyIds) {
-                try {
-                  const h = emailHmac(keyring, tenantId, address, keyId).hmac;
-                  hashes.add(h);
-                  derivedFromAddresses.add(h);
-                } catch {
-                  // Defensive: skip a retired key no longer held by the keyring.
-                }
-              }
-            }
-          }
-
-          // Cross-key encrypted reconciliation is ONLY needed when key rotation is active
-          // (`heldKeyIds.length > 1`) AND at least one incoming HMAC does not already correspond
-          // to a known plaintext address (i.e. omitted-email / post-retention redaction). When
-          // every hash comes from `addresses` (or only 1 key exists), every held key version is
-          // already in `hashes`, so zero `sampling_pii` decryption is performed.
-          const needCrossKeyReconciliation =
-            heldKeyIds.length > 1 && rawHmacs.some((h) => !derivedFromAddresses.has(h));
-
-          const discoveredEmailSet = new Set<string>();
-          const discoveredHmacMap = new Map<string, string | null>();
-          const recordHmac = (
-            hmac: string | null | undefined,
-            keyId: string | null | undefined,
-          ) => {
-            const clean = hmac?.trim();
-            if (!clean) return;
-            const normalizedKey = keyId ?? null;
-            const existing = discoveredHmacMap.get(clean);
-            if (existing === undefined || (existing === null && normalizedKey !== null)) {
-              discoveredHmacMap.set(clean, normalizedKey);
-            }
-          };
-
-          // Step 1: Delete every recipient whose stored `email_hmac` directly matches `hashes`.
-          // When cross-key reconciliation is active, also recover plaintext emails + rotated-key
-          // HMACs from deleted encrypted rows so Pass 2 writes rotated suppressions and erasures.
-          const directDeleted = await store.deleteRecipientsByEmailHmacReturning(db, tenantId, [
-            ...hashes,
+      const {
+        deleted,
+        discoveredEmails,
+        discoveredEmailHmacs,
+        discoveredReviewIds,
+        discoveredOrderIds,
+      } = await withTenantTransaction(pool, tenantId, async (db) => {
+        // The tenant row first, as shop/redact does. Not asserted active: an uninstalled shop's
+        // customers/redact must still erase.
+        await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
+        const hashes = new Set<string>(rawHmacs);
+        const derivedFromAddresses = new Set<string>();
+        const heldKeyIds = [...new Set([keyring.currentKeyId(tenantId), ...keyring.keyIds()])];
+        if (addresses.length > 0) {
+          const keyIds = new Set([
+            ...heldKeyIds,
+            ...(await store.distinctEmailHmacKeyIds(db, tenantId)),
           ]);
-          let totalDeleted = directDeleted.length;
-          const newlyDerivedHmacs = new Set<string>();
-          if (needCrossKeyReconciliation) {
-            for (const row of directDeleted) {
-              recordHmac(row.emailHmac, row.emailHmacKeyId);
-              if (row.emailEnc && row.emailEncKeyId) {
-                try {
-                  const decrypted = decryptTenantText(
-                    keyring,
-                    tenantId,
-                    "sampling_pii",
-                    row.emailEncKeyId,
-                    row.emailEnc,
-                  )
-                    .trim()
-                    .toLowerCase();
-                  if (decrypted) {
-                    discoveredEmailSet.add(decrypted);
-                    for (const derived of emailHmacsForAllKeys(keyring, tenantId, decrypted)) {
-                      recordHmac(derived.hmac, derived.keyId);
-                      if (!hashes.has(derived.hmac)) {
-                        hashes.add(derived.hmac);
-                        newlyDerivedHmacs.add(derived.hmac);
-                      }
-                    }
-                  }
-                } catch {
-                  // Ciphertext unreadable under current keyring: stored HMAC is already deleted.
-                }
+          for (const address of addresses) {
+            for (const keyId of keyIds) {
+              try {
+                const h = emailHmac(keyring, tenantId, address, keyId).hmac;
+                hashes.add(h);
+                derivedFromAddresses.add(h);
+              } catch {
+                // Defensive: skip a retired key no longer held by the keyring.
               }
             }
           }
+        }
 
-          // Step 2: When cross-key reconciliation is active, scan remaining encrypted
-          // `sampling_recipient` rows across all held key versions so a `k2` recipient is matched
-          // and deleted when an omitted-email redaction carries only a pre-rotation `k1` hash
-          // (FINAL10-P1-02).
-          const crossKeyMatchedIds: string[] = [];
-          if (needCrossKeyReconciliation && hashes.size > 0) {
-            let cursor: string | null = null;
-            for (;;) {
-              const page = await store.listEncryptedRecipientsPage(db, tenantId, cursor, 500);
-              if (page.length === 0) break;
-              cursor = page[page.length - 1]!.id;
-              for (const row of page) {
-                let decrypted: string;
-                try {
-                  decrypted = decryptTenantText(
-                    keyring,
-                    tenantId,
-                    "sampling_pii",
-                    row.emailEncKeyId,
-                    row.emailEnc,
-                  )
-                    .trim()
-                    .toLowerCase();
-                } catch {
-                  continue;
-                }
-                if (!decrypted) continue;
-                const derivedAll = emailHmacsForAllKeys(keyring, tenantId, decrypted);
-                if (derivedAll.some((entry) => hashes.has(entry.hmac))) {
-                  crossKeyMatchedIds.push(row.id);
-                  discoveredEmailSet.add(decrypted);
-                  recordHmac(row.emailHmac, row.emailHmacKeyId);
-                  for (const derived of derivedAll) {
-                    recordHmac(derived.hmac, derived.keyId);
-                    if (!hashes.has(derived.hmac)) {
-                      hashes.add(derived.hmac);
-                      newlyDerivedHmacs.add(derived.hmac);
-                    }
-                  }
+        // Cross-key encrypted reconciliation is ONLY needed when key rotation is active
+        // (`heldKeyIds.length > 1`) AND at least one incoming HMAC does not already correspond
+        // to a known plaintext address (i.e. omitted-email / post-retention redaction). When
+        // every hash comes from `addresses` (or only 1 key exists), every held key version is
+        // already in `hashes`, so zero `sampling_pii` decryption is performed.
+        const needCrossKeyReconciliation =
+          heldKeyIds.length > 1 && rawHmacs.some((h) => !derivedFromAddresses.has(h));
+
+        const discoveredEmailSet = new Set<string>();
+        const discoveredHmacMap = new Map<string, string | null>();
+        const discoveredReviewIdSet = new Set<string>();
+        const discoveredOrderIdSet = new Set<string>();
+        const newlyDerivedHmacs = new Set<string>();
+        const recordHmac = (
+          hmac: string | null | undefined,
+          keyId: string | null | undefined,
+          trackNew = false,
+        ) => {
+          const clean = hmac?.trim();
+          if (!clean) return;
+          const normalizedKey = keyId ?? null;
+          const existing = discoveredHmacMap.get(clean);
+          if (existing === undefined || (existing === null && normalizedKey !== null)) {
+            discoveredHmacMap.set(clean, normalizedKey);
+          }
+          if (trackNew && !hashes.has(clean)) {
+            hashes.add(clean);
+            newlyDerivedHmacs.add(clean);
+          }
+        };
+        const recordDeletedRow = (
+          row: store.DeletedRecipientIdentity,
+          decryptIfNeeded: boolean,
+        ) => {
+          // Always collect non-PII cross-key HMAC linkage + linked sampling review IDs directly
+          // from deleted rows so post-90-day retention redactions still propagate rotated-key
+          // HMACs and sampling-token review erasures even when `email_enc` is NULL or `k1` was
+          // already retired from the keyring (FINAL11-P1-02).
+          recordHmac(row.emailHmac, row.emailHmacKeyId, true);
+          for (const retained of row.retainedEmailHmacs ?? []) {
+            recordHmac(retained, null, true);
+          }
+          if (row.reviewId) {
+            discoveredReviewIdSet.add(row.reviewId);
+            discoveredOrderIdSet.add(samplingOrderKey(row.id));
+          }
+          if (decryptIfNeeded && row.emailEnc && row.emailEncKeyId) {
+            try {
+              const decrypted = decryptTenantText(
+                keyring,
+                tenantId,
+                "sampling_pii",
+                row.emailEncKeyId,
+                row.emailEnc,
+              )
+                .trim()
+                .toLowerCase();
+              if (decrypted) {
+                discoveredEmailSet.add(decrypted);
+                for (const derived of emailHmacsForAllKeys(keyring, tenantId, decrypted)) {
+                  recordHmac(derived.hmac, derived.keyId, true);
                 }
               }
-              if (page.length < 500) break;
+            } catch {
+              // Ciphertext unreadable under current keyring: stored/retained HMACs still recorded.
             }
           }
+        };
 
-          if (crossKeyMatchedIds.length > 0 || newlyDerivedHmacs.size > 0) {
-            totalDeleted += await store.deleteRecipientsByIdsOrEmailHmac(
-              db,
-              tenantId,
-              crossKeyMatchedIds,
-              [...newlyDerivedHmacs],
-            );
+        // Step 1: Delete every recipient matching `hashes` via `email_hmac` OR cross-key
+        // `retained_email_hmacs` (post-90-day scrubbed rows included!).
+        const directDeleted = await store.deleteRecipientsByEmailHmacReturning(db, tenantId, [
+          ...hashes,
+        ]);
+        let totalDeleted = directDeleted.length;
+        for (const row of directDeleted) {
+          recordDeletedRow(row, needCrossKeyReconciliation);
+        }
+
+        // Step 2: When cross-key reconciliation is active, also scan any remaining encrypted
+        // `sampling_recipient` rows (e.g. pre-0046 rows whose `retained_email_hmacs` was empty)
+        // across all held key versions.
+        const crossKeyMatchedIds: string[] = [];
+        if (needCrossKeyReconciliation && hashes.size > 0) {
+          let cursor: string | null = null;
+          for (;;) {
+            const page = await store.listEncryptedRecipientsPage(db, tenantId, cursor, 500);
+            if (page.length === 0) break;
+            cursor = page[page.length - 1]!.id;
+            for (const row of page) {
+              let decrypted: string;
+              try {
+                decrypted = decryptTenantText(
+                  keyring,
+                  tenantId,
+                  "sampling_pii",
+                  row.emailEncKeyId,
+                  row.emailEnc,
+                )
+                  .trim()
+                  .toLowerCase();
+              } catch {
+                continue;
+              }
+              if (!decrypted) continue;
+              const derivedAll = emailHmacsForAllKeys(keyring, tenantId, decrypted);
+              if (derivedAll.some((entry) => hashes.has(entry.hmac))) {
+                crossKeyMatchedIds.push(row.id);
+                discoveredEmailSet.add(decrypted);
+                recordHmac(row.emailHmac, row.emailHmacKeyId, true);
+                for (const derived of derivedAll) {
+                  recordHmac(derived.hmac, derived.keyId, true);
+                }
+              }
+            }
+            if (page.length < 500) break;
           }
+        }
 
-          const foundEmails = [...discoveredEmailSet];
-          const foundHmacs = [...discoveredHmacMap.entries()].map(([hmac, keyId]) => ({
-            hmac,
-            keyId,
-          }));
-          if (foundEmails.length > 0 || foundHmacs.length > 0) {
-            // Terminal leaf (Level 4-5): persist newly discovered sampling emails/HMACs into the
-            // open `customer_redaction_job` inside this same transaction before COMMIT so a crash
-            // right after deleting the recipient row can never lose its rotated-key identity.
-            await options?.onDiscoveredInTx?.(db, {
-              emails: foundEmails,
-              emailHmacs: foundHmacs,
-            });
+        if (crossKeyMatchedIds.length > 0 || newlyDerivedHmacs.size > 0) {
+          const followUpDeleted = await store.deleteRecipientsByIdsOrEmailHmacReturning(
+            db,
+            tenantId,
+            crossKeyMatchedIds,
+            [...newlyDerivedHmacs],
+          );
+          totalDeleted += followUpDeleted.length;
+          for (const row of followUpDeleted) {
+            recordDeletedRow(row, false);
           }
+        }
 
-          return {
-            deleted: totalDeleted,
-            discoveredEmails: foundEmails,
-            discoveredEmailHmacs: foundHmacs,
-          };
-        },
-      );
+        const foundEmails = [...discoveredEmailSet];
+        const foundHmacs = [...discoveredHmacMap.entries()].map(([hmac, keyId]) => ({
+          hmac,
+          keyId,
+        }));
+        const foundReviewIds = [...discoveredReviewIdSet];
+        const foundOrderIds = [...discoveredOrderIdSet];
+        if (
+          foundEmails.length > 0 ||
+          foundHmacs.length > 0 ||
+          foundReviewIds.length > 0 ||
+          foundOrderIds.length > 0
+        ) {
+          // Terminal leaf (Level 4-5): persist newly discovered sampling identities into the
+          // open `customer_redaction_job` inside this same transaction before COMMIT so a crash
+          // right after deleting the recipient row can never lose its rotated-key identity.
+          await options?.onDiscoveredInTx?.(db, {
+            emails: foundEmails,
+            emailHmacs: foundHmacs,
+            reviewIds: foundReviewIds,
+            orderIds: foundOrderIds,
+          });
+        }
 
-      if (discoveredEmails.length > 0 || discoveredEmailHmacs.length > 0) {
+        return {
+          deleted: totalDeleted,
+          discoveredEmails: foundEmails,
+          discoveredEmailHmacs: foundHmacs,
+          discoveredReviewIds: foundReviewIds,
+          discoveredOrderIds: foundOrderIds,
+        };
+      });
+
+      if (
+        discoveredEmails.length > 0 ||
+        discoveredEmailHmacs.length > 0 ||
+        discoveredReviewIds.length > 0 ||
+        discoveredOrderIds.length > 0
+      ) {
         options?.onDiscovered?.({
           emails: discoveredEmails,
           emailHmacs: discoveredEmailHmacs,
+          reviewIds: discoveredReviewIds,
+          orderIds: discoveredOrderIds,
         });
       }
       return deleted;

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import type { Clock } from "../domain/deadline.ts";
+import type { Keyring } from "../domain/keyring.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { clearExpiredRecipientEmails } from "../store/requests.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
@@ -60,6 +61,8 @@ type Stage =
 export interface ReviewsWorkerDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
+  /** Optional keyring so request-email retention preserves rotated-key HMAC linkage before scrubbing. */
+  readonly keyring?: Keyring;
   readonly core: Pick<ReviewCore, "sweepDeadlines"> &
     Partial<
       Pick<
@@ -431,7 +434,7 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
       if (emailsClearedOn.get(id) !== today) {
         const cleared = await attempt("requestRetention", () =>
           withTenantTransaction(deps.pool, id, (db) =>
-            clearExpiredRecipientEmails(db, id, now, EMAILS_CLEARED_PER_TICK),
+            clearExpiredRecipientEmails(db, id, now, EMAILS_CLEARED_PER_TICK, deps.keyring),
           ),
         );
         if (cleared) {

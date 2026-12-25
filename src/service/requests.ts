@@ -1381,6 +1381,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         orderIdSet.add(row.orderId);
         lockedOrderIdSet.add(row.orderId);
         addKeyedHmac(row.emailHmac, row.emailKeyId);
+        for (const retained of row.retainedEmailHmacs ?? []) {
+          addKeyedHmac(retained, null);
+        }
         if (row.recipientEmailEnc && row.recipientEmailEncKeyId) {
           try {
             const decrypted = decryptTenantText(
@@ -1400,9 +1403,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         addKeyedHmac(req.emailHmac, req.emailKeyId);
       }
       // When key rotation is active and we have at least one HMAC (e.g. a post-retention `k1`
-      // hash without plaintext email), reconcile any existing unrevoked encrypted order rows
-      // stored under a rotated key (`k2`) before locking them in `order_id ASC` order on the
-      // next pass (zero locks taken during this scan; caller holds L0.5 EXCLUSIVE).
+      // hash without plaintext email), reconcile any existing encrypted order rows (including
+      // revoked orders retaining residual encrypted recipient data from `preserveExistingEmail`,
+      // FINAL11-P1-01) stored under a rotated key (`k2`) before locking them in `order_id ASC`
+      // order on the next pass (zero locks taken during this scan; caller holds L0.5 EXCLUSIVE).
       if (heldKeyIds.length > 1 && hashesByHmac.size > 0 && !scannedEncryptedOrdersForRotation) {
         scannedEncryptedOrdersForRotation = true;
         type EncOrderRow = {
@@ -1424,7 +1428,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                  recipient_email_enc_key_id as "recipientEmailEncKeyId"
                from review_request_order
                where tenant_id = $1
-                 and revoked_at is null
                  and recipient_email_enc is not null
                  and recipient_email_enc_key_id is not null
                  and ($2::text is null or order_id > $2::text)
@@ -1580,6 +1583,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           customerId: input.customerId ?? null,
           emailHmac: hashed?.hmac ?? null,
           emailKeyId: hashed?.keyId ?? null,
+          retainedEmailHmacs: incomingAllKeyedHmacs.map((entry) => entry.hmac),
           recipientEmailEnc: encrypted?.ciphertext ?? null,
           recipientEmailEncKeyId: encrypted?.keyId ?? null,
           authorDisplayName: input.displayName ?? null,
@@ -2204,11 +2208,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           `select order_id as "orderId"
            from review_request_order
            where tenant_id = $1
-             and revoked_at is null
+             and (
+               revoked_at is null
+               or email_hmac is not null
+               or recipient_email_enc is not null
+               or cardinality(retained_email_hmacs) > 0
+             )
              and (
                ($2::text is not null and customer_id = $2)
                or order_id = any($3::text[])
                or email_hmac = any($4::text[])
+               or retained_email_hmacs && $4::text[]
              )
            order by order_id asc
            for update`,
@@ -2249,18 +2259,24 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const currentReviewIds = [...new Set((current.reviewIds ?? []).filter((id) => isUuid(id)))];
 
         // Plain post-L5 re-checks (zero new locks, under L0.5 EXCLUSIVE): refuse completion if
-        // any unrevoked matching order OR any un-erased matching review exists.
+        // any unscrubbed matching order OR any un-erased matching review exists.
         let unrevokedOrders = unrevokedAtL2.map((r) => r.orderId);
         if (unrevokedOrders.length === 0) {
           const { rows: lateUnrevoked } = await db.query<{ orderId: string }>(
             `select order_id as "orderId"
              from review_request_order
              where tenant_id = $1
-               and revoked_at is null
+               and (
+                 revoked_at is null
+                 or email_hmac is not null
+                 or recipient_email_enc is not null
+                 or cardinality(retained_email_hmacs) > 0
+               )
                and (
                  ($2::text is not null and customer_id = $2)
                  or order_id = any($3::text[])
                  or email_hmac = any($4::text[])
+                 or retained_email_hmacs && $4::text[]
                )
              limit 1`,
             [tenantId, current.customerId, currentOrderIds, currentHmacStrings],

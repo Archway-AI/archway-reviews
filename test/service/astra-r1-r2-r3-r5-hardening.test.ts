@@ -6117,6 +6117,500 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       );
       expect(status.rows[0]?.status).toBe("opted_out");
     });
+
+    it("FINAL11-P1-01: revoked rotated-key guest order retaining residual encrypted email from preserveExistingEmail is reconciled, scrubbed, and suppressed on omitted-email redaction (reviews_app)", async () => {
+      const shopDomain = `final11-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const masterK1 = new Uint8Array(32).fill(61);
+      const masterK2 = new Uint8Array(32).fill(62);
+      const keyringK1 = derivedKeyring({ k1: masterK1 }, "k1");
+      const keyringK2 = derivedKeyring({ k1: masterK1, k2: masterK2 }, "k2");
+
+      const mail = new CaptureMailProvider();
+      const customerAId = "86401";
+      const emailA = "final11-revoked-a@example.com";
+      const emailB = "final11-suppressed-b@example.com";
+      const hashAK1 = emailHmac(keyringK2, tenantId!, emailA, "k1").hmac;
+      const hashAK2 = emailHmac(keyringK2, tenantId!, emailA, "k2").hmac;
+      const hashBK1 = emailHmac(keyringK2, tenantId!, emailB, "k1").hmac;
+
+      // 1. Create customer A's order under k1 and expire its ciphertext.
+      const coreK1 = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1 });
+      const requestsK1 = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: keyringK1,
+        core: coreK1,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      await requestsK1.recordOrderCreated(tenantId!, {
+        orderId: "ord-f11-a-k1",
+        customerId: customerAId,
+        email: emailA,
+        displayName: "Customer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      w.clock.advance(400 * DAY);
+      expect(
+        await withTenantTransaction(appPool, tenantId!, (db) =>
+          clearExpiredRecipientEmails(db, tenantId!, w.clock.now(), 100),
+        ),
+      ).toBe(1);
+
+      // 2. Establish a separate address B's k1 erasure_locked suppression.
+      await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query(
+          `insert into suppression (tenant_id, email_hmac, email_key_id, customer_id, reason, at, erasure_locked)
+           values ($1, $2, 'k1', '86402', 'host_consent', $3, true)`,
+          [tenantId, hashBK1, w.clock.now()],
+        ),
+      );
+
+      // 3. Rotate keyring to k2 (retaining k1).
+      const coreK2 = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK2 });
+      const requestsK2 = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: keyringK2,
+        core: coreK2,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const croK2 = createCheckoutCroService({
+        pool: appPool,
+        clock: w.clock,
+        core: coreK2,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const qaAndAiK2 = createQaAndAiService({ pool: appPool, clock: w.clock, keyring: keyringK2 });
+      const samplingK2 = createSamplingService({
+        pool: appPool,
+        clock: w.clock,
+        keyring: keyringK2,
+        core: coreK2,
+        sender: requestsK2.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+      const handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core: coreK2,
+        requests: requestsK2,
+        cro: croK2,
+        qaAndAi: qaAndAiK2,
+        sampling: samplingK2,
+      });
+
+      // 4. Create an unlisted guest order for A under k2.
+      const createRes = await handler(
+        signedShellRequest(
+          "order-event",
+          {
+            shopDomain,
+            shopId,
+            topic: "orders/create",
+            body: JSON.stringify({
+              id: "ord-f11-guest-k2",
+              email: emailA,
+              buyer_accepts_marketing: false,
+              line_items: [{ id: "li-g", product_id: "prod-r1", title: "Mug" }],
+            }),
+          },
+          w.clock.now().getTime(),
+        ),
+      );
+      expect(createRes.status).toBe(200);
+
+      // 5. Submit orders/paid for that guest order using B's k1 erasure-locked address:
+      // cross-key suppression matching triggers preserveExistingEmail = true, revoking the order
+      // while retaining A's encrypted email & k2 HMAC!
+      const paidRes = await handler(
+        signedShellRequest(
+          "order-event",
+          {
+            shopDomain,
+            shopId,
+            topic: "orders/paid",
+            body: JSON.stringify({
+              id: "ord-f11-guest-k2",
+              email: emailB,
+              buyer_accepts_marketing: true,
+              line_items: [{ id: "li-g", product_id: "prod-r1", title: "Mug" }],
+            }),
+          },
+          w.clock.now().getTime(),
+        ),
+      );
+      expect(paidRes.status).toBe(200);
+
+      // Verify pre-condition: guest order is revoked AND still holds A's ciphertext + k2 HMAC.
+      // Also clear retained_email_hmacs to specifically prove the encrypted-order reconciliation
+      // scan includes revoked rows with residual ciphertext even for pre-0046 rows!
+      const beforeRedact = await withTenantTransaction(appPool, tenantId!, async (db) => {
+        await db.query(
+          `update review_request_order set retained_email_hmacs = '{}'::text[]
+           where tenant_id = $1 and order_id = $2`,
+          [tenantId, "ord-f11-guest-k2"],
+        );
+        const row = await db.query<{
+          revokedAt: Date | null;
+          emailHmac: string | null;
+          recipientEmailEnc: string | null;
+          hasMarketingConsent: boolean;
+        }>(
+          `select revoked_at as "revokedAt", email_hmac as "emailHmac",
+             recipient_email_enc as "recipientEmailEnc",
+             has_marketing_consent as "hasMarketingConsent"
+           from review_request_order where tenant_id = $1 and order_id = $2`,
+          [tenantId, "ord-f11-guest-k2"],
+        );
+        return row.rows[0];
+      });
+      expect(beforeRedact?.revokedAt).not.toBeNull();
+      expect(beforeRedact?.emailHmac).toBe(hashAK2);
+      expect(beforeRedact?.recipientEmailEnc).not.toBeNull();
+      expect(beforeRedact?.hasMarketingConsent).toBe(false);
+
+      // 6. Execute A's omitted-email redaction referencing ONLY the original k1 order.
+      const redactRes = await handler(
+        signedShellRequest(
+          "redact-customer",
+          {
+            shopDomain,
+            shopId,
+            customerId: `gid://shopify/Customer/${customerAId}`,
+            ordersToRedact: ["ord-f11-a-k1"],
+          },
+          w.clock.now().getTime(),
+        ),
+      );
+      expect(redactRes.status).toBe(200);
+
+      const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+        const guestOrd = await db.query<{
+          revokedAt: Date | null;
+          emailHmac: string | null;
+          recipientEmailEnc: string | null;
+          retainedEmailHmacs: string[];
+          hasMarketingConsent: boolean;
+        }>(
+          `select revoked_at as "revokedAt", email_hmac as "emailHmac",
+             recipient_email_enc as "recipientEmailEnc",
+             retained_email_hmacs as "retainedEmailHmacs",
+             has_marketing_consent as "hasMarketingConsent"
+           from review_request_order where tenant_id = $1 and order_id = $2`,
+          [tenantId, "ord-f11-guest-k2"],
+        );
+        const suppressions = await db.query<{ hmac: string | null }>(
+          `select email_hmac as hmac from suppression
+           where tenant_id = $1 and erasure_locked = true`,
+          [tenantId],
+        );
+        const openJobs = await db.query<{ n: number }>(
+          `select count(*)::int as n from customer_redaction_job
+           where tenant_id = $1 and completed_at is null`,
+          [tenantId],
+        );
+        return {
+          guestOrd: guestOrd.rows[0],
+          suppressions: suppressions.rows.map((r) => r.hmac),
+          openJobs: openJobs.rows[0]!.n,
+        };
+      });
+
+      expect(verified.openJobs).toBe(0);
+      expect(verified.guestOrd?.revokedAt).not.toBeNull();
+      expect(verified.guestOrd?.hasMarketingConsent).toBe(false);
+      expect(verified.guestOrd?.emailHmac).toBeNull();
+      expect(verified.guestOrd?.recipientEmailEnc).toBeNull();
+      expect(verified.guestOrd?.retainedEmailHmacs).toEqual([]);
+      expect(verified.suppressions).toContain(hashAK1);
+      expect(verified.suppressions).toContain(hashAK2);
+    });
+
+    it.each(["email_only", "sampling_token"] as const)(
+      "FINAL11-P1-02 (%s): post-90-day scrubbed rotated-key sampling recipient, review, and k2 suppression are reconciled and erased during k1 omitted-email redaction while control is preserved (reviews_app)",
+      async (reviewKind) => {
+        const slug = reviewKind.replace("_", "-");
+        const shopDomain = `final11-p1-02-${slug}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const masterK1 = new Uint8Array(32).fill(71);
+        const masterK2 = new Uint8Array(32).fill(72);
+        const keyringK1 = derivedKeyring({ k1: masterK1 }, "k1");
+        const keyringK2 = derivedKeyring({ k1: masterK1, k2: masterK2 }, "k2");
+
+        const textsByEmail = new Map<string, string>();
+        class TextCaptureMailProvider extends CaptureMailProvider {
+          override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+            textsByEmail.set(payload.toEmail, payload.text);
+            return super.sendRaw(payload);
+          }
+        }
+        const mail = new TextCaptureMailProvider();
+        const customerId = reviewKind === "email_only" ? "86411" : "86412";
+        const emailA = `final11-ret-${slug}-a@example.com`;
+        const controlEmail = `final11-ret-${slug}-ctrl@example.com`;
+        const hashAK1 = emailHmac(keyringK2, tenantId!, emailA, "k1").hmac;
+        const hashAK2 = emailHmac(keyringK2, tenantId!, emailA, "k2").hmac;
+        const controlHashK2 = emailHmac(keyringK2, tenantId!, controlEmail, "k2").hmac;
+
+        // 1. Order A created under k1; ciphertext expires so only k1 HMAC remains.
+        const coreK1 = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK1 });
+        const requestsK1 = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK1,
+          core: coreK1,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        await requestsK1.recordOrderCreated(tenantId!, {
+          orderId: `ord-f11-ret-${reviewKind}-k1`,
+          customerId,
+          email: emailA,
+          displayName: "Retention Target A",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+        w.clock.advance(400 * DAY);
+        expect(
+          await withTenantTransaction(appPool, tenantId!, (db) =>
+            clearExpiredRecipientEmails(db, tenantId!, w.clock.now(), 100),
+          ),
+        ).toBe(1);
+
+        // 2. Rotate active keyring to k2 (retaining k1), enroll & ship A + unrelated control.
+        const coreK2 = createReviewCore({ pool: appPool, clock: w.clock, keyring: keyringK2 });
+        const requestsK2 = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK2,
+          core: coreK2,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const croK2 = createCheckoutCroService({
+          pool: appPool,
+          clock: w.clock,
+          core: coreK2,
+          tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+        });
+        const qaAndAiK2 = createQaAndAiService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK2,
+        });
+        const samplingK2 = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring: keyringK2,
+          core: coreK2,
+          sender: requestsK2.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        const draft = await samplingK2.createCampaign(tenantId!, {
+          name: `FINAL11-P1-02 ${reviewKind}`,
+          productIds: ["prod-r1"],
+          disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+          inviteDelayDays: 1,
+        });
+        const campaign = await samplingK2.transition(tenantId!, draft.id, "activate");
+        await samplingK2.enrollRecipients(tenantId!, campaign.id, [
+          { email: emailA, productId: "prod-r1" },
+          { email: controlEmail, productId: "prod-r1" },
+        ]);
+        const roster = await samplingK2.listRecipients(tenantId!, campaign.id);
+        expect(roster).toHaveLength(2);
+        await samplingK2.markShipped(
+          tenantId!,
+          campaign.id,
+          roster.map((r) => r.id),
+        );
+
+        let targetReviewId: string;
+        let controlReviewId: string;
+        if (reviewKind === "email_only") {
+          targetReviewId = (
+            await coreK2.submitReview(tenantId!, {
+              subject: { kind: "product", productId: "prod-r1" },
+              author: { displayName: "Target A", email: emailA },
+              content: { title: "K2 email-only", body: "Written under k2.", rating: 5 },
+            })
+          ).reviewId;
+          controlReviewId = (
+            await coreK2.submitReview(tenantId!, {
+              subject: { kind: "product", productId: "prod-r1" },
+              author: { displayName: "Control", email: controlEmail },
+              content: { title: "Control review", body: "Must stay intact.", rating: 5 },
+            })
+          ).reviewId;
+          // Also simulate a pre-0046 legacy row (empty retained_email_hmacs while email_enc is
+          // still present) to prove scrubExpiredRecipients upgrades pre-0046 rows before clearing!
+          await withTenantTransaction(appPool, tenantId!, (db) =>
+            db.query(
+              `update sampling_recipient set retained_email_hmacs = '{}'::text[]
+               where tenant_id = $1`,
+              [tenantId],
+            ),
+          );
+        } else {
+          w.clock.advance(2 * DAY);
+          const sent = await samplingK2.dispatchDueInvites(tenantId!, 10);
+          expect(sent).toMatchObject({ claimed: 2, invited: 2, failed: 0, suppressed: 0 });
+          const extractToken = (addr: string) => {
+            const text = textsByEmail.get(addr);
+            expect(text).toBeTruthy();
+            const match = text!.match(/\/v1\/sample\/([^\s]+)/);
+            expect(match?.[1]).toBeTruthy();
+            return match![1]!;
+          };
+          targetReviewId = (
+            await samplingK2.submitSample(extractToken(emailA), {
+              rating: 5,
+              title: "K2 sampling token review",
+              body: "Submitted via valid sampling token.",
+              authorDisplayName: "Target A",
+            })
+          ).reviewId;
+          controlReviewId = (
+            await samplingK2.submitSample(extractToken(controlEmail), {
+              rating: 5,
+              title: "Control sampling review",
+              body: "Control sampling submission.",
+              authorDisplayName: "Control",
+            })
+          ).reviewId;
+        }
+
+        // 3. Advance 91 days and run actual sampling retention (clears email_enc while keeping
+        // the roster row for the 90-to-365-day window!).
+        w.clock.advance(91 * DAY);
+        const scrubbed = await samplingK2.scrubExpiredRecipients(tenantId!);
+        expect(scrubbed).toEqual({ scrubbed: 2, deleted: 0 });
+
+        // Confirm ciphertext is completely gone while non-PII cross-key HMAC linkage remains.
+        const postScrub = await withTenantTransaction(appPool, tenantId!, (db) =>
+          db.query<{
+            emailEnc: string | null;
+            emailScrubbedAt: Date | null;
+            retainedEmailHmacs: string[];
+          }>(
+            `select email_enc as "emailEnc", email_scrubbed_at as "emailScrubbedAt",
+               retained_email_hmacs as "retainedEmailHmacs"
+             from sampling_recipient where tenant_id = $1 and email_hmac = $2`,
+            [tenantId, hashAK2],
+          ),
+        );
+        expect(postScrub.rows).toHaveLength(1);
+        expect(postScrub.rows[0]!.emailEnc).toBeNull();
+        expect(postScrub.rows[0]!.emailScrubbedAt).not.toBeNull();
+        expect(postScrub.rows[0]!.retainedEmailHmacs).toContain(hashAK1);
+        expect(postScrub.rows[0]!.retainedEmailHmacs).toContain(hashAK2);
+
+        // 4. Execute omitted-email customers/redact referencing ONLY the expired k1 order.
+        const handler = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: appPool,
+          clock: w.clock,
+          core: coreK2,
+          requests: requestsK2,
+          cro: croK2,
+          qaAndAi: qaAndAiK2,
+          sampling: samplingK2,
+        });
+        const redactRes = await handler(
+          signedShellRequest(
+            "redact-customer",
+            {
+              shopDomain,
+              shopId,
+              customerId: `gid://shopify/Customer/${customerId}`,
+              ordersToRedact: [`ord-f11-ret-${reviewKind}-k1`],
+            },
+            w.clock.now().getTime(),
+          ),
+        );
+        expect(redactRes.status).toBe(200);
+
+        const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const recipients = await db.query<{ hmac: string }>(
+            "select email_hmac as hmac from sampling_recipient where tenant_id = $1",
+            [tenantId],
+          );
+          const targetRev = await db.query<{
+            state: string;
+            scrubbedAt: Date | null;
+            emailHmac: string | null;
+          }>(
+            `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac"
+             from review where tenant_id = $1 and id = $2`,
+            [tenantId, targetReviewId],
+          );
+          const controlRev = await db.query<{
+            state: string;
+            scrubbedAt: Date | null;
+            emailHmac: string | null;
+          }>(
+            `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac"
+             from review where tenant_id = $1 and id = $2`,
+            [tenantId, controlReviewId],
+          );
+          const suppressions = await db.query<{ hmac: string | null }>(
+            `select email_hmac as hmac from suppression
+             where tenant_id = $1 and erasure_locked = true`,
+            [tenantId],
+          );
+          const openJobs = await db.query<{ n: number }>(
+            `select count(*)::int as n from customer_redaction_job
+             where tenant_id = $1 and completed_at is null`,
+            [tenantId],
+          );
+          return {
+            recipients: recipients.rows.map((r) => r.hmac),
+            targetRev: targetRev.rows[0],
+            controlRev: controlRev.rows[0],
+            suppressions: suppressions.rows.map((r) => r.hmac),
+            openJobs: openJobs.rows[0]!.n,
+          };
+        });
+
+        expect(verified.openJobs).toBe(0);
+        // Target's scrubbed k2 sampling row is deleted; unrelated control survives!
+        expect(verified.recipients).toEqual([controlHashK2]);
+        // Target's k2 review (email-only or sampling-token) is erased and scrubbed!
+        expect(verified.targetRev?.state).toBe("erased");
+        expect(verified.targetRev?.scrubbedAt).not.toBeNull();
+        expect(verified.targetRev?.emailHmac).toBeNull();
+        // Control review is completely untouched!
+        expect(verified.controlRev?.state).not.toBe("erased");
+        expect(verified.controlRev?.scrubbedAt).toBeNull();
+        expect(verified.controlRev?.emailHmac).toBe(controlHashK2);
+        // Both k1 and k2 erasure_locked suppressions exist for A (and NOT for control)!
+        expect(verified.suppressions).toContain(hashAK1);
+        expect(verified.suppressions).toContain(hashAK2);
+        expect(verified.suppressions).not.toContain(controlHashK2);
+      },
+    );
   });
 
   describe("R2: sampling claim-to-send race stops delivery on opt-out, campaign cancellation, and erasure", () => {
@@ -6929,10 +7423,10 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
           }
         });
 
-        // Apply remaining migrations 0041..0045 using the real runner.
+        // Apply remaining migrations 0041..0046 using the real runner.
         const { applied } = await migrate(tempPool);
         expect(applied[0]).toBe("0041_w2a_review_translations.sql");
-        expect(applied.at(-1)).toBe("0045_redaction_and_media_upload_fencing.sql");
+        expect(applied.at(-1)).toBe("0046_cross_key_erasure_hmacs.sql");
 
         // Verify normalized values AND that updating every seeded row passes the CHECK constraint.
         await withTenantTransaction(tempPool, tenantId, async (db) => {
