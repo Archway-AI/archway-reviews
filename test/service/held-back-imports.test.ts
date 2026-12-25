@@ -1,0 +1,297 @@
+// A review that the old app kept off its pages stays offline here until a person publishes it, and
+// a person's decision here outweighs what the old app says later.
+import { readFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { CanonicalReviewRecord } from "../../src/domain/canonical-migration.ts";
+import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createCanonicalImportService } from "../../src/service/canonical-import.ts";
+import { createImportService } from "../../src/service/importers.ts";
+import { createWorld, DAY, lead, type World } from "../support/world.ts";
+
+const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+const LEAKS = "The lid leaks when it boils.";
+const RATTLES = "The lid leaks and rattles.";
+
+describe("a review that the old app held back", () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await createWorld();
+  });
+  afterAll(() => w.close());
+
+  let command = 0;
+  const decide = (tenantId: string, reviewId: string, input: Parameters<World["decide"]>[2]) =>
+    w.decide(tenantId, reviewId, input, lead, `held-${++command}`);
+  const reject = {
+    action: "reject",
+    reason: "unrelated",
+    evidence: { kind: "span", quote: "lid leaks" },
+  } as const;
+
+  /** Each call is a newer record of the same review. */
+  let day = 0;
+  const source = (tenantId: string, overrides: Partial<CanonicalReviewRecord>) => {
+    const at = new Date(w.clock.now().getTime() + ++day * 1000).toISOString();
+    const record: CanonicalReviewRecord = {
+      contract_version: "archway.migration.v1",
+      entity_type: "review",
+      source_system: "okendo",
+      external_id: "rev_1",
+      source_updated_at: at,
+      source_created_at: "2024-03-05T10:00:00Z",
+      is_deleted: false,
+      product_external_id: "101",
+      product_name: "Copper Kettle",
+      reviewer_display_name: "Maya W.",
+      reviewer_email: "maya@example.com",
+      rating: 2,
+      title: "Leaks",
+      body: LEAKS,
+      status: "approved",
+      sentiment: null,
+      verified_buyer: false,
+      tags_json: null,
+      payload_json: null,
+      ...overrides,
+    };
+    return createCanonicalImportService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+    }).importCanonicalNdjson(tenantId, { ndjson: JSON.stringify(record) });
+  };
+
+  const importer = () =>
+    createImportService({
+      pool: w.pool,
+      clock: w.clock,
+      keyring,
+      core: w.core,
+      resolveProductId: () => "101",
+      verifyOrderMatch: async () => false,
+    });
+
+  /** What the store shows and what waits, for the one review of the tenant. */
+  const review = async (tenantId: string) => {
+    const { rows } = await w.pool.query<{ id: string; state: string; live: string | null }>(
+      `select r.id, r.state::text, case when r.state = 'published' then v.body end as live
+       from review r left join review_revision v
+         on v.review_id = r.id and v.n = r.published_revision
+       where r.tenant_id = $1`,
+      [tenantId],
+    );
+    expect(rows).toHaveLength(1);
+    const { id, state, live } = rows[0]!;
+    const waiting = (await w.core.moderationQueue(tenantId)).map((item) => ({
+      body: item.review.pending.body,
+      heldBackAs: item.review.heldBackAs ?? null,
+      published: item.published?.body ?? null,
+    }));
+    return { id, state, live, waiting };
+  };
+
+  /** Alerts are due before the deadline, so they are read on day 13. */
+  async function sweepAfterTwentyDays(tenantId: string) {
+    w.clock.advance(13 * DAY);
+    const alerts = await w.core.sweepModerationAlerts(tenantId);
+    w.clock.advance(7 * DAY);
+    return { alerts: alerts.length, published: (await w.core.sweepDeadlines(tenantId)).length };
+  }
+
+  it.each([
+    ["spam", "hidden"],
+    ["rejected", "rejected"],
+    ["archived", "archived"],
+  ])("from a file, marked %s, waits for a person and not for the deadline", async (status, as) => {
+    const { id: tenantId } = await w.tenant();
+    await importer().importJudgemeCsv(
+      tenantId,
+      [
+        "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,curated",
+        `Leaks,${LEAKS},2,2024-03-05 10:00:00 UTC,Maya,maya@example.com,101,${status}`,
+      ].join("\n"),
+    );
+
+    expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+    const held = await review(tenantId);
+    expect(held).toMatchObject({
+      state: "pending",
+      waiting: [{ body: LEAKS, heldBackAs: as, published: null }],
+    });
+
+    await decide(tenantId, held.id, { action: "publish" });
+    expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS, waiting: [] });
+  });
+
+  it.each([
+    ["spam", "hidden"],
+    ["unpublished", "hidden"],
+    ["declined", "rejected"],
+    ["archived", "archived"],
+  ])("from a canonical record, marked %s, does the same", async (status, heldBackAs) => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status });
+
+    expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+    expect(await review(tenantId)).toMatchObject({
+      state: "pending",
+      waiting: [{ body: LEAKS, heldBackAs, published: null }],
+    });
+  });
+
+  it("goes back to waiting for a person when a rejection here is undone", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "rejected" });
+    const { id } = await review(tenantId);
+    const rejected = await decide(tenantId, id, reject);
+    await decide(tenantId, id, { action: "revert", decisionId: rejected.id });
+
+    expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+    expect(await review(tenantId)).toMatchObject({
+      state: "pending",
+      waiting: [{ heldBackAs: "rejected" }],
+    });
+  });
+
+  it("comes after the reviews that fall due, and counts among those that wait", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "rejected" });
+    w.clock.advance(DAY);
+    await source(tenantId, { external_id: "rev_2", status: "pending", body: RATTLES });
+
+    const queue = await w.core.moderationQueue(tenantId);
+    expect(queue.map((item) => item.review.pending.body)).toEqual([RATTLES, LEAKS]);
+  });
+
+  it("follows the source while nobody has decided here", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, {});
+    await source(tenantId, { status: "rejected" });
+    expect(await review(tenantId)).toMatchObject({
+      state: "pending",
+      waiting: [{ heldBackAs: "rejected", published: null }],
+    });
+
+    await source(tenantId, { status: "approved" });
+    expect(await review(tenantId)).toMatchObject({ state: "published", waiting: [] });
+  });
+
+  it("follows the source after the deadline published it, for no person decided", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "pending" });
+    expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 1, published: 1 });
+
+    await source(tenantId, { status: "rejected" });
+    expect(await review(tenantId)).toMatchObject({
+      state: "pending",
+      waiting: [{ heldBackAs: "rejected" }],
+    });
+  });
+
+  it("is found again when an earlier import had stored it out of sight", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "rejected" });
+    const { id } = await review(tenantId);
+    await w.pool.query(
+      "update review set state = 'rejected', held_back_as = null where tenant_id = $1",
+      [tenantId],
+    );
+    const { id: decidedTenant } = await w.tenant();
+    await source(decidedTenant, { status: "pending" });
+    await decide(decidedTenant, (await review(decidedTenant)).id, reject);
+
+    await w.pool.query(readFileSync("migrations/0035_held_back_reviews.sql", "utf8"));
+
+    expect(await review(tenantId)).toMatchObject({
+      id,
+      state: "pending",
+      waiting: [{ heldBackAs: "rejected" }],
+    });
+    expect(await review(decidedTenant)).toMatchObject({ state: "rejected", waiting: [] });
+  });
+
+  it("stays published here when a person published it and the old app rejects it later", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "pending" });
+    await decide(tenantId, (await review(tenantId)).id, { action: "publish" });
+
+    const summary = await source(tenantId, { status: "rejected", verified_buyer: true });
+
+    expect(summary).toMatchObject({ accepted: 1, updated: 1, skippedDecided: 0 });
+    expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS, waiting: [] });
+    const { rows } = await w.pool.query(
+      `select published_count as count, verified_count as verified
+       from store_rating_summary where tenant_id = $1`,
+      [tenantId],
+    );
+    expect(rows).toEqual([{ count: 1, verified: 1 }]);
+  });
+
+  it.each([
+    ["approved", null, 1, RATTLES],
+    ["rejected", "rejected", 0, LEAKS],
+  ])(
+    "keeps the text a person published while a changed one, %s there, waits",
+    async (status, heldBackAs, published, live) => {
+      const { id: tenantId } = await w.tenant();
+      await source(tenantId, { status: "pending" });
+      await decide(tenantId, (await review(tenantId)).id, { action: "publish" });
+
+      await source(tenantId, { status, body: RATTLES, rating: 1 });
+      expect(await review(tenantId)).toMatchObject({
+        state: "published",
+        live: LEAKS,
+        waiting: [{ body: RATTLES, heldBackAs, published: LEAKS }],
+      });
+
+      w.clock.advance(13 * DAY);
+      expect(await w.core.sweepDeadlines(tenantId)).toEqual([]);
+      expect(await sweepAfterTwentyDays(tenantId)).toMatchObject({ published });
+      expect(await review(tenantId)).toMatchObject({ state: "published", live });
+    },
+  );
+
+  it.each([
+    ["", false],
+    [", even when the same record comes again", true],
+  ])("forgets the old app's mark once the changed text is rejected here%s", async (_, again) => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "pending" });
+    const { id } = await review(tenantId);
+    await decide(tenantId, id, { action: "publish" });
+    await source(tenantId, { status: "rejected", body: RATTLES });
+    await decide(tenantId, id, reject);
+
+    if (again) await source(tenantId, { status: "rejected", body: RATTLES });
+    expect(await review(tenantId)).toMatchObject({ live: LEAKS, waiting: [] });
+    await w.core.submitRevision(tenantId, id, { body: "A new lid came. It holds.", rating: 4 });
+    expect(await sweepAfterTwentyDays(tenantId)).toMatchObject({ published: 1 });
+  });
+
+  it.each(["reject", "unpublish"] as const)(
+    "stays offline after a person's %s, whatever the old app says",
+    async (action) => {
+      const { id: tenantId } = await w.tenant();
+      await source(tenantId, { status: action === "reject" ? "pending" : "approved" });
+      const { id } = await review(tenantId);
+      await decide(tenantId, id, { ...reject, action });
+      const before = await review(tenantId);
+
+      const summary = await source(tenantId, { status: "approved", body: RATTLES });
+
+      expect(summary).toMatchObject({ accepted: 1, updated: 0, skippedDecided: 1 });
+      expect(await review(tenantId)).toEqual(before);
+      expect(await sweepAfterTwentyDays(tenantId)).toMatchObject({ published: 0 });
+    },
+  );
+
+  it("goes offline when it is deleted there, even if a person published it here", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "pending" });
+    await decide(tenantId, (await review(tenantId)).id, { action: "publish" });
+
+    await source(tenantId, { is_deleted: true });
+
+    expect(await review(tenantId)).toMatchObject({ state: "unpublished", live: null, waiting: [] });
+  });
+});

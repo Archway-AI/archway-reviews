@@ -18,7 +18,7 @@ import { ReviewError } from "../domain/errors.ts";
 import { okendoProductId } from "../domain/import-key.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { newestProductNames, type NamedProduct } from "../domain/product-name.ts";
-import type { PublicationState } from "../domain/publication.ts";
+import type { HeldBackAs, PublicationState } from "../domain/publication.ts";
 import { runScreening, screeningTransition } from "../domain/screening.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import {
@@ -27,6 +27,7 @@ import {
   type Db,
 } from "../store/db.ts";
 import { saveProductNames } from "../store/product-names.ts";
+import { AWAITING } from "../store/reads.ts";
 import {
   activePolicy,
   assertTenantActive,
@@ -72,6 +73,11 @@ interface ExistingReviewState {
   latestTitle: string | null;
   latestBody: string | null;
   latestRating: number | null;
+  heldBackAs: HeldBackAs | null;
+  /** It is in the queue: pending, or published with an edit nobody has rejected. */
+  awaiting: boolean;
+  /** The last decision was a person's, and the review is still in the state it left. */
+  readonly decidedHere: boolean;
 }
 
 interface ExistingReviewRow {
@@ -92,6 +98,9 @@ interface ExistingReviewRow {
   readonly latestTitle: string | null;
   readonly latestBody: string | null;
   readonly latestRating: number | null;
+  readonly heldBackAs: HeldBackAs | null;
+  readonly awaiting: boolean;
+  readonly decidedHere: boolean;
 }
 
 function dateToUtcMicros(date: Date): { readonly isoMicros: string; readonly epochMicros: bigint } {
@@ -125,6 +134,9 @@ function rowToState(row: ExistingReviewRow): ExistingReviewState {
     latestTitle: row.latestTitle,
     latestBody: row.latestBody,
     latestRating: row.latestRating,
+    heldBackAs: row.heldBackAs,
+    awaiting: row.awaiting,
+    decidedHere: row.decidedHere,
   };
 }
 
@@ -235,7 +247,16 @@ async function loadExistingReviews(
        to_char(r.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "updatedAtIso",
        rev.title as "latestTitle",
        rev.body as "latestBody",
-       rev.rating as "latestRating"
+       rev.rating as "latestRating",
+       r.held_back_as as "heldBackAs",
+       ${AWAITING} as awaiting,
+       r.state in ('published', 'rejected', 'unpublished') and exists (
+         select 1 from (
+           select d.actor_kind, d.state_after from decision d
+           where d.tenant_id = r.tenant_id and d.review_id = r.id
+           order by d.seq desc limit 1
+         ) last where last.actor_kind = 'person' and last.state_after = r.state
+       ) as "decidedHere"
      from matched m
      join review r
        on r.tenant_id = $1 and r.id = m.id
@@ -353,6 +374,7 @@ export function createCanonicalImportService(
           created: 0,
           updated: 0,
           skippedStale: 0,
+          skippedDecided: 0,
           rejected,
           errors,
         };
@@ -390,6 +412,7 @@ export function createCanonicalImportService(
       let created = 0;
       let updated = 0;
       let skippedStale = 0;
+      let skippedDecided = 0;
 
       for (const item of validated) {
         const tombstoned =
@@ -434,7 +457,7 @@ export function createCanonicalImportService(
                  language, source, collection_method, app_verification_status, verification_method,
                  verified_at, incentive, affiliation, state, current_revision, published_revision,
                  published_rating, submitted_at, published_at, import_key, created_at, updated_at,
-                 source_updated_at, source_deleted_at
+                 source_updated_at, source_deleted_at, held_back_as
                )
                values (
                  $1, $2, $3::subject_kind, $4, null, null,
@@ -444,7 +467,7 @@ export function createCanonicalImportService(
                  $11::timestamptz, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
                  $12::publication_state, 1, $13::int,
                  $14::smallint, $15::timestamptz, $16::timestamptz, $17, $15::timestamptz, $18::timestamptz,
-                 $19::timestamptz, $20::timestamptz
+                 $19::timestamptz, $20::timestamptz, $21
                )`,
               [
                 reviewId,
@@ -467,6 +490,7 @@ export function createCanonicalImportService(
                 effectiveUpdatedIso,
                 item.sourceUpdatedAt?.isoMicros ?? null,
                 sourceDeletedAtIso,
+                item.heldBackAs,
               ],
             );
 
@@ -602,6 +626,9 @@ export function createCanonicalImportService(
             latestTitle: item.content?.title ?? null,
             latestBody: item.content?.body ?? null,
             latestRating: item.content?.rating ?? null,
+            heldBackAs: item.heldBackAs,
+            awaiting: waits,
+            decidedHere: false,
           };
           byImportKey.set(item.importKey, insertedState);
           byExternalId.set(item.externalId, insertedState);
@@ -615,6 +642,15 @@ export function createCanonicalImportService(
           skippedStale += 1;
           continue;
         }
+
+        // A person's decision here outweighs what the source says. Only a deletion there applies.
+        const decidedHere = existing.decidedHere && !item.isDeleted;
+        if (decidedHere && existing.state !== "published") {
+          skippedDecided += 1;
+          continue;
+        }
+        const goesLive = item.targetState === "published" && !decidedHere;
+        const nextState = decidedHere ? existing.state : item.targetState;
 
         const prevPublished = existing.state === "published";
         const prevRating = existing.publishedRating;
@@ -637,13 +673,22 @@ export function createCanonicalImportService(
         const nextProductId = keepsProduct ? existing.productId : item.productId;
         // Revisions never change, so a review that goes back to waiting gets a new one.
         const newRevision =
-          contentChanged || (waits && existing.state !== "pending" && item.content !== null);
+          contentChanged ||
+          (waits && !decidedHere && existing.state !== "pending" && item.content !== null);
+        // A changed text is new to the person who decided, so it waits beside the published one.
+        const textWaits = !goesLive && !item.isDeleted;
         const nextRevision = existing.currentRevision + (newRevision ? 1 : 0);
-        const nextPublished = item.targetState === "published";
+        const nextPublished = nextState === "published";
+        const nextAwaiting = textWaits && (newRevision || existing.awaiting);
+        const nextHeldBackAs = nextAwaiting ? (item.heldBackAs ?? existing.heldBackAs) : null;
         const effectiveRating = item.content?.rating ?? existing.latestRating;
-        const nextPublishedRevision = nextPublished ? nextRevision : existing.publishedRevision;
-        const nextPublishedRating = nextPublished ? effectiveRating : null;
-        const nextPublishedAtIso = nextPublished
+        const nextPublishedRevision = goesLive ? nextRevision : existing.publishedRevision;
+        const nextPublishedRating = goesLive
+          ? effectiveRating
+          : nextPublished
+            ? existing.publishedRating
+            : null;
+        const nextPublishedAtIso = goesLive
           ? (existing.publishedAtIso ?? effectiveCreatedIso)
           : existing.publishedAtIso;
         const nextVerifiedAtIso = item.verifiedBuyer
@@ -670,7 +715,7 @@ export function createCanonicalImportService(
                 item.content.body,
                 item.content.rating,
                 item.bodySha256,
-                waits ? nowUtc.isoMicros : effectiveUpdatedIso,
+                textWaits ? nowUtc.isoMicros : effectiveUpdatedIso,
               ],
             );
           }
@@ -693,7 +738,8 @@ export function createCanonicalImportService(
                  published_at = $16::timestamptz,
                  updated_at = $17::timestamptz,
                  source_updated_at = $18::timestamptz,
-                 source_deleted_at = $19::timestamptz
+                 source_deleted_at = $19::timestamptz,
+                 held_back_as = $20
              where tenant_id = $1 and id = $2`,
             [
               tenantId,
@@ -706,7 +752,7 @@ export function createCanonicalImportService(
               item.verifiedBuyer ? "verified_buyer" : "unverified",
               item.verifiedBuyer ? "order_match" : "none",
               nextVerifiedAtIso,
-              item.targetState,
+              nextState,
               nextRevision,
               nextPublishedRevision,
               nextPublishedRating,
@@ -715,6 +761,7 @@ export function createCanonicalImportService(
               effectiveUpdatedIso,
               item.sourceUpdatedAt!.isoMicros,
               nextSourceDeletedAtIso,
+              nextHeldBackAs,
             ],
           );
 
@@ -735,7 +782,7 @@ export function createCanonicalImportService(
           }
 
           if (newRevision) {
-            if (item.targetState === "pending" && item.content !== null) {
+            if (textWaits && item.content !== null) {
               const policy = await getPolicy();
               const findings = runScreening(
                 {
@@ -784,7 +831,7 @@ export function createCanonicalImportService(
             }
           }
 
-          if (nextPublished && (!prevPublished || contentChanged)) {
+          if (goesLive && (!prevPublished || contentChanged)) {
             await db.query(
               `insert into decision (
                  tenant_id, review_id, revision_n, scope, action, reason_code, evidence,
@@ -820,7 +867,9 @@ export function createCanonicalImportService(
           );
         }
 
-        existing.state = item.targetState;
+        existing.state = nextState;
+        existing.heldBackAs = nextHeldBackAs;
+        existing.awaiting = nextAwaiting;
         existing.subjectKind = nextSubjectKind;
         existing.productId = nextProductId;
         existing.currentRevision = nextRevision;
@@ -861,10 +910,11 @@ export function createCanonicalImportService(
       }
 
       return {
-        accepted: created + updated + skippedStale,
+        accepted: created + updated + skippedStale + skippedDecided,
         created,
         updated,
         skippedStale,
+        skippedDecided,
         rejected,
         errors,
       };

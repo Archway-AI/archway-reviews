@@ -52,6 +52,19 @@ async function mountQueue(items: readonly ModerationItem[], client: Partial<Revi
   return { view, card, button };
 }
 
+describe("a review that the old app held back", () => {
+  it("says so on its card, and that only a person puts it on the store", async () => {
+    const [a, b] = await twoItems();
+    const { card } = await mountQueue(
+      [a, { ...b, published: null, review: { ...b.review, heldBackAs: "rejected" } }],
+      {},
+    );
+    expect(card(b.review.id).textContent).toContain("Rejected in the old app");
+    expect(card(b.review.id).textContent).toContain("stays off your store until you publish it");
+    expect(card(a.review.id).textContent).not.toContain("old app");
+  });
+});
+
 const NOTE = "The same text was posted on several other products.";
 const REPLACEMENT = "This one reads like a paid placement from a reseller.";
 

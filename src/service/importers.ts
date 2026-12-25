@@ -44,7 +44,7 @@ import {
 import type { Keyring } from "../domain/keyring.ts";
 import { newestProductNames, type NamedProduct } from "../domain/product-name.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
-import { publicationTransition, type PublicationState } from "../domain/publication.ts";
+import { heldBackAs, publicationTransition, type PublicationState } from "../domain/publication.ts";
 import {
   runScreening,
   screeningTransition,
@@ -681,7 +681,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                author_display_name, author_email_hmac, author_email_key_id, order_id, line_item_id,
                language, source, collection_method, app_verification_status, verification_method,
                verified_at, incentive, affiliation, state, current_revision, published_revision,
-               published_rating, submitted_at, published_at, import_key, created_at, updated_at
+               published_rating, submitted_at, published_at, import_key, created_at, updated_at,
+               held_back_as
              )
              select
                u.id, $1::uuid, u.subject_kind::subject_kind, u.product_id, null, null,
@@ -690,7 +691,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                u.verification_status::verification_status, u.verification_method::verification_method,
                u.verified_at, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
                u.state::publication_state, 1, u.published_revision, u.published_rating,
-               u.submitted_at, u.published_at, u.import_key, u.submitted_at, $2::timestamptz
+               u.submitted_at, u.published_at, u.import_key, u.submitted_at, $2::timestamptz,
+               u.held_back_as
              from unnest(
                $3::uuid[],
                $4::text[],
@@ -708,12 +710,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                $16::timestamptz[],
                $17::timestamptz[],
                $18::text[],
-               $19::text[]
+               $19::text[],
+               $20::text[]
              ) as u(
                id, subject_kind, product_id, author_display_name, author_email_hmac,
                author_email_key_id, source, verification_status, verification_method, verified_at,
                state, published_revision, published_rating, submitted_at, published_at, import_key,
-               order_id
+               order_id, held_back_as
              )`,
             [
               tenantId,
@@ -735,6 +738,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               newPlans.map((p) => p.publishedAt),
               newPlans.map((p) => p.prep.importKey),
               newPlans.map((p) => p.prep.row.orderId ?? null),
+              newPlans.map((p) => heldBackAs(p.prep.row.sourceStatus)),
             ],
           );
 
