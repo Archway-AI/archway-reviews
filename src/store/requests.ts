@@ -494,17 +494,6 @@ export async function markTenantUninstalled(
   );
 }
 
-export async function isTenantUninstalled(
-  db: Pick<Db, "query">,
-  tenantId: string,
-): Promise<boolean> {
-  const { rows } = await db.query<{ uninstalled: boolean }>(
-    "select uninstalled_at is not null as uninstalled from tenant where id = $1",
-    [tenantId],
-  );
-  return rows[0]?.uninstalled ?? false;
-}
-
 export async function cancelOpenRequestsForTenant(
   db: Pick<Db, "query">,
   tenantId: string,
@@ -520,7 +509,8 @@ export async function cancelOpenRequestsForTenant(
 
 /**
  * Claims the per-buyer dedup window for a first request by stamping `sent_at` while the caller
- * holds the buyer advisory lock; a concurrent worker for another order then sees it.
+ * holds the buyer advisory lock; a concurrent worker for another order then sees it. A request
+ * that already left the open states is never stamped.
  */
 export async function claimRequestSend(
   db: Pick<Db, "query">,
@@ -529,7 +519,8 @@ export async function claimRequestSend(
   at: Date,
 ): Promise<void> {
   await db.query(
-    "update request set sent_at = coalesce(sent_at, $3) where tenant_id = $1 and id = $2",
+    `update request set sent_at = coalesce(sent_at, $3)
+     where tenant_id = $1 and id = $2 and state in ('scheduled', 'waiting_for_trigger')`,
     [tenantId, requestId, at],
   );
 }

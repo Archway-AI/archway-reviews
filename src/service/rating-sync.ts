@@ -561,15 +561,17 @@ export function createRatingSyncService(rawDeps: RatingSyncServiceDeps): RatingS
               const origin = group.find((job) => typeof job.payload.fanoutFrom !== "string");
               if (synced && groupRollup && origin) {
                 // Inside the group, so a failed fan-out leaves the jobs open for the next drain.
-                await withTenantTransaction(pool, tenantId, (db) =>
-                  enqueueSiblingRatingSync(
+                await withTenantTransaction(pool, tenantId, async (db) => {
+                  // Tenant row first: an ended shop queues no sibling jobs.
+                  if ((await lockTenantLifecycle(db, tenantId)) !== "active") return 0;
+                  return enqueueSiblingRatingSync(
                     db,
                     tenantId,
                     productId,
                     { reviewId: origin.reviewId, cause: origin.cause },
                     clock.now(),
-                  ),
-                );
+                  );
+                });
               }
               return synced;
             });

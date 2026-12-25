@@ -162,6 +162,8 @@ export function registerSmsRequestWorkflow(deps: SmsRequestWorkflowDeps): SmsReq
     const lifecycle = await lockTenantLifecycle(db, tenantId);
     const order = await readRequestOrder(db, tenantId, orderId, "share");
     if (!order) return { action: "exit", reason: "no_order" };
+    // Before the phone is decrypted or its lock taken: an ended shop's buyer is never read.
+    if (lifecycle !== "active") return { action: "exit", reason: "uninstalled" };
     const policy = await readPolicy(db, tenantId);
     const settings = resolveSmsSettings(policy.sms);
     const phone = decryptPhone(order, tenantId);

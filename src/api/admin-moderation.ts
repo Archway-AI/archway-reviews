@@ -153,6 +153,8 @@ const STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
 
 /** `ReviewError` → `{ error: code, detail? }` with 400/402/403/404/409/422/429; anything else is a 500. */
 export function reviewErrorResponse(error: unknown): Response {
+  // The server answers an over-limit body with 413.
+  if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;
   if (!(error instanceof ReviewError)) return jsonResponse(500, { error: "internal_error" });
   const status = STATUS_BY_CODE[error.code] ?? 400;
   return jsonResponse(

@@ -4,7 +4,7 @@ import { parseSesEventPayload, verifyAndParseResendWebhook } from "@archwayai/se
 import type pg from "pg";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
-import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
+import { isTenantInactiveError, ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { verifyTwilioSignature } from "../domain/sms.ts";
 import { canonicalUuid } from "../domain/uuid.ts";
@@ -183,6 +183,20 @@ async function recordEngagement(
       event.kind,
     )) ?? false;
   return respond(200, { ok: true, kind: event.kind, recorded });
+}
+
+/**
+ * Runs a bounce, complaint or delivery event's feedback. Once shop/redact has begun the feedback
+ * store refuses it before any write: the provider still gets 200, so it stops retrying.
+ */
+async function feedbackResponse(kind: string, handle: () => Promise<void>): Promise<Response> {
+  try {
+    await handle();
+  } catch (error) {
+    if (isTenantInactiveError(error)) return respond(200, { ok: true, skipped: "redacted" });
+    throw error;
+  }
+  return respond(200, { ok: true, kind });
 }
 
 function emailOptOutSignatureValid(
@@ -392,17 +406,19 @@ export function createWebhooksHandler(
           "delivered",
         );
       }
-      for (const email of verified.event.recipients) {
-        await deps.requests.sender.handleFeedback({
-          workspaceId,
-          email,
-          kind: verified.event.kind,
-          provider: "resend",
-          providerMessageId: verified.event.providerMessageId,
-          ...(verified.event.occurredAt ? { occurredAt: verified.event.occurredAt } : {}),
-        });
-      }
-      return respond(200, { ok: true, kind: verified.event.kind });
+      const { event } = verified;
+      return feedbackResponse(event.kind, async () => {
+        for (const email of event.recipients) {
+          await deps.requests.sender.handleFeedback({
+            workspaceId,
+            email,
+            kind: event.kind,
+            provider: "resend",
+            providerMessageId: event.providerMessageId,
+            ...(event.occurredAt ? { occurredAt: event.occurredAt } : {}),
+          });
+        }
+      });
     }
 
     if (path === "/v1/webhooks/mail/ses" && deps.resolveMailWorkspaceId) {
@@ -429,17 +445,19 @@ export function createWebhooksHandler(
           "delivered",
         );
       }
-      for (const email of parsed.event.recipients) {
-        await deps.requests.sender.handleSesFeedback({
-          workspaceId,
-          email,
-          kind: parsed.event.kind,
-          provider: "ses_tenant",
-          providerMessageId: parsed.event.providerMessageId,
-          ...(parsed.event.occurredAt ? { occurredAt: parsed.event.occurredAt } : {}),
-        });
-      }
-      return respond(200, { ok: true, kind: parsed.event.kind });
+      const { event } = parsed;
+      return feedbackResponse(event.kind, async () => {
+        for (const email of event.recipients) {
+          await deps.requests.sender.handleSesFeedback({
+            workspaceId,
+            email,
+            kind: event.kind,
+            provider: "ses_tenant",
+            providerMessageId: event.providerMessageId,
+            ...(event.occurredAt ? { occurredAt: event.occurredAt } : {}),
+          });
+        }
+      });
     }
 
     return respond(404, { error: "not_found" });

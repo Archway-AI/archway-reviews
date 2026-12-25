@@ -672,6 +672,8 @@ export function createCheckoutCroService(deps: CheckoutCroServiceDeps): Checkout
     async refreshStoreSummary(tenantId) {
       if (!isUuid(tenantId)) throw new ReviewError("not_found");
       await withTenantTransaction(pool, tenantId, async (db) => {
+        // Tenant row first: an ended shop's summary is not rewritten.
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return;
         await refreshStoreRatingSummary(db, tenantId, clock.now());
       });
     },

@@ -901,6 +901,8 @@ function pathSegment(raw: string | undefined): string {
 }
 
 function mapError(error: unknown): Response {
+  // The server answers an over-limit body with 413.
+  if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;
   if (error instanceof ReviewError) {
     if (error.code === "actor_not_allowed") return respond(401, { error: "invalid_token" });
     if (error.code === "plan_upgrade_required") {
@@ -1014,7 +1016,9 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
   try {
     const parsed: unknown = await request.json();
     return isRecord(parsed) ? parsed : null;
-  } catch {
+  } catch (error) {
+    // The server answers an over-limit body with 413.
+    if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;
     return null;
   }
 }

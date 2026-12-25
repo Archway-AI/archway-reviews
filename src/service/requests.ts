@@ -50,7 +50,6 @@ import {
   insertRequestRow,
   isSuppressedInDb,
   lockInvitationAddress,
-  isTenantUninstalled,
   listRequestsForOrder,
   markOrderTimestamp,
   markRequestEngagement,
@@ -459,7 +458,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const { config: policy } = await loadPolicy(tenantId);
 
     const evaluation = await ctx.step("evaluate_eligibility", async () => {
+      // Before the transaction: the resolver may use its own pool connection.
+      const entitlements =
+        step === "first" && getEntitlements ? await getEntitlements(tenantId) : undefined;
       return withTenantTransaction(pool, tenantId, async (db) => {
+        // Tenant row first: an uninstall or shop/redact locks it before the order and request rows.
+        const lifecycle = await lockTenantLifecycle(db, tenantId);
         const req = await findRequestById(db, tenantId, requestId);
         if (!req || (req.state !== "scheduled" && req.state !== "waiting_for_trigger")) {
           return { action: "skip" as const };
@@ -480,11 +484,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return { action: "exit" as const, reason };
         };
 
-        if (await isTenantUninstalled(db, tenantId)) return failWith("paused");
+        if (lifecycle !== "active") return failWith("paused");
         if (order.isTestOrder) return failWith("test_order");
         if (!policy.enabled) return failWith("paused");
-        if (step === "first" && getEntitlements) {
-          const entitlements = await getEntitlements(tenantId);
+        if (entitlements) {
           if (!entitlements.active) return failWith("paused");
           if (entitlements.monthlyOrderLimit !== null) {
             const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
@@ -585,7 +588,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
-          if (await isTenantUninstalled(db, tenantId)) return "paused" as const;
+          // Tenant row first: an uninstall or shop/redact locks it before the order and request rows.
+          if ((await lockTenantLifecycle(db, tenantId)) !== "active") return "paused" as const;
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
           const order = await readRequestOrder(db, tenantId, orderId);
           // A delayed order update can restore stale consent after a customer-keyed opt-out.
@@ -595,9 +599,24 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
             return "suppressed" as const;
           }
+          if (
+            !order ||
+            order.revokedAt !== null ||
+            !order.recipientEmailEnc ||
+            !order.recipientEmailEncKeyId
+          ) {
+            return "no_email" as const;
+          }
           return {
             order,
             firstReq,
+            toEmail: decryptTenantText(
+              keyring,
+              tenantId,
+              "order_pii",
+              order.recipientEmailEncKeyId,
+              order.recipientEmailEnc,
+            ),
             program: await getProgram(db, tenantId),
             locale: (await activeProfileRevision(db, tenantId))?.profile.widgets.defaultLocale,
           };
@@ -605,22 +624,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (typeof loaded === "string") {
           return { ok: false as const, reason: loaded };
         }
-        const { order, firstReq, program, locale } = loaded;
-        if (
-          !order ||
-          order.revokedAt !== null ||
-          !order.recipientEmailEnc ||
-          !order.recipientEmailEncKeyId
-        ) {
-          return { ok: false as const, reason: "no_email" as RequestExitReason };
-        }
-        const toEmail = decryptTenantText(
-          keyring,
-          tenantId,
-          "order_pii",
-          order.recipientEmailEncKeyId,
-          order.recipientEmailEnc,
-        );
+        const { order, firstReq, toEmail, program, locale } = loaded;
         if (!isSingleEmailAddress(toEmail)) {
           return { ok: false as const, reason: "no_email" as RequestExitReason };
         }
@@ -1087,9 +1091,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     async recordEngagementByMessageId(tenantId, providerMessageId, kind) {
       if (!isUuid(tenantId) || !providerMessageId.trim()) return false;
-      return withTenantTransaction(pool, tenantId, (db) =>
-        markRequestEngagementByMessageId(db, tenantId, providerMessageId, kind, clock.now()),
-      );
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        // Tenant row first, as shop/redact takes it before it deletes these request rows.
+        const state = await lockTenantState(db, tenantId);
+        if (!state || state === "redacting") return false;
+        return markRequestEngagementByMessageId(db, tenantId, providerMessageId, kind, clock.now());
+      });
     },
 
     async handleOneClickUnsubscribe(token) {

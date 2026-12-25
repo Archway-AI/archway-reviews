@@ -50,6 +50,8 @@ function jsonResponse(status: number, body: unknown): Response {
 }
 
 function mapError(error: unknown): Response {
+  // The server answers an over-limit body with 413.
+  if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;
   if (error instanceof ReviewError) {
     switch (error.code) {
       case "plan_upgrade_required":

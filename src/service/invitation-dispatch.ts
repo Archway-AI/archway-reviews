@@ -4,6 +4,7 @@ import type {
   SendIdempotencyStore,
 } from "@archwayai/sender-port";
 import type pg from "pg";
+import { isTenantInactiveError } from "../domain/errors.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import {
   isSuppressedInDb,
@@ -79,6 +80,16 @@ export function invitationDispatch(
               },
             });
           } catch (error) {
+            // The store refused the claim: shop/redact has begun. Nothing was sent and nothing is
+            // recorded, since shop/redact erases these rows.
+            if (!deliveryId && isTenantInactiveError(error)) {
+              return {
+                ok: false,
+                deliveryId: "tenant_inactive",
+                provider: provider.provider,
+                status: "paused_deliverability",
+              };
+            }
             if (error !== withheld || !blocked || !deliveryId) throw error;
             // sender-port has no suppress reason for an ended shop. Its paused status is the
             // request's "paused" exit.
