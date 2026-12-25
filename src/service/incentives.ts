@@ -4,7 +4,7 @@ import type pg from "pg";
 import { requireLead, type Actor } from "../domain/actor.ts";
 import { hasCapability, type TenantEntitlements } from "../domain/billing.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { isSingleEmailAddress } from "../domain/email.ts";
+import { emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { couponEmail } from "../domain/incentive-program.ts";
 import {
@@ -880,7 +880,13 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
       );
       if (!isSingleEmailAddress(toEmail)) return { reason: "no_recipient" } as const;
       const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, toEmail);
-      if (await isSuppressedInDb(db, tenantId, order.emailHmac, order.customerId, senderHash)) {
+      const allKeyHmacs = [
+        ...new Set([
+          ...(order.emailHmac ? [order.emailHmac] : []),
+          ...emailHmacsForAllKeys(keyring, tenantId, toEmail).map((entry) => entry.hmac),
+        ]),
+      ];
+      if (await isSuppressedInDb(db, tenantId, allKeyHmacs, order.customerId, senderHash)) {
         return { reason: "suppressed" } as const;
       }
       const policy =

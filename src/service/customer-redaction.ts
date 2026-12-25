@@ -435,7 +435,82 @@ export async function executeCustomerRedaction(
       continue;
     }
 
-    await deps.sampling?.eraseForEmails(tenantId, [...emails], activeEmailHmacStrings);
+    let pendingSamplingJobUpdate: CustomerRedactionJobUpdateResult | null = null;
+    let samplingJobReopened = false;
+    let samplingDiscoveredNew = false;
+    let samplingPersistedInTx = false;
+    let discoveredSamplingEmails: readonly string[] = [];
+    let discoveredSamplingHmacs: readonly KeyedEmailHmac[] = [];
+    await deps.sampling?.eraseForEmails(tenantId, [...emails], activeEmailHmacStrings, {
+      ...(jobId && deps.requests.mergeCustomerRedactionJobInTx
+        ? {
+            onDiscoveredInTx: async (db, discovered) => {
+              const hasNewEmail = discovered.emails.some((e) => !emails.has(e));
+              const hasNewHmac = discovered.emailHmacs.some((h) => !knownHmacSet.has(h.hmac));
+              if (!hasNewEmail && !hasNewHmac) return;
+              samplingPersistedInTx = true;
+              const mergedEmails = [...new Set([...emails, ...discovered.emails])];
+              const mergedHmacs = mergeKeyedHmacs(emailHmacs, discovered.emailHmacs);
+              pendingSamplingJobUpdate = await deps.requests.mergeCustomerRedactionJobInTx!(
+                db,
+                tenantId,
+                jobId!,
+                {
+                  customerId,
+                  emails: mergedEmails,
+                  emailHmacs: mergedHmacs,
+                  orderIds: redactedOrderIds,
+                  reviewIds: allReviewIds,
+                },
+                expectedRevision,
+              );
+            },
+          }
+        : {}),
+      onDiscovered: (discovered) => {
+        if (pendingSamplingJobUpdate?.reopened) samplingJobReopened = true;
+        applyJobUpdate(pendingSamplingJobUpdate);
+        pendingSamplingJobUpdate = null;
+        discoveredSamplingEmails = discovered.emails;
+        discoveredSamplingHmacs = discovered.emailHmacs;
+        if (
+          discovered.emails.some((e) => !emails.has(e)) ||
+          discovered.emailHmacs.some((h) => !knownHmacSet.has(h.hmac))
+        ) {
+          samplingDiscoveredNew = true;
+        }
+      },
+    });
+    if (samplingDiscoveredNew || samplingJobReopened) {
+      for (const addr of discoveredSamplingEmails) {
+        const clean = addr.trim().toLowerCase();
+        if (clean) emails.add(clean);
+      }
+      if (discoveredSamplingHmacs.length > 0) {
+        emailHmacs = mergeKeyedHmacs(emailHmacs, discoveredSamplingHmacs);
+      }
+      orderIds = redactedOrderIds;
+      knownReviewIds = new Set(allReviewIds);
+      if (!samplingPersistedInTx && jobId && deps.requests.updateCustomerRedactionJob) {
+        const updated = await deps.requests.updateCustomerRedactionJob(
+          tenantId,
+          jobId,
+          {
+            customerId,
+            emails: [...emails],
+            emailHmacs,
+            orderIds,
+            reviewIds: allReviewIds,
+          },
+          expectedRevision,
+        );
+        applyJobUpdate(updated);
+      }
+      // Run another full pass so newly recovered plaintext emails and rotated-key HMACs from
+      // `sampling_recipient` also write `erasure_locked` / `erased_tombstone` suppressions and
+      // erase any orders, reviews, and Q&A under the newly recovered key version (FINAL10-P1-02).
+      continue;
+    }
     for (const reviewId of allReviewIds) {
       await deps.incentives?.eraseForReview(tenantId, reviewId);
       await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);

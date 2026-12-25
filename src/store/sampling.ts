@@ -580,6 +580,21 @@ export async function scrubExpired(
   return { scrubbed: scrubbed.rowCount ?? 0, deleted: deleted.rowCount ?? 0 };
 }
 
+export interface DeletedRecipientIdentity {
+  readonly emailEnc: string | null;
+  readonly emailEncKeyId: string | null;
+  readonly emailHmac: string | null;
+  readonly emailHmacKeyId: string | null;
+}
+
+export interface EncryptedRecipientRow {
+  readonly id: string;
+  readonly emailEnc: string;
+  readonly emailEncKeyId: string;
+  readonly emailHmac: string | null;
+  readonly emailHmacKeyId: string | null;
+}
+
 /** `customers/redact`: removes every roster row held under one of these keyed address hashes. */
 export async function deleteRecipientsByEmailHmac(
   db: Q,
@@ -590,6 +605,88 @@ export async function deleteRecipientsByEmailHmac(
   const { rowCount } = await db.query(
     `delete from sampling_recipient where tenant_id = $1 and email_hmac = any($2::text[])`,
     [tenantId, [...emailHmacs]],
+  );
+  return rowCount ?? 0;
+}
+
+/**
+ * Deletes every roster row directly matching `emailHmacs` in deterministic `id ASC` lock order
+ * and returns their encrypted addresses/keyed HMACs so omitted-email redactions can recover
+ * plaintext emails and rotated-key HMACs in the same transaction.
+ */
+export async function deleteRecipientsByEmailHmacReturning(
+  db: Q,
+  tenantId: string,
+  emailHmacs: readonly string[],
+): Promise<DeletedRecipientIdentity[]> {
+  if (emailHmacs.length === 0) return [];
+  const { rows } = await db.query<DeletedRecipientIdentity>(
+    `delete from sampling_recipient
+     where tenant_id = $1
+       and id in (
+         select id from sampling_recipient
+         where tenant_id = $1 and email_hmac = any($2::text[])
+         order by id asc
+         for update
+       )
+     returning
+       email_enc as "emailEnc",
+       email_enc_key_id as "emailEncKeyId",
+       email_hmac as "emailHmac",
+       email_hmac_key_id as "emailHmacKeyId"`,
+    [tenantId, [...emailHmacs]],
+  );
+  return rows;
+}
+
+/** Pages remaining encrypted roster rows in `id ASC` order for cross-key redaction matching. */
+export async function listEncryptedRecipientsPage(
+  db: Q,
+  tenantId: string,
+  afterId: string | null,
+  limit: number,
+): Promise<EncryptedRecipientRow[]> {
+  const { rows } = await db.query<EncryptedRecipientRow>(
+    `select
+       id,
+       email_enc as "emailEnc",
+       email_enc_key_id as "emailEncKeyId",
+       email_hmac as "emailHmac",
+       email_hmac_key_id as "emailHmacKeyId"
+     from sampling_recipient
+     where tenant_id = $1
+       and email_enc is not null
+       and email_enc_key_id is not null
+       and ($2::uuid is null or id > $2::uuid)
+     order by id asc
+     limit $3`,
+    [tenantId, afterId, limit],
+  );
+  return rows;
+}
+
+/** Deletes cross-key matched recipient IDs and any rows matching newly derived rotated HMACs. */
+export async function deleteRecipientsByIdsOrEmailHmac(
+  db: Q,
+  tenantId: string,
+  ids: readonly string[],
+  emailHmacs: readonly string[],
+): Promise<number> {
+  if (ids.length === 0 && emailHmacs.length === 0) return 0;
+  const { rowCount } = await db.query(
+    `delete from sampling_recipient
+     where tenant_id = $1
+       and id in (
+         select id from sampling_recipient
+         where tenant_id = $1
+           and (
+             (cardinality($2::uuid[]) > 0 and id = any($2::uuid[]))
+             or (cardinality($3::text[]) > 0 and email_hmac = any($3::text[]))
+           )
+         order by id asc
+         for update
+       )`,
+    [tenantId, [...ids], [...emailHmacs]],
   );
   return rowCount ?? 0;
 }

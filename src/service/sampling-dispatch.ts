@@ -17,7 +17,7 @@ export interface SamplingDispatchFence {
   readonly campaignId: string;
   readonly recipientId: string;
   readonly claimToken: string;
-  readonly emailHmac: string | null;
+  readonly emailHmac: string | readonly string[] | null;
   readonly senderHash: string;
   readonly now: Date;
   readonly expectedSenderAdapter?: string;

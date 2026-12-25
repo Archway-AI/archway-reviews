@@ -21,8 +21,11 @@ export function invitationDispatch(
   senderHash: string,
   provider: MailProviderDispatch,
   store: SendIdempotencyStore,
+  suppressionEmailHmacs?: readonly string[],
 ): { marketingProvider: MailProviderDispatch; idempotencyStore: SendIdempotencyStore } {
   const { tenantId, orderId, customerId, emailHmac } = order;
+  const suppressionHmacs =
+    suppressionEmailHmacs && suppressionEmailHmacs.length > 0 ? suppressionEmailHmacs : emailHmac;
   let blocked: "missing_consent" | "unsubscribe" | "paused" | undefined;
   const withheld = new Error("Invitation withheld before provider dispatch");
 
@@ -47,7 +50,7 @@ export function invitationDispatch(
           if (!rows[0]) return { reason: "unsubscribe" } as const;
           if (requiresConsent && !rows[0].consent) return { reason: "missing_consent" } as const;
           await lockInvitationAddress(db, tenantId, senderHash);
-          if (await isSuppressedInDb(db, tenantId, emailHmac, customerId, senderHash)) {
+          if (await isSuppressedInDb(db, tenantId, suppressionHmacs, customerId, senderHash)) {
             return { reason: "unsubscribe" } as const;
           }
           // Start delivery while holding the row, but release it before waiting for the network.

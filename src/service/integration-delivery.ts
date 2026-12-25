@@ -24,7 +24,7 @@ import {
   type LoyaltySettings,
   type PlannableConnector,
 } from "../domain/ecosystem-integrations.ts";
-import { isSingleEmailAddress } from "../domain/email.ts";
+import { emailHmacsForAllKeys, isSingleEmailAddress } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { decryptTenantText, encryptTenantText, type Keyring } from "../domain/keyring.ts";
 import { nextWebhookRetryAt } from "../domain/outbound-webhooks.ts";
@@ -299,7 +299,13 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     },
   ) {
     const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, email);
-    return isSuppressedInDb(db, tenantId, hmac.emailHmac, hmac.customerId, senderHash);
+    const allKeyHmacs = [
+      ...new Set([
+        ...(hmac.emailHmac ? [hmac.emailHmac] : []),
+        ...emailHmacsForAllKeys(keyring, tenantId, email).map((entry) => entry.hmac),
+      ]),
+    ];
+    return isSuppressedInDb(db, tenantId, allKeyHmacs, hmac.customerId, senderHash);
   }
 
   /** The reviewer as a delivery may know them now, resolved like the coupon email. */

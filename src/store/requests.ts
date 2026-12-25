@@ -971,23 +971,30 @@ export async function lockInvitationAddress(db: Db, tenantId: string, senderHash
 export async function isSuppressedInDb(
   db: Pick<Db, "query">,
   tenantId: string,
-  emailHmac: string | null,
+  emailHmac: string | readonly string[] | null,
   customerId: string | null,
   senderEmailHmac?: string | null,
 ): Promise<boolean> {
-  if (!emailHmac && !customerId && !senderEmailHmac) return false;
+  const emailHmacs = [
+    ...new Set(
+      (Array.isArray(emailHmac) ? emailHmac : emailHmac ? [emailHmac] : []).filter(
+        (h): h is string => typeof h === "string" && h.length > 0,
+      ),
+    ),
+  ];
+  if (emailHmacs.length === 0 && !customerId && !senderEmailHmac) return false;
   const legacy = await db.query(
     `select 1 from suppression
      where tenant_id = $1
        and (
-         ($2::text is not null and email_hmac = $2)
+         (cardinality($2::text[]) > 0 and email_hmac = any($2::text[]))
          or ($3::text is not null and customer_id = $3)
        )
      limit 1`,
-    [tenantId, emailHmac, customerId],
+    [tenantId, emailHmacs, customerId],
   );
   if ((legacy.rowCount ?? 0) > 0) return true;
-  const hashes = [emailHmac, senderEmailHmac ?? null].filter((h): h is string => !!h);
+  const hashes = [...new Set([...emailHmacs, ...(senderEmailHmac ? [senderEmailHmac] : [])])];
   if (hashes.length === 0) return false;
   const v2 = await db.query(
     `select 1 from mail_suppression_v2 where tenant_id = $1 and email_hmac = any($2::text[]) limit 1`,
