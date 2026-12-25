@@ -110,6 +110,28 @@ export async function holdBack(
   );
 }
 
+/** Batch version of `holdBack`: keeps the first mark per review and updates in lock order. */
+export async function holdBackMany(
+  db: Db,
+  tenantId: string,
+  marks: readonly { readonly reviewId: string; readonly as: HeldBackAs }[],
+): Promise<void> {
+  if (marks.length === 0) return;
+  const byId = new Map<string, HeldBackAs>();
+  for (const entry of marks) {
+    if (!byId.has(entry.reviewId)) byId.set(entry.reviewId, entry.as);
+  }
+  const sorted = [...byId.entries()].toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  await db.query(
+    `update review r
+     set held_back_as = u.mark
+     from unnest($2::uuid[], $3::text[]) as u(id, mark)
+     where r.tenant_id = $1 and r.id = u.id and r.held_back_as is null
+       and r.state in ('pending', 'rejected', 'unpublished')`,
+    [tenantId, sorted.map(([id]) => id), sorted.map(([, mark]) => mark)],
+  );
+}
+
 /** A rejected edit was decided, so the next edit starts without the old app's mark. */
 export async function clearHeldBack(db: Db, tenantId: string, reviewId: string): Promise<void> {
   await db.query(

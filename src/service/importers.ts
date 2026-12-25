@@ -44,7 +44,12 @@ import {
 import type { Keyring } from "../domain/keyring.ts";
 import { newestProductNames, type NamedProduct } from "../domain/product-name.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
-import { heldBackAs, publicationTransition, type PublicationState } from "../domain/publication.ts";
+import {
+  heldBackAs,
+  publicationTransition,
+  type HeldBackAs,
+  type PublicationState,
+} from "../domain/publication.ts";
 import {
   runScreening,
   screeningTransition,
@@ -55,9 +60,9 @@ import { validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { batchByCountAndBytes, streamCsvRecords } from "../domain/streaming-import.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { requiredRow, withTenantTransaction } from "../store/db.ts";
-import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
+import { enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
 import { saveProductNames } from "../store/product-names.ts";
-import { holdBack } from "../store/reviews.ts";
+import { holdBackMany } from "../store/reviews.ts";
 import { activePolicy, assertTenantActive } from "../store/tenants.ts";
 import {
   batchTombstoneHits,
@@ -967,64 +972,184 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           }
         }
 
-        for (const { prep, matched } of merges) {
-          const { row } = prep;
-          if (row.sourceId) {
-            await db.query(
-              `insert into review_external_ref (tenant_id, review_id, source, source_id)
-               values ($1, $2, $3, $4)
-               on conflict do nothing`,
-              [tenantId, matched.id, row.source, row.sourceId],
-            );
-          }
-          const mark = heldBackAs(row.sourceStatus);
-          if (mark !== null) await holdBack(db, tenantId, matched.id, mark);
-          if (existingRefMode === "noop") {
-            if (row.orderId) {
-              await db.query(
-                `update review set order_id = coalesce(order_id, $3)
-                 where tenant_id = $1 and id = $2 and state <> 'erased' and order_id is null`,
-                [tenantId, matched.id, row.orderId],
-              );
-            }
-            merged++;
-            continue;
-          }
-          if (row.replyBody) {
-            const hasReply = await db.query(
-              "select 1 from reply where tenant_id = $1 and review_id = $2 limit 1",
-              [tenantId, matched.id],
-            );
-            if ((hasReply.rowCount ?? 0) === 0) {
-              await db.query(
-                `insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at)
-                 values ($1, $2, $3, false, $4, 'import', $5)`,
-                [tenantId, matched.id, row.replyIsPublic, row.replyBody, row.replyDate ?? now],
-              );
-              if (row.replyIsPublic && matched.state === "published") {
-                await enqueue(db, {
-                  tenantId,
+        if (merges.length > 0) {
+          const mergeRefs: { reviewId: string; source: string; sourceId: string }[] = [];
+          const mergeRefSeen = new Set<string>();
+          const mergeHoldBacks = new Map<string, HeldBackAs>();
+
+          for (const { prep, matched } of merges) {
+            const { row } = prep;
+            if (row.sourceId) {
+              const refKey = `${row.source}\0${row.sourceId}`;
+              if (!mergeRefSeen.has(refKey)) {
+                mergeRefSeen.add(refKey);
+                mergeRefs.push({
                   reviewId: matched.id,
-                  productId: matched.productId,
-                  cause: "publish_revision",
-                  decisionId: null,
-                  now,
+                  source: row.source,
+                  sourceId: row.sourceId,
                 });
               }
             }
+            const mark = heldBackAs(row.sourceStatus);
+            if (mark !== null && !mergeHoldBacks.has(matched.id)) {
+              mergeHoldBacks.set(matched.id, mark);
+            }
           }
-          const effectiveMatchesPublished = matched.state === "published";
-          const sourceIsPublished = row.sourceStatus === "published";
-          if (effectiveMatchesPublished !== sourceIsPublished) {
+
+          if (mergeRefs.length > 0) {
             await db.query(
-              `insert into remoderation_item
-                 (tenant_id, review_id, import_batch_id, source_status_before, source_status_after, created_at)
-               values ($1, $2, $3, $4, $5, $6)`,
-              [tenantId, matched.id, batchId, matched.state, row.sourceStatus, now],
+              `insert into review_external_ref (tenant_id, review_id, source, source_id)
+               select $1::uuid, u.review_id, u.source, u.source_id
+               from unnest($2::uuid[], $3::text[], $4::text[]) as u(review_id, source, source_id)
+               on conflict do nothing`,
+              [
+                tenantId,
+                mergeRefs.map((r) => r.reviewId),
+                mergeRefs.map((r) => r.source),
+                mergeRefs.map((r) => r.sourceId),
+              ],
             );
-            remoderationOpened++;
           }
-          merged++;
+
+          if (mergeHoldBacks.size > 0) {
+            await holdBackMany(
+              db,
+              tenantId,
+              [...mergeHoldBacks.entries()].map(([reviewId, as]) => ({ reviewId, as })),
+            );
+          }
+
+          if (existingRefMode === "noop") {
+            const orderIdBackfill = new Map<string, string>();
+            for (const { prep, matched } of merges) {
+              if (prep.row.orderId && !orderIdBackfill.has(matched.id)) {
+                orderIdBackfill.set(matched.id, prep.row.orderId);
+              }
+            }
+            if (orderIdBackfill.size > 0) {
+              const sortedOrders = [...orderIdBackfill.entries()].toSorted(([a], [b]) =>
+                a < b ? -1 : a > b ? 1 : 0,
+              );
+              await db.query(
+                `update review r
+                 set order_id = coalesce(r.order_id, u.order_id)
+                 from unnest($2::uuid[], $3::text[]) as u(id, order_id)
+                 where r.tenant_id = $1 and r.id = u.id
+                   and r.state <> 'erased' and r.order_id is null`,
+                [
+                  tenantId,
+                  sortedOrders.map(([id]) => id),
+                  sortedOrders.map(([, orderId]) => orderId),
+                ],
+              );
+            }
+            merged += merges.length;
+          } else {
+            const replyCandidateIds = [
+              ...new Set(
+                merges
+                  .filter(({ prep }) => Boolean(prep.row.replyBody))
+                  .map(({ matched }) => matched.id),
+              ),
+            ];
+            const hasReplySet = new Set<string>();
+            if (replyCandidateIds.length > 0) {
+              const existingReplies = await db.query<{ reviewId: string }>(
+                `select distinct review_id as "reviewId"
+                 from reply
+                 where tenant_id = $1 and review_id = any($2::uuid[])`,
+                [tenantId, replyCandidateIds],
+              );
+              for (const row of existingReplies.rows) hasReplySet.add(row.reviewId);
+            }
+
+            const repliesToInsert: {
+              readonly reviewId: string;
+              readonly shownOnSite: boolean;
+              readonly body: string;
+              readonly postedAt: Date;
+            }[] = [];
+            const mergeOutboxItems: EnqueueOutboxInput[] = [];
+            const remoderationItems: {
+              readonly reviewId: string;
+              readonly statusBefore: string;
+              readonly statusAfter: string;
+            }[] = [];
+
+            for (const { prep, matched } of merges) {
+              const { row } = prep;
+              if (row.replyBody && !hasReplySet.has(matched.id)) {
+                hasReplySet.add(matched.id);
+                repliesToInsert.push({
+                  reviewId: matched.id,
+                  shownOnSite: row.replyIsPublic,
+                  body: row.replyBody,
+                  postedAt: row.replyDate ?? now,
+                });
+                if (row.replyIsPublic && matched.state === "published") {
+                  mergeOutboxItems.push({
+                    tenantId,
+                    reviewId: matched.id,
+                    productId: matched.productId,
+                    cause: "publish_revision",
+                    decisionId: null,
+                    now,
+                  });
+                }
+              }
+              const effectiveMatchesPublished = matched.state === "published";
+              const sourceIsPublished = row.sourceStatus === "published";
+              if (effectiveMatchesPublished !== sourceIsPublished) {
+                remoderationItems.push({
+                  reviewId: matched.id,
+                  statusBefore: matched.state,
+                  statusAfter: row.sourceStatus,
+                });
+                remoderationOpened++;
+              }
+              merged++;
+            }
+
+            if (repliesToInsert.length > 0) {
+              await db.query(
+                `insert into reply (tenant_id, review_id, shown_on_site, emailed, body, author_id, posted_at)
+                 select $1::uuid, u.review_id, u.shown_on_site, false, u.body, 'import', u.posted_at
+                 from unnest($2::uuid[], $3::boolean[], $4::text[], $5::timestamptz[])
+                   with ordinality as u(review_id, shown_on_site, body, posted_at, ord)
+                 order by u.ord`,
+                [
+                  tenantId,
+                  repliesToInsert.map((r) => r.reviewId),
+                  repliesToInsert.map((r) => r.shownOnSite),
+                  repliesToInsert.map((r) => r.body),
+                  repliesToInsert.map((r) => r.postedAt),
+                ],
+              );
+            }
+
+            if (mergeOutboxItems.length > 0) {
+              await enqueueMany(db, mergeOutboxItems);
+            }
+
+            if (remoderationItems.length > 0) {
+              await db.query(
+                `insert into remoderation_item
+                   (tenant_id, review_id, import_batch_id, source_status_before, source_status_after, created_at)
+                 select $1::uuid, u.review_id, $2::uuid, u.status_before, u.status_after, $3::timestamptz
+                 from unnest($4::uuid[], $5::text[], $6::text[])
+                   with ordinality as u(review_id, status_before, status_after, ord)
+                 order by u.ord`,
+                [
+                  tenantId,
+                  batchId,
+                  now,
+                  remoderationItems.map((r) => r.reviewId),
+                  remoderationItems.map((r) => r.statusBefore),
+                  remoderationItems.map((r) => r.statusAfter),
+                ],
+              );
+            }
+          }
         }
       });
     }

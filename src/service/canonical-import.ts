@@ -19,7 +19,12 @@ import { okendoProductId } from "../domain/import-key.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { newestProductNames, type NamedProduct } from "../domain/product-name.ts";
 import type { HeldBackAs, PublicationState } from "../domain/publication.ts";
-import { runScreening, screeningTransition } from "../domain/screening.ts";
+import {
+  runScreening,
+  screeningTransition,
+  type FlagCheck,
+  type ScreeningState,
+} from "../domain/screening.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import {
   withRepeatableReadTenantTransaction,
@@ -28,7 +33,7 @@ import {
 } from "../store/db.ts";
 import { saveProductNames } from "../store/product-names.ts";
 import { AWAITING } from "../store/reads.ts";
-import { holdBack } from "../store/reviews.ts";
+import { holdBackMany } from "../store/reviews.ts";
 import {
   activePolicy,
   assertTenantActive,
@@ -430,6 +435,112 @@ export function createCanonicalImportService(
       let skippedStale = 0;
       let skippedDecided = 0;
 
+      interface CreatedReviewRow {
+        readonly id: string;
+        subjectKind: "product" | "store";
+        productId: string | null;
+        authorDisplayName: string | null;
+        authorEmailHmac: string | null;
+        authorEmailKeyId: string | null;
+        readonly source: "import_okendo";
+        verificationStatus: "verified_buyer" | "unverified";
+        verificationMethod: "order_match" | "none";
+        verifiedAtIso: string | null;
+        state: PublicationState;
+        currentRevision: number;
+        publishedRevision: number | null;
+        publishedRating: number | null;
+        readonly submittedAtIso: string;
+        editedAtIso: string | null;
+        publishedAtIso: string | null;
+        readonly importKey: string;
+        readonly createdAtIso: string;
+        updatedAtIso: string;
+        sourceUpdatedAtIso: string | null;
+        sourceDeletedAtIso: string | null;
+        heldBackAs: HeldBackAs | null;
+      }
+
+      interface UpdatedReviewRow {
+        readonly id: string;
+        subjectKind: "product" | "store";
+        productId: string | null;
+        authorDisplayName: string | null;
+        authorEmailHmac: string | null;
+        authorEmailKeyId: string | null;
+        verificationStatus: "verified_buyer" | "unverified";
+        verificationMethod: "order_match" | "none";
+        verifiedAtIso: string | null;
+        state: PublicationState;
+        currentRevision: number;
+        publishedRevision: number | null;
+        publishedRating: number | null;
+        editedAtIso: string | null;
+        publishedAtIso: string | null;
+        updatedAtIso: string;
+        sourceUpdatedAtIso: string;
+        sourceDeletedAtIso: string | null;
+        heldBackAs: HeldBackAs | null;
+      }
+
+      interface RevisionInsertRow {
+        readonly reviewId: string;
+        readonly n: number;
+        readonly title: string | null;
+        readonly body: string | null;
+        readonly rating: number | null;
+        readonly bodyHash: string | null;
+        readonly submittedAtIso: string;
+        readonly erasedAtIso: string | null;
+      }
+
+      interface ExternalRefInsertRow {
+        readonly reviewId: string;
+        readonly source: string;
+        readonly sourceId: string;
+      }
+
+      interface ScreeningResultInsertRow {
+        readonly reviewId: string;
+        readonly revisionN: number;
+        readonly state: Exclude<ScreeningState, "not_run">;
+        readonly atIso: string;
+      }
+
+      interface ScreeningFlagInsertRow {
+        readonly reviewId: string;
+        readonly revisionN: number;
+        readonly checkKind: FlagCheck;
+        readonly span: string | null;
+        readonly createdAtIso: string;
+      }
+
+      interface DecisionInsertRow {
+        readonly reviewId: string;
+        readonly revisionN: number;
+        readonly stateBefore: PublicationState;
+        readonly commandId: string;
+        readonly atIso: string;
+      }
+
+      const createdReviews = new Map<string, CreatedReviewRow>();
+      const updatedReviews = new Map<string, UpdatedReviewRow>();
+      const heldBackOnly = new Map<string, HeldBackAs>();
+      const revisions: RevisionInsertRow[] = [];
+      const externalRefs: ExternalRefInsertRow[] = [];
+      const externalRefSeen = new Set<string>();
+      const feedEntries = new Map<string, string>();
+      const screeningResults: ScreeningResultInsertRow[] = [];
+      const screeningFlags: ScreeningFlagInsertRow[] = [];
+      const decisions: DecisionInsertRow[] = [];
+
+      const queueExternalRef = (reviewId: string, source: string, sourceId: string): void => {
+        const key = `${source}\0${sourceId}`;
+        if (externalRefSeen.has(key)) return;
+        externalRefSeen.add(key);
+        externalRefs.push({ reviewId, source, sourceId });
+      };
+
       for (const item of validated) {
         const tombstoned =
           tombstones.importKeys.has(item.importKey) ||
@@ -466,91 +577,61 @@ export function createCanonicalImportService(
               ? emailHmac(keyring, tenantId, item.authorEmail)
               : null;
 
-            await db.query(
-              `insert into review (
-                 id, tenant_id, subject_kind, product_id, variant_id, author_customer_id,
-                 author_display_name, author_email_hmac, author_email_key_id, order_id, line_item_id,
-                 language, source, collection_method, app_verification_status, verification_method,
-                 verified_at, incentive, affiliation, state, current_revision, published_revision,
-                 published_rating, submitted_at, published_at, import_key, created_at, updated_at,
-                 source_updated_at, source_deleted_at, held_back_as
-               )
-               values (
-                 $1, $2, $3::subject_kind, $4, null, null,
-                 $5, $6, $7, null, null,
-                 null, $8::review_source, 'unsolicited'::collection_method,
-                 $9::verification_status, $10::verification_method,
-                 $11::timestamptz, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
-                 $12::publication_state, 1, $13::int,
-                 $14::smallint, $15::timestamptz, $16::timestamptz, $17, $15::timestamptz, $18::timestamptz,
-                 $19::timestamptz, $20::timestamptz, $21
-               )`,
-              [
-                reviewId,
-                tenantId,
-                item.subjectKind,
-                item.productId,
-                item.authorDisplayName,
-                hashedEmail?.hmac ?? null,
-                hashedEmail?.keyId ?? null,
-                item.reviewSource,
-                item.verifiedBuyer ? "verified_buyer" : "unverified",
-                item.verifiedBuyer ? "order_match" : "none",
-                verifiedAtIso,
-                item.targetState,
-                publishedRevision,
-                publishedRating,
-                effectiveCreatedIso,
-                publishedAtIso,
-                item.importKey,
-                effectiveUpdatedIso,
-                item.sourceUpdatedAt?.isoMicros ?? null,
-                sourceDeletedAtIso,
-                item.heldBackAs,
-              ],
-            );
+            createdReviews.set(reviewId, {
+              id: reviewId,
+              subjectKind: item.subjectKind,
+              productId: item.productId,
+              authorDisplayName: item.authorDisplayName,
+              authorEmailHmac: hashedEmail?.hmac ?? null,
+              authorEmailKeyId: hashedEmail?.keyId ?? null,
+              source: item.reviewSource,
+              verificationStatus: item.verifiedBuyer ? "verified_buyer" : "unverified",
+              verificationMethod: item.verifiedBuyer ? "order_match" : "none",
+              verifiedAtIso,
+              state: item.targetState,
+              currentRevision: 1,
+              publishedRevision,
+              publishedRating,
+              submittedAtIso: effectiveCreatedIso,
+              editedAtIso: null,
+              publishedAtIso,
+              importKey: item.importKey,
+              createdAtIso: effectiveCreatedIso,
+              updatedAtIso: effectiveUpdatedIso,
+              sourceUpdatedAtIso: item.sourceUpdatedAt?.isoMicros ?? null,
+              sourceDeletedAtIso,
+              heldBackAs: item.heldBackAs,
+            });
 
             if (item.content !== null && item.bodySha256 !== null) {
-              await db.query(
-                `insert into review_revision (
-                   tenant_id, review_id, n, title, body, rating, body_hash, submitted_at, erased_at
-                 )
-                 values ($1, $2, 1, $3, $4, $5, $6, $7::timestamptz, null)`,
-                [
-                  tenantId,
-                  reviewId,
-                  item.content.title,
-                  item.content.body,
-                  item.content.rating,
-                  item.bodySha256,
-                  waits ? nowUtc.isoMicros : effectiveCreatedIso,
-                ],
-              );
+              revisions.push({
+                reviewId,
+                n: 1,
+                title: item.content.title,
+                body: item.content.body,
+                rating: item.content.rating,
+                bodyHash: item.bodySha256,
+                submittedAtIso: waits ? nowUtc.isoMicros : effectiveCreatedIso,
+                erasedAtIso: null,
+              });
             } else {
               // Sparse soft-deleted tombstone (`is_deleted: true` with cleared body/rating).
-              await db.query(
-                `insert into review_revision (
-                   tenant_id, review_id, n, title, body, rating, body_hash, submitted_at, erased_at
-                 )
-                 values ($1, $2, 1, null, null, null, null, $3::timestamptz, $4::timestamptz)`,
-                [tenantId, reviewId, effectiveCreatedIso, effectiveUpdatedIso],
-              );
+              revisions.push({
+                reviewId,
+                n: 1,
+                title: null,
+                body: null,
+                rating: null,
+                bodyHash: null,
+                submittedAtIso: effectiveCreatedIso,
+                erasedAtIso: effectiveUpdatedIso,
+              });
             }
 
-            await db.query(
-              `insert into review_external_ref (tenant_id, review_id, source, source_id)
-               values ($1, $2, $3, $4)
-               on conflict do nothing`,
-              [tenantId, reviewId, item.reviewSource, item.externalId],
-            );
+            queueExternalRef(reviewId, item.reviewSource, item.externalId);
 
-            if (item.subjectKind === "product") {
-              await db.query(
-                `insert into feed_entry (review_id, tenant_id, updated_at)
-                 values ($1, $2, $3::timestamptz)
-                 on conflict (review_id) do nothing`,
-                [reviewId, tenantId, effectiveUpdatedIso],
-              );
+            if (item.subjectKind === "product" && !feedEntries.has(reviewId)) {
+              feedEntries.set(reviewId, effectiveUpdatedIso);
             }
 
             if (item.targetState === "pending" && item.content !== null) {
@@ -570,52 +651,39 @@ export function createCanonicalImportService(
                 findings.length > 0 ? "finish_flagged" : "finish_clean",
               );
               if (scDone.ok && scDone.to !== "not_run" && scDone.to !== "not_applicable") {
-                await db.query(
-                  `insert into screening_result (tenant_id, review_id, revision_n, state, at)
-                   values ($1, $2, 1, $3::screening_state, $4::timestamptz)
-                   on conflict do nothing`,
-                  [tenantId, reviewId, scDone.to, effectiveUpdatedIso],
-                );
-                if (findings.length > 0) {
-                  await db.query(
-                    `insert into screening_flag (tenant_id, review_id, revision_n, check_kind, span, created_at)
-                     select $1, $2, 1, f.check_kind::flag_check, f.span, $5::timestamptz
-                     from unnest($3::text[], $4::text[]) as f(check_kind, span)`,
-                    [
-                      tenantId,
-                      reviewId,
-                      findings.map((f) => f.check),
-                      findings.map((f) => f.span),
-                      effectiveUpdatedIso,
-                    ],
-                  );
+                screeningResults.push({
+                  reviewId,
+                  revisionN: 1,
+                  state: scDone.to,
+                  atIso: effectiveUpdatedIso,
+                });
+                for (const finding of findings) {
+                  screeningFlags.push({
+                    reviewId,
+                    revisionN: 1,
+                    checkKind: finding.check,
+                    span: finding.span,
+                    createdAtIso: effectiveUpdatedIso,
+                  });
                 }
               }
             } else {
-              await db.query(
-                `insert into screening_result (tenant_id, review_id, revision_n, state, at)
-                 values ($1, $2, 1, 'not_applicable'::screening_state, $3::timestamptz)
-                 on conflict do nothing`,
-                [tenantId, reviewId, effectiveUpdatedIso],
-              );
+              screeningResults.push({
+                reviewId,
+                revisionN: 1,
+                state: "not_applicable",
+                atIso: effectiveUpdatedIso,
+              });
             }
 
             if (isPublished) {
-              await db.query(
-                `insert into decision (
-                   tenant_id, review_id, revision_n, scope, action, reason_code, evidence,
-                   actor_kind, actor_id, actor_role, rule, policy_version,
-                   state_before, state_after, reverts_decision_id, command_id, at
-                 )
-                 values (
-                   $1, $2, 1, 'review'::decision_scope, 'publish'::decision_action, null, null,
-                   'import'::decision_actor_kind, null, null, null, null,
-                   'received'::publication_state, 'published'::publication_state, null,
-                   $3, $4::timestamptz
-                 )
-                 on conflict (tenant_id, command_id) do nothing`,
-                [tenantId, reviewId, `canonical-ndjson:${reviewId}:r1`, effectiveCreatedIso],
-              );
+              decisions.push({
+                reviewId,
+                revisionN: 1,
+                stateBefore: "received",
+                commandId: `canonical-ndjson:${reviewId}:r1`,
+                atIso: effectiveCreatedIso,
+              });
             }
 
             accumulateSummaryDelta(
@@ -654,11 +722,37 @@ export function createCanonicalImportService(
 
         // Existing review found: enforce monotonic `source_updated_at` watermark guard.
         const incomingMicros = item.sourceUpdatedAt?.epochMicros ?? null;
-        const keepMark = async () => {
+        const keepMark = () => {
           const mark = item.isDeleted ? "hidden" : item.heldBackAs;
           const offline = existing.state !== "published" && existing.state !== "erased";
           if (mark === null || existing.heldBackAs !== null || !offline) return;
-          if (!dryRun) await holdBack(db, tenantId, existing.id, mark);
+          if (!dryRun) {
+            const createdRow = createdReviews.get(existing.id);
+            if (createdRow) {
+              if (
+                createdRow.heldBackAs === null &&
+                (createdRow.state === "pending" ||
+                  createdRow.state === "rejected" ||
+                  createdRow.state === "unpublished")
+              ) {
+                createdRow.heldBackAs = mark;
+              }
+            } else {
+              const updatedRow = updatedReviews.get(existing.id);
+              if (updatedRow) {
+                if (
+                  updatedRow.heldBackAs === null &&
+                  (updatedRow.state === "pending" ||
+                    updatedRow.state === "rejected" ||
+                    updatedRow.state === "unpublished")
+                ) {
+                  updatedRow.heldBackAs = mark;
+                }
+              } else if (!heldBackOnly.has(existing.id)) {
+                heldBackOnly.set(existing.id, mark);
+              }
+            }
+          }
           existing.heldBackAs = mark;
         };
         if (!shouldApplyCanonicalUpdate(existing, incomingMicros)) {
@@ -668,7 +762,7 @@ export function createCanonicalImportService(
             incomingMicros !== null &&
             (existing.sourceUpdatedAtMicros === null ||
               incomingMicros > existing.sourceUpdatedAtMicros);
-          if (isNews) await keepMark();
+          if (isNews) keepMark();
           skippedStale += 1;
           continue;
         }
@@ -676,7 +770,7 @@ export function createCanonicalImportService(
         // A person's decision here outweighs what the source says. What a person took offline stays
         // so, even if the source deletes it and brings it back. The mark is for an undo here.
         if (existing.decidedHere && existing.state !== "published") {
-          await keepMark();
+          keepMark();
           skippedDecided += 1;
           continue;
         }
@@ -749,83 +843,70 @@ export function createCanonicalImportService(
             : null;
 
           if (newRevision && item.content !== null && item.bodySha256 !== null) {
-            await db.query(
-              `insert into review_revision (
-                 tenant_id, review_id, n, title, body, rating, body_hash, submitted_at, erased_at
-               )
-               values ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, null)`,
-              [
-                tenantId,
-                existing.id,
-                nextRevision,
-                item.content.title,
-                item.content.body,
-                item.content.rating,
-                item.bodySha256,
-                textWaits ? nowUtc.isoMicros : effectiveUpdatedIso,
-              ],
-            );
+            revisions.push({
+              reviewId: existing.id,
+              n: nextRevision,
+              title: item.content.title,
+              body: item.content.body,
+              rating: item.content.rating,
+              bodyHash: item.bodySha256,
+              submittedAtIso: textWaits ? nowUtc.isoMicros : effectiveUpdatedIso,
+              erasedAtIso: null,
+            });
           }
 
-          await db.query(
-            `update review
-             set subject_kind = $3::subject_kind,
-                 product_id = $4,
-                 author_display_name = $5,
-                 author_email_hmac = coalesce($6, author_email_hmac),
-                 author_email_key_id = coalesce($7, author_email_key_id),
-                 app_verification_status = $8::verification_status,
-                 verification_method = $9::verification_method,
-                 verified_at = $10::timestamptz,
-                 state = $11::publication_state,
-                 current_revision = $12,
-                 published_revision = $13::int,
-                 published_rating = $14::smallint,
-                 edited_at = case when $15::boolean then $17::timestamptz else edited_at end,
-                 published_at = $16::timestamptz,
-                 updated_at = $17::timestamptz,
-                 source_updated_at = $18::timestamptz,
-                 source_deleted_at = $19::timestamptz,
-                 held_back_as = $20
-             where tenant_id = $1 and id = $2`,
-            [
-              tenantId,
-              existing.id,
-              nextSubjectKind,
-              nextProductId,
-              item.authorDisplayName,
-              hashedEmail?.hmac ?? null,
-              hashedEmail?.keyId ?? null,
-              item.verifiedBuyer ? "verified_buyer" : "unverified",
-              item.verifiedBuyer ? "order_match" : "none",
-              nextVerifiedAtIso,
-              nextState,
-              nextRevision,
-              nextPublishedRevision,
-              nextPublishedRating,
-              contentChanged,
-              nextPublishedAtIso,
-              effectiveUpdatedIso,
-              item.sourceUpdatedAt!.isoMicros,
-              nextSourceDeletedAtIso,
-              nextHeldBackAs,
-            ],
-          );
+          const createdRow = createdReviews.get(existing.id);
+          if (createdRow) {
+            createdRow.subjectKind = nextSubjectKind;
+            createdRow.productId = nextProductId;
+            createdRow.authorDisplayName = item.authorDisplayName;
+            if (hashedEmail?.hmac !== undefined) createdRow.authorEmailHmac = hashedEmail.hmac;
+            if (hashedEmail?.keyId !== undefined) createdRow.authorEmailKeyId = hashedEmail.keyId;
+            createdRow.verificationStatus = item.verifiedBuyer ? "verified_buyer" : "unverified";
+            createdRow.verificationMethod = item.verifiedBuyer ? "order_match" : "none";
+            createdRow.verifiedAtIso = nextVerifiedAtIso;
+            createdRow.state = nextState;
+            createdRow.currentRevision = nextRevision;
+            createdRow.publishedRevision = nextPublishedRevision;
+            createdRow.publishedRating = nextPublishedRating;
+            if (contentChanged) createdRow.editedAtIso = effectiveUpdatedIso;
+            createdRow.publishedAtIso = nextPublishedAtIso;
+            createdRow.updatedAtIso = effectiveUpdatedIso;
+            createdRow.sourceUpdatedAtIso = item.sourceUpdatedAt!.isoMicros;
+            createdRow.sourceDeletedAtIso = nextSourceDeletedAtIso;
+            createdRow.heldBackAs = nextHeldBackAs;
+          } else {
+            const prevUpdated = updatedReviews.get(existing.id);
+            updatedReviews.set(existing.id, {
+              id: existing.id,
+              subjectKind: nextSubjectKind,
+              productId: nextProductId,
+              authorDisplayName: item.authorDisplayName,
+              authorEmailHmac: hashedEmail?.hmac ?? prevUpdated?.authorEmailHmac ?? null,
+              authorEmailKeyId: hashedEmail?.keyId ?? prevUpdated?.authorEmailKeyId ?? null,
+              verificationStatus: item.verifiedBuyer ? "verified_buyer" : "unverified",
+              verificationMethod: item.verifiedBuyer ? "order_match" : "none",
+              verifiedAtIso: nextVerifiedAtIso,
+              state: nextState,
+              currentRevision: nextRevision,
+              publishedRevision: nextPublishedRevision,
+              publishedRating: nextPublishedRating,
+              editedAtIso: contentChanged
+                ? effectiveUpdatedIso
+                : (prevUpdated?.editedAtIso ?? null),
+              publishedAtIso: nextPublishedAtIso,
+              updatedAtIso: effectiveUpdatedIso,
+              sourceUpdatedAtIso: item.sourceUpdatedAt!.isoMicros,
+              sourceDeletedAtIso: nextSourceDeletedAtIso,
+              heldBackAs: nextHeldBackAs,
+            });
+            heldBackOnly.delete(existing.id);
+          }
 
-          await db.query(
-            `insert into review_external_ref (tenant_id, review_id, source, source_id)
-             values ($1, $2, $3, $4)
-             on conflict do nothing`,
-            [tenantId, existing.id, item.reviewSource, item.externalId],
-          );
+          queueExternalRef(existing.id, item.reviewSource, item.externalId);
 
-          if (nextSubjectKind === "product") {
-            await db.query(
-              `insert into feed_entry (review_id, tenant_id, updated_at)
-               values ($1, $2, $3::timestamptz)
-               on conflict (review_id) do nothing`,
-              [existing.id, tenantId, effectiveUpdatedIso],
-            );
+          if (nextSubjectKind === "product" && !feedEntries.has(existing.id)) {
+            feedEntries.set(existing.id, effectiveUpdatedIso);
           }
 
           if (newRevision) {
@@ -846,61 +927,40 @@ export function createCanonicalImportService(
                 findings.length > 0 ? "finish_flagged" : "finish_clean",
               );
               if (scDone.ok && scDone.to !== "not_run" && scDone.to !== "not_applicable") {
-                await db.query(
-                  `insert into screening_result (tenant_id, review_id, revision_n, state, at)
-                   values ($1, $2, $3, $4::screening_state, $5::timestamptz)
-                   on conflict do nothing`,
-                  [tenantId, existing.id, nextRevision, scDone.to, effectiveUpdatedIso],
-                );
-                if (findings.length > 0) {
-                  await db.query(
-                    `insert into screening_flag (tenant_id, review_id, revision_n, check_kind, span, created_at)
-                     select $1, $2, $3, f.check_kind::flag_check, f.span, $6::timestamptz
-                     from unnest($4::text[], $5::text[]) as f(check_kind, span)`,
-                    [
-                      tenantId,
-                      existing.id,
-                      nextRevision,
-                      findings.map((f) => f.check),
-                      findings.map((f) => f.span),
-                      effectiveUpdatedIso,
-                    ],
-                  );
+                screeningResults.push({
+                  reviewId: existing.id,
+                  revisionN: nextRevision,
+                  state: scDone.to,
+                  atIso: effectiveUpdatedIso,
+                });
+                for (const finding of findings) {
+                  screeningFlags.push({
+                    reviewId: existing.id,
+                    revisionN: nextRevision,
+                    checkKind: finding.check,
+                    span: finding.span,
+                    createdAtIso: effectiveUpdatedIso,
+                  });
                 }
               }
             } else {
-              await db.query(
-                `insert into screening_result (tenant_id, review_id, revision_n, state, at)
-                 values ($1, $2, $3, 'not_applicable'::screening_state, $4::timestamptz)
-                 on conflict do nothing`,
-                [tenantId, existing.id, nextRevision, effectiveUpdatedIso],
-              );
+              screeningResults.push({
+                reviewId: existing.id,
+                revisionN: nextRevision,
+                state: "not_applicable",
+                atIso: effectiveUpdatedIso,
+              });
             }
           }
 
           if (goesLive && (!prevPublished || contentChanged)) {
-            await db.query(
-              `insert into decision (
-                 tenant_id, review_id, revision_n, scope, action, reason_code, evidence,
-                 actor_kind, actor_id, actor_role, rule, policy_version,
-                 state_before, state_after, reverts_decision_id, command_id, at
-               )
-               values (
-                 $1, $2, $3, 'review'::decision_scope, 'publish'::decision_action, null, null,
-                 'import'::decision_actor_kind, null, null, null, null,
-                 $4::publication_state, 'published'::publication_state, null,
-                 $5, $6::timestamptz
-               )
-               on conflict (tenant_id, command_id) do nothing`,
-              [
-                tenantId,
-                existing.id,
-                nextRevision,
-                existing.state,
-                `canonical-ndjson:${existing.id}:r${nextRevision}:${incomingMicros!.toString()}`,
-                effectiveUpdatedIso,
-              ],
-            );
+            decisions.push({
+              reviewId: existing.id,
+              revisionN: nextRevision,
+              stateBefore: existing.state,
+              commandId: `canonical-ndjson:${existing.id}:r${nextRevision}:${incomingMicros!.toString()}`,
+              atIso: effectiveUpdatedIso,
+            });
           }
 
           accumulateSummaryDelta(
@@ -936,6 +996,292 @@ export function createCanonicalImportService(
         byImportKey.set(item.importKey, existing);
         byExternalId.set(item.externalId, existing);
         updated += 1;
+      }
+
+      if (!dryRun) {
+        if (createdReviews.size > 0) {
+          const rows = [...createdReviews.values()];
+          await db.query(
+            `insert into review (
+               id, tenant_id, subject_kind, product_id, variant_id, author_customer_id,
+               author_display_name, author_email_hmac, author_email_key_id, order_id, line_item_id,
+               language, source, collection_method, app_verification_status, verification_method,
+               verified_at, incentive, affiliation, state, current_revision, published_revision,
+               published_rating, submitted_at, edited_at, published_at, import_key, created_at,
+               updated_at, source_updated_at, source_deleted_at, held_back_as
+             )
+             select
+               u.id, $1::uuid, u.subject_kind::subject_kind, u.product_id, null, null,
+               u.author_display_name, u.author_email_hmac, u.author_email_key_id, null, null,
+               null, u.source::review_source, 'unsolicited'::collection_method,
+               u.verification_status::verification_status, u.verification_method::verification_method,
+               u.verified_at, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
+               u.state::publication_state, u.current_revision, u.published_revision,
+               u.published_rating, u.submitted_at, u.edited_at, u.published_at, u.import_key,
+               u.created_at, u.updated_at, u.source_updated_at, u.source_deleted_at, u.held_back_as
+             from unnest(
+               $2::uuid[],
+               $3::text[],
+               $4::text[],
+               $5::text[],
+               $6::text[],
+               $7::text[],
+               $8::text[],
+               $9::text[],
+               $10::text[],
+               $11::timestamptz[],
+               $12::text[],
+               $13::int[],
+               $14::int[],
+               $15::smallint[],
+               $16::timestamptz[],
+               $17::timestamptz[],
+               $18::timestamptz[],
+               $19::text[],
+               $20::timestamptz[],
+               $21::timestamptz[],
+               $22::timestamptz[],
+               $23::timestamptz[],
+               $24::text[]
+             ) as u(
+               id, subject_kind, product_id, author_display_name, author_email_hmac,
+               author_email_key_id, source, verification_status, verification_method, verified_at,
+               state, current_revision, published_revision, published_rating, submitted_at,
+               edited_at, published_at, import_key, created_at, updated_at, source_updated_at,
+               source_deleted_at, held_back_as
+             )`,
+            [
+              tenantId,
+              rows.map((r) => r.id),
+              rows.map((r) => r.subjectKind),
+              rows.map((r) => r.productId),
+              rows.map((r) => r.authorDisplayName),
+              rows.map((r) => r.authorEmailHmac),
+              rows.map((r) => r.authorEmailKeyId),
+              rows.map((r) => r.source),
+              rows.map((r) => r.verificationStatus),
+              rows.map((r) => r.verificationMethod),
+              rows.map((r) => r.verifiedAtIso),
+              rows.map((r) => r.state),
+              rows.map((r) => r.currentRevision),
+              rows.map((r) => r.publishedRevision),
+              rows.map((r) => r.publishedRating),
+              rows.map((r) => r.submittedAtIso),
+              rows.map((r) => r.editedAtIso),
+              rows.map((r) => r.publishedAtIso),
+              rows.map((r) => r.importKey),
+              rows.map((r) => r.createdAtIso),
+              rows.map((r) => r.updatedAtIso),
+              rows.map((r) => r.sourceUpdatedAtIso),
+              rows.map((r) => r.sourceDeletedAtIso),
+              rows.map((r) => r.heldBackAs),
+            ],
+          );
+        }
+
+        if (updatedReviews.size > 0) {
+          const rows = [...updatedReviews.values()].toSorted((a, b) =>
+            a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+          );
+          await db.query(
+            `update review r
+             set subject_kind = u.subject_kind::subject_kind,
+                 product_id = u.product_id,
+                 author_display_name = u.author_display_name,
+                 author_email_hmac = coalesce(u.author_email_hmac, r.author_email_hmac),
+                 author_email_key_id = coalesce(u.author_email_key_id, r.author_email_key_id),
+                 app_verification_status = u.verification_status::verification_status,
+                 verification_method = u.verification_method::verification_method,
+                 verified_at = u.verified_at,
+                 state = u.state::publication_state,
+                 current_revision = u.current_revision,
+                 published_revision = u.published_revision,
+                 published_rating = u.published_rating,
+                 edited_at = coalesce(u.edited_at, r.edited_at),
+                 published_at = u.published_at,
+                 updated_at = u.updated_at,
+                 source_updated_at = u.source_updated_at,
+                 source_deleted_at = u.source_deleted_at,
+                 held_back_as = u.held_back_as
+             from unnest(
+               $2::uuid[],
+               $3::text[],
+               $4::text[],
+               $5::text[],
+               $6::text[],
+               $7::text[],
+               $8::text[],
+               $9::text[],
+               $10::timestamptz[],
+               $11::text[],
+               $12::int[],
+               $13::int[],
+               $14::smallint[],
+               $15::timestamptz[],
+               $16::timestamptz[],
+               $17::timestamptz[],
+               $18::timestamptz[],
+               $19::timestamptz[],
+               $20::text[]
+             ) as u(
+               id, subject_kind, product_id, author_display_name, author_email_hmac,
+               author_email_key_id, verification_status, verification_method, verified_at, state,
+               current_revision, published_revision, published_rating, edited_at, published_at,
+               updated_at, source_updated_at, source_deleted_at, held_back_as
+             )
+             where r.tenant_id = $1 and r.id = u.id`,
+            [
+              tenantId,
+              rows.map((r) => r.id),
+              rows.map((r) => r.subjectKind),
+              rows.map((r) => r.productId),
+              rows.map((r) => r.authorDisplayName),
+              rows.map((r) => r.authorEmailHmac),
+              rows.map((r) => r.authorEmailKeyId),
+              rows.map((r) => r.verificationStatus),
+              rows.map((r) => r.verificationMethod),
+              rows.map((r) => r.verifiedAtIso),
+              rows.map((r) => r.state),
+              rows.map((r) => r.currentRevision),
+              rows.map((r) => r.publishedRevision),
+              rows.map((r) => r.publishedRating),
+              rows.map((r) => r.editedAtIso),
+              rows.map((r) => r.publishedAtIso),
+              rows.map((r) => r.updatedAtIso),
+              rows.map((r) => r.sourceUpdatedAtIso),
+              rows.map((r) => r.sourceDeletedAtIso),
+              rows.map((r) => r.heldBackAs),
+            ],
+          );
+        }
+
+        if (heldBackOnly.size > 0) {
+          await holdBackMany(
+            db,
+            tenantId,
+            [...heldBackOnly.entries()].map(([reviewId, as]) => ({ reviewId, as })),
+          );
+        }
+
+        if (revisions.length > 0) {
+          await db.query(
+            `insert into review_revision (
+               tenant_id, review_id, n, title, body, rating, body_hash, submitted_at, erased_at
+             )
+             select
+               $1::uuid, u.review_id, u.n, u.title, u.body, u.rating, u.body_hash, u.submitted_at,
+               u.erased_at
+             from unnest(
+               $2::uuid[],
+               $3::int[],
+               $4::text[],
+               $5::text[],
+               $6::smallint[],
+               $7::text[],
+               $8::timestamptz[],
+               $9::timestamptz[]
+             ) as u(review_id, n, title, body, rating, body_hash, submitted_at, erased_at)`,
+            [
+              tenantId,
+              revisions.map((r) => r.reviewId),
+              revisions.map((r) => r.n),
+              revisions.map((r) => r.title),
+              revisions.map((r) => r.body),
+              revisions.map((r) => r.rating),
+              revisions.map((r) => r.bodyHash),
+              revisions.map((r) => r.submittedAtIso),
+              revisions.map((r) => r.erasedAtIso),
+            ],
+          );
+        }
+
+        if (externalRefs.length > 0) {
+          await db.query(
+            `insert into review_external_ref (tenant_id, review_id, source, source_id)
+             select $1::uuid, u.review_id, u.source, u.source_id
+             from unnest($2::uuid[], $3::text[], $4::text[]) as u(review_id, source, source_id)
+             on conflict do nothing`,
+            [
+              tenantId,
+              externalRefs.map((r) => r.reviewId),
+              externalRefs.map((r) => r.source),
+              externalRefs.map((r) => r.sourceId),
+            ],
+          );
+        }
+
+        if (feedEntries.size > 0) {
+          const entries = [...feedEntries.entries()];
+          await db.query(
+            `insert into feed_entry (review_id, tenant_id, updated_at)
+             select u.review_id, $1::uuid, u.updated_at
+             from unnest($2::uuid[], $3::timestamptz[]) as u(review_id, updated_at)
+             on conflict (review_id) do nothing`,
+            [tenantId, entries.map(([reviewId]) => reviewId), entries.map(([, atIso]) => atIso)],
+          );
+        }
+
+        if (screeningResults.length > 0) {
+          await db.query(
+            `insert into screening_result (tenant_id, review_id, revision_n, state, at)
+             select $1::uuid, u.review_id, u.revision_n, u.state::screening_state, u.at
+             from unnest($2::uuid[], $3::int[], $4::text[], $5::timestamptz[])
+               as u(review_id, revision_n, state, at)
+             on conflict do nothing`,
+            [
+              tenantId,
+              screeningResults.map((r) => r.reviewId),
+              screeningResults.map((r) => r.revisionN),
+              screeningResults.map((r) => r.state),
+              screeningResults.map((r) => r.atIso),
+            ],
+          );
+        }
+
+        if (screeningFlags.length > 0) {
+          await db.query(
+            `insert into screening_flag (tenant_id, review_id, revision_n, check_kind, span, created_at)
+             select $1::uuid, u.review_id, u.revision_n, u.check_kind::flag_check, u.span, u.created_at
+             from unnest($2::uuid[], $3::int[], $4::text[], $5::text[], $6::timestamptz[])
+               with ordinality as u(review_id, revision_n, check_kind, span, created_at, ord)
+             order by u.ord`,
+            [
+              tenantId,
+              screeningFlags.map((f) => f.reviewId),
+              screeningFlags.map((f) => f.revisionN),
+              screeningFlags.map((f) => f.checkKind),
+              screeningFlags.map((f) => f.span),
+              screeningFlags.map((f) => f.createdAtIso),
+            ],
+          );
+        }
+
+        if (decisions.length > 0) {
+          await db.query(
+            `insert into decision (
+               tenant_id, review_id, revision_n, scope, action, reason_code, evidence,
+               actor_kind, actor_id, actor_role, rule, policy_version,
+               state_before, state_after, reverts_decision_id, command_id, at
+             )
+             select
+               $1::uuid, u.review_id, u.revision_n, 'review'::decision_scope,
+               'publish'::decision_action, null, null, 'import'::decision_actor_kind,
+               null, null, null, null, u.state_before::publication_state,
+               'published'::publication_state, null, u.command_id, u.at
+             from unnest($2::uuid[], $3::int[], $4::text[], $5::text[], $6::timestamptz[])
+               with ordinality as u(review_id, revision_n, state_before, command_id, at, ord)
+             order by u.ord
+             on conflict (tenant_id, command_id) do nothing`,
+            [
+              tenantId,
+              decisions.map((d) => d.reviewId),
+              decisions.map((d) => d.revisionN),
+              decisions.map((d) => d.stateBefore),
+              decisions.map((d) => d.commandId),
+              decisions.map((d) => d.atIso),
+            ],
+          );
+        }
       }
 
       if (!dryRun && summaryDelta.changed) {

@@ -35,6 +35,7 @@ import {
   prepareOutboundPayload,
   signOutboundWebhookPayload,
   validateOutboundWebhookInput,
+  type OutboundWebhookTopic,
 } from "../domain/outbound-webhooks.ts";
 import { redactUrlQuery, validateHttpsMediaUrl } from "../domain/ssrf.ts";
 import { isUuid } from "../domain/uuid.ts";
@@ -269,6 +270,60 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
     );
   }
 
+  async function enqueueEventsInTx(
+    db: Db,
+    tenantId: string,
+    events: readonly EnqueueEventInput[],
+  ): Promise<number> {
+    if (events.length === 0) return 0;
+    const prepared: {
+      readonly eventId: string;
+      readonly topic: OutboundWebhookTopic;
+      readonly payload: Record<string, unknown>;
+      readonly reviewId: string | null;
+    }[] = [];
+    for (const event of events) {
+      if (!isValidEventId(event.eventId)) throw new ReviewError("invalid_command");
+      if (!isOutboundWebhookTopic(event.topic)) throw new ReviewError("invalid_command");
+      const shaped = prepareOutboundPayload(event.topic, event.payload);
+      if (!shaped.ok) throw new ReviewError("invalid_content", { reason: shaped.error });
+      const reviewId =
+        typeof shaped.value.reviewId === "string" && isUuid(shaped.value.reviewId)
+          ? shaped.value.reviewId
+          : null;
+      prepared.push({
+        eventId: event.eventId,
+        topic: event.topic,
+        payload: shaped.value,
+        reviewId,
+      });
+    }
+    const tenant = await lockTenantStateWithGeneration(db, tenantId);
+    if (!tenant) throw new ReviewError("not_found");
+    if (tenant.state !== "active") {
+      throw new ReviewError("illegal_transition", { reason: "tenant_inactive" });
+    }
+    if (!hasCapability(await entitlementsIn(db, tenantId), "outboundWebhooks")) return 0;
+    const reviewIds = prepared
+      .map((event) => event.reviewId)
+      .filter((id): id is string => id !== null);
+    const liveReviewIds =
+      reviewIds.length > 0
+        ? await store.lockReviewsForEvents(db, tenantId, reviewIds)
+        : new Set<string>();
+    const liveEvents = prepared.filter(
+      (event) => event.reviewId === null || liveReviewIds.has(event.reviewId),
+    );
+    if (liveEvents.length === 0) return 0;
+    return store.enqueueDeliveriesBatch(
+      db,
+      tenantId,
+      liveEvents,
+      tenant.lifecycleGeneration,
+      clock.now(),
+    );
+  }
+
   return {
     async listEndpoints(tenantId: string, actor: Actor) {
       person(actor);
@@ -361,6 +416,12 @@ export function createOutboundWebhookService(deps: OutboundWebhookServiceDeps) {
      * the caller's own writes and no second connection is checked out.
      */
     enqueueEventInTx,
+
+    /**
+     * Batch version of `enqueueEventInTx`: checks tenant state and entitlements once, share-locks
+     * all referenced reviews in ascending ID order, and fans all eligible events out in one query.
+     */
+    enqueueEventsInTx,
 
     async dispatchDueDeliveries(
       tenantId: string,
