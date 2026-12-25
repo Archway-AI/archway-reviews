@@ -195,6 +195,8 @@ import {
   insertTenant,
   lockTenant,
   lockTenantLifecycle,
+  lockTenantRedactionGateExclusive,
+  lockTenantRedactionGateShared,
   lockTenantState,
   readPolicyVersion,
   tenantExists,
@@ -1121,6 +1123,7 @@ async function lockForErasure(
   ) {
     throw new TenantNotRedactingError();
   }
+  await lockTenantRedactionGateExclusive(db, tenantId);
   return lockOrThrow(db, tenantId, reviewId);
 }
 
@@ -1601,6 +1604,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       }
       return ttx(tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
         await options.assertInTx?.(db);
         const now = clock.now();
         const email = input.author?.email
@@ -1678,6 +1682,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       const content = parseContent(rawContent);
       return ttx(tenantId, async (db) => {
         await assertTenantActive(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
         await options.assertInTx?.(db);
         const review = await lockOrThrow(db, tenantId, reviewId);
         const step = publicationTransition(review.state, "submit_revision", "reviewer");

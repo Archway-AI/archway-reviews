@@ -73,7 +73,13 @@ import {
   type OrderLineItemMeta,
   type RequestEngagement,
 } from "../store/requests.ts";
-import { assertTenantActive, lockTenantLifecycle, lockTenantState } from "../store/tenants.ts";
+import {
+  assertTenantActive,
+  lockTenantLifecycle,
+  lockTenantRedactionGateExclusive,
+  lockTenantRedactionGateShared,
+  lockTenantState,
+} from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sender-stores.ts";
 import { createShadowSinkMailProvider } from "./shadow-fence.ts";
@@ -505,8 +511,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendAt = new Date(now.getTime() + delayDays * DAY_MS);
 
     const scheduled = await withTenantTransaction(pool, tenantId, async (db) => {
-      // Tenant row first: an uninstall or shop/redact locks it before the order and request rows.
+      // Tenant row first (Level 0), then shared redaction gate (Level 0.5).
       if ((await lockTenantLifecycle(db, tenantId)) !== "active") return null;
+      await lockTenantRedactionGateShared(db, tenantId);
       const order = await readRequestOrder(db, tenantId, orderId);
       if (!order) return null;
 
@@ -588,8 +595,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const entitlements =
         step === "first" && getEntitlements ? await getEntitlements(tenantId) : undefined;
       return withTenantTransaction(pool, tenantId, async (db) => {
-        // Tenant row first: an uninstall or shop/redact locks it before the order and request rows.
+        // Tenant row first (Level 0), then shared redaction gate (Level 0.5).
         const lifecycle = await lockTenantLifecycle(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
         const req = await findRequestById(db, tenantId, requestId);
         if (!req || (req.state !== "scheduled" && req.state !== "waiting_for_trigger")) {
           return { action: "skip" as const };
@@ -715,8 +723,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           return { ok: false as const, reason: "paused" as RequestExitReason };
         }
         const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
-          // Tenant row first: an uninstall or shop/redact locks it before the order and request rows.
+          // Tenant row first (Level 0), then shared redaction gate (Level 0.5).
           if ((await lockTenantLifecycle(db, tenantId)) !== "active") return "paused" as const;
+          await lockTenantRedactionGateShared(db, tenantId);
           const firstReq = await findRequestByOrderStep(db, tenantId, orderId, "first");
           const order = await readRequestOrder(db, tenantId, orderId);
           // A delayed order update can restore stale consent after a customer-keyed opt-out.
@@ -869,9 +878,10 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     const reminderToSchedule = await ctx.step("record_send_result", async () => {
       return withTenantTransaction(pool, tenantId, async (db) => {
-        // Tenant row first: an uninstall or shop/redact locks it before these request rows.
+        // Tenant row first (Level 0), then shared redaction gate (Level 0.5).
         const state = await lockTenantState(db, tenantId);
         if (!state || state === "redacting") return null;
+        await lockTenantRedactionGateShared(db, tenantId);
         if (!sendOutcome.ok && step === "first") {
           await releaseRequestSendClaim(db, tenantId, requestId);
         }
@@ -1389,48 +1399,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
       await withTenantTransaction(pool, tenantId, async (db) => {
         // Strict global lock DAG:
-        // Level 0: tenant (FOR SHARE)
-        // Level 1: lockCustomerConsent (when input.customerId is present)
-        // Level 2: review_request_order (FOR UPDATE) + upsert
-        // Level 3: request (FOR UPDATE / cancel when failing closed)
-        // Level 4-5 (TERMINAL): advisory(:customer_redact_job:) -> customer_redaction_job (FOR UPDATE)
+        // Level 0:   tenant (FOR SHARE via assertTenantActive)
+        // Level 0.5: tenant_redaction_gate (SHARED — 100% concurrent across normal writers;
+        //            blocks all EXCLUSIVE redaction transactions until this write commits)
+        // Level 1:   lockCustomerConsent (when input.customerId is present)
+        // Level 2:   review_request_order(order_id) (FOR UPDATE) + upsert
+        // Level 3:   request(order_id) (when failing closed for delivery on preserved identity)
+        // Level 4-5: advisory(:customer_redact_job:) (customer_id ASC) -> customer_redaction_job
         await assertTenantActive(db, tenantId);
-
-        const queryMatchingOpenJobs = async (
-          customerIdMatch: string | null,
-          hmacMatches: readonly string[],
-        ) => {
-          const { rows } = await db.query<{ id: string; customerId: string | null }>(
-            `select id, customer_id as "customerId"
-             from customer_redaction_job
-             where tenant_id = $1
-               and completed_at is null
-               and (
-                 ($2::text is not null and customer_id = $2)
-                 or $3 = any(order_ids)
-                 or (
-                   cardinality($4::text[]) > 0
-                   and jsonb_typeof(email_hmacs) = 'array'
-                   and exists (
-                     select 1
-                     from jsonb_array_elements(email_hmacs) as elem
-                     where elem->>'hmac' = any($4::text[])
-                   )
-                 )
-               )
-             order by customer_id nulls last, id asc`,
-            [tenantId, customerIdMatch, input.orderId, [...hmacMatches]],
-          );
-          return rows;
-        };
-
-        // Pre-upsert non-locking snapshot (zero locks): guarantees we detect any open redaction
-        // job that closes via `completeCustomerRedactionJob` right between `upsertRequestOrder`
-        // and our terminal Level 4-5 merge!
-        const openJobsBefore = await queryMatchingOpenJobs(
-          input.customerId ?? null,
-          hashed ? [hashed.hmac] : [],
-        );
+        await lockTenantRedactionGateShared(db, tenantId);
 
         const existing = await lockExistingRequestOrderForUpsert(
           db,
@@ -1485,7 +1462,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           now,
           preserveExistingEmail,
         });
-        let preLockedOpenRequestIds: string[] = [];
         if (preserveExistingEmail) {
           // Fail closed for any already-open review request on this order too.
           await db.query(
@@ -1494,25 +1470,13 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                and state in ('waiting_for_trigger', 'scheduled')`,
             [tenantId, input.orderId],
           );
-        } else if (existing) {
-          // Level 3 pre-lock (strictly BEFORE Level 4-5) so any post-L5 in-place scrub fallback
-          // never acquires a new `request` row lock after holding Level 4-5.
-          const { rows: openReqs } = await db.query<{ id: string }>(
-            `select id from request
-             where tenant_id = $1 and order_id = $2
-               and state in ('waiting_for_trigger', 'scheduled')
-             order by id asc
-             for update`,
-            [tenantId, input.orderId],
-          );
-          preLockedOpenRequestIds = openReqs.map((r) => r.id);
         }
 
-        // Terminal leaf (Level 4-5, AFTER all review_request_order/request writes): if any open
-        // `customer_redaction_job` targets this customer, order, or email HMAC (including a late
-        // guest order whose `order_id` or email was already listed in the open job!), atomically
-        // merge prior + incoming identities AND always bump `revision` (`forceBumpRevision: true`)
-        // so an in-flight `completeCustomerRedactionJob` CAS fails and loops to scrub the new row.
+        // Terminal leaf (Level 4-5): while we hold SHARED on `tenant_redaction_gate`, no
+        // `completeCustomerRedactionJob` (EXCLUSIVE) can close an open job mid-transaction.
+        // Every matching open job is therefore guaranteed open, so every prior + newly discovered
+        // email/HMAC (including a listed guest order carrying a brand-new email) is durably
+        // merged into `customer_redaction_job` and `revision` is unconditionally bumped.
         const matchHmacs = [
           ...new Set(
             [existing?.emailHmac, hashed?.hmac].filter(
@@ -1520,15 +1484,27 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             ),
           ),
         ];
-        const openJobsAfter = await queryMatchingOpenJobs(effectiveCustomerId, matchHmacs);
-        const jobsById = new Map<string, { id: string; customerId: string | null }>();
-        for (const job of openJobsBefore) jobsById.set(job.id, job);
-        for (const job of openJobsAfter) jobsById.set(job.id, job);
-        const openJobs = [...jobsById.values()].sort((a, b) => {
-          const ac = a.customerId ?? "\uffff";
-          const bc = b.customerId ?? "\uffff";
-          return ac < bc ? -1 : ac > bc ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-        });
+        const { rows: openJobs } = await db.query<{ id: string; customerId: string | null }>(
+          `select id, customer_id as "customerId"
+           from customer_redaction_job
+           where tenant_id = $1
+             and completed_at is null
+             and (
+               ($2::text is not null and customer_id = $2)
+               or $3 = any(order_ids)
+               or (
+                 cardinality($4::text[]) > 0
+                 and jsonb_typeof(email_hmacs) = 'array'
+                 and exists (
+                   select 1
+                   from jsonb_array_elements(email_hmacs) as elem
+                   where elem->>'hmac' = any($4::text[])
+                 )
+               )
+             )
+           order by customer_id nulls last, id asc`,
+          [tenantId, effectiveCustomerId, input.orderId, matchHmacs],
+        );
 
         if (openJobs.length > 0) {
           const jobEmails: string[] = [];
@@ -1568,9 +1544,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               [tenantId, advisoryCustomerId],
             );
           }
-          let anyMatchedJobClosed = false;
           for (const openJob of openJobs) {
-            const merged = await mergeCustomerRedactionJobInTx(
+            await mergeCustomerRedactionJobInTx(
               db,
               tenantId,
               openJob.id,
@@ -1582,42 +1557,6 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               },
               now,
             );
-            if (!merged) anyMatchedJobClosed = true;
-          }
-
-          // If a matched open redaction job completed right between our snapshot and acquiring
-          // Level 4-5, scrub & revoke this order row in-place right now (ZERO new locks acquired:
-          // we already hold the Level 2 exclusive lock on `review_request_order(tenant_id, order_id)`
-          // and Level 3 exclusive locks on `preLockedOpenRequestIds`).
-          if (anyMatchedJobClosed && !preserveExistingEmail) {
-            await db.query(
-              `update review_request_order
-               set customer_id = null,
-                   email_hmac = null,
-                   email_key_id = null,
-                   recipient_email_enc = null,
-                   recipient_email_enc_key_id = null,
-                   recipient_phone_enc = null,
-                   recipient_phone_enc_key_id = null,
-                   has_sms_consent = false,
-                   author_display_name = null,
-                   has_marketing_consent = false,
-                   revoked_at = coalesce(revoked_at, $2),
-                   updated_at = $2
-               where tenant_id = $1 and order_id = $3`,
-              [tenantId, now, input.orderId],
-            );
-            if (preLockedOpenRequestIds.length > 0) {
-              await db.query(
-                `update request
-                 set state = 'not_requested',
-                     exit_reason = 'suppressed',
-                     email_hmac = null,
-                     email_key_id = null
-                 where tenant_id = $1 and id = any($2::uuid[])`,
-                [tenantId, preLockedOpenRequestIds],
-              );
-            }
           }
         }
       });
@@ -1632,6 +1571,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     async handleOrderCancelled(tenantId, orderId) {
       const now = clock.now();
       await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
         await markOrderTimestamp(db, tenantId, orderId, "cancelled_at", now);
         // A cancelled order is never texted, so its phone is not kept.
         await clearOrderPhone(db, tenantId, orderId);
@@ -1657,6 +1598,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await withTenantTransaction(pool, tenantId, async (db) => {
         const state = await lockTenantState(db, tenantId);
         if (state !== "active" && !(state === "uninstalled" && !subscribed)) return;
+        await lockTenantRedactionGateShared(db, tenantId);
         await applyCustomerConsentUpdate(db, tenantId, customerId, subscribed, now, consentAt);
       });
     },
@@ -1666,6 +1608,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       await withTenantTransaction(pool, tenantId, async (db) => {
         const state = await lockTenantState(db, tenantId);
         if (state !== "active" && state !== "uninstalled") return;
+        await lockTenantRedactionGateShared(db, tenantId);
         await withdrawCustomerSmsConsent(db, tenantId, customerId, now);
       });
     },
@@ -1673,6 +1616,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     async recoverRedactionTargets(tenantId, customerId, orderIds = []) {
       const now = clock.now();
       const { rows, requestHmacs } = await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
         const orderRows = await revokeRequestOrdersForRedaction(
           db,
           tenantId,
@@ -1736,14 +1681,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const now = clock.now();
       return withTenantTransaction(pool, tenantId, async (db) => {
         // Strict global lock DAG:
-        // Level 0: tenant (FOR SHARE)
+        // Level 0:   tenant (FOR SHARE)
+        // Level 0.5: tenant_redaction_gate (EXCLUSIVE — serializes against concurrent writers and
+        //            other redactions so no uncommitted guest order is invisible and no multi-pass
+        //            capture can cycle against another redaction)
         // Level 1-3: lockCustomerConsent -> review_request_order (FOR UPDATE, order_id ASC) ->
         //            revoke collection links + capture orders/requests + read unscrubbed reviews
-        // Level 4-5 (TERMINAL): advisory(:customer_redact_job:) -> customer_redaction_job (FOR UPDATE)
-        // Establishing the durable open job in the SAME transaction as initial target recovery
-        // eliminates any pre-job-open window where concurrent orders/create + orders/paid could
-        // overwrite an order's email before redaction coordination begins (P1-02).
+        // Level 4-5: advisory(:customer_redact_job:) -> customer_redaction_job (FOR UPDATE)
         await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
 
         // Pre-query unscrubbed reviews (plain SELECT, zero locks) BEFORE locking any
         // `review_request_order` rows so all discovered order IDs are locked in ONE sorted
@@ -2020,6 +1966,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const now = clock.now();
       return withTenantTransaction(pool, tenantId, async (db) => {
         await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
         let mergedPatch = patch;
         let discoveredEmails: readonly string[] | undefined;
         let discoveredEmailHmacs: readonly KeyedEmailHmac[] | undefined;
@@ -2080,12 +2027,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const now = clock.now();
       return withTenantTransaction(pool, tenantId, async (db) => {
         // Strict global lock DAG:
-        // Level 0: tenant (FOR SHARE)
-        // Level 1: lockCustomerConsent (when open job has customer_id)
-        // Level 2: review_request_order (revoked_at IS NULL, ORDER BY order_id ASC FOR UPDATE)
-        // Level 4: advisory(:customer_redact_job:) (when open job has customer_id)
-        // Level 5: customer_redaction_job (FOR UPDATE)
+        // Level 0:   tenant (FOR SHARE)
+        // Level 0.5: tenant_redaction_gate (EXCLUSIVE — guarantees every in-flight SHARED writer
+        //            has committed its rows & merged any newly discovered emails/revision bumps
+        //            BEFORE we inspect unrevoked orders or close the job)
+        // Level 1:   lockCustomerConsent (when open job has customer_id)
+        // Level 2:   review_request_order (revoked_at IS NULL, ORDER BY order_id ASC FOR UPDATE)
+        // Level 4:   advisory(:customer_redact_job:) (when open job has customer_id)
+        // Level 5:   customer_redaction_job (FOR UPDATE)
         await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
 
         const extractHmacs = (raw: unknown): KeyedEmailHmac[] => {
           const out: KeyedEmailHmac[] = [];
@@ -2257,14 +2208,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       ];
       const txResult = await withTenantTransaction(pool, tenantId, async (db) => {
         // Strict global lock DAG:
-        // Level 0: tenant (FOR SHARE)
+        // Level 0:   tenant (FOR SHARE)
+        // Level 0.5: tenant_redaction_gate (EXCLUSIVE)
         // Level 1-2: lockCustomerConsent -> review_request_order (FOR UPDATE, order_id ASC)
-        // Level 3: request (FOR UPDATE, id ASC) + order scrub (strictly on lockedOrderIds) +
-        //          suppressions + onOrdersScrubbed
-        // Level 4-5 (TERMINAL): advisory(:customer_redact_job:) -> customer_redaction_job (FOR UPDATE)
-        // Acquiring Level 4-5 AFTER all order/request locks/writes eliminates any AB/BA deadlock
-        // cycle with concurrent guest `orders/paid` or `orders/create` transactions.
+        // Level 3:   request (FOR UPDATE, id ASC) + order scrub (strictly on lockedOrderIds) +
+        //            suppressions + onOrdersScrubbed
+        // Level 4-5: advisory(:customer_redact_job:) -> customer_redaction_job (FOR UPDATE)
         const state = await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
 
         const { allEmails, hashes, capturedOrderIds, lockedOrderIds } =
           await captureCustomerOrderTargetsInTx(

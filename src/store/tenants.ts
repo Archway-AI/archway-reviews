@@ -115,6 +115,36 @@ export async function lockTenantState(db: Db, tenantId: string): Promise<TenantS
   return (await lockTenantStateWithGeneration(db, tenantId))?.state;
 }
 
+/**
+ * Level 0.5 tenant-scoped redaction gate (SHARED).
+ *
+ * Acquired immediately after Level 0 (`tenant FOR SHARE`) by normal order/request/review writers.
+ * Normal writers run 100% concurrently with one another while blocking any GDPR redaction
+ * transaction (`lockTenantRedactionGateExclusive`) until uncommitted rows become visible and any
+ * open `customer_redaction_job` merge commits. Never upgrade from SHARED to EXCLUSIVE within the
+ * same transaction.
+ */
+export async function lockTenantRedactionGateShared(db: Db, tenantId: string): Promise<void> {
+  await db.query(
+    "select pg_advisory_xact_lock_shared(hashtextextended('reviews.tenant_redaction_gate:' || $1::uuid::text, 0))",
+    [tenantId],
+  );
+}
+
+/**
+ * Level 0.5 tenant-scoped redaction gate (EXCLUSIVE).
+ *
+ * Acquired immediately after Level 0 (`tenant FOR SHARE`) by all GDPR customer-redaction and
+ * review-erasure transactions. Strictly serializes redaction transactions with each other and with
+ * normal tenant writers, eliminating visibility gaps and multi-pass order/request lock cycles.
+ */
+export async function lockTenantRedactionGateExclusive(db: Db, tenantId: string): Promise<void> {
+  await db.query(
+    "select pg_advisory_xact_lock(hashtextextended('reviews.tenant_redaction_gate:' || $1::uuid::text, 0))",
+    [tenantId],
+  );
+}
+
 export async function lockTenantLifecycle(
   db: Db,
   tenantId: string,

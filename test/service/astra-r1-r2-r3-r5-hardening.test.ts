@@ -3380,14 +3380,14 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
           sampling,
         });
 
-        // Exercise Astra's exact AB/BA guest-order schedule on TWO live PG18 sessions:
-        // Inside Session 1's handleCustomerRedact transaction (AFTER captureCustomerOrderTargetsInTx
-        // locked only ord-g-a and scrubbed ord-g-a, immediately before acquiring Level 4-5
-        // advisory(:customer_redact_job:)), Session 2 commits late guest order ord-g-b (customerId=null,
-        // email=B) and IMMEDIATELY launches a concurrent guest orders/paid replacing ord-g-b B->A!
-        // Because Level 4-5 is strictly terminal in BOTH transactions, ZERO 40P01 deadlock can occur!
+        // Exercise Astra's AB/BA guest-order schedule on TWO live PG18 sessions:
+        // While Session 1's handleCustomerRedact holds EXCLUSIVE on the Level 0.5 tenant redaction
+        // gate, Session 2 launches late guest orders/create (ord-g-b, customerId=null, email=B).
+        // Session 2 waits cleanly on SHARED without deadlocking, then commits after Session 1
+        // releases EXCLUSIVE — bumping `customer_redaction_job.revision` so Session 1's completion
+        // CAS loops to scrub ord-g-b, review B, and sampling B!
         let guestRaceStarted = false;
-        let concurrentGuestPaidPromise: Promise<Response> | null = null;
+        let concurrentGuestCreatePromise: Promise<Response> | null = null;
         const wrappedRequests1: typeof requests1 = {
           ...requests1,
           async handleCustomerRedact(tid, cid, email, orderIds, options) {
@@ -3397,8 +3397,8 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
                 await options?.onOrdersScrubbed?.(db, scrubbedIds);
                 if (!guestRaceStarted) {
                   guestRaceStarted = true;
-                  // 1. Session 2 commits late guest Order B (no customer_id!).
-                  const createGuestB = await session2Handler(
+                  // Launch Session 2 concurrently WITHOUT awaiting inside the EXCLUSIVE transaction.
+                  concurrentGuestCreatePromise = session2Handler(
                     signedShellRequest(
                       "order-event",
                       {
@@ -3415,27 +3415,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
                       w.clock.now().getTime(),
                     ),
                   );
-                  expect(createGuestB.status).toBe(200);
-                  // 2. Session 2 launches concurrent guest orders/paid replacing B -> A while
-                  // Session 1's handleCustomerRedact is still open and about to take Level 4-5!
-                  concurrentGuestPaidPromise = session2Handler(
-                    signedShellRequest(
-                      "order-event",
-                      {
-                        shopDomain,
-                        shopId,
-                        topic: "orders/paid",
-                        body: JSON.stringify({
-                          id: "ord-g-b",
-                          email: emailA,
-                          buyer_accepts_marketing: true,
-                          line_items: [{ id: "li-b", product_id: "prod-r1", title: "Mug" }],
-                        }),
-                      },
-                      w.clock.now().getTime(),
-                    ),
-                  );
-                  // Brief yield so Session 2 acquires its FOR UPDATE lock on ord-g-b concurrently!
+                  // Brief yield so Session 2 queues on the Level 0.5 SHARED gate while Session 1 holds EXCLUSIVE.
                   await new Promise((resolve) => setTimeout(resolve, 40));
                 }
               },
@@ -3469,8 +3449,27 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         );
         expect(redactRes.status).toBe(200);
         expect(guestRaceStarted).toBe(true);
-        expect(concurrentGuestPaidPromise).not.toBeNull();
-        const guestPaidRes = await concurrentGuestPaidPromise!;
+        expect(concurrentGuestCreatePromise).not.toBeNull();
+        const guestCreateRes = await concurrentGuestCreatePromise!;
+        expect(guestCreateRes.status).toBe(200);
+
+        const guestPaidRes = await session2Handler(
+          signedShellRequest(
+            "order-event",
+            {
+              shopDomain,
+              shopId,
+              topic: "orders/paid",
+              body: JSON.stringify({
+                id: "ord-g-b",
+                email: emailA,
+                buyer_accepts_marketing: true,
+                line_items: [{ id: "li-b", product_id: "prod-r1", title: "Mug" }],
+              }),
+            },
+            w.clock.now().getTime(),
+          ),
+        );
         expect(guestPaidRes.status).toBe(200);
 
         const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
@@ -3940,15 +3939,10 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       expect(verified.order?.hasMarketingConsent).toBe(false);
     });
 
-    it.each([
-      { listing: "listed", timing: "after_select_before_advisory" },
-      { listing: "unlisted", timing: "after_select_before_advisory" },
-      { listing: "listed", timing: "after_upsert_before_open_jobs_after" },
-      { listing: "unlisted", timing: "after_upsert_before_open_jobs_after" },
-    ] as const)(
-      "FINAL6-P1 ($listing / $timing): live 2-session PG18 completion closing open job mid-recordOrderCreated scrubs late guest order in-place with zero 40P01 deadlocks (reviews_app)",
-      async ({ listing, timing }) => {
-        const shopDomain = `final6-${listing}-${randomBytes(4).toString("hex")}.myshopify.com`;
+    it.each(["listed", "unlisted"] as const)(
+      "FINAL7-P1-01 (%s): live 2-session PG18 redaction blocks on EXCLUSIVE tenant gate while guest orders/create is uncommitted, then sees and scrubs it (reviews_app)",
+      async (listing) => {
+        const shopDomain = `final7-p1-01-${listing}-${randomBytes(4).toString("hex")}.myshopify.com`;
         const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
         const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
         expect(tenantId).toBeTruthy();
@@ -3985,11 +3979,11 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
           });
 
           const customerId = listing === "listed" ? "85095" : "85096";
-          const emailA = `final6-${listing}-${timing}@example.com`;
-          const lateOrderId = listing === "listed" ? "ord-late-f6" : "ord-late-f6-unlisted";
+          const emailA = `final7-p1-01-${listing}@example.com`;
+          const lateOrderId = listing === "listed" ? "ord-late-f7" : "ord-late-f7-unlisted";
 
           await requests1.recordOrderCreated(tenantId!, {
-            orderId: "ord-f6-a",
+            orderId: "ord-f7-a",
             customerId,
             email: emailA,
             displayName: "Buyer A",
@@ -3998,14 +3992,16 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
             items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
           });
 
-          // Track when Session 1's redaction reaches `completeCustomerRedactionJob` and let
-          // Session 2's `recordOrderCreated` run concurrently across two real PG18 connections,
-          // pausing Session 2 at the exact Astra 6.3 interleaving point while Session 1 closes
-          // the open job!
-          let intercepted = false;
-          let completionResult: { readonly completed: boolean } | null = null;
-          let runCompleteFromSession1: (() => Promise<void>) | null = null;
+          let markInserted!: () => void;
+          const inserted = new Promise<void>((resolve) => {
+            markInserted = resolve;
+          });
+          let allowCommit!: () => void;
+          const releaseCommit = new Promise<void>((resolve) => {
+            allowCommit = resolve;
+          });
 
+          let pausedOnce = false;
           const interceptedPool2 = new Proxy(secondSessionPool, {
             get(target, prop, receiver) {
               if (prop === "connect") {
@@ -4024,25 +4020,11 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
                         : first && typeof first === "object" && "text" in first
                           ? String((first as { text?: unknown }).text ?? "")
                           : "";
-                    if (
-                      timing === "after_select_before_advisory" &&
-                      !intercepted &&
-                      runCompleteFromSession1 &&
-                      sql.includes(":customer_redact_job:")
-                    ) {
-                      intercepted = true;
-                      await runCompleteFromSession1();
-                      return origQuery(...args);
-                    }
                     const result = await origQuery(...args);
-                    if (
-                      timing === "after_upsert_before_open_jobs_after" &&
-                      !intercepted &&
-                      runCompleteFromSession1 &&
-                      sql.includes("insert into review_request_order")
-                    ) {
-                      intercepted = true;
-                      await runCompleteFromSession1();
+                    if (!pausedOnce && sql.includes("insert into review_request_order")) {
+                      pausedOnce = true;
+                      markInserted();
+                      await releaseCommit;
                     }
                     return result;
                   };
@@ -4078,77 +4060,78 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
             }),
             sampling: sampling1,
           });
-
-          let lateGuestResponse: Response | null = null;
-          const wrappedRequests1: typeof requests1 = {
-            ...requests1,
-            async completeCustomerRedactionJob(tid, jid, expRev) {
-              if (!runCompleteFromSession1) {
-                let completeOnce: Promise<{
-                  readonly completed: boolean;
-                  readonly openJob?: unknown;
-                }> | null = null;
-                runCompleteFromSession1 = async () => {
-                  if (!completeOnce) {
-                    completeOnce = requests1.completeCustomerRedactionJob(tid, jid, expRev);
-                  }
-                  completionResult = await completeOnce;
-                };
-                // Launch Session 2's late guest orders/create; its interceptor will invoke
-                // Session 1's completeCustomerRedactionJob at the exact target interleaving!
-                lateGuestResponse = await session2Handler(
-                  signedShellRequest(
-                    "order-event",
-                    {
-                      shopDomain,
-                      shopId,
-                      topic: "orders/create",
-                      body: JSON.stringify({
-                        id: lateOrderId,
-                        email: emailA,
-                        buyer_accepts_marketing: true,
-                        line_items: [{ id: "li-late", product_id: "prod-r1", title: "Mug" }],
-                      }),
-                    },
-                    w.clock.now().getTime(),
-                  ),
-                );
-                expect(lateGuestResponse.status).toBe(200);
-                expect(intercepted).toBe(true);
-                return (await completeOnce!) as Awaited<
-                  ReturnType<typeof requests1.completeCustomerRedactionJob>
-                >;
-              }
-              return requests1.completeCustomerRedactionJob(tid, jid, expRev);
-            },
-          };
-
           const session1Handler = createShopifyShellBridgeHandler({
             secret: SHELL_SECRET,
             pool: appPool,
             clock: w.clock,
             core: core1,
-            requests: wrappedRequests1,
+            requests: requests1,
             cro: cro1,
             qaAndAi: qaAndAi1,
             sampling: sampling1,
           });
 
-          const redactRes = await session1Handler(
+          // 1. Session 2 acquires SHARED on tenant_redaction_gate, inserts guest order, and pauses uncommitted.
+          const guestPromise = session2Handler(
+            signedShellRequest(
+              "order-event",
+              {
+                shopDomain,
+                shopId,
+                topic: "orders/create",
+                body: JSON.stringify({
+                  id: lateOrderId,
+                  email: emailA,
+                  buyer_accepts_marketing: true,
+                  line_items: [{ id: "li-late", product_id: "prod-r1", title: "Mug" }],
+                }),
+              },
+              w.clock.now().getTime(),
+            ),
+          );
+          await inserted;
+
+          // 2. Launch Session 1's full redaction while Session 2 holds SHARED uncommitted.
+          let redactSettled = false;
+          const redactPromise = session1Handler(
             signedShellRequest(
               "redact-customer",
               {
                 shopDomain,
                 shopId,
                 customerId: `gid://shopify/Customer/${customerId}`,
-                ordersToRedact: listing === "listed" ? ["ord-f6-a", lateOrderId] : ["ord-f6-a"],
+                ordersToRedact: listing === "listed" ? ["ord-f7-a", lateOrderId] : ["ord-f7-a"],
               },
               w.clock.now().getTime(),
             ),
-          );
+          ).finally(() => {
+            redactSettled = true;
+          });
+
+          // 3. Prove Session 1 genuinely blocks in PG18 waiting on the advisory lock!
+          let waitedOnAdvisory = false;
+          for (let attempt = 0; attempt < 150; attempt++) {
+            const { rows } = await w.pool.query<{ n: number }>(
+              `select count(*)::int as n from pg_stat_activity
+               where datname = current_database()
+                 and wait_event_type = 'Lock'
+                 and wait_event = 'advisory'
+                 and pid <> pg_backend_pid()`,
+            );
+            if ((rows[0]?.n ?? 0) > 0) {
+              waitedOnAdvisory = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 15));
+          }
+          expect(waitedOnAdvisory).toBe(true);
+          expect(redactSettled).toBe(false);
+
+          // 4. Release Session 2 to commit -> Session 1 unblocks, sees committed guest order, and scrubs it!
+          allowCommit();
+          const [guestRes, redactRes] = await Promise.all([guestPromise, redactPromise]);
+          expect(guestRes.status).toBe(200);
           expect(redactRes.status).toBe(200);
-          expect(intercepted).toBe(true);
-          expect(completionResult).toEqual({ completed: true });
 
           const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
             const order = await db.query<{
@@ -4185,6 +4168,499 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         }
       },
     );
+
+    it("FINAL7-P1-02: listed guest order carrying a brand-new emailC concurrent with completeCustomerRedactionJob durably merges emailC and erases order, review, sampling, and suppression (reviews_app)", async () => {
+      const shopDomain = `final7-p1-02-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const secondSessionPool = await reviewsAppPool(w.pool, 4);
+      try {
+        const core1 = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+        const mail = new CaptureMailProvider();
+        const requests1 = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring,
+          core: core1,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const cro1 = createCheckoutCroService({
+          pool: appPool,
+          clock: w.clock,
+          core: core1,
+          tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+        });
+        const qaAndAi1 = createQaAndAiService({ pool: appPool, clock: w.clock, keyring });
+        const sampling1 = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring,
+          core: core1,
+          sender: requests1.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        const customerId = "85097";
+        const emailA = "final7-p1-02-a@example.com";
+        const emailC = "final7-p1-02-c@example.com";
+        const controlEmail = "final7-p1-02-ctrl@example.com";
+
+        const draft = await sampling1.createCampaign(tenantId!, {
+          name: "FINAL7-P1-02 New Email C",
+          productIds: ["prod-r1"],
+          disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+          inviteDelayDays: 1,
+        });
+        const campaign = await sampling1.transition(tenantId!, draft.id, "activate");
+        await sampling1.enrollRecipients(tenantId!, campaign.id, [
+          { email: emailA, productId: "prod-r1" },
+          { email: emailC, productId: "prod-r1" },
+          { email: controlEmail, productId: "prod-r1" },
+        ]);
+        const enrolled = await sampling1.listRecipients(tenantId!, campaign.id);
+        await sampling1.markShipped(
+          tenantId!,
+          campaign.id,
+          enrolled.map((r) => r.id),
+        );
+        const { reviewId: reviewCId } = await core1.submitReview(tenantId!, {
+          subject: { kind: "product", productId: "prod-r1" },
+          author: { displayName: "Onsite C", email: emailC },
+          content: { title: "Onsite C", body: "Email-only review by C.", rating: 5 },
+        });
+        await requests1.recordOrderCreated(tenantId!, {
+          orderId: "ord-f7-p2-a",
+          customerId,
+          email: emailA,
+          displayName: "Buyer A",
+          hasMarketingConsent: true,
+          isTestOrder: false,
+          items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+        });
+
+        let markInserted!: () => void;
+        const inserted = new Promise<void>((resolve) => {
+          markInserted = resolve;
+        });
+        let allowMergeAndCommit!: () => void;
+        const releaseMergeAndCommit = new Promise<void>((resolve) => {
+          allowMergeAndCommit = resolve;
+        });
+
+        let pausedOnce = false;
+        const interceptedPool2 = new Proxy(secondSessionPool, {
+          get(target, prop, receiver) {
+            if (prop === "connect") {
+              return async () => {
+                const client = await target.connect();
+                const origQuery = client.query.bind(client) as (
+                  ...args: unknown[]
+                ) => Promise<pg.QueryResult>;
+                (client as unknown as { query: (...args: unknown[]) => unknown }).query = async (
+                  ...args: unknown[]
+                ) => {
+                  const first = args[0];
+                  const sql =
+                    typeof first === "string"
+                      ? first
+                      : first && typeof first === "object" && "text" in first
+                        ? String((first as { text?: unknown }).text ?? "")
+                        : "";
+                  const result = await origQuery(...args);
+                  if (!pausedOnce && sql.includes("insert into review_request_order")) {
+                    pausedOnce = true;
+                    markInserted();
+                    await releaseMergeAndCommit;
+                  }
+                  return result;
+                };
+                return client;
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+
+        const core2 = createReviewCore({ pool: interceptedPool2, clock: w.clock, keyring });
+        const requests2 = createRequestService({
+          pool: interceptedPool2,
+          clock: w.clock,
+          keyring,
+          core: core2,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const session2Handler = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: interceptedPool2,
+          clock: w.clock,
+          core: core2,
+          requests: requests2,
+          cro: createCheckoutCroService({
+            pool: interceptedPool2,
+            clock: w.clock,
+            core: core2,
+            tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+          }),
+          sampling: sampling1,
+        });
+
+        let completeCalls = 0;
+        let waitedOnAdvisory = false;
+        let guestPromise: Promise<Response> | null = null;
+        const wrappedRequests1: typeof requests1 = {
+          ...requests1,
+          async completeCustomerRedactionJob(tid, jid, expRev) {
+            completeCalls++;
+            if (completeCalls === 1) {
+              // Session 2 starts listed guest order carrying a BRAND-NEW emailC and pauses mid-tx.
+              guestPromise = session2Handler(
+                signedShellRequest(
+                  "order-event",
+                  {
+                    shopDomain,
+                    shopId,
+                    topic: "orders/create",
+                    body: JSON.stringify({
+                      id: "ord-late-c",
+                      email: emailC,
+                      buyer_accepts_marketing: true,
+                      line_items: [{ id: "li-c", product_id: "prod-r1", title: "Mug" }],
+                    }),
+                  },
+                  w.clock.now().getTime(),
+                ),
+              );
+              await inserted;
+
+              // Now Session 1 attempts completeCustomerRedactionJob — MUST block on EXCLUSIVE gate!
+              const completePromise = requests1.completeCustomerRedactionJob(tid, jid, expRev);
+              for (let attempt = 0; attempt < 150; attempt++) {
+                const { rows } = await w.pool.query<{ n: number }>(
+                  `select count(*)::int as n from pg_stat_activity
+                   where datname = current_database()
+                     and wait_event_type = 'Lock'
+                     and wait_event = 'advisory'
+                     and pid <> pg_backend_pid()`,
+                );
+                if ((rows[0]?.n ?? 0) > 0) {
+                  waitedOnAdvisory = true;
+                  break;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 15));
+              }
+              allowMergeAndCommit();
+              const [guestRes, completeRes] = await Promise.all([guestPromise, completePromise]);
+              expect(guestRes.status).toBe(200);
+              expect(completeRes.completed).toBe(false);
+              return completeRes;
+            }
+            return requests1.completeCustomerRedactionJob(tid, jid, expRev);
+          },
+        };
+
+        const session1Handler = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: appPool,
+          clock: w.clock,
+          core: core1,
+          requests: wrappedRequests1,
+          cro: cro1,
+          qaAndAi: qaAndAi1,
+          sampling: sampling1,
+        });
+
+        const redactRes = await session1Handler(
+          signedShellRequest(
+            "redact-customer",
+            {
+              shopDomain,
+              shopId,
+              customerId: `gid://shopify/Customer/${customerId}`,
+              ordersToRedact: ["ord-f7-p2-a", "ord-late-c"],
+            },
+            w.clock.now().getTime(),
+          ),
+        );
+        expect(redactRes.status).toBe(200);
+        expect(waitedOnAdvisory).toBe(true);
+        expect(completeCalls).toBe(2);
+
+        const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+          const orderC = await db.query<{
+            customerId: string | null;
+            emailHmac: string | null;
+            recipientEmailEnc: string | null;
+            revokedAt: Date | null;
+            hasMarketingConsent: boolean;
+          }>(
+            `select customer_id as "customerId", email_hmac as "emailHmac",
+               recipient_email_enc as "recipientEmailEnc", revoked_at as "revokedAt",
+               has_marketing_consent as "hasMarketingConsent"
+             from review_request_order
+             where tenant_id = $1 and order_id = 'ord-late-c'`,
+            [tenantId],
+          );
+          const reviewC = await db.query<{
+            state: string;
+            scrubbedAt: Date | null;
+            emailHmac: string | null;
+          }>(
+            `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac"
+             from review where tenant_id = $1 and id = $2`,
+            [tenantId, reviewCId],
+          );
+          const recipients = await db.query<{ hmac: string }>(
+            "select email_hmac as hmac from sampling_recipient where tenant_id = $1",
+            [tenantId],
+          );
+          const suppressions = await db.query<{ hmac: string | null }>(
+            `select email_hmac as hmac from suppression
+             where tenant_id = $1 and erasure_locked = true`,
+            [tenantId],
+          );
+          const openJobs = await db.query<{ n: number }>(
+            `select count(*)::int as n from customer_redaction_job
+             where tenant_id = $1 and completed_at is null`,
+            [tenantId],
+          );
+          return {
+            orderC: orderC.rows[0],
+            reviewC: reviewC.rows[0],
+            recipients: recipients.rows,
+            suppressions: suppressions.rows,
+            openJobs: openJobs.rows[0]!.n,
+          };
+        });
+
+        expect(verified.openJobs).toBe(0);
+        expect(verified.orderC?.customerId).toBeNull();
+        expect(verified.orderC?.emailHmac).toBeNull();
+        expect(verified.orderC?.recipientEmailEnc).toBeNull();
+        expect(verified.orderC?.revokedAt).not.toBeNull();
+        expect(verified.orderC?.hasMarketingConsent).toBe(false);
+        expect(verified.reviewC?.state).toBe("erased");
+        expect(verified.reviewC?.scrubbedAt).not.toBeNull();
+        expect(verified.reviewC?.emailHmac).toBeNull();
+        expect(verified.suppressions.map((s) => s.hmac)).toContain(
+          emailHmac(keyring, tenantId!, emailC).hmac,
+        );
+        expect(verified.recipients.map((r) => r.hmac)).toEqual([
+          emailHmac(keyring, tenantId!, controlEmail).hmac,
+        ]);
+
+        w.clock.advance(2 * DAY);
+        const dispatch = await sampling1.dispatchDueInvites(tenantId!, 10);
+        expect(dispatch).toMatchObject({ claimed: 1, invited: 1, failed: 0 });
+        expect(mail.sent.map((m) => m.toEmail)).toEqual([controlEmail]);
+      } finally {
+        await secondSessionPool.end();
+      }
+    });
+
+    it("FINAL7-P1-03: 10 live 2-session PG18 rounds of shared-email customers C & D redacting concurrently with orders/paid produce zero 40P01 deadlocks and complete erasure (reviews_app)", async () => {
+      const shopDomain = `final7-p1-03-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const secondSessionPool = await reviewsAppPool(w.pool, 4);
+      try {
+        const core1 = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+        const core2 = createReviewCore({ pool: secondSessionPool, clock: w.clock, keyring });
+        const mail = new CaptureMailProvider();
+        const requests1 = createRequestService({
+          pool: appPool,
+          clock: w.clock,
+          keyring,
+          core: core1,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const requests2 = createRequestService({
+          pool: secondSessionPool,
+          clock: w.clock,
+          keyring,
+          core: core2,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        const sampling1 = createSamplingService({
+          pool: appPool,
+          clock: w.clock,
+          keyring,
+          core: core1,
+          sender: requests1.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+        const handler1 = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: appPool,
+          clock: w.clock,
+          core: core1,
+          requests: requests1,
+          cro: createCheckoutCroService({
+            pool: appPool,
+            clock: w.clock,
+            core: core1,
+            tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+          }),
+          qaAndAi: createQaAndAiService({ pool: appPool, clock: w.clock, keyring }),
+          sampling: sampling1,
+        });
+        const handler2 = createShopifyShellBridgeHandler({
+          secret: SHELL_SECRET,
+          pool: secondSessionPool,
+          clock: w.clock,
+          core: core2,
+          requests: requests2,
+          cro: createCheckoutCroService({
+            pool: secondSessionPool,
+            clock: w.clock,
+            core: core2,
+            tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+          }),
+          qaAndAi: createQaAndAiService({ pool: secondSessionPool, clock: w.clock, keyring }),
+          sampling: sampling1,
+        });
+
+        for (let round = 0; round < 10; round++) {
+          const custC = String(86000 + round * 2);
+          const custD = String(86001 + round * 2);
+          const sharedEmail = `f7-shared-${round}@example.com`;
+          const order1 = `ord-f7-${String(round).padStart(2, "0")}-1`;
+          const order2 = `ord-f7-${String(round).padStart(2, "0")}-2`;
+
+          await requests1.recordOrderCreated(tenantId!, {
+            orderId: order1,
+            customerId: custC,
+            email: sharedEmail,
+            displayName: "Customer C",
+            hasMarketingConsent: true,
+            isTestOrder: false,
+            items: [{ lineItemId: "li-1", productId: "prod-r1", title: "Mug", imageUrl: null }],
+          });
+          await requests1.handleFulfillmentDelivered(tenantId!, order1);
+          await requests2.recordOrderCreated(tenantId!, {
+            orderId: order2,
+            customerId: custD,
+            email: sharedEmail,
+            displayName: "Customer D",
+            hasMarketingConsent: true,
+            isTestOrder: false,
+            items: [{ lineItemId: "li-2", productId: "prod-r1", title: "Mug", imageUrl: null }],
+          });
+          await requests2.handleFulfillmentDelivered(tenantId!, order2);
+
+          // Simultaneously redact Customer C (Session 1), redact Customer D (Session 2),
+          // and fire concurrent orders/paid updates on BOTH orders — zero 40P01 deadlocks!
+          const [resC, resD, paid1, paid2] = await Promise.all([
+            handler1(
+              signedShellRequest(
+                "redact-customer",
+                {
+                  shopDomain,
+                  shopId,
+                  customerId: `gid://shopify/Customer/${custC}`,
+                  ordersToRedact: [order1],
+                },
+                w.clock.now().getTime(),
+              ),
+            ),
+            handler2(
+              signedShellRequest(
+                "redact-customer",
+                {
+                  shopDomain,
+                  shopId,
+                  customerId: `gid://shopify/Customer/${custD}`,
+                  ordersToRedact: [order2],
+                },
+                w.clock.now().getTime(),
+              ),
+            ),
+            handler2(
+              signedShellRequest(
+                "order-event",
+                {
+                  shopDomain,
+                  shopId,
+                  topic: "orders/paid",
+                  body: JSON.stringify({
+                    id: order1,
+                    email: sharedEmail,
+                    customer: { id: custC, email_marketing_consent: { state: "subscribed" } },
+                    line_items: [{ id: "li-1", product_id: "prod-r1", title: "Mug" }],
+                  }),
+                },
+                w.clock.now().getTime(),
+              ),
+            ),
+            handler1(
+              signedShellRequest(
+                "order-event",
+                {
+                  shopDomain,
+                  shopId,
+                  topic: "orders/paid",
+                  body: JSON.stringify({
+                    id: order2,
+                    email: sharedEmail,
+                    customer: { id: custD, email_marketing_consent: { state: "subscribed" } },
+                    line_items: [{ id: "li-2", product_id: "prod-r1", title: "Mug" }],
+                  }),
+                },
+                w.clock.now().getTime(),
+              ),
+            ),
+          ]);
+          expect(resC.status).toBe(200);
+          expect(resD.status).toBe(200);
+          expect(paid1.status).toBe(200);
+          expect(paid2.status).toBe(200);
+
+          const check = await withTenantTransaction(appPool, tenantId!, async (db) => {
+            const orders = await db.query<{
+              orderId: string;
+              emailHmac: string | null;
+              revokedAt: Date | null;
+            }>(
+              `select order_id as "orderId", email_hmac as "emailHmac", revoked_at as "revokedAt"
+               from review_request_order
+               where tenant_id = $1 and order_id in ($2, $3)
+               order by order_id asc`,
+              [tenantId, order1, order2],
+            );
+            const openJobs = await db.query<{ n: number }>(
+              `select count(*)::int as n from customer_redaction_job
+               where tenant_id = $1 and completed_at is null`,
+              [tenantId],
+            );
+            return { orders: orders.rows, openJobs: openJobs.rows[0]!.n };
+          });
+          expect(check.openJobs).toBe(0);
+          expect(check.orders).toHaveLength(2);
+          for (const row of check.orders) {
+            expect(row.emailHmac).toBeNull();
+            expect(row.revokedAt).not.toBeNull();
+          }
+        }
+      } finally {
+        await secondSessionPool.end();
+      }
+    });
   });
 
   describe("R2: sampling claim-to-send race stops delivery on opt-out, campaign cancellation, and erasure", () => {
