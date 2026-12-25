@@ -150,9 +150,12 @@ export function setupProgress(
       route: { route: "reviews", tab: "queue" },
     },
   ];
-  const applicable = shopify
-    ? steps
-    : steps.filter((step) => !SHOPIFY_ONLY_SETUP_STEPS.includes(step.id));
+  const applicable = steps.filter(
+    (step) =>
+      (shopify || !SHOPIFY_ONLY_SETUP_STEPS.includes(step.id)) &&
+      // Nothing the merchant does finishes this step where no mail can be sent.
+      (step.id !== "requests" || status.requests.senderAvailable !== false),
+  );
   const completed = applicable.filter((step) => step.done).length;
   return {
     steps: applicable,

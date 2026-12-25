@@ -142,3 +142,8 @@ textarea.studio-field {
     grid-column: 1;
   }
 }
+
+/* Shopify Admin draws this menu. The page never does. */
+ui-nav-menu {
+  display: none;
+}
