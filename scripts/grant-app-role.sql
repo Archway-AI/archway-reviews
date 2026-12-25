@@ -5,6 +5,10 @@ declare
   t text;
 begin
   execute format('grant connect on database %I to reviews_app', current_database());
+  -- Block pg_temp object creation by PUBLIC and the runtime role alongside pinned SECURITY DEFINER
+  -- search_path settings.
+  execute format('revoke temporary on database %I from public', current_database());
+  execute format('revoke temporary on database %I from reviews_app', current_database());
   grant usage on schema public to reviews_app;
   grant usage, select on all sequences in schema public to reviews_app;
   grant select, insert, update on all tables in schema public to reviews_app;
@@ -53,6 +57,7 @@ begin
     public.resolve_feed_token(text, text, timestamptz),
     public.resolve_installed_commerce_tenant(text, uuid),
     public.resolve_installed_shopify_tenant(text),
+    public.resolve_shopify_tenant_by_identity(text, text),
     public.resolve_video_asset_tenant(text, text),
     public.shared_readable_products()
     to reviews_app;

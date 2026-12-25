@@ -288,6 +288,52 @@ export async function revokeRequestOrdersForRedaction(
   return rows;
 }
 
+/** Longer than the 60 days a review link works, because submitting through it reads the address. */
+const RECIPIENT_EMAIL_KEEP_DAYS = 90;
+/** Limit for an order that never ships, whose request would otherwise wait for ever. */
+const RECIPIENT_EMAIL_MAX_DAYS = 365;
+
+/**
+ * Deletes stored buyer addresses that no review email needs any more, and returns how many. An address goes 90 days
+ * after the order's last email (or after the order, when none was sent) once no email is due, and always after 365
+ * days. The keyed hash stays: suppression and the repeat-request check use it.
+ */
+export async function clearExpiredRecipientEmails(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  now: Date,
+  limit: number,
+): Promise<number> {
+  const daysAgo = (days: number) => new Date(now.getTime() - days * 86_400_000);
+  const { rowCount } = await db.query(
+    `update review_request_order
+     set recipient_email_enc = null, recipient_email_enc_key_id = null
+     where tenant_id = $1 and order_id in (
+       select o.order_id from review_request_order o
+       where o.tenant_id = $1 and o.recipient_email_enc is not null
+         and (
+           o.created_at < $3
+           or (
+             o.created_at < $2
+             and (
+               o.fulfilled_at is not null or o.delivered_at is not null
+               or o.cancelled_at is not null or o.revoked_at is not null
+             )
+             and not exists (
+               select 1 from request r
+               where r.tenant_id = o.tenant_id and r.order_id = o.order_id
+                 and (r.state in ('waiting_for_trigger', 'scheduled') or r.sent_at >= $2)
+             )
+           )
+         )
+       limit $4
+       for update skip locked
+     )`,
+    [tenantId, daysAgo(RECIPIENT_EMAIL_KEEP_DAYS), daysAgo(RECIPIENT_EMAIL_MAX_DAYS), limit],
+  );
+  return rowCount ?? 0;
+}
+
 export async function distinctEmailKeyIdsForRequests(
   db: Pick<Db, "query">,
   tenantId: string,

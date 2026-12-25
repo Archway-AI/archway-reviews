@@ -661,10 +661,26 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
   if (shopifyAdminSession && !shopify) invalid("SHOPIFY_ADMIN_SESSION_AUTH_ENABLED");
   if (!flag("ALLOW_IN_MEMORY_MEDIA") && !media && production)
     invalid("MEDIA_S3_* (or ALLOW_IN_MEMORY_MEDIA=true)");
+  const shopifyShellSecret =
+    env.REVIEWS_SHOPIFY_SHELL_SECRET !== undefined
+      ? secret("REVIEWS_SHOPIFY_SHELL_SECRET")
+      : undefined;
+  if (shopifyShellSecret && /\s/.test(shopifyShellSecret)) {
+    invalid("REVIEWS_SHOPIFY_SHELL_SECRET");
+  }
+  const shopifyShellUrl =
+    env.REVIEWS_SHOPIFY_SHELL_URL !== undefined
+      ? webUrl("REVIEWS_SHOPIFY_SHELL_URL", true)
+      : undefined;
+  if (shopifyShellUrl && !shopifyShellSecret) {
+    invalid("REVIEWS_SHOPIFY_SHELL_URL (requires REVIEWS_SHOPIFY_SHELL_SECRET)");
+  }
   const httpWorkers = number("HTTP_WORKERS", 1, 32);
   if (consoleS2s && httpWorkers > 1) invalid("CONSOLE_S2S_SECRET (requires HTTP_WORKERS=1)");
   if (production && env.ADMIN_HMAC_SECRET !== undefined && httpWorkers > 1)
     invalid("ADMIN_HMAC_SECRET (requires HTTP_WORKERS=1 in production)");
+  if (production && shopifyShellSecret && httpWorkers > 1)
+    invalid("REVIEWS_SHOPIFY_SHELL_SECRET (requires HTTP_WORKERS=1 in production)");
   const aiGenerationRateLimitPerMinute = number(
     "AI_GENERATION_RATE_LIMIT_PER_MINUTE",
     30,
@@ -698,6 +714,8 @@ export function parseRuntimeConfig(env: NodeJS.ProcessEnv) {
       ? { sesWebhookSecret: secret("SES_WEBHOOK_SECRET") }
       : {}),
     ...(shopify ? { shopify } : {}),
+    ...(shopifyShellSecret ? { shopifyShellSecret } : {}),
+    ...(shopifyShellUrl ? { shopifyShellUrl } : {}),
     ...(shopifyAppRedirectUrl ? { shopifyAppRedirectUrl } : {}),
     ...(shopifyAdminSession ? { shopifyAdminSession } : {}),
     ...(commerce ? { commerce } : {}),

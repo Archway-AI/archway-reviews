@@ -205,12 +205,28 @@ describe("decided reviews, setup status and feed status through the RLS-bound ap
     });
   });
 
-  it("returns a reply count and never embeds reply bodies in list items or the single view", async () => {
+  it("returns a reply count, only the newest reply in list items, and none in the single view", async () => {
     const { items } = await appCore.listDecidedReviews(a.id);
     for (const item of items) {
       expect(item).not.toHaveProperty("replies");
       expect(item.replyCount).toBe(item.id === ids.published ? 1 : 0);
+      if (item.id === ids.published)
+        expect(item.latestReply).toEqual({
+          body: expect.any(String),
+          shownOnSite: expect.any(Boolean),
+          createdAt: expect.any(Date),
+        });
+      else expect(item.latestReply).toBeNull();
+      expect(item.source).toEqual(expect.any(String));
     }
+    expect(await listIds(a.id, { replied: true })).toEqual([ids.published]);
+    expect(await listIds(a.id, { replied: false })).toEqual([
+      ids.editPending,
+      ids.unpublished,
+      ids.rejected,
+    ]);
+    expect(await listIds(a.id, { subject: "product" })).toHaveLength(4);
+    expect(await listIds(a.id, { subject: "store" })).toEqual([]);
     const single = await appCore.decidedReview(a.id, ids.published);
     expect(single.replyCount).toBe(1);
     expect(single).not.toHaveProperty("replies");

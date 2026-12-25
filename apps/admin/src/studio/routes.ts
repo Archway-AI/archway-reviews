@@ -30,7 +30,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     label: "Reviews",
     tabs: [
       { id: "queue", label: "Queue" },
-      { id: "published", label: "Decided" },
+      { id: "published", label: "Published" },
       { id: "qa", label: "Questions" },
     ],
   },
@@ -174,7 +174,10 @@ export function resolveStudioLocation(
   return { route: "overview", tab: null, focus, embedded };
 }
 
-/** Builds an in-app href. Embedded mode keeps `?embedded=1` so the host frame stays chrome-free. */
+/**
+ * Builds an in-app href. Embedded mode keeps `?embedded=1` so the host frame stays chrome-free. With
+ * `storeId` the page opens for the same store in a new tab, not for the one Console used last.
+ */
 export function studioHref(
   route: StudioRouteId,
   options: {
@@ -182,9 +185,11 @@ export function studioHref(
     readonly focus?: boolean;
     readonly embedded?: boolean;
     readonly basePath?: string;
+    readonly storeId?: string | null;
   } = {},
 ): string {
   const params = new URLSearchParams();
+  if (options.storeId) params.set("store_id", options.storeId);
   const tab = validTab(route, options.tab);
   if (tab) params.set("tab", tab);
   if (options.focus) params.set("focus", "1");

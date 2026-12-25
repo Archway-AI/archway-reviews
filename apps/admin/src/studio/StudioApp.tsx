@@ -17,14 +17,20 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 import type { ReviewsAdminClient } from "../client.ts";
 import {
+  addressStoreId,
+  extractJwtStoreId,
+  isOtherStore,
+  planSilentSignIn,
   safeLocalStorage,
   safeSetItem,
   StorageUnavailableError,
+  storeIdParam,
   type StudioAuth,
   type StudioAuthStatus,
 } from "./auth.ts";
@@ -58,6 +64,12 @@ import {
   syncConfirmations,
   setupProgress,
 } from "./setup.ts";
+import {
+  isShadowModeActive,
+  resolveActiveStoreDisplay,
+  resolveOperatorDisplayName,
+} from "./shell-chrome.ts";
+import { ShellDisplayContext, useShellDisplay } from "./ui.tsx";
 
 declare module "react" {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -134,13 +146,14 @@ function ModeBadge({ session }: { readonly session: StudioSession }) {
  */
 function StoreLabel() {
   const tenant = useTenant();
+  const display = useShellDisplay();
   return (
     <span
       data-store-name=""
       data-tenant-state={tenant.state}
       className="truncate text-sm font-medium text-ds-foreground"
     >
-      {tenant.store.name}
+      {display.storeName}
     </span>
   );
 }
@@ -349,7 +362,11 @@ export function EmbeddedNav() {
           return (
             <li key={route}>
               <a
-                href={studioHref(route, { embedded: true, basePath: session.basePath ?? "" })}
+                href={studioHref(route, {
+                  embedded: true,
+                  basePath: session.basePath ?? "",
+                  storeId: addressStoreId(),
+                })}
                 aria-current={active ? "page" : undefined}
                 onClick={onClick(route)}
                 className={`block rounded-ds-sm px-2.5 py-1.5 text-sm whitespace-nowrap ${active ? "bg-ds-card font-medium text-ds-foreground shadow-sm" : "text-ds-muted hover:bg-ds-hover hover:text-ds-foreground"}`}
@@ -385,6 +402,7 @@ export function ShopifyNavMenu() {
 
 function UtilityHeader(props: { readonly onOpenCommands: () => void }) {
   const { session, location, setFocus } = useStudio();
+  const display = useShellDisplay();
   const back = location.focus ? FOCUS_BACK[location.route] : undefined;
   return (
     <header className="archway-shell__header" data-studio-header="embedded">
@@ -399,6 +417,12 @@ function UtilityHeader(props: { readonly onOpenCommands: () => void }) {
         )}
       </div>
       <div className="archway-shell__header-right">
+        {session.mode === "live" && display.shadowMode ? (
+          <Badge tone="warn" data-shadow-badge="" className="shrink-0 whitespace-nowrap">
+            <span aria-hidden="true" className="size-1.5 rounded-full bg-ds-warning" />
+            <span>Shadow</span>
+          </Badge>
+        ) : null}
         <ModeBadge session={session} />
         <QuickJumpButton onOpen={props.onOpenCommands} />
         <ThemeToggle />
@@ -453,6 +477,7 @@ function StudioFrame(props: {
   readonly dismiss: (id: number) => void;
 }) {
   const { session, location, setup, confirmedSteps } = useStudio();
+  const tenant = useTenant();
   const [commandsOpen, setCommandsOpen] = useState(false);
   const setupData = setup.status === "ready" ? setup.data : null;
   const progress = setupData
@@ -464,11 +489,43 @@ function StudioFrame(props: {
   const authStatus = useAuthStatus(auth);
   const [themeMode, toggleTheme] = useThemeMode();
   const signedIn = auth?.oidc != null && authStatus === "signed-in";
+  const accessToken = signedIn ? auth.getAccessToken() : null;
   const consoleFrame = useConsoleFrame({
     consoleUrl: session.embedded ? null : session.consoleUrl,
-    token: signedIn ? auth.getAccessToken() : null,
+    token: accessToken,
     basePath: session.basePath ?? "",
   });
+  const tokenStoreId =
+    auth?.getStoreId?.() ??
+    extractJwtStoreId(accessToken) ??
+    storeIdParam(typeof window === "undefined" ? "" : window.location.search);
+  const storeDisplay = resolveActiveStoreDisplay({
+    consoleFrame,
+    tenant,
+    tokenStoreId,
+    setupHostKind: setupData?.host.kind ?? null,
+  });
+  const operatorName = resolveOperatorDisplayName({
+    accessToken,
+    authOperatorName: auth?.getOperatorName?.() ?? null,
+    consoleFrame,
+    sessionOperatorName: session.operator.name,
+  });
+  const shadowMode = isShadowModeActive({
+    sessionShadowMode: session.shadowMode,
+    consoleFrame,
+    storeId: tokenStoreId,
+  });
+  const shellDisplay = useMemo(
+    () => ({ storeName: storeDisplay.name, shadowMode }),
+    [storeDisplay.name, shadowMode],
+  );
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.title = "Archway Reviews";
+    }
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -495,10 +552,13 @@ function StudioFrame(props: {
   );
   if (!session.embedded)
     return (
-      <>
+      <ShellDisplayContext value={shellDisplay}>
         <ReviewsFrame
           console={consoleFrame}
-          host={setupData?.host.kind === "commerce" ? "archway" : "shopify"}
+          host={storeDisplay.host}
+          storeName={storeDisplay.name}
+          operatorName={operatorName}
+          shadowMode={shadowMode}
           progress={progress}
           pendingCount={pendingCount}
           focusBackLabel={location.focus ? FOCUS_BACK[location.route] : undefined}
@@ -520,26 +580,32 @@ function StudioFrame(props: {
         </ReviewsFrame>
         {dialog}
         {notices}
-      </>
+      </ShellDisplayContext>
     );
   return (
-    <div
-      className="archway-shell"
-      data-studio-mode={session.shopifyEmbedded ? "shopify" : "embedded"}
-      data-embedded="true"
-      data-focus={location.focus ? "true" : undefined}
-    >
-      <a href="#studio-main" className="archway-shell__skip">
-        Skip to main content
-      </a>
-      <UtilityHeader onOpenCommands={openCommands} />
-      <main id="studio-main" className="archway-shell__content min-w-0" data-route={location.route}>
-        {session.shopifyEmbedded ? <ShopifyNavMenu /> : <EmbeddedNav />}
-        {page}
-      </main>
-      {dialog}
-      {notices}
-    </div>
+    <ShellDisplayContext value={shellDisplay}>
+      <div
+        className="archway-shell"
+        data-studio-mode={session.shopifyEmbedded ? "shopify" : "embedded"}
+        data-embedded="true"
+        data-focus={location.focus ? "true" : undefined}
+      >
+        <a href="#studio-main" className="archway-shell__skip">
+          Skip to main content
+        </a>
+        <UtilityHeader onOpenCommands={openCommands} />
+        <main
+          id="studio-main"
+          className="archway-shell__content min-w-0"
+          data-route={location.route}
+        >
+          {session.shopifyEmbedded ? <ShopifyNavMenu /> : <EmbeddedNav />}
+          {page}
+        </main>
+        {dialog}
+        {notices}
+      </div>
+    </ShellDisplayContext>
   );
 }
 
@@ -554,6 +620,8 @@ export interface StudioAppProps {
   readonly auth?: StudioAuth;
   /** The last `/auth/callback` did not produce a token. */
   readonly signInFailed?: boolean;
+  /** Optional calm error copy when the OAuth callback reported an error. */
+  readonly signInErrorMessage?: string | null | undefined;
 }
 
 const NO_AUTH_SUBSCRIBE = () => () => {};
@@ -584,7 +652,7 @@ function AuthScreen(props: {
   return (
     <main
       data-auth-screen={props.gate}
-      className="grid min-h-svh place-items-center bg-ds-canvas p-6 text-ds-foreground"
+      className="grid min-h-svh place-items-center bg-ds-ground p-6 text-ds-foreground"
     >
       <div className="w-full max-w-sm min-w-0 space-y-5 rounded-ds-lg border border-ds-line bg-ds-card p-6 shadow-sm">
         <div className="flex items-center gap-2">
@@ -605,20 +673,107 @@ export function SignInScreen(props: {
   readonly auth: StudioAuth;
   readonly failed?: boolean;
   readonly expired?: boolean;
+  readonly errorMessage?: string | null | undefined;
+  /** Console's stores, when the sign-in is not for the store that the address names. */
+  readonly storesUrl?: string | null;
 }) {
+  const plan = useMemo(() => {
+    if (props.auth.planAutoSignIn) {
+      return props.auth.planAutoSignIn({ signInFailed: props.failed === true });
+    }
+    const search = typeof window === "undefined" ? "" : window.location.search;
+    return planSilentSignIn({
+      search,
+      status: props.expired ? "unauthorized" : "signed-out",
+      isTopLevel: true,
+      hasStorage: true,
+      signedOutMarker: false,
+      signInFailed: props.failed === true,
+      canAutoStart: () => false,
+    });
+  }, [props.auth, props.failed, props.expired]);
+
+  const shouldAutoStart = typeof window !== "undefined" && plan.action === "auto_sign_in";
+  const [autoRedirecting, setAutoRedirecting] = useState(shouldAutoStart);
   const [framed, setFramed] = useState(false);
   const [pending, setPending] = useState(false);
   const [storageBlocked, setStorageBlocked] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const autoStartedRef = useRef(false);
+
+  useEffect(() => {
+    if (plan.action !== "auto_sign_in" || autoStartedRef.current) return;
+    autoStartedRef.current = true;
+    setAutoRedirecting(true);
+    const start = props.auth.startAutoSignIn
+      ? props.auth.startAutoSignIn(plan.targetKey)
+      : props.auth.signIn();
+    void start.then(
+      (result) => {
+        if (result !== "redirected") {
+          setAutoRedirecting(false);
+          setFramed(result === "framed");
+        }
+      },
+      (error: unknown) => {
+        setAutoRedirecting(false);
+        if (error instanceof StorageUnavailableError) {
+          setStorageBlocked(true);
+        } else {
+          setLocalError("Console sign-in could not be started. Try again.");
+        }
+      },
+    );
+  }, [plan, props.auth]);
+
+  // Back from Console can restore this page as it was, with a sign-in that no longer runs.
+  useEffect(() => {
+    if (!autoRedirecting) return;
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, [autoRedirecting]);
+
+  if (autoRedirecting) {
+    return (
+      <AuthScreen title="Connecting to Archway Console…" gate="sign-in">
+        <p
+          role="status"
+          aria-live="polite"
+          data-sign-in-redirecting=""
+          className="text-sm text-ds-muted"
+        >
+          Signing you in with your Archway Console session.
+        </p>
+      </AuthScreen>
+    );
+  }
+
+  const reason = plan.action === "manual_sign_in" ? plan.reason : null;
+  const isSignedOut = reason === "signed_out";
+  const errorText =
+    localError ??
+    props.errorMessage ??
+    (plan.action === "manual_sign_in" ? plan.message : null) ??
+    (props.failed ? "Sign-in didn't finish. Try again." : null);
+
   return (
-    <AuthScreen title="Sign in with Archway Console" gate="sign-in">
-      <p className="text-sm text-ds-muted">
-        {props.expired
+    <AuthScreen
+      title={isSignedOut ? "You're signed out" : "Sign in with Archway Console"}
+      gate="sign-in"
+    >
+      <p data-sign-in-reason={reason ?? undefined} className="text-sm text-ds-muted">
+        {props.expired || reason === "expired"
           ? "Your session ended. Sign in again to keep working on your store's reviews."
-          : "Use your Archway Console account to open your store's Reviews Studio."}
+          : isSignedOut
+            ? "Sign in with Archway Console whenever you're ready to reopen your store's reviews."
+            : "Use your Archway Console account to open your store's Reviews Studio."}
       </p>
-      {props.failed ? (
+      {errorText ? (
         <p role="alert" data-sign-in-error="" className="text-sm text-ds-danger">
-          Sign-in didn't finish. Try again.
+          {errorText}
         </p>
       ) : null}
       {storageBlocked ? (
@@ -648,6 +803,7 @@ export function SignInScreen(props: {
         onClick={() => {
           setPending(true);
           setStorageBlocked(false);
+          setLocalError(null);
           void props.auth.signIn().then(
             (result) => {
               if (result !== "redirected") setPending(false);
@@ -664,6 +820,13 @@ export function SignInScreen(props: {
         <LogIn aria-hidden="true" className="size-4" />
         {pending ? "Opening Archway Console…" : "Sign in with Archway Console"}
       </Button>
+      {props.storesUrl ? (
+        <p className="text-center text-sm">
+          <a href={props.storesUrl} className="font-medium text-ds-accent underline">
+            Choose another store
+          </a>
+        </p>
+      ) : null}
     </AuthScreen>
   );
 }
@@ -690,12 +853,30 @@ export function UnauthenticatedScreen() {
 export function StudioApp(props: StudioAppProps) {
   const status = useAuthStatus(props.auth);
   const gate = props.auth ? authGate(props.session, status) : "studio";
-  if (gate === "sign-in" && props.auth)
+  const activeStoreId =
+    gate === "studio" && props.auth?.oidc
+      ? (props.auth.getStoreId?.() ?? extractJwtStoreId(props.auth.getAccessToken()))
+      : null;
+  const requestedStoreId = addressStoreId();
+  // Until Console has answered for the named store nothing of the other one shows, or a person
+  // works in the wrong store.
+  const otherStore =
+    gate === "studio" &&
+    props.auth?.oidc != null &&
+    isOtherStore(props.auth.oidc, requestedStoreId, activeStoreId);
+
+  if ((gate === "sign-in" || otherStore) && props.auth)
     return (
       <SignInScreen
         auth={props.auth}
+        storesUrl={
+          otherStore && props.auth.oidc?.resource
+            ? new URL("/stores", props.auth.oidc.issuer).href
+            : null
+        }
         failed={props.signInFailed === true}
         expired={status === "unauthorized"}
+        errorMessage={props.signInErrorMessage}
       />
     );
   if (gate === "unauthenticated") return <UnauthenticatedScreen />;

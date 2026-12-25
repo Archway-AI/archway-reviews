@@ -5,6 +5,7 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle,
+  SelectField,
 } from "@archwayai/ui";
 import { useState } from "react";
 import {
@@ -152,23 +153,17 @@ export function EvidenceForm(props: EvidenceDialogProps) {
     >
       <Field label="Reason">
         {(id) => (
-          <select
+          <SelectField
             id={id}
-            className={inputClass}
+            placeholder="Choose a reason…"
+            options={REJECTION_REASONS.map((value) => ({ value, label: REASON_LABELS[value] }))}
             value={reason}
-            onChange={(event) => {
-              setReason(event.target.value as RejectionReason | "");
+            onValueChange={(value) => {
+              setReason(value as RejectionReason | "");
               setKindChoice(null);
               setDraft(EMPTY_DRAFT);
             }}
-          >
-            <option value="">Choose a reason…</option>
-            {REJECTION_REASONS.map((value) => (
-              <option key={value} value={value}>
-                {REASON_LABELS[value]}
-              </option>
-            ))}
-          </select>
+          />
         )}
       </Field>
       {reason !== "" ? (
@@ -178,18 +173,12 @@ export function EvidenceForm(props: EvidenceDialogProps) {
       {reason !== "" && kinds.length > 1 ? (
         <Field label="Evidence">
           {(id) => (
-            <select
+            <SelectField
               id={id}
-              className={inputClass}
+              options={kinds.map((value) => ({ value, label: EVIDENCE_KIND_LABELS[value] }))}
               value={kind ?? ""}
-              onChange={(event) => setKindChoice(event.target.value as EvidenceKind)}
-            >
-              {kinds.map((value) => (
-                <option key={value} value={value}>
-                  {EVIDENCE_KIND_LABELS[value]}
-                </option>
-              ))}
-            </select>
+              onValueChange={(value) => setKindChoice(value as EvidenceKind)}
+            />
           )}
         </Field>
       ) : null}
@@ -205,20 +194,16 @@ export function EvidenceForm(props: EvidenceDialogProps) {
           }
         >
           {(id) => (
-            <select
+            <SelectField
               id={id}
-              className={inputClass}
+              placeholder="Choose a flag…"
+              options={flags.map((flag) => ({
+                value: flag.id,
+                label: `${FLAG_CHECK_LABELS[flag.check]}${flag.span ? `, "${flag.span}"` : ""}`,
+              }))}
               value={draft.flagId}
-              onChange={(event) => setDraft({ ...draft, flagId: event.target.value })}
-            >
-              <option value="">Choose a flag…</option>
-              {flags.map((flag) => (
-                <option key={flag.id} value={flag.id}>
-                  {FLAG_CHECK_LABELS[flag.check]}
-                  {flag.span ? `, "${flag.span}"` : ""}
-                </option>
-              ))}
-            </select>
+              onValueChange={(flagId) => setDraft({ ...draft, flagId })}
+            />
           )}
         </Field>
       ) : null}
