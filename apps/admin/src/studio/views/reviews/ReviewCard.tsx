@@ -1,8 +1,12 @@
 import { Badge, type BadgeTone, Button } from "@archwayai/ui";
+import { CornerDownRight } from "lucide-react";
 import { useState } from "react";
 import type { AdminDecidedState } from "../../../client.ts";
 import { RatingStars } from "../../ui.tsx";
 import type { DecidedItem } from "./DrawerSections.tsx";
+import { productLabel, visibleTitle } from "./product.ts";
+
+export { productLabel } from "./product.ts";
 
 /** Merchant words for the API states. `unpublished` reads as "Hidden": it is off the storefront. */
 export const REVIEW_STATE_LABELS: Readonly<Record<AdminDecidedState, string>> = {
@@ -16,17 +20,25 @@ export const REVIEW_STATE_TONES = {
   rejected: "err",
 } as const satisfies Record<AdminDecidedState, BadgeTone>;
 
+const SOURCE_LABELS: Readonly<Record<string, string>> = {
+  request_email: "From a review request",
+  onsite: "Written on your site",
+  api: "Sent by another system",
+  sampling: "From a sampling campaign",
+  shop_app: "From the Shop app",
+  import_judgeme: "Imported from Judge.me",
+  import_okendo: "Imported from Okendo",
+  import_trustpilot: "Imported from Trustpilot",
+  import_powerreviews: "Imported from PowerReviews",
+  import_yotpo: "Imported from Yotpo",
+  import_loox: "Imported from Loox",
+  import_junip: "Imported from Junip",
+  import_klaviyo: "Imported from Klaviyo",
+  import_reviewsio: "Imported from REVIEWS.io",
+};
+
 /** Review bodies longer than this start collapsed behind "Read full review". */
 export const CARD_BODY_LIMIT = 320;
-
-const GID = /^gid:\/\/[^/]+\/([^/]+)\/([^/?#]+)/;
-
-/** A short product label: "Whole store", "Product 123" for a platform GID, or the id as stored. */
-export function productLabel(productId: string | null): string {
-  if (productId === null) return "Whole store";
-  const gid = GID.exec(productId);
-  return gid ? `${gid[1]} ${gid[2]}` : productId;
-}
 
 function collapsed(body: string): string {
   const cut = body.slice(0, CARD_BODY_LIMIT);
@@ -51,7 +63,9 @@ export function ReviewCard(props: {
   const [expanded, setExpanded] = useState(false);
   const long = item.body.length > CARD_BODY_LIMIT;
   const author = item.authorDisplayName ?? "Anonymous";
-  const product = productLabel(item.productId);
+  const product = productLabel(item.productId, item.productName);
+  const title = visibleTitle(item.title, item.rating);
+  const sourceLabel = item.source ? SOURCE_LABELS[item.source] : undefined;
   return (
     <article
       data-review-card={item.id}
@@ -79,14 +93,14 @@ export function ReviewCard(props: {
         ) : null}
         {item.incentiveDisclosed ? <Badge tone="neutral">Incentive disclosed</Badge> : null}
         <span className="ml-auto text-xs whitespace-nowrap text-ds-muted tabular-nums">
-          Reviewed {props.formatTime(item.decision.at)}
+          {props.formatTime(item.submittedAt)}
         </span>
       </div>
 
       <div className="min-w-0 space-y-1">
-        {item.title ? (
+        {title ? (
           <h3 className="text-base font-semibold tracking-tight text-ds-foreground [overflow-wrap:anywhere]">
-            {item.title}
+            {title}
           </h3>
         ) : null}
         <p
@@ -110,6 +124,24 @@ export function ReviewCard(props: {
         ) : null}
       </div>
 
+      {item.latestReply ? (
+        <div className="flex gap-2 rounded-ds-md bg-ds-accent-soft px-3 py-2 text-sm">
+          <CornerDownRight aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-ds-accent" />
+          <div className="min-w-0 space-y-0.5">
+            <p className="text-xs font-medium text-ds-foreground">
+              {item.latestReply.shownOnSite ? "Your reply" : "Your reply, not on your site"}
+              <span className="font-normal text-ds-muted">
+                {" · "}
+                {props.formatTime(item.latestReply.createdAt)}
+              </span>
+            </p>
+            <p className="line-clamp-4 whitespace-pre-line text-ds-foreground">
+              {item.latestReply.body}
+            </p>
+          </div>
+        </div>
+      ) : null}
+
       <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-ds-muted">
         <span className="font-medium text-ds-foreground [overflow-wrap:anywhere]">{author}</span>
         <span aria-hidden="true">·</span>
@@ -120,6 +152,12 @@ export function ReviewCard(props: {
         >
           {product}
         </span>
+        {sourceLabel ? (
+          <>
+            <span aria-hidden="true">·</span>
+            <span>{sourceLabel}</span>
+          </>
+        ) : null}
         {item.attributes.map((attribute) => (
           <Badge key={attribute.attributeKey} tone="neutral" className="max-w-full">
             <span className="truncate">
@@ -138,6 +176,7 @@ export function ReviewCard(props: {
         <Button
           size="sm"
           variant="secondary"
+          aria-label={`Reply to the review by ${author}`}
           onClick={(event) => {
             event.stopPropagation();
             props.onReply?.(item);
@@ -148,6 +187,7 @@ export function ReviewCard(props: {
         <Button
           size="sm"
           variant="ghost"
+          aria-label={`Open the review by ${author}`}
           onClick={(event) => {
             event.stopPropagation();
             props.onOpen?.(item);

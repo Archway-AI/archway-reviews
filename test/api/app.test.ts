@@ -234,6 +234,14 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
     });
   });
 
+  it("routes the product list, which a missing route would turn into an older API", async () => {
+    const { id: tenant } = await w.tenant();
+    expect((await call("/v1/admin/products")).status).toBe(401);
+    const response = await call("/v1/admin/products?search=mug", { tenant, as: "lead" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ items: [] });
+  });
+
   it("serves /readyz, /api/ready and RFC 9728 protected-resource metadata", async () => {
     for (const path of ["/readyz", "/api/ready"]) {
       const res = await call(path);
@@ -410,6 +418,11 @@ describe("Unified router: R6 admin moderation, product groups, syndication feeds
       body: { format: "okendo", payload: okendo },
     });
     expect(rerun.status).toBe(409);
+    const listed = await call("/v1/admin/imports", { as: "lead", tenant });
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toMatchObject({
+      imports: [{ source: "import_okendo", status: "completed", counts: { created: 2 } }],
+    });
 
     const xml = `<reviews><review><review_id>prx-1</review_id><page_id>prod-2</page_id><rating>1</rating><comments>Spine split</comments><created_date>2026-11-03T10:00:00Z</created_date><status>approved</status></review></reviews>`;
     const prXml = await call("/v1/admin/imports", {

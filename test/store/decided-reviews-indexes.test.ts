@@ -120,7 +120,7 @@ describe("decided review list indexes over PostgreSQL (migration 0033)", () => {
     ]);
   });
 
-  it("indexes decision reverts once, and keeps 0035's two filtered decided-review indexes", async () => {
+  it("indexes decision reverts once, and keeps 0037's two filtered decided-review indexes", async () => {
     const { rows } = await w.pool.query<{ indexname: string }>(
       `select indexname from pg_indexes
        where schemaname = 'public'

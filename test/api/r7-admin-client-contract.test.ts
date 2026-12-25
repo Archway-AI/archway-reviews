@@ -275,6 +275,8 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       }),
     );
     const replies = await same(client.listReviewReplies(ids.published, { limit: 50 }));
+    const products = await same(client.listProducts(), "items");
+    expect(products.map((product) => product.productId)).toContain("mug");
     expect(replies.total).toBe(1);
     await same(
       client.setReviewAffiliation(ids.published, {
@@ -503,6 +505,9 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     await same(client.getExperimentLift("exp-contract"));
     await same(client.refreshExperimentRollups());
     await same(client.runImport({ format: "judgeme", payload: JUDGEME_CSV }));
+    expect(await same(client.listImports(), "imports")).toMatchObject([
+      { source: "import_judgeme", status: "completed" },
+    ]);
     await same(
       client.createBillingSubscription({
         planTier: "growth",

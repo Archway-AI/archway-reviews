@@ -5,7 +5,7 @@
 -- `app.tenant_id` names the row's tenant. reviews_app is NOBYPASSRLS (scripts/grant-app-role.sql
 -- refuses to grant otherwise), so with the setting unset every statement sees zero rows.
 -- `shop/redact` deletes both tables with the tenant, and both cascade from the tenant row like the
--- tables of 0037 to 0041.
+-- tables of 0039 to 0043.
 
 -- 1. Free plan tier ------------------------------------------------------------------------------
 alter table public.tenant_billing_subscription

@@ -37,7 +37,12 @@ import {
   type StudioSession,
 } from "../src/studio/session.ts";
 import { themeEditorLinks } from "../src/studio/setup.ts";
-import { SETUP_STATUS_KEY, StudioApp, type StudioViews } from "../src/studio/StudioApp.tsx";
+import {
+  SETUP_STATUS_KEY,
+  StudioApp,
+  allAppsHref,
+  type StudioViews,
+} from "../src/studio/StudioApp.tsx";
 import { STUDIO_VIEWS } from "../src/studio/views.ts";
 import { billingReturnUrl } from "../src/studio/views/settings/BillingPanel.tsx";
 
@@ -695,6 +700,12 @@ describe("Studio shell", () => {
     expect(shopify).toContain("<ui-nav-menu>");
     expect(shopify).toContain('<a href="/" rel="home">Overview</a>');
     expect(shopify).not.toContain("data-embedded-nav");
+    // Reviews as its own Shopify app: "/" is Reviews itself, so there is nothing to go back to.
+    expect(shopify).not.toContain("All apps");
+    expect(embedded).not.toContain("All apps");
+    expect(
+      allAppsHref("?hmac=a&host=aG9zdA&id_token=secret&shop=fieldwork-goods.myshopify.com"),
+    ).toBe("/?shop=fieldwork-goods.myshopify.com&host=aG9zdA");
 
     const mountedShopify = renderShell({
       session: sampleStudioSession({
@@ -705,6 +716,7 @@ describe("Studio shell", () => {
       }),
       status,
     });
+    expect(mountedShopify).toContain("All apps");
     expect(mountedShopify).toContain('<a href="/" rel="home">Overview</a>');
     expect(mountedShopify).toContain('<a href="/modules/reviews">Reviews overview</a>');
     expect(mountedShopify).toContain('<a href="/modules/reviews/widgets">Widgets</a>');

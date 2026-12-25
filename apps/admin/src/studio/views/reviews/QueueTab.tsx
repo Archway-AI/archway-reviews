@@ -7,6 +7,7 @@ import type {
   ModerationItem,
   ModerationMediaView,
 } from "../../../../../../src/domain/views.ts";
+import type { HeldBackAs } from "../../../../../../src/domain/publication.ts";
 import type { ScreeningState } from "../../../../../../src/domain/screening.ts";
 import {
   type AdminModerationAlert,
@@ -37,6 +38,12 @@ const SCREENING_LABELS: Readonly<Record<ScreeningState, string>> = {
   clean: "Clean",
   flagged: "Flagged",
   not_applicable: "No check needed",
+};
+
+const HELD_BACK_LABELS: Readonly<Record<HeldBackAs, string>> = {
+  rejected: "Rejected in the old app",
+  hidden: "Hidden, deleted or spam in the old app",
+  archived: "Archived in the old app",
 };
 
 const FLAG_STATUS_LABELS: Readonly<Record<FlagView["status"], string>> = {
@@ -120,10 +127,22 @@ export function BlindQueueList(props: {
                 ) : null}
                 {review.authorDisplayName ?? "Anonymous"} · revision {pending.n}
               </span>
-              <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
-                {SCREENING_LABELS[pending.screening]}
-              </Badge>
+              <div className="flex flex-wrap gap-1.5">
+                {review.heldBackAs ? (
+                  <Badge tone="warn">{HELD_BACK_LABELS[review.heldBackAs]}</Badge>
+                ) : null}
+                <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
+                  {SCREENING_LABELS[pending.screening]}
+                </Badge>
+              </div>
             </div>
+            {review.heldBackAs ? (
+              <p className="text-sm text-ds-muted">
+                {published
+                  ? "This edit stays off your store until someone publishes it."
+                  : "This review stays off your store until someone publishes it."}
+              </p>
+            ) : null}
 
             {published && mediaOnly ? (
               <ReviewText
@@ -277,11 +296,11 @@ function ReviewText(props: {
     >
       {props.label ? <p className="text-xs font-medium text-ds-muted">{props.label}</p> : null}
       {props.title ? (
-        <h4 className="text-sm font-semibold text-ds-foreground [overflow-wrap:anywhere]">
+        <h4 className="max-w-[70ch] text-sm font-semibold text-ds-foreground [overflow-wrap:anywhere]">
           {props.title}
         </h4>
       ) : null}
-      <p className="text-sm whitespace-pre-wrap text-ds-foreground [overflow-wrap:anywhere]">
+      <p className="max-w-[70ch] text-sm whitespace-pre-wrap text-ds-foreground [overflow-wrap:anywhere]">
         {props.body}
       </p>
     </div>
@@ -591,8 +610,11 @@ function QueueAlertsCard(props: {
   );
 }
 
+/** The API sends at most this many, those that fall due first. */
+const QUEUE_LIMIT = 200;
+
 export function QueueTab() {
-  const { client, notify, setTab, revision } = useStudio();
+  const { client, notify, setTab, revision, setup } = useStudio();
   const queue = useResource(moderationQueueKey(), () => client.getModerationQueue());
   const [activeOnly, setActiveOnly] = useState(true);
   const alerts = useResource(moderationAlertsKey(activeOnly), () =>
@@ -896,6 +918,11 @@ export function QueueTab() {
     },
   );
 
+  const loadedCount = queueData === null ? 0 : queueData.length;
+  const cut = loadedCount >= QUEUE_LIMIT;
+  const counted = setup.status === "ready" ? setup.data.counts.pendingModeration : null;
+  const waiting = cut && counted !== null ? Math.max(loadedCount, counted) : loadedCount;
+  const hasMore = waiting > loadedCount || (cut && counted === null);
   const conflictInDialog = conflict !== null && rejecting?.session === conflict.evidenceSession;
   const pending = [...pendingDecisions.values()];
   const busyIds = new Set([
@@ -910,11 +937,15 @@ export function QueueTab() {
     <>
       <SectionCard
         title="Needs review"
-        description="FTC compliant · Star ratings stay hidden until you publish or reject a review."
+        description={
+          hasMore
+            ? `FTC compliant · Star ratings stay hidden until you publish or reject a review. These are the first ${formatCount(loadedCount)}. The rest follow as you decide.`
+            : "FTC compliant · Star ratings stay hidden until you publish or reject a review."
+        }
         badge={
-          queue.status === "ready" && queue.data.length > 0 ? (
+          waiting > 0 ? (
             <Badge tone="accent" className="tabular-nums">
-              {formatCount(queue.data.length)} waiting
+              {`${formatCount(waiting)}${cut && counted === null ? "+" : ""} waiting`}
             </Badge>
           ) : null
         }

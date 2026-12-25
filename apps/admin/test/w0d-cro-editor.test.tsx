@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type CheckoutCroBlockSpec,
@@ -305,6 +306,12 @@ function slotPanel(root: ParentNode, name: string): HTMLElement {
 }
 
 const button = (root: ParentNode, text: string) => byText<HTMLButtonElement>(root, "button", text);
+function chooseOption(trigger: HTMLElement, label: string) {
+  act(() => {
+    trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+  click(byText(document.body, '[role="option"]', label));
+}
 const labelled = (root: ParentNode, label: string) => {
   const found = root.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
   if (!found) throw new Error(`No control labelled ${label}`);
@@ -533,7 +540,7 @@ describe("Experiments tab", () => {
       { blocks, experiments: [experiment("exp-a", "running"), experiment("exp-b", "draft")] },
       "experiments",
     );
-    selectValue(field(view.container, "Experiment"), "exp-b");
+    chooseOption(field(view.container, "Experiment"), "Test exp-b (Draft)");
     const start = button(view.container, "Start");
     expect(start.disabled).toBe(true);
     expect(view.container.querySelector("[data-start-blocked]")?.textContent).toContain(
@@ -549,7 +556,7 @@ describe("Experiments tab", () => {
       { blocks, experiments: [experiment("exp-a", "draft"), experiment("exp-b", "draft")] },
       "experiments",
     );
-    selectValue(field(view.container, "Experiment"), "exp-b");
+    chooseOption(field(view.container, "Experiment"), "Test exp-b (Draft)");
     click(button(view.container, "Delete"));
     expect(button(view.container, "Start").disabled).toBe(true);
     expect(view.container.textContent).toContain("Apply or discard your unsaved changes first.");

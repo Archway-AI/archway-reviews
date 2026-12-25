@@ -5,7 +5,7 @@ import {
   type ModerationAlertRecord,
 } from "../domain/moderation-alerts.ts";
 import type { Db } from "./db.ts";
-import { ALERT_ACTIVE, AWAITING, AWAITING_SINCE, TEXT_AWAITING } from "./reads.ts";
+import { ALERT_ACTIVE, AWAITING_SINCE, ON_THE_CLOCK, TEXT_AWAITING } from "./reads.ts";
 
 const DAY_MS = 86_400_000;
 const SWEEP_BATCH = 200;
@@ -27,7 +27,7 @@ const DUE = `
   left join screening_result sr on sr.review_id = r.id and sr.revision_n = r.current_revision
   cross join lateral (select ${AWAITING_SINCE} as since) w
   cross join unnest($3::text[], $4::bigint[], $5::boolean[]) as k(kind, delay_ms, needs_open_flag)
-  where r.tenant_id = $1 and ${AWAITING}
+  where r.tenant_id = $1 and ${ON_THE_CLOCK}
     and w.since <= $2::timestamptz - k.delay_ms * interval '1 millisecond'
     and w.since > $2::timestamptz - $6::bigint * interval '1 millisecond'
     and (not k.needs_open_flag or (${TEXT_AWAITING} and sr.state = 'flagged' and ${OPEN_FLAG}))

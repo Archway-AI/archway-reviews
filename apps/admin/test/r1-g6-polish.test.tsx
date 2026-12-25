@@ -69,7 +69,9 @@ describe("A.5 spacing polish", () => {
     const html = renderToStaticMarkup(
       <ExperimentSwitcher experiments={[]} value="" onChange={() => {}} />,
     );
-    expect(html).toMatch(/<div class="[^"]*\bgap-2\b[^"]*"><label[^>]*>Experiment<\/label><select/);
+    expect(html).toMatch(
+      /<div class="[^"]*\bgap-2\b[^"]*"><label[^>]*>Experiment<\/label>.*<button/,
+    );
   });
 
   it("separates the CRO dashboard title dot from its neighbours", () => {

@@ -1,0 +1,173 @@
+import { Button, Card, CardContent } from "@archwayai/ui";
+import { Check, Info } from "lucide-react";
+import { useEffect, useRef } from "react";
+import type { ImportReport } from "../../../../../../src/service/importers.ts";
+import type { AdminImportFormat } from "../../../client.ts";
+import { SourceMark, sourceVendor } from "./SourceAppSelect.tsx";
+
+const number = new Intl.NumberFormat("en-US");
+const count = (n: number, one: string, many: string): string =>
+  `${number.format(n)} ${n === 1 ? one : many}`;
+
+/** What happened to every row, in words, leaving out whatever did not happen. */
+export function describeImport(
+  { counts, rejectedMediaUrls }: Pick<ImportReport, "counts" | "rejectedMediaUrls">,
+  vendor: string,
+  rowsInFile: number | null,
+): { readonly title: string; readonly summary: string; readonly notes: readonly string[] } {
+  const { created, publishedOnImport: published, queuedForModeration: waiting } = counts;
+  const unread = rowsInFile === null ? 0 : Math.max(0, rowsInFile - counts.total);
+  const pictures = counts.mediaNotImported ?? 0;
+  const summary =
+    created === 0
+      ? counts.merged > 0
+        ? "These reviews were already here. Nothing was added twice."
+        : "None of the rows could be used. The reasons are below."
+      : waiting === 0
+        ? created === 1
+          ? "It is published."
+          : "All of them are published."
+        : published === 0
+          ? `${created === 1 ? "It waits" : "They wait"} for your decision.`
+          : `${number.format(published)} published, ${number.format(waiting)} waiting for your decision.`;
+  const notes = [
+    created > 0 && counts.merged > 0
+      ? `${count(counts.merged, "row repeats", "rows repeat")} a review that is already here, so ${counts.merged === 1 ? "it was" : "they were"} not added again.`
+      : null,
+    pictures > 0
+      ? `${count(pictures, "picture was", "pictures were")} not copied. Reviews cannot bring pictures over yet.`
+      : null,
+    rejectedMediaUrls.length > 0
+      ? `${count(rejectedMediaUrls.length, "picture link was", "picture links were")} blocked as unsafe.`
+      : null,
+    unread > 0
+      ? `${count(unread, "row holds", "rows hold")} no review we could read, so ${unread === 1 ? "it was" : "they were"} left out.`
+      : null,
+    counts.unmapped > 0 ? `${count(counts.unmapped, "row was", "rows were")} left out.` : null,
+    counts.conflicts > 0
+      ? `${count(counts.conflicts, "row conflicts", "rows conflict")} with a review that is already here.`
+      : null,
+    counts.remoderationOpened > 0
+      ? `${count(counts.remoderationOpened, "review is", "reviews are")} live in one place and not in the other. Yours was kept.`
+      : null,
+    counts.tombstoneSkipped > 0
+      ? `${count(counts.tombstoneSkipped, "review was", "reviews were")} erased here before, so ${counts.tombstoneSkipped === 1 ? "it stays" : "they stay"} out.`
+      : null,
+  ].filter((note) => note !== null);
+  return {
+    title:
+      created > 0
+        ? `${count(created, "review", "reviews")} imported from ${vendor}`
+        : counts.merged > 0
+          ? "Nothing new to import"
+          : "No reviews were imported",
+    summary,
+    notes,
+  };
+}
+
+export function ImportProgress(props: {
+  readonly format: AdminImportFormat;
+  readonly rowsInFile: number | null;
+  readonly rowsDone: number;
+}) {
+  const share =
+    props.rowsDone > 0 && props.rowsInFile ? (props.rowsDone / props.rowsInFile) * 100 : null;
+  const what = props.rowsInFile === null ? "reviews" : count(props.rowsInFile, "row", "rows");
+  return (
+    <Card role="status" data-import-progress="">
+      <CardContent className="flex flex-col items-center gap-3 px-6 py-12 text-center">
+        <SourceMark format={props.format} />
+        <p className="text-lg font-semibold text-ds-foreground">
+          Importing {what} from {sourceVendor(props.format)}
+        </p>
+        {share === null || props.rowsInFile === null ? (
+          <div aria-hidden="true" className="import-bar h-1.5 w-full max-w-xs rounded-full" />
+        ) : (
+          <>
+            <div
+              aria-hidden="true"
+              className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-ds-hover"
+            >
+              <div
+                className="h-full rounded-full bg-ds-accent transition-[width] duration-300"
+                style={{ width: `${share}%` }}
+              />
+            </div>
+            <p className="text-sm text-ds-foreground tabular-nums">
+              {number.format(props.rowsDone)} of {number.format(props.rowsInFile)} done
+            </p>
+          </>
+        )}
+        <p className="text-sm text-ds-muted">
+          You can use the other pages meanwhile. Keep this browser tab open.
+        </p>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function ImportResult(props: {
+  readonly report: ImportReport;
+  readonly format: AdminImportFormat;
+  readonly rowsInFile: number | null;
+  readonly onSeePublished: () => void;
+  readonly onSeeQueue: () => void;
+  readonly onAgain: () => void;
+}) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => heading.current?.focus(), []);
+  const { counts } = props.report;
+  const copy = describeImport(props.report, sourceVendor(props.format), props.rowsInFile);
+  const worked = counts.created > 0;
+  return (
+    <Card data-import-result="" className="min-w-0 [overflow-wrap:anywhere]">
+      <CardContent className="flex flex-col items-center gap-4 px-6 py-10 text-center">
+        <span
+          aria-hidden="true"
+          className={`flex size-12 items-center justify-center rounded-full ${worked ? "bg-ds-success-soft text-ds-success" : "bg-ds-subtle text-ds-muted"}`}
+        >
+          {worked ? <Check className="size-6" /> : <Info className="size-6" />}
+        </span>
+        <div className="space-y-1">
+          <h2
+            ref={heading}
+            tabIndex={-1}
+            className="text-2xl font-semibold tracking-tight text-ds-foreground tabular-nums outline-none"
+          >
+            {copy.title}
+          </h2>
+          <p className="text-sm text-ds-muted">{copy.summary}</p>
+        </div>
+        {copy.notes.length > 0 ? (
+          <ul
+            data-import-notes=""
+            className="w-full max-w-lg space-y-2 rounded-ds-md border border-ds-line bg-ds-subtle px-4 py-3 text-left text-sm text-ds-foreground"
+          >
+            {copy.notes.map((note) => (
+              <li key={note}>{note}</li>
+            ))}
+          </ul>
+        ) : null}
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {counts.queuedForModeration > 0 ? (
+            <Button variant="primary" onClick={props.onSeeQueue}>
+              Decide on {count(counts.queuedForModeration, "review", "reviews")}
+            </Button>
+          ) : null}
+          {counts.publishedOnImport > 0 || counts.merged > 0 ? (
+            <Button
+              variant={counts.queuedForModeration > 0 ? "secondary" : "primary"}
+              onClick={props.onSeePublished}
+            >
+              See published reviews
+            </Button>
+          ) : null}
+          <Button variant="secondary" onClick={props.onAgain}>
+            Import another file
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}

@@ -18,7 +18,8 @@ import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { okendoProductId } from "../domain/import-key.ts";
 import type { Keyring } from "../domain/keyring.ts";
-import type { PublicationState } from "../domain/publication.ts";
+import { newestProductNames, type NamedProduct } from "../domain/product-name.ts";
+import type { HeldBackAs, PublicationState } from "../domain/publication.ts";
 import { runScreening, screeningTransition } from "../domain/screening.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import {
@@ -26,6 +27,9 @@ import {
   withTenantTransaction,
   type Db,
 } from "../store/db.ts";
+import { saveProductNames } from "../store/product-names.ts";
+import { AWAITING } from "../store/reads.ts";
+import { holdBack } from "../store/reviews.ts";
 import {
   activePolicy,
   assertTenantActive,
@@ -71,6 +75,11 @@ interface ExistingReviewState {
   latestTitle: string | null;
   latestBody: string | null;
   latestRating: number | null;
+  heldBackAs: HeldBackAs | null;
+  /** It is in the queue: pending, or published with an edit nobody has rejected. */
+  awaiting: boolean;
+  /** The last decision was a person's, and the review is still in the state it left. */
+  decidedHere: boolean;
 }
 
 interface ExistingReviewRow {
@@ -91,6 +100,9 @@ interface ExistingReviewRow {
   readonly latestTitle: string | null;
   readonly latestBody: string | null;
   readonly latestRating: number | null;
+  readonly heldBackAs: HeldBackAs | null;
+  readonly awaiting: boolean;
+  readonly decidedHere: boolean;
 }
 
 function dateToUtcMicros(date: Date): { readonly isoMicros: string; readonly epochMicros: bigint } {
@@ -124,7 +136,17 @@ function rowToState(row: ExistingReviewRow): ExistingReviewState {
     latestTitle: row.latestTitle,
     latestBody: row.latestBody,
     latestRating: row.latestRating,
+    heldBackAs: row.heldBackAs,
+    awaiting: row.awaiting,
+    decidedHere: row.decidedHere,
   };
+}
+
+function namedProducts(item: NormalizedCanonicalReview): NamedProduct[] {
+  const { productId, productName: name } = item;
+  if (productId === null || name === null) return [];
+  const namedAt = item.sourceUpdatedAt?.date ?? item.sourceCreatedAt?.date ?? new Date(0);
+  return [{ productId, name, namedAt }];
 }
 
 function accumulateSummaryDelta(
@@ -176,11 +198,26 @@ function accumulateSummaryDelta(
   }
 }
 
+/** The reviews a batch names, by import key or by the old app's ID. */
+const MATCHED = `with matched as (
+  select r.id
+  from review r
+  where r.tenant_id = $1
+    and r.import_key = any($2::text[])
+  union
+  select ref.review_id as id
+  from review_external_ref ref
+  where ref.tenant_id = $1
+    and ref.source = 'import_okendo'
+    and ref.source_id = any($3::text[])
+)`;
+
 async function loadExistingReviews(
   db: Db,
   tenantId: string,
   importKeys: readonly string[],
   externalIds: readonly string[],
+  lock: boolean,
 ): Promise<{
   readonly byImportKey: Map<string, ExistingReviewState>;
   readonly byExternalId: Map<string, ExistingReviewState>;
@@ -191,19 +228,18 @@ async function loadExistingReviews(
     return { byImportKey, byExternalId };
   }
 
+  // On its own, ahead of the read: a query sees no decision that was saved while it waited for a lock.
+  if (lock) {
+    await db.query(
+      `${MATCHED}
+       select r.id from matched m join review r on r.tenant_id = $1 and r.id = m.id
+       order by r.id for update of r`,
+      [tenantId, importKeys, externalIds],
+    );
+  }
+
   const { rows } = await db.query<ExistingReviewRow>(
-    `with matched as (
-       select r.id
-       from review r
-       where r.tenant_id = $1
-         and r.import_key = any($2::text[])
-       union
-       select ref.review_id as id
-       from review_external_ref ref
-       where ref.tenant_id = $1
-         and ref.source = 'import_okendo'
-         and ref.source_id = any($3::text[])
-     )
+    `${MATCHED}
      select
        r.id,
        r.import_key as "importKey",
@@ -227,7 +263,16 @@ async function loadExistingReviews(
        to_char(r.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "updatedAtIso",
        rev.title as "latestTitle",
        rev.body as "latestBody",
-       rev.rating as "latestRating"
+       rev.rating as "latestRating",
+       r.held_back_as as "heldBackAs",
+       ${AWAITING} as awaiting,
+       r.state in ('published', 'rejected', 'unpublished') and exists (
+         select 1 from (
+           select d.actor_kind, d.state_after from decision d
+           where d.tenant_id = r.tenant_id and d.review_id = r.id
+           order by d.seq desc limit 1
+         ) last where last.actor_kind = 'person' and last.state_after = r.state
+       ) as "decidedHere"
      from matched m
      join review r
        on r.tenant_id = $1 and r.id = m.id
@@ -345,9 +390,15 @@ export function createCanonicalImportService(
           created: 0,
           updated: 0,
           skippedStale: 0,
+          skippedDecided: 0,
           rejected,
           errors,
         };
+      }
+
+      // Ahead of the loop's stale check: a record sent again still names its product.
+      if (!dryRun) {
+        await saveProductNames(db, tenantId, newestProductNames(validated.flatMap(namedProducts)));
       }
 
       const tombstones = await batchTombstoneHits(db, tenantId, { importKeys, refs });
@@ -356,6 +407,7 @@ export function createCanonicalImportService(
         tenantId,
         importKeys,
         externalIds,
+        !dryRun,
       );
 
       let policyCache: Awaited<ReturnType<typeof activePolicy>> | null = null;
@@ -377,6 +429,7 @@ export function createCanonicalImportService(
       let created = 0;
       let updated = 0;
       let skippedStale = 0;
+      let skippedDecided = 0;
 
       for (const item of validated) {
         const tombstoned =
@@ -396,6 +449,9 @@ export function createCanonicalImportService(
           item.sourceUpdatedAt?.epochMicros ??
           item.sourceCreatedAt?.epochMicros ??
           nowUtc.epochMicros;
+
+        // The deadline counts from the revision's date. A waiting review starts to wait now.
+        const waits = item.targetState === "pending";
 
         if (!existing) {
           const reviewId = randomUUID();
@@ -418,7 +474,7 @@ export function createCanonicalImportService(
                  language, source, collection_method, app_verification_status, verification_method,
                  verified_at, incentive, affiliation, state, current_revision, published_revision,
                  published_rating, submitted_at, published_at, import_key, created_at, updated_at,
-                 source_updated_at, source_deleted_at
+                 source_updated_at, source_deleted_at, held_back_as
                )
                values (
                  $1, $2, $3::subject_kind, $4, null, null,
@@ -428,7 +484,7 @@ export function createCanonicalImportService(
                  $11::timestamptz, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
                  $12::publication_state, 1, $13::int,
                  $14::smallint, $15::timestamptz, $16::timestamptz, $17, $15::timestamptz, $18::timestamptz,
-                 $19::timestamptz, $20::timestamptz
+                 $19::timestamptz, $20::timestamptz, $22
                )`,
               [
                 reviewId,
@@ -454,6 +510,7 @@ export function createCanonicalImportService(
                 item.content === null
                   ? null
                   : detectLanguage(`${item.content.title ?? ""}\n${item.content.body}`),
+                item.heldBackAs,
               ],
             );
 
@@ -470,7 +527,7 @@ export function createCanonicalImportService(
                   item.content.body,
                   item.content.rating,
                   item.bodySha256,
-                  effectiveCreatedIso,
+                  waits ? nowUtc.isoMicros : effectiveCreatedIso,
                 ],
               );
             } else {
@@ -589,6 +646,9 @@ export function createCanonicalImportService(
             latestTitle: item.content?.title ?? null,
             latestBody: item.content?.body ?? null,
             latestRating: item.content?.rating ?? null,
+            heldBackAs: item.heldBackAs,
+            awaiting: waits,
+            decidedHere: false,
           };
           byImportKey.set(item.importKey, insertedState);
           byExternalId.set(item.externalId, insertedState);
@@ -598,10 +658,49 @@ export function createCanonicalImportService(
 
         // Existing review found: enforce monotonic `source_updated_at` watermark guard.
         const incomingMicros = item.sourceUpdatedAt?.epochMicros ?? null;
+        const keepMark = async () => {
+          const mark = item.isDeleted ? "hidden" : item.heldBackAs;
+          const offline = existing.state !== "published" && existing.state !== "erased";
+          if (mark === null || existing.heldBackAs !== null || !offline) return;
+          if (!dryRun) await holdBack(db, tenantId, existing.id, mark);
+          existing.heldBackAs = mark;
+        };
         if (!shouldApplyCanonicalUpdate(existing, incomingMicros)) {
+          // Older than a change here, but newer than what the source said last. The review stays as
+          // it is, and still the source held it back.
+          const isNews =
+            incomingMicros !== null &&
+            (existing.sourceUpdatedAtMicros === null ||
+              incomingMicros > existing.sourceUpdatedAtMicros);
+          if (isNews) await keepMark();
           skippedStale += 1;
           continue;
         }
+
+        // A person's decision here outweighs what the source says. What a person took offline stays
+        // so, even if the source deletes it and brings it back. The mark is for an undo here.
+        if (existing.decidedHere && existing.state !== "published") {
+          await keepMark();
+          skippedDecided += 1;
+          continue;
+        }
+        // To what a person published, only a deletion there applies. And a record without a status
+        // does not say that the source released a review it had held back. If the source had deleted
+        // that review, it returns to the queue.
+        const staysHeld =
+          !existing.decidedHere &&
+          !item.isDeleted &&
+          !item.hasStatus &&
+          existing.heldBackAs !== null;
+        const returnsToQueue = staysHeld && existing.state === "unpublished";
+        const keepsState =
+          !item.isDeleted && (existing.decidedHere || staysHeld) && !returnsToQueue;
+        const goesLive = item.targetState === "published" && !keepsState && !returnsToQueue;
+        const nextState = returnsToQueue
+          ? "pending"
+          : keepsState
+            ? existing.state
+            : item.targetState;
 
         const prevPublished = existing.state === "published";
         const prevRating = existing.publishedRating;
@@ -622,14 +721,25 @@ export function createCanonicalImportService(
           (item.isDeleted && item.productId === null) ||
           okendoProductId(existing.productId ?? "") === item.productId;
         const nextProductId = keepsProduct ? existing.productId : item.productId;
-        const nextRevision = contentChanged
-          ? existing.currentRevision + 1
-          : existing.currentRevision;
-        const nextPublished = item.targetState === "published";
+        // Revisions never change, so a review that goes back to waiting gets a new one.
+        const newRevision =
+          contentChanged ||
+          (nextState === "pending" && existing.state !== "pending" && item.content !== null);
+        // A changed text is new to the person who decided, so it waits beside the published one.
+        const textWaits = !goesLive && !item.isDeleted;
+        const nextRevision = existing.currentRevision + (newRevision ? 1 : 0);
+        const nextPublished = nextState === "published";
+        const nextAwaiting = textWaits && (newRevision || existing.awaiting);
+        const keepsMark = nextAwaiting || item.isDeleted;
+        const nextHeldBackAs = keepsMark ? (item.heldBackAs ?? existing.heldBackAs) : null;
         const effectiveRating = item.content?.rating ?? existing.latestRating;
-        const nextPublishedRevision = nextPublished ? nextRevision : existing.publishedRevision;
-        const nextPublishedRating = nextPublished ? effectiveRating : null;
-        const nextPublishedAtIso = nextPublished
+        const nextPublishedRevision = goesLive ? nextRevision : existing.publishedRevision;
+        const nextPublishedRating = goesLive
+          ? effectiveRating
+          : nextPublished
+            ? existing.publishedRating
+            : null;
+        const nextPublishedAtIso = goesLive
           ? (existing.publishedAtIso ?? effectiveCreatedIso)
           : existing.publishedAtIso;
         const nextVerifiedAtIso = item.verifiedBuyer
@@ -642,7 +752,7 @@ export function createCanonicalImportService(
             ? emailHmac(keyring, tenantId, item.authorEmail)
             : null;
 
-          if (contentChanged && item.content !== null && item.bodySha256 !== null) {
+          if (newRevision && item.content !== null && item.bodySha256 !== null) {
             await db.query(
               `insert into review_revision (
                  tenant_id, review_id, n, title, body, rating, body_hash, submitted_at, erased_at
@@ -656,7 +766,7 @@ export function createCanonicalImportService(
                 item.content.body,
                 item.content.rating,
                 item.bodySha256,
-                effectiveUpdatedIso,
+                textWaits ? nowUtc.isoMicros : effectiveUpdatedIso,
               ],
             );
           }
@@ -679,7 +789,8 @@ export function createCanonicalImportService(
                  published_at = $16::timestamptz,
                  updated_at = $17::timestamptz,
                  source_updated_at = $18::timestamptz,
-                 source_deleted_at = $19::timestamptz
+                 source_deleted_at = $19::timestamptz,
+                 held_back_as = $20
              where tenant_id = $1 and id = $2`,
             [
               tenantId,
@@ -692,7 +803,7 @@ export function createCanonicalImportService(
               item.verifiedBuyer ? "verified_buyer" : "unverified",
               item.verifiedBuyer ? "order_match" : "none",
               nextVerifiedAtIso,
-              item.targetState,
+              nextState,
               nextRevision,
               nextPublishedRevision,
               nextPublishedRating,
@@ -701,6 +812,7 @@ export function createCanonicalImportService(
               effectiveUpdatedIso,
               item.sourceUpdatedAt!.isoMicros,
               nextSourceDeletedAtIso,
+              nextHeldBackAs,
             ],
           );
 
@@ -720,8 +832,8 @@ export function createCanonicalImportService(
             );
           }
 
-          if (contentChanged) {
-            if (item.targetState === "pending" && item.content !== null) {
+          if (newRevision) {
+            if (textWaits && item.content !== null) {
               const policy = await getPolicy();
               const findings = runScreening(
                 {
@@ -770,7 +882,7 @@ export function createCanonicalImportService(
             }
           }
 
-          if (nextPublished && (!prevPublished || contentChanged)) {
+          if (goesLive && (!prevPublished || contentChanged)) {
             await db.query(
               `insert into decision (
                  tenant_id, review_id, revision_n, scope, action, reason_code, evidence,
@@ -806,7 +918,10 @@ export function createCanonicalImportService(
           );
         }
 
-        existing.state = item.targetState;
+        existing.state = nextState;
+        existing.heldBackAs = nextHeldBackAs;
+        existing.awaiting = nextAwaiting;
+        existing.decidedHere = existing.decidedHere && !item.isDeleted;
         existing.subjectKind = nextSubjectKind;
         existing.productId = nextProductId;
         existing.currentRevision = nextRevision;
@@ -847,10 +962,11 @@ export function createCanonicalImportService(
       }
 
       return {
-        accepted: created + updated + skippedStale,
+        accepted: created + updated + skippedStale + skippedDecided,
         created,
         updated,
         skippedStale,
+        skippedDecided,
         rejected,
         errors,
       };

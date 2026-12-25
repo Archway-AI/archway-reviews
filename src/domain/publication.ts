@@ -21,6 +21,12 @@ export const DECIDED_STATES = [
 ] as const satisfies readonly PublicationState[];
 export type DecidedState = (typeof DECIDED_STATES)[number];
 
+/** How another app kept a review off its pages. An import keeps it off ours until a person decides. */
+export const HELD_BACK_AS = ["rejected", "hidden", "archived"] as const;
+export type HeldBackAs = (typeof HELD_BACK_AS)[number];
+export const heldBackAs = (sourceStatus: string): HeldBackAs | null =>
+  HELD_BACK_AS.find((value) => value === sourceStatus) ?? null;
+
 export const PUBLICATION_EVENTS = [
   "submit",
   "finish_screening",

@@ -299,7 +299,7 @@ describe("review card", () => {
     expect(html).not.toContain("Edit reply");
     expect(html).toContain("2 replies");
     expect(html).toContain("Details");
-    expect(html).toContain("Reviewed Nov 21, 2026");
+    expect(html).toContain("Nov 21, 2026");
     expect(html).not.toContain("font-mono");
   });
 

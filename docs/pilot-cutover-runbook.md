@@ -94,6 +94,31 @@ from unnest(array['select', 'insert', 'delete']) as p(name);
 Do not pass `'select, insert, delete'` as one string. PostgreSQL then answers `t` when the role
 holds any one of them.
 
+**Stop the previous release before 0035.** Migration 0035 marks the reviews that the old app had
+rejected, hidden or archived (`review.held_back_as`). They wait for a person, and the deadline does
+not publish them. The previous release does not know the mark.
+
+1. Stop every API server and every background worker of the previous release.
+2. Run the migration as the owner. It fails if row level security applies to its role.
+3. Start this release's API servers and background worker, then the Studio.
+
+The constraint `review_held_back_stays_offline` refuses to publish a review that still has its mark.
+So a previous-release process that runs anyway, also after a rollback, cannot put one on a store.
+It does this instead:
+
+- Its deadline job stops at the first such review. A review that 0035 moved is often the oldest of
+  its shop, so nothing of that shop is published until this release runs again. The other shops are not affected.
+- A person who publishes such a review gets an error. An import that names one as approved fails as
+  a whole.
+- Its canonical import stores a rejected review where no list shows it. After a rollback, run the
+  statements of 0035 again as the owner, in one transaction, once this release is back. They are
+  safe to run again.
+
+A CSV file that was imported before 0035 left no trace of the status in the old app. Its reviews
+that still wait are published at the deadline. To mark them, export the reviews from the old app
+again and import the new file. The file that was imported before is refused. If nothing changed in
+the old app since, the new file is the same one. Then add an empty line at its end.
+
 **Stop the previous release before 0027. Do not roll across it.** A previous-release process
 ignores `leased_until`. Its eraser can finalize an erasure while this release sends a delivery
 about that review, and its dispatcher sends without checking the review, the tenant or the

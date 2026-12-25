@@ -106,7 +106,7 @@ export interface ReviewsAppRouterDeps {
   readonly hostOAuth?: ReturnType<typeof createHostOAuthHandler>;
   /** Enables `POST /v1/admin/reviews/:reviewId/replies`. */
   readonly replies?: ReplyService;
-  /** Enables `POST /v1/admin/imports`. */
+  /** Enables `/v1/admin/imports`. */
   readonly importer?: ImportService;
   /** Enables `POST /v1/import/canonical-ndjson` (`archway.migration.v1` backfill). */
   readonly canonicalImporter?: CanonicalImportService;
@@ -714,6 +714,7 @@ export function createReviewsAppHandler(
       path.startsWith("/v1/admin/moderation/") ||
       path === "/v1/admin/reviews" ||
       path.startsWith("/v1/admin/reviews/") ||
+      path === "/v1/admin/products" ||
       path === "/v1/admin/setup" ||
       path === "/v1/admin/requests/health" ||
       path === "/v1/admin/imports"

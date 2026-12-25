@@ -684,6 +684,19 @@ describe("Wave 9 wiring over PostgreSQL", () => {
         code: "command_conflict",
       });
 
+      for (const part of [
+        null,
+        "1",
+        { offset: 0, rows: 0, of: 5 },
+        { offset: 4, rows: 2, of: 5 },
+      ]) {
+        const wrong = JSON.stringify({ format: "judgeme", payload: JUDGEME_CSV, part });
+        expect((await app(admin("POST", "/v1/admin/imports", viaRoute.id, wrong))).status).toBe(
+          400,
+        );
+      }
+      expect(stream).toHaveBeenCalledTimes(3);
+
       const malformed = JSON.stringify({ format: "judgeme", payload: 'id,body\n1,"open' });
       const refused = await app(admin("POST", "/v1/admin/imports", viaRoute.id, malformed));
       expect(refused.status).toBe(422);

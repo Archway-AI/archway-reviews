@@ -53,6 +53,7 @@ async function expectedPage(
     productId: string | null;
     authorDisplayName: string | null;
     state: DecidedState;
+    source: string;
     verifiedBuyer: boolean;
     affiliation: "none" | "employee" | "affiliated";
     incentiveDisclosed: boolean;
@@ -61,9 +62,11 @@ async function expectedPage(
   }>(
     `select id, subject_kind as "subjectKind", product_id as "productId",
        author_display_name as "authorDisplayName", state::text as state,
+       source::text as source,
        app_verification_status = 'verified_buyer' as "verifiedBuyer",
        affiliation::text as affiliation,
-       coalesce((incentive ->> 'disclosed')::boolean, false) as "incentiveDisclosed",
+       (coalesce(incentive ->> 'kind' = 'free_product', false)
+         or coalesce((incentive ->> 'disclosed')::boolean, false)) as "incentiveDisclosed",
        submitted_at as "submittedAt", published_revision as "publishedRevision"
      from review where tenant_id = $1 and state in ('published', 'rejected', 'unpublished')`,
   );
@@ -100,6 +103,20 @@ async function expectedPage(
        (select count(*)::int from review_media m where m.review_id = r.id) as media
      from review r where r.tenant_id = $1`,
   );
+  const latestReplies = await q<{
+    reviewId: string;
+    body: string;
+    shownOnSite: boolean;
+    createdAt: Date;
+  }>(
+    `select distinct on (review_id) review_id as "reviewId", left(body, 2000) as body,
+       shown_on_site as "shownOnSite", posted_at as "createdAt"
+     from reply where tenant_id = $1
+     order by review_id, posted_at desc, id desc`,
+  );
+  const productNames = await q<{ productId: string; name: string }>(
+    `select product_id as "productId", name from product_name where tenant_id = $1`,
+  );
   const flags = await q<FlagView & { reviewId: string; revisionN: number }>(
     `select review_id as "reviewId", revision_n as "revisionN", id, check_kind as "check", span,
        status
@@ -121,6 +138,8 @@ async function expectedPage(
   }
   const revision = new Map(revisions.map((v) => [`${v.reviewId}:${v.n}`, v]));
   const countOf = new Map(counts.map((c) => [c.reviewId, c]));
+  const replyOf = new Map(latestReplies.map(({ reviewId, ...r }) => [reviewId, r]));
+  const productNameOf = new Map(productNames.map((p) => [p.productId, p.name]));
   const needle = filter.search?.toLowerCase();
   const matched = reviews.flatMap((r) => {
     const eff = effective.get(r.id);
@@ -131,6 +150,9 @@ async function expectedPage(
     if (filter.state !== undefined && r.state !== filter.state) return [];
     if (filter.productId !== undefined && r.productId !== filter.productId) return [];
     if (filter.rating !== undefined && v.rating !== filter.rating) return [];
+    if (filter.subject !== undefined && r.subjectKind !== filter.subject) return [];
+    if (filter.replied !== undefined && (countOf.get(r.id)?.replies ?? 0) > 0 !== filter.replied)
+      return [];
     if (
       needle !== undefined &&
       ![v.title, v.body, r.authorDisplayName].some((s) => s?.toLowerCase().includes(needle))
@@ -139,6 +161,7 @@ async function expectedPage(
     const { publishedRevision: _, ...review } = r;
     const item: DecidedReviewListItem = {
       ...review,
+      productName: r.productId !== null ? (productNameOf.get(r.productId) ?? null) : null,
       revisionN: v.n,
       rating: v.rating,
       title: v.title,
@@ -151,6 +174,7 @@ async function expectedPage(
         actorRole: eff.actorRole,
       },
       replyCount: countOf.get(r.id)?.replies ?? 0,
+      latestReply: replyOf.get(r.id) ?? null,
       mediaCount: countOf.get(r.id)?.media ?? 0,
       attributes: attributes.filter((a) => a.reviewId === r.id).map(({ reviewId: _r, ...a }) => a),
       flags: flags

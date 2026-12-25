@@ -10,6 +10,7 @@ import { streamCsvRecords } from "../domain/streaming-import.ts";
 import {
   csvImportHashes,
   type CsvImportFormat,
+  type ImportPart,
   type ImportReport,
   type ImportService,
 } from "../service/importers.ts";
@@ -21,6 +22,7 @@ import {
   REVIEW_AFFILIATIONS,
   isReviewAffiliation,
   type DecidedReviewListOptions,
+  type ProductListOptions,
   type ReviewCore,
 } from "../service/review-core.ts";
 import type { SetupStatusService } from "../service/setup-status.ts";
@@ -82,7 +84,16 @@ function isoParam(value: string | null): number | undefined {
   return ms;
 }
 
-const DECIDED_REVIEW_PARAMS = ["state", "productId", "rating", "search", "limit", "offset"];
+const DECIDED_REVIEW_PARAMS = [
+  "state",
+  "productId",
+  "rating",
+  "subject",
+  "replied",
+  "search",
+  "limit",
+  "offset",
+];
 
 /** Query string → typed options. Ranges (limit, offset, search length) are the core's to enforce. */
 export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewListOptions {
@@ -91,10 +102,14 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
   const state = params.get("state");
   const productId = params.get("productId");
   const rating = params.get("rating");
+  const subject = params.get("subject");
+  const replied = params.get("replied");
   const search = params.get("search")?.trim();
   const limit = intParam(params.get("limit"));
   const offset = intParam(params.get("offset"));
   if (
+    (subject !== null && subject !== "product" && subject !== "store") ||
+    (replied !== null && replied !== "true" && replied !== "false") ||
     (state !== null && !(DECIDED_STATES as readonly string[]).includes(state)) ||
     (productId !== null && !isSafeKey(productId)) ||
     (rating !== null && !/^[1-5]$/.test(rating)) ||
@@ -105,10 +120,21 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
     ...(state === null ? {} : { state: state as DecidedState }),
     ...(productId === null ? {} : { productId }),
     ...(rating === null ? {} : { rating: Number(rating) as 1 | 2 | 3 | 4 | 5 }),
+    ...(subject === null ? {} : { subject }),
+    ...(replied === null ? {} : { replied: replied === "true" }),
     ...(search ? { search } : {}),
     ...(limit === undefined ? {} : { limit }),
     ...(offset === undefined ? {} : { offset }),
   };
+}
+
+function parseProductQuery(params: URLSearchParams): ProductListOptions {
+  if (["search", "limit"].some((name) => params.getAll(name).length > 1))
+    throw new ReviewError("invalid_command");
+  const search = params.get("search")?.trim();
+  const limit = intParam(params.get("limit"));
+  if (search !== undefined && hasNul(search)) throw new ReviewError("invalid_command");
+  return { ...(search ? { search } : {}), ...(limit === undefined ? {} : { limit }) };
 }
 
 /** A malformed escape is a path nobody has: null, so callers answer 404 rather than 500. */
@@ -210,6 +236,7 @@ export async function runImport(
   tenantId: string,
   format: ImportFormat,
   payload: string,
+  part?: ImportPart,
 ): Promise<ImportReport> {
   if (format === "powerreviews_xml") return importer.importPowerReviewsXml(tenantId, payload);
   const source = CSV_STREAM_FORMATS[format];
@@ -218,7 +245,21 @@ export async function runImport(
     source,
     chunks: [payload],
     ...csvImportHashes(source, payload),
+    part,
   });
+}
+
+function isImportPart(value: unknown): value is ImportPart {
+  if (typeof value !== "object" || value === null) return false;
+  const { offset, rows, of } = value as Record<keyof ImportPart, unknown>;
+  return (
+    Number.isSafeInteger(offset) &&
+    Number.isSafeInteger(rows) &&
+    Number.isSafeInteger(of) &&
+    (offset as number) >= 0 &&
+    (rows as number) > 0 &&
+    (offset as number) + (rows as number) <= (of as number)
+  );
 }
 
 export interface AdminModerationHandlerDeps {
@@ -238,6 +279,7 @@ export interface AdminModerationHandlerDeps {
         | "listModerationAlerts"
         | "listDecidedReviews"
         | "decidedReview"
+        | "listProducts"
         | "listReviewReplies"
         | "auditTimeline"
       >
@@ -260,16 +302,18 @@ export interface AdminModerationHandlerDeps {
  *   POST /v1/admin/moderation/items/:reviewId/media/:mediaId/decide   { action: "reject" | "restore" }
  *   POST /v1/admin/moderation/items/:reviewId/decide                  { decision, commandId }
  *   POST /v1/admin/moderation/bulk-decide        { action, reason?, commandId, items: [{ reviewId, expectedRevision, evidence? }] }
- *   GET  /v1/admin/reviews?state=&productId=&rating=&search=&limit=&offset=
+ *   GET  /v1/admin/reviews?state=&productId=&rating=&subject=&replied=&search=&limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId/timeline
+ *   GET  /v1/admin/products?search=&limit=
  *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed }
  *   PATCH /v1/admin/reviews/:reviewId/replies/:replyId                { body, leadOverride? }
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
  *   GET  /v1/admin/requests/health
  *   GET  /v1/admin/setup
- *   POST /v1/admin/imports                                            { format, payload }
+ *   GET  /v1/admin/imports
+ *   POST /v1/admin/imports                                            { format, payload, part? }
  *
  * Queue, item and alert reads are the core's rating-blind views (16 CFR 465). Review reads show a
  * rating only for decided reviews and are person-only. Every mutation is
@@ -461,6 +505,15 @@ export function createAdminModerationHandler(
           );
         }
 
+        case "GET products": {
+          if (!deps.core.listProducts) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          return jsonResponse(
+            200,
+            await deps.core.listProducts(auth.tenantId, parseProductQuery(url.searchParams)),
+          );
+        }
+
         case "GET reviews/:id": {
           if (!deps.core.decidedReview) break;
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
@@ -560,19 +613,29 @@ export function createAdminModerationHandler(
         case "GET requests/health":
           return jsonResponse(200, await deps.requests.healthCard(auth.tenantId));
 
+        case "GET imports": {
+          if (!deps.importer) break;
+          return jsonResponse(200, { imports: await deps.importer.listImports(auth.tenantId) });
+        }
+
         case "POST imports": {
           if (!deps.importer) break;
           requireLead(auth.actor);
           const body = await readJsonBody(request);
-          if (!body || !isImportFormat(body.format) || typeof body.payload !== "string") {
+          if (
+            !body ||
+            !isImportFormat(body.format) ||
+            typeof body.payload !== "string" ||
+            (body.part !== undefined && !isImportPart(body.part))
+          ) {
             throw new ReviewError("invalid_command", {
-              expected: "{ format, payload }",
+              expected: "{ format, payload, part?: { offset, rows, of } }",
               formats: IMPORT_FORMATS,
             });
           }
           return jsonResponse(
             200,
-            await runImport(deps.importer, auth.tenantId, body.format, body.payload),
+            await runImport(deps.importer, auth.tenantId, body.format, body.payload, body.part),
           );
         }
       }

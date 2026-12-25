@@ -22,6 +22,7 @@ import {
 import type { StudioLocation, StudioRouteId } from "./routes.ts";
 import { CONNECTED_STORE_NAME, type StudioSession, type StudioStore } from "./session.ts";
 import type { ManualSetupStep } from "./setup.ts";
+import { importedBefore, stillImporting } from "./views/importing/parts.ts";
 
 export type Resource<T> =
   | { readonly status: "loading" }
@@ -157,7 +158,7 @@ export function useTenant(): TenantBinding {
   const session = runtime?.session;
   const store = session
     ? { name: session.storeName, domain: session.storeDomain, timezone: session.timezone }
-    : { name: CONNECTED_STORE_NAME, domain: "", timezone: "UTC" };
+    : { name: CONNECTED_STORE_NAME, domain: "", timezone: null };
   return session?.mode === "sample" ? { state: "sample", store } : { state: "verifying", store };
 }
 
@@ -649,6 +650,16 @@ export function describeError(error: unknown): ErrorCopy {
       return {
         title: "That group key is already in use",
         description: "Choose a different key, or add products to the existing group instead.",
+      };
+    if (importedBefore(error))
+      return {
+        title: "This file is already imported",
+        description: "Its reviews are here. Choose another file if you want to add more.",
+      };
+    if (stillImporting(error))
+      return {
+        title: "This file is still being imported",
+        description: "Run the same file again in 15 minutes. It goes on from where it stopped.",
       };
     if (error.status === 409)
       return {

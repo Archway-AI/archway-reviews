@@ -294,7 +294,7 @@ function frameModeFor(url: URL, env: StudioEnv): FrameMode {
 export function buildStudioSession(url: URL, env: StudioEnv, basePath = ""): StudioSession {
   const frame = frameModeFor(url, env);
   const live = upstreamBase(env) !== null;
-  const timezone = isTimeZone(env.REVIEWS_STORE_TIMEZONE) ? env.REVIEWS_STORE_TIMEZONE : "UTC";
+  const timezone = isTimeZone(env.REVIEWS_STORE_TIMEZONE) ? env.REVIEWS_STORE_TIMEZONE : null;
   // Query parameters never pick the store. Live identity comes from the Shopify frame or, for
   // standalone Studio, from the authenticated setup call after the page loads.
   const store = !live

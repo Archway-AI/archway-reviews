@@ -8,7 +8,8 @@ This app follows the [Archway app design guide](https://github.com/Archway-AI/ar
 
 - In its own window, every page is in the shared frame, with or without Console. Without Console the frame gets `console="none"`.
 - On a Commerce store it uses its own menu in the shared frame. It is not a tab inside Commerce's menu yet.
-- Inside Shopify admin or another host it draws no Archway frame.
+- Inside Shopify admin or another host it draws no Archway frame. Inside Shopify, "All apps" in the header goes back to the Archway app's first page.
+- The setup list has only steps the merchant can finish. "Schedule review requests" is left out where the deployment has no mail provider.
 - Standalone live Studio silently starts Console OIDC PKCE sign-in on unauthenticated entry (preserving `store_id` and `returnTo`, with a 60-second anti-loop cooldown), while `?signed_out=1` and `?auth_error=` / `?error=` render a calm non-looping sign-in fallback.
 - Shell chrome resolves the friendly store name from Console frame, derives operator avatar initials from the verified OIDC `name` claim, sets `<title>Archway Reviews</title>`, and surfaces a calm amber `Shadow` banner when shadow mode is active.
 - On `/reviews`, the page defaults to the `Decided` tab when the moderation queue is empty and published reviews exist, with locale-formatted counts on tabs, navigation badges, and KPIs.

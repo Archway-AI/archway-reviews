@@ -101,6 +101,7 @@ import type { RecipientView } from "../../../src/store/sampling.ts";
 import type { OutboundWebhookTopic } from "../../../src/domain/outbound-webhooks.ts";
 import {
   DECIDED_STATES,
+  HELD_BACK_AS,
   PUBLICATION_STATES,
   type DecidedState,
 } from "../../../src/domain/publication.ts";
@@ -120,7 +121,11 @@ import {
   isCheckoutExperimentList,
 } from "../../../src/domain/checkout-cro-spec.ts";
 import type { BulkDecideResult } from "../../../src/service/bulk-moderation.ts";
-import type { ImportReport } from "../../../src/service/importers.ts";
+import type {
+  ImportHistoryEntry,
+  ImportPart,
+  ImportReport,
+} from "../../../src/service/importers.ts";
 import type { ReplyRecord } from "../../../src/service/replies.ts";
 import type {
   ReviewsConfigApplyReceipt,
@@ -560,9 +565,18 @@ export interface AdminBillingSnapshot {
 
 export type AdminDecidedState = DecidedState;
 export type AdminAffiliation = ReviewAffiliation;
-export type AdminDecidedReviewPage = DecidedReviewPage;
+/** An API older than product names leaves the field out. */
+type WithProductName<T> = Omit<T, "productName"> & { readonly productName?: string | null };
+export type AdminDecidedReviewPage = Omit<DecidedReviewPage, "items"> & {
+  readonly items: readonly WithProductName<DecidedReviewPage["items"][number]>[];
+};
 export type AdminReviewReplyPage = DecidedReviewReplyPage;
-export type AdminDecidedReview = DecidedReviewView;
+export type AdminDecidedReview = WithProductName<DecidedReviewView>;
+export interface AdminProduct {
+  readonly productId: string;
+  readonly name: string | null;
+  readonly reviewCount: number;
+}
 export type AdminDecisionRecord = DecisionRecord;
 export type AdminAuditEntry = AuditEntry;
 export type AdminIntegrityReport = IntegrityReport;
@@ -586,6 +600,8 @@ export interface AdminDecidedReviewListOptions {
   readonly state?: AdminDecidedState;
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
+  readonly subject?: "product" | "store";
+  readonly replied?: boolean;
   readonly search?: string;
   readonly limit?: number;
   readonly offset?: number;
@@ -766,6 +782,11 @@ export interface ReviewsAdminClient {
   getModerationItem(reviewId: string): Promise<ModerationItem>;
   listDecidedReviews(options?: AdminDecidedReviewListOptions): Promise<AdminDecidedReviewPage>;
   getDecidedReview(reviewId: string): Promise<AdminDecidedReview>;
+  /** Most published reviews first. An API older than this route answers 404. */
+  listProducts(options?: {
+    readonly search?: string;
+    readonly limit?: number;
+  }): Promise<readonly AdminProduct[]>;
   listReviewReplies(
     reviewId: string,
     page?: { readonly limit?: number; readonly offset?: number },
@@ -987,7 +1008,9 @@ export interface ReviewsAdminClient {
   runImport(input: {
     readonly format: AdminImportFormat;
     readonly payload: string;
+    readonly part?: ImportPart;
   }): Promise<ImportReport>;
+  listImports(): Promise<readonly ImportHistoryEntry[]>;
   listProductGroups(): Promise<readonly ProductGroup[]>;
   upsertProductGroup(input: UpsertProductGroupInput): Promise<ProductGroup>;
   rotateFeedToken(channel: SyndicationChannel): Promise<FeedTokenRotation>;
@@ -1127,6 +1150,8 @@ export function isAdminSetupStatus(value: unknown): value is AdminSetupStatus {
           enabled: isBoolean,
           senderAdapter: isString,
           senderConfigured: isBoolean,
+          // Missing from an API older than this Studio.
+          senderAvailable: optional(isBoolean),
           delayBasis: isString,
           delayDays: isCount,
         }),
@@ -1221,6 +1246,7 @@ const isModerationItem = shape<ModerationItem>({
       flags: arrayOf(isFlag),
     }),
     media: optional(arrayOf(isMedia)),
+    heldBackAs: optional(oneOf(...HELD_BACK_AS)),
   }),
   published: nullable(
     shape<NonNullable<ModerationItem["published"]>>({
@@ -1251,11 +1277,17 @@ const isDecisionRecord = shape<AdminDecisionRecord>({
   commandId: isString,
   at: isDate,
 });
+const isProduct = shape<AdminProduct>({
+  productId: isId,
+  name: isNullableString,
+  reviewCount: isCount,
+});
 type DecidedListItem = AdminDecidedReviewPage["items"][number];
 const isDecidedListItem = shape<DecidedListItem>({
   id: isId,
   subjectKind: isSubjectKind,
   productId: isNullableString,
+  productName: optional(isNullableString),
   authorDisplayName: isNullableString,
   state: isDecidedState,
   verifiedBuyer: isBoolean,
@@ -1274,6 +1306,16 @@ const isDecidedListItem = shape<DecidedListItem>({
     actorRole: isNullableString,
   }),
   replyCount: isCount,
+  latestReply: optional(
+    nullable(
+      shape<NonNullable<DecidedListItem["latestReply"]>>({
+        body: isString,
+        shownOnSite: isBoolean,
+        createdAt: isDate,
+      }),
+    ),
+  ),
+  source: optional(isString),
   mediaCount: isCount,
   attributes: arrayOf(
     shape<DecidedListItem["attributes"][number]>({
@@ -1287,6 +1329,7 @@ const isDecidedListItem = shape<DecidedListItem>({
 });
 const isDecidedReview = shape<AdminDecidedReview>({
   id: isId,
+  productName: optional(isNullableString),
   state: isDecidedState,
   revision: shape<AdminDecidedReview["revision"]>({
     n: isCount,
@@ -1934,6 +1977,18 @@ const isAttributionSummary = shape<AdminAttributionSummary>({
   method: oneOf("interaction_within_7_days_engaged_line_items"),
 });
 const isRowIssue = shape<ImportReport["unmapped"][number]>({ rowIndex: isCount, reason: isString });
+const isImportCounts = shape<ImportReport["counts"]>({
+  total: isCount,
+  created: isCount,
+  publishedOnImport: isCount,
+  queuedForModeration: isCount,
+  merged: isCount,
+  remoderationOpened: isCount,
+  tombstoneSkipped: isCount,
+  unmapped: isCount,
+  conflicts: isCount,
+  mediaNotImported: optional(isCount),
+});
 const isImportReport = shape<ImportReport>({
   batchId: isId,
   source: memberOf<ImportSource>({
@@ -1948,20 +2003,29 @@ const isImportReport = shape<ImportReport>({
     import_reviewsio: true,
     shop_app: true,
   }),
-  counts: shape<ImportReport["counts"]>({
-    total: isCount,
-    created: isCount,
-    publishedOnImport: isCount,
-    queuedForModeration: isCount,
-    merged: isCount,
-    remoderationOpened: isCount,
-    tombstoneSkipped: isCount,
-    unmapped: isCount,
-    conflicts: isCount,
-  }),
+  counts: isImportCounts,
   unmapped: arrayOf(isRowIssue),
   conflicts: arrayOf(isRowIssue),
   rejectedMediaUrls: isStringArray,
+});
+const isImportHistoryEntry = shape<ImportHistoryEntry>({
+  batchId: isId,
+  source: memberOf<ImportHistoryEntry["source"]>({
+    import_judgeme: true,
+    import_okendo: true,
+    import_trustpilot: true,
+    import_powerreviews: true,
+    import_yotpo: true,
+    import_loox: true,
+    import_junip: true,
+    import_klaviyo: true,
+    import_reviewsio: true,
+  }),
+  status: memberOf<ImportHistoryEntry["status"]>({ running: true, failed: true, completed: true }),
+  counts: nullable(isImportCounts),
+  part: optional(nullable(shape<ImportPart>({ offset: isCount, rows: isCount, of: isCount }))),
+  startedAt: isDate,
+  finishedAt: nullable(isDate),
 });
 const isAnswerAuthorKind = memberOf<AdminQaAnswer["authorKind"]>({
   merchant: true,
@@ -2149,7 +2213,9 @@ function sameBulkReviews(
   return result;
 }
 
-function query(options: Readonly<Record<string, string | number | undefined>> = {}): string {
+function query(
+  options: Readonly<Record<string, string | number | boolean | undefined>> = {},
+): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(options)) {
     if (value !== undefined) params.set(key, String(value));
@@ -2259,6 +2325,8 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           state: options.state,
           productId: options.productId,
           rating: options.rating,
+          subject: options.subject,
+          replied: options.replied,
           search: options.search,
           limit: options.limit,
           offset: options.offset,
@@ -2275,6 +2343,14 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         ),
         (review) => [review.id, review.decision.reviewId],
       ),
+    async listProducts(options = {}) {
+      const res = await call<{ readonly items: readonly AdminProduct[] }>(
+        "GET",
+        `/v1/admin/products${query({ search: options.search || undefined, limit: options.limit })}`,
+        listOf("items", isProduct),
+      );
+      return res.items;
+    },
     listReviewReplies: (reviewId, page = {}) =>
       call(
         "GET",
@@ -2954,6 +3030,14 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         isAttributionSummary,
       ),
     runImport: (input) => call("POST", "/v1/admin/imports", isImportReport, input),
+    async listImports() {
+      const res = await call<{ readonly imports: readonly ImportHistoryEntry[] }>(
+        "GET",
+        "/v1/admin/imports",
+        listOf("imports", isImportHistoryEntry),
+      );
+      return res.imports;
+    },
     async listProductGroups() {
       const res = await call<{ readonly groups: readonly ProductGroup[] }>(
         "GET",

@@ -7,7 +7,7 @@
 --    ENABLE + FORCE row level security, cascades with the review and its revision, cleared by a
 --    trigger when the review is erased or scrubbed, and deleted with the tenant on `shop/redact`.
 -- 3. A 6-argument `fetch_product_page_bundle` adds the optional language filter and returns each
---    review's published revision, with the vote counts and attributes 0036 added. The 5-argument version stays as it is, so processes of the
+--    review's published revision, with the vote counts and attributes 0038 added. The 5-argument version stays as it is, so processes of the
 --    previous release keep working during a rolling upgrade.
 -- 4. `review_translation_lease` lets one app instance at a time call the model for a cache key,
 --    without holding a database connection during the call. Tenant data like the cache, cleared

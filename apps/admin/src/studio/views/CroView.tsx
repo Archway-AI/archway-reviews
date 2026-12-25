@@ -1,4 +1,4 @@
-import { Badge, Button, Switch } from "@archwayai/ui";
+import { Badge, Button, SelectField as UiSelectField, Switch } from "@archwayai/ui";
 import { ArrowDown, ArrowUp } from "lucide-react";
 import { type Dispatch, useId, useReducer, useState } from "react";
 import {
@@ -18,7 +18,6 @@ import { useAction, useResource, useStudio } from "../runtime.tsx";
 import {
   CopyField,
   Empty,
-  inputClass,
   Page,
   PageHeader,
   ResourceView,
@@ -358,18 +357,16 @@ export function ExperimentSwitcher(props: {
       <label htmlFor={id} className="text-[0.8125rem] font-medium text-ds-foreground">
         Experiment
       </label>
-      <select
+      <UiSelectField
         id={id}
-        className={`${inputClass} sm:max-w-sm`}
+        triggerClassName="sm:max-w-sm"
+        options={props.experiments.map((experiment) => ({
+          value: experiment.experimentId,
+          label: `${experiment.name} (${STATUS_LABELS[experiment.status]})`,
+        }))}
         value={props.value}
-        onChange={(event) => props.onChange(event.currentTarget.value)}
-      >
-        {props.experiments.map((experiment) => (
-          <option key={experiment.experimentId} value={experiment.experimentId}>
-            {experiment.name} ({STATUS_LABELS[experiment.status]})
-          </option>
-        ))}
-      </select>
+        onValueChange={props.onChange}
+      />
     </div>
   );
 }

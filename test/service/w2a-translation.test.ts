@@ -1,4 +1,4 @@
-// Wave 2-A: review language capture and filtering, cached AI review translation (migration 0039),
+// Wave 2-A: review language capture and filtering, cached AI review translation (migration 0041),
 // its FTC 16 CFR 465 disclosure on public reads, and its erasure.
 import { randomBytes } from "node:crypto";
 import type pg from "pg";
@@ -116,7 +116,7 @@ describe("cached AI review translation", () => {
     await w.close();
   });
 
-  describe("migration 0039", () => {
+  describe("migration 0041", () => {
     it("forces row level security on review_translation and its lease and grants the app role CRUD", async () => {
       for (const table of ["review_translation", "review_translation_lease"]) {
         const { rows } = await w.pool.query<{ enabled: boolean; forced: boolean }>(

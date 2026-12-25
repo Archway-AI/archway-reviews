@@ -135,7 +135,7 @@ import {
   validateRecipientBatch,
   type SamplingValidationError,
 } from "../../../../src/domain/sampling.ts";
-import type { ImportReport } from "../../../../src/service/importers.ts";
+import type { ImportHistoryEntry, ImportReport } from "../../../../src/service/importers.ts";
 import type { AdminSamplingCampaign, AdminSamplingRecipient } from "../client.ts";
 import {
   ADMIN_IMPORT_FORMATS,
@@ -156,6 +156,7 @@ import {
   type AdminDecidedReview,
   type AdminDecidedReviewListOptions,
   type AdminDecidedReviewPage,
+  type AdminProduct,
   type AdminDecidedState,
   type AdminFeedChannelStatus,
   type AdminFlowActionRun,
@@ -315,8 +316,12 @@ function readOffset(value: number | undefined): number {
   return value;
 }
 
+function productName(productId: string | null): string | null {
+  return SAMPLE_PRODUCTS.find((product) => product.id === productId)?.title ?? null;
+}
+
 function productTitle(productId: string | null): string {
-  return SAMPLE_PRODUCTS.find((product) => product.id === productId)?.title ?? "this product";
+  return productName(productId) ?? "this product";
 }
 
 function firstName(display: string | null): string {
@@ -390,6 +395,7 @@ interface State {
   flowActionRuns: AdminFlowActionRun[];
   samplingCampaigns: AdminSamplingCampaign[];
   samplingRecipients: AdminSamplingRecipient[];
+  imports: ImportHistoryEntry[];
   billing: AdminBillingSnapshot;
   groups: Map<string, ProductGroupRecord>;
   outgoingShares: AdminProductGroupShare[];
@@ -734,6 +740,7 @@ function emptyState(now: Date): State {
     flowActionRuns: [],
     samplingCampaigns: [],
     samplingRecipients: [],
+    imports: [],
     billing: seedBilling(now),
     groups: new Map(),
     outgoingShares: [],
@@ -1657,6 +1664,7 @@ function decidedItem(review: ReviewRecord & { decided: DecidedRevision }): Decid
     id: review.id,
     subjectKind: "product",
     productId: review.productId,
+    productName: productName(review.productId),
     authorDisplayName: review.authorDisplayName,
     state: DECIDED_STATES.find((value) => value === review.state) ?? "published",
     verifiedBuyer: review.verifiedBuyer,
@@ -1675,6 +1683,11 @@ function decidedItem(review: ReviewRecord & { decided: DecidedRevision }): Decid
       actorRole: decision.actor.role,
     },
     replyCount: review.replies.length,
+    latestReply:
+      review.replies
+        .toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .map(({ body, shownOnSite, createdAt }) => ({ body, shownOnSite, createdAt }))[0] ?? null,
+    source: "request_email",
     mediaCount: review.media.length,
     attributes: review.attributes,
     flags: review.decided.flags,
@@ -1722,6 +1735,7 @@ function setupStatus(ctx: Ctx): AdminSetupStatus {
       enabled: requestPolicy.enabled,
       senderAdapter: requestPolicy.senderAdapter,
       senderConfigured: requestPolicy.senderAdapter === SAMPLE_MAIL_PROVIDER,
+      senderAvailable: true,
       delayBasis: requestPolicy.delayBasis,
       delayDays: requestPolicy.delayDays,
     },
@@ -2936,7 +2950,7 @@ function experimentLift(experimentId: string): ExperimentLiftReport {
   };
 }
 
-function importSource(format: AdminImportFormat): ImportReport["source"] {
+function importSource(format: AdminImportFormat): ImportHistoryEntry["source"] {
   switch (format) {
     case "powerreviews_csv":
     case "powerreviews_xml":
@@ -2971,7 +2985,7 @@ function runImport(input: {
     fail(422, "invalid_content", { field: "payload" });
   }
   const lines = input.payload.split("\n").filter((line) => line.trim() !== "").length;
-  const total = Math.min(500, Math.max(8, lines - 1));
+  const total = Math.max(8, lines - 1);
   const unmapped = 2;
   const conflicts = 1;
   const tombstoneSkipped = 1;
@@ -6605,10 +6619,38 @@ const INTEGRITY_REDACTED = {
   countsRedacted: true,
 } as const;
 
+function listProducts(
+  state: State,
+  options: { readonly search?: string; readonly limit?: number },
+): readonly AdminProduct[] {
+  const limit = readLimit(options.limit, 20, 50);
+  const search = options.search?.trim().toLowerCase() ?? "";
+  const counts = new Map<string, number>();
+  for (const review of decidedReviews(state))
+    if (review.state === "published")
+      counts.set(review.productId, (counts.get(review.productId) ?? 0) + 1);
+  return out(
+    [...counts]
+      .map(([productId, reviewCount]) => ({
+        productId,
+        name: productName(productId),
+        reviewCount,
+      }))
+      .filter(
+        (product) =>
+          search === "" ||
+          product.name?.toLowerCase().includes(search) ||
+          product.productId === search,
+      )
+      .toSorted((a, b) => b.reviewCount - a.reviewCount)
+      .slice(0, limit),
+  );
+}
+
 function listDecided(state: State, options: AdminDecidedReviewListOptions): AdminDecidedReviewPage {
   const limit = readLimit(options.limit, 25, 100);
   const offset = readOffset(options.offset);
-  const { state: wanted, rating, productId } = options;
+  const { state: wanted, rating, productId, subject, replied } = options;
   if (wanted !== undefined && !DECIDED_STATES.includes(wanted)) fail(400, "invalid_command");
   if (rating !== undefined && ![1, 2, 3, 4, 5].includes(rating)) fail(400, "invalid_command");
   const search = options.search?.trim().toLowerCase();
@@ -6617,6 +6659,8 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
     .filter((review) => wanted === undefined || review.state === wanted)
     .filter((review) => productId === undefined || review.productId === productId)
     .filter((review) => rating === undefined || review.decided.rating === rating)
+    .filter(() => subject !== "store")
+    .filter((review) => replied === undefined || review.replies.length > 0 === replied)
     .filter(
       (review) =>
         search === undefined ||
@@ -6625,10 +6669,7 @@ function listDecided(state: State, options: AdminDecidedReviewListOptions): Admi
           text?.toLowerCase().includes(search),
         ),
     )
-    .toSorted(
-      (a, b) =>
-        (effectiveDecision(b)?.at.getTime() ?? 0) - (effectiveDecision(a)?.at.getTime() ?? 0),
-    )
+    .toSorted((a, b) => b.submittedAt.getTime() - a.submittedAt.getTime())
     .map(decidedItem);
   return { items: matches.slice(offset, offset + limit), total: matches.length, limit, offset };
 }
@@ -6679,11 +6720,15 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       return out({
         id: review.id,
         state: review.state,
+        productName: productName(review.productId),
         revision: { n, title, body, rating },
         decision,
         replyCount: review.replies.length,
         flags: review.decided.flags,
       });
+    },
+    async listProducts(options = {}) {
+      return listProducts(state, options);
     },
     async listReviewReplies(reviewId, page = {}) {
       const review = requireDecided(state, reviewId);
@@ -7200,7 +7245,21 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
       return attributionSummary(ctx.now(), options.days ?? 30);
     },
     async runImport(input) {
-      return runImport(input);
+      const report = runImport(input);
+      const at = ctx.now();
+      state.imports.unshift({
+        batchId: report.batchId,
+        source: importSource(input.format),
+        status: "completed",
+        counts: report.counts,
+        part: input.part ?? null,
+        startedAt: at,
+        finishedAt: at,
+      });
+      return report;
+    },
+    async listImports() {
+      return out(state.imports);
     },
     async listProductGroups() {
       return out([...state.groups.values()].map((record) => record.group));

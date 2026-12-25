@@ -25,7 +25,7 @@ begin
   -- and its append-only history, the versioned policies and profile, the erasure tombstones, the
   -- provider video cleanup queue and the affiliation record. The revokes repair a database that
   -- had a blanket grant.
-  -- The 0041 ecosystem tables (integration_connector, integration_delivery and
+  -- The 0043 ecosystem tables (integration_connector, integration_delivery and
   -- shopify_flow_action_run) keep delete on purpose: Studio removes a connector, a failed Flow
   -- action releases its claim, and shop/redact clears all three.
   for t in
@@ -55,11 +55,11 @@ begin
     public.review_media_video_cleanup, public.review_affiliation_change
     from reviews_app;
   -- Cached AI review translations and their claim leases (`review_translation`,
-  -- `review_translation_lease`, migration 0039) keep the default select, insert, update and
+  -- `review_translation_lease`, migration 0041) keep the default select, insert, update and
   -- delete: review erasure, lease release and `shop/redact` must be able to delete them.
   grant select, insert, update, delete on public.review_translation, public.review_translation_lease
     to reviews_app;
-  -- The 0041 ecosystem tables, granted in full as migration 0041 does (see the note above).
+  -- The 0043 ecosystem tables, granted in full as migration 0043 does (see the note above).
   grant select, insert, update, delete on
     public.integration_connector, public.integration_delivery, public.shopify_flow_action_run
     to reviews_app;
@@ -70,7 +70,7 @@ begin
     from reviews_app;
   -- A shopper report and its threshold alert are never rewritten. Erasure deletes them.
   revoke update on public.review_abuse_report, public.review_abuse_alert from reviews_app;
-  -- Sampling campaigns and rosters (migration 0042): retention, `customers/redact` and
+  -- Sampling campaigns and rosters (migration 0044): retention, `customers/redact` and
   -- `shop/redact` delete their rows.
   grant select, insert, update, delete on public.sampling_campaign, public.sampling_recipient
     to reviews_app;
@@ -81,7 +81,7 @@ begin
   -- An attributed order is written once per order id and never changed. The app keeps delete for
   -- the retention sweep and `shop/redact`.
   revoke update on public.review_attributed_order from reviews_app;
-  -- The rollup watermark (migration 0040) moves on every refresh; `shop/redact` deletes it.
+  -- The rollup watermark (migration 0042) moves on every refresh; `shop/redact` deletes it.
   grant select, insert, update, delete on public.attribution_rollup_state to reviews_app;
   -- The migration ledger belongs to the owner. The app may read it and must never rewrite it.
   revoke insert, update, delete on public.schema_migrations from reviews_app;

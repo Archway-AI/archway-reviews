@@ -2189,8 +2189,9 @@ const HOT_PATH_FUNCTIONS = [
  * review, and one without it on a hot path function cannot serve a product page, a question list
  * or a checkout render. One that cannot read and write `product_rating_sync_state` cannot record
  * a rating sync, and one that cannot read, insert and delete `moderation_alert` cannot record a
- * moderation alert or erase one. One without `usage` on `product_ai_summary_generation_seq`
- * cannot save an AI summary. A tenant table without FORCE row level security is open to its owner.
+ * moderation alert or erase one. One that cannot read and write `product_name` cannot list reviews.
+ * One without `usage` on `product_ai_summary_generation_seq` cannot save an AI summary. A tenant
+ * table without FORCE row level security is open to its owner.
  */
 export async function databaseRoleProblems(
   db: Pick<pg.Pool, "query">,
@@ -2210,6 +2211,7 @@ export async function databaseRoleProblems(
     syncState: boolean | null;
     syncLease: boolean | null;
     moderationAlert: boolean | null;
+    productName: boolean | null;
     summarySequence: boolean | null;
   }>(
     `select current_user::text as role, r.rolsuper, r.rolbypassrls,
@@ -2230,6 +2232,10 @@ export async function databaseRoleProblems(
           has_table_privilege(current_user, to_regclass('public.moderation_alert'), p.name)
         )
         from unnest(array['select', 'insert', 'delete']) as p(name)) as "moderationAlert",
+       (select bool_and(
+          has_table_privilege(current_user, to_regclass('public.product_name'), p.name)
+        )
+        from unnest(array['select', 'insert', 'update', 'delete']) as p(name)) as "productName",
        has_sequence_privilege(
          current_user, to_regclass('public.product_ai_summary_generation_seq'), 'usage'
        ) as "summarySequence"
@@ -2258,6 +2264,11 @@ export async function databaseRoleProblems(
   }
   if (row.moderationAlert !== true) {
     problems.push(`Database role ${row.role} lacks select, insert or delete on moderation_alert.`);
+  }
+  if (row.productName !== true) {
+    problems.push(
+      `Database role ${row.role} lacks select, insert, update or delete on product_name.`,
+    );
   }
   if (row.summarySequence !== true) {
     problems.push(

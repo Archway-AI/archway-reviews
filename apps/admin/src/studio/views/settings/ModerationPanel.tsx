@@ -187,7 +187,7 @@ function PolicyEditor(props: { readonly exported: ProfileExport }) {
         </Field>
         <Field
           label="Auto-publish deadline (days)"
-          hint={`A review that waits this long is published. 1 to ${MAX_DEADLINE_DAYS}.`}
+          hint={`A review that waits this long is published, unless the app you imported it from had held it back. 1 to ${MAX_DEADLINE_DAYS}.`}
           error={
             wholeNumber(draft.deadlineDays, MIN_DEADLINE_DAYS, MAX_DEADLINE_DAYS) === null
               ? `Enter a whole number from ${MIN_DEADLINE_DAYS} to ${MAX_DEADLINE_DAYS}.`

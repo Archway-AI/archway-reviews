@@ -19,7 +19,7 @@ export interface ReviewRequestOrderRow {
   readonly recipientEmailEncKeyId: string | null;
   readonly authorDisplayName: string | null;
   readonly hasMarketingConsent: boolean;
-  /** Encrypted like the email, and cleared when the SMS flow ends (migration 0038). */
+  /** Encrypted like the email, and cleared when the SMS flow ends (migration 0040). */
   readonly recipientPhoneEnc: string | null;
   readonly recipientPhoneEncKeyId: string | null;
   readonly hasSmsConsent: boolean;

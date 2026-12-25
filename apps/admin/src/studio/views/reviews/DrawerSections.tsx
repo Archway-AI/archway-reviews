@@ -1,4 +1,4 @@
-import { Badge, Button, Checkbox, Switch } from "@archwayai/ui";
+import { Badge, Button, Checkbox, SelectField, Switch } from "@archwayai/ui";
 import { useEffect, useRef, useState } from "react";
 import {
   isChoiceList,
@@ -781,13 +781,16 @@ export function AffiliationForm(props: {
       ) : null}
       <Field label="Connection">
         {(id) => (
-          <select
+          <SelectField
             id={id}
-            className={inputClass}
+            options={(Object.keys(AFFILIATION_LABELS) as AdminAffiliation[]).map((value) => ({
+              value,
+              label: AFFILIATION_LABELS[value],
+            }))}
             value={affiliation}
             disabled={editingLocked}
-            onChange={(event) => {
-              const next = event.target.value as AdminAffiliation;
+            onValueChange={(value) => {
+              const next = value as AdminAffiliation;
               setDraft((current) => {
                 const base = current?.base ?? serverAffiliation;
                 return !inFlightRef.current &&
@@ -798,13 +801,7 @@ export function AffiliationForm(props: {
                   : { base, value: next };
               });
             }}
-          >
-            {(Object.keys(AFFILIATION_LABELS) as AdminAffiliation[]).map((value) => (
-              <option key={value} value={value}>
-                {AFFILIATION_LABELS[value]}
-              </option>
-            ))}
-          </select>
+          />
         )}
       </Field>
       <Field label="Reason for the change" hint="Required. It is kept in the history.">

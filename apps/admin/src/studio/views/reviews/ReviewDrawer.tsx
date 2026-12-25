@@ -26,7 +26,8 @@ import {
   type EvidenceSubmission,
   HoldNotice,
 } from "./EvidenceDialog.tsx";
-import { productLabel, REVIEW_STATE_LABELS, REVIEW_STATE_TONES } from "./ReviewCard.tsx";
+import { REVIEW_STATE_LABELS, REVIEW_STATE_TONES } from "./ReviewCard.tsx";
+import { productLabel, visibleTitle } from "./product.ts";
 
 const COUPON_REFUSALS = {
   program_disabled: "Incentive coupons are turned off. Turn them on under Collect first.",
@@ -245,10 +246,12 @@ export function DrawerBody(props: {
   return (
     <div className="min-w-0 space-y-4">
       <DialogHeader>
-        <DialogTitle className="[overflow-wrap:anywhere]">{item.title ?? "Review"}</DialogTitle>
+        <DialogTitle className="[overflow-wrap:anywhere]">
+          {visibleTitle(item.title, item.rating) ?? "Review"}
+        </DialogTitle>
         <DialogDescription>
-          {item.authorDisplayName ?? "Anonymous"} · {productLabel(item.productId)} ·{" "}
-          {formatTime(item.decision.at)}
+          {item.authorDisplayName ?? "Anonymous"} · {productLabel(item.productId, item.productName)}{" "}
+          · {formatTime(item.submittedAt)}
         </DialogDescription>
       </DialogHeader>
 

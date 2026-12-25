@@ -1,4 +1,4 @@
-import { Badge, Button } from "@archwayai/ui";
+import { Badge, Button, SelectField } from "@archwayai/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   type AdminDecidedReview,
@@ -22,12 +22,9 @@ import {
 } from "../../ui.tsx";
 import type { DecidedItem } from "./DrawerSections.tsx";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
-import {
-  productLabel,
-  REVIEW_STATE_LABELS,
-  REVIEW_STATE_TONES,
-  ReviewCard,
-} from "./ReviewCard.tsx";
+import { REVIEW_STATE_LABELS, REVIEW_STATE_TONES, ReviewCard } from "./ReviewCard.tsx";
+import { productLabel, visibleTitle } from "./product.ts";
+import { ProductPicker } from "./ProductPicker.tsx";
 import { type DrawerHold, ReviewDrawer } from "./ReviewDrawer.tsx";
 
 export const DECIDED_PAGE_SIZE = 25;
@@ -37,7 +34,11 @@ export const DECIDED_MAX_OFFSET = 10_000;
 export interface DecidedFilters {
   readonly state: AdminDecidedState | "all";
   readonly rating: 1 | 2 | 3 | 4 | 5 | "all";
+  readonly subject: "product" | "store" | "all";
+  readonly reply: "with" | "without" | "all";
   readonly productId: string;
+  /** Shown on the product picker; the request sends only the ID. */
+  readonly productName: string | null;
   readonly search: string;
   readonly offset: number;
 }
@@ -45,7 +46,10 @@ export interface DecidedFilters {
 export const INITIAL_DECIDED_FILTERS: DecidedFilters = {
   state: "all",
   rating: "all",
+  subject: "all",
+  reply: "all",
   productId: "",
+  productName: null,
   search: "",
   offset: 0,
 };
@@ -57,6 +61,8 @@ export function decidedOptions(filters: DecidedFilters): AdminDecidedReviewListO
     ...(filters.state === "all" ? {} : { state: filters.state }),
     ...(productId === "" ? {} : { productId }),
     ...(filters.rating === "all" ? {} : { rating: filters.rating }),
+    ...(filters.subject === "all" ? {} : { subject: filters.subject }),
+    ...(filters.reply === "all" ? {} : { replied: filters.reply === "with" }),
     ...(search === "" ? {} : { search }),
     limit: DECIDED_PAGE_SIZE,
     offset: filters.offset,
@@ -76,6 +82,21 @@ const STATUS_CHIPS: readonly { readonly value: DecidedFilters["state"]; readonly
     { value: "rejected", label: "Rejected" },
   ];
 
+const RATING_OPTIONS = [
+  { value: "all", label: "All ratings" },
+  ...[5, 4, 3, 2, 1].map((n) => ({ value: String(n), label: n === 1 ? "1 star" : `${n} stars` })),
+];
+const SUBJECT_OPTIONS = [
+  { value: "all", label: "All" },
+  { value: "product", label: "Products" },
+  { value: "store", label: "Store" },
+];
+const REPLY_OPTIONS = [
+  { value: "all", label: "All" },
+  { value: "without", label: "No reply yet" },
+  { value: "with", label: "Replied" },
+];
+
 const excerpt = (text: string): string => (text.length > 160 ? `${text.slice(0, 157)}…` : text);
 
 /** How many filters narrow the list. An unsubmitted search draft does not count. */
@@ -83,6 +104,8 @@ export function activeFilterCount(filters: DecidedFilters): number {
   return [
     filters.state !== "all",
     filters.rating !== "all",
+    filters.subject !== "all",
+    filters.reply !== "all",
     filters.productId.trim() !== "",
     filters.search.trim() !== "",
   ].filter(Boolean).length;
@@ -127,84 +150,89 @@ export function DecidedList(props: {
             </tr>
           </thead>
           <tbody>
-            {props.items.map((item) => (
-              <tr
-                key={canonicalId(item.id)}
-                data-decided-row={item.id}
-                className="cursor-pointer border-t border-ds-line align-top hover:bg-ds-subtle"
-                onClick={() => props.onOpen?.(item)}
-              >
-                <td className="py-2 pr-3 whitespace-nowrap">
-                  <span className="inline-flex items-center gap-1.5">
-                    <RatingStars rating={item.rating} />
-                    <span aria-hidden="true" className="text-xs font-semibold tabular-nums">
-                      {item.rating.toFixed(1)}
-                    </span>
-                  </span>
-                </td>
-                <td className="min-w-0 py-2 pr-3 [overflow-wrap:anywhere]">
-                  <button
-                    type="button"
-                    className="text-left font-medium text-ds-foreground hover:underline"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      props.onOpen?.(item);
-                    }}
-                  >
-                    {item.title ?? excerpt(item.body)}
-                  </button>
-                  {item.title ? (
-                    <p className="text-xs text-ds-muted">{excerpt(item.body)}</p>
-                  ) : null}
-                </td>
-                <td className="min-w-[7rem] py-2 pr-3 [overflow-wrap:normal]">
-                  {item.authorDisplayName ?? "Anonymous"}
-                </td>
-                <td
-                  title={item.productId ?? undefined}
-                  className="max-w-[13rem] py-2 pr-3 text-xs text-ds-muted [overflow-wrap:anywhere]"
+            {props.items.map((item) => {
+              const title = visibleTitle(item.title, item.rating);
+              return (
+                <tr
+                  key={canonicalId(item.id)}
+                  data-decided-row={item.id}
+                  className="cursor-pointer border-t border-ds-line align-top hover:bg-ds-subtle"
+                  onClick={() => props.onOpen?.(item)}
                 >
-                  {productLabel(item.productId)}
-                </td>
-                <td className="py-2 pr-3 whitespace-nowrap">
-                  <Badge className="whitespace-nowrap" tone={REVIEW_STATE_TONES[item.state]}>
-                    {REVIEW_STATE_LABELS[item.state]}
-                  </Badge>
-                </td>
-                <td className="py-2 whitespace-nowrap text-xs text-ds-muted tabular-nums">
-                  {props.formatTime(item.decision.at)}
-                </td>
-              </tr>
-            ))}
+                  <td className="py-2 pr-3 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1.5">
+                      <RatingStars rating={item.rating} />
+                      <span aria-hidden="true" className="text-xs font-semibold tabular-nums">
+                        {item.rating.toFixed(1)}
+                      </span>
+                    </span>
+                  </td>
+                  <td className="min-w-0 py-2 pr-3 [overflow-wrap:anywhere]">
+                    <button
+                      type="button"
+                      className="text-left font-medium text-ds-foreground hover:underline"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        props.onOpen?.(item);
+                      }}
+                    >
+                      {title ?? excerpt(item.body)}
+                    </button>
+                    {title ? <p className="text-xs text-ds-muted">{excerpt(item.body)}</p> : null}
+                  </td>
+                  <td className="min-w-[7rem] py-2 pr-3 [overflow-wrap:normal]">
+                    {item.authorDisplayName ?? "Anonymous"}
+                  </td>
+                  <td
+                    title={item.productId ?? undefined}
+                    className="max-w-[13rem] py-2 pr-3 text-xs text-ds-muted [overflow-wrap:anywhere]"
+                  >
+                    {productLabel(item.productId, item.productName)}
+                  </td>
+                  <td className="py-2 pr-3 whitespace-nowrap">
+                    <Badge className="whitespace-nowrap" tone={REVIEW_STATE_TONES[item.state]}>
+                      {REVIEW_STATE_LABELS[item.state]}
+                    </Badge>
+                  </td>
+                  <td className="py-2 whitespace-nowrap text-xs text-ds-muted tabular-nums">
+                    {props.formatTime(item.submittedAt)}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
       <ul className="min-w-0 space-y-3 md:hidden">
-        {props.items.map((item) => (
-          <li key={canonicalId(item.id)} data-decided-card={item.id} className="min-w-0">
-            <button
-              type="button"
-              className="block w-full min-w-0 space-y-1.5 rounded-ds-md border border-ds-line bg-ds-card p-3 text-left"
-              onClick={() => props.onOpen?.(item)}
-            >
-              <span className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                <RatingStars rating={item.rating} />
-                <Badge tone={REVIEW_STATE_TONES[item.state]}>
-                  {REVIEW_STATE_LABELS[item.state]}
-                </Badge>
-              </span>
-              <span className="block text-sm font-medium text-ds-foreground [overflow-wrap:anywhere]">
-                {item.title ?? excerpt(item.body)}
-              </span>
-              <span className="block text-xs text-ds-muted [overflow-wrap:anywhere]">
-                {item.authorDisplayName ?? "Anonymous"} · {productLabel(item.productId)}
-              </span>
-              <span className="block text-xs text-ds-muted tabular-nums">
-                {props.formatTime(item.decision.at)}
-              </span>
-            </button>
-          </li>
-        ))}
+        {props.items.map((item) => {
+          const title = visibleTitle(item.title, item.rating);
+          return (
+            <li key={canonicalId(item.id)} data-decided-card={item.id} className="min-w-0">
+              <button
+                type="button"
+                className="block w-full min-w-0 space-y-1.5 rounded-ds-md border border-ds-line bg-ds-card p-3 text-left"
+                onClick={() => props.onOpen?.(item)}
+              >
+                <span className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <RatingStars rating={item.rating} />
+                  <Badge tone={REVIEW_STATE_TONES[item.state]}>
+                    {REVIEW_STATE_LABELS[item.state]}
+                  </Badge>
+                </span>
+                <span className="block text-sm font-medium text-ds-foreground [overflow-wrap:anywhere]">
+                  {title ?? excerpt(item.body)}
+                </span>
+                <span className="block text-xs text-ds-muted [overflow-wrap:anywhere]">
+                  {item.authorDisplayName ?? "Anonymous"} ·{" "}
+                  {productLabel(item.productId, item.productName)}
+                </span>
+                <span className="block text-xs text-ds-muted tabular-nums">
+                  {props.formatTime(item.submittedAt)}
+                </span>
+              </button>
+            </li>
+          );
+        })}
       </ul>
     </>
   );
@@ -368,14 +396,6 @@ export function DecidedTab() {
     setHistory([]);
     setFilters((all) => ({ ...all, ...patch, offset: 0 }));
   };
-  const knownProducts =
-    resource.status === "ready"
-      ? [
-          ...new Set(
-            resource.data.items.flatMap((item) => (item.productId ? [item.productId] : [])),
-          ),
-        ]
-      : [];
   const clearFilters = () => {
     setHistory([]);
     setSearchDraft("");
@@ -485,74 +505,85 @@ export function DecidedTab() {
           </div>
         </div>
         <form
-          className="grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(0,10rem)_minmax(0,1fr)_minmax(0,1.5fr)]"
+          className="@container min-w-0"
           onSubmit={(event) => {
             event.preventDefault();
             change({ search: searchDraft });
           }}
         >
-          <Field label="Rating">
-            {(id) => (
-              <select
-                id={id}
-                className={inputClass}
-                value={String(filters.rating)}
-                onChange={(event) =>
-                  change({
-                    rating:
-                      event.target.value === "all"
-                        ? "all"
-                        : (Number(event.target.value) as 1 | 2 | 3 | 4 | 5),
-                  })
-                }
-              >
-                <option value="all">All ratings</option>
-                {[5, 4, 3, 2, 1].map((n) => (
-                  <option key={n} value={n}>
-                    {n} {n === 1 ? "star" : "stars"}
-                  </option>
-                ))}
-              </select>
-            )}
-          </Field>
-          <Field label="Product">
-            {(id) => (
-              <>
-                <input
+          <div className="grid min-w-0 grid-cols-2 gap-3 @lg:grid-cols-3 @4xl:grid-cols-[8rem_8rem_9rem_minmax(0,1fr)_minmax(0,1.25fr)] @7xl:grid-cols-[8rem_8rem_9rem_minmax(0,28rem)_minmax(0,32rem)]">
+            <Field label="Rating">
+              {(id) => (
+                <SelectField
                   id={id}
-                  list={`${id}-skus`}
-                  className={inputClass}
-                  placeholder="All products"
-                  value={filters.productId}
-                  onChange={(event) => change({ productId: event.target.value })}
+                  options={RATING_OPTIONS}
+                  value={String(filters.rating)}
+                  onValueChange={(value) =>
+                    change({
+                      rating: value === "all" ? "all" : (Number(value) as 1 | 2 | 3 | 4 | 5),
+                    })
+                  }
                 />
-                <datalist id={`${id}-skus`}>
-                  {knownProducts.map((sku) => (
-                    <option key={sku} value={sku}>
-                      {productLabel(sku)}
-                    </option>
-                  ))}
-                </datalist>
-              </>
-            )}
-          </Field>
-          <Field label="Search">
-            {(id) => (
-              <div className="flex min-w-0 gap-2">
-                <input
+              )}
+            </Field>
+            <Field label="About">
+              {(id) => (
+                <SelectField
                   id={id}
-                  className={inputClass}
-                  maxLength={120}
-                  placeholder="Search reviews, titles, or authors..."
-                  value={searchDraft}
-                  onChange={(event) => setSearchDraft(event.target.value)}
+                  options={SUBJECT_OPTIONS}
+                  value={filters.subject}
+                  onValueChange={(value) => change({ subject: value as DecidedFilters["subject"] })}
                 />
-                <Button type="submit" size="md" variant="secondary">
-                  Search
-                </Button>
-              </div>
-            )}
-          </Field>
+              )}
+            </Field>
+            <Field label="Reply">
+              {(id) => (
+                <SelectField
+                  id={id}
+                  options={REPLY_OPTIONS}
+                  value={filters.reply}
+                  onValueChange={(value) => change({ reply: value as DecidedFilters["reply"] })}
+                />
+              )}
+            </Field>
+            <div className="col-span-2 min-w-0 @lg:col-span-3 @4xl:col-span-1">
+              <Field label="Product">
+                {(id) => (
+                  <ProductPicker
+                    id={id}
+                    value={
+                      filters.productId === ""
+                        ? null
+                        : { id: filters.productId, name: filters.productName }
+                    }
+                    pageReviews={listPage?.items ?? []}
+                    onChange={(product) =>
+                      change({ productId: product?.id ?? "", productName: product?.name ?? null })
+                    }
+                  />
+                )}
+              </Field>
+            </div>
+            <div className="col-span-2 min-w-0 @lg:col-span-3 @4xl:col-span-1">
+              <Field label="Search">
+                {(id) => (
+                  <div className="flex min-w-0 gap-2">
+                    <input
+                      id={id}
+                      className={inputClass}
+                      maxLength={120}
+                      placeholder="Search reviews, titles, or authors..."
+                      value={searchDraft}
+                      onChange={(event) => setSearchDraft(event.target.value)}
+                    />
+                    <Button type="submit" size="md" variant="secondary">
+                      Search
+                    </Button>
+                  </div>
+                )}
+              </Field>
+            </div>
+          </div>
         </form>
         {activeFilters > 0 ? (
           <div

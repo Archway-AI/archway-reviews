@@ -1,4 +1,4 @@
-// The reviews_app role after scripts/grant-app-role.sql, for every table migrations 0034-0038 add.
+// The reviews_app role after scripts/grant-app-role.sql, for every table migrations 0036-0040 add.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { reviewsAppPool } from "../support/db.ts";
 import { createWorld, type World } from "../support/world.ts";

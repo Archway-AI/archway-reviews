@@ -8,7 +8,8 @@ import {
 import { okendoProductId } from "./import-key.ts";
 import { assertSafeJsonStructure } from "./json-structure.ts";
 import { isRecord } from "./policy.ts";
-import type { PublicationState } from "./publication.ts";
+import { cleanProductName } from "./product-name.ts";
+import type { HeldBackAs, PublicationState } from "./publication.ts";
 import { err, ok, type Result } from "./result.ts";
 
 export const CANONICAL_MIGRATION_CONTRACT_VERSION = "archway.migration.v1" as const;
@@ -195,6 +196,8 @@ export interface CanonicalImportSummary {
   readonly created: number;
   readonly updated: number;
   readonly skippedStale: number;
+  /** Records for a review that a person rejected or took offline here. Their decision stands. */
+  readonly skippedDecided: number;
   readonly rejected: number;
   readonly errors: readonly CanonicalImportError[];
 }
@@ -560,46 +563,54 @@ export interface NormalizedCanonicalReview {
   readonly externalId: string;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
+  readonly productName: string | null;
   readonly authorDisplayName: string | null;
   readonly authorEmail: string | null;
   readonly verifiedBuyer: boolean;
+  /** The record's flag, or a status that says the same. */
   readonly isDeleted: boolean;
-  readonly targetState: Exclude<PublicationState, "received" | "erased">;
+  /** Without a status, the record does not say what the source did with the review. */
+  readonly hasStatus: boolean;
+  readonly targetState: CanonicalTargetState;
+  /** Set when the source kept the review off its pages. It then waits for a person. */
+  readonly heldBackAs: HeldBackAs | null;
   readonly content: ReviewContent | null;
   readonly bodySha256: string | null;
   readonly sourceCreatedAt: ParsedCanonicalTimestamp | null;
   readonly sourceUpdatedAt: ParsedCanonicalTimestamp | null;
 }
 
+type CanonicalTargetState = "pending" | "published" | "unpublished";
+
 function mapCanonicalReviewStatus(
-  status: string | null,
+  status: string,
   isDeleted: boolean,
-): Exclude<PublicationState, "received" | "erased"> {
-  if (isDeleted) return "unpublished";
-  const normalized = (status ?? "").trim().toLowerCase();
+): { readonly targetState: CanonicalTargetState; readonly heldBackAs: HeldBackAs | null } {
+  const waits = (heldBackAs: HeldBackAs | null) => ({
+    targetState: "pending" as const,
+    heldBackAs,
+  });
+  if (isDeleted) return { targetState: "unpublished", heldBackAs: null };
   if (
-    normalized === "" ||
-    normalized === "published" ||
-    normalized === "approved" ||
-    normalized === "ok" ||
-    normalized === "active"
+    status === "" ||
+    status === "published" ||
+    status === "approved" ||
+    status === "ok" ||
+    status === "active"
   ) {
-    return "published";
+    return { targetState: "published", heldBackAs: null };
   }
+  if (status === "rejected" || status === "declined") return waits("rejected");
+  if (status === "archived") return waits("archived");
   if (
-    normalized === "unpublished" ||
-    normalized === "hidden" ||
-    normalized === "archived" ||
-    normalized === "deleted" ||
-    normalized === "removed" ||
-    normalized === "spam"
+    status === "unpublished" ||
+    status === "hidden" ||
+    status === "flagged" ||
+    status === "spam"
   ) {
-    return "unpublished";
+    return waits("hidden");
   }
-  if (normalized === "rejected" || normalized === "declined") {
-    return "rejected";
-  }
-  return "pending";
+  return waits(null);
 }
 
 /**
@@ -627,6 +638,9 @@ export function parseCanonicalReviewInput(
     });
   }
 
+  const status = record.status?.trim().toLowerCase() ?? "";
+  const isDeleted = record.is_deleted || status === "deleted" || status === "removed";
+
   const trimmedProductId = okendoProductId(record.product_external_id?.trim() ?? "") || null;
   const subjectKind: "product" | "store" = trimmedProductId !== null ? "product" : "store";
 
@@ -646,8 +660,7 @@ export function parseCanonicalReviewInput(
   let content: ReviewContent | null = null;
   let bodySha256: string | null = null;
   const hasSparseDeletedContent =
-    record.is_deleted &&
-    (record.rating === null || record.body === null || record.body.trim() === "");
+    isDeleted && (record.rating === null || record.body === null || record.body.trim() === "");
 
   if (hasSparseDeletedContent) {
     if (
@@ -691,11 +704,13 @@ export function parseCanonicalReviewInput(
     externalId: record.external_id,
     subjectKind,
     productId: trimmedProductId,
+    productName: cleanProductName(record.product_name),
     authorDisplayName: parsedName.value,
     authorEmail: record.reviewer_email?.trim() || null,
     verifiedBuyer: record.verified_buyer === true,
-    isDeleted: record.is_deleted,
-    targetState: mapCanonicalReviewStatus(record.status, record.is_deleted),
+    isDeleted,
+    hasStatus: status !== "",
+    ...mapCanonicalReviewStatus(status, isDeleted),
     content,
     bodySha256,
     sourceCreatedAt,
