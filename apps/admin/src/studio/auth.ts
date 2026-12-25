@@ -74,7 +74,13 @@ export function safeRemoveItem(storage: StudioStorage | null, key: string): void
 export type StudioAuthStatus = "signed-in" | "signed-out" | "unauthorized";
 
 export type SilentSignInReason =
-  "signed_out" | "auth_error" | "cooldown" | "framed" | "storage_unavailable" | "expired";
+  | "signed_out"
+  | "auth_error"
+  | "store_refused"
+  | "cooldown"
+  | "framed"
+  | "storage_unavailable"
+  | "expired";
 
 export type SilentSignInPlan =
   | {
@@ -135,6 +141,8 @@ interface PendingSignIn {
 interface LaunchGuard {
   readonly key: string;
   readonly at: number;
+  /** Console answered this sign-in, but not for the store that was asked for. */
+  readonly refused?: true;
 }
 
 export function base64Url(bytes: Uint8Array): string {
@@ -232,24 +240,28 @@ export function clearSignedOut(storage: StudioStorage | null): void {
   safeRemoveItem(storage, SIGNED_OUT_KEY);
 }
 
-export function canAutoStartSignIn(
+function activeGuard(
   storage: StudioStorage | null,
   targetKey: string,
   now: number,
-): boolean {
-  if (!storage) return false;
+): LaunchGuard | null {
   const guard = readJson<LaunchGuard>(storage, LAUNCH_GUARD_KEY);
-  if (
-    guard &&
+  return guard &&
     typeof guard.key === "string" &&
     typeof guard.at === "number" &&
     guard.key === targetKey &&
     now >= guard.at &&
     now - guard.at < AUTO_SIGN_IN_COOLDOWN_MS
-  ) {
-    return false;
-  }
-  return true;
+    ? guard
+    : null;
+}
+
+export function canAutoStartSignIn(
+  storage: StudioStorage | null,
+  targetKey: string,
+  now: number,
+): boolean {
+  return storage !== null && activeGuard(storage, targetKey, now) === null;
 }
 
 export function markAutoStartSignIn(
@@ -258,6 +270,28 @@ export function markAutoStartSignIn(
   now: number,
 ): boolean {
   return safeSetItem(storage, LAUNCH_GUARD_KEY, JSON.stringify({ key: targetKey, at: now }));
+}
+
+/**
+ * Whether a sign-in is for another store than the one asked for. Console answers for a store that it
+ * does not open with a token without a store. Other providers never name one, so there no store in
+ * the token means nothing.
+ */
+export function isOtherStore(
+  oidc: StudioOidcConfig | null,
+  requested: string | null,
+  granted: string | null,
+): boolean {
+  if (requested === null || requested === granted) return false;
+  return granted !== null || Boolean(oidc?.resource);
+}
+
+/** The same address with its store named, so a new tab and the next sign-in stay in that store. */
+export function withStoreParam(pathAndQuery: string, storeId: string | null): string {
+  if (!storeId) return pathAndQuery;
+  const url = new URL(pathAndQuery, "https://studio.invalid");
+  url.searchParams.set("store_id", storeId);
+  return url.pathname + url.search + url.hash;
 }
 
 export function clearAutoStartSignIn(storage: StudioStorage | null): void {
@@ -276,6 +310,7 @@ export function planSilentSignIn(input: {
   readonly signedOutMarker: boolean;
   readonly signInFailed?: boolean;
   readonly canAutoStart: (targetKey: string) => boolean;
+  readonly storeRefused?: (targetKey: string) => boolean;
 }): SilentSignInPlan {
   if (!input.isTopLevel) {
     return { action: "manual_sign_in", reason: "framed" };
@@ -302,6 +337,14 @@ export function planSilentSignIn(input: {
   }
   const storeId = storeIdParam(input.search);
   const targetKey = storeId ? `store:${storeId}` : "console:passthrough";
+  if (input.storeRefused?.(targetKey)) {
+    return {
+      action: "manual_sign_in",
+      reason: "store_refused",
+      message:
+        "Archway Console didn't open this store. Reviews must be on for it, and you must be an owner or admin.",
+    };
+  }
   if (!input.canAutoStart(targetKey)) {
     return { action: "manual_sign_in", reason: "cooldown" };
   }
@@ -468,6 +511,8 @@ export function createStudioAuth(
         signedOutMarker: isSignedOutMarker(env.storage),
         signInFailed: options.signInFailed === true,
         canAutoStart: (targetKey) => canAutoStartSignIn(env.storage, targetKey, env.now()),
+        storeRefused: (targetKey) =>
+          activeGuard(env.storage, targetKey, env.now())?.refused === true,
       });
     },
     async startAutoSignIn(targetKey) {
@@ -519,10 +564,12 @@ export function createStudioAuth(
       // A token that cannot be kept would loop the user through sign-in, so report failure.
       if (!safeSetItem(env.storage, TOKEN_KEY, JSON.stringify(stored)))
         return { ok: false, returnTo };
-      // Keeping the guard after an answer for another store stops an endless round trip to Console.
       const askedFor = storeIdParam(new URL(returnTo, env.location.origin).search);
-      const answeredFor = extractJwtStoreId(accessToken);
-      if (!askedFor || !answeredFor || askedFor === answeredFor) clearAutoStartSignIn(env.storage);
+      if (isOtherStore(oidc, askedFor, extractJwtStoreId(accessToken))) {
+        // Remembered, or Studio and Console would send the person back and forth without an end.
+        const guard: LaunchGuard = { key: `store:${askedFor}`, at: env.now(), refused: true };
+        safeSetItem(env.storage, LAUNCH_GUARD_KEY, JSON.stringify(guard));
+      } else clearAutoStartSignIn(env.storage);
       clearSignedOut(env.storage);
       unauthorized = false;
       emit();

@@ -24,6 +24,7 @@ import {
 import type { ReviewsAdminClient } from "../client.ts";
 import {
   extractJwtStoreId,
+  isOtherStore,
   planSilentSignIn,
   safeLocalStorage,
   safeSetItem,
@@ -668,7 +669,7 @@ export function SignInScreen(props: {
   readonly failed?: boolean;
   readonly expired?: boolean;
   readonly errorMessage?: string | null | undefined;
-  /** Console's stores, when the address names a store that this person may not get. */
+  /** Console's stores, when the sign-in is not for the store that the address names. */
   readonly storesUrl?: string | null;
 }) {
   const plan = useMemo(() => {
@@ -720,6 +721,16 @@ export function SignInScreen(props: {
     );
   }, [plan, props.auth]);
 
+  // Back from Console can restore this page as it was, with a sign-in that no longer runs.
+  useEffect(() => {
+    if (!autoRedirecting) return;
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, [autoRedirecting]);
+
   if (autoRedirecting) {
     return (
       <AuthScreen title="Connecting to Archway Console…" gate="sign-in">
@@ -740,7 +751,7 @@ export function SignInScreen(props: {
   const errorText =
     localError ??
     props.errorMessage ??
-    (plan.action === "manual_sign_in" && plan.reason === "auth_error" ? plan.message : null) ??
+    (plan.action === "manual_sign_in" ? plan.message : null) ??
     (props.failed ? "Sign-in didn't finish. Try again." : null);
 
   return (
@@ -843,17 +854,19 @@ export function StudioApp(props: StudioAppProps) {
       : null;
   const requestedStoreId =
     typeof window === "undefined" ? null : storeIdParam(window.location.search);
-  // Signed in, but for another store than the address names. The sign-in screen asks Console for the
-  // named one. Until then nothing of the other store shows, or a person works in the wrong store.
+  // Until Console has answered for the named store nothing of the other one shows, or a person
+  // works in the wrong store.
   const otherStore =
-    activeStoreId !== null && requestedStoreId !== null && activeStoreId !== requestedStoreId;
+    gate === "studio" &&
+    props.auth?.oidc != null &&
+    isOtherStore(props.auth.oidc, requestedStoreId, activeStoreId);
 
   if ((gate === "sign-in" || otherStore) && props.auth)
     return (
       <SignInScreen
         auth={props.auth}
         storesUrl={
-          requestedStoreId && props.auth.oidc
+          otherStore && props.auth.oidc?.resource
             ? new URL("/stores", props.auth.oidc.issuer).href
             : null
         }
