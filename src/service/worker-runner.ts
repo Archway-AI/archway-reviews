@@ -182,6 +182,8 @@ export function createReviewsWorkerRunner(deps: ReviewsWorkerDeps) {
              or exists (select 1 from outbox where tenant_id = $1 and done_at is null)
              or exists (select 1 from media_deletion_outbox
                         where tenant_id = $1 and done_at is null)
+             or exists (select 1 from media_upload_intent
+                        where tenant_id = $1)
              or exists (select 1 from review_media_video_cleanup
                         where tenant_id = $1 and completed_at is null)
              or exists (select 1 from review_media_video_asset

@@ -60,6 +60,7 @@ create table public.sampling_recipient (
   enrolled_at timestamptz not null,
   shipped_at timestamptz,
   invite_due_at timestamptz,
+  claim_token uuid,
   invited_at timestamptz,
   submitted_at timestamptz,
   opted_out_at timestamptz,

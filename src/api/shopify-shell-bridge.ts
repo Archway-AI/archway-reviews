@@ -13,6 +13,7 @@ import { trimTrailingSlashes } from "../domain/base-url.ts";
 import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
+import { executeCustomerRedaction } from "../service/customer-redaction.ts";
 import type { AttributionService } from "../service/attribution.ts";
 import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { IncentiveService } from "../service/incentives.ts";
@@ -24,7 +25,6 @@ import {
   isCancelledOrderPayload,
   isFulfilledOrderPayload,
   isOrderPayload,
-  eraseReviewAttribution,
   recordReviewAttribution,
   removeReviewAttribution,
 } from "../service/order-webhook-payload.ts";
@@ -33,9 +33,7 @@ import type { RatingSyncService } from "../service/rating-sync.ts";
 import type { RequestService } from "../service/requests.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
-import { withTenantTransaction, type Db } from "../store/db.ts";
-import { lockTenantState } from "../store/tenants.ts";
-import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
+import { withTenantTransaction } from "../store/db.ts";
 
 export const REVIEWS_SHOPIFY_SHELL_CONTEXT = "reviews-shopify-shell-v1";
 export const REVIEWS_SHOPIFY_SHELL_PREFIX = "/v1/host/shopify/shell";
@@ -98,7 +96,8 @@ export interface ShopifyShellBridgeHandlerDeps {
   readonly cro: CheckoutCroService;
   /** Review-influenced revenue attribution for `orders/create` and `orders/paid`. Never fails them. */
   readonly attribution?: Pick<AttributionService, "recordOrder" | "removeOrders">;
-  readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
+  readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer"> &
+    Partial<Pick<QaAndAiService, "eraseQaForEmailHmacs">>;
   readonly incentives?: Pick<IncentiveService, "eraseForReview">;
   /** Deletes the sampling roster rows of a redacted customer's addresses. */
   readonly sampling?: Pick<SamplingService, "eraseForEmails">;
@@ -454,98 +453,16 @@ export function createShopifyShellBridgeHandler(
       if (!tenantId) return respond(200, { status: "skipped_unknown_shop", erasedReviews: 0 });
       await bindShopIdIfDefault(deps.pool, tenantId, identity.shopId, deps.clock.now());
 
-      const targets = await deps.requests.recoverRedactionTargets(
+      const { erasedReviews } = await executeCustomerRedaction(deps, {
         tenantId,
         customerId,
+        email: email ?? null,
         ordersToRedact,
-      );
-      const orderIds = [...new Set([...ordersToRedact, ...targets.orderIds])];
-      const emails = new Set(targets.emails.map((entry) => entry.trim().toLowerCase()));
-      if (email) emails.add(email);
-
-      let deletedCro = false;
-      const scrubOrderRecords = async (
-        db: Db,
-        redactedOrderIds: readonly string[],
-        reviewIds: readonly string[] = [],
-      ) => {
-        // Tenant row before the delivery rows; `eraseReviewAttribution` locks it too.
-        await lockTenantState(db, tenantId);
-        await scrubDeliveriesForErasure(
-          db,
-          tenantId,
-          { reviewIds, customerId, orderIds: redactedOrderIds },
-          deps.clock.now(),
-        );
-        if (redactedOrderIds.length === 0) return;
-        await eraseReviewAttribution(db, tenantId, redactedOrderIds, deps.clock.now());
-        const delAttr = await db.query<{ cartToken: string | null }>(
-          `delete from checkout_cro_order_attribution
-           where tenant_id = $1 and order_id = any($2::text[])
-           returning cart_token as "cartToken"`,
-          [tenantId, [...redactedOrderIds]],
-        );
-        const cartTokens = [
-          ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
-        ];
-        if (cartTokens.length > 0) {
-          await db.query(
-            `delete from checkout_cro_exposure
-             where tenant_id = $1 and cart_token = any($2::text[])`,
-            [tenantId, cartTokens],
-          );
-        }
-        deletedCro ||= (delAttr.rowCount ?? 0) > 0;
-      };
-
-      const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
-        tenantId,
-        customerId,
-        [...emails],
-        orderIds,
-        { onOrdersScrubbed: scrubOrderRecords },
-      );
-      const redactedOrderIds = [
-        ...new Set([
-          ...orderIds,
-          ...scrubbedOrderIds,
-          ...(await deps.core.redactionOrderIds(tenantId, customerId, [...emails])),
-        ]),
-      ];
-
-      const erasedReviewIds = new Set<string>();
-      for (const id of await deps.core.eraseReviewsForCustomer(tenantId, customerId)) {
-        erasedReviewIds.add(id);
-      }
-      await deps.qaAndAi?.eraseQaForCustomer(tenantId, customerId);
-      for (const addr of emails) {
-        for (const id of await deps.core.eraseReviewsForEmail(tenantId, addr)) {
-          erasedReviewIds.add(id);
-        }
-        await deps.qaAndAi?.eraseQaForEmail(tenantId, addr);
-      }
-      for (const id of await deps.core.eraseReviewsForOrders(tenantId, redactedOrderIds)) {
-        erasedReviewIds.add(id);
-      }
-      await deps.sampling?.eraseForEmails(tenantId, [...emails]);
-      for (const reviewId of erasedReviewIds) {
-        await deps.incentives?.eraseForReview(tenantId, reviewId);
-        await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
-      }
-      if (erasedReviewIds.size > 0) {
-        await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
-      }
-      await withTenantTransaction(deps.pool, tenantId, (db) =>
-        scrubOrderRecords(db, redactedOrderIds, [...erasedReviewIds]),
-      );
-      if (deletedCro) {
-        await deps.cro.refreshDailyRollups(tenantId);
-      }
-      await deps.core.finalizePendingErasures(tenantId);
+      });
       return respond(200, {
         status: "redacted",
         tenantId,
-        erasedReviews: erasedReviewIds.size,
+        erasedReviews,
       });
     }
 

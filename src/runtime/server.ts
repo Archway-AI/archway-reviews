@@ -1614,6 +1614,21 @@ export function composeReviewsApp(
       await refreshProducts(tenant, "qa_erased", products);
       return erased;
     },
+    async eraseQaForEmailHmacs(tenant, emailHmacs) {
+      const hashes = [...new Set(emailHmacs.map((h) => h.trim()).filter(Boolean))];
+      if (hashes.length === 0) return 0;
+      const products = await withTenantTransaction(pool, tenant, async (db) => {
+        const { rows } = await db.query<{ productId: string }>(
+          `select distinct product_id as "productId" from product_question
+           where tenant_id = $1 and state = 'published' and author_email_hmac = any($2::text[])`,
+          [tenant, hashes],
+        );
+        return rows.map((row) => row.productId);
+      });
+      const erased = await baseQaAndAi.eraseQaForEmailHmacs(tenant, hashes);
+      await refreshProducts(tenant, "qa_erased", products);
+      return erased;
+    },
     async eraseQaForCustomer(tenant, customerId) {
       const author = customerId.trim();
       const products = author

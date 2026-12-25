@@ -51,7 +51,11 @@ import {
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import { findActiveTenantByPublicKey, lockTenantLifecycle } from "../store/tenants.ts";
-import { discardMediaBlob } from "./media-storage.ts";
+import {
+  clearMediaUploadIntentInTx,
+  discardMediaBlob,
+  reserveMediaUploadIntent,
+} from "./media-storage.ts";
 import type { ReviewCore } from "./review-core.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
@@ -392,13 +396,31 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       assertMediaUploadAllowed(db, claims, reviewId, kind, false),
     );
 
-    await putMediaBlob?.({ tenantId: claims.tenantId, storageKey, mimeType, bytes: uploadBytes });
+    let reservedGeneration: string | null = null;
+    if (putMediaBlob) {
+      const reserved = await reserveMediaUploadIntent(deps, claims.tenantId, storageKey);
+      if (!reserved) throw new ReviewError("not_found");
+      reservedGeneration = reserved.lifecycleGeneration;
+      try {
+        await putMediaBlob({ tenantId: claims.tenantId, storageKey, mimeType, bytes: uploadBytes });
+      } catch (error) {
+        await discardMediaBlob(deps, claims.tenantId, storageKey);
+        throw error;
+      }
+    }
 
     let saved: { readonly mediaId: string; readonly storageKey: string };
     try {
       saved = await withTenantTransaction(pool, claims.tenantId, async (db) => {
         await assertMediaUploadAllowed(db, claims, reviewId, kind, true);
-        return insertSanitizedMedia(db, {
+        if (reservedGeneration !== null) {
+          const { rows: genRows } = await db.query<{ generation: string }>(
+            `select lifecycle_generation::text as generation from tenant where id = $1`,
+            [claims.tenantId],
+          );
+          if (genRows[0]?.generation !== reservedGeneration) throw new ReviewError("not_found");
+        }
+        const inserted = await insertSanitizedMedia(db, {
           tenantId: claims.tenantId,
           reviewId,
           kind,
@@ -410,6 +432,10 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           height,
           now,
         });
+        if (reservedGeneration !== null) {
+          await clearMediaUploadIntentInTx(db, claims.tenantId, storageKey);
+        }
+        return inserted;
       });
     } catch (error) {
       if (putMediaBlob) await discardMediaBlob(deps, claims.tenantId, storageKey);

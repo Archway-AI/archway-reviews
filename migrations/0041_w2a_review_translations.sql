@@ -18,10 +18,7 @@
 -- values to their 2-letter language ("en-US" -> "en") or null first, as 0029 does for names, so
 -- moderation and erasure of those reviews keep working.
 update public.review
-set language = case
-  when language ~* '^\s*[a-z]{2}([-_][a-z0-9]{1,8})*\s*$' then lower(left(btrim(language), 2))
-  else null
-end
+set language = lower((regexp_match(language, '^\s*([A-Za-z]{2})(?:[-_][A-Za-z0-9]{1,8})*\s*$'))[1])
 where language is not null and language !~ '^[a-z]{2}$';
 
 alter table public.review

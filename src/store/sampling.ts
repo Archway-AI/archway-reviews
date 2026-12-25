@@ -163,6 +163,19 @@ export async function setCampaignStatus(
      returning ${CAMPAIGN_COLUMNS}`,
     [tenantId, campaignId, status, now],
   );
+  if (rows[0] && (status === "cancelled" || status === "completed")) {
+    // Invalidate every active claim lease in this campaign immediately so an in-flight batch
+    // worker cannot dispatch to a cancelled or closed campaign.
+    await db.query(
+      `update sampling_recipient
+       set claim_token = null,
+           invite_due_at = case when $3 = 'cancelled' then null else invite_due_at end,
+           updated_at = $4
+       where tenant_id = $1 and campaign_id = $2
+         and (claim_token is not null or ($3 = 'cancelled' and invite_due_at is not null))`,
+      [tenantId, campaignId, status, now],
+    );
+  }
   return rows[0] ?? null;
 }
 
@@ -268,7 +281,8 @@ export async function optOutRecipient(
 ): Promise<boolean> {
   const { rowCount } = await db.query(
     `update sampling_recipient set
-       status = 'opted_out', opted_out_at = $4, invite_due_at = null, updated_at = $4
+       status = 'opted_out', opted_out_at = $4, invite_due_at = null, claim_token = null,
+       updated_at = $4
      where tenant_id = $1 and campaign_id = $2 and id = $3
        and status in ('enrolled', 'shipped', 'invited')`,
     [tenantId, campaignId, recipientId, now],
@@ -352,6 +366,12 @@ export async function readCampaignMetricInputs(
   );
 }
 
+export interface ClaimedRecipient {
+  readonly id: string;
+  readonly campaignId: string;
+  readonly claimToken: string;
+}
+
 export interface DueRecipient {
   readonly id: string;
   readonly campaignId: string;
@@ -365,8 +385,9 @@ export interface DueRecipient {
 }
 
 /**
- * Takes up to `limit` shipped recipients whose invite is due, in an active campaign, and pushes
- * their due time out by `leaseUntil` so a second worker skips them while this one sends.
+ * Takes up to `limit` shipped recipients whose invite is due, in an active campaign, pushes their
+ * due time out by `leaseUntil`, and binds each row to a fresh `claim_token`. Contact ciphertext is
+ * NOT returned here; the worker must atomically re-validate the lease right before dispatch.
  */
 export async function claimDueRecipients(
   db: Q,
@@ -374,8 +395,8 @@ export async function claimDueRecipients(
   now: Date,
   leaseUntil: Date,
   limit: number,
-): Promise<DueRecipient[]> {
-  const { rows } = await db.query<DueRecipient>(
+): Promise<ClaimedRecipient[]> {
+  const { rows } = await db.query<ClaimedRecipient>(
     `with due as (
        select r.id from sampling_recipient r
        join sampling_campaign c on c.tenant_id = r.tenant_id and c.id = r.campaign_id
@@ -385,16 +406,48 @@ export async function claimDueRecipients(
        limit $4
        for update of r skip locked
      )
-     update sampling_recipient r set invite_due_at = $3, updated_at = $2
-     from due, sampling_campaign c
-     where r.tenant_id = $1 and r.id = due.id and c.tenant_id = r.tenant_id and c.id = r.campaign_id
-     returning r.id, r.campaign_id as "campaignId", c.name as "campaignName",
-       c.disclosure_text as "disclosureText", r.product_id as "productId",
-       r.email_enc as "emailEnc", r.email_enc_key_id as "emailEncKeyId",
-       r.email_hmac as "emailHmac", r.invite_attempts as "inviteAttempts"`,
+     update sampling_recipient r
+     set invite_due_at = $3, claim_token = gen_random_uuid(), updated_at = $2
+     from due
+     where r.tenant_id = $1 and r.id = due.id
+     returning r.id, r.campaign_id as "campaignId", r.claim_token as "claimToken"`,
     [tenantId, now, leaseUntil, limit],
   );
   return rows;
+}
+
+/**
+ * Atomically re-validates a claimed recipient immediately before external dispatch, locking the
+ * campaign (`for share`) and recipient (`for update`) after the caller's tenant lock. Returns
+ * contact ciphertext only while the recipient is still `shipped`, owns `claimToken`, is
+ * unscrubbed, and belongs to an `active` campaign.
+ */
+export async function revalidateClaimedRecipient(
+  db: Q,
+  tenantId: string,
+  recipientId: string,
+  claimToken: string,
+): Promise<DueRecipient | null> {
+  const { rows } = await db.query<DueRecipient>(
+    `select r.id, r.campaign_id as "campaignId", c.name as "campaignName",
+       c.disclosure_text as "disclosureText", r.product_id as "productId",
+       r.email_enc as "emailEnc", r.email_enc_key_id as "emailEncKeyId",
+       r.email_hmac as "emailHmac", r.invite_attempts as "inviteAttempts"
+     from sampling_recipient r
+     join sampling_campaign c on c.tenant_id = r.tenant_id and c.id = r.campaign_id
+     where r.tenant_id = $1
+       and r.id = $2
+       and r.status = 'shipped'
+       and r.claim_token = $3
+       and r.email_enc is not null
+       and r.email_enc_key_id is not null
+       and r.email_scrubbed_at is null
+       and c.status = 'active'
+     for share of c
+     for update of r`,
+    [tenantId, recipientId, claimToken],
+  );
+  return rows[0] ?? null;
 }
 
 export async function markInvited(
@@ -402,13 +455,15 @@ export async function markInvited(
   tenantId: string,
   recipientId: string,
   now: Date,
+  claimToken?: string,
 ): Promise<boolean> {
   const { rowCount } = await db.query(
     `update sampling_recipient set
-       status = 'invited', invited_at = $3, invite_due_at = null, last_invite_error = null,
-       updated_at = $3
-     where tenant_id = $1 and id = $2 and status = 'shipped'`,
-    [tenantId, recipientId, now],
+       status = 'invited', invited_at = $3, invite_due_at = null, claim_token = null,
+       last_invite_error = null, updated_at = $3
+     where tenant_id = $1 and id = $2 and status = 'shipped'
+       and ($4::uuid is null or claim_token = $4)`,
+    [tenantId, recipientId, now, claimToken ?? null],
   );
   return (rowCount ?? 0) > 0;
 }
@@ -421,13 +476,15 @@ export async function markInviteFailed(
   errorCode: string,
   retryAt: Date | null,
   now: Date,
+  claimToken?: string,
 ): Promise<void> {
   await db.query(
     `update sampling_recipient set
        invite_attempts = invite_attempts + 1, last_invite_error = $3, invite_due_at = $4,
-       updated_at = $5
-     where tenant_id = $1 and id = $2 and status = 'shipped'`,
-    [tenantId, recipientId, errorCode, retryAt, now],
+       claim_token = null, updated_at = $5
+     where tenant_id = $1 and id = $2 and status = 'shipped'
+       and ($6::uuid is null or claim_token = $6)`,
+    [tenantId, recipientId, errorCode, retryAt, now, claimToken ?? null],
   );
 }
 
@@ -515,7 +572,7 @@ export async function scrubExpired(
   const scrubbed = await db.query(
     `update sampling_recipient set
        email_enc = null, email_enc_key_id = null, email_scrubbed_at = $2, invite_due_at = null,
-       updated_at = $2
+       claim_token = null, updated_at = $2
      where tenant_id = $1 and email_scrubbed_at is null
        and coalesce(submitted_at, opted_out_at, invited_at, shipped_at, enrolled_at) < $3`,
     [tenantId, now, scrubBefore],

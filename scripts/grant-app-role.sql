@@ -74,6 +74,11 @@ begin
   -- `shop/redact` delete their rows.
   grant select, insert, update, delete on public.sampling_campaign, public.sampling_recipient
     to reviews_app;
+  -- Durable customer redaction jobs and pre-upload media intents (migration 0045): lifecycle
+  -- workers reconcile, complete and delete their rows.
+  grant select, insert, update, delete on
+    public.customer_redaction_job, public.media_upload_intent
+    to reviews_app;
   -- SMS opt-outs and send records. Delete exists only for shop/redact (and a redacted customer's
   -- send records); an opt-out row is never deleted while the tenant lives.
   grant select, insert, update, delete on public.sms_suppression, public.sms_send_idempotency

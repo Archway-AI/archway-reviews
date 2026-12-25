@@ -1,5 +1,22 @@
 # Release candidate report: `parity/release-rc`
 
+> **Migration renumbering note (reconciliation onto `origin/main` `738cdf9`):** The historical sections below were written before `migrations/0034_product_names.sql` (PR `#88`) and `migrations/0035_held_back_reviews.sql` (PR `#91`) landed on `main`. In the final release candidate, those two shipped migrations remain untouched at `0034` and `0035`, the nine parity migrations shifted by `+2` from `0034..0042` to `0036..0044`, and `0045_redaction_and_media_upload_fencing.sql` was added for durable customer-redaction recovery and pre-upload media fencing:
+>
+> - `0034_product_names.sql` (shipped on `main`, PR `#88`)
+> - `0035_held_back_reviews.sql` (shipped on `main`, PR `#91`)
+> - `0036_w0a_reminder_and_coupon_automation.sql` (historically `0034`)
+> - `0037_decided_reviews_filtered_indexes.sql` (historically `0035`)
+> - `0038_w1b_public_filters_helpfulness_abuse.sql` (historically `0036`)
+> - `0039_w1c_custom_question_definitions.sql` (historically `0037`)
+> - `0040_w1d_sms_collection_and_suppression.sql` (historically `0038`)
+> - `0041_w2a_review_translations.sql` (historically `0039`)
+> - `0042_w2b_ai_topics_and_attribution.sql` (historically `0040`)
+> - `0043_w2c_ecosystem_integrations.sql` (historically `0041`)
+> - `0044_w2d_sampling_and_syndication_sftp.sql` (historically `0042`)
+> - `0045_redaction_and_media_upload_fencing.sql` (durable `customer_redaction_job` & `media_upload_intent`)
+>
+> The historical entries below are preserved verbatim for audit traceability.
+
 ## R6 patch (`e1cd7ee` merge, `c91386d` tests, `38de00c` fixes, `4040c6d` stress tests)
 
 ### Result
@@ -475,7 +492,7 @@ Every new behavior and fix has a test that failed first. The exceptions are in "
 
 - **PR #81 and #83 files:** `0032` and `0033` are byte-identical to main. Their tests pass unchanged.
 - **Grant script:** `scripts/grant-app-role.sql` keeps both sides. That means main's `REVOKE TEMPORARY`, and every parity table, including the new `attribution_rollup_state`.
-- **Renumbering:** the nine parity migrations are now `0034`–`0042`. There are 43 files, because two share the number `0020`, as before. A fresh database applies them in order. The new scale test checks this.
+- **Renumbering (historical, superseded by the top-of-file `0036..0045` mapping):** the nine parity migrations are now `0034`–`0042`. There are 43 files, because two share the number `0020`, as before. A fresh database applies them in order. The new scale test checks this.
 - **Brief names vs disk names:** three source names in the brief did not match the disk.
   - `0032_w0a_reminders_and_auto_coupons`, `0034_w1b_helpfulness_abuse_and_filters` and `0036_w1d_sms_suppression_and_qr` were the names on disk.
   - I matched them to the brief by wave.

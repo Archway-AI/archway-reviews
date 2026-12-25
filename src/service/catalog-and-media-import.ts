@@ -334,6 +334,7 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export type MediaImportErrorCode =
   | "invalid_tenant"
+  | "tenant_inactive"
   | "ssrf_rejected"
   | "too_many_redirects"
   | "redirect_without_location"
@@ -393,6 +394,10 @@ export interface RemoteMediaImporter {
   importFromUrl(input: {
     readonly tenantId: string;
     readonly rawUrl: string;
+    /** Runs after validation and before `putMediaBlob`; returning `false` aborts without writing bytes. */
+    readonly beforeUpload?: (storageKey: string) => Promise<boolean>;
+    /** Runs if `putMediaBlob` throws, so a pre-recorded upload intent can be discarded. */
+    readonly onPutError?: (storageKey: string) => Promise<void>;
   }): Promise<ImportedMedia>;
 }
 
@@ -576,7 +581,7 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
   }
 
   return {
-    async importFromUrl({ tenantId, rawUrl }) {
+    async importFromUrl({ tenantId, rawUrl, beforeUpload, onPutError }) {
       if (!isUuid(tenantId)) throw new MediaImportError("invalid_tenant", "Invalid tenant ID");
       const response = await fetchFollowingSafeRedirects(rawUrl);
       if (!response.ok) {
@@ -591,12 +596,20 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
       const checked = inspectAndSanitizeImage(raw);
       if (!checked.ok) throw new MediaImportError(checked.error, "Remote media was refused");
       const storageKey = `media/${tenantId}/${randomUUID()}.${checked.extension}`;
-      await deps.putMediaBlob({
-        tenantId,
-        storageKey,
-        mimeType: checked.mimeType,
-        bytes: checked.sanitizedBytes,
-      });
+      if (beforeUpload && !(await beforeUpload(storageKey))) {
+        throw new MediaImportError("tenant_inactive", "Tenant is no longer active");
+      }
+      try {
+        await deps.putMediaBlob({
+          tenantId,
+          storageKey,
+          mimeType: checked.mimeType,
+          bytes: checked.sanitizedBytes,
+        });
+      } catch (error) {
+        await onPutError?.(storageKey).catch(() => {});
+        throw error;
+      }
       return {
         storageKey,
         mimeType: checked.mimeType,

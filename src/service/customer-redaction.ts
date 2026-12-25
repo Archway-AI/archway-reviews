@@ -1,0 +1,229 @@
+import type pg from "pg";
+import type { Clock } from "../domain/deadline.ts";
+import { ReviewError } from "../domain/errors.ts";
+import { withTenantTransaction, type Db } from "../store/db.ts";
+import { lockTenantState } from "../store/tenants.ts";
+import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
+import type { CheckoutCroService } from "./checkout-cro.ts";
+import type { IncentiveService } from "./incentives.ts";
+import { eraseReviewAttribution } from "./order-webhook-payload.ts";
+import type { QaAndAiService } from "./qa-and-ai.ts";
+import type { KeyedEmailHmac, RequestService } from "./requests.ts";
+import type { ReviewCore } from "./review-core.ts";
+import type { SamplingService } from "./sampling.ts";
+import type { VideoProcessingService } from "./video-processing.ts";
+
+export interface CustomerRedactionDeps {
+  readonly pool: pg.Pool;
+  readonly clock: Clock;
+  readonly core: ReviewCore;
+  readonly requests: RequestService;
+  readonly cro: CheckoutCroService;
+  readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer"> &
+    Partial<Pick<QaAndAiService, "eraseQaForEmailHmacs">>;
+  readonly incentives?: Pick<IncentiveService, "eraseForReview">;
+  readonly sampling?: Pick<SamplingService, "eraseForEmails">;
+  readonly videoProcessing?: Pick<
+    VideoProcessingService,
+    "eraseVideoAssetsForReview" | "drainPendingVideoCleanups"
+  >;
+}
+
+export interface CustomerRedactionInput {
+  readonly tenantId: string;
+  readonly customerId: string;
+  readonly email?: string | null | undefined;
+  readonly ordersToRedact?: readonly string[];
+}
+
+function mergeKeyedHmacs(
+  ...groups: readonly (readonly KeyedEmailHmac[] | undefined)[]
+): KeyedEmailHmac[] {
+  const byHmac = new Map<string, string | null>();
+  for (const group of groups) {
+    if (!group) continue;
+    for (const entry of group) {
+      const hmac = entry.hmac.trim();
+      if (!hmac) continue;
+      const existing = byHmac.get(hmac);
+      if (existing === undefined || (existing === null && entry.keyId !== null)) {
+        byHmac.set(hmac, entry.keyId);
+      }
+    }
+  }
+  return [...byHmac.entries()].map(([hmac, keyId]) => ({ hmac, keyId }));
+}
+
+/**
+ * Shared durable `customers/redact` orchestrator used by both the Shopify Shell Bridge and the
+ * Host Webhook Bridge.
+ *
+ * 1. Recovers plaintext emails, key-versioned HMACs, order IDs, and review IDs from request,
+ *    order, and review tables BEFORE scrubbing any source linkage, and merges them with any open
+ *    `customer_redaction_job` from an earlier interrupted attempt.
+ * 2. Persists the merged scope to `customer_redaction_job` BEFORE `handleCustomerRedact` scrubs
+ *    source rows, so a crash after the request scrub cannot lose email/HMAC linkage on retry.
+ * 3. Propagates BOTH plaintext emails AND recovered HMACs to requests, suppressions, reviews,
+ *    Q&A, and sampling rosters (`deleteRecipientsByEmailHmac`), even when contact ciphertext has
+ *    already expired under 90-day retention.
+ * 4. Marks the durable job complete (and clears its PII) ONLY after every phase succeeds.
+ */
+export async function executeCustomerRedaction(
+  deps: CustomerRedactionDeps,
+  input: CustomerRedactionInput,
+): Promise<{ readonly erasedReviews: number }> {
+  const { tenantId, customerId } = input;
+  const incomingOrders = input.ordersToRedact ?? [];
+
+  const targets = await deps.requests.recoverRedactionTargets(tenantId, customerId, incomingOrders);
+  const initialOrders = [...new Set([...incomingOrders, ...targets.orderIds])];
+  const initialEmails = new Set(targets.emails.map((entry) => entry.trim().toLowerCase()));
+  const payloadEmail = input.email?.trim().toLowerCase();
+  if (payloadEmail) initialEmails.add(payloadEmail);
+
+  const recoveredOrderHmacs: readonly KeyedEmailHmac[] =
+    targets.keyedEmailHmacs ?? (targets.emailHmacs ?? []).map((hmac) => ({ hmac, keyId: null }));
+
+  const reviewTargets = await deps.core.recoverReviewRedactionTargets?.(
+    tenantId,
+    customerId,
+    [...initialEmails],
+    recoveredOrderHmacs.map((entry) => entry.hmac),
+    initialOrders,
+  );
+
+  const preScrubOrders = [...new Set([...initialOrders, ...(reviewTargets?.orderIds ?? [])])];
+  const preScrubReviews = [...new Set(reviewTargets?.reviewIds ?? [])];
+  const preScrubHmacs = mergeKeyedHmacs(recoveredOrderHmacs, reviewTargets?.emailHmacs);
+
+  const persisted = await deps.requests.beginCustomerRedactionJob?.(tenantId, {
+    customerId,
+    emails: [...initialEmails],
+    emailHmacs: preScrubHmacs,
+    orderIds: preScrubOrders,
+    reviewIds: preScrubReviews,
+  });
+
+  const jobId = persisted?.jobId ?? null;
+  const emails = new Set(persisted ? persisted.emails : initialEmails);
+  const emailHmacs = persisted ? persisted.emailHmacs : preScrubHmacs;
+  const emailHmacStrings = emailHmacs.map((entry) => entry.hmac);
+  const orderIds = persisted ? [...persisted.orderIds] : preScrubOrders;
+  const knownReviewIds = new Set<string>(persisted ? persisted.reviewIds : preScrubReviews);
+
+  let deletedCro = false;
+  const scrubOrderRecords = async (
+    db: Db,
+    redactedOrderIds: readonly string[],
+    reviewIds: readonly string[] = [],
+  ) => {
+    // Tenant row before the delivery rows; `eraseReviewAttribution` locks it too.
+    await lockTenantState(db, tenantId);
+    await scrubDeliveriesForErasure(
+      db,
+      tenantId,
+      { reviewIds, customerId, orderIds: redactedOrderIds },
+      deps.clock.now(),
+    );
+    if (redactedOrderIds.length === 0) return;
+    await eraseReviewAttribution(db, tenantId, redactedOrderIds, deps.clock.now());
+    const delAttr = await db.query<{ cartToken: string | null }>(
+      `delete from checkout_cro_order_attribution
+       where tenant_id = $1 and order_id = any($2::text[])
+       returning cart_token as "cartToken"`,
+      [tenantId, [...redactedOrderIds]],
+    );
+    const cartTokens = [
+      ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
+    ];
+    if (cartTokens.length > 0) {
+      await db.query(
+        `delete from checkout_cro_exposure
+         where tenant_id = $1 and cart_token = any($2::text[])`,
+        [tenantId, cartTokens],
+      );
+    }
+    deletedCro ||= (delAttr.rowCount ?? 0) > 0;
+  };
+
+  const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
+    tenantId,
+    customerId,
+    [...emails],
+    orderIds,
+    { onOrdersScrubbed: scrubOrderRecords, emailHmacs },
+  );
+  const redactedOrderIds = [
+    ...new Set([
+      ...orderIds,
+      ...scrubbedOrderIds,
+      ...(await deps.core.redactionOrderIds(tenantId, customerId, [...emails], emailHmacStrings)),
+    ]),
+  ];
+
+  const erasedReviewIds = new Set<string>();
+  for (const id of await deps.core.eraseReviewsForCustomer(tenantId, customerId)) {
+    erasedReviewIds.add(id);
+  }
+  await deps.qaAndAi?.eraseQaForCustomer(tenantId, customerId);
+  for (const addr of emails) {
+    for (const id of await deps.core.eraseReviewsForEmail(tenantId, addr)) {
+      erasedReviewIds.add(id);
+    }
+    await deps.qaAndAi?.eraseQaForEmail(tenantId, addr);
+  }
+  if (emailHmacStrings.length > 0) {
+    for (const id of (await deps.core.eraseReviewsForEmailHmacs?.(tenantId, emailHmacStrings)) ??
+      []) {
+      erasedReviewIds.add(id);
+    }
+    await deps.qaAndAi?.eraseQaForEmailHmacs?.(tenantId, emailHmacStrings);
+  }
+  for (const id of await deps.core.eraseReviewsForOrders(tenantId, redactedOrderIds)) {
+    erasedReviewIds.add(id);
+  }
+  for (const id of knownReviewIds) {
+    if (erasedReviewIds.has(id)) continue;
+    try {
+      await deps.core.eraseReview(tenantId, id);
+      erasedReviewIds.add(id);
+    } catch (error) {
+      if (
+        error instanceof ReviewError &&
+        (error.code === "not_found" || error.code === "illegal_transition")
+      ) {
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  const allReviewIds = [...new Set([...knownReviewIds, ...erasedReviewIds])];
+  if (jobId) {
+    await deps.requests.updateCustomerRedactionJob?.(tenantId, jobId, {
+      orderIds: redactedOrderIds,
+      reviewIds: allReviewIds,
+    });
+  }
+
+  await deps.sampling?.eraseForEmails(tenantId, [...emails], emailHmacStrings);
+  for (const reviewId of allReviewIds) {
+    await deps.incentives?.eraseForReview(tenantId, reviewId);
+    await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
+  }
+  if (allReviewIds.length > 0) {
+    await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
+  }
+  await withTenantTransaction(deps.pool, tenantId, (db) =>
+    scrubOrderRecords(db, redactedOrderIds, allReviewIds),
+  );
+  if (deletedCro) {
+    await deps.cro.refreshDailyRollups(tenantId);
+  }
+  await deps.core.finalizePendingErasures(tenantId);
+
+  if (jobId) {
+    await deps.requests.completeCustomerRedactionJob?.(tenantId, jobId);
+  }
+  return { erasedReviews: erasedReviewIds.size };
+}

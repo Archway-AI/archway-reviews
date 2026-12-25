@@ -18,6 +18,7 @@ import {
 } from "../domain/decision.ts";
 import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
+import { reconcileExpiredMediaUploadIntentsInTx } from "./media-storage.ts";
 import { lockTenantConfig } from "../store/config-v1.ts";
 import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import { feedTransition, type FeedEvent } from "../domain/feed.ts";
@@ -497,16 +498,34 @@ export interface ReviewCore {
   }>;
   eraseReviewsForCustomer(tenantId: string, customerId: string): Promise<string[]>;
   eraseReviewsForEmail(tenantId: string, email: string): Promise<string[]>;
+  /** Erases non-erased reviews whose stored `author_email_hmac` matches any recovered hash. */
+  eraseReviewsForEmailHmacs(tenantId: string, emailHmacs: readonly string[]): Promise<string[]>;
   eraseReviewsForOrders(tenantId: string, orderIds: readonly string[]): Promise<string[]>;
   /**
-   * The order ids on every review by this customer or these emails that is not yet scrubbed, an
-   * erased one included, so a retried `customers/redact` still finds the orders to clean.
+   * The order ids on every review by this customer or these emails/HMACs that is not yet scrubbed,
+   * an erased one included, so a retried `customers/redact` still finds the orders to clean.
    */
   redactionOrderIds(
     tenantId: string,
     customerId: string,
     emails: readonly string[],
+    extraEmailHmacs?: readonly string[],
   ): Promise<string[]>;
+  /**
+   * Recovers order ids, review ids, and stored key-versioned `author_email_hmac` values from
+   * unscrubbed reviews matching this customer, order ids, emails, or recovered HMACs.
+   */
+  recoverReviewRedactionTargets(
+    tenantId: string,
+    customerId: string,
+    emails: readonly string[],
+    extraEmailHmacs?: readonly string[],
+    orderIds?: readonly string[],
+  ): Promise<{
+    readonly orderIds: readonly string[];
+    readonly reviewIds: readonly string[];
+    readonly emailHmacs: readonly { readonly hmac: string; readonly keyId: string | null }[];
+  }>;
   tombstoneHits(tenantId: string, probe: TombstoneProbe): Promise<TombstoneHits>;
 
   moderationQueue(tenantId: string, limit?: number): Promise<ModerationItem[]>;
@@ -1911,6 +1930,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       if (!isUuid(tenantId) || !deps.deleteMediaBlob) return 0;
       const now = clock.now();
       const pending = await ttx(tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await reconcileExpiredMediaUploadIntentsInTx(db, tenantId, now);
         const { rows } = await db.query<{ id: string; storageKey: string; attempts: number }>(
           `select id::text as id, storage_key as "storageKey", attempts
            from media_deletion_outbox
@@ -2097,6 +2118,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         await db.query("delete from collection_submit_rate where tenant_id = $1", [tenantId]);
         await db.query("delete from request where tenant_id = $1", [tenantId]);
         await db.query("delete from review_request_order where tenant_id = $1", [tenantId]);
+        await db.query("delete from customer_redaction_job where tenant_id = $1", [tenantId]);
+        await reconcileExpiredMediaUploadIntentsInTx(db, tenantId, clock.now());
         await db.query(
           "delete from incentive_issuance where tenant_id = $1 and (not revocation_pending or $2)",
           [tenantId, hostGrantEnded],
@@ -2147,6 +2170,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingReviews: number;
           remainingCacheJobs: number;
           remainingMediaDeletes: number;
+          remainingMediaUploads: number;
           remainingVideoCleanups: number;
         }>(
           `select
@@ -2157,6 +2181,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
                 and kind <> all($2::outbox_kind[])) as "remainingCacheJobs",
              (select count(*)::int from media_deletion_outbox
               where tenant_id = $1 and done_at is null) as "remainingMediaDeletes",
+             (select count(*)::int from media_upload_intent
+              where tenant_id = $1) as "remainingMediaUploads",
              (select count(*)::int from review_media_video_cleanup
               where tenant_id = $1 and completed_at is null)
              + (select count(*)::int from review_media_video_asset
@@ -2167,6 +2193,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingReviews: 0,
           remainingCacheJobs: 0,
           remainingMediaDeletes: 0,
+          remainingMediaUploads: 0,
           remainingVideoCleanups: 0,
         };
         await enqueueShopRedactionRemovals(db, {
@@ -2192,7 +2219,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           ]);
           await db.query("delete from retail_syndication_target where tenant_id = $1", [tenantId]);
         }
-        const mediaDone = !deps.deleteMediaBlob || remaining.remainingMediaDeletes === 0;
+        const pendingMediaCount = remaining.remainingMediaDeletes + remaining.remainingMediaUploads;
+        const mediaDone = !deps.deleteMediaBlob || pendingMediaCount === 0;
         const completed =
           hostGrantDeleted &&
           !deliveryLeased &&
@@ -2214,7 +2242,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           remainingHostGrants: hostGrantDeleted ? 0 : 1,
           remainingReviews: remaining.remainingReviews,
           remainingCacheJobs: remaining.remainingCacheJobs,
-          remainingMediaDeletes: deps.deleteMediaBlob ? remaining.remainingMediaDeletes : 0,
+          remainingMediaDeletes: deps.deleteMediaBlob ? pendingMediaCount : 0,
           remainingVideoCleanups: remaining.remainingVideoCleanups,
           remainingSyndicationRemovals,
         };
@@ -2291,6 +2319,21 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       return matched;
     },
 
+    async eraseReviewsForEmailHmacs(tenantId, emailHmacs) {
+      const hashes = [...new Set(emailHmacs.map((h) => h.trim()).filter(Boolean))];
+      if (!isUuid(tenantId) || hashes.length === 0) return [];
+      const matched = await ttx(tenantId, async (db) => {
+        const { rows } = await db.query<{ id: string }>(
+          `select id from review
+           where tenant_id = $1 and author_email_hmac = any($2::text[]) and state <> 'erased'`,
+          [tenantId, hashes],
+        );
+        return rows.map((row) => row.id);
+      });
+      for (const id of matched) await eraseUnlessErased(tenantId, id);
+      return matched;
+    },
+
     async eraseReviewsForOrders(tenantId, orderIds) {
       if (!isUuid(tenantId) || orderIds.length === 0) return [];
       const rows = await ttx(tenantId, async (db) => {
@@ -2305,7 +2348,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       return rows.map((row) => row.id);
     },
 
-    async redactionOrderIds(tenantId, customerId, emails) {
+    async redactionOrderIds(tenantId, customerId, emails, extraEmailHmacs = []) {
       if (!isUuid(tenantId)) return [];
       return ttx(tenantId, async (db) => {
         const { rows: keys } = await db.query<{ keyId: string }>(
@@ -2313,9 +2356,14 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
            where tenant_id = $1 and author_email_key_id is not null`,
           [tenantId],
         );
-        const hmacs = emails.flatMap((email) =>
-          keys.map(({ keyId }) => emailHmac(keyring, tenantId, email, keyId).hmac),
-        );
+        const hmacs = [
+          ...new Set([
+            ...emails.flatMap((email) =>
+              keys.map(({ keyId }) => emailHmac(keyring, tenantId, email, keyId).hmac),
+            ),
+            ...extraEmailHmacs.map((h) => h.trim()).filter(Boolean),
+          ]),
+        ];
         const { rows } = await db.query<{ orderId: string }>(
           `select distinct order_id as "orderId" from review
            where tenant_id = $1 and order_id is not null
@@ -2323,6 +2371,67 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           [tenantId, customerId, hmacs],
         );
         return rows.map((row) => row.orderId);
+      });
+    },
+
+    async recoverReviewRedactionTargets(
+      tenantId,
+      customerId,
+      emails,
+      extraEmailHmacs = [],
+      orderIds = [],
+    ) {
+      if (!isUuid(tenantId)) return { orderIds: [], reviewIds: [], emailHmacs: [] };
+      return ttx(tenantId, async (db) => {
+        const { rows: keys } = await db.query<{ keyId: string }>(
+          `select distinct author_email_key_id as "keyId" from review
+           where tenant_id = $1 and author_email_key_id is not null`,
+          [tenantId],
+        );
+        const hmacs = [
+          ...new Set([
+            ...emails.flatMap((email) =>
+              keys.map(({ keyId }) => emailHmac(keyring, tenantId, email, keyId).hmac),
+            ),
+            ...extraEmailHmacs.map((h) => h.trim()).filter(Boolean),
+          ]),
+        ];
+        const { rows } = await db.query<{
+          id: string;
+          orderId: string | null;
+          emailHmac: string | null;
+          emailKeyId: string | null;
+        }>(
+          `select id, order_id as "orderId", author_email_hmac as "emailHmac",
+             author_email_key_id as "emailKeyId"
+           from review
+           where tenant_id = $1
+             and scrubbed_at is null
+             and (
+               author_customer_id = $2
+               or order_id = any($3::text[])
+               or author_email_hmac = any($4::text[])
+             )`,
+          [tenantId, customerId, [...orderIds], hmacs],
+        );
+        const seenHmacs = new Map<string, string | null>();
+        const foundOrders = new Set<string>();
+        const foundReviews = new Set<string>();
+        for (const row of rows) {
+          foundReviews.add(row.id);
+          if (row.orderId) foundOrders.add(row.orderId);
+          if (row.emailHmac) {
+            const existing = seenHmacs.get(row.emailHmac);
+            if (existing === undefined || (existing === null && row.emailKeyId !== null)) {
+              seenHmacs.set(row.emailHmac, row.emailKeyId);
+            }
+          }
+        }
+        return {
+          orderIds: [...foundOrders],
+          reviewIds: [...foundReviews],
+          emailHmacs: [...seenHmacs.entries()].map(([hmac, keyId]) => ({ hmac, keyId })),
+        };
       });
     },
 

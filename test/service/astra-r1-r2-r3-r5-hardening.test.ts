@@ -1,0 +1,1131 @@
+// Live PostgreSQL 18 regression coverage for Astra 6.3 deploy-hold findings R1, R2, R3, R5,
+// plus two-tenant `reviews_app` forced-RLS verification for migration 0045 tables.
+import { randomBytes, randomUUID } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  createFetchRouter,
+  createMemoryTokenCustody,
+  Secret,
+  shopifyHost,
+} from "@archwayai/host-kit";
+import { randomSecret, signedWebhook } from "@archwayai/host-kit/testing";
+import { CaptureMailProvider } from "@archwayai/sender-port";
+import pg from "pg";
+import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { ensureManagedShopifyTenant } from "../../src/api/host-oauth.ts";
+import {
+  createShopifyShellBridgeHandler,
+  REVIEWS_SHOPIFY_SHELL_PREFIX,
+  signReviewsShopifyShellRequest,
+} from "../../src/api/shopify-shell-bridge.ts";
+import { emailHmac } from "../../src/domain/email.ts";
+import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
+import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { FREE_PRODUCT_DISCLOSURE_TEXT } from "../../src/domain/sampling.ts";
+import { createRemoteMediaImporter } from "../../src/service/catalog-and-media-import.ts";
+import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
+import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
+import { createImportPictures } from "../../src/service/import-pictures.ts";
+import { createImportService } from "../../src/service/importers.ts";
+import {
+  createInMemoryMediaStorage,
+  MEDIA_UPLOAD_INTENT_LEASE_MS,
+  reserveMediaUploadIntent,
+} from "../../src/service/media-storage.ts";
+import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
+import { createRequestService } from "../../src/service/requests.ts";
+import { createReviewCore } from "../../src/service/review-core.ts";
+import { createSamplingService, type SamplingService } from "../../src/service/sampling.ts";
+import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
+import { withTenantTransaction } from "../../src/store/db.ts";
+import { migrate } from "../../src/store/migrate.ts";
+import { clearExpiredRecipientEmails } from "../../src/store/requests.ts";
+import { reviewsAppPool } from "../support/db.ts";
+import { webhookLedgers } from "../support/webhook-ledgers.ts";
+import { createWorld, DAY, lead, type World } from "../support/world.ts";
+
+const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations/", import.meta.url));
+const SENDER_SECRET = "astra-hardening-sender-secret-32";
+const BASE_URL = "https://reviews.example.com";
+const SHELL_SECRET = randomSecret();
+const SHOPIFY_WEBHOOK_SECRET = "shpss_astra_hardening_webhook_32";
+
+function minimalJpeg(width = 12): Uint8Array {
+  return new Uint8Array([
+    0xff,
+    0xd8,
+    0xff,
+    0xc0,
+    0x00,
+    0x0b,
+    0x08,
+    0x00,
+    0x0c,
+    0x00,
+    width,
+    0x01,
+    0x01,
+    0x11,
+    0x00,
+    0xff,
+    0xda,
+    0x00,
+    0x08,
+    0x01,
+    0x01,
+    0x00,
+    0x00,
+    0x3f,
+    0x00,
+    0xab,
+    0xff,
+    0xd9,
+  ]);
+}
+
+function countingSamplingKeyring() {
+  const inner = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+  const counter = { samplingPiiKeys: 0 };
+  const keyring: Keyring = {
+    ...inner,
+    tenantKey(tenantId, keyId, purpose, options) {
+      if (purpose === "sampling_pii") counter.samplingPiiKeys++;
+      return inner.tenantKey(tenantId, keyId, purpose, options);
+    },
+  };
+  return { keyring, counter };
+}
+
+function signedShellRequest(action: string, payload: unknown, nowMs: number): Request {
+  const pathname = `${REVIEWS_SHOPIFY_SHELL_PREFIX}/${action}`;
+  const rawBody = JSON.stringify(payload);
+  const timestamp = String(Math.floor(nowMs / 1000));
+  const nonce = randomBytes(16).toString("hex");
+  const signature = signReviewsShopifyShellRequest(SHELL_SECRET, {
+    pathname,
+    timestamp,
+    nonce,
+    rawBody,
+  });
+  return new Request(`${BASE_URL}${pathname}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-archway-timestamp": timestamp,
+      "x-archway-nonce": nonce,
+      "x-archway-signature": signature,
+    },
+    body: rawBody,
+  });
+}
+
+async function enableSamplingMailPolicy(w: World, tenantId: string): Promise<void> {
+  const proposal = {
+    schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+    requestPolicy: {
+      enabled: true,
+      consentMode: "subscribed_only",
+      senderName: "Hardening Store",
+      senderDomain: "mail.hardening-store.example.com",
+      postalAddress: "100 Main St, Austin, TX 78701",
+      senderAdapter: "capture",
+    },
+  } as const;
+  await w.core.applyProfile(tenantId, proposal, await w.core.planProfile(tenantId, proposal), lead);
+}
+
+describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
+  const adminUrl = inject("pgAdminUrl");
+  let w: World;
+  let appPool: pg.Pool;
+
+  beforeAll(async () => {
+    w = await createWorld();
+    appPool = await reviewsAppPool(w.pool);
+  });
+
+  afterAll(async () => {
+    await appPool?.end();
+    await w?.close();
+  });
+
+  describe("R1: omitted-email customer redaction recovers HMACs post-retention and survives crashes", () => {
+    const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+
+    async function seedCustomerFootprint(
+      pool: pg.Pool,
+      tenantId: string,
+      opts: {
+        readonly orderId: string;
+        readonly customerId: string;
+        readonly email: string;
+        readonly expireCiphertext: boolean;
+      },
+    ) {
+      const core = createReviewCore({ pool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const qaAndAi = createQaAndAiService({ pool, clock: w.clock, keyring });
+      const sampling = createSamplingService({
+        pool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      await requests.recordOrderCreated(tenantId, {
+        orderId: opts.orderId,
+        customerId: opts.customerId,
+        email: opts.email,
+        displayName: "Target Buyer",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-1", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+      await requests.handleFulfillmentDelivered(tenantId, opts.orderId);
+
+      // Unrelated customer control in the same tenant (must remain untouched).
+      const controlEmail = `control-${opts.orderId}@example.com`;
+      await requests.recordOrderCreated(tenantId, {
+        orderId: `${opts.orderId}-other`,
+        customerId: `${opts.customerId}-other`,
+        email: controlEmail,
+        displayName: "Control Buyer",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-2", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+
+      // Sampling roster rows for target and control buyers.
+      const draft = await sampling.createCampaign(tenantId, {
+        name: `Campaign-${opts.orderId}`,
+        productIds: ["prod-r1"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const campaign = await sampling.transition(tenantId, draft.id, "activate");
+      await sampling.enrollRecipients(tenantId, campaign.id, [
+        { email: opts.email, productId: "prod-r1" },
+        { email: controlEmail, productId: "prod-r1" },
+      ]);
+
+      // Email-only review (no customerId, no orderId) — linked ONLY by author_email_hmac.
+      const emailOnlyReview = await core.submitReview(tenantId, {
+        subject: { kind: "product", productId: "prod-r1" },
+        author: { displayName: "Target Buyer", email: opts.email },
+        content: { title: "Email only", body: "Linked by email HMAC only.", rating: 5 },
+      });
+      const controlReview = await core.submitReview(tenantId, {
+        subject: { kind: "product", productId: "prod-r1" },
+        author: { displayName: "Control Buyer", email: controlEmail },
+        content: { title: "Control", body: "Must stay intact.", rating: 5 },
+      });
+
+      // Email-only Q&A question — linked ONLY by asker_email_hmac.
+      const emailOnlyQuestion = await qaAndAi.submitQuestion(tenantId, {
+        productId: "prod-r1",
+        authorDisplayName: "Target Buyer",
+        email: opts.email,
+        body: "Is this mug dishwasher safe?",
+      });
+      const controlQuestion = await qaAndAi.submitQuestion(tenantId, {
+        productId: "prod-r1",
+        authorDisplayName: "Control Buyer",
+        email: controlEmail,
+        body: "Does this come in blue?",
+      });
+
+      if (opts.expireCiphertext) {
+        // Advance past 365-day hard contact ciphertext retention so recipient_email_enc is cleared
+        // even without sending, while email_hmac remains on review_request_order and request.
+        w.clock.advance(370 * DAY);
+        const cleared = await withTenantTransaction(pool, tenantId, (db) =>
+          clearExpiredRecipientEmails(db, tenantId, w.clock.now(), 100),
+        );
+        expect(cleared).toBeGreaterThanOrEqual(1);
+        const enc = await withTenantTransaction(pool, tenantId, (db) =>
+          db.query<{ enc: string | null; hmac: string | null }>(
+            `select recipient_email_enc as enc, email_hmac as hmac
+             from review_request_order where tenant_id = $1 and order_id = $2`,
+            [tenantId, opts.orderId],
+          ),
+        );
+        expect(enc.rows[0]?.enc).toBeNull();
+        expect(enc.rows[0]?.hmac).toBe(emailHmac(keyring, tenantId, opts.email).hmac);
+      }
+
+      return {
+        core,
+        requests,
+        cro,
+        qaAndAi,
+        sampling,
+        campaignId: campaign.id,
+        controlEmail,
+        emailOnlyReviewId: emailOnlyReview.reviewId,
+        controlReviewId: controlReview.reviewId,
+        emailOnlyQuestionId: emailOnlyQuestion.id,
+        controlQuestionId: controlQuestion.id,
+      };
+    }
+
+    it("deletes sampling recipients, email-only reviews/Q&A, and writes erasure-locked suppression via Shopify Shell Bridge after ciphertext expiration", async () => {
+      const shopDomain = `r1-shell-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(100_000 + Math.floor(Math.random() * 800_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+
+      const targetEmail = "r1-shell-buyer@example.com";
+      const targetHmac = emailHmac(keyring, tenantId!, targetEmail).hmac;
+      const seeded = await seedCustomerFootprint(appPool, tenantId!, {
+        orderId: "ord-r1-shell-1",
+        customerId: "81001",
+        email: targetEmail,
+        expireCiphertext: true,
+      });
+
+      const handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core: seeded.core,
+        requests: seeded.requests,
+        cro: seeded.cro,
+        qaAndAi: seeded.qaAndAi,
+        sampling: seeded.sampling,
+      });
+
+      // Omitted email in customers/redact payload!
+      const res = await handler(
+        signedShellRequest(
+          "redact-customer",
+          {
+            shopDomain,
+            shopId,
+            customerId: "gid://shopify/Customer/81001",
+            ordersToRedact: ["ord-r1-shell-1"],
+          },
+          w.clock.now().getTime(),
+        ),
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ status: "redacted", tenantId, erasedReviews: 1 });
+
+      // Target sampling recipient removed by recovered email HMAC; control recipient preserved!
+      const recipients = await seeded.sampling.listRecipients(tenantId!, seeded.campaignId);
+      expect(recipients).toHaveLength(1);
+      const remainingHmacs = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ hmac: string }>(
+          "select email_hmac as hmac from sampling_recipient where tenant_id = $1",
+          [tenantId],
+        ),
+      );
+      expect(remainingHmacs.rows.map((r) => r.hmac)).toEqual([
+        emailHmac(keyring, tenantId!, seeded.controlEmail).hmac,
+      ]);
+
+      // Email-only review & Q&A erased; control review & Q&A preserved!
+      const reviews = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ id: string; state: string; scrubbed: boolean }>(
+          `select id, state::text, scrubbed_at is not null as scrubbed
+           from review where tenant_id = $1`,
+          [tenantId],
+        ),
+      );
+      expect(reviews.rows.find((r) => r.id === seeded.emailOnlyReviewId)).toEqual({
+        id: seeded.emailOnlyReviewId,
+        state: "erased",
+        scrubbed: true,
+      });
+      expect(reviews.rows.find((r) => r.id === seeded.controlReviewId)?.state).not.toBe("erased");
+
+      const questions = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ id: string; state: string }>(
+          `select id, state::text from product_question where tenant_id = $1`,
+          [tenantId],
+        ),
+      );
+      expect(questions.rows.find((q) => q.id === seeded.emailOnlyQuestionId)?.state).toBe("erased");
+      expect(questions.rows.find((q) => q.id === seeded.controlQuestionId)?.state).not.toBe(
+        "erased",
+      );
+
+      // Erasure-locked suppression persisted for the recovered HMAC!
+      const suppressions = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ emailHmac: string | null; erasureLocked: boolean }>(
+          `select email_hmac as "emailHmac", erasure_locked as "erasureLocked"
+           from suppression where tenant_id = $1 and email_hmac = $2`,
+          [tenantId, targetHmac],
+        ),
+      );
+      expect(suppressions.rows).toEqual([{ emailHmac: targetHmac, erasureLocked: true }]);
+
+      // Durable redaction job completed and scrubbed of PII/HMACs/IDs.
+      const jobs = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{
+          completed: boolean;
+          emailsEnc: string | null;
+          emailHmacs: unknown;
+          orderIds: string[];
+          reviewIds: string[];
+        }>(
+          `select completed_at is not null as completed, emails_enc as "emailsEnc",
+             email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
+           from customer_redaction_job where tenant_id = $1 and customer_id = $2`,
+          [tenantId, "81001"],
+        ),
+      );
+      expect(jobs.rows).toEqual([
+        {
+          completed: true,
+          emailsEnc: null,
+          emailHmacs: [],
+          orderIds: [],
+          reviewIds: [],
+        },
+      ]);
+    });
+
+    it("deletes sampling recipients and email-only content via Host Webhook Bridge after ciphertext expiration", async () => {
+      const shopDomain = `r1-host-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const { id: tenantId } = await w.tenant(shopDomain);
+      const targetEmail = "r1-host-buyer@example.com";
+      const seeded = await seedCustomerFootprint(w.pool, tenantId, {
+        orderId: "ord-r1-host-1",
+        customerId: "82002",
+        email: targetEmail,
+        expireCiphertext: true,
+      });
+
+      const host = shopifyHost({
+        clientId: "cid-r1",
+        clientSecret: new Secret(SHOPIFY_WEBHOOK_SECRET),
+        scopes: ["read_orders"],
+        appOrigin: BASE_URL,
+        router: createFetchRouter(),
+      });
+      const ledgers = webhookLedgers(w);
+      const bridge = createHostWebhookBridge({
+        host,
+        pool: w.pool,
+        clock: w.clock,
+        core: seeded.core,
+        requests: seeded.requests,
+        cro: seeded.cro,
+        qaAndAi: seeded.qaAndAi,
+        sampling: seeded.sampling,
+        custody: createMemoryTokenCustody(),
+        deliveries: ledgers.deliveries,
+        replays: ledgers.replays,
+      });
+
+      const signed = signedWebhook({
+        secret: SHOPIFY_WEBHOOK_SECRET,
+        topic: "customers/redact",
+        shopDomain,
+        webhookId: randomUUID(),
+        body: {
+          shop_id: 42002,
+          shop_domain: shopDomain,
+          customer: { id: 82002 },
+          orders_to_redact: [82002],
+        },
+      });
+      const res = await bridge.receive({ rawBody: signed.body, headers: signed.headers });
+      expect(res.status).toBe(200);
+
+      // Sampling recipient for target deleted; control preserved.
+      const remainingHmacs = await withTenantTransaction(w.pool, tenantId, (db) =>
+        db.query<{ hmac: string }>(
+          "select email_hmac as hmac from sampling_recipient where tenant_id = $1",
+          [tenantId],
+        ),
+      );
+      expect(remainingHmacs.rows.map((r) => r.hmac)).toEqual([
+        emailHmac(keyring, tenantId, seeded.controlEmail).hmac,
+      ]);
+
+      const reviewState = await withTenantTransaction(w.pool, tenantId, (db) =>
+        db.query<{ state: string }>(
+          "select state::text from review where tenant_id = $1 and id = $2",
+          [tenantId, seeded.emailOnlyReviewId],
+        ),
+      );
+      expect(reviewState.rows[0]?.state).toBe("erased");
+    });
+
+    it("recovers persisted emails and HMACs after a crash following request scrubbing and completes deletion on retry", async () => {
+      const shopDomain = `r1-crash-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(200_000 + Math.floor(Math.random() * 700_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+
+      const targetEmail = "r1-crash-buyer@example.com";
+      const seeded = await seedCustomerFootprint(appPool, tenantId!, {
+        orderId: "ord-r1-crash-1",
+        customerId: "83003",
+        email: targetEmail,
+        expireCiphertext: false,
+      });
+
+      let failOnce = true;
+      const flakySampling: Pick<SamplingService, "eraseForEmails"> = {
+        async eraseForEmails(tid, emails, extraEmailHmacs) {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("simulated crash after request scrub");
+          }
+          return seeded.sampling.eraseForEmails(tid, emails, extraEmailHmacs);
+        },
+      };
+
+      const handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core: seeded.core,
+        requests: seeded.requests,
+        cro: seeded.cro,
+        qaAndAi: seeded.qaAndAi,
+        sampling: flakySampling,
+      });
+
+      const body = {
+        shopDomain,
+        shopId,
+        customerId: "gid://shopify/Customer/83003",
+        ordersToRedact: ["ord-r1-crash-1"],
+      };
+
+      // Attempt 1 crashes AFTER handleCustomerRedact has scrubbed review_request_order/request.
+      await expect(
+        handler(signedShellRequest("redact-customer", body, w.clock.now().getTime())),
+      ).rejects.toThrow("simulated crash after request scrub");
+
+      // Source linkage in review_request_order is already gone!
+      const scrubbedOrder = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ customerId: string | null; emailHmac: string | null; enc: string | null }>(
+          `select customer_id as "customerId", email_hmac as "emailHmac",
+             recipient_email_enc as enc
+           from review_request_order where tenant_id = $1 and order_id = $2`,
+          [tenantId, "ord-r1-crash-1"],
+        ),
+      );
+      expect(scrubbedOrder.rows[0]).toEqual({ customerId: null, emailHmac: null, enc: null });
+
+      // Durable open job survived, and sampling recipient has NOT been deleted yet.
+      const openJob = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ completed: boolean; hasEnc: boolean }>(
+          `select completed_at is not null as completed, emails_enc is not null as "hasEnc"
+           from customer_redaction_job where tenant_id = $1 and customer_id = $2`,
+          [tenantId, "83003"],
+        ),
+      );
+      expect(openJob.rows).toEqual([{ completed: false, hasEnc: true }]);
+      expect(await seeded.sampling.listRecipients(tenantId!, seeded.campaignId)).toHaveLength(2);
+
+      // Attempt 2 retries with omitted email; durable job drives sampling deletion to completion.
+      const retryRes = await handler(
+        signedShellRequest("redact-customer", body, w.clock.now().getTime()),
+      );
+      expect(retryRes.status).toBe(200);
+
+      const remainingHmacs = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ hmac: string }>(
+          "select email_hmac as hmac from sampling_recipient where tenant_id = $1",
+          [tenantId],
+        ),
+      );
+      expect(remainingHmacs.rows.map((r) => r.hmac)).toEqual([
+        emailHmac(keyring, tenantId!, seeded.controlEmail).hmac,
+      ]);
+
+      const closedJob = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ completed: boolean; emailsEnc: string | null; emailHmacs: unknown }>(
+          `select completed_at is not null as completed, emails_enc as "emailsEnc",
+             email_hmacs as "emailHmacs"
+           from customer_redaction_job where tenant_id = $1 and customer_id = $2`,
+          [tenantId, "83003"],
+        ),
+      );
+      expect(closedJob.rows).toEqual([{ completed: true, emailsEnc: null, emailHmacs: [] }]);
+    });
+  });
+
+  describe("R2: sampling claim-to-send race stops delivery on opt-out, campaign cancellation, and erasure", () => {
+    async function setupBatchSampling(
+      emails: readonly string[],
+      onFirstSend: (ctx: {
+        readonly tenantId: string;
+        readonly campaignId: string;
+        readonly firstSentEmail: string;
+        readonly recipientIdsByEmail: ReadonlyMap<string, string>;
+        readonly sampling: SamplingService;
+      }) => Promise<void>,
+    ) {
+      const { id: tenantId } = await w.tenant();
+      await enableSamplingMailPolicy(w, tenantId);
+      const { keyring, counter } = countingSamplingKeyring();
+      const recipientIdsByEmail = new Map<string, string>();
+      let campaignId = "";
+      let sampling!: SamplingService;
+      let triggered = false;
+
+      class HookedMailProvider extends CaptureMailProvider {
+        override async sendRaw(payload: Parameters<CaptureMailProvider["sendRaw"]>[0]) {
+          const result = await super.sendRaw(payload);
+          if (!triggered) {
+            triggered = true;
+            await onFirstSend({
+              tenantId,
+              campaignId,
+              firstSentEmail: payload.toEmail,
+              recipientIdsByEmail,
+              sampling,
+            });
+          }
+          return result;
+        }
+      }
+
+      const mail = new HookedMailProvider();
+      const requests = createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      sampling = createSamplingService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const draft = await sampling.createCampaign(tenantId, {
+        name: "Batch Race Campaign",
+        productIds: ["prod-s"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const active = await sampling.transition(tenantId, draft.id, "activate");
+      campaignId = active.id;
+
+      // Enroll & ship in deterministic order so invite_due_at orders them predictably.
+      for (const email of emails) {
+        await sampling.enrollRecipients(tenantId, campaignId, [{ email, productId: "prod-s" }]);
+        const rows = await sampling.listRecipients(tenantId, campaignId);
+        const latest = rows.find((r) => !new Set(recipientIdsByEmail.values()).has(r.id))!;
+        recipientIdsByEmail.set(email, latest.id);
+        await sampling.markShipped(tenantId, campaignId, [latest.id]);
+        w.clock.advance(1000);
+      }
+      w.clock.advance(2 * DAY);
+      counter.samplingPiiKeys = 0;
+
+      return { tenantId, campaignId, recipientIdsByEmail, sampling, mail, counter };
+    }
+
+    it("delivers zero invites and never decrypts a recipient who opts out after batch claim", async () => {
+      const batchEmails = ["first@example.com", "optedout@example.com", "third@example.com"];
+      let optedOutEmail = "";
+      const ctx = await setupBatchSampling(
+        batchEmails,
+        async ({ tenantId, campaignId, firstSentEmail, recipientIdsByEmail, sampling }) => {
+          // Pick a remaining claimed recipient (not yet dispatched) to opt out mid-batch.
+          optedOutEmail = batchEmails.find((e) => e !== firstSentEmail)!;
+          const optedOutId = recipientIdsByEmail.get(optedOutEmail)!;
+          await sampling.optOut(tenantId, campaignId, optedOutId);
+        },
+      );
+
+      const summary = await ctx.sampling.dispatchDueInvites(ctx.tenantId, 10);
+      expect(summary).toMatchObject({ claimed: 3, invited: 2, failed: 0 });
+      expect(optedOutEmail).toBeTruthy();
+      expect(ctx.mail.sent.map((m) => m.toEmail)).not.toContain(optedOutEmail);
+      expect(ctx.mail.sent).toHaveLength(2);
+      // Only the two valid recipients were decrypted; the opted-out recipient was never decrypted!
+      expect(ctx.counter.samplingPiiKeys).toBe(2);
+
+      const optedOutId = ctx.recipientIdsByEmail.get(optedOutEmail)!;
+      const { rows } = await w.pool.query<{
+        status: string;
+        claimToken: string | null;
+        invitedAt: Date | null;
+      }>(
+        `select status, claim_token as "claimToken", invited_at as "invitedAt"
+         from sampling_recipient where tenant_id = $1 and id = $2`,
+        [ctx.tenantId, optedOutId],
+      );
+      expect(rows[0]).toEqual({ status: "opted_out", claimToken: null, invitedAt: null });
+    });
+
+    it("delivers zero invites to remaining claimed recipients when campaign is cancelled mid-batch", async () => {
+      const batchEmails = ["first-c@example.com", "after-cancel@example.com"];
+      let firstSent = "";
+      const ctx = await setupBatchSampling(
+        batchEmails,
+        async ({ tenantId, campaignId, firstSentEmail, sampling }) => {
+          firstSent = firstSentEmail;
+          await sampling.transition(tenantId, campaignId, "cancel");
+        },
+      );
+
+      const summary = await ctx.sampling.dispatchDueInvites(ctx.tenantId, 10);
+      expect(summary).toMatchObject({ claimed: 2, invited: 1, failed: 0 });
+      expect(ctx.mail.sent.map((m) => m.toEmail)).toEqual([firstSent]);
+      expect(ctx.counter.samplingPiiKeys).toBe(1);
+
+      const skippedEmail = batchEmails.find((e) => e !== firstSent)!;
+      const skippedId = ctx.recipientIdsByEmail.get(skippedEmail)!;
+      const { rows } = await w.pool.query<{
+        status: string;
+        claimToken: string | null;
+        inviteDueAt: Date | null;
+      }>(
+        `select status, claim_token as "claimToken", invite_due_at as "inviteDueAt"
+         from sampling_recipient where tenant_id = $1 and id = $2`,
+        [ctx.tenantId, skippedId],
+      );
+      expect(rows[0]).toEqual({ status: "shipped", claimToken: null, inviteDueAt: null });
+    });
+
+    it("delivers zero invites to a claimed recipient erased mid-batch", async () => {
+      const batchEmails = ["first-e@example.com", "erased-mid@example.com"];
+      let firstSent = "";
+      let erasedEmail = "";
+      const ctx = await setupBatchSampling(
+        batchEmails,
+        async ({ tenantId, firstSentEmail, sampling }) => {
+          firstSent = firstSentEmail;
+          erasedEmail = batchEmails.find((e) => e !== firstSentEmail)!;
+          expect(await sampling.eraseForEmails(tenantId, [erasedEmail])).toBe(1);
+        },
+      );
+
+      const summary = await ctx.sampling.dispatchDueInvites(ctx.tenantId, 10);
+      expect(summary).toMatchObject({ claimed: 2, invited: 1, failed: 0 });
+      expect(ctx.mail.sent.map((m) => m.toEmail)).toEqual([firstSent]);
+      expect(ctx.counter.samplingPiiKeys).toBe(1);
+
+      const { rows } = await w.pool.query<{ n: number }>(
+        "select count(*)::int as n from sampling_recipient where tenant_id = $1 and id = $2",
+        [ctx.tenantId, ctx.recipientIdsByEmail.get(erasedEmail)!],
+      );
+      expect(rows[0]!.n).toBe(0);
+    });
+  });
+
+  describe("R3: late picture upload fencing and durable deletion surviving shop redaction + worker restart", () => {
+    const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
+
+    it("queues durable media deletion when shop redaction finishes mid-upload and immediate delete fails, and drains it after worker restart", async () => {
+      const { id: tenantId } = await w.tenant("r3-late-upload.myshopify.com");
+      const storage = createInMemoryMediaStorage();
+      const uploadedKeys: string[] = [];
+
+      const csv = [
+        "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,picture_urls,curated",
+        'Great,Loved it,5,2026-12-01 10:00:00 UTC,Ada,ada@example.com,p1,"https://pictures.example.com/1.jpg",ok',
+      ].join("\n");
+
+      const importer = createImportService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        resolveProductId: ({ productId }) => productId,
+      });
+      await importer.importJudgemeCsv(tenantId, csv);
+
+      const pictures = createImportPictures({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        resolveProductId: ({ productId }) => productId,
+        media: createRemoteMediaImporter({
+          putMediaBlob: async (input) => {
+            uploadedKeys.push(input.storageKey);
+            await storage.putMediaBlob(input);
+            // Simulate shop redaction completing while the upload was in flight!
+            await w.pool.query(
+              `update tenant
+               set uninstalled_at = $2, redact_requested_at = $2, redacted_at = $2,
+                   lifecycle_generation = lifecycle_generation + 1
+               where id = $1`,
+              [tenantId, w.clock.now()],
+            );
+          },
+          resolveHostIps: async () => ["93.184.216.34"],
+          fetchImpl: async () => new Response(minimalJpeg(16)),
+        }),
+        deleteMediaBlob: async () => {
+          throw new Error("object store transient 503");
+        },
+      });
+
+      await expect(
+        pictures.copyPictures(tenantId, { source: "judgeme_csv", payload: csv, from: 0 }),
+      ).rejects.toMatchObject({
+        code: "illegal_transition",
+        detail: { reason: "tenant_inactive" },
+      });
+
+      expect(uploadedKeys).toHaveLength(1);
+      const orphanKey = uploadedKeys[0]!;
+      expect(await storage.getMediaBlob(orphanKey)).not.toBeNull();
+
+      // Zero review_media attached, intent cleared, and 1 durable deletion outbox row queued
+      // EVEN THOUGH tenant.redacted_at IS ALREADY SET!
+      const mediaCount = await w.pool.query<{ n: number }>(
+        "select count(*)::int as n from review_media where tenant_id = $1",
+        [tenantId],
+      );
+      expect(mediaCount.rows[0]!.n).toBe(0);
+
+      const outboxBefore = await w.pool.query<{ storageKey: string; doneAt: Date | null }>(
+        `select storage_key as "storageKey", done_at as "doneAt"
+         from media_deletion_outbox where tenant_id = $1`,
+        [tenantId],
+      );
+      expect(outboxBefore.rows).toEqual([{ storageKey: orphanKey, doneAt: null }]);
+
+      // Simulate full worker restart: brand-new core + worker runner with healthy object store.
+      const restartedCore = createReviewCore({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        deleteMediaBlob: storage.deleteMediaBlob,
+      });
+      const restartedCro = createCheckoutCroService({
+        pool: w.pool,
+        clock: w.clock,
+        core: restartedCore,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const worker = createReviewsWorkerRunner({
+        pool: w.pool,
+        clock: w.clock,
+        core: restartedCore,
+        cro: restartedCro,
+        requests: null,
+      });
+
+      // Run ticks until the restarted worker reaches our tenant page and drains its cleanup.
+      for (let i = 0; i < 10; i++) {
+        await worker.runTick();
+        if ((await storage.getMediaBlob(orphanKey)) === null) break;
+      }
+
+      expect(await storage.getMediaBlob(orphanKey)).toBeNull();
+      const outboxAfter = await w.pool.query<{ open: number }>(
+        `select count(*)::int as open from media_deletion_outbox
+         where tenant_id = $1 and done_at is null`,
+        [tenantId],
+      );
+      expect(outboxAfter.rows[0]!.open).toBe(0);
+    });
+
+    it("holds processTenantRedaction open while an upload intent is live and reconciles + deletes it on lease expiry", async () => {
+      const { id: tenantId } = await w.tenant("r3-intent-lease.myshopify.com");
+      const storage = createInMemoryMediaStorage();
+      const storageKey = `${tenantId}/in-flight-crash.jpg`;
+
+      // Reserve pre-upload intent and store bytes, then simulate crash before attach/discard.
+      const reserved = await reserveMediaUploadIntent(
+        { pool: w.pool, clock: w.clock },
+        tenantId,
+        storageKey,
+      );
+      expect(reserved).not.toBeNull();
+      await storage.putMediaBlob({
+        tenantId,
+        storageKey,
+        mimeType: "image/jpeg",
+        bytes: minimalJpeg(14),
+      });
+
+      await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        tenantId,
+        w.clock.now(),
+      ]);
+      expect(await w.core.requestTenantRedaction(tenantId)).toBe(true);
+
+      const coreWithDelete = createReviewCore({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        deleteMediaBlob: storage.deleteMediaBlob,
+      });
+
+      // While intent is unexpired, shop/redact must NOT mark redacted_at.
+      const first = await coreWithDelete.processTenantRedaction(tenantId);
+      expect(first.completed).toBe(false);
+      expect(first.remainingMediaDeletes).toBe(1);
+      const stillOpen = await w.pool.query<{ redactedAt: Date | null }>(
+        `select redacted_at as "redactedAt" from tenant where id = $1`,
+        [tenantId],
+      );
+      expect(stillOpen.rows[0]!.redactedAt).toBeNull();
+
+      // Advance clock past the upload intent lease; reconciliation queues + deletes the orphan!
+      w.clock.advance(MEDIA_UPLOAD_INTENT_LEASE_MS + 1000);
+      const second = await coreWithDelete.processTenantRedaction(tenantId);
+      expect(second.completed).toBe(true);
+      expect(second.remainingMediaDeletes).toBe(0);
+      expect(await storage.getMediaBlob(storageKey)).toBeNull();
+
+      const intentCount = await w.pool.query<{ n: number }>(
+        "select count(*)::int as n from media_upload_intent where tenant_id = $1",
+        [tenantId],
+      );
+      expect(intentCount.rows[0]!.n).toBe(0);
+    });
+
+    it("refuses picture upload before storing any bytes when tenant is already inactive", async () => {
+      const { id: tenantId } = await w.tenant("r3-inactive-preflight.myshopify.com");
+      const stored: string[] = [];
+      const csv = [
+        "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,picture_urls,curated",
+        'Great,Loved it,5,2026-12-01 10:00:00 UTC,Ada,ada@example.com,p1,"https://pictures.example.com/2.jpg",ok',
+      ].join("\n");
+
+      await createImportService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: w.core,
+        resolveProductId: ({ productId }) => productId,
+      }).importJudgemeCsv(tenantId, csv);
+
+      await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+        tenantId,
+        w.clock.now(),
+      ]);
+
+      const pictures = createImportPictures({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        resolveProductId: ({ productId }) => productId,
+        media: createRemoteMediaImporter({
+          putMediaBlob: async (input) => {
+            stored.push(input.storageKey);
+          },
+          resolveHostIps: async () => ["93.184.216.34"],
+          fetchImpl: async () => new Response(minimalJpeg(16)),
+        }),
+        deleteMediaBlob: async () => {},
+      });
+
+      await expect(
+        pictures.copyPictures(tenantId, { source: "judgeme_csv", payload: csv, from: 0 }),
+      ).rejects.toMatchObject({
+        code: "illegal_transition",
+        detail: { reason: "tenant_inactive" },
+      });
+      expect(stored).toEqual([]);
+    });
+  });
+
+  describe("R5: migration 0041 normalizes tab/CR/LF-prefixed legacy review.language values cleanly", () => {
+    it("normalizes all whitespace variants and validates review_language_iso639_1 with zero invalid rows", async () => {
+      const dbName = `r5_lang_${randomBytes(6).toString("hex")}`;
+      const admin = new pg.Client({ connectionString: adminUrl });
+      await admin.connect();
+      await admin.query(`create database ${dbName}`);
+      await admin.end();
+
+      const url = new URL(adminUrl);
+      url.pathname = `/${dbName}`;
+      const tempPool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+
+      try {
+        // Apply migrations 0001..0040 to simulate a pre-0041 database.
+        const files = readdirSync(MIGRATIONS_DIR)
+          .filter((file) => file.endsWith(".sql"))
+          .toSorted();
+        const pre0041 = files.filter((file) => file < "0041_");
+        expect(pre0041.at(-1)).toMatch(/^0040_/);
+
+        const client = await tempPool.connect();
+        try {
+          await client.query(
+            "create table if not exists schema_migrations (name text primary key, applied_at timestamptz not null default now())",
+          );
+          for (const file of pre0041) {
+            const sql = readFileSync(join(MIGRATIONS_DIR, file), "utf8");
+            await client.query("begin");
+            await client.query(sql);
+            await client.query("insert into schema_migrations (name) values ($1)", [file]);
+            await client.query("commit");
+          }
+        } finally {
+          client.release();
+        }
+
+        // Seed a tenant and legacy reviews with tab/CRLF/space-padded & invalid language strings.
+        const { rows: tRows } = await tempPool.query<{ id: string }>(
+          `insert into tenant (host, shop_key, public_key, created_at)
+           values ('shopify', 'r5-legacy.myshopify.com', 'pk_r5_legacy_123456', now())
+           returning id`,
+        );
+        const tenantId = tRows[0]!.id;
+
+        const cases: readonly { label: string; raw: string | null; expected: string | null }[] = [
+          { label: "leading-tab", raw: "\ten-US", expected: "en" },
+          { label: "crlf-and-tab", raw: "\r\nFR_ca\t", expected: "fr" },
+          { label: "spaces", raw: "  pt-BR  ", expected: "pt" },
+          { label: "tab-invalid", raw: "\t\nnot-a-lang", expected: null },
+          { label: "clean", raw: "es", expected: "es" },
+          { label: "null", raw: null, expected: null },
+        ];
+
+        const seededIds: { label: string; id: string; expected: string | null }[] = [];
+        await withTenantTransaction(tempPool, tenantId, async (db) => {
+          for (const entry of cases) {
+            const { rows } = await db.query<{ id: string }>(
+              `insert into review (
+                 tenant_id, subject_kind, product_id, language, source, collection_method,
+                 app_verification_status, verification_method, incentive, affiliation, state,
+                 current_revision, submitted_at, created_at, updated_at)
+               values (
+                 $1, 'product', 'prod-1', $2, 'onsite', 'unsolicited',
+                 'unverified', 'none', '{}'::jsonb, 'none', 'pending',
+                 1, now(), now(), now())
+               returning id`,
+              [tenantId, entry.raw],
+            );
+            seededIds.push({ label: entry.label, id: rows[0]!.id, expected: entry.expected });
+          }
+        });
+
+        // Apply remaining migrations 0041..0045 using the real runner.
+        const { applied } = await migrate(tempPool);
+        expect(applied[0]).toBe("0041_w2a_review_translations.sql");
+        expect(applied.at(-1)).toBe("0045_redaction_and_media_upload_fencing.sql");
+
+        // Verify normalized values AND that updating every seeded row passes the CHECK constraint.
+        await withTenantTransaction(tempPool, tenantId, async (db) => {
+          for (const entry of seededIds) {
+            const { rows } = await db.query<{ language: string | null }>(
+              "select language from review where tenant_id = $1 and id = $2",
+              [tenantId, entry.id],
+            );
+            expect(rows[0]?.language, entry.label).toBe(entry.expected);
+            await db.query(
+              "update review set updated_at = now() where tenant_id = $1 and id = $2",
+              [tenantId, entry.id],
+            );
+          }
+        });
+
+        // Full table constraint validation must pass with zero invalid rows!
+        await tempPool.query(
+          "alter table public.review validate constraint review_language_iso639_1",
+        );
+      } finally {
+        await tempPool.end();
+        const cleanup = new pg.Client({ connectionString: adminUrl });
+        await cleanup.connect();
+        await cleanup.query(`drop database if exists ${dbName} with (force)`);
+        await cleanup.end();
+      }
+    }, 120_000);
+  });
+
+  describe("0045 tables: two-tenant reviews_app forced RLS and CRUD privileges", () => {
+    it("enforces grants and strict tenant isolation on customer_redaction_job and media_upload_intent", async () => {
+      for (const table of ["customer_redaction_job", "media_upload_intent"] as const) {
+        for (const priv of ["select", "insert", "update", "delete"] as const) {
+          const { rows } = await w.pool.query<{ ok: boolean }>(
+            "select has_table_privilege('reviews_app', $1, $2) as ok",
+            [`public.${table}`, priv],
+          );
+          expect(rows[0]?.ok, `${table} ${priv}`).toBe(true);
+        }
+        const { rows: trunc } = await w.pool.query<{ ok: boolean }>(
+          "select has_table_privilege('reviews_app', $1, 'truncate') as ok",
+          [`public.${table}`],
+        );
+        expect(trunc[0]?.ok, `${table} truncate`).toBe(false);
+
+        const { rows: rls } = await w.pool.query<{ rls: boolean; forced: boolean }>(
+          `select relrowsecurity as rls, relforcerowsecurity as forced
+           from pg_class where relname = $1 and relnamespace = 'public'::regnamespace`,
+          [table],
+        );
+        expect(rls[0], table).toEqual({ rls: true, forced: true });
+      }
+
+      const tenantA = await w.tenant("rls-a.myshopify.com");
+      const tenantB = await w.tenant("rls-b.myshopify.com");
+      const jobIdA = randomUUID();
+      const keyA = `${tenantA.id}/isolated.jpg`;
+
+      await withTenantTransaction(appPool, tenantA.id, async (db) => {
+        await db.query(
+          `insert into customer_redaction_job (id, tenant_id, customer_id, created_at, updated_at)
+           values ($1, $2, 'cust-a', now(), now())`,
+          [jobIdA, tenantA.id],
+        );
+        await db.query(
+          `insert into media_upload_intent (tenant_id, storage_key, lifecycle_generation, created_at, expires_at)
+           values ($1, $2, 1, now(), now() + interval '5 minutes')`,
+          [tenantA.id, keyA],
+        );
+      });
+
+      // Tenant B via reviews_app cannot see, update, or delete Tenant A's rows.
+      await withTenantTransaction(appPool, tenantB.id, async (db) => {
+        const jobs = await db.query("select id from customer_redaction_job");
+        expect(jobs.rows).toEqual([]);
+        const delJob = await db.query("delete from customer_redaction_job where id = $1", [jobIdA]);
+        expect(delJob.rowCount).toBe(0);
+
+        const intents = await db.query("select storage_key from media_upload_intent");
+        expect(intents.rows).toEqual([]);
+        const delIntent = await db.query("delete from media_upload_intent where storage_key = $1", [
+          keyA,
+        ]);
+        expect(delIntent.rowCount).toBe(0);
+      });
+
+      // Tenant A still sees its own rows cleanly.
+      await withTenantTransaction(appPool, tenantA.id, async (db) => {
+        const jobs = await db.query<{ id: string }>("select id from customer_redaction_job");
+        expect(jobs.rows.map((r) => r.id)).toContain(jobIdA);
+        const intents = await db.query<{ key: string }>(
+          `select storage_key as key from media_upload_intent where storage_key = $1`,
+          [keyA],
+        );
+        expect(intents.rows).toEqual([{ key: keyA }]);
+      });
+    });
+  });
+});

@@ -136,8 +136,12 @@ export interface SamplingService {
   scrubExpiredRecipients(
     tenantId: string,
   ): Promise<{ readonly scrubbed: number; readonly deleted: number }>;
-  /** `customers/redact`: deletes the roster rows held under these addresses. */
-  eraseForEmails(tenantId: string, emails: readonly string[]): Promise<number>;
+  /** `customers/redact`: deletes the roster rows held under these addresses or recovered HMACs. */
+  eraseForEmails(
+    tenantId: string,
+    emails: readonly string[],
+    extraEmailHmacs?: readonly string[],
+  ): Promise<number>;
 }
 
 const escapeHtml = (text: string): string =>
@@ -239,38 +243,27 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
 
   async function sendInvite(
     tenantId: string,
-    recipient: store.DueRecipient,
+    claimed: store.ClaimedRecipient,
     policy: {
       senderName: string | null;
       senderDomain: string | null;
       postalAddress: string | null;
     },
-  ): Promise<"invited" | "failed" | "suppressed" | "tenant_inactive" | "deferred"> {
+  ): Promise<"invited" | "failed" | "suppressed" | "stale" | "tenant_inactive" | "deferred"> {
     const now = clock.now();
-    const fail = async (code: string, stop = false) => {
-      const attempt = recipient.inviteAttempts + 1;
-      const retryAt =
-        stop || attempt >= SAMPLING_INVITE_MAX_ATTEMPTS
-          ? null
-          : new Date(now.getTime() + (INVITE_RETRY_DELAYS_MS[attempt - 1] ?? DAY_MS));
-      await withTenantTransaction(pool, tenantId, async (db) => {
-        await lockTenantState(db, tenantId);
-        await store.markInviteFailed(db, tenantId, recipient.id, code, retryAt, now);
-      });
-      return "failed" as const;
-    };
-    const stopSuppressed = async () => {
-      await withTenantTransaction(pool, tenantId, async (db) => {
-        await lockTenantState(db, tenantId);
-        await store.optOutRecipient(db, tenantId, recipient.campaignId, recipient.id, now);
-      });
-      return "suppressed" as const;
-    };
 
-    // The last check before the mail goes out: the claim's tenant check can be minutes old. It
-    // comes first, so the address of a shop that has ended is never decrypted.
+    // Atomically re-validate tenant state, campaign status, recipient status, lease ownership,
+    // and suppression immediately before dispatch, reading contact ciphertext ONLY from this
+    // re-validated row so an opt-out, cancellation, or erasure committed after claim never sends.
     const gate = await withTenantTransaction(pool, tenantId, async (db) => {
       if ((await lockTenantState(db, tenantId)) !== "active") return "tenant_inactive" as const;
+      const recipient = await store.revalidateClaimedRecipient(
+        db,
+        tenantId,
+        claimed.id,
+        claimed.claimToken,
+      );
+      if (!recipient) return "stale" as const;
       let email: string;
       try {
         email = decryptTenantText(
@@ -281,19 +274,66 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
           recipient.emailEnc,
         );
       } catch {
-        return "decrypt_failed" as const;
+        await store.markInviteFailed(
+          db,
+          tenantId,
+          recipient.id,
+          "decrypt_failed",
+          null,
+          now,
+          claimed.claimToken,
+        );
+        return "failed" as const;
       }
-      if (!isSingleEmailAddress(email)) return "invalid_email" as const;
+      if (!isSingleEmailAddress(email)) {
+        await store.markInviteFailed(
+          db,
+          tenantId,
+          recipient.id,
+          "invalid_email",
+          null,
+          now,
+          claimed.claimToken,
+        );
+        return "failed" as const;
+      }
       const hash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, email);
       if (await isSuppressedInDb(db, tenantId, recipient.emailHmac, null, hash)) {
+        await store.optOutRecipient(db, tenantId, recipient.campaignId, recipient.id, now);
         return "suppressed" as const;
       }
-      return { toEmail: email, senderHash: hash };
+      return { recipient, toEmail: email, senderHash: hash };
     });
-    if (gate === "tenant_inactive") return gate;
-    if (gate === "suppressed") return stopSuppressed();
-    if (typeof gate === "string") return fail(gate, true);
-    const { toEmail, senderHash } = gate;
+    if (typeof gate === "string") return gate;
+    const { recipient, toEmail, senderHash } = gate;
+
+    const fail = async (code: string, stop = false) => {
+      const attempt = recipient.inviteAttempts + 1;
+      const retryAt =
+        stop || attempt >= SAMPLING_INVITE_MAX_ATTEMPTS
+          ? null
+          : new Date(now.getTime() + (INVITE_RETRY_DELAYS_MS[attempt - 1] ?? DAY_MS));
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await store.markInviteFailed(
+          db,
+          tenantId,
+          recipient.id,
+          code,
+          retryAt,
+          now,
+          claimed.claimToken,
+        );
+      });
+      return "failed" as const;
+    };
+    const stopSuppressed = async () => {
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await store.optOutRecipient(db, tenantId, recipient.campaignId, recipient.id, now);
+      });
+      return "suppressed" as const;
+    };
 
     const nowSec = Math.floor(now.getTime() / 1000);
     const token = mintSamplingToken(
@@ -349,7 +389,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         // Recorded even if the tenant went inactive during the send: the mail did go out.
         await withTenantTransaction(pool, tenantId, async (db) => {
           await lockTenantState(db, tenantId);
-          await store.markInvited(db, tenantId, recipient.id, now);
+          await store.markInvited(db, tenantId, recipient.id, now, claimed.claimToken);
         });
         return "invited";
       }
@@ -570,6 +610,8 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         // Uninstalled or redacting mid-batch, or a sender that captures: send nothing more. The
         // leases run out unused.
         if (outcome === "tenant_inactive" || outcome === "deferred") break;
+        // Opted out, erased, or campaign cancelled after claim: skip this recipient only.
+        if (outcome === "stale") continue;
         summary[outcome]++;
       }
       return summary;
@@ -699,21 +741,26 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       });
     },
 
-    async eraseForEmails(tenantId, emails) {
+    async eraseForEmails(tenantId, emails, extraEmailHmacs = []) {
       if (!isUuid(tenantId)) return 0;
       const addresses = [...new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean))];
-      if (addresses.length === 0) return 0;
+      const rawHmacs = extraEmailHmacs.map((h) => h.trim()).filter(Boolean);
+      if (addresses.length === 0 && rawHmacs.length === 0) return 0;
       return withTenantTransaction(pool, tenantId, async (db) => {
         // The tenant row first, as shop/redact does. Not asserted active: an uninstalled shop's
         // customers/redact must still erase.
         await lockTenantState(db, tenantId);
-        const keyIds = new Set([
-          keyring.currentKeyId(tenantId),
-          ...(await store.distinctEmailHmacKeyIds(db, tenantId)),
-        ]);
-        const hashes = new Set<string>();
-        for (const address of addresses) {
-          for (const keyId of keyIds) hashes.add(emailHmac(keyring, tenantId, address, keyId).hmac);
+        const hashes = new Set<string>(rawHmacs);
+        if (addresses.length > 0) {
+          const keyIds = new Set([
+            keyring.currentKeyId(tenantId),
+            ...(await store.distinctEmailHmacKeyIds(db, tenantId)),
+          ]);
+          for (const address of addresses) {
+            for (const keyId of keyIds) {
+              hashes.add(emailHmac(keyring, tenantId, address, keyId).hmac);
+            }
+          }
         }
         return store.deleteRecipientsByEmailHmac(db, tenantId, [...hashes]);
       });

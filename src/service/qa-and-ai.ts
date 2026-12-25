@@ -488,6 +488,14 @@ export function createQaAndAiService({
         );
       });
     },
+    async eraseQaForEmailHmacs(tenant: string, emailHmacs: readonly string[]) {
+      const hashes = [...new Set(emailHmacs.map((h) => h.trim()).filter(Boolean))];
+      if (hashes.length === 0) return 0;
+      return run(tenant, async (db) => {
+        await lockTenantLifecycle(db, tenant);
+        return store.eraseQuestions(db, tenant, hashes, clock.now());
+      });
+    },
     async eraseQaForCustomer(tenant: string, customerId: string) {
       const normalized = customerId.trim();
       if (!normalized) return 0;

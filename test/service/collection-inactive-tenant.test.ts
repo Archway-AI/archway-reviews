@@ -126,11 +126,11 @@ describe("token-gated collection on an inactive shop", () => {
   });
 
   it.each([
-    ["is uninstalled", uninstall, 1],
-    ["is redacted", redact, 0],
+    ["is uninstalled", uninstall],
+    ["is redacted", redact],
   ])(
-    "queues an orphan blob for deletion only while the shop is not redacted: shop %s mid-upload",
-    async (_, end, queued) => {
+    "always queues an orphan blob for durable deletion even when shop %s mid-upload",
+    async (_, end) => {
       let id = "";
       const { collection, token, reviewId, ...shop } = await shopWithReview({
         putMediaBlob: async () => {
@@ -147,10 +147,15 @@ describe("token-gated collection on an inactive shop", () => {
       ).rejects.toMatchObject({ code: "not_found" });
 
       const { rows } = await w.pool.query<{ n: number }>(
-        "select count(*)::int as n from media_deletion_outbox where tenant_id = $1",
+        "select count(*)::int as n from media_deletion_outbox where tenant_id = $1 and done_at is null",
         [id],
       );
-      expect(rows[0]!.n).toBe(queued);
+      expect(rows[0]!.n).toBe(1);
+      const { rows: intents } = await w.pool.query<{ n: number }>(
+        "select count(*)::int as n from media_upload_intent where tenant_id = $1",
+        [id],
+      );
+      expect(intents[0]!.n).toBe(0);
     },
   );
 });

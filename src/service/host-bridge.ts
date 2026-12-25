@@ -21,11 +21,10 @@ import type { Clock } from "../domain/deadline.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
-import { withTenantTransaction, type Db } from "../store/db.ts";
-import { lockTenantState } from "../store/tenants.ts";
+import { withTenantTransaction } from "../store/db.ts";
 import { findTenantIdByHostShop } from "../store/requests.ts";
 import { deletePreRedactionGrant } from "../store/token-custody.ts";
-import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
+import { executeCustomerRedaction } from "./customer-redaction.ts";
 import type { AttributionService } from "./attribution.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
 import {
@@ -42,7 +41,6 @@ import {
   isCancelledOrderPayload,
   isFulfilledOrderPayload,
   isOrderPayload,
-  eraseReviewAttribution,
   recordReviewAttribution,
   removeReviewAttribution,
 } from "./order-webhook-payload.ts";
@@ -110,7 +108,8 @@ export interface HostWebhookBridgeDeps {
   readonly cro: CheckoutCroService;
   /** Review-influenced revenue attribution for `orders/create`. Its failure never fails the webhook. */
   readonly attribution?: Pick<AttributionService, "recordOrder" | "removeOrders">;
-  readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer">;
+  readonly qaAndAi?: Pick<QaAndAiService, "eraseQaForEmail" | "eraseQaForCustomer"> &
+    Partial<Pick<QaAndAiService, "eraseQaForEmailHmacs">>;
   readonly incentives?: Pick<IncentiveService, "eraseForReview">;
   /** Deletes the sampling roster rows of a redacted customer's addresses. */
   readonly sampling?: Pick<SamplingService, "eraseForEmails">;
@@ -408,95 +407,12 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       const customerId = hostCustomerId(req.customerId);
       const tenantId = resolveReviewsTenantId(req.tenant);
       if (req.kind === "customer_redact") {
-        const targets = await deps.requests.recoverRedactionTargets(
+        await executeCustomerRedaction(deps, {
           tenantId,
           customerId,
-          req.ordersToRedact,
-        );
-        const orderIds = [...new Set([...(req.ordersToRedact ?? []), ...targets.orderIds])];
-        const emails = new Set(targets.emails.map((email) => email.trim().toLowerCase()));
-        const payloadEmail = deliveryScope.getStore()?.payloadEmail?.trim().toLowerCase();
-        if (payloadEmail) emails.add(payloadEmail);
-
-        let deletedCro = false;
-        const scrubOrderRecords = async (
-          db: Db,
-          redactedOrderIds: readonly string[],
-          reviewIds: readonly string[] = [],
-        ) => {
-          // Tenant row before the delivery rows; `eraseReviewAttribution` locks it too.
-          await lockTenantState(db, tenantId);
-          await scrubDeliveriesForErasure(
-            db,
-            tenantId,
-            { reviewIds, customerId, orderIds: redactedOrderIds },
-            deps.clock.now(),
-          );
-          if (redactedOrderIds.length === 0) return;
-          await eraseReviewAttribution(db, tenantId, redactedOrderIds, deps.clock.now());
-          const delAttr = await db.query<{ cartToken: string | null }>(
-            `delete from checkout_cro_order_attribution
-             where tenant_id = $1 and order_id = any($2::text[])
-             returning cart_token as "cartToken"`,
-            [tenantId, [...redactedOrderIds]],
-          );
-          const cartTokens = [
-            ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
-          ];
-          if (cartTokens.length > 0) {
-            await db.query(
-              `delete from checkout_cro_exposure
-               where tenant_id = $1 and cart_token = any($2::text[])`,
-              [tenantId, cartTokens],
-            );
-          }
-          deletedCro ||= (delAttr.rowCount ?? 0) > 0;
-        };
-
-        const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
-          tenantId,
-          customerId,
-          [...emails],
-          orderIds,
-          { onOrdersScrubbed: scrubOrderRecords },
-        );
-        const redactedOrderIds = [
-          ...new Set([
-            ...orderIds,
-            ...scrubbedOrderIds,
-            ...(await deps.core.redactionOrderIds(tenantId, customerId, [...emails])),
-          ]),
-        ];
-
-        const erasedReviewIds = new Set<string>();
-        for (const id of await deps.core.eraseReviewsForCustomer(tenantId, customerId)) {
-          erasedReviewIds.add(id);
-        }
-        await deps.qaAndAi?.eraseQaForCustomer(tenantId, customerId);
-        for (const email of emails) {
-          for (const id of await deps.core.eraseReviewsForEmail(tenantId, email)) {
-            erasedReviewIds.add(id);
-          }
-          await deps.qaAndAi?.eraseQaForEmail(tenantId, email);
-        }
-        for (const id of await deps.core.eraseReviewsForOrders(tenantId, redactedOrderIds)) {
-          erasedReviewIds.add(id);
-        }
-        await deps.sampling?.eraseForEmails(tenantId, [...emails]);
-        for (const reviewId of erasedReviewIds) {
-          await deps.incentives?.eraseForReview(tenantId, reviewId);
-          await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
-        }
-        if (erasedReviewIds.size > 0) {
-          await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
-        }
-        await withTenantTransaction(deps.pool, tenantId, (db) =>
-          scrubOrderRecords(db, redactedOrderIds, [...erasedReviewIds]),
-        );
-        if (deletedCro) {
-          await deps.cro.refreshDailyRollups(tenantId);
-        }
-        await deps.core.finalizePendingErasures(tenantId);
+          email: deliveryScope.getStore()?.payloadEmail ?? null,
+          ordersToRedact: req.ordersToRedact,
+        });
       } else {
         const rows = await withTenantTransaction(deps.pool, tenantId, async (db) => {
           const res = await db.query(
