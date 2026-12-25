@@ -21,6 +21,7 @@ export function setupStatus(overrides: SetupOverrides = {}): AdminSetupStatus {
       enabled: true,
       senderAdapter: "capture",
       senderConfigured: true,
+      senderAvailable: true,
       delayBasis: "delivered",
       delayDays: 7,
     },
