@@ -30,7 +30,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
     label: "Reviews",
     tabs: [
       { id: "queue", label: "Queue" },
-      { id: "published", label: "Decided" },
+      { id: "published", label: "Published" },
       { id: "qa", label: "Questions" },
     ],
   },
