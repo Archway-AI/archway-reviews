@@ -1672,6 +1672,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
             ? {
                 hmacForKeyId: (keyId: string) =>
                   emailHmac(keyring, tenantId, authorEmail, keyId).hmac,
+                fallbackKeyIds: keyring.keyIds(),
               }
             : {}),
           now,

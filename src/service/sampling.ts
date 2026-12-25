@@ -37,7 +37,7 @@ import { isPgError, withTenantTransaction } from "../store/db.ts";
 import { findReviewByOrderAndProduct, isSuppressedInDb } from "../store/requests.ts";
 import * as store from "../store/sampling.ts";
 import {
-  bumpMatchingOpenRedactionJobsInTx,
+  bumpMatchingOpenRedactionJobsBatchInTx,
   lockTenantRedactionGateExclusive,
   lockTenantRedactionGateShared,
   lockTenantState,
@@ -553,10 +553,10 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         const { rows, duplicatesInBatch } = unwrap(
           validateRecipientBatch(raw, campaign.productIds),
         );
-        const inserts = rows.map((row): store.RecipientInsert => {
+        const prepared = rows.map((row) => {
           const enc = encryptTenantText(keyring, tenantId, "sampling_pii", row.email);
           const hashed = emailHmac(keyring, tenantId, row.email);
-          return {
+          const insert: store.RecipientInsert = {
             id: randomUUID(),
             productId: row.productId,
             emailEnc: enc.ciphertext,
@@ -566,17 +566,27 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
             orderReference: row.orderReference,
             shipmentReference: row.shipmentReference,
           };
+          return { email: row.email, insert };
         });
+        const inserts = prepared.map((item) => item.insert);
         const now = clock.now();
         const inserted = await store.insertRecipients(db, tenantId, campaignId, inserts, now);
         if (inserted.length > 0) {
-          await bumpMatchingOpenRedactionJobsInTx(db, tenantId, {
-            emailHmacs: inserts.map((entry) => ({
-              hmac: entry.emailHmac,
-              keyId: entry.emailHmacKeyId,
+          const insertedIds = new Set(inserted);
+          const newlyInserted = prepared.filter((item) => insertedIds.has(item.insert.id));
+          // Match each newly inserted recipient independently (with rotated-key derivation while
+          // plaintext is in hand) so an unrelated batch recipient's hash is never merged into
+          // another customer's open redaction job.
+          await bumpMatchingOpenRedactionJobsBatchInTx(
+            db,
+            tenantId,
+            newlyInserted.map((item) => ({
+              emailHmacs: [{ hmac: item.insert.emailHmac, keyId: item.insert.emailHmacKeyId }],
+              hmacForKeyId: (keyId: string) => emailHmac(keyring, tenantId, item.email, keyId).hmac,
+              fallbackKeyIds: keyring.keyIds(),
             })),
             now,
-          });
+          );
         }
         return {
           enrolled: inserted.length,

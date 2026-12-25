@@ -325,6 +325,7 @@ export function createQaAndAiService({
           await bumpMatchingOpenRedactionJobsInTx(db, tenant, {
             emailHmacs: [{ hmac: email.hmac, keyId: email.keyId }],
             hmacForKeyId: (keyId: string) => emailHmac(keyring, tenant, rawEmail, keyId).hmac,
+            fallbackKeyIds: keyring.keyIds(),
             now,
           });
         }

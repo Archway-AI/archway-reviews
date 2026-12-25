@@ -145,37 +145,46 @@ export async function lockTenantRedactionGateExclusive(db: Db, tenantId: string)
   );
 }
 
+export interface RedactionJobMatchEntry {
+  readonly customerId?: string | null;
+  readonly orderId?: string | null;
+  readonly reviewId?: string | null;
+  readonly emailHmacs?: readonly { readonly hmac: string; readonly keyId: string | null }[];
+  readonly hmacForKeyId?: (keyId: string) => string;
+  readonly fallbackKeyIds?: readonly string[];
+}
+
 /**
- * Terminal leaf (Level 4-5) for normal tenant writers holding `L0.5 SHARED`:
- * if any open `customer_redaction_job` for this tenant matches the written identifiers
- * (`customerId`, `orderId`, `reviewId`, or any email HMAC — including across rotated key IDs
- * resolved via `hmacForKeyId`), acquires sorted `advisory(:customer_redact_job:)` (`customer_id ASC`)
- * and locks matched jobs (`id ASC FOR UPDATE`), appends any newly written `reviewId` / `orderId` /
- * `emailHmacs`, and unconditionally increments `revision` so an in-flight redaction loops to erase
- * the late write before completing.
+ * Batch-aware terminal leaf (Level 4-5) for normal tenant writers holding `L0.5 SHARED`:
+ * matches each entry independently against open `customer_redaction_job` rows for this tenant
+ * (including rotated key IDs via `hmacForKeyId` and keyId-less legacy HMACs via `fallbackKeyIds`),
+ * so unrelated entries in the same batch NEVER contaminate another customer's redaction job.
  *
- * Fast-path: returns immediately with 0 locks when the tenant has no open `customer_redaction_job`
- * (backed by the partial unique index `customer_redaction_job_open`).
+ * Acquires distinct `advisory(:customer_redact_job:)` locks once in globally sorted
+ * `customer_id ASC` order (Level 4), then locks matched open jobs `FOR UPDATE` in globally sorted
+ * `id ASC` order (Level 5), merges ONLY each job's own matched entries, and unconditionally
+ * increments `revision`.
+ *
+ * Fast-path: returns immediately with 0 locks and 0 key derivations when the tenant has no open
+ * `customer_redaction_job` (backed by the partial unique index `customer_redaction_job_open`).
  */
-export async function bumpMatchingOpenRedactionJobsInTx(
+export async function bumpMatchingOpenRedactionJobsBatchInTx(
   db: Db,
   tenantId: string,
-  input: {
-    readonly customerId?: string | null;
-    readonly orderId?: string | null;
-    readonly reviewId?: string | null;
-    readonly emailHmacs?: readonly { readonly hmac: string; readonly keyId: string | null }[];
-    readonly hmacForKeyId?: (keyId: string) => string;
-    readonly now: Date;
-  },
+  entries: readonly RedactionJobMatchEntry[],
+  now: Date,
 ): Promise<number> {
-  const { rows: openJobs } = await db.query<{
+  if (entries.length === 0) return 0;
+
+  type OpenJobSnapshot = {
     id: string;
     customerId: string | null;
     emailHmacs: unknown;
     orderIds: string[];
     reviewIds: string[];
-  }>(
+  };
+
+  const { rows: openJobs } = await db.query<OpenJobSnapshot>(
     `select id, customer_id as "customerId", email_hmacs as "emailHmacs",
        order_ids as "orderIds", review_ids as "reviewIds"
      from customer_redaction_job
@@ -185,50 +194,114 @@ export async function bumpMatchingOpenRedactionJobsInTx(
   );
   if (openJobs.length === 0) return 0;
 
-  const extraHmacs = new Map<string, string | null>();
-  for (const entry of input.emailHmacs ?? []) {
-    const clean = entry.hmac.trim();
-    if (!clean) continue;
-    const existing = extraHmacs.get(clean);
-    if (existing === undefined || (existing === null && entry.keyId !== null)) {
-      extraHmacs.set(clean, entry.keyId);
-    }
-  }
-  const customerId = input.customerId?.trim() || null;
-  const orderId = input.orderId?.trim() || null;
-  const reviewId = input.reviewId?.trim() || null;
+  type JobAddition = {
+    readonly job: OpenJobSnapshot;
+    readonly hmacs: Map<string, string | null>;
+    readonly orders: Set<string>;
+    readonly reviews: Set<string>;
+  };
 
-  const matchedJobs: typeof openJobs = [];
-  for (const job of openJobs) {
-    let matched = false;
-    if (customerId && job.customerId === customerId) matched = true;
-    if (!matched && orderId && (job.orderIds ?? []).includes(orderId)) matched = true;
-    if (!matched && reviewId && (job.reviewIds ?? []).includes(reviewId)) matched = true;
-    if (!matched && Array.isArray(job.emailHmacs)) {
-      for (const entry of job.emailHmacs) {
-        if (!entry || typeof entry !== "object") continue;
-        const jobHmac = (entry as { hmac?: unknown }).hmac;
-        if (typeof jobHmac !== "string" || !jobHmac) continue;
-        if (extraHmacs.has(jobHmac)) {
-          matched = true;
-          break;
-        }
-        const jobKeyId = (entry as { keyId?: unknown }).keyId;
-        if (typeof jobKeyId === "string" && jobKeyId && input.hmacForKeyId) {
-          const derived = input.hmacForKeyId(jobKeyId);
-          if (derived === jobHmac) {
-            extraHmacs.set(derived, jobKeyId);
+  const addKeyedHmac = (target: Map<string, string | null>, hmac: string, keyId: string | null) => {
+    const clean = hmac.trim();
+    if (!clean) return;
+    const existing = target.get(clean);
+    if (existing === undefined || (existing === null && keyId !== null)) {
+      target.set(clean, keyId);
+    }
+  };
+
+  const jobAdditions = new Map<string, JobAddition>();
+  const additionFor = (job: OpenJobSnapshot): JobAddition => {
+    let addition = jobAdditions.get(job.id);
+    if (!addition) {
+      addition = {
+        job,
+        hmacs: new Map<string, string | null>(),
+        orders: new Set<string>(),
+        reviews: new Set<string>(),
+      };
+      jobAdditions.set(job.id, addition);
+    }
+    return addition;
+  };
+
+  for (const entry of entries) {
+    const entryHmacs = new Map<string, string | null>();
+    for (const h of entry.emailHmacs ?? []) {
+      addKeyedHmac(entryHmacs, h.hmac, h.keyId);
+    }
+    const customerId = entry.customerId?.trim() || null;
+    const orderId = entry.orderId?.trim() || null;
+    const reviewId = entry.reviewId?.trim() || null;
+    const derivedByKeyId = new Map<string, string | null>();
+    const deriveForKey = (keyId: string): string | null => {
+      if (!entry.hmacForKeyId) return null;
+      if (derivedByKeyId.has(keyId)) return derivedByKeyId.get(keyId) ?? null;
+      try {
+        const derived = entry.hmacForKeyId(keyId);
+        derivedByKeyId.set(keyId, derived);
+        return derived;
+      } catch {
+        derivedByKeyId.set(keyId, null);
+        return null;
+      }
+    };
+
+    for (const job of openJobs) {
+      let matched = false;
+      const matchedDerived: { hmac: string; keyId: string }[] = [];
+
+      if (customerId && job.customerId === customerId) matched = true;
+      if (!matched && orderId && (job.orderIds ?? []).includes(orderId)) matched = true;
+      if (!matched && reviewId && (job.reviewIds ?? []).includes(reviewId)) matched = true;
+      if (!matched && Array.isArray(job.emailHmacs)) {
+        for (const item of job.emailHmacs) {
+          if (!item || typeof item !== "object") continue;
+          const jobHmac = (item as { hmac?: unknown }).hmac;
+          if (typeof jobHmac !== "string" || !jobHmac) continue;
+          if (entryHmacs.has(jobHmac)) {
             matched = true;
             break;
           }
+          const jobKeyId = (item as { keyId?: unknown }).keyId;
+          if (typeof jobKeyId === "string" && jobKeyId) {
+            const derived = deriveForKey(jobKeyId);
+            if (derived && derived === jobHmac) {
+              matchedDerived.push({ hmac: derived, keyId: jobKeyId });
+              matched = true;
+              break;
+            }
+          } else if (entry.fallbackKeyIds && entry.hmacForKeyId) {
+            for (const kid of entry.fallbackKeyIds) {
+              const derived = deriveForKey(kid);
+              if (derived && derived === jobHmac) {
+                matchedDerived.push({ hmac: derived, keyId: kid });
+                matched = true;
+                break;
+              }
+            }
+            if (matched) break;
+          }
         }
       }
-    }
-    if (matched) matchedJobs.push(job);
-  }
-  if (matchedJobs.length === 0) return 0;
 
-  // Level 4: acquire distinct advisory locks in sorted `customer_id ASC` order.
+      if (matched) {
+        // Merge ONLY this matched entry's own identifiers into THIS matched job.
+        const addition = additionFor(job);
+        for (const [hmac, keyId] of entryHmacs) addKeyedHmac(addition.hmacs, hmac, keyId);
+        for (const d of matchedDerived) addKeyedHmac(addition.hmacs, d.hmac, d.keyId);
+        if (orderId) addition.orders.add(orderId);
+        if (reviewId) addition.reviews.add(reviewId);
+      }
+    }
+  }
+
+  if (jobAdditions.size === 0) return 0;
+
+  // `openJobs` is already ordered by `id ASC`.
+  const matchedJobs = openJobs.filter((job) => jobAdditions.has(job.id));
+
+  // Level 4: acquire distinct advisory locks once in globally sorted `customer_id ASC` order.
   const advisoryCustomers = [
     ...new Set(
       matchedJobs
@@ -243,9 +316,10 @@ export async function bumpMatchingOpenRedactionJobsInTx(
     );
   }
 
-  // Level 5: lock matched open jobs in global `id ASC` order (`matchedJobs` is already `id ASC`).
+  // Level 5: lock matched open jobs in globally sorted `id ASC` order.
   let updatedCount = 0;
   for (const matched of matchedJobs) {
+    const addition = jobAdditions.get(matched.id)!;
     const { rows: lockedRows } = await db.query<{
       id: string;
       revision: number;
@@ -264,32 +338,28 @@ export async function bumpMatchingOpenRedactionJobsInTx(
     if (!current) continue;
 
     const mergedHmacs = new Map<string, string | null>();
-    const addHmac = (hmac: string, keyId: string | null) => {
-      const clean = hmac.trim();
-      if (!clean) return;
-      const existing = mergedHmacs.get(clean);
-      if (existing === undefined || (existing === null && keyId !== null)) {
-        mergedHmacs.set(clean, keyId);
-      }
-    };
     if (Array.isArray(current.emailHmacs)) {
-      for (const entry of current.emailHmacs) {
+      for (const item of current.emailHmacs) {
         if (
-          entry &&
-          typeof entry === "object" &&
-          typeof (entry as { hmac?: unknown }).hmac === "string"
+          item &&
+          typeof item === "object" &&
+          typeof (item as { hmac?: unknown }).hmac === "string"
         ) {
-          const rawKey = (entry as { keyId?: unknown }).keyId;
-          addHmac((entry as { hmac: string }).hmac, typeof rawKey === "string" ? rawKey : null);
+          const rawKey = (item as { keyId?: unknown }).keyId;
+          addKeyedHmac(
+            mergedHmacs,
+            (item as { hmac: string }).hmac,
+            typeof rawKey === "string" ? rawKey : null,
+          );
         }
       }
     }
-    for (const [hmac, keyId] of extraHmacs) addHmac(hmac, keyId);
+    for (const [hmac, keyId] of addition.hmacs) addKeyedHmac(mergedHmacs, hmac, keyId);
 
     const mergedOrders = new Set<string>((current.orderIds ?? []).filter(Boolean));
-    if (orderId) mergedOrders.add(orderId);
+    for (const oid of addition.orders) mergedOrders.add(oid);
     const mergedReviews = new Set<string>((current.reviewIds ?? []).filter(Boolean));
-    if (reviewId) mergedReviews.add(reviewId);
+    for (const rid of addition.reviews) mergedReviews.add(rid);
 
     await db.query(
       `update customer_redaction_job
@@ -305,12 +375,21 @@ export async function bumpMatchingOpenRedactionJobsInTx(
         JSON.stringify([...mergedHmacs.entries()].map(([hmac, keyId]) => ({ hmac, keyId }))),
         [...mergedOrders],
         [...mergedReviews],
-        input.now,
+        now,
       ],
     );
     updatedCount++;
   }
   return updatedCount;
+}
+
+/** Single-entry convenience wrapper over `bumpMatchingOpenRedactionJobsBatchInTx`. */
+export function bumpMatchingOpenRedactionJobsInTx(
+  db: Db,
+  tenantId: string,
+  input: RedactionJobMatchEntry & { readonly now: Date },
+): Promise<number> {
+  return bumpMatchingOpenRedactionJobsBatchInTx(db, tenantId, [input], input.now);
 }
 
 export async function lockTenantLifecycle(
