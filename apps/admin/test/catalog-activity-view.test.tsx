@@ -377,6 +377,10 @@ describe("catalog view", () => {
       "klaviyo",
     );
     expect(detectImportFormat("store_review_id,rating,comments,date_created\n")).toBe("reviewsio");
+    expect(detectImportFormat("Name,Rating,Review,Email,Date,Branch,Order ID\n")).toBe("reviewsio");
+    expect(detectImportFormat("app_key,Review ID,Review Score,Review Title,Review Content\n")).toBe(
+      "yotpo",
+    );
     expect(detectImportFormat("rating,body\n5,Great\n")).toBeUndefined();
   });
 });

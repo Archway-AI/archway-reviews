@@ -312,12 +312,23 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
     const batchId = await withTenantTransaction(pool, tenantId, async (db) => {
       await assertTenantActive(db, tenantId);
+      await db.query(`select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`, [
+        tenantId,
+      ]);
+      const fileHashes = [input.fileHash, ...(input.legacyFileHashes ?? [])];
+      // An import that read no reviews is not done, so the same file can be tried again.
+      await db.query(
+        `update import_batch set status = 'failed'
+         where tenant_id = $1 and file_hash = any($2::text[])
+           and status = 'completed' and counts->>'total' = '0'`,
+        [tenantId, fileHashes],
+      );
       const existingBatch = await db.query<{ status: string }>(
         `select status from import_batch
          where tenant_id = $1 and file_hash = any($2::text[])
            and status in ('completed', 'running')
          limit 1`,
-        [tenantId, [input.fileHash, ...(input.legacyFileHashes ?? [])]],
+        [tenantId, fileHashes],
       );
       if (existingBatch.rows[0]) {
         throw new ReviewError("command_conflict", {
@@ -704,7 +715,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               newPlans.map((p) => p.prep.parsedContent.body),
               newPlans.map((p) => p.prep.parsedContent.rating),
               newPlans.map((p) => p.prep.bodySha256),
-              newPlans.map((p) => p.submittedAt),
+              // The deadline counts from here. A waiting review starts to wait with the import.
+              newPlans.map((p) => (p.state === "pending" ? now : p.submittedAt)),
             ],
           );
 
