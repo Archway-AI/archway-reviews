@@ -158,7 +158,7 @@ export function useTenant(): TenantBinding {
   const session = runtime?.session;
   const store = session
     ? { name: session.storeName, domain: session.storeDomain, timezone: session.timezone }
-    : { name: CONNECTED_STORE_NAME, domain: "", timezone: "UTC" };
+    : { name: CONNECTED_STORE_NAME, domain: "", timezone: null };
   return session?.mode === "sample" ? { state: "sample", store } : { state: "verifying", store };
 }
 

@@ -22,6 +22,7 @@ import {
   REVIEW_AFFILIATIONS,
   isReviewAffiliation,
   type DecidedReviewListOptions,
+  type ProductListOptions,
   type ReviewCore,
 } from "../service/review-core.ts";
 import type { SetupStatusService } from "../service/setup-status.ts";
@@ -83,7 +84,16 @@ function isoParam(value: string | null): number | undefined {
   return ms;
 }
 
-const DECIDED_REVIEW_PARAMS = ["state", "productId", "rating", "search", "limit", "offset"];
+const DECIDED_REVIEW_PARAMS = [
+  "state",
+  "productId",
+  "rating",
+  "subject",
+  "replied",
+  "search",
+  "limit",
+  "offset",
+];
 
 /** Query string → typed options. Ranges (limit, offset, search length) are the core's to enforce. */
 export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewListOptions {
@@ -92,10 +102,14 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
   const state = params.get("state");
   const productId = params.get("productId");
   const rating = params.get("rating");
+  const subject = params.get("subject");
+  const replied = params.get("replied");
   const search = params.get("search")?.trim();
   const limit = intParam(params.get("limit"));
   const offset = intParam(params.get("offset"));
   if (
+    (subject !== null && subject !== "product" && subject !== "store") ||
+    (replied !== null && replied !== "true" && replied !== "false") ||
     (state !== null && !(DECIDED_STATES as readonly string[]).includes(state)) ||
     (productId !== null && !isSafeKey(productId)) ||
     (rating !== null && !/^[1-5]$/.test(rating)) ||
@@ -106,10 +120,21 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
     ...(state === null ? {} : { state: state as DecidedState }),
     ...(productId === null ? {} : { productId }),
     ...(rating === null ? {} : { rating: Number(rating) as 1 | 2 | 3 | 4 | 5 }),
+    ...(subject === null ? {} : { subject }),
+    ...(replied === null ? {} : { replied: replied === "true" }),
     ...(search ? { search } : {}),
     ...(limit === undefined ? {} : { limit }),
     ...(offset === undefined ? {} : { offset }),
   };
+}
+
+function parseProductQuery(params: URLSearchParams): ProductListOptions {
+  if (["search", "limit"].some((name) => params.getAll(name).length > 1))
+    throw new ReviewError("invalid_command");
+  const search = params.get("search")?.trim();
+  const limit = intParam(params.get("limit"));
+  if (search !== undefined && hasNul(search)) throw new ReviewError("invalid_command");
+  return { ...(search ? { search } : {}), ...(limit === undefined ? {} : { limit }) };
 }
 
 /** A malformed escape is a path nobody has: null, so callers answer 404 rather than 500. */
@@ -251,6 +276,7 @@ export interface AdminModerationHandlerDeps {
         | "listModerationAlerts"
         | "listDecidedReviews"
         | "decidedReview"
+        | "listProducts"
         | "listReviewReplies"
         | "auditTimeline"
       >
@@ -273,10 +299,11 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/moderation/items/:reviewId/media/:mediaId
  *   POST /v1/admin/moderation/items/:reviewId/media/:mediaId/decide   { action: "reject" | "restore" }
  *   POST /v1/admin/moderation/items/:reviewId/decide                  { decision, commandId }
- *   GET  /v1/admin/reviews?state=&productId=&rating=&search=&limit=&offset=
+ *   GET  /v1/admin/reviews?state=&productId=&rating=&subject=&replied=&search=&limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId/timeline
+ *   GET  /v1/admin/products?search=&limit=
  *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed }
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
  *   GET  /v1/admin/requests/health
@@ -439,6 +466,15 @@ export function createAdminModerationHandler(
               auth.tenantId,
               parseDecidedReviewQuery(url.searchParams),
             ),
+          );
+        }
+
+        case "GET products": {
+          if (!deps.core.listProducts) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          return jsonResponse(
+            200,
+            await deps.core.listProducts(auth.tenantId, parseProductQuery(url.searchParams)),
           );
         }
 

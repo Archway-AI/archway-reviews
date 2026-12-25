@@ -543,6 +543,7 @@ export function createReviewsAppHandler(
       path.startsWith("/v1/admin/moderation/") ||
       path === "/v1/admin/reviews" ||
       path.startsWith("/v1/admin/reviews/") ||
+      path === "/v1/admin/products" ||
       path === "/v1/admin/setup" ||
       path === "/v1/admin/requests/health" ||
       path === "/v1/admin/imports" ||

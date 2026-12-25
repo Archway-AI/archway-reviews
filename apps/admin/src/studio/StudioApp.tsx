@@ -23,7 +23,9 @@ import {
 } from "react";
 import type { ReviewsAdminClient } from "../client.ts";
 import {
+  addressStoreId,
   extractJwtStoreId,
+  isOtherStore,
   planSilentSignIn,
   safeLocalStorage,
   safeSetItem,
@@ -361,7 +363,11 @@ export function EmbeddedNav() {
           return (
             <li key={route}>
               <a
-                href={studioHref(route, { embedded: true, basePath: session.basePath ?? "" })}
+                href={studioHref(route, {
+                  embedded: true,
+                  basePath: session.basePath ?? "",
+                  storeId: addressStoreId(),
+                })}
                 aria-current={active ? "page" : undefined}
                 onClick={onClick(route)}
                 className={`block rounded-ds-sm px-2.5 py-1.5 text-sm whitespace-nowrap ${active ? "bg-ds-card font-medium text-ds-foreground shadow-sm" : "text-ds-muted hover:bg-ds-hover hover:text-ds-foreground"}`}
@@ -669,6 +675,8 @@ export function SignInScreen(props: {
   readonly failed?: boolean;
   readonly expired?: boolean;
   readonly errorMessage?: string | null | undefined;
+  /** Console's stores, when the sign-in is not for the store that the address names. */
+  readonly storesUrl?: string | null;
 }) {
   const plan = useMemo(() => {
     if (props.auth.planAutoSignIn) {
@@ -719,6 +727,16 @@ export function SignInScreen(props: {
     );
   }, [plan, props.auth]);
 
+  // Back from Console can restore this page as it was, with a sign-in that no longer runs.
+  useEffect(() => {
+    if (!autoRedirecting) return;
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, [autoRedirecting]);
+
   if (autoRedirecting) {
     return (
       <AuthScreen title="Connecting to Archway Console…" gate="sign-in">
@@ -739,7 +757,7 @@ export function SignInScreen(props: {
   const errorText =
     localError ??
     props.errorMessage ??
-    (plan.action === "manual_sign_in" && plan.reason === "auth_error" ? plan.message : null) ??
+    (plan.action === "manual_sign_in" ? plan.message : null) ??
     (props.failed ? "Sign-in didn't finish. Try again." : null);
 
   return (
@@ -803,6 +821,13 @@ export function SignInScreen(props: {
         <LogIn aria-hidden="true" className="size-4" />
         {pending ? "Opening Archway Console…" : "Sign in with Archway Console"}
       </Button>
+      {props.storesUrl ? (
+        <p className="text-center text-sm">
+          <a href={props.storesUrl} className="font-medium text-ds-accent underline">
+            Choose another store
+          </a>
+        </p>
+      ) : null}
     </AuthScreen>
   );
 }
@@ -829,35 +854,27 @@ export function UnauthenticatedScreen() {
 export function StudioApp(props: StudioAppProps) {
   const status = useAuthStatus(props.auth);
   const gate = props.auth ? authGate(props.session, status) : "studio";
-  const switchAttemptRef = useRef<string | null>(null);
   const activeStoreId =
     gate === "studio" && props.auth?.oidc
       ? (props.auth.getStoreId?.() ?? extractJwtStoreId(props.auth.getAccessToken()))
       : null;
-  const requestedStoreId =
-    typeof window === "undefined" ? null : storeIdParam(window.location.search);
-  const switchingStore =
+  const requestedStoreId = addressStoreId();
+  // Until Console has answered for the named store nothing of the other one shows, or a person
+  // works in the wrong store.
+  const otherStore =
     gate === "studio" &&
     props.auth?.oidc != null &&
-    activeStoreId !== null &&
-    requestedStoreId !== null &&
-    activeStoreId !== requestedStoreId;
+    isOtherStore(props.auth.oidc, requestedStoreId, activeStoreId);
 
-  useEffect(() => {
-    if (!switchingStore || !props.auth?.planAutoSignIn || !props.auth.startAutoSignIn) return;
-    if (switchAttemptRef.current === requestedStoreId) return;
-    const plan = props.auth.planAutoSignIn({ signInFailed: props.signInFailed === true });
-    if (plan.action !== "auto_sign_in") return;
-    switchAttemptRef.current = requestedStoreId;
-    void props.auth.startAutoSignIn(plan.targetKey).catch(() => {
-      switchAttemptRef.current = null;
-    });
-  }, [switchingStore, requestedStoreId, props.auth, props.signInFailed]);
-
-  if (gate === "sign-in" && props.auth)
+  if ((gate === "sign-in" || otherStore) && props.auth)
     return (
       <SignInScreen
         auth={props.auth}
+        storesUrl={
+          otherStore && props.auth.oidc?.resource
+            ? new URL("/stores", props.auth.oidc.issuer).href
+            : null
+        }
         failed={props.signInFailed === true}
         expired={status === "unauthorized"}
         errorMessage={props.signInErrorMessage}

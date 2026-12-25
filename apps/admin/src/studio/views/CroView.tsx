@@ -1,4 +1,4 @@
-import { Badge } from "@archwayai/ui";
+import { Badge, SelectField } from "@archwayai/ui";
 import { useId, useState } from "react";
 import type {
   CheckoutCroBlockSpec,
@@ -12,7 +12,6 @@ import { useAction, useResource, useStudio } from "../runtime.tsx";
 import {
   CopyField,
   Empty,
-  inputClass,
   Page,
   PageHeader,
   ResourceView,
@@ -278,18 +277,16 @@ export function ExperimentSwitcher(props: {
       <label htmlFor={id} className="text-[0.8125rem] font-medium text-ds-foreground">
         Experiment
       </label>
-      <select
+      <SelectField
         id={id}
-        className={`${inputClass} sm:max-w-sm`}
+        triggerClassName="sm:max-w-sm"
+        options={props.experiments.map((experiment) => ({
+          value: experiment.experimentId,
+          label: `${experiment.name} (${STATUS_LABELS[experiment.status]})`,
+        }))}
         value={props.value}
-        onChange={(event) => props.onChange(event.currentTarget.value)}
-      >
-        {props.experiments.map((experiment) => (
-          <option key={experiment.experimentId} value={experiment.experimentId}>
-            {experiment.name} ({STATUS_LABELS[experiment.status]})
-          </option>
-        ))}
-      </select>
+        onValueChange={props.onChange}
+      />
     </div>
   );
 }

@@ -150,7 +150,7 @@ describe("P1 #2 an authenticated tenant with no shop or storefront", () => {
     expect(bindTenant(standalone, { status: "ready", data: setup({}) } as never)).toEqual({
       state: "verified",
       tenantId: TENANT_ID,
-      store: { name: "Tenant 0f8fad5b", domain: `tenant:${TENANT_ID}`, timezone: "UTC" },
+      store: { name: "Tenant 0f8fad5b", domain: `tenant:${TENANT_ID}`, timezone: null },
     });
   });
 

@@ -377,6 +377,20 @@ describe("sample data: decided reviews", () => {
     expect(byAuthor.items.map((item) => item.id)).toEqual(["rev-d-201"]);
   });
 
+  it("names products and searches them by name or ID, most reviewed first", async () => {
+    const client = fresh();
+    const all = await client.listProducts();
+    expect(all.map((p) => p.reviewCount)).toEqual(
+      all.map((p) => p.reviewCount).toSorted((a, b) => b - a),
+    );
+    expect(await client.listProducts({ search: "WALNUT" })).toMatchObject([
+      { productId: "sku-walnut-tray", name: "Walnut serving tray" },
+    ]);
+    expect(await client.listProducts({ search: "sku-walnut-tray" })).toHaveLength(1);
+    expect(await client.listProducts({ search: "%" })).toEqual([]);
+    expect((await client.getDecidedReview("rev-d-201")).productName).toEqual(expect.any(String));
+  });
+
   it("paginates with limit, offset and total", async () => {
     const client = fresh();
     const first = await client.listDecidedReviews({ limit: 5, offset: 0 });
@@ -961,6 +975,7 @@ describe("sample data: every client method", () => {
     getModerationItem: (c) => c.getModerationItem("rev-q-101"),
     listDecidedReviews: (c) => c.listDecidedReviews({ limit: 3, offset: 1 }),
     getDecidedReview: (c) => c.getDecidedReview("rev-d-201"),
+    listProducts: (c) => c.listProducts(),
     listReviewReplies: (c) => c.listReviewReplies("rev-d-201"),
     getReviewTimeline: (c) => c.getReviewTimeline("rev-d-201"),
     setReviewAffiliation: (c) =>
