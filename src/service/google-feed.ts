@@ -12,6 +12,7 @@ import { insiderLabel } from "../domain/syndication-feed.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import { markFeedEntriesSent } from "../store/reviews.ts";
+import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 import {
   catalogFeedFields,
   resolveCatalogOrEmpty,
@@ -55,6 +56,7 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
       const graceExpiry = new Date(now.getTime() + OLD_TOKEN_GRACE_MS);
 
       await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         // Serialize rotations per (tenant, channel) with the same key SyndicationFeedService uses,
         // so two concurrent rotations can never both leave a token active.
         await db.query(
@@ -96,6 +98,8 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
       // The transaction loads rows and records the send. Shopify I/O happens after it commits, so
       // no pooled connection waits on the catalog.
       const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
+        // The token lookup ran before this transaction: the shop may have ended since.
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return null;
         const prof = await activeProfileRevision(db, tenantId);
         const storefrontBase =
           trimTrailingSlashes(prof?.profile.host.storefrontBaseUrl) ||
@@ -160,6 +164,7 @@ export function createGoogleFeedService(deps: GoogleFeedServiceDeps): GoogleFeed
         return { rows, storefrontBase, publisherName };
       });
 
+      if (!loaded) return null;
       const { rows, storefrontBase, publisherName } = loaded;
       const catalog = await resolveCatalogOrEmpty(
         deps.catalog,

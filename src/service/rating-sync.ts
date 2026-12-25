@@ -15,6 +15,7 @@ import { activeProfileRevision } from "../store/profiles.ts";
 import { queryProductGroupRollup } from "../store/product-groups.ts";
 import { productSummary } from "../store/public.ts";
 import {
+  lockTenantLifecycle,
   lockTenantStateWithGeneration,
   readTenantStateWithGeneration,
   type TenantStateWithGeneration,
@@ -149,7 +150,7 @@ function shopifyRatingJson(average: number | null): string | null {
  * With `allReviewedProducts`, the `limit` products with the most recent publication come first.
  */
 export async function enqueueWidgetRefresh(
-  db: Pick<Db, "query">,
+  db: Db,
   tenantId: string,
   target: readonly string[] | { readonly allReviewedProducts: true; readonly limit: number },
   now: Date,
@@ -158,6 +159,8 @@ export async function enqueueWidgetRefresh(
   const productIds = Array.isArray(target) ? (target as readonly string[]) : null;
   const limit = productIds ? null : (target as { limit: number }).limit;
   if (productIds?.length === 0) return 0;
+  // Tenant row first. An uninstalled, redacting or redacted shop gets no new job.
+  if ((await lockTenantLifecycle(db, tenantId)) !== "active") return 0;
   const result = await db.query(
     `with latest as (
        select distinct on (r.product_id) r.product_id, r.id as review_id, r.published_at

@@ -10,8 +10,8 @@
 --    review's published revision, with the vote counts and attributes 0036 added. The 5-argument version stays as it is, so processes of the
 --    previous release keep working during a rolling upgrade.
 -- 4. `review_translation_lease` lets one app instance at a time call the model for a cache key,
---    without holding a database connection during the call. Tenant data like the cache, deleted
---    on `shop/redact`.
+--    without holding a database connection during the call. Tenant data like the cache, cleared
+--    by the same trigger when the review is erased or scrubbed, and deleted on `shop/redact`.
 
 -- A NOT VALID check still applies to every later update of a row. No earlier release wrote a
 -- language from its own routes, but `submitReview` stored any string a caller passed. Reduce such
@@ -82,7 +82,7 @@ create policy review_translation_lease_tenant_isolation on public.review_transla
   using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)
   with check (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
 
--- An erased or scrubbed review keeps no translation, whichever release erases it.
+-- An erased or scrubbed review keeps no translation and no lease, whichever release erases it.
 create function public.reviews_review_erased_clear_translations()
 returns trigger
 language plpgsql
@@ -92,6 +92,7 @@ as $$
 begin
   if new.state = 'erased' or new.scrubbed_at is not null then
     delete from public.review_translation where tenant_id = new.tenant_id and review_id = new.id;
+    delete from public.review_translation_lease where tenant_id = new.tenant_id and review_id = new.id;
   end if;
   return null;
 end;

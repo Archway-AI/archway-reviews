@@ -10,7 +10,7 @@ import type { PinnedHttpsTransport } from "./pinned-https.ts";
 import type { RatingSyncServiceDeps } from "./rating-sync.ts";
 import type { SftpTransportAdapter } from "./sftp-transport.ts";
 import type { SyndicationHttpTransport } from "./retail-syndication-delivery.ts";
-import type { WebhookTransport } from "./webhooks-and-billing.ts";
+import type { BillingProvider, WebhookTransport } from "./webhooks-and-billing.ts";
 
 const DEFAULT_SHADOW_SINK_TIMEOUT_MS = 10_000;
 const MAX_SHADOW_RESPONSE_BYTES = 256 * 1024;
@@ -191,6 +191,32 @@ export function createShadowCouponProvider(options: ShadowSinkOptions = {}): Cou
           externalDiscountId: input.externalDiscountId,
         },
       });
+    },
+  };
+}
+
+/**
+ * Shadow-fenced BillingProvider. Records the plan checkout and creates no host charge. The
+ * merchant is sent straight back to `returnUrl`, and no approval ever arrives, so the plan stays.
+ */
+export function createShadowBillingProvider(options: ShadowSinkOptions = {}): BillingProvider {
+  return {
+    async createSubscription(request) {
+      const externalSubscriptionId = `shdw_subscription_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      await recordShadowAction({
+        ...options,
+        action: "billing_subscription_create",
+        payload: {
+          tenantId: request.tenantId,
+          planTier: request.planTier,
+          billingInterval: request.billingInterval,
+          priceUsd: request.priceUsd,
+          test: request.test,
+          trialDays: request.trialDays,
+          externalSubscriptionId,
+        },
+      });
+      return { confirmationUrl: request.returnUrl, externalSubscriptionId };
     },
   };
 }

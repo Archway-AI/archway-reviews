@@ -499,7 +499,10 @@ export function createQaAndAiService({
     async setReviewAttributes(tenant: string, id: string, attributes: unknown) {
       checkId(id);
       const attrs = validateReviewAttributes(attributes);
-      return run(tenant, (db) => store.replaceAttributes(db, tenant, id, attrs, clock.now()));
+      return run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        return store.replaceAttributes(db, tenant, id, attrs, clock.now());
+      });
     },
     getProductAttributeSummary(tenant: string, product: string) {
       return run(tenant, (db) => store.attributeSummary(db, tenant, product));
@@ -719,9 +722,11 @@ export function createQaAndAiService({
     async draftReplyForReview(tenant: string, id: string, provider: DraftProvider, actor: Actor) {
       person(actor);
       checkId(id);
-      const { effectiveReason, ...review } = await run(tenant, (db) =>
-        store.decidedReview(db, tenant, id),
-      );
+      // No model call for an uninstalled or redacting tenant.
+      const { effectiveReason, ...review } = await run(tenant, async (db) => {
+        await assertTenantActive(db, tenant);
+        return store.decidedReview(db, tenant, id);
+      });
       if (effectiveReason === "personal_info") {
         throw new ReviewError("invalid_content", { reason: "personal_info_redacted" });
       }

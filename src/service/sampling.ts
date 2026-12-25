@@ -37,6 +37,7 @@ import { isPgError, withTenantTransaction } from "../store/db.ts";
 import { findReviewByOrderAndProduct, isSuppressedInDb } from "../store/requests.ts";
 import * as store from "../store/sampling.ts";
 import { lockTenantState } from "../store/tenants.ts";
+import { archwayContextHeaders } from "./mail-providers.ts";
 import type { ReviewCore } from "./review-core.ts";
 
 const DAY_MS = 86_400_000;
@@ -62,6 +63,8 @@ export interface SamplingServiceDeps {
   readonly appBaseUrl: string;
   readonly senderHmacSecret: string;
   readonly core: Pick<ReviewCore, "submitReview" | "submitRevision" | "exportProfile">;
+  /** True when the provider starts a flow from Archway context headers (Klaviyo). */
+  readonly contextHeaders?: boolean;
 }
 
 export interface CampaignView extends store.CampaignRow {
@@ -176,7 +179,7 @@ function checkedPage(page: { limit?: number; offset?: number } | undefined, fall
 const samplingOrderKey = (recipientId: string): string => `sampling:${recipientId}`;
 
 export function createSamplingService(deps: SamplingServiceDeps): SamplingService {
-  const { pool, clock, keyring, sender, senderHmacSecret, core } = deps;
+  const { pool, clock, keyring, sender, senderHmacSecret, core, contextHeaders } = deps;
   const baseUrl = trimTrailingSlashes(deps.appBaseUrl);
 
   async function assertActive(db: Parameters<typeof lockTenantState>[0], tenantId: string) {
@@ -242,7 +245,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       senderDomain: string | null;
       postalAddress: string | null;
     },
-  ): Promise<"invited" | "failed" | "suppressed" | "tenant_inactive"> {
+  ): Promise<"invited" | "failed" | "suppressed" | "tenant_inactive" | "deferred"> {
     const now = clock.now();
     const fail = async (code: string, stop = false) => {
       const attempt = recipient.inviteAttempts + 1;
@@ -264,30 +267,33 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       return "suppressed" as const;
     };
 
-    let toEmail: string;
-    try {
-      toEmail = decryptTenantText(
-        keyring,
-        tenantId,
-        "sampling_pii",
-        recipient.emailEncKeyId,
-        recipient.emailEnc,
-      );
-    } catch {
-      return fail("decrypt_failed", true);
-    }
-    if (!isSingleEmailAddress(toEmail)) return fail("invalid_email", true);
-
-    const senderHash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, toEmail);
-    // The last check before the mail goes out: the claim's tenant check can be minutes old.
+    // The last check before the mail goes out: the claim's tenant check can be minutes old. It
+    // comes first, so the address of a shop that has ended is never decrypted.
     const gate = await withTenantTransaction(pool, tenantId, async (db) => {
       if ((await lockTenantState(db, tenantId)) !== "active") return "tenant_inactive" as const;
-      return (await isSuppressedInDb(db, tenantId, recipient.emailHmac, null, senderHash))
-        ? ("suppressed" as const)
-        : null;
+      let email: string;
+      try {
+        email = decryptTenantText(
+          keyring,
+          tenantId,
+          "sampling_pii",
+          recipient.emailEncKeyId,
+          recipient.emailEnc,
+        );
+      } catch {
+        return "decrypt_failed" as const;
+      }
+      if (!isSingleEmailAddress(email)) return "invalid_email" as const;
+      const hash = deriveWorkspaceEmailHmac(senderHmacSecret, tenantId, email);
+      if (await isSuppressedInDb(db, tenantId, recipient.emailHmac, null, hash)) {
+        return "suppressed" as const;
+      }
+      return { toEmail: email, senderHash: hash };
     });
     if (gate === "tenant_inactive") return gate;
     if (gate === "suppressed") return stopSuppressed();
+    if (typeof gate === "string") return fail(gate, true);
+    const { toEmail, senderHash } = gate;
 
     const nowSec = Math.floor(now.getTime() / 1000);
     const token = mintSamplingToken(
@@ -321,10 +327,24 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         subject: `Your honest review of the product from ${fromName}`,
         html: `<p>${escapeHtml(recipient.disclosureText)}</p><p>${escapeHtml(neutral)} <a href="${escapeHtml(sampleUrl)}">Write your review</a></p><p>${escapeHtml(postal)}</p>`,
         text: `${recipient.disclosureText}\n\n${neutral}\n${sampleUrl}\n\n${postal}`,
+        ...(contextHeaders
+          ? {
+              headers: archwayContextHeaders("sampling_invited", {
+                sample_url: sampleUrl,
+                campaign_id: recipient.campaignId,
+                recipient_id: recipient.id,
+                product_id: recipient.productId,
+                disclosure_text: recipient.disclosureText,
+              }),
+            }
+          : {}),
         unsubscribeToken,
         unsubscribeBaseUrl: `${baseUrl}/v1/unsubscribe`,
         metadata: { sourceApp: "reviews" },
       });
+      // The tenant's senderAdapter is not this deployment's ("capture" on Resend): nothing went
+      // out. No attempt is spent; the claim's lease runs out and the invite is due again.
+      if (result.deliveryId === "capture_blocked") return "deferred";
       if (result.ok && (result.status === "sent" || result.status === "queued")) {
         // Recorded even if the tenant went inactive during the send: the mail did go out.
         await withTenantTransaction(pool, tenantId, async (db) => {
@@ -547,8 +567,9 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       const { profile } = await core.exportProfile(tenantId);
       for (const recipient of claimed) {
         const outcome = await sendInvite(tenantId, recipient, profile.requestPolicy);
-        // Uninstalled or redacting mid-batch: send nothing more. The leases run out unused.
-        if (outcome === "tenant_inactive") break;
+        // Uninstalled or redacting mid-batch, or a sender that captures: send nothing more. The
+        // leases run out unused.
+        if (outcome === "tenant_inactive" || outcome === "deferred") break;
         summary[outcome]++;
       }
       return summary;
@@ -665,21 +686,27 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
 
     async scrubExpiredRecipients(tenantId) {
       const now = clock.now();
-      return withTenantTransaction(pool, tenantId, (db) =>
-        store.scrubExpired(
+      return withTenantTransaction(pool, tenantId, async (db) => {
+        // The tenant row first, as shop/redact does, so the two never deadlock.
+        await lockTenantState(db, tenantId);
+        return store.scrubExpired(
           db,
           tenantId,
           now,
           new Date(now.getTime() - SAMPLING_EMAIL_RETENTION_DAYS * DAY_MS),
           new Date(now.getTime() - SAMPLING_ROW_RETENTION_DAYS * DAY_MS),
-        ),
-      );
+        );
+      });
     },
 
     async eraseForEmails(tenantId, emails) {
+      if (!isUuid(tenantId)) return 0;
       const addresses = [...new Set(emails.map((e) => e.trim().toLowerCase()).filter(Boolean))];
       if (addresses.length === 0) return 0;
       return withTenantTransaction(pool, tenantId, async (db) => {
+        // The tenant row first, as shop/redact does. Not asserted active: an uninstalled shop's
+        // customers/redact must still erase.
+        await lockTenantState(db, tenantId);
         const keyIds = new Set([
           keyring.currentKeyId(tenantId),
           ...(await store.distinctEmailHmacKeyIds(db, tenantId)),

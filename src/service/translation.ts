@@ -294,8 +294,19 @@ export function createTranslationService(deps: TranslationServiceDeps) {
         tenantId,
         async (db): Promise<TranslationOutcome | undefined> => {
           const active = (await lockTenantLifecycle(db, tenantId)) === "active";
-          // Another worker took over an expired lease, or shop/redact removed it: its result wins.
+          // The review row before the lease row, as an erasure takes them, so the two never deadlock.
+          await db.query(
+            "select 1 from review where tenant_id = $1 and id = $2 for no key update",
+            [tenantId, source.reviewId],
+          );
+          // Another worker took over an expired lease, or an erasure or shop/redact removed it.
           if (!(await holdsTranslationLease(db, tenantId, key, ownerToken))) {
+            if (
+              !active ||
+              !(await translationSource(db, tenantId, source.reviewId, key.revision))
+            ) {
+              return undefined;
+            }
             throw new ReviewError("ai_unavailable", { reason: IN_PROGRESS });
           }
           await releaseTranslationLease(db, tenantId, key, ownerToken);

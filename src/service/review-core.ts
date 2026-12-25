@@ -1099,6 +1099,10 @@ async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
     review.tenantId,
     review.id,
   ]);
+  await db.query("delete from review_translation_lease where tenant_id = $1 and review_id = $2", [
+    review.tenantId,
+    review.id,
+  ]);
   await scrubDeliveriesForErasure(db, review.tenantId, { reviewIds: [review.id] }, now);
   // Stop queued Klaviyo and helpdesk sends now, not only at finalize.
   await scrubIntegrationDeliveriesForErasure(db, review.tenantId, { reviewIds: [review.id] }, now);
@@ -1239,6 +1243,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     const change = "policy" in request ? { config: checkedPolicy(request.policy) } : request;
     return ttx(tenantId, async (db) => {
       if (!(await lockTenantConfig(db, tenantId))) throw new ReviewError("not_found");
+      await assertTenantActive(db, tenantId);
       if (!(await lockTenant(db, tenantId))) throw new ReviewError("not_found");
       let config: PublishPolicyConfig;
       if ("proposal" in change) {
@@ -1385,6 +1390,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         tenantId,
         async (db) => {
           if (!(await lockTenantConfig(db, tenantId))) throw new ReviewError("not_found");
+          await assertTenantActive(db, tenantId);
           const { host, current, needsBackfill } = await profileState(db, tenantId, true);
           if (expected?.tenantId !== tenantId) throw new ReviewError("command_conflict");
           const plan = diffProfile(current, proposal);
@@ -1604,6 +1610,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         throw new ReviewError("invalid_command_id");
       try {
         const outcome = await ttx(tenantId, async (db) => {
+          await assertTenantActive(db, tenantId);
           const review = await lockOrThrow(db, tenantId, reviewId);
           const command = parsed.value;
           const { record: decision, replayed } =
@@ -1659,6 +1666,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       await ttx(tenantId, async (db) => {
         const owner = await flagOwner(db, tenantId, flagId);
         if (!owner) throw new ReviewError("not_found");
+        await assertTenantActive(db, tenantId);
         await lockOrThrow(db, tenantId, owner);
         const flag = await lockFlag(db, tenantId, flagId);
         if (!flag) throw new ReviewError("not_found");
@@ -1823,6 +1831,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           tenantId,
           reviewId,
         ]);
+        await db.query(
+          "delete from review_translation_lease where tenant_id = $1 and review_id = $2",
+          [tenantId, reviewId],
+        );
         await db.query(
           `update incentive_issuance
            set state = 'erased',
@@ -2321,6 +2333,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         throw new ReviewError("not_found");
       }
       return ttx(tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state === "erased") throw new ReviewError("illegal_transition");
         const { rows } = await db.query<ModerationMediaView>(
@@ -2384,6 +2397,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         throw new ReviewError("invalid_command_id");
       }
       return ttx(rawTenantId, async (db) => {
+        await assertTenantActive(db, rawTenantId);
         const review = await lockOrThrow(db, rawTenantId, reviewId);
         if (review.state === "erased") throw new ReviewError("illegal_transition");
         const { tenantId } = review;

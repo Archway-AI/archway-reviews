@@ -485,6 +485,7 @@ export function createIncentiveService(deps: {
       const program = validateIncentiveProgramInput(rawInput);
       return withTenantTransaction(pool, tenantId, async (db) => {
         await lockTenantConfig(db, tenantId);
+        await assertTenantActive(db, tenantId);
         const saved = await store.upsertProgram(db, tenantId, program, clock.now());
         await assertTenantConfigWithinLimitsInTx(db, tenantId, { errorCode: "invalid_command" });
         return saved;

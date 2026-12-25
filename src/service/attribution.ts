@@ -20,6 +20,8 @@ import {
   type TelemetryBatch,
 } from "../domain/attribution.ts";
 import type { Clock } from "../domain/deadline.ts";
+import { ReviewError } from "../domain/errors.ts";
+import { isUuid } from "../domain/uuid.ts";
 import {
   deleteExpiredAttributedOrders,
   deleteExpiredEngagement,
@@ -35,7 +37,7 @@ import {
   upsertEngagement,
 } from "../store/attribution.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { lockTenantLifecycle } from "../store/tenants.ts";
+import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 
 const DAY_MS = 86_400_000;
 /** Covers transactions that committed rows stamped just before the last refresh. */
@@ -249,12 +251,14 @@ export function createAttributionService(deps: AttributionServiceDeps): Attribut
 
     async summary(tenantId, rawDays) {
       const days = parseSummaryDays(rawDays);
+      if (!isUuid(tenantId)) throw new ReviewError("not_found");
       await service.refreshDailyRollups(tenantId);
       const to = utcDay(clock.now());
       const from = addUtcDays(to, -(days - 1));
-      const rows = await withTenantTransaction(pool, tenantId, (db) =>
-        readRollups(db, tenantId, from, to),
-      );
+      const rows = await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
+        return readRollups(db, tenantId, from, to);
+      });
       return summarizeAttribution(rows, { days, from, to });
     },
   };

@@ -17,6 +17,7 @@ import {
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import { activeProfileRevision } from "../store/profiles.ts";
 import { markFeedEntriesSent } from "../store/reviews.ts";
+import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
 import { trimTrailingSlashes } from "../domain/base-url.ts";
 import {
   catalogFeedFields,
@@ -241,6 +242,7 @@ export function createSyndicationFeedService(
       const graceExpiry = new Date(now.getTime() + OLD_TOKEN_GRACE_MS);
 
       await withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         // Serialize rotations per (tenant, channel); GoogleFeedService uses the same key.
         await db.query(
           `select pg_advisory_xact_lock(hashtextextended($1::text || ':feed_token:' || $2, 0))`,
@@ -279,6 +281,8 @@ export function createSyndicationFeedService(
       if (entitlements && !allowsSyndicationChannel(entitlements, channel)) return null;
 
       const loaded = await withTenantTransaction(pool, tenantId, async (db) => {
+        // The token lookup ran before this transaction: the shop may have ended since.
+        if ((await lockTenantLifecycle(db, tenantId)) !== "active") return null;
         const ctx = await feedContext(db, tenantId);
         const rows = await loadReviewRows(db, tenantId, channel);
         if (channel === "google_v2_4") {
@@ -299,6 +303,7 @@ export function createSyndicationFeedService(
         return { ctx, rows };
       });
 
+      if (!loaded) return null;
       // Shopify I/O runs after the transaction commits, so no pooled connection waits on it.
       const catalog = await lookupCatalog(tenantId, loaded.rows);
       const reviews = loaded.rows.map((r) => toRecord(r, loaded.ctx, catalog.get(r.productId)));

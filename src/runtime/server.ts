@@ -114,6 +114,7 @@ import { createReviewCore, type ReviewCore } from "../service/review-core.ts";
 import {
   SHADOW_RESOLVE_HOST_IPS,
   createShadowAiProviders,
+  createShadowBillingProvider,
   createShadowCouponProvider,
   createShadowSinkMailProvider,
   createShadowSftpTransport,
@@ -135,6 +136,7 @@ import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import {
   createCloudflareStreamAdapter,
   createMuxAdapter,
+  createShadowVideoAdapter,
   createVideoProcessingService,
   type VideoProcessorAdapter,
 } from "../service/video-processing.ts";
@@ -1004,7 +1006,11 @@ export function composeReviewsApp(
     createHmac("sha256", config.checkoutSigningSecret).update(`cro-bucketing:${id}`).digest("hex");
   const billingProvider =
     adapters.billingProvider ??
-    (shopify ? createShopifyBillingProvider({ resolveShopSession }) : undefined);
+    (shopify
+      ? shadowMode
+        ? createShadowBillingProvider(shadowSinkOptions)
+        : createShopifyBillingProvider({ resolveShopSession })
+      : undefined);
   const billing = createBillingService({
     pool,
     clock,
@@ -1064,11 +1070,13 @@ export function composeReviewsApp(
   const { video } = config;
   const videoAdapter =
     adapters.videoAdapter ??
-    (video?.provider === "cloudflare_stream"
-      ? createCloudflareStreamAdapter(video.cloudflareStream)
-      : video?.provider === "mux"
-        ? createMuxAdapter(video.mux)
-        : undefined);
+    (video && shadowMode
+      ? createShadowVideoAdapter(video.provider, shadowSinkOptions)
+      : video?.provider === "cloudflare_stream"
+        ? createCloudflareStreamAdapter(video.cloudflareStream)
+        : video?.provider === "mux"
+          ? createMuxAdapter(video.mux)
+          : undefined);
   const videoWebhookSecrets =
     adapters.videoWebhookSecrets ??
     (video?.webhookSecret ? { [video.provider]: video.webhookSecret } : undefined);
@@ -1436,15 +1444,37 @@ export function composeReviewsApp(
       : {}),
     ...shadowServiceFlags,
   });
+  const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
+    ? {
+        async send(req) {
+          if (!bypassSenderAdapterCheck) {
+            const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
+            if (adapter !== (expectedSenderAdapter ?? effectiveMailProvider.provider)) {
+              return {
+                ok: false,
+                deliveryId: "capture_blocked",
+                provider: effectiveMailProvider.provider,
+                status: "rejected",
+              };
+            }
+          }
+          return requests.sender.send(req);
+        },
+      }
+    : undefined;
+  const transactionalContextHeaders =
+    !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider);
   // The invite goes through the request service's sender, so shadow mode sends it to the sink.
+  // The tenant's senderAdapter gates it, so a capture tenant never reaches a live provider.
   const sampling = createSamplingService({
     pool,
     clock,
     keyring,
     core,
-    sender: requests.sender,
+    sender: guardedReplySender ?? requests.sender,
     appBaseUrl,
     senderHmacSecret,
+    contextHeaders: transactionalContextHeaders,
   });
   const limitAiGeneration = keyedRateLimiterAll(
     [
@@ -1653,6 +1683,7 @@ export function composeReviewsApp(
           resolveShopSession,
           importer,
           apiVersion: config.shopifyApiVersion,
+          ...shadowServiceFlags,
         })
       : undefined;
   /** Resolves to `false` when `confirmSend` refused the rewrite, so its outbox jobs stay open. */
@@ -1863,28 +1894,8 @@ export function composeReviewsApp(
       }
     : {};
   const feed = createGoogleFeedService({ ...services, getEntitlements, ...feedCatalogOptions });
-  const guardedReplySender: Pick<SenderPort, "send"> | undefined = effectiveMailProvider
-    ? {
-        async send(req) {
-          if (!bypassSenderAdapterCheck) {
-            const adapter = await resolveTenantSenderAdapter(pool, req.workspaceId);
-            if (adapter !== (expectedSenderAdapter ?? effectiveMailProvider.provider)) {
-              return {
-                ok: false,
-                deliveryId: "capture_blocked",
-                provider: effectiveMailProvider.provider,
-                status: "rejected",
-              };
-            }
-          }
-          return requests.sender.send(req);
-        },
-      }
-    : undefined;
   // A test send is held to the tenant's senderAdapter as real requests are, so a capture tenant
   // never reaches a live provider. Without a configured provider, requests use a capture provider.
-  const transactionalContextHeaders =
-    !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider);
   const checkTestSendAdapter = async (tenantId: string): Promise<SenderAdapterCheck> => {
     if (bypassSenderAdapterCheck) return { kind: "send" };
     const expected = expectedSenderAdapter ?? effectiveMailProvider?.provider ?? "capture";

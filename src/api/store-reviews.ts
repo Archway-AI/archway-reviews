@@ -71,6 +71,14 @@ function decode(part: string | undefined): string | undefined {
   }
 }
 
+function isTenantInactive(error: ReviewError): boolean {
+  return (
+    error.code === "illegal_transition" &&
+    isRecord(error.detail) &&
+    error.detail.reason === "tenant_inactive"
+  );
+}
+
 function cacheable(body: unknown, surrogateKeys: string[], cacheControl?: string): Response {
   return new Response(JSON.stringify(body), {
     status: 200,
@@ -87,7 +95,9 @@ async function readJson(request: Request): Promise<Record<string, unknown> | nul
   try {
     const parsed: unknown = await request.json();
     return isRecord(parsed) ? parsed : null;
-  } catch {
+  } catch (error) {
+    // The Node server answers this with 413; a 400 would hide an oversized body as a bad one.
+    if (error instanceof Error && error.name === "PayloadTooLargeError") throw error;
     return null;
   }
 }
@@ -181,7 +191,8 @@ export function createStoreReviewsHandler(
       return respond(201, created);
     } catch (error) {
       if (error instanceof ReviewError) {
-        return error.code === "not_found"
+        // The cached key outlives an uninstall by up to a minute: answer as for a key never active.
+        return error.code === "not_found" || isTenantInactive(error)
           ? respond(404, { error: "not_found" })
           : respond(400, { error: error.code, detail: error.detail });
       }

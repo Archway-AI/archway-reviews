@@ -34,7 +34,12 @@ import { lockTenantConfig } from "../store/config-v1.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
 import * as store from "../store/ecosystem-integrations.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
-import { assertTenantActive, lockTenantStateWithGeneration } from "../store/tenants.ts";
+import {
+  assertTenantActive,
+  lockTenantState,
+  lockTenantStateWithGeneration,
+  readTenantStateWithGeneration,
+} from "../store/tenants.ts";
 import { lockReviewForEvent } from "../store/webhooks-and-billing.ts";
 import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import { helpdeskTestCall, helpdeskTicketHandler, signedArchwayCall } from "./helpdesk-routing.ts";
@@ -345,6 +350,12 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
     now: Date,
   ): Promise<DeliveryPreparation> {
     return run(tenantId, async (db) => {
+      // The shop may have ended since the claim. Check before any address is decrypted. This read
+      // takes no lock, so an uninstall that a handler starts is not stuck behind this transaction;
+      // `confirmDeliverySend` re-checks under the lock, and a redaction waits for the claim lease.
+      if ((await readTenantStateWithGeneration(db, tenantId))?.state !== "active") {
+        return { kind: "skip", reason: "tenant_lifecycle_changed" };
+      }
       let subjectEmail = row.subjectEmail
         ? decryptOrNull(tenantId, "order_pii", row.subjectEmail)
         : null;
@@ -368,6 +379,23 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
         studioBaseUrl,
         loadReviewSubject: (reviewId) => loadReviewSubject(db, tenantId, reviewId),
       });
+    });
+  }
+
+  /**
+   * Gives back the claim of a row whose attempt died on an unexpected error, so it is due again
+   * at once and not when the lease runs out. A claim that `confirmDeliverySend` already moved to a
+   * send window is left alone: that send may have gone out, so the row stays hidden until it ends.
+   */
+  function releaseClaim(tenantId: string, row: store.ClaimedIntegrationDelivery): Promise<void> {
+    return run(tenantId, async (db) => {
+      await lockTenantState(db, tenantId);
+      await db.query(
+        `update integration_delivery set next_attempt_at = $4
+         where tenant_id = $1 and id = $2 and lease_until = $3 and status = 'pending'`,
+        [tenantId, row.id, row.leaseUntil, clock.now()],
+      );
+      await store.clearDeliveryLease(db, tenantId, row.id, row.leaseUntil);
     });
   }
 
@@ -691,13 +719,20 @@ export function createIntegrationDeliveryService(deps: IntegrationDeliveryServic
             while (true) {
               const row = rows[cursor++];
               if (!row) break;
-              const attempted = await attempt(tenantId, row);
-              if (attempted === null) continue;
-              const { outcome, leaseUntil } = attempted;
-              const recorded = await run(tenantId, (db) =>
-                store.recordOutcome(db, tenantId, row.id, leaseUntil, outcome, clock.now()),
-              );
-              if (recorded) report[counter[outcome.status]] += 1;
+              let settled = false;
+              try {
+                const attempted = await attempt(tenantId, row);
+                if (attempted !== null) {
+                  const { outcome, leaseUntil } = attempted;
+                  const recorded = await run(tenantId, (db) =>
+                    store.recordOutcome(db, tenantId, row.id, leaseUntil, outcome, clock.now()),
+                  );
+                  if (recorded) report[counter[outcome.status]] += 1;
+                }
+                settled = true;
+              } finally {
+                if (!settled) await releaseClaim(tenantId, row).catch(() => {});
+              }
             }
           },
         );

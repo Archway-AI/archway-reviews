@@ -69,7 +69,7 @@ import {
   type OrderLineItemMeta,
   type RequestEngagement,
 } from "../store/requests.ts";
-import { assertTenantActive, lockTenantState } from "../store/tenants.ts";
+import { assertTenantActive, lockTenantLifecycle, lockTenantState } from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import { createPgFeedbackDedupeStore, createPgSendIdempotencyStore } from "./sender-stores.ts";
 import { createShadowSinkMailProvider } from "./shadow-fence.ts";
@@ -128,6 +128,10 @@ function createPgSuppressionStore(pool: pg.Pool): SuppressionStore {
       if (!isUuid(record.workspaceId)) return false;
       const severity = SUPPRESSION_SEVERITY[record.reason] ?? 1;
       return withTenantTransaction(pool, record.workspaceId, async (db) => {
+        // Tenant row before the address lock, as shop/redact takes it. Once shop/redact begins it
+        // erases suppressions, so a late write would bring one back. An uninstall keeps them.
+        const state = await lockTenantState(db, record.workspaceId);
+        if (!state || state === "redacting") return false;
         await lockInvitationAddress(db, record.workspaceId, record.emailHmac);
         const { rowCount } = await db.query(
           `insert into mail_suppression_v2 (tenant_id, email_hmac, reason, severity, source, suppressed_at)
@@ -376,6 +380,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     const sendAt = new Date(now.getTime() + delayDays * DAY_MS);
 
     const scheduled = await withTenantTransaction(pool, tenantId, async (db) => {
+      // Tenant row first: an uninstall or shop/redact locks it before the order and request rows.
+      if ((await lockTenantLifecycle(db, tenantId)) !== "active") return null;
       const order = await readRequestOrder(db, tenantId, orderId);
       if (!order) return null;
 
@@ -732,6 +738,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
     const reminderToSchedule = await ctx.step("record_send_result", async () => {
       return withTenantTransaction(pool, tenantId, async (db) => {
+        // Tenant row first: an uninstall or shop/redact locks it before these request rows.
+        const state = await lockTenantState(db, tenantId);
+        if (!state || state === "redacting") return null;
         if (!sendOutcome.ok && step === "first") {
           await releaseRequestSendClaim(db, tenantId, requestId);
         }
@@ -765,7 +774,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         const nextStep = nextRequestStep(step, policy.reminders);
         const remStart = requestTransition("none", "create_reminder");
-        if (nextStep && remStart.ok) {
+        if (state === "active" && nextStep && remStart.ok) {
           const reminderAt = new Date(now.getTime() + policy.reminderDelayDays * DAY_MS);
           const remRow = await insertRequestRow(db, {
             tenantId,
@@ -937,7 +946,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       const scrubbed = await withTenantTransaction(pool, tenantId, async (db) => {
         // Tenant row first: `onOrdersScrubbed` locks it later, and an uninstall locks it before
         // the request rows this transaction updates.
-        await lockTenantState(db, tenantId);
+        const state = await lockTenantState(db, tenantId);
         const storedKeys = await distinctEmailKeyIdsForRequests(db, tenantId);
         const keyIds = [...new Set([keyring.currentKeyId(tenantId), ...storedKeys])];
         const hashes: { readonly hmac: string; readonly keyId: string }[] = [];
@@ -1019,27 +1028,30 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           );
         }
 
-        if (hashes.length === 0) {
-          await insertLegacySuppression(db, {
-            tenantId,
-            emailHmac: null,
-            emailKeyId: null,
-            customerId,
-            reason: "host_consent",
-            at: now,
-            erasureLocked: true,
-          });
-        }
-        for (const hashed of hashes) {
-          await insertLegacySuppression(db, {
-            tenantId,
-            emailHmac: hashed.hmac,
-            emailKeyId: hashed.keyId,
-            customerId,
-            reason: "host_consent",
-            at: now,
-            erasureLocked: true,
-          });
+        // Once shop/redact begins it erases suppressions, so a late write would bring one back.
+        if (state && state !== "redacting") {
+          if (hashes.length === 0) {
+            await insertLegacySuppression(db, {
+              tenantId,
+              emailHmac: null,
+              emailKeyId: null,
+              customerId,
+              reason: "host_consent",
+              at: now,
+              erasureLocked: true,
+            });
+          }
+          for (const hashed of hashes) {
+            await insertLegacySuppression(db, {
+              tenantId,
+              emailHmac: hashed.hmac,
+              emailKeyId: hashed.keyId,
+              customerId,
+              reason: "host_consent",
+              at: now,
+              erasureLocked: true,
+            });
+          }
         }
         await options.onOrdersScrubbed?.(db, allOrderIds);
         return allOrderIds;
