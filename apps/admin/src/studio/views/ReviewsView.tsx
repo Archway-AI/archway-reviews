@@ -7,6 +7,7 @@ import { QueueTab } from "./reviews/QueueTab.tsx";
 
 export {
   DecidedList,
+  decidedOptions,
   decidedReviewsKey,
   INITIAL_DECIDED_FILTERS,
   PaginationBar,
@@ -35,15 +36,15 @@ export function ReviewsView() {
   const tabCounts = counts
     ? {
         queue: counts.pendingModeration,
-        published: Math.max(counts.decidedReviews, counts.publishedReviews),
+        published: counts.publishedReviews,
         qa: counts.pendingQuestions,
       }
     : undefined;
   return (
-    <Page>
+    <Page wide>
       <PageHeader
         title="Reviews"
-        description="Moderate new reviews without star ratings, reply to decided reviews, and answer customer questions."
+        description="Decide on new reviews, read and answer published ones, and answer customer questions."
       />
       <RouteTabs
         defaultTab={defaultReviewsTab(counts)}

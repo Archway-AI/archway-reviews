@@ -275,9 +275,18 @@ export interface AdminBillingSnapshot {
 
 export type AdminDecidedState = DecidedState;
 export type AdminAffiliation = ReviewAffiliation;
-export type AdminDecidedReviewPage = DecidedReviewPage;
+/** An API older than product names leaves the field out. */
+type WithProductName<T> = Omit<T, "productName"> & { readonly productName?: string | null };
+export type AdminDecidedReviewPage = Omit<DecidedReviewPage, "items"> & {
+  readonly items: readonly WithProductName<DecidedReviewPage["items"][number]>[];
+};
 export type AdminReviewReplyPage = DecidedReviewReplyPage;
-export type AdminDecidedReview = DecidedReviewView;
+export type AdminDecidedReview = WithProductName<DecidedReviewView>;
+export interface AdminProduct {
+  readonly productId: string;
+  readonly name: string | null;
+  readonly reviewCount: number;
+}
 export type AdminDecisionRecord = DecisionRecord;
 export type AdminAuditEntry = AuditEntry;
 export type AdminIntegrityReport = IntegrityReport;
@@ -300,6 +309,8 @@ export interface AdminDecidedReviewListOptions {
   readonly state?: AdminDecidedState;
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
+  readonly subject?: "product" | "store";
+  readonly replied?: boolean;
   readonly search?: string;
   readonly limit?: number;
   readonly offset?: number;
@@ -435,6 +446,11 @@ export interface ReviewsAdminClient {
   getModerationItem(reviewId: string): Promise<ModerationItem>;
   listDecidedReviews(options?: AdminDecidedReviewListOptions): Promise<AdminDecidedReviewPage>;
   getDecidedReview(reviewId: string): Promise<AdminDecidedReview>;
+  /** Most published reviews first. An API older than this route answers 404. */
+  listProducts(options?: {
+    readonly search?: string;
+    readonly limit?: number;
+  }): Promise<readonly AdminProduct[]>;
   listReviewReplies(
     reviewId: string,
     page?: { readonly limit?: number; readonly offset?: number },
@@ -845,11 +861,17 @@ const isDecisionRecord = shape<AdminDecisionRecord>({
   commandId: isString,
   at: isDate,
 });
+const isProduct = shape<AdminProduct>({
+  productId: isId,
+  name: isNullableString,
+  reviewCount: isCount,
+});
 type DecidedListItem = AdminDecidedReviewPage["items"][number];
 const isDecidedListItem = shape<DecidedListItem>({
   id: isId,
   subjectKind: isSubjectKind,
   productId: isNullableString,
+  productName: optional(isNullableString),
   authorDisplayName: isNullableString,
   state: isDecidedState,
   verifiedBuyer: isBoolean,
@@ -868,6 +890,16 @@ const isDecidedListItem = shape<DecidedListItem>({
     actorRole: isNullableString,
   }),
   replyCount: isCount,
+  latestReply: optional(
+    nullable(
+      shape<NonNullable<DecidedListItem["latestReply"]>>({
+        body: isString,
+        shownOnSite: isBoolean,
+        createdAt: isDate,
+      }),
+    ),
+  ),
+  source: optional(isString),
   mediaCount: isCount,
   attributes: arrayOf(
     shape<DecidedListItem["attributes"][number]>({
@@ -881,6 +913,7 @@ const isDecidedListItem = shape<DecidedListItem>({
 });
 const isDecidedReview = shape<AdminDecidedReview>({
   id: isId,
+  productName: optional(isNullableString),
   state: isDecidedState,
   revision: shape<AdminDecidedReview["revision"]>({
     n: isCount,
@@ -1402,7 +1435,9 @@ function sameReview<T>(reviewId: string, value: T, ids: (value: T) => readonly s
   return value;
 }
 
-function query(options: Readonly<Record<string, string | number | undefined>> = {}): string {
+function query(
+  options: Readonly<Record<string, string | number | boolean | undefined>> = {},
+): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(options)) {
     if (value !== undefined) params.set(key, String(value));
@@ -1512,6 +1547,8 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
           state: options.state,
           productId: options.productId,
           rating: options.rating,
+          subject: options.subject,
+          replied: options.replied,
           search: options.search,
           limit: options.limit,
           offset: options.offset,
@@ -1528,6 +1565,14 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         ),
         (review) => [review.id, review.decision.reviewId],
       ),
+    async listProducts(options = {}) {
+      const res = await call<{ readonly items: readonly AdminProduct[] }>(
+        "GET",
+        `/v1/admin/products${query({ search: options.search || undefined, limit: options.limit })}`,
+        listOf("items", isProduct),
+      );
+      return res.items;
+    },
     listReviewReplies: (reviewId, page = {}) =>
       call(
         "GET",
