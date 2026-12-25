@@ -853,8 +853,8 @@ export function StudioApp(props: StudioAppProps) {
       <SignInScreen
         auth={props.auth}
         storesUrl={
-          requestedStoreId && props.session.consoleUrl
-            ? new URL("/stores", props.session.consoleUrl).href
+          requestedStoreId && props.auth.oidc
+            ? new URL("/stores", props.auth.oidc.issuer).href
             : null
         }
         failed={props.signInFailed === true}
