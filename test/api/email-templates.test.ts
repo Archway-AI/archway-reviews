@@ -302,6 +302,25 @@ describe("admin review request email preview and test send", () => {
     ).toBe(200);
   });
 
+  it.each([
+    ["uninstalled", "update tenant set uninstalled_at = now() where id = $1"],
+    [
+      "asked to redact",
+      "update tenant set uninstalled_at = now(), redact_requested_at = now() where id = $1",
+    ],
+  ])("refuses a test send for a shop that is %s, without mailing", async (_, end) => {
+    const tenant = await tenantWithPolicy();
+    await w.pool.query(end, [tenant]);
+    const sentBefore = mail.sent.length;
+    const res = await call(TEST_SEND, { as: "lead", tenant, body: { to: "lead@example.com" } });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({
+      error: "illegal_transition",
+      detail: { reason: "tenant_inactive" },
+    });
+    expect(mail.sent.length).toBe(sentBefore);
+  });
+
   it("refuses unauthenticated calls and other methods", async () => {
     const { id: tenant } = await w.tenant();
     expect((await call(PREVIEW)).status).toBe(401);
