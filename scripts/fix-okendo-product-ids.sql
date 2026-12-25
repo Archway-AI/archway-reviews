@@ -7,12 +7,29 @@
 --     -c "set reviews.apply = 'on'" \
 --     -f scripts/fix-okendo-product-ids.sql
 --
--- Leave out the second `-c` for the dry run. Without `app.tenant_id` it stops with an error.
+-- Leave out the second `-c` for the dry run. Without `app.tenant_id`, or with one that no store has,
+-- it stops with an error.
+--
+-- It leads to writes in the shop. The waiting rating jobs of these products fail today, because
+-- Shopify does not know the prefixed ID. With the plain number the next job run sends their ratings
+-- to the shop. The dry run counts these jobs on their own line.
+--
+-- There is no way back other than a restore point, so take one first.
 
 begin;
 
 -- No import writes this store's reviews while it runs.
-select pg_advisory_xact_lock(hashtextextended(current_setting('app.tenant_id') || ':import', 0));
+-- The imports lock on the ID in small letters, so it is read as an ID here too.
+select pg_advisory_xact_lock(
+  hashtextextended(current_setting('app.tenant_id')::uuid::text || ':import', 0));
+
+do $$
+begin
+  if not exists (select 1 from tenant where id = current_setting('app.tenant_id')::uuid) then
+    raise exception 'No store has the ID in app.tenant_id.';
+  end if;
+end;
+$$;
 
 -- The affected IDs come from Okendo reviews. Other tables change only for these products, and are
 -- read from this list so that the order of the statements below does not matter.
@@ -38,6 +55,13 @@ union all
 select 'outbox (waiting jobs)', count(*)
 from outbox t, fix
 where t.tenant_id = fix.tenant and t.done_at is null and t.product_id = any(fix.ids)
+  and exists (select 1 from review r
+    where r.tenant_id = t.tenant_id and r.id = t.review_id and r.source = 'import_okendo')
+union all
+select 'outbox (of these, ratings the shop will get)', count(*)
+from outbox t, fix
+where t.tenant_id = fix.tenant and t.done_at is null and t.product_id = any(fix.ids)
+  and t.kind in ('sync_rating', 'rewrite_widget_metafield')
   and exists (select 1 from review r
     where r.tenant_id = t.tenant_id and r.id = t.review_id and r.source = 'import_okendo')
 union all
@@ -96,13 +120,23 @@ where tenant_id = current_setting('app.tenant_id')::uuid
   and product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
   and current_setting('reviews.apply', true) = 'on';
 
--- A generated summary moves only where the plain number has none.
+-- Erasing a review deletes the summary of the review's own product ID. A summary left under an ID
+-- that these reviews no longer have, or moved away from reviews that keep it, would survive that. So
+-- it moves only where the plain number has none and no review of another source stays behind.
+delete from product_ai_summary s
+where s.tenant_id = current_setting('app.tenant_id')::uuid
+  and s.product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
+  and (
+    exists (
+      select 1 from product_ai_summary n
+      where n.tenant_id = s.tenant_id and n.product_id = substr(s.product_id, 9))
+    or exists (
+      select 1 from review r where r.tenant_id = s.tenant_id and r.product_id = s.product_id))
+  and current_setting('reviews.apply', true) = 'on';
+
 update product_ai_summary s set product_id = substr(s.product_id, 9)
 where s.tenant_id = current_setting('app.tenant_id')::uuid
   and s.product_id = any(string_to_array(current_setting('reviews.prefixed_ids'), ','))
-  and not exists (
-    select 1 from product_ai_summary n
-    where n.tenant_id = s.tenant_id and n.product_id = substr(s.product_id, 9))
   and current_setting('reviews.apply', true) = 'on';
 
 -- A group that already holds the plain number keeps that member.
