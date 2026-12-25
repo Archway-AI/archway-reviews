@@ -1,5 +1,109 @@
 # Release candidate report: `parity/release-rc`
 
+## R4 patch (`6cf7560` merge, `b6156c0` tests, `5b349bb` fixes)
+
+### Result
+
+- **Done:** the `d1391db` merge, all five blockers, the eight inherited items and the eight clean-sweep items are committed.
+- **Checked:** all 8 checks pass on `5b349bb`, with 0 test failures. Exit codes are the commands' own, with no pipe. See `RECEIPT.md`.
+- **Tests first:** `b6156c0` holds the tests alone. On the unfixed code, 106 of 233 root tests and 1 of 31 Studio tests failed. All pass on `5b349bb`.
+- **Review:** an independent reviewer read the full diff before I committed it. It found a deadlock that the §6.7 lease delete had added. I fixed it, with its own red test. Details are below.
+- **Deviations:** four places differ from the brief's wording. Each one is listed under "Deviations from the brief".
+- **Not done:** nothing was pushed, merged or deployed. `main` is untouched.
+
+### §0 Merge
+
+- `d1391db` (PR #87) adds `.github/workflows/release-images.yml`, `apps/admin/Dockerfile` and `apps/admin/Dockerfile.dockerignore`. The merge had 0 conflicts.
+- `git diff origin-main-d1391db -- migrations/0032_* migrations/0033_*` is empty.
+
+### What "ended shop" means here
+
+- shop/redact never deletes the tenant row. It sets `redacted_at`.
+- `lockTenantState` returns `redacting` when `redact_requested_at` or `redacted_at` is set. It returns `undefined` only for a missing row.
+- So the check `!state || state === "redacting"` refuses redacting, redacted and missing shops, and still lets an uninstalled shop through. The brief uses it where an uninstalled shop must keep working.
+
+### Blocker 1: sampling
+
+- **Sender gate:** sampling invites now go through `guardedReplySender`. A tenant with `senderAdapter: "capture"` on a Resend, SES or Campaigns deployment sends no live invite.
+- **No early decrypt:** `sendInvite` locks the tenant first. An ended shop gets `tenant_inactive`. Its address is not decrypted and its recipient row is not changed.
+- **`capture_blocked`:** the invite is `deferred`. No attempt is spent and the recipient is not failed. The batch stops.
+- **Klaviyo:** `sampling_invited` is in `KLAVIYO_METRICS`. When the provider takes Archway context, the invite carries the sample URL, campaign, recipient, product and disclosure text. The test checks that the buyer's address is in the Klaviyo profile only, never in the event properties. Before this, Klaviyo threw "Message has no Klaviyo event" for sampling invites.
+
+### Blocker 2: billing
+
+- Both checkout branches call `assertTenantActive` before `lockSubscription`. The paid branch also checks before the provider call, and again after it. A shop that uninstalls during the provider call gets no subscription row.
+- `recordSubscriptionUpdate` locks the tenant first. It returns `null` once shop/redact begins, so no row comes back after redaction. A late CANCELLED or FROZEN webhook still applies to an uninstalled shop. The one production caller ignores the result.
+
+### Blocker 3: widget refresh
+
+- `enqueueWidgetRefresh` returns 0 unless the tenant is active, and locks the tenant row first.
+- Test: `customers/redact` Q&A erasure, by email and by customer, on an uninstalled, redacting or redacted shop queues no `rewrite_widget_metafield` job. This runs through the composed app's `eraseQaForEmail` and `eraseQaForCustomer`.
+
+### Blocker 4: shadow mode
+
+- `createShadowBillingProvider` and `createShadowVideoAdapter` record shadow actions and call no provider.
+- Shop App sync in shadow mode records `shop_app_sync` and never resolves a Shopify session.
+- `createShadowVideoAdapter` lives in `video-processing.ts`, not in `shadow-fence.ts`. In `shadow-fence.ts` it pulled `video-processing.ts` into the admin typecheck, which failed there under the DOM lib types.
+
+### Blocker 5: requests and invitation dispatch
+
+- `scheduleOrderRequest` locks the tenant first and schedules nothing for an ended shop. Its return type is still `Promise<void>`, so no caller changed.
+- Invitation dispatch locks the tenant before the order row. An ended shop gets `blocked: "paused"`, and nothing is sent.
+
+### Inherited items (§6)
+
+1. `decide` and `setReviewAttributes` assert the tenant active, tenant row first.
+2. `putIfMoreSevere` and `handleCustomerRedact` write no suppression once shop/redact begins. An uninstalled shop still records them.
+3. `incentives.upsertProgram` asserts the tenant active after `lockTenantConfig`.
+4. `record_send_result` locks the tenant first. It stops once shop/redact begins, and creates a reminder only for an active shop.
+5. `sampling.eraseForEmails` and `scrubExpiredRecipients` lock the tenant first, with no active check. A non-UUID tenant gets 0.
+6. `0035` no longer creates `decision_reverts_target`. `0033`'s `decision_reverts_decision (reverts_decision_id, tenant_id)` serves the only query. A new test checks there is one revert index. Both index tests and the scale test pass.
+7. Single-review erasure deletes the review's translation leases, in the service and in the `0039` trigger.
+8. `attribution.summary` answers `not_found` for a non-UUID or missing tenant, and `tenant_inactive` for an ended one.
+
+### Clean sweep (§7)
+
+1. `moderateMedia`, `setReviewAffiliation`, `resolveFlag`, `savePolicy` and `applyProfile` assert the tenant active. No existing test expected an inactive-shop write on them.
+2. Video cleanup, reconciliation, provider webhooks and the second erasure transaction lock the tenant first.
+3. `draftReplyForReview` asserts the tenant active before the model call.
+4. Feed token rotation is refused for an ended shop. Syndication and Google feeds for an ended shop return not found and write no export log or feed state.
+5. `recordOrderAttribution` and `refreshDailyRollups` write nothing for an ended shop.
+6. Integration delivery checks the tenant before it decrypts an address. A delivery attempt that throws releases its claim in a `finally`.
+7. Studio proxies `PATCH /v1/admin/sampling/campaigns/:id`. The campaign list and its sub-resources still get 405.
+8. The store-reviews POST answers 404 for a shop that ended under a cached key, like a GET. `readJson` rethrows `PayloadTooLargeError`, so the runtime answers 413.
+
+### Found in review
+
+- **Deadlock added by the lease delete:** a translation save locked its lease row and then the review row. An erasure locks the review row and now deletes the lease. The two could deadlock, and the erasure could fail with a 500.
+  - **Fix:** the save locks the review row right after the tenant row, before the lease.
+  - **Proof:** the new test holds the review row as an erasure does, then takes the lease row with `nowait`. Before the fix it failed with `could not obtain lock`.
+- **Translation error code:** because the erasure now removes the lease, a translation that loses its review mid-call answered `in_progress`, not `not_found`. One existing test caught this. A lost lease now answers `not_found` when the review is gone or the shop ended, and `in_progress` otherwise.
+- **Video webhook:** the first version ignored every webhook for an uninstalled shop. A shop that reinstalls would keep a video stuck in `processing`. Now an uninstalled shop records the provider's status but publishes nothing. A redacting shop takes nothing. I removed the active gate on the publish step and saw the uninstalled test fail.
+
+### Deviations from the brief
+
+- **§1.1:** I moved `guardedReplySender` up instead of moving `createSamplingService` down. The webhook bridge uses `sampling` before the gate's old position, so moving sampling down would break it.
+- **§1.3:** a `capture_blocked` invite keeps the 15-minute lease the claim set. It is due again when the lease ends. That is the release: no attempt is spent and the recipient is not failed. Setting the due time back to now would make every worker tick claim and block the same invites again.
+- **§4:** the shadow billing and video adapters replace only a live provider that would exist, and an injected adapter still wins, as the brief says. Coupons, mail and webhooks work the other way: shadow mode wins over an injected adapter there. Production passes no adapters, so this only matters in tests.
+- **§5.2:** sender-port has no "paused" suppress reason. A blocked "paused" dispatch records the status `paused_deliverability`. `requests.ts` already maps that status to the "paused" exit, so the line near 720 did not change.
+
+### Changed existing tests
+
+- `requests-and-host` [5.9] expected a fulfillment after uninstall to create a request row. That is the write §5.1 forbids. It now expects no row, and still checks that no email is sent.
+- `webhooks-and-billing` and `security-hardening`: `recordSubscriptionUpdate` may now return `null`, so the result is read with `?.`. The assertions are the same.
+
+### Not checked in R4
+
+- I did not run a real shop/redact against each new path at the same time. The lock-order tests show the queueing, not a full redaction run.
+- I did not send the `POST /v1/admin/shop-app/sync` route over HTTP with admin auth. The test calls the same service object the route uses.
+- The `MAIL_PROVIDER=klaviyo_event` config path is covered by reading the code. The tests inject the Klaviyo provider.
+- The video `queueSubmissionCleanup` lock order is proven by the recorded statement order, not by a live lock wait.
+- Integration delivery checks the tenant in `prepare()` with an unlocked read. A `FOR SHARE` lock there blocked an existing test whose handler uninstalls the shop. `confirmDeliverySend` still checks under the lock before the send.
+- The delivery claim is matched by its `lease_until` timestamp. If prepare took exactly 20,000 ms, the send window's end could equal the claim's end, and a later throw would release a row that may have been sent. I did not change this.
+- `0035` and `0039` were edited in place, as in R1 to R3. The migration runner tracks files by name, so a database that already ran the release-candidate versions will not get these edits. Main ends at `0033`.
+- REPORT R1 below says `0035` holds `decision_reverts_target`. That is no longer true.
+- I did not open Studio or the widgets in a browser.
+
 ## R3 patch (`baa0126` tests, `143946c` fixes)
 
 ### Result
