@@ -140,6 +140,7 @@ export async function executeCustomerRedaction(
 
   for (let pass = 0; pass < MAX_JOB_PASSES; pass++) {
     let deletedCro = false;
+    let reopenedAfterHandle = false;
     const scrubOrderRecords = async (
       db: Db,
       redactedOrderIds: readonly string[],
@@ -248,6 +249,7 @@ export async function executeCustomerRedaction(
           }
         : {}),
       onCaptured: (captured) => {
+        if (pendingJobUpdate?.reopened) reopenedAfterHandle = true;
         applyJobUpdate(pendingJobUpdate);
         pendingJobUpdate = null;
         capturedReviews.push(captured);
@@ -375,7 +377,17 @@ export async function executeCustomerRedaction(
         },
         expectedRevision,
       );
+      if (updated?.reopened) reopenedAfterHandle = true;
       applyJobUpdate(updated);
+    }
+    if (reopenedAfterHandle) {
+      // An overlapping invocation closed our shared job AFTER `handleCustomerRedact` ran, so a
+      // fresh recovery job was just opened mid-pass. Re-run from `handleCustomerRedact` under the
+      // new job so any late-arriving order committed before the overlap closed is captured and
+      // scrubbed before this job completes.
+      orderIds = redactedOrderIds;
+      knownReviewIds = new Set(allReviewIds);
+      continue;
     }
 
     await deps.sampling?.eraseForEmails(tenantId, [...emails], activeEmailHmacStrings);

@@ -2186,6 +2186,228 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       );
       expect(openAfterRetryA.rows[0]!.n).toBe(0);
     });
+
+    it("post-handleCustomerRedact job reopen re-runs handleCustomerRedact before completing so late order B is captured and scrubbed before a subsequent orders/paid overwrite (reviews_app)", async () => {
+      const shopDomain = `post-handle-reopen-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: appPool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const qaAndAi = createQaAndAiService({ pool: appPool, clock: w.clock, keyring });
+      const sampling = createSamplingService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const customerId = "85041";
+      const emailA = "post-handle-a@example.com";
+      const emailB = "post-handle-b@example.com";
+      const controlEmail = "post-handle-ctrl@example.com";
+
+      const draft = await sampling.createCampaign(tenantId!, {
+        name: "Post-Handle Reopen Campaign",
+        productIds: ["prod-r1"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const campaign = await sampling.transition(tenantId!, draft.id, "activate");
+      await sampling.enrollRecipients(tenantId!, campaign.id, [
+        { email: emailA, productId: "prod-r1" },
+        { email: emailB, productId: "prod-r1" },
+        { email: controlEmail, productId: "prod-r1" },
+      ]);
+      const enrolled = await sampling.listRecipients(tenantId!, campaign.id);
+      await sampling.markShipped(
+        tenantId!,
+        campaign.id,
+        enrolled.map((r) => r.id),
+      );
+      const { reviewId: reviewBId } = await core.submitReview(tenantId!, {
+        subject: { kind: "product", productId: "prod-r1" },
+        author: { displayName: "Onsite B", email: emailB },
+        content: { title: "Onsite B", body: "Email-only B review.", rating: 5 },
+      });
+
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-ph-a",
+        customerId,
+        email: emailA,
+        displayName: "Buyer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+
+      const redactPayload = {
+        shopDomain,
+        shopId,
+        customerId: `gid://shopify/Customer/${customerId}`,
+        ordersToRedact: ["ord-ph-a", "ord-ph-b"],
+      };
+
+      const cleanHandler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      // Invocation 2 runs while inv1 is paused AFTER handleCustomerRedact, committing late order B
+      // right before completing the shared job.
+      let orderBCommitted = false;
+      const inv2Requests: typeof requests = {
+        ...requests,
+        async completeCustomerRedactionJob(tid, jid, expRev) {
+          if (!orderBCommitted) {
+            orderBCommitted = true;
+            await requests.recordOrderCreated(tenantId!, {
+              orderId: "ord-ph-b",
+              customerId,
+              email: emailB,
+              displayName: "Buyer B",
+              hasMarketingConsent: true,
+              isTestOrder: false,
+              items: [{ lineItemId: "li-b", productId: "prod-r1", title: "Mug", imageUrl: null }],
+            });
+          }
+          return requests.completeCustomerRedactionJob(tid, jid, expRev);
+        },
+      };
+      const inv2Handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests: inv2Requests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      // Pause inv1 right AFTER handleCustomerRedact commits (before updateCustomerRedactionJob),
+      // let inv2 commit order B and close the shared job, then resume inv1! Because
+      // updateCustomerRedactionJob returns reopened = true, inv1 MUST loop back to
+      // handleCustomerRedact BEFORE completing the new job — capturing & scrubbing order B!
+      let pausedAfterHandle = false;
+      let handleCalls = 0;
+      const inv1Requests: typeof requests = {
+        ...requests,
+        async handleCustomerRedact(tid, cid, email, orderIds, options) {
+          handleCalls++;
+          const res = await requests.handleCustomerRedact(tid, cid, email, orderIds, options);
+          if (!pausedAfterHandle) {
+            pausedAfterHandle = true;
+            const res2 = await inv2Handler(
+              signedShellRequest("redact-customer", redactPayload, w.clock.now().getTime()),
+            );
+            expect(res2.status).toBe(200);
+          }
+          return res;
+        },
+      };
+      const inv1Handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests: inv1Requests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      const res1 = await inv1Handler(
+        signedShellRequest("redact-customer", redactPayload, w.clock.now().getTime()),
+      );
+      expect(res1.status).toBe(200);
+      expect(orderBCommitted).toBe(true);
+      expect(handleCalls).toBeGreaterThanOrEqual(2);
+
+      // Send a signed orders/paid replacing ord-ph-b's address with A, then retry redaction!
+      const paidRes = await cleanHandler(
+        signedShellRequest(
+          "order-event",
+          {
+            shopDomain,
+            shopId,
+            topic: "orders/paid",
+            body: JSON.stringify({
+              id: "ord-ph-b",
+              email: emailA,
+              customer: {
+                id: customerId,
+                first_name: "Buyer",
+                last_name: "A",
+                email_marketing_consent: { state: "subscribed" },
+              },
+              line_items: [{ id: "li-b", product_id: "prod-r1", title: "Mug" }],
+            }),
+          },
+          w.clock.now().getTime(),
+        ),
+      );
+      expect(paidRes.status).toBe(200);
+
+      const retryRes = await cleanHandler(
+        signedShellRequest("redact-customer", redactPayload, w.clock.now().getTime()),
+      );
+      expect(retryRes.status).toBe(200);
+
+      // Order B is scrubbed, review B is erased + scrubbed, and ZERO invitations go to B!
+      const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+        const orderB = await db.query<{ emailHmac: string | null }>(
+          `select email_hmac as "emailHmac" from review_request_order
+           where tenant_id = $1 and order_id = 'ord-ph-b'`,
+          [tenantId],
+        );
+        const reviewB = await db.query<{
+          state: string;
+          scrubbedAt: Date | null;
+          emailHmac: string | null;
+        }>(
+          `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac"
+           from review where tenant_id = $1 and id = $2`,
+          [tenantId, reviewBId],
+        );
+        return { orderB: orderB.rows[0], reviewB: reviewB.rows[0] };
+      });
+      expect(verified.orderB?.emailHmac).toBeNull();
+      expect(verified.reviewB?.state).toBe("erased");
+      expect(verified.reviewB?.scrubbedAt).not.toBeNull();
+      expect(verified.reviewB?.emailHmac).toBeNull();
+
+      w.clock.advance(2 * DAY);
+      const dispatch = await sampling.dispatchDueInvites(tenantId!, 10);
+      expect(dispatch).toMatchObject({ claimed: 1, invited: 1, failed: 0 });
+      expect(mail.sent.map((m) => m.toEmail)).toEqual([controlEmail]);
+    });
   });
 
   describe("R2: sampling claim-to-send race stops delivery on opt-out, campaign cancellation, and erasure", () => {
