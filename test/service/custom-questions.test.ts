@@ -188,6 +188,23 @@ describe("custom question service", () => {
       expect((await questions.list(tenantId)).map((q) => q.id)).toEqual([created.id]);
     });
 
+    it("refuses to delete a question once the shop is uninstalled or being redacted", async () => {
+      const inactive = { code: "illegal_transition", detail: { reason: "tenant_inactive" } };
+      for (const redact of [false, true]) {
+        const { id: tenantId } = await w.tenant();
+        const question = await questions.create(tenantId, fit, lead);
+        await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+          tenantId,
+          w.clock.now(),
+        ]);
+        if (redact) expect(await w.core.requestTenantRedaction(tenantId)).toBe(true);
+        await expect(questions.remove(tenantId, question.id, lead)).rejects.toMatchObject(inactive);
+        await expect(questions.remove(tenantId, randomUUID(), lead)).rejects.toMatchObject(
+          inactive,
+        );
+      }
+    });
+
     it("refuses a second question under the same key, per tenant", async () => {
       const { id: tenantId } = await w.tenant();
       const { id: otherTenantId } = await w.tenant();

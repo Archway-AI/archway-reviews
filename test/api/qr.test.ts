@@ -276,6 +276,24 @@ describe("review QR codes", () => {
     }
   });
 
+  it.each([
+    ["uninstall", false],
+    ["shop/redact", true],
+  ])("stops redirecting at once after %s, while the key is still cached", async (_, redact) => {
+    const shop = await w.tenant(`qr-gone-${redact ? "redact" : "uninstall"}.myshopify.com`);
+    const path = `/v1/${shop.publicKey}/qr/store`;
+    // The first scan puts the key in the public read cache.
+    expect((await scan(path, "198.51.100.40")).status).toBe(302);
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [
+      shop.id,
+      w.clock.now(),
+    ]);
+    if (redact) expect(await w.core.requestTenantRedaction(shop.id)).toBe(true);
+    const res = await scan(path, "198.51.100.40");
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "not_found" });
+  });
+
   it("counts scans against the shared public read limit", async () => {
     const limited = createReviewsAppHandler({
       ...composeReviewsApp(w.pool, config, w.clock),

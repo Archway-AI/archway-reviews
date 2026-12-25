@@ -759,6 +759,20 @@ describe("rollups and summary", () => {
       expect((await rollupDays(tenant.id)).map((row) => row.day)).toEqual(["2026-12-10"]);
     });
 
+    it("never moves the watermark back when a pass that started earlier saves last", async () => {
+      w.clock.set("2026-12-10T12:00:00.000Z");
+      const tenant = await w.tenant();
+      await engage(attribution, tenant.id, SESSION_A, [["filter_used", "1"]]);
+      await attribution.refreshDailyRollups(tenant.id);
+      const stored = await watermark(tenant.id);
+      expect(stored).not.toBeNull();
+
+      // A concurrent pass that read its clock an hour earlier commits after the first one.
+      w.clock.set("2026-12-10T11:00:00.000Z");
+      await attribution.refreshDailyRollups(tenant.id);
+      expect(await watermark(tenant.id)).toEqual(stored);
+    });
+
     it("refreshes only the day of a new event or a new attributed order", async () => {
       w.clock.set("2026-12-10T12:00:00.000Z");
       const tenant = await w.tenant();

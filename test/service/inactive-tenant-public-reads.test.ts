@@ -1,10 +1,13 @@
 // Public reads keep resolving a shop's key from the in-memory cache for up to a minute after an
 // uninstall or a shop/redact. Every read on that path must still show nothing for the shop: no
 // rating summary, no store rating, no AI summary, no attribute counts, no reviews, no single
-// review, no media file and no questions.
+// review, no media file, no questions, no product-group rollup or shared reviews and no custom
+// questions or their rollups.
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
+import { createCustomQuestionService } from "../../src/service/custom-questions.ts";
+import { createProductGroupService } from "../../src/service/product-groups.ts";
 import { createPublicReads } from "../../src/service/public-reads.ts";
 import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createStoreReviews } from "../../src/service/store-reviews.ts";
@@ -12,6 +15,9 @@ import { createWorld, lead, moderator, reviewInput, type World } from "../suppor
 
 const keyring = derivedKeyring({ k1: new Uint8Array(32).fill(7) }, "k1");
 const productId = "prod-1";
+const sibling = "prod-2";
+/** A reviewed product in no product group. */
+const solo = "prod-solo";
 const fit = { attributeKey: "fit", attributeLabel: "Fit", valueText: "Small", numericScale: 2 };
 const summary = {
   summaryText: "Buyers praise the quality; several say it runs small.",
@@ -23,17 +29,27 @@ const summary = {
 describe("public reads for an inactive shop whose key is still cached", () => {
   let w: World;
   let qa: ReturnType<typeof createQaAndAiService>;
+  let groups: ReturnType<typeof createProductGroupService>;
+  let customQuestions: ReturnType<typeof createCustomQuestionService>;
   beforeAll(async () => {
     w = await createWorld();
     qa = createQaAndAiService({ pool: w.pool, keyring, clock: w.clock });
+    groups = createProductGroupService({ pool: w.pool, clock: w.clock });
+    customQuestions = createCustomQuestionService({ pool: w.pool, clock: w.clock, keyring });
   });
   afterAll(() => w.close());
 
-  async function published(tenantId: string, rating: number, body: string, store = false) {
+  async function published(
+    tenantId: string,
+    rating: number,
+    body: string,
+    store = false,
+    product = productId,
+  ) {
     const { reviewId } = await w.core.submitReview(
       tenantId,
       reviewInput({
-        subject: store ? { kind: "store" } : { kind: "product", productId },
+        subject: store ? { kind: "store" } : { kind: "product", productId: product },
         content: { rating, body },
       }),
     );
@@ -43,7 +59,8 @@ describe("public reads for an inactive shop whose key is still cached", () => {
 
   /**
    * A shop with product reviews, a store review, an attribute, topic chips, an AI summary, a
-   * published photo and a published question.
+   * published photo, a published question, a product group, a reviewed product outside any group
+   * and a custom question that the attribute answers.
    */
   async function shop() {
     const tenant = await w.tenant();
@@ -65,6 +82,21 @@ describe("public reads for an inactive shop whose key is still cached", () => {
     await published(tenant.id, 5, "Lovely color and great quality.");
     await published(tenant.id, 5, "Comfortable and the quality is superb.");
     await published(tenant.id, 5, "Great shop.", true);
+    await published(tenant.id, 3, "Does the job.", false, solo);
+    await groups.upsertGroup(tenant.id, { groupKey: "tee", scope: "sku_family", title: "Tee" });
+    await groups.addMembers(tenant.id, "tee", [{ productId }, { productId: sibling }]);
+    await customQuestions.create(
+      tenant.id,
+      {
+        kind: "scale_1_5",
+        attributeKey: fit.attributeKey,
+        label: fit.attributeLabel,
+        lowLabel: "Runs Small",
+        midLabel: "True to Size",
+        highLabel: "Runs Large",
+      },
+      lead,
+    );
     await qa.setReviewAttributes(tenant.id, small, [fit]);
     await qa.refreshDueInsights(tenant.id, { provider: null });
     await qa.generateProductSummary(tenant.id, productId, async () => summary, lead);
@@ -88,6 +120,12 @@ describe("public reads for an inactive shop whose key is still cached", () => {
         review: await pub.review(tenantId, reviewId, (id) => `/m/${id}`),
         media: await pub.publishedMediaBlobRef(tenantId, mediaId),
         questions: await qa.listPublishedQa(tenantId, productId),
+        groupRollup: await groups.rollupWithGroupIds(tenantId, sibling),
+        soloRollup: await groups.rollupWithGroupIds(tenantId, solo),
+        groupPage: await groups.sharedReviewPage(tenantId, sibling),
+        soloPage: await groups.sharedReviewPage(tenantId, solo),
+        customQuestions: await customQuestions.publicQuestions(tenantId, productId),
+        customRollup: await customQuestions.productRollup(tenantId, productId),
       }),
     };
   }
@@ -124,6 +162,14 @@ describe("public reads for an inactive shop whose key is still cached", () => {
     expect(live.media?.id).toBe(mediaId);
     expect(live.questions).toHaveLength(1);
     expect(live.bundle.qa).toHaveLength(1);
+    expect(live.groupRollup.groupIds).toHaveLength(1);
+    expect(live.groupRollup.rollup).toMatchObject({ groupKeys: ["tee"], publishedCount: 4 });
+    expect(live.soloRollup).toMatchObject({ groupIds: [], rollup: { publishedCount: 1 } });
+    expect(live.groupPage.groupIds).toHaveLength(1);
+    expect(live.groupPage.reviews).toHaveLength(4);
+    expect(live.soloPage).toMatchObject({ groupIds: [], reviews: [{ rating: 3 }] });
+    expect(live.customQuestions.questions.map((q) => q.attributeKey)).toEqual(["fit"]);
+    expect(live.customRollup.questions).toMatchObject([{ totalResponses: 1 }]);
 
     await deactivate(id);
     // The key still resolves from the cache.
@@ -151,5 +197,20 @@ describe("public reads for an inactive shop whose key is still cached", () => {
     expect(gone.review).toBeNull();
     expect(gone.media).toBeNull();
     expect(gone.questions).toEqual([]);
+    const noRollup = {
+      groupKeys: [],
+      publishedCount: 0,
+      verifiedCount: 0,
+      averageRating: null,
+      verifiedAverageRating: null,
+      histogram: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 },
+      includesCrossStoreShares: false,
+    };
+    expect(gone.groupRollup).toEqual({ groupIds: [], rollup: { ...noRollup, productId: sibling } });
+    expect(gone.soloRollup).toEqual({ groupIds: [], rollup: { ...noRollup, productId: solo } });
+    expect(gone.groupPage).toEqual({ groupIds: [], reviews: [] });
+    expect(gone.soloPage).toEqual({ groupIds: [], reviews: [] });
+    expect(gone.customQuestions).toEqual({ productId, questions: [] });
+    expect(gone.customRollup).toEqual({ productId, questions: [] });
   });
 });

@@ -42,9 +42,12 @@ function invalidQuestion(issues: readonly QuestionIssue[]): ReviewError {
   return new ReviewError("invalid_command", { reason: "invalid_question", issues });
 }
 
-/** The enabled questions asked on `productId`, in display order. */
+/**
+ * The enabled questions asked on `productId`, in display order. None once the tenant is
+ * uninstalled or being redacted, so public reads stop with the shop.
+ */
 async function applicableQuestions(db: Db, tenantId: string, productId: string) {
-  return (await store.listCustomQuestions(db, tenantId)).filter((question) =>
+  return (await store.listActiveCustomQuestions(db, tenantId)).filter((question) =>
     isApplicable(question, productId),
   );
 }
@@ -130,6 +133,7 @@ export function createCustomQuestionService({
       requireEditor(actor);
       if (!isUuid(id)) throw new ReviewError("not_found");
       return withTenantTransaction(pool, tenantId, async (db) => {
+        await assertTenantActive(db, tenantId);
         await store.lockCustomQuestions(db, tenantId);
         if (!(await store.deleteCustomQuestion(db, tenantId, id))) {
           throw new ReviewError("not_found");

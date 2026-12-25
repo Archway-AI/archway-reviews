@@ -192,6 +192,7 @@ export async function readRollupWatermark(db: Query, tenantId: string): Promise<
   return rows[0]?.watermark ?? null;
 }
 
+/** Moves the watermark forward only, so a pass that read its clock earlier never moves it back. */
 export async function saveRollupWatermark(
   db: Query,
   tenantId: string,
@@ -199,7 +200,9 @@ export async function saveRollupWatermark(
 ): Promise<void> {
   await db.query(
     `insert into attribution_rollup_state (tenant_id, watermark_at) values ($1, $2)
-     on conflict (tenant_id) do update set watermark_at = excluded.watermark_at, updated_at = now()`,
+     on conflict (tenant_id) do update
+       set watermark_at = greatest(attribution_rollup_state.watermark_at, excluded.watermark_at),
+         updated_at = now()`,
     [tenantId, watermarkAt],
   );
 }

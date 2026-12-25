@@ -415,7 +415,9 @@ const FORM_SCRIPT = `(function () {
     (issues || []).forEach(function (issue) {
       var q = questions.filter(function (x) { return !x.hidden && x.dataset.key === issue.attributeKey; })[0];
       if (!q) return;
-      setAnswerError(q, ANSWER_ERRORS[issue.code] || ANSWER_ERRORS.other);
+      setAnswerError(q, Object.prototype.hasOwnProperty.call(ANSWER_ERRORS, issue.code)
+        ? ANSWER_ERRORS[issue.code]
+        : ANSWER_ERRORS.other);
       first = first || q;
     });
     return first;

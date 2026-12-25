@@ -130,6 +130,30 @@ export async function listCustomQuestions(db: Db, tenantId: string): Promise<Cus
   return rows.map(toQuestion);
 }
 
+/** Matches only while the tenant `$1` is installed and not being redacted. */
+const TENANT_ACTIVE = `exists (
+  select 1 from tenant t
+  where t.id = $1
+    and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
+)`;
+
+/**
+ * Every definition, in display order, or none once the tenant is uninstalled or being redacted.
+ * For public reads: the public key cache keeps an inactive shop's tenant id for up to a minute.
+ */
+export async function listActiveCustomQuestions(
+  db: Db,
+  tenantId: string,
+): Promise<CustomQuestion[]> {
+  const { rows } = await db.query<QuestionRow>(
+    `select ${COLUMNS} from custom_question_definition
+     where tenant_id = $1 and ${TENANT_ACTIVE}
+     order by sort_order, created_at, id`,
+    [tenantId],
+  );
+  return rows.map(toQuestion);
+}
+
 export async function findCustomQuestion(
   db: Db,
   tenantId: string,
@@ -261,7 +285,10 @@ export async function replaceQuestionAttributes(
   );
 }
 
-/** Published answers for one product under `keys`, grouped by stored value. */
+/**
+ * Published answers for one product under `keys`, grouped by stored value. None once the tenant
+ * is uninstalled or being redacted.
+ */
 export async function attributeValueCounts(
   db: Db,
   tenantId: string,
@@ -275,6 +302,7 @@ export async function attributeValueCounts(
      join review r on r.tenant_id = a.tenant_id and r.id = a.review_id
      where a.tenant_id = $1 and r.tenant_id = $1 and r.product_id = $2 and r.state = 'published'
        and a.attribute_key = any($3::text[])
+       and ${TENANT_ACTIVE}
      group by a.attribute_key, a.value_text, a.numeric_scale`,
     [tenantId, productId, keys],
   );

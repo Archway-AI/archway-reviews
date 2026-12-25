@@ -238,7 +238,9 @@ $do$;
 -- 16 CFR 465.5: a SKU-family or bundle page shows reviews of sibling products. Those rows now also
 -- carry the review's `incentive` object, so the application shows the same free-product label as
 -- on the product's own page. The return type changes, so the function is dropped and created
--- again with the 0026 body, volatility, settings and grants.
+-- again with the 0026 body, volatility, settings and grants. Like every other public read, it
+-- returns no review and no group unless the tenant is installed and not being redacted: the public
+-- key cache keeps an inactive shop's tenant id for up to 60 seconds.
 drop function public.fetch_shared_product_reviews(uuid, text, int, int);
 
 -- Published reviews of a product and of every product that feeds it, newest first, each once.
@@ -274,6 +276,7 @@ set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_active boolean;
 begin
   if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
     raise exception 'tenant_scope_mismatch' using errcode = '42501';
@@ -281,12 +284,20 @@ begin
   if v_prev_tenant = '' then
     perform set_config('app.tenant_id', p_tenant_id::text, true);
   end if;
+  select exists (
+    select 1 from public.tenant t
+    where t.id = p_tenant_id
+      and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
+  ) into v_active;
   return query
   with feeding_groups as materialized (
-    select f.tenant_id, f.group_id from public.product_feeding_groups(p_tenant_id, p_product_id) f
+    select f.tenant_id, f.group_id
+    from public.product_feeding_groups(p_tenant_id, p_product_id) f
+    where v_active
   ),
   sources as (
     select p_tenant_id as tenant_id, p_product_id as product_id
+    where v_active
     union
     select m.tenant_id, m.product_id
     from feeding_groups g
@@ -301,6 +312,7 @@ begin
     join public.review r
       on r.tenant_id = s.tenant_id and r.product_id = s.product_id
      and r.state = 'published' and r.subject_kind = 'product'
+    where v_active
     order by r.published_at desc nulls last, r.id desc
     limit p_limit offset p_offset
   )
@@ -412,13 +424,94 @@ begin
 end;
 $$;
 
--- 8. Grants ---------------------------------------------------------------------------------------
+-- 8. Product group rollup of an active tenant only ------------------------------------------------
+-- The same gap as 7, on the rating rollup a SKU-family or bundle page shows. The 0026 body summed
+-- the product's own rating summary and every feeding group's, whatever the tenant's state. It now
+-- returns no group, a zero histogram and zero counts unless the tenant is installed and not being
+-- redacted. Signature, return type, settings and grants are the same as in 0026.
+create or replace function public.fetch_product_group_rollup(p_tenant_id uuid, p_product_id text)
+returns table (
+  "groupIds" uuid[],
+  "groupKeys" text[],
+  histogram int[],
+  "verifiedCount" int,
+  "verifiedRatingSum" int,
+  "crossStore" boolean
+)
+language plpgsql
+volatile
+security invoker
+set search_path = pg_catalog, public, pg_temp
+set plan_cache_mode = force_generic_plan
+as $$
+declare
+  v_prev_tenant text := coalesce(current_setting('app.tenant_id', true), '');
+  v_active boolean;
+begin
+  if p_tenant_id is null or (v_prev_tenant <> '' and v_prev_tenant::uuid <> p_tenant_id) then
+    raise exception 'tenant_scope_mismatch' using errcode = '42501';
+  end if;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', p_tenant_id::text, true);
+  end if;
+  select exists (
+    select 1 from public.tenant t
+    where t.id = p_tenant_id
+      and t.uninstalled_at is null and t.redact_requested_at is null and t.redacted_at is null
+  ) into v_active;
+  return query
+  with feeding_groups as materialized (
+    select f.tenant_id, f.group_id
+    from public.product_feeding_groups(p_tenant_id, p_product_id) f
+    where v_active
+  ),
+  sources as (
+    select p_tenant_id as tenant_id, p_product_id as product_id
+    where v_active
+    union
+    select m.tenant_id, m.product_id
+    from feeding_groups g
+    join public.product_review_group_member m
+      on m.tenant_id = g.tenant_id and m.group_id = g.group_id
+  )
+  select
+    array(select f.group_id from feeding_groups f order by f.group_id),
+    coalesce(
+      (select array_agg(distinct g.group_key order by g.group_key)
+       from feeding_groups f
+       join public.product_review_group g on g.tenant_id = f.tenant_id and g.id = f.group_id),
+      '{}'
+    ),
+    array[
+      coalesce(sum(prs.histogram[1]), 0)::int,
+      coalesce(sum(prs.histogram[2]), 0)::int,
+      coalesce(sum(prs.histogram[3]), 0)::int,
+      coalesce(sum(prs.histogram[4]), 0)::int,
+      coalesce(sum(prs.histogram[5]), 0)::int
+    ],
+    coalesce(sum(prs.verified_count), 0)::int,
+    coalesce(sum(prs.verified_rating_sum), 0)::int,
+    coalesce(bool_or(prs.tenant_id <> p_tenant_id and prs.published_count > 0), false)
+  from sources s
+  left join public.product_rating_summary prs
+    on prs.tenant_id = s.tenant_id and prs.product_id = s.product_id;
+  if v_prev_tenant = '' then
+    perform set_config('app.tenant_id', '', true);
+  end if;
+end;
+$$;
+
+revoke all on function public.fetch_product_group_rollup(uuid, text) from public;
+
+-- 9. Grants ---------------------------------------------------------------------------------------
 do $$
 begin
   if exists (select 1 from pg_roles where rolname = 'reviews_app') then
     grant select, insert, update, delete on public.sampling_campaign, public.sampling_recipient
       to reviews_app;
-    grant execute on function public.fetch_shared_product_reviews(uuid, text, int, int)
+    grant execute on function
+      public.fetch_shared_product_reviews(uuid, text, int, int),
+      public.fetch_product_group_rollup(uuid, text)
       to reviews_app;
   end if;
 end;

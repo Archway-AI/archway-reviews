@@ -529,7 +529,8 @@ export function createReviewsAppHandler(
   });
   const publicQr = createPublicQrHandler({
     pool: deps.pool,
-    resolveActiveTenant: resolveCachedActiveTenant,
+    // Uncached, like collection: the key lookup is the redirect's only active-tenant gate.
+    resolveActiveTenant: (publicKey) => findActiveTenantByPublicKey(deps.pool, publicKey),
     ...readLimited,
   });
   const adminSampling = deps.sampling

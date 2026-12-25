@@ -84,6 +84,19 @@ describe("release candidate migrations and scale over PostgreSQL 18", () => {
     expect((await migrate(pool)).applied).toEqual([]);
   });
 
+  it("enables and forces row level security on every public table but the migration log and tenant", async () => {
+    const { rows } = await pool.query<{ name: string; enabled: boolean; forced: boolean }>(
+      `select c.relname as name, c.relrowsecurity as enabled, c.relforcerowsecurity as forced
+       from pg_class c
+       join pg_namespace n on n.oid = c.relnamespace
+       where n.nspname = 'public' and c.relkind in ('r', 'p')
+         and c.relname not in ('schema_migrations', 'tenant')
+       order by c.relname`,
+    );
+    expect(rows.length).toBeGreaterThan(50);
+    expect(rows.filter((row) => !row.enabled || !row.forced)).toEqual([]);
+  });
+
   it("lets reviews_app write and read through the app, and never truncate or create temp tables", async () => {
     const tenant = await createReviewCore({ pool, clock, keyring }).createTenant({
       host: "shopify",
