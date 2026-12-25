@@ -1468,6 +1468,7 @@ function setupStatus(ctx: Ctx): AdminSetupStatus {
       enabled: requestPolicy.enabled,
       senderAdapter: requestPolicy.senderAdapter,
       senderConfigured: requestPolicy.senderAdapter === SAMPLE_MAIL_PROVIDER,
+      senderAvailable: true,
       delayBasis: requestPolicy.delayBasis,
       delayDays: requestPolicy.delayDays,
     },

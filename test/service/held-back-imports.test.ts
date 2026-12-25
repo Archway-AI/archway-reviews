@@ -86,13 +86,13 @@ describe("a review that the old app held back", () => {
     );
 
   /** The same review in Okendo's own file, under the ID that its records use. */
-  const okendoFile = (tenantId: string, status: string) =>
+  const okendoFile = (tenantId: string, status: string, end = "") =>
     importer().importOkendoCsv(
       tenantId,
       [
         "reviewId,productId,name,title,body,rating,dateCreated,status",
         `rev_1,101,Maya,Leaks,${LEAKS},2,2024-03-05T10:00:00Z,${status}`,
-      ].join("\n"),
+      ].join("\n") + end,
     );
 
   /** What the store shows and what waits, for the one review of the tenant. */
@@ -490,6 +490,21 @@ describe("a review that the old app held back", () => {
 
     expect(result).toMatchObject({ updated: 1, rejected: 0 });
     expect(await review(tenantId)).toMatchObject({ state: "unpublished", live: null });
+  });
+
+  it("is marked by the file it came from once that file has an empty line at its end", async () => {
+    const { id: tenantId } = await w.tenant();
+    await okendoFile(tenantId, "rejected");
+    // What an import before the mark left behind.
+    await w.pool.query("update review set held_back_as = null where tenant_id = $1", [tenantId]);
+
+    await expect(okendoFile(tenantId, "rejected")).rejects.toThrow(
+      "import_batch_already_completed",
+    );
+    expect((await review(tenantId)).waiting).toMatchObject([{ heldBackAs: null }]);
+
+    await okendoFile(tenantId, "rejected", "\n\n");
+    expect((await review(tenantId)).waiting).toMatchObject([{ heldBackAs: "rejected" }]);
   });
 
   it("still waits for a person when the old app deleted it and brings it back", async () => {
