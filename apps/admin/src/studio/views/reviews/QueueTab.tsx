@@ -780,10 +780,10 @@ export function QueueTab() {
   };
 
   const shown = queue.status === "ready" ? queue.data.length : 0;
-  const waiting =
-    shown >= QUEUE_LIMIT && setup.status === "ready"
-      ? Math.max(shown, setup.data.counts.pendingModeration)
-      : shown;
+  const cut = shown >= QUEUE_LIMIT;
+  const counted = setup.status === "ready" ? setup.data.counts.pendingModeration : null;
+  const waiting = cut && counted !== null ? Math.max(shown, counted) : shown;
+  const hasMore = waiting > shown || (cut && counted === null);
   const conflictInDialog = conflict !== null && rejecting?.session === conflict.evidenceSession;
   const pending = [...pendingDecisions.values()];
   const busyIds = new Set(pending.map((decision) => canonicalId(decision.reviewId)));
@@ -796,11 +796,15 @@ export function QueueTab() {
       <SectionCard
         title="Review queue"
         description={
-          waiting > shown
+          hasMore
             ? `Star ratings stay hidden until you publish or reject a review. These are the first ${formatCount(shown)}. The rest follow as you decide.`
             : "Star ratings stay hidden until you publish or reject a review."
         }
-        badge={waiting > 0 ? <Badge tone="accent">{formatCount(waiting)} waiting</Badge> : null}
+        badge={
+          waiting > 0 ? (
+            <Badge tone="accent">{`${formatCount(waiting)}${cut && counted === null ? "+" : ""} waiting`}</Badge>
+          ) : null
+        }
       >
         {pinError || (conflictError && !conflictInDialog) ? (
           <div

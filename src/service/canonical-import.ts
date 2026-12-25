@@ -654,7 +654,21 @@ export function createCanonicalImportService(
 
         // Existing review found: enforce monotonic `source_updated_at` watermark guard.
         const incomingMicros = item.sourceUpdatedAt?.epochMicros ?? null;
+        const keepMark = async () => {
+          const mark = item.isDeleted ? "hidden" : item.heldBackAs;
+          const offline = existing.state !== "published" && existing.state !== "erased";
+          if (mark === null || existing.heldBackAs !== null || !offline) return;
+          if (!dryRun) await holdBack(db, tenantId, existing.id, mark);
+          existing.heldBackAs = mark;
+        };
         if (!shouldApplyCanonicalUpdate(existing, incomingMicros)) {
+          // Older than a change here, but newer than what the source said last. The review stays as
+          // it is, and still the source held it back.
+          const isNews =
+            incomingMicros !== null &&
+            (existing.sourceUpdatedAtMicros === null ||
+              incomingMicros > existing.sourceUpdatedAtMicros);
+          if (isNews) await keepMark();
           skippedStale += 1;
           continue;
         }
@@ -662,21 +676,27 @@ export function createCanonicalImportService(
         // A person's decision here outweighs what the source says. What a person took offline stays
         // so, even if the source deletes it and brings it back. The mark is for an undo here.
         if (existing.decidedHere && existing.state !== "published") {
-          const mark = item.isDeleted ? "hidden" : item.heldBackAs;
-          if (mark !== null && existing.heldBackAs === null) {
-            if (!dryRun) await holdBack(db, tenantId, existing.id, mark);
-            existing.heldBackAs = mark;
-          }
+          await keepMark();
           skippedDecided += 1;
           continue;
         }
         // To what a person published, only a deletion there applies. And a record without a status
-        // does not say that the source released a review it had held back.
-        const keepsState =
+        // does not say that the source released a review it had held back. If the source had deleted
+        // that review, it returns to the queue.
+        const staysHeld =
+          !existing.decidedHere &&
           !item.isDeleted &&
-          (existing.decidedHere || (!item.hasStatus && existing.heldBackAs !== null));
-        const goesLive = item.targetState === "published" && !keepsState;
-        const nextState = keepsState ? existing.state : item.targetState;
+          !item.hasStatus &&
+          existing.heldBackAs !== null;
+        const returnsToQueue = staysHeld && existing.state === "unpublished";
+        const keepsState =
+          !item.isDeleted && (existing.decidedHere || staysHeld) && !returnsToQueue;
+        const goesLive = item.targetState === "published" && !keepsState && !returnsToQueue;
+        const nextState = returnsToQueue
+          ? "pending"
+          : keepsState
+            ? existing.state
+            : item.targetState;
 
         const prevPublished = existing.state === "published";
         const prevRating = existing.publishedRating;
@@ -700,13 +720,14 @@ export function createCanonicalImportService(
         // Revisions never change, so a review that goes back to waiting gets a new one.
         const newRevision =
           contentChanged ||
-          (waits && !keepsState && existing.state !== "pending" && item.content !== null);
+          (nextState === "pending" && existing.state !== "pending" && item.content !== null);
         // A changed text is new to the person who decided, so it waits beside the published one.
         const textWaits = !goesLive && !item.isDeleted;
         const nextRevision = existing.currentRevision + (newRevision ? 1 : 0);
         const nextPublished = nextState === "published";
         const nextAwaiting = textWaits && (newRevision || existing.awaiting);
-        const nextHeldBackAs = nextAwaiting ? (item.heldBackAs ?? existing.heldBackAs) : null;
+        const keepsMark = nextAwaiting || item.isDeleted;
+        const nextHeldBackAs = keepsMark ? (item.heldBackAs ?? existing.heldBackAs) : null;
         const effectiveRating = item.content?.rating ?? existing.latestRating;
         const nextPublishedRevision = goesLive ? nextRevision : existing.publishedRevision;
         const nextPublishedRating = goesLive

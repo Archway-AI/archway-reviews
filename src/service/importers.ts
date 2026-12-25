@@ -623,6 +623,15 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           existingByKey.set(item.importKey, newMatch);
         }
 
+        // Before the store's rating count, in the order in which a decision locks the two.
+        if (merges.length > 0) {
+          await db.query(
+            `select 1 from review where tenant_id = $1 and id = any($2::uuid[])
+             order by id for update`,
+            [tenantId, merges.map(({ matched }) => matched.id)],
+          );
+        }
+
         if (newPlans.length > 0) {
           const policy = newPlans.some((p) => p.state !== "published")
             ? await activePolicy(db, tenantId)

@@ -87,6 +87,20 @@ describe("a queue with more reviews than the API sends", () => {
     const hint = "These are the first 200. The rest follow as you decide.";
     expect(view.container.textContent?.includes(hint)).toBe(more);
   });
+
+  it.each([
+    ["is loading", () => new Promise<never>(() => {})],
+    ["failed", () => Promise.reject(new Error("offline"))],
+  ])("does not call 200 the whole number while the count %s", async (_, getSetupStatus) => {
+    const [a] = await twoItems();
+    const items = Array.from({ length: 200 }, (_, i) => ({
+      ...a,
+      review: { ...a.review, id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}` },
+    }));
+    const { view } = await mountQueue(items, { getSetupStatus });
+    expect(view.container.textContent).toContain("200+ waiting");
+    expect(view.container.textContent).toContain("These are the first 200.");
+  });
 });
 
 const NOTE = "The same text was posted on several other products.";

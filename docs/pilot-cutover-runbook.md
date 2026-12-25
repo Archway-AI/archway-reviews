@@ -106,15 +106,17 @@ The constraint `review_held_back_stays_offline` refuses to publish a review that
 So a previous-release process that runs anyway, also after a rollback, cannot put one on a store.
 It does this instead:
 
-- Its deadline job stops at the first such review. Reviews of that shop that are due after it wait
-  until this release runs again. The other shops are not affected.
-- A person who publishes such a review gets an error. So does an import that names one as approved.
+- Its deadline job stops at the first such review. A review that 0035 moved is often the oldest of
+  its shop, so nothing of that shop is published until this release runs again. The other shops are not affected.
+- A person who publishes such a review gets an error. An import that names one as approved fails as
+  a whole.
 - Its canonical import stores a rejected review where no list shows it. After a rollback, run the
   statements of 0035 again as the owner, in one transaction, once this release is back. They are
   safe to run again.
 
 A CSV file that was imported before 0035 left no trace of the status in the old app. Its reviews
-that still wait are published at the deadline. Import the same file again to mark them.
+that still wait are published at the deadline. To mark them, export the reviews from the old app
+again and import the new file. The file that was imported before is refused.
 
 **Stop the previous release before 0027. Do not roll across it.** A previous-release process
 ignores `leased_until`. Its eraser can finalize an erasure while this release sends a delivery

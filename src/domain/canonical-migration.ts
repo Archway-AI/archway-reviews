@@ -660,8 +660,7 @@ export function parseCanonicalReviewInput(
   let content: ReviewContent | null = null;
   let bodySha256: string | null = null;
   const hasSparseDeletedContent =
-    record.is_deleted &&
-    (record.rating === null || record.body === null || record.body.trim() === "");
+    isDeleted && (record.rating === null || record.body === null || record.body.trim() === "");
 
   if (hasSparseDeletedContent) {
     if (

@@ -85,6 +85,16 @@ describe("a review that the old app held back", () => {
       ].join("\n"),
     );
 
+  /** The same review in Okendo's own file, under the ID that its records use. */
+  const okendoFile = (tenantId: string, status: string) =>
+    importer().importOkendoCsv(
+      tenantId,
+      [
+        "reviewId,productId,name,title,body,rating,dateCreated,status",
+        `rev_1,101,Maya,Leaks,${LEAKS},2,2024-03-05T10:00:00Z,${status}`,
+      ].join("\n"),
+    );
+
   /** What the store shows and what waits, for the one review of the tenant. */
   const review = async (tenantId: string) => {
     const { rows } = await w.pool.query<{ id: string; state: string; live: string | null }>(
@@ -410,6 +420,50 @@ describe("a review that the old app held back", () => {
     expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS, waiting: [] });
   });
 
+  it("lets a file wait for a decision without holding the store's rating count", async () => {
+    const { id: tenantId } = await w.tenant();
+    const row = (body: string, status: string) =>
+      `Leaks,${body},2,2024-03-05 10:00:00 UTC,Maya,maya@example.com,101,${status}`;
+    const send = (...rows: string[]) =>
+      importer().importJudgemeCsv(
+        tenantId,
+        [
+          "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,curated",
+          ...rows,
+        ].join("\n"),
+      );
+    await send(row("Pours well.", "ok"), row(LEAKS, "pending"));
+    const waiting = (await w.core.moderationQueue(tenantId))[0]!.review.id;
+
+    const person = await w.pool.connect();
+    let imported: ReturnType<typeof send>;
+    try {
+      await person.query("begin");
+      const { rows } = await person.query(
+        "select pg_backend_pid() as pid from review where id = $1 for update",
+        [waiting],
+      );
+      imported = send(row("Heats fast.", "ok"), row(LEAKS, "spam"));
+      await vi.waitFor(async () => {
+        const { rowCount } = await w.pool.query(
+          "select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid))",
+          [rows[0].pid],
+        );
+        expect(rowCount).toBe(1);
+      });
+      // A decision counts the rating next. If the import held that row, each would wait for the other.
+      const count = await person.query(
+        "select 1 from store_rating_summary where tenant_id = $1 for update nowait",
+        [tenantId],
+      );
+      expect(count.rowCount).toBe(1);
+      await person.query("commit");
+    } finally {
+      person.release(true);
+    }
+    expect(await imported).toMatchObject({ counts: { created: 1, merged: 1 } });
+  });
+
   it.each([
     ["the deletion flag", { is_deleted: true }],
     ["the status removed", { status: "removed" }],
@@ -421,5 +475,111 @@ describe("a review that the old app held back", () => {
     await source(tenantId, gone);
 
     expect(await review(tenantId)).toMatchObject({ state: "unpublished", live: null, waiting: [] });
+  });
+
+  it("goes offline on the status removed even if the record has no text any more", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, {});
+
+    const result = await source(tenantId, {
+      status: "removed",
+      title: null,
+      body: "",
+      rating: null,
+    });
+
+    expect(result).toMatchObject({ updated: 1, rejected: 0 });
+    expect(await review(tenantId)).toMatchObject({ state: "unpublished", live: null });
+  });
+
+  it("still waits for a person when the old app deleted it and brings it back", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "spam" });
+    await source(tenantId, { is_deleted: true });
+    expect(await review(tenantId)).toMatchObject({ state: "unpublished", waiting: [] });
+
+    await source(tenantId, { status: null });
+
+    expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+    const held = await review(tenantId);
+    expect(held).toMatchObject({
+      state: "pending",
+      waiting: [{ body: LEAKS, heldBackAs: "hidden" }],
+    });
+    await decide(tenantId, held.id, { action: "publish" });
+    expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS });
+  });
+
+  it("goes live when the old app deleted it and brings it back as approved", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "spam" });
+    await source(tenantId, { is_deleted: true });
+    await source(tenantId, { status: "approved" });
+
+    expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS, waiting: [] });
+  });
+
+  describe("by a record that is older than the last change here", () => {
+    /** The old app marks it as spam, then something happens here, then the record arrives. */
+    const lateSpam = async (tenantId: string, change: () => Promise<unknown>) => {
+      w.clock.advance(DAY);
+      const spam = record({ status: "spam", source_updated_at: w.clock.now().toISOString() });
+      w.clock.advance(DAY);
+      await change();
+      expect(await send(tenantId, [spam])).toMatchObject({ skippedStale: 1, updated: 0 });
+    };
+
+    it("waits for a person after a rejection here was undone", async () => {
+      const { id: tenantId } = await w.tenant();
+      await source(tenantId, { status: "pending" });
+      await lateSpam(tenantId, async () => {
+        const { id } = await review(tenantId);
+        const rejected = await decide(tenantId, id, reject);
+        await decide(tenantId, id, { action: "revert", decisionId: rejected.id });
+      });
+
+      expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+      expect(await review(tenantId)).toMatchObject({ waiting: [{ heldBackAs: "hidden" }] });
+    });
+
+    it("waits for a person after a file had brought it in", async () => {
+      const { id: tenantId } = await w.tenant();
+      await lateSpam(tenantId, () => okendoFile(tenantId, "pending"));
+
+      expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+      expect(await review(tenantId)).toMatchObject({ waiting: [{ heldBackAs: "hidden" }] });
+    });
+
+    it("waits for a person after the customer edited it here", async () => {
+      const { id: tenantId } = await w.tenant();
+      await source(tenantId, { status: "pending" });
+      await lateSpam(tenantId, async () =>
+        w.core.submitRevision(tenantId, (await review(tenantId)).id, { body: RATTLES, rating: 2 }),
+      );
+
+      expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+      expect(await review(tenantId)).toMatchObject({
+        waiting: [{ body: RATTLES, heldBackAs: "hidden" }],
+      });
+    });
+
+    it("stays on the store when a person published it", async () => {
+      const { id: tenantId } = await w.tenant();
+      await source(tenantId, { status: "pending" });
+      await lateSpam(tenantId, async () =>
+        decide(tenantId, (await review(tenantId)).id, { action: "publish" }),
+      );
+
+      expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS });
+    });
+
+    it("is not held back by a record the old app has since corrected", async () => {
+      const { id: tenantId } = await w.tenant();
+      const spam = record({ status: "spam" });
+      await source(tenantId, { status: "pending" });
+      await send(tenantId, [spam]);
+
+      expect(await review(tenantId)).toMatchObject({ waiting: [{ heldBackAs: null }] });
+    });
   });
 });
