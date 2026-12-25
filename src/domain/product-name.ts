@@ -6,7 +6,8 @@ export function cleanProductName(raw: string | null | undefined): string | null 
   const text = (raw ?? "").replace(/[\p{Cc}\s]+/gu, " ").trim();
   // Cut by code points, as the database counts them, so no character is split.
   const name = [...text].slice(0, MAX_PRODUCT_NAME_CHARS).join("").trim();
-  return name === "" ? null : name;
+  // Characters that only steer the text, such as a zero width space, show nothing on their own.
+  return name.replace(/[\p{Cf}\s]/gu, "") === "" ? null : name;
 }
 
 /** A product's name as one imported record gave it. */

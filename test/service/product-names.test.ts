@@ -23,6 +23,7 @@ interface Given {
   readonly product: string;
   readonly name?: string | null;
   readonly day?: number;
+  readonly year?: number;
   readonly status?: "approved" | "rejected";
 }
 
@@ -31,7 +32,7 @@ const record = (given: Given): CanonicalReviewRecord => ({
   entity_type: "review",
   source_system: "okendo",
   external_id: given.id,
-  source_updated_at: `2026-10-${String(given.day ?? 1).padStart(2, "0")}T12:00:00Z`,
+  source_updated_at: `${given.year ?? 2026}-10-${String(given.day ?? 1).padStart(2, "0")}T12:00:00Z`,
   source_created_at: "2026-09-01T12:00:00Z",
   is_deleted: false,
   product_external_id: given.product,
@@ -209,6 +210,23 @@ describe("product names", () => {
 
     await send(id, [{ id: "n-6", product: "93001", name: "😀".repeat(250), day: 10 }]);
     expect(await name()).toBe("😀".repeat(200));
+  });
+
+  it("lets a later import replace a name that came with a date in the future", async () => {
+    const { id } = await w.tenant();
+    await send(id, [{ id: "r1", product: "101", name: "Wrong year", year: 2099 }]);
+    expect(await products(id)).toMatchObject([{ productId: "101", name: "Wrong year" }]);
+
+    await send(id, [{ id: "r2", product: "101", name: "Mug", year: 2098 }]);
+
+    expect(await products(id)).toMatchObject([{ productId: "101", name: "Mug" }]);
+  });
+
+  it("takes a name that shows nothing as no name", async () => {
+    const { id } = await w.tenant();
+    await send(id, [{ id: "r1", product: "101", name: "\u200b \u200f\u2060" }]);
+
+    expect(await products(id)).toMatchObject([{ productId: "101", name: null }]);
   });
 
   it("takes names from the Okendo file, the newest row's for each product", async () => {
