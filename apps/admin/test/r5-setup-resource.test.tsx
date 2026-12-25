@@ -208,7 +208,10 @@ describe("Finding 12: one setup resource for the whole Studio", () => {
     click(byText(container, "button", "Try again"));
     await settle();
 
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const setupReads = fetchImpl.mock.calls.filter(([url]) =>
+      String(url).endsWith("/v1/admin/setup"),
+    );
+    expect(setupReads).toHaveLength(2);
     expect(probe.tenant).toBe("verified");
     expect(probe.action?.blocked).toBe(false);
     expect(menu()).toContain("Finish setup");

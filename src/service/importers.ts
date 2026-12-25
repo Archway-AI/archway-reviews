@@ -44,7 +44,7 @@ import {
 import type { Keyring } from "../domain/keyring.ts";
 import { newestProductNames, type NamedProduct } from "../domain/product-name.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
-import { publicationTransition, type PublicationState } from "../domain/publication.ts";
+import { heldBackAs, publicationTransition, type PublicationState } from "../domain/publication.ts";
 import {
   runScreening,
   screeningTransition,
@@ -71,7 +71,7 @@ const IMPORT_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const VERIFY_ORDER_CONCURRENCY = 16;
 const MAX_IMPORT_REPORT_DETAILS = 500;
 
-const CSV_IMPORT_FORMATS = {
+export const CSV_IMPORT_FORMATS = {
   judgeme_csv: {
     source: "import_judgeme",
     hashScope: "judgeme",
@@ -168,6 +168,7 @@ export interface CsvStreamImportInput {
   readonly legacyFileHashes?: readonly string[];
   /** Records parsed per batch, 1 to 500. Only one batch of records is held at a time. */
   readonly batchSize?: number;
+  readonly part?: ImportPart | undefined;
 }
 
 export interface ImportReport {
@@ -183,11 +184,50 @@ export interface ImportReport {
     readonly tombstoneSkipped: number;
     readonly unmapped: number;
     readonly conflicts: number;
+    /**
+     * Usable picture links in the file. This run copies none, `ImportPictures` does that after it.
+     * Absent in older batches.
+     */
+    readonly mediaNotImported?: number;
   };
   readonly unmapped: readonly { readonly rowIndex: number; readonly reason: string }[];
   readonly conflicts: readonly { readonly rowIndex: number; readonly reason: string }[];
   readonly rejectedMediaUrls: readonly string[];
 }
+
+export interface ImportPicturesReport {
+  /** The row to go on from, or null once every row was looked at. */
+  readonly next: number | null;
+  readonly added: number;
+  /** The other app's server answered, and said no. */
+  readonly refused: number;
+  /** Gone, broken, too large, or more than a review holds. */
+  readonly failed: number;
+}
+
+/** Where one request belongs in a longer file. Counted in records below the header. */
+export interface ImportPart {
+  readonly offset: number;
+  readonly rows: number;
+  /** Records in the whole file. */
+  readonly of: number;
+}
+
+/** One import a person ran, as kept in `import_batch`. Counts exist only once it completed. */
+export interface ImportHistoryEntry {
+  readonly batchId: string;
+  readonly source: Exclude<ImportSource, "shop_app">;
+  readonly status: "running" | "failed" | "completed";
+  readonly counts: ImportReport["counts"] | null;
+  /** Absent for a file that came in one piece. */
+  readonly part?: ImportPart | null;
+  readonly startedAt: Date;
+  readonly finishedAt: Date | null;
+}
+
+const IMPORT_HISTORY_LIMIT = 50;
+/** A run this old lost its server, so the same file may be tried again. */
+const IMPORT_ABANDONED_MS = 15 * 60_000;
 
 export interface ImportServiceDeps {
   readonly pool: pg.Pool;
@@ -211,6 +251,8 @@ export interface ImportServiceDeps {
 }
 
 export interface ImportService {
+  /** The newest imports of this store. Leaves out the Shop app sync, which nobody starts by hand. */
+  listImports(tenantId: string): Promise<readonly ImportHistoryEntry[]>;
   importJudgemeCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importOkendoCsv(tenantId: string, csvText: string): Promise<ImportReport>;
   importTrustpilotCsv(tenantId: string, csvText: string): Promise<ImportReport>;
@@ -261,6 +303,21 @@ function productHashKey(productId: string | null, hash: string): string {
   return `${productId === null ? "\x01null" : `\x02${productId}`}\0${hash}`;
 }
 
+/** What tells one imported review from another. `index` stands in for a writer without a name. */
+export function importKeyInput(
+  row: Pick<NormalizedImportRow, "authorEmail" | "authorName" | "submittedAt">,
+  productId: string | null,
+  body: string,
+  index: number,
+) {
+  return {
+    emailOrName: row.authorEmail?.trim() || row.authorName?.trim() || `anon-${index}`,
+    productMatchKey: productId ?? "store",
+    submittedAt: row.submittedAt,
+    body,
+  };
+}
+
 interface PreparedRow {
   readonly row: NormalizedImportRow;
   readonly parsedContent: ReviewContent;
@@ -305,19 +362,34 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       readonly legacyFileHashes?: readonly string[];
       readonly chunks: ImportRowChunkStream;
       readonly existingRefMode?: ExistingRefMode;
+      readonly part?: ImportPart | undefined;
     },
   ): Promise<ImportReport> {
     const now = clock.now();
+    const part = input.part ? { part: input.part } : {};
+    const firstRow = input.part?.offset ?? 0;
     const existingRefMode = input.existingRefMode ?? "remoderate";
 
     const batchId = await withTenantTransaction(pool, tenantId, async (db) => {
       await assertTenantActive(db, tenantId);
+      await db.query(`select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))`, [
+        tenantId,
+      ]);
+      const fileHashes = [input.fileHash, ...(input.legacyFileHashes ?? [])];
+      // An import that read no reviews is not done, and neither is one whose server went away.
+      await db.query(
+        `update import_batch set status = 'failed'
+         where tenant_id = $1 and file_hash = any($2::text[])
+           and ((status = 'completed' and counts->>'total' = '0')
+             or (status = 'running' and created_at < $3))`,
+        [tenantId, fileHashes, new Date(now.getTime() - IMPORT_ABANDONED_MS)],
+      );
       const existingBatch = await db.query<{ status: string }>(
         `select status from import_batch
          where tenant_id = $1 and file_hash = any($2::text[])
            and status in ('completed', 'running')
          limit 1`,
-        [tenantId, [input.fileHash, ...(input.legacyFileHashes ?? [])]],
+        [tenantId, fileHashes],
       );
       if (existingBatch.rows[0]) {
         throw new ReviewError("command_conflict", {
@@ -326,10 +398,10 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       }
 
       const batchInsert = await db.query<{ id: string }>(
-        `insert into import_batch (tenant_id, source, file_hash, status, created_at)
-         values ($1, $2, $3, 'running', $4)
+        `insert into import_batch (tenant_id, source, file_hash, status, counts, created_at)
+         values ($1, $2, $3, 'running', $4::jsonb, $5)
          returning id`,
-        [tenantId, input.source, input.fileHash, now],
+        [tenantId, input.source, input.fileHash, JSON.stringify(part), now],
       );
       return requiredRow(batchInsert.rows).id;
     });
@@ -341,6 +413,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
     let remoderationOpened = 0;
     let tombstoneSkipped = 0;
     let unmappedCount = 0;
+    let mediaNotImported = 0;
     const unmapped: { rowIndex: number; reason: string }[] = [];
     const conflicts: { rowIndex: number; reason: string }[] = [];
     const rejectedMediaUrls: string[] = [];
@@ -361,7 +434,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
       const refMap = new Map<string, { source: string; sourceId: string }>();
 
       for (const sliceRow of slice) {
-        const i = total++;
+        const i = firstRow + total++;
         if (i % IMPORT_ROWS_PER_TICK === 0) await setImmediate();
         const parsedContent = parseReviewContent({
           title: sliceRow.title,
@@ -382,7 +455,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
 
         for (const mediaUrl of row.imageUrls) {
           const check = validateHttpsMediaUrl(mediaUrl);
-          if (!check.ok && rejectedMediaUrls.length < MAX_IMPORT_REPORT_DETAILS) {
+          if (check.ok) mediaNotImported++;
+          else if (rejectedMediaUrls.length < MAX_IMPORT_REPORT_DETAILS) {
             rejectedMediaUrls.push(mediaUrl);
           }
         }
@@ -403,20 +477,20 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           }
         }
 
-        const actorSeed = row.authorEmail?.trim() || row.authorName?.trim() || `anon-${i}`;
-        const productMatchKey = resolvedProductId ?? "store";
         const bodySha256 = bodyHash(parsedContent.value.body);
-        const keyInput = {
-          emailOrName: actorSeed,
-          productMatchKey,
-          submittedAt: row.submittedAt,
-          body: parsedContent.value.body,
-        };
+        const keyInput = importKeyInput(row, resolvedProductId, parsedContent.value.body, i);
         const { importKey } = deriveImportKey(keyring, tenantId, keyInput, { bodySha256 });
-        const keyCandidates = productMatchKeys(row.source, productMatchKey).flatMap((key) =>
-          importKeyWindow(keyring, tenantId, { ...keyInput, productMatchKey: key }, retainedKeys, {
-            bodySha256,
-          }),
+        const keyCandidates = productMatchKeys(row.source, keyInput.productMatchKey).flatMap(
+          (key) =>
+            importKeyWindow(
+              keyring,
+              tenantId,
+              { ...keyInput, productMatchKey: key },
+              retainedKeys,
+              {
+                bodySha256,
+              },
+            ),
         );
         for (const key of keyCandidates) candidateKeySet.add(key);
         if (row.sourceId) {
@@ -635,7 +709,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                author_display_name, author_email_hmac, author_email_key_id, order_id, line_item_id,
                language, source, collection_method, app_verification_status, verification_method,
                verified_at, incentive, affiliation, state, current_revision, published_revision,
-               published_rating, submitted_at, published_at, import_key, created_at, updated_at
+               published_rating, submitted_at, published_at, import_key, created_at, updated_at,
+               held_back_as
              )
              select
                u.id, $1::uuid, u.subject_kind::subject_kind, u.product_id, null, null,
@@ -644,7 +719,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                u.verification_status::verification_status, u.verification_method::verification_method,
                u.verified_at, '{"kind": "none", "disclosed": false}'::jsonb, 'none'::affiliation_kind,
                u.state::publication_state, 1, u.published_revision, u.published_rating,
-               u.submitted_at, u.published_at, u.import_key, u.submitted_at, $2::timestamptz
+               u.submitted_at, u.published_at, u.import_key, u.submitted_at, $2::timestamptz,
+               u.held_back_as
              from unnest(
                $3::uuid[],
                $4::text[],
@@ -662,12 +738,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
                $16::timestamptz[],
                $17::timestamptz[],
                $18::text[],
-               $19::text[]
+               $19::text[],
+               $20::text[]
              ) as u(
                id, subject_kind, product_id, author_display_name, author_email_hmac,
                author_email_key_id, source, verification_status, verification_method, verified_at,
                state, published_revision, published_rating, submitted_at, published_at, import_key,
-               order_id
+               order_id, held_back_as
              )`,
             [
               tenantId,
@@ -689,6 +766,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               newPlans.map((p) => p.publishedAt),
               newPlans.map((p) => p.prep.importKey),
               newPlans.map((p) => p.prep.row.orderId ?? null),
+              newPlans.map((p) => heldBackAs(p.prep.row.sourceStatus)),
             ],
           );
 
@@ -704,7 +782,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               newPlans.map((p) => p.prep.parsedContent.body),
               newPlans.map((p) => p.prep.parsedContent.rating),
               newPlans.map((p) => p.prep.bodySha256),
-              newPlans.map((p) => p.submittedAt),
+              // The deadline counts from here. A waiting review starts to wait with the import.
+              newPlans.map((p) => (p.state === "pending" ? now : p.submittedAt)),
             ],
           );
 
@@ -960,6 +1039,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         tombstoneSkipped,
         unmapped: unmappedCount,
         conflicts: conflicts.length,
+        mediaNotImported,
       };
 
       await withTenantTransaction(pool, tenantId, async (db) => {
@@ -967,7 +1047,13 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           `update import_batch
            set status = 'completed', counts = $2::jsonb, unmapped = $3::jsonb, finished_at = $4
            where tenant_id = $1 and id = $5`,
-          [tenantId, JSON.stringify(counts), JSON.stringify(unmapped), clock.now(), batchId],
+          [
+            tenantId,
+            JSON.stringify({ ...counts, ...part }),
+            JSON.stringify(unmapped),
+            clock.now(),
+            batchId,
+          ],
         );
       });
 
@@ -1006,6 +1092,21 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
   }
 
   return {
+    listImports: (tenantId) =>
+      withTenantTransaction(pool, tenantId, async (db) => {
+        const { rows } = await db.query<ImportHistoryEntry>(
+          `select id as "batchId", source, status::text as status,
+                  case when status = 'completed' then counts - 'part' end as counts,
+                  counts->'part' as part,
+                  created_at as "startedAt", finished_at as "finishedAt"
+           from import_batch
+           where tenant_id = $1 and source <> 'shop_app'
+           order by created_at desc, id
+           limit $2`,
+          [tenantId, IMPORT_HISTORY_LIMIT],
+        );
+        return rows;
+      }),
     importJudgemeCsv: (tenantId, csvText) =>
       importWholeCsv(tenantId, "judgeme_csv", csvText, [parseJudgemeCsv(csvText)]),
     importOkendoCsv: (tenantId, csvText) =>
@@ -1061,6 +1162,7 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           IMPORT_STREAM_CHUNK_BYTES,
           (row) => row.body.length + (row.title?.length ?? 0) + (row.replyBody?.length ?? 0) + 256,
         ),
+        part: input.part,
       });
     },
     importNormalizedRows: (tenantId, input) =>

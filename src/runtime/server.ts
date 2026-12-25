@@ -69,6 +69,8 @@ import {
   createResendMailProvider,
   createSesMailProvider,
 } from "../service/mail-providers.ts";
+import { createRemoteMediaImporter } from "../service/catalog-and-media-import.ts";
+import { createImportPictures, PICTURE_FETCH_TIMEOUT_MS } from "../service/import-pictures.ts";
 import { createImportService, type ImportServiceDeps } from "../service/importers.ts";
 import {
   createIncentiveService,
@@ -103,6 +105,7 @@ import {
 import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
+import { createAnalyticsService } from "../service/analytics.ts";
 import { createSetupStatusService } from "../service/setup-status.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import {
@@ -191,6 +194,7 @@ function isLargeBodyRoute(pathname: string): boolean {
   return (
     normalizedPath === "/v1/mcp" ||
     normalizedPath === "/v1/admin/imports" ||
+    normalizedPath === "/v1/admin/imports/pictures" ||
     normalizedPath === "/v1/import/canonical-ndjson"
   );
 }
@@ -1244,11 +1248,20 @@ export function composeReviewsApp(
       }
     },
   });
-  const importer = createImportService({
-    ...services,
+  const importMatching: Pick<ImportServiceDeps, "retainedKeyIds" | "resolveProductId"> = {
     retainedKeyIds: () => keyring.keyIds(),
     resolveProductId:
       adapters.resolveProductId ?? (({ productId, handle, sku }) => productId ?? handle ?? sku),
+  };
+  const importer = createImportService({ ...services, ...importMatching });
+  const importPictures = createImportPictures({
+    ...services,
+    ...importMatching,
+    media: createRemoteMediaImporter({
+      putMediaBlob: storage.putMediaBlob,
+      timeoutMs: PICTURE_FETCH_TIMEOUT_MS,
+    }),
+    deleteMediaBlob: storage.deleteMediaBlob,
   });
   const canonicalImporter = createCanonicalImportService({ ...common });
   const shopAppSync =
@@ -1438,6 +1451,7 @@ export function composeReviewsApp(
   });
   const productGroups = createProductGroupService({ pool, clock });
   const syndicationFeed = createSyndicationFeedService({ pool, clock, getEntitlements });
+  const analytics = createAnalyticsService({ pool, clock });
   const setupStatus = createSetupStatusService({
     pool,
     ...(effectiveMailProvider
@@ -1495,10 +1509,12 @@ export function composeReviewsApp(
     feed,
     replies,
     importer,
+    importPictures,
     canonicalImporter,
     productGroups,
     syndicationFeed,
     setupStatus,
+    analytics,
     qaAndAi,
     incentives,
     outboundWebhooks,

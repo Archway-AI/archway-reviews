@@ -64,10 +64,16 @@ import {
   SYNDICATION_CHANNELS,
 } from "../../../src/domain/billing.ts";
 import { RULE_NAMES } from "../../../src/domain/actor.ts";
+import {
+  ANALYTICS_RANGES,
+  type AnalyticsRange,
+  type ReviewAnalytics,
+} from "../../../src/domain/analytics.ts";
 import type { ImportSource } from "../../../src/domain/import-key.ts";
 import type { OutboundWebhookTopic } from "../../../src/domain/outbound-webhooks.ts";
 import {
   DECIDED_STATES,
+  HELD_BACK_AS,
   PUBLICATION_STATES,
   type DecidedState,
 } from "../../../src/domain/publication.ts";
@@ -82,7 +88,12 @@ import {
   isCheckoutCroConfig,
   isCheckoutExperimentList,
 } from "../../../src/domain/checkout-cro-spec.ts";
-import type { ImportReport } from "../../../src/service/importers.ts";
+import type {
+  ImportHistoryEntry,
+  ImportPart,
+  ImportPicturesReport,
+  ImportReport,
+} from "../../../src/service/importers.ts";
 import type {
   ReviewsConfigApplyReceipt,
   ReviewsConfigExportResult,
@@ -462,6 +473,7 @@ export interface ReviewsAdminClient {
   ): Promise<AdminReviewAffiliationResult>;
   getIntegrityReport(options?: AdminIntegrityWindow): Promise<AdminIntegrityReport>;
   getSetupStatus(): Promise<AdminSetupStatus>;
+  getAnalytics(range: AnalyticsRange): Promise<ReviewAnalytics>;
   issueIncentive(reviewId: string): Promise<AdminIncentiveIssueResult>;
   listWebhookDeliveries(options?: {
     readonly endpointId?: string;
@@ -603,7 +615,15 @@ export interface ReviewsAdminClient {
   runImport(input: {
     readonly format: AdminImportFormat;
     readonly payload: string;
+    readonly part?: ImportPart;
   }): Promise<ImportReport>;
+  /** Copies the pictures of reviews that `runImport` brought in. Goes on at `next`. */
+  copyImportPictures(input: {
+    readonly format: AdminImportFormat;
+    readonly payload: string;
+    readonly from: number;
+  }): Promise<ImportPicturesReport>;
+  listImports(): Promise<readonly ImportHistoryEntry[]>;
   listProductGroups(): Promise<readonly ProductGroup[]>;
   upsertProductGroup(input: UpsertProductGroupInput): Promise<ProductGroup>;
   rotateFeedToken(channel: SyndicationChannel): Promise<FeedTokenRotation>;
@@ -831,6 +851,7 @@ const isModerationItem = shape<ModerationItem>({
       flags: arrayOf(isFlag),
     }),
     media: optional(arrayOf(isMedia)),
+    heldBackAs: optional(oneOf(...HELD_BACK_AS)),
   }),
   published: nullable(
     shape<NonNullable<ModerationItem["published"]>>({
@@ -1276,6 +1297,45 @@ const isConfigPlan = shape<AdminConfigDiffPlan>({
   specified_sections: arrayOf(isConfigSection),
 });
 const nullableNumber = nullable(isNumber);
+const nullableCount = nullable(isCount);
+const isAnalytics = shape<ReviewAnalytics>({
+  range: oneOf(...ANALYTICS_RANGES),
+  sinceAt: nullable(isDate),
+  unit: oneOf("day", "week", "month", "year"),
+  received: shape<ReviewAnalytics["received"]>({ count: isCount, previous: nullableCount }),
+  published: shape<ReviewAnalytics["published"]>({
+    count: isCount,
+    average: nullableNumber,
+    previousAverage: nullableNumber,
+    verified: isCount,
+    stars: (value) => arrayOf(isCount)(value) && (value as readonly number[]).length === 5,
+  }),
+  overall: shape<ReviewAnalytics["overall"]>({ count: isCount, average: nullableNumber }),
+  requests: shape<ReviewAnalytics["requests"]>({
+    sent: isCount,
+    reviewed: isCount,
+    previousSent: nullableCount,
+  }),
+  timeline: arrayOf(
+    shape<ReviewAnalytics["timeline"][number]>({ startAt: isDate, count: isCount }),
+  ),
+  undated: isCount,
+  sources: arrayOf(
+    shape<ReviewAnalytics["sources"][number]>({
+      source: isId,
+      count: isCount,
+      average: nullableNumber,
+    }),
+  ),
+  topProducts: arrayOf(
+    shape<ReviewAnalytics["topProducts"][number]>({
+      productId: isId,
+      productName: isNullableString,
+      count: isCount,
+      average: nullableNumber,
+    }),
+  ),
+});
 const isLiftReport = shape<ExperimentLiftReport>({
   experimentId: isId,
   controlVariantKey: isNullableString,
@@ -1308,6 +1368,18 @@ const isLiftReport = shape<ExperimentLiftReport>({
   ),
 });
 const isRowIssue = shape<ImportReport["unmapped"][number]>({ rowIndex: isCount, reason: isString });
+const isImportCounts = shape<ImportReport["counts"]>({
+  total: isCount,
+  created: isCount,
+  publishedOnImport: isCount,
+  queuedForModeration: isCount,
+  merged: isCount,
+  remoderationOpened: isCount,
+  tombstoneSkipped: isCount,
+  unmapped: isCount,
+  conflicts: isCount,
+  mediaNotImported: optional(isCount),
+});
 const isImportReport = shape<ImportReport>({
   batchId: isId,
   source: memberOf<ImportSource>({
@@ -1322,20 +1394,35 @@ const isImportReport = shape<ImportReport>({
     import_reviewsio: true,
     shop_app: true,
   }),
-  counts: shape<ImportReport["counts"]>({
-    total: isCount,
-    created: isCount,
-    publishedOnImport: isCount,
-    queuedForModeration: isCount,
-    merged: isCount,
-    remoderationOpened: isCount,
-    tombstoneSkipped: isCount,
-    unmapped: isCount,
-    conflicts: isCount,
-  }),
+  counts: isImportCounts,
   unmapped: arrayOf(isRowIssue),
   conflicts: arrayOf(isRowIssue),
   rejectedMediaUrls: isStringArray,
+});
+const isImportPicturesReport = shape<ImportPicturesReport>({
+  next: nullable(isCount),
+  added: isCount,
+  refused: isCount,
+  failed: isCount,
+});
+const isImportHistoryEntry = shape<ImportHistoryEntry>({
+  batchId: isId,
+  source: memberOf<ImportHistoryEntry["source"]>({
+    import_judgeme: true,
+    import_okendo: true,
+    import_trustpilot: true,
+    import_powerreviews: true,
+    import_yotpo: true,
+    import_loox: true,
+    import_junip: true,
+    import_klaviyo: true,
+    import_reviewsio: true,
+  }),
+  status: memberOf<ImportHistoryEntry["status"]>({ running: true, failed: true, completed: true }),
+  counts: nullable(isImportCounts),
+  part: optional(nullable(shape<ImportPart>({ offset: isCount, rows: isCount, of: isCount }))),
+  startedAt: isDate,
+  finishedAt: nullable(isDate),
 });
 const isQuestion = shape<AdminQaQuestion>({
   id: isId,
@@ -1603,6 +1690,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         isIntegrityReport,
       ),
     getSetupStatus: () => call("GET", "/v1/admin/setup", isAdminSetupStatus),
+    getAnalytics: (range) => call("GET", `/v1/admin/analytics${query({ range })}`, isAnalytics),
     issueIncentive: (reviewId) =>
       call("POST", `/v1/admin/incentives/issue/${seg(reviewId)}`, isIssueResult),
     async listWebhookDeliveries(options = {}) {
@@ -2045,6 +2133,16 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         shape<Result<"refreshExperimentRollups">>({ upsertedRows: isCount }),
       ),
     runImport: (input) => call("POST", "/v1/admin/imports", isImportReport, input),
+    copyImportPictures: (input) =>
+      call("POST", "/v1/admin/imports/pictures", isImportPicturesReport, input),
+    async listImports() {
+      const res = await call<{ readonly imports: readonly ImportHistoryEntry[] }>(
+        "GET",
+        "/v1/admin/imports",
+        listOf("imports", isImportHistoryEntry),
+      );
+      return res.imports;
+    },
     async listProductGroups() {
       const res = await call<{ readonly groups: readonly ProductGroup[] }>(
         "GET",

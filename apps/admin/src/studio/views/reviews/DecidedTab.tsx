@@ -21,6 +21,7 @@ import {
   useStoreTime,
 } from "../../ui.tsx";
 import type { DecidedItem } from "./DrawerSections.tsx";
+import { SOURCE_LABELS } from "./sources.ts";
 import { OffsetRecovery } from "./OffsetRecovery.tsx";
 import { productLabel, visibleTitle } from "./product.ts";
 import { ProductPicker } from "./ProductPicker.tsx";
@@ -107,22 +108,6 @@ const REPLY_OPTIONS = [
   { value: "with", label: "Replied" },
 ];
 
-const SOURCE_LABELS: Readonly<Record<string, string>> = {
-  request_email: "From a review request",
-  onsite: "Written on your site",
-  api: "Sent by another system",
-  shop_app: "From the Shop app",
-  import_judgeme: "Imported from Judge.me",
-  import_okendo: "Imported from Okendo",
-  import_trustpilot: "Imported from Trustpilot",
-  import_powerreviews: "Imported from PowerReviews",
-  import_yotpo: "Imported from Yotpo",
-  import_loox: "Imported from Loox",
-  import_junip: "Imported from Junip",
-  import_klaviyo: "Imported from Klaviyo",
-  import_reviewsio: "Imported from REVIEWS.io",
-};
-
 const opensToReply = (item: AdminDecidedReviewPage["items"][number]): boolean =>
   item.state === "published" && item.replyCount === 0;
 
@@ -139,7 +124,7 @@ export function DecidedList(props: {
         <li
           key={canonicalId(item.id)}
           data-decided-row={item.id}
-          className="grid min-w-0 cursor-pointer gap-x-6 gap-y-3 py-4 text-sm hover:bg-ds-subtle @3xl:grid-cols-[14rem_minmax(0,1fr)_auto] @3xl:px-2"
+          className={`grid min-w-0 gap-x-6 gap-y-3 py-4 text-sm @3xl:grid-cols-[14rem_minmax(0,1fr)_auto] @3xl:px-2 ${props.onOpen ? "cursor-pointer hover:bg-ds-subtle" : ""}`}
           onClick={() => props.onOpen?.(item)}
         >
           <div className="min-w-0 space-y-0.5 text-xs text-ds-muted [overflow-wrap:anywhere]">
@@ -199,17 +184,19 @@ export function DecidedList(props: {
             <Badge className="whitespace-nowrap" tone={STATE_TONES[item.state]}>
               {STATE_LABELS[item.state]}
             </Badge>
-            <Button
-              size="sm"
-              variant="secondary"
-              aria-label={`${opensToReply(item) ? "Reply to" : "Open"} the review by ${item.authorDisplayName ?? "Anonymous"}`}
-              onClick={(event) => {
-                event.stopPropagation();
-                props.onOpen?.(item);
-              }}
-            >
-              {opensToReply(item) ? "Reply" : "Open"}
-            </Button>
+            {props.onOpen ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                aria-label={`${opensToReply(item) ? "Reply to" : "Open"} the review by ${item.authorDisplayName ?? "Anonymous"}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  props.onOpen?.(item);
+                }}
+              >
+                {opensToReply(item) ? "Reply" : "Open"}
+              </Button>
+            ) : null}
           </div>
         </li>
       ))}

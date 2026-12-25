@@ -1,3 +1,4 @@
+import type { ReviewAnalytics } from "../../../src/domain/analytics.ts";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -11,8 +12,9 @@ import { sampleStudioSession, type StudioSession } from "../src/studio/session.t
 import { type ManualSetupStep, setupProgress } from "../src/studio/setup.ts";
 import { SAMPLE_MODE_COPY } from "../src/studio/ui.tsx";
 import {
-  metafieldCoverage,
-  OverviewKpiGrid,
+  AttentionCard,
+  attentionItems,
+  deadlineText,
   OverviewView,
 } from "../src/studio/views/OverviewView.tsx";
 import { SetupChecklist, SetupChecklistCard } from "../src/studio/views/SetupChecklist.tsx";
@@ -160,66 +162,88 @@ describe("SetupChecklistCard", () => {
 });
 
 describe("Overview", () => {
-  it("renders five KPI cards with tabular numbers and no monospace", () => {
-    const html = render(<OverviewKpiGrid status={status()} />);
-    expect(html.match(/data-kpi=""/g)).toHaveLength(5);
-    expect(html).toContain("75%");
+  const analytics = {
+    range: "30d",
+    received: { count: 2_460, previous: 403 },
+    overall: { count: 120, average: 4.76 },
+    requests: { sent: 78, reviewed: 17, previousSent: 0 },
+  } as ReviewAnalytics;
+  const ready: [string, unknown][] = [
+    ["getSetupStatus", status()],
+    ["getAnalytics:30d", analytics],
+  ];
+
+  it("shows four numbers without monospace", () => {
+    const html = render(<OverviewView />, ready);
+    expect(html.match(/data-kpi=""/g)).toHaveLength(4);
+    for (const text of ["120", "4.8", "2,460", "Up 510% from 403", "78", "17 led to a review"])
+      expect(html).toContain(text);
     expect(html).toContain("tabular-nums");
     expect(html).not.toContain("font-mono");
-    expect(html).toContain("grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5");
   });
 
-  it("shows an honest dash with a reason when a value is missing", () => {
-    const empty = render(<OverviewKpiGrid status={null} />);
-    expect(empty.match(/data-kpi=""/g)).toHaveLength(5);
-    expect(empty.match(/data-unavailable="true"/g)).toHaveLength(5);
-    expect(empty).toContain(">-<");
-    const noProducts = render(
-      <OverviewKpiGrid
-        status={status({
-          metafieldSync: {
-            enabled: true,
-            syncedProducts: 0,
-            pendingProducts: 0,
-            failedProducts: 0,
-            lastSyncedAt: null,
-          },
-        })}
-      />,
-    );
-    expect(noProducts).toContain("No products synced yet");
-    expect(noProducts.match(/data-unavailable="true"/g)).toHaveLength(1);
-    const commerce = render(
-      <OverviewKpiGrid status={status({ host: { ...status().host, kind: "commerce" } })} />,
-    );
-    expect(commerce.match(/data-kpi=""/g)).toHaveLength(4);
-    expect(commerce).toContain("lg:grid-cols-4");
+  it("says in shadow mode that requests are held back", () => {
+    const shadow = runtime({ session: { mode: "live", shadowMode: true } });
+    const html = render(<OverviewView />, ready, shadow);
+    expect(html).toContain("Shadow mode holds requests back");
+    expect(html).not.toContain("17 led to a review");
   });
 
-  it("computes coverage from synced over synced, pending and failed", () => {
-    const sync = {
-      enabled: true,
-      syncedProducts: 1,
-      pendingProducts: 1,
-      failedProducts: 1,
-      lastSyncedAt: null,
-    };
-    expect(metafieldCoverage(sync)?.percent).toBe(33);
-    expect(metafieldCoverage({ ...sync, enabled: false })).toBeNull();
-  });
-
-  it("shows the sample banner copy, the rating-blind moderation card and quick jumps", () => {
+  it("keeps the page when the server has no analytics yet", () => {
     const html = render(<OverviewView />, [["getSetupStatus", status()]]);
+    expect(html).toContain("120");
+    expect(html.match(/data-unavailable="true"/g)).toHaveLength(3);
+    expect(html).toContain("Needs you");
+  });
+
+  it("names what waits, most pressing first, and nothing else", () => {
+    const { counts, metafieldSync } = status();
+    const failed = { ...metafieldSync, failedProducts: 1 };
+    expect(attentionItems(status({ metafieldSync: failed })).map((item) => item.text)).toEqual([
+      "4 reviews wait for your decision, 1 is past your target",
+      "2 questions wait for an answer",
+      "Shopify did not take the rating of 1 product",
+    ]);
+    const commerce = status({
+      metafieldSync: failed,
+      host: { ...status().host, kind: "commerce" },
+    });
+    expect(attentionItems(commerce).map((item) => item.action)).not.toContain("Check widgets");
+    const onTime = status({ counts: { ...counts, activeAlerts: 0 } });
+    expect(attentionItems(onTime)[0]?.text).toBe("4 reviews wait for your decision");
+    const calm = status({
+      counts: { ...counts, pendingModeration: 0, activeAlerts: 0, pendingQuestions: 0 },
+      metafieldSync: { ...failed, enabled: false },
+    });
+    expect(attentionItems(calm)).toEqual([]);
+    expect(render(<AttentionCard status={calm} onOpen={noop} />)).toContain(
+      "Nothing needs you right now.",
+    );
+  });
+
+  it("shows the sample banner and says that ratings stay hidden", () => {
+    const html = render(<OverviewView />, ready);
     expect(SAMPLE_MODE_COPY).toBe(
       "Sample mode. Changes stay in this preview and never reach customers.",
     );
     expect(html).toContain(SAMPLE_MODE_COPY);
-    expect(html).toContain("Moderators review text without seeing star ratings.");
-    expect(html).toContain("Every honest review goes live if it meets your policy.");
-    expect(html).toContain("48 hours");
-    expect(html).toContain("14 days");
-    for (const label of ["Open queue", "Questions", "Activity"]) expect(html).toContain(label);
-    expect(html).not.toContain("font-mono");
+    expect(html).toContain("Star ratings stay hidden until you decide");
+    expect(html).toContain("Aim to decide within 48 hours.");
+    expect(html).toContain(
+      "goes live on its own after 14 days, unless your old app had held it back.",
+    );
+    for (const label of ["Open queue", "Open questions", "See all reviews", "See analytics"])
+      expect(html).toContain(label);
+  });
+
+  it("names no decision target that lies after the deadline", () => {
+    const { publishPolicy } = status();
+    expect(deadlineText({ ...publishPolicy, decisionSlaHours: 48, deadlineDays: 1 })).toBe(
+      "A review nobody decides on goes live on its own after 1 day, unless your old app had held it back. Star ratings stay hidden until you decide.",
+    );
+    expect(deadlineText({ ...publishPolicy, decisionSlaHours: 1, deadlineDays: 1 })).toContain(
+      "Aim to decide within 1 hour. ",
+    );
   });
 
   it("hides the sample banner in live mode", () => {

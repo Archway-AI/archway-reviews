@@ -5,6 +5,7 @@ import {
   signS3PutRequest,
   type S3StorageConfig,
 } from "../domain/s3-sigv4.ts";
+import { withTenantTransaction } from "../store/db.ts";
 import type { CollectionServiceDeps } from "./collection.ts";
 
 type PutMediaBlob = NonNullable<CollectionServiceDeps["putMediaBlob"]>;
@@ -18,6 +19,26 @@ export type GetMediaBlobStream = (storageKey: string) => Promise<{
   readonly contentLength?: number;
 } | null>;
 export type DeleteMediaBlob = (storageKey: string) => Promise<void>;
+
+/** Removes a stored blob whose row never came to be, now or through the deletion outbox. */
+export async function discardMediaBlob(
+  deps: Pick<CollectionServiceDeps, "pool" | "clock" | "deleteMediaBlob">,
+  tenantId: string,
+  storageKey: string,
+): Promise<void> {
+  if (!deps.deleteMediaBlob) return;
+  try {
+    await deps.deleteMediaBlob(storageKey);
+  } catch {
+    await withTenantTransaction(deps.pool, tenantId, (db) =>
+      db.query(
+        `insert into media_deletion_outbox (tenant_id, storage_key, created_at, next_attempt_at)
+         values ($1, $2, $3, $3)`,
+        [tenantId, storageKey, deps.clock.now()],
+      ),
+    ).catch(() => {});
+  }
+}
 
 const DEFAULT_IN_MEMORY_MAX_BYTES = 100 * 1024 * 1024;
 

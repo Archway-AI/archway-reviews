@@ -13,6 +13,8 @@ import {
   type ChangeEvent,
   type DragEvent,
   type ReactNode,
+  useEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
@@ -41,7 +43,7 @@ import {
   type FeedTokenRotation,
   type UpsertProductGroupInput,
 } from "../../client.ts";
-import { IMPORT_FORMAT_OPTIONS, ImporterReportPanel } from "../../index.tsx";
+import { IMPORT_FORMAT_OPTIONS } from "../../index.tsx";
 import { describeError, useAction, useResource, useStudio } from "../runtime.tsx";
 import {
   CopyField,
@@ -57,6 +59,16 @@ import {
   inputClass,
   useStoreTime,
 } from "../ui.tsx";
+import {
+  describeImport,
+  gotEverything,
+  ImportProgress,
+  ImportResult,
+} from "./importing/ImportResult.tsx";
+import { importJobStore, useImportJob, type ImportOutcome } from "./importing/job.ts";
+import { countCsvRows, importedBefore, importParts, splitCsv } from "./importing/parts.ts";
+import { copyPictures } from "./importing/pictures.ts";
+import { SourceAppSelect, sourceVendor } from "./importing/SourceAppSelect.tsx";
 
 export const CATALOG_RESOURCE_KEYS = {
   productGroups: "listProductGroups",
@@ -67,7 +79,8 @@ export const CATALOG_RESOURCE_KEYS = {
   gsrEligibility: "getGsrEligibility",
 } as const;
 
-export const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
+/** XML goes up in one piece, a CSV in parts. */
+const maxImportMegabytes = (name: string): number => (/\.xml$/i.test(name) ? 5 : 20);
 const GSR_MIN_REVIEWS = 100;
 
 export const CHANNEL_LABELS: Readonly<Record<SyndicationChannel, string>> = {
@@ -177,15 +190,13 @@ function ButtonRow(props: { readonly children: ReactNode }) {
   return <div className="flex min-w-0 flex-wrap items-center gap-2">{props.children}</div>;
 }
 
-export function ImportDetailTables(props: { readonly report: ImportReport }) {
+export function ImportDetailTables(props: {
+  readonly report: Pick<ImportReport, "unmapped" | "conflicts" | "rejectedMediaUrls">;
+}) {
   const { report } = props;
   return (
     <div className="min-w-0 space-y-3" data-import-details="">
-      <ImportRowsTable
-        title="Rows we could not match to a product"
-        rows={report.unmapped}
-        id="unmapped"
-      />
+      <ImportRowsTable title="Rows that were left out" rows={report.unmapped} id="unmapped" />
       <ImportRowsTable title="Rows that conflicted" rows={report.conflicts} id="conflicts" />
       {report.rejectedMediaUrls.length > 0 ? (
         <details
@@ -221,6 +232,11 @@ export function ImportDetailTables(props: { readonly report: ImportReport }) {
   );
 }
 
+const ROW_REASONS: Readonly<Record<string, string>> = {
+  invalid_content: "The text, name or star rating could not be used.",
+  product_unmatched: "The row names no product.",
+};
+
 function ImportRowsTable(props: {
   readonly id: string;
   readonly title: string;
@@ -247,7 +263,9 @@ function ImportRowsTable(props: {
             {props.rows.map((row) => (
               <tr key={`${row.rowIndex}-${row.reason}`} className="border-t border-ds-line">
                 <td className="py-1 pr-3">{row.rowIndex + 1}</td>
-                <td className="py-1 pr-3 [overflow-wrap:anywhere]">{row.reason}</td>
+                <td className="py-1 pr-3 [overflow-wrap:anywhere]">
+                  {ROW_REASONS[row.reason] ?? row.reason}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -278,11 +296,6 @@ export function canRunImport(state: {
     state.hasFormat && state.payload.trim().length > 0 && !state.reading && state.fileError === null
   );
 }
-
-const IMPORT_SELECT_OPTIONS = IMPORT_FORMAT_OPTIONS.map((option) => ({
-  value: option.format,
-  label: option.label,
-}));
 
 function importFormatLabel(format: AdminImportFormat): string {
   return IMPORT_FORMAT_OPTIONS.find((option) => option.format === format)?.label ?? format;
@@ -321,7 +334,7 @@ function parseCsvHeader(text: string): ReadonlySet<string> {
     }
   }
   headers.push(field.trim().toLowerCase());
-  return new Set(headers.filter((h) => h.length > 0));
+  return new Set(headers.filter((h) => h.length > 0).map((h) => h.replaceAll(" ", "_")));
 }
 
 export function detectImportFormat(text: string, fileName?: string): AdminImportFormat | undefined {
@@ -359,7 +372,11 @@ export function detectImportFormat(text: string, fileName?: string): AdminImport
   ) {
     return "judgeme";
   }
-  if (headers.has("store_review_id") || headers.has("product_review_id")) {
+  if (
+    headers.has("store_review_id") ||
+    headers.has("product_review_id") ||
+    (headers.has("branch") && headers.has("rating") && headers.has("review"))
+  ) {
     return "reviewsio";
   }
   if (
@@ -381,8 +398,33 @@ export function detectImportFormat(text: string, fileName?: string): AdminImport
   return undefined;
 }
 
+/** What a file comes to when an earlier run brought in every row. */
+const allHere = (rows: number): Omit<ImportOutcome, "pictures"> => ({
+  batchId: null,
+  counts: {
+    total: rows,
+    created: 0,
+    publishedOnImport: 0,
+    queuedForModeration: 0,
+    merged: rows,
+    remoderationOpened: 0,
+    tombstoneSkipped: 0,
+    unmapped: 0,
+    conflicts: 0,
+  },
+  unmapped: [],
+  conflicts: [],
+  rejectedMediaUrls: [],
+});
+
+/** The rest of a file goes up from this tab, so closing it would stop the import halfway. */
+const askBeforeLeaving = (event: BeforeUnloadEvent) => event.preventDefault();
+
 function ImportersTab() {
-  const { client } = useStudio();
+  const { client, navigate, notify } = useStudio();
+  const store = importJobStore(client);
+  const job = useImportJob(store);
+  const forget = () => store.set({ status: "idle" });
   const [format, setFormat] = useState<AdminImportFormat | undefined>(undefined);
   const [formatSource, setFormatSource] = useState<"manual" | "detected" | null>(null);
   const [payload, setPayload] = useState("");
@@ -392,24 +434,104 @@ function ImportersTab() {
   const [fileError, setFileError] = useState<string | null>(null);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [report, setReport] = useState<ImportReport | null>(null);
+  const formRef = useRef<HTMLDivElement | null>(null);
+  const backToForm = useRef(false);
+  useEffect(() => {
+    if (job.status !== "idle" || !backToForm.current) return;
+    backToForm.current = false;
+    formRef.current?.querySelector("button")?.focus();
+  }, [job.status]);
+  useEffect(() => store.openPage(), [store]);
+  const [keptFormat, setKeptFormat] = useState<AdminImportFormat | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const run = useAction(client.runImport.bind(client), {
-    success: "Import finished",
-    onSuccess: setReport,
-  });
+  const run = useAction(
+    async (source: AdminImportFormat, text: string) => {
+      const isXml = source === "powerreviews_xml";
+      const total = isXml ? 0 : countCsvRows(text);
+      const file = { format: source, rowsInFile: isXml ? null : total };
+      let rowsDone = 0;
+      const before = store.get();
+      const signal = store.begin();
+      const mayLeave = () => window.removeEventListener("beforeunload", askBeforeLeaving);
+      store.set({ status: "running", ...file, rowsDone });
+      window.addEventListener("beforeunload", askBeforeLeaving);
+      signal.addEventListener("abort", mayLeave);
+      try {
+        let imported: Omit<ImportOutcome, "pictures">;
+        let ranBefore: unknown = null;
+        try {
+          imported = await importParts(
+            isXml ? [{ payload: text, rows: 0 }] : splitCsv(text),
+            ({ payload: rows, part }) =>
+              client.runImport({ format: source, payload: rows, ...(part ? { part } : {}) }),
+            (done) => {
+              rowsDone = done;
+              store.set({ status: "running", ...file, rowsDone });
+            },
+            signal,
+          );
+        } catch (error) {
+          if (isXml || !importedBefore(error)) throw error;
+          imported = allHere(total);
+          ranBefore = error;
+        }
+        // An earlier run may have ended before the pictures, so rows that were here count too.
+        const mayHavePictures =
+          !isXml && ((imported.counts.mediaNotImported ?? 0) > 0 || imported.counts.merged > 0);
+        const pictures = mayHavePictures
+          ? await copyPictures(
+              text,
+              ({ payload: rows }, from) =>
+                client.copyImportPictures({ format: source, payload: rows, from }),
+              (done, picturesAdded) =>
+                store.set({ status: "running", ...file, rowsDone: done, picturesAdded }),
+              signal,
+            )
+          : null;
+        if (ranBefore !== null && (!pictures || (pictures.added === 0 && gotEverything(pictures))))
+          throw ranBefore;
+        const report = { ...imported, pictures };
+        store.set({ status: "finished", ...file, report });
+        return report;
+      } catch (error) {
+        if (signal.aborted || importedBefore(error)) store.set({ status: "idle" });
+        else if (rowsDone > 0) store.set({ status: "stopped", ...file, rowsDone });
+        else store.set(before.status === "stopped" ? before : { status: "idle" });
+        throw error;
+      } finally {
+        mayLeave();
+      }
+    },
+    {
+      onSuccess: (report) => {
+        if (report.counts.total > 0) startOver();
+        if (store.isPageOpen() || !format) return;
+        const { title, summary } = describeImport(report, sourceVendor(format), null);
+        const { created, merged } = report.counts;
+        notify({
+          tone: created > 0 || (report.pictures?.added ?? 0) > 0 ? "ok" : "warn",
+          title,
+          description:
+            created + merged > 0 ? summary : "Open Import under Syndication to see the reasons.",
+        });
+      },
+    },
+  );
 
   const [reading, setReading] = useState(false);
   const [gate] = useState(createReadGate);
 
   const loadFile = async (file: File) => {
     const generation = gate.begin();
+    forget();
+    setKeptFormat(null);
     setPayload("");
     setFileInfo(null);
-    if (file.size > MAX_IMPORT_BYTES) {
+    const megabytes = maxImportMegabytes(file.name);
+    if (file.size > megabytes * 1024 * 1024) {
       setReading(false);
       setFileError(
-        "That file is larger than 5 MB. Split it into smaller files and import them one at a time.",
+        `That file is larger than ${megabytes} MB. Split it into smaller files and import them one at a time.`,
       );
       return;
     }
@@ -452,6 +574,7 @@ function ImportersTab() {
     setReading(false);
     setFileInfo(null);
     setFileError(null);
+    setKeptFormat(null);
     setPayload("");
     if (formatSource === "detected") {
       setFormat(undefined);
@@ -460,7 +583,45 @@ function ImportersTab() {
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const ready = canRunImport({ hasFormat: format !== undefined, payload, reading, fileError });
+  const startOver = () => {
+    clearFile();
+    setFormat(undefined);
+    setFormatSource(null);
+    setPasteOpen(false);
+  };
+
+  const detected = useMemo(() => detectImportFormat(payload, fileInfo?.name), [payload, fileInfo]);
+  const rowsInFile = useMemo(
+    () => (payload === "" || detected === "powerreviews_xml" ? null : countCsvRows(payload)),
+    [payload, detected],
+  );
+  const otherApp = format && detected && detected !== format && keptFormat !== format && detected;
+
+  if (job.status === "running") return <ImportProgress {...job} />;
+  if (job.status === "finished" && job.report.counts.total > 0)
+    return (
+      <>
+        <ImportResult
+          {...job}
+          onSeePublished={() => navigate("reviews", { tab: "published" })}
+          onSeeQueue={() => navigate("reviews", { tab: "queue" })}
+          onAgain={() => {
+            backToForm.current = true;
+            forget();
+          }}
+        />
+        <ImportDetailTables report={job.report} />
+        {job.report.batchId === null ? null : (
+          <TechnicalDetails>
+            <p className="text-xs text-ds-muted">Batch ID</p>
+            <Mono>{job.report.batchId}</Mono>
+          </TechnicalDetails>
+        )}
+      </>
+    );
+
+  const ready =
+    canRunImport({ hasFormat: format !== undefined, payload, reading, fileError }) && !otherApp;
   const formatHint =
     format && formatSource === "detected"
       ? `Detected ${importFormatLabel(format)} from file header. Change if needed.`
@@ -470,18 +631,17 @@ function ImportersTab() {
     <>
       <SectionCard
         title="Import reviews from another app"
-        description="Bring reviews over from the tool you used before. Importing the same file twice does not create duplicates."
+        description="Bring reviews and their pictures over from the tool you used before. Importing the same file twice does not create duplicates."
       >
-        <div className="max-w-sm" data-import-format-select="">
+        <div ref={formRef} className="max-w-sm" data-import-format-select="">
           <Field label="Source app" hint={formatHint}>
             {(id) => (
-              <SelectField
+              <SourceAppSelect
                 id={id}
-                placeholder="Choose an app export"
-                options={IMPORT_SELECT_OPTIONS}
-                value={format ?? ""}
-                onValueChange={(value) => {
-                  setFormat(value as AdminImportFormat);
+                value={format}
+                onChange={(next) => {
+                  forget();
+                  setFormat(next);
                   setFormatSource("manual");
                 }}
               />
@@ -522,7 +682,10 @@ function ImportersTab() {
                         {fileInfo.name}
                       </p>
                       <p className="text-xs text-ds-muted tabular-nums">
-                        {formatFileSize(fileInfo.size)} · Ready to import
+                        {formatFileSize(fileInfo.size)}
+                        {rowsInFile === null
+                          ? ""
+                          : ` · ${rowsInFile.toLocaleString("en-US")} ${rowsInFile === 1 ? "row" : "rows"}`}
                       </p>
                     </div>
                   </div>
@@ -540,7 +703,10 @@ function ImportersTab() {
                       size="sm"
                       variant="ghost"
                       aria-label="Clear selected file"
-                      onClick={clearFile}
+                      onClick={() => {
+                        forget();
+                        clearFile();
+                      }}
                     >
                       <X aria-hidden="true" className="size-4" />
                     </Button>
@@ -556,7 +722,7 @@ function ImportersTab() {
                     Drop a CSV or XML file, or browse
                   </span>
                   <span className="text-xs text-ds-muted">
-                    Up to 5 MB. Stays in your browser until you run the import.
+                    Up to 20 MB, or 5 MB for XML. Stays in your browser until you run the import.
                   </span>
                 </label>
               )}
@@ -588,14 +754,16 @@ function ImportersTab() {
                     onChange={(event) => {
                       const next = event.currentTarget.value;
                       gate.supersede();
+                      forget();
+                      setKeptFormat(null);
                       setReading(false);
                       setFileError(null);
                       setFileInfo(null);
                       setPayload(next);
                       if (formatSource !== "manual") {
-                        const detected = detectImportFormat(next);
-                        if (detected) {
-                          setFormat(detected);
+                        const pasted = detectImportFormat(next);
+                        if (pasted) {
+                          setFormat(pasted);
                           setFormatSource("detected");
                         }
                       }
@@ -608,9 +776,48 @@ function ImportersTab() {
           ) : null}
         </div>
 
+        {format && otherApp ? (
+          <div
+            role="alert"
+            data-import-mismatch=""
+            className="min-w-0 space-y-2 rounded-ds-md border border-ds-warning bg-ds-warning-soft px-4 py-3 text-sm"
+          >
+            <p className="font-medium text-ds-foreground">
+              This looks like a file from {sourceVendor(otherApp)}, not {sourceVendor(format)}.
+            </p>
+            <p className="text-ds-muted">
+              With the wrong app, reviews can end up on the wrong product or come in twice.
+            </p>
+            <ButtonRow>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  forget();
+                  setFormat(otherApp);
+                  setFormatSource("detected");
+                }}
+              >
+                Use {sourceVendor(otherApp)}
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setKeptFormat(format)}>
+                Keep {sourceVendor(format)}
+              </Button>
+            </ButtonRow>
+          </div>
+        ) : null}
+
+        {job.status === "stopped" && job.rowsInFile !== null ? (
+          <p role="alert" className="text-sm text-ds-foreground">
+            The import stopped after {job.rowsDone.toLocaleString("en-US")} of{" "}
+            {job.rowsInFile.toLocaleString("en-US")} rows. Run the same file again and it goes on
+            from there.
+          </p>
+        ) : null}
+
         <p className="text-xs text-ds-muted">
-          Original star ratings are kept as exported. Pending reviews enter the blind moderation
-          queue.
+          Star ratings and dates stay as they are in the file. Reviews that were not live in the
+          other app wait for your decision.
         </p>
 
         <ButtonRow>
@@ -618,27 +825,27 @@ function ImportersTab() {
             variant="primary"
             disabled={!ready || run.disabled}
             onClick={() => {
-              if (format) void run.run({ format, payload });
+              if (format) void run.run(format, payload);
             }}
           >
-            {run.pending ? "Importing…" : "Run import"}
+            Run import
           </Button>
           {!ready ? (
             <span className="text-xs text-ds-muted">
-              {reading ? "Reading the file…" : "Choose a source app and add a file to run."}
+              {reading
+                ? "Reading the file…"
+                : otherApp
+                  ? "Choose which app the file is from."
+                  : "Choose a source app and add a file to run."}
             </span>
           ) : null}
         </ButtonRow>
       </SectionCard>
-      {report ? (
-        <>
-          <ImporterReportPanel report={report} {...(format ? { selectedFormat: format } : {})} />
-          <ImportDetailTables report={report} />
-          <TechnicalDetails>
-            <p className="text-xs text-ds-muted">Batch ID</p>
-            <Mono>{report.batchId}</Mono>
-          </TechnicalDetails>
-        </>
+      {job.status === "finished" ? (
+        <p role="alert" className="text-sm text-ds-danger">
+          No reviews were found in the file. Check that the source app is right and that the first
+          line still has the original column names. Then you can run the same file again.
+        </p>
       ) : null}
     </>
   );

@@ -1072,11 +1072,15 @@ describe("sample data: every client method", () => {
         returnUrl: "https://fieldworkgoods.example.com/back",
         trialDays: 7,
       }),
+    getAnalytics: (c) => c.getAnalytics("30d"),
     getRequestHealth: (c) => c.getRequestHealth(),
     listExperiments: (c) => c.listExperiments(),
     getExperimentLift: (c) => c.getExperimentLift("exp-trust-grid"),
     refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
     runImport: (c) => c.runImport({ format: "okendo", payload: "id,body\n1,Nice" }),
+    copyImportPictures: (c) =>
+      c.copyImportPictures({ format: "okendo", payload: "id,body\n1,Nice", from: 0 }),
+    listImports: (c) => c.listImports(),
     listProductGroups: (c) => c.listProductGroups(),
     upsertProductGroup: (c) =>
       c.upsertProductGroup({ groupKey: "tray-family", scope: "sku_family", title: "Trays" }),

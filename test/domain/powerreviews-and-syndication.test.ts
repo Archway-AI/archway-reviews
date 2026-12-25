@@ -273,6 +273,47 @@ describe("PowerReviews & Yotpo parsers", () => {
       sourceStatus: "archived",
     });
   });
+
+  it("parses the headers Yotpo documents, and keeps what is not public out of sight", () => {
+    const rows = parseYotpoCsv(
+      [
+        "app_key,Review ID,Review Creation Date,Review Type,Review Status,Review Score,Review Title,Review Content,Published Image URL,Unpublished Image URL,Comment Date,Comment Content,Comment Public,Reviewer Display Name,Reviewer Email,Reviewer Type,Product ID,Product Handle,Product SKU",
+        "k,n-1,2026-10-10 08:00:00 UTC,Product review,Published,5,Lovely,Pours well,https://cdn.example.com/a.jpg;https://cdn.example.com/b.jpg,https://cdn.example.com/no.jpg,2026-10-11,Thank you,true,Ari,ari@example.com,Verified Buyer,4455,cozy-mug,MUG-1",
+        "k,n-2,2026-10-09,Site review,Published,4,Nice store,Good support,,,2026-10-10,Only for you,false,Bo,bo@example.com,Anonymous,,,",
+        "k,n-3,2026-10-08,Product review,Escalated,1,Hm,Needs a look,,,,,,Cy,cy@example.com,Verified Reviewer,4455,cozy-mug,MUG-1",
+        "k,n-4,2026-10-08,Product review,Rejected,1,No,Rude words,,,,,,Di,di@example.com,Anonymous,4455,cozy-mug,MUG-1",
+      ].join("\n"),
+    );
+    expect(rows[0]).toMatchObject({
+      sourceId: "n-1",
+      subjectKind: "product",
+      productId: "4455",
+      productHandle: "cozy-mug",
+      sku: "MUG-1",
+      rating: 5,
+      title: "Lovely",
+      body: "Pours well",
+      authorName: "Ari",
+      authorEmail: "ari@example.com",
+      replyBody: "Thank you",
+      replyIsPublic: true,
+      imageUrls: ["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg"],
+      vendorVerifiedClaim: true,
+    });
+    expect(rows[0]!.submittedAt.toISOString()).toBe("2026-10-10T08:00:00.000Z");
+    expect(rows[1]).toMatchObject({
+      subjectKind: "store",
+      replyBody: "Only for you",
+      replyIsPublic: false,
+      vendorVerifiedClaim: false,
+    });
+    expect(rows.map((row) => row.sourceStatus)).toEqual([
+      "published",
+      "published",
+      "pending",
+      "rejected",
+    ]);
+  });
 });
 
 const evil = `</comments><injected attr="1">&</injected><![CDATA[x]]>`;
