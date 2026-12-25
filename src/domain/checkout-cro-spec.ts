@@ -6,6 +6,7 @@ import type {
   CheckoutCroBlockSpec,
   CheckoutCroConfig,
   CheckoutCroExperimentConfig,
+  RatingBannerBlockSpec,
 } from "./reviews-profile.ts";
 
 export const MAX_STATIC_CHECKOUT_BLOCKS = 10;
@@ -239,4 +240,17 @@ const isStaticBlocks = uniqueBy(
 /** True when `value` is a checkout configuration the profile validator accepts, in stored form. */
 export function isCheckoutCroConfig(value: unknown): value is CheckoutCroConfig {
   return fields(value, { blocks: isStaticBlocks, experiments: isCheckoutExperimentList });
+}
+
+export function formatReviewCount(
+  count: number,
+  format: RatingBannerBlockSpec["countFormat"],
+  floorStep = 1000,
+): string {
+  const safeCount = Math.max(0, Math.floor(count));
+  if (format === "rounded_floor_plus" && floorStep > 0 && safeCount >= floorStep) {
+    const floored = Math.floor(safeCount / floorStep) * floorStep;
+    return `${floored.toLocaleString("en-US")}+`;
+  }
+  return safeCount.toLocaleString("en-US");
 }

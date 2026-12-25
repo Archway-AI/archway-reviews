@@ -1,3 +1,4 @@
+import { formatReviewCount } from "../../../../../../src/domain/checkout-cro-spec.ts";
 import type {
   CheckoutBlockSlot,
   CheckoutCroBlockSpec,
@@ -43,7 +44,19 @@ export function describeBlock(block: CheckoutCroBlockSpec): {
   const kind = BLOCK_TYPE_LABELS[block.type];
   switch (block.type) {
     case "rating_banner":
-      return { kind, detail: block.labelTemplate };
+      return {
+        kind,
+        detail: `For example "${block.labelTemplate
+          .replaceAll("{score}", "4.8")
+          .replaceAll(
+            "{count}",
+            formatReviewCount(
+              Math.max(120, block.minReviewsToShow),
+              block.countFormat,
+              block.countFloorStep,
+            ),
+          )}"`,
+      };
     case "trust_grid":
       return {
         kind,

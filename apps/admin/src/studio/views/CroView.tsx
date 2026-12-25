@@ -63,6 +63,8 @@ export function groupBlocksBySlot(blocks: readonly StaticCheckoutBlockEntry[]): 
   }));
 }
 
+export { describeBlock } from "./cro/model.ts";
+
 /**
  * The checkout extension only calls URLs its own validator accepts: HTTPS, no userinfo, query or
  * fragment, and an origin compiled into its build (`allowedOrigins`, else the canonical API

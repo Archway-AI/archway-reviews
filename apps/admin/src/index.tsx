@@ -24,6 +24,7 @@ import {
   type ReplyLintResult,
   type ReplyLintRule,
 } from "../../../src/domain/reply-lint.ts";
+import type { RequestExitReason, RequestState } from "../../../src/domain/request.ts";
 import type { ProfileChange } from "../../../src/domain/reviews-profile.ts";
 import {
   SYNDICATION_CHANNELS,
@@ -334,50 +335,96 @@ export function ModerationAlertsPanel(props: {
 }
 
 /** Review Request Health Card showing counts by state and exit reason (DESIGN-reviews.md §4.4). */
+const REQUEST_STATE_WORDS: Readonly<Record<RequestState, string>> = {
+  waiting_for_trigger: "Waiting to be scheduled",
+  scheduled: "Scheduled",
+  sent: "Sent",
+  submitted: "Led to a review",
+  bounced: "Not delivered",
+  complained: "Marked as spam",
+  not_requested: "Not sent",
+};
+
+const EXIT_REASON_WORDS: Readonly<Record<RequestExitReason, string>> = {
+  no_consent: "No consent",
+  suppressed: "Opted out or blocked",
+  recent_request: "Asked recently",
+  already_reviewed: "Already reviewed",
+  no_email: "No email address",
+  product_excluded: "Product left out",
+  no_engagement: "Review form not opened",
+  order_cancelled: "Order canceled",
+  test_order: "Test order",
+  paused: "Sending on hold",
+  send_failed: "Sending failed",
+};
+
+/** In the order of `words`. A name that this page does not know yet comes last, as it is. */
+function inWords(
+  counts: Readonly<Record<string, number>>,
+  words: Readonly<Record<string, string>>,
+) {
+  const known = Object.keys(words).filter((name) => name in counts);
+  const unknown = Object.keys(counts).filter((name) => !(name in words));
+  return [...known, ...unknown].map((name) => ({
+    name,
+    label: words[name] ?? name,
+    count: counts[name]!,
+  }));
+}
+
 export function RequestHealthCard(props: {
   readonly byState: Readonly<Record<string, number>>;
   readonly byExitReason: Readonly<Record<string, number>>;
 }) {
-  const states = Object.entries(props.byState).toSorted(([a], [b]) => a.localeCompare(b));
-  const exits = Object.entries(props.byExitReason).toSorted(([a], [b]) => a.localeCompare(b));
+  const states = inWords(props.byState, REQUEST_STATE_WORDS);
+  const exits = inWords(props.byExitReason, EXIT_REASON_WORDS);
 
   return (
     <Card className="min-w-0 [overflow-wrap:anywhere]">
       <CardHeader>
-        <CardTitle>Request Health</CardTitle>
+        <CardTitle>Requests so far</CardTitle>
         <CardDescription>
-          Post-delivery review requests, reminders, and exit reasons across Shopify &amp; Archway
-          Commerce.
+          Every review request and reminder of this store, and where it stands.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          {states.map(([state, count]) => (
-            <div key={state} className="min-w-0 rounded-md border p-3 [overflow-wrap:anywhere]">
-              <div className="text-xs uppercase opacity-70">{state}</div>
-              <div className="text-2xl font-semibold tabular-nums">{count}</div>
-            </div>
-          ))}
-        </div>
-        <Separator />
-        <div>
-          <h4 className="text-xs font-semibold uppercase opacity-75 mb-2">Exit Reasons</h4>
-          <div className="flex flex-wrap gap-2">
-            {exits.length === 0 ? (
-              <span className="text-sm opacity-70">No suppressed or exited requests yet.</span>
-            ) : (
-              exits.map(([reason, count]) => (
-                <Badge
-                  key={reason}
-                  tone="neutral"
-                  className="min-w-0 max-w-full [overflow-wrap:anywhere]"
-                >
-                  {reason}: {count}
-                </Badge>
-              ))
-            )}
+        {states.length === 0 ? (
+          <p className="text-sm opacity-70">
+            No requests yet. They show up here once an order is fulfilled or delivered.
+          </p>
+        ) : (
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {states.map(({ name, label, count }) => (
+              <div
+                key={name}
+                className="min-w-0 rounded-ds-md border border-ds-line p-3 [overflow-wrap:anywhere]"
+              >
+                <div className="text-xs opacity-70">{label}</div>
+                <div className="text-2xl font-semibold tabular-nums">{count}</div>
+              </div>
+            ))}
           </div>
-        </div>
+        )}
+        {exits.length === 0 ? null : (
+          <>
+            <Separator />
+            <div>
+              <h4 className="mb-2 text-sm font-semibold">Why some were not sent</h4>
+              <div className="flex flex-wrap gap-2">
+                {exits.map(({ name, label, count }) => (
+                  <Badge
+                    key={name}
+                    tone="neutral"
+                    className="min-w-0 max-w-full [overflow-wrap:anywhere]"
+                  >
+                    {label}: {count}
+                  </Badge>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
       </CardContent>
     </Card>
   );

@@ -3,11 +3,11 @@ import {
   assignExperimentVariant,
   computeCheckoutBucket,
   computeCheckoutExposureHash,
-  formatReviewCount,
   renderCheckoutBlockSpec,
   signCheckoutBlockPayload,
   verifyCheckoutBlockSignature,
 } from "../../src/domain/checkout-cro.ts";
+import { formatReviewCount } from "../../src/domain/checkout-cro-spec.ts";
 import { computeExperimentLift } from "../../src/domain/cro-stats.ts";
 
 describe("Checkout CRO domain: signing, sticky bucketing, formatting & lift stats", () => {

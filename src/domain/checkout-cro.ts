@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { formatReviewCount } from "./checkout-cro-spec.ts";
 import { isSafeKey } from "./content.ts";
 import { ReviewError } from "./errors.ts";
 import { INCENTIVIZED_REVIEW_LABEL, incentiveDisclosureLabel } from "./incentive-disclosure.ts";
@@ -10,7 +11,6 @@ import {
   type CheckoutBlockSlot,
   type CheckoutCroBlockSpec,
   type HexColor,
-  type RatingBannerBlockSpec,
 } from "./reviews-profile.ts";
 
 export interface CheckoutBlockExperimentMeta {
@@ -325,19 +325,6 @@ export function assignExperimentVariant<
     if (bucket < cumulative) return variant.variantKey;
   }
   return lastVariant.variantKey;
-}
-
-export function formatReviewCount(
-  count: number,
-  format: RatingBannerBlockSpec["countFormat"],
-  floorStep = 1000,
-): string {
-  const safeCount = Math.max(0, Math.floor(count));
-  if (format === "rounded_floor_plus" && floorStep > 0 && safeCount >= floorStep) {
-    const floored = Math.floor(safeCount / floorStep) * floorStep;
-    return `${floored.toLocaleString("en-US")}+`;
-  }
-  return safeCount.toLocaleString("en-US");
 }
 
 export function truncateQuote(text: string, maxChars: number): string {
