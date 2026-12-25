@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+.pnpm-store
+.shopify
+node_modules
+**/node_modules
+test
+apps/admin/test
+apps/admin/dist
+coverage
+docs
+examples
+**/.DS_Store
+*.log
+*.tsbuildinfo
