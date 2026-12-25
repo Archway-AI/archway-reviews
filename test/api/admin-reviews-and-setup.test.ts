@@ -465,6 +465,7 @@ describe("setup status service", () => {
         enabled: true,
         senderAdapter: "resend",
         senderConfigured: true,
+        senderAvailable: true,
         delayBasis: "delivered",
         delayDays: 9,
       },
@@ -505,6 +506,7 @@ describe("setup status service", () => {
       enabled: DEFAULT_REVIEWS_PROFILE.requestPolicy.enabled,
       senderAdapter: DEFAULT_REVIEWS_PROFILE.requestPolicy.senderAdapter,
       senderConfigured: false,
+      senderAvailable: false,
       delayBasis: DEFAULT_REVIEWS_PROFILE.requestPolicy.delayBasis,
       delayDays: DEFAULT_REVIEWS_PROFILE.requestPolicy.delayDays,
     });
