@@ -68,6 +68,7 @@ import type { ImportSource } from "../../../src/domain/import-key.ts";
 import type { OutboundWebhookTopic } from "../../../src/domain/outbound-webhooks.ts";
 import {
   DECIDED_STATES,
+  HELD_BACK_AS,
   PUBLICATION_STATES,
   type DecidedState,
 } from "../../../src/domain/publication.ts";
@@ -844,6 +845,7 @@ const isModerationItem = shape<ModerationItem>({
       flags: arrayOf(isFlag),
     }),
     media: optional(arrayOf(isMedia)),
+    heldBackAs: optional(oneOf(...HELD_BACK_AS)),
   }),
   published: nullable(
     shape<NonNullable<ModerationItem["published"]>>({

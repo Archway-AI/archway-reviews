@@ -1,4 +1,4 @@
-import type { PublicationState } from "./publication.ts";
+import type { HeldBackAs, PublicationState } from "./publication.ts";
 import { err, ok, type Result } from "./result.ts";
 import type { FlagCheck, FlagStatus, ScreeningState } from "./screening.ts";
 
@@ -70,6 +70,8 @@ export interface BlindReviewView {
   readonly authorDisplayName: string | null;
   readonly state: PublicationState;
   readonly submittedAt: Date;
+  /** Set when the app it came from kept it off its pages. The deadline does not publish it. */
+  readonly heldBackAs?: HeldBackAs;
   readonly pending: BlindRevisionView;
   readonly media?: readonly ModerationMediaView[];
 }
