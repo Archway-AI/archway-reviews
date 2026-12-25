@@ -376,6 +376,30 @@ describe("BFF proxy", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
+  it("proxies PATCH for one sampling campaign and refuses it for the campaign list and its sub-resources", async () => {
+    const fetchImpl = upstream();
+    const h = handler(liveEnv, fetchImpl);
+    const patch = (path: string) =>
+      get(h, path, {
+        method: "PATCH",
+        body: JSON.stringify({ name: "Spring drop" }),
+        headers: { authorization: "Bearer session-token", "content-type": "application/json" },
+      });
+    const id = "6f1c1f0e-3c3b-4b0a-9c55-0e8f6a2f9d11";
+    expect((await patch(`/api/v1/admin/sampling/campaigns/${id}`)).status).toBe(200);
+    const [url, init] = fetchImpl.mock.calls[0] ?? [];
+    expect(String(url)).toBe(`https://api.example.test/base/v1/admin/sampling/campaigns/${id}`);
+    expect(init?.method).toBe("PATCH");
+    expect(new TextDecoder().decode(init?.body as Uint8Array)).toBe('{"name":"Spring drop"}');
+    for (const path of [
+      "/api/v1/admin/sampling/campaigns",
+      `/api/v1/admin/sampling/campaigns/${id}/recipients`,
+      "/api/v1/admin/sampling/roster",
+    ])
+      expect((await patch(path)).status, path).toBe(405);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it("never injects a server token and forwards only the caller's bearer", async () => {
     const fetchImpl = upstream();
     const h = handler({ ...liveEnv, REVIEWS_API_TOKEN: "srv-token" }, fetchImpl);

@@ -419,6 +419,27 @@ describe("store reviews public API", () => {
       expect(res.status).toBe(404);
     });
 
+    it("answers 404, not 400, when the shop is uninstalled while its public key is still cached", async () => {
+      const gone = await w.tenant();
+      const cached = createReviewsAppHandler(
+        composeReviewsApp(appPool, parseRuntimeConfig(env), w.clock),
+      );
+      const send = () =>
+        cached(
+          new Request(`${APP}/v1/${gone.publicKey}/store-reviews`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-forwarded-for": freshIp() },
+            body: JSON.stringify(valid),
+          }),
+        );
+      expect((await send()).status).toBe(201);
+      await w.pool.query("update tenant set uninstalled_at = now() where id = $1", [gone.id]);
+      const res = await send();
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ error: "not_found" });
+      expect(await rowsFor(gone.id, "true")).toHaveLength(1);
+    });
+
     it("silently drops a honeypot hit with 202 and writes nothing", async () => {
       const shop = await w.tenant();
       const res = await post(shop.publicKey, { ...valid, website: "https://spam.example" });

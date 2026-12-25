@@ -675,6 +675,25 @@ describe("widget refresh triggers and the bundle at the host write", () => {
     ]);
   });
 
+  it.each([
+    ["uninstalled", "uninstalled_at = $2"],
+    ["redacting", "uninstalled_at = $2, redact_requested_at = $2"],
+    ["redacted", "uninstalled_at = $2, redact_requested_at = $2, redacted_at = $2"],
+  ])(
+    "customers/redact on a %s shop erases Q&A but queues no widget refresh",
+    async (_state, set) => {
+      const { id } = await w.tenant();
+      await publish(id, "p-ended", 5);
+      await publishedQuestion(id, "p-ended", "sam@example.com");
+      await closeAllJobs(id);
+      await w.pool.query(`update tenant set ${set} where id = $1`, [id, w.clock.now()]);
+
+      await deps.qaAndAi.eraseQaForEmail(id, "sam@example.com");
+      await deps.qaAndAi.eraseQaForCustomer(id, "buyer-9");
+      expect(await refreshJobs(id)).toEqual([]);
+    },
+  );
+
   it("queues a refresh to scrub erased Q&A on a product with no published review left", async () => {
     const { id } = await w.tenant();
     const hidden = await publish(id, "p-gdpr-hidden", 5, "gdpr-hidden");

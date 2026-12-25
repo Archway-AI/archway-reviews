@@ -1277,8 +1277,8 @@ describe("PR #16 security audit hardening suite", () => {
       status: "CANCELLED",
       externalSubscriptionId: "gid://shopify/AppSubscription/trial-1",
     });
-    expect(afterCancel.subscription.status).toBe("cancelled");
-    expect(afterCancel.entitlements.active).toBe(false);
+    expect(afterCancel?.subscription.status).toBe("cancelled");
+    expect(afterCancel?.entitlements.active).toBe(false);
   });
 
   it("enforces Customer Account token isolation, FTC webhook/incentive guards, AI PII redaction, media sandbox CSP, and CORS/header rules", async () => {

@@ -668,7 +668,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       requests.recordOrderCreated(tenantId, { ...lateOrder, orderId: "ord-uninst-3" }),
     ).rejects.toMatchObject({ code: "illegal_transition", detail: { reason: "tenant_inactive" } });
 
-    // A request that slipped into `scheduled` after the uninstall is still refused at dispatch.
+    // A fulfillment after the uninstall schedules no request, so nothing is ever dispatched.
     await requests.handleFulfillmentDelivered(tenantId, "ord-uninst-2");
     w.clock.advance(8 * DAY);
     await requests.processDueJobs("worker-uninstall");
@@ -677,7 +677,7 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       "select exit_reason from request where tenant_id = $1 and order_id = 'ord-uninst-2'",
       [tenantId],
     );
-    expect(late.rows[0]?.exit_reason).toBe("paused");
+    expect(late.rows).toEqual([]);
   });
 
   it("[5.10] a delivered-webhook retry re-enqueues a scheduled request whose workflow enqueue was lost", async () => {
