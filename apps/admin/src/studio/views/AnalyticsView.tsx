@@ -15,6 +15,7 @@ import {
   ResourceView,
   SampleModeBanner,
   SectionCard,
+  useShellDisplay,
 } from "../ui.tsx";
 import { BarTable, ColumnChart } from "./analytics/charts.tsx";
 import {
@@ -30,7 +31,14 @@ import { SOURCE_LABELS } from "./reviews/sources.ts";
 
 export const analyticsKey = (range: AnalyticsRange): string => `getAnalytics:${range}`;
 
-export function AnalyticsCards({ data }: { readonly data: ReviewAnalytics }) {
+/** In shadow mode a request counts as sent, but no customer gets it. */
+export const REQUESTS_HELD_BACK = "Shadow mode holds requests back";
+
+export function AnalyticsCards(props: {
+  readonly data: ReviewAnalytics;
+  readonly shadowMode: boolean;
+}) {
+  const { data, shadowMode } = props;
   const { received, published, requests, range } = data;
   const inPeriod = range === "all" ? "" : " in this period";
   const noneSent = `No requests sent${range === "all" ? " yet" : inPeriod}`;
@@ -52,7 +60,11 @@ export function AnalyticsCards({ data }: { readonly data: ReviewAnalytics }) {
           label="Requests sent"
           value={requests.sent}
           caption={
-            requests.sent === 0 ? noneSent : changeText(range, requests.sent, requests.previousSent)
+            requests.sent === 0
+              ? noneSent
+              : shadowMode
+                ? REQUESTS_HELD_BACK
+                : changeText(range, requests.sent, requests.previousSent)
           }
         />
         <Kpi
@@ -136,6 +148,7 @@ export function AnalyticsCards({ data }: { readonly data: ReviewAnalytics }) {
 
 export function AnalyticsView() {
   const { client } = useStudio();
+  const { shadowMode } = useShellDisplay();
   const period = useId();
   const [range, setRange] = useState<AnalyticsRange>("30d");
   const resource = useResource(analyticsKey(range), () => client.getAnalytics(range));
@@ -179,11 +192,11 @@ export function AnalyticsView() {
           aria-busy={shown.range !== range}
           className={`min-w-0 space-y-6 ${shown.range === range ? "" : "opacity-60"}`}
         >
-          <AnalyticsCards data={shown} />
+          <AnalyticsCards data={shown} shadowMode={shadowMode} />
         </div>
       ) : (
         <ResourceView resource={resource} label="your analytics">
-          {(data) => <AnalyticsCards data={data} />}
+          {(data) => <AnalyticsCards data={data} shadowMode={shadowMode} />}
         </ResourceView>
       )}
     </Page>
