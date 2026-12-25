@@ -1,58 +1,57 @@
-# Release candidate receipt: `parity/release-rc` (upstream sync `a287857`)
+# Release candidate receipt: `parity/release-rc` (R6)
 
 ## Result
 
-All checks pass on the merge commit `9614ad8`. There are 0 test failures. Nothing was pushed or merged. `main` is untouched (still `d5e9b42`).
+All 7 checks pass on `4040c6d`. There are 0 test failures. Nothing was pushed or merged. `main` is untouched (still `d5e9b42`).
 
 - Branch: `parity/release-rc`.
-- Checked HEAD: `9614ad8`, the merge of `origin/main` `a287857` (PR #84 and PR #90). One later commit changes only this file and `REPORT.md`.
-- I ran the checks on the committed tree, one at a time, in this order. No other process ran.
-- No check was piped. Checks 6 and 7 ran as background jobs. The harness captured their full output, and I read the summary lines from it afterwards.
-- `@archwayai/ui` `0.14.0` was installed (`pnpm install --frozen-lockfile --ignore-scripts`) before the checks. The install changed no tracked file.
+- Checked HEAD: `4040c6d`. One later commit changes only this file and `REPORT.md`.
+- I ran the checks on the committed tree, one at a time, in this order. No other process ran while a check ran.
+- No check was piped. Check 6 ran as a background job. The harness captured its full output, and I read the summary lines from it afterwards.
 
 ## Checks
 
-| #   | Command                                            | Exit | Result                                                                                              |
-| --- | -------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------- |
-| 1   | `pnpm typecheck`                                   | 0    | Root, admin and widgets packages: no errors.                                                        |
-| 2   | `pnpm lint`                                        | 0    | oxlint: 0 errors, 78 warnings (R5: 78). Prettier: all files formatted.                              |
-| 3   | `pnpm boundaries:check`                            | 0    | `boundaries ok`                                                                                     |
-| 4   | `pnpm build:widgets && pnpm build:widgets --check` | 0, 0 | Every committed output matches a fresh build. `git status` showed no tracked change.                |
-| 5   | `pnpm build:admin`                                 | 0    | Built against `@archwayai/ui@0.14.0`. Only Vite's existing warning about chunks over 500 kB.        |
-| 6   | `pnpm test --maxWorkers=2`                         | 0    | 282 files passed. 5,375 tests passed, 33 skipped, 0 failed. No type errors. 261 s.                  |
-| 7   | `pnpm test:admin`                                  | 0    | 64 files passed. 1,544 tests passed, 0 failed. 45 s.                                                |
-| 8   | `git status`, refs, migration diffs                | —    | Clean tree. `main` is at `d5e9b42`. The remote lists no heads. All three protected diffs are empty. |
+| #   | Command                                            | Exit | Result                                                                                               |
+| --- | -------------------------------------------------- | ---- | ---------------------------------------------------------------------------------------------------- |
+| 1   | `pnpm typecheck`                                   | 0    | Root, admin and widgets packages: no errors.                                                         |
+| 2   | `pnpm lint`                                        | 0    | oxlint: 0 errors, 78 warnings (before R6: 78). None is in an R6 file. Prettier: all files formatted. |
+| 3   | `pnpm boundaries:check`                            | 0    | `boundaries ok`                                                                                      |
+| 4   | `pnpm build:widgets && pnpm build:widgets --check` | 0, 0 | Every committed output matches a fresh build. Sizes are below.                                       |
+| 5   | `pnpm build:admin`                                 | 0    | Only Vite's existing warning about chunks over 500 kB.                                               |
+| 6   | `pnpm test --maxWorkers=2`                         | 0    | 289 files passed. 5,424 tests passed, 33 skipped, 0 failed. No type errors. 252 s.                   |
+| 7   | `pnpm test:admin`                                  | 0    | 64 files passed. 1,546 tests passed, 0 failed. 42 s.                                                 |
+| 8   | `git status`, refs, migration diffs                | —    | Clean tree. `main` is at `d5e9b42`. The remote lists no heads. All three protected diffs are empty.  |
 
 ### Notes
 
-- **Lint warnings:** I counted the oxlint warning lines by hand. There are 78, the same as R5. None is in the edited test file.
-- **Test count:** the same as R5 (5,375). The PR #84 check was added inside an existing test, so no test was added.
-- **Admin tests:** the same as R5 (1,544), now running against `@archwayai/ui@0.14.0`.
+- **Lint warnings:** I counted the oxlint warning lines by hand. There are 78, the same as R5 and the `a287857` sync.
+- **Test count:** 7 more root files than the `a287857` sync (282 → 289). PR #85 adds 2. R6 adds 5. 49 more root tests (5,375 → 5,424).
+- **Admin tests:** 2 more than before (1,544 → 1,546). These are the two CSP cases. The tabular-nums check was added inside an existing test.
 - **Remote:** `git ls-remote --heads origin` prints nothing.
 - **Protected diffs:** each of these prints nothing:
-  - `git diff origin-main-a287857 -- migrations/0032_* migrations/0033_*` (the globs match `0032_harden_definer_search_path_and_temp.sql` and `0033_decided_reviews_indexes.sql`)
-  - `git diff ca9a0ee -- migrations/ extensions/ packages/reviews-widgets/`
-
-## The PR #84 check fails when it should
-
-The ported check must fail if the form pre-checks a star. To prove it:
-
-1. I changed `renderHostedForm` to `pickRating(query.get("rating")) ?? 5`, so 5 stars are checked by default.
-2. I ran `test/api/wave5-integration.test.ts`. It failed at the new assertion. It received the `rating-5` radio with `checked`.
-3. I restored the file and confirmed `git status` was clean.
+  - `git diff origin-main-1a62469 -- migrations/0032_* migrations/0033_*`
+  - `git diff 61ee21f -- migrations/`
+  - `git status` (clean)
 
 ## Widget size
 
-No widget code changed. The build reports the same sizes as R5.
+Measured with Node `gzipSync` at level 9 on the committed theme assets.
 
-| File                       | Raw      | Gzip     |
-| -------------------------- | -------- | -------- |
-| `archway-reviews.js`       | 75,276 B | 24,705 B |
-| `archway-reviews-forms.js` | 13,537 B | 5,843 B  |
+| File                       | Raw      | Gzip     | Before R6 (gzip) |
+| -------------------------- | -------- | -------- | ---------------- |
+| `archway-reviews.js`       | 75,329 B | 24,716 B | 24,705 B         |
+| `archway-reviews-forms.js` | 13,537 B | 5,843 B  | 5,843 B          |
 
-## R5 red, then green (from the R5 receipt)
+`archway-reviews.js` is 284 B under the 25,000 B limit.
 
-Commit `b1172aa` adds the R5 tests alone. On the unfixed `1740272` code, 4 files and 57 tests ran: 40 failed and 17 passed. After the `92a78ab` fix, all pass. `REPORT.md` has the per-file detail.
+## R6 red, then green
+
+Commit `c91386d` adds the R6 regression tests alone, on top of the `e1cd7ee` merge. I ran them on that tree before any fix:
+
+- Root: 3 files and 19 tests ran. 13 failed, and 6 control cases passed.
+- Admin: 2 files and 38 tests ran. 3 failed: the two CSP cases and the tabular-nums check.
+
+All of them pass after the `38de00c` fix. `REPORT.md` has the per-item detail.
 
 ## Commits on this branch
 
@@ -74,4 +73,9 @@ Commit `b1172aa` adds the R5 tests alone. On the unfixed `1740272` code, 4 files
 | `92a78ab` | R5 fixes: mail/SMS sender fencing, request worker lock order, advisories        |
 | `ca9a0ee` | R5 receipt and report                                                           |
 | `9614ad8` | Merge `origin/main` `a287857` (PR #84, PR #90). Two conflicts, resolved.        |
+| `61ee21f` | `a287857` sync receipt and report                                               |
+| `e1cd7ee` | Merge `origin/main` `1a62469` (PR #85). No conflicts.                           |
+| `c91386d` | R6 regression tests (fail on the `e1cd7ee` code)                                |
+| `38de00c` | R6 fixes: Studio CSP, JSON-LD disclosure parity, advisories                     |
+| `4040c6d` | R6 PG18 load, shop/redact stress, reinstall and Klaviyo env proofs              |
 | (next)    | This receipt and `REPORT.md`                                                    |
