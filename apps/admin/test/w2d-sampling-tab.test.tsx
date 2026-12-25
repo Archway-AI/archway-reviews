@@ -53,6 +53,10 @@ describe("sampling tab", () => {
     expect(view.container.textContent).toContain("Spring seeding");
     expect(view.container.textContent).toContain("Average rating (display only)");
     expect(view.container.textContent).not.toContain("No sampling campaigns yet.");
+    // KPI figures use tabular numbers, so columns of counts line up.
+    const figures = view.container.querySelectorAll("[data-sampling-metrics] dd");
+    expect(figures).toHaveLength(6);
+    for (const dd of figures) expect(dd.classList.contains("tabular-nums")).toBe(true);
   });
 
   it("blocks a disclosure that asks for a positive review", async () => {

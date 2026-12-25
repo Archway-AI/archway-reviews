@@ -109,6 +109,26 @@ describe("Studio HTML shell", () => {
     expect(html).not.toContain("app-bridge.js");
   });
 
+  // The email preview is a sandboxed `srcdoc` iframe, which inherits this policy. Its email HTML
+  // styles every element with a `style` attribute and loads the merchant's https logo and photos.
+  it.each([
+    ["standalone", "/reviews", {}],
+    ["Shopify", `/?shop=${SHOP}&host=${APP_BRIDGE_HOST}`, { SHOPIFY_API_KEY: "client-id-123" }],
+  ] as const)(
+    "%s pages let the email preview keep its inline styles and https images",
+    async (_, path, env) => {
+      const policy = csp(await get(handler(env), path));
+      expect(policy["style-src"]).toBe("'self'");
+      expect(policy["style-src-elem"]).toBe("'self'");
+      expect(policy["style-src-attr"]?.split(" ")).toContain("'unsafe-inline'");
+      expect(policy["img-src"]?.split(" ")).toEqual(
+        expect.arrayContaining(["'self'", "https:", "data:", "blob:"]),
+      );
+      expect(policy["script-src"]).not.toContain("unsafe-inline");
+      expect(policy["default-src"]).toBe("'none'");
+    },
+  );
+
   it("frames Shopify App Bridge 4 only for a valid shop, host and API key", async () => {
     const env = { SHOPIFY_API_KEY: "client-id-123" };
     const response = await get(handler(env), `/?shop=${SHOP}&host=${APP_BRIDGE_HOST}`);
