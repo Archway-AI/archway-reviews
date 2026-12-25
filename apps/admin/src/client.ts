@@ -275,13 +275,13 @@ export interface AdminBillingSnapshot {
 
 export type AdminDecidedState = DecidedState;
 export type AdminAffiliation = ReviewAffiliation;
-/** An older API sends no `productName`. */
-type MayLackProductName<T> = Omit<T, "productName"> & { readonly productName?: string | null };
+/** An API older than product names leaves the field out. */
+type WithProductName<T> = Omit<T, "productName"> & { readonly productName?: string | null };
 export type AdminDecidedReviewPage = Omit<DecidedReviewPage, "items"> & {
-  readonly items: readonly MayLackProductName<DecidedReviewPage["items"][number]>[];
+  readonly items: readonly WithProductName<DecidedReviewPage["items"][number]>[];
 };
 export type AdminReviewReplyPage = DecidedReviewReplyPage;
-export type AdminDecidedReview = MayLackProductName<DecidedReviewView>;
+export type AdminDecidedReview = WithProductName<DecidedReviewView>;
 export type AdminDecisionRecord = DecisionRecord;
 export type AdminAuditEntry = AuditEntry;
 export type AdminIntegrityReport = IntegrityReport;
