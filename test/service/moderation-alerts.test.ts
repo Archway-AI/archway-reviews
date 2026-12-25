@@ -34,6 +34,7 @@ import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { migrate } from "../../src/store/migrate.ts";
 import { insertSanitizedMedia } from "../../src/store/requests.ts";
+import { setupCounts } from "../../src/store/setup-status.ts";
 import { createWorld, DAY, lead, MINUTE, reviewInput, type World } from "../support/world.ts";
 
 const HOUR = 60 * MINUTE;
@@ -428,6 +429,8 @@ describe("moderation alerts", () => {
       "flagged_day_10:r1",
       "flagged_day_3:r1",
     ]);
+    // Three reviews are late. The one with three alerts still counts once.
+    expect(await setupCounts(w.pool, id)).toMatchObject({ pendingModeration: 3, activeAlerts: 3 });
   });
 
   it("still fires flagged alerts for an upheld flag", async () => {

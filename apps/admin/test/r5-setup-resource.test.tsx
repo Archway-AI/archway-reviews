@@ -208,11 +208,11 @@ describe("Finding 12: one setup resource for the whole Studio", () => {
     click(byText(container, "button", "Try again"));
     await settle();
 
-    // The attribution card loads its own summary once setup is ready, so count setup calls only.
-    const setupCalls = fetchImpl.mock.calls.filter(([url]) =>
+    // Overview cards load analytics, latest reviews, and attribution once setup is ready, so count setup calls only.
+    const setupReads = fetchImpl.mock.calls.filter(([url]) =>
       String(url).endsWith("/v1/admin/setup"),
     );
-    expect(setupCalls).toHaveLength(2);
+    expect(setupReads).toHaveLength(2);
     expect(probe.tenant).toBe("verified");
     expect(probe.action?.blocked).toBe(false);
     expect(menu()).toContain("Finish setup");

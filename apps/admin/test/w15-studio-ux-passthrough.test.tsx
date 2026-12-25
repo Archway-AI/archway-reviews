@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AdminSetupStatus, ReviewsAdminClient } from "../src/client.ts";
+import type { AdminSetupStatus } from "../src/client.ts";
 import {
   AUTO_SIGN_IN_COOLDOWN_MS,
   authorizeUrl,
@@ -477,7 +477,7 @@ function makeRuntime(options: {
   readonly location?: Partial<StudioLocation>;
 }): StudioRuntime {
   return {
-    client: {} as ReviewsAdminClient,
+    client: createSampleReviewsAdminClient(),
     session: sampleStudioSession(options.session),
     location: { route: "overview", tab: null, focus: false, embedded: false, ...options.location },
     navigate: vi.fn(),

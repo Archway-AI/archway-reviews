@@ -130,6 +130,7 @@ export function DecidedList(props: {
               formatTime={props.formatTime}
               onOpen={props.onOpen}
               onReply={props.onReply}
+              interactive={Boolean(props.onOpen || props.onReply)}
             />
           </li>
         ))}

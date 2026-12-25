@@ -42,8 +42,10 @@ export function ReviewCard(props: {
   readonly formatTime: (at: Date | string | null | undefined) => string;
   readonly onOpen?: ((item: DecidedItem) => void) | undefined;
   readonly onReply?: ((item: DecidedItem) => void) | undefined;
+  readonly interactive?: boolean | undefined;
 }) {
   const { item } = props;
+  const interactive = props.interactive ?? true;
   const [expanded, setExpanded] = useState(false);
   const long = item.body.length > CARD_BODY_LIMIT;
   const author = item.authorDisplayName ?? "Anonymous";
@@ -55,8 +57,8 @@ export function ReviewCard(props: {
       data-review-card={item.id}
       data-decided-row={item.id}
       aria-label={`Review by ${author}`}
-      className="min-w-0 cursor-pointer space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4 transition-colors hover:border-ds-line-strong hover:bg-ds-subtle"
-      onClick={() => props.onOpen?.(item)}
+      className={`min-w-0 space-y-3 rounded-ds-md border border-ds-line bg-ds-card p-4 transition-colors${interactive ? " cursor-pointer hover:border-ds-line-strong hover:bg-ds-subtle" : ""}`}
+      onClick={interactive ? () => props.onOpen?.(item) : undefined}
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
         <span className="inline-flex items-center gap-1.5">
@@ -156,35 +158,41 @@ export function ReviewCard(props: {
         ) : null}
       </div>
 
-      <div className="flex min-w-0 flex-wrap items-center gap-2 border-t border-ds-line pt-3">
-        <Button
-          size="sm"
-          variant="secondary"
-          aria-label={`Reply to the review by ${author}`}
-          onClick={(event) => {
-            event.stopPropagation();
-            props.onReply?.(item);
-          }}
-        >
-          Reply
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-label={`Open the review by ${author}`}
-          onClick={(event) => {
-            event.stopPropagation();
-            props.onOpen?.(item);
-          }}
-        >
-          Details
-        </Button>
-        {item.replyCount > 0 ? (
-          <span className="text-xs text-ds-muted tabular-nums">
-            {plural(item.replyCount, "reply", "replies")}
-          </span>
-        ) : null}
-      </div>
+      {interactive || item.replyCount > 0 ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 border-t border-ds-line pt-3">
+          {interactive ? (
+            <>
+              <Button
+                size="sm"
+                variant="secondary"
+                aria-label={`Reply to the review by ${author}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  (props.onReply ?? props.onOpen)?.(item);
+                }}
+              >
+                Reply
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={`Open the review by ${author}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  props.onOpen?.(item);
+                }}
+              >
+                Details
+              </Button>
+            </>
+          ) : null}
+          {item.replyCount > 0 ? (
+            <span className="text-xs text-ds-muted tabular-nums">
+              {plural(item.replyCount, "reply", "replies")}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </article>
   );
 }

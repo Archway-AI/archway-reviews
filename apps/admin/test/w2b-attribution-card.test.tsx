@@ -257,7 +257,7 @@ describe("formatMoney", () => {
 });
 
 describe("Overview", () => {
-  it("mounts the card below the moderation card", async () => {
+  it("mounts the card below the attention card", async () => {
     const client = {
       ...serving(SUMMARY),
       getSetupStatus: async () => setupStatus(),
@@ -267,7 +267,7 @@ describe("Overview", () => {
     await settle();
 
     const text = view.container.textContent ?? "";
-    const moderation = text.indexOf("Moderators review text without seeing star ratings.");
+    const moderation = text.indexOf("Star ratings stay hidden until you decide.");
     const attribution = text.indexOf("Review-influenced revenue");
     expect(moderation).toBeGreaterThan(-1);
     expect(attribution).toBeGreaterThan(moderation);
