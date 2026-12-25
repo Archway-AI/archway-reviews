@@ -400,6 +400,20 @@ export function ShopifyNavMenu() {
   );
 }
 
+/** The address Shopify opened this window with. Moving between pages drops its query. */
+const openedWith = typeof window === "undefined" ? "" : window.location.search;
+
+/** Back to the Archway app's first page. Shopify's frame only opens it with the store and host. */
+export function allAppsHref(opened: string): string {
+  const from = new URLSearchParams(opened);
+  const query = new URLSearchParams();
+  for (const name of ["shop", "host"]) {
+    const value = from.get(name);
+    if (value) query.set(name, value);
+  }
+  return query.size > 0 ? `/?${query}` : "/";
+}
+
 function UtilityHeader(props: { readonly onOpenCommands: () => void }) {
   const { session, location, setFocus } = useStudio();
   const display = useShellDisplay();
@@ -413,7 +427,17 @@ function UtilityHeader(props: { readonly onOpenCommands: () => void }) {
             {back}
           </Button>
         ) : (
-          <StoreLabel />
+          <>
+            {session.shopifyEmbedded ? (
+              <a
+                href={allAppsHref(openedWith)}
+                className="shrink-0 text-sm font-medium text-ds-muted hover:text-ds-foreground"
+              >
+                ← All apps
+              </a>
+            ) : null}
+            <StoreLabel />
+          </>
         )}
       </div>
       <div className="archway-shell__header-right">
