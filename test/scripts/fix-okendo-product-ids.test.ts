@@ -1,6 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { NormalizedImportRow } from "../../src/domain/import-key.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createImportService } from "../../src/service/importers.ts";
@@ -83,42 +84,50 @@ describe("scripts/fix-okendo-product-ids.sql", () => {
         row("500", { rating: 4 }),
         row("shopify-600", { rating: 2 }),
         row("shopify-700", { sourceStatus: "pending" }),
+        row("shopify-800", { sourceStatus: "pending" }),
       ],
     });
     await importer.importNormalizedRows(tenantId, {
       source: "import_judgeme",
       fileHash: "mine-judgeme",
-      rows: [row("shopify-500", { source: "import_judgeme", rating: 1 })],
+      rows: [
+        row("shopify-500", { source: "import_judgeme", rating: 1 }),
+        row("shopify-800", { source: "import_judgeme", sourceStatus: "pending", rating: 2 }),
+      ],
     });
     await importer.importNormalizedRows(otherTenantId, {
       source: "import_okendo",
       fileHash: "theirs",
-      rows: [row("shopify-500")],
+      rows: [row("shopify-500"), row("shopify-600")],
     });
 
-    const group = await w.pool.query<{ id: string }>(
-      `insert into product_review_group (tenant_id, group_key, scope, title, created_at, updated_at)
-       values ($1, 'family', 'sku_family', 'Family', now(), now()) returning id`,
-      [tenantId],
-    );
-    await w.pool.query(
-      `insert into product_review_group_member (tenant_id, group_id, product_id, created_at)
-       select $1, $2, unnest(array['shopify-500', '500', 'shopify-600']), now()`,
-      [tenantId, group.rows[0]!.id],
-    );
-    await w.pool.query(
-      `insert into product_question (tenant_id, product_id, body, state, submitted_at)
-       values ($1, 'shopify-600', 'Does it stack?', 'pending', now())`,
-      [tenantId],
-    );
-    await w.pool.query(
-      `insert into product_ai_summary (tenant_id, product_id, source_review_count, min_rating_seen,
-         max_rating_seen, positive_themes, critical_themes, summary_text, model_id, input_hash,
-         generated_at)
-       select $1, product_id, 3, 2, 5, '["sturdy"]', '["small"]', text, 'model', 'hash', now()
-       from (values ('shopify-500', 'old'), ('500', 'plain'), ('shopify-600', 'moves')) as s(product_id, text)`,
-      [tenantId],
-    );
+    // The other store holds the same products, so a statement without its store filter shows.
+    for (const tenant of [tenantId, otherTenantId]) {
+      const group = await w.pool.query<{ id: string }>(
+        `insert into product_review_group (tenant_id, group_key, scope, title, created_at, updated_at)
+         values ($1, 'family', 'sku_family', 'Family', now(), now()) returning id`,
+        [tenant],
+      );
+      await w.pool.query(
+        `insert into product_review_group_member (tenant_id, group_id, product_id, created_at)
+         select $1, $2, unnest(array['shopify-500', '500', 'shopify-600']), now()`,
+        [tenant, group.rows[0]!.id],
+      );
+      await w.pool.query(
+        `insert into product_question (tenant_id, product_id, body, state, submitted_at)
+         values ($1, 'shopify-600', 'Does it stack?', 'pending', now())`,
+        [tenant],
+      );
+      await w.pool.query(
+        `insert into product_ai_summary (tenant_id, product_id, source_review_count, min_rating_seen,
+           max_rating_seen, positive_themes, critical_themes, summary_text, model_id, input_hash,
+           generated_at)
+         select $1, product_id, 3, 2, 5, '["sturdy"]', '["small"]', text, 'model', 'hash', now()
+         from (values ('shopify-500', 'old'), ('500', 'plain'), ('shopify-600', 'moves'),
+           ('shopify-800', 'mixed')) as s(product_id, text)`,
+        [tenant],
+      );
+    }
   });
 
   afterAll(async () => {
@@ -154,11 +163,12 @@ describe("scripts/fix-okendo-product-ids.sql", () => {
   }
 
   const prefixedReviews = {
-    review: 4,
+    review: 5,
     product_rating_summary: 2,
     "outbox (waiting jobs)": 12,
+    "outbox (of these, ratings the shop will get)": 6,
     product_question: 1,
-    product_ai_summary: 2,
+    product_ai_summary: 3,
     product_review_group_member: 2,
     "product_review_group_share (not changed)": 0,
   };
@@ -183,7 +193,9 @@ describe("scripts/fix-okendo-product-ids.sql", () => {
       ["500", "import_okendo"],
       ["600", "import_okendo"],
       ["700", "import_okendo"],
+      ["800", "import_okendo"],
       ["shopify-500", "import_judgeme"],
+      ["shopify-800", "import_judgeme"],
     ]);
     expect(after.reviews.map((r) => r.updated_at)).toEqual(
       expect.arrayContaining(before.reviews.map((r) => r.updated_at)),
@@ -202,10 +214,10 @@ describe("scripts/fix-okendo-product-ids.sql", () => {
     expect(after.waitingJobs.every((job) => job.product_id === job.payload_id)).toBe(true);
     expect(after.members).toEqual([{ product_id: "500" }, { product_id: "600" }]);
     expect(after.questions).toEqual([{ product_id: "600" }]);
+    // One text per product, and none that erasing one of its reviews would leave behind.
     expect(after.aiSummaries).toEqual([
       { product_id: "500", summary_text: "plain" },
       { product_id: "600", summary_text: "moves" },
-      { product_id: "shopify-500", summary_text: "old" },
     ]);
     expect(await stored(otherTenantId)).toEqual(others);
   });
@@ -219,15 +231,44 @@ describe("scripts/fix-okendo-product-ids.sql", () => {
     expect(await stored(tenantId)).toEqual(before);
   });
 
-  it("works under row level security, as the application role", async () => {
-    expect(await run(appPool, otherTenantId, true)).toMatchObject({ review: 1 });
-
-    const after = await stored(otherTenantId);
-    expect(after.reviews.map((r) => r.product_id)).toEqual(["500"]);
-    expect(after.summaries.map((s) => s.product_id)).toEqual(["500"]);
+  it("waits for a running import, also when the store ID is typed in capitals", async () => {
+    const importing = await w.pool.connect();
+    try {
+      await importing.query("begin");
+      await importing.query(
+        "select pg_advisory_xact_lock(hashtextextended($1::text || ':import', 0))",
+        [tenantId],
+      );
+      let finished = false;
+      const running = run(w.pool, tenantId.toUpperCase(), false).then(() => {
+        finished = true;
+      });
+      await vi.waitFor(async () => {
+        const { rows } = await w.pool.query(
+          `select 1 from pg_locks l join pg_database d on d.oid = l.database
+           where l.locktype = 'advisory' and not l.granted and d.datname = current_database()`,
+        );
+        expect(rows).toHaveLength(1);
+      });
+      expect(finished).toBe(false);
+      await importing.query("commit");
+      await running;
+    } finally {
+      importing.release(true);
+    }
   });
 
-  it("refuses to run without a store", async () => {
+  it("works under row level security, as the application role", async () => {
+    expect(await run(appPool, otherTenantId, true)).toMatchObject({ review: 2 });
+
+    const after = await stored(otherTenantId);
+    expect(after.reviews.map((r) => r.product_id)).toEqual(["500", "600"]);
+    expect(after.summaries.map((s) => s.product_id)).toEqual(["500", "600"]);
+    expect(after.members).toEqual([{ product_id: "500" }, { product_id: "600" }]);
+  });
+
+  it("refuses to run without a store, or for a store that does not exist", async () => {
     await expect(w.pool.query(SCRIPT)).rejects.toThrow(/app\.tenant_id|uuid/);
+    await expect(run(w.pool, randomUUID(), false)).rejects.toThrow("No store has the ID");
   });
 });
