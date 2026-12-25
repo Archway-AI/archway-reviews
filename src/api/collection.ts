@@ -142,6 +142,7 @@ function renderCollectionHtmlForm(
     <select id="productId" name="productId" required>${options}</select>
     <label for="rating">Rating (1 to 5)</label>
     <select id="rating" name="rating" required>
+      <option value="" selected disabled>Choose a rating</option>
       <option value="5">5 — Excellent</option>
       <option value="4">4 — Good</option>
       <option value="3">3 — Okay</option>

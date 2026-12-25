@@ -3,6 +3,7 @@ import type { DecidedState } from "../domain/publication.ts";
 import type { RejectionReason } from "../domain/reasons.ts";
 import type { FlagView } from "../domain/views.ts";
 import type { Db } from "./db.ts";
+import { storedProductNames } from "./product-names.ts";
 import { takeWithinByteBudget } from "./reads.ts";
 
 /** Serialized UTF-8 budget for a decided list page or a reply page (the Studio BFF caps both at 2 MiB). */
@@ -40,6 +41,7 @@ export interface DecidedReviewListItem {
   readonly id: string;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
+  readonly productName: string | null;
   readonly authorDisplayName: string | null;
   readonly state: DecidedState;
   readonly verifiedBuyer: boolean;
@@ -83,7 +85,10 @@ export interface DecidedReviewReplyPage {
   readonly offset: number;
 }
 
-type ItemRow = Omit<DecidedReviewListItem, "decision" | "attributes" | "flags" | "latestReply"> & {
+type ItemRow = Omit<
+  DecidedReviewListItem,
+  "decision" | "attributes" | "flags" | "latestReply" | "productName"
+> & {
   readonly decisionId: string;
   readonly decisionKind: DecisionAction;
   readonly decisionReason: RejectionReason | null;
@@ -206,10 +211,17 @@ export async function decidedReviewPage(
       attributes.set(reviewId, [...(attributes.get(reviewId) ?? []), attribute]);
     }
   }
+  // One lookup for the page: in the select list it would also run for every row `offset` skips.
+  const names = await storedProductNames(
+    db,
+    tenantId,
+    rows.map((row) => row.productId),
+  );
   const items = takeWithinByteBudget(
     rows.map(
       ({ decisionId, decisionKind, decisionReason, decisionAt, decisionActorRole, ...row }) => ({
         ...row,
+        productName: names.get(row.productId ?? "") ?? null,
         decision: {
           id: decisionId,
           kind: decisionKind,

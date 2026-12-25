@@ -50,6 +50,9 @@ export const CHECKOUT_CANONICAL_API_ORIGIN = "https://api.reviews.archwayai.com"
 /** Live standalone sessions do not know the tenant until the authenticated setup call answers. */
 export const CONNECTED_STORE_NAME = "Connected store";
 
+/** Neutral fallback label when no OIDC name claim or configured operator name is present. */
+export const DEFAULT_OPERATOR_NAME = "Member";
+
 /**
  * Everything the browser needs to draw the Studio chrome. It is embedded in the HTML and served by
  * `/api/session`, so it must never carry a secret, token, or customer data.
@@ -62,6 +65,8 @@ export interface StudioSession {
   readonly peerApps: readonly PeerApp[];
   readonly consoleUrl: string | null;
   readonly mode: StudioMode;
+  /** True when the Studio deployment runs with shadow mode fencing active (`REVIEWS_SHADOW_MODE=1` / `SHADOW_MODE=1`). */
+  readonly shadowMode?: boolean;
   readonly embedded: boolean;
   readonly shopifyEmbedded: boolean;
   /** The public Shopify app client id App Bridge reads from `<meta name="shopify-api-key">`. */
@@ -206,12 +211,35 @@ function plainText(value: unknown, max: number): string | null {
 }
 
 export function initialsOf(name: string): string {
-  const letters = name
+  const cleaned = name.replace(/\([^)]*\)/g, " ").trim();
+  if (!cleaned) return "?";
+  const parts = cleaned
     .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() ?? "");
-  return letters.join("") || "?";
+    .map((part) => part.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
+    .filter(Boolean);
+  if (parts.length >= 2) {
+    const first = parts[0]?.[0] ?? "";
+    const last = parts[parts.length - 1]?.[0] ?? "";
+    return `${first}${last}`.toUpperCase() || "?";
+  }
+  if (parts.length === 1) {
+    const single = parts[0] ?? "";
+    if (single.includes("@")) {
+      const local = single.split("@")[0] ?? "";
+      const emailParts = local
+        .split(/[._-]+/)
+        .map((part) => part.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
+        .filter(Boolean);
+      if (emailParts.length >= 2) {
+        const first = emailParts[0]?.[0] ?? "";
+        const last = emailParts[emailParts.length - 1]?.[0] ?? "";
+        return `${first}${last}`.toUpperCase() || "?";
+      }
+      return (emailParts[0] ?? local).slice(0, 2).toUpperCase() || "?";
+    }
+    return single.slice(0, 2).toUpperCase() || "?";
+  }
+  return "?";
 }
 
 export function parseStore(raw: unknown): StudioStore | null {
@@ -266,7 +294,7 @@ export function parseStudioSession(raw: unknown): StudioSession {
     typeof record.operator === "object" && record.operator !== null
       ? (record.operator as Record<string, unknown>)
       : {};
-  const operatorName = plainText(operatorRecord.name, 80) ?? "Store operator";
+  const operatorName = plainText(operatorRecord.name, 80) ?? DEFAULT_OPERATOR_NAME;
   const checkoutAllowedOrigins = parseOriginList(record.checkoutAllowedOrigins);
   const customerAccountAllowedOrigins = parseOriginList(record.customerAccountAllowedOrigins);
   return {
@@ -277,6 +305,7 @@ export function parseStudioSession(raw: unknown): StudioSession {
     peerApps: parsePeerApps(record.peerApps),
     consoleUrl: safeHttpsUrl(record.consoleUrl),
     mode,
+    shadowMode: record.shadowMode === true,
     embedded: record.embedded === true || shopifyEmbedded,
     shopifyEmbedded,
     shopifyApiKey: shopifyEmbedded ? shopifyApiKey : null,

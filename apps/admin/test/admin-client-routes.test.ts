@@ -377,6 +377,22 @@ const rows: readonly Row[] = [
     respond: { items: [], total: 0, limit: 10, offset: 20 },
   },
   {
+    name: "listProducts (no options)",
+    run: (c) => c.listProducts(),
+    method: "GET",
+    path: "/v1/admin/products",
+    respond: { items: [] },
+    result: [],
+  },
+  {
+    name: "listProducts (search and limit)",
+    run: (c) => c.listProducts({ search: "a&b", limit: 20 }),
+    method: "GET",
+    path: "/v1/admin/products?search=a%26b&limit=20",
+    respond: { items: [{ productId: "849", name: null, reviewCount: 3 }] },
+    result: [{ productId: "849", name: null, reviewCount: 3 }],
+  },
+  {
     name: "getDecidedReview",
     run: (c) => c.getDecidedReview("r1"),
     method: "GET",
@@ -805,6 +821,11 @@ const MALFORMED = [
   ],
   ["getDecidedReview {}", (c: ReviewsAdminClient) => c.getDecidedReview(ID), { id: "r" }],
   [
+    "listProducts item without a count",
+    (c: ReviewsAdminClient) => c.listProducts(),
+    { items: [{ productId: "849", name: null }] },
+  ],
+  [
     "listReviewReplies items [{}]",
     (c: ReviewsAdminClient) => c.listReviewReplies(ID),
     { items: [{}], total: 1, limit: 20, offset: 0 },
@@ -995,6 +1016,7 @@ const EVERY_JSON_CALL = {
   getModerationItem: (c) => c.getModerationItem("r"),
   listDecidedReviews: (c) => c.listDecidedReviews(),
   getDecidedReview: (c) => c.getDecidedReview("r"),
+  listProducts: (c) => c.listProducts(),
   listReviewReplies: (c) => c.listReviewReplies("r"),
   getReviewTimeline: (c) => c.getReviewTimeline("r"),
   setReviewAffiliation: (c) =>
