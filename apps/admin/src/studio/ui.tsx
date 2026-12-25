@@ -31,9 +31,50 @@ import {
   useStudio,
   useTenant,
 } from "./runtime.tsx";
+import { formatCount, SHADOW_MODE_DESCRIPTION } from "./shell-chrome.ts";
 
 export const SAMPLE_MODE_COPY =
   "Sample mode. Changes stay in this preview and never reach customers.";
+
+export interface ShellDisplayState {
+  readonly storeName: string;
+  readonly shadowMode: boolean;
+}
+
+export const ShellDisplayContext = createContext<ShellDisplayState | null>(null);
+
+export function useShellDisplay(): ShellDisplayState {
+  const display = useContext(ShellDisplayContext);
+  const { session } = useStudio();
+  const tenant = useTenant();
+  return (
+    display ?? {
+      storeName: tenant.store.name,
+      shadowMode: session.mode === "live" && session.shadowMode === true,
+    }
+  );
+}
+
+export function ShadowModeBanner(props: { readonly active?: boolean | undefined }) {
+  const { session } = useStudio();
+  const shellDisplay = useShellDisplay();
+  const active = props.active ?? shellDisplay.shadowMode;
+  if (session.mode !== "live" || !active) return null;
+  return (
+    <div
+      role="status"
+      aria-label="Shadow mode"
+      data-shadow-banner=""
+      className="mb-4 flex min-w-0 flex-wrap items-center gap-2.5 rounded-ds-md border border-ds-line bg-ds-subtle px-3.5 py-2 text-xs [overflow-wrap:anywhere]"
+    >
+      <Badge tone="warn" data-shadow-badge="" className="shrink-0 whitespace-nowrap">
+        <span aria-hidden="true" className="size-1.5 rounded-full bg-ds-warning" />
+        <span>Shadow</span>
+      </Badge>
+      <span className="text-ds-muted">{SHADOW_MODE_DESCRIPTION}</span>
+    </div>
+  );
+}
 
 export function SampleModeBanner() {
   const { session } = useStudio();
@@ -87,19 +128,34 @@ export function Page(props: { readonly children: ReactNode; readonly wide?: bool
 }
 
 /** In-page tabs bound to the `?tab=` query, so each tab is a shareable deep link. */
-export function RouteTabs(props: { readonly panels: Readonly<Record<string, ReactNode>> }) {
+export function RouteTabs(props: {
+  readonly panels: Readonly<Record<string, ReactNode>>;
+  readonly defaultTab?: string | undefined;
+  readonly tabCounts?: Readonly<Record<string, number | null | undefined>> | undefined;
+}) {
   const { location, setTab } = useStudio();
   const route = STUDIO_ROUTES[location.route];
-  const current = activeTab(location) ?? "";
+  const current = location.tab ?? props.defaultTab ?? activeTab(location) ?? "";
   return (
     <Tabs value={current} onValueChange={setTab} className="min-w-0">
       <div className="-mx-1 overflow-x-auto px-1 pb-1">
         <TabsList aria-label={`${route.label} sections`} className="w-max min-w-full sm:min-w-0">
-          {route.tabs.map((tab) => (
-            <TabsTrigger key={tab.id} value={tab.id} data-tab={tab.id}>
-              {tab.label}
-            </TabsTrigger>
-          ))}
+          {route.tabs.map((tab) => {
+            const count = props.tabCounts?.[tab.id];
+            return (
+              <TabsTrigger key={tab.id} value={tab.id} data-tab={tab.id}>
+                <span>{tab.label}</span>
+                {typeof count === "number" && Number.isFinite(count) ? (
+                  <span
+                    data-tab-count={tab.id}
+                    className="ml-1.5 rounded-full bg-ds-subtle px-1.5 py-0.5 font-sans text-xs font-medium tabular-nums text-ds-muted"
+                  >
+                    {formatCount(count)}
+                  </span>
+                ) : null}
+              </TabsTrigger>
+            );
+          })}
         </TabsList>
       </div>
       {route.tabs.map((tab) => (
@@ -152,8 +208,7 @@ export function Kpi(props: {
   readonly unavailableLabel?: string;
 }) {
   const missing = props.value === null || props.value === undefined || props.value === "";
-  const shown =
-    typeof props.value === "number" ? props.value.toLocaleString("en-US") : (props.value ?? "");
+  const shown = typeof props.value === "number" ? formatCount(props.value) : (props.value ?? "");
   return (
     <div
       data-kpi=""
