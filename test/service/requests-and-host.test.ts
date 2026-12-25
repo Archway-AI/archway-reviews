@@ -8,6 +8,7 @@ import {
   type TokenCustody,
 } from "@archwayai/host-kit";
 import { signedWebhook } from "@archwayai/host-kit/testing";
+import { createCollectionService } from "../../src/service/collection.ts";
 import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
 import { CaptureMailProvider, type SendIdempotencyStore } from "@archwayai/sender-port";
 import pg from "pg";
@@ -780,6 +781,55 @@ describe("Hardening H2: redact recovery, uninstall, durable re-enqueue, single-c
       Math.floor(w.clock.now().getTime() / 1000),
     );
     expect(claims).toMatchObject({ ok: true, requestId: first.rows[0]!.id });
+  });
+
+  it("reminds a customer who opened the review form, and nobody else", async () => {
+    const { id: tenantId } = await w.tenant("reminder-click.myshopify.com");
+    await enableRequests(tenantId);
+    const capture = new HtmlCaptureMailProvider();
+    const requests = hardeningRequests(capture);
+    await seedDelivered(requests, tenantId, "ord-click", "opened@example.com");
+    await seedDelivered(requests, tenantId, "ord-quiet", "quiet@example.com");
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("worker-click");
+    const sentTo = () => capture.sent.map((mail) => mail.toEmail).toSorted();
+    expect(sentTo()).toEqual(["opened@example.com", "quiet@example.com"]);
+
+    const mail = capture.sent.findIndex(({ toEmail }) => toEmail === "opened@example.com");
+    const token = /\/v1\/collect\/([^"?]+)/.exec(capture.htmls[mail]!)![1]!;
+    const form = (pool: pg.Pool) =>
+      createCollectionService({ pool, clock: w.clock, keyring: hardeningKeyring, core: w.core });
+
+    // The form opens while the click still waits for a connection, and also when it gets none.
+    const gate = new AbortController();
+    const connection = new Promise<never>((_, reject) => {
+      gate.signal.addEventListener("abort", () => reject(new Error("no connection")));
+    });
+    let connections = 0;
+    const busy: pg.Pool = Object.create(w.pool, {
+      connect: {
+        value: () => (++connections > 1 ? connection : w.pool.connect()),
+      },
+    });
+    const complaint = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await form(busy).loadFormByToken(token)).toMatchObject({ orderId: "ord-click" });
+    expect(complaint).not.toHaveBeenCalled();
+    gate.abort();
+    await vi.waitFor(() => expect(complaint).toHaveBeenCalledOnce());
+    complaint.mockRestore();
+
+    await form(w.pool).loadFormByToken(token);
+    await vi.waitFor(async () => {
+      const { rowCount } = await w.pool.query(
+        "select 1 from request where tenant_id = $1 and clicked_at is not null",
+        [tenantId],
+      );
+      expect(rowCount).toBe(1);
+    });
+    w.clock.advance(7 * DAY);
+    await requests.processDueJobs("worker-click");
+    expect(sentTo()).toEqual(["opened@example.com", "opened@example.com", "quiet@example.com"]);
+    expect((await requests.healthCard(tenantId)).byExitReason.no_engagement).toBe(1);
   });
 
   it("orders one-click acknowledgement against the final reminder decision", async () => {

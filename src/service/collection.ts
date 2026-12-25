@@ -22,6 +22,7 @@ import {
   findReviewByOrderAndProduct,
   incrementCollectionSubmitRate,
   insertSanitizedMedia,
+  markRequestEngagement,
   readRequestOrder,
   updateRequestState,
   type OrderLineItemMeta,
@@ -231,9 +232,9 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     },
 
     async loadFormByToken(token) {
-      const claims = verifyToken(token);
-      return withTenantTransaction(pool, claims.tenantId, async (db) => {
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
+      const { tenantId, orderId } = verifyToken(token);
+      const view = await withTenantTransaction(pool, tenantId, async (db) => {
+        const order = await readLiveOrder(db, tenantId, orderId);
         return {
           orderId: order.orderId,
           items: order.items.map((item: OrderLineItemMeta) => ({
@@ -244,6 +245,11 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           })),
         };
       });
+      // A reminder goes only to a customer who came this far. The form does not wait for this note.
+      void withTenantTransaction(pool, tenantId, (db) =>
+        markRequestEngagement(db, tenantId, orderId, "clicked", clock.now()),
+      ).catch(() => console.error("The click on a review request could not be recorded"));
+      return view;
     },
 
     async submitByToken(token, input) {

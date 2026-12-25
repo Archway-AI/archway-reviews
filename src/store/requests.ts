@@ -646,8 +646,8 @@ export async function markRequestEngagement(
       return;
     case "clicked":
       await db.query(
-        `update request set clicked_at = coalesce(clicked_at, $3)
-         where tenant_id = $1 and order_id = $2 and step = 'first'`,
+        `update request set clicked_at = $3
+         where tenant_id = $1 and order_id = $2 and step = 'first' and clicked_at is null`,
         [tenantId, orderId, at],
       );
       return;
