@@ -20,6 +20,7 @@ import {
   REVIEW_AFFILIATIONS,
   isReviewAffiliation,
   type DecidedReviewListOptions,
+  type ProductListOptions,
   type ReviewCore,
 } from "../service/review-core.ts";
 import type { SetupStatusService } from "../service/setup-status.ts";
@@ -108,6 +109,15 @@ export function parseDecidedReviewQuery(params: URLSearchParams): DecidedReviewL
     ...(limit === undefined ? {} : { limit }),
     ...(offset === undefined ? {} : { offset }),
   };
+}
+
+function parseProductQuery(params: URLSearchParams): ProductListOptions {
+  if (["search", "limit"].some((name) => params.getAll(name).length > 1))
+    throw new ReviewError("invalid_command");
+  const search = params.get("search")?.trim();
+  const limit = intParam(params.get("limit"));
+  if (search !== undefined && hasNul(search)) throw new ReviewError("invalid_command");
+  return { ...(search ? { search } : {}), ...(limit === undefined ? {} : { limit }) };
 }
 
 /** A malformed escape is a path nobody has: null, so callers answer 404 rather than 500. */
@@ -234,6 +244,7 @@ export interface AdminModerationHandlerDeps {
         | "listModerationAlerts"
         | "listDecidedReviews"
         | "decidedReview"
+        | "listProducts"
         | "listReviewReplies"
         | "auditTimeline"
       >
@@ -259,6 +270,7 @@ export interface AdminModerationHandlerDeps {
  *   GET  /v1/admin/reviews/:reviewId
  *   GET  /v1/admin/reviews/:reviewId/replies?limit=&offset=
  *   GET  /v1/admin/reviews/:reviewId/timeline
+ *   GET  /v1/admin/products?search=&limit=
  *   POST /v1/admin/reviews/:reviewId/replies                          { body, shownOnSite, emailed }
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
  *   GET  /v1/admin/requests/health
@@ -419,6 +431,15 @@ export function createAdminModerationHandler(
               auth.tenantId,
               parseDecidedReviewQuery(url.searchParams),
             ),
+          );
+        }
+
+        case "GET products": {
+          if (!deps.core.listProducts) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          return jsonResponse(
+            200,
+            await deps.core.listProducts(auth.tenantId, parseProductQuery(url.searchParams)),
           );
         }
 

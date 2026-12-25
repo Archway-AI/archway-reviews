@@ -275,9 +275,13 @@ export interface AdminBillingSnapshot {
 
 export type AdminDecidedState = DecidedState;
 export type AdminAffiliation = ReviewAffiliation;
-export type AdminDecidedReviewPage = DecidedReviewPage;
+/** An API older than product names leaves the field out. */
+type WithProductName<T> = Omit<T, "productName"> & { readonly productName?: string | null };
+export type AdminDecidedReviewPage = Omit<DecidedReviewPage, "items"> & {
+  readonly items: readonly WithProductName<DecidedReviewPage["items"][number]>[];
+};
 export type AdminReviewReplyPage = DecidedReviewReplyPage;
-export type AdminDecidedReview = DecidedReviewView;
+export type AdminDecidedReview = WithProductName<DecidedReviewView>;
 export type AdminDecisionRecord = DecisionRecord;
 export type AdminAuditEntry = AuditEntry;
 export type AdminIntegrityReport = IntegrityReport;
@@ -850,6 +854,7 @@ const isDecidedListItem = shape<DecidedListItem>({
   id: isId,
   subjectKind: isSubjectKind,
   productId: isNullableString,
+  productName: optional(isNullableString),
   authorDisplayName: isNullableString,
   state: isDecidedState,
   verifiedBuyer: isBoolean,
@@ -881,6 +886,7 @@ const isDecidedListItem = shape<DecidedListItem>({
 });
 const isDecidedReview = shape<AdminDecidedReview>({
   id: isId,
+  productName: optional(isNullableString),
   state: isDecidedState,
   revision: shape<AdminDecidedReview["revision"]>({
     n: isCount,

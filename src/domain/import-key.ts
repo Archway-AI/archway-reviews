@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { bodyHash } from "./content.ts";
 import { ReviewError } from "./errors.ts";
 import type { Keyring } from "./keyring.ts";
+import { cleanProductName } from "./product-name.ts";
 
 export const IMPORT_SOURCES = [
   "import_judgeme",
@@ -24,6 +25,8 @@ export interface NormalizedImportRow {
   readonly productId: string | null;
   readonly productHandle: string | null;
   readonly sku: string | null;
+  /** The product's name, from exports that carry one. */
+  readonly productName?: string | null;
   readonly title: string | null;
   readonly body: string;
   readonly rating: number;
@@ -313,6 +316,7 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = (r) => {
     productId: isStore ? null : productId,
     productHandle: isStore ? null : handle,
     sku: isStore ? null : sku,
+    productName: isStore ? null : cleanProductName(r.productname || r.product_name),
     title: r.title || null,
     body,
     rating,
