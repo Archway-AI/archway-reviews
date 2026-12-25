@@ -174,7 +174,9 @@ describe("SSR Q&A verified-buyer badge", () => {
     for (const use of uses) {
       const before = liquid.slice(0, use.index);
       const guard = [...before.matchAll(/\{%-?\s*(?:if|elsif)\s+([^%]*?)-?%\}/g)].at(-1)?.[1];
-      expect(guard, `guard before offset ${use.index}`).toMatch(/\bshow_verified\b/);
+      // The whole guard is "<kind check> and show_verified": no `or` can bypass the setting.
+      expect(guard, `guard before offset ${use.index}`).toMatch(/\band show_verified\s*$/);
+      expect(guard).not.toMatch(/\bor\b/);
     }
   });
 });
