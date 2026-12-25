@@ -286,6 +286,11 @@ export function isOtherStore(
   return granted !== null || Boolean(oidc?.resource);
 }
 
+/** The store that the address of this page names. */
+export function addressStoreId(): string | null {
+  return typeof window === "undefined" ? null : storeIdParam(window.location.search);
+}
+
 /** The same address with its store named, so a new tab and the next sign-in stay in that store. */
 export function withStoreParam(pathAndQuery: string, storeId: string | null): string {
   if (!storeId) return pathAndQuery;
@@ -342,7 +347,7 @@ export function planSilentSignIn(input: {
       action: "manual_sign_in",
       reason: "store_refused",
       message:
-        "Archway Console didn't open this store. Reviews must be on for it, and you must be an owner or admin.",
+        "Archway Console didn't open this store. Its organization must be the one open in Console, Reviews must be on for it, and you must be an owner or admin.",
     };
   }
   if (!input.canAutoStart(targetKey)) {

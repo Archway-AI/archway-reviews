@@ -23,6 +23,7 @@ import {
 } from "react";
 import type { ReviewsAdminClient } from "../client.ts";
 import {
+  addressStoreId,
   extractJwtStoreId,
   isOtherStore,
   planSilentSignIn,
@@ -361,7 +362,11 @@ export function EmbeddedNav() {
           return (
             <li key={route}>
               <a
-                href={studioHref(route, { embedded: true, basePath: session.basePath ?? "" })}
+                href={studioHref(route, {
+                  embedded: true,
+                  basePath: session.basePath ?? "",
+                  storeId: addressStoreId(),
+                })}
                 aria-current={active ? "page" : undefined}
                 onClick={onClick(route)}
                 className={`block rounded-ds-sm px-2.5 py-1.5 text-sm whitespace-nowrap ${active ? "bg-ds-card font-medium text-ds-foreground shadow-sm" : "text-ds-muted hover:bg-ds-hover hover:text-ds-foreground"}`}
@@ -852,8 +857,7 @@ export function StudioApp(props: StudioAppProps) {
     gate === "studio" && props.auth?.oidc
       ? (props.auth.getStoreId?.() ?? extractJwtStoreId(props.auth.getAccessToken()))
       : null;
-  const requestedStoreId =
-    typeof window === "undefined" ? null : storeIdParam(window.location.search);
+  const requestedStoreId = addressStoreId();
   // Until Console has answered for the named store nothing of the other one shows, or a person
   // works in the wrong store.
   const otherStore =

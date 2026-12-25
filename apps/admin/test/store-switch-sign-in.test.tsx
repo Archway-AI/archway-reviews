@@ -46,7 +46,7 @@ afterEach(() => {
 });
 
 /** One browser tab. `open` loads an address, `comeBack` returns from Console. */
-function tab() {
+function tab(oidc: typeof OIDC | Omit<typeof OIDC, "resource"> = OIDC) {
   const data = new Map<string, string>();
   const storage = {
     getItem: (key: string) => data.get(key) ?? null,
@@ -73,7 +73,7 @@ function tab() {
       ),
       now: () => 2_000_000,
     };
-    return createStudioAuth(OIDC, env);
+    return createStudioAuth(oidc, env);
   }
 
   async function open(address: string) {
@@ -90,7 +90,13 @@ function tab() {
     act(() =>
       root.render(
         <StudioApp
-          session={{ ...sampleStudioSession(), mode: "live", oidc: OIDC, consoleUrl: CONSOLE }}
+          session={{
+            ...sampleStudioSession(),
+            mode: "live",
+            oidc,
+            consoleUrl: CONSOLE,
+            embedded: address.includes("embedded=1"),
+          }}
           client={createSampleReviewsAdminClient()}
           views={VIEWS}
           auth={auth()}
@@ -175,16 +181,45 @@ describe("Console opens Studio for another store than the tab is signed in for",
     expect(page.querySelector("[data-sign-in]")).not.toBeNull();
   });
 
-  it("keeps the store in the links of the menu, so a new tab opens the same one", async () => {
+  it.each(["", "&embedded=1"])(
+    "keeps the store in the links of the menu, so a new tab opens the same one (%s)",
+    async (embedded) => {
+      const browser = tab();
+      await browser.signedInFor(STORE_A);
+
+      const page = await browser.open(`/reviews?store_id=${STORE_A}${embedded}`);
+
+      const links = [...page.querySelectorAll<HTMLAnchorElement>("nav a")].map((a) => a.href);
+      expect(page.querySelector("[data-embedded-nav]") !== null).toBe(embedded !== "");
+      expect(links.length).toBeGreaterThan(5);
+      for (const link of links)
+        expect(new URL(link).searchParams.get("store_id"), link).toBe(STORE_A);
+    },
+  );
+
+  it("offers Console's stores only where Console does the sign-in", async () => {
+    const { resource: _, ...other } = OIDC;
+    const browser = tab(other);
+    await browser.signedInFor(STORE_A);
+    await browser.open(`/reviews?store_id=${STORE_B}`);
+
+    const page = await browser.comeBack(STORE_A);
+
+    expect(page.querySelector("[data-sign-in]")).not.toBeNull();
+    expect(page.textContent).not.toContain("Choose another store");
+  });
+
+  it("loads again when Back restores a page that was on its way to Console", async () => {
     const browser = tab();
     await browser.signedInFor(STORE_A);
+    await browser.open(`/reviews?store_id=${STORE_B}`);
+    const reload = vi.spyOn(window.location, "reload").mockImplementation(() => {});
 
-    const page = await browser.open(`/reviews?store_id=${STORE_A}`);
-
-    const links = [...page.querySelectorAll<HTMLAnchorElement>("nav a")].map((a) => a.href);
-    expect(links.length).toBeGreaterThan(5);
-    for (const link of links)
-      expect(new URL(link).searchParams.get("store_id"), link).toBe(STORE_A);
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: false }));
+    expect(reload).not.toHaveBeenCalled();
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    expect(reload).toHaveBeenCalledOnce();
+    reload.mockRestore();
   });
 
   it("does not expect a store from a provider that never names one", () => {
