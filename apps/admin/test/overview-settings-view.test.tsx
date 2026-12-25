@@ -193,7 +193,7 @@ describe("Overview", () => {
     const { counts, metafieldSync } = status();
     const failed = { ...metafieldSync, failedProducts: 1 };
     expect(attentionItems(status({ metafieldSync: failed })).map((item) => item.text)).toEqual([
-      "4 reviews wait for your decision",
+      "4 reviews wait for your decision, 1 is past your target",
       "2 questions wait for an answer",
       "Shopify did not take the rating of 1 product",
     ]);
@@ -202,6 +202,8 @@ describe("Overview", () => {
       host: { ...status().host, kind: "commerce" },
     });
     expect(attentionItems(commerce).map((item) => item.action)).not.toContain("Check widgets");
+    const onTime = status({ counts: { ...counts, activeAlerts: 0 } });
+    expect(attentionItems(onTime)[0]?.text).toBe("4 reviews wait for your decision");
     const calm = status({
       counts: { ...counts, pendingModeration: 0, activeAlerts: 0, pendingQuestions: 0 },
       metafieldSync: { ...failed, enabled: false },

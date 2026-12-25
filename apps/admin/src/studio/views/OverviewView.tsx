@@ -48,13 +48,15 @@ export function attentionItems({
   metafieldSync,
 }: AdminSetupStatus): readonly AttentionItem[] {
   const items: AttentionItem[] = [];
+  const late =
+    counts.activeAlerts > 0 ? `, ${say(counts.activeAlerts, "is", "are")} past your target` : "";
   if (counts.pendingModeration > 0)
     items.push({
-      text: say(
+      text: `${say(
         counts.pendingModeration,
         "review waits for your decision",
         "reviews wait for your decision",
-      ),
+      )}${late}`,
       action: "Open queue",
       route: "reviews",
       tab: "queue",
