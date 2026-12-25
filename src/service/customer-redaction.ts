@@ -358,6 +358,16 @@ export async function executeCustomerRedaction(
           },
           expectedRevision,
         );
+        for (const addr of updated?.discoveredEmails ?? []) {
+          const clean = addr.trim().toLowerCase();
+          if (clean) emails.add(clean);
+        }
+        if (updated?.discoveredEmailHmacs && updated.discoveredEmailHmacs.length > 0) {
+          emailHmacs = mergeKeyedHmacs(emailHmacs, updated.discoveredEmailHmacs);
+        }
+        if (updated?.discoveredOrderIds && updated.discoveredOrderIds.length > 0) {
+          orderIds = [...new Set([...orderIds, ...updated.discoveredOrderIds])];
+        }
         applyJobUpdate(updated);
       }
       // Run another full pass with the enlarged scope across requests, suppressions, Q&A, and sampling!
@@ -378,13 +388,34 @@ export async function executeCustomerRedaction(
         expectedRevision,
       );
       if (updated?.reopened) reopenedAfterHandle = true;
+      for (const addr of updated?.discoveredEmails ?? []) {
+        const clean = addr.trim().toLowerCase();
+        if (clean && !emails.has(clean)) {
+          emails.add(clean);
+          reopenedAfterHandle = true;
+        }
+      }
+      if (updated?.discoveredEmailHmacs && updated.discoveredEmailHmacs.length > 0) {
+        const prevCount = emailHmacs.length;
+        emailHmacs = mergeKeyedHmacs(emailHmacs, updated.discoveredEmailHmacs);
+        if (emailHmacs.length > prevCount) reopenedAfterHandle = true;
+      }
+      if (updated?.discoveredOrderIds && updated.discoveredOrderIds.length > 0) {
+        for (const oid of updated.discoveredOrderIds) {
+          if (oid && !knownOrderSet.has(oid)) {
+            redactedOrderIds.push(oid);
+            knownOrderSet.add(oid);
+            reopenedAfterHandle = true;
+          }
+        }
+      }
       applyJobUpdate(updated);
     }
     if (reopenedAfterHandle) {
-      // An overlapping invocation closed our shared job AFTER `handleCustomerRedact` ran, so a
-      // fresh recovery job was just opened mid-pass. Re-run from `handleCustomerRedact` under the
-      // new job so any late-arriving order committed before the overlap closed is captured and
-      // scrubbed before this job completes.
+      // An overlapping invocation closed our shared job (or a late-arriving order appeared) AFTER
+      // `handleCustomerRedact` ran. Re-run from `handleCustomerRedact` under the active job so
+      // every newly captured email, HMAC, and order is scrubbed and erased across reviews, Q&A,
+      // suppressions, and sampling before this job completes.
       orderIds = redactedOrderIds;
       knownReviewIds = new Set(allReviewIds);
       continue;

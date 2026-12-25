@@ -63,6 +63,54 @@ async function lockCustomerConsent(db: Pick<Db, "query">, tenantId: string, cust
 }
 
 /**
+ * Locks customer consent (when `customerId` is provided) and any existing `review_request_order`
+ * row `FOR UPDATE` before `upsertRequestOrder`, following the global lock order
+ * `tenant -> lockCustomerConsent -> review_request_order`.
+ */
+export async function lockExistingRequestOrderForUpsert(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  orderId: string,
+  customerId: string | null,
+): Promise<
+  | {
+      readonly orderId: string;
+      readonly customerId: string | null;
+      readonly emailHmac: string | null;
+      readonly emailKeyId: string | null;
+      readonly recipientEmailEnc: string | null;
+      readonly recipientEmailEncKeyId: string | null;
+      readonly revokedAt: Date | null;
+    }
+  | undefined
+> {
+  if (customerId) await lockCustomerConsent(db, tenantId, customerId);
+  const { rows } = await db.query<{
+    orderId: string;
+    customerId: string | null;
+    emailHmac: string | null;
+    emailKeyId: string | null;
+    recipientEmailEnc: string | null;
+    recipientEmailEncKeyId: string | null;
+    revokedAt: Date | null;
+  }>(
+    `select
+       order_id as "orderId",
+       customer_id as "customerId",
+       email_hmac as "emailHmac",
+       email_key_id as "emailKeyId",
+       recipient_email_enc as "recipientEmailEnc",
+       recipient_email_enc_key_id as "recipientEmailEncKeyId",
+       revoked_at as "revokedAt"
+     from review_request_order
+     where tenant_id = $1 and order_id = $2
+     for update`,
+    [tenantId, orderId],
+  );
+  return rows[0];
+}
+
+/**
  * Only the insert stores a phone. A replay keeps the stored phone while it still carries SMS
  * consent and clears it otherwise, so a phone the SMS flow or a withdrawal cleared never returns.
  */
@@ -84,6 +132,12 @@ export async function upsertRequestOrder(
     readonly isTestOrder: boolean;
     readonly items: readonly OrderLineItemMeta[];
     readonly now: Date;
+    /**
+     * When true (customer/email is already erasure-locked under GDPR redaction), do not overwrite
+     * an existing unrevoked order's stored email identity so an overlapping `orders/paid` update
+     * cannot destroy prior linkage before redaction scrubs the order.
+     */
+    readonly preserveExistingEmail?: boolean;
   },
 ): Promise<void> {
   if (input.customerId) await lockCustomerConsent(db, input.tenantId, input.customerId);
@@ -101,10 +155,18 @@ export async function upsertRequestOrder(
          then review_request_order.recipient_phone_enc_key_id end,
        has_sms_consent = excluded.has_sms_consent,
        customer_id = coalesce(excluded.customer_id, review_request_order.customer_id),
-       email_hmac = coalesce(excluded.email_hmac, review_request_order.email_hmac),
-       email_key_id = coalesce(excluded.email_key_id, review_request_order.email_key_id),
-       recipient_email_enc = coalesce(excluded.recipient_email_enc, review_request_order.recipient_email_enc),
-       recipient_email_enc_key_id = coalesce(excluded.recipient_email_enc_key_id, review_request_order.recipient_email_enc_key_id),
+       email_hmac = case when $16
+         then coalesce(review_request_order.email_hmac, excluded.email_hmac)
+         else coalesce(excluded.email_hmac, review_request_order.email_hmac) end,
+       email_key_id = case when $16 and review_request_order.email_hmac is not null
+         then review_request_order.email_key_id
+         else coalesce(excluded.email_key_id, review_request_order.email_key_id) end,
+       recipient_email_enc = case when $16
+         then coalesce(review_request_order.recipient_email_enc, excluded.recipient_email_enc)
+         else coalesce(excluded.recipient_email_enc, review_request_order.recipient_email_enc) end,
+       recipient_email_enc_key_id = case when $16 and review_request_order.recipient_email_enc is not null
+         then review_request_order.recipient_email_enc_key_id
+         else coalesce(excluded.recipient_email_enc_key_id, review_request_order.recipient_email_enc_key_id) end,
        author_display_name = coalesce(excluded.author_display_name, review_request_order.author_display_name),
        has_marketing_consent = excluded.has_marketing_consent,
        is_test_order = excluded.is_test_order,
@@ -127,6 +189,7 @@ export async function upsertRequestOrder(
       input.hasSmsConsent ? (input.recipientPhoneEnc ?? null) : null,
       input.hasSmsConsent ? (input.recipientPhoneEncKeyId ?? null) : null,
       input.hasSmsConsent ?? false,
+      input.preserveExistingEmail === true,
     ],
   );
 }
