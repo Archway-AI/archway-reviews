@@ -679,8 +679,8 @@ export async function markRequestEngagement(
 ): Promise<void> {
   const column = ENGAGEMENT_COLUMN[kind];
   await db.query(
-    `update request set ${column} = coalesce(${column}, $3)
-     where tenant_id = $1 and order_id = $2 and step = 'first'`,
+    `update request set ${column} = $3
+     where tenant_id = $1 and order_id = $2 and step = 'first' and ${column} is null`,
     [tenantId, orderId, at],
   );
 }

@@ -44,6 +44,7 @@ import {
   findReviewsByOrderAndProducts,
   incrementCollectionSubmitRate,
   insertSanitizedMedia,
+  markRequestEngagement,
   readRequestOrder,
   updateRequestState,
   type OrderLineItemMeta,
@@ -510,7 +511,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const incentive =
         program?.enabled && allowsCapability(entitlements, "incentiveCoupons") ? program : null;
       const template = resolveEmailTemplate(policy.emailTemplate);
-      return {
+      const view = {
         orderId: order.orderId,
         storeName: policy.senderName,
         accentColor: template.accentColor,
@@ -533,6 +534,11 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           }))
           .filter((question) => question.forProductIds.length > 0),
       };
+      // Opening the form counts as a click on the first request. The form does not wait for this note.
+      void withTenantTransaction(pool, tenantId, (db) =>
+        markRequestEngagement(db, tenantId, orderId, "clicked", clock.now()),
+      ).catch(() => console.error("The click on a review request could not be recorded"));
+      return view;
     },
 
     async submitByToken(token, input) {
