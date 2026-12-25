@@ -166,6 +166,11 @@ describe("GDPR redaction completeness", () => {
           [tenant.id, w.clock.now()],
         );
         await w.pool.query(
+          `insert into product_name (tenant_id, product_id, name, named_at)
+           values ($1, 'prod-1', 'Blue mug', $2)`,
+          [tenant.id, w.clock.now()],
+        );
+        await w.pool.query(
           `insert into syndication_export_log (tenant_id, channel, review_count, exported_at)
            values ($1, 'google_v2_4', 3, $2)`,
           [tenant.id, w.clock.now()],
@@ -282,6 +287,11 @@ describe("GDPR redaction completeness", () => {
             "select count(*)::int as n from product_rating_sync_state where tenant_id = $1",
             [tenantId],
           ),
+          names: await count(
+            w.pool,
+            "select count(*)::int as n from product_name where tenant_id = $1",
+            [tenantId],
+          ),
           exports: await count(
             w.pool,
             "select count(*)::int as n from syndication_export_log where tenant_id = $1",
@@ -303,6 +313,7 @@ describe("GDPR redaction completeness", () => {
         members: 0,
         ratingSync: 0,
         ratingSyncState: 0,
+        names: 0,
         exports: 0,
         billing: 0,
       });
@@ -315,6 +326,7 @@ describe("GDPR redaction completeness", () => {
         members: 2,
         ratingSync: 1,
         ratingSyncState: 1,
+        names: 1,
         exports: 1,
         billing: 1,
       });

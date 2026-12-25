@@ -17,6 +17,7 @@ import { emailHmac } from "../domain/email.ts";
 import { ReviewError } from "../domain/errors.ts";
 import { okendoProductId } from "../domain/import-key.ts";
 import type { Keyring } from "../domain/keyring.ts";
+import { newestProductNames, type NamedProduct } from "../domain/product-name.ts";
 import type { HeldBackAs, PublicationState } from "../domain/publication.ts";
 import { runScreening, screeningTransition } from "../domain/screening.ts";
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
@@ -25,6 +26,7 @@ import {
   withTenantTransaction,
   type Db,
 } from "../store/db.ts";
+import { saveProductNames } from "../store/product-names.ts";
 import { AWAITING } from "../store/reads.ts";
 import {
   activePolicy,
@@ -136,6 +138,13 @@ function rowToState(row: ExistingReviewRow): ExistingReviewState {
     awaiting: row.awaiting,
     decidedHere: row.decidedHere,
   };
+}
+
+function namedProducts(item: NormalizedCanonicalReview): NamedProduct[] {
+  const { productId, productName: name } = item;
+  if (productId === null || name === null) return [];
+  const namedAt = item.sourceUpdatedAt?.date ?? item.sourceCreatedAt?.date ?? new Date(0);
+  return [{ productId, name, namedAt }];
 }
 
 function accumulateSummaryDelta(
@@ -369,6 +378,11 @@ export function createCanonicalImportService(
           rejected,
           errors,
         };
+      }
+
+      // Ahead of the loop's stale check: a record sent again still names its product.
+      if (!dryRun) {
+        await saveProductNames(db, tenantId, newestProductNames(validated.flatMap(namedProducts)));
       }
 
       const tombstones = await batchTombstoneHits(db, tenantId, { importKeys, refs });
