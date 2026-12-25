@@ -115,7 +115,6 @@ export async function executeCustomerRedaction(
   const MAX_JOB_PASSES = 8;
 
   for (let pass = 0; pass < MAX_JOB_PASSES; pass++) {
-    const emailHmacStrings = emailHmacs.map((entry) => entry.hmac);
     let deletedCro = false;
     const scrubOrderRecords = async (
       db: Db,
@@ -151,18 +150,42 @@ export async function executeCustomerRedaction(
       deletedCro ||= (delAttr.rowCount ?? 0) > 0;
     };
 
-    const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
+    const handleResult = await deps.requests.handleCustomerRedact(
       tenantId,
       customerId,
       [...emails],
       orderIds,
-      { onOrdersScrubbed: scrubOrderRecords, emailHmacs },
+      {
+        onOrdersScrubbed: scrubOrderRecords,
+        emailHmacs,
+        jobId,
+        expectedJobRevision: expectedRevision,
+      },
     );
+    // Merge any late-arriving order/request emails & HMACs atomically captured inside
+    // `handleCustomerRedact` BEFORE source rows were scrubbed (FINAL-P1-01).
+    for (const discoveredEmail of handleResult.discoveredEmails ?? []) {
+      const clean = discoveredEmail.trim().toLowerCase();
+      if (clean) emails.add(clean);
+    }
+    if (handleResult.discoveredEmailHmacs && handleResult.discoveredEmailHmacs.length > 0) {
+      emailHmacs = mergeKeyedHmacs(emailHmacs, handleResult.discoveredEmailHmacs);
+    }
+    if (handleResult.jobUpdate?.matchedExpectedRevision) {
+      expectedRevision = handleResult.jobUpdate.revision;
+    }
+
+    const activeEmailHmacStrings = emailHmacs.map((entry) => entry.hmac);
     const redactedOrderIds = [
       ...new Set([
         ...orderIds,
-        ...scrubbedOrderIds,
-        ...(await deps.core.redactionOrderIds(tenantId, customerId, [...emails], emailHmacStrings)),
+        ...handleResult.scrubbedOrderIds,
+        ...(await deps.core.redactionOrderIds(
+          tenantId,
+          customerId,
+          [...emails],
+          activeEmailHmacStrings,
+        )),
       ]),
     ];
 
@@ -177,12 +200,14 @@ export async function executeCustomerRedaction(
       }
       await deps.qaAndAi?.eraseQaForEmail(tenantId, addr);
     }
-    if (emailHmacStrings.length > 0) {
-      for (const id of (await deps.core.eraseReviewsForEmailHmacs?.(tenantId, emailHmacStrings)) ??
-        []) {
+    if (activeEmailHmacStrings.length > 0) {
+      for (const id of (await deps.core.eraseReviewsForEmailHmacs?.(
+        tenantId,
+        activeEmailHmacStrings,
+      )) ?? []) {
         erasedReviewIds.add(id);
       }
-      await deps.qaAndAi?.eraseQaForEmailHmacs?.(tenantId, emailHmacStrings);
+      await deps.qaAndAi?.eraseQaForEmailHmacs?.(tenantId, activeEmailHmacStrings);
     }
     for (const id of await deps.core.eraseReviewsForOrders(tenantId, redactedOrderIds)) {
       erasedReviewIds.add(id);
@@ -204,12 +229,60 @@ export async function executeCustomerRedaction(
     }
     for (const id of erasedReviewIds) totalErasedReviewIds.add(id);
 
-    const allReviewIds = [...new Set([...knownReviewIds, ...erasedReviewIds])];
+    // Capture-before-finalize for reviews: before `finalizePendingErasures` scrubs
+    // `review.author_email_hmac` and `review.order_id`, re-read unscrubbed review targets so a
+    // late-arriving review carrying a newly seen email HMAC or order ID is persisted and erased
+    // across requests, suppressions, Q&A, and sampling BEFORE its linkage is scrubbed.
+    const lateReviewTargets = await deps.core.recoverReviewRedactionTargets?.(
+      tenantId,
+      customerId,
+      [...emails],
+      activeEmailHmacStrings,
+      redactedOrderIds,
+    );
+    const knownHmacSet = new Set(activeEmailHmacStrings);
+    const lateHmacs = (lateReviewTargets?.emailHmacs ?? []).filter(
+      (entry) => !knownHmacSet.has(entry.hmac),
+    );
+    const knownOrderSet = new Set(redactedOrderIds);
+    const lateOrders = (lateReviewTargets?.orderIds ?? []).filter(
+      (orderId) => !knownOrderSet.has(orderId),
+    );
+    const allReviewIds = [
+      ...new Set([...knownReviewIds, ...erasedReviewIds, ...(lateReviewTargets?.reviewIds ?? [])]),
+    ];
+
+    if (lateHmacs.length > 0 || lateOrders.length > 0) {
+      emailHmacs = mergeKeyedHmacs(emailHmacs, lateHmacs);
+      orderIds = [...new Set([...redactedOrderIds, ...lateOrders])];
+      knownReviewIds = new Set(allReviewIds);
+      if (jobId) {
+        const updated = await deps.requests.updateCustomerRedactionJob?.(
+          tenantId,
+          jobId,
+          {
+            emails: [...emails],
+            emailHmacs,
+            orderIds,
+            reviewIds: allReviewIds,
+          },
+          expectedRevision,
+        );
+        if (updated?.matchedExpectedRevision) {
+          expectedRevision = updated.revision;
+        }
+      }
+      // Run another full pass with the enlarged scope BEFORE finalizing & scrubbing review linkage!
+      continue;
+    }
+
     if (jobId) {
       const updated = await deps.requests.updateCustomerRedactionJob?.(
         tenantId,
         jobId,
         {
+          emails: [...emails],
+          emailHmacs,
           orderIds: redactedOrderIds,
           reviewIds: allReviewIds,
         },
@@ -223,7 +296,7 @@ export async function executeCustomerRedaction(
       }
     }
 
-    await deps.sampling?.eraseForEmails(tenantId, [...emails], emailHmacStrings);
+    await deps.sampling?.eraseForEmails(tenantId, [...emails], activeEmailHmacStrings);
     for (const reviewId of allReviewIds) {
       await deps.incentives?.eraseForReview(tenantId, reviewId);
       await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);

@@ -730,6 +730,382 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         },
       ]);
     });
+
+    it("FINAL-P1-01: late-arriving order B between beginCustomerRedactionJob and handleCustomerRedact is captured before scrub under reviews_app and delivers 0 sampling invites", async () => {
+      const shopDomain = `final-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(300_000 + Math.floor(Math.random() * 600_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: appPool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const qaAndAi = createQaAndAiService({ pool: appPool, clock: w.clock, keyring });
+      const sampling = createSamplingService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const customerId = "85005";
+      const emailA = "late-a@example.com";
+      const emailB = "late-b@example.com";
+      const controlEmail = "late-ctrl@example.com";
+
+      // 1. Enroll & ship sampling recipients A, B, and unrelated control.
+      const draft = await sampling.createCampaign(tenantId!, {
+        name: "FINAL-P1-01 Sampling",
+        productIds: ["prod-r1"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const campaign = await sampling.transition(tenantId!, draft.id, "activate");
+      await sampling.enrollRecipients(tenantId!, campaign.id, [
+        { email: emailA, productId: "prod-r1" },
+        { email: emailB, productId: "prod-r1" },
+        { email: controlEmail, productId: "prod-r1" },
+      ]);
+      const enrolled = await sampling.listRecipients(tenantId!, campaign.id);
+      await sampling.markShipped(
+        tenantId!,
+        campaign.id,
+        enrolled.map((r) => r.id),
+      );
+
+      // 2. Record order A for customer 85005 with email A.
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-late-a",
+        customerId,
+        email: emailA,
+        displayName: "Buyer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+
+      // 3-5. Intercept immediately after beginCustomerRedactionJob persists scope A and commit
+      // late order B for the same customer using a DIFFERENT email (email B)!
+      let lateOrderCommitted = false;
+      const wrappedRequests: typeof requests = {
+        ...requests,
+        async beginCustomerRedactionJob(tid, input) {
+          const scope = await requests.beginCustomerRedactionJob(tid, input);
+          if (!lateOrderCommitted) {
+            lateOrderCommitted = true;
+            await requests.recordOrderCreated(tenantId!, {
+              orderId: "ord-late-b",
+              customerId,
+              email: emailB,
+              displayName: "Buyer B",
+              hasMarketingConsent: true,
+              isTestOrder: false,
+              items: [{ lineItemId: "li-b", productId: "prod-r1", title: "Mug", imageUrl: null }],
+            });
+          }
+          return scope;
+        },
+      };
+
+      const handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests: wrappedRequests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      const payload = {
+        shopDomain,
+        shopId,
+        customerId: `gid://shopify/Customer/${customerId}`,
+        ordersToRedact: ["ord-late-a", "ord-late-b"],
+      };
+
+      // 6. Execute omitted-email redaction (and repeat retry) via signed Shopify Shell Bridge.
+      const res1 = await handler(
+        signedShellRequest("redact-customer", payload, w.clock.now().getTime()),
+      );
+      expect(res1.status).toBe(200);
+      expect(lateOrderCommitted).toBe(true);
+
+      const res2 = await handler(
+        signedShellRequest("redact-customer", payload, w.clock.now().getTime()),
+      );
+      expect(res2.status).toBe(200);
+
+      // 7. Advance clock and dispatch due sampling invitations: ZERO target recipients remain
+      // and ZERO invitations go to email A or email B!
+      w.clock.advance(2 * DAY);
+      const dispatch = await sampling.dispatchDueInvites(tenantId!, 10);
+      expect(dispatch).toMatchObject({ claimed: 1, invited: 1, failed: 0 });
+      expect(mail.sent.map((m) => m.toEmail)).toEqual([controlEmail]);
+
+      const remainingHmacs = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ hmac: string }>(
+          "select email_hmac as hmac from sampling_recipient where tenant_id = $1",
+          [tenantId],
+        ),
+      );
+      expect(remainingHmacs.rows.map((r) => r.hmac)).toEqual([
+        emailHmac(keyring, tenantId!, controlEmail).hmac,
+      ]);
+
+      // Both order A and order B are scrubbed and BOTH email A & email B have erasure_locked suppressions.
+      const suppressions = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ hmac: string | null; locked: boolean }>(
+          `select email_hmac as hmac, erasure_locked as locked
+           from suppression where tenant_id = $1 and erasure_locked = true`,
+          [tenantId],
+        ),
+      );
+      const lockedHmacs = new Set(suppressions.rows.map((r) => r.hmac));
+      expect(lockedHmacs.has(emailHmac(keyring, tenantId!, emailA).hmac)).toBe(true);
+      expect(lockedHmacs.has(emailHmac(keyring, tenantId!, emailB).hmac)).toBe(true);
+    });
+
+    it("FINAL-P1-01: crash right after handleCustomerRedact scrubs late order B still preserves email B in customer_redaction_job so retry deletes sampling B", async () => {
+      const shopDomain = `final-p1-01-crash-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: appPool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const sampling = createSamplingService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const customerId = "85006";
+      const emailA = "late-crash-a@example.com";
+      const emailB = "late-crash-b@example.com";
+
+      const draft = await sampling.createCampaign(tenantId!, {
+        name: "FINAL-P1-01 Crash Sampling",
+        productIds: ["prod-r1"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const campaign = await sampling.transition(tenantId!, draft.id, "activate");
+      await sampling.enrollRecipients(tenantId!, campaign.id, [
+        { email: emailA, productId: "prod-r1" },
+        { email: emailB, productId: "prod-r1" },
+      ]);
+      const enrolled = await sampling.listRecipients(tenantId!, campaign.id);
+      await sampling.markShipped(
+        tenantId!,
+        campaign.id,
+        enrolled.map((r) => r.id),
+      );
+
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-lc-a",
+        customerId,
+        email: emailA,
+        displayName: "Buyer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+
+      let lateOrderCommitted = false;
+      const wrappedRequests: typeof requests = {
+        ...requests,
+        async beginCustomerRedactionJob(tid, input) {
+          const scope = await requests.beginCustomerRedactionJob(tid, input);
+          if (!lateOrderCommitted) {
+            lateOrderCommitted = true;
+            await requests.recordOrderCreated(tenantId!, {
+              orderId: "ord-lc-b",
+              customerId,
+              email: emailB,
+              displayName: "Buyer B",
+              hasMarketingConsent: true,
+              isTestOrder: false,
+              items: [{ lineItemId: "li-b", productId: "prod-r1", title: "Mug", imageUrl: null }],
+            });
+          }
+          return scope;
+        },
+      };
+
+      let crashOnce = true;
+      const crashingSampling: Pick<SamplingService, "eraseForEmails"> = {
+        async eraseForEmails(tid, emails, extraEmailHmacs) {
+          if (crashOnce) {
+            crashOnce = false;
+            throw new Error("crashed right after handleCustomerRedact scrubbed late order B");
+          }
+          return sampling.eraseForEmails(tid, emails, extraEmailHmacs);
+        },
+      };
+
+      const handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests: wrappedRequests,
+        cro,
+        sampling: crashingSampling,
+      });
+
+      const payload = {
+        shopDomain,
+        shopId,
+        customerId: `gid://shopify/Customer/${customerId}`,
+        ordersToRedact: ["ord-lc-a", "ord-lc-b"],
+      };
+
+      // Attempt 1 captures late order B into customer_redaction_job, scrubs BOTH orders A & B,
+      // and crashes before sampling.eraseForEmails runs.
+      await expect(
+        handler(signedShellRequest("redact-customer", payload, w.clock.now().getTime())),
+      ).rejects.toThrow("crashed right after handleCustomerRedact scrubbed late order B");
+
+      // Source rows for BOTH orders A & B are already scrubbed!
+      const scrubbed = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ orderId: string; emailHmac: string | null }>(
+          `select order_id as "orderId", email_hmac as "emailHmac"
+           from review_request_order where tenant_id = $1 order by order_id`,
+          [tenantId],
+        ),
+      );
+      expect(scrubbed.rows).toEqual([
+        { orderId: "ord-lc-a", emailHmac: null },
+        { orderId: "ord-lc-b", emailHmac: null },
+      ]);
+
+      // Retry with omitted email recovers email B from the open customer_redaction_job and deletes
+      // BOTH sampling recipients!
+      const retryRes = await handler(
+        signedShellRequest("redact-customer", payload, w.clock.now().getTime()),
+      );
+      expect(retryRes.status).toBe(200);
+
+      w.clock.advance(2 * DAY);
+      const dispatch = await sampling.dispatchDueInvites(tenantId!, 10);
+      expect(dispatch).toMatchObject({ claimed: 0, invited: 0, failed: 0 });
+      expect(mail.sent).toHaveLength(0);
+    });
+
+    it("FINAL-P1-01: late-arriving review carrying a new email HMAC between beginCustomerRedactionJob and eraseReviewsForCustomer still erases sampling before finalization", async () => {
+      const { id: tenantId } = await w.tenant("final-p1-01-late-review.myshopify.com");
+      await enableSamplingMailPolicy(w, tenantId);
+      const core = createReviewCore({ pool: w.pool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: w.pool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const sampling = createSamplingService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const customerId = "85007";
+      const emailC = "late-review-c@example.com";
+
+      const draft = await sampling.createCampaign(tenantId, {
+        name: "Late Review Sampling",
+        productIds: ["prod-r1"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const campaign = await sampling.transition(tenantId, draft.id, "activate");
+      await sampling.enrollRecipients(tenantId, campaign.id, [
+        { email: emailC, productId: "prod-r1" },
+      ]);
+      const [row] = await sampling.listRecipients(tenantId, campaign.id);
+      await sampling.markShipped(tenantId, campaign.id, [row!.id]);
+
+      let lateReviewSubmitted = false;
+      const wrappedRequests: typeof requests = {
+        ...requests,
+        async beginCustomerRedactionJob(tid, input) {
+          const scope = await requests.beginCustomerRedactionJob(tid, input);
+          if (!lateReviewSubmitted) {
+            lateReviewSubmitted = true;
+            await core.submitReview(tenantId, {
+              subject: { kind: "product", productId: "prod-r1" },
+              author: { customerId, displayName: "Late Reviewer", email: emailC },
+              content: { title: "Late", body: "Submitted mid-redaction.", rating: 5 },
+            });
+          }
+          return scope;
+        },
+      };
+
+      await executeCustomerRedaction(
+        { pool: w.pool, clock: w.clock, core, requests: wrappedRequests, cro, sampling },
+        { tenantId, customerId, email: null, ordersToRedact: [] },
+      );
+
+      expect(lateReviewSubmitted).toBe(true);
+      w.clock.advance(2 * DAY);
+      const dispatch = await sampling.dispatchDueInvites(tenantId, 10);
+      expect(dispatch).toMatchObject({ claimed: 0, invited: 0, failed: 0 });
+      expect(mail.sent).toHaveLength(0);
+    });
   });
 
   describe("R2: sampling claim-to-send race stops delivery on opt-out, campaign cancellation, and erasure", () => {

@@ -394,6 +394,57 @@ export async function distinctEmailKeyIdsForRequests(
   return rows.map((r) => r.keyId);
 }
 
+export async function captureRedactionTargetsInTx(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  customerId: string,
+  input: { readonly orderIds: readonly string[]; readonly emailHmacs: readonly string[] },
+): Promise<{
+  readonly orders: readonly RedactionTargetRow[];
+  readonly requestHmacs: readonly {
+    readonly emailHmac: string;
+    readonly emailKeyId: string | null;
+  }[];
+}> {
+  await lockCustomerConsent(db, tenantId, customerId);
+  const { rows: orders } = await db.query<RedactionTargetRow>(
+    `select
+       order_id as "orderId",
+       email_hmac as "emailHmac",
+       email_key_id as "emailKeyId",
+       recipient_email_enc as "recipientEmailEnc",
+       recipient_email_enc_key_id as "recipientEmailEncKeyId"
+     from review_request_order
+     where tenant_id = $1
+       and (
+         customer_id = $2
+         or order_id = any($3::text[])
+         or email_hmac = any($4::text[])
+       )
+     order by order_id asc
+     for update`,
+    [tenantId, customerId, [...input.orderIds], [...input.emailHmacs]],
+  );
+  const allOrderIds = [...new Set([...input.orderIds, ...orders.map((row) => row.orderId)])];
+  const { rows: requestHmacs } =
+    allOrderIds.length > 0 || input.emailHmacs.length > 0
+      ? await db.query<{ emailHmac: string; emailKeyId: string | null }>(
+          `select email_hmac as "emailHmac", email_key_id as "emailKeyId"
+           from request
+           where tenant_id = $1
+             and email_hmac is not null
+             and (
+               order_id = any($2::text[])
+               or email_hmac = any($3::text[])
+             )
+           order by id asc
+           for update`,
+          [tenantId, allOrderIds, [...input.emailHmacs]],
+        )
+      : { rows: [] };
+  return { orders, requestHmacs };
+}
+
 export async function scrubRequestOrdersForCustomer(
   db: Pick<Db, "query">,
   tenantId: string,
