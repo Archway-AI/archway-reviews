@@ -301,7 +301,7 @@ function EntryTechnicalDetails(props: { readonly entry: ActivityEntry }) {
       <Mono>{entry.delivery.id}</Mono>
       <p className="text-xs text-ds-muted">Batch key</p>
       <Mono>{entry.delivery.batchKey}</Mono>
-      <p className="text-xs text-ds-muted">Payload hash (SHA-256)</p>
+      <p className="text-xs text-ds-muted">Checksum</p>
       <Mono>{entry.delivery.payloadSha256}</Mono>
       <p className="text-xs text-ds-muted">
         Attempts: {entry.delivery.attempts}
