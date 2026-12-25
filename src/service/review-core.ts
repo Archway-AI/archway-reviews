@@ -1333,11 +1333,13 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       const review = await lockForErasure(db, tenantId, reviewId, options);
       if (options.onCapturedInTx || options.onCaptured) {
         captured = await readUnscrubbedReviewIdentityInTx(db, tenantId, reviewId);
-        if (captured && options.onCapturedInTx) {
-          await options.onCapturedInTx(db, captured);
-        }
       }
       if (review.state !== "erased") await erase(db, review, clock.now());
+      // Terminal leaf (Level 4-5): persist captured review identity into customer_redaction_job
+      // atomically inside this same transaction AFTER all review/outbox writes.
+      if (captured && options.onCapturedInTx) {
+        await options.onCapturedInTx(db, captured);
+      }
     });
     if (captured) options.onCaptured?.(captured);
   }
@@ -1875,11 +1877,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         const review = await lockForErasure(db, tenantId, reviewId, {});
         if (review.state !== "erased" && (options?.onCapturedInTx || options?.onCaptured)) {
           captured = await readUnscrubbedReviewIdentityInTx(db, tenantId, reviewId);
-          if (captured && options.onCapturedInTx) {
-            await options.onCapturedInTx(db, captured);
-          }
         }
         await erase(db, review, clock.now());
+        if (captured && options?.onCapturedInTx) {
+          await options.onCapturedInTx(db, captured);
+        }
       });
       if (captured) options?.onCaptured?.(captured);
     },

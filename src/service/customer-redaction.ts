@@ -82,42 +82,56 @@ export async function executeCustomerRedaction(
 ): Promise<{ readonly erasedReviews: number }> {
   const { tenantId, customerId } = input;
   const incomingOrders = input.ordersToRedact ?? [];
-
-  const targets = await deps.requests.recoverRedactionTargets(tenantId, customerId, incomingOrders);
-  const initialOrders = [...new Set([...incomingOrders, ...targets.orderIds])];
-  const initialEmails = new Set(targets.emails.map((entry) => entry.trim().toLowerCase()));
   const payloadEmail = input.email?.trim().toLowerCase();
-  if (payloadEmail) initialEmails.add(payloadEmail);
 
-  const recoveredOrderHmacs: readonly KeyedEmailHmac[] =
-    targets.keyedEmailHmacs ?? (targets.emailHmacs ?? []).map((hmac) => ({ hmac, keyId: null }));
+  let jobId: string | null = null;
+  let expectedRevision: number | undefined;
+  let emails: Set<string>;
+  let emailHmacs: readonly KeyedEmailHmac[];
+  let orderIds: string[];
+  let knownReviewIds: Set<string>;
 
-  const reviewTargets = await deps.core.recoverReviewRedactionTargets?.(
-    tenantId,
-    customerId,
-    [...initialEmails],
-    recoveredOrderHmacs.map((entry) => entry.hmac),
-    initialOrders,
-  );
-
-  const preScrubOrders = [...new Set([...initialOrders, ...(reviewTargets?.orderIds ?? [])])];
-  const preScrubReviews = [...new Set(reviewTargets?.reviewIds ?? [])];
-  const preScrubHmacs = mergeKeyedHmacs(recoveredOrderHmacs, reviewTargets?.emailHmacs);
-
-  const persisted = await deps.requests.beginCustomerRedactionJob?.(tenantId, {
-    customerId,
-    emails: [...initialEmails],
-    emailHmacs: preScrubHmacs,
-    orderIds: preScrubOrders,
-    reviewIds: preScrubReviews,
-  });
-
-  let jobId = persisted?.jobId ?? null;
-  let expectedRevision = persisted?.revision;
-  let emails = new Set(persisted ? persisted.emails : initialEmails);
-  let emailHmacs = persisted ? persisted.emailHmacs : preScrubHmacs;
-  let orderIds = persisted ? [...persisted.orderIds] : preScrubOrders;
-  let knownReviewIds = new Set<string>(persisted ? persisted.reviewIds : preScrubReviews);
+  if (deps.requests.beginCustomerRedactionJob) {
+    // Establish the durable open `customer_redaction_job` ATOMICALLY in the same transaction as
+    // initial link revocation and order/request/review target recovery (P1-02): zero pre-job gap
+    // where concurrent `orders/create` + `orders/paid` can overwrite an order's email unnoticed.
+    const persisted = await deps.requests.beginCustomerRedactionJob(tenantId, {
+      customerId,
+      emails: payloadEmail ? [payloadEmail] : [],
+      emailHmacs: [],
+      orderIds: incomingOrders,
+      reviewIds: [],
+    });
+    jobId = persisted.jobId;
+    expectedRevision = persisted.revision;
+    emails = new Set(persisted.emails);
+    emailHmacs = persisted.emailHmacs;
+    orderIds = [...persisted.orderIds];
+    knownReviewIds = new Set<string>(persisted.reviewIds);
+  } else {
+    // Fallback for minimal test doubles that omit `beginCustomerRedactionJob`.
+    const targets = await deps.requests.recoverRedactionTargets(
+      tenantId,
+      customerId,
+      incomingOrders,
+    );
+    const initialOrders = [...new Set([...incomingOrders, ...targets.orderIds])];
+    const initialEmails = new Set(targets.emails.map((entry) => entry.trim().toLowerCase()));
+    if (payloadEmail) initialEmails.add(payloadEmail);
+    const recoveredOrderHmacs: readonly KeyedEmailHmac[] =
+      targets.keyedEmailHmacs ?? (targets.emailHmacs ?? []).map((hmac) => ({ hmac, keyId: null }));
+    const reviewTargets = await deps.core.recoverReviewRedactionTargets?.(
+      tenantId,
+      customerId,
+      [...initialEmails],
+      recoveredOrderHmacs.map((entry) => entry.hmac),
+      initialOrders,
+    );
+    emails = initialEmails;
+    emailHmacs = mergeKeyedHmacs(recoveredOrderHmacs, reviewTargets?.emailHmacs);
+    orderIds = [...new Set([...initialOrders, ...(reviewTargets?.orderIds ?? [])])];
+    knownReviewIds = new Set<string>(reviewTargets?.reviewIds ?? []);
+  }
 
   const applyJobUpdate = (update: CustomerRedactionJobUpdateResult | null | undefined) => {
     if (!update) return;

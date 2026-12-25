@@ -149,11 +149,11 @@ export async function upsertRequestOrder(
        recipient_phone_enc, recipient_phone_enc_key_id, has_sms_consent
      ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $12, $13, $14, $15)
      on conflict (tenant_id, order_id) do update set
-       recipient_phone_enc = case when excluded.has_sms_consent
+       recipient_phone_enc = case when not $16 and excluded.has_sms_consent
          then review_request_order.recipient_phone_enc end,
-       recipient_phone_enc_key_id = case when excluded.has_sms_consent
+       recipient_phone_enc_key_id = case when not $16 and excluded.has_sms_consent
          then review_request_order.recipient_phone_enc_key_id end,
-       has_sms_consent = excluded.has_sms_consent,
+       has_sms_consent = case when $16 then false else excluded.has_sms_consent end,
        customer_id = coalesce(excluded.customer_id, review_request_order.customer_id),
        email_hmac = case when $16
          then coalesce(review_request_order.email_hmac, excluded.email_hmac)
@@ -168,7 +168,10 @@ export async function upsertRequestOrder(
          then review_request_order.recipient_email_enc_key_id
          else coalesce(excluded.recipient_email_enc_key_id, review_request_order.recipient_email_enc_key_id) end,
        author_display_name = coalesce(excluded.author_display_name, review_request_order.author_display_name),
-       has_marketing_consent = excluded.has_marketing_consent,
+       has_marketing_consent = case when $16 then false else excluded.has_marketing_consent end,
+       revoked_at = case when $16
+         then coalesce(review_request_order.revoked_at, excluded.updated_at)
+         else review_request_order.revoked_at end,
        is_test_order = excluded.is_test_order,
        items = case when jsonb_array_length(excluded.items) > 0 then excluded.items else review_request_order.items end,
        updated_at = excluded.updated_at
@@ -513,9 +516,40 @@ export async function scrubRequestOrdersForCustomer(
   tenantId: string,
   customerId: string,
   now: Date,
-  extra: { readonly orderIds?: readonly string[]; readonly emailHmacs?: readonly string[] } = {},
+  extra: {
+    readonly orderIds?: readonly string[];
+    readonly emailHmacs?: readonly string[];
+    /**
+     * When provided, restricts the scrub UPDATE strictly to rows already locked `FOR UPDATE` in
+     * deterministic `order_id ASC` order by `captureRedactionTargetsInTx`, guaranteeing we never
+     * scrub an uncaptured late order or acquire an out-of-order row lock.
+     */
+    readonly onlyOrderIds?: readonly string[];
+  } = {},
 ): Promise<string[]> {
   await lockCustomerConsent(db, tenantId, customerId);
+  if (extra.onlyOrderIds !== undefined) {
+    if (extra.onlyOrderIds.length === 0) return [];
+    const { rows } = await db.query<{ orderId: string }>(
+      `update review_request_order
+       set customer_id = null,
+           email_hmac = null,
+           email_key_id = null,
+           recipient_email_enc = null,
+           recipient_email_enc_key_id = null,
+           recipient_phone_enc = null,
+           recipient_phone_enc_key_id = null,
+           has_sms_consent = false,
+           author_display_name = null,
+           has_marketing_consent = false,
+           revoked_at = coalesce(revoked_at, $2),
+           updated_at = $2
+       where tenant_id = $1 and order_id = any($3::text[])
+       returning order_id as "orderId"`,
+      [tenantId, now, [...extra.onlyOrderIds]],
+    );
+    return rows.map((r) => r.orderId);
+  }
   const { rows } = await db.query<{ orderId: string; emailHmac: string | null }>(
     `update review_request_order
      set customer_id = null,
