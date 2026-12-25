@@ -208,21 +208,6 @@ export interface KeyedEmailHmac {
   readonly keyId: string | null;
 }
 
-/**
- * Thrown when a redaction write transaction attempts to merge newly discovered identifiers into a
- * `customer_redaction_job` that another overlapping invocation has already completed. Rolling back
- * ensures source rows are never scrubbed without an open durable recovery job.
- */
-export class CustomerRedactionJobClosedError extends Error {
-  readonly jobId: string;
-
-  constructor(jobId: string) {
-    super(`customer_redaction_job_closed:${jobId}`);
-    this.name = "CustomerRedactionJobClosedError";
-    this.jobId = jobId;
-  }
-}
-
 export interface CustomerRedactionJobScope {
   readonly jobId: string;
   readonly revision: number;
@@ -233,8 +218,10 @@ export interface CustomerRedactionJobScope {
 }
 
 export interface CustomerRedactionJobUpdateResult {
+  readonly jobId: string;
   readonly revision: number;
   readonly matchedExpectedRevision: boolean;
+  readonly reopened: boolean;
 }
 
 export type CustomerRedactionJobCompletionResult =
@@ -300,6 +287,7 @@ export interface RequestService {
     tenantId: string,
     jobId: string,
     patch: {
+      readonly customerId?: string;
       readonly emails?: readonly string[];
       readonly orderIds?: readonly string[];
       readonly reviewIds?: readonly string[];
@@ -308,15 +296,17 @@ export interface RequestService {
     expectedRevision?: number,
   ): Promise<CustomerRedactionJobUpdateResult | null>;
   /**
-   * Transaction-scoped variant of `updateCustomerRedactionJob` so review erasure can persist
-   * newly discovered review identities into an open redaction job atomically inside the same
-   * transaction that marks the review erased. Returns `null` if the job is already closed.
+   * Transaction-scoped atomic merge-or-reopen for `customer_redaction_job`. When `patch.customerId`
+   * is supplied and `jobId` was already completed by an overlapping invocation, establishes (or
+   * merges into) a live open recovery job INSIDE the caller's transaction without releasing source
+   * locks or rolling back newly captured identities.
    */
   mergeCustomerRedactionJobInTx?(
     db: Db,
     tenantId: string,
     jobId: string,
     patch: {
+      readonly customerId?: string;
       readonly emails?: readonly string[];
       readonly orderIds?: readonly string[];
       readonly reviewIds?: readonly string[];
@@ -349,11 +339,14 @@ export interface RequestService {
       readonly onOrdersScrubbed?: (db: Db, orderIds: readonly string[]) => Promise<void>;
       readonly emailHmacs?: readonly (string | KeyedEmailHmac)[];
       /**
-       * Open `customer_redaction_job` to atomically update with any late-arriving order/request
-       * emails and HMACs captured inside the scrub transaction BEFORE source rows are cleared.
+       * Open `customer_redaction_job` to atomically update (or reopen inside this same transaction
+       * if concurrently completed) with any late-arriving order/request emails and HMACs captured
+       * BEFORE source rows are cleared.
        */
       readonly jobId?: string | null;
       readonly expectedJobRevision?: number | undefined;
+      /** Known review IDs to preserve if a closed recovery job must be atomically reopened. */
+      readonly reviewIds?: readonly string[];
     },
   ): Promise<{
     /** Every order scrubbed: the listed ones, the customer's, and guest orders matched by email. */
@@ -950,15 +943,20 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
   /**
    * Atomically merges newly discovered emails, keyed HMACs, order IDs, and review IDs into an open
-   * `customer_redaction_job` inside the caller's transaction. Increments `revision` whenever any
-   * identifier is newly added and reports whether the DB revision matched `expectedRevision`
-   * before this update.
+   * `customer_redaction_job` inside the caller's transaction.
+   *
+   * If `jobId` was already completed by an overlapping invocation AND `patch.customerId` is
+   * provided, atomically merges into any other open job for `(tenantId, customerId)` or inserts a
+   * brand-new open `customer_redaction_job` INSIDE THIS SAME TRANSACTION — preserving all upstream
+   * `FOR UPDATE` row locks on newly captured orders/reviews with zero rollback-to-reopen window
+   * (FINAL2-P1-01).
    */
   async function mergeCustomerRedactionJobInTx(
     db: Db,
     tenantId: string,
     jobId: string,
     patch: {
+      readonly customerId?: string;
       readonly emails?: readonly string[];
       readonly orderIds?: readonly string[];
       readonly reviewIds?: readonly string[];
@@ -968,15 +966,25 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     expectedRevision?: number,
   ): Promise<CustomerRedactionJobUpdateResult | null> {
     if (!isUuid(tenantId) || !isUuid(jobId)) return null;
-    const { rows } = await db.query<{
+    if (patch.customerId) {
+      await db.query(
+        "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
+        [tenantId, patch.customerId],
+      );
+    }
+
+    type OpenJobRow = {
+      id: string;
       revision: number;
       emailsEnc: string | null;
       emailsEncKeyId: string | null;
       emailHmacs: unknown;
       orderIds: string[];
       reviewIds: string[];
-    }>(
-      `select revision, emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
+    };
+
+    const { rows } = await db.query<OpenJobRow>(
+      `select id, revision, emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
          email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
        from customer_redaction_job
        where tenant_id = $1 and id = $2 and completed_at is null
@@ -984,118 +992,274 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       [tenantId, jobId],
     );
     const current = rows[0];
-    if (!current) return null;
-    const matchedExpectedRevision =
-      expectedRevision === undefined || current.revision === expectedRevision;
+    if (current) {
+      const matchedExpectedRevision =
+        expectedRevision === undefined || current.revision === expectedRevision;
 
-    const existingEmails = new Set<string>();
-    if (current.emailsEnc && current.emailsEncKeyId) {
-      try {
-        const parsed: unknown = JSON.parse(
-          decryptTenantText(
-            keyring,
-            tenantId,
-            "order_pii",
-            current.emailsEncKeyId,
-            current.emailsEnc,
-          ),
-        );
-        if (Array.isArray(parsed)) {
-          for (const addr of parsed) {
-            if (typeof addr === "string" && addr.trim()) {
-              existingEmails.add(addr.trim().toLowerCase());
+      const existingEmails = new Set<string>();
+      if (current.emailsEnc && current.emailsEncKeyId) {
+        try {
+          const parsed: unknown = JSON.parse(
+            decryptTenantText(
+              keyring,
+              tenantId,
+              "order_pii",
+              current.emailsEncKeyId,
+              current.emailsEnc,
+            ),
+          );
+          if (Array.isArray(parsed)) {
+            for (const addr of parsed) {
+              if (typeof addr === "string" && addr.trim()) {
+                existingEmails.add(addr.trim().toLowerCase());
+              }
             }
           }
+        } catch {
+          // Key unavailable: keep existing ciphertext unless new emails expand it.
         }
-      } catch {
-        // Key unavailable: keep existing ciphertext unless new emails expand it.
       }
+
+      const hmacMap = new Map<string, string | null>();
+      const addHmac = (hmac: string, keyId: string | null) => {
+        const clean = hmac.trim();
+        if (!clean) return false;
+        const existing = hmacMap.get(clean);
+        if (existing === undefined || (existing === null && keyId !== null)) {
+          hmacMap.set(clean, keyId);
+          return true;
+        }
+        return false;
+      };
+      if (Array.isArray(current.emailHmacs)) {
+        for (const entry of current.emailHmacs) {
+          if (
+            entry &&
+            typeof entry === "object" &&
+            typeof (entry as { hmac?: unknown }).hmac === "string"
+          ) {
+            const rawKey = (entry as { keyId?: unknown }).keyId;
+            addHmac((entry as { hmac: string }).hmac, typeof rawKey === "string" ? rawKey : null);
+          }
+        }
+      }
+
+      let changed = false;
+      let emailsChanged = false;
+      for (const addr of patch.emails ?? []) {
+        const normalized = addr.trim().toLowerCase();
+        if (normalized && !existingEmails.has(normalized)) {
+          existingEmails.add(normalized);
+          changed = true;
+          emailsChanged = true;
+        }
+      }
+      for (const entry of patch.emailHmacs ?? []) {
+        if (addHmac(entry.hmac, entry.keyId)) changed = true;
+      }
+      const existingOrders = new Set(current.orderIds ?? []);
+      for (const orderId of patch.orderIds ?? []) {
+        if (orderId && !existingOrders.has(orderId)) {
+          existingOrders.add(orderId);
+          changed = true;
+        }
+      }
+      const existingReviews = new Set(current.reviewIds ?? []);
+      for (const reviewId of patch.reviewIds ?? []) {
+        if (isUuid(reviewId) && !existingReviews.has(reviewId)) {
+          existingReviews.add(reviewId);
+          changed = true;
+        }
+      }
+      if (!changed) {
+        return {
+          jobId: current.id,
+          revision: current.revision,
+          matchedExpectedRevision,
+          reopened: false,
+        };
+      }
+
+      const nextRevision = current.revision + 1;
+      const mergedHmacs = [...hmacMap.entries()].map(([hmac, keyId]) => ({ hmac, keyId }));
+      const encrypted = emailsChanged
+        ? encryptTenantText(keyring, tenantId, "order_pii", JSON.stringify([...existingEmails]))
+        : null;
+
+      await db.query(
+        `update customer_redaction_job
+         set revision = $3,
+             emails_enc = coalesce($4, emails_enc),
+             emails_enc_key_id = coalesce($5, emails_enc_key_id),
+             email_hmacs = $6::jsonb,
+             order_ids = $7::text[],
+             review_ids = $8::uuid[],
+             updated_at = $9
+         where tenant_id = $1 and id = $2 and completed_at is null`,
+        [
+          tenantId,
+          current.id,
+          nextRevision,
+          encrypted?.ciphertext ?? null,
+          encrypted?.keyId ?? null,
+          JSON.stringify(mergedHmacs),
+          [...existingOrders],
+          [...existingReviews],
+          now,
+        ],
+      );
+      return {
+        jobId: current.id,
+        revision: nextRevision,
+        matchedExpectedRevision,
+        reopened: false,
+      };
     }
 
+    // Original `jobId` was already completed by an overlapping invocation. Without `customerId` we
+    // cannot establish a replacement job; with `customerId`, atomically merge into any existing
+    // open job or insert a brand-new open job inside this same transaction!
+    if (!patch.customerId) return null;
+
+    const { rows: openJobs } = await db.query<OpenJobRow>(
+      `select id, revision, emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
+         email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
+       from customer_redaction_job
+       where tenant_id = $1 and customer_id = $2 and completed_at is null
+       order by created_at asc, id asc
+       for update`,
+      [tenantId, patch.customerId],
+    );
+
+    const emails = new Set<string>(
+      (patch.emails ?? []).map((e) => e.trim().toLowerCase()).filter(Boolean),
+    );
     const hmacMap = new Map<string, string | null>();
     const addHmac = (hmac: string, keyId: string | null) => {
       const clean = hmac.trim();
-      if (!clean) return false;
+      if (!clean) return;
       const existing = hmacMap.get(clean);
       if (existing === undefined || (existing === null && keyId !== null)) {
         hmacMap.set(clean, keyId);
-        return true;
       }
-      return false;
     };
-    if (Array.isArray(current.emailHmacs)) {
-      for (const entry of current.emailHmacs) {
-        if (
-          entry &&
-          typeof entry === "object" &&
-          typeof (entry as { hmac?: unknown }).hmac === "string"
-        ) {
-          const rawKey = (entry as { keyId?: unknown }).keyId;
-          addHmac((entry as { hmac: string }).hmac, typeof rawKey === "string" ? rawKey : null);
+    for (const entry of patch.emailHmacs ?? []) addHmac(entry.hmac, entry.keyId);
+    const orderIds = new Set<string>((patch.orderIds ?? []).filter(Boolean));
+    const reviewIds = new Set<string>((patch.reviewIds ?? []).filter((id) => isUuid(id)));
+
+    for (const job of openJobs) {
+      if (job.emailsEnc && job.emailsEncKeyId) {
+        try {
+          const parsed: unknown = JSON.parse(
+            decryptTenantText(keyring, tenantId, "order_pii", job.emailsEncKeyId, job.emailsEnc),
+          );
+          if (Array.isArray(parsed)) {
+            for (const addr of parsed) {
+              if (typeof addr === "string" && addr.trim()) {
+                emails.add(addr.trim().toLowerCase());
+              }
+            }
+          }
+        } catch {
+          // Key unavailable: still preserve HMACs, orders, and reviews.
         }
       }
-    }
-
-    let changed = false;
-    let emailsChanged = false;
-    for (const addr of patch.emails ?? []) {
-      const normalized = addr.trim().toLowerCase();
-      if (normalized && !existingEmails.has(normalized)) {
-        existingEmails.add(normalized);
-        changed = true;
-        emailsChanged = true;
+      if (Array.isArray(job.emailHmacs)) {
+        for (const entry of job.emailHmacs) {
+          if (
+            entry &&
+            typeof entry === "object" &&
+            typeof (entry as { hmac?: unknown }).hmac === "string"
+          ) {
+            const rawKey = (entry as { keyId?: unknown }).keyId;
+            addHmac((entry as { hmac: string }).hmac, typeof rawKey === "string" ? rawKey : null);
+          }
+        }
+      }
+      for (const orderId of job.orderIds ?? []) {
+        if (orderId) orderIds.add(orderId);
+      }
+      for (const reviewId of job.reviewIds ?? []) {
+        if (isUuid(reviewId)) reviewIds.add(reviewId);
       }
     }
-    for (const entry of patch.emailHmacs ?? []) {
-      if (addHmac(entry.hmac, entry.keyId)) changed = true;
-    }
-    const existingOrders = new Set(current.orderIds ?? []);
-    for (const orderId of patch.orderIds ?? []) {
-      if (orderId && !existingOrders.has(orderId)) {
-        existingOrders.add(orderId);
-        changed = true;
+
+    const mergedEmails = [...emails];
+    const mergedHmacs: KeyedEmailHmac[] = [...hmacMap.entries()].map(([hmac, keyId]) => ({
+      hmac,
+      keyId,
+    }));
+    const mergedOrders = [...orderIds];
+    const mergedReviews = [...reviewIds];
+    const encrypted =
+      mergedEmails.length > 0
+        ? encryptTenantText(keyring, tenantId, "order_pii", JSON.stringify(mergedEmails))
+        : null;
+
+    const existingJob = openJobs[0];
+    if (existingJob) {
+      const nextRevision = existingJob.revision + 1;
+      await db.query(
+        `update customer_redaction_job
+         set revision = $3,
+             emails_enc = $4,
+             emails_enc_key_id = $5,
+             email_hmacs = $6::jsonb,
+             order_ids = $7::text[],
+             review_ids = $8::uuid[],
+             updated_at = $9
+         where tenant_id = $1 and id = $2 and completed_at is null`,
+        [
+          tenantId,
+          existingJob.id,
+          nextRevision,
+          encrypted?.ciphertext ?? null,
+          encrypted?.keyId ?? null,
+          JSON.stringify(mergedHmacs),
+          mergedOrders,
+          mergedReviews,
+          now,
+        ],
+      );
+      if (openJobs.length > 1) {
+        const extraIds = openJobs.slice(1).map((job) => job.id);
+        await db.query(
+          `delete from customer_redaction_job where tenant_id = $1 and id = any($2::uuid[])`,
+          [tenantId, extraIds],
+        );
       }
-    }
-    const existingReviews = new Set(current.reviewIds ?? []);
-    for (const reviewId of patch.reviewIds ?? []) {
-      if (isUuid(reviewId) && !existingReviews.has(reviewId)) {
-        existingReviews.add(reviewId);
-        changed = true;
-      }
-    }
-    if (!changed) {
-      return { revision: current.revision, matchedExpectedRevision };
+      return {
+        jobId: existingJob.id,
+        revision: nextRevision,
+        matchedExpectedRevision: false,
+        reopened: true,
+      };
     }
 
-    const nextRevision = current.revision + 1;
-    const mergedHmacs = [...hmacMap.entries()].map(([hmac, keyId]) => ({ hmac, keyId }));
-    const encrypted = emailsChanged
-      ? encryptTenantText(keyring, tenantId, "order_pii", JSON.stringify([...existingEmails]))
-      : null;
-
+    const newJobId = randomUUID();
     await db.query(
-      `update customer_redaction_job
-       set revision = $3,
-           emails_enc = coalesce($4, emails_enc),
-           emails_enc_key_id = coalesce($5, emails_enc_key_id),
-           email_hmacs = $6::jsonb,
-           order_ids = $7::text[],
-           review_ids = $8::uuid[],
-           updated_at = $9
-       where tenant_id = $1 and id = $2 and completed_at is null`,
+      `insert into customer_redaction_job
+         (id, tenant_id, customer_id, revision, emails_enc, emails_enc_key_id, email_hmacs,
+          order_ids, review_ids, created_at, updated_at)
+       values ($1, $2, $3, 1, $4, $5, $6::jsonb, $7::text[], $8::uuid[], $9, $9)`,
       [
+        newJobId,
         tenantId,
-        jobId,
-        nextRevision,
+        patch.customerId,
         encrypted?.ciphertext ?? null,
         encrypted?.keyId ?? null,
         JSON.stringify(mergedHmacs),
-        [...existingOrders],
-        [...existingReviews],
+        mergedOrders,
+        mergedReviews,
         now,
       ],
     );
-    return { revision: nextRevision, matchedExpectedRevision };
+    return {
+      jobId: newJobId,
+      revision: 1,
+      matchedExpectedRevision: true,
+      reopened: true,
+    };
   }
 
   return {
@@ -1630,19 +1794,15 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             tenantId,
             options.jobId,
             {
+              customerId,
               emails: allEmails,
               emailHmacs: hashes,
               orderIds: capturedOrderIds,
+              ...(options.reviewIds ? { reviewIds: options.reviewIds } : {}),
             },
             now,
             options.expectedJobRevision,
           );
-          if (!jobUpdate) {
-            // Another overlapping invocation already completed this job before we acquired its
-            // lock. Abort and roll back BEFORE scrubbing any source row so newly discovered
-            // identities are never scrubbed without an open durable recovery job (SIGNOFF-P1-02).
-            throw new CustomerRedactionJobClosedError(options.jobId);
-          }
         }
 
         await cancelOpenRequestsForEmailOrCustomer(db, tenantId, null, customerId, "suppressed");

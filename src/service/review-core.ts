@@ -389,16 +389,7 @@ export type DecideActor = Exclude<Actor, { readonly kind: "rule" }>;
 
 type StepCommand = Exclude<DecisionCommand, { readonly action: "change_reason" }>;
 
-export interface FinalizeErasureOptions {
-  /**
-   * Allows scrubbing review identity columns while a `customer_redaction_job` is still open for
-   * this tenant. Background workers MUST leave this `false` (default) so an active
-   * `customers/redact` invocation cannot lose late-review linkage before recovery.
-   */
-  readonly allowWhileRedactionJobOpen?: boolean;
-}
-
-export interface FinalizePendingErasuresOptions extends FinalizeErasureOptions {
+export interface FinalizePendingErasuresOptions {
   /** Optional allowlist of review IDs to finalize so customer redaction only scrubs its own set. */
   readonly reviewIds?: readonly string[];
 }
@@ -494,11 +485,7 @@ export interface ReviewCore {
     options?: EraseReviewsForRedactionOptions,
   ): Promise<void>;
   /** Deletes the text, media and identity once the removal jobs are done (§2.5). */
-  finalizeErasure(
-    tenantId: string,
-    reviewId: string,
-    options?: FinalizeErasureOptions,
-  ): Promise<void>;
+  finalizeErasure(tenantId: string, reviewId: string): Promise<void>;
   /** Finalizes erased reviews for `tenantId` that have zero remaining open outbox jobs. */
   finalizePendingErasures(
     tenantId: string,
@@ -1335,16 +1322,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     return rows[0];
   }
 
-  async function hasOpenCustomerRedactionJobInTx(db: Db, tenantId: string): Promise<boolean> {
-    const { rows } = await db.query(
-      `select 1 from customer_redaction_job
-       where tenant_id = $1 and completed_at is null
-       limit 1`,
-      [tenantId],
-    );
-    return rows.length > 0;
-  }
-
   /** A batch erasure meets reviews a concurrent run already erased. Those are done, not errors. */
   async function eraseUnlessErased(
     tenantId: string,
@@ -1907,17 +1884,11 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       if (captured) options?.onCaptured?.(captured);
     },
 
-    async finalizeErasure(tenantId, reviewId, options = {}) {
+    async finalizeErasure(tenantId, reviewId) {
       await ttx(tenantId, async (db) => {
         // The tenant row first, as shop/redact does, and without refusing an inactive tenant:
         // redaction itself finalizes erasures.
         await lockTenantState(db, tenantId);
-        if (
-          !options.allowWhileRedactionJobOpen &&
-          (await hasOpenCustomerRedactionJobInTx(db, tenantId))
-        ) {
-          throw new ReviewError("erasure_jobs_pending");
-        }
         await lockImportTombstones(db, tenantId);
         const review = await lockOrThrow(db, tenantId, reviewId);
         if (review.state !== "erased") throw new ReviewError("not_erased");
@@ -2180,9 +2151,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
       }
 
       for (let pass = 0; pass < maxBatches; pass++) {
-        const finalized = await core.finalizePendingErasures(tenantId, batchSize, {
-          allowWhileRedactionJobOpen: true,
-        });
+        const finalized = await core.finalizePendingErasures(tenantId, batchSize);
         if (finalized.length === 0) break;
       }
       for (let pass = 0; pass < maxBatches; pass++) {
@@ -2367,13 +2336,6 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         : undefined;
       if (allowedReviewIds !== undefined && allowedReviewIds.length === 0) return [];
       const ids = await ttx(tenantId, async (db) => {
-        await lockTenantState(db, tenantId);
-        if (
-          !options.allowWhileRedactionJobOpen &&
-          (await hasOpenCustomerRedactionJobInTx(db, tenantId))
-        ) {
-          return [];
-        }
         const uncarried = await uncarriedKinds(db, tenantId);
         const { rows } = allowedReviewIds
           ? await db.query<{ id: string }>(
@@ -2410,13 +2372,9 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         return rows.map((row) => row.id);
       });
       const finalized: string[] = [];
-      const finalizeOptions: FinalizeErasureOptions =
-        options.allowWhileRedactionJobOpen !== undefined
-          ? { allowWhileRedactionJobOpen: options.allowWhileRedactionJobOpen }
-          : {};
       for (const id of ids) {
         try {
-          await core.finalizeErasure(tenantId, id, finalizeOptions);
+          await core.finalizeErasure(tenantId, id);
           finalized.push(id);
         } catch (error) {
           if (error instanceof ReviewError && error.code === "erasure_jobs_pending") continue;

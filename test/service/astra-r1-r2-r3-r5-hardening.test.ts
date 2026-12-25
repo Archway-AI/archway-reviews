@@ -1220,13 +1220,14 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
             persistedHmacsRightAfterErase = (jobRow.rows[0]?.emailHmacs ?? []).map((e) => e.hmac);
 
             // Run the REAL background worker until it reaches our tenant and invokes finalizePendingErasures!
+            // Even though the worker can now immediately finalize & scrub review C (so unrelated
+            // customers are never blocked — FINAL2-P1-02), C's email HMAC was ALREADY persisted
+            // atomically in customer_redaction_job BEFORE state = 'erased' committed!
             for (let i = 0; i < 10 && workerFinalizedForTenant === 0; i++) {
               const tick = await worker.runTick();
               expect(tick.errors).toBe(0);
             }
             expect(workerFinalizedForTenant).toBeGreaterThan(0);
-            // Also verify direct finalizePendingErasures defers while the redaction job is open.
-            expect(await core.finalizePendingErasures(tenantId!)).toEqual([]);
 
             const reviewState = await withTenantTransaction(appPool, tenantId!, (db) =>
               db.query<{ scrubbedAt: Date | null }>(
@@ -1264,7 +1265,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       );
       expect(res1.status).toBe(200);
       expect(workerRanMidPass).toBe(true);
-      expect(scrubbedRightAfterWorker).toBeNull();
+      expect(scrubbedRightAfterWorker).not.toBeNull();
       expect(persistedHmacsRightAfterErase).toContain(emailHmac(keyring, tenantId!, emailC).hmac);
 
       const res2 = await handler(
@@ -1423,7 +1424,6 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
               expect(tick.errors).toBe(0);
             }
             expect(workerFinalizedForTenant).toBeGreaterThan(0);
-            expect(await core.finalizePendingErasures(tenantId!)).toEqual([]);
           }
           return erased;
         },
@@ -1572,15 +1572,16 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       });
 
       // Invocation 1 pauses after job creation while Invocation 2 completes the shared job; then
-      // Invocation 1 resumes, hits closed job, opens a fresh durable job BEFORE scrubbing order B,
-      // and crashes immediately after order B's scrub!
+      // Invocation 1 resumes, hits the closed job INSIDE handleCustomerRedact's transaction,
+      // atomically inserts a fresh durable open job (without rolling back or releasing locks!)
+      // BEFORE scrubbing order B, and crashes immediately after order B's scrub!
       let inv1PausedOnce = false;
-      let reopenedCount = 0;
+      let beginCalls = 0;
       let firstJobId = "";
-      let reopenedJobId = "";
       const inv1Requests: typeof requests = {
         ...requests,
         async beginCustomerRedactionJob(tid, input) {
+          beginCalls++;
           const scope = await requests.beginCustomerRedactionJob(tid, input);
           if (!inv1PausedOnce) {
             inv1PausedOnce = true;
@@ -1598,9 +1599,6 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
               ),
             );
             expect(closedCheck.rows[0]?.completedAt).not.toBeNull();
-          } else {
-            reopenedCount++;
-            reopenedJobId = scope.jobId;
           }
           return scope;
         },
@@ -1626,13 +1624,13 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         inv1Handler(signedShellRequest("redact-customer", payload, w.clock.now().getTime())),
       ).rejects.toThrow("crashed immediately after Invocation 1 scrubbed late order B");
 
-      // Invocation 1 MUST have opened a brand-new durable recovery job before scrubbing order B!
+      // Invocation 1 established the replacement open job ATOMICALLY inside handleCustomerRedact
+      // without rolling back or calling beginCustomerRedactionJob a second time!
       expect(orderBCommitted).toBe(true);
-      expect(reopenedCount).toBe(1);
-      expect(reopenedJobId).toBeTruthy();
-      expect(reopenedJobId).not.toBe(firstJobId);
+      expect(beginCalls).toBe(1);
 
-      // Both orders A & B are now scrubbed AND reopenedJobId is STILL OPEN with B's HMAC persisted!
+      // Both orders A & B are now scrubbed AND a fresh open job (different from firstJobId) is
+      // STILL OPEN with B's HMAC durably persisted!
       const postCrash = await withTenantTransaction(appPool, tenantId!, async (db) => {
         const orders = await db.query<{ orderId: string; emailHmac: string | null }>(
           `select order_id as "orderId", email_hmac as "emailHmac"
@@ -1656,7 +1654,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         { orderId: "ord-ov-b", emailHmac: null },
       ]);
       expect(postCrash.openJobs).toHaveLength(1);
-      expect(postCrash.openJobs[0]!.id).toBe(reopenedJobId);
+      expect(postCrash.openJobs[0]!.id).not.toBe(firstJobId);
       expect(postCrash.openJobs[0]!.emailHmacs.map((e) => e.hmac)).toContain(
         emailHmac(keyring, tenantId!, emailB).hmac,
       );
@@ -1726,6 +1724,467 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       const dispatch = await sampling.dispatchDueInvites(tenantId!, 10);
       expect(dispatch).toMatchObject({ claimed: 1, invited: 1, failed: 0 });
       expect(mail.sent.map((m) => m.toEmail)).toEqual([controlEmail]);
+    });
+
+    it("FINAL2-P1-01: atomic in-tx job reopen leaves zero rollback window for a racing signed orders/paid update replacing order B's address with A (reviews_app)", async () => {
+      const shopDomain = `final2-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: appPool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const qaAndAi = createQaAndAiService({ pool: appPool, clock: w.clock, keyring });
+      const sampling = createSamplingService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const customerId = "85021";
+      const emailA = "final2-a@example.com";
+      const emailB = "final2-b@example.com";
+      const controlEmail = "final2-ctrl@example.com";
+
+      // 1-2. Enroll & ship A, B, and unrelated control + create identifiable onsite review for B.
+      const draft = await sampling.createCampaign(tenantId!, {
+        name: "FINAL2-P1-01 Atomic Reopen",
+        productIds: ["prod-r1"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const campaign = await sampling.transition(tenantId!, draft.id, "activate");
+      await sampling.enrollRecipients(tenantId!, campaign.id, [
+        { email: emailA, productId: "prod-r1" },
+        { email: emailB, productId: "prod-r1" },
+        { email: controlEmail, productId: "prod-r1" },
+      ]);
+      const enrolled = await sampling.listRecipients(tenantId!, campaign.id);
+      await sampling.markShipped(
+        tenantId!,
+        campaign.id,
+        enrolled.map((r) => r.id),
+      );
+      const { reviewId: reviewBId } = await core.submitReview(tenantId!, {
+        subject: { kind: "product", productId: "prod-r1" },
+        author: { displayName: "Onsite B", email: emailB },
+        content: { title: "Onsite B", body: "Identifiable B review.", rating: 5 },
+      });
+
+      // 3. Record order A for customer 85021.
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-f2-a",
+        customerId,
+        email: emailA,
+        displayName: "Buyer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+
+      const redactPayload = {
+        shopDomain,
+        shopId,
+        customerId: `gid://shopify/Customer/${customerId}`,
+        ordersToRedact: ["ord-f2-a", "ord-f2-b"],
+      };
+
+      const cleanHandler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      // 4. Invocation 2 commits late order B immediately before completing the shared job.
+      let orderBCommitted = false;
+      const inv2Requests: typeof requests = {
+        ...requests,
+        async completeCustomerRedactionJob(tid, jid, expRev) {
+          if (!orderBCommitted) {
+            orderBCommitted = true;
+            await requests.recordOrderCreated(tenantId!, {
+              orderId: "ord-f2-b",
+              customerId,
+              email: emailB,
+              displayName: "Buyer B",
+              hasMarketingConsent: true,
+              isTestOrder: false,
+              items: [{ lineItemId: "li-b", productId: "prod-r1", title: "Mug", imageUrl: null }],
+            });
+          }
+          return requests.completeCustomerRedactionJob(tid, jid, expRev);
+        },
+      };
+      const inv2Handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests: inv2Requests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      // 5-6. Invocation 1 pauses after job creation while Invocation 2 completes the shared job.
+      // As Invocation 1 executes handleCustomerRedact against the closed job, a concurrent signed
+      // order-paid event tries to overwrite ord-f2-b's email with emailA — because handleCustomerRedact
+      // atomically reopens the recovery job WITHOUT rolling back or releasing its FOR UPDATE row lock
+      // on ord-f2-b, B's email & HMAC are captured and ord-f2-b is scrubbed before order-paid runs!
+      let inv1PausedOnce = false;
+      let beginCalls = 0;
+      let concurrentPaidPromise: Promise<Response> | null = null;
+      const inv1Requests: typeof requests = {
+        ...requests,
+        async beginCustomerRedactionJob(tid, input) {
+          beginCalls++;
+          const scope = await requests.beginCustomerRedactionJob(tid, input);
+          if (!inv1PausedOnce) {
+            inv1PausedOnce = true;
+            const res2 = await inv2Handler(
+              signedShellRequest("redact-customer", redactPayload, w.clock.now().getTime()),
+            );
+            expect(res2.status).toBe(200);
+          }
+          return scope;
+        },
+        async handleCustomerRedact(tid, cid, email, orderIds, options) {
+          const paidBody = {
+            shopDomain,
+            shopId,
+            topic: "orders/paid",
+            body: JSON.stringify({
+              id: "ord-f2-b",
+              email: emailA,
+              customer: {
+                id: customerId,
+                first_name: "Buyer",
+                last_name: "A",
+                email_marketing_consent: { state: "subscribed" },
+              },
+              line_items: [{ id: "li-b", product_id: "prod-r1", title: "Mug" }],
+            }),
+          };
+          const hookedOptions = {
+            ...options,
+            onOrdersScrubbed: async (db: pg.PoolClient, scrubbedIds: readonly string[]) => {
+              // Fire the racing signed orders/paid event while handleCustomerRedact STILL holds
+              // its FOR UPDATE row lock inside the transaction!
+              if (!concurrentPaidPromise) {
+                concurrentPaidPromise = cleanHandler(
+                  signedShellRequest("order-event", paidBody, w.clock.now().getTime()),
+                );
+              }
+              await options?.onOrdersScrubbed?.(db, scrubbedIds);
+            },
+          };
+          return requests.handleCustomerRedact(tid, cid, email, orderIds, hookedOptions);
+        },
+      };
+
+      const inv1Handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests: inv1Requests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      const res1 = await inv1Handler(
+        signedShellRequest("redact-customer", redactPayload, w.clock.now().getTime()),
+      );
+      expect(res1.status).toBe(200);
+      expect(beginCalls).toBe(1);
+      expect(concurrentPaidPromise).not.toBeNull();
+      const paidRes = await concurrentPaidPromise!;
+      expect(paidRes.status).toBe(200);
+
+      // 7. Retry signed omitted-email redaction.
+      const res3 = await cleanHandler(
+        signedShellRequest("redact-customer", redactPayload, w.clock.now().getTime()),
+      );
+      expect(res3.status).toBe(200);
+
+      // 8. Verify ZERO surviving B reviews, ZERO surviving B sampling recipients, ZERO invites to B,
+      // and 1 invite to control!
+      const stateAfter = await withTenantTransaction(appPool, tenantId!, async (db) => {
+        const recipients = await db.query<{ hmac: string }>(
+          "select email_hmac as hmac from sampling_recipient where tenant_id = $1",
+          [tenantId],
+        );
+        const reviewB = await db.query<{
+          state: string;
+          scrubbedAt: Date | null;
+          emailHmac: string | null;
+        }>(
+          `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac"
+           from review where tenant_id = $1 and id = $2`,
+          [tenantId, reviewBId],
+        );
+        const openJobs = await db.query<{ n: number }>(
+          `select count(*)::int as n from customer_redaction_job
+           where tenant_id = $1 and completed_at is null`,
+          [tenantId],
+        );
+        return {
+          recipients: recipients.rows,
+          reviewB: reviewB.rows[0],
+          openJobs: openJobs.rows[0]!.n,
+        };
+      });
+      expect(stateAfter.recipients.map((r) => r.hmac)).toEqual([
+        emailHmac(keyring, tenantId!, controlEmail).hmac,
+      ]);
+      expect(stateAfter.reviewB?.state).toBe("erased");
+      expect(stateAfter.reviewB?.scrubbedAt).not.toBeNull();
+      expect(stateAfter.reviewB?.emailHmac).toBeNull();
+      expect(stateAfter.openJobs).toBe(0);
+
+      w.clock.advance(2 * DAY);
+      const dispatch = await sampling.dispatchDueInvites(tenantId!, 10);
+      expect(dispatch).toMatchObject({ claimed: 1, invited: 1, failed: 0 });
+      expect(mail.sent.map((m) => m.toEmail)).toEqual([controlEmail]);
+    });
+
+    it("FINAL2-P1-02: an interrupted customer A redaction job NEVER blocks unrelated customer B's review from finalizing on the first worker tick (reviews_app)", async () => {
+      const shopDomain = `final2-p1-02-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: appPool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const sampling = createSamplingService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const customerA = "85031";
+      const customerB = "85032";
+      const emailA = "interrupted-a@example.com";
+      const emailB = "unrelated-b@example.com";
+
+      // 1. Publish a review belonging to unrelated customer B (creates outbox removal jobs on erase).
+      const { reviewId: reviewBId } = await core.submitReview(tenantId!, {
+        subject: { kind: "product", productId: "prod-b" },
+        author: { customerId: customerB, displayName: "Customer B", email: emailB },
+        order: { orderId: "ord-b-pub", lineItemId: "li-b" },
+        content: { title: "Published B Title", body: "Published B review body.", rating: 5 },
+      });
+      await core.decide(tenantId!, reviewBId, { action: "publish", revision: 1 }, lead, "pub-b-1");
+
+      // Drain initial publish outbox jobs so only erasure removal jobs remain later.
+      const publishJobs = await core.outbox(tenantId!, { open: true, limit: 100 });
+      if (publishJobs.length > 0) {
+        await core.markOutboxDone(
+          tenantId!,
+          publishJobs.map((job) => job.id),
+        );
+      }
+
+      // 2-3. Start customer A's redaction and crash right after A's order scrub commits, leaving A's
+      // customer_redaction_job OPEN (completed_at IS NULL).
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-a-crash",
+        customerId: customerA,
+        email: emailA,
+        displayName: "Customer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-a", productId: "prod-a", title: "Cup", imageUrl: null }],
+      });
+      const crashingHandlerA = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests,
+        cro,
+        sampling: {
+          async eraseForEmails() {
+            throw new Error("simulated crash leaving customer A redaction job open");
+          },
+        },
+      });
+      const payloadA = {
+        shopDomain,
+        shopId,
+        customerId: `gid://shopify/Customer/${customerA}`,
+        ordersToRedact: ["ord-a-crash"],
+      };
+      await expect(
+        crashingHandlerA(signedShellRequest("redact-customer", payloadA, w.clock.now().getTime())),
+      ).rejects.toThrow("simulated crash leaving customer A redaction job open");
+
+      // Confirm customer A's job is OPEN!
+      const openBeforeB = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ n: number }>(
+          `select count(*)::int as n from customer_redaction_job
+           where tenant_id = $1 and completed_at is null`,
+          [tenantId],
+        ),
+      );
+      expect(openBeforeB.rows[0]!.n).toBe(1);
+
+      // 4. Redact unrelated customer B through the signed bridge.
+      const cleanHandler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests,
+        cro,
+        sampling,
+      });
+      const payloadB = {
+        shopDomain,
+        shopId,
+        customerId: `gid://shopify/Customer/${customerB}`,
+        ordersToRedact: ["ord-b-pub"],
+      };
+      const resB = await cleanHandler(
+        signedShellRequest("redact-customer", payloadB, w.clock.now().getTime()),
+      );
+      expect(resB.status).toBe(200);
+
+      // 5-6. Drain B's removal outbox jobs and confirm zero open outbox jobs remain.
+      const removalJobs = await core.outbox(tenantId!, { open: true, limit: 100 });
+      expect(removalJobs.length).toBeGreaterThan(0);
+      await core.markOutboxDone(
+        tenantId!,
+        removalJobs.map((job) => job.id),
+      );
+      expect(await core.outbox(tenantId!, { open: true, limit: 100 })).toEqual([]);
+
+      // 7. Run the ACTUAL background worker runner until the FIRST tick reaches our tenant (day 0)!
+      let finalizedByWorker: string[] = [];
+      let visitedTenant = false;
+      const workerCore: typeof core = {
+        ...core,
+        async finalizePendingErasures(tid, limit, options) {
+          const res = await core.finalizePendingErasures(tid, limit, options);
+          if (tid === tenantId) {
+            visitedTenant = true;
+            finalizedByWorker = res;
+          }
+          return res;
+        },
+      };
+      const worker = createReviewsWorkerRunner({
+        pool: appPool,
+        clock: w.clock,
+        core: workerCore,
+        cro,
+        requests: null,
+      });
+      for (let i = 0; i < 10 && !visitedTenant; i++) {
+        const tick = await worker.runTick();
+        expect(tick.errors).toBe(0);
+      }
+      expect(visitedTenant).toBe(true);
+      // B's review MUST be finalized on the VERY FIRST worker tick even while A's job is still open!
+      expect(finalizedByWorker).toContain(reviewBId);
+
+      const scrubbedB = await withTenantTransaction(appPool, tenantId!, async (db) => {
+        const rev = await db.query<{
+          state: string;
+          scrubbedAt: Date | null;
+          customerId: string | null;
+          displayName: string | null;
+          emailHmac: string | null;
+        }>(
+          `select state, scrubbed_at as "scrubbedAt", author_customer_id as "customerId",
+             author_display_name as "displayName", author_email_hmac as "emailHmac"
+           from review where tenant_id = $1 and id = $2`,
+          [tenantId, reviewBId],
+        );
+        const revText = await db.query<{ title: string | null; body: string | null }>(
+          `select title, body from review_revision where review_id = $1`,
+          [reviewBId],
+        );
+        const openJobs = await db.query<{ n: number }>(
+          `select count(*)::int as n from customer_redaction_job
+           where tenant_id = $1 and completed_at is null`,
+          [tenantId],
+        );
+        return {
+          rev: rev.rows[0],
+          revText: revText.rows,
+          openJobs: openJobs.rows[0]!.n,
+        };
+      });
+      expect(scrubbedB.rev).toEqual({
+        state: "erased",
+        scrubbedAt: expect.any(Date),
+        customerId: null,
+        displayName: null,
+        emailHmac: null,
+      });
+      expect(scrubbedB.revText).toEqual([{ title: null, body: null }]);
+      // Customer A's open recovery job is still intact waiting for A's retry!
+      expect(scrubbedB.openJobs).toBe(1);
+
+      // 8. Retry A's interrupted redaction -> completes cleanly and clears A's open job!
+      const retryA = await cleanHandler(
+        signedShellRequest("redact-customer", payloadA, w.clock.now().getTime()),
+      );
+      expect(retryA.status).toBe(200);
+      const openAfterRetryA = await withTenantTransaction(appPool, tenantId!, (db) =>
+        db.query<{ n: number }>(
+          `select count(*)::int as n from customer_redaction_job
+           where tenant_id = $1 and completed_at is null`,
+          [tenantId],
+        ),
+      );
+      expect(openAfterRetryA.rows[0]!.n).toBe(0);
     });
   });
 
