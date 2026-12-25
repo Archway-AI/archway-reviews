@@ -1,5 +1,91 @@
 # Release candidate report: `parity/release-rc`
 
+## R5 patch (`b1172aa` tests, `92a78ab` fixes)
+
+### Result
+
+- **Done:** the three mail and SMS sender blockers and the four advisories are fixed and committed.
+- **Checked:** all 7 checks pass on `92a78ab`, run one at a time with no pipe. There are 0 test failures. See `RECEIPT.md`.
+- **Tests first:** `b1172aa` holds the tests alone. On the `1740272` code, 40 of the 57 new tests fail. All 57 pass on `92a78ab`.
+- **Review:** an independent reviewer read the fix commit. It found no deadlock and no change for active shops. It raised four low-severity notes. They are listed under "Review notes".
+- **Deviations:** three places differ from the brief's wording. They are listed under "Deviations from the brief".
+- **Not done:** nothing was pushed, merged or deployed. `main` is untouched. No migration, widget, Liquid or Studio file changed.
+
+### Blocker 1: sender stores and mail feedback
+
+- **Lock order:** every write transaction in `createPgSendIdempotencyStore` and `createPgFeedbackDedupeStore` calls `lockTenantState` first. This covers `markDispatchStarted`, `markDispatchUnknown`, `recordResult`, `markSentRecorded`, `markEventPublished`, the feedback claim, the feedback `recordResult` and `markEventPublished`, and the cleanup after a failed callback.
+- **Redacting or redacted shop:** no store writes a row.
+  - `markDispatchStarted` and the feedback claim throw `illegal_transition` / `tenant_inactive`.
+  - The other writes return without writing.
+  - shop/redact deletes these rows, so nothing can bring one back.
+- **Uninstalled shop that is not redacting:** nothing changes. Bounce and complaint suppressions are still recorded.
+- **Feedback claim:** the claim runs before the sender-port callback. So a refused claim also means no suppression write, no in-memory deliverability change and no event.
+- **Webhooks:** Resend and SES feedback that the store refuses gets `200 { ok: true, skipped: "redacted" }`.
+- **Engagement:** `recordEngagementByMessageId` locks the tenant row first and returns `false` for a redacting shop.
+- **Review requests:** `invitationDispatch` turns a refused dispatch claim into `paused_deliverability`. The request then exits `paused`. Nothing is sent and nothing is recorded.
+- **Other `sender.send` callers:** replies, incentives, sampling and the test send already catch a thrown error. Each one fails closed and sends nothing.
+- **Shared helper:** `tenantInactiveError()` and `isTenantInactiveError()` are new in `domain/errors.ts`. Only the new code uses them. I did not migrate the four older local copies.
+
+### Blocker 2: SMS
+
+- `assess` returns `{ action: "exit", reason: "uninstalled" }` right after the order read. This happens before `decryptPhone` and `lockSmsPhone`.
+- The exit reason is the same as before. `uninstalled` was already the first SMS check.
+
+### Blocker 3: email request worker
+
+- **`evaluate_eligibility`:**
+  - `getEntitlements` runs before the transaction.
+  - `lockTenantLifecycle` is the first statement in the transaction.
+  - An ended shop gets `failWith("paused")` before any decrypt or claim.
+  - A missing or already-exited request still gets `skip`, as before.
+- **`dispatch_mail`:**
+  - `lockTenantLifecycle` replaces `isTenantUninstalled`.
+  - The address is decrypted inside that transaction, after the active check and the revoked, missing-address and suppression checks.
+- **Shop asked to redact before uninstall:** before this patch, `dispatch_mail` read only `uninstalled_at`. So it decrypted the address of a shop that was asked to redact but not uninstalled. It now pauses that shop.
+- **`claimRequestSend`:** the update requires `state in ('scheduled', 'waiting_for_trigger')`. Its one caller has already checked that state.
+- **Removed:** `isTenantUninstalled` had no callers left.
+
+### Advisories
+
+1. The rating-sync fan-out transaction locks the tenant and returns 0 for an ended shop.
+2. `refreshStoreSummary` locks the tenant and writes nothing for an ended shop.
+3. The Customer Accounts tenant check also requires `redact_requested_at is null and redacted_at is null`. A redacting shop now gets 401, like an uninstalled one.
+4. `PayloadTooLargeError` is rethrown in `reviewErrorResponse`, admin-profile `mapError`, collection `readJson` and `mapError`, and config-v1 `readJsonObject` and its outer `catch`. The Node server then answers 413. Malformed JSON keeps its old 400.
+
+### Tests
+
+| File                                  | Tests | Red on `1740272` | What it proves                                                                             |
+| ------------------------------------- | ----- | ---------------- | ------------------------------------------------------------------------------------------ |
+| `service/r5-a-mail-sender-fencing`    | 28    | 23               | Webhooks skip redacting shops; each store write waits on the tenant row; no row comes back |
+| `service/r5-b-request-worker-fencing` | 12    | 8                | 0 phone or address decrypts for ended shops; the tenant row comes first; claim guard       |
+| `service/r5-d-advisories`             | 9     | 5                | No fan-out row, no summary row, 401 for redacting shops                                    |
+| `api/r5-d-payload-too-large`          | 8     | 4                | The handler rejects with `PayloadTooLargeError`; malformed JSON still gets 400             |
+
+- **Lock-order tests:** another connection holds the tenant row and waits until the code under test queues on it. It then takes the child rows with `nowait`, deletes them as shop/redact does, and commits. On the old code, either `nowait` fails or nothing ever waits on the tenant row.
+- **Decrypt counts:** a keyring spy counts `order_pii` key use, like the R4 sampling and integration-delivery tests.
+- **`dispatch_mail` race:** the spy starts shop/redact at the moment `evaluate_eligibility` decrypts. The test then checks that `dispatch_mail` decrypts nothing.
+- **Controls:** 17 tests pass on both trees by design. They check the active path, and that an uninstalled shop still records suppressions and claims dispatches.
+- **Written by a helper:** a helper agent wrote the two advisory test files. I reviewed both before the test commit.
+
+### Deviations from the brief
+
+- **`server.ts` is unchanged.** The brief asked for a tenant check in `mailFeedbackWebhooks` before `handleFeedback`. A read there takes no lock, so shop/redact could still start right after it. Instead the feedback store checks under the tenant lock, before any write or callback, and the webhook maps its refusal to 200. This covers every caller of the store, including test setups that inject their own `resolveMailWorkspaceId`.
+- **`collection.ts` `mapError` and the config-v1 outer `catch` also rethrow.** Without these, the `readJson` and `readJsonObject` rethrows still ended as 500.
+- **`recordEngagementByMessageId` got a tenant lock.** The brief listed it as something to check before. Locking it in the service keeps the tenant-row-first order, the same as the stores.
+
+### Review notes (not fixed)
+
+- `getEntitlements` now runs on every `first` step before the request check. If the billing read fails, the step retries where it used to `skip`. The brief asked for this move.
+- The rating fan-out skips a shop that uninstalls between the product sync and the fan-out. The group's jobs are still marked done. After a reinstall, those siblings are not re-synced from that review. I did not check whether a reinstall re-syncs all ratings.
+- Say shop/redact starts between the sampling gate and `markDispatchStarted`. The invite is then logged as `send_error`, not `tenant_inactive`. It writes nothing that survives shop/redact.
+- Say sender-port replays a completed send with `sentRecorded` false on a redacting shop. It calls its in-memory `deliverability.recordSent` again on each retry. That code is in the library, not in this repo.
+
+### Not checked in R5
+
+- No live Resend, SES or Twilio traffic. The webhooks were tested with signed requests in process.
+- No load test for the extra `FOR SHARE` on the tenant row in the sender stores.
+- No reinstall-after-redaction flow for the mail stores.
+
 ## R4 patch (`6cf7560` merge, `b6156c0` tests, `5b349bb` fixes)
 
 ### Result
