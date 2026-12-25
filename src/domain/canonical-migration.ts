@@ -5,6 +5,7 @@ import {
   parseReviewContent,
   type ReviewContent,
 } from "./content.ts";
+import { okendoProductId } from "./import-key.ts";
 import { assertSafeJsonStructure } from "./json-structure.ts";
 import { isRecord } from "./policy.ts";
 import type { PublicationState } from "./publication.ts";
@@ -626,7 +627,7 @@ export function parseCanonicalReviewInput(
     });
   }
 
-  const trimmedProductId = record.product_external_id?.trim() || null;
+  const trimmedProductId = okendoProductId(record.product_external_id?.trim() ?? "") || null;
   const subjectKind: "product" | "store" = trimmedProductId !== null ? "product" : "store";
 
   const parsedName = parseAuthorDisplayName(record.reviewer_display_name);
