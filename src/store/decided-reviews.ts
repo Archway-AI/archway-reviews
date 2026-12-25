@@ -9,11 +9,14 @@ import { takeWithinByteBudget } from "./reads.ts";
 /** Serialized UTF-8 budget for a decided list page or a reply page (the Studio BFF caps both at 2 MiB). */
 export const MAX_DECIDED_RESPONSE_BYTES = 1536 * 1024;
 const PAGE_ENVELOPE_BYTES = 256;
+const REPLY_PREVIEW_CHARS = 2_000;
 
 export interface DecidedReviewFilter {
   readonly state?: DecidedState;
   readonly productId?: string;
   readonly rating?: 1 | 2 | 3 | 4 | 5;
+  readonly subject?: "product" | "store";
+  readonly replied?: boolean;
   readonly search?: string;
   readonly limit: number;
   readonly offset: number;
@@ -57,6 +60,10 @@ export interface DecidedReviewListItem {
     readonly actorRole: string | null;
   };
   readonly replyCount: number;
+  /** The start of the newest reply. Absent from an API older than the Studio. */
+  readonly latestReply?: Pick<DecidedReviewReply, "body" | "shownOnSite" | "createdAt"> | null;
+  /** Where the review came from, as in `review_source`. Absent from an API older than the Studio. */
+  readonly source?: string;
   readonly mediaCount: number;
   readonly attributes: readonly DecidedReviewAttribute[];
   /** Screening flags of the decided revision only, never of a pending edit. */
@@ -78,7 +85,10 @@ export interface DecidedReviewReplyPage {
   readonly offset: number;
 }
 
-type ItemRow = Omit<DecidedReviewListItem, "decision" | "attributes" | "flags" | "productName"> & {
+type ItemRow = Omit<
+  DecidedReviewListItem,
+  "decision" | "attributes" | "flags" | "latestReply" | "productName"
+> & {
   readonly decisionId: string;
   readonly decisionKind: DecisionAction;
   readonly decisionReason: RejectionReason | null;
@@ -118,6 +128,12 @@ function filterSql(filter: DecidedReviewFilter, params: unknown[]): string {
     clauses.push(`r.state = ${param(filter.state)}::publication_state`);
   if (filter.productId !== undefined) clauses.push(`r.product_id = ${param(filter.productId)}`);
   if (filter.rating !== undefined) clauses.push(`v.rating = ${param(filter.rating)}`);
+  if (filter.subject !== undefined)
+    clauses.push(`r.subject_kind = ${param(filter.subject)}::subject_kind`);
+  if (filter.replied !== undefined)
+    clauses.push(
+      `${filter.replied ? "" : "not "}exists (select 1 from reply p where p.tenant_id = r.tenant_id and p.review_id = r.id)`,
+    );
   if (filter.search !== undefined) {
     const p = param(`%${escapeLike(filter.search)}%`);
     clauses.push(
@@ -140,7 +156,7 @@ export async function decidedReviewPage(
   );
   const { rows } = await db.query<ItemRow>(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
-       r.author_display_name as "authorDisplayName", r.state,
+       r.author_display_name as "authorDisplayName", r.state, r.source::text as source,
        (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
        r.affiliation::text as affiliation,
        coalesce((r.incentive ->> 'disclosed')::boolean, false) as "incentiveDisclosed",
@@ -160,7 +176,18 @@ export async function decidedReviewPage(
   const ids = rows.map((row) => row.id);
   const attributes = new Map<string, DecidedReviewAttribute[]>();
   const flags = new Map<string, FlagView[]>();
+  const replies = new Map<string, NonNullable<DecidedReviewListItem["latestReply"]>>();
   if (ids.length > 0) {
+    const { rows: replyRows } = await db.query<
+      NonNullable<DecidedReviewListItem["latestReply"]> & { reviewId: string }
+    >(
+      `select distinct on (review_id) review_id as "reviewId", left(body, $3) as body,
+         shown_on_site as "shownOnSite", posted_at as "createdAt"
+       from reply where tenant_id = $1 and review_id = any($2::uuid[])
+       order by review_id, posted_at desc, id desc`,
+      [tenantId, ids, REPLY_PREVIEW_CHARS],
+    );
+    for (const { reviewId, ...reply } of replyRows) replies.set(reviewId, reply);
     const { rows: flagRows } = await db.query<FlagView & { reviewId: string }>(
       `select f.review_id as "reviewId", f.id, f.check_kind as "check", f.span, f.status
        from unnest($2::uuid[], $3::int[]) as page(review_id, revision_n)
@@ -202,6 +229,7 @@ export async function decidedReviewPage(
           at: decisionAt,
           actorRole: decisionActorRole,
         },
+        latestReply: replies.get(row.id) ?? null,
         attributes: attributes.get(row.id) ?? [],
         flags: flags.get(row.id) ?? [],
       }),
