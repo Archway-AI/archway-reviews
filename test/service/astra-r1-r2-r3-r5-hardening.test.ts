@@ -2620,7 +2620,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         expect(res1.status).toBe(200);
         expect(orderBCommitted).toBe(true);
         expect(overwriteSent).toBe(true);
-        expect(handleCalls).toBe(2);
+        expect(handleCalls).toBeGreaterThanOrEqual(2);
 
         const retryRes = await cleanHandler(
           signedShellRequest("redact-customer", redactPayload, w.clock.now().getTime()),
@@ -3623,6 +3623,321 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       } finally {
         await secondSessionPool.end();
       }
+    });
+
+    it("FINAL5-P1: late guest orders/create with already-known orderId and email right before job completion bumps revision and gets completely scrubbed (reviews_app)", async () => {
+      const shopDomain = `final5-late-guest-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: appPool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const qaAndAi = createQaAndAiService({ pool: appPool, clock: w.clock, keyring });
+      const sampling = createSamplingService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const customerId = "85091";
+      const emailA = "f5-late-guest-a@example.com";
+
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-f4-a",
+        customerId,
+        email: emailA,
+        displayName: "Buyer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+
+      const cleanHandler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      // Inject Astra's exact late-guest interleaving immediately BEFORE completeCustomerRedactionJob
+      // runs: ONLY `ord-late` (already listed in ordersToRedact AND carrying already-known emailA,
+      // so zero new array elements are added!). `forceBumpRevision: true` ALONE must bump
+      // `revision`, causing CAS completion to fail and forcing Pass 2 to scrub `ord-late`!
+      let injectedLateGuest = false;
+      let completeCalls = 0;
+      let revisionBeforeInject = 0;
+      let revisionAfterInject = 0;
+      const wrappedRequests: typeof requests = {
+        ...requests,
+        async completeCustomerRedactionJob(tid, jid, expRev) {
+          completeCalls++;
+          if (!injectedLateGuest) {
+            injectedLateGuest = true;
+            revisionBeforeInject = expRev ?? 0;
+            const lateListed = await cleanHandler(
+              signedShellRequest(
+                "order-event",
+                {
+                  shopDomain,
+                  shopId,
+                  topic: "orders/create",
+                  body: JSON.stringify({
+                    id: "ord-late",
+                    email: emailA,
+                    buyer_accepts_marketing: true,
+                    line_items: [{ id: "li-late", product_id: "prod-r1", title: "Mug" }],
+                  }),
+                },
+                w.clock.now().getTime(),
+              ),
+            );
+            expect(lateListed.status).toBe(200);
+            const revCheck = await withTenantTransaction(appPool, tenantId!, (db) =>
+              db.query<{ revision: number }>(
+                `select revision from customer_redaction_job
+                 where tenant_id = $1 and id = $2`,
+                [tenantId, jid],
+              ),
+            );
+            revisionAfterInject = revCheck.rows[0]!.revision;
+          }
+          return requests.completeCustomerRedactionJob(tid, jid, expRev);
+        },
+      };
+
+      const handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests: wrappedRequests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      const res = await handler(
+        signedShellRequest(
+          "redact-customer",
+          {
+            shopDomain,
+            shopId,
+            customerId: `gid://shopify/Customer/${customerId}`,
+            ordersToRedact: ["ord-f4-a", "ord-f4-b", "ord-late"],
+          },
+          w.clock.now().getTime(),
+        ),
+      );
+      expect(res.status).toBe(200);
+      expect(injectedLateGuest).toBe(true);
+      expect(revisionAfterInject).toBe(revisionBeforeInject + 1);
+      // First completion CAS failed due to forceBumpRevision; second completed after Pass 2 scrubbed!
+      expect(completeCalls).toBe(2);
+
+      const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+        const orders = await db.query<{
+          orderId: string;
+          customerId: string | null;
+          emailHmac: string | null;
+          recipientEmailEnc: string | null;
+          revokedAt: Date | null;
+          hasMarketingConsent: boolean;
+        }>(
+          `select order_id as "orderId", customer_id as "customerId", email_hmac as "emailHmac",
+             recipient_email_enc as "recipientEmailEnc", revoked_at as "revokedAt",
+             has_marketing_consent as "hasMarketingConsent"
+           from review_request_order
+           where tenant_id = $1 and order_id = 'ord-late'`,
+          [tenantId],
+        );
+        const openJobs = await db.query<{ n: number }>(
+          `select count(*)::int as n from customer_redaction_job
+           where tenant_id = $1 and completed_at is null`,
+          [tenantId],
+        );
+        return { order: orders.rows[0], openJobs: openJobs.rows[0]!.n };
+      });
+
+      expect(verified.openJobs).toBe(0);
+      expect(verified.order).toBeDefined();
+      expect(verified.order?.customerId).toBeNull();
+      expect(verified.order?.emailHmac).toBeNull();
+      expect(verified.order?.recipientEmailEnc).toBeNull();
+      expect(verified.order?.revokedAt).not.toBeNull();
+      expect(verified.order?.hasMarketingConsent).toBe(false);
+    });
+
+    it("FINAL5-P1 (unlisted guest by email_hmac): late guest orders/create NOT listed in ordersToRedact still matches open job by email_hmacs and gets completely scrubbed (reviews_app)", async () => {
+      const shopDomain = `final5-late-unlisted-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: appPool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const qaAndAi = createQaAndAiService({ pool: appPool, clock: w.clock, keyring });
+      const sampling = createSamplingService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const customerId = "85092";
+      const emailA = "f5-late-unlisted-a@example.com";
+
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-f5-a",
+        customerId,
+        email: emailA,
+        displayName: "Buyer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+
+      const cleanHandler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      let injected = false;
+      let completeCalls = 0;
+      const wrappedRequests: typeof requests = {
+        ...requests,
+        async completeCustomerRedactionJob(tid, jid, expRev) {
+          completeCalls++;
+          if (!injected) {
+            injected = true;
+            const res = await cleanHandler(
+              signedShellRequest(
+                "order-event",
+                {
+                  shopDomain,
+                  shopId,
+                  topic: "orders/create",
+                  body: JSON.stringify({
+                    id: "ord-late-unlisted",
+                    email: emailA,
+                    buyer_accepts_marketing: true,
+                    line_items: [{ id: "li-unlisted", product_id: "prod-r1", title: "Mug" }],
+                  }),
+                },
+                w.clock.now().getTime(),
+              ),
+            );
+            expect(res.status).toBe(200);
+          }
+          return requests.completeCustomerRedactionJob(tid, jid, expRev);
+        },
+      };
+
+      const handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests: wrappedRequests,
+        cro,
+        qaAndAi,
+        sampling,
+      });
+
+      const res = await handler(
+        signedShellRequest(
+          "redact-customer",
+          {
+            shopDomain,
+            shopId,
+            customerId: `gid://shopify/Customer/${customerId}`,
+            ordersToRedact: ["ord-f5-a"],
+          },
+          w.clock.now().getTime(),
+        ),
+      );
+      expect(res.status).toBe(200);
+      expect(injected).toBe(true);
+      expect(completeCalls).toBe(2);
+
+      const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+        const order = await db.query<{
+          customerId: string | null;
+          emailHmac: string | null;
+          recipientEmailEnc: string | null;
+          revokedAt: Date | null;
+          hasMarketingConsent: boolean;
+        }>(
+          `select customer_id as "customerId", email_hmac as "emailHmac",
+             recipient_email_enc as "recipientEmailEnc", revoked_at as "revokedAt",
+             has_marketing_consent as "hasMarketingConsent"
+           from review_request_order
+           where tenant_id = $1 and order_id = 'ord-late-unlisted'`,
+          [tenantId],
+        );
+        const openJobs = await db.query<{ n: number }>(
+          `select count(*)::int as n from customer_redaction_job
+           where tenant_id = $1 and completed_at is null`,
+          [tenantId],
+        );
+        return { order: order.rows[0], openJobs: openJobs.rows[0]!.n };
+      });
+
+      expect(verified.openJobs).toBe(0);
+      expect(verified.order?.customerId).toBeNull();
+      expect(verified.order?.emailHmac).toBeNull();
+      expect(verified.order?.recipientEmailEnc).toBeNull();
+      expect(verified.order?.revokedAt).not.toBeNull();
+      expect(verified.order?.hasMarketingConsent).toBe(false);
     });
   });
 

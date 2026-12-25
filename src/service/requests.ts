@@ -296,6 +296,7 @@ export interface RequestService {
       readonly orderIds?: readonly string[];
       readonly reviewIds?: readonly string[];
       readonly emailHmacs?: readonly KeyedEmailHmac[];
+      readonly forceBumpRevision?: boolean;
     },
     expectedRevision?: number,
   ): Promise<CustomerRedactionJobUpdateResult | null>;
@@ -315,6 +316,7 @@ export interface RequestService {
       readonly orderIds?: readonly string[];
       readonly reviewIds?: readonly string[];
       readonly emailHmacs?: readonly KeyedEmailHmac[];
+      readonly forceBumpRevision?: boolean;
     },
     expectedRevision?: number,
   ): Promise<CustomerRedactionJobUpdateResult | null>;
@@ -966,6 +968,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       readonly orderIds?: readonly string[];
       readonly reviewIds?: readonly string[];
       readonly emailHmacs?: readonly KeyedEmailHmac[];
+      readonly forceBumpRevision?: boolean;
     },
     now: Date,
     expectedRevision?: number,
@@ -1076,7 +1079,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           changed = true;
         }
       }
-      if (!changed) {
+      if (!changed && !patch.forceBumpRevision) {
         return {
           jobId: current.id,
           revision: current.revision,
@@ -1455,74 +1458,89 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         }
 
         // Terminal leaf (Level 4-5, AFTER all review_request_order/request writes): if any open
-        // `customer_redaction_job` targets this customer or order (including a late guest order
-        // listed in `order_ids`!), atomically merge both any prior email/HMAC and the incoming
-        // email/HMAC into the open job (bumping `revision` so in-flight redactions loop for it).
-        const hasPriorIdentity = existing !== undefined && existing.emailHmac !== null;
-        if (hasPriorIdentity || hashed) {
-          const { rows: openJobs } = await db.query<{ id: string; customerId: string | null }>(
-            `select id, customer_id as "customerId"
-             from customer_redaction_job
-             where tenant_id = $1
-               and completed_at is null
-               and (
-                 ($2::text is not null and customer_id = $2)
-                 or $3 = any(order_ids)
+        // `customer_redaction_job` targets this customer, order, or email HMAC (including a late
+        // guest order whose `order_id` or email was already listed in the open job!), atomically
+        // merge prior + incoming identities AND always bump `revision` (`forceBumpRevision: true`)
+        // so an in-flight `completeCustomerRedactionJob` CAS fails and loops to scrub the new row.
+        const matchHmacs = [
+          ...new Set(
+            [existing?.emailHmac, hashed?.hmac].filter(
+              (hmac): hmac is string => typeof hmac === "string" && hmac.length > 0,
+            ),
+          ),
+        ];
+        const { rows: openJobs } = await db.query<{ id: string; customerId: string | null }>(
+          `select id, customer_id as "customerId"
+           from customer_redaction_job
+           where tenant_id = $1
+             and completed_at is null
+             and (
+               ($2::text is not null and customer_id = $2)
+               or $3 = any(order_ids)
+               or (
+                 cardinality($4::text[]) > 0
+                 and jsonb_typeof(email_hmacs) = 'array'
+                 and exists (
+                   select 1
+                   from jsonb_array_elements(email_hmacs) as elem
+                   where elem->>'hmac' = any($4::text[])
+                 )
                )
-             order by customer_id nulls last, id asc`,
-            [tenantId, effectiveCustomerId, input.orderId],
-          );
-          if (openJobs.length > 0) {
-            const jobEmails: string[] = [];
-            const jobHmacs: KeyedEmailHmac[] = [];
-            if (existing?.emailHmac) {
-              jobHmacs.push({ hmac: existing.emailHmac, keyId: existing.emailKeyId });
-              if (existing.recipientEmailEnc && existing.recipientEmailEncKeyId) {
-                try {
-                  const prior = decryptTenantText(
-                    keyring,
-                    tenantId,
-                    "order_pii",
-                    existing.recipientEmailEncKeyId,
-                    existing.recipientEmailEnc,
-                  )
-                    .trim()
-                    .toLowerCase();
-                  if (prior) jobEmails.push(prior);
-                } catch {
-                  // Ciphertext unreadable under current keyring: keyed HMAC is still preserved.
-                }
+             )
+           order by customer_id nulls last, id asc`,
+          [tenantId, effectiveCustomerId, input.orderId, matchHmacs],
+        );
+        if (openJobs.length > 0) {
+          const jobEmails: string[] = [];
+          const jobHmacs: KeyedEmailHmac[] = [];
+          if (existing?.emailHmac) {
+            jobHmacs.push({ hmac: existing.emailHmac, keyId: existing.emailKeyId });
+            if (existing.recipientEmailEnc && existing.recipientEmailEncKeyId) {
+              try {
+                const prior = decryptTenantText(
+                  keyring,
+                  tenantId,
+                  "order_pii",
+                  existing.recipientEmailEncKeyId,
+                  existing.recipientEmailEnc,
+                )
+                  .trim()
+                  .toLowerCase();
+                if (prior) jobEmails.push(prior);
+              } catch {
+                // Ciphertext unreadable under current keyring: keyed HMAC is still preserved.
               }
             }
-            if (email) jobEmails.push(email.toLowerCase());
-            if (hashed) jobHmacs.push({ hmac: hashed.hmac, keyId: hashed.keyId });
+          }
+          if (email) jobEmails.push(email.toLowerCase());
+          if (hashed) jobHmacs.push({ hmac: hashed.hmac, keyId: hashed.keyId });
 
-            const advisoryCustomers = [
-              ...new Set(
-                openJobs
-                  .map((job) => job.customerId)
-                  .filter((cid): cid is string => typeof cid === "string" && cid.length > 0),
-              ),
-            ].sort();
-            for (const advisoryCustomerId of advisoryCustomers) {
-              await db.query(
-                "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
-                [tenantId, advisoryCustomerId],
-              );
-            }
-            for (const openJob of openJobs) {
-              await mergeCustomerRedactionJobInTx(
-                db,
-                tenantId,
-                openJob.id,
-                {
-                  emails: jobEmails,
-                  emailHmacs: jobHmacs,
-                  orderIds: [input.orderId],
-                },
-                now,
-              );
-            }
+          const advisoryCustomers = [
+            ...new Set(
+              openJobs
+                .map((job) => job.customerId)
+                .filter((cid): cid is string => typeof cid === "string" && cid.length > 0),
+            ),
+          ].sort();
+          for (const advisoryCustomerId of advisoryCustomers) {
+            await db.query(
+              "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
+              [tenantId, advisoryCustomerId],
+            );
+          }
+          for (const openJob of openJobs) {
+            await mergeCustomerRedactionJobInTx(
+              db,
+              tenantId,
+              openJob.id,
+              {
+                emails: jobEmails,
+                emailHmacs: jobHmacs,
+                orderIds: [input.orderId],
+                forceBumpRevision: true,
+              },
+              now,
+            );
           }
         }
       });
