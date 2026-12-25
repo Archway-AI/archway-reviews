@@ -145,6 +145,174 @@ export async function lockTenantRedactionGateExclusive(db: Db, tenantId: string)
   );
 }
 
+/**
+ * Terminal leaf (Level 4-5) for normal tenant writers holding `L0.5 SHARED`:
+ * if any open `customer_redaction_job` for this tenant matches the written identifiers
+ * (`customerId`, `orderId`, `reviewId`, or any email HMAC — including across rotated key IDs
+ * resolved via `hmacForKeyId`), acquires sorted `advisory(:customer_redact_job:)` (`customer_id ASC`)
+ * and locks matched jobs (`id ASC FOR UPDATE`), appends any newly written `reviewId` / `orderId` /
+ * `emailHmacs`, and unconditionally increments `revision` so an in-flight redaction loops to erase
+ * the late write before completing.
+ *
+ * Fast-path: returns immediately with 0 locks when the tenant has no open `customer_redaction_job`
+ * (backed by the partial unique index `customer_redaction_job_open`).
+ */
+export async function bumpMatchingOpenRedactionJobsInTx(
+  db: Db,
+  tenantId: string,
+  input: {
+    readonly customerId?: string | null;
+    readonly orderId?: string | null;
+    readonly reviewId?: string | null;
+    readonly emailHmacs?: readonly { readonly hmac: string; readonly keyId: string | null }[];
+    readonly hmacForKeyId?: (keyId: string) => string;
+    readonly now: Date;
+  },
+): Promise<number> {
+  const { rows: openJobs } = await db.query<{
+    id: string;
+    customerId: string | null;
+    emailHmacs: unknown;
+    orderIds: string[];
+    reviewIds: string[];
+  }>(
+    `select id, customer_id as "customerId", email_hmacs as "emailHmacs",
+       order_ids as "orderIds", review_ids as "reviewIds"
+     from customer_redaction_job
+     where tenant_id = $1 and completed_at is null
+     order by id asc`,
+    [tenantId],
+  );
+  if (openJobs.length === 0) return 0;
+
+  const extraHmacs = new Map<string, string | null>();
+  for (const entry of input.emailHmacs ?? []) {
+    const clean = entry.hmac.trim();
+    if (!clean) continue;
+    const existing = extraHmacs.get(clean);
+    if (existing === undefined || (existing === null && entry.keyId !== null)) {
+      extraHmacs.set(clean, entry.keyId);
+    }
+  }
+  const customerId = input.customerId?.trim() || null;
+  const orderId = input.orderId?.trim() || null;
+  const reviewId = input.reviewId?.trim() || null;
+
+  const matchedJobs: typeof openJobs = [];
+  for (const job of openJobs) {
+    let matched = false;
+    if (customerId && job.customerId === customerId) matched = true;
+    if (!matched && orderId && (job.orderIds ?? []).includes(orderId)) matched = true;
+    if (!matched && reviewId && (job.reviewIds ?? []).includes(reviewId)) matched = true;
+    if (!matched && Array.isArray(job.emailHmacs)) {
+      for (const entry of job.emailHmacs) {
+        if (!entry || typeof entry !== "object") continue;
+        const jobHmac = (entry as { hmac?: unknown }).hmac;
+        if (typeof jobHmac !== "string" || !jobHmac) continue;
+        if (extraHmacs.has(jobHmac)) {
+          matched = true;
+          break;
+        }
+        const jobKeyId = (entry as { keyId?: unknown }).keyId;
+        if (typeof jobKeyId === "string" && jobKeyId && input.hmacForKeyId) {
+          const derived = input.hmacForKeyId(jobKeyId);
+          if (derived === jobHmac) {
+            extraHmacs.set(derived, jobKeyId);
+            matched = true;
+            break;
+          }
+        }
+      }
+    }
+    if (matched) matchedJobs.push(job);
+  }
+  if (matchedJobs.length === 0) return 0;
+
+  // Level 4: acquire distinct advisory locks in sorted `customer_id ASC` order.
+  const advisoryCustomers = [
+    ...new Set(
+      matchedJobs
+        .map((job) => job.customerId)
+        .filter((cid): cid is string => typeof cid === "string" && cid.length > 0),
+    ),
+  ].sort();
+  for (const advisoryCustomerId of advisoryCustomers) {
+    await db.query(
+      "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
+      [tenantId, advisoryCustomerId],
+    );
+  }
+
+  // Level 5: lock matched open jobs in global `id ASC` order (`matchedJobs` is already `id ASC`).
+  let updatedCount = 0;
+  for (const matched of matchedJobs) {
+    const { rows: lockedRows } = await db.query<{
+      id: string;
+      revision: number;
+      emailHmacs: unknown;
+      orderIds: string[];
+      reviewIds: string[];
+    }>(
+      `select id, revision, email_hmacs as "emailHmacs",
+         order_ids as "orderIds", review_ids as "reviewIds"
+       from customer_redaction_job
+       where tenant_id = $1 and id = $2 and completed_at is null
+       for update`,
+      [tenantId, matched.id],
+    );
+    const current = lockedRows[0];
+    if (!current) continue;
+
+    const mergedHmacs = new Map<string, string | null>();
+    const addHmac = (hmac: string, keyId: string | null) => {
+      const clean = hmac.trim();
+      if (!clean) return;
+      const existing = mergedHmacs.get(clean);
+      if (existing === undefined || (existing === null && keyId !== null)) {
+        mergedHmacs.set(clean, keyId);
+      }
+    };
+    if (Array.isArray(current.emailHmacs)) {
+      for (const entry of current.emailHmacs) {
+        if (
+          entry &&
+          typeof entry === "object" &&
+          typeof (entry as { hmac?: unknown }).hmac === "string"
+        ) {
+          const rawKey = (entry as { keyId?: unknown }).keyId;
+          addHmac((entry as { hmac: string }).hmac, typeof rawKey === "string" ? rawKey : null);
+        }
+      }
+    }
+    for (const [hmac, keyId] of extraHmacs) addHmac(hmac, keyId);
+
+    const mergedOrders = new Set<string>((current.orderIds ?? []).filter(Boolean));
+    if (orderId) mergedOrders.add(orderId);
+    const mergedReviews = new Set<string>((current.reviewIds ?? []).filter(Boolean));
+    if (reviewId) mergedReviews.add(reviewId);
+
+    await db.query(
+      `update customer_redaction_job
+       set revision = revision + 1,
+           email_hmacs = $3::jsonb,
+           order_ids = $4::text[],
+           review_ids = $5::uuid[],
+           updated_at = $6
+       where tenant_id = $1 and id = $2 and completed_at is null`,
+      [
+        tenantId,
+        current.id,
+        JSON.stringify([...mergedHmacs.entries()].map(([hmac, keyId]) => ({ hmac, keyId }))),
+        [...mergedOrders],
+        [...mergedReviews],
+        input.now,
+      ],
+    );
+    updatedCount++;
+  }
+  return updatedCount;
+}
+
 export async function lockTenantLifecycle(
   db: Db,
   tenantId: string,

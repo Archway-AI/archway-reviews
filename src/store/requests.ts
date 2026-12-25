@@ -67,9 +67,11 @@ export async function lockCustomerConsent(
 }
 
 /**
- * Locks customer consent (when `customerId` is provided) and any existing `review_request_order`
- * row `FOR UPDATE` before `upsertRequestOrder`, following the global lock order
- * `tenant -> lockCustomerConsent -> review_request_order`.
+ * Locks customer consent (Level 1, when `customerId` is provided), serializes same-order writers
+ * via a per-order advisory lock (Level 1.5, covering absent rows before `INSERT ... ON CONFLICT`),
+ * and locks any existing `review_request_order` row `FOR UPDATE` (Level 2) before
+ * `upsertRequestOrder`, following the global lock order
+ * `tenant -> tenant_redaction_gate -> lockCustomerConsent -> reviews.order -> review_request_order`.
  */
 export async function lockExistingRequestOrderForUpsert(
   db: Pick<Db, "query">,
@@ -89,6 +91,10 @@ export async function lockExistingRequestOrderForUpsert(
   | undefined
 > {
   if (customerId) await lockCustomerConsent(db, tenantId, customerId);
+  await db.query(
+    "select pg_advisory_xact_lock(hashtextextended('reviews.order:' || $1::uuid::text || ':' || $2::text, 0))",
+    [tenantId, orderId],
+  );
   const { rows } = await db.query<{
     orderId: string;
     customerId: string | null;

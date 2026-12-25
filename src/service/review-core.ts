@@ -191,6 +191,7 @@ import {
 import {
   activePolicy,
   assertTenantActive,
+  bumpMatchingOpenRedactionJobsInTx,
   insertPolicy,
   insertTenant,
   lockTenant,
@@ -1658,6 +1659,23 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           now,
         });
         const published = await autoPublishIfClean(db, tenantId, reviewId, 1, screening, now);
+        // Terminal leaf (Level 4-5): coordinate matching review submissions (sampling, onsite,
+        // request link, or API) with any open `customer_redaction_job` by appending `reviewId`
+        // and incrementing `revision` so in-flight redactions loop and erase it before completing.
+        const authorEmail = input.author?.email?.trim();
+        await bumpMatchingOpenRedactionJobsInTx(db, tenantId, {
+          customerId: input.author?.customerId ?? null,
+          orderId: input.order?.orderId ?? null,
+          reviewId,
+          emailHmacs: email ? [{ hmac: email.hmac, keyId: email.keyId }] : [],
+          ...(authorEmail
+            ? {
+                hmacForKeyId: (keyId: string) =>
+                  emailHmac(keyring, tenantId, authorEmail, keyId).hmac,
+              }
+            : {}),
+          now,
+        });
         return { reviewId, published };
       }).then(async ({ reviewId, published }) => {
         if (deps.onReviewEvent) {
@@ -1711,6 +1729,29 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           names.rows[0]?.name ?? null,
         );
         const published = await autoPublishIfClean(db, tenantId, reviewId, n, screening, now);
+        // Terminal leaf (Level 4-5): if an open redaction job targets this review's identity,
+        // bump its revision so in-flight redaction loops to erase the newly submitted revision.
+        const meta = await db.query<{
+          customerId: string | null;
+          orderId: string | null;
+          emailHmac: string | null;
+          emailKeyId: string | null;
+        }>(
+          `select author_customer_id as "customerId", order_id as "orderId",
+             author_email_hmac as "emailHmac", author_email_key_id as "emailKeyId"
+           from review where tenant_id = $1 and id = $2`,
+          [tenantId, reviewId],
+        );
+        const revMeta = meta.rows[0];
+        await bumpMatchingOpenRedactionJobsInTx(db, tenantId, {
+          customerId: revMeta?.customerId ?? null,
+          orderId: revMeta?.orderId ?? null,
+          reviewId,
+          emailHmacs: revMeta?.emailHmac
+            ? [{ hmac: revMeta.emailHmac, keyId: revMeta.emailKeyId }]
+            : [],
+          now,
+        });
         return { revision: n, published };
       }).then(async ({ revision, published }) => {
         if (published) await emitPublished(tenantId, reviewId, published);

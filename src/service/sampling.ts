@@ -36,7 +36,12 @@ import { isUuid } from "../domain/uuid.ts";
 import { isPgError, withTenantTransaction } from "../store/db.ts";
 import { findReviewByOrderAndProduct, isSuppressedInDb } from "../store/requests.ts";
 import * as store from "../store/sampling.ts";
-import { lockTenantState } from "../store/tenants.ts";
+import {
+  bumpMatchingOpenRedactionJobsInTx,
+  lockTenantRedactionGateExclusive,
+  lockTenantRedactionGateShared,
+  lockTenantState,
+} from "../store/tenants.ts";
 import { archwayContextHeaders } from "./mail-providers.ts";
 import type { ReviewCore } from "./review-core.ts";
 import type { SamplingDispatchFence } from "./sampling-dispatch.ts";
@@ -539,6 +544,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       }
       return withTenantTransaction(pool, tenantId, async (db) => {
         await assertActive(db, tenantId);
+        await lockTenantRedactionGateShared(db, tenantId);
         const campaign = await store.getCampaign(db, tenantId, campaignId, true);
         if (!campaign) throw new ReviewError("not_found");
         if (!campaignAcceptsRecipients(campaign.status)) {
@@ -561,13 +567,17 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
             shipmentReference: row.shipmentReference,
           };
         });
-        const inserted = await store.insertRecipients(
-          db,
-          tenantId,
-          campaignId,
-          inserts,
-          clock.now(),
-        );
+        const now = clock.now();
+        const inserted = await store.insertRecipients(db, tenantId, campaignId, inserts, now);
+        if (inserted.length > 0) {
+          await bumpMatchingOpenRedactionJobsInTx(db, tenantId, {
+            emailHmacs: inserts.map((entry) => ({
+              hmac: entry.emailHmac,
+              keyId: entry.emailHmacKeyId,
+            })),
+            now,
+          });
+        }
         return {
           enrolled: inserted.length,
           duplicates: inserts.length - inserted.length,
@@ -804,6 +814,7 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
         // The tenant row first, as shop/redact does. Not asserted active: an uninstalled shop's
         // customers/redact must still erase.
         await lockTenantState(db, tenantId);
+        await lockTenantRedactionGateExclusive(db, tenantId);
         const hashes = new Set<string>(rawHmacs);
         if (addresses.length > 0) {
           const keyIds = new Set([

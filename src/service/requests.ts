@@ -1502,7 +1502,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                  )
                )
              )
-           order by customer_id nulls last, id asc`,
+           order by id asc`,
           [tenantId, effectiveCustomerId, input.orderId, matchHmacs],
         );
 
@@ -2120,10 +2120,12 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         if (!current) return { completed: true };
 
         const currentHmacs = extractHmacs(current.emailHmacs);
+        const currentHmacStrings = currentHmacs.map((e) => e.hmac);
         const currentOrderIds = [...new Set((current.orderIds ?? []).filter(Boolean))];
+        const currentReviewIds = [...new Set((current.reviewIds ?? []).filter((id) => isUuid(id)))];
 
-        // Plain post-L5 re-check (zero new locks): refuse completion if any unrevoked matching
-        // order exists (either locked at L2 or committed right before we took L4-L5).
+        // Plain post-L5 re-checks (zero new locks, under L0.5 EXCLUSIVE): refuse completion if
+        // any unrevoked matching order OR any un-erased matching review exists.
         let unrevokedOrders = unrevokedAtL2.map((r) => r.orderId);
         if (unrevokedOrders.length === 0) {
           const { rows: lateUnrevoked } = await db.query<{ orderId: string }>(
@@ -2137,14 +2139,30 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                  or email_hmac = any($4::text[])
                )
              limit 1`,
-            [tenantId, current.customerId, currentOrderIds, currentHmacs.map((e) => e.hmac)],
+            [tenantId, current.customerId, currentOrderIds, currentHmacStrings],
           );
           unrevokedOrders = lateUnrevoked.map((r) => r.orderId);
         }
 
+        const { rows: unerasedReviews } = await db.query<{ id: string }>(
+          `select id
+           from review
+           where tenant_id = $1
+             and state <> 'erased'
+             and (
+               ($2::text is not null and author_customer_id = $2)
+               or order_id = any($3::text[])
+               or author_email_hmac = any($4::text[])
+               or id = any($5::uuid[])
+             )
+           limit 1`,
+          [tenantId, current.customerId, currentOrderIds, currentHmacStrings, currentReviewIds],
+        );
+
         if (
           (expectedRevision !== undefined && current.revision !== expectedRevision) ||
-          unrevokedOrders.length > 0
+          unrevokedOrders.length > 0 ||
+          unerasedReviews.length > 0
         ) {
           const emails: string[] = [];
           if (current.emailsEnc && current.emailsEncKeyId) {
@@ -2177,7 +2195,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               emails: [...new Set(emails)],
               emailHmacs: currentHmacs,
               orderIds: [...new Set([...currentOrderIds, ...unrevokedOrders])],
-              reviewIds: [...new Set((current.reviewIds ?? []).filter((id) => isUuid(id)))],
+              reviewIds: [...new Set([...currentReviewIds, ...unerasedReviews.map((r) => r.id)])],
             },
           };
         }

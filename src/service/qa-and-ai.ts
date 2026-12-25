@@ -31,7 +31,13 @@ import {
 } from "../domain/qa-and-ai.ts";
 import { isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { assertTenantActive, lockTenantLifecycle } from "../store/tenants.ts";
+import {
+  assertTenantActive,
+  bumpMatchingOpenRedactionJobsInTx,
+  lockTenantLifecycle,
+  lockTenantRedactionGateExclusive,
+  lockTenantRedactionGateShared,
+} from "../store/tenants.ts";
 import * as store from "../store/qa-and-ai.ts";
 import type { StoredSummary } from "../store/qa-and-ai.ts";
 
@@ -311,7 +317,18 @@ export function createQaAndAiService({
       const email = input.email === undefined ? null : emailHmac(keyring, tenant, input.email);
       const created = await run(tenant, async (db) => {
         await assertTenantActive(db, tenant);
-        return store.insertQuestion(db, tenant, product, name, email, body, clock.now());
+        await lockTenantRedactionGateShared(db, tenant);
+        const now = clock.now();
+        const row = await store.insertQuestion(db, tenant, product, name, email, body, now);
+        if (email && input.email !== undefined) {
+          const rawEmail = input.email;
+          await bumpMatchingOpenRedactionJobsInTx(db, tenant, {
+            emailHmacs: [{ hmac: email.hmac, keyId: email.keyId }],
+            hmacForKeyId: (keyId: string) => emailHmac(keyring, tenant, rawEmail, keyId).hmac,
+            now,
+          });
+        }
+        return row;
       });
       if (onQaEvent) {
         await Promise.resolve(
@@ -367,7 +384,9 @@ export function createQaAndAiService({
       const author = safeText(actor.id, 1, 512);
       const created = await run(tenant, async (db) => {
         await assertTenantActive(db, tenant);
-        return store.insertAnswer(
+        await lockTenantRedactionGateShared(db, tenant);
+        const now = clock.now();
+        const row = await store.insertAnswer(
           db,
           tenant,
           id,
@@ -375,8 +394,15 @@ export function createQaAndAiService({
           author,
           name,
           body,
-          clock.now(),
+          now,
         );
+        if (input.authorKind === "verified_buyer") {
+          await bumpMatchingOpenRedactionJobsInTx(db, tenant, {
+            customerId: author,
+            now,
+          });
+        }
+        return row;
       });
       if (onQaEvent) {
         await Promise.resolve(
@@ -479,6 +505,7 @@ export function createQaAndAiService({
       return run(tenant, async (db) => {
         // Tenant row first, without asserting active: erasure runs for an uninstalled tenant.
         await lockTenantLifecycle(db, tenant);
+        await lockTenantRedactionGateExclusive(db, tenant);
         const keys = await store.emailKeys(db, tenant);
         return store.eraseQuestions(
           db,
@@ -493,6 +520,7 @@ export function createQaAndAiService({
       if (hashes.length === 0) return 0;
       return run(tenant, async (db) => {
         await lockTenantLifecycle(db, tenant);
+        await lockTenantRedactionGateExclusive(db, tenant);
         return store.eraseQuestions(db, tenant, hashes, clock.now());
       });
     },
@@ -501,6 +529,7 @@ export function createQaAndAiService({
       if (!normalized) return 0;
       return run(tenant, async (db) => {
         await lockTenantLifecycle(db, tenant);
+        await lockTenantRedactionGateExclusive(db, tenant);
         return store.eraseAnswersByAuthor(db, tenant, normalized);
       });
     },

@@ -24,6 +24,7 @@ import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { emailHmac } from "../../src/domain/email.ts";
 import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
+import { mintSamplingToken } from "../../src/domain/sampling-link.ts";
 import { FREE_PRODUCT_DISCLOSURE_TEXT } from "../../src/domain/sampling.ts";
 import { parseRuntimeConfig } from "../../src/runtime/config.ts";
 import { composeReviewsApp } from "../../src/runtime/server.ts";
@@ -4661,6 +4662,521 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         await secondSessionPool.end();
       }
     });
+
+    it("FINAL8-P1-01: sampling review submitted after Pass 1 review erasure and before sampling cleanup bumps open job revision and is erased & scrubbed before completion (reviews_app)", async () => {
+      const shopDomain = `final8-p1-01-${randomBytes(4).toString("hex")}.myshopify.com`;
+      const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+      const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+      expect(tenantId).toBeTruthy();
+      await enableSamplingMailPolicy(w, tenantId!);
+
+      const core = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: appPool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const qaAndAi = createQaAndAiService({ pool: appPool, clock: w.clock, keyring });
+      const sampling = createSamplingService({
+        pool: appPool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const customerId = "86101";
+      const emailA = "final8-p1-01-a@example.com";
+
+      const draft = await sampling.createCampaign(tenantId!, {
+        name: "FINAL8-P1-01 Late Sampling Submit",
+        productIds: ["prod-r1"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const campaign = await sampling.transition(tenantId!, draft.id, "activate");
+      await sampling.enrollRecipients(tenantId!, campaign.id, [
+        { email: emailA, productId: "prod-r1" },
+      ]);
+      const [recipient] = await sampling.listRecipients(tenantId!, campaign.id);
+      await sampling.markShipped(tenantId!, campaign.id, [recipient!.id]);
+      w.clock.advance(2 * DAY);
+      const dispatched = await sampling.dispatchDueInvites(tenantId!, 10);
+      expect(dispatched).toMatchObject({ claimed: 1, invited: 1, failed: 0 });
+
+      const sampleToken = mintSamplingToken(
+        keyring,
+        {
+          tenantId: tenantId!,
+          campaignId: campaign.id,
+          recipientId: recipient!.id,
+          productId: "prod-r1",
+        },
+        Math.floor(w.clock.now().getTime() / 1000),
+      );
+
+      await requests.recordOrderCreated(tenantId!, {
+        orderId: "ord-f8-a",
+        customerId,
+        email: emailA,
+        displayName: "Buyer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+
+      let submittedSampleReviewId = "";
+      let completeCalls = 0;
+      let revisionBeforeSubmit = 0;
+      let revisionAfterSubmit = 0;
+
+      const wrappedSampling: Pick<SamplingService, "eraseForEmails"> = {
+        async eraseForEmails(tid, emails, extraHmacs) {
+          if (!submittedSampleReviewId) {
+            const before = await withTenantTransaction(appPool, tenantId!, (db) =>
+              db.query<{ revision: number }>(
+                `select revision from customer_redaction_job
+                 where tenant_id = $1 and completed_at is null`,
+                [tenantId],
+              ),
+            );
+            revisionBeforeSubmit = before.rows[0]!.revision;
+
+            // Exact Astra 6.3 interleaving: recipient submits via valid sampling link right
+            // AFTER Pass 1 review erasure and right BEFORE sampling cleanup!
+            const created = await sampling.submitSample(sampleToken, {
+              title: "Late sample review",
+              body: "Submitted right before sampling cleanup.",
+              rating: 5,
+              authorDisplayName: "Buyer A",
+            });
+            submittedSampleReviewId = created.reviewId;
+
+            const after = await withTenantTransaction(appPool, tenantId!, (db) =>
+              db.query<{ revision: number }>(
+                `select revision from customer_redaction_job
+                 where tenant_id = $1 and completed_at is null`,
+                [tenantId],
+              ),
+            );
+            revisionAfterSubmit = after.rows[0]!.revision;
+          }
+          return sampling.eraseForEmails(tid, emails, extraHmacs);
+        },
+      };
+
+      const wrappedRequests: typeof requests = {
+        ...requests,
+        async completeCustomerRedactionJob(tid, jid, expRev) {
+          completeCalls++;
+          return requests.completeCustomerRedactionJob(tid, jid, expRev);
+        },
+      };
+
+      const handler = createShopifyShellBridgeHandler({
+        secret: SHELL_SECRET,
+        pool: appPool,
+        clock: w.clock,
+        core,
+        requests: wrappedRequests,
+        cro,
+        qaAndAi,
+        sampling: wrappedSampling,
+      });
+
+      const res = await handler(
+        signedShellRequest(
+          "redact-customer",
+          {
+            shopDomain,
+            shopId,
+            customerId: `gid://shopify/Customer/${customerId}`,
+            ordersToRedact: ["ord-f8-a"],
+          },
+          w.clock.now().getTime(),
+        ),
+      );
+      expect(res.status).toBe(200);
+      expect(submittedSampleReviewId).toBeTruthy();
+      expect(revisionAfterSubmit).toBe(revisionBeforeSubmit + 1);
+      // Pass 1 completion CAS refused; Pass 2 erased & scrubbed the late sampling review!
+      expect(completeCalls).toBe(2);
+
+      const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+        const rev = await db.query<{
+          state: string;
+          scrubbedAt: Date | null;
+          emailHmac: string | null;
+          authorDisplayName: string | null;
+        }>(
+          `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac",
+             author_display_name as "authorDisplayName"
+           from review where tenant_id = $1 and id = $2`,
+          [tenantId, submittedSampleReviewId],
+        );
+        const recipients = await db.query<{ n: number }>(
+          "select count(*)::int as n from sampling_recipient where tenant_id = $1",
+          [tenantId],
+        );
+        const openJobs = await db.query<{ n: number }>(
+          `select count(*)::int as n from customer_redaction_job
+           where tenant_id = $1 and completed_at is null`,
+          [tenantId],
+        );
+        return {
+          rev: rev.rows[0],
+          recipients: recipients.rows[0]!.n,
+          openJobs: openJobs.rows[0]!.n,
+        };
+      });
+
+      expect(verified.openJobs).toBe(0);
+      expect(verified.recipients).toBe(0);
+      expect(verified.rev).toBeDefined();
+      expect(verified.rev?.state).toBe("erased");
+      expect(verified.rev?.scrubbedAt).not.toBeNull();
+      expect(verified.rev?.emailHmac).toBeNull();
+      expect(verified.rev?.authorDisplayName).toBeNull();
+    });
+
+    it.each(["paid_A_then_create_B", "create_B_then_paid_A"] as const)(
+      "FINAL8-P1-02 (%s): live 2-session PG18 Level 1.5 per-order lock serializes absent-row guest orders/create (B) vs orders/paid (A) and preserves B for full erasure (reviews_app)",
+      async (ordering) => {
+        const shopDomain = `final8-p1-02-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const guestPool1 = await reviewsAppPool(w.pool, 4);
+        const guestPool2 = await reviewsAppPool(w.pool, 4);
+        try {
+          const core1 = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+          const mail = new CaptureMailProvider();
+          const requests1 = createRequestService({
+            pool: appPool,
+            clock: w.clock,
+            keyring,
+            core: core1,
+            mailProvider: mail,
+            senderHmacSecret: SENDER_SECRET,
+            appBaseUrl: BASE_URL,
+          });
+          const cro1 = createCheckoutCroService({
+            pool: appPool,
+            clock: w.clock,
+            core: core1,
+            tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+          });
+          const qaAndAi1 = createQaAndAiService({ pool: appPool, clock: w.clock, keyring });
+          const sampling1 = createSamplingService({
+            pool: appPool,
+            clock: w.clock,
+            keyring,
+            core: core1,
+            sender: requests1.sender,
+            appBaseUrl: BASE_URL,
+            senderHmacSecret: SENDER_SECRET,
+          });
+
+          const customerId = ordering === "paid_A_then_create_B" ? "86111" : "86112";
+          const emailA = `final8-p2-a-${customerId}@example.com`;
+          const emailB = `final8-p2-b-${customerId}@example.com`;
+          const controlEmail = `final8-p2-ctrl-${customerId}@example.com`;
+          const absentOrderId = `ord-f8-absent-${customerId}`;
+
+          const draft = await sampling1.createCampaign(tenantId!, {
+            name: `FINAL8-P1-02 ${ordering}`,
+            productIds: ["prod-r1"],
+            disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+            inviteDelayDays: 1,
+          });
+          const campaign = await sampling1.transition(tenantId!, draft.id, "activate");
+          await sampling1.enrollRecipients(tenantId!, campaign.id, [
+            { email: emailA, productId: "prod-r1" },
+            { email: emailB, productId: "prod-r1" },
+            { email: controlEmail, productId: "prod-r1" },
+          ]);
+          const enrolled = await sampling1.listRecipients(tenantId!, campaign.id);
+          await sampling1.markShipped(
+            tenantId!,
+            campaign.id,
+            enrolled.map((r) => r.id),
+          );
+          const { reviewId: reviewBId } = await core1.submitReview(tenantId!, {
+            subject: { kind: "product", productId: "prod-r1" },
+            author: { displayName: "Guest B", email: emailB },
+            content: { title: "Guest B", body: "Email-only B review.", rating: 5 },
+          });
+          await requests1.recordOrderCreated(tenantId!, {
+            orderId: `ord-f8-a-${customerId}`,
+            customerId,
+            email: emailA,
+            displayName: "Buyer A",
+            hasMarketingConsent: true,
+            isTestOrder: false,
+            items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+          });
+
+          // Pause Writer 1 immediately AFTER its Level 1.5 per-order lock + empty SELECT FOR UPDATE
+          // (BEFORE INSERT ... ON CONFLICT DO UPDATE), then launch Writer 2 on the exact same
+          // absent unlisted `orderId` to prove Writer 2 blocks cleanly at Level 1.5 in PG18!
+          let markLockedEmpty!: () => void;
+          const lockedEmpty = new Promise<void>((resolve) => {
+            markLockedEmpty = resolve;
+          });
+          let allowWriter1Proceed!: () => void;
+          const releaseWriter1 = new Promise<void>((resolve) => {
+            allowWriter1Proceed = resolve;
+          });
+          let pausedOnce = false;
+
+          const interceptedGuestPool1 = new Proxy(guestPool1, {
+            get(target, prop, receiver) {
+              if (prop === "connect") {
+                return async () => {
+                  const client = await target.connect();
+                  const origQuery = client.query.bind(client) as (
+                    ...args: unknown[]
+                  ) => Promise<pg.QueryResult>;
+                  (client as unknown as { query: (...args: unknown[]) => unknown }).query = async (
+                    ...args: unknown[]
+                  ) => {
+                    const first = args[0];
+                    const sql =
+                      typeof first === "string"
+                        ? first
+                        : first && typeof first === "object" && "text" in first
+                          ? String((first as { text?: unknown }).text ?? "")
+                          : "";
+                    const result = await origQuery(...args);
+                    if (
+                      !pausedOnce &&
+                      sql.includes("from review_request_order") &&
+                      sql.includes("for update")
+                    ) {
+                      pausedOnce = true;
+                      markLockedEmpty();
+                      await releaseWriter1;
+                    }
+                    return result;
+                  };
+                  return client;
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+
+          const makeGuestHandler = (pool: pg.Pool) => {
+            const c = createReviewCore({ pool, clock: w.clock, keyring });
+            const r = createRequestService({
+              pool,
+              clock: w.clock,
+              keyring,
+              core: c,
+              mailProvider: mail,
+              senderHmacSecret: SENDER_SECRET,
+              appBaseUrl: BASE_URL,
+            });
+            return createShopifyShellBridgeHandler({
+              secret: SHELL_SECRET,
+              pool,
+              clock: w.clock,
+              core: c,
+              requests: r,
+              cro: createCheckoutCroService({
+                pool,
+                clock: w.clock,
+                core: c,
+                tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+              }),
+              sampling: sampling1,
+            });
+          };
+          const guestHandler1 = makeGuestHandler(interceptedGuestPool1);
+          const guestHandler2 = makeGuestHandler(guestPool2);
+
+          const makeOrderReq = (topic: "orders/create" | "orders/paid", email: string) =>
+            signedShellRequest(
+              "order-event",
+              {
+                shopDomain,
+                shopId,
+                topic,
+                body: JSON.stringify({
+                  id: absentOrderId,
+                  email,
+                  buyer_accepts_marketing: true,
+                  line_items: [{ id: "li-absent", product_id: "prod-r1", title: "Mug" }],
+                }),
+              },
+              w.clock.now().getTime(),
+            );
+
+          // Pause Session 1 right AFTER handleCustomerRedact (while `job1` is OPEN targeting emailA),
+          // and run the live 2-session absent-row race between guest `orders/create` (B) and guest
+          // `orders/paid` (A) on the exact same unlisted order ID!
+          let raceExecuted = false;
+          let writer2BlockedOnL15 = false;
+          const wrappedRequests1: typeof requests1 = {
+            ...requests1,
+            async handleCustomerRedact(tid, cid, email, orderIds, options) {
+              const res = await requests1.handleCustomerRedact(tid, cid, email, orderIds, options);
+              if (!raceExecuted) {
+                raceExecuted = true;
+                const writer1Req =
+                  ordering === "paid_A_then_create_B"
+                    ? makeOrderReq("orders/paid", emailA)
+                    : makeOrderReq("orders/create", emailB);
+                const writer2Req =
+                  ordering === "paid_A_then_create_B"
+                    ? makeOrderReq("orders/create", emailB)
+                    : makeOrderReq("orders/paid", emailA);
+
+                const p1 = guestHandler1(writer1Req);
+                await lockedEmpty;
+
+                let writer2Settled = false;
+                const p2 = guestHandler2(writer2Req).finally(() => {
+                  writer2Settled = true;
+                });
+
+                for (let attempt = 0; attempt < 150; attempt++) {
+                  const { rows } = await w.pool.query<{ n: number }>(
+                    `select count(*)::int as n from pg_stat_activity
+                     where datname = current_database()
+                       and wait_event_type = 'Lock'
+                       and wait_event = 'advisory'
+                       and pid <> pg_backend_pid()`,
+                  );
+                  if ((rows[0]?.n ?? 0) > 0) {
+                    writer2BlockedOnL15 = true;
+                    break;
+                  }
+                  await new Promise((resolve) => setTimeout(resolve, 15));
+                }
+                expect(writer2BlockedOnL15).toBe(true);
+                expect(writer2Settled).toBe(false);
+
+                allowWriter1Proceed();
+                const [r1, r2] = await Promise.all([p1, p2]);
+                expect(r1.status).toBe(200);
+                expect(r2.status).toBe(200);
+              }
+              return res;
+            },
+          };
+
+          const session1Handler = createShopifyShellBridgeHandler({
+            secret: SHELL_SECRET,
+            pool: appPool,
+            clock: w.clock,
+            core: core1,
+            requests: wrappedRequests1,
+            cro: cro1,
+            qaAndAi: qaAndAi1,
+            sampling: sampling1,
+          });
+
+          const redactRes = await session1Handler(
+            signedShellRequest(
+              "redact-customer",
+              {
+                shopDomain,
+                shopId,
+                customerId: `gid://shopify/Customer/${customerId}`,
+                ordersToRedact: [`ord-f8-a-${customerId}`],
+              },
+              w.clock.now().getTime(),
+            ),
+          );
+          expect(redactRes.status).toBe(200);
+          expect(raceExecuted).toBe(true);
+          expect(writer2BlockedOnL15).toBe(true);
+
+          const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+            const ord = await db.query<{
+              emailHmac: string | null;
+              revokedAt: Date | null;
+              hasMarketingConsent: boolean;
+            }>(
+              `select email_hmac as "emailHmac", revoked_at as "revokedAt",
+                 has_marketing_consent as "hasMarketingConsent"
+               from review_request_order
+               where tenant_id = $1 and order_id = $2`,
+              [tenantId, absentOrderId],
+            );
+            const revB = await db.query<{
+              state: string;
+              scrubbedAt: Date | null;
+              emailHmac: string | null;
+            }>(
+              `select state, scrubbed_at as "scrubbedAt", author_email_hmac as "emailHmac"
+               from review where tenant_id = $1 and id = $2`,
+              [tenantId, reviewBId],
+            );
+            const recipients = await db.query<{ hmac: string }>(
+              "select email_hmac as hmac from sampling_recipient where tenant_id = $1",
+              [tenantId],
+            );
+            const suppressions = await db.query<{ hmac: string | null }>(
+              `select email_hmac as hmac from suppression
+               where tenant_id = $1 and erasure_locked = true`,
+              [tenantId],
+            );
+            const openJobs = await db.query<{ n: number }>(
+              `select count(*)::int as n from customer_redaction_job
+               where tenant_id = $1 and completed_at is null`,
+              [tenantId],
+            );
+            return {
+              ord: ord.rows[0],
+              revB: revB.rows[0],
+              recipients: recipients.rows,
+              suppressions: suppressions.rows,
+              openJobs: openJobs.rows[0]!.n,
+            };
+          });
+
+          expect(verified.openJobs).toBe(0);
+          expect(verified.ord?.emailHmac).toBeNull();
+          expect(verified.ord?.revokedAt).not.toBeNull();
+          expect(verified.ord?.hasMarketingConsent).toBe(false);
+          expect(verified.revB?.state).toBe("erased");
+          expect(verified.revB?.scrubbedAt).not.toBeNull();
+          expect(verified.revB?.emailHmac).toBeNull();
+          expect(verified.suppressions.map((s) => s.hmac)).toContain(
+            emailHmac(keyring, tenantId!, emailB).hmac,
+          );
+          expect(verified.recipients.map((r) => r.hmac)).toEqual([
+            emailHmac(keyring, tenantId!, controlEmail).hmac,
+          ]);
+
+          w.clock.advance(2 * DAY);
+          const dispatch = await sampling1.dispatchDueInvites(tenantId!, 10);
+          expect(dispatch).toMatchObject({ claimed: 1, invited: 1, failed: 0 });
+          expect(mail.sent.map((m) => m.toEmail)).toEqual([controlEmail]);
+        } finally {
+          await guestPool1.end();
+          await guestPool2.end();
+        }
+      },
+    );
   });
 
   describe("R2: sampling claim-to-send race stops delivery on opt-out, campaign cancellation, and erasure", () => {
@@ -5407,6 +5923,11 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       const url = new URL(adminUrl);
       url.pathname = `/${dbName}`;
       const tempPool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+      let dropping = false;
+      tempPool.on("error", (err: Error & { code?: string }) => {
+        if (dropping && err.code === "57P01") return;
+        throw err;
+      });
 
       try {
         // Apply migrations 0001..0040 to simulate a pre-0041 database.
@@ -5493,6 +6014,7 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
           "alter table public.review validate constraint review_language_iso639_1",
         );
       } finally {
+        dropping = true;
         await tempPool.end();
         const cleanup = new pg.Client({ connectionString: adminUrl });
         await cleanup.connect();
