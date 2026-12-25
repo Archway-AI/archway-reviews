@@ -116,7 +116,8 @@ It does this instead:
 
 A CSV file that was imported before 0035 left no trace of the status in the old app. Its reviews
 that still wait are published at the deadline. To mark them, export the reviews from the old app
-again and import the new file. The file that was imported before is refused.
+again and import the new file. The file that was imported before is refused. If nothing changed in
+the old app since, the new file is the same one. Then add an empty line at its end.
 
 **Stop the previous release before 0027. Do not roll across it.** A previous-release process
 ignores `leased_until`. Its eraser can finalize an erasure while this release sends a delivery

@@ -30,6 +30,8 @@ export interface SetupStatus {
     readonly enabled: boolean;
     readonly senderAdapter: string;
     readonly senderConfigured: boolean;
+    /** This deployment can send mail. Without that no choice the merchant makes sends a request. */
+    readonly senderAvailable: boolean;
     readonly delayBasis: string;
     readonly delayDays: number;
   };
@@ -95,6 +97,7 @@ export function createSetupStatusService(deps: SetupStatusServiceDeps): SetupSta
             enabled: requestPolicy.enabled,
             senderAdapter: requestPolicy.senderAdapter,
             senderConfigured: deps.mailProvider === requestPolicy.senderAdapter,
+            senderAvailable: deps.mailProvider !== undefined,
             delayBasis: requestPolicy.delayBasis,
             delayDays: requestPolicy.delayDays,
           },
