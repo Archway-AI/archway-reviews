@@ -15,10 +15,12 @@ import {
 } from "@archwayai/ui/persistence";
 import { MAX_CONFIG_RESPONSE_BYTES } from "../../../../src/domain/json-structure.ts";
 import { fetchConsoleFrame } from "@archwayai/console-kit/frame-client";
+import { extractOidcDisplayName, readJwtDisplayClaims } from "./jwt-claims.ts";
 import { LEGACY_ROUTE_ALIASES, STUDIO_ROUTES } from "./routes.ts";
 import {
   CONNECTED_STORE_NAME,
   DEFAULT_OIDC_SCOPES,
+  DEFAULT_OPERATOR_NAME,
   initialsOf,
   isShopifyHostParam,
   isShopifyShopDomain,
@@ -208,6 +210,15 @@ function flag(env: StudioEnv, name: string): boolean {
   return env[name] === "true";
 }
 
+/** True when `REVIEWS_SHADOW_MODE` or `SHADOW_MODE` is enabled (`1` or `true`). */
+export function parseShadowMode(env: StudioEnv): boolean {
+  for (const name of ["REVIEWS_SHADOW_MODE", "SHADOW_MODE"] as const) {
+    const raw = env[name]?.trim().toLowerCase();
+    if (raw === "1" || raw === "true") return true;
+  }
+  return false;
+}
+
 /** Space-separated HTTPS origins (wildcard subdomains allowed). Anything malformed means 'none'. */
 export function parseFrameAncestors(raw: string | undefined): string {
   const parts = (raw ?? "").trim().split(/\s+/).filter(Boolean);
@@ -291,7 +302,7 @@ export function buildStudioSession(url: URL, env: StudioEnv, basePath = ""): Stu
         ) ?? { name: frame.shop, domain: frame.shop, timezone })
       : { name: CONNECTED_STORE_NAME, domain: "", timezone };
   const oidc = live && frame.kind !== "shopify" ? oidcServerConfig(env) : null;
-  const operatorName = env.REVIEWS_OPERATOR_NAME?.trim() || "Store operator";
+  const operatorName = env.REVIEWS_OPERATOR_NAME?.trim() || DEFAULT_OPERATOR_NAME;
   return parseStudioSession({
     storeName: store.name,
     storeDomain: store.domain,
@@ -300,6 +311,7 @@ export function buildStudioSession(url: URL, env: StudioEnv, basePath = ""): Stu
     peerApps: parsePeerApps(parseJsonEnv(env.REVIEWS_PEER_APPS_JSON)),
     consoleUrl: safeHttpsUrl(env.ARCHWAY_CONSOLE_URL),
     mode: live ? "live" : "sample",
+    shadowMode: live && parseShadowMode(env),
     embedded: frame.kind !== "standalone",
     shopifyEmbedded: frame.kind === "shopify",
     shopifyApiKey: frame.kind === "shopify" ? env.SHOPIFY_API_KEY : null,
@@ -369,7 +381,7 @@ export function renderStudioHtml(session: StudioSession, assets: ClientAssets): 
   const head = [
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    `<title>${escapeHtml(`Reviews · ${session.storeName}`)}</title>`,
+    "<title>Archway Reviews</title>",
     `<script>${themePrePaintScript}</script>`,
     `<script>${sidebarPrePaintScript}</script>`,
     ...(session.shopifyEmbedded && session.shopifyApiKey
@@ -756,18 +768,26 @@ async function exchangeAuthCode(
   const accessToken = body.access_token;
   const tokenType = body.token_type;
   const expiresIn = body.expires_in;
+  const idToken = body.id_token;
   if (
     typeof accessToken !== "string" ||
     !/^[\x21-\x7e]{1,8192}$/.test(accessToken) ||
     (tokenType !== undefined && (typeof tokenType !== "string" || !/^bearer$/i.test(tokenType)))
   )
     return json(502, { error: "token_response_invalid" });
+  const accessClaims = readJwtDisplayClaims(accessToken);
+  const accessName = extractOidcDisplayName(accessClaims);
+  const idName =
+    !accessName && typeof idToken === "string"
+      ? extractOidcDisplayName(readJwtDisplayClaims(idToken))
+      : null;
   return json(200, {
     accessToken,
     expiresIn:
       typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0
         ? Math.min(Math.floor(expiresIn), 86_400)
         : 300,
+    ...(idName ? { operatorName: idName } : {}),
   });
 }
 
