@@ -1216,6 +1216,7 @@ describe("sample data: every client method", () => {
         returnUrl: "https://fieldworkgoods.example.com/back",
         trialDays: 7,
       }),
+    getAnalytics: (c) => c.getAnalytics("30d"),
     getRequestHealth: (c) => c.getRequestHealth(),
     previewRequestEmail: (c) => c.previewRequestEmail({ step: "reminder" }),
     sendTestRequestEmail: (c) => c.sendTestRequestEmail({ to: "owner@fieldworkgoods.example.com" }),

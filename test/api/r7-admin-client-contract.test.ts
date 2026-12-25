@@ -296,6 +296,8 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     await same(client.getSetupStatus());
     await same(client.getIntegrityReport());
     await same(client.getRequestHealth());
+    await same(client.getAnalytics("30d"));
+    await same(client.getAnalytics("all"));
     await same(client.getBillingSubscription());
   });
 

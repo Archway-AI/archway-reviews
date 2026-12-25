@@ -90,6 +90,11 @@ import {
   type IntegrationSettingsByKind,
 } from "./integrations.ts";
 import { RULE_NAMES } from "../../../src/domain/actor.ts";
+import {
+  ANALYTICS_RANGES,
+  type AnalyticsRange,
+  type ReviewAnalytics,
+} from "../../../src/domain/analytics.ts";
 import type { ImportSource } from "../../../src/domain/import-key.ts";
 import {
   CAMPAIGN_STATUSES,
@@ -799,6 +804,7 @@ export interface ReviewsAdminClient {
   ): Promise<AdminReviewAffiliationResult>;
   getIntegrityReport(options?: AdminIntegrityWindow): Promise<AdminIntegrityReport>;
   getSetupStatus(): Promise<AdminSetupStatus>;
+  getAnalytics(range: AnalyticsRange): Promise<ReviewAnalytics>;
   issueIncentive(reviewId: string): Promise<AdminIncentiveIssueResult>;
   listWebhookDeliveries(options?: {
     readonly endpointId?: string;
@@ -1923,6 +1929,45 @@ const isConfigPlan = shape<AdminConfigDiffPlan>({
   specified_sections: arrayOf(isConfigSection),
 });
 const nullableNumber = nullable(isNumber);
+const nullableCount = nullable(isCount);
+const isAnalytics = shape<ReviewAnalytics>({
+  range: oneOf(...ANALYTICS_RANGES),
+  sinceAt: nullable(isDate),
+  unit: oneOf("day", "week", "month", "year"),
+  received: shape<ReviewAnalytics["received"]>({ count: isCount, previous: nullableCount }),
+  published: shape<ReviewAnalytics["published"]>({
+    count: isCount,
+    average: nullableNumber,
+    previousAverage: nullableNumber,
+    verified: isCount,
+    stars: (value) => arrayOf(isCount)(value) && (value as readonly number[]).length === 5,
+  }),
+  overall: shape<ReviewAnalytics["overall"]>({ count: isCount, average: nullableNumber }),
+  requests: shape<ReviewAnalytics["requests"]>({
+    sent: isCount,
+    reviewed: isCount,
+    previousSent: nullableCount,
+  }),
+  timeline: arrayOf(
+    shape<ReviewAnalytics["timeline"][number]>({ startAt: isDate, count: isCount }),
+  ),
+  undated: isCount,
+  sources: arrayOf(
+    shape<ReviewAnalytics["sources"][number]>({
+      source: isId,
+      count: isCount,
+      average: nullableNumber,
+    }),
+  ),
+  topProducts: arrayOf(
+    shape<ReviewAnalytics["topProducts"][number]>({
+      productId: isId,
+      productName: isNullableString,
+      count: isCount,
+      average: nullableNumber,
+    }),
+  ),
+});
 const isLiftReport = shape<ExperimentLiftReport>({
   experimentId: isId,
   controlVariantKey: isNullableString,
@@ -2394,6 +2439,7 @@ export function createReviewsAdminClient(config: ReviewsAdminClientConfig): Revi
         isIntegrityReport,
       ),
     getSetupStatus: () => call("GET", "/v1/admin/setup", isAdminSetupStatus),
+    getAnalytics: (range) => call("GET", `/v1/admin/analytics${query({ range })}`, isAnalytics),
     issueIncentive: (reviewId) =>
       call("POST", `/v1/admin/incentives/issue/${seg(reviewId)}`, isIssueResult),
     async listWebhookDeliveries(options = {}) {

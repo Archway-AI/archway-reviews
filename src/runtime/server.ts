@@ -128,6 +128,7 @@ import { createSamplingService } from "../service/sampling.ts";
 import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
+import { createAnalyticsService } from "../service/analytics.ts";
 import { createShopifyFlowActionService } from "../service/shopify-flow-actions.ts";
 import { createShopifyFlowActionsHandler } from "../api/shopify-flow-actions.ts";
 import { createIntegrationDeliveryService } from "../service/integration-delivery.ts";
@@ -1938,6 +1939,7 @@ export function composeReviewsApp(
     getEntitlements,
     ...feedCatalogOptions,
   });
+  const analytics = createAnalyticsService({ pool, clock });
   const setupStatus = createSetupStatusService({
     pool,
     ...(effectiveMailProvider
@@ -2049,6 +2051,7 @@ export function composeReviewsApp(
     productGroups,
     syndicationFeed,
     setupStatus,
+    analytics,
     qaAndAi,
     helpfulness,
     customQuestions,

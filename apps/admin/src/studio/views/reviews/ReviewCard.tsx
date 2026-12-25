@@ -5,6 +5,7 @@ import type { AdminDecidedState } from "../../../client.ts";
 import { RatingStars } from "../../ui.tsx";
 import type { DecidedItem } from "./DrawerSections.tsx";
 import { productLabel, visibleTitle } from "./product.ts";
+import { SOURCE_LABELS } from "./sources.ts";
 
 export { productLabel } from "./product.ts";
 
@@ -19,23 +20,6 @@ export const REVIEW_STATE_TONES = {
   unpublished: "warn",
   rejected: "err",
 } as const satisfies Record<AdminDecidedState, BadgeTone>;
-
-const SOURCE_LABELS: Readonly<Record<string, string>> = {
-  request_email: "From a review request",
-  onsite: "Written on your site",
-  api: "Sent by another system",
-  sampling: "From a sampling campaign",
-  shop_app: "From the Shop app",
-  import_judgeme: "Imported from Judge.me",
-  import_okendo: "Imported from Okendo",
-  import_trustpilot: "Imported from Trustpilot",
-  import_powerreviews: "Imported from PowerReviews",
-  import_yotpo: "Imported from Yotpo",
-  import_loox: "Imported from Loox",
-  import_junip: "Imported from Junip",
-  import_klaviyo: "Imported from Klaviyo",
-  import_reviewsio: "Imported from REVIEWS.io",
-};
 
 /** Review bodies longer than this start collapsed behind "Read full review". */
 export const CARD_BODY_LIMIT = 320;

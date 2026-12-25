@@ -17,6 +17,7 @@ export const STUDIO_ROUTE_IDS = [
   "collect",
   "cro",
   "catalog",
+  "analytics",
   "activity",
   "settings",
 ] as const;
@@ -77,6 +78,7 @@ export const STUDIO_ROUTES: Readonly<Record<StudioRouteId, StudioRoute>> = {
       { id: "sampling", label: "Sampling" },
     ],
   },
+  analytics: { id: "analytics", path: "/analytics", label: "Analytics", tabs: [] },
   activity: { id: "activity", path: "/activity", label: "Activity log", tabs: [] },
   settings: {
     id: "settings",
@@ -100,6 +102,7 @@ export const PRIMARY_ROUTE_IDS = [
   "collect",
   "cro",
   "catalog",
+  "analytics",
 ] as const satisfies readonly StudioRouteId[];
 export const UTILITY_ROUTE_IDS = [
   "activity",

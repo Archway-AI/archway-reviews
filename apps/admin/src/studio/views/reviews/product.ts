@@ -1,7 +1,11 @@
 const GID = /^gid:\/\/[^/]+\/([^/]+)\/([^/?#]+)/;
 
-/** Older Okendo imports stored `shopify-<digits>`; a shop owner knows the product by the number. */
-export const plainProductId = (id: string): string => /^shopify-(\d{1,20})$/.exec(id)?.[1] ?? id;
+/**
+ * A shop owner knows a product by its number. Older Okendo imports stored `shopify-<digits>`, and
+ * Shopify's own IDs are addresses that end in the number.
+ */
+export const plainProductId = (id: string): string =>
+  /^(?:shopify-|gid:\/\/shopify\/Product\/)(\d{1,20})$/.exec(id)?.[1] ?? id;
 
 /** A short product label: the stored name, "Whole store", "Product 123" for a GID or numeric ID, or the ID as stored. */
 export function productLabel(id: string | null, name?: string | null): string {
