@@ -748,7 +748,7 @@ export function QueueTab() {
         notify({
           tone: "warn",
           title: "That review is no longer in the queue",
-          description: "It has been decided. Find it under Decided.",
+          description: "It has been decided. Look under Published, or choose All there.",
         });
         setTab("published");
       } else {

@@ -266,10 +266,8 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
       }),
     );
     const replies = await same(client.listReviewReplies(ids.published, { limit: 50 }));
-    // The products, or the 404 by which the Studio knows that this API has no product search.
-    await client
-      .listProducts()
-      .catch((error: unknown) => expect(error).toMatchObject({ status: 404 }));
+    const products = await same(client.listProducts(), "items");
+    expect(products.map((product) => product.productId)).toContain("mug");
     expect(replies.total).toBe(1);
     await same(
       client.setReviewAffiliation(ids.published, {

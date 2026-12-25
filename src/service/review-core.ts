@@ -85,6 +85,8 @@ import {
   withTransaction,
   type Db,
 } from "../store/db.ts";
+import { productList, type ListedProduct } from "../store/product-list.ts";
+import { storedProductNames } from "../store/product-names.ts";
 import {
   decidedReviewPage,
   decidedReviewReplyCount,
@@ -297,6 +299,7 @@ export type AuditEntry =
 
 export interface DecidedReviewView {
   readonly id: string;
+  readonly productName: string | null;
   readonly state: PublicationState;
   /** The revision the decision covered. It has a rating because it has been decided. */
   readonly revision: DecidedRevisionView;
@@ -310,6 +313,13 @@ export interface DecidedReviewView {
 export interface ReviewReplyListOptions {
   readonly limit?: number;
   readonly offset?: number;
+}
+
+export const PRODUCT_LIST_LIMITS = { defaultLimit: 20, maxLimit: 50 } as const;
+
+export interface ProductListOptions {
+  readonly search?: string;
+  readonly limit?: number;
 }
 
 export const REVIEW_REPLY_LIMITS = { defaultLimit: 20, maxLimit: 50, maxOffset: 10_000 } as const;
@@ -496,6 +506,11 @@ export interface ReviewCore {
     mediaId: string,
   ): Promise<AdminMediaBlobRef | null>;
   decidedReview(tenantId: string, reviewId: string): Promise<DecidedReviewView>;
+  /** The store's products, most published reviews first. */
+  listProducts(
+    tenantId: string,
+    options?: ProductListOptions,
+  ): Promise<{ readonly items: readonly ListedProduct[] }>;
   /** Published, rejected and unpublished reviews only; never pending, received or erased. */
   listDecidedReviews(
     tenantId: string,
@@ -1884,6 +1899,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
           [tenantId],
         );
         await db.query("delete from product_rating_sync_state where tenant_id = $1", [tenantId]);
+        await db.query("delete from product_name where tenant_id = $1", [tenantId]);
         await db.query("delete from store_rating_summary where tenant_id = $1", [tenantId]);
         await db.query("delete from escalation where tenant_id = $1", [tenantId]);
         await db.query("delete from workflow_runs where workspace_id = $1::text", [tenantId]);
@@ -2277,8 +2293,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if (!revision) throw new ReviewError("not_found");
         const flags = await flagsFor(db, reviewId, n);
         const replyCount = await decidedReviewReplyCount(db, tenantId, reviewId);
+        const names = await storedProductNames(db, tenantId, [review.productId]);
         const view = {
           id: review.id,
+          productName: names.get(review.productId ?? "") ?? null,
           state: review.state,
           revision: {
             ...revision,
@@ -2318,6 +2336,23 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     async listDecidedReviews(tenantId, options = {}) {
       const filter = checkedDecidedReviewFilter(options);
       return ttx(tenantId, (db) => decidedReviewPage(db, tenantId, filter));
+    },
+
+    async listProducts(tenantId, options = {}) {
+      const { limit = PRODUCT_LIST_LIMITS.defaultLimit, search } = options;
+      if (
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > PRODUCT_LIST_LIMITS.maxLimit ||
+        (search !== undefined && search.length > DECIDED_REVIEW_LIMITS.maxSearchChars)
+      )
+        throw new ReviewError("invalid_command");
+      return ttx(tenantId, async (db) => ({
+        items: await productList(db, tenantId, {
+          limit,
+          ...(search === undefined ? {} : { search }),
+        }),
+      }));
     },
 
     async auditTimeline(tenantId, reviewId) {

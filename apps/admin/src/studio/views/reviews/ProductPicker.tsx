@@ -162,6 +162,9 @@ function ProductSearch(props: {
     !waiting && matches.length === 0 && /^\S*\d\S*$/.test(typed)
       ? [{ id: typed, name: null, label: `Use product ID ${typed}`, reviewCount: null }]
       : matches;
+  // Products with the same name are told apart by the ID that the reviews store.
+  const sharesLabel = (option: ProductOption) =>
+    options.some((other) => other !== option && other.label === option.label);
   const active = Math.min(cursor, options.length - 1);
   const move = (next: number) => {
     const index = Math.max(0, Math.min(next, options.length - 1));
@@ -263,6 +266,9 @@ function ProductSearch(props: {
                 className={`min-w-0 text-ds-foreground [overflow-wrap:anywhere] ${option.id === props.chosenId ? "font-semibold" : ""}`}
               >
                 {option.label}
+                {sharesLabel(option) ? (
+                  <span className="block text-xs font-normal text-ds-muted">{option.id}</span>
+                ) : null}
               </span>
               {option.reviewCount === null ? null : (
                 <span className="shrink-0 text-xs text-ds-muted tabular-nums">

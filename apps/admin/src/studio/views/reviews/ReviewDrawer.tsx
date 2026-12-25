@@ -239,7 +239,7 @@ export function DrawerBody(props: {
         <DialogDescription>
           {item.authorDisplayName ?? "Anonymous"} ·{" "}
           {item.productId ? productLabel(item.productId, item.productName) : "Whole store"} ·{" "}
-          {formatTime(item.decision.at)}
+          {formatTime(item.submittedAt)}
         </DialogDescription>
       </DialogHeader>
 

@@ -153,6 +153,25 @@ describe("the product on a published review", () => {
   });
 });
 
+describe("the date on a published review", () => {
+  it("is the day it was written, in the row and in the open review", async () => {
+    const items = [item("Ana", { submittedAt: new Date("2023-05-04T12:00:00Z") })];
+    const view = mount(<DecidedTab />, {
+      client: {
+        ...createSampleReviewsAdminClient(),
+        listDecidedReviews: async () => ({ items, total: 1, limit: 25, offset: 0 }),
+      },
+    });
+    unmount = view.unmount;
+    await pass();
+    expect(rowText("Ana")).toContain("May 4, 2023");
+    click(byText(document.body, "button", /^(Open|Reply)$/));
+    await pass();
+    expect(picker()?.textContent).toContain("May 4, 2023");
+    expect(picker()?.textContent).not.toContain("Dec 2, 2026");
+  });
+});
+
 describe("the product filter", () => {
   it("lists names with review counts and filters by the stored ID from the keyboard", async () => {
     await open();
@@ -179,6 +198,20 @@ describe("the product filter", () => {
     expect(trigger().textContent).toBe("Sticker sheet");
     expect(trigger().getAttribute("aria-label")).toBe("Product: Sticker sheet");
     expect(document.activeElement).toBe(trigger());
+  });
+
+  it("tells products of the same name apart by their stored ID", async () => {
+    await open(async () => [
+      { productId: "849400000001", name: "Storybook", reviewCount: 5 },
+      { productId: "shopify-849400000001", name: "Storybook", reviewCount: 2 },
+      { productId: "849400000003", name: "Sticker sheet", reviewCount: 1 },
+    ]);
+    await openPicker();
+    expect(options().map((option) => option.textContent)).toEqual([
+      "Storybook8494000000015 reviews",
+      "Storybookshopify-8494000000012 reviews",
+      "Sticker sheet1 review",
+    ]);
   });
 
   it("is chosen with the mouse and cleared again", async () => {

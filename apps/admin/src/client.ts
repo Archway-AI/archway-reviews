@@ -913,8 +913,8 @@ const isDecidedListItem = shape<DecidedListItem>({
 });
 const isDecidedReview = shape<AdminDecidedReview>({
   id: isId,
-  state: isDecidedState,
   productName: optional(isNullableString),
+  state: isDecidedState,
   revision: shape<AdminDecidedReview["revision"]>({
     n: isCount,
     title: isNullableString,
