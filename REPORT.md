@@ -1,5 +1,71 @@
 # Release candidate report: `parity/release-rc`
 
+## R3 patch (`baa0126` tests, `143946c` fixes)
+
+### Result
+
+- **Done:** all four blockers, the three Theme Check findings and the bundle trim are committed.
+- **Checked:** all 8 checks pass on `143946c`, with 0 test failures. Vitest exit codes are recorded unpiped. See `RECEIPT.md`.
+- **Tests first:** `baa0126` holds the regression tests alone. They failed on the `e2168b2` code.
+- **Missed:** `archway-reviews.js` is 24,705 gzip bytes. That is 5 bytes over the 24,700 target, and 295 bytes under the 25,000 limit. See "Bundle".
+- **Not run:** Shopify Theme Check. No Shopify CLI is installed here.
+- **Not done:** nothing was pushed, merged or deployed. `main` is untouched.
+
+### Blocker 1: signed collection links (`collection.ts`)
+
+- **The gap:** a link kept working after its shop uninstalled or asked for shop/redact. The form loaded with its items and questions. A submit wrote a `collection_submit_rate` row. An upload stored the file before any tenant check.
+- **The fix:** a new `lockActiveTenant` locks the tenant row first and answers `not_found` for an inactive shop.
+  - It runs first in `loadFormByToken`, `submitByToken` (before the advisory lock), `assertLinkActive` and `resolveVerifiedBuyerByToken`.
+  - It runs in `assertMediaUploadAllowed` for both the preflight and the locked pass. So preflight refuses before `putMediaBlob`.
+- **Orphan blobs:** `discardOrphanBlob` now locks the tenant row and writes no outbox row for a redacted shop. Shop redaction drains that outbox before it sets `redacted_at`, so a later row would never drain.
+- **Behavior change:** the locked upload pass used to answer `illegal_transition` / `tenant_inactive`. It now answers `not_found`, like the other link calls. No test expected the old answer.
+
+### Blocker 2: incentive coupons (`incentives.ts`)
+
+- **Step 3:** `issueForReview` locks the tenant before the review. This is the shop/redact order, so the two can no longer deadlock.
+  - If the shop ended during the remote coupon call, step 3 does not finalize. It marks the issuance erased with the revocation pending, then tries to revoke the remote coupon. This is the erased-review path.
+  - The result is `{ issued: false, reason: "tenant_inactive" }`. I added this reason to `IssuedCouponResult`, the admin response parser and the review drawer's messages.
+- **Email step:** `deliver()` checks the tenant first. An inactive shop gets `{ emailed: false, reason: "tenant_inactive" }`. The buyer's address is not decrypted and nothing is sent.
+- **`emailed_at`:** the stamp now locks the tenant first. It is skipped for a redacting shop. An uninstalled shop is still stamped, because the email did go out.
+
+### Blocker 3: erasure lock order (`review-core.ts`)
+
+- **The fix:** a new `lockForErasure` locks the tenant row, or checks the redaction cycle on it, and only then locks the review.
+- **Callers:** `erase()` has two callers, `eraseUnlessErased` and `eraseReview`. Both now take the review from `lockForErasure`. The cycle check inside `erase()` is gone.
+- **Proof:** the new test holds the tenant row on a second connection, waits until the erasure waits on a lock, then takes the review row with `for update nowait`. Before the fix, the shop/redact case failed with `could not obtain lock` on `review`. That is the deadlock's half.
+- **Side effect:** a shop/redact erasure now checks its cycle even when the review is already erased. A stale cycle stops one review earlier. The end state is the same.
+
+### Blocker 4: test send (`email-templates.ts`)
+
+- The handler calls `assertTenantActive` before rate limiting, rendering or sending. An inactive shop gets 409 `illegal_transition` / `tenant_inactive`, as in `integration-delivery.testConnection`.
+- The handler already had the pool, so `app.ts` and `server.ts` did not change.
+
+### Theme Check (`blocks/reviews.liquid`)
+
+- **Syntax errors:** the `<h3>`, `<p>` and original-text `<div>` now use the inline conditional attributes from the brief. The three unused captures are gone.
+- **Image size:** the photo strip `<img>` has `width` and `height` (default 160). No other `<img>` in the extension lacked them.
+- **Complexity:** three snippets now hold the JSON-LD, the photo strip and each review's media. The block renders them with explicit arguments. The block went from 543 to 393 lines.
+- **Static test:** `theme-check-static` checks every block and snippet for a tag name glued to Liquid, an `<img>` without size, and an unread assign or capture. It allows `{% if %}` and `{% unless %}` after a tag name, because the brief's own markup does that.
+- **Contract tests:** four existing theme tests now read the block plus the snippets it renders, through `test/domain/theme-liquid-source.ts`. One assertion changed. The `<archway-reviews>` test now checks that the JSON-LD `render` sits inside the element, instead of the script text itself.
+
+### Bundle
+
+- **What ships:** the widget build drops CSS whitespace the parser does not read. It turns each run of whitespace into one space. It removes that space next to `{ } ; , >`, before `!important` and after `@media`. It drops a `;` before `}`. A `${}` slot keeps the space beside it.
+- **Proof:** `css-shrink` checks that esbuild parses each shrunk template exactly as it parses the source. Letting the rule join `.a .b` makes 6 templates fail.
+- **Size:** 24,758 → 24,705 gzip bytes. The template CSS was already dense, so whitespace saves 53 bytes, not the 64 the brief expected. No newline or indent is left in any CSS template.
+- **Rejected:** the subagent first ran esbuild's full CSS minifier on the templates (24,702 B). I removed it.
+  - It broke dark mode. `DARK_TOKENS` is a bare declaration list, and the minifier emitted `--_star-empty:…{}` inside `:host([theme=dark])`.
+  - It also rounded `rgba()` alphas into hex colors, which is a small visual change.
+  - It still missed 24,700.
+
+### Not checked in R3
+
+- I did not run Shopify Theme Check. The LiquidComplexity score is not measured. The fixes rest on reading the code and on the static test.
+- I did not render the Liquid. "Identical output" rests on reading the whitespace control. The one intended change is the new `width` and `height` on the strip image.
+- I did not open the widgets in a browser. The CSS proof is esbuild's parser, not a browser.
+- A gap remains in `deliver()`: the tenant check commits before the external send. A shop that uninstalls during that one send still gets the email. Holding a row lock across a network call would be worse.
+- A redacted shop's orphan blob is now not queued. If its delete fails, the file stays in object storage. The preflight fence makes this path rare.
+
 ## R2 patch (`8378aa8`)
 
 ### Result
