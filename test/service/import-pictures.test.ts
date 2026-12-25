@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createRemoteMediaImporter } from "../../src/service/catalog-and-media-import.ts";
 import { createImportPictures } from "../../src/service/import-pictures.ts";
-import { createImportService } from "../../src/service/importers.ts";
+import { createImportService, type CsvImportFormat } from "../../src/service/importers.ts";
 import { createInMemoryMediaStorage } from "../../src/service/media-storage.ts";
+import { parseOkendoCsv } from "../../src/domain/import-key.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { createWorld, type World } from "../support/world.ts";
 
@@ -102,12 +103,18 @@ describe("pictures of imported reviews", () => {
       read,
       import: (payload: string) =>
         createImportService({ ...matching, core: w.core }).importJudgemeCsv(tenantId, payload),
-      copy: (payload: string, from = 0, startFetchesForMs?: number) =>
-        pictures(startFetchesForMs).copyPictures(tenantId, {
-          source: "judgeme_csv",
-          payload,
-          from,
+      importRows: (rows: ReturnType<typeof parseOkendoCsv>) =>
+        createImportService({ ...matching, core: w.core }).importNormalizedRows(tenantId, {
+          source: "import_okendo",
+          fileHash: "older-form",
+          rows,
         }),
+      copy: (
+        payload: string,
+        from = 0,
+        startFetchesForMs?: number,
+        source: CsvImportFormat = "judgeme_csv",
+      ) => pictures(startFetchesForMs).copyPictures(tenantId, { source, payload, from }),
       media: () =>
         read<{ width: number; status: string; state: string }>(
           `select m.width, m.status::text, r.state::text from review_media m
@@ -202,6 +209,23 @@ describe("pictures of imported reviews", () => {
     });
     expect(s.fetched).toEqual([]);
     expect(await s.copy(file(row("same", [picture(1)], "ok", "")))).toMatchObject({ added: 1 });
+  });
+
+  it("finds an Okendo review stored under the older form of its product ID", async () => {
+    const shop = await setup("older-form");
+    const payload = [
+      "productId,name,email,body,rating,dateCreated,status,imageUrls",
+      `shopify-700,Cy,cy@example.com,Older form,4,2026-09-01T12:00:00Z,published,${picture(7)}`,
+    ].join("\n");
+    // Without a vendor ID only the key can match it, and that was built from the prefixed form.
+    await shop.importRows(
+      parseOkendoCsv(payload).map((row) => ({ ...row, productId: "shopify-700", imageUrls: [] })),
+    );
+
+    const report = await shop.copy(payload, 0, undefined, "okendo_csv");
+
+    expect(report).toMatchObject({ added: 1 });
+    expect(await shop.media()).toHaveLength(1);
   });
 
   it("gives an erased review no picture, also when it is erased meanwhile", async () => {

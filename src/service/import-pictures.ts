@@ -1,7 +1,7 @@
 import type pg from "pg";
 import { bodyHash, parseAuthorDisplayName, parseReviewContent } from "../domain/content.ts";
 import type { Clock } from "../domain/deadline.ts";
-import { importKeyWindow } from "../domain/import-key.ts";
+import { importKeyWindow, productMatchKeys } from "../domain/import-key.ts";
 import type { Keyring } from "../domain/keyring.ts";
 import { MAX_IMAGES_PER_REVIEW } from "../domain/media-upload.ts";
 import type { PublicationState } from "../domain/publication.ts";
@@ -104,6 +104,7 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           : null;
       const { body } = content.value;
       const author = { ...row, authorName: name.value };
+      const keyInput = importKeyInput(author, productId, body, index);
       // Without a name or an address the key holds the row number, which differs between parts.
       // Without a product it would be the key of a review of the store.
       const hasKey =
@@ -113,12 +114,10 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
         index,
         ref: row.sourceId ? { source: row.source, sourceId: row.sourceId } : null,
         keys: hasKey
-          ? importKeyWindow(
-              keyring,
-              tenantId,
-              importKeyInput(author, productId, body, index),
-              retained,
-              { bodySha256: bodyHash(body) },
+          ? productMatchKeys(row.source, keyInput.productMatchKey).flatMap((productMatchKey) =>
+              importKeyWindow(keyring, tenantId, { ...keyInput, productMatchKey }, retained, {
+                bodySha256: bodyHash(body),
+              }),
             )
           : [],
         urls,
