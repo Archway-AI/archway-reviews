@@ -55,7 +55,11 @@ export interface RequestRow {
 
 // Before a first order exists there is no row to lock. Serialize its creation
 // with consent and erasure for this customer, always before taking order locks.
-async function lockCustomerConsent(db: Pick<Db, "query">, tenantId: string, customerId: string) {
+export async function lockCustomerConsent(
+  db: Pick<Db, "query">,
+  tenantId: string,
+  customerId: string,
+) {
   await db.query(
     "select pg_advisory_xact_lock(hashtextextended('reviews.consent:' || $1::uuid::text || ':' || $2::text, 0))",
     [tenantId, customerId],

@@ -3939,6 +3939,252 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       expect(verified.order?.revokedAt).not.toBeNull();
       expect(verified.order?.hasMarketingConsent).toBe(false);
     });
+
+    it.each([
+      { listing: "listed", timing: "after_select_before_advisory" },
+      { listing: "unlisted", timing: "after_select_before_advisory" },
+      { listing: "listed", timing: "after_upsert_before_open_jobs_after" },
+      { listing: "unlisted", timing: "after_upsert_before_open_jobs_after" },
+    ] as const)(
+      "FINAL6-P1 ($listing / $timing): live 2-session PG18 completion closing open job mid-recordOrderCreated scrubs late guest order in-place with zero 40P01 deadlocks (reviews_app)",
+      async ({ listing, timing }) => {
+        const shopDomain = `final6-${listing}-${randomBytes(4).toString("hex")}.myshopify.com`;
+        const shopId = String(400_000 + Math.floor(Math.random() * 500_000));
+        const tenantId = await ensureManagedShopifyTenant(appPool, shopDomain, w.clock.now());
+        expect(tenantId).toBeTruthy();
+        await enableSamplingMailPolicy(w, tenantId!);
+
+        const secondSessionPool = await reviewsAppPool(w.pool, 4);
+        try {
+          const core1 = createReviewCore({ pool: appPool, clock: w.clock, keyring });
+          const mail = new CaptureMailProvider();
+          const requests1 = createRequestService({
+            pool: appPool,
+            clock: w.clock,
+            keyring,
+            core: core1,
+            mailProvider: mail,
+            senderHmacSecret: SENDER_SECRET,
+            appBaseUrl: BASE_URL,
+          });
+          const cro1 = createCheckoutCroService({
+            pool: appPool,
+            clock: w.clock,
+            core: core1,
+            tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+          });
+          const qaAndAi1 = createQaAndAiService({ pool: appPool, clock: w.clock, keyring });
+          const sampling1 = createSamplingService({
+            pool: appPool,
+            clock: w.clock,
+            keyring,
+            core: core1,
+            sender: requests1.sender,
+            appBaseUrl: BASE_URL,
+            senderHmacSecret: SENDER_SECRET,
+          });
+
+          const customerId = listing === "listed" ? "85095" : "85096";
+          const emailA = `final6-${listing}-${timing}@example.com`;
+          const lateOrderId = listing === "listed" ? "ord-late-f6" : "ord-late-f6-unlisted";
+
+          await requests1.recordOrderCreated(tenantId!, {
+            orderId: "ord-f6-a",
+            customerId,
+            email: emailA,
+            displayName: "Buyer A",
+            hasMarketingConsent: true,
+            isTestOrder: false,
+            items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+          });
+
+          // Track when Session 1's redaction reaches `completeCustomerRedactionJob` and let
+          // Session 2's `recordOrderCreated` run concurrently across two real PG18 connections,
+          // pausing Session 2 at the exact Astra 6.3 interleaving point while Session 1 closes
+          // the open job!
+          let intercepted = false;
+          let completionResult: { readonly completed: boolean } | null = null;
+          let runCompleteFromSession1: (() => Promise<void>) | null = null;
+
+          const interceptedPool2 = new Proxy(secondSessionPool, {
+            get(target, prop, receiver) {
+              if (prop === "connect") {
+                return async () => {
+                  const client = await target.connect();
+                  const origQuery = client.query.bind(client) as (
+                    ...args: unknown[]
+                  ) => Promise<pg.QueryResult>;
+                  (client as unknown as { query: (...args: unknown[]) => unknown }).query = async (
+                    ...args: unknown[]
+                  ) => {
+                    const first = args[0];
+                    const sql =
+                      typeof first === "string"
+                        ? first
+                        : first && typeof first === "object" && "text" in first
+                          ? String((first as { text?: unknown }).text ?? "")
+                          : "";
+                    if (
+                      timing === "after_select_before_advisory" &&
+                      !intercepted &&
+                      runCompleteFromSession1 &&
+                      sql.includes(":customer_redact_job:")
+                    ) {
+                      intercepted = true;
+                      await runCompleteFromSession1();
+                      return origQuery(...args);
+                    }
+                    const result = await origQuery(...args);
+                    if (
+                      timing === "after_upsert_before_open_jobs_after" &&
+                      !intercepted &&
+                      runCompleteFromSession1 &&
+                      sql.includes("insert into review_request_order")
+                    ) {
+                      intercepted = true;
+                      await runCompleteFromSession1();
+                    }
+                    return result;
+                  };
+                  return client;
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+
+          const core2 = createReviewCore({ pool: interceptedPool2, clock: w.clock, keyring });
+          const requests2 = createRequestService({
+            pool: interceptedPool2,
+            clock: w.clock,
+            keyring,
+            core: core2,
+            mailProvider: mail,
+            senderHmacSecret: SENDER_SECRET,
+            appBaseUrl: BASE_URL,
+          });
+          const session2Handler = createShopifyShellBridgeHandler({
+            secret: SHELL_SECRET,
+            pool: interceptedPool2,
+            clock: w.clock,
+            core: core2,
+            requests: requests2,
+            cro: createCheckoutCroService({
+              pool: interceptedPool2,
+              clock: w.clock,
+              core: core2,
+              tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+            }),
+            sampling: sampling1,
+          });
+
+          let lateGuestResponse: Response | null = null;
+          const wrappedRequests1: typeof requests1 = {
+            ...requests1,
+            async completeCustomerRedactionJob(tid, jid, expRev) {
+              if (!runCompleteFromSession1) {
+                let completeOnce: Promise<{
+                  readonly completed: boolean;
+                  readonly openJob?: unknown;
+                }> | null = null;
+                runCompleteFromSession1 = async () => {
+                  if (!completeOnce) {
+                    completeOnce = requests1.completeCustomerRedactionJob(tid, jid, expRev);
+                  }
+                  completionResult = await completeOnce;
+                };
+                // Launch Session 2's late guest orders/create; its interceptor will invoke
+                // Session 1's completeCustomerRedactionJob at the exact target interleaving!
+                lateGuestResponse = await session2Handler(
+                  signedShellRequest(
+                    "order-event",
+                    {
+                      shopDomain,
+                      shopId,
+                      topic: "orders/create",
+                      body: JSON.stringify({
+                        id: lateOrderId,
+                        email: emailA,
+                        buyer_accepts_marketing: true,
+                        line_items: [{ id: "li-late", product_id: "prod-r1", title: "Mug" }],
+                      }),
+                    },
+                    w.clock.now().getTime(),
+                  ),
+                );
+                expect(lateGuestResponse.status).toBe(200);
+                expect(intercepted).toBe(true);
+                return (await completeOnce!) as Awaited<
+                  ReturnType<typeof requests1.completeCustomerRedactionJob>
+                >;
+              }
+              return requests1.completeCustomerRedactionJob(tid, jid, expRev);
+            },
+          };
+
+          const session1Handler = createShopifyShellBridgeHandler({
+            secret: SHELL_SECRET,
+            pool: appPool,
+            clock: w.clock,
+            core: core1,
+            requests: wrappedRequests1,
+            cro: cro1,
+            qaAndAi: qaAndAi1,
+            sampling: sampling1,
+          });
+
+          const redactRes = await session1Handler(
+            signedShellRequest(
+              "redact-customer",
+              {
+                shopDomain,
+                shopId,
+                customerId: `gid://shopify/Customer/${customerId}`,
+                ordersToRedact: listing === "listed" ? ["ord-f6-a", lateOrderId] : ["ord-f6-a"],
+              },
+              w.clock.now().getTime(),
+            ),
+          );
+          expect(redactRes.status).toBe(200);
+          expect(intercepted).toBe(true);
+          expect(completionResult).toEqual({ completed: true });
+
+          const verified = await withTenantTransaction(appPool, tenantId!, async (db) => {
+            const order = await db.query<{
+              customerId: string | null;
+              emailHmac: string | null;
+              recipientEmailEnc: string | null;
+              revokedAt: Date | null;
+              hasMarketingConsent: boolean;
+            }>(
+              `select customer_id as "customerId", email_hmac as "emailHmac",
+                 recipient_email_enc as "recipientEmailEnc", revoked_at as "revokedAt",
+                 has_marketing_consent as "hasMarketingConsent"
+               from review_request_order
+               where tenant_id = $1 and order_id = $2`,
+              [tenantId, lateOrderId],
+            );
+            const openJobs = await db.query<{ n: number }>(
+              `select count(*)::int as n from customer_redaction_job
+               where tenant_id = $1 and completed_at is null`,
+              [tenantId],
+            );
+            return { order: order.rows[0], openJobs: openJobs.rows[0]!.n };
+          });
+
+          expect(verified.openJobs).toBe(0);
+          expect(verified.order).toBeDefined();
+          expect(verified.order?.customerId).toBeNull();
+          expect(verified.order?.emailHmac).toBeNull();
+          expect(verified.order?.recipientEmailEnc).toBeNull();
+          expect(verified.order?.revokedAt).not.toBeNull();
+          expect(verified.order?.hasMarketingConsent).toBe(false);
+        } finally {
+          await secondSessionPool.end();
+        }
+      },
+    );
   });
 
   describe("R2: sampling claim-to-send race stops delivery on opt-out, campaign cancellation, and erasure", () => {

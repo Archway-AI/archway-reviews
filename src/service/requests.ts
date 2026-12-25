@@ -52,6 +52,7 @@ import {
   insertLegacySuppression,
   insertRequestRow,
   isSuppressedInDb,
+  lockCustomerConsent,
   lockExistingRequestOrderForUpsert,
   lockInvitationAddress,
   listRequestsForOrder,
@@ -1391,9 +1392,46 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         // Level 0: tenant (FOR SHARE)
         // Level 1: lockCustomerConsent (when input.customerId is present)
         // Level 2: review_request_order (FOR UPDATE) + upsert
-        // Level 3: request (when failing closed for delivery on preserved identity)
+        // Level 3: request (FOR UPDATE / cancel when failing closed)
         // Level 4-5 (TERMINAL): advisory(:customer_redact_job:) -> customer_redaction_job (FOR UPDATE)
         await assertTenantActive(db, tenantId);
+
+        const queryMatchingOpenJobs = async (
+          customerIdMatch: string | null,
+          hmacMatches: readonly string[],
+        ) => {
+          const { rows } = await db.query<{ id: string; customerId: string | null }>(
+            `select id, customer_id as "customerId"
+             from customer_redaction_job
+             where tenant_id = $1
+               and completed_at is null
+               and (
+                 ($2::text is not null and customer_id = $2)
+                 or $3 = any(order_ids)
+                 or (
+                   cardinality($4::text[]) > 0
+                   and jsonb_typeof(email_hmacs) = 'array'
+                   and exists (
+                     select 1
+                     from jsonb_array_elements(email_hmacs) as elem
+                     where elem->>'hmac' = any($4::text[])
+                   )
+                 )
+               )
+             order by customer_id nulls last, id asc`,
+            [tenantId, customerIdMatch, input.orderId, [...hmacMatches]],
+          );
+          return rows;
+        };
+
+        // Pre-upsert non-locking snapshot (zero locks): guarantees we detect any open redaction
+        // job that closes via `completeCustomerRedactionJob` right between `upsertRequestOrder`
+        // and our terminal Level 4-5 merge!
+        const openJobsBefore = await queryMatchingOpenJobs(
+          input.customerId ?? null,
+          hashed ? [hashed.hmac] : [],
+        );
+
         const existing = await lockExistingRequestOrderForUpsert(
           db,
           tenantId,
@@ -1447,6 +1485,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           now,
           preserveExistingEmail,
         });
+        let preLockedOpenRequestIds: string[] = [];
         if (preserveExistingEmail) {
           // Fail closed for any already-open review request on this order too.
           await db.query(
@@ -1455,6 +1494,18 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
                and state in ('waiting_for_trigger', 'scheduled')`,
             [tenantId, input.orderId],
           );
+        } else if (existing) {
+          // Level 3 pre-lock (strictly BEFORE Level 4-5) so any post-L5 in-place scrub fallback
+          // never acquires a new `request` row lock after holding Level 4-5.
+          const { rows: openReqs } = await db.query<{ id: string }>(
+            `select id from request
+             where tenant_id = $1 and order_id = $2
+               and state in ('waiting_for_trigger', 'scheduled')
+             order by id asc
+             for update`,
+            [tenantId, input.orderId],
+          );
+          preLockedOpenRequestIds = openReqs.map((r) => r.id);
         }
 
         // Terminal leaf (Level 4-5, AFTER all review_request_order/request writes): if any open
@@ -1469,27 +1520,16 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             ),
           ),
         ];
-        const { rows: openJobs } = await db.query<{ id: string; customerId: string | null }>(
-          `select id, customer_id as "customerId"
-           from customer_redaction_job
-           where tenant_id = $1
-             and completed_at is null
-             and (
-               ($2::text is not null and customer_id = $2)
-               or $3 = any(order_ids)
-               or (
-                 cardinality($4::text[]) > 0
-                 and jsonb_typeof(email_hmacs) = 'array'
-                 and exists (
-                   select 1
-                   from jsonb_array_elements(email_hmacs) as elem
-                   where elem->>'hmac' = any($4::text[])
-                 )
-               )
-             )
-           order by customer_id nulls last, id asc`,
-          [tenantId, effectiveCustomerId, input.orderId, matchHmacs],
-        );
+        const openJobsAfter = await queryMatchingOpenJobs(effectiveCustomerId, matchHmacs);
+        const jobsById = new Map<string, { id: string; customerId: string | null }>();
+        for (const job of openJobsBefore) jobsById.set(job.id, job);
+        for (const job of openJobsAfter) jobsById.set(job.id, job);
+        const openJobs = [...jobsById.values()].sort((a, b) => {
+          const ac = a.customerId ?? "\uffff";
+          const bc = b.customerId ?? "\uffff";
+          return ac < bc ? -1 : ac > bc ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        });
+
         if (openJobs.length > 0) {
           const jobEmails: string[] = [];
           const jobHmacs: KeyedEmailHmac[] = [];
@@ -1528,8 +1568,9 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               [tenantId, advisoryCustomerId],
             );
           }
+          let anyMatchedJobClosed = false;
           for (const openJob of openJobs) {
-            await mergeCustomerRedactionJobInTx(
+            const merged = await mergeCustomerRedactionJobInTx(
               db,
               tenantId,
               openJob.id,
@@ -1541,6 +1582,42 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               },
               now,
             );
+            if (!merged) anyMatchedJobClosed = true;
+          }
+
+          // If a matched open redaction job completed right between our snapshot and acquiring
+          // Level 4-5, scrub & revoke this order row in-place right now (ZERO new locks acquired:
+          // we already hold the Level 2 exclusive lock on `review_request_order(tenant_id, order_id)`
+          // and Level 3 exclusive locks on `preLockedOpenRequestIds`).
+          if (anyMatchedJobClosed && !preserveExistingEmail) {
+            await db.query(
+              `update review_request_order
+               set customer_id = null,
+                   email_hmac = null,
+                   email_key_id = null,
+                   recipient_email_enc = null,
+                   recipient_email_enc_key_id = null,
+                   recipient_phone_enc = null,
+                   recipient_phone_enc_key_id = null,
+                   has_sms_consent = false,
+                   author_display_name = null,
+                   has_marketing_consent = false,
+                   revoked_at = coalesce(revoked_at, $2),
+                   updated_at = $2
+               where tenant_id = $1 and order_id = $3`,
+              [tenantId, now, input.orderId],
+            );
+            if (preLockedOpenRequestIds.length > 0) {
+              await db.query(
+                `update request
+                 set state = 'not_requested',
+                     exit_reason = 'suppressed',
+                     email_hmac = null,
+                     email_key_id = null
+                 where tenant_id = $1 and id = any($2::uuid[])`,
+                [tenantId, preLockedOpenRequestIds],
+              );
+            }
           }
         }
       });
@@ -2002,9 +2079,77 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       if (!isUuid(tenantId) || !isUuid(jobId)) return { completed: true };
       const now = clock.now();
       return withTenantTransaction(pool, tenantId, async (db) => {
+        // Strict global lock DAG:
+        // Level 0: tenant (FOR SHARE)
+        // Level 1: lockCustomerConsent (when open job has customer_id)
+        // Level 2: review_request_order (revoked_at IS NULL, ORDER BY order_id ASC FOR UPDATE)
+        // Level 4: advisory(:customer_redact_job:) (when open job has customer_id)
+        // Level 5: customer_redaction_job (FOR UPDATE)
         await lockTenantState(db, tenantId);
+
+        const extractHmacs = (raw: unknown): KeyedEmailHmac[] => {
+          const out: KeyedEmailHmac[] = [];
+          if (!Array.isArray(raw)) return out;
+          for (const entry of raw) {
+            if (
+              entry &&
+              typeof entry === "object" &&
+              typeof (entry as { hmac?: unknown }).hmac === "string"
+            ) {
+              const rawKey = (entry as { keyId?: unknown }).keyId;
+              out.push({
+                hmac: (entry as { hmac: string }).hmac,
+                keyId: typeof rawKey === "string" ? rawKey : null,
+              });
+            }
+          }
+          return out;
+        };
+
+        // Non-locking snapshot first so Level 1-2 checks run strictly BEFORE Level 4-5.
+        const { rows: snapRows } = await db.query<{
+          customerId: string | null;
+          emailHmacs: unknown;
+          orderIds: string[];
+        }>(
+          `select customer_id as "customerId", email_hmacs as "emailHmacs", order_ids as "orderIds"
+           from customer_redaction_job
+           where tenant_id = $1 and id = $2 and completed_at is null`,
+          [tenantId, jobId],
+        );
+        const snap = snapRows[0];
+        if (!snap) return { completed: true };
+
+        const snapHmacStrings = extractHmacs(snap.emailHmacs).map((entry) => entry.hmac);
+        const snapOrderIds = (snap.orderIds ?? []).filter(Boolean);
+        if (snap.customerId) {
+          await lockCustomerConsent(db, tenantId, snap.customerId);
+        }
+        const { rows: unrevokedAtL2 } = await db.query<{ orderId: string }>(
+          `select order_id as "orderId"
+           from review_request_order
+           where tenant_id = $1
+             and revoked_at is null
+             and (
+               ($2::text is not null and customer_id = $2)
+               or order_id = any($3::text[])
+               or email_hmac = any($4::text[])
+             )
+           order by order_id asc
+           for update`,
+          [tenantId, snap.customerId, snapOrderIds, snapHmacStrings],
+        );
+
+        if (snap.customerId) {
+          await db.query(
+            "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
+            [tenantId, snap.customerId],
+          );
+        }
+
         const { rows } = await db.query<{
           id: string;
+          customerId: string | null;
           revision: number;
           emailsEnc: string | null;
           emailsEncKeyId: string | null;
@@ -2012,7 +2157,8 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           orderIds: string[];
           reviewIds: string[];
         }>(
-          `select id, revision, emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
+          `select id, customer_id as "customerId", revision,
+             emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
              email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
            from customer_redaction_job
            where tenant_id = $1 and id = $2 and completed_at is null
@@ -2022,7 +2168,33 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
         const current = rows[0];
         if (!current) return { completed: true };
 
-        if (expectedRevision !== undefined && current.revision !== expectedRevision) {
+        const currentHmacs = extractHmacs(current.emailHmacs);
+        const currentOrderIds = [...new Set((current.orderIds ?? []).filter(Boolean))];
+
+        // Plain post-L5 re-check (zero new locks): refuse completion if any unrevoked matching
+        // order exists (either locked at L2 or committed right before we took L4-L5).
+        let unrevokedOrders = unrevokedAtL2.map((r) => r.orderId);
+        if (unrevokedOrders.length === 0) {
+          const { rows: lateUnrevoked } = await db.query<{ orderId: string }>(
+            `select order_id as "orderId"
+             from review_request_order
+             where tenant_id = $1
+               and revoked_at is null
+               and (
+                 ($2::text is not null and customer_id = $2)
+                 or order_id = any($3::text[])
+                 or email_hmac = any($4::text[])
+               )
+             limit 1`,
+            [tenantId, current.customerId, currentOrderIds, currentHmacs.map((e) => e.hmac)],
+          );
+          unrevokedOrders = lateUnrevoked.map((r) => r.orderId);
+        }
+
+        if (
+          (expectedRevision !== undefined && current.revision !== expectedRevision) ||
+          unrevokedOrders.length > 0
+        ) {
           const emails: string[] = [];
           if (current.emailsEnc && current.emailsEncKeyId) {
             try {
@@ -2046,30 +2218,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
               // Key unavailable: still propagate HMACs, orders, and reviews.
             }
           }
-          const emailHmacs: KeyedEmailHmac[] = [];
-          if (Array.isArray(current.emailHmacs)) {
-            for (const entry of current.emailHmacs) {
-              if (
-                entry &&
-                typeof entry === "object" &&
-                typeof (entry as { hmac?: unknown }).hmac === "string"
-              ) {
-                const rawKey = (entry as { keyId?: unknown }).keyId;
-                emailHmacs.push({
-                  hmac: (entry as { hmac: string }).hmac,
-                  keyId: typeof rawKey === "string" ? rawKey : null,
-                });
-              }
-            }
-          }
           return {
             completed: false,
             openJob: {
               jobId: current.id,
               revision: current.revision,
               emails: [...new Set(emails)],
-              emailHmacs,
-              orderIds: [...new Set((current.orderIds ?? []).filter(Boolean))],
+              emailHmacs: currentHmacs,
+              orderIds: [...new Set([...currentOrderIds, ...unrevokedOrders])],
               reviewIds: [...new Set((current.reviewIds ?? []).filter((id) => isUuid(id)))],
             },
           };
