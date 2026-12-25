@@ -43,7 +43,8 @@ export interface StudioOidcConfig {
   readonly resource?: string;
 }
 
-export const DEFAULT_OIDC_SCOPES = "openid profile";
+/** Without `openid`: Console gives its shared menu only to a sign-in whose sole audience is Reviews. */
+export const DEFAULT_OIDC_SCOPES = "profile";
 
 /** Mirrors CANONICAL_API_ORIGIN in extensions/checkout-ui-extension (a test asserts equality). */
 export const CHECKOUT_CANONICAL_API_ORIGIN = "https://api.reviews.archwayai.com";

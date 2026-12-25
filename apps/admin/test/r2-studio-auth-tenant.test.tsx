@@ -135,7 +135,7 @@ describe("P1 #1 Console OIDC session config", () => {
       issuer: ISSUER,
       clientId: "reviews-studio",
       audience: null,
-      scopes: "openid profile",
+      scopes: "profile",
     });
     expect(JSON.stringify(session)).not.toContain("client-secret-should-never-leak");
   });
@@ -186,7 +186,7 @@ describe("P1 #1 Console OIDC session config", () => {
       issuer: ISSUER,
       clientId: "reviews-studio",
       audience: null,
-      scopes: "openid profile",
+      scopes: "profile",
       authorizeEndpoint: `${ISSUER}/api/auth/oauth2/authorize`,
       resource: "https://reviews.archwayai.com/api",
     });
