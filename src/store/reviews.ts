@@ -1,6 +1,6 @@
 import type { ReviewContent } from "../domain/content.ts";
 import type { FeedState } from "../domain/feed.ts";
-import type { PublicationState } from "../domain/publication.ts";
+import type { HeldBackAs, PublicationState } from "../domain/publication.ts";
 import type { FlagCheck, FlagStatus, ScreeningState } from "../domain/screening.ts";
 import type { FlagView } from "../domain/views.ts";
 import type { Db } from "./db.ts";
@@ -95,6 +95,30 @@ export async function lockReview(
   return rows[0];
 }
 
+/** Marks a review that is not on the store, so that only a person's decision puts it there. */
+export async function holdBack(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  as: HeldBackAs,
+): Promise<void> {
+  await db.query(
+    `update review set held_back_as = $3
+     where tenant_id = $1 and id = $2 and held_back_as is null
+       and state in ('pending', 'rejected', 'unpublished')`,
+    [tenantId, reviewId, as],
+  );
+}
+
+/** A rejected edit was decided, so the next edit starts without the old app's mark. */
+export async function clearHeldBack(db: Db, tenantId: string, reviewId: string): Promise<void> {
+  await db.query(
+    `update review set held_back_as = null
+     where tenant_id = $1 and id = $2 and held_back_as is not null`,
+    [tenantId, reviewId],
+  );
+}
+
 export async function setReviewState(
   db: Db,
   input: {
@@ -113,6 +137,8 @@ export async function setReviewState(
        published_rating = case when $3::publication_state = 'published'
          then (select v.rating from review_revision v where v.review_id = review.id and v.n = $4::int)
          else null end,
+       held_back_as = case when $3::publication_state = 'published' and $4::int = current_revision
+         then null else held_back_as end,
        updated_at = $5::timestamptz,
        published_at = case when $6::boolean then coalesce(published_at, $5::timestamptz) else published_at end,
        erased_at = case when $3::publication_state = 'erased' then $5::timestamptz else erased_at end
