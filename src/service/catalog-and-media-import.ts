@@ -416,11 +416,21 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
   const maxRedirects = deps.maxRedirects ?? DEFAULT_MEDIA_MAX_REDIRECTS;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_MEDIA_FETCH_TIMEOUT_MS;
 
-  async function assertSafeHop(rawUrl: string): Promise<{ url: URL; pinnedIp: string }> {
+  async function assertSafeHop(
+    rawUrl: string,
+    signal: AbortSignal,
+  ): Promise<{ url: URL; pinnedIp: string }> {
     const url = assertSafeUrl(rawUrl);
     let ips: readonly string[];
     try {
-      ips = await resolveHostIps(url.hostname.replace(/^\[|\]$/g, ""));
+      signal.throwIfAborted();
+      ips = await Promise.race([
+        resolveHostIps(url.hostname.replace(/^\[|\]$/g, "")),
+        // A lookup cannot be stopped, so the time limit stops the wait for it.
+        new Promise<never>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+      ]);
     } catch {
       throw new MediaImportError("ssrf_rejected", "Media hostname lookup failed", "dns_error");
     }
@@ -436,8 +446,8 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
   }
 
   async function fetchFollowingSafeRedirects(rawUrl: string): Promise<Response> {
-    let hopTarget = await assertSafeHop(rawUrl);
     const signal = AbortSignal.timeout(timeoutMs);
+    let hopTarget = await assertSafeHop(rawUrl, signal);
     for (let hop = 0; ; hop++) {
       const response = deps.fetchImpl
         ? await deps.fetchImpl(hopTarget.url.href, {
@@ -460,7 +470,7 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
       if (!next) {
         throw new MediaImportError("ssrf_rejected", "Redirect target is invalid", "invalid_url");
       }
-      hopTarget = await assertSafeHop(next.href);
+      hopTarget = await assertSafeHop(next.href, signal);
     }
   }
 
@@ -470,7 +480,11 @@ export function createRemoteMediaImporter(deps: RemoteMediaImporterDeps): Remote
       const response = await fetchFollowingSafeRedirects(rawUrl);
       if (!response.ok) {
         await discardBody(response);
-        throw new MediaImportError("http_error", `Remote media returned HTTP ${response.status}`);
+        throw new MediaImportError(
+          "http_error",
+          `Remote media returned HTTP ${response.status}`,
+          String(response.status),
+        );
       }
       const raw = await readCapped(response, maxBytes);
       const checked = inspectAndSanitizeImage(raw);
