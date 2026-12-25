@@ -113,9 +113,11 @@ export async function readAnalytics(
   const requests = requestRows[0]!;
 
   const { rows: topProducts } = await db.query<ReviewAnalytics["topProducts"][number]>(
-    `select product_id as "productId", count(*)::int as count,
-       avg(published_rating)::float8 as average
-     from review
+    `select product_id as "productId",
+       (select name from product_name n
+        where n.tenant_id = $1 and n.product_id = r.product_id) as "productName",
+       count(*)::int as count, avg(published_rating)::float8 as average
+     from review r
      where tenant_id = $1 and state = 'published' and published_rating is not null
        and product_id is not null and submitted_at <= $3
        and ($2::timestamptz is null or submitted_at >= $2)

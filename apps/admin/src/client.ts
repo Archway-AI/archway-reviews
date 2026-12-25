@@ -1315,6 +1315,7 @@ const isAnalytics = shape<ReviewAnalytics>({
   topProducts: arrayOf(
     shape<ReviewAnalytics["topProducts"][number]>({
       productId: isId,
+      productName: isNullableString,
       count: isCount,
       average: nullableNumber,
     }),

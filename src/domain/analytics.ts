@@ -36,7 +36,11 @@ export interface ReviewAnalytics {
   /** Received reviews whose file did not say when they were written. */
   readonly undated: number;
   readonly sources: readonly (RatingCount & { readonly source: string })[];
-  readonly topProducts: readonly (RatingCount & { readonly productId: string })[];
+  /** `productName` is null until an import brought a name for the product. */
+  readonly topProducts: readonly (RatingCount & {
+    readonly productId: string;
+    readonly productName: string | null;
+  })[];
 }
 
 export const isAnalyticsRange = (value: unknown): value is AnalyticsRange =>

@@ -29,7 +29,7 @@ const ANALYTICS: ReviewAnalytics = {
   timeline: [{ startAt: new Date("2026-01-01T00:00:00.000Z"), count: 3 }],
   undated: 0,
   sources: [{ source: "import_judgeme", count: 2, average: 4.5 }],
-  topProducts: [{ productId: "p-1", count: 2, average: 4.5 }],
+  topProducts: [{ productId: "p-1", productName: "Mug", count: 2, average: 4.5 }],
 };
 
 const BASE = "https://reviews.example.test";

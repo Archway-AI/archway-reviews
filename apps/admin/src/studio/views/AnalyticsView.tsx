@@ -25,7 +25,8 @@ import {
   stars,
   timelineColumns,
 } from "./analytics/words.ts";
-import { shortProductId, SOURCE_LABELS } from "./reviews/sources.ts";
+import { productLabel } from "./reviews/product.ts";
+import { SOURCE_LABELS } from "./reviews/sources.ts";
 
 export const analyticsKey = (range: AnalyticsRange): string => `getAnalytics:${range}`;
 
@@ -104,7 +105,7 @@ export function AnalyticsCards({ data }: { readonly data: ReviewAnalytics }) {
                 names="Product"
                 values="Average"
                 rows={data.topProducts.map((row) => ({
-                  name: shortProductId(row.productId),
+                  name: productLabel(row.productId, row.productName),
                   count: row.count,
                   value: stars(row.average),
                 }))}

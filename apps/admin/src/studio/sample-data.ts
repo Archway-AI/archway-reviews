@@ -5540,6 +5540,7 @@ function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnal
     topProducts: products
       .map((productId) => ({
         productId,
+        productName: productName(productId),
         ...rate(current.filter((review) => review.productId === productId)),
       }))
       .toSorted((a, b) => b.count - a.count || a.productId.localeCompare(b.productId))

@@ -70,6 +70,11 @@ describe("review analytics through the RLS-bound app role", () => {
     const erased = await review(shop, { rating: 1, daysAgo: 1 });
     await w.core.eraseReview(shop, erased);
     await review(other, { rating: 1, daysAgo: 1 });
+    await w.pool.query(
+      `insert into product_name (tenant_id, product_id, name, named_at)
+       values ($1, 'p-1', 'Mug', now()), ($2, 'p-1', 'Bowl', now()), ($2, 'p-2', 'Plate', now())`,
+      [shop, other],
+    );
 
     const daysAgo = (days: number) => new Date(w.clock.now().getTime() - days * DAY_MS);
     await w.pool.query(
@@ -101,8 +106,8 @@ describe("review analytics through the RLS-bound app role", () => {
       { source: expect.not.stringContaining("import"), count: 2, average: 5 },
     ]);
     expect(data.topProducts).toEqual([
-      { productId: "p-1", count: 3, average: 5 },
-      { productId: "p-2", count: 1, average: 4 },
+      { productId: "p-1", productName: "Mug", count: 3, average: 5 },
+      { productId: "p-2", productName: null, count: 1, average: 4 },
     ]);
   });
 
