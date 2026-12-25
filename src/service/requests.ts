@@ -18,6 +18,7 @@ import {
 import { PostgresWorkflowRunner } from "@archwayai/workflow-kit";
 import type pg from "pg";
 import { invitationDispatch } from "./invitation-dispatch.ts";
+import { samplingDispatch, type SamplingDispatchFence } from "./sampling-dispatch.ts";
 import { acceptsArchwayContext, archwayContextHeaders } from "./mail-providers.ts";
 import { allowsCapability, type TenantEntitlements } from "../domain/billing.ts";
 import { mintCollectionLinkToken } from "../domain/collection-link.ts";
@@ -208,15 +209,29 @@ export interface KeyedEmailHmac {
 
 export interface CustomerRedactionJobScope {
   readonly jobId: string;
+  readonly revision: number;
   readonly emails: readonly string[];
   readonly emailHmacs: readonly KeyedEmailHmac[];
   readonly orderIds: readonly string[];
   readonly reviewIds: readonly string[];
 }
 
+export interface CustomerRedactionJobUpdateResult {
+  readonly revision: number;
+  readonly matchedExpectedRevision: boolean;
+}
+
+export type CustomerRedactionJobCompletionResult =
+  | { readonly completed: true }
+  | { readonly completed: false; readonly openJob: CustomerRedactionJobScope };
+
+export type RequestSender = UnifiedSenderService & {
+  readonly forSamplingDispatch: (fence: SamplingDispatchFence) => UnifiedSenderService;
+};
+
 export interface RequestService {
   readonly runner: PostgresWorkflowRunner;
-  readonly sender: UnifiedSenderService;
+  readonly sender: RequestSender;
   recordOrderCreated(tenantId: string, input: OrderCreatedInput): Promise<void>;
   handleFulfillmentDelivered(tenantId: string, orderId: string): Promise<void>;
   handleOrderFulfilled(tenantId: string, orderId: string): Promise<void>;
@@ -260,7 +275,11 @@ export interface RequestService {
       readonly reviewIds: readonly string[];
     },
   ): Promise<CustomerRedactionJobScope>;
-  /** Unions newly discovered orders, reviews, or email HMACs into an open redaction job. */
+  /**
+   * Unions newly discovered orders, reviews, or email HMACs into an open redaction job.
+   * Increments `revision` if any identifier was added and reports whether the DB revision matched
+   * `expectedRevision` before this update so concurrent scope enlargements are never lost.
+   */
   updateCustomerRedactionJob(
     tenantId: string,
     jobId: string,
@@ -269,9 +288,19 @@ export interface RequestService {
       readonly reviewIds?: readonly string[];
       readonly emailHmacs?: readonly KeyedEmailHmac[];
     },
-  ): Promise<void>;
-  /** Marks the redaction job complete and clears its persisted PII once every phase is durable. */
-  completeCustomerRedactionJob(tenantId: string, jobId: string): Promise<void>;
+    expectedRevision?: number,
+  ): Promise<CustomerRedactionJobUpdateResult | null>;
+  /**
+   * Atomically completes and scrubs the redaction job (including `customer_id = null`) ONLY when
+   * its DB `revision` matches `expectedRevision`. If another invocation concurrently enlarged the
+   * open job, returns `{ completed: false, openJob }` with the full merged scope so the caller can
+   * process the newly merged identifiers before retrying completion.
+   */
+  completeCustomerRedactionJob(
+    tenantId: string,
+    jobId: string,
+    expectedRevision?: number,
+  ): Promise<CustomerRedactionJobCompletionResult>;
   /**
    * `onOrdersScrubbed` runs inside the scrub transaction with every scrubbed order id. Cleanup
    * keyed by those ids commits with the scrub or not at all, so a retry never loses them.
@@ -361,7 +390,14 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     now: () => clock.now().getTime(),
     ...(deps.onMessagingEvent ? { onEvent: deps.onMessagingEvent } : {}),
   };
-  const sender = new UnifiedSenderService(senderOptions);
+  const sender: RequestSender = Object.assign(new UnifiedSenderService(senderOptions), {
+    forSamplingDispatch(fence: SamplingDispatchFence) {
+      return new UnifiedSenderService({
+        ...senderOptions,
+        ...samplingDispatch(pool, fence, transactionalMailProvider, senderOptions.idempotencyStore),
+      });
+    },
+  });
 
   const runner = new PostgresWorkflowRunner({
     sql: workflowSqlClient(pool),
@@ -1016,17 +1052,23 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
     async beginCustomerRedactionJob(tenantId, input) {
       const now = clock.now();
       return withTenantTransaction(pool, tenantId, async (db) => {
-        // Tenant row first, matching `shop/redact` lock ordering.
+        // Tenant row first, matching `shop/redact` lock ordering, then serialize open-job merges
+        // per `(tenantId, customerId)` so concurrent invocations merge into one canonical row.
         await lockTenantState(db, tenantId);
+        await db.query(
+          "select pg_advisory_xact_lock(hashtextextended($1::text || ':customer_redact_job:' || $2, 0))",
+          [tenantId, input.customerId],
+        );
         const { rows: openJobs } = await db.query<{
           id: string;
+          revision: number;
           emailsEnc: string | null;
           emailsEncKeyId: string | null;
           emailHmacs: unknown;
           orderIds: string[];
           reviewIds: string[];
         }>(
-          `select id, emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
+          `select id, revision, emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
              email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
            from customer_redaction_job
            where tenant_id = $1 and customer_id = $2 and completed_at is null
@@ -1111,20 +1153,24 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         const existingJob = openJobs[0];
         let jobId: string;
+        let revision: number;
         if (existingJob) {
           jobId = existingJob.id;
+          revision = existingJob.revision + 1;
           await db.query(
             `update customer_redaction_job
-             set emails_enc = $3,
-                 emails_enc_key_id = $4,
-                 email_hmacs = $5::jsonb,
-                 order_ids = $6::text[],
-                 review_ids = $7::uuid[],
-                 updated_at = $8
+             set revision = $3,
+                 emails_enc = $4,
+                 emails_enc_key_id = $5,
+                 email_hmacs = $6::jsonb,
+                 order_ids = $7::text[],
+                 review_ids = $8::uuid[],
+                 updated_at = $9
              where tenant_id = $1 and id = $2`,
             [
               tenantId,
               jobId,
+              revision,
               encrypted?.ciphertext ?? null,
               encrypted?.keyId ?? null,
               JSON.stringify(mergedHmacs),
@@ -1142,15 +1188,17 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
           }
         } else {
           jobId = randomUUID();
+          revision = 1;
           await db.query(
             `insert into customer_redaction_job
-               (id, tenant_id, customer_id, emails_enc, emails_enc_key_id, email_hmacs,
+               (id, tenant_id, customer_id, revision, emails_enc, emails_enc_key_id, email_hmacs,
                 order_ids, review_ids, created_at, updated_at)
-             values ($1, $2, $3, $4, $5, $6::jsonb, $7::text[], $8::uuid[], $9, $9)`,
+             values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::text[], $9::uuid[], $10, $10)`,
             [
               jobId,
               tenantId,
               input.customerId,
+              revision,
               encrypted?.ciphertext ?? null,
               encrypted?.keyId ?? null,
               JSON.stringify(mergedHmacs),
@@ -1163,6 +1211,7 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
 
         return {
           jobId,
+          revision,
           emails: mergedEmails,
           emailHmacs: mergedHmacs,
           orderIds: mergedOrders,
@@ -1171,32 +1220,38 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
       });
     },
 
-    async updateCustomerRedactionJob(tenantId, jobId, patch) {
-      if (!isUuid(tenantId) || !isUuid(jobId)) return;
+    async updateCustomerRedactionJob(tenantId, jobId, patch, expectedRevision) {
+      if (!isUuid(tenantId) || !isUuid(jobId)) return null;
       const now = clock.now();
-      await withTenantTransaction(pool, tenantId, async (db) => {
+      return withTenantTransaction(pool, tenantId, async (db) => {
         await lockTenantState(db, tenantId);
         const { rows } = await db.query<{
+          revision: number;
           emailHmacs: unknown;
           orderIds: string[];
           reviewIds: string[];
         }>(
-          `select email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
+          `select revision, email_hmacs as "emailHmacs", order_ids as "orderIds",
+             review_ids as "reviewIds"
            from customer_redaction_job
            where tenant_id = $1 and id = $2 and completed_at is null
            for update`,
           [tenantId, jobId],
         );
         const current = rows[0];
-        if (!current) return;
+        if (!current) return null;
+        const matchedExpectedRevision =
+          expectedRevision === undefined || current.revision === expectedRevision;
         const hmacMap = new Map<string, string | null>();
         const addHmac = (hmac: string, keyId: string | null) => {
           const clean = hmac.trim();
-          if (!clean) return;
+          if (!clean) return false;
           const existing = hmacMap.get(clean);
           if (existing === undefined || (existing === null && keyId !== null)) {
             hmacMap.set(clean, keyId);
+            return true;
           }
+          return false;
         };
         if (Array.isArray(current.emailHmacs)) {
           for (const entry of current.emailHmacs) {
@@ -1210,44 +1265,142 @@ export function createRequestService(deps: RequestServiceDeps): RequestService {
             }
           }
         }
-        for (const entry of patch.emailHmacs ?? []) addHmac(entry.hmac, entry.keyId);
-        const mergedOrders = [...new Set([...(current.orderIds ?? []), ...(patch.orderIds ?? [])])];
-        const mergedReviews = [
-          ...new Set([
-            ...(current.reviewIds ?? []),
-            ...(patch.reviewIds ?? []).filter((id) => isUuid(id)),
-          ]),
-        ];
+        let changed = false;
+        for (const entry of patch.emailHmacs ?? []) {
+          if (addHmac(entry.hmac, entry.keyId)) changed = true;
+        }
+        const existingOrders = new Set(current.orderIds ?? []);
+        for (const orderId of patch.orderIds ?? []) {
+          if (orderId && !existingOrders.has(orderId)) {
+            existingOrders.add(orderId);
+            changed = true;
+          }
+        }
+        const existingReviews = new Set(current.reviewIds ?? []);
+        for (const reviewId of patch.reviewIds ?? []) {
+          if (isUuid(reviewId) && !existingReviews.has(reviewId)) {
+            existingReviews.add(reviewId);
+            changed = true;
+          }
+        }
+        if (!changed) {
+          return { revision: current.revision, matchedExpectedRevision };
+        }
+        const nextRevision = current.revision + 1;
         const mergedHmacs = [...hmacMap.entries()].map(([hmac, keyId]) => ({ hmac, keyId }));
         await db.query(
           `update customer_redaction_job
-           set email_hmacs = $3::jsonb,
-               order_ids = $4::text[],
-               review_ids = $5::uuid[],
-               updated_at = $6
+           set revision = $3,
+               email_hmacs = $4::jsonb,
+               order_ids = $5::text[],
+               review_ids = $6::uuid[],
+               updated_at = $7
            where tenant_id = $1 and id = $2 and completed_at is null`,
-          [tenantId, jobId, JSON.stringify(mergedHmacs), mergedOrders, mergedReviews, now],
+          [
+            tenantId,
+            jobId,
+            nextRevision,
+            JSON.stringify(mergedHmacs),
+            [...existingOrders],
+            [...existingReviews],
+            now,
+          ],
         );
+        return { revision: nextRevision, matchedExpectedRevision };
       });
     },
 
-    async completeCustomerRedactionJob(tenantId, jobId) {
-      if (!isUuid(tenantId) || !isUuid(jobId)) return;
+    async completeCustomerRedactionJob(tenantId, jobId, expectedRevision) {
+      if (!isUuid(tenantId) || !isUuid(jobId)) return { completed: true };
       const now = clock.now();
-      await withTenantTransaction(pool, tenantId, async (db) => {
+      return withTenantTransaction(pool, tenantId, async (db) => {
         await lockTenantState(db, tenantId);
+        const { rows } = await db.query<{
+          id: string;
+          revision: number;
+          emailsEnc: string | null;
+          emailsEncKeyId: string | null;
+          emailHmacs: unknown;
+          orderIds: string[];
+          reviewIds: string[];
+        }>(
+          `select id, revision, emails_enc as "emailsEnc", emails_enc_key_id as "emailsEncKeyId",
+             email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
+           from customer_redaction_job
+           where tenant_id = $1 and id = $2 and completed_at is null
+           for update`,
+          [tenantId, jobId],
+        );
+        const current = rows[0];
+        if (!current) return { completed: true };
+
+        if (expectedRevision !== undefined && current.revision !== expectedRevision) {
+          const emails: string[] = [];
+          if (current.emailsEnc && current.emailsEncKeyId) {
+            try {
+              const parsed: unknown = JSON.parse(
+                decryptTenantText(
+                  keyring,
+                  tenantId,
+                  "order_pii",
+                  current.emailsEncKeyId,
+                  current.emailsEnc,
+                ),
+              );
+              if (Array.isArray(parsed)) {
+                for (const addr of parsed) {
+                  if (typeof addr === "string" && addr.trim()) {
+                    emails.push(addr.trim().toLowerCase());
+                  }
+                }
+              }
+            } catch {
+              // Key unavailable: still propagate HMACs, orders, and reviews.
+            }
+          }
+          const emailHmacs: KeyedEmailHmac[] = [];
+          if (Array.isArray(current.emailHmacs)) {
+            for (const entry of current.emailHmacs) {
+              if (
+                entry &&
+                typeof entry === "object" &&
+                typeof (entry as { hmac?: unknown }).hmac === "string"
+              ) {
+                const rawKey = (entry as { keyId?: unknown }).keyId;
+                emailHmacs.push({
+                  hmac: (entry as { hmac: string }).hmac,
+                  keyId: typeof rawKey === "string" ? rawKey : null,
+                });
+              }
+            }
+          }
+          return {
+            completed: false,
+            openJob: {
+              jobId: current.id,
+              revision: current.revision,
+              emails: [...new Set(emails)],
+              emailHmacs,
+              orderIds: [...new Set((current.orderIds ?? []).filter(Boolean))],
+              reviewIds: [...new Set((current.reviewIds ?? []).filter((id) => isUuid(id)))],
+            },
+          };
+        }
+
         await db.query(
           `update customer_redaction_job
-           set emails_enc = null,
+           set customer_id = null,
+               emails_enc = null,
                emails_enc_key_id = null,
                email_hmacs = '[]'::jsonb,
                order_ids = '{}'::text[],
                review_ids = '{}'::uuid[],
                completed_at = $3,
                updated_at = $3
-           where tenant_id = $1 and id = $2 and completed_at is null`,
-          [tenantId, jobId, now],
+           where tenant_id = $1 and id = $2 and completed_at is null and revision = $4`,
+          [tenantId, jobId, now, current.revision],
         );
+        return { completed: true };
       });
     },
 

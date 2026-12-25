@@ -419,6 +419,18 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
             [claims.tenantId],
           );
           if (genRows[0]?.generation !== reservedGeneration) throw new ReviewError("not_found");
+          // Claim the live upload intent BEFORE inserting `review_media`: if the intent expired or
+          // was reconciled into `media_deletion_outbox`, abort so the review never points to a blob
+          // already scheduled for deletion.
+          const intentClaimed = await clearMediaUploadIntentInTx(
+            db,
+            claims.tenantId,
+            storageKey,
+            clock.now(),
+          );
+          if (!intentClaimed) {
+            throw new ReviewError("illegal_transition", { reason: "upload_intent_expired" });
+          }
         }
         const inserted = await insertSanitizedMedia(db, {
           tenantId: claims.tenantId,
@@ -432,9 +444,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           height,
           now,
         });
-        if (reservedGeneration !== null) {
-          await clearMediaUploadIntentInTx(db, claims.tenantId, storageKey);
-        }
         return inserted;
       });
     } catch (error) {

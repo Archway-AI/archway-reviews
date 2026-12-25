@@ -209,11 +209,24 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
           const reservedGen = generations.get(picture.storageKey);
           if (reservedGen !== undefined && reservedGen !== currentGeneration) continue;
           if (known.has(picture.sha256)) continue;
-          known.add(picture.sha256);
           if (have.rows.length + kept.size >= MAX_IMAGES_PER_REVIEW) {
             noRoom++;
             continue;
           }
+          // Atomically claim the live upload intent BEFORE attaching `review_media`: if the intent
+          // already expired or was reconciled into `media_deletion_outbox`, refuse to attach so no
+          // review can reference a blob scheduled for deletion.
+          const intentClaimed = await clearMediaUploadIntentInTx(
+            db,
+            tenantId,
+            picture.storageKey,
+            now,
+          );
+          if (!intentClaimed) {
+            noRoom++;
+            continue;
+          }
+          known.add(picture.sha256);
           await insertSanitizedMedia(db, {
             ...picture,
             tenantId,
@@ -222,7 +235,6 @@ export function createImportPictures(deps: ImportPicturesDeps): ImportPictures {
             status: published ? "published" : "pending",
             now,
           });
-          await clearMediaUploadIntentInTx(db, tenantId, picture.storageKey);
           kept.add(picture.storageKey);
         }
         if (published && kept.size > 0) {

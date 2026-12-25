@@ -13,7 +13,8 @@
 create table public.customer_redaction_job (
   id uuid primary key,
   tenant_id uuid not null references public.tenant (id) on delete cascade,
-  customer_id text not null check (length(customer_id) between 1 and 255),
+  customer_id text check (customer_id is null or length(customer_id) between 1 and 255),
+  revision integer not null default 1 check (revision >= 1),
   emails_enc text,
   emails_enc_key_id text,
   email_hmacs jsonb not null default '[]'::jsonb,
@@ -25,10 +26,14 @@ create table public.customer_redaction_job (
   constraint customer_redaction_job_enc_pair check (
     (emails_enc is null and emails_enc_key_id is null)
     or (emails_enc is not null and emails_enc_key_id is not null)
+  ),
+  constraint customer_redaction_job_customer_id_open check (
+    (completed_at is null and customer_id is not null)
+    or (completed_at is not null and customer_id is null)
   )
 );
-create index customer_redaction_job_open
-  on public.customer_redaction_job (tenant_id, customer_id, created_at desc)
+create unique index customer_redaction_job_open
+  on public.customer_redaction_job (tenant_id, customer_id)
   where completed_at is null;
 
 alter table public.customer_redaction_job enable row level security;

@@ -39,6 +39,7 @@ import * as store from "../store/sampling.ts";
 import { lockTenantState } from "../store/tenants.ts";
 import { archwayContextHeaders } from "./mail-providers.ts";
 import type { ReviewCore } from "./review-core.ts";
+import type { SamplingDispatchFence } from "./sampling-dispatch.ts";
 
 const DAY_MS = 86_400_000;
 const MINUTE_MS = 60_000;
@@ -55,16 +56,33 @@ const DEFAULT_INVITES_PER_TICK = 50;
 const SIGNED_LINK_UNIQUE_INDEX = "review_signed_link_order_product_uniq";
 const MAX_PAGE = 200;
 
+export type SamplingSenderPort = Pick<UnifiedSenderService, "send"> & {
+  readonly forSamplingDispatch?: (
+    fence: SamplingDispatchFence,
+  ) => Pick<UnifiedSenderService, "send">;
+};
+
 export interface SamplingServiceDeps {
   readonly pool: pg.Pool;
   readonly clock: Clock;
   readonly keyring: Keyring;
-  readonly sender: Pick<UnifiedSenderService, "send">;
+  readonly sender: SamplingSenderPort;
   readonly appBaseUrl: string;
   readonly senderHmacSecret: string;
   readonly core: Pick<ReviewCore, "submitReview" | "submitRevision" | "exportProfile">;
   /** True when the provider starts a flow from Archway context headers (Klaviyo). */
   readonly contextHeaders?: boolean;
+  /**
+   * Async prerequisite resolved BEFORE the dispatch authorization boundary (e.g. verifying the
+   * tenant's configured `senderAdapter` matches this deployment's mail provider). Returning `false`
+   * defers the batch without decrypting buyer PII.
+   */
+  readonly checkSenderAdapter?: (tenantId: string) => Promise<boolean>;
+  /**
+   * Expected `senderAdapter` value re-checked atomically inside the pre-transport `samplingDispatch`
+   * lock fence so a mid-dispatch adapter change cannot leak to a live mail provider.
+   */
+  readonly expectedSenderAdapter?: string;
 }
 
 export interface CampaignView extends store.CampaignRow {
@@ -183,7 +201,17 @@ function checkedPage(page: { limit?: number; offset?: number } | undefined, fall
 const samplingOrderKey = (recipientId: string): string => `sampling:${recipientId}`;
 
 export function createSamplingService(deps: SamplingServiceDeps): SamplingService {
-  const { pool, clock, keyring, sender, senderHmacSecret, core, contextHeaders } = deps;
+  const {
+    pool,
+    clock,
+    keyring,
+    sender,
+    senderHmacSecret,
+    core,
+    contextHeaders,
+    checkSenderAdapter,
+    expectedSenderAdapter,
+  } = deps;
   const baseUrl = trimTrailingSlashes(deps.appBaseUrl);
 
   async function assertActive(db: Parameters<typeof lockTenantState>[0], tenantId: string) {
@@ -251,6 +279,13 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
     },
   ): Promise<"invited" | "failed" | "suppressed" | "stale" | "tenant_inactive" | "deferred"> {
     const now = clock.now();
+
+    // Resolve asynchronous prerequisites (such as tenant sender-adapter lookup) BEFORE entering
+    // the recipient authorization and decryption boundary, so an opt-out, cancellation, or erasure
+    // committed during that async wait is always observed before decryption or dispatch.
+    if (checkSenderAdapter && !(await checkSenderAdapter(tenantId))) {
+      return "deferred";
+    }
 
     // Atomically re-validate tenant state, campaign status, recipient status, lease ownership,
     // and suppression immediately before dispatch, reading contact ciphertext ONLY from this
@@ -356,7 +391,22 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
     const postal = policy.postalAddress ?? "";
     const neutral = "Share what you honestly think. Any rating is welcome.";
     try {
-      const result = await sender.send({
+      // When backed by `RequestSender`, wrap the underlying transport with `samplingDispatch` so
+      // tenant, campaign, recipient (`claim_token`), adapter, and suppression checks are re-verified
+      // under `tenant -> sampling_campaign -> sampling_recipient` locks right as `sendRaw` starts.
+      const dispatchSender = sender.forSamplingDispatch
+        ? sender.forSamplingDispatch({
+            tenantId,
+            campaignId: recipient.campaignId,
+            recipientId: recipient.id,
+            claimToken: claimed.claimToken,
+            emailHmac: recipient.emailHmac,
+            senderHash,
+            now,
+            ...(expectedSenderAdapter !== undefined ? { expectedSenderAdapter } : {}),
+          })
+        : sender;
+      const result = await dispatchSender.send({
         idempotencyKey: `reviews:sampling:${recipient.id}`,
         workspaceId: tenantId,
         tenantKey: tenantId,
@@ -385,6 +435,10 @@ export function createSamplingService(deps: SamplingServiceDeps): SamplingServic
       // The tenant's senderAdapter is not this deployment's ("capture" on Resend): nothing went
       // out. No attempt is spent; the claim's lease runs out and the invite is due again.
       if (result.deliveryId === "capture_blocked") return "deferred";
+      // Withheld at the pre-transport dispatch fence due to opt-out, campaign cancellation,
+      // erasure, or tenant deactivation committed after the pre-decryption gate.
+      if (result.deliveryId === "sampling_stale") return "stale";
+      if (result.deliveryId === "tenant_inactive") return "tenant_inactive";
       if (result.ok && (result.status === "sent" || result.status === "queued")) {
         // Recorded even if the tenant went inactive during the send: the mail did go out.
         await withTenantTransaction(pool, tenantId, async (db) => {

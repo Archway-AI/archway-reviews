@@ -11,7 +11,7 @@ import {
   shopifyHost,
 } from "@archwayai/host-kit";
 import { randomSecret, signedWebhook } from "@archwayai/host-kit/testing";
-import { CaptureMailProvider } from "@archwayai/sender-port";
+import { CaptureMailProvider, type SendIdempotencyStore } from "@archwayai/sender-port";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { ensureManagedShopifyTenant } from "../../src/api/host-oauth.ts";
@@ -20,12 +20,17 @@ import {
   REVIEWS_SHOPIFY_SHELL_PREFIX,
   signReviewsShopifyShellRequest,
 } from "../../src/api/shopify-shell-bridge.ts";
+import { mintCollectionLinkToken } from "../../src/domain/collection-link.ts";
 import { emailHmac } from "../../src/domain/email.ts";
 import { derivedKeyring, type Keyring } from "../../src/domain/keyring.ts";
 import { REVIEWS_PROFILE_SCHEMA_VERSION } from "../../src/domain/reviews-profile.ts";
 import { FREE_PRODUCT_DISCLOSURE_TEXT } from "../../src/domain/sampling.ts";
+import { parseRuntimeConfig } from "../../src/runtime/config.ts";
+import { composeReviewsApp } from "../../src/runtime/server.ts";
 import { createRemoteMediaImporter } from "../../src/service/catalog-and-media-import.ts";
 import { createCheckoutCroService } from "../../src/service/checkout-cro.ts";
+import { createCollectionService } from "../../src/service/collection.ts";
+import { executeCustomerRedaction } from "../../src/service/customer-redaction.ts";
 import { createHostWebhookBridge } from "../../src/service/host-bridge.ts";
 import { createImportPictures } from "../../src/service/import-pictures.ts";
 import { createImportService } from "../../src/service/importers.ts";
@@ -38,6 +43,7 @@ import { createQaAndAiService } from "../../src/service/qa-and-ai.ts";
 import { createRequestService } from "../../src/service/requests.ts";
 import { createReviewCore } from "../../src/service/review-core.ts";
 import { createSamplingService, type SamplingService } from "../../src/service/sampling.ts";
+import { createPgSendIdempotencyStore } from "../../src/service/sender-stores.ts";
 import { createReviewsWorkerRunner } from "../../src/service/worker-runner.ts";
 import { withTenantTransaction } from "../../src/store/db.ts";
 import { migrate } from "../../src/store/migrate.ts";
@@ -379,24 +385,27 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       );
       expect(suppressions.rows).toEqual([{ emailHmac: targetHmac, erasureLocked: true }]);
 
-      // Durable redaction job completed and scrubbed of PII/HMACs/IDs.
+      // Durable redaction job completed and scrubbed of ALL PII (including raw customer_id).
       const jobs = await withTenantTransaction(appPool, tenantId!, (db) =>
         db.query<{
           completed: boolean;
+          customerId: string | null;
           emailsEnc: string | null;
           emailHmacs: unknown;
           orderIds: string[];
           reviewIds: string[];
         }>(
-          `select completed_at is not null as completed, emails_enc as "emailsEnc",
-             email_hmacs as "emailHmacs", order_ids as "orderIds", review_ids as "reviewIds"
-           from customer_redaction_job where tenant_id = $1 and customer_id = $2`,
-          [tenantId, "81001"],
+          `select completed_at is not null as completed, customer_id as "customerId",
+             emails_enc as "emailsEnc", email_hmacs as "emailHmacs",
+             order_ids as "orderIds", review_ids as "reviewIds"
+           from customer_redaction_job where tenant_id = $1`,
+          [tenantId],
         ),
       );
       expect(jobs.rows).toEqual([
         {
           completed: true,
+          customerId: null,
           emailsEnc: null,
           emailHmacs: [],
           orderIds: [],
@@ -560,14 +569,166 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
       ]);
 
       const closedJob = await withTenantTransaction(appPool, tenantId!, (db) =>
-        db.query<{ completed: boolean; emailsEnc: string | null; emailHmacs: unknown }>(
-          `select completed_at is not null as completed, emails_enc as "emailsEnc",
-             email_hmacs as "emailHmacs"
-           from customer_redaction_job where tenant_id = $1 and customer_id = $2`,
-          [tenantId, "83003"],
+        db.query<{
+          completed: boolean;
+          customerId: string | null;
+          emailsEnc: string | null;
+          emailHmacs: unknown;
+        }>(
+          `select completed_at is not null as completed, customer_id as "customerId",
+             emails_enc as "emailsEnc", email_hmacs as "emailHmacs"
+           from customer_redaction_job where tenant_id = $1`,
+          [tenantId],
         ),
       );
-      expect(closedJob.rows).toEqual([{ completed: true, emailsEnc: null, emailHmacs: [] }]);
+      expect(closedJob.rows).toEqual([
+        { completed: true, customerId: null, emailsEnc: null, emailHmacs: [] },
+      ]);
+    });
+
+    it("W1B-P1-03: CAS completion detects concurrent scope enlargement by another worker, erases scope B, and clears customer_id", async () => {
+      const { id: tenantId } = await w.tenant("w1b-p1-03-overlap.myshopify.com");
+      const core = createReviewCore({ pool: w.pool, clock: w.clock, keyring });
+      const mail = new CaptureMailProvider();
+      const requests = createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core,
+        mailProvider: mail,
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      const cro = createCheckoutCroService({
+        pool: w.pool,
+        clock: w.clock,
+        core,
+        tenantSecret: () => "cro-hardening-secret-32-bytes!!",
+      });
+      const sampling = createSamplingService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core,
+        sender: requests.sender,
+        appBaseUrl: BASE_URL,
+        senderHmacSecret: SENDER_SECRET,
+      });
+
+      const customerId = "84004";
+      const emailA = "scope-a@example.com";
+      const emailB = "scope-b@example.com";
+      const controlEmail = "scope-control@example.com";
+
+      // Seed order A (initially visible to Worker A) and sampling rows for A, B, and control.
+      await requests.recordOrderCreated(tenantId, {
+        orderId: "ord-scope-a",
+        customerId,
+        email: emailA,
+        displayName: "Buyer A",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-a", productId: "prod-r1", title: "Mug", imageUrl: null }],
+      });
+
+      const draft = await sampling.createCampaign(tenantId, {
+        name: "Overlap Campaign",
+        productIds: ["prod-r1"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const campaign = await sampling.transition(tenantId, draft.id, "activate");
+      await sampling.enrollRecipients(tenantId, campaign.id, [
+        { email: emailA, productId: "prod-r1" },
+        { email: emailB, productId: "prod-r1" },
+        { email: controlEmail, productId: "prod-r1" },
+      ]);
+
+      // Worker A starts with scope A (revision 1). Right before Worker A erases sampling A,
+      // order B arrives, Worker B merges scope B into the same open job (revision -> 2), scrubs
+      // BOTH orders A and B, and crashes BEFORE erasing sampling B.
+      let workerBTriggered = false;
+      const workerASampling: Pick<SamplingService, "eraseForEmails"> = {
+        async eraseForEmails(tid, emails, extraEmailHmacs) {
+          if (!workerBTriggered) {
+            workerBTriggered = true;
+            await requests.recordOrderCreated(tenantId, {
+              orderId: "ord-scope-b",
+              customerId,
+              email: emailB,
+              displayName: "Buyer B",
+              hasMarketingConsent: true,
+              isTestOrder: false,
+              items: [{ lineItemId: "li-b", productId: "prod-r1", title: "Mug", imageUrl: null }],
+            });
+            const crashingSampling: Pick<SamplingService, "eraseForEmails"> = {
+              async eraseForEmails() {
+                throw new Error("worker B crashed after scrubbing sources A and B");
+              },
+            };
+            await expect(
+              executeCustomerRedaction(
+                { pool: w.pool, clock: w.clock, core, requests, cro, sampling: crashingSampling },
+                {
+                  tenantId,
+                  customerId,
+                  email: null,
+                  ordersToRedact: ["ord-scope-a", "ord-scope-b"],
+                },
+              ),
+            ).rejects.toThrow("worker B crashed after scrubbing sources A and B");
+          }
+          return sampling.eraseForEmails(tid, emails, extraEmailHmacs);
+        },
+      };
+
+      // Worker A's first pass completes scope A, hits CAS revision mismatch on completion,
+      // reloads scope A∪B from the open job, erases sampling B, and only then completes & scrubs!
+      await executeCustomerRedaction(
+        { pool: w.pool, clock: w.clock, core, requests, cro, sampling: workerASampling },
+        { tenantId, customerId, email: null, ordersToRedact: ["ord-scope-a"] },
+      );
+
+      expect(workerBTriggered).toBe(true);
+
+      // Both scope A and scope B sampling rows are gone; only unrelated control survives!
+      const remainingHmacs = await withTenantTransaction(w.pool, tenantId, (db) =>
+        db.query<{ hmac: string }>(
+          "select email_hmac as hmac from sampling_recipient where tenant_id = $1",
+          [tenantId],
+        ),
+      );
+      expect(remainingHmacs.rows.map((r) => r.hmac)).toEqual([
+        emailHmac(keyring, tenantId, controlEmail).hmac,
+      ]);
+
+      // Completed job retains zero PII, including customer_id = null.
+      const jobRows = await withTenantTransaction(w.pool, tenantId, (db) =>
+        db.query<{
+          completed: boolean;
+          customerId: string | null;
+          emailsEnc: string | null;
+          emailHmacs: unknown;
+          orderIds: string[];
+          reviewIds: string[];
+        }>(
+          `select completed_at is not null as completed, customer_id as "customerId",
+             emails_enc as "emailsEnc", email_hmacs as "emailHmacs",
+             order_ids as "orderIds", review_ids as "reviewIds"
+           from customer_redaction_job where tenant_id = $1`,
+          [tenantId],
+        ),
+      );
+      expect(jobRows.rows).toEqual([
+        {
+          completed: true,
+          customerId: null,
+          emailsEnc: null,
+          emailHmacs: [],
+          orderIds: [],
+          reviewIds: [],
+        },
+      ]);
     });
   });
 
@@ -738,6 +899,232 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         [ctx.tenantId, ctx.recipientIdsByEmail.get(erasedEmail)!],
       );
       expect(rows[0]!.n).toBe(0);
+    });
+
+    it.each(["opt_out", "cancel_campaign", "erase_customer"] as const)(
+      "W1B-P1-04: delivers zero invites when %s commits during async sender-adapter lookup",
+      async (mutation) => {
+        const { id: tenantId } = await w.tenant();
+        await enableSamplingMailPolicy(w, tenantId);
+        const { keyring, counter } = countingSamplingKeyring();
+        const mail = new CaptureMailProvider();
+        const requests = createRequestService({
+          pool: w.pool,
+          clock: w.clock,
+          keyring,
+          core: w.core,
+          mailProvider: mail,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+
+        let campaignId = "";
+        let recipientId = "";
+        let sampling!: SamplingService;
+        let mutated = false;
+
+        sampling = createSamplingService({
+          pool: w.pool,
+          clock: w.clock,
+          keyring,
+          core: w.core,
+          sender: requests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+          checkSenderAdapter: async () => {
+            if (!mutated) {
+              mutated = true;
+              if (mutation === "opt_out") {
+                await sampling.optOut(tenantId, campaignId, recipientId);
+              } else if (mutation === "cancel_campaign") {
+                await sampling.transition(tenantId, campaignId, "cancel");
+              } else {
+                await sampling.eraseForEmails(tenantId, ["adapter-race@example.com"]);
+              }
+            }
+            return true;
+          },
+        });
+
+        const draft = await sampling.createCampaign(tenantId, {
+          name: `Adapter Race ${mutation}`,
+          productIds: ["prod-s"],
+          disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+          inviteDelayDays: 1,
+        });
+        const active = await sampling.transition(tenantId, draft.id, "activate");
+        campaignId = active.id;
+        await sampling.enrollRecipients(tenantId, campaignId, [
+          { email: "adapter-race@example.com", productId: "prod-s" },
+        ]);
+        const [row] = await sampling.listRecipients(tenantId, campaignId);
+        recipientId = row!.id;
+        await sampling.markShipped(tenantId, campaignId, [recipientId]);
+        w.clock.advance(2 * DAY);
+        counter.samplingPiiKeys = 0;
+
+        const summary = await sampling.dispatchDueInvites(tenantId, 10);
+        expect(mutated).toBe(true);
+        expect(summary).toMatchObject({ claimed: 1, invited: 0, failed: 0 });
+        expect(mail.sent).toHaveLength(0);
+        // Because checkSenderAdapter ran BEFORE the authorization/decryption boundary, zero PII was decrypted.
+        expect(counter.samplingPiiKeys).toBe(0);
+      },
+    );
+
+    it.each(["opt_out", "cancel_campaign", "erase_customer"] as const)(
+      "W1B-P1-04: pre-transport samplingDispatch lock fence blocks %s committed after validation and before sendRaw",
+      async (mutation) => {
+        const { id: tenantId } = await w.tenant();
+        await enableSamplingMailPolicy(w, tenantId);
+        const { keyring } = countingSamplingKeyring();
+        const mail = new CaptureMailProvider();
+        const baseStore = createPgSendIdempotencyStore(w.pool, w.clock);
+
+        let campaignId = "";
+        let recipientId = "";
+        let sampling!: SamplingService;
+        let mutated = false;
+
+        // Pause inside idempotencyStore.markDispatchStarted — AFTER sendInvite's pre-decryption
+        // transaction committed and IMMEDIATELY BEFORE provider.sendRaw is called!
+        const pausingStore: SendIdempotencyStore = {
+          runOnce(key, run) {
+            return baseStore.runOnce(key, (ctx) =>
+              run({
+                ...ctx,
+                async markDispatchStarted(params) {
+                  await ctx.markDispatchStarted(params);
+                  if (!mutated) {
+                    mutated = true;
+                    if (mutation === "opt_out") {
+                      await sampling.optOut(tenantId, campaignId, recipientId);
+                    } else if (mutation === "cancel_campaign") {
+                      await sampling.transition(tenantId, campaignId, "cancel");
+                    } else {
+                      await sampling.eraseForEmails(tenantId, ["transport-race@example.com"]);
+                    }
+                  }
+                },
+              }),
+            );
+          },
+        };
+
+        const requests = createRequestService({
+          pool: w.pool,
+          clock: w.clock,
+          keyring,
+          core: w.core,
+          mailProvider: mail,
+          idempotencyStore: pausingStore,
+          senderHmacSecret: SENDER_SECRET,
+          appBaseUrl: BASE_URL,
+        });
+        sampling = createSamplingService({
+          pool: w.pool,
+          clock: w.clock,
+          keyring,
+          core: w.core,
+          sender: requests.sender,
+          appBaseUrl: BASE_URL,
+          senderHmacSecret: SENDER_SECRET,
+        });
+
+        const draft = await sampling.createCampaign(tenantId, {
+          name: `Transport Race ${mutation}`,
+          productIds: ["prod-s"],
+          disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+          inviteDelayDays: 1,
+        });
+        const active = await sampling.transition(tenantId, draft.id, "activate");
+        campaignId = active.id;
+        await sampling.enrollRecipients(tenantId, campaignId, [
+          { email: "transport-race@example.com", productId: "prod-s" },
+        ]);
+        const [row] = await sampling.listRecipients(tenantId, campaignId);
+        recipientId = row!.id;
+        await sampling.markShipped(tenantId, campaignId, [recipientId]);
+        w.clock.advance(2 * DAY);
+
+        const summary = await sampling.dispatchDueInvites(tenantId, 10);
+        expect(mutated).toBe(true);
+        expect(summary).toMatchObject({ claimed: 1, invited: 0, failed: 0 });
+        expect(mail.sent).toHaveLength(0);
+
+        // Recipient is NOT marked invited, and no stale dispatching row lingers in mail_send_idempotency.
+        const { rows: idempRows } = await w.pool.query<{ n: number }>(
+          "select count(*)::int as n from mail_send_idempotency where tenant_id = $1",
+          [tenantId],
+        );
+        expect(idempRows[0]!.n).toBe(0);
+        if (mutation !== "erase_customer") {
+          const { rows: recRows } = await w.pool.query<{
+            status: string;
+            invitedAt: Date | null;
+          }>(
+            `select status, invited_at as "invitedAt"
+             from sampling_recipient where tenant_id = $1 and id = $2`,
+            [tenantId, recipientId],
+          );
+          expect(recRows[0]?.status).not.toBe("invited");
+          expect(recRows[0]?.invitedAt).toBeNull();
+        }
+      },
+    );
+
+    it("W1B-P1-04: composeReviewsApp wires sampling through the pre-validation adapter check without guardedReplySender gap", async () => {
+      const mail = new CaptureMailProvider();
+      const config = parseRuntimeConfig({
+        DATABASE_URL: "postgresql://localhost/reviews",
+        APP_BASE_URL: BASE_URL,
+        KEYRING_JSON: JSON.stringify({
+          k1: Buffer.from(new Uint8Array(32).fill(7)).toString("base64"),
+        }),
+        KEYRING_PRIMARY_KEY_ID: "k1",
+        CHECKOUT_SIGNING_SECRET: randomSecret(),
+        SENDER_HMAC_SECRET: SENDER_SECRET,
+      });
+      const composed = composeReviewsApp(w.pool, config, w.clock, { mailProvider: mail });
+      const { id: tenantId } = await w.tenant("w1b-runtime-sampling.myshopify.com");
+
+      // Configure tenant with senderAdapter = 'resend' while deployment runs 'capture' provider:
+      // sampling must defer cleanly without sending!
+      const mismatchProposal = {
+        schemaVersion: REVIEWS_PROFILE_SCHEMA_VERSION,
+        requestPolicy: {
+          enabled: true,
+          consentMode: "subscribed_only",
+          senderName: "Runtime Store",
+          senderDomain: "mail.runtime-store.example.com",
+          postalAddress: "100 Main St, Austin, TX 78701",
+          senderAdapter: "resend",
+        },
+      } as const;
+      await composed.core.applyProfile(
+        tenantId,
+        mismatchProposal,
+        await composed.core.planProfile(tenantId, mismatchProposal),
+        lead,
+      );
+
+      const draft = await composed.sampling.createCampaign(tenantId, {
+        name: "Runtime Adapter Check",
+        productIds: ["prod-s"],
+        disclosureText: FREE_PRODUCT_DISCLOSURE_TEXT,
+        inviteDelayDays: 1,
+      });
+      const active = await composed.sampling.transition(tenantId, draft.id, "activate");
+      await composed.sampling.enrollRecipients(tenantId, active.id, [
+        { email: "runtime-buyer@example.com", productId: "prod-s" },
+      ]);
+      const [row] = await composed.sampling.listRecipients(tenantId, active.id);
+      await composed.sampling.markShipped(tenantId, active.id, [row!.id]);
+      w.clock.advance(2 * DAY);
+
+      const deferred = await composed.sampling.dispatchDueInvites(tenantId, 10);
+      expect(deferred).toMatchObject({ claimed: 1, invited: 0, failed: 0 });
+      expect(mail.sent).toHaveLength(0);
     });
   });
 
@@ -950,6 +1337,131 @@ describe("Astra 6.3 hardening regressions (R1, R2, R3, R5, 0045 RLS)", () => {
         detail: { reason: "tenant_inactive" },
       });
       expect(stored).toEqual([]);
+    });
+
+    it("W1B-P2-06: import-pictures refuses to attach a review_media row after its expired upload intent was reconciled into deletion", async () => {
+      const { id: tenantId } = await w.tenant("w1b-p2-06-import.myshopify.com");
+      const storage = createInMemoryMediaStorage();
+      const coreWithDelete = createReviewCore({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        deleteMediaBlob: storage.deleteMediaBlob,
+      });
+      const csv = [
+        "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,picture_urls,curated",
+        'Great,Loved it,5,2026-12-01 10:00:00 UTC,Ada,ada@example.com,p1,"https://pictures.example.com/9.jpg",ok',
+      ].join("\n");
+
+      await createImportService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: coreWithDelete,
+        resolveProductId: ({ productId }) => productId,
+      }).importJudgemeCsv(tenantId, csv);
+
+      let uploadedKey = "";
+      const pictures = createImportPictures({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        resolveProductId: ({ productId }) => productId,
+        media: createRemoteMediaImporter({
+          putMediaBlob: async (input) => {
+            uploadedKey = input.storageKey;
+            await storage.putMediaBlob(input);
+            // Simulate a slow upload whose intent expires and gets reconciled + deleted BEFORE attach!
+            w.clock.advance(MEDIA_UPLOAD_INTENT_LEASE_MS + 1000);
+            expect(await coreWithDelete.drainPendingMediaDeletions(tenantId)).toBe(1);
+          },
+          resolveHostIps: async () => ["93.184.216.34"],
+          fetchImpl: async () => new Response(minimalJpeg(18)),
+        }),
+        deleteMediaBlob: storage.deleteMediaBlob,
+      });
+
+      const report = await pictures.copyPictures(tenantId, {
+        source: "judgeme_csv",
+        payload: csv,
+        from: 0,
+      });
+      expect(report).toEqual({ next: null, added: 0, refused: 0, failed: 1 });
+      expect(await storage.getMediaBlob(uploadedKey)).toBeNull();
+
+      const { rows } = await w.pool.query<{ n: number }>(
+        "select count(*)::int as n from review_media where tenant_id = $1",
+        [tenantId],
+      );
+      expect(rows[0]!.n).toBe(0);
+    });
+
+    it("W1B-P2-06: collection uploadMediaByToken aborts attachment after its expired upload intent was reconciled into deletion", async () => {
+      const { id: tenantId } = await w.tenant("w1b-p2-06-collection.myshopify.com");
+      const storage = createInMemoryMediaStorage();
+      const coreWithDelete = createReviewCore({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        deleteMediaBlob: storage.deleteMediaBlob,
+      });
+      const requests = createRequestService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: coreWithDelete,
+        mailProvider: new CaptureMailProvider(),
+        senderHmacSecret: SENDER_SECRET,
+        appBaseUrl: BASE_URL,
+      });
+      await requests.recordOrderCreated(tenantId, {
+        orderId: "ord-p2-06",
+        customerId: "cust-p2-06",
+        email: "p2-06@example.com",
+        displayName: "Pat",
+        hasMarketingConsent: true,
+        isTestOrder: false,
+        items: [{ lineItemId: "li-1", productId: "prod-1", title: "Mug", imageUrl: null }],
+      });
+      let uploadedKey = "";
+      const collection = createCollectionService({
+        pool: w.pool,
+        clock: w.clock,
+        keyring,
+        core: coreWithDelete,
+        putMediaBlob: async (input) => {
+          uploadedKey = input.storageKey;
+          await storage.putMediaBlob(input);
+          // Intent expires and worker reconciles + deletes the blob before commit runs!
+          w.clock.advance(MEDIA_UPLOAD_INTENT_LEASE_MS + 1000);
+          expect(await coreWithDelete.drainPendingMediaDeletions(tenantId)).toBe(1);
+        },
+        deleteMediaBlob: storage.deleteMediaBlob,
+      });
+      const link = mintCollectionLinkToken(
+        keyring,
+        { tenantId, requestId: randomUUID(), orderId: "ord-p2-06" },
+        Math.floor(w.clock.now().getTime() / 1000),
+      );
+      const { reviewId } = await collection.submitByToken(link, {
+        productId: "prod-1",
+        rating: 5,
+        body: "Great product!",
+      });
+
+      await expect(
+        collection.uploadMediaByToken(link, reviewId, minimalJpeg(16)),
+      ).rejects.toMatchObject({
+        code: "illegal_transition",
+        detail: { reason: "upload_intent_expired" },
+      });
+      expect(await storage.getMediaBlob(uploadedKey)).toBeNull();
+
+      const { rows } = await w.pool.query<{ n: number }>(
+        "select count(*)::int as n from review_media where tenant_id = $1",
+        [tenantId],
+      );
+      expect(rows[0]!.n).toBe(0);
     });
   });
 

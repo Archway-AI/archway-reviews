@@ -1468,17 +1468,29 @@ export function composeReviewsApp(
     : undefined;
   const transactionalContextHeaders =
     !shadowMode && acceptsArchwayContext(transactionalMailProvider ?? effectiveMailProvider);
-  // The invite goes through the request service's sender, so shadow mode sends it to the sink.
-  // The tenant's senderAdapter gates it, so a capture tenant never reaches a live provider.
+  // The invite goes through the request service's fenced sampling sender, so shadow mode sends it
+  // to the sink and the tenant's senderAdapter is checked BOTH before decryption (async prerequisite)
+  // AND atomically inside the pre-transport `samplingDispatch` lock fence.
+  const requiredSamplingAdapter =
+    effectiveMailProvider && !bypassSenderAdapterCheck
+      ? (expectedSenderAdapter ?? effectiveMailProvider.provider)
+      : undefined;
   const sampling = createSamplingService({
     pool,
     clock,
     keyring,
     core,
-    sender: guardedReplySender ?? requests.sender,
+    sender: requests.sender,
     appBaseUrl,
     senderHmacSecret,
     contextHeaders: transactionalContextHeaders,
+    ...(requiredSamplingAdapter
+      ? {
+          expectedSenderAdapter: requiredSamplingAdapter,
+          checkSenderAdapter: async (tenantId: string) =>
+            (await resolveTenantSenderAdapter(pool, tenantId)) === requiredSamplingAdapter,
+        }
+      : {}),
   });
   const limitAiGeneration = keyedRateLimiterAll(
     [

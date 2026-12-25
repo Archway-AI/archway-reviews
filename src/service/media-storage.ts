@@ -65,16 +65,31 @@ export async function reserveMediaUploadIntent(
   });
 }
 
-/** Clears an upload intent inside the transaction that commits its `review_media` row. */
+/**
+ * Clears an upload intent inside the transaction that commits its `review_media` row (or during
+ * blob discard). Returns `true` iff a matching intent row was actually deleted.
+ *
+ * When `now` is provided (attachment path), only an unexpired intent (`expires_at > now`) can be
+ * claimed: returning `false` means the intent expired or was already reconciled into
+ * `media_deletion_outbox`, so the caller must NOT attach a `review_media` row to that storage key.
+ */
 export async function clearMediaUploadIntentInTx(
   db: Pick<Db, "query">,
   tenantId: string,
   storageKey: string,
-): Promise<void> {
-  await db.query(`delete from media_upload_intent where tenant_id = $1 and storage_key = $2`, [
-    tenantId,
-    storageKey,
-  ]);
+  now?: Date,
+): Promise<boolean> {
+  const { rowCount } = now
+    ? await db.query(
+        `delete from media_upload_intent
+         where tenant_id = $1 and storage_key = $2 and expires_at > $3`,
+        [tenantId, storageKey, now],
+      )
+    : await db.query(`delete from media_upload_intent where tenant_id = $1 and storage_key = $2`, [
+        tenantId,
+        storageKey,
+      ]);
+  return (rowCount ?? 0) > 0;
 }
 
 /**

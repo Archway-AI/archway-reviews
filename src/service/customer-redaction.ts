@@ -105,125 +105,159 @@ export async function executeCustomerRedaction(
   });
 
   const jobId = persisted?.jobId ?? null;
-  const emails = new Set(persisted ? persisted.emails : initialEmails);
-  const emailHmacs = persisted ? persisted.emailHmacs : preScrubHmacs;
-  const emailHmacStrings = emailHmacs.map((entry) => entry.hmac);
-  const orderIds = persisted ? [...persisted.orderIds] : preScrubOrders;
-  const knownReviewIds = new Set<string>(persisted ? persisted.reviewIds : preScrubReviews);
+  let expectedRevision = persisted?.revision;
+  let emails = new Set(persisted ? persisted.emails : initialEmails);
+  let emailHmacs = persisted ? persisted.emailHmacs : preScrubHmacs;
+  let orderIds = persisted ? [...persisted.orderIds] : preScrubOrders;
+  let knownReviewIds = new Set<string>(persisted ? persisted.reviewIds : preScrubReviews);
 
-  let deletedCro = false;
-  const scrubOrderRecords = async (
-    db: Db,
-    redactedOrderIds: readonly string[],
-    reviewIds: readonly string[] = [],
-  ) => {
-    // Tenant row before the delivery rows; `eraseReviewAttribution` locks it too.
-    await lockTenantState(db, tenantId);
-    await scrubDeliveriesForErasure(
-      db,
-      tenantId,
-      { reviewIds, customerId, orderIds: redactedOrderIds },
-      deps.clock.now(),
-    );
-    if (redactedOrderIds.length === 0) return;
-    await eraseReviewAttribution(db, tenantId, redactedOrderIds, deps.clock.now());
-    const delAttr = await db.query<{ cartToken: string | null }>(
-      `delete from checkout_cro_order_attribution
-       where tenant_id = $1 and order_id = any($2::text[])
-       returning cart_token as "cartToken"`,
-      [tenantId, [...redactedOrderIds]],
-    );
-    const cartTokens = [
-      ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
-    ];
-    if (cartTokens.length > 0) {
-      await db.query(
-        `delete from checkout_cro_exposure
-         where tenant_id = $1 and cart_token = any($2::text[])`,
-        [tenantId, cartTokens],
+  const totalErasedReviewIds = new Set<string>();
+  const MAX_JOB_PASSES = 8;
+
+  for (let pass = 0; pass < MAX_JOB_PASSES; pass++) {
+    const emailHmacStrings = emailHmacs.map((entry) => entry.hmac);
+    let deletedCro = false;
+    const scrubOrderRecords = async (
+      db: Db,
+      redactedOrderIds: readonly string[],
+      reviewIds: readonly string[] = [],
+    ) => {
+      // Tenant row before the delivery rows; `eraseReviewAttribution` locks it too.
+      await lockTenantState(db, tenantId);
+      await scrubDeliveriesForErasure(
+        db,
+        tenantId,
+        { reviewIds, customerId, orderIds: redactedOrderIds },
+        deps.clock.now(),
       );
-    }
-    deletedCro ||= (delAttr.rowCount ?? 0) > 0;
-  };
-
-  const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
-    tenantId,
-    customerId,
-    [...emails],
-    orderIds,
-    { onOrdersScrubbed: scrubOrderRecords, emailHmacs },
-  );
-  const redactedOrderIds = [
-    ...new Set([
-      ...orderIds,
-      ...scrubbedOrderIds,
-      ...(await deps.core.redactionOrderIds(tenantId, customerId, [...emails], emailHmacStrings)),
-    ]),
-  ];
-
-  const erasedReviewIds = new Set<string>();
-  for (const id of await deps.core.eraseReviewsForCustomer(tenantId, customerId)) {
-    erasedReviewIds.add(id);
-  }
-  await deps.qaAndAi?.eraseQaForCustomer(tenantId, customerId);
-  for (const addr of emails) {
-    for (const id of await deps.core.eraseReviewsForEmail(tenantId, addr)) {
-      erasedReviewIds.add(id);
-    }
-    await deps.qaAndAi?.eraseQaForEmail(tenantId, addr);
-  }
-  if (emailHmacStrings.length > 0) {
-    for (const id of (await deps.core.eraseReviewsForEmailHmacs?.(tenantId, emailHmacStrings)) ??
-      []) {
-      erasedReviewIds.add(id);
-    }
-    await deps.qaAndAi?.eraseQaForEmailHmacs?.(tenantId, emailHmacStrings);
-  }
-  for (const id of await deps.core.eraseReviewsForOrders(tenantId, redactedOrderIds)) {
-    erasedReviewIds.add(id);
-  }
-  for (const id of knownReviewIds) {
-    if (erasedReviewIds.has(id)) continue;
-    try {
-      await deps.core.eraseReview(tenantId, id);
-      erasedReviewIds.add(id);
-    } catch (error) {
-      if (
-        error instanceof ReviewError &&
-        (error.code === "not_found" || error.code === "illegal_transition")
-      ) {
-        continue;
+      if (redactedOrderIds.length === 0) return;
+      await eraseReviewAttribution(db, tenantId, redactedOrderIds, deps.clock.now());
+      const delAttr = await db.query<{ cartToken: string | null }>(
+        `delete from checkout_cro_order_attribution
+         where tenant_id = $1 and order_id = any($2::text[])
+         returning cart_token as "cartToken"`,
+        [tenantId, [...redactedOrderIds]],
+      );
+      const cartTokens = [
+        ...new Set(delAttr.rows.map((r) => r.cartToken).filter((t): t is string => Boolean(t))),
+      ];
+      if (cartTokens.length > 0) {
+        await db.query(
+          `delete from checkout_cro_exposure
+           where tenant_id = $1 and cart_token = any($2::text[])`,
+          [tenantId, cartTokens],
+        );
       }
-      throw error;
+      deletedCro ||= (delAttr.rowCount ?? 0) > 0;
+    };
+
+    const { scrubbedOrderIds } = await deps.requests.handleCustomerRedact(
+      tenantId,
+      customerId,
+      [...emails],
+      orderIds,
+      { onOrdersScrubbed: scrubOrderRecords, emailHmacs },
+    );
+    const redactedOrderIds = [
+      ...new Set([
+        ...orderIds,
+        ...scrubbedOrderIds,
+        ...(await deps.core.redactionOrderIds(tenantId, customerId, [...emails], emailHmacStrings)),
+      ]),
+    ];
+
+    const erasedReviewIds = new Set<string>();
+    for (const id of await deps.core.eraseReviewsForCustomer(tenantId, customerId)) {
+      erasedReviewIds.add(id);
     }
+    await deps.qaAndAi?.eraseQaForCustomer(tenantId, customerId);
+    for (const addr of emails) {
+      for (const id of await deps.core.eraseReviewsForEmail(tenantId, addr)) {
+        erasedReviewIds.add(id);
+      }
+      await deps.qaAndAi?.eraseQaForEmail(tenantId, addr);
+    }
+    if (emailHmacStrings.length > 0) {
+      for (const id of (await deps.core.eraseReviewsForEmailHmacs?.(tenantId, emailHmacStrings)) ??
+        []) {
+        erasedReviewIds.add(id);
+      }
+      await deps.qaAndAi?.eraseQaForEmailHmacs?.(tenantId, emailHmacStrings);
+    }
+    for (const id of await deps.core.eraseReviewsForOrders(tenantId, redactedOrderIds)) {
+      erasedReviewIds.add(id);
+    }
+    for (const id of knownReviewIds) {
+      if (erasedReviewIds.has(id)) continue;
+      try {
+        await deps.core.eraseReview(tenantId, id);
+        erasedReviewIds.add(id);
+      } catch (error) {
+        if (
+          error instanceof ReviewError &&
+          (error.code === "not_found" || error.code === "illegal_transition")
+        ) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    for (const id of erasedReviewIds) totalErasedReviewIds.add(id);
+
+    const allReviewIds = [...new Set([...knownReviewIds, ...erasedReviewIds])];
+    if (jobId) {
+      const updated = await deps.requests.updateCustomerRedactionJob?.(
+        tenantId,
+        jobId,
+        {
+          orderIds: redactedOrderIds,
+          reviewIds: allReviewIds,
+        },
+        expectedRevision,
+      );
+      // Only adopt the updated revision when no concurrent worker enlarged the job between
+      // snapshot and update; otherwise keep `expectedRevision` stale so completion CAS detects the
+      // concurrent scope enlargement and forces another pass over the full merged scope.
+      if (updated?.matchedExpectedRevision) {
+        expectedRevision = updated.revision;
+      }
+    }
+
+    await deps.sampling?.eraseForEmails(tenantId, [...emails], emailHmacStrings);
+    for (const reviewId of allReviewIds) {
+      await deps.incentives?.eraseForReview(tenantId, reviewId);
+      await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
+    }
+    if (allReviewIds.length > 0) {
+      await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
+    }
+    await withTenantTransaction(deps.pool, tenantId, (db) =>
+      scrubOrderRecords(db, redactedOrderIds, allReviewIds),
+    );
+    if (deletedCro) {
+      await deps.cro.refreshDailyRollups(tenantId);
+    }
+    await deps.core.finalizePendingErasures(tenantId);
+
+    if (!jobId) {
+      return { erasedReviews: totalErasedReviewIds.size };
+    }
+    const completion = await deps.requests.completeCustomerRedactionJob?.(
+      tenantId,
+      jobId,
+      expectedRevision,
+    );
+    if (!completion || completion.completed) {
+      return { erasedReviews: totalErasedReviewIds.size };
+    }
+    // Another invocation concurrently enlarged the shared open job: loop over the full merged
+    // scope at its new revision until CAS completion succeeds.
+    expectedRevision = completion.openJob.revision;
+    emails = new Set(completion.openJob.emails);
+    emailHmacs = completion.openJob.emailHmacs;
+    orderIds = [...completion.openJob.orderIds];
+    knownReviewIds = new Set(completion.openJob.reviewIds);
   }
 
-  const allReviewIds = [...new Set([...knownReviewIds, ...erasedReviewIds])];
-  if (jobId) {
-    await deps.requests.updateCustomerRedactionJob?.(tenantId, jobId, {
-      orderIds: redactedOrderIds,
-      reviewIds: allReviewIds,
-    });
-  }
-
-  await deps.sampling?.eraseForEmails(tenantId, [...emails], emailHmacStrings);
-  for (const reviewId of allReviewIds) {
-    await deps.incentives?.eraseForReview(tenantId, reviewId);
-    await deps.videoProcessing?.eraseVideoAssetsForReview(tenantId, reviewId);
-  }
-  if (allReviewIds.length > 0) {
-    await deps.videoProcessing?.drainPendingVideoCleanups(tenantId).catch(() => {});
-  }
-  await withTenantTransaction(deps.pool, tenantId, (db) =>
-    scrubOrderRecords(db, redactedOrderIds, allReviewIds),
-  );
-  if (deletedCro) {
-    await deps.cro.refreshDailyRollups(tenantId);
-  }
-  await deps.core.finalizePendingErasures(tenantId);
-
-  if (jobId) {
-    await deps.requests.completeCustomerRedactionJob?.(tenantId, jobId);
-  }
-  return { erasedReviews: erasedReviewIds.size };
+  throw new Error("customer_redaction_job_contended");
 }
