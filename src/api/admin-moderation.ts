@@ -178,9 +178,20 @@ const STATUS_BY_CODE: Partial<Record<ReviewErrorCode, number>> = {
   rate_limited: 429,
 };
 
-/** `ReviewError` → `{ error: code, detail? }` with 400/402/403/404/409/422/429; anything else is a 500. */
+/** Postgres gave up waiting for a row that another change holds, such as a running import. */
+const LOCK_NOT_AVAILABLE = "55P03";
+
+/**
+ * `ReviewError` → `{ error: code, detail? }` with 400/402/403/404/409/422/429. A lock that did not
+ * free up in time → 503 `busy`: nothing was saved, and the same request may be sent again. Anything
+ * else is a 500.
+ */
 export function reviewErrorResponse(error: unknown): Response {
-  if (!(error instanceof ReviewError)) return jsonResponse(500, { error: "internal_error" });
+  if (!(error instanceof ReviewError)) {
+    return (error as { code?: unknown } | null)?.code === LOCK_NOT_AVAILABLE
+      ? jsonResponse(503, { error: "busy" })
+      : jsonResponse(500, { error: "internal_error" });
+  }
   const status = STATUS_BY_CODE[error.code] ?? 400;
   return jsonResponse(
     status,
