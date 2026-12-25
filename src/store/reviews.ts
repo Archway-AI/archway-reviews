@@ -1,6 +1,6 @@
 import type { ReviewContent } from "../domain/content.ts";
 import type { FeedState } from "../domain/feed.ts";
-import type { PublicationState } from "../domain/publication.ts";
+import type { HeldBackAs, PublicationState } from "../domain/publication.ts";
 import type { FlagCheck, FlagStatus, ScreeningState } from "../domain/screening.ts";
 import type { FlagView } from "../domain/views.ts";
 import type { Db } from "./db.ts";
@@ -93,6 +93,21 @@ export async function lockReview(
     [tenantId, reviewId],
   );
   return rows[0];
+}
+
+/** Marks a review that is not on the store, so that only a person's decision puts it there. */
+export async function holdBack(
+  db: Db,
+  tenantId: string,
+  reviewId: string,
+  as: HeldBackAs,
+): Promise<void> {
+  await db.query(
+    `update review set held_back_as = $3
+     where tenant_id = $1 and id = $2 and held_back_as is null
+       and state in ('pending', 'rejected', 'unpublished')`,
+    [tenantId, reviewId, as],
+  );
 }
 
 /** A rejected edit was decided, so the next edit starts without the old app's mark. */

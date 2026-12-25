@@ -6,6 +6,7 @@ import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
 import { DecidedTab } from "../src/studio/views/reviews/DecidedTab.tsx";
 import { QueueTab } from "../src/studio/views/reviews/QueueTab.tsx";
 import { byText, click, deferred, mount, selectValue, setValue, settle } from "./dom-harness.tsx";
+import { setupStatus } from "./setup-fixture.ts";
 
 const sample = createSampleReviewsAdminClient({ now: () => new Date("2026-12-01T12:00:00Z") });
 
@@ -60,8 +61,45 @@ describe("a review that the old app held back", () => {
       {},
     );
     expect(card(b.review.id).textContent).toContain("Rejected in the old app");
-    expect(card(b.review.id).textContent).toContain("stays off your store until you publish it");
+    expect(card(b.review.id).textContent).toContain(
+      "stays off your store until someone publishes it",
+    );
     expect(card(a.review.id).textContent).not.toContain("old app");
+  });
+});
+
+describe("a queue with more reviews than the API sends", () => {
+  it.each([
+    [200, 1250, "1,250 waiting", true],
+    [200, 200, "200 waiting", false],
+    [3, 1250, "3 waiting", false],
+  ])("with %i of %i says %s", async (sent, waiting, badge, more) => {
+    const [a] = await twoItems();
+    const items = Array.from({ length: sent }, (_, i) => ({
+      ...a,
+      review: { ...a.review, id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}` },
+    }));
+    const { view } = await mountQueue(items, {
+      getSetupStatus: async () =>
+        setupStatus({ counts: { ...setupStatus().counts, pendingModeration: waiting } }),
+    });
+    expect(view.container.textContent).toContain(badge);
+    const hint = "These are the first 200. The rest follow as you decide.";
+    expect(view.container.textContent?.includes(hint)).toBe(more);
+  });
+
+  it.each([
+    ["is loading", () => new Promise<never>(() => {})],
+    ["failed", () => Promise.reject(new Error("offline"))],
+  ])("does not call 200 the whole number while the count %s", async (_, getSetupStatus) => {
+    const [a] = await twoItems();
+    const items = Array.from({ length: 200 }, (_, i) => ({
+      ...a,
+      review: { ...a.review, id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}` },
+    }));
+    const { view } = await mountQueue(items, { getSetupStatus });
+    expect(view.container.textContent).toContain("200+ waiting");
+    expect(view.container.textContent).toContain("These are the first 200.");
   });
 });
 

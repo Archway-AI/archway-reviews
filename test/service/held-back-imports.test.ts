@@ -1,7 +1,7 @@
 // A review that the old app kept off its pages stays offline here until a person publishes it, and
 // a person's decision here outweighs what the old app says later.
 import { readFileSync } from "node:fs";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { CanonicalReviewRecord } from "../../src/domain/canonical-migration.ts";
 import { derivedKeyring } from "../../src/domain/keyring.ts";
 import { createCanonicalImportService } from "../../src/service/canonical-import.ts";
@@ -30,9 +30,9 @@ describe("a review that the old app held back", () => {
 
   /** Each call is a newer record of the same review. */
   let day = 0;
-  const source = (tenantId: string, overrides: Partial<CanonicalReviewRecord>) => {
+  const record = (overrides: Partial<CanonicalReviewRecord>): CanonicalReviewRecord => {
     const at = new Date(w.clock.now().getTime() + ++day * 1000).toISOString();
-    const record: CanonicalReviewRecord = {
+    return {
       contract_version: "archway.migration.v1",
       entity_type: "review",
       source_system: "okendo",
@@ -54,12 +54,17 @@ describe("a review that the old app held back", () => {
       payload_json: null,
       ...overrides,
     };
-    return createCanonicalImportService({
+  };
+  const send = (tenantId: string, records: readonly CanonicalReviewRecord[]) =>
+    createCanonicalImportService({
       pool: w.pool,
       clock: w.clock,
       keyring,
-    }).importCanonicalNdjson(tenantId, { ndjson: JSON.stringify(record) });
-  };
+    }).importCanonicalNdjson(tenantId, {
+      ndjson: records.map((r) => JSON.stringify(r)).join("\n"),
+    });
+  const source = (tenantId: string, overrides: Partial<CanonicalReviewRecord>) =>
+    send(tenantId, [record(overrides)]);
 
   const importer = () =>
     createImportService({
@@ -70,6 +75,25 @@ describe("a review that the old app held back", () => {
       resolveProductId: () => "101",
       verifyOrderMatch: async () => false,
     });
+
+  const file = (tenantId: string, status: string) =>
+    importer().importJudgemeCsv(
+      tenantId,
+      [
+        "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,curated",
+        `Leaks,${LEAKS},2,2024-03-05 10:00:00 UTC,Maya,maya@example.com,101,${status}`,
+      ].join("\n"),
+    );
+
+  /** The same review in Okendo's own file, under the ID that its records use. */
+  const okendoFile = (tenantId: string, status: string) =>
+    importer().importOkendoCsv(
+      tenantId,
+      [
+        "reviewId,productId,name,title,body,rating,dateCreated,status",
+        `rev_1,101,Maya,Leaks,${LEAKS},2,2024-03-05T10:00:00Z,${status}`,
+      ].join("\n"),
+    );
 
   /** What the store shows and what waits, for the one review of the tenant. */
   const review = async (tenantId: string) => {
@@ -100,17 +124,14 @@ describe("a review that the old app held back", () => {
 
   it.each([
     ["spam", "hidden"],
+    ["deleted", "hidden"],
+    ["removed", "hidden"],
     ["rejected", "rejected"],
+    ["declined", "rejected"],
     ["archived", "archived"],
   ])("from a file, marked %s, waits for a person and not for the deadline", async (status, as) => {
     const { id: tenantId } = await w.tenant();
-    await importer().importJudgemeCsv(
-      tenantId,
-      [
-        "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,curated",
-        `Leaks,${LEAKS},2,2024-03-05 10:00:00 UTC,Maya,maya@example.com,101,${status}`,
-      ].join("\n"),
-    );
+    await file(tenantId, status);
 
     expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
     const held = await review(tenantId);
@@ -151,6 +172,57 @@ describe("a review that the old app held back", () => {
       state: "pending",
       waiting: [{ heldBackAs: "rejected" }],
     });
+  });
+
+  it("waits for a person once a later file says that the old app rejected it", async () => {
+    const { id: tenantId } = await w.tenant();
+    await file(tenantId, "pending");
+    await file(tenantId, "rejected");
+
+    expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+    expect(await review(tenantId)).toMatchObject({ waiting: [{ heldBackAs: "rejected" }] });
+  });
+
+  it.each([
+    ["called spam", { status: "spam" }],
+    ["deleted", { is_deleted: true }],
+  ])("waits for a person when the old app %s it before the undo here", async (_, later) => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "pending" });
+    const { id } = await review(tenantId);
+    const rejected = await decide(tenantId, id, reject);
+    await source(tenantId, later);
+    await decide(tenantId, id, { action: "revert", decisionId: rejected.id });
+
+    expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+    expect(await review(tenantId)).toMatchObject({
+      state: "pending",
+      waiting: [{ heldBackAs: "hidden" }],
+    });
+  });
+
+  it("keeps waiting when a newer record does not give a status", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "spam" });
+    await source(tenantId, { status: null, body: RATTLES });
+
+    expect(await review(tenantId)).toMatchObject({
+      state: "pending",
+      waiting: [{ body: RATTLES, heldBackAs: "hidden" }],
+    });
+  });
+
+  it("cannot be published with its mark, which a release before the mark would do", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "spam" });
+
+    await expect(
+      w.pool.query(
+        `update review set state = 'published', published_revision = current_revision,
+           published_rating = 2 where tenant_id = $1`,
+        [tenantId],
+      ),
+    ).rejects.toThrow("review_held_back_stays_offline");
   });
 
   it("comes after the reviews that fall due, and counts among those that wait", async () => {
@@ -285,13 +357,229 @@ describe("a review that the old app held back", () => {
     },
   );
 
-  it("goes offline when it is deleted there, even if a person published it here", async () => {
+  const together = (tenantId: string, records: readonly CanonicalReviewRecord[]) =>
+    send(tenantId, records);
+  const oneByOne = async (tenantId: string, records: readonly CanonicalReviewRecord[]) => {
+    for (const one of records) await send(tenantId, [one]);
+  };
+  it.each([
+    ["one import", together],
+    ["two imports", oneByOne],
+  ])("ends the same after a deletion and a return there, in %s", async (_, run) => {
+    const { id: rejectedHere } = await w.tenant();
+    const { id: publishedHere } = await w.tenant();
+    for (const tenantId of [rejectedHere, publishedHere]) {
+      await source(tenantId, { status: "pending" });
+      const { id } = await review(tenantId);
+      await decide(tenantId, id, tenantId === rejectedHere ? reject : { action: "publish" });
+      await run(tenantId, [record({ is_deleted: true }), record({ status: "approved" })]);
+    }
+
+    expect(await review(rejectedHere)).toMatchObject({ state: "rejected", waiting: [] });
+    expect(await review(publishedHere)).toMatchObject({ state: "published", live: LEAKS });
+  });
+
+  it("sees a decision that is being saved while the import starts", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "pending" });
+    const { id } = await review(tenantId);
+    const person = await w.pool.connect();
+    let imported: ReturnType<typeof source>;
+    try {
+      await person.query("begin");
+      const { rows } = await person.query(
+        "select pg_backend_pid() as pid from review where id = $1 for update",
+        [id],
+      );
+      imported = source(tenantId, { status: "rejected" });
+      await vi.waitFor(async () => {
+        const { rowCount } = await w.pool.query(
+          "select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid))",
+          [rows[0].pid],
+        );
+        expect(rowCount).toBe(1);
+      });
+      await person.query(
+        `insert into decision (tenant_id, review_id, revision_n, scope, action, actor_kind,
+           actor_id, actor_role, state_before, state_after, command_id, at)
+         values ($1, $2, 1, 'review', 'publish', 'person', 'lead-1', 'lead', 'pending',
+           'published', 'held-in-flight', now())`,
+        [tenantId, id],
+      );
+      await person.query(
+        `update review set state = 'published', published_revision = 1, published_rating = 2,
+           published_at = now() where id = $1`,
+        [id],
+      );
+      await person.query("commit");
+    } finally {
+      person.release();
+    }
+    await imported;
+
+    expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS, waiting: [] });
+  });
+
+  it("lets a file wait for a decision without holding the store's rating count", async () => {
+    const { id: tenantId } = await w.tenant();
+    const row = (body: string, status: string) =>
+      `Leaks,${body},2,2024-03-05 10:00:00 UTC,Maya,maya@example.com,101,${status}`;
+    const send = (...rows: string[]) =>
+      importer().importJudgemeCsv(
+        tenantId,
+        [
+          "title,body,rating,review_date,reviewer_name,reviewer_email,product_id,curated",
+          ...rows,
+        ].join("\n"),
+      );
+    await send(row("Pours well.", "ok"), row(LEAKS, "pending"));
+    const waiting = (await w.core.moderationQueue(tenantId))[0]!.review.id;
+
+    const person = await w.pool.connect();
+    let imported: ReturnType<typeof send>;
+    try {
+      await person.query("begin");
+      const { rows } = await person.query(
+        "select pg_backend_pid() as pid from review where id = $1 for update",
+        [waiting],
+      );
+      imported = send(row("Heats fast.", "ok"), row(LEAKS, "spam"));
+      await vi.waitFor(async () => {
+        const { rowCount } = await w.pool.query(
+          "select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid))",
+          [rows[0].pid],
+        );
+        expect(rowCount).toBe(1);
+      });
+      // A decision counts the rating next. If the import held that row, each would wait for the other.
+      const count = await person.query(
+        "select 1 from store_rating_summary where tenant_id = $1 for update nowait",
+        [tenantId],
+      );
+      expect(count.rowCount).toBe(1);
+      await person.query("commit");
+    } finally {
+      person.release(true);
+    }
+    expect(await imported).toMatchObject({ counts: { created: 1, merged: 1 } });
+  });
+
+  it.each([
+    ["the deletion flag", { is_deleted: true }],
+    ["the status removed", { status: "removed" }],
+  ])("goes offline on %s there, even if a person published it here", async (_, gone) => {
     const { id: tenantId } = await w.tenant();
     await source(tenantId, { status: "pending" });
     await decide(tenantId, (await review(tenantId)).id, { action: "publish" });
 
-    await source(tenantId, { is_deleted: true });
+    await source(tenantId, gone);
 
     expect(await review(tenantId)).toMatchObject({ state: "unpublished", live: null, waiting: [] });
+  });
+
+  it("goes offline on the status removed even if the record has no text any more", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, {});
+
+    const result = await source(tenantId, {
+      status: "removed",
+      title: null,
+      body: "",
+      rating: null,
+    });
+
+    expect(result).toMatchObject({ updated: 1, rejected: 0 });
+    expect(await review(tenantId)).toMatchObject({ state: "unpublished", live: null });
+  });
+
+  it("still waits for a person when the old app deleted it and brings it back", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "spam" });
+    await source(tenantId, { is_deleted: true });
+    expect(await review(tenantId)).toMatchObject({ state: "unpublished", waiting: [] });
+
+    await source(tenantId, { status: null });
+
+    expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+    const held = await review(tenantId);
+    expect(held).toMatchObject({
+      state: "pending",
+      waiting: [{ body: LEAKS, heldBackAs: "hidden" }],
+    });
+    await decide(tenantId, held.id, { action: "publish" });
+    expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS });
+  });
+
+  it("goes live when the old app deleted it and brings it back as approved", async () => {
+    const { id: tenantId } = await w.tenant();
+    await source(tenantId, { status: "spam" });
+    await source(tenantId, { is_deleted: true });
+    await source(tenantId, { status: "approved" });
+
+    expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS, waiting: [] });
+  });
+
+  describe("by a record that is older than the last change here", () => {
+    /** The old app marks it as spam, then something happens here, then the record arrives. */
+    const lateSpam = async (tenantId: string, change: () => Promise<unknown>) => {
+      w.clock.advance(DAY);
+      const spam = record({ status: "spam", source_updated_at: w.clock.now().toISOString() });
+      w.clock.advance(DAY);
+      await change();
+      expect(await send(tenantId, [spam])).toMatchObject({ skippedStale: 1, updated: 0 });
+    };
+
+    it("waits for a person after a rejection here was undone", async () => {
+      const { id: tenantId } = await w.tenant();
+      await source(tenantId, { status: "pending" });
+      await lateSpam(tenantId, async () => {
+        const { id } = await review(tenantId);
+        const rejected = await decide(tenantId, id, reject);
+        await decide(tenantId, id, { action: "revert", decisionId: rejected.id });
+      });
+
+      expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+      expect(await review(tenantId)).toMatchObject({ waiting: [{ heldBackAs: "hidden" }] });
+    });
+
+    it("waits for a person after a file had brought it in", async () => {
+      const { id: tenantId } = await w.tenant();
+      await lateSpam(tenantId, () => okendoFile(tenantId, "pending"));
+
+      expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+      expect(await review(tenantId)).toMatchObject({ waiting: [{ heldBackAs: "hidden" }] });
+    });
+
+    it("waits for a person after the customer edited it here", async () => {
+      const { id: tenantId } = await w.tenant();
+      await source(tenantId, { status: "pending" });
+      await lateSpam(tenantId, async () =>
+        w.core.submitRevision(tenantId, (await review(tenantId)).id, { body: RATTLES, rating: 2 }),
+      );
+
+      expect(await sweepAfterTwentyDays(tenantId)).toEqual({ alerts: 0, published: 0 });
+      expect(await review(tenantId)).toMatchObject({
+        waiting: [{ body: RATTLES, heldBackAs: "hidden" }],
+      });
+    });
+
+    it("stays on the store when a person published it", async () => {
+      const { id: tenantId } = await w.tenant();
+      await source(tenantId, { status: "pending" });
+      await lateSpam(tenantId, async () =>
+        decide(tenantId, (await review(tenantId)).id, { action: "publish" }),
+      );
+
+      expect(await review(tenantId)).toMatchObject({ state: "published", live: LEAKS });
+    });
+
+    it("is not held back by a record the old app has since corrected", async () => {
+      const { id: tenantId } = await w.tenant();
+      const spam = record({ status: "spam" });
+      await source(tenantId, { status: "pending" });
+      await send(tenantId, [spam]);
+
+      expect(await review(tenantId)).toMatchObject({ waiting: [{ heldBackAs: null }] });
+    });
   });
 });
