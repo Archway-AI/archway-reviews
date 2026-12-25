@@ -64,6 +64,7 @@ import {
   syncConfirmations,
   setupProgress,
 } from "./setup.ts";
+import { importJobStore } from "./views/importing/job.ts";
 import {
   isShadowModeActive,
   resolveActiveStoreDisplay,
@@ -403,7 +404,7 @@ export function ShopifyNavMenu() {
 /** The address Shopify opened this window with. Moving between pages drops its query. */
 const openedWith = typeof window === "undefined" ? "" : window.location.search;
 
-/** Back to the Archway app's first page. Shopify's frame only opens it with the store and host. */
+/** Back to the Archway app's first page, for a Studio mounted inside that app. Shopify's frame only opens it with the store and host. */
 export function allAppsHref(opened: string): string {
   const from = new URLSearchParams(opened);
   const query = new URLSearchParams();
@@ -428,7 +429,7 @@ function UtilityHeader(props: { readonly onOpenCommands: () => void }) {
           </Button>
         ) : (
           <>
-            {session.shopifyEmbedded ? (
+            {session.shopifyEmbedded && session.basePath ? (
               <a
                 href={allAppsHref(openedWith)}
                 className="shrink-0 text-sm font-medium text-ds-muted hover:text-ds-foreground"
@@ -961,6 +962,8 @@ function StudioWorkspace(props: StudioAppProps) {
   );
   const { notices, notify, dismiss } = useNotices();
   const embedded = props.session.embedded && !props.session.shopifyEmbedded;
+  const { client } = props;
+  useEffect(() => () => importJobStore(client).stop(), [client]);
 
   useEffect(() => {
     if (props.initialLocation) return;

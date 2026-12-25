@@ -326,6 +326,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 2,
       updated: 0,
       skippedStale: 0,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });
@@ -353,6 +354,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 2,
       updated: 0,
       skippedStale: 0,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });
@@ -377,6 +379,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 1,
       updated: 1,
       skippedStale: 1,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });
@@ -395,6 +398,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 1,
       updated: 1,
       skippedStale: 1,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });
@@ -412,6 +416,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 0,
       updated: 0,
       skippedStale: 3,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });
@@ -438,6 +443,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 1,
       updated: 0,
       skippedStale: 0,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });
@@ -490,6 +496,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 0,
       updated: 1,
       skippedStale: 0,
+      skippedDecided: 0,
     });
 
     const { rows: afterV2 } = await w.pool.query<{
@@ -561,6 +568,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 0,
       updated: 0,
       skippedStale: 1,
+      skippedDecided: 0,
     });
     const { rows: afterModCheck } = await w.pool.query<{
       state: string;
@@ -611,6 +619,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 0,
       updated: 0,
       skippedStale: 1,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });
@@ -654,6 +663,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 2,
       updated: 0,
       skippedStale: 0,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });
@@ -685,6 +695,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 0,
       updated: 1,
       skippedStale: 0,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });
@@ -869,6 +880,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 3,
       updated: 0,
       skippedStale: 0,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });
@@ -928,6 +940,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
         created: 1,
         updated: 0,
         skippedStale: 0,
+        skippedDecided: 0,
         rejected: 0,
         errors: [],
       });
@@ -1026,6 +1039,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
         created: 200,
         updated: 0,
         skippedStale: 0,
+        skippedDecided: 0,
         rejected: 0,
         errors: [],
       });
@@ -1093,6 +1107,7 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
       created: 1,
       updated: 0,
       skippedStale: 0,
+      skippedDecided: 0,
       rejected: 0,
       errors: [],
     });

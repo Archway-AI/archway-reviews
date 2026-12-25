@@ -85,7 +85,7 @@ export interface ReviewsAppRouterDeps {
   readonly hostOAuth?: ReturnType<typeof createHostOAuthHandler>;
   /** Enables `POST /v1/admin/reviews/:reviewId/replies`. */
   readonly replies?: ReplyService;
-  /** Enables `POST /v1/admin/imports`. */
+  /** Enables `/v1/admin/imports`. */
   readonly importer?: ImportService;
   /** Enables `POST /v1/import/canonical-ndjson` (`archway.migration.v1` backfill). */
   readonly canonicalImporter?: CanonicalImportService;

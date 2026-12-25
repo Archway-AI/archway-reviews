@@ -7,6 +7,7 @@ import type {
   ModerationItem,
   ModerationMediaView,
 } from "../../../../../../src/domain/views.ts";
+import type { HeldBackAs } from "../../../../../../src/domain/publication.ts";
 import type { ScreeningState } from "../../../../../../src/domain/screening.ts";
 import {
   type AdminModerationAlert,
@@ -35,6 +36,12 @@ const SCREENING_LABELS: Readonly<Record<ScreeningState, string>> = {
   clean: "Clean",
   flagged: "Flagged",
   not_applicable: "No check needed",
+};
+
+const HELD_BACK_LABELS: Readonly<Record<HeldBackAs, string>> = {
+  rejected: "Rejected in the old app",
+  hidden: "Hidden, deleted or spam in the old app",
+  archived: "Archived in the old app",
 };
 
 const FLAG_STATUS_LABELS: Readonly<Record<FlagView["status"], string>> = {
@@ -88,10 +95,22 @@ export function BlindQueueList(props: {
               <span className="min-w-0 font-medium text-ds-foreground [overflow-wrap:anywhere]">
                 {review.authorDisplayName ?? "Anonymous"} · revision {pending.n}
               </span>
-              <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
-                {SCREENING_LABELS[pending.screening]}
-              </Badge>
+              <div className="flex flex-wrap gap-1.5">
+                {review.heldBackAs ? (
+                  <Badge tone="warn">{HELD_BACK_LABELS[review.heldBackAs]}</Badge>
+                ) : null}
+                <Badge tone={pending.screening === "flagged" ? "warn" : "neutral"}>
+                  {SCREENING_LABELS[pending.screening]}
+                </Badge>
+              </div>
             </div>
+            {review.heldBackAs ? (
+              <p className="text-sm text-ds-muted">
+                {published
+                  ? "This edit stays off your store until someone publishes it."
+                  : "This review stays off your store until someone publishes it."}
+              </p>
+            ) : null}
 
             {published ? (
               <div data-compare="" className="grid min-w-0 gap-3 sm:grid-cols-2">
@@ -537,8 +556,11 @@ function QueueAlertsCard(props: {
   );
 }
 
+/** The API sends at most this many, those that fall due first. */
+const QUEUE_LIMIT = 200;
+
 export function QueueTab() {
-  const { client, notify, setTab, revision } = useStudio();
+  const { client, notify, setTab, revision, setup } = useStudio();
   const queue = useResource(moderationQueueKey(), () => client.getModerationQueue());
   const [activeOnly, setActiveOnly] = useState(true);
   const alerts = useResource(moderationAlertsKey(activeOnly), () =>
@@ -757,6 +779,11 @@ export function QueueTab() {
     });
   };
 
+  const shown = queue.status === "ready" ? queue.data.length : 0;
+  const cut = shown >= QUEUE_LIMIT;
+  const counted = setup.status === "ready" ? setup.data.counts.pendingModeration : null;
+  const waiting = cut && counted !== null ? Math.max(shown, counted) : shown;
+  const hasMore = waiting > shown || (cut && counted === null);
   const conflictInDialog = conflict !== null && rejecting?.session === conflict.evidenceSession;
   const pending = [...pendingDecisions.values()];
   const busyIds = new Set(pending.map((decision) => canonicalId(decision.reviewId)));
@@ -768,10 +795,14 @@ export function QueueTab() {
     <>
       <SectionCard
         title="Review queue"
-        description="Star ratings stay hidden until you publish or reject a review."
+        description={
+          hasMore
+            ? `Star ratings stay hidden until you publish or reject a review. These are the first ${formatCount(shown)}. The rest follow as you decide.`
+            : "Star ratings stay hidden until you publish or reject a review."
+        }
         badge={
-          queue.status === "ready" && queue.data.length > 0 ? (
-            <Badge tone="accent">{formatCount(queue.data.length)} waiting</Badge>
+          waiting > 0 ? (
+            <Badge tone="accent">{`${formatCount(waiting)}${cut && counted === null ? "+" : ""} waiting`}</Badge>
           ) : null
         }
       >
