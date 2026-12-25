@@ -519,7 +519,10 @@ export function createStudioAuth(
       // A token that cannot be kept would loop the user through sign-in, so report failure.
       if (!safeSetItem(env.storage, TOKEN_KEY, JSON.stringify(stored)))
         return { ok: false, returnTo };
-      clearAutoStartSignIn(env.storage);
+      // Keeping the guard after an answer for another store stops an endless round trip to Console.
+      const askedFor = storeIdParam(new URL(returnTo, env.location.origin).search);
+      const answeredFor = extractJwtStoreId(accessToken);
+      if (!askedFor || !answeredFor || askedFor === answeredFor) clearAutoStartSignIn(env.storage);
       clearSignedOut(env.storage);
       unauthorized = false;
       emit();
