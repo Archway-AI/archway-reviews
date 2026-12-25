@@ -5,8 +5,10 @@ import {
   parseReviewContent,
   type ReviewContent,
 } from "./content.ts";
+import { okendoProductId } from "./import-key.ts";
 import { assertSafeJsonStructure } from "./json-structure.ts";
 import { isRecord } from "./policy.ts";
+import { cleanProductName } from "./product-name.ts";
 import type { PublicationState } from "./publication.ts";
 import { err, ok, type Result } from "./result.ts";
 
@@ -559,6 +561,7 @@ export interface NormalizedCanonicalReview {
   readonly externalId: string;
   readonly subjectKind: "product" | "store";
   readonly productId: string | null;
+  readonly productName: string | null;
   readonly authorDisplayName: string | null;
   readonly authorEmail: string | null;
   readonly verifiedBuyer: boolean;
@@ -626,7 +629,7 @@ export function parseCanonicalReviewInput(
     });
   }
 
-  const trimmedProductId = record.product_external_id?.trim() || null;
+  const trimmedProductId = okendoProductId(record.product_external_id?.trim() ?? "") || null;
   const subjectKind: "product" | "store" = trimmedProductId !== null ? "product" : "store";
 
   const parsedName = parseAuthorDisplayName(record.reviewer_display_name);
@@ -690,6 +693,7 @@ export function parseCanonicalReviewInput(
     externalId: record.external_id,
     subjectKind,
     productId: trimmedProductId,
+    productName: cleanProductName(record.product_name),
     authorDisplayName: parsedName.value,
     authorEmail: record.reviewer_email?.trim() || null,
     verifiedBuyer: record.verified_buyer === true,

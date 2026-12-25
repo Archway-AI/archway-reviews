@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { bodyHash } from "./content.ts";
 import { ReviewError } from "./errors.ts";
 import type { Keyring } from "./keyring.ts";
+import { cleanProductName } from "./product-name.ts";
 
 export const IMPORT_SOURCES = [
   "import_judgeme",
@@ -24,6 +25,8 @@ export interface NormalizedImportRow {
   readonly productId: string | null;
   readonly productHandle: string | null;
   readonly sku: string | null;
+  /** The product's name, from exports that carry one. */
+  readonly productName?: string | null;
   readonly title: string | null;
   readonly body: string;
   readonly rating: number;
@@ -39,6 +42,24 @@ export interface NormalizedImportRow {
   readonly vendorVerifiedClaim: boolean;
   /** The host's order id, in the form `customers/redact` names it, so the review can be erased by order. */
   readonly orderId?: string | null;
+}
+
+/**
+ * Okendo writes a Shopify product ID as `shopify-<digits>`. The shop asks for a product with the
+ * digits alone, so that one form is stored without its prefix.
+ */
+export function okendoProductId(productId: string): string {
+  return productId.replace(/^shopify-(?=\d{1,20}$)/, "");
+}
+
+/**
+ * The product keys a stored `import_key` of this row may hold. Okendo reviews imported before
+ * `okendoProductId` built theirs from the prefixed form.
+ */
+export function productMatchKeys(source: ImportSource, productMatchKey: string): string[] {
+  return source === "import_okendo" && /^\d{1,20}$/.test(productMatchKey)
+    ? [productMatchKey, `shopify-${productMatchKey}`]
+    : [productMatchKey];
 }
 
 export type ImportRowChunkStream =
@@ -285,7 +306,7 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = (r) => {
   const rating = clampRating(r.rating);
   if (!body || rating === 0) return null;
   const handle = r.handle || null;
-  const productId = r.productid || r.product_id || null;
+  const productId = okendoProductId(r.productid || r.product_id || "") || null;
   const sku = r.sku || null;
   const isStore = handle?.toLowerCase() === "site_review" || (!handle && !productId && !sku);
   return {
@@ -295,6 +316,7 @@ export const normalizeOkendoRecord: CsvRecordNormalizer = (r) => {
     productId: isStore ? null : productId,
     productHandle: isStore ? null : handle,
     sku: isStore ? null : sku,
+    productName: isStore ? null : cleanProductName(r.productname || r.product_name),
     title: r.title || null,
     body,
     rating,
