@@ -3,7 +3,7 @@ import type { DecidedState } from "../domain/publication.ts";
 import type { RejectionReason } from "../domain/reasons.ts";
 import type { FlagView } from "../domain/views.ts";
 import type { Db } from "./db.ts";
-import { plainProductIdSql } from "./sql.ts";
+import { storedProductNames } from "./product-names.ts";
 import { takeWithinByteBudget } from "./reads.ts";
 
 /** Serialized UTF-8 budget for a decided list page or a reply page (the Studio BFF caps both at 2 MiB). */
@@ -78,7 +78,7 @@ export interface DecidedReviewReplyPage {
   readonly offset: number;
 }
 
-type ItemRow = Omit<DecidedReviewListItem, "decision" | "attributes" | "flags"> & {
+type ItemRow = Omit<DecidedReviewListItem, "decision" | "attributes" | "flags" | "productName"> & {
   readonly decisionId: string;
   readonly decisionKind: DecisionAction;
   readonly decisionReason: RejectionReason | null;
@@ -140,9 +140,6 @@ export async function decidedReviewPage(
   );
   const { rows } = await db.query<ItemRow>(
     `select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
-       (select n.name from product_name n
-         where n.tenant_id = r.tenant_id and n.product_id = ${plainProductIdSql("r.product_id")}
-       ) as "productName",
        r.author_display_name as "authorDisplayName", r.state,
        (r.app_verification_status = 'verified_buyer') as "verifiedBuyer",
        r.affiliation::text as affiliation,
@@ -187,10 +184,17 @@ export async function decidedReviewPage(
       attributes.set(reviewId, [...(attributes.get(reviewId) ?? []), attribute]);
     }
   }
+  // One lookup for the page: in the select list it would also run for every row `offset` skips.
+  const names = await storedProductNames(
+    db,
+    tenantId,
+    rows.map((row) => row.productId),
+  );
   const items = takeWithinByteBudget(
     rows.map(
       ({ decisionId, decisionKind, decisionReason, decisionAt, decisionActorRole, ...row }) => ({
         ...row,
+        productName: names.get(row.productId ?? "") ?? null,
         decision: {
           id: decisionId,
           kind: decisionKind,

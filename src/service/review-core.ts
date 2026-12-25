@@ -85,7 +85,8 @@ import {
   withTransaction,
   type Db,
 } from "../store/db.ts";
-import { productList, storedProductName, type ListedProduct } from "../store/product-names.ts";
+import { productList, type ListedProduct } from "../store/product-list.ts";
+import { storedProductNames } from "../store/product-names.ts";
 import {
   decidedReviewPage,
   decidedReviewReplyCount,
@@ -2291,9 +2292,10 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
         if (!revision) throw new ReviewError("not_found");
         const flags = await flagsFor(db, reviewId, n);
         const replyCount = await decidedReviewReplyCount(db, tenantId, reviewId);
+        const names = await storedProductNames(db, tenantId, [review.productId]);
         const view = {
           id: review.id,
-          productName: await storedProductName(db, tenantId, review.productId),
+          productName: names.get(review.productId ?? "") ?? null,
           state: review.state,
           revision: {
             ...revision,
