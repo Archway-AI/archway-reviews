@@ -28,7 +28,7 @@ export function describeImport(
           ? "It is published."
           : "All of them are published."
         : published === 0
-          ? `${created === 1 ? "It waits" : "They wait"} for your decision before going live.`
+          ? `${created === 1 ? "It waits" : "They wait"} for your decision.`
           : `${number.format(published)} published, ${number.format(waiting)} waiting for your decision.`;
   const notes = [
     created > 0 && counts.merged > 0

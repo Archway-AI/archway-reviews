@@ -376,7 +376,7 @@ describe("the import screen", () => {
     ).toMatchObject({ title: "Nothing new to import" });
     expect(
       describeImport(report({ publishedOnImport: 0, queuedForModeration: 2 }), "Okendo", 2).summary,
-    ).toBe("They wait for your decision before going live.");
+    ).toBe("They wait for your decision.");
   });
 
   it("explains a file that was imported before", () => {
