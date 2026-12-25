@@ -62,7 +62,7 @@ function MerchantAnswerComposer(props: { readonly question: AdminQaQuestion }) {
     },
   );
   return (
-    <div className="min-w-0 space-y-2 rounded-ds-sm bg-ds-subtle p-3">
+    <div className="max-w-[70ch] min-w-0 space-y-2 rounded-ds-sm bg-ds-subtle p-3">
       <Field label="Your answer">
         {(id) => (
           <textarea
@@ -145,7 +145,9 @@ export function QuestionList(props: {
             </span>
             <Badge tone={STATE_TONES[question.state]}>{STATE_LABELS[question.state]}</Badge>
           </div>
-          <p className="text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">{question.body}</p>
+          <p className="max-w-[70ch] text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">
+            {question.body}
+          </p>
           <p className="text-xs text-ds-muted tabular-nums">
             Asked {props.formatTime(question.submittedAt)}
           </p>
@@ -257,7 +259,7 @@ export function AiSummaryCard(props: {
       </div>
       {summary ? (
         <div data-ai-summary="" className="min-w-0 space-y-3">
-          <p className="text-sm [overflow-wrap:anywhere]">{summary.summaryText}</p>
+          <p className="max-w-[70ch] text-sm [overflow-wrap:anywhere]">{summary.summaryText}</p>
           <div className="grid min-w-0 gap-3 sm:grid-cols-2">
             <ThemePills title="Positive themes" tone="ok" themes={summary.positiveThemes} />
             <ThemePills title="Critical themes" tone="warn" themes={summary.criticalThemes} />
