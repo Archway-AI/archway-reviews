@@ -253,8 +253,13 @@ export function renderStarBadgeHtml(
 function safeMediaUrl(url: string | null | undefined): string {
   if (!url || /[\\\p{Cc}]/u.test(url)) return "";
   if (url.startsWith("/") && !url.startsWith("//")) return escapeHtml(url);
-  if (!/^https:\/\/[^/\s]/i.test(url) || !URL.canParse(url)) return "";
-  return escapeHtml(url);
+  if (!/^https:\/\/[^/\s]/i.test(url)) return "";
+  // `URL.canParse` needs Safari 17 / Chrome 120, so ask the constructor instead.
+  try {
+    return new URL(url).protocol === "https:" ? escapeHtml(url) : "";
+  } catch {
+    return "";
+  }
 }
 
 function renderMedia(item: WidgetReviewItem["media"][number], s: WidgetStrings): string {

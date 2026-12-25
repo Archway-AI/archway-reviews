@@ -14,7 +14,7 @@
             {%- assign strip_first = media.url | slice: 0 -%}
             {%- assign strip_prefix = media.url | slice: 0, 2 -%}
             {%- if strip_scheme == 'https://' or strip_first == '/' and strip_prefix != '//' -%}
-              <a href="#review-{{ rev.id | escape }}"><img loading="lazy" src="{{ media.url | escape }}" width="{{ media.width | default: 160 | escape }}" height="{{ media.height | default: 160 | escape }}" alt="Customer review photo"></a>
+              <a href="#review-{{ rev.id | escape }}"><img loading="lazy" src="{{ media.url | escape }}" width="{{ media.width | default: 160 | escape }}" height="{{ media.height | default: 160 | escape }}" alt="{{ 'reviews.photo_alt' | t | escape }}"></a>
               {%- assign strip_count = strip_count | plus: 1 -%}
             {%- endif -%}
           {%- endfor -%}

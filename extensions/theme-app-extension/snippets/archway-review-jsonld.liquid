@@ -19,7 +19,7 @@
         {%- assign ld_rating = rev.rating | default: 0 | plus: 0 | round | at_least: 1 | at_most: 5 -%}
         {%- assign ld_title = rev.title -%}
         {%- capture disclosed_prefix -%}
-          {% if rev.insiderLabel %}[Disclosure: {{ rev.insiderLabel }}] {% endif %}{% if rev.incentiveDisclosed %}[Incentivized review] {% endif %}
+          {% if rev.insiderLabel %}[Disclosure: {{ rev.insiderLabel }}] {% endif %}{% if rev.incentiveDisclosure != blank %}[{{ rev.incentiveDisclosure }}] {% elsif rev.incentiveDisclosed %}[Incentivized review] {% endif %}
         {%- endcapture -%}
         {%- capture ld_body -%}
           {{ rev.body }}

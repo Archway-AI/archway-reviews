@@ -53,13 +53,16 @@ if (document.readyState === "loading") {
   addFloatingTab();
 }
 
-window.ArchwayReviews ??= {
-  version: "0.2.0",
-  // Elements upgrade before page code can call this, so each connected one loads again.
-  configure(config) {
-    ArchwayElement.defaults = { ...ArchwayElement.defaults, ...config };
-    const tags = ELEMENTS.map(([tag]) => tag).join();
-    document.querySelectorAll<ArchwayElement>(tags).forEach((el) => el.reload?.());
-  },
-  openLightbox,
-};
+// An element with id="ArchwayReviews" (or two: a collection) is a named property of `window`, so
+// `??=` would keep it. Only an earlier copy of this script leaves a `configure` function there.
+if (typeof window.ArchwayReviews?.configure !== "function")
+  window.ArchwayReviews = {
+    version: "0.2.0",
+    // Elements upgrade before page code can call this, so each connected one loads again.
+    configure(config) {
+      ArchwayElement.defaults = { ...ArchwayElement.defaults, ...config };
+      const tags = ELEMENTS.map(([tag]) => tag).join();
+      document.querySelectorAll<ArchwayElement>(tags).forEach((el) => el.reload?.());
+    },
+    openLightbox,
+  };

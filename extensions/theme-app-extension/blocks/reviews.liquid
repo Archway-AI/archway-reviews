@@ -262,7 +262,7 @@
                 <strong>{% if answer.authorDisplayName != blank %}{{ answer.authorDisplayName | escape }}{% else %}{{ 'reviews.anonymous' | t }}{% endif %}</strong>
                 {% if answer.authorKind == 'merchant' %}
                   <span class="archway-badge">{{ 'reviews.qa.merchant' | t }}</span>
-                {% elsif answer.authorKind == 'verified_buyer' %}
+                {% elsif answer.authorKind == 'verified_buyer' and show_verified %}
                   <span class="archway-badge">{{ 'reviews.verified_buyer' | t }}</span>
                 {% endif %}
                 <p>{{ answer.body | escape }}</p>

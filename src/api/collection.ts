@@ -675,19 +675,19 @@ function renderQuestion(
   const id = `cq-${q.attributeKey}`;
   const max = q.kind === "multi_choice" ? q.maxSelections : 0;
   const notes = [
-    q.helpText ? `<p class="hint" id="${id}-help">${escapeHtml(q.helpText)}</p>` : "",
+    q.helpText ? `<p class="hint" id="${escapeHtml(id)}-help">${escapeHtml(q.helpText)}</p>` : "",
     max
-      ? `<p class="hint" id="${id}-max">${escapeHtml(formatMessage(s.answers.chooseUpTo, { count: max }))}</p>`
+      ? `<p class="hint" id="${escapeHtml(id)}-max">${escapeHtml(formatMessage(s.answers.chooseUpTo, { count: max }))}</p>`
       : "",
   ].join("");
   const describedBy = [q.helpText ? `${id}-help` : "", max ? `${id}-max` : "", `${id}-error`]
     .filter(Boolean)
     .join(" ");
   const shown = selected !== undefined && q.forProductIds.includes(selected);
-  return `<fieldset class="cq" id="${id}" data-key="${escapeHtml(q.attributeKey)}" data-kind="${q.kind}" data-required="${q.required ? "1" : "0"}" data-max="${max}" data-products="${escapeHtml(JSON.stringify(q.forProductIds))}" aria-describedby="${describedBy}"${shown ? "" : " hidden"}>
+  return `<fieldset class="cq" id="${escapeHtml(id)}" data-key="${escapeHtml(q.attributeKey)}" data-kind="${q.kind}" data-required="${q.required ? "1" : "0"}" data-max="${max}" data-products="${escapeHtml(JSON.stringify(q.forProductIds))}" aria-describedby="${escapeHtml(describedBy)}"${shown ? "" : " hidden"}>
 <legend>${escapeHtml(q.label)}${q.required ? "" : ` <span class="opt">${escapeHtml(s.optional)}</span>`}</legend>
 ${notes}${questionInputs(q, id)}
-<p class="err" id="${id}-error" role="alert" hidden></p>
+<p class="err" id="${escapeHtml(id)}-error" role="alert" hidden></p>
 </fieldset>`;
 }
 

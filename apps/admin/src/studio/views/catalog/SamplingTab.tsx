@@ -93,7 +93,7 @@ function Metrics(props: { readonly campaign: AdminSamplingCampaign }) {
       {cells.map(([label, value]) => (
         <div key={label} className="min-w-0 rounded-ds-md border border-ds-line px-3 py-2">
           <dt className="text-xs text-ds-muted">{label}</dt>
-          <dd className="text-base font-medium">{value}</dd>
+          <dd className="text-base font-medium tabular-nums">{value}</dd>
         </div>
       ))}
     </dl>

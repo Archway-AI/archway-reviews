@@ -356,8 +356,13 @@ function contentSecurityPolicy(frame: FrameMode): string {
   return [
     "default-src 'none'",
     `script-src ${scripts.join(" ")}`,
+    // The email preview is a sandboxed srcdoc iframe, which inherits this policy. Email HTML
+    // styles with `style` attributes and loads the merchant's https logo and product photos.
+    // `<style>` elements and every script stay limited to Studio's own.
     "style-src 'self'",
-    "img-src 'self' data: blob:",
+    "style-src-elem 'self'",
+    "style-src-attr 'unsafe-inline'",
+    "img-src 'self' https: data: blob:",
     "media-src 'self' blob:",
     "font-src 'self'",
     `connect-src 'self'${shopify ? " https://*.shopify.com" : ""}`,

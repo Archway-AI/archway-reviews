@@ -193,9 +193,9 @@ describe("hosted form question ids", () => {
     // Every attribute value in the tag is closed by its own quote: nothing broke out.
     expect(fieldset).toMatch(/^<fieldset(?:\s[\w-]+(?:="[^"<>]*")?)*\s*>$/);
     for (const suffix of ["-help", "-max", "-error"]) {
-      const tag = new RegExp(`<p class="(?:hint|err)" id="cq-fit[^"]*${suffix}"`).exec(html);
-      expect(tag, suffix).not.toBeNull();
-      expect(tag![0]).not.toMatch(/[<>]/);
+      const id = new RegExp(`<p class="(?:hint|err)" id="(cq-fit[^"]*${suffix})"`).exec(html)?.[1];
+      expect(id, suffix).toBeDefined();
+      expect(id).not.toMatch(/[<>]/);
     }
   });
 });

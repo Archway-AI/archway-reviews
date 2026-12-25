@@ -62,6 +62,7 @@ function mapError(error: unknown): Response {
         return jsonResponse(404, { error: error.code });
       case "stale_revision":
       case "command_conflict":
+      case "illegal_transition":
         return jsonResponse(409, { error: error.code, detail: error.detail });
       case "policy_names_forbidden_signal":
       case "policy_invalid":

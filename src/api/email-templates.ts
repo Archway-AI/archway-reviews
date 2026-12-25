@@ -14,7 +14,7 @@ import {
   type EmailTemplateConfig,
   type RenderedEmail,
 } from "../domain/email-template.ts";
-import { ReviewError } from "../domain/errors.ts";
+import { ReviewError, isTenantInactiveError } from "../domain/errors.ts";
 import { SUPPORTED_LOCALES, isLocale } from "../domain/locales.ts";
 import { isRecord } from "../domain/policy.ts";
 import {
@@ -117,8 +117,13 @@ function parseItems(raw: unknown, issues: string[]): readonly EmailItem[] | unde
   return items;
 }
 
-/** A provider that throws: Campaigns refusals are answers, anything else is an upstream failure. */
+/**
+ * A provider that throws: Campaigns refusals are answers, anything else is an upstream failure.
+ * A shop that shop/redact reached after the active check is refused by the send store; that
+ * refusal goes to `reviewErrorResponse` as the 409 the active check gives.
+ */
 function deliveryErrorResponse(error: unknown, subject: string): Response {
+  if (isTenantInactiveError(error)) throw error;
   if (error instanceof CampaignsMailSuppressedError) {
     return jsonResponse(200, {
       sent: false,

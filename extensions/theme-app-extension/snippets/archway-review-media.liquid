@@ -42,7 +42,7 @@
           {% elsif media.kind == 'image' and media_src != blank %}
             {% assign img_width = media.width | default: 640 | at_least: 1 %}
             {% assign img_height = media.height | default: 480 | at_least: 1 %}
-            <img loading="lazy" src="{{ media_src | escape }}" width="{{ img_width | escape }}" height="{{ img_height | escape }}" alt="{{ 'reviews.photo_alt' | t }}">
+            <img loading="lazy" src="{{ media_src | escape }}" width="{{ img_width | escape }}" height="{{ img_height | escape }}" alt="{{ 'reviews.photo_alt' | t | escape }}">
           {% endif %}
         {% endfor %}
         {% endif -%}
