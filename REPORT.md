@@ -1,5 +1,30 @@
 # Release candidate report: `parity/release-rc`
 
+## Upstream sync: `origin/main` `a287857` (PR #84, PR #90)
+
+### Result
+
+- **Done:** `origin/main` `a287857` is merged into `parity/release-rc` as `9614ad8`. It adds PR #84 (buyers choose their own star rating) and PR #90 (`@archwayai/ui` `^0.14.0`).
+- **Checked:** all 7 checks pass on `9614ad8`, run one at a time with no pipe. There are 0 test failures: 282 files and 5,375 tests in the main suite, and 64 files and 1,544 tests in the admin suite. See `RECEIPT.md`.
+- **Not done:** nothing was pushed, merged or deployed. `main` is untouched. No migration, extension or widget file changed.
+
+### Conflicts
+
+- **`src/api/collection.ts`: our side kept.** PR #84 added a `Choose a rating` placeholder to the `<select id="rating">` in `renderCollectionHtmlForm`. This branch had already replaced that form with the star radio picker in `renderHostedForm`, and the old function no longer exists. PR #84 changed nothing else in the file. So the merged file equals `ca9a0ee`'s.
+- **The picker already does what PR #84 asks.** A star is checked only when `n === rating`. `pickRating(null)` parses `""` and returns `null`. So with no `?rating=`, all 5 `name="rating"` radios are unchecked.
+- **`test/api/wave5-integration.test.ts`: both sides kept.** Our `productId` radio assertion stays. PR #84's check is ported to the picker. With no `?rating=` in the URL, the `<fieldset class="stars"` must hold exactly 5 `name="rating"` inputs, and none may be `checked`. The count of 5 stops the check from passing on an empty match.
+- **The ported check fails when it should.** With a temporary `?? 5` default in `renderHostedForm`, the test failed and named the checked `rating-5` radio. I then restored the file.
+
+### PR #90
+
+- `apps/admin/package.json` and `pnpm-lock.yaml` merged with no conflict. Both match `a287857`, except for this branch's existing `packages/reviews-widgets` dev dependencies in the lockfile.
+- `pnpm install --frozen-lockfile --ignore-scripts` installed `@archwayai/ui@0.14.0`. It changed no tracked file.
+- The admin build and all 64 admin test files pass against `0.14.0`. I did not open Studio in a browser, because no browser is installed on this workbench.
+
+### Note (not changed)
+
+- `pickRating` clamps out-of-range values. `?rating=9` checks 5 stars, and `?rating=0` checks 1 star. A value is checked only when the URL passes one, so this is not a default. It is older than this merge, and I left it alone.
+
 ## R5 patch (`b1172aa` tests, `92a78ab` fixes)
 
 ### Result

@@ -1,66 +1,58 @@
-# Release candidate receipt: `parity/release-rc` (R5 patch)
+# Release candidate receipt: `parity/release-rc` (upstream sync `a287857`)
 
 ## Result
 
-All checks pass on `92a78ab`. There are 0 test failures. Nothing was pushed or merged. `main` is untouched (still `d5e9b42`).
+All checks pass on the merge commit `9614ad8`. There are 0 test failures. Nothing was pushed or merged. `main` is untouched (still `d5e9b42`).
 
 - Branch: `parity/release-rc`.
-- Checked HEAD: `92a78ab` (all code and tests). One later commit changes only this file and `REPORT.md`.
-- I ran the checks on the committed tree, one at a time, in this order. The only other process was a read-only reviewer, which ran no commands that build or test.
+- Checked HEAD: `9614ad8`, the merge of `origin/main` `a287857` (PR #84 and PR #90). One later commit changes only this file and `REPORT.md`.
+- I ran the checks on the committed tree, one at a time, in this order. No other process ran.
 - No check was piped. Checks 6 and 7 ran as background jobs. The harness captured their full output, and I read the summary lines from it afterwards.
-- I first ran `pnpm build:admin` piped through `tail`. I then ran it again without a pipe. The table shows the unpiped run.
+- `@archwayai/ui` `0.14.0` was installed (`pnpm install --frozen-lockfile --ignore-scripts`) before the checks. The install changed no tracked file.
 
 ## Checks
 
 | #   | Command                                            | Exit | Result                                                                                              |
 | --- | -------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------- |
 | 1   | `pnpm typecheck`                                   | 0    | Root, admin and widgets packages: no errors.                                                        |
-| 2   | `pnpm lint`                                        | 0    | oxlint: 0 errors, 78 warnings (R4: 67). Prettier: all files formatted.                              |
+| 2   | `pnpm lint`                                        | 0    | oxlint: 0 errors, 78 warnings (R5: 78). Prettier: all files formatted.                              |
 | 3   | `pnpm boundaries:check`                            | 0    | `boundaries ok`                                                                                     |
 | 4   | `pnpm build:widgets && pnpm build:widgets --check` | 0, 0 | Every committed output matches a fresh build. `git status` showed no tracked change.                |
-| 5   | `pnpm build:admin`                                 | 0    | Built. Only Vite's existing warning about chunks over 500 kB.                                       |
-| 6   | `pnpm test --maxWorkers=2`                         | 0    | 282 files passed. 5,375 tests passed, 33 skipped, 0 failed. No type errors. 251 s.                  |
-| 7   | `pnpm test:admin`                                  | 0    | 64 files passed. 1,544 tests passed, 0 failed.                                                      |
+| 5   | `pnpm build:admin`                                 | 0    | Built against `@archwayai/ui@0.14.0`. Only Vite's existing warning about chunks over 500 kB.        |
+| 6   | `pnpm test --maxWorkers=2`                         | 0    | 282 files passed. 5,375 tests passed, 33 skipped, 0 failed. No type errors. 261 s.                  |
+| 7   | `pnpm test:admin`                                  | 0    | 64 files passed. 1,544 tests passed, 0 failed. 45 s.                                                |
 | 8   | `git status`, refs, migration diffs                | —    | Clean tree. `main` is at `d5e9b42`. The remote lists no heads. All three protected diffs are empty. |
 
 ### Notes
 
-- **Lint warnings:** the 11 new warnings are all `consistent-function-scoping`, in the new test files: 2 in `r5-a-mail-sender-fencing` and 9 in `r5-d-advisories`. The R4 tests have the same warning.
-- **Test count:** 57 more than R4 (5,318), in 4 new files. The 33 skipped tests were skipped before this work too.
-- **Admin tests:** the same as R4 (1,544). No admin code changed.
+- **Lint warnings:** I counted the oxlint warning lines by hand. There are 78, the same as R5. None is in the edited test file.
+- **Test count:** the same as R5 (5,375). The PR #84 check was added inside an existing test, so no test was added.
+- **Admin tests:** the same as R5 (1,544), now running against `@archwayai/ui@0.14.0`.
 - **Remote:** `git ls-remote --heads origin` prints nothing.
 - **Protected diffs:** each of these prints nothing:
-  - `git diff origin-main-d1391db -- migrations/0032_* migrations/0033_*`
-  - `git diff 1740272 -- migrations/ extensions/ packages/reviews-widgets/`
+  - `git diff origin-main-a287857 -- migrations/0032_* migrations/0033_*` (the globs match `0032_harden_definer_search_path_and_temp.sql` and `0033_decided_reviews_indexes.sql`)
+  - `git diff ca9a0ee -- migrations/ extensions/ packages/reviews-widgets/`
+
+## The PR #84 check fails when it should
+
+The ported check must fail if the form pre-checks a star. To prove it:
+
+1. I changed `renderHostedForm` to `pickRating(query.get("rating")) ?? 5`, so 5 stars are checked by default.
+2. I ran `test/api/wave5-integration.test.ts`. It failed at the new assertion. It received the `rating-5` radio with `checked`.
+3. I restored the file and confirmed `git status` was clean.
 
 ## Widget size
 
-No widget code changed in R5. The build reports the same sizes as R4.
+No widget code changed. The build reports the same sizes as R5.
 
 | File                       | Raw      | Gzip     |
 | -------------------------- | -------- | -------- |
 | `archway-reviews.js`       | 75,276 B | 24,705 B |
 | `archway-reviews-forms.js` | 13,537 B | 5,843 B  |
 
-## Red, then green
+## R5 red, then green (from the R5 receipt)
 
-Commit `b1172aa` adds the tests alone. Its `src` equals `1740272`'s, and `git diff 1740272 b1172aa -- src apps migrations` is empty. To prove red after the fixes were committed:
-
-1. I checked out `src` from `b1172aa`.
-2. I ran the four new files.
-3. I restored `92a78ab` and confirmed `git status` was clean.
-
-**On the unfixed code:** 4 files, 57 tests. 40 failed, 17 passed. After the fix, all pass.
-
-| Test file                     | Failed before | Passed before | What the failures showed                                                            |
-| ----------------------------- | ------------- | ------------- | ----------------------------------------------------------------------------------- |
-| `r5-a-mail-sender-fencing`    | 23            | 5             | Webhooks answered `kind`, not `skipped`; rows inserted; no wait on the tenant row   |
-| `r5-b-request-worker-fencing` | 8             | 4             | Phone and address decrypted for ended shops; `sent_at` stamped on a closed request  |
-| `r5-d-advisories`             | 5             | 4             | Sibling fan-out and summary rows for ended shops; 404 not 401 for redacting shops   |
-| `api/r5-d-payload-too-large`  | 4             | 4             | Each handler answered (400 or 500) instead of rejecting with `PayloadTooLargeError` |
-
-- **No crash counted as red:** I grouped every failure message. Each one is an assertion on a count, status, response body or rejection, or the `no backend ever waited on a lock` check. None is an import error, a missing export or a syntax error.
-- **Controls:** 17 tests pass on both trees by design. They check the active path, and that an uninstalled shop still records suppressions and claims dispatches.
+Commit `b1172aa` adds the R5 tests alone. On the unfixed `1740272` code, 4 files and 57 tests ran: 40 failed and 17 passed. After the `92a78ab` fix, all pass. `REPORT.md` has the per-file detail.
 
 ## Commits on this branch
 
@@ -80,4 +72,6 @@ Commit `b1172aa` adds the tests alone. Its `src` equals `1740272`'s, and `git di
 | `1740272` | R4 receipt and report                                                           |
 | `b1172aa` | R5 regression tests (fail on the `1740272` code)                                |
 | `92a78ab` | R5 fixes: mail/SMS sender fencing, request worker lock order, advisories        |
+| `ca9a0ee` | R5 receipt and report                                                           |
+| `9614ad8` | Merge `origin/main` `a287857` (PR #84, PR #90). Two conflicts, resolved.        |
 | (next)    | This receipt and `REPORT.md`                                                    |
