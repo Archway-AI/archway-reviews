@@ -101,6 +101,21 @@ describe("Okendo product IDs", () => {
     return rows[0]!.id;
   }
 
+  const bring = (tenantId: string, value: CanonicalReviewRecord) =>
+    importers().canonical.importCanonicalItems(tenantId, {
+      items: [{ index: 0, ok: true, value }],
+    });
+
+  async function eraseCompletely(tenantId: string, reviewId: string) {
+    await w.core.eraseReview(tenantId, reviewId);
+    const jobs = await w.core.outbox(tenantId);
+    await w.core.markOutboxDone(
+      tenantId,
+      jobs.map((job) => job.id),
+    );
+    await w.core.finalizeErasure(tenantId, reviewId);
+  }
+
   async function bodiesOnProductPage(publicKey: string, productId: string): Promise<string[]> {
     const response = await createPublicReadHandler({ pool: w.pool })(
       new Request(`https://reviews.example/v1/${publicKey}/products/${productId}/reviews`),
@@ -131,6 +146,49 @@ describe("Okendo product IDs", () => {
     ]);
   });
 
+  it("leaves an old review on its product when a newer record comes, so its erasure is complete", async () => {
+    const { id } = await w.tenant();
+    await bring(id, record);
+    // As an import before the fix left it.
+    await w.pool.query("update review set product_id = 'shopify-81001' where tenant_id = $1", [id]);
+    await w.pool.query(
+      `insert into product_ai_summary (tenant_id, product_id, source_review_count, min_rating_seen,
+         max_rating_seen, positive_themes, critical_themes, summary_text, model_id, input_hash,
+         generated_at)
+       values ($1, 'shopify-81001', 3, 2, 5, '["sturdy"]', '["small"]', 'text', 'model', 'hash', now())`,
+      [id],
+    );
+
+    const newer = { ...record, source_updated_at: "2026-10-02T12:00:00Z", title: "Still sturdy" };
+    expect(await bring(id, newer)).toMatchObject({ created: 0, updated: 1 });
+
+    const review = async () =>
+      (
+        await w.pool.query(
+          "select id, product_id, current_revision from review where tenant_id = $1",
+          [id],
+        )
+      ).rows[0];
+    expect(await review()).toMatchObject({ product_id: "shopify-81001", current_revision: 2 });
+    await eraseCompletely(id, (await review()).id);
+    const left = await w.pool.query("select 1 from product_ai_summary where tenant_id = $1", [id]);
+    expect(left.rows).toEqual([]);
+  });
+
+  it("follows Okendo when it moves a review to another product", async () => {
+    const { id, publicKey } = await w.tenant();
+    await bring(id, record);
+    await w.pool.query("update review set product_id = 'shopify-81001' where tenant_id = $1", [id]);
+
+    await bring(id, {
+      ...record,
+      source_updated_at: "2026-10-02T12:00:00Z",
+      product_external_id: "shopify-81009",
+    });
+
+    expect(await bodiesOnProductPage(publicKey, "81009")).toEqual([record.body]);
+  });
+
   it("merges a re-export into the review stored in the old form", async () => {
     const { id } = await w.tenant();
     await storedInTheOldForm(id, "81003");
@@ -143,13 +201,7 @@ describe("Okendo product IDs", () => {
   it("does not bring back an erased review that was stored in the old form", async () => {
     const { id } = await w.tenant();
     const reviewId = await storedInTheOldForm(id, "81004");
-    await w.core.eraseReview(id, reviewId);
-    const jobs = await w.core.outbox(id);
-    await w.core.markOutboxDone(
-      id,
-      jobs.map((job) => job.id),
-    );
-    await w.core.finalizeErasure(id, reviewId);
+    await eraseCompletely(id, reviewId);
 
     const report = await importers().file.importOkendoCsv(id, sameReviewExportedAgain("81004"));
 
