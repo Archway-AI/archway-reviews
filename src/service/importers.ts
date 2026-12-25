@@ -25,6 +25,7 @@ import {
   parsePowerReviewsXml,
   parseTrustpilotCsv,
   parseYotpoCsv,
+  productMatchKeys,
   type CsvRecordNormalizer,
   type ImportRowChunkStream,
   type ImportSource,
@@ -41,6 +42,7 @@ import {
   streamReviewsIoCsv,
 } from "../domain/importers-expanded.ts";
 import type { Keyring } from "../domain/keyring.ts";
+import { newestProductNames, type NamedProduct } from "../domain/product-name.ts";
 import { lintMerchantReply } from "../domain/reply-lint.ts";
 import { publicationTransition, type PublicationState } from "../domain/publication.ts";
 import {
@@ -54,6 +56,7 @@ import { batchByCountAndBytes, streamCsvRecords } from "../domain/streaming-impo
 import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../store/checkout-cro.ts";
 import { requiredRow, withTenantTransaction } from "../store/db.ts";
 import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
+import { saveProductNames } from "../store/product-names.ts";
 import { activePolicy, assertTenantActive } from "../store/tenants.ts";
 import {
   batchTombstoneHits,
@@ -268,6 +271,11 @@ interface PreparedRow {
   verifiedOrder: boolean;
 }
 
+function namedProducts({ row, resolvedProductId: productId }: PreparedRow): NamedProduct[] {
+  const name = row.productName;
+  return productId && name ? [{ productId, name, namedAt: row.submittedAt }] : [];
+}
+
 interface MatchedReview {
   readonly id: string;
   readonly state: string;
@@ -405,9 +413,11 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           body: parsedContent.value.body,
         };
         const { importKey } = deriveImportKey(keyring, tenantId, keyInput, { bodySha256 });
-        const keyCandidates = importKeyWindow(keyring, tenantId, keyInput, retainedKeys, {
-          bodySha256,
-        });
+        const keyCandidates = productMatchKeys(row.source, productMatchKey).flatMap((key) =>
+          importKeyWindow(keyring, tenantId, { ...keyInput, productMatchKey: key }, retainedKeys, {
+            bodySha256,
+          }),
+        );
         for (const key of keyCandidates) candidateKeySet.add(key);
         if (row.sourceId) {
           const rk = `${row.source}\0${row.sourceId}`;
@@ -477,6 +487,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
         ]);
 
         await lockImportTombstones(db, tenantId);
+        // Every row names its product, also one that only merges into a stored review below.
+        await saveProductNames(db, tenantId, newestProductNames(probed.flatMap(namedProducts)));
         const live = dropTombstoned(probed, await batchTombstoneHits(db, tenantId, tombstoneProbe));
         if (live.length === 0) return;
 

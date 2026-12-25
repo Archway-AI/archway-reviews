@@ -509,7 +509,7 @@ describe("P1 #2 live store identity", () => {
     };
     const session = buildStudioSession(new URL(`${ORIGIN}/?store=other.example.com`), env);
     expect(session).toMatchObject({ storeName: "Connected store", storeDomain: "" });
-    expect(session.stores).toEqual([{ name: "Connected store", domain: "", timezone: "UTC" }]);
+    expect(session.stores).toEqual([{ name: "Connected store", domain: "", timezone: null }]);
     const sample = buildStudioSession(new URL(`${ORIGIN}/?store=other.example.com`), {
       REVIEWS_STORES_JSON: env.REVIEWS_STORES_JSON,
     });
@@ -533,7 +533,7 @@ describe("P1 #2 live store identity", () => {
     expect(bindTenant(standalone, setupOf({ shopDomain: "b.myshopify.com" }))).toEqual({
       state: "verified",
       tenantId: "t-1",
-      store: { name: "b.myshopify.com", domain: "b.myshopify.com", timezone: "UTC" },
+      store: { name: "b.myshopify.com", domain: "b.myshopify.com", timezone: null },
     });
     expect(
       bindTenant(standalone, setupOf({ storefrontBaseUrl: "https://shop.example.com/x" })).store

@@ -2217,12 +2217,14 @@ describe("database role preflight", () => {
         `Database role ${role} lacks execute on resolve_feed_token(text, text, timestamptz).`,
         `Database role ${role} lacks execute on resolve_installed_commerce_tenant(text, uuid).`,
         `Database role ${role} lacks execute on resolve_installed_shopify_tenant(text).`,
+        `Database role ${role} lacks execute on resolve_shopify_tenant_by_identity(text, text).`,
         `Database role ${role} lacks execute on shared_readable_products().`,
         ...hotReads.map((read) => `Database role ${role} lacks execute on ${read}.`),
         `Database role ${role} lacks execute on resolve_video_asset_tenant(text, text).`,
         `Database role ${role} lacks select, insert, update or delete on product_rating_sync_state.`,
         `Database role ${role} lacks select, insert, update or delete on shop_app_sync_lease.`,
         `Database role ${role} lacks select, insert or delete on moderation_alert.`,
+        `Database role ${role} lacks select, insert, update or delete on product_name.`,
         `Database role ${role} lacks usage on sequence product_ai_summary_generation_seq.`,
       ]);
       await client.query("reset role");
@@ -2230,10 +2232,12 @@ describe("database role preflight", () => {
         `grant select, insert, update, delete on product_rating_sync_state, shop_app_sync_lease to ${role}`,
       );
       await client.query(`grant select, insert, delete on moderation_alert to ${role}`);
+      await client.query(`grant select, insert, update, delete on product_name to ${role}`);
       await client.query(`grant usage on sequence product_ai_summary_generation_seq to ${role}`);
       await client.query(
         `grant execute on function resolve_feed_token(text, text, timestamptz),
            resolve_installed_commerce_tenant(text, uuid), resolve_installed_shopify_tenant(text),
+           resolve_shopify_tenant_by_identity(text, text),
            shared_readable_products(), ${hotReads.join(", ")} to ${role}`,
       );
       await client.query(`set role ${role}`);

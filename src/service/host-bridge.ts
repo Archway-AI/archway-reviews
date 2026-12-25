@@ -22,7 +22,7 @@ import { ReviewError } from "../domain/errors.ts";
 import { isRecord } from "../domain/policy.ts";
 import { canonicalUuid, isUuid } from "../domain/uuid.ts";
 import { withTenantTransaction, type Db } from "../store/db.ts";
-import { findTenantIdByHostShop, type OrderLineItemMeta } from "../store/requests.ts";
+import { findTenantIdByHostShop } from "../store/requests.ts";
 import { deletePreRedactionGrant } from "../store/token-custody.ts";
 import { scrubDeliveriesForErasure } from "../store/webhooks-and-billing.ts";
 import type { CheckoutCroService } from "./checkout-cro.ts";
@@ -32,6 +32,14 @@ import {
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
 import type { IncentiveService } from "./incentives.ts";
+import {
+  extractCheckoutAttribution,
+  extractDeliveredOrderId,
+  extractOrderCreatedInput,
+  isCancelledOrderPayload,
+  isFulfilledOrderPayload,
+  isOrderPayload,
+} from "./order-webhook-payload.ts";
 import type { QaAndAiService } from "./qa-and-ai.ts";
 import type { RatingSyncService } from "./rating-sync.ts";
 import type { RequestService } from "./requests.ts";
@@ -165,12 +173,6 @@ function ignoringInactiveTenant<E>(handler: (event: E) => Promise<void>) {
   };
 }
 
-/** An order payload carries line items or an order number. A shop or customer payload has neither. */
-const isOrderPayload = (body: Record<string, unknown>) =>
-  body.id !== undefined &&
-  body.id !== null &&
-  (Array.isArray(body.line_items) || typeof body.order_number === "number");
-
 interface DeliveryScope {
   readonly payloadEmail: string | null;
   tenant?: {
@@ -205,66 +207,6 @@ function consentTimestamp(value: unknown): Date | null {
   if (!Number.isFinite(date.getTime())) return null;
   const day = value.slice(0, 10);
   return new Date(day).toISOString().startsWith(day) ? date : null;
-}
-
-const EXPERIMENT_ATTR_PREFIX = "archway_exp_";
-
-function extractCheckoutExperiments(order: Record<string, unknown>): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (isRecord(order.checkout_experiments)) {
-    for (const [k, v] of Object.entries(order.checkout_experiments)) {
-      if (typeof v === "string" && v.length > 0) out[k] = v;
-    }
-  }
-  if (Array.isArray(order.note_attributes)) {
-    for (const attr of order.note_attributes) {
-      if (!isRecord(attr) || typeof attr.name !== "string" || typeof attr.value !== "string") {
-        continue;
-      }
-      if (attr.name === "checkout_experiments") {
-        try {
-          const parsed: unknown = JSON.parse(attr.value);
-          if (isRecord(parsed)) {
-            for (const [k, v] of Object.entries(parsed)) {
-              if (typeof v === "string" && v.length > 0) out[k] = v;
-            }
-          }
-        } catch {}
-      } else if (attr.name.startsWith(EXPERIMENT_ATTR_PREFIX)) {
-        const expId = attr.name.slice(EXPERIMENT_ATTR_PREFIX.length);
-        if (expId.length > 0 && attr.value.length > 0) out[expId] = attr.value;
-      }
-    }
-  }
-  return out;
-}
-
-function parseCents(raw: unknown): number {
-  if (typeof raw === "number" && Number.isFinite(raw)) return Math.max(0, Math.round(raw));
-  if (typeof raw === "string") {
-    const num = Number.parseFloat(raw);
-    if (Number.isFinite(num)) return Math.max(0, Math.round(num * 100));
-  }
-  return 0;
-}
-
-function parseOrderLineItems(order: Record<string, unknown>): OrderLineItemMeta[] {
-  if (!Array.isArray(order.line_items)) return [];
-  const items: OrderLineItemMeta[] = [];
-  for (const raw of order.line_items) {
-    if (!isRecord(raw)) continue;
-    const productId =
-      raw.product_id !== undefined && raw.product_id !== null ? String(raw.product_id) : "";
-    const lineItemId = raw.id !== undefined && raw.id !== null ? String(raw.id) : productId;
-    if (!productId) continue;
-    items.push({
-      lineItemId,
-      productId,
-      title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : "Product",
-      imageUrl: typeof raw.image_url === "string" ? raw.image_url : null,
-    });
-  }
-  return items;
 }
 
 function deriveHostTenantKey(host: HostAdapter, tenantId: string): TenantKey {
@@ -582,67 +524,19 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
         if (!body || !isOrderPayload(body)) return;
-        const orderId = String(body.id);
-        if (!(await orderBelongsToTenant(event, tenantId, orderId))) return;
-        const customer = isRecord(body.customer) ? body.customer : null;
-        const customerId =
-          customer && customer.id !== undefined && customer.id !== null
-            ? hostCustomerId(String(customer.id))
-            : null;
-        const email =
-          typeof body.email === "string"
-            ? body.email
-            : typeof customer?.email === "string"
-              ? customer.email
-              : null;
-        const displayName =
-          typeof customer?.first_name === "string" ? customer.first_name.trim() : null;
-
-        await deps.requests.recordOrderCreated(tenantId, {
-          orderId,
-          customerId,
-          email,
-          displayName,
-          hasMarketingConsent: body.buyer_accepts_marketing === true,
-          isTestOrder: body.test === true,
-          items: parseOrderLineItems(body),
-        });
-
-        const checkoutExperiments = extractCheckoutExperiments(body);
-        if (Object.keys(checkoutExperiments).length > 0) {
-          const checkoutToken =
-            typeof body.checkout_token === "string" && body.checkout_token.length > 0
-              ? body.checkout_token
-              : null;
-          const cartToken =
-            typeof body.cart_token === "string" && body.cart_token.length > 0
-              ? body.cart_token
-              : null;
-          const primaryToken = cartToken ?? checkoutToken;
-          const alternateCartTokens =
-            cartToken && checkoutToken && cartToken !== checkoutToken ? [checkoutToken] : undefined;
-          await deps.cro.recordOrderAttribution(tenantId, {
-            orderId,
-            cartToken: primaryToken,
-            ...(alternateCartTokens ? { alternateCartTokens } : {}),
-            totalCents: parseCents(body.total_price_cents ?? body.total_price),
-            currencyCode:
-              typeof body.currency === "string" && /^[A-Z]{3}$/.test(body.currency)
-                ? body.currency
-                : "USD",
-            checkoutExperiments,
-          });
+        const orderInput = extractOrderCreatedInput(body, hostCustomerId);
+        if (!(await orderBelongsToTenant(event, tenantId, orderInput.orderId))) return;
+        await deps.requests.recordOrderCreated(tenantId, orderInput);
+        const attribution = extractCheckoutAttribution(body, orderInput.orderId);
+        if (attribution) {
+          await deps.cro.recordOrderAttribution(tenantId, attribution);
         }
       }),
 
       "orders/fulfilled": async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
-        if (!body || body.id === undefined || body.id === null) return;
-        const isFulfilledPayload =
-          body.fulfillment_status === "fulfilled" ||
-          (Array.isArray(body.fulfillments) && body.fulfillments.length > 0);
-        if (!isFulfilledPayload) return;
+        if (!body || !isFulfilledOrderPayload(body)) return;
         const orderId = String(body.id);
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         await deps.requests.handleOrderFulfilled(tenantId, orderId);
@@ -651,12 +545,7 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       "orders/cancelled": async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
-        if (!body || body.id === undefined || body.id === null) return;
-        const isCancelledPayload =
-          body.cancelled_at != null ||
-          body.cancel_reason != null ||
-          body.financial_status === "voided";
-        if (!isCancelledPayload) return;
+        if (!body || !isCancelledOrderPayload(body)) return;
         const orderId = String(body.id);
         if (!(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         await deps.requests.handleOrderCancelled(tenantId, orderId);
@@ -665,9 +554,8 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       "fulfillments/update": async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
-        if (!body || body.shipment_status !== "delivered") return;
-        const orderId =
-          body.order_id !== undefined && body.order_id !== null ? String(body.order_id) : "";
+        if (!body) return;
+        const orderId = extractDeliveredOrderId("fulfillments/update", body);
         if (!orderId || !(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
       },
@@ -675,9 +563,8 @@ export function createHostWebhookBridge(deps: HostWebhookBridgeDeps): WebhookRec
       "fulfillment_events/create": async (event) => {
         const tenantId = resolveReviewsTenantId(event.claimed.tenant);
         const body = parseJsonObject(event.rawBody);
-        if (!body || body.status !== "delivered") return;
-        const orderId =
-          body.order_id !== undefined && body.order_id !== null ? String(body.order_id) : "";
+        if (!body) return;
+        const orderId = extractDeliveredOrderId("fulfillment_events/create", body);
         if (!orderId || !(await orderBelongsToTenant(event, tenantId, orderId, "recorded"))) return;
         await deps.requests.handleFulfillmentDelivered(tenantId, orderId);
       },

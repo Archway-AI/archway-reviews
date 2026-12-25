@@ -7,6 +7,7 @@ import {
   toShopifyGid,
   type ResolveShopSession,
 } from "./host-rating-adapters.ts";
+import { recordShadowAction } from "./shadow-fence.ts";
 
 export const FLOW_TRIGGER_RECEIVE_MUTATION = `mutation ArchwayFlowTriggerReceive($handle: String!, $payload: JSON!) {
   flowTriggerReceive(handle: $handle, payload: $payload) {
@@ -93,9 +94,32 @@ export function createShopifyFlowDispatcher(deps: {
   readonly resolveShopSession: ResolveShopSession;
   readonly fetchImpl?: typeof fetch;
   readonly apiVersion?: string;
+  readonly shadowMode?: boolean;
+  readonly shadowSinkUrl?: string;
+  readonly shadowFetch?: typeof fetch;
+  readonly shadowLog?: (line: string) => void;
 }): ShopifyFlowDispatcher {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const apiVersion = deps.apiVersion ?? DEFAULT_ADMIN_API_VERSION;
+
+  if (deps.shadowMode) {
+    return {
+      async dispatch(tenantId, trigger) {
+        await recordShadowAction({
+          ...(deps.shadowSinkUrl ? { sinkUrl: deps.shadowSinkUrl } : {}),
+          ...(deps.shadowFetch ? { fetchImpl: deps.shadowFetch } : {}),
+          ...(deps.shadowLog ? { log: deps.shadowLog } : {}),
+          action: "shopify_flow",
+          payload: {
+            tenantId,
+            handle: trigger.handle,
+            payload: buildFlowTriggerPayload(trigger),
+          },
+        });
+        return true;
+      },
+    };
+  }
 
   return {
     async dispatch(tenantId, trigger) {
