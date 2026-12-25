@@ -18,6 +18,7 @@ import type { RequestService } from "../service/requests.ts";
 import type { RetailSyndicationDeliveryService } from "../service/retail-syndication-delivery.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import type { ShopAppSyncService } from "../service/shop-app-sync.ts";
+import type { AnalyticsService } from "../service/analytics.ts";
 import type { SetupStatusService } from "../service/setup-status.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
@@ -96,6 +97,7 @@ export interface ReviewsAppRouterDeps {
   readonly productGroups?: ProductGroupService;
   /** Enables `GET /v1/admin/setup`. */
   readonly setupStatus?: SetupStatusService;
+  readonly analytics?: AnalyticsService;
   /** Enables `/v1/admin/feeds`, `/v1/admin/feeds/:channel/rotate` and `/v1/feeds/:channel/:token`. */
   readonly syndicationFeed?: SyndicationFeedService;
   /** Enables `POST /v1/checkout-blocks/shopify-render` (Shopify Plus Checkout UI Extension). */
@@ -341,6 +343,7 @@ export function createReviewsAppHandler(
     ...(deps.importPictures ? { importPictures: deps.importPictures } : {}),
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
     ...(deps.setupStatus ? { setupStatus: deps.setupStatus } : {}),
+    ...(deps.analytics ? { analytics: deps.analytics } : {}),
   });
   const canonicalImport = deps.canonicalImporter
     ? createCanonicalImportHandler({
@@ -545,6 +548,7 @@ export function createReviewsAppHandler(
       path.startsWith("/v1/admin/reviews/") ||
       path === "/v1/admin/products" ||
       path === "/v1/admin/setup" ||
+      path === "/v1/admin/analytics" ||
       path === "/v1/admin/requests/health" ||
       path === "/v1/admin/imports" ||
       path === "/v1/admin/imports/pictures"

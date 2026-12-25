@@ -105,6 +105,7 @@ import {
 import { createShellRatingAdapter } from "../service/shell-rating-adapter.ts";
 import { createShopAppSyncService } from "../service/shop-app-sync.ts";
 import { createShopifyFlowDispatcher } from "../service/shopify-flow.ts";
+import { createAnalyticsService } from "../service/analytics.ts";
 import { createSetupStatusService } from "../service/setup-status.ts";
 import { createSyndicationFeedService } from "../service/syndication-feed.ts";
 import {
@@ -1450,6 +1451,7 @@ export function composeReviewsApp(
   });
   const productGroups = createProductGroupService({ pool, clock });
   const syndicationFeed = createSyndicationFeedService({ pool, clock, getEntitlements });
+  const analytics = createAnalyticsService({ pool, clock });
   const setupStatus = createSetupStatusService({
     pool,
     ...(effectiveMailProvider
@@ -1512,6 +1514,7 @@ export function composeReviewsApp(
     productGroups,
     syndicationFeed,
     setupStatus,
+    analytics,
     qaAndAi,
     incentives,
     outboundWebhooks,

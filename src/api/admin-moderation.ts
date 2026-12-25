@@ -1,5 +1,6 @@
 import { setImmediate } from "node:timers/promises";
 import { requireLead } from "../domain/actor.ts";
+import { isAnalyticsRange } from "../domain/analytics.ts";
 import { redactModerationItemForAgent } from "../domain/agent-views.ts";
 import { systemClock, type Clock } from "../domain/deadline.ts";
 import { ReviewError, type ReviewErrorCode } from "../domain/errors.ts";
@@ -15,6 +16,7 @@ import {
   type ImportReport,
   type ImportService,
 } from "../service/importers.ts";
+import type { AnalyticsService } from "../service/analytics.ts";
 import type { GetMediaBlob } from "../service/media-storage.ts";
 import type { ReplyService } from "../service/replies.ts";
 import type { RequestService } from "../service/requests.ts";
@@ -282,6 +284,7 @@ export interface AdminModerationHandlerDeps {
       >
     >;
   readonly setupStatus?: Pick<SetupStatusService, "setupStatus">;
+  readonly analytics?: AnalyticsService;
   readonly clock?: Clock;
   readonly requests: Pick<RequestService, "healthCard">;
   readonly replies?: Pick<ReplyService, "postReply">;
@@ -308,6 +311,7 @@ export interface AdminModerationHandlerDeps {
  *   POST /v1/admin/reviews/:reviewId/affiliation                      { affiliation, reason, commandId? }
  *   GET  /v1/admin/requests/health
  *   GET  /v1/admin/setup
+ *   GET  /v1/admin/analytics?range=30d|90d|12m|all
  *   GET  /v1/admin/imports
  *   POST /v1/admin/imports                                            { format, payload, part? }
  *   POST /v1/admin/imports/pictures                                   { format, payload, from? }
@@ -513,6 +517,14 @@ export function createAdminModerationHandler(
           if (!deps.setupStatus) break;
           if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
           return jsonResponse(200, await deps.setupStatus.setupStatus(auth.tenantId));
+        }
+
+        case "GET analytics": {
+          if (!deps.analytics) break;
+          if (auth.actor.kind !== "person") throw new ReviewError("actor_not_allowed");
+          const range = url.searchParams.get("range") ?? "30d";
+          if (!isAnalyticsRange(range)) throw new ReviewError("invalid_command");
+          return jsonResponse(200, await deps.analytics.analytics(auth.tenantId, range));
         }
 
         case "POST reviews/:id/replies": {
