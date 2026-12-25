@@ -55,6 +55,7 @@ function status(overrides: Partial<AdminSetupStatus> = {}): AdminSetupStatus {
       enabled: true,
       senderAdapter: "capture",
       senderConfigured: true,
+      senderAvailable: true,
       delayBasis: "delivered",
       delayDays: 7,
     },
@@ -131,6 +132,22 @@ describe("SetupChecklistCard", () => {
     expect(html).toContain(`addAppBlockId=${API_KEY}/reviews&amp;target=mainSection`);
     expect(html.match(/target="_blank" rel="noopener noreferrer"/g)).toHaveLength(3);
     expect(html).toContain("Mark as done");
+  });
+
+  it("leaves out scheduling requests where no mail can be sent, so setup can finish", () => {
+    const base = status();
+    const at = (senderAvailable: boolean) =>
+      setupProgress(
+        {
+          ...base,
+          requests: { ...base.requests, enabled: false, senderConfigured: false, senderAvailable },
+        },
+        BOTH_CONFIRMED,
+        API_KEY,
+      );
+    expect(at(true)).toMatchObject({ total: 6, completed: 5, complete: false });
+    expect(at(false)).toMatchObject({ total: 5, completed: 5, complete: true });
+    expect(at(false).steps.map((step) => step.id)).not.toContain("requests");
   });
 
   it("offers Mark as not done once a theme step is confirmed", () => {

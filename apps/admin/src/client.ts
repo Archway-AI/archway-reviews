@@ -738,6 +738,8 @@ export function isAdminSetupStatus(value: unknown): value is AdminSetupStatus {
           enabled: isBoolean,
           senderAdapter: isString,
           senderConfigured: isBoolean,
+          // Missing from an API older than this Studio.
+          senderAvailable: optional(isBoolean),
           delayBasis: isString,
           delayDays: isCount,
         }),
