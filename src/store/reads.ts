@@ -4,7 +4,7 @@ import {
   type GroupStats,
   type IntegrityRow,
 } from "../domain/integrity.ts";
-import type { PublicationState } from "../domain/publication.ts";
+import type { HeldBackAs, PublicationState } from "../domain/publication.ts";
 import type { ScreeningState } from "../domain/screening.ts";
 import type { FlagView, MediaStatus, ModerationMediaView } from "../domain/views.ts";
 import type { Db } from "./db.ts";
@@ -21,6 +21,7 @@ export interface QueueRow {
   readonly title: string | null;
   readonly body: string;
   readonly revisionSubmittedAt: Date;
+  readonly heldBackAs: HeldBackAs | null;
   readonly screening: ScreeningState;
   readonly flags: readonly FlagView[];
   readonly media: readonly ModerationMediaView[];
@@ -33,7 +34,7 @@ export interface QueueRow {
 const QUEUE_SELECT = `
   select r.id, r.subject_kind as "subjectKind", r.product_id as "productId",
     r.author_display_name as "authorDisplayName", r.state, r.submitted_at as "submittedAt",
-    cur.n as "revisionN", cur.title, cur.body, cur.submitted_at as "revisionSubmittedAt",
+    r.held_back_as as "heldBackAs", cur.n as "revisionN", cur.title, cur.body, cur.submitted_at as "revisionSubmittedAt",
     coalesce(sr.state, 'not_run') as screening,
     coalesce(fl.flags, '[]'::jsonb) as flags,
     coalesce(md.media, '[]'::jsonb) as media,
@@ -57,13 +58,17 @@ const QUEUE_SELECT = `
     from review_media m
     where m.tenant_id = r.tenant_id and m.review_id = r.id
   ) md on true
-  left join review_revision pub on pub.review_id = r.id and pub.n = r.published_revision`;
+  left join review_revision pub on pub.review_id = r.id and pub.n = r.published_revision
+    and r.state = 'published'`;
 
 // Waiting for a decision: a pending review, or a published review with an edit nobody has rejected.
 export const AWAITING = `(r.state = 'pending' or (r.state = 'published'
     and r.current_revision > r.published_revision
     and not exists (select 1 from decision d where d.review_id = r.id
       and d.revision_n = r.current_revision and d.scope = 'revision' and d.action = 'reject')))`;
+
+/** Waits for a decision that falls due. What another app held back waits for a person instead. */
+export const ON_THE_CLOCK = `(${AWAITING} and r.held_back_as is null)`;
 
 export async function queueRows(
   db: Pick<Db, "query">,
@@ -72,7 +77,8 @@ export async function queueRows(
 ): Promise<QueueRow[]> {
   const pageSize = Number.isSafeInteger(limit) ? Math.min(500, Math.max(1, limit)) : 200;
   const { rows } = await db.query<QueueRow>(
-    `${QUEUE_SELECT} where r.tenant_id = $1 and ${AWAITING} order by cur.submitted_at, r.id limit $2`,
+    `${QUEUE_SELECT} where r.tenant_id = $1 and ${AWAITING}
+     order by (r.held_back_as is not null), cur.submitted_at, r.id limit $2`,
     [tenantId, pageSize],
   );
   return rows;
@@ -160,7 +166,7 @@ export async function overdueCandidates(
   const { rows } = await db.query<{ id: string }>(
     `select r.id from review r
      join review_revision cur on cur.review_id = r.id and cur.n = r.current_revision
-     where r.tenant_id = $1 and ${AWAITING}
+     where r.tenant_id = $1 and ${ON_THE_CLOCK}
        and cur.submitted_at <= $2
      order by cur.submitted_at, r.id limit 200`,
     [tenantId, cutoff],

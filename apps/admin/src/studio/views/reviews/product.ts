@@ -1,5 +1,9 @@
-/** Older Okendo imports stored `shopify-<digits>`; a shop owner knows the product by the number. */
-export const plainProductId = (id: string): string => /^shopify-(\d{1,20})$/.exec(id)?.[1] ?? id;
+/**
+ * A shop owner knows a product by its number. Older Okendo imports stored `shopify-<digits>`, and
+ * Shopify's own IDs are addresses that end in the number.
+ */
+export const plainProductId = (id: string): string =>
+  /^(?:shopify-|gid:\/\/shopify\/Product\/)(\d{1,20})$/.exec(id)?.[1] ?? id;
 
 export const productLabel = (id: string, name: string | null | undefined): string =>
   name?.trim() || `Product ${plainProductId(id)}`;

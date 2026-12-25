@@ -9,7 +9,7 @@ import { okendoProductId } from "./import-key.ts";
 import { assertSafeJsonStructure } from "./json-structure.ts";
 import { isRecord } from "./policy.ts";
 import { cleanProductName } from "./product-name.ts";
-import type { PublicationState } from "./publication.ts";
+import type { HeldBackAs, PublicationState } from "./publication.ts";
 import { err, ok, type Result } from "./result.ts";
 
 export const CANONICAL_MIGRATION_CONTRACT_VERSION = "archway.migration.v1" as const;
@@ -196,6 +196,8 @@ export interface CanonicalImportSummary {
   readonly created: number;
   readonly updated: number;
   readonly skippedStale: number;
+  /** Records for a review that a person rejected or took offline here. Their decision stands. */
+  readonly skippedDecided: number;
   readonly rejected: number;
   readonly errors: readonly CanonicalImportError[];
 }
@@ -566,18 +568,26 @@ export interface NormalizedCanonicalReview {
   readonly authorEmail: string | null;
   readonly verifiedBuyer: boolean;
   readonly isDeleted: boolean;
-  readonly targetState: Exclude<PublicationState, "received" | "erased">;
+  readonly targetState: CanonicalTargetState;
+  /** Set when the source kept the review off its pages. It then waits for a person. */
+  readonly heldBackAs: HeldBackAs | null;
   readonly content: ReviewContent | null;
   readonly bodySha256: string | null;
   readonly sourceCreatedAt: ParsedCanonicalTimestamp | null;
   readonly sourceUpdatedAt: ParsedCanonicalTimestamp | null;
 }
 
+type CanonicalTargetState = "pending" | "published" | "unpublished";
+
 function mapCanonicalReviewStatus(
   status: string | null,
   isDeleted: boolean,
-): Exclude<PublicationState, "received" | "erased"> {
-  if (isDeleted) return "unpublished";
+): { readonly targetState: CanonicalTargetState; readonly heldBackAs: HeldBackAs | null } {
+  const waits = (heldBackAs: HeldBackAs | null) => ({
+    targetState: "pending" as const,
+    heldBackAs,
+  });
+  if (isDeleted) return { targetState: "unpublished", heldBackAs: null };
   const normalized = (status ?? "").trim().toLowerCase();
   if (
     normalized === "" ||
@@ -586,22 +596,22 @@ function mapCanonicalReviewStatus(
     normalized === "ok" ||
     normalized === "active"
   ) {
-    return "published";
+    return { targetState: "published", heldBackAs: null };
   }
+  if (normalized === "deleted" || normalized === "removed") {
+    return { targetState: "unpublished", heldBackAs: null };
+  }
+  if (normalized === "rejected" || normalized === "declined") return waits("rejected");
+  if (normalized === "archived") return waits("archived");
   if (
     normalized === "unpublished" ||
     normalized === "hidden" ||
-    normalized === "archived" ||
-    normalized === "deleted" ||
-    normalized === "removed" ||
+    normalized === "flagged" ||
     normalized === "spam"
   ) {
-    return "unpublished";
+    return waits("hidden");
   }
-  if (normalized === "rejected" || normalized === "declined") {
-    return "rejected";
-  }
-  return "pending";
+  return waits(null);
 }
 
 /**
@@ -698,7 +708,7 @@ export function parseCanonicalReviewInput(
     authorEmail: record.reviewer_email?.trim() || null,
     verifiedBuyer: record.verified_buyer === true,
     isDeleted: record.is_deleted,
-    targetState: mapCanonicalReviewStatus(record.status, record.is_deleted),
+    ...mapCanonicalReviewStatus(record.status, record.is_deleted),
     content,
     bodySha256,
     sourceCreatedAt,

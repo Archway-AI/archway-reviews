@@ -143,14 +143,22 @@ describe("migration 0029 security hardening", () => {
         host: "shopify",
         shopKey: "legacy-name.myshopify.com",
       });
-      const { reviewId } = await owner.submitReview(
-        tenantId,
-        reviewInput({ subject: { kind: "product", productId: "mug" } }),
+      // Plain SQL: today's code writes columns that a database before 0029 does not have.
+      const legacy = await upgrade.query<{ id: string }>(
+        `with legacy as (
+           insert into review (tenant_id, subject_kind, product_id, author_display_name, source,
+             collection_method, app_verification_status, verification_method, state,
+             current_revision, submitted_at, created_at, updated_at)
+           values ($1, 'product', 'mug', $2, 'onsite', 'unsolicited', 'unverified', 'none',
+             'pending', 1, $3, $3, $3)
+           returning tenant_id, id, submitted_at
+         )
+         insert into review_revision (tenant_id, review_id, n, body, body_hash, rating, submitted_at)
+         select tenant_id, id, 1, 'Keeps the tea warm.', 'hash', 5, submitted_at from legacy
+         returning review_id as id`,
+        [tenantId, ` ${"n".repeat(101)}`, w.clock.now()],
       );
-      await upgrade.query("update review set author_display_name = $2 where id = $1", [
-        reviewId,
-        ` ${"n".repeat(101)}`,
-      ]);
+      const reviewId = legacy.rows[0]!.id;
 
       expect((await migrate(upgrade)).applied[0]).toBe(MIGRATION_0029);
       expect((await migrate(upgrade)).applied).toEqual([]);

@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StudioAuth } from "../src/studio/auth.ts";
 import { createSampleReviewsAdminClient } from "../src/studio/sample-data.ts";
+import { STUDIO_ROUTE_IDS } from "../src/studio/routes.ts";
 import { parseStudioSession, type StudioSession } from "../src/studio/session.ts";
 import { StudioApp, type StudioViews } from "../src/studio/StudioApp.tsx";
 import { Page, PageHeader } from "../src/studio/ui.tsx";
@@ -22,9 +23,7 @@ const Stub = () => {
   );
 };
 const views = Object.fromEntries(
-  ["overview", "reviews", "widgets", "collect", "cro", "catalog", "activity", "settings"].map(
-    (route) => [route, Stub],
-  ),
+  STUDIO_ROUTE_IDS.map((route) => [route, Stub]),
 ) as unknown as StudioViews;
 
 const live = (overrides: Partial<StudioSession> = {}): StudioSession => ({

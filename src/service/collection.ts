@@ -29,6 +29,7 @@ import {
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
+import { discardMediaBlob } from "./media-storage.ts";
 import type { ReviewCore } from "./review-core.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
@@ -184,16 +185,7 @@ async function assertMediaUploadAllowed(
 }
 
 export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
-  const {
-    pool,
-    clock,
-    keyring,
-    core,
-    putMediaBlob,
-    deleteMediaBlob,
-    getEntitlements,
-    videoProcessing,
-  } = deps;
+  const { pool, clock, keyring, core, putMediaBlob, getEntitlements, videoProcessing } = deps;
 
   function verifyToken(token: string) {
     const res = verifyCollectionLinkToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
@@ -204,21 +196,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       );
     }
     return res;
-  }
-
-  async function discardOrphanBlob(tenantId: string, storageKey: string): Promise<void> {
-    if (!deleteMediaBlob) return;
-    try {
-      await deleteMediaBlob(storageKey);
-    } catch {
-      await withTenantTransaction(pool, tenantId, (db) =>
-        db.query(
-          `insert into media_deletion_outbox (tenant_id, storage_key, created_at, next_attempt_at)
-           values ($1, $2, $3, $3)`,
-          [tenantId, storageKey, clock.now()],
-        ),
-      ).catch(() => {});
-    }
   }
 
   return {
@@ -479,7 +456,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           });
         });
       } catch (error) {
-        if (putMediaBlob) await discardOrphanBlob(claims.tenantId, storageKey);
+        if (putMediaBlob) await discardMediaBlob(deps, claims.tenantId, storageKey);
         throw error;
       }
 
