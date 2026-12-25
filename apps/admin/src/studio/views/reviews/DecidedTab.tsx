@@ -9,6 +9,7 @@ import {
 } from "../../../client.ts";
 import { canonicalId, sameId } from "../../../../../../src/domain/uuid.ts";
 import { useMetaWrites, useResource, useStudio } from "../../runtime.tsx";
+import { formatCount } from "../../shell-chrome.ts";
 import {
   Empty,
   Field,
@@ -177,7 +178,7 @@ export function PaginationBar(props: {
   return (
     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-sm">
       <span className="tabular-nums text-ds-muted">
-        Showing {from} to {to} of {total}
+        Showing {formatCount(from)} to {formatCount(to)} of {formatCount(total)}
       </span>
       <div className="flex gap-2">
         <Button size="sm" variant="secondary" disabled={offset <= 0} onClick={props.onPrevious}>

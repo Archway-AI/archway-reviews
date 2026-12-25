@@ -190,7 +190,19 @@ async function loadExistingReviews(
   }
 
   const { rows } = await db.query<ExistingReviewRow>(
-    `select
+    `with matched as (
+       select r.id
+       from review r
+       where r.tenant_id = $1
+         and r.import_key = any($2::text[])
+       union
+       select ref.review_id as id
+       from review_external_ref ref
+       where ref.tenant_id = $1
+         and ref.source = 'import_okendo'
+         and ref.source_id = any($3::text[])
+     )
+     select
        r.id,
        r.import_key as "importKey",
        ref.source_id as "refSourceId",
@@ -214,16 +226,13 @@ async function loadExistingReviews(
        rev.title as "latestTitle",
        rev.body as "latestBody",
        rev.rating as "latestRating"
-     from review r
+     from matched m
+     join review r
+       on r.tenant_id = $1 and r.id = m.id
      left join review_external_ref ref
        on ref.tenant_id = r.tenant_id and ref.review_id = r.id and ref.source = 'import_okendo'
      left join review_revision rev
-       on rev.tenant_id = r.tenant_id and rev.review_id = r.id and rev.n = r.current_revision
-     where r.tenant_id = $1
-       and (
-         r.import_key = any($2::text[])
-         or (ref.source_id is not null and ref.source_id = any($3::text[]))
-       )`,
+       on rev.tenant_id = r.tenant_id and rev.review_id = r.id and rev.n = r.current_revision`,
     [tenantId, importKeys, externalIds],
   );
 

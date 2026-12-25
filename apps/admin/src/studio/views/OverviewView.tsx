@@ -1,9 +1,25 @@
 import { Button } from "@archwayai/ui";
+import { CheckCircle2, ChevronDown, ChevronUp } from "lucide-react";
+import { useState } from "react";
 import type { AdminSetupStatus } from "../../client.ts";
 import { type NavigateOptions, useStudio, useTenant } from "../runtime.tsx";
-import { setupProgress } from "../setup.ts";
+import {
+  type ManualSetupStep,
+  type SetupProgress,
+  type SetupStep,
+  setupProgress,
+} from "../setup.ts";
+import { formatCount, shouldCollapseOverviewSetup } from "../shell-chrome.ts";
 import type { StudioRouteId } from "../routes.ts";
-import { Kpi, Page, PageHeader, ResourceView, SampleModeBanner, SectionCard } from "../ui.tsx";
+import {
+  Kpi,
+  Page,
+  PageHeader,
+  ResourceView,
+  SampleModeBanner,
+  SectionCard,
+  useShellDisplay,
+} from "../ui.tsx";
 import { SetupChecklistCard } from "./SetupChecklist.tsx";
 
 export function metafieldCoverage(
@@ -26,7 +42,7 @@ export function OverviewKpiGrid(props: { readonly status: AdminSetupStatus | nul
   const coverage = metafieldCoverage(sync);
   const syncUnavailable =
     sync?.enabled && sync.pendingProducts > 0
-      ? `${sync.pendingProducts} waiting to sync`
+      ? `${formatCount(sync.pendingProducts)} waiting to sync`
       : "No products synced yet";
   return (
     <div
@@ -54,7 +70,11 @@ export function OverviewKpiGrid(props: { readonly status: AdminSetupStatus | nul
         <Kpi
           label="Product sync"
           value={coverage ? `${coverage.percent}%` : null}
-          {...(coverage ? { caption: `${coverage.synced} of ${coverage.total} synced` } : {})}
+          {...(coverage
+            ? {
+                caption: `${formatCount(coverage.synced)} of ${formatCount(coverage.total)} synced`,
+              }
+            : {})}
           unavailableLabel={syncUnavailable}
         />
       ) : null}
@@ -94,7 +114,7 @@ export function ModerationPulseCard(props: {
         <div className="min-w-0">
           <dt className="text-xs text-ds-muted">Questions waiting</dt>
           <dd className="text-sm font-medium tabular-nums text-ds-foreground">
-            {counts.pendingQuestions}
+            {formatCount(counts.pendingQuestions)}
           </dd>
         </div>
       </dl>
@@ -121,12 +141,74 @@ export function ModerationPulseCard(props: {
   );
 }
 
+export function OverviewSetupStrip(props: {
+  readonly progress: SetupProgress;
+  readonly publishedReviews: number;
+  readonly shadowMode: boolean;
+  readonly onToggleManual: (step: ManualSetupStep, done: boolean) => void;
+  readonly onOpenRoute: (target: NonNullable<SetupStep["route"]>) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const { progress, publishedReviews, shadowMode } = props;
+  const remaining = progress.total - progress.completed;
+  const summaryParts = [
+    publishedReviews > 0
+      ? `${formatCount(publishedReviews)} published ${publishedReviews === 1 ? "review" : "reviews"}`
+      : shadowMode
+        ? "Shadow mode active"
+        : null,
+    `${progress.completed} of ${progress.total} done`,
+    remaining > 0 ? `${remaining} ${remaining === 1 ? "step" : "steps"} left.` : null,
+  ].filter(Boolean);
+
+  return (
+    <div
+      data-overview-setup-strip=""
+      data-setup-collapsed={expanded ? "false" : "true"}
+      className="min-w-0 space-y-3"
+    >
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-ds-md border border-ds-line bg-ds-card px-4 py-2.5 text-sm">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-ds-muted">
+          <CheckCircle2 aria-hidden="true" className="size-4 shrink-0 text-ds-accent" />
+          <span className="font-medium text-ds-foreground">
+            {publishedReviews > 0 ? "Active store" : "Setup"}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="tabular-nums">{summaryParts.join(" · ")}</span>
+        </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-expanded={expanded}
+          data-setup-toggle=""
+          onClick={() => setExpanded((open) => !open)}
+        >
+          <span>{expanded ? "Hide setup" : "View setup"}</span>
+          {expanded ? (
+            <ChevronUp aria-hidden="true" className="size-3.5" />
+          ) : (
+            <ChevronDown aria-hidden="true" className="size-3.5" />
+          )}
+        </Button>
+      </div>
+      {expanded ? (
+        <SetupChecklistCard
+          progress={progress}
+          onToggleManual={props.onToggleManual}
+          onOpenRoute={props.onOpenRoute}
+        />
+      ) : null}
+    </div>
+  );
+}
+
 export function OverviewView() {
   const { setup, session, navigate, confirmedSteps, setStepConfirmed } = useStudio();
   const tenant = useTenant();
+  const shellDisplay = useShellDisplay();
   const subtitle =
     tenant.state === "verified" || tenant.state === "sample"
-      ? `Moderation, published reviews, and checkout tests for ${tenant.store.name}.`
+      ? `Moderation, published reviews, and checkout tests for ${shellDisplay.storeName}.`
       : "Moderation, published reviews, and checkout tests.";
   return (
     <Page>
@@ -135,10 +217,22 @@ export function OverviewView() {
       <ResourceView resource={setup} label="your overview">
         {(status) => {
           const progress = setupProgress(status, confirmedSteps, session.shopifyApiKey);
+          const collapseSetup = shouldCollapseOverviewSetup({
+            publishedReviews: status.counts.publishedReviews,
+            shadowMode: shellDisplay.shadowMode,
+          });
           return (
             <>
               <OverviewKpiGrid status={status} />
-              {progress.complete ? null : (
+              {progress.complete ? null : collapseSetup ? (
+                <OverviewSetupStrip
+                  progress={progress}
+                  publishedReviews={status.counts.publishedReviews}
+                  shadowMode={shellDisplay.shadowMode}
+                  onToggleManual={setStepConfirmed}
+                  onOpenRoute={(target) => navigate(target.route, { tab: target.tab ?? null })}
+                />
+              ) : (
                 <SetupChecklistCard
                   progress={progress}
                   onToggleManual={setStepConfirmed}
