@@ -23,7 +23,7 @@ import {
   useStoreTime,
 } from "../ui.tsx";
 import { changeText, stars } from "./analytics/words.ts";
-import { analyticsKey } from "./AnalyticsView.tsx";
+import { analyticsKey, REQUESTS_HELD_BACK } from "./AnalyticsView.tsx";
 import { DecidedList } from "./reviews/DecidedTab.tsx";
 import { SetupChecklistCard } from "./SetupChecklist.tsx";
 
@@ -123,6 +123,7 @@ export function AttentionCard(props: { readonly status: AdminSetupStatus; readon
 /** Three of the four numbers come from analytics, which an older server does not have. */
 export function OverviewNumbers({ status }: { readonly status: AdminSetupStatus }) {
   const { client } = useStudio();
+  const { shadowMode } = useShellDisplay();
   const analytics = useResource(analyticsKey("30d"), () => client.getAnalytics("30d"));
   const data = analytics.status === "ready" ? analytics.data : null;
   const missing = analytics.status === "loading" ? "Loading…" : "Not available yet";
@@ -151,7 +152,9 @@ export function OverviewNumbers({ status }: { readonly status: AdminSetupStatus 
               caption:
                 data.requests.sent === 0
                   ? "None sent"
-                  : `${data.requests.reviewed.toLocaleString("en-US")} led to a review`,
+                  : shadowMode
+                    ? REQUESTS_HELD_BACK
+                    : `${data.requests.reviewed.toLocaleString("en-US")} led to a review`,
             }
           : {})}
         unavailableLabel={missing}

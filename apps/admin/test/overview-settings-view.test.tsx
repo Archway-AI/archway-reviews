@@ -182,6 +182,13 @@ describe("Overview", () => {
     expect(html).not.toContain("font-mono");
   });
 
+  it("says in shadow mode that requests are held back", () => {
+    const shadow = runtime({ session: { mode: "live", shadowMode: true } });
+    const html = render(<OverviewView />, ready, shadow);
+    expect(html).toContain("Shadow mode holds requests back");
+    expect(html).not.toContain("17 led to a review");
+  });
+
   it("keeps the page when the server has no analytics yet", () => {
     const html = render(<OverviewView />, [["getSetupStatus", status()]]);
     expect(html).toContain("120");
