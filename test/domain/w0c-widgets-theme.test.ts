@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { withRenderedSnippets } from "./theme-liquid-source.ts";
 import { renderStarBadgeHtml as coreRenderStarBadgeHtml } from "../../src/domain/rich-snippets.ts";
 import {
   fetchProductReviews,
@@ -194,7 +195,7 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   });
 
   it("honors the payload toggles and treats a missing config as all on", () => {
-    const liquid = read("blocks", "reviews.liquid");
+    const liquid = withRenderedSnippets(read("blocks", "reviews.liquid"));
     expect(liquid).toContain("{%- assign show_verified = true -%}");
     expect(liquid).toContain("{%- assign show_photos = true -%}");
     expect(liquid).toContain("{%- assign show_product_jsonld = true -%}");
@@ -207,7 +208,7 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   });
 
   it("never lets a toggle hide the insider or incentive disclosures (FTC 16 CFR 465)", () => {
-    const liquid = read("blocks", "reviews.liquid");
+    const liquid = withRenderedSnippets(read("blocks", "reviews.liquid"));
     expect(liquid).toContain(
       `{% if rev.insiderLabel %}<span class="archway-insider">{{ rev.insiderLabel | escape }}</span>{% endif %}`,
     );
@@ -225,7 +226,7 @@ describe("theme app extension: schema, locales and Liquid contracts", () => {
   });
 
   it("guards every JSON-LD value with | json and the < and > escapes", () => {
-    const liquid = read("blocks", "reviews.liquid");
+    const liquid = withRenderedSnippets(read("blocks", "reviews.liquid"));
     const outputs = [...liquid.matchAll(/\{\{[^}]*\|\s*json[^}]*\}\}/g)].map((m) => m[0]);
     expect(outputs.length).toBeGreaterThanOrEqual(10);
     for (const output of outputs) {

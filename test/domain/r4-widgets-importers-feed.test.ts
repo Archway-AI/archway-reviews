@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { withRenderedSnippets } from "./theme-liquid-source.ts";
 import {
   renderGoogleProductReviewsFeedV24,
   stripXmlInvalidChars,
@@ -427,7 +428,7 @@ describe("Unit R4 domain: rich snippets, XSS escaping, import keys, CSV parsers,
     expect(existsSync(join(ext, "locales", "en.default.json"))).toBe(true);
     expect(read("blocks", "reviews-core.liquid")).toMatch(/"target":\s*"head"/);
 
-    const reviews = read("blocks", "reviews.liquid");
+    const reviews = withRenderedSnippets(read("blocks", "reviews.liquid"));
     expect(reviews).toContain(
       'width="{{ img_width | escape }}" height="{{ img_height | escape }}"',
     );

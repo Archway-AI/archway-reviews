@@ -56,7 +56,8 @@ export type IssuedCouponResult =
         | "media_required"
         | "erased"
         | "loyalty_connector_missing"
-        | "free_product_review";
+        | "free_product_review"
+        | "tenant_inactive";
     };
 
 const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";

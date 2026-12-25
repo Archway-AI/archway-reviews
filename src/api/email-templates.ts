@@ -25,6 +25,7 @@ import {
 import type { ReviewCore } from "../service/review-core.ts";
 import { withTenantTransaction } from "../store/db.ts";
 import { getProgram } from "../store/incentives.ts";
+import { assertTenantActive } from "../store/tenants.ts";
 import { jsonResponse, readJsonBody, reviewErrorResponse } from "./admin-moderation.ts";
 import type { AdminAuthContext } from "./admin-profile.ts";
 import { keyedRateLimiter, rateLimitedResponse, type SharedRateLimit } from "./rate-limit.ts";
@@ -222,6 +223,8 @@ export function createAdminEmailTemplatesHandler(deps: EmailTemplatesHandlerDeps
       if (typeof to !== "string" || !isSingleEmailAddress(to)) {
         return invalidContent(["to must be one email address"]);
       }
+      // An uninstalled or redacting shop sends no mail, test mail included.
+      await withTenantTransaction(deps.pool, tenantId, (db) => assertTenantActive(db, tenantId));
       const limit = await limiter?.(tenantId);
       if (limit && !limit.allowed) return rateLimitedResponse(limit.retryAfterSec);
 

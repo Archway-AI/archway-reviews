@@ -1448,6 +1448,7 @@ const isIssueResult = anyOf(
       erased: true,
       loyalty_connector_missing: true,
       free_product_review: true,
+      tenant_inactive: true,
     }),
   }),
 );

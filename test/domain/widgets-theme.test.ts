@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { withRenderedSnippets } from "./theme-liquid-source.ts";
 import {
   DEFAULT_WIDGET_THEME,
   publicWidgetTheme,
@@ -184,7 +185,7 @@ const respond = (body: Record<string, unknown>) => ({
 });
 
 describe("Shopify theme app extension theme", () => {
-  const reviews = block("reviews.liquid");
+  const reviews = withRenderedSnippets(block("reviews.liquid"));
   const core = block("reviews-core.liquid");
 
   it("anchors the section for QR links and carries the theme attributes and escaped vars", () => {

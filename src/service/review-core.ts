@@ -1024,19 +1024,27 @@ async function lockRedactionCycle(
   return rows[0]?.cycle ?? "stale";
 }
 
-async function erase(
+/**
+ * Locks the tenant row, then the review, as shop/redact does. A redaction erasure also checks that
+ * its cycle is still open. Every `erase` takes its review from here.
+ */
+async function lockForErasure(
   db: Db,
-  review: ReviewRow,
-  now: Date,
-  options: { readonly redactionGeneration?: string } = {},
-): Promise<void> {
-  if (
-    options.redactionGeneration !== undefined &&
-    (await lockRedactionCycle(db, review.tenantId, options.redactionGeneration, "share")) !==
-      "current"
+  tenantId: string,
+  reviewId: string,
+  options: { readonly redactionGeneration?: string },
+): Promise<ReviewRow> {
+  if (options.redactionGeneration === undefined) {
+    await lockTenantState(db, tenantId);
+  } else if (
+    (await lockRedactionCycle(db, tenantId, options.redactionGeneration, "share")) !== "current"
   ) {
     throw new TenantNotRedactingError();
   }
+  return lockOrThrow(db, tenantId, reviewId);
+}
+
+async function erase(db: Db, review: ReviewRow, now: Date): Promise<void> {
   const step = publicationTransition(review.state, "erase", "system");
   if (!step.ok) throw new ReviewError(step.error);
   await setReviewState(db, {
@@ -1216,8 +1224,8 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
     options: { readonly redactionGeneration?: string } = {},
   ): Promise<void> {
     await ttx(tenantId, async (db) => {
-      const review = await lockOrThrow(db, tenantId, reviewId);
-      if (review.state !== "erased") await erase(db, review, clock.now(), options);
+      const review = await lockForErasure(db, tenantId, reviewId, options);
+      if (review.state !== "erased") await erase(db, review, clock.now());
     });
   }
 
@@ -1745,7 +1753,7 @@ export function createReviewCore(deps: ReviewCoreDeps): ReviewCore {
 
     async eraseReview(tenantId, reviewId) {
       await ttx(tenantId, async (db) =>
-        erase(db, await lockOrThrow(db, tenantId, reviewId), clock.now()),
+        erase(db, await lockForErasure(db, tenantId, reviewId, {}), clock.now()),
       );
     },
 

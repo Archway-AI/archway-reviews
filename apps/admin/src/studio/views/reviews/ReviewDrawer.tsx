@@ -36,6 +36,7 @@ const COUPON_REFUSALS = {
     "Loyalty points are set as the reward, but no loyalty connector is on. Add one under Settings, then Integrations.",
   free_product_review:
     "This review was written for a free product. It keeps that disclosure, so no coupon is issued.",
+  tenant_inactive: "The shop was uninstalled while the coupon was made, so it was withdrawn.",
 } as const;
 
 type DecisionKind = "unpublish" | "change_reason" | "revert";

@@ -49,7 +49,11 @@ import {
   type OrderLineItemMeta,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
-import { assertTenantActive, findActiveTenantByPublicKey } from "../store/tenants.ts";
+import {
+  findActiveTenantByPublicKey,
+  lockTenantLifecycle,
+  lockTenantState,
+} from "../store/tenants.ts";
 import type { ReviewCore } from "./review-core.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
@@ -206,6 +210,14 @@ async function readLiveOrder(
   return order;
 }
 
+/**
+ * A signed link outlives the shop that issued it. Locks the tenant row first, as every writer
+ * does, and answers `not_found` for an uninstalled or redacting shop, as for a revoked order.
+ */
+async function lockActiveTenant(db: Db, tenantId: string): Promise<void> {
+  if ((await lockTenantLifecycle(db, tenantId)) !== "active") throw new ReviewError("not_found");
+}
+
 const SIGNED_LINK_UNIQUE_INDEX = "review_signed_link_order_product_uniq";
 
 function isSignedLinkDuplicate(error: unknown): boolean {
@@ -228,7 +240,7 @@ async function assertMediaUploadAllowed(
   kind: "image" | "video" | "any",
   lock: boolean,
 ): Promise<void> {
-  if (lock) await assertTenantActive(db, claims.tenantId);
+  await lockActiveTenant(db, claims.tenantId);
   if (claims.orderId !== null) await readLiveOrder(db, claims.tenantId, claims.orderId);
   if (!isUuid(reviewId)) throw new ReviewError("not_found");
   const owner = await db.query<{ state: string }>(
@@ -348,13 +360,16 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     try {
       await deleteMediaBlob(storageKey);
     } catch {
-      await withTenantTransaction(pool, tenantId, (db) =>
-        db.query(
+      // Shop redaction drains this outbox before it sets `redacted_at`. A row written after that
+      // would never drain, so a redacted shop gets none.
+      await withTenantTransaction(pool, tenantId, async (db) => {
+        await lockTenantState(db, tenantId);
+        await db.query(
           `insert into media_deletion_outbox (tenant_id, storage_key, created_at, next_attempt_at)
-           values ($1, $2, $3, $3)`,
+           select id, $2, $3, $3 from tenant where id = $1 and redacted_at is null`,
           [tenantId, storageKey, clock.now()],
-        ),
-      ).catch(() => {});
+        );
+      }).catch(() => {});
     }
   }
 
@@ -472,15 +487,17 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
 
     async assertLinkActive(token) {
       const claims = verifyToken(token);
-      await withTenantTransaction(pool, claims.tenantId, (db) =>
-        readLiveOrder(db, claims.tenantId, claims.orderId),
-      );
+      await withTenantTransaction(pool, claims.tenantId, async (db) => {
+        await lockActiveTenant(db, claims.tenantId);
+        await readLiveOrder(db, claims.tenantId, claims.orderId);
+      });
       return { tenantId: claims.tenantId };
     },
 
     async resolveVerifiedBuyerByToken(token) {
       const claims = verifyToken(token);
       return withTenantTransaction(pool, claims.tenantId, async (db) => {
+        await lockActiveTenant(db, claims.tenantId);
         const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
         if (order.cancelledAt !== null || order.isTestOrder || !order.customerId?.trim()) {
           throw new ReviewError("not_found");
@@ -498,6 +515,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const { tenantId, orderId } = verifyToken(token);
       const { order, policy, defaultLocale, program, reviewed, questions } =
         await withTenantTransaction(pool, tenantId, async (db) => {
+          await lockActiveTenant(db, tenantId);
           const live = await readLiveOrder(db, tenantId, orderId);
           const profile = (await activeProfileRevision(db, tenantId))?.profile;
           return {
@@ -553,6 +571,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       const now = clock.now();
 
       const context = await withTenantTransaction(pool, claims.tenantId, async (db) => {
+        await lockActiveTenant(db, claims.tenantId);
         await db.query(
           "select pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2 || ':' || $3, 0))",
           [claims.tenantId, claims.orderId, input.productId],

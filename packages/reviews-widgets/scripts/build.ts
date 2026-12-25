@@ -78,6 +78,47 @@ const lazyForms: Plugin = {
   },
 };
 
+/**
+ * Drops the whitespace CSS does not read: each run becomes one space, then none next to `{`, `}`,
+ * `;`, `,` or `>`, before `!important`, or before a `}` that ends a declaration list. Nothing else
+ * changes, so a template must not hold quoted text with spaces, or `+` and `~` combinators. The
+ * element CSS holds neither; `calc()` keeps the spaces around its operators. A `${}` slot is left
+ * as it is, and so is one space beside it, since its text is unknown here.
+ */
+export function shrinkCss(css: string): string {
+  return css
+    .split(/(\$\{[^}]*\})/)
+    .map((part, index) =>
+      index % 2 === 1
+        ? part
+        : part
+            .replace(/\s+/g, " ")
+            .replace(/ ?([{};,>]) ?/g, "$1")
+            .replace(/ !important/g, "!important")
+            .replace(/@media \(/g, "@media(")
+            .replace(/;\}/g, "}"),
+    )
+    .join("")
+    .trim();
+}
+
+/** A template literal assigned to a `*CSS` or `*TOKENS` constant, as the elements write their CSS. */
+const CSS_TEMPLATE = /(\bconst\s+\w*(?:CSS|TOKENS)\s*=\s*)`((?:[^`\\]|\\[\s\S])*)`/g;
+
+/** Shrinks the whitespace in the element sources' CSS template strings. JavaScript is not touched. */
+const cssWhitespace: Plugin = {
+  name: "css-whitespace",
+  setup(b) {
+    b.onLoad({ filter: /[\\/]src[\\/]elements[\\/][^\\/]+\.ts$/ }, (args) => ({
+      contents: readFileSync(args.path, "utf8").replace(
+        CSS_TEMPLATE,
+        (_, head: string, css: string) => `${head}\`${shrinkCss(css)}\``,
+      ),
+      loader: "ts",
+    }));
+  },
+};
+
 async function bundle(
   entry: string,
   format: "esm" | "iife",
@@ -98,7 +139,7 @@ async function bundle(
     platform: "browser",
     legalComments: "none",
     logLevel: "silent",
-    plugins,
+    plugins: [cssWhitespace, ...plugins],
     ...(banner ? { banner: { js: banner } } : {}),
   });
   const output = result.outputFiles[0];

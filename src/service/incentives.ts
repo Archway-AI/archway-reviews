@@ -25,7 +25,7 @@ import { withTenantTransaction, workflowSqlClient, type Db } from "../store/db.t
 import { enqueueDeliveries, getConnector } from "../store/ecosystem-integrations.ts";
 import { activeProfileRevision, activeRequestPolicy } from "../store/profiles.ts";
 import { isSuppressedInDb, readRequestOrder } from "../store/requests.ts";
-import { assertTenantActive } from "../store/tenants.ts";
+import { assertTenantActive, lockTenantLifecycle, lockTenantState } from "../store/tenants.ts";
 import * as store from "../store/incentives.ts";
 import { assertTenantConfigWithinLimitsInTx } from "./config-limits.ts";
 import {
@@ -645,10 +645,19 @@ export function createIncentiveService(deps: {
                 readonly issuance: Awaited<ReturnType<typeof store.finalizeIssuance>>;
               }
             | { readonly outcome: "erased" }
+            | { readonly outcome: "tenant_inactive" }
           >(pool, tenantId, async (db) => {
+            // The tenant row first, as shop/redact does. A shop that ended during step 2 gets no
+            // coupon: the remote one is withdrawn as for an erased review.
+            const lifecycle = await lockTenantLifecycle(db, tenantId);
             const review = await store.lockReview(db, tenantId, reviewId);
             const current = await store.getIssuance(db, tenantId, reviewId);
-            if (!review || review.state === "erased" || current?.state === "erased") {
+            if (
+              lifecycle !== "active" ||
+              !review ||
+              review.state === "erased" ||
+              current?.state === "erased"
+            ) {
               await store.markErasedWithPendingRevocation(
                 db,
                 tenantId,
@@ -656,7 +665,9 @@ export function createIncentiveService(deps: {
                 externalDiscountId,
                 clock.now(),
               );
-              return { outcome: "erased" };
+              return lifecycle === "active"
+                ? { outcome: "erased" }
+                : { outcome: "tenant_inactive" };
             }
             if (current?.state === "issued") {
               return { outcome: "already_issued", issuance: current };
@@ -672,13 +683,13 @@ export function createIncentiveService(deps: {
             return { outcome: "issued", issuance };
           });
 
-          if (finalized.outcome === "erased") {
+          if (finalized.outcome === "erased" || finalized.outcome === "tenant_inactive") {
             if (await tryRevokeRemote(tenantId, externalDiscountId)) {
               await withTenantTransaction(pool, tenantId, (db) =>
                 store.markRevocationConfirmed(db, tenantId, reviewId, clock.now()),
               ).catch(() => {});
             }
-            return { issued: false, reason: "erased" };
+            return { issued: false, reason: finalized.outcome };
           }
           if (finalized.outcome === "issued") await notifyIssued(tenantId, finalized.issuance);
           return {
@@ -821,6 +832,11 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
 
   async function deliver(tenantId: string, reviewId: string): Promise<EmailStepResult> {
     const prepared = await withTenantTransaction(pool, tenantId, async (db) => {
+      // Before the buyer's address is decrypted: a shop that ended after the issue step gets no
+      // email.
+      if ((await lockTenantLifecycle(db, tenantId)) !== "active") {
+        return { reason: "tenant_inactive" } as const;
+      }
       const { rows } = await db.query<{
         issuanceId: string;
         couponCode: string | null;
@@ -901,13 +917,15 @@ export function createIncentiveAutomation(deps: IncentiveAutomationDeps): Incent
     if (!result.ok || (result.status !== "sent" && result.status !== "queued")) {
       return { emailed: false, reason: result.suppressReason ?? result.status };
     }
-    await withTenantTransaction(pool, tenantId, (db) =>
-      db.query(
+    await withTenantTransaction(pool, tenantId, async (db) => {
+      // The tenant row first, as shop/redact does. A redacting shop's issuance is being deleted.
+      if ((await lockTenantState(db, tenantId)) === "redacting") return;
+      await db.query(
         `update incentive_issuance set emailed_at = $3
          where tenant_id = $1 and review_id = $2 and emailed_at is null`,
         [tenantId, reviewId, clock.now()],
-      ),
-    );
+      );
+    });
     return { emailed: true, alreadyEmailed: false };
   }
 

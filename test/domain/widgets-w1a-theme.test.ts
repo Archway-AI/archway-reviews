@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { withRenderedSnippets } from "./theme-liquid-source.ts";
 
 const EXT = join(import.meta.dirname, "..", "..", "extensions", "theme-app-extension");
 const read = (...parts: string[]) => readFileSync(join(EXT, ...parts), "utf8");
@@ -160,11 +161,14 @@ describe("widgets W1A theme extension: progressive enhancement of existing block
       expect(tag, attribute).toMatch(new RegExp(`${attribute}="\\{\\{[^}]*\\| escape \\}\\}"`));
     }
     expect(tag).toContain("page-size=");
-    // The SSR section, both JSON-LD scripts and the FAQ all sit between the tags.
+    // The SSR section sits between the tags, and so does the render of the JSON-LD snippet,
+    // which holds both scripts and the FAQ.
     const inside = liquid.slice(open, close);
     expect(inside).toContain('<section\n    class="archway-reviews-section"');
-    expect(inside).toContain('<script type="application/ld+json">');
-    expect(inside).toContain('"@type": "FAQPage"');
+    expect(inside).toContain("{%- render 'archway-review-jsonld'");
+    const rendered = withRenderedSnippets(inside);
+    expect(rendered).toContain('<script type="application/ld+json">');
+    expect(rendered).toContain('"@type": "FAQPage"');
     // The SSR already prints JSON-LD, so the element must not print it again.
     expect(tag).not.toMatch(/\sjsonld[\s=>]/);
   });

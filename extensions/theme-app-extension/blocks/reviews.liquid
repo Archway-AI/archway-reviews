@@ -190,26 +190,7 @@
       </section>
     {% endif %}
 
-    {% if show_photos and theme.showMediaStrip %}
-      {% assign strip_count = 0 %}
-      {% capture media_strip %}
-        {%- for rev in payload.reviews -%}
-          {%- for media in rev.media -%}
-            {%- if strip_count >= 8 or media.kind != 'image' or media.url == blank -%}{%- continue -%}{%- endif -%}
-            {%- assign strip_encoded = media.url | url_encode -%}
-            {%- if strip_encoded contains '%5C' or strip_encoded contains '%09' or strip_encoded contains '%0A' or strip_encoded contains '%0D' -%}{%- continue -%}{%- endif -%}
-            {%- assign strip_scheme = media.url | slice: 0, 8 | downcase -%}
-            {%- assign strip_first = media.url | slice: 0 -%}
-            {%- assign strip_prefix = media.url | slice: 0, 2 -%}
-            {%- if strip_scheme == 'https://' or strip_first == '/' and strip_prefix != '//' -%}
-              <a href="#review-{{ rev.id | escape }}"><img loading="lazy" src="{{ media.url | escape }}" alt="Customer review photo"></a>
-              {%- assign strip_count = strip_count | plus: 1 -%}
-            {%- endif -%}
-          {%- endfor -%}
-        {%- endfor -%}
-      {% endcapture %}
-      {% if strip_count > 0 %}<div class="archway-media-strip">{{ media_strip }}</div>{% endif %}
-    {% endif %}
+    {% render 'archway-review-media-strip', payload: payload, show_photos: show_photos, theme: theme %}
 
     {% if has_reviews == false %}
       {%- if request.design_mode -%}
@@ -222,14 +203,11 @@
     <div class="archway-review-list">
     {% for rev in payload.reviews %}
       {%- assign rating_int = rev.rating | default: 0 | plus: 0 | round | at_least: 1 | at_most: 5 -%}
-      {%- assign tl_text_attrs = '' -%}
       {%- if rev.isTranslated -%}
         {%- comment -%}Machine-translated review: title and body hold the translation (FTC 16 CFR 465 disclosure below).{%- endcomment -%}
         {%- assign tl_to = rev.translatedTo | default: request.locale.iso_code -%}
         {%- assign tl_to_primary = tl_to | split: "-" | first | downcase -%}
-        {%- capture tl_text_attrs %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% endcapture -%}
         {%- assign tl_from_primary = rev.translatedFrom | split: "-" | first | downcase -%}
-        {%- capture tl_orig_attrs %} lang="{{ rev.translatedFrom | escape }}"{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% endif %}{% endcapture -%}
         {%- assign tl_from_locale = shop.published_locales | where: 'iso_code', rev.translatedFrom | first -%}
         {%- if tl_from_locale.name != blank -%}
           {%- assign tl_from_name = tl_from_locale.name -%}
@@ -250,64 +228,21 @@
           {% if rev.incentiveDisclosure and rev.incentiveDisclosure != 'Incentivized review' %}<span class="archway-incentive">{{ rev.incentiveDisclosure | escape }}</span>{% else %}{% if rev.incentiveDisclosed %}<span class="archway-incentive">{{ 'reviews.incentivized' | t }}</span>{% endif %}{% endif %}
           {% if rev.submittedAt != blank %}<time class="archway-reviews-date" datetime="{{ rev.submittedAt | escape }}">{{ rev.submittedAt | slice: 0, 10 | escape }}</time>{% endif %}
         </header>
-        {% if rev.title %}<h3{{ tl_text_attrs }}>{{ rev.title | escape }}</h3>{% endif %}
-        <p{{ tl_text_attrs }}>{{ rev.body | escape }}</p>
+        {% if rev.title %}<h3{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% endif %}>{{ rev.title | escape }}</h3>{% endif %}
+        <p{% if rev.isTranslated %} lang="{{ tl_to | escape }}"{% if tl_to_primary == 'ar' or tl_to_primary == 'he' %} dir="rtl"{% endif %}{% endif %}>{{ rev.body | escape }}</p>
         {% if rev.isTranslated %}
           <p class="archway-review-translation" data-translated-from="{{ rev.translatedFrom | escape }}">{{ 'reviews.translation.translated_from' | t: language: tl_from_name }} · {{ 'reviews.translation.machine_translated' | t }}</p>
           {% if rev.originalBody != blank %}
             <details class="archway-review-original">
               <summary>{{ 'reviews.translation.view_original' | t }}</summary>
-              <div{{ tl_orig_attrs }}>
+              <div lang="{{ rev.translatedFrom | escape }}"{% if tl_from_primary == 'ar' or tl_from_primary == 'he' %} dir="rtl"{% endif %}>
                 {% if rev.originalTitle != blank %}<h3>{{ rev.originalTitle | escape }}</h3>{% endif %}
                 <p>{{ rev.originalBody | escape }}</p>
               </div>
             </details>
           {% endif %}
         {% endif %}
-        {% if show_photos %}
-        {% for media in rev.media %}
-          {% assign media_src = '' %}
-          {% assign playback = '' %}
-          {% assign poster = '' %}
-          {% for field in media_fields %}
-            {% assign candidate = media[field] %}
-            {% if candidate == blank %}{% continue %}{% endif %}
-            {% assign encoded = candidate | url_encode %}
-            {% if encoded contains '%5C' or encoded contains '%09' or encoded contains '%0A' or encoded contains '%0D' %}
-              {% continue %}
-            {% endif %}
-            {% assign scheme = candidate | slice: 0, 8 | downcase %}
-            {% assign first = candidate | slice: 0 %}
-            {% assign prefix = candidate | slice: 0, 2 %}
-            {% if scheme == 'https://' or first == '/' and prefix != '//' %}
-              {% if field == 'posterUrl' %}
-                {% assign poster = candidate %}
-              {% elsif field == 'playbackUrl' %}
-                {% assign playback = candidate %}
-              {% else %}
-                {% assign media_src = candidate %}
-              {% endif %}
-            {% endif %}
-          {% endfor %}
-          {% if media.kind == 'video' %}
-            <span class="archway-badge-video">{{ 'reviews.video' | t }}</span>
-            {% if playback != blank or media_src != blank %}
-              <video controls preload="metadata" playsinline{% if poster != blank %} poster="{{ poster | escape }}"{% endif %}>
-                {% if playback != blank %}
-                  <source src="{{ playback | escape }}" type="application/vnd.apple.mpegurl">
-                {% endif %}
-                {% if media_src != blank and media_src != playback %}
-                  <source src="{{ media_src | escape }}">
-                {% endif %}
-              </video>
-            {% endif %}
-          {% elsif media.kind == 'image' and media_src != blank %}
-            {% assign img_width = media.width | default: 640 | at_least: 1 %}
-            {% assign img_height = media.height | default: 480 | at_least: 1 %}
-            <img loading="lazy" src="{{ media_src | escape }}" width="{{ img_width | escape }}" height="{{ img_height | escape }}" alt="{{ 'reviews.photo_alt' | t }}">
-          {% endif %}
-        {% endfor %}
-        {% endif %}
+        {% render 'archway-review-media', rev: rev, media_fields: media_fields, show_photos: show_photos %}
         {% for rep in rev.replies %}
           <div class="archway-reply"><p>{{ rep.body | escape }}</p></div>
         {% endfor %}
@@ -345,92 +280,7 @@
     {% endif %}
   </section>
 
-  {%- comment -%}json_lt and json_gt are the JSON escapes for "<" and ">", written as a backslash, "u", then the hex digits.{%- endcomment -%}
-  {%- capture json_lt %}\u{{ '003c' }}{% endcapture -%}
-  {%- capture json_gt %}\u{{ '003e' }}{% endcapture -%}
-
-  {%- if review_count > 0 and show_product_jsonld -%}
-    {%- assign ld_count = 0 -%}
-    {%- capture ld_reviews -%}
-      {%- for rev in payload.reviews -%}
-        {%- if ld_count >= 10 -%}{%- break -%}{%- endif -%}
-        {%- if rev.subjectKind == 'store' -%}{%- continue -%}{%- endif -%}
-        {%- comment -%}Never publish machine text as the reviewer's words: translated reviews use the original, or are skipped.{%- endcomment -%}
-        {%- if rev.isTranslated and rev.originalBody == blank -%}{%- continue -%}{%- endif -%}
-        {%- assign ld_rating = rev.rating | default: 0 | plus: 0 | round | at_least: 1 | at_most: 5 -%}
-        {%- assign ld_title = rev.title -%}
-        {%- capture disclosed_prefix -%}
-          {% if rev.insiderLabel %}[Disclosure: {{ rev.insiderLabel }}] {% endif %}{% if rev.incentiveDisclosed %}[Incentivized review] {% endif %}
-        {%- endcapture -%}
-        {%- capture ld_body -%}
-          {{ rev.body }}
-        {%- endcapture -%}
-        {%- if rev.isTranslated -%}
-          {%- assign ld_title = rev.originalTitle -%}
-          {%- assign ld_body = rev.originalBody -%}
-        {%- endif -%}
-        {%- assign disclosed_body = disclosed_prefix | append: ld_body -%}
-        {%- if ld_count > 0 -%},{%- endif -%}
-        {
-          "@type": "Review",
-          "author": { "@type": "Person", "name": {{ rev.authorName | strip | default: 'Anonymous' | json | replace: '<', json_lt | replace: '>', json_gt }} },
-          "datePublished": {{ rev.submittedAt | slice: 0, 10 | json | replace: '<', json_lt | replace: '>', json_gt }},
-          {% if ld_title != blank %}"name": {{ ld_title | json | replace: '<', json_lt | replace: '>', json_gt }},{% endif %}
-          "reviewBody": {{ disclosed_body | json | replace: '<', json_lt | replace: '>', json_gt }},
-          "reviewRating": {
-            "@type": "Rating",
-            "ratingValue": {{ ld_rating | json | replace: '<', json_lt | replace: '>', json_gt }},
-            "bestRating": 5,
-            "worstRating": 1
-          }
-        }
-        {%- assign ld_count = ld_count | plus: 1 -%}
-      {%- endfor -%}
-    {%- endcapture -%}
-    <script type="application/ld+json">
-      {
-        "@context": "https://schema.org",
-        "@type": "Product",
-        "name": {{ product.title | json | replace: '<', json_lt | replace: '>', json_gt }},
-        "url": {{ shop.url | append: product.url | json | replace: '<', json_lt | replace: '>', json_gt }}
-        {%- if summary_average >= 1 -%},
-        "aggregateRating": {
-          "@type": "AggregateRating",
-          "ratingValue": {{ summary_average | round: 1 | json | replace: '<', json_lt | replace: '>', json_gt }},
-          "ratingCount": {{ review_count | json | replace: '<', json_lt | replace: '>', json_gt }},
-          "bestRating": 5,
-          "worstRating": 1
-        }
-        {%- endif -%}
-        {%- if ld_count > 0 -%},
-        "review": [{{ ld_reviews }}]
-        {%- endif %}
-      }
-    </script>
-  {%- endif -%}
-
-  {%- if block.settings.show_qa != false and published_questions != blank -%}
-    {%- assign faq_count = 0 -%}
-    {%- capture faq_entities -%}
-      {%- for question in published_questions -%}
-        {%- if question.answers.size > 0 -%}
-          {%- if faq_count > 0 -%},{%- endif -%}
-          { "@type": "Question", "name": {{ question.body | json | replace: '<', json_lt | replace: '>', json_gt }}, "acceptedAnswer": [
-            {%- for answer in question.answers -%}
-              {%- unless forloop.first -%},{%- endunless -%}
-              { "@type": "Answer", "text": {{ answer.body | json | replace: '<', json_lt | replace: '>', json_gt }} }
-            {%- endfor -%}
-          ] }
-          {%- assign faq_count = faq_count | plus: 1 -%}
-        {%- endif -%}
-      {%- endfor -%}
-    {%- endcapture -%}
-    {%- if faq_count > 0 -%}
-      <script type="application/ld+json">
-        { "@context": "https://schema.org", "@type": "FAQPage", "mainEntity": [{{ faq_entities }}] }
-      </script>
-    {%- endif -%}
-  {%- endif -%}
+  {%- render 'archway-review-jsonld', payload: payload, review_count: review_count, summary_average: summary_average, show_product_jsonld: show_product_jsonld, published_questions: published_questions, show_qa: block.settings.show_qa, product: product -%}
   </archway-reviews>
 {%- endif -%}
 
