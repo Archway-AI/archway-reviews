@@ -12,7 +12,8 @@
 --
 -- It leads to writes in the shop. The waiting rating jobs of these products fail today, because
 -- Shopify does not know the prefixed ID. With the plain number the next job run sends their ratings
--- to the shop. The dry run counts these jobs on their own line.
+-- to the shop. The dry run counts these jobs and their products on their own lines. Many jobs of
+-- one product can end in a single write.
 --
 -- There is no way back other than a restore point, so take one first.
 
@@ -58,7 +59,14 @@ where t.tenant_id = fix.tenant and t.done_at is null and t.product_id = any(fix.
   and exists (select 1 from review r
     where r.tenant_id = t.tenant_id and r.id = t.review_id and r.source = 'import_okendo')
 union all
-select 'outbox (of these, ratings the shop will get)', count(*)
+select 'outbox (of these, jobs that write to the shop)', count(*)
+from outbox t, fix
+where t.tenant_id = fix.tenant and t.done_at is null and t.product_id = any(fix.ids)
+  and t.kind in ('sync_rating', 'rewrite_widget_metafield')
+  and exists (select 1 from review r
+    where r.tenant_id = t.tenant_id and r.id = t.review_id and r.source = 'import_okendo')
+union all
+select 'products these jobs write', count(distinct t.product_id)
 from outbox t, fix
 where t.tenant_id = fix.tenant and t.done_at is null and t.product_id = any(fix.ids)
   and t.kind in ('sync_rating', 'rewrite_widget_metafield')
