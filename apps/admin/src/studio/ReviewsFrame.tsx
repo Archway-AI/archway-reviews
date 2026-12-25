@@ -6,6 +6,7 @@ import {
   type FrameNavItem,
 } from "@archwayai/ui/frame";
 import { Children, isValidElement, type ComponentProps, type ReactNode } from "react";
+import { addressStoreId } from "./auth.ts";
 import type { ConsoleFrameState } from "./console-frame.ts";
 import {
   PRIMARY_ROUTE_IDS,
@@ -105,8 +106,9 @@ export function ReviewsFrame(props: {
   const { session, location } = useStudio();
   const tenant = useTenant();
   const basePath = session.basePath ?? "";
+  const storeId = addressStoreId();
   const href = (route: StudioRouteId, tab: string | null = null) =>
-    studioHref(route, { tab, basePath });
+    studioHref(route, { tab, basePath, storeId });
   const item = (route: StudioRouteId): FrameNavItem => ({
     id: route,
     label: STUDIO_ROUTES[route].label,
