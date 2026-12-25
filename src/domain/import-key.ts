@@ -273,6 +273,8 @@ export function statusValue(
   return heldBack ? record[heldBack] : columnValue(record, ...columns);
 }
 
+const HIDDEN_STATUSES = new Set(["hidden", "spam", "flagged", "unpublished", "deleted", "removed"]);
+
 /**
  * An export without a status column holds published reviews. An empty status or one we do not know
  * waits for moderation, because a published row goes live without it.
@@ -282,8 +284,8 @@ function normalizeStatus(raw: string | undefined): NormalizedImportRow["sourceSt
   const s = raw.trim().toLowerCase();
   if (["published", "featured", "ok", "approved", "active"].includes(s)) return "published";
   if (s === "archived") return "archived";
-  if (s === "rejected") return "rejected";
-  if (s === "hidden" || s === "spam" || s === "flagged" || s === "unpublished") return "hidden";
+  if (s === "rejected" || s === "declined") return "rejected";
+  if (HIDDEN_STATUSES.has(s)) return "hidden";
   return "pending";
 }
 
