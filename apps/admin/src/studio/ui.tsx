@@ -22,7 +22,7 @@ import {
   useMemo,
   useState,
 } from "react";
-import { STUDIO_ROUTES, activeTab } from "./routes.ts";
+import { STUDIO_ROUTES, activeTab, type StudioRouteId } from "./routes.ts";
 import {
   canMutate,
   describeError,
@@ -115,14 +115,27 @@ export function PageHeader(props: {
   );
 }
 
+/** The pages that say when something happened. */
+const TIMED_ROUTES: ReadonlySet<StudioRouteId> = new Set([
+  "reviews",
+  "collect",
+  "catalog",
+  "activity",
+  "settings",
+]);
+
 /** Page body wrapper: consistent padding and a hard stop on horizontal overflow. */
 export function Page(props: { readonly children: ReactNode; readonly wide?: boolean }) {
   const padding = useContext(InFrame) ? "" : "p-4 sm:p-6";
+  const { session, location } = useStudio();
   return (
     <div
       className={`mx-auto min-w-0 space-y-6 ${padding} ${props.wide ? "max-w-none" : "max-w-6xl"} [overflow-wrap:anywhere]`}
     >
       {props.children}
+      {session.timezone === null && TIMED_ROUTES.has(location.route) ? (
+        <p className="text-xs text-ds-muted">Times are shown in your time zone.</p>
+      ) : null}
     </div>
   );
 }
@@ -361,7 +374,7 @@ export function ApplyApproval(props: {
         <div className="min-w-0">
           <dt className="text-xs text-ds-muted">Timezone</dt>
           <dd data-apply-timezone="" className="font-medium [overflow-wrap:anywhere]">
-            {tenant.store.timezone}
+            {tenant.store.timezone ?? "Not known"}
           </dd>
         </div>
       </dl>
@@ -462,13 +475,16 @@ export function StatusBadge(props: {
   );
 }
 
-/** Formats an instant in the store's timezone, so every timestamp matches the merchant's clock. */
+/**
+ * Formats an instant in the store's timezone, so every timestamp matches the merchant's clock.
+ * When that zone is not known it uses the viewer's, and `Page` says so.
+ */
 export function useStoreTime(): (at: Date | string | null | undefined) => string {
   const { session } = useStudio();
   const formatter = useMemo(
     () =>
       new Intl.DateTimeFormat("en-US", {
-        timeZone: session.timezone,
+        timeZone: session.timezone ?? undefined,
         dateStyle: "medium",
         timeStyle: "short",
       }),
