@@ -161,3 +161,8 @@ textarea.studio-field {
     animation: none;
   }
 }
+
+/* Shopify Admin draws this menu. The page never does. */
+ui-nav-menu {
+  display: none;
+}
