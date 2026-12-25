@@ -393,6 +393,7 @@ describe("R7 P2-04 Studio admin client against real backend responses over Postg
     await same(client.getExperimentLift("exp-contract"));
     await same(client.refreshExperimentRollups());
     await same(client.runImport({ format: "judgeme", payload: JUDGEME_CSV }));
+    await same(client.copyImportPictures({ format: "judgeme", payload: JUDGEME_CSV, from: 0 }));
     expect(await same(client.listImports(), "imports")).toMatchObject([
       { source: "import_judgeme", status: "completed" },
     ]);

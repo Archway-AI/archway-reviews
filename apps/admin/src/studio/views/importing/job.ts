@@ -1,16 +1,30 @@
 import { useSyncExternalStore } from "react";
 import type { ImportReport } from "../../../../../../src/service/importers.ts";
 import type { AdminImportFormat, ReviewsAdminClient } from "../../../client.ts";
+import type { PicturesResult } from "./pictures.ts";
 
 interface ImportFile {
   readonly format: AdminImportFormat;
   readonly rowsInFile: number | null;
 }
 
+/** `batchId` is null when every row was here already, and only pictures came in. */
+export type ImportOutcome = Omit<ImportReport, "batchId" | "source"> & {
+  readonly batchId: string | null;
+  /** Null when the file held no pictures. */
+  readonly pictures: PicturesResult | null;
+};
+
 export type ImportJob =
   | { readonly status: "idle" }
-  | (ImportFile & { readonly status: "running" | "stopped"; readonly rowsDone: number })
-  | (ImportFile & { readonly status: "finished"; readonly report: ImportReport });
+  | (ImportFile & {
+      readonly status: "running";
+      readonly rowsDone: number;
+      /** How many are in so far. Absent while the reviews themselves go up. */
+      readonly picturesAdded?: number;
+    })
+  | (ImportFile & { readonly status: "stopped"; readonly rowsDone: number })
+  | (ImportFile & { readonly status: "finished"; readonly report: ImportOutcome });
 
 interface ImportJobStore {
   readonly get: () => ImportJob;
