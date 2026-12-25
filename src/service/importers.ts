@@ -57,6 +57,7 @@ import { applyStoreRatingSummaryDelta, refreshStoreRatingSummary } from "../stor
 import { requiredRow, withTenantTransaction } from "../store/db.ts";
 import { enqueue, enqueueMany, type EnqueueOutboxInput } from "../store/outbox.ts";
 import { saveProductNames } from "../store/product-names.ts";
+import { holdBack } from "../store/reviews.ts";
 import { activePolicy, assertTenantActive } from "../store/tenants.ts";
 import {
   batchTombstoneHits,
@@ -685,6 +686,15 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
           existingByKey.set(item.importKey, newMatch);
         }
 
+        // Before the store's rating count, in the order in which a decision locks the two.
+        if (merges.length > 0) {
+          await db.query(
+            `select 1 from review where tenant_id = $1 and id = any($2::uuid[])
+             order by id for update`,
+            [tenantId, merges.map(({ matched }) => matched.id)],
+          );
+        }
+
         if (newPlans.length > 0) {
           const policy = newPlans.some((p) => p.state !== "published")
             ? await activePolicy(db, tenantId)
@@ -967,6 +977,8 @@ export function createImportService(deps: ImportServiceDeps): ImportService {
               [tenantId, matched.id, row.source, row.sourceId],
             );
           }
+          const mark = heldBackAs(row.sourceStatus);
+          if (mark !== null) await holdBack(db, tenantId, matched.id, mark);
           if (existingRefMode === "noop") {
             if (row.orderId) {
               await db.query(
