@@ -1,3 +1,4 @@
+import type { ReviewAnalytics } from "../../../src/domain/analytics.ts";
 import { describe, expect, it } from "vitest";
 import {
   createReviewsAdminClient,
@@ -16,6 +17,20 @@ import {
 import { displayEvidence, MAX_EVIDENCE_DISPLAY_CHARS } from "../../../src/domain/reasons.ts";
 import { DEFAULT_REVIEWS_PROFILE } from "../../../src/domain/reviews-profile.ts";
 import { setupStatus } from "./setup-fixture.ts";
+
+const ANALYTICS: ReviewAnalytics = {
+  range: "12m",
+  sinceAt: new Date("2026-01-01T00:00:00.000Z"),
+  unit: "month",
+  received: { count: 3, previous: null },
+  published: { count: 2, average: 4.5, previousAverage: null, verified: 1, stars: [0, 0, 0, 1, 1] },
+  overall: { count: 2, average: 4.5 },
+  requests: { sent: 0, reviewed: 0, previousSent: 0 },
+  timeline: [{ startAt: new Date("2026-01-01T00:00:00.000Z"), count: 3 }],
+  undated: 0,
+  sources: [{ source: "import_judgeme", count: 2, average: 4.5 }],
+  topProducts: [{ productId: "p-1", productName: "Mug", count: 2, average: 4.5 }],
+};
 
 const BASE = "https://reviews.example.test";
 const ID = "rev/1 a";
@@ -436,6 +451,14 @@ const rows: readonly Row[] = [
     path: "/v1/admin/setup",
     respond: JSON.parse(JSON.stringify(setupStatus())),
     result: setupStatus(),
+  },
+  {
+    name: "getAnalytics",
+    run: (c) => c.getAnalytics("12m"),
+    method: "GET",
+    path: "/v1/admin/analytics?range=12m",
+    respond: JSON.parse(JSON.stringify(ANALYTICS)),
+    result: ANALYTICS,
   },
   {
     name: "issueIncentive",
@@ -1065,11 +1088,13 @@ const EVERY_JSON_CALL = {
       billingInterval: "monthly",
       returnUrl: "https://r.test",
     }),
+  getAnalytics: (c) => c.getAnalytics("30d"),
   getRequestHealth: (c) => c.getRequestHealth(),
   listExperiments: (c) => c.listExperiments(),
   getExperimentLift: (c) => c.getExperimentLift("e"),
   refreshExperimentRollups: (c) => c.refreshExperimentRollups(),
   runImport: (c) => c.runImport({ format: "judgeme", payload: "" }),
+  copyImportPictures: (c) => c.copyImportPictures({ format: "judgeme", payload: "", from: 0 }),
   listImports: (c) => c.listImports(),
   listProductGroups: (c) => c.listProductGroups(),
   upsertProductGroup: (c) =>

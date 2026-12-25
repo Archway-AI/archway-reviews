@@ -6,6 +6,7 @@ import type { CheckoutCroService } from "../service/checkout-cro.ts";
 import type { CollectionService } from "../service/collection.ts";
 import type { ReviewsConfigService } from "../service/config-v1.ts";
 import type { GoogleFeedService } from "../service/google-feed.ts";
+import type { ImportPictures } from "../service/import-pictures.ts";
 import type { ImportService } from "../service/importers.ts";
 import type { IncentiveService } from "../service/incentives.ts";
 import type { GetMediaBlob, GetMediaBlobStream } from "../service/media-storage.ts";
@@ -17,6 +18,7 @@ import type { RequestService } from "../service/requests.ts";
 import type { RetailSyndicationDeliveryService } from "../service/retail-syndication-delivery.ts";
 import type { ReviewCore } from "../service/review-core.ts";
 import type { ShopAppSyncService } from "../service/shop-app-sync.ts";
+import type { AnalyticsService } from "../service/analytics.ts";
 import type { SetupStatusService } from "../service/setup-status.ts";
 import type { SyndicationFeedService } from "../service/syndication-feed.ts";
 import type { VideoProcessingService } from "../service/video-processing.ts";
@@ -87,12 +89,15 @@ export interface ReviewsAppRouterDeps {
   readonly replies?: ReplyService;
   /** Enables `/v1/admin/imports`. */
   readonly importer?: ImportService;
+  /** Enables `/v1/admin/imports/pictures`. */
+  readonly importPictures?: ImportPictures;
   /** Enables `POST /v1/import/canonical-ndjson` (`archway.migration.v1` backfill). */
   readonly canonicalImporter?: CanonicalImportService;
   /** Enables `/v1/admin/product-groups*` and the public group rollup/reviews reads. */
   readonly productGroups?: ProductGroupService;
   /** Enables `GET /v1/admin/setup`. */
   readonly setupStatus?: SetupStatusService;
+  readonly analytics?: AnalyticsService;
   /** Enables `/v1/admin/feeds`, `/v1/admin/feeds/:channel/rotate` and `/v1/feeds/:channel/:token`. */
   readonly syndicationFeed?: SyndicationFeedService;
   /** Enables `POST /v1/checkout-blocks/shopify-render` (Shopify Plus Checkout UI Extension). */
@@ -335,8 +340,10 @@ export function createReviewsAppHandler(
     authenticate: authenticateAdmin,
     ...(deps.replies ? { replies: deps.replies } : {}),
     ...(deps.importer ? { importer: deps.importer } : {}),
+    ...(deps.importPictures ? { importPictures: deps.importPictures } : {}),
     ...(deps.getMediaBlob ? { getMediaBlob: deps.getMediaBlob } : {}),
     ...(deps.setupStatus ? { setupStatus: deps.setupStatus } : {}),
+    ...(deps.analytics ? { analytics: deps.analytics } : {}),
   });
   const canonicalImport = deps.canonicalImporter
     ? createCanonicalImportHandler({
@@ -541,8 +548,10 @@ export function createReviewsAppHandler(
       path.startsWith("/v1/admin/reviews/") ||
       path === "/v1/admin/products" ||
       path === "/v1/admin/setup" ||
+      path === "/v1/admin/analytics" ||
       path === "/v1/admin/requests/health" ||
-      path === "/v1/admin/imports"
+      path === "/v1/admin/imports" ||
+      path === "/v1/admin/imports/pictures"
     ) {
       return adminModeration(request);
     }

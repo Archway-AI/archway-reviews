@@ -126,8 +126,10 @@ describe("Reviews Admin UI (@archwayai/ui)", () => {
         byExitReason={{ no_consent: 5, suppressed: 2, recent_request: 2 }}
       />,
     );
-    expect(healthHtml).toContain("Request Health");
-    expect(healthHtml).toContain("no_consent");
+    expect(healthHtml).toContain("Requests so far");
+    expect(healthHtml).toContain("Led to a review");
+    expect(healthHtml).toContain("No consent: 5");
+    expect(healthHtml).not.toMatch(/[a-z]_[a-z]/);
     expect(healthHtml).toContain("42");
 
     const croHtml = renderToStaticMarkup(
@@ -1144,7 +1146,7 @@ describe("Unbroken text stays inside its card", () => {
       />,
     );
     expect(html).toContain(
-      `<div class="min-w-0 rounded-md border p-3 ${WRAP}"><div class="text-xs uppercase opacity-70">WAITING_FOR_TRIGGER</div>`,
+      `<div class="min-w-0 rounded-ds-md border border-ds-line p-3 ${WRAP}"><div class="text-xs opacity-70">WAITING_FOR_TRIGGER</div>`,
     );
     expect(html).toMatch(
       new RegExp(`class="[^"]*min-w-0 max-w-full \\[overflow-wrap:anywhere\\]"[^>]*>NOT_REQUESTED`),

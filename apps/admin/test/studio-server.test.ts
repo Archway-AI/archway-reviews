@@ -1056,6 +1056,26 @@ describe("Wave 2 security, DDoS and mounted-path hardening", () => {
       expect(getBody.status).toBe(400);
       expect(JSON.parse(getBody.body)).toEqual({ error: "body_not_allowed" });
 
+      const threeMiB = 3 * 1024 * 1024;
+      const post = async (path: string, body: string, statedLength: number) =>
+        (
+          await send({
+            path,
+            method: "POST",
+            headers: {
+              origin: `http://127.0.0.1:${port}`,
+              authorization: "Bearer aaa.bbb.ccc",
+              "content-type": "application/json",
+              "content-length": String(statedLength),
+            },
+            body,
+          })
+        ).status;
+      const pictures = "x".repeat(threeMiB);
+      expect(await post("/api/v1/admin/imports/pictures", pictures, threeMiB)).not.toBe(413);
+      // Refused by the stated length, before the body. Sending all of it would race the close.
+      expect(await post("/api/v1/admin/reviews", "x", threeMiB)).toBe(413);
+
       const chunkedBig = await send({
         path: "/api/auth/token",
         method: "POST",

@@ -1,3 +1,8 @@
+import {
+  analyticsWindow,
+  type AnalyticsRange,
+  type ReviewAnalytics,
+} from "../../../../src/domain/analytics.ts";
 import type { ConfigValidationIssue } from "../../../../src/domain/config-v1.ts";
 import type {
   ConfigDiffOperation,
@@ -5467,6 +5472,85 @@ const REQUEST_HEALTH: RequestHealthSnapshot = {
   byExitReason: { no_consent: 5, recent_request: 3, already_reviewed: 2, no_email: 1 },
 };
 
+const SAMPLE_REQUESTS: Readonly<Record<AnalyticsRange, ReviewAnalytics["requests"]>> = {
+  "30d": { sent: 78, reviewed: 17, previousSent: 64 },
+  "90d": { sent: 214, reviewed: 51, previousSent: 188 },
+  "12m": { sent: 790, reviewed: 196, previousSent: 610 },
+  all: { sent: 1_340, reviewed: 322, previousSent: null },
+};
+
+function sampleAnalytics({ state, now }: Ctx, range: AnalyticsRange): ReviewAnalytics {
+  const at = now();
+  const window = analyticsWindow(range, at);
+  const since = window?.since ?? null;
+  const inRange = (date: Date) => since === null || date >= since;
+  const written = [...state.reviews.values()].filter((review) => review.state !== "erased");
+  const published = written.filter(
+    (review): review is ReviewRecord & { decided: DecidedRevision } =>
+      review.state === "published" && review.decided !== null,
+  );
+  const rate = (reviews: typeof published) => ({
+    count: reviews.length,
+    average:
+      reviews.length === 0
+        ? null
+        : reviews.reduce((sum, review) => sum + review.decided.rating, 0) / reviews.length,
+  });
+  const isBefore = ({ submittedAt }: ReviewRecord) =>
+    window !== null && submittedAt < window.previousUntil && submittedAt >= window.previousSince;
+  const current = published.filter((review) => inRange(review.submittedAt));
+  const stars = (n: number) => current.filter((review) => review.decided.rating === n).length;
+  const unit = range === "30d" ? "day" : range === "90d" ? "week" : "month";
+  const first = since ?? written.map((review) => review.submittedAt).toSorted((a, b) => +a - +b)[0];
+  const slots: Date[] = [];
+  const slot = new Date(first ?? at);
+  slot.setUTCHours(0, 0, 0, 0);
+  if (unit === "week") slot.setUTCDate(slot.getUTCDate() - ((slot.getUTCDay() + 6) % 7));
+  if (unit === "month") slot.setUTCDate(1);
+  while (slot.getTime() <= at.getTime()) {
+    slots.push(new Date(slot));
+    if (unit === "month") slot.setUTCMonth(slot.getUTCMonth() + 1);
+    else slot.setUTCDate(slot.getUTCDate() + (unit === "week" ? 7 : 1));
+  }
+  const products = [...new Set(current.map((review) => review.productId))];
+  return {
+    range,
+    sinceAt: since,
+    unit,
+    received: {
+      count: written.filter((review) => inRange(review.submittedAt)).length,
+      previous: window ? written.filter(isBefore).length : null,
+    },
+    published: {
+      ...rate(current),
+      previousAverage: rate(published.filter(isBefore)).average,
+      verified: current.filter((review) => review.verifiedBuyer).length,
+      stars: [stars(1), stars(2), stars(3), stars(4), stars(5)],
+    },
+    overall: rate(published),
+    requests: SAMPLE_REQUESTS[range],
+    timeline: slots.map((startAt, index) => ({
+      startAt: since !== null && startAt < since ? since : startAt,
+      count: written.filter(
+        ({ submittedAt }) =>
+          inRange(submittedAt) &&
+          submittedAt >= startAt &&
+          (slots[index + 1] === undefined || submittedAt < slots[index + 1]!),
+      ).length,
+    })),
+    undated: 0,
+    sources: current.length === 0 ? [] : [{ source: "request_email", ...rate(current) }],
+    topProducts: products
+      .map((productId) => ({
+        productId,
+        productName: productName(productId),
+        ...rate(current.filter((review) => review.productId === productId)),
+      }))
+      .toSorted((a, b) => b.count - a.count || a.productId.localeCompare(b.productId))
+      .slice(0, 5),
+  };
+}
+
 const INTEGRITY_REDACTED = {
   low: {
     total: 0,
@@ -5871,6 +5955,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
     async createBillingSubscription(input) {
       return createSubscription(ctx, input);
     },
+    async getAnalytics(range) {
+      return sampleAnalytics(ctx, range);
+    },
     async getRequestHealth() {
       return out(REQUEST_HEALTH);
     },
@@ -5903,6 +5990,9 @@ function buildClient(ctx: Ctx): ReviewsAdminClient {
         finishedAt: at,
       });
       return report;
+    },
+    async copyImportPictures() {
+      return { next: null, added: 0, refused: 0, failed: 0 };
     },
     async listImports() {
       return out(state.imports);

@@ -22,12 +22,14 @@ import {
   findReviewByOrderAndProduct,
   incrementCollectionSubmitRate,
   insertSanitizedMedia,
+  markRequestEngagement,
   readRequestOrder,
   updateRequestState,
   type OrderLineItemMeta,
   type ReviewRequestOrderRow,
 } from "../store/requests.ts";
 import { findActiveTenantByPublicKey } from "../store/tenants.ts";
+import { discardMediaBlob } from "./media-storage.ts";
 import type { ReviewCore } from "./review-core.ts";
 import type { VideoProcessingService } from "./video-processing.ts";
 
@@ -183,16 +185,7 @@ async function assertMediaUploadAllowed(
 }
 
 export function createCollectionService(deps: CollectionServiceDeps): CollectionService {
-  const {
-    pool,
-    clock,
-    keyring,
-    core,
-    putMediaBlob,
-    deleteMediaBlob,
-    getEntitlements,
-    videoProcessing,
-  } = deps;
+  const { pool, clock, keyring, core, putMediaBlob, getEntitlements, videoProcessing } = deps;
 
   function verifyToken(token: string) {
     const res = verifyCollectionLinkToken(keyring, token, Math.floor(clock.now().getTime() / 1000));
@@ -203,21 +196,6 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
       );
     }
     return res;
-  }
-
-  async function discardOrphanBlob(tenantId: string, storageKey: string): Promise<void> {
-    if (!deleteMediaBlob) return;
-    try {
-      await deleteMediaBlob(storageKey);
-    } catch {
-      await withTenantTransaction(pool, tenantId, (db) =>
-        db.query(
-          `insert into media_deletion_outbox (tenant_id, storage_key, created_at, next_attempt_at)
-           values ($1, $2, $3, $3)`,
-          [tenantId, storageKey, clock.now()],
-        ),
-      ).catch(() => {});
-    }
   }
 
   return {
@@ -254,9 +232,9 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
     },
 
     async loadFormByToken(token) {
-      const claims = verifyToken(token);
-      return withTenantTransaction(pool, claims.tenantId, async (db) => {
-        const order = await readLiveOrder(db, claims.tenantId, claims.orderId);
+      const { tenantId, orderId } = verifyToken(token);
+      const view = await withTenantTransaction(pool, tenantId, async (db) => {
+        const order = await readLiveOrder(db, tenantId, orderId);
         return {
           orderId: order.orderId,
           items: order.items.map((item: OrderLineItemMeta) => ({
@@ -267,6 +245,11 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           })),
         };
       });
+      // A reminder goes only to a customer who came this far. The form does not wait for this note.
+      void withTenantTransaction(pool, tenantId, (db) =>
+        markRequestEngagement(db, tenantId, orderId, "clicked", clock.now()),
+      ).catch(() => console.error("The click on a review request could not be recorded"));
+      return view;
     },
 
     async submitByToken(token, input) {
@@ -473,7 +456,7 @@ export function createCollectionService(deps: CollectionServiceDeps): Collection
           });
         });
       } catch (error) {
-        if (putMediaBlob) await discardOrphanBlob(claims.tenantId, storageKey);
+        if (putMediaBlob) await discardMediaBlob(deps, claims.tenantId, storageKey);
         throw error;
       }
 
