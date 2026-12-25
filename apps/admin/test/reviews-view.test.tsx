@@ -242,6 +242,7 @@ const row = (item: Partial<Parameters<typeof DecidedList>[0]["items"][number]>) 
     <DecidedList
       items={[{ ...decidedItem, ...item }]}
       formatTime={(at) => new Date(at ?? 0).toISOString().slice(0, 10)}
+      onOpen={() => undefined}
     />,
   );
 
@@ -250,6 +251,7 @@ describe("decided reviews", () => {
     const html = renderToStaticMarkup(
       <DecidedList items={[decidedItem]} formatTime={() => "Nov 21, 2026"} />,
     );
+    expect(html).not.toContain("<button");
     expect(html).toContain('data-rating="4"');
     expect(html).toContain("Great mug");
     expect(html).toContain("Published");

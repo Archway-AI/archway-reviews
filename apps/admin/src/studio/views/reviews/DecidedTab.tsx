@@ -124,7 +124,7 @@ export function DecidedList(props: {
         <li
           key={canonicalId(item.id)}
           data-decided-row={item.id}
-          className="grid min-w-0 cursor-pointer gap-x-6 gap-y-3 py-4 text-sm hover:bg-ds-subtle @3xl:grid-cols-[14rem_minmax(0,1fr)_auto] @3xl:px-2"
+          className={`grid min-w-0 gap-x-6 gap-y-3 py-4 text-sm @3xl:grid-cols-[14rem_minmax(0,1fr)_auto] @3xl:px-2 ${props.onOpen ? "cursor-pointer hover:bg-ds-subtle" : ""}`}
           onClick={() => props.onOpen?.(item)}
         >
           <div className="min-w-0 space-y-0.5 text-xs text-ds-muted [overflow-wrap:anywhere]">
@@ -184,17 +184,19 @@ export function DecidedList(props: {
             <Badge className="whitespace-nowrap" tone={STATE_TONES[item.state]}>
               {STATE_LABELS[item.state]}
             </Badge>
-            <Button
-              size="sm"
-              variant="secondary"
-              aria-label={`${opensToReply(item) ? "Reply to" : "Open"} the review by ${item.authorDisplayName ?? "Anonymous"}`}
-              onClick={(event) => {
-                event.stopPropagation();
-                props.onOpen?.(item);
-              }}
-            >
-              {opensToReply(item) ? "Reply" : "Open"}
-            </Button>
+            {props.onOpen ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                aria-label={`${opensToReply(item) ? "Reply to" : "Open"} the review by ${item.authorDisplayName ?? "Anonymous"}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  props.onOpen?.(item);
+                }}
+              >
+                {opensToReply(item) ? "Reply" : "Open"}
+              </Button>
+            ) : null}
           </div>
         </li>
       ))}
