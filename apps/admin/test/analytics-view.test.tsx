@@ -31,8 +31,8 @@ const data: ReviewAnalytics = {
     { productId: "gid://shopify/Product/81234", productName: null, count: 900, average: 4.9 },
   ],
 };
-const render = (overrides: Partial<ReviewAnalytics> = {}) =>
-  renderToStaticMarkup(<AnalyticsCards data={{ ...data, ...overrides }} />);
+const render = (overrides: Partial<ReviewAnalytics> = {}, shadowMode = false) =>
+  renderToStaticMarkup(<AnalyticsCards data={{ ...data, ...overrides }} shadowMode={shadowMode} />);
 
 const weekLabels = (...days: number[]) =>
   timelineColumns({
@@ -93,6 +93,12 @@ describe("Analytics", () => {
     [2_001, 4_000],
   ])("ends the axis for %s at %s", (largest, max) => {
     expect(axisMax(largest)).toBe(max);
+  });
+
+  it("says in shadow mode that requests are held back", () => {
+    const requests = { sent: 4, reviewed: 1, previousSent: 2 };
+    expect(render({ requests }, true)).toContain("Shadow mode holds requests back");
+    expect(render({ requests })).not.toContain("Shadow mode");
   });
 
   it("names weeks and months in UTC", () => {

@@ -113,15 +113,19 @@ export async function readAnalytics(
   const requests = requestRows[0]!;
 
   const { rows: topProducts } = await db.query<ReviewAnalytics["topProducts"][number]>(
-    `select product_id as "productId",
+    // Older Okendo reviews hold `shopify-<digits>`. The name is kept under the digits alone.
+    `select plain_id as "productId",
        (select name from product_name n
-        where n.tenant_id = $1 and n.product_id = r.product_id) as "productName",
+        where n.tenant_id = $1 and n.product_id = plain_id) as "productName",
        count(*)::int as count, avg(published_rating)::float8 as average
      from review r
+     cross join lateral (
+       select regexp_replace(r.product_id, '^shopify-(?=[0-9]{1,20}$)', '') as plain_id
+     ) plain
      where tenant_id = $1 and state = 'published' and published_rating is not null
        and product_id is not null and submitted_at <= $3
        and ($2::timestamptz is null or submitted_at >= $2)
-     group by product_id order by count desc, product_id limit ${TOP_PRODUCTS}`,
+     group by plain_id order by count desc, plain_id limit ${TOP_PRODUCTS}`,
     [tenantId, since, now],
   );
 

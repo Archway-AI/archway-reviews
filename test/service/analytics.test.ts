@@ -111,6 +111,23 @@ describe("review analytics through the RLS-bound app role", () => {
     ]);
   });
 
+  it("counts a product once when older Okendo reviews hold another form of its ID", async () => {
+    const { id: tenantId } = await w.tenant();
+    await review(tenantId, { rating: 5, daysAgo: 1, productId: "500" });
+    await review(tenantId, { rating: 2, daysAgo: 1, productId: "shopify-500" });
+    await review(tenantId, { rating: 5, daysAgo: 1, productId: "shopify-500" });
+    await review(tenantId, { rating: 3, daysAgo: 1, productId: "shopify-shirt" });
+    await w.pool.query(
+      `insert into product_name (tenant_id, product_id, name, named_at)
+       values ($1, '500', 'Blue mug', now())`,
+      [tenantId],
+    );
+    expect((await read("30d", tenantId)).topProducts).toEqual([
+      { productId: "500", productName: "Blue mug", count: 3, average: 4 },
+      { productId: "shopify-shirt", productName: null, count: 1, average: 3 },
+    ]);
+  });
+
   it("gives one column to every day, week and month, also to empty ones", async () => {
     const days = await read("30d");
     expect(days.timeline).toHaveLength(30);
