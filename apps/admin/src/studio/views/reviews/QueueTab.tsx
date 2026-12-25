@@ -14,6 +14,7 @@ import {
   ReviewsAdminApiError,
 } from "../../../client.ts";
 import { useAction, useReadAction, useResource, useStudio } from "../../runtime.tsx";
+import { formatCount } from "../../shell-chrome.ts";
 import {
   Empty,
   Mono,
@@ -457,7 +458,7 @@ function QueueAlertsCard(props: {
       badge={
         props.alerts.length > 0 ? (
           <Badge tone="warn">
-            {props.alerts.length} {props.alerts.length === 1 ? "alert" : "alerts"}
+            {formatCount(props.alerts.length)} {props.alerts.length === 1 ? "alert" : "alerts"}
           </Badge>
         ) : null
       }
@@ -770,7 +771,7 @@ export function QueueTab() {
         description="Star ratings stay hidden until you publish or reject a review."
         badge={
           queue.status === "ready" && queue.data.length > 0 ? (
-            <Badge tone="accent">{queue.data.length} waiting</Badge>
+            <Badge tone="accent">{formatCount(queue.data.length)} waiting</Badge>
           ) : null
         }
       >

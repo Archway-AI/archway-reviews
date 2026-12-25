@@ -1,7 +1,8 @@
 import { CaptureMailProvider } from "@archwayai/sender-port";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createReviewsAppHandler, isAdminSurface } from "../../src/api/app.ts";
+import { signConsoleS2sRequest } from "../../src/api/console-auth.ts";
 import {
   CANONICAL_MIGRATION_CONTRACT_VERSION,
   type CanonicalImportSummary,
@@ -1031,5 +1032,89 @@ describe("POST /v1/import/canonical-ndjson (archway.migration.v1)", () => {
     } finally {
       await http.close();
     }
+  });
+
+  it("accepts verified Console S2S signatures when CONSOLE_OIDC_ENABLED=true and still rejects unbound stores", async () => {
+    const { id: tenantId } = await w.tenant("northstar-s2s-import.myshopify.com");
+    const s2sSecret = randomBytes(32).toString("base64");
+    const orgId = "org_s2s_import";
+    const storeId = randomUUID();
+    const oidcApp = createReviewsAppHandler(
+      composeReviewsApp(
+        w.pool,
+        parseRuntimeConfig({
+          DATABASE_URL: "postgresql://localhost/reviews",
+          APP_BASE_URL: APP,
+          KEYRING_JSON: JSON.stringify({ primary: randomBytes(32).toString("base64") }),
+          KEYRING_PRIMARY_KEY_ID: "primary",
+          CHECKOUT_SIGNING_SECRET: randomBytes(32).toString("base64"),
+          SENDER_HMAC_SECRET: randomBytes(32).toString("base64"),
+          CONSOLE_OIDC_ENABLED: "true",
+          CONSOLE_OIDC_ISSUER: "https://console.northstar.example",
+          CONSOLE_OIDC_AUDIENCE: APP,
+          CONSOLE_OIDC_CLIENT_ID: "archway-reviews-client",
+          CONSOLE_OIDC_STORE_BINDINGS_JSON: JSON.stringify([{ orgId, storeId, tenantId }]),
+          CONSOLE_S2S_SECRET: s2sSecret,
+        }),
+        w.clock,
+        { fetchConsoleJwks: async () => ({ keys: [] }) },
+      ),
+    );
+
+    const body =
+      JSON.stringify(
+        reviewRecord({
+          external_id: "rev_console_s2s_1",
+          title: "Signed over Console S2S",
+        }),
+      ) + "\n";
+    const nowSec = Math.floor(w.clock.now().getTime() / 1000);
+    const validHeaders = signConsoleS2sRequest({
+      method: "POST",
+      pathname: "/v1/import/canonical-ndjson",
+      search: "",
+      body,
+      secretBase64: s2sSecret,
+      orgId,
+      storeId,
+      timestampSec: nowSec,
+      nonce: randomBytes(16).toString("base64url"),
+    });
+    const okRes = await oidcApp(
+      new Request(`${APP}/v1/import/canonical-ndjson`, {
+        method: "POST",
+        headers: { ...validHeaders, "content-type": "application/x-ndjson" },
+        body,
+      }),
+    );
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({
+      accepted: 1,
+      created: 1,
+      updated: 0,
+      skippedStale: 0,
+      rejected: 0,
+      errors: [],
+    });
+
+    const unboundHeaders = signConsoleS2sRequest({
+      method: "POST",
+      pathname: "/v1/import/canonical-ndjson",
+      search: "",
+      body,
+      secretBase64: s2sSecret,
+      orgId,
+      storeId: randomUUID(),
+      timestampSec: nowSec,
+      nonce: randomBytes(16).toString("base64url"),
+    });
+    const forbiddenRes = await oidcApp(
+      new Request(`${APP}/v1/import/canonical-ndjson`, {
+        method: "POST",
+        headers: { ...unboundHeaders, "content-type": "application/x-ndjson" },
+        body,
+      }),
+    );
+    expect(forbiddenRes.status).toBe(403);
   });
 });

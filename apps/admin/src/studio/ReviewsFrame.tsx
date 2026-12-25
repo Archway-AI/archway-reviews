@@ -5,7 +5,7 @@ import {
   type FrameIconName,
   type FrameNavItem,
 } from "@archwayai/ui/frame";
-import type { ComponentProps, ReactNode } from "react";
+import { Children, isValidElement, type ComponentProps, type ReactNode } from "react";
 import type { ConsoleFrameState } from "./console-frame.ts";
 import {
   PRIMARY_ROUTE_IDS,
@@ -16,7 +16,8 @@ import {
 } from "./routes.ts";
 import { useLinkHandler, useStudio, useTenant } from "./runtime.tsx";
 import type { SetupProgress } from "./setup.ts";
-import { InFrame } from "./ui.tsx";
+import { formatCount } from "./shell-chrome.ts";
+import { InFrame, ShadowModeBanner } from "./ui.tsx";
 
 const ICONS: Readonly<Record<StudioRouteId, FrameIconName>> = {
   overview: "home",
@@ -29,10 +30,48 @@ const ICONS: Readonly<Record<StudioRouteId, FrameIconName>> = {
   settings: "gear",
 };
 
+function formatFrameLinkChildren(children: ReactNode): ReactNode {
+  return Children.map(children, (child) => {
+    if (!isValidElement(child) || typeof child.type !== "function") return child;
+    const props = child.props as Record<string, unknown>;
+    if (
+      typeof props["value"] === "number" &&
+      Number.isFinite(props["value"]) &&
+      props["value"] > 0 &&
+      !("href" in props) &&
+      !("name" in props) &&
+      !("slug" in props) &&
+      !("kind" in props)
+    ) {
+      const formatted = formatCount(props["value"]);
+      const atLeast = props["atLeast"] === true;
+      return (
+        <span className="aui-frame-count">
+          {atLeast ? (
+            <>
+              <span aria-hidden="true">{formatted}+</span>
+              <span className="aui-frame-sr">at least {formatted}</span>
+            </>
+          ) : (
+            formatted
+          )}
+        </span>
+      );
+    }
+    return child;
+  });
+}
+
 /** The app's own links stay client-side. Console's are whole addresses and leave the app. */
-function FrameLink({ href, onClick, ...rest }: ComponentProps<"a"> & { readonly href: string }) {
+function FrameLink({
+  href,
+  onClick,
+  children,
+  ...rest
+}: ComponentProps<"a"> & { readonly href: string }) {
   const { navigate, session } = useStudio();
   const handle = useLinkHandler(navigate);
+  const formattedChildren = formatFrameLinkChildren(children);
   return (
     <a
       {...rest}
@@ -44,13 +83,18 @@ function FrameLink({ href, onClick, ...rest }: ComponentProps<"a"> & { readonly 
         const to = resolveStudioLocation(url.pathname, url.search, "", session.basePath ?? "");
         handle(to.route, { tab: to.tab, focus: to.focus })(event);
       }}
-    />
+    >
+      {formattedChildren}
+    </a>
   );
 }
 
 export function ReviewsFrame(props: {
   readonly console: ConsoleFrameState;
   readonly host: "archway" | "shopify";
+  readonly storeName?: string | undefined;
+  readonly operatorName?: string | undefined;
+  readonly shadowMode?: boolean | undefined;
   readonly progress: SetupProgress | null;
   readonly pendingCount: number | null;
   readonly focusBackLabel: string | undefined;
@@ -106,10 +150,10 @@ export function ReviewsFrame(props: {
       {...(props.focusBackLabel
         ? { back: { label: props.focusBackLabel, href: href(location.route, location.tab) } }
         : {})}
-      store={{ kind: "fixed", name: tenant.store.name, host: props.host }}
+      store={{ kind: "fixed", name: props.storeName ?? tenant.store.name, host: props.host }}
       search={{ label: "Jump to", shortcut: "⌘K", onOpen: props.onOpenCommands }}
       account={{
-        name: session.operator.name,
+        name: props.operatorName ?? session.operator.name,
         items: [
           ...(typeof props.console === "string" && session.consoleUrl
             ? [{ label: "Archway Console", href: session.consoleUrl }]
@@ -122,6 +166,7 @@ export function ReviewsFrame(props: {
     >
       <InFrame value>
         <div data-route={location.route} className="min-w-0">
+          <ShadowModeBanner active={props.shadowMode} />
           {props.children}
         </div>
       </InFrame>

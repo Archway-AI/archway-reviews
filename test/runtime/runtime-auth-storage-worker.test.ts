@@ -607,3 +607,102 @@ it("counts the syndication deliveries claimed during a tenant redaction in the t
     await w.close();
   }
 });
+
+it("clears a stored buyer address only after no review email needs it", async () => {
+  const w = await createWorld();
+  try {
+    const { id } = await w.tenant("worker-retention.myshopify.com");
+    const { id: other } = await w.tenant("worker-retention-2.myshopify.com");
+    const now = w.clock.now();
+    const ago = (days: number) => new Date(now.getTime() - days * DAY);
+    type Order = {
+      age: number;
+      shipped?: boolean;
+      cancelled?: boolean;
+      requests?: readonly [step: string, state: string, sentDaysAgo: number | null][];
+    };
+    const add = async (tenantId: string, orderId: string, order: Order) => {
+      const { age, shipped = true, cancelled = false, requests = [] } = order;
+      await w.pool.query(
+        `insert into review_request_order (tenant_id, order_id, email_hmac, email_key_id,
+           recipient_email_enc, recipient_email_enc_key_id, fulfilled_at, cancelled_at,
+           created_at, updated_at)
+         values ($1, $2, 'hash', 'k1', 'sealed', 'k1', $4, $5, $3, $3)`,
+        [tenantId, orderId, ago(age), shipped ? ago(age) : null, cancelled ? ago(age) : null],
+      );
+      for (const [step, state, sent] of requests)
+        await w.pool.query(
+          `insert into request (tenant_id, order_id, step, state, exit_reason, sent_at)
+           values ($1, $2, $3, $4, $5, $6)`,
+          [
+            tenantId,
+            orderId,
+            step,
+            state,
+            state === "not_requested" ? "no_consent" : null,
+            sent === null ? null : ago(sent),
+          ],
+        );
+    };
+    const clear: Record<string, Order> = {
+      "sent-91-days-ago": { age: 120, requests: [["first", "sent", 91]] },
+      "never-emailed": { age: 91, requests: [["first", "not_requested", null]] },
+      "cancelled-before-shipping": { age: 91, shipped: false, cancelled: true },
+      "waiting-over-a-year": {
+        age: 366,
+        shipped: false,
+        requests: [["first", "waiting_for_trigger", null]],
+      },
+    };
+    const keep: Record<string, Order> = {
+      "sent-89-days-ago": { age: 300, requests: [["first", "sent", 89]] },
+      "reminder-due": {
+        age: 120,
+        requests: [
+          ["first", "sent", 91],
+          ["reminder", "scheduled", null],
+        ],
+      },
+      "reminder-sent-recently": {
+        age: 120,
+        requests: [
+          ["first", "sent", 100],
+          ["reminder", "sent", 80],
+        ],
+      },
+      "not-shipped": { age: 200, shipped: false },
+      "new-order": { age: 89 },
+    };
+    for (const [orderId, order] of Object.entries({ ...clear, ...keep }))
+      await add(id, orderId, order);
+    await add(other, "uninstalled-store", { age: 91 });
+    await w.pool.query("update tenant set uninstalled_at = $2 where id = $1", [other, now]);
+
+    const runner = createReviewsWorkerRunner({
+      pool: w.pool,
+      clock: w.clock,
+      core: { sweepDeadlines: async () => [] },
+      cro: { refreshDailyRollups: async () => ({ upsertedRows: 0 }) },
+      requests: null,
+    });
+    expect(await runner.runTick()).toMatchObject({ recipientEmailsCleared: 5, errors: 0 });
+    const { rows } = await w.pool.query<{ orderId: string; hash: string }>(
+      `select order_id as "orderId", email_hmac as hash from review_request_order
+       where recipient_email_enc is not null and recipient_email_enc_key_id is not null`,
+    );
+    expect(rows.map(({ orderId }) => orderId).toSorted()).toEqual(Object.keys(keep).toSorted());
+    const hashes = await w.pool.query(
+      "select 1 from review_request_order where email_hmac is distinct from 'hash'",
+    );
+    expect(hashes.rowCount).toBe(0);
+
+    // Once a day for each store: a second tick on the same day finds nothing to do.
+    await add(id, "added-later", { age: 91 });
+    expect((await runner.runTick()).recipientEmailsCleared).toBeUndefined();
+    w.clock.advance(2 * DAY);
+    // The new order, plus the two that are now 91 days old.
+    expect((await runner.runTick()).recipientEmailsCleared).toBe(3);
+  } finally {
+    await w.close();
+  }
+});
