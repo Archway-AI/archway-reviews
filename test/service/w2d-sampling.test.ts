@@ -379,7 +379,8 @@ describe("sampling submissions", () => {
       code: "actor_not_allowed",
     });
     const [body, sig] = token.split(".") as [string, string];
-    await expect(sampling.loadSampleForm(`${body}.${sig.slice(0, -2)}AA`)).rejects.toMatchObject({
+    const forgedSig = `${sig[0] === "A" ? "B" : "A"}${sig.slice(1)}`;
+    await expect(sampling.loadSampleForm(`${body}.${forgedSig}`)).rejects.toMatchObject({
       code: "actor_not_allowed",
     });
     const [row] = await sampling.listRecipients(tenantId, campaign.id);
