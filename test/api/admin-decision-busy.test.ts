@@ -42,7 +42,10 @@ describe("a decision while another change holds the review", () => {
 
   function publish(): Promise<Response> {
     const path = `/v1/admin/moderation/items/${reviewId}/decide`;
-    const rawBody = JSON.stringify({ decision: { action: "publish" }, commandId: "cmd-busy" });
+    const rawBody = JSON.stringify({
+      decision: { action: "publish", revision: 1 },
+      commandId: "cmd-busy",
+    });
     const timestamp = Math.floor(w.clock.now().getTime() / 1000);
     const who = { tenantId, actorId: "person-lead", actorKind: "person", role: "lead" } as const;
     const signature = signAdminS2SRequest({
