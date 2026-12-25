@@ -36,7 +36,7 @@ export function ReviewsView() {
   const tabCounts = counts
     ? {
         queue: counts.pendingModeration,
-        published: Math.max(counts.decidedReviews, counts.publishedReviews),
+        published: counts.publishedReviews,
         qa: counts.pendingQuestions,
       }
     : undefined;
